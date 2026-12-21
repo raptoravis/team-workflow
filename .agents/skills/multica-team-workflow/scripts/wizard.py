@@ -530,8 +530,8 @@ def select_verify_git(args, old, scope, interactive=False):
     saved = old.get("verify_git_authorization")
     if not isinstance(saved, dict) or saved.get("scope") != scope:
         saved = {}
-    actions = {"commit": "在本单 mtw/issue-UUID 分支提交修复",
-               "push": "普通推送到同仓库 fix/issue-UUID 分支并创建或更新 PR",
+    actions = {"commit": "在本单登记的 mtw/分支名 提交修复",
+               "push": "普通推送到同仓库对应的 fix/分支名 并创建或更新 PR",
                "merge": "仅在项目自动模式下，核实 CI 策略后合并本套已验收的 PR"}
     result = {"scope": scope}
     print(f"本套 Verify 的 QA Bug 授权 · {scope['repository']} → {scope['branch']} · "
@@ -1332,7 +1332,7 @@ def main(argv=None):
                         help="目标分支 push 失败的独立交付授权。deny 禁止，manual 提交推送并提 PR，auto 还允许按策略合并")
     parser.add_argument("--verify-merge", choices=("allow", "deny"),
                         help="单独授权或禁止本套 Verify 在项目 auto 模式下合并已验收且满足 CI 策略的 PR")
-    parser.add_argument("--verify-push", choices=("allow", "deny"), help="Authorize normal pushes to this repo's fix/issue branches and PR delivery")
+    parser.add_argument("--verify-push", choices=("allow", "deny"), help="Authorize normal pushes to this repo's registered per-Issue fix/ branches and PR delivery")
     parser.add_argument(
         "--setup-cloud",
         action="store_true",

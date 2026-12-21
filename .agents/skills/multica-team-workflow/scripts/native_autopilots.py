@@ -206,7 +206,8 @@ GENERAL_RULES = {
 TITLES = {
     **{lane: "mtw:Generalbot" + title for lane, (title, _) in GENERAL_RULES.items()},
     "dev": "mtw:Dispatchbot派发Dev处理工单",
-    "qa": "mtw:Dispatchbot派发QA",
+    "qa": "mtw:Dispatchbot派发QA提单",
+    "qa_handoff": "mtw:Dispatchbot推进QA会话",
     "scan": "mtw:Scanbot功能扫描",
     "test": "mtw:Testbot生成测试用例",
     "ci": "mtw:Dispatchbot派发Dev修复CI失败",
@@ -225,6 +226,7 @@ def known_titles(lane, project):
         names.update(("派发Devbot自动化", "mtw-派发Devbot自动化", "mtw:派发Devbot自动化"))
         names.update(("Native dispatch " + project, "Dev dispatch " + project))
     elif lane == "qa":
+        names.update(("Dispatchbot派发QA", "mtw-Dispatchbot派发QA", "mtw:Dispatchbot派发QA"))
         names.update(("派发QAbot自动化", "mtw-派发QAbot自动化", "mtw:派发QAbot自动化"))
         names.update(("QA intake " + project, "QA dispatch " + project))
     elif lane == "scan":
@@ -242,9 +244,11 @@ def dev_prompt(scope: str) -> str:
 
 
 def qa_prompt(scope):
-    return DISPATCH_TRIGGERS["qa"] + " " + scope + " Select an available QA bot, dispatch one play session, and follow its reports using your installed instructions."
+    return DISPATCH_TRIGGERS["qa"] + " " + scope + " Dispatch QAbot exploration sessions for bug, optimization, and refactoring findings and follow their reports using your installed instructions. Business issue delivery runs separately."
 
 
+def qa_handoff_prompt(scope):
+    return DISPATCH_TRIGGERS["qa_handoff"] + " " + scope + " Advance existing QA sessions and recover their handoffs; do not create exploration sessions."
 
 
 def dispatch_specs(config):
@@ -256,8 +260,9 @@ def dispatch_specs(config):
         "qa": dict(title=TITLES["qa"],
                    prompt=qa_prompt(scope),
                    cron="7,37 * * * *", legacy_crons=("0 */2 * * *", "*/30 * * * *"), state_key="qa_autopilot_id"),
+        "qa_handoff": dict(title=TITLES["qa_handoff"], prompt=qa_handoff_prompt(scope),
+                           cron="*/5 * * * *", state_key="qa_handoff_autopilot_id"),
     }
-
 
 
 def legacy_ci_spec(config):
@@ -321,7 +326,8 @@ def discover_dispatcher(config, members, agents, api):
         raise ValueError("派单规则列表不完整，无法自动授权")
     schedules = {}
     principals = set()
-    for lane, spec in dispatch_specs(config).items():
+    specs = dispatch_specs(config)
+    for lane, spec in specs.items():
         names = known_titles(lane, config["project"])
         prefix = spec["prompt"].split(" ", 1)[0] + " "
         matches = [a for a in rules if a.get("project_id") == config["project"]
@@ -358,7 +364,7 @@ def discover_dispatcher(config, members, agents, api):
         principals.add((rule["assignee_id"], creator))
     if not schedules:
         return None
-    if len(schedules) != 2 or len(principals) != 1:
+    if set(schedules) != set(specs) or len(principals) != 1:
         raise ValueError("QA 和 Dev 派单入口不完整或身份不一致，无法自动授权")
     agent_id, account = principals.pop()
     member = next((m for m in members if m["id"] == account), None)
@@ -514,7 +520,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             if dev_id != plans["dev"]["id"]:
                 raise ValueError("Quota-paused Dev rule identity changed")
             resume_ids.add(dev_id)
-        for lane in ("scan", "test", *GENERAL_RULES):
+        for lane in ("qa_handoff", "scan", "test", *GENERAL_RULES):
             paused_id = activation.get(f"paused_{lane}_autopilot_id")
             if paused_id:
                 if lane not in plans or paused_id != plans[lane]["id"]:

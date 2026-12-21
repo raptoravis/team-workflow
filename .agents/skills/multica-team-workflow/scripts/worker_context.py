@@ -6,6 +6,7 @@ import re
 import sys
 
 import multica_api as api
+from issue_workspace import regression_pr, workspace_names
 from native_contract import active_claim_run, parse_candidate
 from dispatch_runtime import _paths
 
@@ -43,6 +44,15 @@ def context(cli, args):
         raise ValueError("Worker run changed")
     result = {k: item.get(k) for k in ("identifier", "title", "status", "creator_type", "creator_id")}
     result["title"] = preview(result.get("title") or "", 240)
+    if args.role == "dev":
+        record = None
+        if meta.get("mtw_issue_workspace"):
+            record = json.loads(meta["mtw_issue_workspace"])
+            if not isinstance(record, dict):
+                raise ValueError("Invalid Issue workspace record")
+        result["workspace_names"] = workspace_names(
+            dict(id=iid, identifier=result["identifier"], title=result["title"]), record,
+            after_pr=regression_pr(labels, meta, record))
     description = item.get("description") or ""
     result.update(run=run, labels=sorted(labels), description=preview(description, 2400),
                   truncated=len(description) > 2400, ticket=claim["ticket"],

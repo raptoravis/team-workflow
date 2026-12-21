@@ -162,8 +162,12 @@ def roots(api, scope):
 
 
 def shared_rule_titles(lane, project):
-    # Retired CI rules keep their original titles and are only used for uninstall.
-    return known_titles(lane, project) if lane == "ci" else {TITLES[lane]}
+    # Retired CI and renamed QA rules keep their original titles until upgraded or uninstalled.
+    if lane == "ci":
+        return known_titles(lane, project)
+    if lane == "qa":
+        return {TITLES["qa"], "mtw:Dispatchbot派发QA"}
+    return {TITLES[lane]}
 
 
 def shared_rule(api, scope, lane):

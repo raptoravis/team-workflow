@@ -13,7 +13,7 @@ from installation_lock import installation_lock
 from multica_api import check_scope, cli, load
 from native import native_agents, native_state
 from native_autopilots import TERMINAL, rule_specs, validate_schedule
-from native_contract import (BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_WINDOW_KEY,
+from native_contract import (valid_sha, parse_candidate, POLICY, PR_MERGE_STAGE, pr_merge_request_valid, BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_WINDOW_KEY,
                              matches_control, parse_ticket, scope_digest, work_window_summary, work_item_source_valid)
 from native_health import quota_failure
 from resources import save
@@ -94,15 +94,19 @@ def bound_rule(state, api, lane, dispatcher):
                     description=spec["prompt"])
     require(all(rule.get(k) == v for k, v in expected.items()), "规则身份变化或已暂停")
     validate_schedule(detail["triggers"], spec)
-    return rule, detail["triggers"][0]["id"]
+    trigger = detail["triggers"][0]
+    require(trigger.get("autopilot_id", rid) == rid, "触发器与规则不匹配")
+    return rule, trigger
 
 
 def recovery_plan(state, api, dispatch, lane, now):
-    require(lane in {"dev", "qa"} and dispatch["status"] == "idle", "调度节点忙或恢复范围不符")
+    require(lane in {"dev", "qa", "qa_handoff"} and dispatch["status"] == "idle", "调度节点忙或恢复范围不符")
     require(any(rt["id"] == dispatch["runtime_id"] and rt["status"] == "online"
                 for rt in api("runtime", "list")), "调度 Runtime 离线")
-    rule, trigger = bound_rule(state, api, lane, dispatch["id"])
-    remaining = (time_of(rule["next_run_at"]) - now).total_seconds() if rule.get("next_run_at") else 0
+    rule, schedule = bound_rule(state, api, lane, dispatch["id"])
+    trigger = schedule["id"]
+    next_run = schedule.get("next_run_at")
+    remaining = (time_of(next_run) - now).total_seconds() if next_run else 0
     require(remaining > 75, "定时巡检即将开始或时间不明，等待原规则")
     page = api("autopilot", "runs", rule["id"], "--limit", "20")
     rows = page["runs"]
@@ -114,7 +118,7 @@ def recovery_plan(state, api, dispatch, lane, now):
             and last["trigger_id"] == trigger and not quota_failure(last.get("failure_reason")),
             "只允许恢复最近一次定时失败或超时，不能重试额度错误或手动 Run")
     return dict(action="recover", lane=lane, target=rule["id"], failed_run=last["id"],
-                next_run_at=rule["next_run_at"], trigger=trigger)
+                next_run_at=next_run, trigger=trigger)
 
 
 def unblock_plan(state, api, item, dispatcher, evidence):
@@ -122,10 +126,10 @@ def unblock_plan(state, api, item, dispatcher, evidence):
     meta, names = item["metadata"], labels(item)
     scope, tech = scope_digest(state), state["tech_lead"]
     require(item["workspace_id"] == state["workspace"] and item["project_id"] == state["project"]
-            and meta.get("mtw_native_scope") == scope and item["status"] in ("in_progress", "todo", "blocked")
+            and meta.get("mtw_native_scope") == scope and item["status"] in ("in_progress", "in_review", "todo", "blocked")
             and item.get("blocked_count") == 0 and not item.get("duplicate_of")
             and not names.intersection(state.get("excluded_labels", ["ai-fix"]))
-            and not any(k in meta for k in ("mtw_native_handoff", "mtw_merge_request", "mtw_merged", "mtw_pr"))
+            and "mtw_native_handoff" not in meta
             and (not item.get("assignee_id") or (item["assignee_type"] == "member" and item["assignee_id"] == tech)),
             "非当前可解阻工单，或仍有依赖、交接、PR、他人认领")
     flags = [lab["id"] for lab in item["labels"] if lab["name"] == "mtw:need-human"]
@@ -140,30 +144,71 @@ def unblock_plan(state, api, item, dispatcher, evidence):
     lane = claim["role"]
     deploy = (lane == "qa" and meta.get("mtw_result") == ticket + ":awaiting_deploy"
               and meta.get("mtw_native_wait") == "deploy")
-    require(deploy or meta.get("mtw_result") == ticket + ":human",
-            "仅接受原单 human 或已转人工的 QA 部署等待")
+    stage = claim.get("stage")
+    stages = names.intersection(POLICY["stage_roles"])
+    require(stages == ({stage} if stage else set()) and
+            (not stage or POLICY["stage_roles"].get(stage) == lane), "交接阶段不匹配")
+    exhausted = (meta.get("mtw_native_retry_run") == claim["run_id"] and
+                 int(meta.get("mtw_native_retries", 0)) >= POLICY["infrastructure_retry_budget"])
+    wait = lane == "qa" and meta.get("mtw_result") in {
+        ticket + ":" + code for code in ("wait_account", "wait_fixture", "wait_guard", "wait_benefit")}
+    # A final reject is escalated without incrementing the last attempt label.
+    reverify = (stage == "mtw:verify:stage-1" and lane == "verify"
+                and meta.get("mtw_result") == ticket + ":reject"
+                and {s for s in names if s.startswith("mtw:attempt:")} == {f"mtw:attempt:{POLICY['failure_budget'] - 1}"})
+    if reverify:
+        candidate = parse_candidate(meta.get("mtw_candidate"))
+        require(candidate and candidate["tree"] and item["status"] == "in_review"
+                and meta.get("mtw_reviewed") == meta.get("mtw_review_input") == claim.get("input")
+                and str(claim.get("input")).endswith(":" + candidate["raw"])
+                and not meta.get("mtw_published") and not meta.get("mtw_delivery"),
+                "复验需要未交付且审查通过的同一候选")
+    require(deploy or wait or exhausted or reverify or meta.get("mtw_result") == ticket + ":human",
+            "需要人工交接、重试耗尽或已转人工的 QA 等待")
+    if stage == "mtw:verify:stage-2":
+        pr, _, merged = str(meta.get("mtw_merged", "")).partition(":")
+        require(pr.isdigit() and meta.get("mtw_pr") == pr and valid_sha(merged)
+                and not str(meta.get("mtw_merge_request", "")).startswith(ticket + "|"),
+                "合并记录与二阶段复验不匹配")
+    else:
+        require("mtw_merge_request" not in meta and "mtw_merged" not in meta,
+                "存在未核实的合并记录")
+        require(stage or "mtw_pr" not in meta, "非复验阶段存在 PR，请核查原单")
+    if stage:
+        require(stage == PR_MERGE_STAGE or (claim.get("input") and
+                claim["input"] == meta.get(POLICY["stage_inputs"][stage])), "阶段输入已变化")
     if lane == "qa":
         require(item["creator_type"] == "agent" and item["creator_id"] == dispatcher
                 and "mtw:type:qa-session" in names and (item.get("description") or "").startswith(f"MTW_QA_SESSION {scope} "),
                 "QA 会话来源不符")
     else:
         origin = state["embedded"]
-        require(lane == "dev" and not claim.get("stage") and "mtw:type:bug" in names
-                and not any(n.startswith(("mtw:review:", "mtw:verify:", "mtw:merge:")) for n in names)
-                and work_item_source_valid(item, origin["qa_origin_agent_ids"], origin["issue_origin_agent_ids"],
-                                           scope, state["project"], origin.get("test_origin_agent_ids", [])),
-                "仅支持 QA 或开发阶段的普通 Bug")
-    require(claim["agent"] in state[lane], "执行节点已移出本套")
-    bound_rule(state, api, lane, dispatcher)
+        normal = work_item_source_valid(item, origin["qa_origin_agent_ids"], origin["issue_origin_agent_ids"],
+                                        scope, state["project"], origin.get("test_origin_agent_ids", []))
+        ci = ("mtw:type:ci-repair" in names and item.get("creator_type") == "agent"
+              and item.get("creator_id") == dispatcher and bool(meta.get("mtw_ci_origin")))
+        if stage == PR_MERGE_STAGE:
+            released = dict(item, labels=[lab for lab in item["labels"] if lab["name"] != "mtw:need-human"])
+            require(claim.get("input") in (item.get("description") or "").splitlines()
+                    and pr_merge_request_valid(released, tech_lead_id=tech, scope=scope, project=state["project"],
+                                           repository=state["repository"], branch=state["branch"]), "PR 来源不符")
+        else:
+            require((normal or ci) and (stage or lane == "dev"), "工单来源或阶段不符")
+    require(claim["agent"] in state.get(lane, []) or any(
+        w["id"] == claim["agent"] for w in state["embedded"]["pools"].get(lane, [])), "执行节点已移出本套")
+    bound_rule(state, api, "qa_handoff" if lane == "qa" else "dev", dispatcher)
     runs = api("issue", "runs", item["id"])
     require(isinstance(runs, list) and runs and all(r["issue_id"] == item["id"] and r["status"] in RUN_TERMINAL for r in runs),
             "原单仍有活动或未知 Run")
     last = max(runs, key=lambda r: time_of(r["created_at"]))
-    require(last["id"] == claim["run_id"] and last["agent_id"] == claim["agent"] and last["status"] == "completed",
+    require(last["id"] == claim["run_id"] and last["agent_id"] == claim["agent"] and (last["status"] == "completed" or exhausted),
             "最近 Run 与原人工交接不符")
     plan = dict(action="unblock", target=item["id"], identifier=item["identifier"], revision=item["revision"],
                 label=flags[0], run=last["id"], lane=lane, status=item["status"], owner=item.get("assignee_id"),
-                ticket=digest(ticket), evidence=evidence)
+                ticket=digest(ticket), evidence=evidence, resume_status="in_review" if stage else "todo",
+                stage=stage)
+    if reverify:
+        plan["reverify_tree"] = candidate["tree"]
     if lane == "qa":
         plan["awaiting_deploy"] = deploy
         if "mtw_native_deploy_wait" in meta:
@@ -176,6 +221,9 @@ def unblock_plan(state, api, item, dispatcher, evidence):
         require(comment["author_type"] in ("member", "user") and comment["author_id"] in {state["owner"], tech}
                 and not comment.get("source_task_id") and time_of(comment["created_at"]) >= time_of(last["completed_at"])
                 and comment["content"].strip(), "需要管理员或技术负责人在原 Run 结束后记录处理结果")
+        if reverify:
+            require(f"MTW_REVERIFY {candidate['tree']}" in comment["content"].splitlines(),
+                    "需要管理员明确确认原候选树的复验范围")
         plan["evidence_revision"] = digest([comment["revision"], comment["content"]])
     return plan
 
@@ -220,16 +268,17 @@ def execute(state, api, args, approved, now):
         return "triggered"
     require(approved["evidence"], "解阻前需提供原单处理记录")
     current = approved
+    target_status = approved["resume_status"]
     for field in ("status", "owner"):
-        if field == "status" and current[field] != "todo":
-            api("issue", "status", target, "todo", "--no-start")
+        if field == "status" and current[field] != target_status:
+            api("issue", "status", target, target_status, "--no-start")
         elif field == "owner" and current[field]:
             api("issue", "assign", target, "--unassign")
         else:
             continue
         fresh = plan(state, api, args, datetime.now(timezone.utc))
         expected = dict(current, revision=fresh["revision"])
-        expected[field] = "todo" if field == "status" else None
+        expected[field] = target_status if field == "status" else None
         require(fresh == expected, "工单发生变化，保留人工介入标签")
         current = fresh
     if "deploy_record" in current:
@@ -244,7 +293,7 @@ def execute(state, api, args, approved, now):
     api("issue", "label", "remove", target, approved["label"])
     final = api("issue", "get", target)
     require(final["id"] == target and "mtw:need-human" not in labels(final)
-            and not final.get("assignee_id") and final["status"] == "todo", "移除标签后状态变化，请核对原单与新 Run")
+            and not final.get("assignee_id") and final["status"] == target_status, "移除标签后状态变化，请核对原单与新 Run")
     return "awaiting_dispatch"
 
 
@@ -256,7 +305,7 @@ def manage(home, args, api=cli):
         require(not any((home / name).exists() for name in ("cleanup-state.json", "admin-switch.json")),
                 "安装清理或管理员切换中")
         state = native_state(home)
-        require(state.get("general_enabled") and state.get("control_issue"), "请先安装 Generalbot")
+        require((args.unblock or state.get("general_enabled")) and state.get("control_issue"), "请先安装 Generalbot")
         check_scope(state)
         now = datetime.now(timezone.utc)
         approved = plan(state, api, args, now)
@@ -286,7 +335,7 @@ def main():
     actions = parser.add_mutually_exclusive_group(required=True)
     for option in ("unblock", "limit", "restore"):
         actions.add_argument("--" + option)
-    actions.add_argument("--recover", choices=("dev", "qa"))
+    actions.add_argument("--recover", choices=("dev", "qa", "qa_handoff"))
     parser.add_argument("--slots", type=int)
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--evidence", help="原单管理员或技术负责人处理记录的根评论 UUID")

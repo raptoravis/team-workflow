@@ -130,9 +130,14 @@ class Tracking(unittest.TestCase):
                 gb.authorize(cfg, "commits", api)
             run["source"] = "webhook"
             gb.authorize(cfg, "commits", api)
-            trigger["event_filters"] = []
+            cfg["general_notify"] = True
+            run.update(source="manual", id="manual-run")
+            gb.authorize(cfg, "commits", api, allow_manual=True)
             with self.assertRaises(ValueError):
                 gb.authorize(cfg, "commits", api)
+            trigger["event_filters"] = []
+            with self.assertRaises(ValueError):
+                gb.authorize(cfg, "commits", api, allow_manual=True)
 
 
 class Delivery(unittest.TestCase):

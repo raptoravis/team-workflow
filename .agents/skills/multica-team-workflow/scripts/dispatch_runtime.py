@@ -4,9 +4,10 @@ import json
 import subprocess
 from datetime import datetime, timezone
 
+from issue_workspace import workspace_names
 from multica_api import parallel_reads as parallel_reads
 from native_contract import CONTROL_HOLDS, WORK_WINDOW_KEY, active_claim_run, matches_control, parse_candidate, work_window_summary
-from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt
+from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt, qa_handoff_prompt
 
 
 def run_exclusive(dispatcher):
@@ -15,7 +16,8 @@ def run_exclusive(dispatcher):
     from installation_lock import installation_lock
     with ExitStack() as stack:
         try:
-            stack.enter_context(installation_lock(dispatcher.runtime_home / "dev-pass", "dev pass"))
+            lane = "qa" if dispatcher.mode in ("qa", "qa_handoff") else "dev"
+            stack.enter_context(installation_lock(dispatcher.runtime_home / (lane + "-pass"), lane + " pass"))
         except ValueError as exc:
             if not isinstance(exc.__cause__, OSError):
                 raise
@@ -87,9 +89,9 @@ def wake_dispatch(cli, issue, claim, now):
             or not str(meta.get("mtw_result", "")).startswith(ticket + ":")):
         return "not_eligible"
     qa = claim.get("role") == "qa"
-    seconds = 1800 if qa else DEV_INTERVAL_MINUTES * 60
+    seconds = DEV_INTERVAL_MINUTES * 60
     # QA runs at :07 and :37, Dev at five-minute boundaries.
-    if seconds - (int(now.timestamp()) - (420 if qa else 0)) % seconds <= 75:
+    if seconds - int(now.timestamp()) % seconds <= 75:
         return "schedule_due"
     try:
         project, scope = issue["project_id"], meta["mtw_native_scope"]
@@ -99,14 +101,14 @@ def wake_dispatch(cli, issue, claim, now):
         if (not matches_control(ctrl, wake["control"], project, scope)
                 or cm.get("mtw_native_scope") != scope or cm.get("mtw_dispatcher_id") != wake["agent"]
                 or cm.get("mtw_native_activation") in ("paused", "quota_blocked")
-                or (window and (window["state"] != "armed" or window.get("expired")))
+                or (window and window["state"] != "armed")
                 or any(cm.get(k) for k in CONTROL_HOLDS)):
             return "held"
         rule = cli("autopilot", "get", wake["rule"])["autopilot"]
         if (rule["id"] != wake["rule"] or rule.get("project_id") != project
                 or rule.get("workspace_id") != issue["workspace_id"] or rule["status"] != "active"
                 or rule.get("execution_mode") != "run_only" or rule["assignee_id"] != wake["agent"]
-                or rule.get("description") != (qa_prompt(scope) if qa else dev_prompt(scope))):
+                or rule.get("description") != (qa_handoff_prompt(scope) if qa else dev_prompt(scope))):
             return "rule_changed"
         recent = cli("autopilot", "runs", rule["id"], "--limit", "10")["runs"]
         for row in recent:
@@ -146,7 +148,8 @@ def worker_done(cli, iid, ticket, *, now=None):
         ws = json.loads(meta["mtw_issue_workspace"])
         if (not parsed or parsed["dev_ticket"] != ticket or not parsed["tree"]
                 or ws["issue"] != iid or ws["state"] != "ready" or ws["scope"] != meta["mtw_native_scope"]
-                or Path(ws["path"]).resolve() != Path.cwd() or Path.cwd().name != iid):
+                or Path(ws["path"]).resolve() != Path.cwd()
+                or Path.cwd().name != workspace_names(item, ws)["directory"]):
             raise ValueError("Invalid candidate workspace")
         raw = subprocess.check_output(["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                                        "--name-only", "-z", parsed["base"], parsed["tree"], "--"], timeout=30)

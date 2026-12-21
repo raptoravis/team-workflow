@@ -5,14 +5,15 @@ import re
 import sys
 
 import multica_api
-from queue_drain import IntakeClosed, reserve_intake
+from queue_drain import IntakeClosed, reserve_intake, marked_body
 
 
 def create(cli, project, scope, title, body):
     if not re.fullmatch(r"mtw:\[(bug|feature|opt|refactor)\] .+", title) or not body.strip():
         raise ValueError("Invalid issue title or description")
     try:
-        with reserve_intake(cli, project, scope):
+        with reserve_intake(cli, project, scope) as nonce:
+            body = marked_body(body, 'MTW_ISSUE ' + nonce, scope, title)
             item = cli("issue", "create", "--project", project, "--status", "backlog", "--title", title,
                        "--description-stdin", "--pr-auto-complete", "off", stdin=body)
             if not isinstance(item, dict) or not item.get("id"):

@@ -88,12 +88,13 @@ class DevChecks(unittest.TestCase):
         args = SimpleNamespace(workspace=cfg["workspace"], project=cfg["project"], issue="feature",
                                scope=cfg["native_scope"], ticket=ticket, base="a" * 40)
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp).resolve() / "feature"
+            item["identifier"] = "BMTX-79"
+            work = Path(tmp).resolve() / "bmtx-79-login"
             meta["mtw_issue_workspace"] = json.dumps(dict(
-                scope=args.scope, issue=args.issue, path=str(work), state="ready", branch="my-branch",
+                scope=args.scope, issue=args.issue, path=str(work), state="ready", branch="mtw/bmtx-79-login",
                 common_dir=str(work.parent), base_sha=args.base))
             with patch.object(Path, "cwd", return_value=work), patch.object(
-                    dev, "git", side_effect=lambda *a: "my-branch" if a[0] == "branch" else str(work.parent)):
+                    dev, "git", side_effect=lambda *a: "mtw/bmtx-79-login" if a[0] == "branch" else str(work.parent)):
                 self.assertTrue(dev.authorize(io.cli, args)[0])
                 claim = json.loads(meta["mtw_native_claim"])
                 claim.update(run_id=None, state="prepared", prior_run_ids=[])

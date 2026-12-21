@@ -152,3 +152,5 @@ class WatchdogMonitor(unittest.TestCase):
                      dict(created_at="1970-01-01T00:00:01Z"), dict(content="ok")):
             with patch.object(watch, "cli", return_value=[dict(row, **diff)]):
                 self.assertEqual(watch.acknowledged(state, "i", 100, 110), not diff)
+
+

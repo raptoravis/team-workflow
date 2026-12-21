@@ -1,4 +1,4 @@
-"""Manage Multica native working duration and scheduled pause. Stops new dispatches only; never kills in-flight runs."""
+"""Manage Multica work windows. Draining continues dispatch for existing issues until the queue settles."""
 
 import argparse
 import json
@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from multica_api import check_scope, cli
 import queue_drain
 from native import native_agents, native_state
-from native_autopilots import plan_rules, validate_schedule
+from native_autopilots import PROJECT_REPORTS, plan_rules, validate_schedule
 from native_contract import (
     DRAIN_MARKER,
     WORK_WINDOW_DEFAULT_TIMEZONE,
@@ -32,6 +32,8 @@ from resources import save
 
 PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
 IN_FLIGHT_POLICY = "stop_new_dispatch_only_never_kill_running"
+DRAIN_POLICY = "stop_exploration_and_creation_continue_existing_issues"
+TIMED_POLICY = "explore_and_create_until_deadline_then_drain_existing_issues"
 
 
 def _runtime_support(instructions):
@@ -171,7 +173,9 @@ def configure(
             if action not in ("clear", "pause_now", "run_for", "pause_at"):
                 raise ValueError("Malformed mtw_native_work_window on CONTROL; clear or replace it first")
 
-    paused_here = list(state.get("pause_protection", {}).get("paused_here", []))
+    report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
+    prior_window_ids.difference_update(report_ids)
+    paused_here = [rid for rid in state.get("pause_protection", {}).get("paused_here", []) if rid not in report_ids]
     retired = state.get("retired_ci_autopilot_id")
     prior_window_ids.discard(retired)
     paused_here = [pid for pid in paused_here if pid != retired]
@@ -195,13 +199,11 @@ def configure(
 
     def plan_drain(live):
         rows = queue_drain.inventory(state["project"], cli)
-        prior = queue_drain.current(metadata)
-        if prior and prior["state"] == "armed":
+        prior = parse_work_window(live.get(WORK_WINDOW_KEY))
+        if prior and prior.get("mode") == "drain" and prior["state"] == "armed":
             record = prior  # Retrying must never expand the original batch.
         else:
-            record = dict(version=1, state="armed", mode="drain", timezone=tz_name,
-                          armed_at=format_utc(now_utc),
-                          issue_ids=queue_drain.snapshot(rows, scope_digest(state), state["control_issue"]))
+            record = queue_drain.arm(rows, scope_digest(state), state["control_issue"], now_utc, tz_name, prior)
         paused = {lane for lane, plan in plans.items() if plan["data"]["autopilot"]["status"] == "paused"
                   and not (resume and plan["id"] in resume_candidates)}
         return record, queue_drain.progress(record, rows, live, state.get("excluded_labels", ["ai-fix"]),
@@ -222,7 +224,7 @@ def configure(
     elif action == "pause_now":
         would_pause = sorted(
             set(paused_here)
-            | {plan["id"] for plan in plans.values() if plan["data"]["autopilot"]["status"] == "active"}
+            | {p["id"] for lane, p in plans.items() if lane not in PROJECT_REPORTS and p["data"]["autopilot"]["status"] == "active"}
         )
         planned_record = dict(
             version=1,
@@ -246,12 +248,16 @@ def configure(
         if plan["data"]["autopilot"]["status"] == "paused" and plan["id"] not in set(resume_candidates)
     )
 
+    policy = IN_FLIGHT_POLICY
+    effective = planned_record or (current_window if action in ("status", "resume") else None)
+    if drain or (effective and effective.get("state") == "armed"):
+        policy = DRAIN_POLICY if drain or effective.get("mode") == "drain" or effective.get("expired") else TIMED_POLICY
     result = dict(
         observed_at=now_utc.isoformat(),
         action=action,
         apply=apply,
         resume_requested=resume,
-        in_flight_policy=IN_FLIGHT_POLICY,
+        in_flight_policy=policy,
         runtime_support=support,
         status=summary["status"],
         operator_hold=summary["operator_hold"],
@@ -262,19 +268,19 @@ def configure(
     )
     if action == "pause_at":
         result["rolled_to_next_day"] = rolled_to_next_day
-    if drain:
+    if action in ("run_for", "pause_at", "drain"):
         creators = set(state["qa"]) | {n["agent_id"] for n in nodes if n.get("role", "Dispatchbot") in (
             "Dispatchbot", "Issuebot", "Testbot")}
         agents = {a["id"]: a for a in cli("agent", "list")}
         outdated = [agents.get(i, {}).get("name", i) for i in sorted(creators)
                     if DRAIN_MARKER not in (agents.get(i, {}).get("instructions") or "").splitlines()]
         result["upgrade_required"] = outdated
-        if not apply:
+        if drain and not apply:
             planned_record, result["drain"] = plan_drain(metadata)
             result["planned_work_window"] = work_window_summary(planned_record, now=now_utc)
         if apply and outdated:
             raise ValueError("Upgrade drain support before applying: " + ", ".join(outdated))
-        if apply and any(agents[i].get("status") != "idle" for i in creators):
+        if drain and apply and any(agents[i].get("status") != "idle" for i in creators):
             raise ValueError("Wait for active issue producers to finish before arming drain")
     elif current_window and current_window.get("mode") == "drain" and action == "status":
         window = queue_drain.current(metadata)
@@ -310,6 +316,8 @@ def configure(
         if identity().get("mtw_native_operator_hold") != WORK_WINDOW_HOLD_VALUE:
             raise ValueError("Operator hold was not confirmed; pause intent remains in the cache")
         for lane, plan in plans.items():
+            if lane in PROJECT_REPORTS:
+                continue
             fresh = plan_rules(home, state, state, cli)[lane]["data"]["autopilot"]
             identity()
             if fresh["status"] == "active":
@@ -334,7 +342,7 @@ def configure(
         result["work_window"] = work_window_summary(record, now=now_utc)
         result["operator_hold"] = WORK_WINDOW_HOLD_VALUE
         result["status"] = "paused"
-        result["lanes"] = {lane: "paused" for lane in plans}
+        result["lanes"] = {lane: status if lane in PROJECT_REPORTS else "paused" for lane, status in result["lanes"].items()}
         return result
 
     if action in ("run_for", "pause_at", "drain"):
@@ -373,10 +381,10 @@ def configure(
                 identity,
                 True,
                 extra_resume_ids=extra_ids,
-                now=now_utc,
+                now=now,
             )
             result["resumed_here"] = resumed
-        refreshed = health_summary(state, plans, histories, metadata, now=now_utc)
+        refreshed = health_summary(state, plans, histories, metadata, now=now)
         result["work_window"] = refreshed["work_window"]
         result["operator_hold"] = refreshed["operator_hold"]
         result["status"] = refreshed["status"]
@@ -413,10 +421,10 @@ def configure(
                 identity,
                 True,
                 extra_resume_ids=extra_ids,
-                now=now_utc,
+                now=now,
             )
             result["resumed_here"] = resumed
-        refreshed = health_summary(state, plans, histories, metadata, now=now_utc)
+        refreshed = health_summary(state, plans, histories, metadata, now=now)
         result["work_window"] = refreshed["work_window"]
         result["operator_hold"] = refreshed["operator_hold"]
         result["status"] = refreshed["status"]
@@ -424,8 +432,8 @@ def configure(
         return result
 
     # action == "resume"
-    state, metadata, resumed = release_hold(home, state, plans, identity, True, extra_resume_ids=extra_ids, now=now_utc)
-    refreshed = health_summary(state, plans, histories, metadata, now=now_utc)
+    state, metadata, resumed = release_hold(home, state, plans, identity, True, extra_resume_ids=extra_ids, now=now)
+    refreshed = health_summary(state, plans, histories, metadata, now=now)
     result["resumed_here"] = resumed
     result["work_window"] = refreshed["work_window"]
     result["operator_hold"] = refreshed["operator_hold"]
@@ -437,9 +445,9 @@ def configure(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, help="Selected administrator set's exact cache directory")
-    parser.add_argument("--drain", action="store_true", help="仅处理已创建工单，保留并汇报人工和阻塞单，自动工作完成后暂停")
-    parser.add_argument("--run-for", help="Run for a bounded duration then pause new dispatches (e.g. 90m, 2h, 1.5h, 2h30m)")
-    parser.add_argument("--pause-at", help="Pause new dispatches at a specific time (e.g. '18:00', '2026-12-19 18:00', or ISO-8601)")
+    parser.add_argument("--drain", action="store_true", help="停止探索新问题和新建工单，继续派发并完成已有工单，自动暂停时汇报未完成项")
+    parser.add_argument("--run-for", help="限时探索和建单（如 2h、4h），到期后继续处理已有工单，完成后暂停")
+    parser.add_argument("--pause-at", help="指定停止探索和建单的时间（如 18:00 或 ISO-8601），已有工单处理完后暂停")
     parser.add_argument("--timezone", default=WORK_WINDOW_DEFAULT_TIMEZONE, help="IANA timezone for naive --pause-at and display (default Asia/Shanghai)")
     parser.add_argument("--pause-now", action="store_true", help="Pause all managed automations immediately without killing in-flight runs")
     parser.add_argument("--clear", action="store_true", help="Clear any scheduled work window from CONTROL and local cache")

@@ -285,7 +285,7 @@ class NativeHealth(unittest.TestCase):
                 return dict(runs=[],total=0)
             return case.remote(*a)
         with patch.object(health, "check_scope"),patch.object(health, "cli", side_effect=api):
-            self.assertEqual(set(health.inspect(case.home)["lanes"]), {"dev","qa","scan"})
+            self.assertEqual(set(health.inspect(case.home)["lanes"]), {"dev","qa","qa_handoff","scan"})
 
     def test_protect_without_quota_or_backlog_does_not_pause_or_change_cache(self):
         case=self.fixture()
@@ -310,7 +310,8 @@ class NativeHealth(unittest.TestCase):
         with patch.object(health,'check_scope'),patch.object(health,'cli',side_effect=api):
             result=health.inspect(case.home,protect=True,apply=True)
         self.assertEqual(result['status'],'paused')
-        self.assertEqual(native_state(case.home)['pause_protection']['paused_here'],['native-ap', 'scan-ap'])
+        self.assertEqual(native_state(case.home)['pause_protection']['paused_here'],['native-ap', 'qa-handoff-ap', 'scan-ap'])
+        self.assertEqual(native_state(case.home)['activation']['paused_qa_handoff_autopilot_id'], 'qa-handoff-ap')
         self.assertEqual(native_state(case.home)['activation']['paused_scan_autopilot_id'], 'scan-ap')
         self.assertNotIn('paused_ci_autopilot_id', native_state(case.home)['activation'])
         self.assertEqual({x['status'] for x in case.autos.values()},{'paused'})
@@ -554,7 +555,7 @@ class NativeHealth(unittest.TestCase):
             health.inspect(case.home, hold=True, apply=True)
             case.install()
             result = health.inspect(case.home, unhold=True, resume=True, apply=True)
-            self.assertEqual(set(result["resumed_here"]), {"native-ap", "scan-ap"})
+            self.assertEqual(set(result["resumed_here"]), {"native-ap", "qa-handoff-ap", "scan-ap"})
             self.assertEqual(case.autos["qa-ap"]["status"], "paused")
             self.assertEqual(result["lanes"]["qa"]["status"], "paused")
             self.assertEqual(result["status"], "degraded")
@@ -563,6 +564,23 @@ class NativeHealth(unittest.TestCase):
             case.autos["native-ap"]["status"] = "paused"
             health.inspect(case.home, unhold=True, resume=True, apply=True)
             self.assertEqual(case.autos["native-ap"]["status"], "paused")
+
+    def test_partial_resume_keeps_other_lanes_paused(self):
+        case = self.fixture()
+        with patch.object(health, "cli", side_effect=self.recovery_api(case)):
+            health.inspect(case.home, hold=True, apply=True)
+            state = native_state(case.home)
+            plans = health.plan_rules(case.home, state, state, health.cli)
+            def identity():
+                return case.issues["control"]["metadata"]
+            with self.assertRaisesRegex(ValueError, "not part"):
+                health.release_hold(case.home, state, plans, identity, True, only_ids={"unrelated"})
+            _, _, resumed = health.release_hold(case.home, state, plans, identity, True,
+                                                only_ids={"qa-ap", "qa-handoff-ap"})
+            self.assertEqual(set(resumed), {"qa-ap", "qa-handoff-ap"})
+            self.assertEqual(case.autos["native-ap"]["status"], "paused")
+            self.assertEqual(case.autos["scan-ap"]["status"], "paused")
+            self.assertNotIn("mtw_native_operator_hold", identity())
 
     def test_resume_requires_success_after_quota_even_if_latest_failure_changed(self):
         case = self.fixture()
@@ -697,3 +715,86 @@ class NativeHealth(unittest.TestCase):
             save(case.home/'native.json',state)
             with self.assertRaisesRegex(ValueError,'quota_blocked'):
                 health.inspect(case.home,unhold=True,resume=True,apply=True)
+
+    def test_inspect_uses_local_ref_fallback_for_unfetched_remote_commits(self):
+        import json
+        from feature_catalog import catalog_path
+        from native_contract import scope_digest
+        import setup_workflow as setup
+
+        case = test_native.NativeInstallation()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        origin = case.root / "origin.git"
+        local = case.root / "local-repo"
+        branch = case.team["branch"]
+        setup.git(case.root, "init", "--bare", "-b", branch, str(origin))
+        setup.git(case.root, "clone", str(origin), str(local))
+        setup.git(local, "config", "user.name", "Fixture")
+        setup.git(local, "config", "user.email", "fixture@example.invalid")
+        setup.git(local, "config", "commit.gpgsign", "false")
+        (local / "app.txt").write_text("v1", encoding="utf-8")
+        setup.git(local, "add", "app.txt")
+        setup.git(local, "commit", "-m", "feat: v1")
+        setup.git(local, "push", "origin", f"HEAD:refs/heads/{branch}")
+        setup.git(local, "fetch", "origin", branch)
+        case.repo = local
+        case.team["repo_dir"] = str(local)
+        case.team["repository"] = setup.repository_id(local)
+        for worker, role in zip(case.workers, setup.ROLES):
+            worker["instructions"] = (
+                "MTW_NATIVE_WORKER 1\nMTW_NATIVE_LABEL_PREFIX mtw:\nMTW_NATIVE_ISSUE_WORKTREE 1\n"
+                "MTW_NATIVE_PRECOMMIT 2\nMTW_NATIVE_CI_POLICY 1\nMTW_NATIVE_MERGE_SLOT 1\nMTW_VERIFY_MERGE allow\n"
+                + setup.scope_marker(case.team, worker["name"], role)
+            )
+        case.agents = copy.deepcopy(case.workers)
+        case.install()
+
+        state = native_state(case.home)
+        base = setup.git(local, "rev-parse", f"refs/remotes/origin/{branch}")
+
+        path = catalog_path(state)
+        data = dict(
+            format="mtw-features-v1",
+            scope=scope_digest(state),
+            head=base,
+            repository=state["repository"],
+            branch=branch,
+            categories={"core": [dict(id="v1", name="V1", change="init", commit=base, focus="check")]},
+        )
+        target = local / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(data), encoding="utf-8")
+        setup.git(local, "add", "--", path)
+        setup.git(local, "commit", "-m", "docs(mtw): catalog", "--", path)
+        setup.git(local, "push", "origin", f"HEAD:refs/heads/{branch}")
+        setup.git(local, "fetch", "origin", branch)
+
+        # Push a new product commit from another clone without fetching into local repo_dir.
+        other = case.root / "other"
+        setup.git(case.root, "clone", str(origin), str(other))
+        setup.git(other, "config", "user.name", "Other")
+        setup.git(other, "config", "user.email", "other@example.invalid")
+        setup.git(other, "config", "commit.gpgsign", "false")
+        (other / "app.txt").write_text("v2", encoding="utf-8")
+        setup.git(other, "add", "app.txt")
+        setup.git(other, "commit", "-m", "feat: v2")
+        setup.git(other, "push", "origin", f"HEAD:refs/heads/{branch}")
+        remote_sha = setup.git(other, "rev-parse", "HEAD")
+
+        with patch.object(health, "cli", side_effect=self.recovery_api(case)):
+            result = health.inspect(case.home)
+        self.assertEqual(result["lanes"]["scan"]["catalog"]["status"], "behind")
+        self.assertEqual(result["lanes"]["scan"]["catalog"]["tip"], remote_sha)
+        self.assertIn("scan_catalog:behind", result["blockers"])
+        self.assertNotIn("scan_catalog:unverified", result["blockers"])
+
+        import watchdog_identity
+        with (patch.object(health, "cli", side_effect=self.recovery_api(case)),
+              patch.object(watchdog_identity, "authorize", return_value=({"owner": state["owner"]}, "wd-run", "wd-task")),
+              patch.object(health, "catalog_summary", wraps=health.catalog_summary) as wrapped):
+            scheduled = health.inspect(case.home, scheduled=True, apply=True)
+        wrapped.assert_called_once_with(state, allow_local_ref=True, github_fallback=True)
+        self.assertEqual(scheduled["lanes"]["scan"]["catalog"]["status"], "behind")
+        self.assertIn("scan_catalog:behind", scheduled["blockers"])
+        self.assertNotIn("scan_catalog:unverified", scheduled["blockers"])

@@ -22,7 +22,7 @@ from native_contract import (
     scope_digest,
     work_window_summary,
 )
-
+from queue_drain import intake_closed
 from resources import save
 from setup_workflow import matches_scope
 
@@ -45,14 +45,6 @@ def run_time(row):
         if stamp.tzinfo is not None:
             return stamp
     raise ValueError("Missing or ambiguous native Run timestamp")
-
-
-def intake_closed(meta, now):
-    window = parse_work_window(meta.get(WORK_WINDOW_KEY))
-    if "mtw_native_drain_closing" in meta or (window and window.get("mode") == "drain"):
-        return True
-    return bool(window and window.get("pause_at") and window.get("mode") != "pause_now"
-                and now >= datetime.fromisoformat(window["pause_at"].replace("Z", "+00:00")))
 
 
 def _waiting_after_resume(state, lane, rule_id, now, timeout):
@@ -135,7 +127,8 @@ def health_summary(state, plans, histories, metadata, now=None):
         )
         if ap["status"] == "active" and not completed and not lane.startswith("general_"):
             blockers.append("awaiting_completed_run:" + lane)
-        stale_after = {"dev": 3 * DEV_INTERVAL_MINUTES * 60, "ci": 3600}.get(lane, 5400)
+        stale_after = {"dev": 3 * DEV_INTERVAL_MINUTES * 60, "qa_handoff": 3 * DEV_INTERVAL_MINUTES * 60,
+                       "ci": 3600}.get(lane, 5400)
         if ap["status"] == "active" and not read_only:
             grace = (not result["operator_hold"] and (not window or window["state"] == "armed")
                      and _waiting_after_resume(state, lane, plan.get("id"), now, stale_after))
@@ -201,7 +194,7 @@ def _paused_window_ids(metadata):
     return set(), False
 
 
-def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), now=None, api=None):
+def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), now=None, api=None, only_ids=None):
     """Keep CONTROL guarded until the last rule is confirmed and undo uncertain writes."""
     api = api or cli
     control = state["control_issue"]
@@ -210,6 +203,11 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
     window_ids, clear_window = _paused_window_ids(metadata)
     wanted = (set(state.get("pause_protection", {}).get("paused_here", [])) | window_ids | set(extra_resume_ids)) if resume else set()
     wanted.discard(state.get("retired_ci_autopilot_id"))
+    if only_ids is not None:
+        selected = set(only_ids)
+        if not resume or not selected or not selected <= wanted:
+            raise ValueError("Selected rules were not part of this pause")
+        wanted = selected
     # Older pause receipts may include reports. Only explicit resume-all can select them.
     wanted.difference_update(p["id"] for lane, p in plans.items()
                              if lane in PROJECT_REPORTS and p["id"] not in extra_resume_ids)
@@ -477,7 +475,7 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         summary["resumed_here"] = resumed
     if scan:
         try:
-            catalog = catalog_summary(state, github_fallback=True) if scheduled else catalog_summary(state)
+            catalog = catalog_summary(state, allow_local_ref=True, github_fallback=scheduled)
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
             catalog = dict(status="unverified")
             if scheduled:

@@ -250,7 +250,7 @@ class FakeVerifyIO:
                 "isDraft": False,
                 "isCrossRepository": False,
                 "baseRefName": BRANCH,
-                "headRefName": f"fix/issue-{ISSUE_ID}",
+                "headRefName": args[args.index("--head") + 1],
                 "headRefOid": SHA_COMMIT,
                 "url": f"https://github.com/acme/demo/pull/{pr_num}",
                 "mergeCommit": None,
@@ -350,11 +350,14 @@ class NativeVerifyTests(unittest.TestCase):
             "merge_agent": VER_ID,
             "merge_slot": MERGE_SLOT_KEY,
         }
+        if stage == "mtw:verify:deliver":
+            io.worktree = str(Path(io.worktree) / ISSUE_ID)
+            Path(io.worktree).mkdir(exist_ok=True)
         meta = {
             "mtw_native_scope": io.scope,
             "mtw_ticket": ticket,
             "mtw_native_claim": json.dumps(claim),
-            "mtw_issue_workspace": json.dumps({"path": io.worktree, "branch": f"mtw/issue-{ISSUE_ID}"}),
+            "mtw_issue_workspace": json.dumps({"issue": ISSUE_ID, "path": io.worktree, "branch": f"mtw/issue-{ISSUE_ID}"}),
             "mtw_candidate": cand,
             "mtw_review_input": rev,
             "mtw_reviewed": rev,
@@ -627,6 +630,25 @@ class NativeVerifyTests(unittest.TestCase):
                 self.assertNotIn("@", meta["mtw_native_preflight"])
                 self.assertFalse(io.git_state["committed"] or io.git_state["pushed"])
 
+    def test_delivery_uses_registered_name_and_rejects_foreign_branch_before_commit(self):
+        for name in ("bmtx-99-登录", "bmtx-990-登录"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                io = FakeVerifyIO(tmp)
+                _, meta = self._seed_issue(io, stage="mtw:verify:deliver", ticket=f"600.n6.verify.{VER_ID}")
+                path = Path(tmp) / name
+                path.mkdir()
+                io.git_state["branch"] = "mtw/" + name
+                meta["mtw_issue_workspace"] = json.dumps(dict(issue=ISSUE_ID, path=str(path), branch="mtw/" + name))
+                meta.pop("mtw_remote")
+                result = self._make_verifier(io).deliver()
+                if name == "bmtx-99-登录":
+                    self.assertEqual(result["outcome"], "published")
+                    self.assertEqual(meta["mtw_remote"], "fix/" + name)
+                    self.assertIn("fix/" + name, io.gh_state["created_prs"][0])
+                else:
+                    self.assertEqual(result["reasons"], ["invalid_issue_branch"])
+                    self.assertFalse(io.git_state["committed"] or io.git_state["pushed"])
+
     def test_deliver_commits_pushes_creates_pr_and_sanitizes_autoclose(self):
         with tempfile.TemporaryDirectory() as tmp:
             io = FakeVerifyIO(tmp)
@@ -676,6 +698,12 @@ class NativeVerifyTests(unittest.TestCase):
                 "verify": VER_ID,
             })
 
+            meta = io.issues[ISSUE_ID]["metadata"]
+            meta["mtw_merge_request"] = f"{ticket}|910|{SHA_COMMIT}|{SHA_BASE}"
+            self.assertEqual(self._make_verifier(io).ci()["outcome"], "human")
+            self.assertFalse(io.gh_state["merged_calls"])
+            for key in ("mtw_merge_request", "mtw_result", "mtw_human_action"):
+                meta.pop(key, None)
             res = self._make_verifier(io).ci()
             self.assertEqual(res["outcome"], "awaiting_merge")
             self.assertEqual(res["merged"], SHA_MERGED)
@@ -903,6 +931,45 @@ class NativeVerifyTests(unittest.TestCase):
             bad_rewrite = self._make_verifier(io).finalize(tested_shas=SHA_MERGED)
             self.assertEqual(bad_rewrite["outcome"], "human")
             self.assertIn("target_history_rewritten", bad_rewrite["reasons"])
+
+    def test_regression_rework_reuses_same_after_pr_branch_after_pr_created(self):
+        from issue_workspace import regression_pr, workspace_names
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            _, meta = self._seed_issue(io, stage="mtw:verify:deliver", ticket=f"901.aa.verify.{VER_ID}")
+            issue = io.issues[ISSUE_ID]
+            issue["labels"].append({"name": "mtw:regression"})
+            path = Path(tmp) / "bmtx-99-登录"
+            path.mkdir()
+            branch = "mtw/bmtx-99-登录-after-120"
+            ws = dict(issue=ISSUE_ID, path=str(path), branch=branch)
+            io.worktree = str(path)
+            io.git_state["branch"] = branch
+            meta.update(mtw_issue_workspace=json.dumps(ws), mtw_pr="120", mtw_merged=f"120:{SHA_MERGED}")
+            meta.pop("mtw_remote", None)
+
+            first = self._make_verifier(io).deliver()
+            self.assertEqual(first["outcome"], "published")
+            self.assertEqual(meta["mtw_pr"], "910")
+            self.assertEqual(meta["mtw_remote"], "fix/bmtx-99-登录-after-120")
+            self.assertEqual(regression_pr({"mtw:regression"}, meta, ws), "120")
+            self.assertEqual(workspace_names(issue, ws, after_pr=regression_pr({"mtw:regression"}, meta, ws))["branch"], branch)
+
+            # Simulate pre-merge CI rework on the open regression PR #910 (mtw_merged is still PR #120).
+            ticket2 = f"902.bb.verify.{VER_ID}"
+            cand2 = f"101.cc.dev.{DEV_ID}:{SHA_BASE}:{SHA_COMMIT}:-:{SHA_COMMIT}:{SHA_TREE}"
+            rev2 = f"201.dd.review.{REV_ID}:{cand2}"
+            v_ticket2 = f"901.ee.verify.{VER_ID}"
+            tested2 = f"{v_ticket2}:{rev2}"
+            claim2 = dict(json.loads(meta["mtw_native_claim"]), ticket=ticket2, input=tested2)
+            meta.update(mtw_ticket=ticket2, mtw_candidate=cand2, mtw_review_input=rev2, mtw_reviewed=rev2,
+                        mtw_tested=tested2, mtw_native_claim=json.dumps(claim2))
+            for key in ("mtw_result", "mtw_delivery", "mtw_published", "mtw_native_preflight"):
+                meta.pop(key, None)
+            second = self._make_verifier(io).deliver()
+            self.assertEqual(second["outcome"], "published")
+            self.assertEqual(second["pr"], 910)
+            self.assertEqual(second["remote"], "fix/bmtx-99-登录-after-120")
 
 
 if __name__ == "__main__":

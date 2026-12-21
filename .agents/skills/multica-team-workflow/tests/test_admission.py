@@ -198,6 +198,13 @@ class AdmissionTests(unittest.TestCase):
         report = dispatch.nd.NativeDispatcher(config, mode="dev", io=io).run()
         self.assertIn(dict(id="target", reason="ci_origin_unverified"), report["blocked"])
         self.assertEqual(item, original)
+        from datetime import timedelta
+        notifier = Mock()
+        io.now_dt += timedelta(minutes=16)
+        io.issues["ctrl-1"]["metadata"]["mtw_native_ci_heartbeat"] = io.now().isoformat()
+        dispatch.nd.NativeDispatcher(config, mode="dev", io=io, notifier=notifier).run()
+        self.assertEqual(notifier.notify.call_args.kwargs["reason"], "github_read_unavailable")
+        self.assertEqual(item, original)
 
     def test_ci_checks_latest_attempt_of_the_right_workflow(self):
         config = dispatch.make_config()

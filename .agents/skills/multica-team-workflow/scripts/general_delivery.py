@@ -116,7 +116,24 @@ def changes(state, rows, cursor, since, api=github):
     return correlate(rows, window, files)
 
 
-def deploy_info(branch):
+def live_commit(state, branch, info):
+    if not isinstance(info, dict) or info.get("available", True) is not True or info.get("branch") != branch:
+        return None
+    commit = info.get("commit")
+    if valid_sha(commit):
+        return commit
+    if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{12,39}", commit):
+        return None
+    local_tip(state)  # Verify the checkout's origin before resolving a short ID.
+    repo = state["repo_dir"]
+    full = git(repo, "rev-parse", "--disambiguate=" + commit, timeout=6)
+    if (valid_sha(full) and full.startswith(commit)
+            and git(repo, "--no-replace-objects", "cat-file", "-t", full, timeout=6) == "commit"):
+        return full
+    return None
+
+
+def deploy_info(branch, state):
     host = {"dev": "dev.aimeng.ai", "test": "test.aimeng.ai", "master": "aimeng.ai"}[branch]
     connection = HTTPSConnection(host, timeout=6)
     try:
@@ -125,8 +142,7 @@ def deploy_info(branch):
         if response.status != 200:
             return None
         info = json.loads(response.read(16384))
-        if isinstance(info, dict) and info.get("branch") == branch and valid_sha(info.get("commit")):
-            return info["commit"]
+        return live_commit(state, branch, info)
     except READ_ERRORS:
         pass
     finally:
@@ -164,7 +180,7 @@ def release_evidence(state, home, now, api=github):
         evidence = {}
         warnings.append("部署回执无效")
     if (state["repository"], state["branch"]) == DOKI:
-        probes = parallel_reads({env: lambda key=env: deploy_info(key) for env in ("dev", "test", "master")})
+        probes = parallel_reads({env: lambda key=env: deploy_info(key, state) for env in ("dev", "test", "master")})
         for env, tip in probes.items():
             if tip:
                 if evidence.get(env, {}).get("commit") != tip:

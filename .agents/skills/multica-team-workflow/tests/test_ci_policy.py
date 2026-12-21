@@ -55,7 +55,7 @@ class CiPolicy(unittest.TestCase):
         for rows in ([], [green, green], [dict(green, name="skill validation")], [dict(green, name="Other")]):
             self.assertEqual(ci_decision(settings, rows, current=True), "human")
         for state, outcome in (("SUCCESS", "pass"), ("PENDING", "awaiting_ci"), ("IN_PROGRESS", "awaiting_ci"),
-                               ("CANCELLED", "reject"), ("FAILURE", "reject"), ("SKIPPED", "human"),
+                               ("CANCELLED", "awaiting_ci"), ("FAILURE", "reject"), ("SKIPPED", "human"),
                                ("NEUTRAL", "human"), ("UNKNOWN", "human")):
             with self.subTest(state=state):
                 self.assertEqual(ci_decision(settings, [green, dict(name="Other", state=state)],

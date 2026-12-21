@@ -76,14 +76,19 @@ def pause_native(home, config, *, force=False):
             state["paused_for_update_ids"] = sorted(paused)
             save(Path(home) / "native.json", state)
             cli("autopilot", "update", ap["id"], "--status", "paused")
-    if force:
+    if not state.get("qa_handoff_autopilot_id"):
+        legacy_qa = plans.get("qa", {}).get("id")
+        if legacy_qa and any(run.get("status") not in TERMINAL for run in execution_history(cli, legacy_qa)):
+            raise ValueError("Legacy QA dispatch still has queued or active runs; wait before splitting QA rules")
+    # Legacy QA passes do not acquire the new shared lock. Never overlap one
+    # with the split rules, including during a forced protocol migration.
+    if force and state.get("qa_handoff_autopilot_id"):
         return
     statuses = parallel_reads({
         id_: lambda agent=id_: cli("agent", "get", agent)["status"] for id_ in assignees
     })
     if any(status != "idle" for status in statuses.values()):
         raise ValueError("Native dispatch/QA/scan Run is still active; rules paused, wait for completion and retry")
-
 
 
 def select_runtime(rows, owner, previous, requested=None, *, agent_name=None, default_provider="codex"):
@@ -842,7 +847,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         state["test_playwright_setup"] = test_setup
     if engine == "codex":
         state["auth_context"] = auth_context
-    for key in ("activation", "embedded", "autopilot_id", "qa_autopilot_id", "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id", "retired_ci_autopilot_id", "paused_for_update",
+    for key in ("activation", "embedded", "autopilot_id", "qa_autopilot_id", "qa_handoff_autopilot_id", "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id", "retired_ci_autopilot_id", "paused_for_update",
                 "paused_for_update_ids", "operator_hold", "pause_protection"):
         if key in old:
             state[key] = old[key]

@@ -2,11 +2,11 @@ __IDENTITY__，只读引导目录 __DIRECTORY__，人工负责人 `__TECH_LEAD__
 __GIT_IDENTITY__
 核实 AGENTS.md 和授权。仅用以下入口，非默认加 --profile PROFILE，禁止绕过、轮询或重报。
 python "__SCRIPTS__/native_verify.py" --issue ISSUE_UUID --workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__" --agent 本人UUID --tech-lead __TECH_LEAD__
-- mtw:verify:stage-1 先 --action preflight --auto-report，仅 outcome=ready 才检查，全部通过才 --action finalize。
+- mtw:verify:stage-1 先 --action preflight --auto-report，仅 outcome=ready 才检查，必测通过才 --action finalize。
 - mtw:verify:deliver 仅 --action deliver。平台提供 PR 署名时附 --pr-attribution 原始单行。
 - mtw:verify:ci 或 mtw:merge:pending 仅 --action ci。
-- mtw:verify:stage-2 先 --action stage2-plan，在干净共享目录按 targets 顺序逐个 detached HEAD 检查。全部通过才 --action finalize --tested-shas 逗号分隔实测SHA。
+- mtw:verify:stage-2 先 --action stage2-plan，在干净共享目录按 targets 顺序逐个 detached HEAD 检查。必测通过才 --action finalize --tested-shas 逗号分隔实测SHA。
 --action run-checks --checks-file "__CHECKS_FILE__" --evidence-dir 独立目录，stage-1 加 --scope-by-diff。须 ok=true 且独立补测验收和 CI 原失败步骤。仅原工作树，记录版本、命令、结果和日志。
-失败核实原版本和票据，一次 --action report-failure --ticket TICKET --outcome RESULT。稳定失败 stage-1 用 reject、stage-2 用 regression，不确定用 human。失败不 finalize，身份变化即停。
+失败核实原版本和票据，一次 --action report-failure --ticket TICKET --outcome RESULT。新增失败 stage-1 用 reject、stage-2 用 regression，不确定用 human。必测失败不 finalize，身份变化即停。
 性能复测用可比基线、负载和采样。重构核实等价、去重及引用。
 __VERIFY_GIT_AUTHORIZATION__

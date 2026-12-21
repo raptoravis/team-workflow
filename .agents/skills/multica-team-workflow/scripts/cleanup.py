@@ -39,7 +39,9 @@ def safe_home(home, repo):
         raise ValueError("Unsafe cleanup cache path")
     allowed = {".gitignore", "resources.json", "cleanup-state.json", "bindings.json", "checks.json",
                "team.json", "native.json", "set.json", "dispatcher-service.json", "dispatcher.log", "install-dispatcher.ps1", "skills",
-               "feishu-notify.json", "feishu-notify-state.json", "general-notify-state.json", "general-history.json", "general-records", "general-operations.json", "releases", "verify-cache", "trial-results"}
+               "backlog-pause.json", "watchdog.json", "watchdog-binding.json", "watchdog-run.json",
+               "feishu-notify.json", "feishu-notify-state.json", "general-feishu-notify.json",
+               "general-notify-state.json", "general-history.json", "general-records", "general-operations.json", "releases", "verify-cache", "trial-results"}
     for entry in home.iterdir():
         if entry.name not in allowed and not re.fullmatch(
             r"local-node-[A-Za-z0-9_-]+\.json(?:\.new)?|dispatch-[A-Za-z0-9_-]+\.(?:json|lock)(?:-journal)?|.+\.tmp", entry.name
@@ -54,7 +56,8 @@ def safe_home(home, repo):
             validate_cache_entry(home / folder)
     records = home / "general-records"
     if records.exists() and (not records.is_dir() or any(
-            p.name != "general-history.json" or not p.is_file() for p in records.iterdir())):
+            p.name not in ("general-history.json", "general-notify-state.json") or not p.is_file()
+            for p in records.iterdir())):
         raise ValueError("Unknown Generalbot records; preserve installation")
     observations = home / "trial-results"
     if observations.exists():
@@ -442,6 +445,8 @@ def _run_cleanup(args, home):
         print("Delete merged local branch", branch)
     if (home / "feishu-notify.json").exists():
         print("Note: cleanup will remove local feishu-notify.json; after reinstalling, run feishu_notify.py --state-dir <CACHE_DIR> --setup-guide to rebind the mtw:Issue-* Feishu group.")
+    if (home / "general-feishu-notify.json").exists():
+        print("清理会删除 Generalbot 的专用飞书配置，重新安装后需单独绑定。")
     print("Delete cache last", home)
     if not args.apply:
         prune_cache_parents(home, apply=False)

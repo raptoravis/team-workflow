@@ -47,6 +47,36 @@ class GeneralbotTests(unittest.TestCase):
                 assignee_id="General" if lane.startswith("general_") else "Scan" if lane == "scan" else "Dispatch",
                 status="active", last_run_status="completed", last_run_at=NOW.isoformat()))
 
+    def test_manual_completion_cannot_hide_overdue_or_failed_schedule(self):
+        lane = "general_daily"
+        rule = next(r for r in self.data["rules"]["autopilots"] if r["id"] == lane)
+        rule["next_run_at"] = "2026-12-21T10:00:00+08:00"
+        self.assertIn(rule["title"] + " 定时触发已逾期", gb.health(self.state, self.data, NOW)["faults"])
+        spec = rule_specs(self.state)[lane]
+        trigger = dict(id="tr", autopilot_id=lane, enabled=True, kind="schedule", timezone="Asia/Shanghai",
+                       cron_expression=spec["cron"], next_run_at="2026-12-22T02:00:00Z")
+        def api(*args):
+            if args[1] == "get":
+                return dict(autopilot=rule, triggers=[trigger])
+            return dict(runs=[dict(source="manual", status="completed", autopilot_id=lane),
+                              dict(source="schedule", status="failed", autopilot_id=lane, trigger_id="tr",
+                                   triggered_at="2026-12-21T02:01:00Z")])
+        def check():
+            self.data["schedules"] = {lane: gb.scheduled_run(api, rule, spec)}
+            return gb.health(self.state, self.data, NOW)
+        self.assertEqual(check()["awaiting_schedule"], [rule["title"]])
+        self.assertIsNone(check()["rules"][lane][2])
+        trigger["last_fired_at"] = "2026-12-21T10:01:00+08:00"
+        self.assertIn(rule["title"] + " 最近运行异常", check()["faults"])
+        trigger["next_run_at"] = "2026-12-21T02:08:00Z"
+        self.assertNotIn(rule["title"] + " 定时触发已逾期", check()["faults"])
+        trigger["next_run_at"] = "2026-12-21T02:00:00Z"
+        self.assertIn(rule["title"] + " 定时触发已逾期", check()["faults"])
+        trigger["enabled"] = False
+        self.assertIn(rule["title"] + " 无法核实定时触发时间", check()["faults"])
+        rule["status"] = "paused"
+        self.assertEqual(check()["faults"], [])
+
     def test_periods_delivery_and_qa_separation(self):
         self.assertEqual(gb.period("weekly", NOW)[0].date().isoformat(), "2026-12-14")
         self.assertEqual(gb.period("weekly", NOW)[1].date().isoformat(), "2026-12-21")
@@ -104,6 +134,83 @@ class GeneralbotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gb.project_issues(self.state, read)
 
+    def test_online_period_uses_status_history_not_last_activity_or_local_checkout(self):
+        rows = [issue(1, "mtw:type:bug", metadata={"mtw_pr": "7", "mtw_merged": "7:"+"a"*40}),
+                issue(2, "mtw:type:feature"), issue(3, "mtw:type:qa-session"),
+                issue(4, when=NOW.isoformat()), issue(5, "mtw:type:dispatch-control"), issue(6)]
+        rows[0]["title"] = "mtw:[bug] 修复场景遮挡"
+        rows[0]["updated_at"] = rows[0]["last_activity_at"] = NOW.isoformat()
+        rows[1]["created_at"] = "2026-12-18T09:00:00Z"
+        rows[5]["title"] = "mtw:[bug] secret=private_value"
+        project = dict(id="p", workspace_id="w", title="线上项目")
+        events = {"1": [(YESTERDAY, "done"), ("2026-12-20T16:00:00Z", "in_review")],
+                  "2": [("2026-12-18T11:00:00Z", "done")],
+                  "6": [(YESTERDAY, "done"), ("2026-12-20T05:00:00Z", "in_progress")]}
+
+        def api(*args):
+            if args[:2] == ("issue", "list"):
+                return dict(issues=rows, has_more=False, offset=0, total=len(rows))
+            if args[:2] == ("project", "get"):
+                return project
+            if args[:2] == ("issue", "get"):
+                return dict(self.data["control"], workspace_id="w", status="blocked")
+            self.assertEqual(args[:2], ("issue", "timeline"))
+            if events[args[2]] is None:
+                raise RuntimeError("timeout")
+            return [dict(action="status_changed", created_at=t, details={"to": s}) for t, s in events[args[2]]]
+
+        result = gb.run(None, self.state, api, "daily", NOW)
+        self.assertEqual(result["counts"], {"已完成业务单": 1, "新增业务单": 2, "新增QA会话": 1, "新增缺陷": 1})
+        self.assertEqual([r["id"] for r in result["records"]], ["T-1", "T-6"])
+        card = feishu_notify.build_card(event_type="general_daily", repository="other/repo", branch="main",
+                                       reason="手动运行", mentions=[], unmapped_names=[], details=result["summary"])
+        for text in ("线上项目", "修复场景遮挡", "PR #7", "处理中"):
+            self.assertIn(text, str(card))
+        for text in ("other/repo", "private_value", "Private title", "T-2", "T-4", "并发利用率"):
+            self.assertNotIn(text, str(card))
+        self.assertEqual(gb.run(None, self.state, api, "weekly", NOW)["counts"]["已完成业务单"], 2)
+        events["1"] = None
+        partial = gb.run(None, self.state, api, "daily", NOW)
+        self.assertEqual(partial["unchecked"], ["T-1"])
+        self.assertEqual(partial["counts"]["已完成业务单"], 0)
+        project["id"] = "other"
+        with self.assertRaises(ValueError):
+            gb.run(None, self.state, api, "daily", NOW)
+
+    def test_product_summary_and_collapsed_sections(self):
+        from general_project import product_summary
+        rows = [dict(id="T-1", title="手机地图遮挡"), dict(id="T-2", title="电脑角色遮挡")]
+        topic = dict(topic="试玩", text="手机上看地图、电脑上找角色时，菜单不再挡住画面。", sources=["T-1", "T-2"])
+        lines = product_summary(rows, [dict(topic, sources=["T-3"]), topic, topic], [])
+        self.assertEqual(lines, ["**试玩**　" + topic["text"]])
+        for text in ("T-1 已经完成修复", "已上线所有手机用户", "https://invalid.example", "<at id=all>"):
+            self.assertNotIn(text, str(product_summary(rows, [dict(topic, text=text)], [])))
+        self.assertNotIn("试玩", str(product_summary([], [topic], [])))
+        details = dict(heading="示例项目", product=lines, metrics=["完成 2 项"],
+                       sections=[dict(title="缺陷 · 完成 2", items=["T-1", "T-2"])])
+        for mode in ("daily", "weekly"):
+            card = feishu_notify.build_card(event_type="general_" + mode, repository="unused", branch="main",
+                                           reason="项目汇总", mentions=[], unmapped_names=[], details=details)
+            visible = [r for r in card["elements"] if r["tag"] != "collapsible_panel"]
+            self.assertIn(topic["text"], str(visible))
+            self.assertNotIn("T-1", str(visible))
+            panel, = [r for r in card["elements"] if r["tag"] == "collapsible_panel"]
+            self.assertFalse(panel["expanded"])
+            self.assertIn("缺陷", panel["header"]["title"]["content"])
+            self.assertIn("T-2", str(panel["elements"]))
+
+    def test_live_short_commit_must_resolve_uniquely_in_project(self):
+        info = dict(branch="dev", commit="a"*12, available=True)
+        state = dict(repo_dir="repo")
+        full = "a"*40
+        with patch.object(gb.delivery, "local_tip"), patch.object(gb.delivery, "git") as git:
+            git.side_effect = [full, "commit", full+"\n"+full, full, "blob"]
+            self.assertEqual(gb.delivery.live_commit(state, "dev", info), full)
+            self.assertIsNone(gb.delivery.live_commit(state, "dev", info))
+            self.assertIsNone(gb.delivery.live_commit(state, "dev", info))
+            self.assertIsNone(gb.delivery.live_commit(state, "test", info))
+            self.assertIsNone(gb.delivery.live_commit(state, "dev", dict(info, available=False)))
+
     def test_record_permissions_are_limited_to_isolated_history(self):
         import provision
         with tempfile.TemporaryDirectory() as tmp, patch.object(provision, "platform", "win32"):
@@ -157,6 +264,67 @@ class GeneralbotTests(unittest.TestCase):
             tasks.append(dict(task))
             reject()
 
+    def configure_general_sender(self, home):
+        node = next(n for n in self.state["agents"] if n["role"] == "Generalbot")
+        node["agent_name"] = "mtw:Generalbot-example"
+        config = dict(enabled=True, mode="app", default_mentions=["all"], fallback_mention_all=True,
+                      app=dict(app_id="general", app_secret="fake", chat_id="oc_group"))
+        (home / gb.GENERAL_FEISHU_CONFIG).write_text(json.dumps(config))
+        self.enterContext(patch.object(feishu_notify.FeishuNotifier, "_get_tenant_access_token", return_value="token"))
+        return self.enterContext(patch.object(feishu_notify, "_default_http_get", return_value=(
+            200, {"code": 0, "bot": {"app_name": node["agent_name"]}})))
+
+    def test_no_fallback_to_issue_sender(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, MTW_FEISHU_APP_ID="issue",
+                                                             MTW_FEISHU_APP_SECRET="other", MTW_FEISHU_CHAT_ID="oc_other"):
+            home = Path(tmp)
+            config = dict(enabled=True, mode="app", app=dict(app_id="issue", app_secret="other", chat_id="oc_other"))
+            (home / feishu_notify.FEISHU_CONFIG_FILENAME).write_text(json.dumps(config))
+            self.assertIsNone(gb.general_feishu_config(home))
+            (home / gb.GENERAL_FEISHU_CONFIG).write_text(json.dumps(dict(config, app={})))
+            self.assertIsNone(gb.general_feishu_config(home))
+            identity = self.configure_general_sender(home)
+            sender = feishu_notify.FeishuNotifier(gb.general_feishu_config(home))
+            self.assertEqual(sender.config["app"]["app_id"], "general")
+            identity.return_value = (200, {"code": 0, "bot": {"app_name": "mtw:Issue-example"}})
+            with self.assertRaisesRegex(ValueError, "身份不符"):
+                gb.verify_general_sender(sender, self.state)
+
+    def test_manual_runs_send_once_per_run_even_when_quiet_and_preserve_history(self):
+        lane = "general_patrol"
+        rule = next(r for r in self.data["rules"]["autopilots"] if r["id"] == lane)
+        live = dict(id="first", source="manual", status="running", task_id="job", autopilot_id=lane)
+
+        def api(*args):
+            return {("autopilot", "get"): dict(autopilot=rule),
+                    ("autopilot", "runs"): dict(runs=[live]), ("workspace", "member"): []}[args[:2]]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, MULTICA_TASK_ID="job"), \
+                patch.object(feishu_notify, "_default_http_post", return_value=(200, {"code": 0})) as send, \
+                patch.object(gb, "snapshot", return_value=self.data), \
+                patch.object(gb.followup, "collect_runs", return_value=({}, 0)), \
+                patch.object(gb.followup, "diagnose", return_value=dict(interventions={}, alerts=[], transitions=[], unchecked=0)):
+            home = Path(tmp)
+            self.configure_general_sender(home)
+            with self.assertRaises(ValueError):
+                gb.authorize(self.state, "patrol", api, allow_manual=True)
+            self.state["general_notify"] = True
+            for change in (dict(id=""), dict(source="api"), dict(status="completed"), dict(task_id="other")):
+                with patch.dict(live, change), self.assertRaises(ValueError):
+                    gb.authorize(self.state, "patrol", api, allow_manual=True)
+            with self.assertRaises(ValueError):
+                gb.authorize(self.state, "patrol", api)
+            for rid, expected in (("first", "sent"), ("first", "skipped_dedupe"), ("second", "sent")):
+                live["id"] = rid
+                result = gb.run(home, self.state, api, "patrol", NOW, record=True, push=True)
+                self.assertEqual(result["notification"], expected)
+                self.assertFalse(result["recorded"])
+            self.assertFalse(gb.followup.history_file(home).exists())
+            self.assertTrue((home / "general-records/general-notify-state.json").exists())
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("Generalbot", str(send.call_args))
+            self.assertNotIn("<at ", str(send.call_args))
+
     def test_no_push_without_live_schedule_and_deduplicate(self):
         def api(*args):
             if args[:2] == ("autopilot", "get"):
@@ -177,9 +345,7 @@ class GeneralbotTests(unittest.TestCase):
                 gb.notify(home, self.state, result, api, NOW)
             os.environ["MULTICA_TASK_ID"] = "job"
             self.assertEqual(gb.notify(home, self.state, gb.report(self.state, self.data, "patrol", NOW), api, NOW), "quiet")
-            config = dict(enabled=True, mode="webhook", default_mentions=["all"],
-                          webhook=dict(url="https://open.feishu.cn/open-apis/bot/v2/hook/fake"))
-            (home / feishu_notify.FEISHU_CONFIG_FILENAME).write_text(json.dumps(config))
+            self.configure_general_sender(home)
             with patch.object(feishu_notify, "_default_http_post", return_value=(200, {"code": 0})) as send:
                 self.assertEqual(gb.notify(home, self.state, result, api, NOW), "sent")
                 self.assertEqual(gb.notify(home, self.state, result, api, NOW), "skipped_dedupe")

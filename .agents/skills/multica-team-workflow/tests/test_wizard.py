@@ -951,7 +951,7 @@ class Installation(unittest.TestCase):
             self.assertFalse(provision.can_invoke(agent, "someone-else"))
         run_wizard(args + ["--apply"])
         self.assertEqual(self.writes, ["create", "create"])
-        for rule in self.autopilots[:2]:
+        for rule in self.autopilots[:3]:
             rule["created_by_id"] = "me"
         with self.assertRaises(SystemExit):
             run_wizard(args + ["--apply"])
@@ -1016,10 +1016,14 @@ class Installation(unittest.TestCase):
 
     def test_unsafe_dispatch_identity_never_grants(self):
         args = self.project_dispatch()
-        dev, qa = self.autopilots
-        for rules in ([dev], [dev, qa, dict(qa, id="copy")], [dev, dict(qa, assignee_id="other")],
-                      [dev, dict(qa, created_by_id="me")], [dev, dict(qa, description="wrong scope")],
-                      [dict(dev, created_by_id="former"), dict(qa, created_by_id="former")]):
+        dev, qa, handoff = self.autopilots
+        for rules in ([dev], [dev, qa], [dev, qa, handoff, dict(qa, id="copy")],
+                      [dev, dict(qa, assignee_id="other"), handoff],
+                      [dev, qa, dict(handoff, assignee_id="other")],
+                      [dev, dict(qa, created_by_id="me"), handoff],
+                      [dev, dict(qa, description="wrong scope"), handoff],
+                      [dict(dev, created_by_id="former"), dict(qa, created_by_id="former"),
+                       dict(handoff, created_by_id="former")]):
             self.autopilots = rules
             with self.subTest(rules=rules), self.assertRaises(SystemExit):
                 run_wizard(args + ["--apply"])
@@ -1179,8 +1183,8 @@ class Installation(unittest.TestCase):
         self.assertNotIn("gh pr merge", verify["instructions"])
         self.assertNotIn("gh pr merge", dev["instructions"])
         self.assertNotIn("gh pr merge", qa["instructions"])
-        self.assertIn("授权在本单共享工作区", verify["instructions"])
-        self.assertIn("授权将该提交普通推送", verify["instructions"])
+        self.assertIn("Bug/需求单授权在本单登记的 mtw/分支名 提交", verify["instructions"])
+        self.assertIn("，授权将该提交普通推送至同仓对应的 fix/分支名", verify["instructions"])
         self.assertNotIn("明确长期指令", qa["instructions"])
         self.writes.clear()
         reuse = base + ["--reuse", "--set", "default"]
@@ -1200,7 +1204,8 @@ class Installation(unittest.TestCase):
         self.writes.clear()
         w.main(reuse + ["--verify-push", "deny"])
         self.assertEqual(self.writes, ["update"])
-        self.assertIn("不授权将该提交普通推送", verify["instructions"])
+        self.assertIn("Bug/需求单授权在本单登记的 mtw/分支名 提交", verify["instructions"])
+        self.assertIn("，不授权将该提交普通推送至同仓对应的 fix/分支名", verify["instructions"])
         self.assertEqual(api.load(manifest)["verify_git_authorization"]["commit"], "allow")
         self.assertEqual(api.load(manifest)["verify_git_authorization"]["push"], "deny")
         self.writes.clear()
@@ -1310,12 +1315,13 @@ class Installation(unittest.TestCase):
             self.assertTrue(Path(node_["instructions"]).resolve().is_relative_to(self.repo/".multica/skills"))
         dev=config["agents"][1]
         text=Path(dev["instructions"]).read_text(encoding="utf-8")
-        self.assertIn("mtw/issue-ISSUE_UUID",text)
+        self.assertIn("workspace_names",text)
         self.assertEqual(dev["workspace_mode"],"issue-shared")
-        from issue_workspace import issue_path
+        from issue_workspace import issue_path, workspace_names
         issue_id="11111111-1111-4111-8111-111111111111"
-        path=issue_path(dev["issue_workspace_policy"],issue_id)
-        self.assertEqual(path.name,issue_id)
+        names=workspace_names(dict(id=issue_id, identifier="BMTX-79", title="Fix login"))
+        path=issue_path(dev["issue_workspace_policy"],issue_id,name=names["directory"],identifier="BMTX-79")
+        self.assertEqual(path.name,"bmtx-79-fix-login")
         self.assertNotIn("[电脑 A]/../custom",str(path))
         self.assertNotIn("mtw/"+dev["local_name"]+"/",text)
         self.assertNotIn("mtw/"+dev["agent_name"]+"/",text)

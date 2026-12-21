@@ -6,9 +6,10 @@ import re
 
 PATH_MARKER = "MTW_NATIVE_QA_PATHS 1"
 DOKI_MARKER = "MTW_NATIVE_QA_DOKI 1"
+ISOLATED_MARKER = "MTW_NATIVE_QA_ISOLATED 1"
 DOKI = ("github.com/raptoravis/dokiworlds", "dev")
 CAPABILITIES = {"story_en", "story_zh", "free_story", "free_call"}
-UNAVAILABLE = {"ops_write", "paid"}
+UNAVAILABLE = {"ops_write", "paid", "advanced_mode", "remote_read_cache", "admin", "fresh_account", "login_flow"}
 WAIT_SECONDS = {"wait_account": 300, "wait_fixture": 1800, "wait_guard": 3600, "wait_benefit": 21600}
 WAIT_LABELS = {"wait_account": "账号忙", "wait_fixture": "缺剧本或数据", "wait_guard": "请求保护拦截",
                "wait_benefit": "免费权益不足"}
@@ -59,8 +60,10 @@ def catalog_policy():
         "保留 focus 兼容旧节点。多路径或前置不同的功能补 paths 数组，每项独立可验，例 "
         + json.dumps(example, ensure_ascii=False) + "。功能内稳定唯一小写短 ID，profile 仅 "
         + "/".join(PROFILES) + "。requires 通常 []，仅 dokiworlds dev 用 " + "/".join(sorted(CAPABILITIES))
-        + "，私有试玩、免费生成或通话按需标注。需平台写或付费分别标 ops_write、paid，保留缺口，"
-        "与普通路径分开。Doki 的流式重试提示（仅页面模拟）、多张遭遇提案卡、服务端故障注入"
+        + "，私有试玩、免费生成或通话按需标注。guest 只验匿名步骤。无专用脚本的登录回跳或过户另列 login_flow，"
+        "新账号空态 fresh_account，管理身份 admin，平台写 ops_write，"
+        "结账或付费 paid，需高级模式开启 advanced_mode，远程读缓存及计数 remote_read_cache。组合前置全部填写，"
+        "与默认关闭、普通账号、只读或本地模拟路径分开。Doki 的流式重试提示（仅页面模拟）、多张遭遇提案卡、服务端故障注入"
         "（dialogue_fail stream 需 ops_write）分别列路径。核实首次重试与后续节流的区别，预期故障与实际异常分开。"
     )
 
@@ -83,7 +86,7 @@ def validate_paths(feature):
         req = path.get("requires")
         if (not isinstance(req, list) or not all(isinstance(r, str) and r in CAPABILITIES | UNAVAILABLE for r in req)
                 or len(set(req)) != len(req) or ("story_en" in req and "story_zh" in req)
-                or (path["profile"] == "guest" and req)
+                or (path["profile"] == "guest" and set(req) & CAPABILITIES)
                 or ("free_story" in req and path["profile"] != "creator")
                 or (set(req) & {"story_en", "story_zh", "free_call"} and path["profile"] != "gameplay")):
             raise ValueError("Invalid QA path requirements")
@@ -91,6 +94,38 @@ def validate_paths(feature):
 
 # Bridge the original numbered Doki focus lists until Scanbot publishes explicit paths.
 _LEGACY = {
+    "posthog-batch-telemetry-issue-sync": [
+        ("conversion", "gameplay", ["login_flow", "paid"], "付费"),
+        ("upstream-unavailable", "gameplay", [], "上游不可达"),
+    ],
+    "rbac-permissions-admin": [
+        ("permissions-admin", "creator", ["admin"], "管理员"),
+        ("permissions-denied", "gameplay", [], "普通玩家"),
+    ],
+    "billing-membership-checkout-ledger": [
+        ("ledger", "gameplay", [], "/settings/billing"),
+        ("checkout", "gameplay", ["paid"], "结账"),
+    ],
+    "supplies-bundle-localization-trade": [
+        ("localization", "gameplay", [], "/supplies"),
+        ("purchase", "gameplay", ["paid"], "库存扣减"),
+    ],
+    "trust-moderation-appeals": [
+        ("moderation", "creator", ["admin", "ops_write"], "审核权限"),
+        ("timeout", "gameplay", [], "npcContext"),
+        ("appeal", "creator", ["admin"], "人工复审"),
+    ],
+    "studio-ui-templates-seedream": [
+        ("studio-authorized", "creator", ["admin"], "有权限账号"),
+        ("studio-denied", "creator", [], "无权限账号"),
+        ("seedream-assets", "creator", ["admin", "paid"], "配置素材源"),
+        ("seedream-generation", "creator", ["admin", "paid"], "封面预设"),
+    ],
+    "creator-no-placeholder-art-gate": [
+        ("missing-art", "creator", [], "模拟生图失败"),
+        ("publish-guard", "creator", [], "发布被阻断"),
+        ("regenerate-art", "creator", ["paid"], "补图"),
+    ],
     "creator-model-routing-charge-tracking": [
         ("quote", "creator", [], "报价"),
         ("disabled-default", "creator", ["ops_write", "free_story"], "禁用"),
@@ -132,20 +167,82 @@ def _split_dialogue_retry(paths):
     return paths
 
 
-def paths_for(feature, doki):
+def _catalog_paths(feature, doki):
     validate_paths(feature)
     dialogue = doki and feature["id"] == "v3-post-action-npc-reaction-english-opening" and not feature.get("regression")
     if "paths" in feature:
         return _split_dialogue_retry(feature["paths"]) if dialogue else feature["paths"]
     schema = _LEGACY.get(feature["id"]) if doki and not feature.get("regression") else None
     if schema:
-        pieces = re.split(r"(?:^|；)\s*\d+\)\s*", feature["focus"].strip())
+        pieces = re.split(r"(?:^|；|(?<=。))\s*\d+\)\s*", feature["focus"].strip())
+        if feature["id"] == "creator-model-routing-charge-tracking" and len(pieces) == 4:
+            schema = [*schema, ("generation-cache", "creator", ["ops_write"], "清除阶段完成标记")]
         if len(pieces) == len(schema) + 1 and not pieces[0] and all(
                 keyword in part for (*_, keyword), part in zip(schema, pieces[1:])):
             paths = [dict(id=key, profile=profile, requires=req, focus=part, expected=part)
                      for (key, profile, req, _), part in zip(schema, pieces[1:])]
             return _split_dialogue_retry(paths) if dialogue else paths
     return [None]
+
+
+# Older Doki catalogs and already-created sessions predate environment requirements.
+# Only add requirements. A catalog can never grant a capability to a worker.
+_DSH = "dsh-advanced-mode-authoring"
+_TRIAL = "guest-trial-save-transfer"
+_REQUIRED = {
+    (_DSH, "session-read-coalescing"): ("advanced_mode", "remote_read_cache"),
+    (_DSH, "session-skill-read-isolation"): ("advanced_mode", "remote_read_cache"),
+    ("creator-deck-editor-draft-recovery", "embedded-playtest"): ("advanced_mode",),
+    (_TRIAL, "save-transfer"): ("login_flow",),
+    ("ops-model-defaults-console", None): ("admin", "ops_write"),
+    ("billing-membership-checkout-ledger", None): ("paid",),
+    ("ad-landing-launch-promo", None): ("login_flow",),
+    (_TRIAL, None): ("login_flow",),
+}
+_PREREQUISITES = {
+    "advanced_mode": r"高级模式已(?:启用|开启)|已(?:启用|开启)高级模式|ADVANCED_MODE_ENABLED=true",
+    "remote_read_cache": r"远程(?:数据库)?读缓存",
+    "fresh_account": r"用新(?:注册)?账号|零草稿账号",
+    "login_flow": r"从创作入口完成邮箱登录|对话后登录|登录过户",
+    "admin": r"以管理员访问|有审核权限的账号|有权限账号访问 /studio",
+    "ops_write": r"在 /ops 关闭|切换手动与自动策略|禁用当前默认创作模型|清除阶段完成标记",
+    "paid": r"结账取消与回调成功|库存扣减|补图/重跑循环片",
+}
+
+
+def requirements(fid, path, focus, doki):
+    req = list(path["requires"]) if path else []
+    if doki:
+        req.extend(_REQUIRED.get((fid, path["id"] if path else None), ()))
+        req.extend(key for key, pattern in _PREREQUISITES.items() if re.search(pattern, focus))
+        if path and path["profile"] == "guest" and re.search(r"完成(?:邮箱)?登录|提交验证码|登录成功后", focus):
+            req.append("login_flow")
+    return list(dict.fromkeys(req))
+
+
+def paths_for(feature, doki):
+    paths = _catalog_paths(feature, doki)
+    if not doki:
+        return paths
+    fid = feature["id"].strip()
+    if paths == [None]:
+        focus = feature.get("focus", "")
+        req = requirements(fid, None, focus, doki)
+        if not req:
+            return paths
+        return [dict(id="legacy", profile="creator", requires=req, focus=focus, expected=focus)]
+    result = []
+    for path in paths:
+        req = requirements(fid, path, path["focus"], doki)
+        result.append(dict(path, requires=req))
+        if (fid == _DSH and path["id"] == "disabled-creator" and req == ["fresh_account"]
+                and "草稿空态" in path["expected"] and "embedded=assistant" in path["focus"]
+                and len(paths) < 32 and not any(p["id"] == "disabled-entry" for p in paths)):
+            result.append(dict(path, id="disabled-entry", requires=[],
+                               focus="普通账号打开创作中心，再直访 /create/dsh?embedded=assistant。",
+                               expected="隐藏高级模式入口，嵌入地址显示 404 页面，工作台和助理均不渲染。"))
+    validate_paths({"paths": result})
+    return result
 
 
 def marker(path):
@@ -168,6 +265,26 @@ def read_marker(issue):
     return data
 
 
+_ISOLATED = {
+    "billing-membership-checkout-ledger": ("billing", {None, "legacy", "checkout"}, {"paid"}),
+    "ad-landing-launch-promo": ("campaign", {None, "legacy"}, {"login_flow"}),
+    "home-available-quests-vs-goals": ("journey", {None, "legacy"}, set()),
+    _TRIAL: ("transfer", {None, "legacy", "save-transfer"}, {"login_flow"}),
+    _DSH: ("sessions", {"session-read-coalescing"}, {"advanced_mode", "remote_read_cache"}),
+}
+
+
+def isolated_case(fid, path, requirements):
+    """Select a fixed local suite, never advertise payment or other live access."""
+    entry = _ISOLATED.get(fid)
+    if not entry:
+        return None
+    case, paths, allowed = entry
+    if (path["id"] if path else None) not in paths or set(requirements) - allowed:
+        return None
+    return case
+
+
 def supports(worker, path):
     return not path or (worker.get("qa_paths") and set(path["requires"]) <= worker["qa_capabilities"])
 
@@ -185,4 +302,18 @@ def retry_record(previous, result, ticket, now):
     if valid_retry(previous) and previous["reason"] == result:
         count = previous["count"] + 1
     delay = min(86400, WAIT_SECONDS[result] * 2 ** min(count - 1, 9))
-    return dict(reason=result, ticket=ticket, count=count, retry_at=now + delay)
+    since = previous.get("since", now) if valid_retry(previous) else now
+    if type(since) is not int or not 0 < since <= now:
+        since = now
+    return dict(reason=result, ticket=ticket, count=count, since=since, retry_at=now + delay)
+
+
+def retry_exhausted(record, now):
+    # Preserve the cumulative clock even if reasons alternate.
+    since = record.get("since", now)
+    if type(since) is not int or not 0 < since <= now:
+        return True
+    return (now - since >= 86400 or
+            (record["reason"] == "wait_fixture" and record["count"] >= 2) or
+            (record["reason"] == "wait_account" and now - since >= 7200) or
+            (record["reason"] == "wait_guard" and now - since >= 21600))

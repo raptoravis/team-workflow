@@ -1,0 +1,394 @@
+"""Opt-in, isolated DokiWorlds acceptance tests. No live QA privileges are granted."""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from xml.etree import ElementTree
+
+import isolated_web
+from setup_workflow import git, repository_id
+from testbot_deploy import DOKI, qa_versions
+from resources import save
+
+HERE = Path(__file__).resolve().parent
+SCOPE = {
+    "billing": ("billing-membership-checkout-ledger", None),
+    "campaign": ("ad-landing-launch-promo", None),
+    "journey": ("home-available-quests-vs-goals", None),
+    "transfer": ("guest-trial-save-transfer", None),
+    "sessions": ("dsh-advanced-mode-authoring", "session-read-coalescing"),
+}
+PYTEST = {
+    "billing": ["test_subscription_payments.py"],
+    "campaign": ["test_launch_promo.py::test_hot_config_public_v3_only"],
+    "journey": ["test_save_listing.py::test_finished_journey_keeps_unaccepted_quests_out_of_the_active_summary",
+                "test_save_listing.py::test_home_journey_uses_the_latest_slots_quest_even_after_browsing_another_pack"],
+    "transfer": ["test_launch_promo.py::" + name for name in (
+        "test_full_old_account_30_preserves_guest_progress_without_overwrite",
+        "test_shared_30_then_new_account_continues",
+        "test_full_account_claim_cannot_move_to_another_login_or_outlive_guest_expiry",
+        "test_concurrent_migration_only_one_account_can_claim",
+        "test_oauth_partial_capacity_and_rollback")],
+    "sessions": ["test_dsh_read_locks.py"],
+}
+VITEST = {
+    "billing": ["components/SubscriptionCheckout.test.tsx", "components/PaypalCheckoutReturn.test.tsx"],
+    "campaign": ["components/PlayLaunchBanner.test.tsx", "lib/launch-promo.test.ts",
+                 "components/lp-call.test.tsx", "lib/lp-stream.test.ts",
+                 "lib/campaign-attribution.test.ts", "lib/guest-landing.test.ts"],
+    "journey": ["components/home-parity.test.tsx"],
+    "transfer": ["lib/post-login-home.test.ts", "components/LoginDialogRecovery.test.tsx",
+                 "components/GuestWorldHeader.test.tsx", "components/GameSaveNavigation.test.tsx"],
+}
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def clean_env(root):
+    # Keep OS and tool discovery only. Never import account, proxy, DB or payment settings.
+    env = {k: v for k, v in os.environ.items() if k.upper() in {
+        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE",
+        "LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "PLAYWRIGHT_BROWSERS_PATH"}}
+    return dict(env, TEMP=str(root), TMP=str(root), TMPDIR=str(root), CI="1",
+                PYTHONUTF8="1", NEXT_TELEMETRY_DISABLED="1", BACKEND_URL="http://127.0.0.1:1",
+                LP_BACKEND_URL="http://127.0.0.1:1", E2E_POSTHOG_ACCEPTANCE="0")
+
+
+def run(args, cwd, env, timeout=240):
+    return subprocess.run(args, cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def extract(repo, dest, sha, web):
+    require(re.fullmatch("[0-9a-f]{40}", sha) and not dest.exists(), "invalid snapshot")
+    archive = dest.parent / "code.zip"
+    paths = ["backend", "packages", "scripts", "frontend" if web else "frontend/messages"]
+    subprocess.run(["git", "-C", repo, "archive", "--format=zip", "-o", archive, sha, *paths,
+                    ":(exclude,glob)**/.env*", ":(exclude,glob)**/*.pem", ":(exclude,glob)**/*.key"],
+                   check=True, timeout=150, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with zipfile.ZipFile(archive) as data:
+        for entry in data.infolist():
+            path = Path(entry.filename)
+            require(not path.is_absolute() and ".." not in path.parts and not path.name.startswith(".env")
+                    and not (entry.external_attr >> 16) & 0o170000 == 0o120000,
+                    "unsafe snapshot entry")
+        data.extractall(dest)
+    archive.unlink()
+
+
+@contextmanager
+def dependencies(frontend, modules, env):
+    # Use an ephemeral link on the same volume. Never walk the linked dependency tree during cleanup.
+    link = frontend / "node_modules"
+    require(modules.is_dir() and not link.exists(), "missing or conflicting node_modules")
+    if os.name == "nt":
+        subprocess.run(["node", "-e", "require('node:fs').symlinkSync(process.argv[1],process.argv[2],'junction')",
+                        modules, link], cwd=frontend, env=env, check=True, timeout=15, stderr=subprocess.DEVNULL)
+    else:
+        link.symlink_to(modules, target_is_directory=True)
+    try:
+        require(link.resolve() == modules.resolve(), "dependency link changed")
+        yield
+    finally:
+        if link.resolve() == modules.resolve():
+            if os.name == "nt":
+                link.rmdir()
+            else:
+                link.unlink()
+
+
+def run_backend(case, backend, python, env):
+    report = backend.parent / (case + ".xml")
+    args = [python, "-m", "pytest", "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
+    if case == "journey":
+        # These local fixture assets have no cloud bucket. Only substitute URL generation.
+        (backend / "mtw_assets.py").write_text(
+            "import pytest\n@pytest.fixture(autouse=True)\ndef fixture_assets(monkeypatch):\n"
+            "    monkeypatch.setattr('app.oss_client.presign_url', lambda *a, **kw: 'https://assets.invalid/qa.webp')\n",
+            encoding="utf8")
+        args.extend(["-p", "mtw_assets"])
+    args.extend("tests/" + node for node in PYTEST[case])
+    result = run(args, backend, env)
+    tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
+    names = [t.get("name", "") for t in tests]
+    require(result.returncode == 0 and tests and not any(t.find(k) is not None for t in tests
+            for k in ("failure", "error", "skipped")), "backend tests failed or skipped")
+    expected = {
+        "billing": ["test_oneoff_verified_checkout_replay_grants_once_and_preserves_paid_time",
+                    "test_reconcile_and_cancel_are_owner_scoped_and_cannot_grant",
+                    "test_concurrent_same_reference_checkout_creation_keeps_one_durable_intent"],
+        "sessions": ["test_same_key_shares_one_successful_read"],
+    }.get(case, [item.partition("::")[2] for item in PYTEST[case]])
+    require(all(any(n.split("[")[0] == x for n in names) for x in expected), "incomplete backend cases")
+    details = {"pytest": len(tests)}
+    if case == "sessions":
+        db = run([python, "-I", HERE / "isolated_dsh.py"], backend,
+                 dict(env, ADVANCED_MODE_ENABLED="true"), timeout=225)
+        require(not db.returncode, "isolated MySQL test failed")
+        proof = json.loads(db.stdout.splitlines()[-1])
+        require(proof["database"] == "mysql-tcp" and proof["locks_after"] == 0
+                and proof["normal"]["successes"] == proof["recovery"]["successes"] == 50
+                and proof["normal"]["list_select_attempts"] == 1 and proof["recovery"]["list_select_attempts"] == 2
+                and proof["recovery"]["cancelled_and_replaced"] == proof["recovery"]["injected_failures"] == 1
+                and proof["normal"]["cache_hit"] and proof["recovery"]["cache_hit"], "invalid MySQL evidence")
+        details["mysql"] = proof
+    return details
+
+
+def run_unit(case, frontend, env):
+    path = frontend.parent / (case + ".json")
+    files = ["tests/unit/" + f for f in VITEST[case]]
+    result = run(["node", "node_modules/vitest/vitest.mjs", "run", *files, "--maxWorkers=2",
+                  "--reporter=json", "--outputFile", path], frontend, env)
+    require(not result.returncode and path.is_file(), "frontend tests failed")
+    data = json.loads(path.read_text(encoding="utf8"))
+    require(data["success"] is True and data["numTotalTests"] == data["numPassedTests"] > 0
+            and all(any(Path(t["name"]).as_posix().endswith(f) for t in data["testResults"]) for f in files),
+            "incomplete frontend tests")
+    if case == "journey":
+        labels = set()
+        for lang in ("zh-CN", "zh-TW", "en"):
+            messages = json.loads((frontend / "messages" / (lang + ".json")).read_text(encoding="utf8"))["hub"]
+            labels.update(messages[key].strip() for key in ("homeJourneyGoal", "homeJourneyOffered"))
+        require(len(labels) == 6 and "" not in labels, "missing or conflated quest labels")
+    return {"vitest": data["numPassedTests"]}
+
+
+def _stop_process_tree(proc):
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            parent = psutil.Process(proc.pid)
+            family = [parent, *parent.children(recursive=True)]
+        except psutil.NoSuchProcess:
+            family = []
+        if family:
+            for child in family:
+                try:
+                    child.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            _, alive = psutil.wait_procs(family, timeout=10)
+            for child in alive:
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+    elif os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=15, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@contextmanager
+def web_server(frontend, env):
+    import threading
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    for script in ("generate-gameplay-i18n-slice.mjs", "generate-world-first-screen-css.mjs"):
+        require(run(["node", "scripts/" + script], frontend, env).returncode == 0, "asset build failed")
+    with isolated_web.landing_server(frontend.parent / "backend") as lp:
+        thread = threading.Thread(target=lp.serve_forever, daemon=True)
+        thread.start()
+        proc = None
+        try:
+            proc = subprocess.Popen(["node", "node_modules/next/dist/bin/next", "dev", "--webpack",
+                                     "--hostname", "127.0.0.1", "--port", str(port)], cwd=frontend,
+                                    env=dict(env, LP_BACKEND_URL=f"http://127.0.0.1:{lp.server_port}"),
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                    start_new_session=(os.name != "nt"),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(100):
+                require(proc.poll() is None, "Next exited")
+                with socket.socket() as probe:
+                    probe.settimeout(.25)
+                    if probe.connect_ex(("127.0.0.1", port)) == 0:
+                        break
+                time.sleep(.3)
+            else:
+                raise TimeoutError("local Next startup")
+            # Compile routes before measurement. Lazy Next dev rebuilds can replace
+            # chunks midway through a client-side transition.
+            from http.client import HTTPConnection
+            for route in ("/", "/scripts/speckled_band_en/info", "/scripts/speckled_band_en", "/home",
+                          "/lp/three-heirs?lang=en", "/settings/account"):
+                conn = HTTPConnection("127.0.0.1", port, timeout=120)
+                try:
+                    conn.request("GET", route)
+                    response = conn.getresponse()
+                    response.read()
+                    require(response.status < 500, "local route compilation")
+                finally:
+                    conn.close()
+            yield url
+        finally:
+            lp.shutdown()
+            thread.join()
+            _stop_process_tree(proc)
+
+
+def check_browser(data, selected):
+    stats = data["stats"]
+    expected = {(f"mtw-{file}", title) for file, titles in selected.items() for title in titles}
+    require(data.get("errors") == [] and stats["expected"] == len(expected)
+            and not any(stats[k] for k in ("unexpected", "flaky", "skipped")), "browser failures")
+    results = []
+    for suite in data["suites"]:
+        for spec in suite["specs"]:
+            key = (spec["file"], spec["title"])
+            require(key in expected and spec["ok"], "wrong browser case")
+            expected.remove(key)
+            test, = spec["tests"]
+            result, = test["results"]
+            require(test["projectName"] == "desktop" and test["expectedStatus"] == "passed"
+                    and result["status"] == "passed" and result["retry"] == 0, "not a clean run")
+            line, = [s["text"] for s in result.get("stdout", []) if s.get("text", "").startswith("MTW_EVENTS ")]
+            events = json.loads(line.removeprefix("MTW_EVENTS "))
+            allowed = {"external-block"}
+            if spec["title"].startswith("expired trial shows standard copy"):
+                allowed.update(("injected-403", "injected-403-console"))
+                require(events.count("injected-403") == 1, "missing injected 403")
+            require(set(events) <= allowed, "unexpected browser error")
+            results.append(dict(case=spec["title"], ms=result["duration"], external_blocked=events.count("external-block"),
+                                injected_403=events.count("injected-403")))
+    require(not expected, "browser case missing")
+    return results
+
+
+def run_browser(case, frontend, env, url, evidence):
+    selected = isolated_web.CASES[case]
+    titles = [title for titles in selected.values() for title in titles]
+    report = frontend.parent / (case + "-browser.json")
+    out = frontend.parent / (case + "-out")
+    args = ["node", "node_modules/@playwright/test/cli.js", "test",
+            "--config=tests/playwright/playwright.config.ts", "--project=desktop", "--workers=1",
+            "--retries=0", "--timeout=160000", "--reporter=json", "--output", out, "--grep",
+            "(?:" + "|".join(re.escape(t) for t in titles) + ")$",
+            *[re.escape("mtw-" + file) + "$" for file in selected]]
+    result = run(args, frontend, dict(env, E2E_BASE_URL=url, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report)), timeout=600)
+    require(not result.returncode and report.exists(), "browser run failed")
+    details = check_browser(json.loads(report.read_text(encoding="utf8")), selected)
+    for n, path in enumerate(sorted(out.glob("*/*.png"))):
+        if path.name in ("final.png", "offered.png", "active.png"):
+            shutil.copyfile(path, evidence / f"{case}-{n}-{path.name}")
+    return dict(browser=details)
+
+
+def versions(repo):
+    require(repository_id(repo) == DOKI, "wrong project")
+    info = qa_versions(repo)
+    # qa_versions has already verified the remote head and the catalog-only exception.
+    for sha in (info["catalog_sha"], info["deployed_sha"]):
+        require(re.fullmatch("[a-f0-9]{40}", sha) and
+                git(repo, "--no-replace-objects", "rev-parse", "--verify", sha + "^{commit}") == sha,
+                "verified commit missing locally")
+    return info
+
+
+def execute(repo, cases):
+    require(cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys(), "invalid selection")
+    before = versions(repo)
+    python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    require(python.is_file(), "backend test interpreter missing")
+    base = repo / ".yunxing/validation/evaluate-scenario"
+    require(base.resolve() == base, "redirected evidence directory")
+    base.mkdir(parents=True, exist_ok=True)
+    evidence = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-mtw-isolated-"), dir=base))
+    web = [c for c in cases if c in VITEST]
+    result = dict(suite="mtw-isolated-qa-v1", version=before, environment="isolated", cases={},
+                  started_at=datetime.now(timezone.utc).isoformat(), passed=False)
+    print("evidence", evidence, flush=True)
+    with tempfile.TemporaryDirectory(prefix="run-", dir=base) as tmp:
+        root = Path(tmp)
+        env = clean_env(root)
+        src = root / "src"
+        extract(repo, src, before["deployed_sha"], bool(web))
+        for case in cases:
+            row = result["cases"][case] = dict(passed=False)
+            try:
+                row.update(run_backend(case, src / "backend", python, env))
+                if case not in web:
+                    row["passed"] = True
+            except Exception as exc:
+                row["failure"] = "backend:" + type(exc).__name__
+            print(case, "backend", row.get("pytest", row.get("failure")), flush=True)
+        if web:
+            frontend = src / "frontend"
+            with dependencies(frontend, repo / "frontend/node_modules", env):
+                isolated_web.prepare(frontend)
+                for case in web:
+                    try:
+                        result["cases"][case].update(run_unit(case, frontend, env))
+                    except Exception as exc:
+                        result["cases"][case]["failure"] = "unit:" + type(exc).__name__
+                with web_server(frontend, env) as url:
+                    for case in web:
+                        row = result["cases"][case]
+                        try:
+                            row.update(run_browser(case, frontend, env, url, evidence))
+                            row["passed"] = "failure" not in row
+                        except Exception as exc:
+                            row["failure"] = "browser:" + type(exc).__name__
+                        print(case, row.get("failure", "passed"), flush=True)
+    require(versions(repo) == before, "version changed during isolated checks")
+    result.update(passed=all(row["passed"] for row in result["cases"].values()),
+                  finished_at=datetime.now(timezone.utc).isoformat())
+    save(evidence / "result.json", result)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-dir", type=Path, required=True)
+    parser.add_argument("--case", choices=sorted(SCOPE), action="append", required=True)
+    args = parser.parse_args()
+    try:
+        result = execute(args.repo_dir.resolve(), args.case)
+        print(json.dumps(result, ensure_ascii=False))
+        return int(not result["passed"])
+    except Exception as exc:
+        print("Isolated QA unavailable", type(exc).__name__, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

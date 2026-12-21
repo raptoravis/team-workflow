@@ -19,7 +19,8 @@ def route(state, env, cli):
         raise ValueError("Wrong dispatch identity")
     node, = [n for n in state["agents"] if n["role"] == "Dispatchbot" and n["agent_id"] == agent]
     jobs = {mode: lambda rid=state[key]: cli("autopilot", "runs", rid, "--limit", "20")["runs"]
-            for mode, key in (("dev", "autopilot_id"), ("qa", "qa_autopilot_id"))}
+            for mode, key in (("dev", "autopilot_id"), ("qa", "qa_autopilot_id"),
+                              ("qa_handoff", "qa_handoff_autopilot_id"))}
     jobs["tasks"] = lambda: cli("agent", "tasks", agent, "--limit", "20")
     live = api.parallel_reads(jobs)
     current, = [r for r in live.pop("tasks") if r["id"] == task]
@@ -31,7 +32,8 @@ def route(state, env, cli):
              if r.get("task_id") == task and r.get("status") == "running"
              and r.get("source") in ("manual", "schedule")
              and r.get("id") and r["id"] == current.get("autopilot_run_id")
-             and r.get("autopilot_id") == state["autopilot_id" if lane == "dev" else "qa_autopilot_id"]]
+             and r.get("autopilot_id") == state[{"dev": "autopilot_id", "qa": "qa_autopilot_id",
+                                                   "qa_handoff": "qa_handoff_autopilot_id"}[lane]]]
     return [DISPATCH_TRIGGERS[mode], cfg["native_scope"]]
 
 

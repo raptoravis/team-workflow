@@ -35,6 +35,7 @@ PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
 
 EVENT_STYLE = {
     "recovered": ("green", "[MTW] 阻塞已解除"),
+
     "general_quality": ("blue", "[MTW] 质量审计"),
     "general_commits": ("blue", "[MTW] 提交影响"),
     "general_release": ("blue", "[MTW] 发版追踪"),
@@ -48,10 +49,29 @@ EVENT_STYLE = {
 }
 
 REASON_HINTS = {
-    'intervention_recovered': '该工单已解除人工介入或进入终态，请以原单最新进度为准。',
-    'intervention_pending': '该工单仍等待处理。请技术负责人核对原单处理记录、明确接手人，并在满足恢复条件后解阻。',
-    'protection_recovered': '调度积压已消退，原暂停的受管规则已恢复。请以新心跳为准。',
-    'dispatch_stalled': '请按下方各项现象逐一核查；恢复后等待巡检复查。不要仅凭告警重跑旧任务。',
+    "intervention_recovered": "该工单已解除人工介入或进入终态，请以原单最新进度为准。",
+    "intervention_pending": "该工单仍等待处理。请技术负责人核对原单处理记录、明确接手人，并在满足恢复条件后解阻。",
+    "protection_recovered": "调度积压已消退，原暂停的受管规则已恢复。请以新心跳为准。",
+    "ci_approval_required": "请仓库审批人打开 PR 的 Checks，核实并批准所需任务。通过后自动继续，不要修改代码绕过审批。",
+    "ci_infrastructure": "请 CI 管理员检查 Runner、额度和任务取消原因，在原提交上恢复失败检查。巡检会重新读取结果。",
+    "incomplete_ci_snapshot": "请管理员核对目标分支 Actions 历史读取权限与分页结果，恢复完整记录后巡检会继续。",
+    "no_available_ci_workers": "请管理员核对同机 Dev、Review、Verify 节点和 CI 授权，恢复后自动建修复单。",
+    "mergeability_pending": "请仓库管理员检查 PR 的合并条件和分支保护，状态明确后自动复查。",
+    "workspace_not_ready": "请节点负责人检查工作树初始化、磁盘和权限，保留未提交改动，恢复 ready 后自动重查。",
+    "qa_precheck_timeout": "请部署负责人对照目标提交检查测试站部署和版本接口，恢复后会自动派测。",
+    "qa_exhausted_wait_fixture": "请测试负责人按原单【QA 暂缓】补齐测试数据，记录复验入口后解阻。",
+    "qa_exhausted_wait_guard": "请环境负责人检查测试请求保护及合法调用频率，确认恢复条件后解阻。",
+    "qa_exhausted_wait_account": "请账号管理员核对测试账号锁和活动 Run，确认有可用专用账号后解阻。",
+    "qa_exhausted_wait_benefit": "请计费负责人核实免费权益刷新和结算，确认可零扣费复验后解阻。",
+    "issue_data_invalid": "请管理员核对原单票据和提示字段，按原 Run 修复损坏的数据。修复后自动复查。",
+    "issue_io_unavailable": "请管理员核对工单访问权限和最近一次写入，恢复后调度器会复查，不要重放写入。",
+    "merge_slot_uncertain": "请技术负责人核对该 PR、合并票据、Verify Run 和目标分支。结果确认前请勿重发合并请求或清锁。",
+    "intake_uncertain": "请管理员按 CONTROL 保留键及工单标记核对提单 Run 和唯一原单，避免重复创建。核对完成后复查来源与类型。",
+    "dispatch_failure": "请安装管理员检查调度 Run 中的 MTW_DISPATCH_ERROR、运行环境和工作区连接。恢复前勿重放写入。",
+    "dispatch_stalled": "请按下方各项现象逐一核查；恢复后等待巡检复查。不要仅凭告警重跑旧任务。",
+    "handoff_incomplete": "请技术负责人对照负责人、票据及最后一次 Run 核对中断的交接，勿重跑旧票。",
+    "uncertain_assignment": "请管理员核对原单负责人、票据与 Run 历史。确认没有重复执行后恢复原阶段。",
+    "claim_assignee_mismatch": "请管理员核实原 Run 和现负责人，确认是否已人工接手，勿重复派单。",
 
     "unrecognized_worker_result": "节点返回了未识别的结果。请节点负责人核实最后一次 Run 和票据，确认实际完成的步骤。",
     "terminal_claim_mismatch": "已结束 Run 与票据归属不一致。请技术负责人核对节点、票据和最后一次运行结果。",
@@ -61,7 +81,7 @@ REASON_HINTS = {
     "creation_unknown": "QA 建单结果不明。请管理员按 CONTROL 中的标记核查全部工单和运行记录，不要重复建单。",
     "github_read_unavailable": "GitHub 读取重试后仍不可用。请管理员检查调度机的网络和仓库读取权限，恢复后由巡检继续。",
     "github_checks_unavailable": "GitHub 未返回可核实的检查结果。请仓库管理员核对检查读取权限和目标提交的检查记录。",
-    "github_check_pending": "合并后的检查尚未确认。请仓库管理员查看对应提交的检查是否仍在排队或缺少结果。",
+    "github_check_pending": "PR 检查长时间未完成。请仓库管理员查看对应提交的检查是否仍在排队或缺少结果。",
     "merge_file_evidence_pending": "合并后的文件证据不完整。请仓库管理员核实合并提交、父提交和文件树是否可以读取。",
     "handoff_state_mismatch": "交接中工单发生变化。请技术负责人核对负责人、阶段和最后一次已消费票据，保留现场。",
     "handoff_ticket_mismatch": "交接记录与当前票据不一致。请技术负责人核对最近 Run 和票据归属，禁止手工重跑。",
@@ -255,7 +275,6 @@ def normalize_config(raw):
 
     cfg["multica_app_url"] = str(raw.get("multica_app_url") or "").strip().rstrip("/")
     return cfg
-
 
 
 def load_config(path):
@@ -456,6 +475,28 @@ def _escape_md(text):
     return str(text or "").replace("\r\n", "\n").replace("<", "＜").replace(">", "＞").strip()
 
 
+def _project_card(title, color, report, reason, time_str):
+    def markdown(text):
+        return {"tag": "markdown", "content": _escape_md(text)}
+
+    elements = [markdown(report["heading"]), markdown("\n\n".join(report["product"])),
+                {"tag": "hr"}, markdown("\n".join(report["metrics"]))]
+    for section in report["sections"]:
+        elements.append({
+            "tag": "collapsible_panel", "expanded": False,
+            "header": {"title": {"tag": "plain_text", "content": section["title"]},
+                       "icon": {"tag": "standard_icon", "token": "down_outlined", "size": "16px 16px"},
+                       "icon_position": "right", "icon_expanded_angle": 180},
+            "border": {"color": "grey", "corner_radius": "6px"},
+            "elements": [markdown("\n\n".join("• " + s for s in section["items"]))],
+        })
+    source = "手动运行" if reason == "手动运行" else "定时汇报"
+    elements.append(markdown(f"_{source} · {time_str}_"))
+    return {"config": {"wide_screen_mode": True},
+            "header": {"title": {"tag": "plain_text", "content": title}, "template": color},
+            "elements": elements}
+
+
 def build_card(*, event_type, repository, branch, reason, mentions, unmapped_names,
                issue=None, pr_number=None, pr_url=None, commit_sha=None,
                agent_name=None, details=None, action_hint=None,
@@ -463,6 +504,8 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
     color, title = EVENT_STYLE.get(event_type, ("orange", "⚠️ [MTW] 需要人工干预"))
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(SHANGHAI_TZ)
     time_str = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+    if event_type in ("general_daily", "general_weekly") and isinstance(details, dict):
+        return _project_card(title, color, details, reason, time_str)
 
     mention_tokens = []
     for m in mentions:
@@ -502,6 +545,8 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
     hint = action_hint or _reason_hint(reason)
     if hint:
         lines.append(f"**下一步**：{_escape_md(hint)}")
+    if event_type in ("general_daily", "general_weekly"):
+        lines = ["**手动运行**" if reason == "手动运行" else "**定时汇报**"]
     for item in (details or []):
         if item:
             lines.append(f"- {_escape_md(item)}")
@@ -816,7 +861,6 @@ class FeishuNotifier:
 
         return mapped, unmapped
 
-
     def _is_deduped(self, dedupe_key, now_ts):
         dedupe_seconds = self.config.get("dedupe_seconds", DEFAULT_DEDUPE_SECONDS)
         if not dedupe_key or dedupe_seconds <= 0:
@@ -958,7 +1002,6 @@ class FeishuNotifier:
             result["status"] = "failed"
             result["error"] = str(exc)
             return result
-
 
 
 # ------------------------------------------------------------------

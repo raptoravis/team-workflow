@@ -1,12 +1,12 @@
 """A frozen set of managed issues, shared by the admin preview and both dispatch lanes."""
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import uuid
 
 from native_contract import (CONTROL_LABEL, MERGE_SLOT_KEY, PR_TYPE_LABELS, WORK_WINDOW_KEY,
-                             parse_work_window)
-from qa_paths import valid_retry
+                             format_utc, parse_work_window)
 from workflow_admin import project_issues
 
 CLOSING_KEY = "mtw_native_drain_closing"
@@ -42,8 +42,18 @@ class IntakeClosed(ValueError):
     """A drain is intentional. Report findings on the existing issue instead."""
 
 
-def intake_closed(meta):
-    return CLOSING_KEY in meta or bool(current(meta))
+def expired_cutoff(window, now):
+    if window and window.get("pause_at") and window.get("mode") != "pause_now":
+        cutoff = datetime.fromisoformat(window["pause_at"].replace("Z", "+00:00"))
+        if now >= cutoff:
+            return cutoff
+    return None
+
+
+def intake_closed(meta, now=None):
+    window = parse_work_window(meta.get(WORK_WINDOW_KEY))
+    return (CLOSING_KEY in meta or bool(window and window.get("mode") == "drain")
+            or expired_cutoff(window, now or datetime.now(timezone.utc)) is not None)
 
 
 def _check_control(api, iid, project, scope):
@@ -59,7 +69,7 @@ def _check_control(api, iid, project, scope):
 
 
 @contextmanager
-def reserve_intake(api, project, scope, *, require_control=True):
+def reserve_intake(api, project, scope, *, require_control=True, owner=None):
     """Publish intent before the final gate read. An uncertain create must be reconciled."""
     controls = [row for row in project_issues({"project": project}, api)
                 if (row.get("metadata") or {}).get("mtw_dispatcher_id")
@@ -71,14 +81,15 @@ def reserve_intake(api, project, scope, *, require_control=True):
         raise ValueError("No unique CONTROL")
     iid = controls[0]["id"]
     _check_control(api, iid, project, scope)
+    holder = owner or scope
     key = RESERVATION_PREFIX + uuid.uuid4().hex
-    api("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", scope)
+    api("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", holder)
     uncertain = False
     try:
-        if _check_control(api, iid, project, scope).get(key) != scope:
+        if _check_control(api, iid, project, scope).get(key) != holder:
             raise RuntimeError("Missing intake reservation")
         uncertain = True
-        yield
+        yield key.removeprefix(RESERVATION_PREFIX)
         uncertain = False
     finally:
         if not uncertain:
@@ -96,7 +107,7 @@ def intake_pending(meta):
 
 
 def inventory(project, api):
-    fields = "id,identifier,project_id,status,status_category,assignee_id,assignee_type,labels,metadata,blocked_count,updated_at"
+    fields = "id,identifier,project_id,status,status_category,assignee_id,assignee_type,labels,metadata,blocked_count,created_at,updated_at"
     return {r["id"]: r for r in project_issues({"project": project}, api, fields=fields)}
 
 
@@ -104,7 +115,14 @@ def closed(row):
     return row["status"] in ("done", "cancelled") or row.get("status_category") in ("done", "closed")
 
 
-def snapshot(rows, scope, control):
+def before_cutoff(row, cutoff):
+    created = datetime.fromisoformat((row.get("created_at") or "").replace("Z", "+00:00"))
+    if created.tzinfo is None:
+        raise ValueError("Missing issue creation timezone")
+    return created < cutoff
+
+
+def snapshot(rows, scope, control, *, cutoff=None):
     ids = []
     for iid, row in rows.items():
         labels = {l["name"] for l in row.get("labels") or []}
@@ -113,8 +131,19 @@ def snapshot(rows, scope, control):
             continue
         if ((owner == scope and labels & PR_TYPE_LABELS)
                 or (not owner and "mtw:type:qa-session" in labels)):
-            ids.append(iid)
+            if cutoff is None or before_cutoff(row, cutoff):
+                ids.append(iid)
     return sorted(ids)
+
+
+def arm(rows, scope, control, now, timezone_name, prior):
+    """Both automatic and explicit drains respect an already elapsed deadline."""
+    cutoff = expired_cutoff(prior, now) if prior and prior["state"] == "armed" else None
+    record = dict(version=1, state="armed", mode="drain", timezone=timezone_name,
+                  armed_at=format_utc(now), issue_ids=snapshot(rows, scope, control, cutoff=cutoff))
+    if cutoff:
+        record["intake_until"] = prior["pause_at"]
+    return record
 
 
 def reason(row, excluded, now):
@@ -125,15 +154,8 @@ def reason(row, excluded, now):
         return "blocked"
     if labels.intersection(excluded):
         return "excluded"
-    meta = row.get("metadata") or {}
-    if "mtw_qa_retry" in meta and not row.get("assignee_id"):
-        try:
-            retry = json.loads(meta["mtw_qa_retry"])
-        except (TypeError, ValueError):
-            return None  # Dispatch handles malformed retries.
-        if (valid_retry(retry) and retry["ticket"] == meta.get("mtw_consumed")
-                and retry["retry_at"] > now.timestamp()):
-            return retry["reason"]
+    # QA enforces retry_at at admission. A future retry still needs its
+    # scheduler. Both lanes must see it until it runs or a real blocker is found.
     return None
 
 
@@ -150,7 +172,7 @@ def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=()
             remaining.append(key)
         elif not closed(row):
             why = reason(row, excluded, now)
-            lane = "qa" if any(l["name"] == "mtw:type:qa-session" for l in row.get("labels") or []) else "dev"
+            lane = "qa_handoff" if any(l["name"] == "mtw:type:qa-session" for l in row.get("labels") or []) else "dev"
             if (not why and lane in paused_lanes and not row.get("assignee_id")
                     and fields.get("mtw_ticket") == fields.get("mtw_consumed")):
                 why = "lane_paused"
@@ -165,3 +187,8 @@ def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=()
     pending = MERGE_SLOT_KEY in meta or intake_pending(meta)
     return dict(total=len(window["issue_ids"]), remaining=remaining, deferred=deferred,
                 missing=missing, pending=pending, ready=not (remaining or pending or missing))
+
+def marked_body(body, marker, scope, title):
+    body = body.rstrip().replace("\r\n", "\n")
+    digest = hashlib.sha256(f"{scope}\n{title}\n{body}\n{marker}".encode()).hexdigest()
+    return f"{body}\n\n{marker}\nMTW_INTAKE {scope} {digest}"

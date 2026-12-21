@@ -7,15 +7,19 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 
 from feishu_notify import _reason_hint
 import general_delivery as delivery
 import general_followup as followup
 import general_quality as quality
 import general_metrics
+from general_project import project_report
 from installation_lock import installation_lock
 from multica_api import QA_TITLE_PREFIX, check_scope, cli, load, parallel_reads
-from native_autopilots import GENERAL_RULES, general_rule_matches, rule_specs
+from native_autopilots import (GENERAL_RULES, execution_history, general_rule_matches, rule_specs, schedule_overdue,
+                               scheduled_status, validate_schedule)
 from native_contract import CONTROL_LABEL, matches_control, parse_candidate, scope_digest
 from setup_workflow import matches_scope
 
@@ -23,6 +27,7 @@ CST = timezone(timedelta(hours=8))
 FIELDS = ("id,identifier,project_id,workspace_id,title,description,status,status_category,labels,metadata,"
           "created_at,updated_at,last_activity_at,due_date,blocked_count")
 PAGE = 30
+GENERAL_FEISHU_CONFIG = "general-feishu-notify.json"
 
 
 def period(mode, now):
@@ -69,6 +74,32 @@ def project_issues(state, api):
             raise ValueError("工单分页不完整")
 
 
+def scheduled_run(api, rule, spec):
+    """Read the scheduled execution separately from the latest (possibly manual) Run."""
+    try:
+        rid = rule["id"]
+        detail = api("autopilot", "get", rid)
+        if any(detail["autopilot"].get(k) != rule.get(k) for k in
+               ("id", "workspace_id", "project_id", "assignee_id", "description", "status")):
+            raise ValueError("Rule changed during inspection")
+        validate_schedule(detail["triggers"], spec)
+        trigger, = detail["triggers"]
+        if trigger.get("autopilot_id") != rid or not trigger.get("id"):
+            raise ValueError("Schedule identity mismatch")
+        fired = trigger.get("last_fired_at")
+        result = dict(next_run_at=trigger.get("next_run_at"), last_fired_at=fired, status=None)
+        if fired:
+            page = api("autopilot", "runs", rid, "--limit", "20")
+            rows = page["runs"]
+            result["status"] = scheduled_status(trigger, rows)
+            # Manual runs can push the last schedule receipt past the first page.
+            if result["status"] == "unknown" and page.get("total", len(rows)) > len(rows):
+                result["status"] = scheduled_status(trigger, execution_history(api, rid))
+        return result
+    except (OSError, RuntimeError, KeyError, TypeError, AttributeError, ValueError, subprocess.SubprocessError):
+        return {"status": "unknown"}
+
+
 def snapshot(state, api):
     jobs = {
         "issues": lambda: project_issues(state, api),
@@ -81,6 +112,14 @@ def snapshot(state, api):
     control = data["control"]
     if not matches_control(control, state["control_issue"], state["project"], scope_digest(state)):
         raise ValueError("CONTROL 与当前套件不符")
+    rules = {r["id"]: r for r in data["rules"]["autopilots"]}
+    schedules = {}
+    for lane, spec in rule_specs(state).items():
+        rule = rules.get(state.get(spec["state_key"]))
+        if (rule and rule.get("status") == "active" and spec.get("cron")
+                and rule.get("workspace_id") == state["workspace"] and rule.get("project_id") == state["project"]):
+            schedules[lane] = lambda r=rule, s=spec: scheduled_run(api, r, s)
+    data["schedules"] = parallel_reads(schedules)
     return data
 
 
@@ -103,6 +142,7 @@ def health(state, data, now):
             faults.append(f"{a['name']} 节点或 Runtime 异常")
     rules = {r["id"]: r for r in data["rules"]["autopilots"]}
     summary = {}
+    awaiting = []
     for lane, spec in rule_specs(state).items():
         rid = state.get(spec["state_key"])
         if not rid and lane == "test" and "test" not in admins:
@@ -114,28 +154,44 @@ def health(state, data, now):
                 or not admins.get(role) or r["assignee_id"] != admins[role] or r["description"] != spec["prompt"]):
             faults.append(spec["title"] + " 缺失或身份不符")
             continue
-        status = r.get("last_run_status")
-        last = r.get("last_run_at")
+        schedule = data.get("schedules", {}).get(lane)
+        status = schedule.get("status") if schedule else r.get("last_run_status")
+        last = schedule.get("last_fired_at") if schedule else r.get("last_run_at")
         summary[lane] = [r["status"], status, last]
         if r["status"] == "paused":
             continue
-        limit = {"dev": 15, "general_quality": 1500, "general_daily": 1500, "general_weekly": 10140}.get(lane, 90)
+        if "filters" not in spec:
+            try:
+                if schedule_overdue(schedule if schedule is not None else r, now):
+                    faults.append(spec["title"] + " 定时触发已逾期")
+                    continue
+            except ValueError:
+                if schedule is not None or r.get("next_run_at"):
+                    faults.append(spec["title"] + " 无法核实定时触发时间")
+                    continue
+            if schedule is not None:
+                if status == "unknown":
+                    faults.append(spec["title"] + " 最近定时运行结果未核实")
+                    continue
+                if not last:
+                    awaiting.append(spec["title"])
+                    continue
+        limit = {"dev": 15, "qa_handoff": 15, "general_quality": 1500, "general_daily": 1500,
+                 "general_weekly": 10140}.get(lane, 90)
         if status in ("failed", "timed_out", "canceled", "cancelled"):
             faults.append(spec["title"] + " 最近运行异常")
         elif "filters" in spec:
             continue
         elif last and now - stamp(last) > timedelta(minutes=limit):
             faults.append(spec["title"] + " 长时间未运行")
-        elif not last and r.get("next_run_at") and stamp(r["next_run_at"]) < now:
-            faults.append(spec["title"] + " 未按期启动")
-    return dict(nodes=nodes, rules=summary, faults=sorted(faults))
+    return dict(nodes=nodes, rules=summary, faults=sorted(faults), awaiting_schedule=awaiting)
 
 
 def recent_blocks(control):
     # Only use structured reasons from the latest Dispatch snapshots. Never
     # publish raw error messages or arbitrary ticket payloads.
     reasons = {}
-    for lane in ("", "qa_", "ci_"):
+    for lane in ("", "qa_", "qa_handoff_", "ci_"):
         raw = control.get(f"mtw_native_{lane}health")
         if not raw:
             continue
@@ -160,9 +216,13 @@ def report(state, data, mode, now, issue=None, offset=0):
     features = set()
     control = data["control"].get("metadata") or {}
     blocks = recent_blocks(control)
-    qa = control.get("mtw_native_qa_health")
-    if isinstance(qa, str):
-        qa = json.loads(qa)
+    snapshots = []
+    for key in ("mtw_native_qa_health", "mtw_native_qa_handoff_health"):
+        raw = control.get(key)
+        entry = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(entry, dict):
+            snapshots.append(entry)
+    qa = max(snapshots, key=lambda s: str(s.get("utc") or ""), default=None)
     for row in data["issues"]:
         labels = {label["name"] for label in row.get("labels") or []}
         if row["id"] == state["control_issue"] or CONTROL_LABEL in labels:
@@ -237,6 +297,8 @@ def report(state, data, mode, now, issue=None, offset=0):
         lines.append("当前业务单状态 " + ("、".join(f"{k} {v}" for k, v in sorted(statuses.items())) or "无"))
     lines.append(f"当前巡检 {len(checks['nodes'])} 个节点、{len(checks['rules'])} 条规则，异常 {len(checks['faults'])} 项")
     lines.extend(checks["faults"][:8])
+    if checks["awaiting_schedule"]:
+        lines.append("已排期，尚无定时执行记录：" + "、".join(checks["awaiting_schedule"]))
     for reason, keys in risks.items():
         keys.sort()
         lines.append(" ".join([reason, str(len(keys)), *keys[:8]]))
@@ -274,7 +336,7 @@ def _scheduled_task(state, agent, run, api):
             and task.get("id") == run["task_id"])
 
 
-def authorize(state, mode, api):
+def authorize(state, mode, api, *, allow_manual=False):
     lane = "general_" + mode
     spec = rule_specs(state).get(lane)
     if lane not in GENERAL_RULES or not spec:
@@ -284,12 +346,15 @@ def authorize(state, mode, api):
     detail = api("autopilot", "get", rid)
     rule = detail["autopilot"]
     if source == "webhook":
-        from native_autopilots import validate_schedule
         validate_schedule(detail.get("triggers"), spec)
     runs = api("autopilot", "runs", rid, "--limit", "5")["runs"]
     live = [r for r in runs if r.get("status") == "running"]
+    sources = {source}
+    if allow_manual and state.get("general_notify"):
+        sources.add("manual")
     if (not general_rule_matches(state, lane, rule) or rule["status"] != "active" or len(live) != 1
-            or live[0].get("autopilot_id") != rid or live[0].get("source") != source
+            or live[0].get("autopilot_id") != rid or live[0].get("source") not in sources
+            or (live[0]["source"] == "manual" and not live[0].get("id"))
             or not live[0].get("task_id")):
         raise ValueError("未核实 Generalbot 自动化运行身份")
     task_id = os.getenv("MULTICA_TASK_ID")
@@ -298,15 +363,61 @@ def authorize(state, mode, api):
             raise ValueError("Generalbot 任务 ID 不匹配")
     elif not _scheduled_task(state, rule["assignee_id"], live[0], api):
         raise ValueError("Generalbot 任务目录或在途记录未核实")
+    return live[0]
+
+
+def general_feishu_config(home):
+    """Require a dedicated app and group. Never inherit Issuebot's environment or webhook."""
+    from feishu_notify import load_config, resolve_app_credentials
+    config = load_config(home / GENERAL_FEISHU_CONFIG)
+    if not config or not config["enabled"]:
+        return None
+    app = config["app"]
+    if (config["mode"] != "app" or app["receive_id_type"] != "chat_id"
+            or app["base_url"] not in ("https://open.feishu.cn", "https://open.larksuite.com")
+            or not all(app[k] for k in ("app_id", "app_secret", "chat_id"))):
+        return None
+    if app["app_secret"].startswith("dpapi:"):
+        # Pass only the protected blob over stdin, never a credential on the command line.
+        command = ("Add-Type -AssemblyName System.Security; "
+                   "$blob=[Convert]::FromBase64String([Console]::In.ReadToEnd()); "
+                   "$bytes=[Security.Cryptography.ProtectedData]::Unprotect($blob,$null,'CurrentUser'); "
+                   "[Console]::Write([Text.Encoding]::UTF8.GetString($bytes))")
+        secret = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                input=app["app_secret"][6:], text=True, capture_output=True, timeout=15, check=True)
+        app["app_secret"] = secret.stdout.strip()
+        if not app["app_secret"]:
+            return None
+    credentials = resolve_app_credentials(config)
+    if not credentials or not credentials["chat_id"]:
+        return None
+    config["app"] = credentials
+    return config
+
+
+def verify_general_sender(sender, state):
+    app = sender.config["app"]
+    token = sender._get_tenant_access_token(app)
+    _, info = sender._http_get(app["base_url"] + "/open-apis/bot/v3/info",
+                               headers={"Authorization": f"Bearer {token}"})
+    name = (info.get("bot") or {}).get("app_name", "")
+    expected = next(n["agent_name"] for n in state["agents"] if n["role"] == "Generalbot")
+    # Feishu truncates long application names to 32 characters.
+    if info.get("code") != 0 or not name or not (name == expected[:32] or name.startswith(expected + " - ")):
+        raise ValueError("飞书应用与本套 Generalbot 身份不符，已停止推送")
 
 
 def notify(home, state, result, api, now):
-    from feishu_notify import FeishuNotifier, FEISHU_CONFIG_FILENAME, load_config
+    from feishu_notify import FeishuNotifier, load_state
     lane = "general_" + result["mode"]
     if not state.get("general_notify"):
         raise ValueError("未开启该推送")
-    authorize(state, result["mode"], api)
-    if result["mode"] == "patrol":
+    live = authorize(state, result["mode"], api, allow_manual=True)
+    manual = live["source"] == "manual"
+    if manual:
+        key = f"manual:{live['id']}"
+        ttl = 8 * 86400
+    elif result["mode"] == "patrol":
         diag = result.get("diagnostics", {})
         stages = sorted((e["id"], e["stage"]) for e in diag.get("interventions", {}).values())
         ended = sorted(e["id"] for e in diag.get("transitions", []) if e["stage"] in ("done", "closed"))
@@ -324,14 +435,23 @@ def notify(home, state, result, api, now):
         key = period(result["mode"], now)[0].date().isoformat()
         ttl = 8 * 86400
     with installation_lock(home / "general-notify"):
-        config = load_config(home / FEISHU_CONFIG_FILENAME)
+        config = general_feishu_config(home)
         if not config:
             return "unconfigured"
-        config.update(default_mentions=[], dedupe_seconds=ttl)
-        sender = FeishuNotifier(config, state_path=home / "general-notify-state.json", cli_fn=api)
+        config.update(default_mentions=[], fallback_mention_all=False, routes={}, dedupe_seconds=ttl)
+        path = followup.history_file(home).with_name("general-notify-state.json")
+        path.parent.mkdir(exist_ok=True)
+        if not path.exists() and (home / path.name).exists():
+            from resources import save
+            save(path, load_state(home / path.name))
+        sender = FeishuNotifier(config, state_path=path, cli_fn=api)
+        verify_general_sender(sender, state)
+        destination = hashlib.sha256(f"{config['app']['app_id']}:{config['app']['chat_id']}".encode()).hexdigest()[:16]
         return sender.notify(event_type=lane, repository=state["repository"], branch=state["branch"],
-                             reason="项目汇总", action_hint="请在 Multica 核对原单和运行记录",
-                             details=result["summary"], dedupe_key=f"{scope_digest(state)}:{lane}:{key}")["status"]
+                             agent_name="Generalbot", reason="手动运行" if manual else "项目汇总",
+                             action_hint="请在 Multica 核对原单和运行记录",
+                             details=result.get("card", result["summary"]),
+                             dedupe_key=f"{scope_digest(state)}:{lane}:{destination}:{key}")["status"]
 
 
 def quality_section(state, data, result, now, offset):
@@ -420,13 +540,24 @@ def commit_section(state, data, result, history, now, offset):
             result["summary"].append(change["sha"][:10] + " " + change["related"][0]["action"])
 
 
-def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push=False):
+def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push=False, suggestions=None):
+    if mode in ("daily", "weekly"):
+        # These reports never advance intervention, commit or deployment cursors.
+        if record:
+            authorize(state, mode, api, allow_manual=push)
+        result = project_report(state, api, project_issues(state, api), *period(mode, now), mode, now,
+                                issue, offset, PAGE, suggestions)
+        if push:
+            result["notification"] = notify(home, state, result, api, now)
+        if record:
+            result["recorded"] = False
+        return result
     data = snapshot(state, api)
     history = followup.read_history(home, state)
     result = report(state, data, mode, now, issue, offset)
     if mode in ("quality", "commits", "release"):
         result["summary"] = []
-    if mode in ("overview", "patrol", "daily", "weekly"):
+    if mode in ("overview", "patrol"):
         data["runs"], data["unchecked"] = followup.collect_runs(state, data, history, api, now, issue)
         diag = followup.diagnose(state, data, history, now)
         history["interventions"] = diag["interventions"]
@@ -441,13 +572,11 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
             result["summary"].append("人工交接 " + "、".join(f"{stages[k]} {v}" for k, v in sorted(ongoing.items())))
         for event in diag["transitions"][:6]:
             result["summary"].append(f"{event['id']} · {stages[event['stage']]}")
-    if mode in ("efficiency", "daily", "weekly"):
+    if mode == "efficiency":
         start, end = period(mode, now)
         stats = general_metrics.metrics(home, state, data, api, start, end, now)
         result["efficiency"] = stats
-        lines = result["summary"]
-        if mode == "efficiency":
-            lines = result["summary"] = [f"最近 7 天 {start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}"]
+        lines = result["summary"] = [f"最近 7 天 {start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}"]
         for row in stats["workers"]:
             if row.get("unavailable"):
                 lines.append(f"{row['name']} 数据不可用")
@@ -459,22 +588,18 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
             lines.append(f"{row['role']} · {row['model']} 终态 {row['runs']}，失败 {row['failures']}，额度中断 {row['quota_interruptions']}")
         lines.extend(f"{s['node']} · {s['advice']}" for s in stats["suggestions"][:5])
         lines.extend(f"{s['role']} · {s['advice']}" for s in stats["comparisons"])
-    if mode in ("quality", "daily", "weekly"):
+    if mode == "quality":
         quality_section(state, data, result, now, offset)
-    if mode in ("release", "daily", "weekly") or (issue and mode == "overview"):
+    if mode == "release" or (issue and mode == "overview"):
         delivery_section(home, state, data, result, history, now, issue, offset)
     if mode == "commits":
         commit_section(state, data, result, history, now, offset)
-    if mode in ("daily", "weekly") and history.get("recent_changes"):
-        prior = history["recent_changes"]
-        start, end = period(mode, now)
-        if start <= quality.time_of(prior["observed"]) < end:
-            result["previous_changes"] = prior
-            result["summary"].append(f"最近一次提交监听发现 {prior['total']} 个外部候选，详见提交记录")
     if push:
         result["notification"] = notify(home, state, result, api, now)
     if record and result.get("notification") in (None, "quiet", "sent", "skipped_dedupe"):
-        authorize(state, mode, api)
+        if authorize(state, mode, api, allow_manual=push)["source"] == "manual":
+            result["recorded"] = False
+            return result
         try:
             followup.store_history(home, state, history)
             result["recorded"] = True
@@ -492,8 +617,15 @@ def main():
     parser.add_argument("--issue")
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--notify", action="store_true")
+    parser.add_argument("--brief", action="store_true", help="只读提取日报或周报的已完成功能素材")
+    parser.add_argument("--product-stdin", action="store_true", help="从标准输入读取带佐证的产品总结 JSON")
     parser.add_argument("--record", action="store_true", help="仅当前托管 Run 可更新本地跟踪记录")
     args = parser.parse_args()
+    if args.brief or args.product_stdin:
+        if args.mode not in ("daily", "weekly") or args.issue or args.offset:
+            parser.error("仅完整日报和周报支持产品总结")
+        if args.brief and (args.record or args.notify or args.product_stdin):
+            parser.error("提取素材不能写入记录或推送")
     state = load(args.state_dir / "native.json")
     if (args.scope and args.scope != scope_digest(state)) or args.offset < 0:
         parser.error("套件范围或分页无效")
@@ -504,9 +636,20 @@ def main():
     if (args.record or args.notify) and (args.issue or args.offset):
         parser.error("自动化只接受完整报告")
     if args.record or args.notify:
-        authorize(state, args.mode, cli)
+        authorize(state, args.mode, cli, allow_manual=args.notify)
+    suggestions = None
+    if args.product_stdin:
+        try:
+            suggestions = json.loads(sys.stdin.buffer.read(16384).decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            pass  # The report can still ship with its evidence-based fallback.
     result = run(args.state_dir, state, cli, args.mode, now, args.issue, args.offset,
-                 record=args.record, push=args.notify)
+                 record=args.record, push=args.notify, suggestions=suggestions)
+    if args.brief:
+        result = dict(period=result["card"]["heading"], completed=result["evidence"])
+    elif args.product_stdin:
+        result = dict(summary=result["summary"], notification=result.get("notification"),
+                      product=result["card"]["product"])
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

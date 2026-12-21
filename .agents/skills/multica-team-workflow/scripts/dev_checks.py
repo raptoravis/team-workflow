@@ -10,6 +10,7 @@ import time
 
 from check_runtime import CheckCache, FRONTEND, supported
 from checks import load_checks_spec, select_commands_for_paths
+from issue_workspace import workspace_names
 from native_contract import active_claim_run, scope_digest
 from native_contract import parse_candidate, valid_sha
 from native_verify import parse_json_str
@@ -102,7 +103,8 @@ def authorize(cli, args):
             or meta.get("mtw_ticket") != args.ticket or meta.get("mtw_consumed") == args.ticket
             or not isinstance(record, dict) or record.get("state") != "ready"
             or record.get("issue") != args.issue or record.get("scope") != args.scope
-            or Path.cwd().name != args.issue or Path(record["path"]) != Path.cwd()
+            or Path(record["path"]) != Path.cwd()
+            or Path.cwd().name != workspace_names(issue, record)["directory"]
             or git("branch", "--show-current").strip() != record["branch"]
             or Path(git("rev-parse", "--git-common-dir").strip()).resolve() != Path(record["common_dir"])):
         raise ValueError("Dev ticket, active run or registered worktree mismatch")

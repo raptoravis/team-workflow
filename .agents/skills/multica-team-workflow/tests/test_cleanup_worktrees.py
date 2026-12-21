@@ -1,0 +1,302 @@
+import argparse
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import cleanup_worktrees as sweep
+from repo_fixture import clone_fixture
+from setup_workflow import git, install
+
+
+class WorktreeCleanup(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.repo = root / "my repo"
+        clone_fixture(self.repo)
+        # Every remote mutation stays inside this test's private bare repository.
+        self.origin = root / "origin.git"
+        git(root, "clone", "--bare", "--no-local", "--depth", "1", str(self.repo), str(self.origin))
+        git(self.repo, "remote", "set-url", "origin", str(self.origin))
+        self.home = root / ".multica" / "cache" / "demo"
+        self.home.mkdir(parents=True)
+        config = install(argparse.Namespace(
+            repo_dir=self.repo, state_dir=self.home, workspace="ws", project="project",
+            branch=git(self.repo, "branch", "--show-current"), member="me", tech_lead="lead",
+            dev_engines="codex", qa_engines="", review_engines="", verify_engines=""), preview=True)
+        self.repository = config["repository"]
+        node, = config["agents"]
+        node.update(agent_id="dev")
+        config.update(owner="me", bindings={node["agent_name"]: "runtime"})
+        self.manifest = self.home / "local-node-me.json"
+        self.manifest.write_text(json.dumps(config), encoding="utf8")
+        self.policy = node["issue_workspace_policy"]
+        self.root = Path(self.policy["root"])
+        self.root.mkdir()
+        self.items = {}
+        self.active = []
+        self.fresh = {}
+        self.path = self.create(79)
+        self.item = next(iter(self.items.values()))
+        for name, fn in (("check_scope", lambda config: "ws"), ("cli", self.cli)):
+            mock = patch.object(sweep.api, name, fn)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def create(self, num, legacy=False):
+        iid = f"11111111-1111-4111-8111-{num:012d}"
+        name = iid if legacy else f"bmtx-{num}-登录"
+        branch = "mtw/issue-" + iid if legacy else "mtw/" + name
+        path = self.root / name
+        git(self.repo, "worktree", "add", "-b", branch, str(path), "HEAD")
+        remote = branch.replace("mtw/", "fix/")
+        git(self.origin, "update-ref", "refs/heads/" + remote, "HEAD")
+        record = dict(version=1, scope=self.policy["scope"], issue=iid, path=str(path),
+                      common_dir=self.policy["common_dir"], daemon_id="machine", dev_runtime_id="runtime",
+                      branch=branch, base_sha=git(path, "rev-parse", "HEAD"), state="ready")
+        self.items[iid] = dict(id=iid, identifier=f"BMTX-{num}", project_id="project", workspace_id="ws",
+                               status="done", metadata=dict(mtw_issue_workspace=json.dumps(record),
+                               mtw_native_scope=record["scope"], mtw_ticket="t", mtw_consumed="t", mtw_remote=remote))
+        return path
+
+    def cli(self, *args):
+        if args == ("user", "profile", "get"):
+            return dict(id="me")
+        if args == ("runtime", "list"):
+            return [dict(id="runtime", owner_id="me", workspace_id="ws", daemon_id="machine")]
+        if args[:2] == ("issue", "list"):
+            self.assertIn("--include-closed", args)
+            return dict(issues=list(self.items.values()), has_more=False)
+        if args[:2] == ("issue", "get"):
+            return dict(self.items[args[2]], **self.fresh)
+        if args[:2] == ("issue", "runs") and args[3] == "--active":
+            return self.active
+        self.fail(args)
+
+    def run_cli(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            sweep.main(["--state-dir", str(self.home), *args])
+        return json.loads(out.getvalue())
+
+    def test_preview_selective_apply_detached_legacy_and_repeat(self):
+        old = self.create(80, legacy=True)
+        git(old, "switch", "--detach", "HEAD")
+        unknown = self.root / "private"
+        unknown.mkdir()
+        preview = self.run_cli()
+        self.assertEqual(len(preview["eligible"]), 2)
+        self.assertEqual(len(preview["kept"]), 1)
+        self.assertTrue(self.path.exists() and old.exists())
+        self.assertEqual(git(self.origin, "rev-parse", "fix/bmtx-79-登录"), git(self.repo, "rev-parse", "HEAD"))
+        result = self.run_cli("--issue", "bmtx-79", "--apply")
+        self.assertEqual([row["issue"] for row in result["removed"]], ["BMTX-79"])
+        self.assertFalse(self.path.exists())
+        self.assertTrue(old.exists())
+        self.assertEqual(result["removed"][0]["completed"], ["remote", "worktree", "local"])
+        self.assertFalse(git(self.repo, "branch", "--list", "mtw/bmtx-79-登录"))
+        self.assertFalse(git(self.origin, "branch", "--list", "fix/bmtx-79-登录"))
+        self.assertTrue(git(self.origin, "branch", "--list", "fix/issue-*"))
+        self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
+        self.assertFalse(old.exists())
+        self.assertFalse(git(self.origin, "branch", "--list", "fix/issue-*"))
+        self.assertFalse(git(self.repo, "branch", "--list", "mtw/issue-*"))
+        self.assertEqual(self.run_cli("--apply")["removed"], [])
+        self.assertTrue(unknown.exists() and self.manifest.exists() and self.repo.exists())
+
+    def test_blocks_live_changed_or_foreign_issues(self):
+        def kept():
+            self.assertEqual(len(self.run_cli("--apply")["kept"]), 1)
+            self.assertTrue(self.path.exists())
+        self.fresh = dict(status="in_progress")
+        kept()
+        self.fresh = {}
+        self.active = [dict(id="running")]
+        kept()
+        self.active = []
+        meta = self.item["metadata"]
+        for change in (dict(mtw_native_handoff="pending"), dict(mtw_consumed="old"), dict(mtw_native_scope="other")):
+            with patch.dict(meta, change):
+                kept()
+        record = json.loads(meta["mtw_issue_workspace"])
+        for change in (dict(state="prepared"), dict(branch="mtw/wrong"), dict(daemon_id="other"),
+                       dict(dev_runtime_id="foreign"), dict(common_dir="elsewhere")):
+            with patch.dict(meta, mtw_issue_workspace=json.dumps(dict(record, **change))):
+                kept()
+
+    def test_missing_branches_are_already_clean(self):
+        git(self.path, "switch", "--detach", "HEAD")
+        git(self.repo, "branch", "-d", "mtw/bmtx-79-登录")
+        git(self.origin, "branch", "-d", "fix/bmtx-79-登录")
+        result = self.run_cli("--apply")
+        self.assertEqual(result["removed"][0]["completed"], ["worktree"])
+        self.assertFalse(self.path.exists())
+
+    def test_unmerged_detached_branch_or_mismatched_delivery_blocks_group(self):
+        def preserved():
+            self.assertEqual(len(self.run_cli("--apply")["kept"]), 1)
+            self.assertTrue(self.path.exists())
+            self.assertTrue(git(self.repo, "branch", "--list", "mtw/bmtx-79-登录"))
+            self.assertTrue(git(self.origin, "branch", "--list", "fix/bmtx-79-登录"))
+        with patch.dict(self.item["metadata"], mtw_remote="fix/other"):
+            preserved()
+        git(self.path, "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+            "commit", "--allow-empty", "-m", "unmerged")
+        git(self.path, "switch", "--detach", "HEAD~1")
+        preserved()
+        git(self.repo, "branch", "-f", "mtw/bmtx-79-登录", "HEAD")
+        self.change_remote()
+        preserved()
+
+    def change_remote(self):
+        new = git(self.origin, "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+                  "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "new remote work")
+        git(self.origin, "update-ref", "refs/heads/fix/bmtx-79-登录", new)
+        return new
+
+    def test_remote_changes_during_push_preserve_checkout_and_new_commit(self):
+        updated = []
+        def race(repo, *args, **kwargs):
+            if "push" in args:
+                updated.append(self.change_remote())
+            return git(repo, *args, **kwargs)
+        with patch.object(sweep, "git", race):
+            result = sweep.cleanup(self.home, apply=True)
+        self.assertEqual(result["failed"][0]["completed"], [])
+        self.assertEqual(updated, [git(self.origin, "rev-parse", "fix/bmtx-79-登录")])
+        self.assertTrue(self.path.exists())
+        self.assertTrue(git(self.repo, "branch", "--list", "mtw/bmtx-79-登录"))
+
+    def test_protect_default_branch_and_other_checkout(self):
+        git(self.origin, "symbolic-ref", "HEAD", "refs/heads/fix/bmtx-79-登录")
+        self.assertIn("默认分支", self.run_cli("--apply")["kept"][0]["reason"])
+        git(self.path, "switch", "--detach", "HEAD")
+        git(self.repo, "worktree", "add", str(self.repo.parent / "other"), "mtw/bmtx-79-登录")
+        self.assertIn("另一工作树", self.run_cli("--apply")["kept"][0]["reason"])
+        self.assertTrue(self.path.exists())
+
+    def test_preserve_locked_dirty_and_unmerged(self):
+        def kept():
+            self.assertEqual(len(self.run_cli("--include-caches", "--apply")["kept"]), 1)
+            self.assertTrue(self.path.exists())
+        git(self.repo, "worktree", "lock", str(self.path))
+        kept()
+        git(self.repo, "worktree", "unlock", str(self.path))
+        git(self.path, "update-index", "--assume-unchanged", "README.md")
+        kept()
+        git(self.path, "update-index", "--no-assume-unchanged", "README.md")
+        draft = self.path / "draft"
+        draft.write_text("private")
+        kept()
+        git(self.path, "add", "draft")
+        kept()
+        git(self.path, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-m", "unmerged")
+        kept()
+        git(self.path, "switch", "--detach", "HEAD")
+        kept()
+
+    def test_cache_opt_in_does_not_include_ignored_secrets(self):
+        exclude = Path(self.policy["common_dir"]) / "info" / "exclude"
+        with exclude.open("a", encoding="utf8") as stream:
+            stream.write("\n.env\nnode_modules/\n")
+        cache = self.path / "node_modules"
+        cache.mkdir()
+        (cache / "package").write_text("generated")
+        self.assertEqual(len(self.run_cli("--apply")["kept"]), 1)
+        secret = self.path / ".env"
+        secret.write_text("local")
+        self.assertEqual(len(self.run_cli("--apply", "--include-caches")["kept"]), 1)
+        self.assertTrue(secret.exists())
+        secret.unlink()
+        self.assertEqual(len(self.run_cli("--apply", "--include-caches")["removed"]), 1)
+
+    def test_doki_ignored_outputs_and_only_test_data(self):
+        exclude = Path(self.policy["common_dir"]) / "info" / "exclude"
+        with exclude.open("a", encoding="utf8") as stream:
+            stream.write("\nbackend/data/\nbackend/.venv/\nfrontend/.next/\nfrontend/node_modules/\n"
+                         "frontend/tsconfig.tsbuildinfo\nfrontend/next-env.d.ts\n.yunxing/validation/\n")
+        for name in ("backend/data/pytest-import.db", "backend/data/pytest-import.db-wal",
+                     "backend/data/bmtx79-e2e-6.db-shm", "backend/.venv/pyvenv.cfg", "frontend/.next/build",
+                     "frontend/node_modules/pkg", "frontend/tsconfig.tsbuildinfo", "frontend/next-env.d.ts",
+                     "backend/.pytest_cache/.gitignore", "backend/.pytest_cache/v/cache/nodeids"):
+            file = self.path / name
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_text("*" if name.endswith(".gitignore") else "generated")
+        self.assertTrue(self.run_cli()["kept"])
+        with patch.object(sweep, "DOKI_REPO", self.repository):
+            for name in ("backend/data/app.db", "backend/data/bmtx80-e2e-6.db", ".yunxing/validation/notes"):
+                other = self.path / name
+                other.parent.mkdir(exist_ok=True, parents=True)
+                other.write_text("keep")
+                self.assertTrue(self.run_cli("--apply", "--include-caches")["kept"])
+                self.assertTrue(other.exists())
+                other.unlink()
+            (self.path / ".yunxing/validation").rmdir()
+            preview = self.run_cli()
+            self.assertFalse(preview["kept"])
+            self.assertIn("backend/data/", preview["eligible"][0]["outputs"])
+            self.assertTrue(file.exists())
+            self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
+
+    def test_doki_generated_worktree_edits_only_and_preview_is_read_only(self):
+        name = "frontend/src/i18n/gameplay-slice.generated.json"
+        file = self.path / name
+        file.parent.mkdir(parents=True)
+        file.write_text("original")
+        git(self.path, "add", name)
+        git(self.path, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-m", "fixture")
+        target = git(self.repo, "branch", "--show-current")
+        git(self.origin, "fetch", str(self.path), "HEAD:refs/heads/" + target)
+        file.write_text("regenerated")
+        self.assertTrue(self.run_cli()["kept"])
+        with patch.object(sweep, "DOKI_REPO", self.repository):
+            self.assertEqual(self.run_cli()["eligible"][0]["generated"], [name])
+            self.assertEqual(file.read_text(), "regenerated")
+            git(self.path, "add", name)
+            self.assertTrue(self.run_cli("--apply")["kept"])
+            git(self.path, "restore", "--staged", "--", name)
+            unknown = self.path / "other.generated.json"
+            unknown.write_text("draft")
+            self.assertTrue(self.run_cli("--apply")["kept"])
+            unknown.unlink()
+            result = self.run_cli("--apply")
+            self.assertIn("generated", result["removed"][0]["completed"])
+            self.assertFalse(self.path.exists())
+
+    def test_foreign_checkout_and_duplicate_registration_are_preserved(self):
+        git(self.path, "switch", "-c", "personal")
+        self.assertEqual(len(self.run_cli("--apply")["kept"]), 1)
+        git(self.path, "switch", "mtw/bmtx-79-登录")
+        self.items["another"] = dict(self.item, id="another", identifier="BMTX-80", status="in_progress")
+        self.assertEqual(len(self.run_cli("--issue", "BMTX-79", "--apply")["kept"]), 1)
+        self.assertTrue(self.path.exists())
+
+    def test_doki_tracked_gitkeep_with_file_glob_test_databases(self):
+        keep = self.path / "backend/data/.gitkeep"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("")
+        git(self.path, "add", "backend/data/.gitkeep")
+        git(self.path, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-m", "gitkeep")
+        target = git(self.repo, "branch", "--show-current")
+        git(self.origin, "fetch", str(self.path), "HEAD:refs/heads/" + target)
+        git(self.origin, "fetch", str(self.path), "HEAD:refs/heads/fix/bmtx-79-登录")
+        exclude = Path(self.policy["common_dir"]) / "info" / "exclude"
+        with exclude.open("a", encoding="utf8") as stream:
+            stream.write("\nbackend/data/*.db*\n")
+        (self.path / "backend/data/pytest-import.db").write_text("temp")
+        (self.path / "backend/data/bmtx79-e2e-1.db-wal").write_text("temp")
+        with patch.object(sweep, "DOKI_REPO", self.repository):
+            other = self.path / "backend/data/app.db"
+            other.write_text("keep")
+            self.assertEqual(len(self.run_cli("--apply")["kept"]), 1)
+            other.unlink()
+            preview = self.run_cli()
+            self.assertIn("backend/data/", preview["eligible"][0]["outputs"])
+            self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
+            self.assertFalse(self.path.exists())

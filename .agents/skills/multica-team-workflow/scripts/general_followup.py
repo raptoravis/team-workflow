@@ -7,6 +7,7 @@ from pathlib import Path
 from general_quality import closed, labels, time_of
 from multica_api import load, parallel_reads
 from native_contract import CONTROL_LABEL, scope_digest
+from queue_drain import intake_closed
 from resources import save
 
 ACTIVE = {"queued", "dispatched", "running", "waiting_local_directory"}
@@ -91,7 +92,7 @@ def diagnose(state, data, history, now):
     def warn(key, code):
         alerts.append(dict(target=key, code=code, action=ALERTS[code]))
 
-    for lane, minutes in (("dev", 15), ("qa", 90)):
+    for lane, minutes in (("dev", 15), ("qa", 90), ("qa_handoff", 15)):
         rid = state.get("autopilot_id" if lane == "dev" else lane + "_autopilot_id")
         rule = next((r for r in data["rules"]["autopilots"] if r["id"] == rid), {})
         if rule.get("status") != "active":
@@ -104,7 +105,14 @@ def diagnose(state, data, history, now):
         if lane == "dev":
             ci_stamp = control.get("mtw_native_ci_heartbeat")
             if ci_stamp and now - time_of(ci_stamp) > timedelta(minutes=60):
-                warn("ci", "heartbeat_stale")
+                # Embedded CI deliberately stops accepting new work during drain.
+                # An invalid window cannot establish that exemption.
+                try:
+                    draining = intake_closed(control, now)
+                except (ValueError, TypeError, KeyError):
+                    draining = False
+                if not draining:
+                    warn("ci", "heartbeat_stale")
         if len(runs.get(rid) or []) >= 3 and all(r["status"] == "failed" for r in runs[rid][:3]):
             warn(lane, "repeated_failures")
         health = control.get(prefix + "health") or {}

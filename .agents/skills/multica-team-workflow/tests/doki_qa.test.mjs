@@ -1,6 +1,139 @@
 import test from 'node:test'
+import { createHash } from 'node:crypto'
+import { ensureReviewDraft, freeReviewGuard } from '../scripts/doki_qa.mjs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { Server } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
-import { acquireAccount, ensureStory, freeDialogue, freeReceipt, freeRequest, qaEmail, rtcHandshake, verifyDeployment } from '../scripts/doki_qa.mjs'
+import { acquireAccount, ensureStory, freeDialogue, freeReceipt, freeRequest, openGuestQA, qaEmail, rtcHandshake, saveSpaceGuard, verifyDeployment, verifyHeaderCreateLogin } from '../scripts/doki_qa.mjs'
+
+test('guest and header login helpers require a run before opening a browser', async () => {
+  for (const open of [openGuestQA, verifyHeaderCreateLogin]) {
+    await assert.rejects(open('.', 'not-a-run', 'a'.repeat(40)), /Invalid QA Run UUID/)
+  }
+})
+
+test('guest entry needs only the gate, starts blank and blocks sign-in writes', async t => {
+  const repo = mkdtempSync(join(tmpdir(), 'mtw-guest-'))
+  t.after(() => rmSync(repo, { recursive: true, force: true }))
+  const modules = join(repo, 'frontend', 'node_modules')
+  mkdirSync(modules, { recursive: true })
+  writeFileSync(join(modules, 'playwright.js'), 'module.exports = {}')
+  const stub = createRequire(join(repo, 'frontend', 'package.json'))('playwright')
+  const sha = 'b'.repeat(40)
+  const run = '01234567-1234-1234-1234-0123456789ab'
+  const { E2E_GATE_PASSWORD, E2E_AUTH_CODE } = process.env
+  t.after(() => {
+    for (const [key, value] of Object.entries({ E2E_GATE_PASSWORD, E2E_AUTH_CODE })) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  process.env.E2E_GATE_PASSWORD = 'test-gate'
+  delete process.env.E2E_AUTH_CODE
+  let guard, closed = 0
+  const context = {
+    addCookies(cookies) {
+      assert.deepEqual(cookies.map(c => [c.domain, c.name, c.value]), [['dev.aimeng.ai', 'dokiworlds_pass', 'test-gate']])
+    },
+    request: { async fetch(url) {
+      assert.equal(url, 'https://dev.aimeng.ai/api/deploy-info')
+      return { ok: () => true, json: async () => ({ branch: 'dev', commit: sha }) }
+    } },
+    newPage: () => ({}),
+    route(pattern, handler) {
+      assert.equal(pattern, '**/api/auth/**')
+      guard = handler
+    },
+  }
+  stub.chromium = { launch: async () => ({
+    newContext(options) {
+      assert.equal(options.storageState, undefined)
+      assert.equal(options.baseURL, 'https://dev.aimeng.ai')
+      return context
+    },
+    close() { closed++ },
+  }) }
+  const qa = await openGuestQA(repo, run, sha)
+  await qa.browser.close()
+  const route = method => guard({ request: () => ({ method: () => method }), continue: () => 'ok', abort: why => why })
+  assert.equal(route('GET'), 'ok')
+  assert.equal(route('POST'), 'blockedbyclient')
+  await assert.rejects(openGuestQA(repo, run, 'c'.repeat(40)), /deployment does not match/)
+  assert.equal(closed, 2)
+})
+
+function saves() {
+  return {
+    quota: { used: 2, limit: 2 },
+    capacity: { free: 2, purchased: 0, bundle: 0, membership: 0 },
+    unresolvedSaveCount: 0,
+    slots: [{ packId: 'new', slot: 1, status: 'ready', savedAt: '2026-12-21T01:00:00Z', deletionVersion: 'a'.repeat(64) }],
+    otherLanguageSaves: [{ packId: 'old', slot: 2, savedAt: '2026-12-21T08:00:00+08:00', deletionVersion: 'b'.repeat(64) }],
+  }
+}
+
+test('full free QA account removes only the oldest save across languages, then rechecks space', async () => {
+  const data = saves()
+  let checks = 0, writes = 0
+  const ensure = saveSpaceGuard(() => checks++, (path, options) => {
+    if (!options) {
+      assert.equal(path, '/api/game/slots?allWorlds=true&includeOtherLanguageSaves=true')
+      return structuredClone(data)
+    }
+    assert.equal(checks, 2)
+    assert.equal(path, '/api/game/save?packId=old&saveSlot=2')
+    assert.deepEqual(options, {method: 'DELETE', data: {confirm: true, deletionVersion: 'b'.repeat(64)}})
+    writes++
+    data.quota.used--
+    data.otherLanguageSaves = []
+    return { deleted: true, packId: 'old', slot: 2, quota: data.quota }
+  })
+  const result = await ensure()
+  assert.equal(result.deleted, true)
+  assert.equal(result.quota.used, 1)
+  assert.equal((await ensure()).deleted, false)
+  assert.equal(writes, 1)
+})
+
+test('no deletion on identity failure, partial, mixed, ambiguous or changed inventory', async () => {
+  for (const change of [
+    d => { d.capacity.purchased = 1 }, d => { d.unresolvedSaveCount++ },
+    d => { d.otherLanguageSaves = [] }, d => { d.slots[0].savedAt = null },
+    d => { d.slots[0].savedAt = '2026-12-21T00:00:00Z' },
+    d => { d.slots[0].savedAt = '2026-12-20T00:00:00Z' },
+    d => { d.otherLanguageSaves[0].deletionVersion = 'c'.repeat(64) },
+    d => { d.quota.used = 1 }, d => { d.quota = null },
+  ]) {
+    let reads = 0, writes = 0
+    const ensure = saveSpaceGuard(() => {}, (_, options) => {
+      if (options) writes++
+      const d = saves()
+      if (++reads === 2) change(d)
+      return d
+    })
+    await assert.rejects(ensure())
+    assert.equal(writes, 0)
+  }
+  await assert.rejects(saveSpaceGuard(() => { throw Error('identity') }, assert.fail)(), /identity/)
+})
+
+test('concurrent calls, lost deletion replies and unchanged quota never cause a replay', async () => {
+  for (const lost of [true, false]) {
+    let writes = 0
+    const ensure = saveSpaceGuard(() => {}, (_, options) => {
+      if (!options) return saves()
+      writes++
+      if (lost) throw Error('lost')
+      return { deleted: true, packId: 'old', slot: 2, quota: saves().quota }
+    })
+    await Promise.all([assert.rejects(ensure(), /lost|unconfirmed/), assert.rejects(ensure(), /pending/)])
+    await assert.rejects(ensure(), /unconfirmed/)
+    assert.equal(writes, 1)
+  }
+})
 
 test('dialogue settlement requires a matching free receipt in this browser', () => {
   const body = {packId:'p1', feeSource:'launch', amountMax:0}
@@ -77,7 +210,115 @@ test('both languages reuse one private draft even after a lost fork response', a
   assert.equal(posts, 2)
 })
 
-test('fixed dev emails are reused after release and never shared concurrently', async () => {
+function reviewAccount(lang) {
+  const en = lang === 'en'
+  const source = { packId: en ? 'creator_13d69a1afb2207b2040338c460a2d401' : 'creator_c83880dffc6238ef53005de7f4bfc802',
+    title: en ? 'The Rescue Window' : '孤燈疑潮', language: en ? 'en' : 'zh-TW', playable: true }
+  const packId = 'proj_0123456789abcdef'
+  const project = { packId, title: 'QA V3 · ' + source.title, visibility: 'private', ownerUserId: '42',
+    currentVersion: { status: 'draft' } }
+  const projects = []
+  const frame = { baseline: 'token', editable: true, actionRulesVersion: 3, toolFramework: {
+    tools: [{id:'original'}], lootPools: [{roomId:'room_1', stock: { [en ? 'tea_flask' : 'hot_soup']: 2 }}],
+  } }
+  const preview = { packId, canEdit: true, published: false, visibility: 'private', versionKind: 'draft',
+    actionRulesVersion: 3, manifest: {} }
+  const writes = []
+  const api = async (path, options) => {
+    if (options?.method) writes.push(options.method)
+    if (path === '/api/studio/projects') return { projects }
+    if (path === '/api/plaza') return { market: [source] }
+    if (path === '/api/studio/projects/fork') {
+      assert.deepEqual(options.data, { templatePackId: source.packId, title: project.title })
+      projects.push(project)
+      throw Error('lost fork response')
+    }
+    if (path === '/api/creator/packs/summary') return [{...project, versionKind:'draft', published:false}]
+    if (path === '/api/creator/packs/' + packId + '/deck-preview') return preview
+    assert.equal(path, '/api/creator/packs/' + packId + '/v3-framework')
+    if (!options) return structuredClone(frame)
+    assert.equal(options.data.baseline, 'token')
+    frame.toolFramework = options.data.toolFramework
+    preview.manifest = structuredClone(frame.toolFramework)
+    throw Error('lost save response')
+  }
+  const prepare = (check = () => {}) => ensureReviewDraft(lang, 42, api, check)
+  return { projects, project, preview, frame, writes, prepare }
+}
+
+test('review drafts compile linked editable tools once per language and survive lost responses', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { prepare, frame, preview, writes } = reviewAccount(lang)
+    const result = await prepare()
+    assert.deepEqual(await prepare(), result)
+    assert.equal(result.to, 'qa_supply_take')
+    assert.equal(result.toolCount, 3)
+    assert.equal(frame.toolFramework.tools[0].id, 'original')
+    assert.equal(frame.toolFramework.tools[1].pressOnToolId, result.to)
+    preview.manifest.tools[2].revealBeat = 'stale'
+    await assert.rejects(prepare(), /partial fixture/)
+    assert.deepEqual(writes, ['POST', 'PUT'])
+  }
+})
+
+test('do not seed ambiguous, public, read-only, partial or stale drafts', async () => {
+  for (const change of [
+    d => d.projects.push(d.project), d => { d.project.ownerUserId = '7' },
+    d => { d.project.visibility = 'public' }, d => { d.preview.published = true },
+    d => { d.frame.editable = false }, d => { d.frame.baseline = '' },
+    d => { d.frame.toolFramework.tools.push({id:'qa_supply_take'}) },
+    d => { d.preview.canEdit = false }, d => { d.frame.toolFramework.lootPools = [] },
+  ]) {
+    const d = reviewAccount('en')
+    d.projects.push(d.project)
+    change(d)
+    await assert.rejects(d.prepare())
+    assert.deepEqual(d.writes, [])
+  }
+  const d = reviewAccount('zh')
+  await assert.rejects(d.prepare(() => { throw Error('changed deployment') }), /changed deployment/)
+  assert.deepEqual(d.writes, [])
+})
+
+test('text checkpoint requires this run, free entitlement, exact stage, pack and method', async () => {
+  const key = '12345678-1234-1234-1234-123456789abc'
+  const packId = 'creator_playtest_' + createHash('sha256').update('42:' + key).digest('hex').slice(0,32)
+  const path = '/api/creator/packs/' + packId + '/generation-checkpoint'
+  const row = {packId, status:'review', reviewStage:'story'}
+  const body = {stage:'story', payload:{toolFramework:{}}}
+  const waiver = {packId, status:'used'}
+  const create = (w = waiver, entries = [row]) => freeReviewGuard(42, () => w, () => entries)
+  const guard = create()
+  await assert.rejects(guard.approve(path, 'PATCH', body))
+  guard.arm(key)
+  assert.throws(() => guard.arm(key))
+  for (const args of [[path,'POST',body], [path + '/regenerate','PATCH',body],
+    [path.replace(packId, 'other'),'PATCH',body], [path,'PATCH',{...body, stage:'cover'}],
+    [path,'PATCH',{...body, regenerate:true}]]) await assert.rejects(guard.approve(...args))
+  await guard.approve(path, 'PATCH', body)
+  await assert.rejects(guard.approve(path, 'PATCH', body))
+  for (const denied of [create(null), create({...waiver, packId:'other'}), create({...waiver,status:'available'}),
+    create(waiver, []), create(waiver, [row,row]), create(waiver, [{...row,reviewStage:'source'}]),
+    create(waiver, [{...row,status:'pending'}])]) {
+    denied.arm(key)
+    await assert.rejects(denied.approve(path,'PATCH',body))
+  }
+})
+
+test('fixed dev emails are reused after release and never shared concurrently', async t => {
+  // Retain real exclusive sockets without competing with QA browsers on this machine.
+  const listen = Server.prototype.listen
+  const ports = new Map()
+  t.mock.method(Server.prototype, 'listen', function (options, ready) {
+    const slot = options.port
+    assert.ok([48661, 48662, 48663].includes(slot))
+    assert.equal(options.host, '127.0.0.1')
+    assert.equal(options.exclusive, true)
+    return listen.call(this, { ...options, port: ports.get(slot) ?? 0 }, () => {
+      ports.set(slot, this.address().port)
+      ready()
+    })
+  })
   const pool = []
   try {
     for (let n = 0; n < 3; n++) pool.push(await acquireAccount())

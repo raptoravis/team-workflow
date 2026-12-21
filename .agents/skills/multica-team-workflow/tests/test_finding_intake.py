@@ -3,7 +3,7 @@ from contextvars import copy_context
 import contextlib
 import io
 import json
-import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -68,95 +68,53 @@ class Server:
         return cli
 
 
-class ScheduledPauseTests(unittest.TestCase):
+class ScheduledDrainTests(unittest.TestCase):
     def setUp(self):
         self.server = Server()
-        self.client = self.server.client("qa")
-        clock = self.enterContext(patch.object(intake, "datetime", wraps=intake.datetime))
-        clock.now.return_value = clock.fromisoformat("2026-12-20T12:43:07+00:00")
-        self.token = intake.scan(self.client, "p")["snapshot"]
-        self.window = dict(mode="run_for", state="paused", paused_by="dispatch", timezone="UTC",
-                           pause_at="2026-12-20T12:38:34Z", paused_at="2026-12-20T12:39:33Z")
-        self.server.meta.update(mtw_native_operator_hold="scheduled_pause",
-                                mtw_native_work_window=json.dumps(self.window))
-        self.task = dict(id="run", workspace_id="ws", agent_id="qa", issue_id="session", status="running",
-                         started_at="2026-12-20T20:35:28+08:00", work_dir=str(Path.cwd()))
-        self.claim = dict(agent="qa", role="qa", control_issue="ctrl", ticket="current", run_id="run")
-        self.session = issue("session", status="in_progress", assignee_id="qa",
-                             metadata=dict(mtw_native_scope="s", mtw_ticket="current"))
-        self.env = self.enterContext(patch.dict(os.environ, MULTICA_TASK_ID="run", MULTICA_AGENT_ID="qa",
-                                               MULTICA_TASK_WORK_DIR=str(Path.cwd())))
+        self.token = intake.scan(self.server.client("qa"), "p")["snapshot"]
+        self.clock = self.enterContext(patch.object(intake.queue_drain, "datetime", wraps=datetime))
+        self.cutoff = datetime(2026, 12, 20, 12, 38, 34, tzinfo=timezone.utc)
+        self.clock.now.return_value = self.cutoff
+        self.window = dict(mode="run_for", state="armed", timezone="UTC", pause_at="2026-12-20T20:38:34+08:00")
+        self.server.meta["mtw_native_work_window"] = self.window
 
-    def cli(self, *args, **kwargs):
-        if args[:2] == ("agent", "tasks"):
-            return [self.task]
-        if args == ("issue", "get", "session"):
-            self.session["metadata"]["mtw_native_claim"] = json.dumps(self.claim)
-            return self.session
-        if args[:3] == ("autopilot", "runs", "rule"):
-            return dict(runs=[dict(id="auto", autopilot_id="rule", task_id="run", status="running")])
-        return self.client(*args, **kwargs)
+    def submit(self, agent="qa"):
+        return intake.submit(self.server.client(agent), "p", "s", "ctrl", agent, self.token, "title", "steps")
 
-    def submit(self):
-        return intake.submit(self.cli, "p", "s", "ctrl", self.task["agent_id"], self.token, "title", "steps")
+    def test_no_inflight_exception_at_or_after_deadline_even_before_dispatch(self):
+        for mode in ("run_for", "pause_at"):
+            for state in ("armed", "paused"):
+                self.window.update(mode=mode, state=state)
+                for agent in ("qa", "test"):
+                    for seconds in (0, 300):
+                        self.clock.now.return_value = self.cutoff + timedelta(seconds=seconds)
+                        with self.subTest(mode=mode, state=state, agent=agent, delay=seconds), self.assertRaises(
+                                intake.queue_drain.IntakeClosed):
+                            self.submit(agent)
+        self.assertFalse(any(cmd[1] == "metadata" for cmd in self.server.calls))
+        self.assertEqual(self.server.create_count, 0)
 
-    def test_bmtx79_drains_without_reopening_dispatch_or_skipping_dedup(self):
-        before = self.server.meta.copy()
+    def test_dedup_and_create_still_work_until_deadline(self):
+        self.clock.now.return_value = self.cutoff - timedelta(microseconds=1)
         self.assertEqual(self.submit()["status"], "created")
         self.assertEqual(self.submit()["status"], "rescan")
         self.assertEqual(self.server.create_count, 1)
-        self.assertEqual(self.server.meta, before)
 
-    def test_hold_appears_between_checks_with_window_record_still_armed(self):
-        del self.env["MULTICA_TASK_ID"]
-        self.server.meta.pop("mtw_native_operator_hold")
-        self.server.meta["mtw_native_work_window"] = dict(state="armed", mode="pause_at", timezone="UTC",
-                                                          pause_at=self.window["pause_at"])
-        self.server.before_set = lambda: self.server.meta.update(mtw_native_operator_hold="scheduled_pause")
-        self.assertEqual(self.submit()["status"], "created")
-
-    def test_no_override_for_manual_or_other_holds_and_unknown_tasks(self):
-        for target, changes in [
-            (self.server.meta, dict(mtw_native_operator_hold="protection")),
-            (self.server.meta, dict(mtw_admin_transfer="pending")),
-            (self.server.meta, dict(mtw_native_maintenance="handoff-only")),
-            (self.server.meta, dict(mtw_native_work_window=None)),
-            (self.server.meta, dict(mtw_native_work_window=dict(self.window, mode="pause_now", paused_by="operator"))),
-            (self.server.meta, dict(mtw_native_work_window=dict(self.window, paused_by="operator"))),
-            (self.server.meta, dict(mtw_native_work_window=dict(self.window, paused_at="invalid"))),
-            (self.server.meta, dict(mtw_native_work_window=dict(self.window, paused_at="2026-12-20T13:00:00Z"))),
-            (self.task, dict(started_at=self.window["paused_at"])),
-            (self.task, dict(started_at="2026-12-20T12:45:00Z")),
-            (self.task, dict(status="completed")), (self.task, dict(id="wrong")),
-            (self.task, dict(workspace_id="other")), (self.claim, dict(control_issue="other")),
-            (self.claim, dict(run_id="old")), (self.claim, dict(role="dev")),
-            (self.session["metadata"], dict(mtw_consumed="current")),
-        ]:
-            with self.subTest(changes=changes), patch.dict(target, changes), self.assertRaises(ValueError):
-                self.submit()
+    def test_expiry_during_reservation_releases_only_own_key(self):
+        self.clock.now.return_value = self.cutoff - timedelta(seconds=1)
+        self.server.before_set = lambda: setattr(self.clock.now, "return_value", self.cutoff)
+        with self.assertRaises(intake.queue_drain.IntakeClosed):
+            self.submit()
         self.assertEqual(self.server.create_count, 0)
-        self.assertFalse(any(cmd[1] == "metadata" for cmd in self.server.calls))
+        self.assertFalse(any(k.startswith(intake.PREFIX) for k in self.server.meta))
 
-    def test_protection_during_reservation_releases_only_own_key(self):
+    def test_hold_before_deadline_still_blocks_and_releases_reservation(self):
+        self.clock.now.return_value = self.cutoff - timedelta(seconds=1)
         self.server.before_set = lambda: self.server.meta.update(mtw_native_maintenance="maintenance")
         with self.assertRaisesRegex(ValueError, "CONTROL"):
             self.submit()
         self.assertEqual(self.server.create_count, 0)
         self.assertFalse(any(k.startswith(intake.PREFIX) for k in self.server.meta))
-
-    def test_testbot_must_match_installed_rule_and_live_run(self):
-        self.env["MULTICA_AGENT_ID"] = "test"
-        self.client = self.server.client("test")
-        self.task.update(agent_id="test", issue_id=None, kind="autopilot", autopilot_run_id="other")
-        state = dict(control_issue="ctrl", test_autopilot_id="rule", agents=[dict(role="Testbot", agent_id="test")])
-        with patch.object(intake, "installed_home", return_value=Path.cwd()), \
-                patch.object(intake.multica_api, "load", return_value=state), \
-                patch.object(intake, "scope_digest", return_value="s"):
-            with self.assertRaisesRegex(ValueError, "CONTROL"):
-                self.submit()
-            self.task["autopilot_run_id"] = "auto"
-            self.assertEqual(self.submit()["status"], "created")
-        self.assertEqual(self.server.create_count, 1)
 
 
 class FindingTests(unittest.TestCase):
@@ -411,6 +369,6 @@ class FindingTests(unittest.TestCase):
             self.assertIn('finding_intake.py" --workspace workspace --project project scan', rendered)
             self.assertIn('finding_intake.py" --workspace workspace --project project create', rendered)
             self.assertIn('--kind KIND --title "标题"', rendered)
-            self.assertIn("定时暂停前已启动", rendered)
+            self.assertIn("到期后在途任务也禁止提单", rendered)
             self.assertIn("--control " + ("control" if "testbot" in role else "CLAIM_CONTROL"), rendered)
             self.assertNotIn("multica issue create", rendered)

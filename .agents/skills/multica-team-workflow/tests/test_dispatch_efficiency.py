@@ -45,7 +45,7 @@ class DispatchRegression(unittest.TestCase):
         self.assertFalse(any(c[:2] in (("issue", "metadata"), ("issue", "assign")) for c in self.io.calls))
 
     def test_direct_route_matches_only_the_current_task(self):
-        state = dict(self.io.config, embedded=self.io.config, autopilot_id="ap-dev", qa_autopilot_id="ap-qa",
+        state = dict(self.io.config, embedded=self.io.config, autopilot_id="ap-dev", qa_autopilot_id="ap-qa", qa_handoff_autopilot_id="ap-qa_handoff",
                      agents=[dict(agent_id="dispatch", agent_name="test", role="Dispatchbot")],
                      bindings=dict(test="rt"))
         self.io.config["dispatcher_agent"] = "dispatch"
@@ -176,12 +176,14 @@ class DispatchRegression(unittest.TestCase):
         self.bug()
         self.dispatch()
         item = self.io.issues["bug"]
-        item.update(workspace_id=self.io.config["workspace"], description="a"*3000)
+        item.update(workspace_id=self.io.config["workspace"], description="a"*3000,
+                    identifier="BMTX-79", title="mtw:[bug] 登录页 / CORS")
         item["metadata"]["unrelated"] = "do not print"
         args = SimpleNamespace(issue="bug", project=item["project_id"], workspace=item["workspace_id"],
                                scope=self.io.scope, agent="agent-dev", role="dev")
         result = worker_context.context(self.io.cli, args)
         self.assertTrue(result["truncated"])
+        self.assertEqual(result["workspace_names"]["directory"], "bmtx-79-登录页-cors")
         self.assertNotIn("do not print", json.dumps(result))
         item["assignee_id"] = "someone_else"
         with self.assertRaises(ValueError):
@@ -197,7 +199,8 @@ class DispatchRegression(unittest.TestCase):
         claim = json.loads(meta["mtw_native_claim"])
         claim["input"] = meta["mtw_candidate"].replace(fixtures.SHA_TREE, fixtures.SHA_TIP)
         meta["mtw_native_claim"] = json.dumps(claim)
-        meta["mtw_issue_workspace"] = json.dumps(dict(issue="feature", state="ready", path=str(work), scope=io.scope))
+        meta["mtw_issue_workspace"] = json.dumps(dict(issue="feature", state="ready", path=str(work),
+                                                       branch="mtw/issue-feature", scope=io.scope))
         io.runs["feature"][0]["status"] = "running"
         with patch.object(Path, "cwd", return_value=work), patch(
                 "dispatch_runtime.subprocess.check_output", side_effect=[b"full\0small\0", b"small\0"]):

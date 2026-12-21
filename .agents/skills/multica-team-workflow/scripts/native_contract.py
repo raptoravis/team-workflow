@@ -12,6 +12,7 @@ LEGACY_CI_TRIGGER = "MTW_NATIVE_CI_REPAIR"
 DISPATCH_TRIGGERS = {
     "dev": "MTW_NATIVE_DISPATCH",
     "qa": "MTW_NATIVE_QA_DISPATCH",
+    "qa_handoff": "MTW_NATIVE_QA_HANDOFF",
     "audit": "MTW_NATIVE_AUDIT",
 }
 
@@ -83,7 +84,7 @@ BOT_PAUSE_MARKER = "MTW_NATIVE_BOT_PAUSE 1"
 BOT_PAUSE_PREFIX = "mtw_dispatch_pause."
 WORK_WINDOW_KEY = "mtw_native_work_window"
 WORK_WINDOW_MARKER = "MTW_NATIVE_WORK_WINDOW 1"
-DRAIN_MARKER = "MTW_NATIVE_DRAIN 2"
+DRAIN_MARKER = "MTW_NATIVE_DRAIN 4"
 WORK_WINDOW_HOLD_VALUE = "scheduled_pause"
 FEISHU_NOTIFY_MARKER = "MTW_NATIVE_FEISHU_NOTIFY 1"
 WORK_WINDOW_DEFAULT_TIMEZONE = "Asia/Shanghai"
@@ -487,8 +488,12 @@ def ci_decision(settings, rows, *, current, protected=False):
     if any(names.count(name) != 1 for name in expected):
         return "human"
     states = {row.get("state") for row in rows}
-    if states & {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
+    if "FAILURE" in states:
         return "reject"
+    # A replacement run can supersede a cancelled build. Keep polling the
+    # exact head without spending a code attempt or authorizing a rerun.
+    if states & {"CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}:
+        return "awaiting_ci"
     if states & {"PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}:
         return "awaiting_ci"
     return "pass" if states == {"SUCCESS"} else "human"
@@ -816,6 +821,8 @@ def work_window_summary(raw, now=None):
     )
     if data.get("mode") == "drain":
         out["issue_count"] = len(data["issue_ids"])
+        if data.get("intake_until"):
+            out["intake_until"] = data["intake_until"]
     if data.get("duration_seconds") is not None:
         out["duration_seconds"] = data["duration_seconds"]
     if data.get("pause_at"):
@@ -824,7 +831,7 @@ def work_window_summary(raw, now=None):
         if data["state"] == "armed":
             remaining = int((dt - now_utc).total_seconds())
             out["remaining_seconds"] = max(0, remaining)
-            out["expired"] = remaining <= 0
+            out["expired"] = now_utc >= dt
     return out
 
 

@@ -423,6 +423,8 @@ class Cleanup(unittest.TestCase):
         self.assertEqual(target.read_text(), "preserve")
 
     def test_partial_cache_removal_restores_records_for_retry(self):
+        (self.home / "watchdog-binding.json").write_text("{}", encoding="utf-8")
+        (self.home / "watchdog-run.json").write_text("{}", encoding="utf-8")
         def locked(path):
             (path / "local-node-alice.json").unlink()
             (path / "resources.json").unlink()

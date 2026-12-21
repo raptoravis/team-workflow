@@ -120,10 +120,25 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
             self.assertFalse(report["drain"]["ready"])
         self.assertEqual(io.issues["old-bug"]["assignee_id"], "agent-dev")
         self.assertEqual(io.issues["old-qa"]["assignee_id"], "agent-qa")
+        self.assertIs(json.loads(io.issues["old-qa"]["metadata"]["mtw_native_claim"])["drain"], True)
+        self.assertNotIn("drain", json.loads(io.issues["old-bug"]["metadata"]["mtw_native_claim"]))
         for key in ("new-bug", "new-qa"):
             self.assertIsNone(io.issues[key]["assignee_id"])
         self.assertFalse(io.gh_calls)
         self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_drain_idle_qa_skips_deployment_and_catalog_when_only_dev_work_remains(self):
+        import test_qa_paths
+
+        io = test_qa_paths.catalog([test_qa_paths.path()])
+        io.config["qa_deploy_precheck"] = True
+        self.drain(io, "bug")
+        io.add_issue("bug", labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                     metadata={"mtw_native_scope": io.scope})
+        report = nd.NativeDispatcher(io.config, mode="qa", io=io).run()
+        self.assertEqual(report["drain"]["remaining"], ["BUG"])
+        self.assertFalse(io.gh_calls)
+        self.assertFalse(test_qa_paths.sessions(io))
 
     def test_drain_finishes_handoff_and_reports_without_touching_blocked_or_human(self):
         cfg, io = self.make_io()
@@ -147,7 +162,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         window = parse_work_window(meta[WORK_WINDOW_KEY])
         self.assertEqual(window["report"]["deferred"],
                          {"HUMAN":"need_human", "DEP":"blocked", "BLOCKED":"blocked"})
-        self.assertEqual(set(window["paused_autopilot_ids"]), {"ap-dev", "ap-qa"})
+        self.assertEqual(set(window["paused_autopilot_ids"]), {"ap-dev", "ap-qa", "ap-qa_handoff"})
 
     def test_drain_waits_for_active_run_missing_issue_merge_and_intake(self):
         for problem in ("active", "missing", "handoff", "merge", "finding"):
@@ -206,7 +221,9 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
 
     def test_drain_snapshot_scope_and_retry(self):
         cfg, io = self.make_io()
-        io.add_issue("qa", labels=("mtw:type:qa-session",), metadata=dict(
+        io.agents[0]["instructions"] += "\n" + nd.qa_paths.PATH_MARKER
+        item = io.add_issue("qa", labels=("mtw:type:qa-session",), metadata=dict(
+            mtw_native_scope=io.scope, mtw_ticket="ticket",
             mtw_consumed="ticket", mtw_qa_retry=json.dumps(dict(
                 ticket="ticket", count=1, retry_at=int(io.now().timestamp())+90, reason="wait_fixture"))))
         io.add_issue("foreign", labels=("mtw:type:bug",), metadata={"mtw_native_scope": "other"})
@@ -215,9 +232,51 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         ids = queue_drain.snapshot(io.issues, io.scope, cfg["control_issue"])
         self.assertEqual(ids, ["qa"])
         self.drain(io, *ids)
-        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
-        self.assertEqual(report["drain"]["deferred"], {"QA":"wait_fixture"})
-        self.assertEqual(report["exit_reason"], "work_window_paused")
+        for mode in ("dev", "qa"):
+            report = nd.NativeDispatcher(cfg, mode=mode, io=io).run()
+            self.assertEqual(report["drain"]["deferred"], {})
+            self.assertEqual(report["drain"]["remaining"], ["QA"])
+            self.assertFalse(report["drain"]["ready"])
+            self.assertEqual(report["dispatched"], 0)
+            self.assertTrue(all(ap["status"] == "active" for ap in io.autopilots.values()))
+        io.now_dt += timedelta(seconds=90)
+        self.assertEqual(nd.NativeDispatcher(cfg, mode="qa", io=io).run()["dispatched"], 1)
+        self.assertNotEqual(item["metadata"]["mtw_ticket"], "ticket")
+        self.assertEqual(item["metadata"]["mtw_consumed"], "ticket")
+        self.assertEqual(nd.NativeDispatcher(cfg, mode="qa", io=io).run()["dispatched"], 0)
+        self.assertEqual(len(io.runs["qa"]), 1)
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+        item["metadata"]["mtw_result"] = item["metadata"]["mtw_ticket"] + ":done"
+        io.runs["qa"][0]["status"] = "completed"
+        final = nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        self.assertEqual(final["exit_reason"], "work_window_paused")
+        self.assertEqual(item["status"], "done")
+
+    def test_timed_drain_keeps_future_retries_but_identifies_real_gaps(self):
+        import test_qa_paths
+        for lane in ("dev", "qa"):
+            io = test_qa_paths.catalog([test_qa_paths.path()])
+            ctrl = io.issues["ctrl-1"]["metadata"]
+            ctrl[WORK_WINDOW_KEY] = encode_work_window(dict(
+                state="armed", mode="run_for", timezone="UTC", duration_seconds=3600,
+                armed_at=nd.format_utc(io.now()-timedelta(hours=1)), pause_at=nd.format_utc(io.now())))
+            for key, reason in enumerate(nd.qa_paths.WAIT_SECONDS):
+                iid = str(key)
+                io.add_issue(iid, labels=("mtw:type:qa-session",), metadata=dict(
+                    mtw_native_scope=io.scope, mtw_ticket=iid, mtw_consumed=iid,
+                    mtw_qa_retry=json.dumps(dict(ticket=iid, count=1, reason=reason,
+                                               retry_at=int(io.now().timestamp())+3600))))
+            io.add_issue("gap", labels=("mtw:type:qa-session",),
+                         title="mtw:[qa] billing-membership-checkout-ledger",
+                         metadata=dict(mtw_native_scope=io.scope, mtw_ticket="g", mtw_consumed="g",
+                                       mtw_qa_retry=json.dumps(dict(ticket="g", count=2, reason="wait_guard",
+                                                                  retry_at=int(io.now().timestamp())+3600))))
+            result = nd.NativeDispatcher(io.config, mode=lane, io=io).run()
+            self.assertEqual(result["drain"]["remaining"], ["0", "1", "2", "3"])
+            self.assertEqual(result["drain"]["deferred"], {"GAP": "qa_gap:paid"})
+            self.assertEqual(result["dispatched"], 0)
+            self.assertFalse(result["drain"]["ready"])
+            self.assertNotIn("mtw_native_operator_hold", ctrl)
 
     def test_drain_classifies_all_sessions_and_mixed_paused_pools(self):
         for lane in ("qa", "dev"):
@@ -245,7 +304,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         cfg, io = self.make_io()
         meta = self.drain(io, "old")
         io.add_issue("old", labels=("mtw:type:qa-session",), metadata={"mtw_native_scope": io.scope})
-        io.autopilots["ap-qa"]["status"] = "paused"
+        io.autopilots["ap-qa_handoff"]["status"] = "paused"
         io.runs["old"] = [dict(id="r", status="running")]
         result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(result["drain"]["active"], ["OLD"])
@@ -254,7 +313,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(result["exit_reason"], "work_window_paused")
         self.assertEqual(result["drain"]["deferred"], {"OLD": "lane_paused"})
-        self.assertNotIn("ap-qa", result["work_window"]["paused_autopilot_ids"])
+        self.assertNotIn("ap-qa_handoff", result["work_window"]["paused_autopilot_ids"])
 
     def test_drain_rechecks_paused_workers_before_finishing(self):
         cfg, io = self.make_io()
@@ -319,7 +378,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
             result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         saved = parse_work_window(meta[WORK_WINDOW_KEY])
         self.assertEqual(saved["state"], "paused")
-        self.assertEqual(set(saved["paused_autopilot_ids"]), {"ap-dev", "ap-qa", "ap-scan"})
+        self.assertEqual(set(saved["paused_autopilot_ids"]), {"ap-dev", "ap-qa", "ap-qa_handoff", "ap-scan"})
         self.assertEqual(len(result["drain"]["deferred"]), 500)
         self.assertEqual(queue_drain.saved_report(saved, meta), result["drain"])
         del meta[queue_drain.REPORT_PREFIX + "0"]
@@ -355,7 +414,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         self.assertFalse(res["work_window"]["expired"])
         self.assertEqual(io.autopilots["ap-dev"]["status"], "active")
 
-    def test_expired_window_pauses_only_active_rules_and_preserves_inflight_runs(self):
+    def test_expired_window_dispatches_todo_and_preserves_inflight_until_drained(self):
         now = datetime(2026, 12, 19, 10, 0, 5, tzinfo=timezone.utc)
         cfg, io = self.make_io(now=now, with_scan=True)
         # QA was manually paused beforehand -> must NOT be recorded in paused_autopilot_ids
@@ -373,7 +432,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
             metadata={"mtw_native_scope": cfg["native_scope"], "mtw_native_claim": inflight_claim, "mtw_ticket": "100.n.dev.agent-dev"},
         )
         io.runs["bug-inflight"] = [{"id": "run-live", "status": "running", "agent_id": "agent-dev"}]
-        # Waiting todo bug must NOT be dispatched
+        # A waiting bug is still eligible after the deadline.
         io.add_issue(
             "bug-todo",
             status="todo",
@@ -382,26 +441,114 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         )
 
         res = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
-        self.assertEqual(res["exit_reason"], "work_window_paused")
-        self.assertEqual(res["dispatched"], 0)
-        # All 4 managed autopilots are now paused
-        self.assertEqual({ap["status"] for ap in io.autopilots.values()}, {"paused"})
-        # CONTROL records scheduled_pause hold and ONLY the previously active rules
+        self.assertEqual(res["exit_reason"], "completed")
+        self.assertEqual(res["dispatched"], 1)
         cmeta = io.issues[cfg["control_issue"]]["metadata"]
-        self.assertEqual(cmeta["mtw_native_operator_hold"], WORK_WINDOW_HOLD_VALUE)
-        self.assertEqual(cmeta["mtw_native_activation"], "paused")
-        self.assertNotIn("mtw_native_heartbeat", cmeta)
         saved_win = parse_work_window(cmeta[WORK_WINDOW_KEY])
-        self.assertEqual(saved_win["state"], "paused")
-        self.assertEqual(saved_win["paused_by"], "dispatch")
-        self.assertEqual(set(saved_win["paused_autopilot_ids"]), {"ap-dev", "ap-scan"})
-        # In-flight issue and run are completely untouched
-        self.assertEqual(io.issues["bug-inflight"]["assignee_id"], "agent-dev")
+        self.assertEqual(saved_win["state"], "armed")
+        self.assertEqual(saved_win["mode"], "drain")
+        self.assertEqual(saved_win["issue_ids"], ["bug-inflight", "bug-todo"])
+        self.assertEqual(io.autopilots["ap-dev"]["status"], "active")
+        self.assertEqual(io.autopilots["ap-qa"]["status"], "paused")
+        self.assertNotIn("mtw_native_operator_hold", cmeta)
         self.assertEqual(io.issues["bug-inflight"]["metadata"]["mtw_native_claim"], inflight_claim)
         self.assertEqual(io.runs["bug-inflight"][0]["status"], "running")
+        self.assertEqual(io.issues["bug-todo"]["assignee_id"], "agent-dev")
         self.assertFalse(any("cancel" in " ".join(c) for c in io.calls))
-        # Todo bug was not assigned
-        self.assertIsNone(io.issues["bug-todo"]["assignee_id"])
+        for iid in saved_win["issue_ids"]:
+            io.issues[iid]["status"] = "done"
+            io.runs[iid][0]["status"] = "completed"
+        res = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(res["exit_reason"], "work_window_paused")
+        self.assertEqual(cmeta["mtw_native_operator_hold"], WORK_WINDOW_HOLD_VALUE)
+        self.assertEqual(set(res["work_window"]["paused_autopilot_ids"]), {"ap-dev", "ap-qa_handoff", "ap-scan"})
+
+    def test_timed_qa_freezes_at_deadline_even_if_first_poll_is_late(self):
+        for mode in ("run_for", "pause_at"):
+            with self.subTest(mode=mode):
+                cfg, io = self.make_io()
+                meta = io.issues[cfg["control_issue"]]["metadata"]
+                cutoff = "2026-12-19T17:58:00+08:00"
+                meta[WORK_WINDOW_KEY] = encode_work_window(dict(state="armed", mode=mode, pause_at=cutoff))
+                for iid, stamp in (("before", "2026-12-19T09:57:59Z"), ("at", cutoff), ("later", "2026-12-19T09:59:30Z")):
+                    io.add_issue(iid, labels=("mtw:type:qa-session",), metadata={"mtw_native_scope": io.scope})["created_at"] = stamp
+                result = nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+                self.assertEqual(result["drain"]["remaining"], ["BEFORE"])
+                self.assertEqual(result["work_window"]["intake_until"], cutoff)
+                self.assertIs(json.loads(io.issues["before"]["metadata"]["mtw_native_claim"])["drain"], True)
+                self.assertIsNone(io.issues["at"]["assignee_id"])
+                self.assertIsNone(io.issues["later"]["assignee_id"])
+                self.assertFalse(io.gh_calls)
+                self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_timed_empty_queue_pauses_at_deadline_without_creating_sessions(self):
+        cfg, io = self.make_io()
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(state="armed", mode="run_for", pause_at=io.now().isoformat()))
+        result = nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        self.assertEqual(result["exit_reason"], "work_window_paused")
+        self.assertEqual(result["drain"]["total"], 0)
+        self.assertFalse(io.gh_calls)
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_expiring_during_issuebot_reservation_stops_create_before_first_poll(self):
+        cfg, io = self.make_io()
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(state="armed", mode="run_for", pause_at=io.now().isoformat()))
+        with patch.object(queue_drain, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [io.now() - timedelta(seconds=1), io.now()]
+            result = issue_intake.create(io.cli, cfg["project"], io.scope, "mtw:[bug] test", "steps")
+        self.assertEqual(result, {"status": "draining"})
+        self.assertFalse(queue_drain.intake_pending(meta))
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_pending_intake_delays_snapshot_but_not_existing_work(self):
+        cfg, io = self.make_io()
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(state="armed", mode="run_for", pause_at=io.now().isoformat()))
+        meta["mtw_finding.pending"] = "agent-qa"
+        io.add_issue("qa", labels=("mtw:type:qa-session",), metadata={"mtw_native_scope": io.scope})
+        result = nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        self.assertEqual(result["dispatched"], 1)
+        self.assertTrue(json.loads(io.issues["qa"]["metadata"]["mtw_native_claim"])["drain"])
+        self.assertEqual(parse_work_window(meta[WORK_WINDOW_KEY])["mode"], "run_for")
+        del meta["mtw_finding.pending"]
+        io.add_issue("bug", labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                     metadata={"mtw_native_scope": io.scope})
+        result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(result["drain"]["remaining"], ["BUG", "QA"])
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_timed_drain_waits_for_unlabelled_finding_and_then_dispatches_it(self):
+        cfg, io = self.make_io()
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(state="armed", mode="run_for", pause_at=io.now().isoformat()))
+        title = "mtw:[bug] example"
+        body = queue_drain.marked_body("steps", "MTW_FINDING " + "a"*32, io.scope, title)
+        row = io.add_issue("found", title=title, description=body)
+        nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        self.assertEqual(parse_work_window(meta[WORK_WINDOW_KEY])["mode"], "run_for")
+        nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(result["drain"]["remaining"], ["FOUND"])
+        self.assertEqual(row["assignee_id"], "agent-dev")
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_timed_drain_rechecks_operator_changes_before_freezing(self):
+        cfg, io = self.make_io()
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(state="armed", mode="run_for", pause_at=io.now().isoformat()))
+        replacement = encode_work_window(dict(state="armed", mode="run_for",
+                                               pause_at=(io.now() + timedelta(hours=2)).isoformat()))
+        original = queue_drain.inventory
+        def extend(*args):
+            meta[WORK_WINDOW_KEY] = replacement
+            return original(*args)
+        with patch.object(queue_drain, "inventory", side_effect=extend):
+            result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(result["exit_reason"], "drain_changed")
+        self.assertEqual(meta[WORK_WINDOW_KEY], replacement)
+        self.assertNotIn("mtw_native_operator_hold", meta)
 
     def test_malformed_work_window_fails_closed(self):
         cfg, io = self.make_io()
@@ -435,7 +582,6 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         case = self.fixture()
         api = self.make_api(case)
         live = case.issues["control"]["metadata"]
-        next(agent for agent in case.agents if agent["id"] == "qa")["instructions"] += "\n" + ww.DRAIN_MARKER
         key = queue_drain.CLOSING_KEY
         pending = queue_drain.RESERVATION_PREFIX + "test"
 
@@ -465,24 +611,28 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         live = case.issues["control"]["metadata"]
         case.issues["first"] = dict(id="first", project_id="project", status="todo",
                                     labels=[dict(name="mtw:type:qa-session")])
+        qa = next(agent for agent in case.agents if agent["id"] == "qa")
+        qa["instructions"] = qa["instructions"].replace(ww.DRAIN_MARKER, "MTW_NATIVE_DRAIN 3")
         preview = ww.configure(case.home, drain=True)
+        self.assertIn(qa["name"], preview["upgrade_required"])
+        self.assertEqual(preview["in_flight_policy"], ww.DRAIN_POLICY)
         self.assertEqual(preview["drain"]["remaining"], ["first"])
         self.assertNotIn(WORK_WINDOW_KEY, live)
         with self.assertRaisesRegex(ValueError, "Upgrade drain"):
             ww.configure(case.home, drain=True, apply=True)
-        for agent in case.agents:
-            if agent["id"] == "qa":
-                agent["instructions"] += "\n" + ww.DRAIN_MARKER
+        qa["instructions"] = qa["instructions"].replace("MTW_NATIVE_DRAIN 3", ww.DRAIN_MARKER)
         case.autos["scan-ap"]["status"] = "paused"
         ww.configure(case.home, pause_now=True, apply=True)
         result = ww.configure(case.home, drain=True, resume=True, apply=True)
         self.assertEqual(result["work_window"]["mode"], "drain")
-        self.assertEqual(set(result["resumed_here"]), {"native-ap", "qa-ap"})
+        self.assertEqual(set(result["resumed_here"]), {"native-ap", "qa-ap", "qa-handoff-ap"})
         self.assertEqual(case.autos["scan-ap"]["status"], "paused")
         case.issues["later"] = dict(case.issues["first"], id="later")
         result = ww.configure(case.home, drain=True, apply=True)
         self.assertEqual(result["drain"]["remaining"], ["first"])
-        self.assertEqual(ww.configure(case.home)["drain"]["total"], 1)
+        status = ww.configure(case.home)
+        self.assertEqual(status["in_flight_policy"], ww.DRAIN_POLICY)
+        self.assertEqual(status["drain"]["total"], 1)
         with self.assertRaises(ValueError):
             ww.configure(case.home, run_for="2h", drain=True)
         ww.configure(case.home, clear=True, apply=True)
@@ -493,6 +643,7 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         case.install()
+        next(agent for agent in case.agents if agent["id"] == "qa")["instructions"] += "\n" + ww.DRAIN_MARKER
         return case
 
     def make_api(self, case, runs=None):
@@ -515,6 +666,37 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         dispatch_text = case.remote("agent", "get", "dispatch")["instructions"]
         self.assertIn(WORK_WINDOW_MARKER, dispatch_text.splitlines())
 
+    def test_resume_waits_for_real_heartbeat_even_after_a_completed_held_run(self):
+        case = self.fixture()
+        self.make_api(case)
+        meta = case.issues["control"]["metadata"]
+        start = datetime(2026, 12, 21, 7, 45, 35, tzinfo=timezone.utc)
+        old = "2026-12-21T07:25:00Z"
+        meta["mtw_native_heartbeat"] = old
+        ww.configure(case.home, pause_now=True, apply=True, now=start - timedelta(minutes=19))
+        ww.configure(case.home, drain=True, resume=True, apply=True, now=start)
+        plans = {"dev": dict(id="native-ap", data=dict(autopilot=case.autos["native-ap"]))}
+        runs = {"dev": [dict(id="old", created_at="2026-12-21T07:23:56Z", status="completed"),
+                        dict(id="held", created_at="2026-12-21T07:44:48Z", status="completed")]}
+
+        def observe(seconds):
+            return health.health_summary(health.native_state(case.home), plans, runs, meta,
+                                         start + timedelta(seconds=seconds))
+
+        observed = observe(92)
+        self.assertEqual(observed["blockers"], [])
+        self.assertEqual(observed["status"], "awaiting_run")
+        self.assertEqual(observed["lanes"]["dev"]["heartbeat"], old)
+        self.assertEqual(observed["lanes"]["dev"]["heartbeat_age_seconds"], 1327)
+        # Re-arming a running window cannot reset the clock.
+        ww.configure(case.home, run_for="2h", resume=True, apply=True, now=start + timedelta(minutes=8))
+        self.assertEqual(observe(899)["blockers"], [])
+        self.assertEqual(observe(900)["blockers"], ["missing_or_stale_heartbeat:dev"])
+        self.assertEqual(meta["mtw_native_heartbeat"], old)
+        meta["mtw_native_heartbeat"] = "2026-12-21T07:49:12Z"
+        self.assertEqual(observe(230)["status"], "active")
+        self.assertEqual(observe(1118)["blockers"], ["missing_or_stale_heartbeat:dev"])
+
     def test_preview_is_read_only_and_apply_arms_run_for_and_pause_at(self):
         case = self.fixture()
         self.make_api(case)
@@ -525,7 +707,7 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         preview = ww.configure(case.home, run_for="3h", apply=False, now=now)
         self.assertEqual(preview["action"], "run_for")
         self.assertEqual(preview["planned_work_window"]["pause_at"], "2026-12-19T04:30:00Z")
-        self.assertEqual(preview["in_flight_policy"], ww.IN_FLIGHT_POLICY)
+        self.assertEqual(preview["in_flight_policy"], ww.TIMED_POLICY)
         self.assertEqual((case.home / "native.json").read_bytes(), before_cache)
         self.assertEqual(case.issues["control"]["metadata"], before_meta)
 
@@ -546,6 +728,34 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         h = health.inspect(case.home)
         self.assertEqual(h["work_window"]["state"], "armed")
         self.assertEqual(h["work_window"]["pause_at"], "2026-12-19T10:00:00Z")
+        after = now + timedelta(hours=10)
+        self.assertEqual(ww.configure(case.home, now=after)["in_flight_policy"], ww.DRAIN_POLICY)
+        resumed = ww.configure(case.home, resume=True, apply=True, now=after)
+        self.assertTrue(resumed["work_window"]["expired"])
+        self.assertTrue(queue_drain.intake_closed(case.issues["control"]["metadata"], after))
+
+    def test_reports_stay_active_during_window_pause_and_operator_hold(self):
+        case = self.fixture()
+        self.make_api(case)
+        original = ww.plan_rules
+
+        def plans(*args):
+            result = original(*args)
+            for lane in ("general_daily", "general_weekly"):
+                result[lane] = dict(id=lane, spec={}, data=dict(autopilot=dict(id=lane, status="active")))
+            return result
+
+        with patch.object(ww, "plan_rules", plans), patch.object(health, "plan_rules", plans):
+            preview = ww.configure(case.home, pause_now=True)
+            paused = ww.configure(case.home, pause_now=True, apply=True)
+            observed = health.inspect(case.home)
+            held = health.inspect(case.home, hold=True, apply=True)
+            for lane in ("general_daily", "general_weekly"):
+                self.assertNotIn(lane, preview["planned_work_window"]["paused_autopilot_ids"])
+                self.assertNotIn(lane, paused["work_window"]["paused_autopilot_ids"])
+                self.assertEqual(paused["lanes"][lane], "active")
+                self.assertEqual(observed["status"], "paused")
+                self.assertEqual(held["lanes"][lane]["status"], "active")
 
     def test_pause_now_and_resume_preserve_manual_pause_and_never_kill_runs(self):
         case = self.fixture()
@@ -559,12 +769,12 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         self.assertEqual({ap["status"] for ap in case.autos.values()}, {"paused"})
         # Idempotent retry keeps paused_autopilot_ids intact
         paused_again = ww.configure(case.home, pause_now=True, apply=True, now=now + timedelta(minutes=1))
-        self.assertEqual(set(paused_again["work_window"]["paused_autopilot_ids"]), {"native-ap", "scan-ap"})
+        self.assertEqual(set(paused_again["work_window"]["paused_autopilot_ids"]), {"native-ap", "qa-handoff-ap", "scan-ap"})
 
         # Resume and arm a new 4h window in one command
         resumed = ww.configure(case.home, run_for="4h", resume=True, apply=True, now=now + timedelta(hours=1))
         self.assertIsNone(resumed["operator_hold"])
-        self.assertEqual(set(resumed["resumed_here"]), {"native-ap", "scan-ap"})
+        self.assertEqual(set(resumed["resumed_here"]), {"native-ap", "qa-handoff-ap", "scan-ap"})
         self.assertEqual(case.autos["qa-ap"]["status"], "paused")
         self.assertEqual(resumed["still_paused_manual"], ["qa"])
         self.assertEqual(resumed["work_window"]["state"], "armed")

@@ -79,6 +79,8 @@ class SharedCleanup(unittest.TestCase):
             del self.views[cmd[2]]
         elif cmd[:2] == ("autopilot","delete"):
             del self.rules[cmd[2]]
+        elif cmd[:2] == ("autopilot","update") and cmd[2] in self.rules:
+            self.rules[cmd[2]]["status"] = cmd[-1]
         elif cmd[:3] == ("project","workflow","set"):
             self.bound = False
             self.flow["project_ids"] = []
@@ -229,4 +231,18 @@ class SharedCleanup(unittest.TestCase):
         result = self.apply("cleanup", whole_workflow=True)
         self.assertEqual(result["cleanup"]["kind"], "finish")
         self.assertFalse(self.flow or self.ctrl)
+
+    def test_pre_rename_qa_rule_is_recognized_in_edit_and_whole_uninstall(self):
+        scope = self.ctrl["metadata"]["mtw_native_scope"]
+        self.rules["qa-legacy"] = dict(
+            self.rule,
+            id="qa-legacy",
+            title="mtw:Dispatchbot派发QA",
+            status="active",
+            description=f"MTW_NATIVE_QA_DISPATCH {scope} legacy",
+        )
+        self.apply("edit", lane="qa", status="paused")
+        self.assertEqual(self.rules["qa-legacy"]["status"], "paused")
+        self.apply("cleanup", whole_workflow=True)
+        self.assertFalse(self.rules)
 

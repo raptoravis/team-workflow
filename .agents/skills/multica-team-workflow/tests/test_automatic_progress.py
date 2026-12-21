@@ -39,7 +39,7 @@ class AutomaticProgress(unittest.TestCase):
         meta = item["metadata"]
         ticket = meta["mtw_ticket"]
         meta["mtw_result"] = ticket + ":human"
-        row = io.ap_runs["ap-qa"][0]
+        row = io.ap_runs["ap-qa_handoff"][0]
         row["triggered_at"] = row["created_at"]
         calls = []
 
@@ -53,12 +53,15 @@ class AutomaticProgress(unittest.TestCase):
             return dispatch_runtime.worker_done(cli, item["id"], ticket, now=io.now())["wake"]
 
         self.assertEqual(finish(), "requested")
+        io.issues["ctrl-1"]["metadata"][nd.WORK_WINDOW_KEY] = json.dumps(dict(
+            state="armed", mode="run_for", pause_at=io.now().isoformat()))
+        self.assertEqual(finish(), "requested")
         io.issues["ctrl-1"]["metadata"][nd.WORK_WINDOW_KEY] = json.dumps(dict(state="paused"))
         self.assertEqual(finish(), "held")
         del io.issues["ctrl-1"]["metadata"][nd.WORK_WINDOW_KEY]
-        io.autopilots["ap-qa"]["description"] = io.autopilots["ap-dev"]["description"]
+        io.autopilots["ap-qa_handoff"]["description"] = io.autopilots["ap-dev"]["description"]
         self.assertEqual(finish(), "rule_changed")
-        self.assertEqual(calls, ["ap-qa"])
+        self.assertEqual(calls, ["ap-qa_handoff", "ap-qa_handoff"])
 
     def test_early_wake_requires_terminal_run_and_unchanged_ownership(self):
         for outcome in ("terminal", "active", "reassigned", "held"):

@@ -1,0 +1,141 @@
+"""Additional regression evidence. This never replaces a required check receipt."""
+
+import json
+from pathlib import Path
+import subprocess
+
+from check_runtime import digest
+from native_contract import parse_candidate
+from queue_drain import closed, reserve_intake
+from workflow_admin import project_issues
+
+
+POLICY = (
+    "MTW_BASELINE_REGRESSION 1 仅限额外扩展回归。标准 run-checks、原单验收、原单要求修复的失败项、CI、安全及数据完整性必过。"
+    "先读原单最新验收和处理记录，复跑先前失败项。扩展失败在树外隔离导出候选 BASE，"
+    "用相同命令、依赖、数据和环境对照本轮各目标，核对测试未被削弱。"
+    "新增或恶化按阶段报 reject/regression。缺证据、波动或无法判断报 human。"
+    "仅原有且不影响本单验收的稳定失败，在原单记录对照、命令、环境和日志位置，"
+    "用 --action finalize --baseline-report 树外JSON，脚本会复用或创建独立待办。"
+    "JSON 包含 ticket、base（完整 BASE）、command、environment、baseline 和 targets。"
+    "baseline 为 {用例ID:脱敏失败特征}，targets 为 {完整TREE:{用例ID:脱敏失败特征}}，"
+    "包含每个已验目标树。pytest 用 tests/文件.py::函数[参数]，特征保留断言、期望和实际值，"
+    "仅消除行号、临时路径等无关差异。失败特征须逐项完全相同。"
+    "成功后回读 mtw_baseline_regression.identifier 并在原单注明跟踪单号。"
+    "reported=false 按 outcome 调用 report-failure，禁止去掉报告重试或跳过失败项。"
+)
+
+
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate fields")
+    return obj
+
+
+def compare(report, ticket, candidate, trees):
+    """Only an exact subset of known failures may remain on each tested tree."""
+    if (not isinstance(report, dict) or not candidate or report.get("ticket") != ticket
+            or report.get("base") != candidate["base"] or not trees
+            or not isinstance(report.get("targets"), dict) or set(report["targets"]) != set(trees)
+            or not all(isinstance(report.get(k), str) and report[k].strip() for k in ("command", "environment"))):
+        raise ValueError("missing or stale baseline evidence")
+    baseline = report.get("baseline")
+    failures = {}
+    for cases in [baseline, *report["targets"].values()]:
+        if not isinstance(cases, dict) or not all(
+                isinstance(s, str) and s.strip() and len(s) <= 500 and len(s.splitlines()) == 1
+                for pair in cases.items() for s in pair):
+            raise ValueError("invalid failure map")
+    for cases in report["targets"].values():
+        for name, signature in cases.items():
+            if baseline.get(name) != signature:
+                return None
+            failures[name] = signature
+    if not failures:
+        raise ValueError("no supplemental failures")
+    return failures
+
+
+def tracking_issue(worker, ctx, base, failures):
+    """An existing open follow-up can also be reused while intake is closed."""
+    api = worker.io.cli
+    marker = f"MTW_BASELINE {worker.issue_id} {base}"
+
+    def find(expected_nonce=None):
+        matches = []
+        for row in project_issues({"project": worker.project}, api,
+                                  fields="id,project_id,identifier,description,status,status_category"):
+            body = row.get("description") or ""
+            lines = body.splitlines()
+            if (row["id"] != worker.issue_id and not closed(row)
+                    and (marker in lines or (expected_nonce and f"MTW_FOLLOWUP {expected_nonce}" in lines))):
+                matches.append(row)
+        if len(matches) > 1:
+            raise ValueError("ambiguous follow-up")
+        if matches:
+            row = api("issue", "get", matches[0]["id"])
+            lines = (row.get("description") or "").splitlines()
+            if (row["id"] != matches[0]["id"] or row.get("project_id") != worker.project
+                    or row.get("workspace_id") != worker.workspace or closed(row)
+                    or marker not in lines or not all("MTW_TEST " + name in lines for name in failures)
+                    or (expected_nonce and f"MTW_FOLLOWUP {expected_nonce}" not in lines)):
+                raise ValueError("follow-up mismatch")
+            return row
+
+    existing = find()
+    if existing:
+        return existing
+    with reserve_intake(api, worker.project, worker.scope, owner="followup:" + worker.agent_id) as nonce:
+        existing = find()
+        if existing:
+            return existing
+        if not worker._current_assignment(ctx, require_active=True):
+            raise ValueError("ownership changed")
+        ref = ctx["issue"].get("identifier") or worker.issue_id
+        body = (f"来源 [{ref}](mention://issue/{worker.issue_id})，基线 {base}。"
+                "核实以下扩展用例的预期，修复原有失败并在相同环境复测，命令和日志见原单验收记录。\n\n"
+                + "\n".join(f"MTW_TEST {name}\n{failures[name]}" for name in sorted(failures))
+                + f"\n\n{marker}\nMTW_FOLLOWUP {nonce}")
+        created_id = None
+        try:
+            created = api("issue", "create", "--project", worker.project, "--status", "backlog",
+                          "--title", f"[基线回归] 修复 {ref} 验收发现的既有测试失败",
+                          "--description-stdin", "--pr-auto-complete", "off", stdin=body)
+            if isinstance(created, dict):
+                created_id = created.get("id")
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+            pass
+        row = find(nonce)
+        if (not row or (created_id and row["id"] != created_id)
+                or (row.get("creator_id") and (row.get("creator_type") != "agent"
+                                               or row.get("creator_id") != worker.agent_id))):
+            raise RuntimeError("follow-up not confirmed")
+        return row
+
+
+def record(worker, ctx, proof, path):
+    if path is None:
+        return None
+    try:
+        source = Path(path).resolve(strict=True)
+        if source.is_relative_to(Path(ctx["worktree"]).resolve()) or source.stat().st_size > 131072:
+            raise ValueError("unsafe report")
+        report = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+        candidate = parse_candidate(ctx["meta"].get("mtw_candidate"))
+        trees = [r["tree"] for r in proof]
+        failures = compare(report, ctx["ticket"], candidate, trees)
+        if failures is None:
+            outcome = "reject" if ctx["stage"] == "mtw:verify:stage-1" else "regression"
+            return dict(action="finalize", outcome=outcome, reasons=["new_or_changed_failure"], reported=False)
+        tracking = tracking_issue(worker, ctx, candidate["base"], failures)
+        if not worker._current_assignment(ctx, require_active=True):
+            raise ValueError("ownership changed")
+        summary = dict(ticket=ctx["ticket"], base=candidate["base"], trees=trees, issue=tracking["id"],
+                       identifier=tracking["identifier"], count=len(failures), evidence=digest(report))
+        worker._set_meta(worker.issue_id, "mtw_baseline_regression", json.dumps(summary, separators=(",", ":")))
+        if not worker._current_assignment(ctx, require_active=True):
+            raise ValueError("ownership changed")
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError):
+        return dict(action="finalize", outcome="human", reasons=["invalid_baseline_or_unconfirmed_followup"], reported=False)
+    return None

@@ -191,7 +191,8 @@ def initialize_home(home):
                 "local-node-*.json\nskills/\nbindings.json\nteam.json\nchecks.json\ndispatch-*\n*.new\n*.tmp\n"
                 "resources.json\nnative.json\nset.json\ncleanup-state.json\nadmin-switch.json\ndispatcher-service.json\n"
                 "releases/\nverify-cache/\ntrial-results/\n"
-                "feishu-notify.json\nfeishu-notify-state.json\n*.log\ninstall-dispatcher.ps1\n"
+                "feishu-notify.json\nfeishu-notify-state.json\ngeneral-feishu-notify.json\ngeneral-records/\n"
+                "general-operations.json\nbacklog-pause.json\nwatchdog*.json\n*.log\ninstall-dispatcher.ps1\n"
             )
 
 
@@ -212,7 +213,7 @@ def verify_git_instructions(decision):
     return (
         f"MTW_VERIFY_DELIVERY {delivery}\n{VERIFY_MERGE}{merge}\n{optimization_line}\n{BRANCH_CI_GRANT}{ci}\n"
         f"{scope['owner']} 授权仅限本套 {scope['set_id']} 的本单分支（含 after-PR 回归），撤销即停。"
-        f"Bug/需求单{commit}在本单共享工作区 mtw/issue-UUID 提交，{push}将该提交普通推送至同仓 fix/issue-UUID 并维护本单 PR。"
+        f"Bug/需求单{commit}在本单登记的 mtw/分支名 提交，{push}将该提交普通推送至同仓对应的 fix/分支名 并维护本单 PR。"
         "优化和 CI 修复各用独立标记。仅由 native_verify.py 按票据执行，禁止直推目标、强推或修改他人 PR。"
     )
 

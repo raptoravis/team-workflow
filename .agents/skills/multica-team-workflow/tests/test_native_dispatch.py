@@ -117,7 +117,7 @@ class FakeIO:
         specs = rule_specs(config)
         self.autopilots = {}
         self.ap_runs = {}
-        for lane in ("dev", "qa"):
+        for lane in ("dev", "qa", "qa_handoff"):
             ap_id = f"ap-{lane}"
             self.autopilots[ap_id] = {
                 "id": ap_id,
@@ -342,6 +342,69 @@ def make_config():
 
 
 class NativeDispatchTests(unittest.TestCase):
+    def test_qa_catalog_failure_diagnostic_does_not_include_credentials(self):
+        config = make_config()
+        runner = nd.NativeDispatcher(config, mode="qa", io=FakeIO(config))
+        secret = "example-private-value"
+        with patch.object(runner, "_load_remote_features", side_effect=RuntimeError("HTTP 403 " + secret)):
+            self.assertIsNone(runner._select_next_qa_target(SHA_TIP, []))
+        self.assertEqual(runner.report["qa_catalog_error"]["reason"], "http 403")
+        self.assertNotIn(secret, json.dumps(runner.report))
+
+    def test_qa_handoff_advances_when_exploration_paused_without_creating_session(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.autopilots["ap-qa"]["status"] = "paused"
+        ticket = "100.n1.qa.agent-qa"
+        item = io.add_issue("session", status="in_progress", assignee="agent-qa",
+                            labels=("mtw:type:qa-session",), metadata={
+                                "mtw_ticket": ticket, "mtw_native_scope": cfg["native_scope"],
+                                "mtw_result": ticket + ":done",
+                                "mtw_native_claim": json.dumps(dict(ticket=ticket, agent="agent-qa", role="qa",
+                                                                    run_id="qa-run", state="assigned"))})
+        io.runs["session"].append(dict(id="qa-run", agent_id="agent-qa", status="completed"))
+        report = nd.NativeDispatcher(cfg, mode="qa_handoff", io=io).run()
+        self.assertEqual(report["handoffs"], 1)
+        self.assertEqual(item["status"], "done")
+        self.assertFalse(any(call[:2] == ("issue", "create") for call in io.calls))
+
+    def test_qa_passes_share_exclusive_lock(self):
+        from dispatch_runtime import run_exclusive
+        from installation_lock import installation_lock
+        cfg = make_config()
+        io = FakeIO(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with installation_lock(home / "qa-pass"):
+                for mode in ("qa", "qa_handoff"):
+                    runner = nd.NativeDispatcher(cfg, mode=mode, io=io)
+                    runner.runtime_home = home
+                    self.assertEqual(run_exclusive(runner)["exit_reason"], "pass_already_running")
+            self.assertFalse(any(call[:2] == ("issue", "create") for call in io.calls))
+
+    def test_legacy_migration_rejects_queued_qa_even_when_forced(self):
+        cfg = make_config()
+        cfg.update(owner="owner", autopilot_id="dev", agents=[{"agent_id": "dispatcher"}])
+        plans = {"qa": {"id": "qa", "data": {"autopilot": {"id": "qa", "assignee_id": "dispatcher", "status": "paused"}}}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native, "native_state", return_value=cfg), \
+                patch.object(native, "plan_rules", return_value=plans), patch.object(native, "retire_legacy"), \
+                patch.object(native, "execution_history", return_value=[{"status": "queued"}]):
+            with self.assertRaisesRegex(ValueError, "queued or active"):
+                native.pause_native(tmp, cfg, force=True)
+
+    def test_paused_qa_rule_does_not_block_business_issue_dispatch(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.autopilots["ap-qa"]["status"] = "paused"
+        io.add_issue("bug-1", status="todo",
+                     labels=("mtw:type:bug", QA_BUG_SOURCE_LABEL, "mtw:attempt:0"),
+                     metadata={"mtw_native_scope": cfg["native_scope"]})
+        qa = nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        self.assertEqual(qa["exit_reason"], "paused")
+        dev = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(dev["exit_reason"], "completed")
+        self.assertEqual(io.issues["bug-1"]["assignee_id"], "agent-dev")
+
     def test_dev_trigger_expires_after_two_five_minute_intervals(self):
         for age, expected in ((600, "completed"), (601, "stale_trigger")):
             with self.subTest(age=age):
@@ -915,7 +978,9 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertNotIn("mtw_native_qa_session", io.issues["ctrl-1"]["metadata"])
         created = [i for iid, i in io.issues.items() if iid.startswith("issue-")]
         self.assertTrue(created)
-        self.assertEqual(json.loads(created[0]["metadata"]["mtw_native_claim"])["control_issue"], "ctrl-1")
+        claim = json.loads(created[0]["metadata"]["mtw_native_claim"])
+        self.assertEqual(claim["control_issue"], "ctrl-1")
+        self.assertNotIn("drain", claim)
         self.assertIn("`v3-streaming-speech-reply-isolation`", created[0]["description"])
         self.assertIn(SHA_TIP, created[0]["description"])
         self.assertEqual(nd.FEATURE_ID_RE.search(created[0]["description"])[1], "v3-streaming-speech-reply-isolation")
@@ -985,6 +1050,28 @@ class NativeDispatchTests(unittest.TestCase):
                 with patch.object(io, "cli", side_effect=close):
                     nd.NativeDispatcher(io.config, mode=mode, io=io).run()
                 self.assertIn(nd.queue_drain.CLOSING_KEY, meta)
+                self.assertNotIn(key, meta)
+                self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_deadline_during_creation_intent_stops_both_qa_and_ci(self):
+        import test_qa_paths
+        for mode, key in (("qa", "mtw_native_qa_session"), ("dev", "mtw_native_ci_intake")):
+            with self.subTest(mode=mode):
+                io = test_qa_paths.catalog([test_qa_paths.path()]) if mode == "qa" else self._failed_branch_ci()[1]
+                meta = io.issues[io.config["control_issue"]]["metadata"]
+                cutoff = io.now() + timedelta(seconds=1)
+                meta[nd.WORK_WINDOW_KEY] = nd.encode_work_window(dict(
+                    state="armed", mode="run_for", pause_at=cutoff.isoformat()))
+                original = io.cli
+
+                def expire(*args, **kwargs):
+                    if args[:3] == ("issue", "metadata", "set") and key in args:
+                        io.now_dt = cutoff
+                    return original(*args, **kwargs)
+
+                with patch.object(io, "cli", side_effect=expire):
+                    nd.NativeDispatcher(io.config, mode=mode, io=io).run()
+                self.assertEqual(io.now(), cutoff)
                 self.assertNotIn(key, meta)
                 self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
 
@@ -1100,7 +1187,8 @@ class NativeDispatchTests(unittest.TestCase):
             dispatcher.runtime_home = Path(tmp)
             (Path(tmp) / "native.json").write_text(json.dumps(state))
             paused = dispatcher._pause_managed_autopilots({})
-        self.assertEqual(set(paused), {"general_patrol", "general_weekly"})
+        self.assertEqual(set(paused), {"general_patrol"})
+        self.assertEqual(io.autopilots["general_weekly"]["status"], "active")
         self.assertEqual(io.autopilots["general_daily"]["status"], "active")
 
     def test_guards_halt_on_backlog_protection_and_paused_bot(self):
@@ -1191,6 +1279,23 @@ class NativeDispatchTests(unittest.TestCase):
             ("api", f"repos/org/repo/git/commits/{SHA_MERGED}"): {"sha": SHA_MERGED, "tree": {"sha": SHA_TREE}},
         }
         return cfg, io
+
+    def test_published_branch_must_match_registered_worktree(self):
+        cfg, io = self._merged_issue()
+        dispatch = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        item = io.issues["bug-same-tree"]
+        item["identifier"] = "BMTX-79"
+        meta = item["metadata"]
+        ticket, _, _, tested = meta["mtw_published"].split(":", 3)
+        meta.update(mtw_tested=tested, mtw_remote="fix/bmtx-79-login",
+                    mtw_issue_workspace=json.dumps(dict(issue=item["id"], path=r"D:\work\bmtx-79-login",
+                                                        branch="mtw/bmtx-79-login")))
+        pr = io.gh_responses[("pr", "view", "905")]
+        args = (item, "verify", "published", ticket, "mtw:verify:deliver")
+        pr["headRefName"] = meta["mtw_remote"]
+        self.assertEqual(dispatch._validate_dev_evidence(*args), (meta["mtw_published"], None))
+        pr["headRefName"] = meta["mtw_remote"] = "fix/bmtx-79-another"
+        self.assertEqual(dispatch._validate_dev_evidence(*args), (None, "invalid_published_evidence"))
 
     def test_disjoint_changes_close_without_stage2_even_with_later_tip(self):
         for squash in (True, False):

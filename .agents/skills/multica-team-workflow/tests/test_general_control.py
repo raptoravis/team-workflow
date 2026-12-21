@@ -33,7 +33,8 @@ class Control(unittest.TestCase):
                           owner="owner", tech_lead="lead", workflow_version=WORKFLOW_VERSION,
                           agents=[dict(role="Dispatchbot", agent_id="dispatch", agent_name="Dispatch")],
                           bindings={"Dispatch": "rt"}, general_enabled=True, control_issue="ctrl",
-                          embedded=dict(dispatcher_agent="dispatch", pools=pool), qa=["qa"], qa_autopilot_id="ap")
+                          embedded=dict(dispatcher_agent="dispatch", pools=pool), qa=["qa"], qa_autopilot_id="ap",
+                          qa_handoff_autopilot_id="handoff-ap")
         (self.home / "native.json").write_text(json.dumps(self.state))
         self.scope = scope_digest(self.state)
         self.control = dict(id="ctrl", workspace_id="ws", project_id="p", status=CONTROL_STATUS,
@@ -50,8 +51,8 @@ class Control(unittest.TestCase):
         spec = rule_specs(self.state)["qa"]
         self.ap = dict(id="ap", title=spec["title"], description=spec["prompt"], workspace_id="ws", project_id="p",
                        execution_mode="run_only", created_by_id="owner", created_by_type="member",
-                       assignee_type="agent", assignee_id="dispatch", status="active",
-                       next_run_at=(self.now+timedelta(minutes=10)).isoformat())
+                       assignee_type="agent", assignee_id="dispatch", status="active")
+        self.next_run = (self.now+timedelta(minutes=10)).isoformat()
         self.runs = [dict(id="old", autopilot_id="ap", status="failed", source="schedule",
                           trigger_id="tr", triggered_at=self.now.isoformat())]
         self.evidence = dict(id="e", issue_id="bug", author_type="member", author_id="lead", revision=1,
@@ -81,13 +82,19 @@ class Control(unittest.TestCase):
         if a[:2] == ("runtime", "list"):
             return [dict(id="rt", status="online")]
         if a[:2] == ("autopilot", "get"):
-            return dict(autopilot=self.ap, triggers=[dict(id="tr", kind="schedule", enabled=True,
-                        timezone="Asia/Shanghai", cron_expression=rule_specs(self.state)["qa"]["cron"])])
+            lane = "dev" if a[2] == "dev-ap" else "qa_handoff" if a[2] == "handoff-ap" else "qa"
+            rule = self.ap
+            if lane == "qa_handoff":
+                spec = rule_specs(self.state)[lane]
+                rule = dict(self.ap, id="handoff-ap", title=spec["title"], description=spec["prompt"])
+            return dict(autopilot=rule, triggers=[dict(id="tr", kind="schedule", enabled=True,
+                        autopilot_id=a[2], next_run_at=self.next_run,
+                        timezone="Asia/Shanghai", cron_expression=rule_specs(self.state)[lane]["cron"])])
         if a[:2] == ("autopilot", "runs"):
             return dict(runs=self.runs, total=len(self.runs))
         self.writes.append(a)
         if a[:2] == ("autopilot", "trigger"):
-            self.runs.insert(0, dict(id="new", autopilot_id="ap", source="manual", status="running",
+            self.runs.insert(0, dict(id="new", autopilot_id=a[2], source="manual", status="running",
                                      triggered_at=datetime.now(timezone.utc).isoformat()))
         elif a[:2] == ("issue", "metadata"):
             if a[3] == self.item["id"]:
@@ -101,13 +108,13 @@ class Control(unittest.TestCase):
                 del self.control["metadata"][a[5]]
         elif a[:2] == ("issue", "status"):
             self.assertIn("--no-start", a)
-            self.item.update(status="todo", revision=6)
+            self.item.update(status=a[3], revision=6)
         elif a[:2] == ("issue", "assign"):
             self.assertIn("--unassign", a)
             self.assertNotIn("--no-start", a)
             self.item.update(assignee_id=None, revision=7)
         elif a[:3] == ("issue", "label", "remove"):
-            self.item["labels"].pop()
+            self.item["labels"] = [lab for lab in self.item["labels"] if lab.get("id") != a[-1]]
         else:
             raise AssertionError(a)
 
@@ -120,6 +127,74 @@ class Control(unittest.TestCase):
         self.args.apply = True
         self.args.confirm = plan["confirm"]
         return plan
+
+    def test_review_feature_returns_to_same_stage_and_checks_evidence(self):
+        self.args.unblock, self.args.evidence = "P-1", "e"
+        self.state.update(autopilot_id="dev-ap", review=["review"])
+        self.state["embedded"].update(qa_origin_agent_ids=[], issue_origin_agent_ids=["issue"])
+        (self.home / "native.json").write_text(json.dumps(self.state))
+        spec = rule_specs(self.state)["dev"]
+        self.ap.update(id="dev-ap", title=spec["title"], description=spec["prompt"])
+        ticket = "1.nonce.review.review"
+        self.item.update(status="in_review", creator_id="issue")
+        self.item["labels"] = [self.item["labels"][1], *[dict(name=s) for s in
+                               ("mtw:source:issuebot", "mtw:type:feature", "mtw:review:pending")]]
+        self.item["metadata"].update(mtw_result=ticket+":human", mtw_ticket=ticket, mtw_consumed=ticket,
+            mtw_candidate="tree", mtw_native_claim=json.dumps(dict(ticket=ticket, role="review", agent="review",
+            stage="mtw:review:pending", input="tree", run_id="r")))
+        def api(*args):
+            reply = self.api(*args)
+            if args[:2] == ("issue", "runs"):
+                reply[0]["agent_id"] = "review"
+            return reply
+        self.args.confirm = ops.manage(self.home, self.args, api)["confirm"]
+        self.args.apply = True
+        self.item["metadata"]["mtw_candidate"] = "other"
+        with self.assertRaises(ValueError):
+            ops.manage(self.home, self.args, api)
+        self.assertFalse(self.writes)
+        self.item["metadata"]["mtw_candidate"] = "tree"
+        self.assertEqual(ops.manage(self.home, self.args, api)["result"], "awaiting_dispatch")
+        self.assertEqual(self.item["status"], "in_review")
+        self.assertIn("mtw:review:pending", ops.labels(self.item))
+
+    def test_escalated_verify_reject_requires_reviewed_tree_and_specific_approval(self):
+        self.args.unblock, self.args.evidence = "P-1", "e"
+        self.state.update(autopilot_id="dev-ap", verify=["verify"])
+        self.state["embedded"].update(qa_origin_agent_ids=[], issue_origin_agent_ids=["issue"])
+        (self.home / "native.json").write_text(json.dumps(self.state))
+        spec = rule_specs(self.state)["dev"]
+        self.ap.update(id="dev-ap", title=spec["title"], description=spec["prompt"])
+        ticket = "1.nonce.verify.verify"
+        tree = "b" * 40
+        candidate = ":".join(("2.n.dev.dev", "a"*40, "a"*40, "-", "-", tree))
+        reviewed = "3.n.review.review:" + candidate
+        self.item.update(status="in_review", creator_id="issue")
+        self.item["labels"] = [self.item["labels"][1], *[dict(name=s) for s in
+                               ("mtw:source:issuebot", "mtw:type:feature", "mtw:verify:stage-1", "mtw:attempt:2")]]
+        meta = self.item["metadata"]
+        meta.update(mtw_result=ticket+":reject", mtw_ticket=ticket, mtw_consumed=ticket,
+                    mtw_candidate=candidate, mtw_review_input=reviewed, mtw_reviewed=reviewed,
+                    mtw_native_claim=json.dumps(dict(ticket=ticket, role="verify", agent="verify",
+                    stage="mtw:verify:stage-1", input=reviewed, run_id="r")))
+        def api(*args):
+            reply = self.api(*args)
+            if args[:2] == ("issue", "runs"):
+                reply[0]["agent_id"] = "verify"
+            return reply
+        with self.assertRaisesRegex(ValueError, "原候选树"):
+            ops.manage(self.home, self.args, api)
+        self.evidence["content"] += "\nMTW_REVERIFY " + tree
+        self.args.confirm = ops.manage(self.home, self.args, api)["confirm"]
+        self.args.apply = True
+        for update in (dict(mtw_reviewed="stale"), dict(mtw_candidate="stale"), dict(mtw_delivery="published")):
+            with patch.dict(meta, update), self.assertRaises(ValueError):
+                ops.manage(self.home, self.args, api)
+        self.assertFalse(self.writes)
+        self.assertEqual(ops.manage(self.home, self.args, api)["result"], "awaiting_dispatch")
+        self.assertEqual(self.item["status"], "in_review")
+        self.assertIn("mtw:attempt:2", ops.labels(self.item))
+        self.assertEqual(meta["mtw_result"], ticket+":reject")
 
     def test_unblock_rechecks_and_releases_label_last(self):
         self.args.unblock = "P-1"
@@ -215,6 +290,14 @@ class Control(unittest.TestCase):
         self.preview()
         self.assertEqual(self.call()["result"], "awaiting_dispatch")
 
+    def test_recover_uses_trigger_deadline_instead_of_rule_summary(self):
+        self.args.recover = "qa"
+        self.ap["next_run_at"] = self.next_run
+        self.next_run = (self.now + timedelta(seconds=30)).isoformat()
+        with self.assertRaises(ValueError):
+            self.preview()
+        self.assertFalse(self.writes)
+
     def test_recover_is_bound_to_failure_no_replay(self):
         self.args.recover = "qa"
         self.preview()
@@ -223,6 +306,14 @@ class Control(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call()
         self.assertEqual(self.writes, [("autopilot", "trigger", "ap")])
+
+        self.writes.clear()
+        self.args.recover, self.args.apply, self.args.confirm = "qa_handoff", False, None
+        self.runs = [dict(id="old-handoff", autopilot_id="handoff-ap", status="failed", source="schedule",
+                          trigger_id="tr", triggered_at=self.now.isoformat())]
+        self.preview()
+        self.assertEqual(self.call()["result"], "triggered")
+        self.assertEqual(self.writes, [("autopilot", "trigger", "handoff-ap")])
 
     def test_recovery_denies_holds_pauses_quota_and_inflight_merge(self):
         self.args.recover = "qa"

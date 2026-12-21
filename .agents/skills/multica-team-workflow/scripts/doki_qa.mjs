@@ -54,15 +54,21 @@ export async function acquireAccount() {
   throw Error('All three dedicated dev QA account slots are busy')
 }
 
-function fixture(repo) {
+function fixedCode(repo) {
   // Same dev E2E fixtures as prepare-qa-identities.mjs. Never load the .env into process.env.
   const code = process.env.E2E_AUTH_CODE ??
     readFileSync(resolve(repo, 'backend/.env'), 'utf8').match(/^AUTH_E2E_FIXED_CODE=(\d{6})$/m)?.[1]
+  if (!/^\d{6}$/.test(code)) throw Error('Missing dev E2E login configuration')
+  return code
+}
+
+function gateCookie(repo) {
   const gate = process.env.E2E_GATE_PASSWORD ??
     readFileSync(resolve(repo, 'scripts/prepare-qa-identities.mjs'), 'utf8')
       .match(/E2E_GATE_PASSWORD \?\? '([^']+)'/)?.[1]
-  if (!/^\d{6}$/.test(code) || !gate || /[;\s]/.test(gate)) throw Error('Missing dev E2E login configuration')
-  return { code, gate }
+  if (!gate || /[;\s]/.test(gate)) throw Error('Missing dev gate configuration')
+  return { name: 'dokiworlds_pass', value: gate, domain: 'dev.aimeng.ai', path: '/', secure: true,
+    httpOnly: false, sameSite: 'Lax', expires: -1 }
 }
 
 async function json(client, path, options = {}) {
@@ -81,7 +87,7 @@ export function verifyDeployment(deploy, sha) {
   }
 }
 
-async function checkAccount(client, session, email) {
+async function checkAccount(client, session, email, reviewPack) {
   const headers = { Authorization: 'DokiSession ' + session.session_id }
   const user = await json(client, '/api/auth/me', { headers })
   if (!user.id || user.id !== session.user.id || user.email !== email ||
@@ -89,9 +95,39 @@ async function checkAccount(client, session, email) {
     throw Error('Unexpected dev QA identity')
   }
   const wallet = await json(client, '/api/billing/me?includeCatalog=false', { headers })
+  if (reviewPack) return wallet.creatorFirstStory
   return {
     freeStory: wallet.creatorFirstStory?.status === 'available',
     freeCall: wallet.liveChat?.trial?.remaining > 0,
+  }
+}
+
+// Match begin_create's idempotency key for this account, never a pack ID from the page.
+export function freeReviewGuard(owner, check, api) {
+  let packId
+  const approved = new Set()
+  return {
+    arm(key) {
+      requireRun(key)
+      if (packId || !owner) throw Error('Invalid free story confirmation')
+      packId = 'creator_playtest_' + createHash('sha256').update(owner + ':' + key).digest('hex').slice(0, 32)
+    },
+    async approve(path, method, body) {
+      const stage = body?.stage
+      if (!packId || path !== '/api/creator/packs/' + packId + '/generation-checkpoint' ||
+          method !== 'PATCH' || !['source', 'chapters', 'locations', 'characters', 'story'].includes(stage) ||
+          !body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload) ||
+          Object.keys(body).length !== 2 || approved.has(stage)) throw Error('QA review not permitted')
+      approved.add(stage)
+      const waiver = await check(packId)
+      if (waiver?.packId !== packId || !['held', 'used'].includes(waiver.status)) {
+        throw Error('Free story confirmation not bound to this pack')
+      }
+      const entries = await api('/api/creator/packs/generations')
+      const matches = entries.filter(row => row.packId === packId)
+      if (matches.length !== 1 || matches[0].status !== 'review' ||
+          matches[0].reviewStage !== stage || matches[0].error) throw Error('QA review stage mismatch')
+    },
   }
 }
 
@@ -103,8 +139,80 @@ const stories = new Map([
 
 export async function ensureStory(language, owner, api) {
   if (!stories.has(language) || !owner) throw Error('Unknown QA story or owner')
-  const [source, name] = stories.get(language)
-  const title = 'QA · ' + name
+  return privateFork(language, owner, api, stories.get(language), 'QA · ')
+}
+
+// These public templates include the authoring checkpoint needed for V3 editing.
+// Keep mutable fixtures distinct from the two protected gameplay baselines.
+const reviewSources = new Map([
+  ['en', ['creator_13d69a1afb2207b2040338c460a2d401', 'The Rescue Window']],
+  ['zh', ['creator_c83880dffc6238ef53005de7f4bfc802', '孤燈疑潮']],
+])
+
+function chainFixture(language, frame) {
+  const en = language === 'en'
+  const { tools, lootPools } = frame.toolFramework
+  const assetId = en ? 'tea_flask' : 'hot_soup'
+  if (!lootPools?.some(p => p.roomId === 'room_1' && p.stock?.[assetId] > 0) ||
+      lootPools.some(p => p.id === 'qa_supplies') || tools.some(t => t.id?.startsWith('qa_supply_'))) {
+    throw Error('Unexpected V3 review template or partial fixture')
+  }
+  const pool = { id: 'qa_supplies', label: en ? 'Spare supplies' : '備用補給', scope: 'room',
+    roomId: 'room_1', tier: 'low', stock: { [assetId]: 2 }, maxClaimPerAction: 1, allowPressOn: true }
+  const common = { roomIds: ['room_1'], chapterIds: ['chapter_1'], costAtoms: [], failureAtoms: [],
+    allowedRiskTiers: ['steady'], budgetClass: 'low', intentTone: 'neutral' }
+  const start = { ...common, id: 'qa_supply_open', pressOnToolId: 'qa_supply_take',
+    label: en ? 'Check the reserve shelf' : '檢查備用架', shortLabel: en ? 'Check shelf' : '檢查架子',
+    llmDescription: en ? 'Look for a spare flask on the shelf.' : '看看架上還有沒有熱湯。',
+    fallbackText: en ? 'Check the shelf.' : '檢查架子。',
+    successAtoms: [{ kind: 'pending_loot.stage', poolId: pool.id, assetId, quantity: 1 }] }
+  const finish = { ...common, id: start.pressOnToolId, requiresPendingLoot: true,
+    label: en ? 'Take the flask' : '取走熱湯', shortLabel: en ? 'Take flask' : '取湯',
+    llmDescription: en ? 'Pack the spare flask for later.' : '收好找到的熱湯，留待稍後飲用。',
+    futurePayoffHint: en ? 'Save it for the journey.' : '留在路上喝。',
+    revealBeat: en ? 'The flask is warm.' : '湯還熱著。',
+    fallbackText: en ? 'Take the flask with you.' : '帶上熱湯。',
+    successAtoms: [{ kind: 'pending_loot.commit' }] }
+  return { baseline: frame.baseline, toolFramework: { ...frame.toolFramework,
+    tools: [...tools, start, finish], lootPools: [...lootPools, pool] } }
+}
+
+export async function ensureReviewDraft(language, owner, api, check) {
+  if (!reviewSources.has(language) || !owner) throw Error('Unknown QA review source or owner')
+  const draft = await privateFork(language, owner, api, reviewSources.get(language), 'QA V3 · ', check)
+  if (!/^proj_[a-f0-9]{16}$/.test(draft.packId)) throw Error('Unexpected QA fork ID')
+  const path = '/api/creator/packs/' + draft.packId + '/v3-framework'
+  let writeError
+  for (let pass = 0; pass < 2; pass++) {
+    const preview = await api('/api/creator/packs/' + draft.packId + '/deck-preview')
+    if (preview.packId !== draft.packId || preview.visibility !== 'private' || preview.published !== false ||
+        preview.canEdit !== true || preview.versionKind !== 'draft' || preview.actionRulesVersion !== 3) {
+      throw Error('Unsafe QA review preview')
+    }
+    const frame = await api(path)
+    const tools = frame.toolFramework?.tools
+    if (frame.editable !== true || frame.actionRulesVersion !== 3 || !frame.baseline ||
+        !Array.isArray(tools) || !tools.length) throw Error('QA fork has no editable V3 framework')
+    const opener = tools.find(t => t.id === 'qa_supply_open')
+    const target = tools.find(t => t.id === 'qa_supply_take')
+    const compiled = preview.manifest?.tools
+    if (opener && opener.pressOnToolId === target?.id && target?.requiresPendingLoot === true &&
+        compiled?.some(t => t.id === opener.id && t.pressOnToolId === target.id) &&
+        compiled.some(t => t.id === target.id && t.requiresPendingLoot === true &&
+          ['futurePayoffHint', 'revealBeat', 'fallbackText'].every(field => target[field] && t[field] === target[field]))) {
+      return { ...draft, from: opener.id, to: target.id, toolCount: tools.length }
+    }
+    if (pass) break
+    const data = chainFixture(language, frame)
+    await check()
+    // A timeout may follow a successful compile. Only read back, never replay the write.
+    try { await api(path, { method: 'PUT', data }) } catch (error) { writeError = error }
+  }
+  throw writeError ?? Error('QA chain not found after save')
+}
+
+async function privateFork(language, owner, api, [source, name], prefix, check) {
+  const title = prefix + name
   const lookup = async () => {
     const { projects } = await api('/api/studio/projects')
     const matches = projects.filter(p => p.title === title)
@@ -124,6 +232,7 @@ export async function ensureStory(language, owner, api) {
       throw Error('QA source unavailable')
     }
     // A lost POST response may already have created a draft. Only read back, never replay.
+    await check?.()
     await api('/api/studio/projects/fork', { method: 'POST', data: { templatePackId: source, title } })
       .catch(() => null)
     packId = await lookup()
@@ -155,14 +264,167 @@ export function freeRequest(path, body, trials, dialogues = new Set()) {
   return !!match && trials.has(match[1])
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en' } = {}) {
+function fullSaveList({ quota, capacity, slots, otherLanguageSaves, unresolvedSaveCount }) {
+  if (!Number.isSafeInteger(quota?.limit) || quota.limit < 1 ||
+      !Number.isSafeInteger(quota.used) || quota.used < 0) throw Error('Unknown save quota')
+  if (quota.used < quota.limit) return []
+  if (quota.used !== quota.limit || capacity?.free !== quota.limit || capacity.purchased !== 0 ||
+      capacity.bundle !== 0 || capacity.membership !== 0 || unresolvedSaveCount !== 0 ||
+      !Array.isArray(slots) || !Array.isArray(otherLanguageSaves)) throw Error('Unsafe save capacity')
+  const rows = [...slots.filter(s => s.status !== 'empty'), ...otherLanguageSaves]
+  if (rows.length !== quota.used || new Set(rows.map(s => JSON.stringify([s.packId, s.slot]))).size !== quota.used ||
+      rows.some(s => typeof s.packId !== 'string' || !s.packId.trim() || s.packId.length > 64 ||
+        !Number.isSafeInteger(s.slot) || s.slot < 1 || s.slot > quota.limit ||
+        !/^[a-f0-9]{64}$/.test(s.deletionVersion) ||
+        !/^\d{4}-\d\d-\d\dT.*(Z|[+-]\d\d:\d\d)$/.test(s.savedAt) || !Number.isFinite(Date.parse(s.savedAt)))) {
+    throw Error('Incomplete save inventory')
+  }
+  rows.sort((a, b) => Date.parse(a.savedAt) - Date.parse(b.savedAt))
+  if (rows.length > 1 && Date.parse(rows[0].savedAt) === Date.parse(rows[1].savedAt)) {
+    throw Error('Ambiguous oldest save')
+  }
+  return rows
+}
+
+// The caller supplies no account, pack, slot or version. Never replay an uncertain deletion.
+export function saveSpaceGuard(check, api) {
+  let busy = false
+  let uncertain = false
+  const list = () => api('/api/game/slots?allWorlds=true&includeOtherLanguageSaves=true')
+  return async () => {
+    if (busy || uncertain) throw Error('Save cleanup pending or unconfirmed')
+    busy = true
+    try {
+      await check()
+      const before = await list()
+      const [target] = fullSaveList(before)
+      if (!target) return { deleted: false, quota: before.quota }
+      const { packId, slot, deletionVersion, savedAt } = target
+      await check()
+      const fresh = await list()
+      const [oldest] = fullSaveList(fresh)
+      if (!oldest || fresh.quota.limit !== before.quota.limit || oldest.packId !== packId ||
+          oldest.slot !== slot || oldest.deletionVersion !== deletionVersion || oldest.savedAt !== savedAt) {
+        throw Error('Save inventory changed')
+      }
+      uncertain = true
+      const params = new URLSearchParams({ packId, saveSlot: String(slot) })
+      const result = await api('/api/game/save?' + params, {
+        method: 'DELETE', data: { confirm: true, deletionVersion },
+      })
+      const { quota } = await list()
+      if (result.deleted !== true || result.packId !== packId || result.slot !== slot ||
+          quota?.limit !== before.quota.limit || quota.used !== before.quota.used - 1 ||
+          result.quota?.used !== quota.used || result.quota.limit !== quota.limit) {
+        throw Error('Save cleanup unconfirmed')
+      }
+      uncertain = false
+      return { deleted: true, slot, savedAt, quota }
+    } finally {
+      busy = false
+    }
+  }
+}
+
+function requireRun(runId) {
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(runId)) throw Error('Invalid QA Run UUID')
+}
+
+// Leave the page blank so the caller can hold hydration before the first navigation.
+async function guestBrowser(repo, runId, sha) {
+  requireRun(runId)
+  const { chromium } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+  const browser = await chromium.launch()
+  try {
+    const context = await browser.newContext({ baseURL: origin, locale: 'zh-TW', serviceWorkers: 'block',
+      extraHTTPHeaders: { 'Accept-Language': 'zh-TW,en;q=0.9' } })
+    await context.addCookies([gateCookie(repo)])
+    const check = async () => verifyDeployment(await json(context.request, '/api/deploy-info'), sha)
+    await check()
+    return { browser, context, page: await context.newPage(), check }
+  } catch (error) {
+    await browser.close()
+    throw error
+  }
+}
+
+export async function openGuestQA(repo, runId, sha) {
+  const qa = await guestBrowser(repo, runId, sha)
+  try {
+    await qa.context.route('**/api/auth/**', route =>
+      ['GET', 'HEAD', 'OPTIONS'].includes(route.request().method()) ? route.continue() : route.abort('blockedbyclient'))
+    return qa
+  } catch (error) {
+    await qa.browser.close()
+    throw error
+  }
+}
+
+// A pre-authenticated openQA page would skip the login dialog and its navigation callback.
+export async function verifyHeaderCreateLogin(repo, runId, sha) {
+  const { browser, context, page, check } = await guestBrowser(repo, runId, sha)
+  let account
+  try {
+    const errors = []
+    page.on('pageerror', () => errors.push('pageerror'))
+    page.on('console', message => { if (message.type() === 'error') errors.push('console') })
+    page.on('response', response => { if (response.status() >= 400) errors.push(response.status()) })
+    page.on('framenavigated', frame => {
+      if (frame === page.mainFrame() && new URL(frame.url()).pathname.startsWith('/scripts/')) errors.push('play')
+    })
+    const home = await page.goto('/', { waitUntil: 'domcontentloaded' })
+    if (!home?.ok() || page.url() !== origin + '/') throw Error('dev guest homepage unavailable')
+    const create = page.getByRole('button', { name: '創作', exact: true })
+    await create.waitFor()
+    const key = 'dokiworlds:guest-pending-play'
+    const ready = await page.evaluate(key => {
+      if (localStorage.getItem('dokiworlds:session-id') || localStorage.getItem('dokiworlds:session-snapshot')) return false
+      sessionStorage.setItem(key, 'earlier-pack')
+      return sessionStorage.getItem(key) === 'earlier-pack'
+    }, key)
+    if (!ready) throw Error('Cannot prepare anonymous pending play intent')
+    await create.click()
+    const dialog = page.getByRole('dialog', { name: '登入', exact: true })
+    await dialog.waitFor()
+    await check()
+    const code = fixedCode(repo)
+    account = await acquireAccount()
+    let session
+    try {
+      if (new URL(page.url()).origin !== origin) throw Error()
+      await dialog.locator('input[type="email"]').fill(account.email)
+      await dialog.getByRole('button', { name: '傳送驗證碼', exact: true }).click()
+      await dialog.locator('input[inputmode="numeric"]').fill(code)
+      const [response] = await Promise.all([
+        page.waitForResponse(origin + '/api/auth/email/verify'),
+        dialog.getByRole('button', { name: '驗證並登入', exact: true }).click(),
+      ])
+      if (!response.ok()) throw Error()
+      session = await response.json()
+    } catch {
+      // Playwright fill errors can include the email or code.
+      throw Error('QA email verification failed in the creation dialog')
+    }
+    if (!/^[0-9a-f]{32}$/.test(session?.session_id) || session.user?.email !== account.email) {
+      throw Error('Invalid dev browser login')
+    }
+    await checkAccount(context.request, session, account.email)
+    await page.waitForURL(url => url.origin === origin && url.pathname === '/create')
+    const cleared = await page.evaluate(key => sessionStorage.getItem(key) === null, key)
+    if (!cleared) throw Error('Pending play intent survived creation login')
+    await check()
+    if (errors.length) throw Error('Unexpected creation login events: ' + errors.join(', '))
+    return { slot: account.slot, destination: '/create', cleared }
+  } finally {
+    try { await browser.close() } finally { account?.release() }
+  }
+}
+
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en' } = {}) {
+  requireRun(runId)
   const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
-  const { code, gate } = fixture(repo)
-  const client = await request.newContext({ storageState: { origins: [], cookies: [
-    { name: 'dokiworlds_pass', value: gate, domain: 'dev.aimeng.ai', path: '/', secure: true,
-      httpOnly: false, sameSite: 'Lax', expires: -1 },
-  ] } })
+  const code = fixedCode(repo)
+  const client = await request.newContext({ storageState: { origins: [], cookies: [gateCookie(repo)] } })
   let browser, account
   try {
     verifyDeployment(await json(client, '/api/deploy-info'), sha)
@@ -184,10 +446,15 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
     browser = await chromium.launch()
     browser.once('disconnected', account.release)
     const context = await browser.newContext({ storageState: state, locale, serviceWorkers: 'block' })
-    const check = async () => {
+    const verifyAccount = async reviewPack => {
       verifyDeployment(await json(context.request, '/api/deploy-info'), sha)
-      return checkAccount(context.request, session, email)
+      return checkAccount(context.request, session, email, reviewPack)
     }
+    const check = () => verifyAccount()
+    const accountApi = (path, options = {}) => json(context.request, path, { ...options, headers: {
+      ...options.headers, Authorization: 'DokiSession ' + session.session_id,
+    } })
+    const review = freeReviewGuard(session.user.id, verifyAccount, accountApi)
     let submitted = false
     let confirmation
     const blocked = []
@@ -205,6 +472,9 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
           const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('RTC handshake failed') })
           if (response.status() >= 300 && response.status() < 400) throw Error('RTC redirect refused')
           return route.fulfill({ response })
+        }
+        if (req.method() === 'DELETE' && /^\/api\/game\/save\/?$/.test(path)) {
+          throw Error('Use ensureSaveSpace for full QA accounts')
         }
         if (/^\/api\/(billing|payments?|checkout|entitlements|auth|ops)(\/|$)/.test(path)) {
           const post = req.method() === 'POST' && req.headers().authorization === 'DokiSession ' + session.session_id
@@ -243,9 +513,15 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
             confirmation?.resolve()
             return
           }
+          if (req.postDataJSON().ephemeralPlaytest === true) review.arm(req.headers()['idempotency-key'])
           confirmation.resolve()
         } else if (/^\/api\/creator\/packs\/[^/]+\/(resume|art|generation-checkpoint)(\/|$)/.test(path)) {
-          throw Error('Paid retries and extra media are disabled')
+          if (!creator || !submitted || url.search || req.headers().authorization !== 'DokiSession ' + session.session_id ||
+              !path.endsWith('/generation-checkpoint')) throw Error('Paid retries and extra media are disabled')
+          await review.approve(path, req.method(), req.postDataJSON())
+          const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('QA review failed') })
+          if (response.status() >= 300 && response.status() < 400) throw Error('QA review redirect refused')
+          return route.fulfill({ response })
         }
       } catch (error) {
         const reason = error instanceof SyntaxError ? 'Invalid request body' : error.message.split('\n')[0]
@@ -289,19 +565,23 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
         confirmation = undefined
       }
     }
+    const ensureSaveSpace = saveSpaceGuard(check, accountApi)
     const prepare = async language => {
       await check()
-      return ensureStory(language, session.user.id, (path, options = {}) =>
-        json(context.request, path, { ...options, headers: {
-          ...options.headers, Authorization: 'DokiSession ' + session.session_id,
-        } }))
+      return ensureStory(language, session.user.id, accountApi)
     }
     const pending = new Map()
     const story = language => {
       if (!pending.has(language)) pending.set(language, prepare(language).finally(() => pending.delete(language)))
       return pending.get(language)
     }
-    return { slot, browser, context, page, check, story, confirmFree, blocked, blockedCounts }
+    const reviews = new Map()
+    const reviewDraft = language => {
+      if (!reviews.has(language)) reviews.set(language, check().then(() =>
+        ensureReviewDraft(language, session.user.id, accountApi, check)))
+      return reviews.get(language)
+    }
+    return { slot, browser, context, page, check, story, reviewDraft, ensureSaveSpace, confirmFree, blocked, blockedCounts }
   } catch (error) {
     if (browser) await browser.close()
     else account?.release()

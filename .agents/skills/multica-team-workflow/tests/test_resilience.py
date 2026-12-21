@@ -1,0 +1,484 @@
+"""Fault injection uses the real scheduler and fake service boundaries only."""
+import json
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import test_native_dispatch as fixtures
+import test_qa_paths as qa
+import test_feishu_notify as feishu
+import native_dispatch as nd
+import native_watchdog as watch
+import queue_drain
+
+
+class Resilience(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.fixture = fixtures.NativeDispatchTests()
+        self.alerts = Mock()
+        self.alerts.notify.return_value = {"status": "sent"}
+
+    def runner(self, io, mode="dev"):
+        d = nd.NativeDispatcher(io.config, mode=mode, io=io, notifier=self.alerts)
+        d.runtime_home = self.home
+        return d
+
+    def advance(self, io, minutes=30):
+        io.now_dt += timedelta(minutes=minutes)
+        io.issues["ctrl-1"]["metadata"]["mtw_native_ci_heartbeat"] = io.now().isoformat()
+
+    def test_interrupted_merge_retires_only_unstarted_ticket(self):
+        for step in (nd.MERGE_SLOT_KEY, "mtw_native_claim", "mtw_ticket"):
+            with self.subTest(step=step):
+                _, io = self.fixture._merge_ready()
+                d = self.runner(io)
+                original = d._set_meta
+                def interrupt(iid, key, value, **kw):
+                    result = original(iid, key, value, **kw)
+                    if key == step:
+                        raise RuntimeError("lost acknowledgement")
+                    return result
+                with patch.object(d, "_set_meta", side_effect=interrupt), self.assertRaises(RuntimeError):
+                    d.run()
+                control = io.issues["ctrl-1"]["metadata"]
+                first = json.loads(control[nd.MERGE_SLOT_KEY])["ticket"]
+                self.advance(io)
+                for _ in range(2):
+                    self.runner(io).run()
+                self.assertEqual(len(io.runs["bug-ci"]), 1)
+                self.assertNotEqual(json.loads(control[nd.MERGE_SLOT_KEY])["ticket"], first)
+                self.assertEqual(io.issues["bug-ci"]["assignee_id"], "agent-verify")
+
+    def test_ambiguous_merge_never_reissued(self):
+        for danger in ("request", "run", "changed"):
+            _, io = self.fixture._merge_ready()
+            d = self.runner(io)
+            with patch.object(d, "_assign", side_effect=RuntimeError("lost")), self.assertRaises(RuntimeError):
+                d.run()
+            control = io.issues["ctrl-1"]["metadata"]
+            slot = control[nd.MERGE_SLOT_KEY]
+            if danger == "request":
+                io.issues["bug-ci"]["metadata"]["mtw_merge_request"] = json.loads(slot)["ticket"] + "|909"
+            if danger == "run":
+                io.runs["bug-ci"].append(dict(id="new", status="completed"))
+            if danger == "changed":
+                io.gh_responses["pr", "view"]["headRefOid"] = fixtures.SHA_TREE
+            self.advance(io)
+            self.assertEqual(self.runner(io).run()["dispatched"], 0)
+            self.assertEqual(control[nd.MERGE_SLOT_KEY], slot)
+            self.assertTrue(self.alerts.notify.called)
+
+    def test_one_corrupt_item_does_not_starve_queue(self):
+        _, io = self.fixture._merge_ready()
+        io.issues["bug-ci"]["metadata"]["mtw_native_retry_until"] = "bad"
+        other = io.add_issue("other", labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                             metadata=dict(mtw_native_scope=io.scope))
+        report = self.runner(io).run()
+        self.assertEqual(other["assignee_id"], "agent-dev")
+        self.assertEqual(report["blocked"], [dict(id="bug-ci", reason="issue_data_invalid")])
+        self.assertNotIn("bad", str(self.alerts.notify.call_args))
+
+    def test_rejected_handoff_marker_is_isolated_without_consuming_ticket(self):
+        _, io, item = self.fixture._finished_dev()
+        dispatcher = self.runner(io)
+        original = dispatcher._set_meta
+        ticket = item["metadata"]["mtw_ticket"]
+
+        def reject_marker(iid, key, value, **kwargs):
+            if key == "mtw_native_handoff":
+                raise RuntimeError("Invalid request: metadata exceeds the 8KB size limit")
+            return original(iid, key, value, **kwargs)
+
+        with patch.object(dispatcher, "_set_meta", side_effect=reject_marker):
+            with dispatcher._isolate_issue(item):
+                dispatcher._complete_handoff(item, ticket=ticket, next_status="in_review", unassign=True)
+        self.assertNotEqual(item["metadata"].get("mtw_consumed"), ticket)
+        self.assertNotIn("mtw_native_handoff", item["metadata"])
+        self.assertEqual(dispatcher.report["blocked"], [{"id": item["id"], "reason": "issue_metadata_capacity"}])
+        self.assertTrue(self.alerts.notify.called)
+
+    def test_unrelated_handoff_write_failure_still_aborts(self):
+        _, io, item = self.fixture._finished_dev()
+        dispatcher = self.runner(io)
+        with patch.object(dispatcher, "_set_meta", side_effect=RuntimeError("network unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "network unavailable"):
+                with dispatcher._isolate_issue(item):
+                    dispatcher._complete_handoff(item, ticket=item["metadata"]["mtw_ticket"],
+                                                 next_status="in_review", unassign=True)
+
+    def test_partial_handoff_repairs_assignment_and_consumption(self):
+        _, io, item = self.fixture._finished_dev()
+        meta = item["metadata"]
+        meta["mtw_result"] = meta["mtw_ticket"] + ":human"
+        d = self.runner(io)
+        original = d._set_meta
+        def lost(iid, key, value, **kw):
+            if key == "mtw_consumed":
+                raise RuntimeError("unavailable")
+            return original(iid, key, value, **kw)
+        with patch.object(d, "_set_meta", side_effect=lost), self.assertRaises(RuntimeError):
+            d.run()
+        self.runner(io).run()
+        self.assertEqual(item["assignee_id"], "lead-1")
+        self.assertEqual(meta["mtw_ticket"], meta["mtw_consumed"])
+        self.assertNotIn(nd.NOTICE_KEY, meta)
+        self.assertEqual(len(io.runs[item["id"]]), 1)
+
+    def test_unmapped_then_routed_without_dedupe_loss(self):
+        _, io, item = self.fixture._finished_dev()
+        meta = item["metadata"]
+        meta.update(mtw_result=meta["mtw_ticket"] + ":human",
+                    mtw_human_action=meta["mtw_ticket"] + ":decision")
+        server = feishu.FakeFeishuServer()
+        helper = feishu.NativeDispatchFeishuIntegrationTests()
+        self.alerts = helper._make_notifier(self.home, server, members={"other": "ou_other"})
+        self.runner(io).run()
+        self.assertIn(nd.NOTICE_KEY, meta)
+        self.runner(io).run()
+        self.assertEqual(len(server.requests), 1)
+        self.alerts = helper._make_notifier(self.home, server)
+        self.alerts.config["routes"] = {"decision": ["human-creator"]}
+        self.runner(io).run()
+        self.assertIn("ou_pm", str(server.requests[-1]))
+        self.assertNotIn(nd.NOTICE_KEY, meta)
+        self.assertEqual(len(server.requests), 2)
+
+    def test_drain_does_not_lose_manual_merge_alert(self):
+        cfg, io = self.fixture._merge_ready()
+        cfg["merge_policy"] = "manual"
+        control = io.issues["ctrl-1"]["metadata"]
+        control[nd.WORK_WINDOW_KEY] = nd.encode_work_window(dict(
+            state="armed", mode="drain", timezone="UTC", issue_ids=["bug-ci"]))
+        self.alerts.notify.return_value = {"status": "failed"}
+        self.assertFalse(self.runner(io).run()["drain"]["ready"])
+        self.assertFalse(self.runner(io, "qa").run()["drain"]["ready"])
+        self.alerts.notify.return_value = {"status": "sent"}
+        self.assertEqual(self.runner(io).run()["exit_reason"], "work_window_paused")
+
+    def test_awaiting_ci_never_burns_attempt_and_recovers(self):
+        for state in ("PENDING", "CANCELLED", "ACTION_REQUIRED", "TIMED_OUT", "STARTUP_FAILURE", "ERROR"):
+            with self.subTest(state=state):
+                _, io = self.fixture._merge_ready()
+                self.alerts.reset_mock()
+                check = io.gh_responses["pr", "checks"][0]
+                check["state"] = state
+                self.runner(io).run()
+                self.assertEqual(self.alerts.notify.called, state == "ACTION_REQUIRED")
+                self.advance(io)
+                self.runner(io).run()
+                self.assertTrue(self.alerts.notify.called)
+                self.assertIn("mtw:attempt:0", nd.issue_labels(io.issues["bug-ci"]))
+                self.assertFalse(io.runs["bug-ci"])
+                check["state"] = "SUCCESS"
+                self.assertEqual(self.runner(io).run()["dispatched"], 1)
+                self.assertEqual(io.issues["bug-ci"]["assignee_id"], "agent-verify")
+
+    def test_branch_mixed_code_and_infra_failures(self):
+        _, io = self.fixture._failed_branch_ci()
+        io.gh_responses["run", "view", "55"]["jobs"].insert(0, dict(
+            databaseId=43, name="deploy", conclusion="failure"))
+        self.assertTrue(self.runner(io).run()["ci"]["created_issue"])
+
+    def test_initial_precheck_has_its_own_timer(self):
+        io = qa.catalog([qa.path()])
+        io.config["qa_deploy_precheck"] = True
+        with patch.object(nd.NativeDispatcher, "_verified_deployment", return_value=None):
+            for minutes in (0, 89, 1):
+                self.advance(io, minutes)
+                self.runner(io, "qa").run()
+                self.assertEqual(self.alerts.notify.called, minutes == 1)
+        self.assertFalse(qa.sessions(io))
+
+    def test_deployment_only_latest_per_workflow(self):
+        io = qa.catalog([qa.path()])
+        runs = [dict(id=i, name="Deploy", workflow_id=1, status="completed",
+                     conclusion="failure" if i == 1 else "success") for i in (2, 1)]
+        io.gh_responses["actions/runs"] = {"workflow_runs": runs}
+        self.assertEqual(self.runner(io, "qa")._qa_deploy_runs(fixtures.SHA_TIP), runs[:1])
+        runs[1]["workflow_id"] = 2
+        self.assertEqual(len(self.runner(io, "qa")._qa_deploy_runs(fixtures.SHA_TIP)), 2)
+
+    def test_failed_deployment_recovers_without_replaying_worker(self):
+        io = qa.catalog([qa.path()])
+        qa.dispatch(io)
+        issue, = qa.sessions(io)
+        meta = issue["metadata"]
+        old = meta["mtw_ticket"]
+        meta.update(mtw_native_wait="deploy", mtw_result=old + ":awaiting_deploy")
+        io.runs[issue["id"]][0]["status"] = "completed"
+        qa.dispatch(io)
+        run = dict(name="Deploy", status="completed", conclusion="failure")
+        io.gh_responses["actions/runs"] = {"workflow_runs": [run]}
+        self.runner(io, "qa").run()
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(issue))
+        run["conclusion"] = "success"
+        self.runner(io, "qa").run()
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(issue))
+        self.runner(io, "qa").run()
+        self.assertNotEqual(meta["mtw_ticket"], old)
+
+    def test_repeated_fixture_wait_escalates_only_after_retry(self):
+        io = qa.catalog([qa.path()])
+        qa.dispatch(io)
+        issue, = qa.sessions(io)
+        for attempt in range(2):
+            meta = issue["metadata"]
+            meta["mtw_result"] = meta["mtw_ticket"] + ":wait_fixture"
+            io.runs[issue["id"]][-1]["status"] = "completed"
+            self.runner(io, "qa").run()
+            self.assertEqual(nd.NEED_HUMAN_LABEL in nd.issue_labels(issue), bool(attempt))
+            if not attempt:
+                self.advance(io, 31)
+                self.runner(io, "qa").run()
+        self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "qa_exhausted_wait_fixture")
+
+    def test_exact_intake_repaired_but_edited_issue_not_adopted(self):
+        for issuer, changed in ((True, False), (False, False), (True, True)):
+            io = fixtures.FakeIO(fixtures.make_config())
+            nonce = "a"*32
+            marker = ("MTW_ISSUE " if issuer else "MTW_FINDING ") + nonce
+            key = ("mtw_intake." if issuer else "mtw_finding.") + nonce
+            ctrl = io.issues["ctrl-1"]["metadata"]
+            ctrl[key] = io.scope if issuer else "agent-qa"
+            title = "mtw:[bug] example"
+            body = queue_drain.marked_body("steps", marker, io.scope, title)
+            row = io.add_issue("found", creator_id="agent-issue" if issuer else "agent-qa",
+                               title=title, status="backlog" if issuer else "todo",
+                               description=body.replace("steps", "edited") if changed else body)
+            self.runner(io).run()
+            self.runner(io).run()
+            self.assertEqual(row["assignee_id"], None if changed else "agent-dev")
+            self.assertNotIn(key, ctrl)
+            self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_protection_retry_and_strict_backlog_release(self):
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        for i in range(7):
+            io.ap_runs["ap-dev"].append(dict(id=str(i), autopilot_id="ap-dev",
+                                             status="running", created_at=io.now().isoformat()))
+        self.alerts.notify.return_value = {"status": "failed"}
+        self.assertEqual(self.runner(io).run()["exit_reason"], "protection_paused")
+        self.alerts.notify.return_value = {"status": "sent"}
+        self.assertEqual(self.runner(io).run()["notifications"]["sent"], 1)
+        ctrl = io.issues["ctrl-1"]["metadata"]
+        plans = {k[3:]: dict(id=k, data=dict(autopilot=r)) for k, r in io.autopilots.items()}
+        health = dict(pending_or_running=0, blockers=[])
+        def eligible():
+            return watch.backlog_ids(self.home, cfg, plans, health, ctrl)
+        self.assertEqual(set(eligible()), {"ap-dev", "ap-qa", "ap-qa_handoff"})
+        for key in ("mtw_admin_transfer", "mtw_native_maintenance", nd.MERGE_SLOT_KEY, nd.WORK_WINDOW_KEY):
+            ctrl[key] = "held"
+            self.assertFalse(eligible())
+            del ctrl[key]
+        health["pending_or_running"] = 1
+        self.assertFalse(eligible())
+        health["pending_or_running"] = 0
+        ctrl["mtw_native_operator_hold"] = "optimization"
+        self.assertFalse(eligible())
+
+    def test_post_request_failure_rechecks_merged_head_without_second_merge(self):
+        _, io = self.fixture._merged_issue()
+        item = io.issues["bug-same-tree"]
+        iid, meta = item["id"], item["metadata"]
+        ticket = meta["mtw_ticket"]
+        item["assignee_id"] = "agent-verify"
+        meta.update(mtw_merge_request=f"{ticket}|905|{fixtures.SHA_COMMIT}|{fixtures.SHA_BASE}",
+                    mtw_native_claim=json.dumps(dict(ticket=ticket, agent="agent-verify", role="verify",
+                        stage="mtw:verify:ci", state="assigned", run_id="r", prior_run_ids=[])))
+        io.runs[iid].append(dict(id="r", agent_id="agent-verify", status="failed"))
+        control = io.issues["ctrl-1"]["metadata"]
+        control[nd.MERGE_SLOT_KEY] = json.dumps(dict(scope=io.scope, issue=iid, pr=905,
+            commit=fixtures.SHA_COMMIT, base=fixtures.SHA_BASE, ticket=ticket, verify="agent-verify"))
+        self.runner(io).run()
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        pr = io.gh_responses["pr", "view", "905"]
+        pr["state"] = "OPEN"
+        self.runner(io).run()
+        self.assertIn(nd.MERGE_SLOT_KEY, control)
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        pr["state"] = "MERGED"
+        self.runner(io).run()
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.runner(io).run()
+        self.assertEqual(item["status"], "done")
+        self.assertNotIn(nd.MERGE_SLOT_KEY, control)
+        self.assertEqual(len(io.runs[iid]), 1)
+        self.assertFalse(any(args[:2] == ("pr", "merge") for args in io.gh_calls))
+
+    def test_intake_without_proof_is_never_unlocked(self):
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        ctrl = io.issues["ctrl-1"]["metadata"]
+        key = "mtw_finding." + "b"*32
+        ctrl[key] = "agent-qa"
+        self.runner(io).run()
+        self.assertIn(key, ctrl)
+        self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "intake_uncertain")
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_watchdog_does_not_send_or_dedupe_until_resume_wait_expires(self):
+        import os
+        from datetime import datetime, timezone
+        from native_health import health_summary
+
+        now = datetime(2026, 12, 21, 7, 47, tzinfo=timezone.utc)
+        state = dict(fixtures.make_config(), owner="admin-1",
+                     activation=dict(status="awaiting_run", window_resumed_at=now.isoformat(),
+                                     window_resumed_rules={"dev": "dev-ap"}))
+        plans = {"dev": dict(id="dev-ap", data=dict(autopilot=dict(status="active")))}
+        rows = {"dev": [dict(id="held", status="completed", created_at="2026-12-21T07:44:48Z")]}
+        checks = [health_summary(state, plans, rows, {}, now + timedelta(minutes=i)) for i in (2, 15)]
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", side_effect=checks),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            waiting = watch.check(self.home, apply=True)
+            self.assertEqual(waiting["waiting_after_resume"], ["dev"])
+            self.alerts.notify.assert_not_called()
+            self.assertEqual(watch.check(self.home, apply=True)["notices"], {"sent": 1})
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "dispatch_stalled")
+            detail, = self.alerts.notify.call_args.kwargs["details"]
+            self.assertIn("mtw:Dispatchbot派发Dev处理工单", detail)
+            self.assertIn("心跳缺失", detail)
+            self.assertIn("missing_or_stale_heartbeat:dev", detail)
+
+    def test_scheduled_run_alert_explains_evidence_and_action(self):
+        detail = watch.describe_blocker("scheduled_run_unverified:dev")
+        self.assertIn("mtw:Dispatchbot派发Dev处理工单", detail)
+        self.assertIn("无法匹配到有状态的 Run", detail)
+        self.assertIn("触发时间", detail)
+        self.assertIn("手动 Run 不能证明", detail)
+        self.assertIn("scheduled_run_unverified:dev", detail)
+        self.assertIn("未识别", watch.describe_blocker("new_blocker:dev"))
+
+    def test_quota_not_deduplicated_by_heartbeat_warning(self):
+        import os
+        state = dict(fixtures.make_config(), owner="admin-1")
+        server = feishu.FakeFeishuServer()
+        notifier = feishu.NativeDispatchFeishuIntegrationTests()._make_notifier(self.home, server)
+        health = dict(status="degraded", operator_hold=None, blockers=["missing_or_stale_heartbeat:test"])
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=notifier)):
+            self.assertEqual(watch.check(self.home, apply=True)["notices"], {"sent": 1})
+            health["blockers"].append("provider_quota:qa")
+            self.assertEqual(watch.check(self.home, apply=True)["notices"], {"sent": 1})
+            self.assertIn("provider_quota", str(server.requests[-1]))
+            self.assertIn("ou_admin", str(server.requests[-1]))
+            health["blockers"].append("provider_quota:dev")
+            self.assertEqual(watch.check(self.home, apply=True)["notices"], {"skipped_dedupe": 1})
+            self.assertEqual(len(server.requests), 2)
+
+    def test_catalog_lag_gets_time_to_recover_without_hiding_other_failures(self):
+        import os
+        import time
+        state = dict(fixtures.make_config(), owner="admin-1")
+        health = dict(status="degraded", operator_hold=None, blockers=["scan_catalog:behind"])
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            watch.check(self.home, apply=True)
+            self.alerts.notify.assert_not_called()
+            health["blockers"].append("missing_or_stale_heartbeat:dev")
+            watch.check(self.home, apply=True)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["details"], [watch.describe_blocker("missing_or_stale_heartbeat:dev")])
+            health["blockers"] = ["scan_catalog:behind"]
+            path = self.home / "watchdog.json"
+            record = json.loads(path.read_text(encoding="utf8"))
+            record["catalog_behind_since"] = int(time.time()) - watch.CATALOG_LAG_GRACE_SECONDS
+            path.write_text(json.dumps(record), encoding="utf8")
+            watch.check(self.home, apply=True)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["details"], [watch.describe_blocker("scan_catalog:behind")])
+            health["blockers"] = []
+            watch.check(self.home, apply=True)
+            self.assertIsNone(json.loads(path.read_text(encoding="utf8"))["catalog_behind_since"])
+            self.alerts.notify.reset_mock()
+            health["blockers"] = ["scan_catalog:behind"]
+            watch.check(self.home, apply=True)
+            self.alerts.notify.assert_not_called()
+
+    def test_watchdog_followup_escalation_resolution_and_preview(self):
+        import os
+        state = dict(fixtures.make_config(), owner="admin")
+        row = dict(id="bug", identifier="P-1", status="todo",
+                   metadata=dict(mtw_native_scope=watch.scope_digest(state), mtw_ticket="ticket"),
+                   labels=[{"name": nd.NEED_HUMAN_LABEL}])
+        health = dict(status="paused", operator_hold="protection", blockers=[])
+        path = self.home / "watchdog.json"
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
+              patch.object(watch, "inventory", return_value={"bug": row}),
+              patch.object(watch, "cli", return_value=[]),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            watch.check(self.home)
+            self.assertFalse(path.exists())
+            watch.check(self.home, apply=True)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "protection_paused")
+            saved = json.loads(path.read_text())
+            saved["pending"]["bug"]["since"] -= 21600
+            path.write_text(json.dumps(saved))
+            health.update(status="active", operator_hold=None)
+            watch.check(self.home, apply=True)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "intervention_pending")
+            row["labels"] = []
+            self.alerts.notify.return_value = {"status": "failed"}
+            watch.check(self.home, apply=True)
+            self.assertIn("bug", json.loads(path.read_text())["pending"])
+            self.alerts.notify.return_value = {"status": "sent"}
+            watch.check(self.home, apply=True)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "intervention_recovered")
+            self.assertFalse(json.loads(path.read_text())["pending"])
+
+    def test_deployment_history_paginates_and_fails_closed_on_overlap(self):
+        io = qa.catalog([qa.path()])
+        rows = [dict(id=i, name="deploy", workflow_id=1, run_number=i, status="completed",
+                     conclusion="success") for i in (1, 2)]
+        for second in (rows[0], rows[1]):
+            with patch.object(io, "gh", side_effect=[dict(total_count=2, workflow_runs=[r])
+                                                     for r in (rows[0], second)]):
+                d = self.runner(io, "qa")
+                if second is rows[0]:
+                    with self.assertRaises(nd.GitHubReadUnavailable):
+                        d._qa_deploy_runs(fixtures.SHA_TIP)
+                else:
+                    self.assertEqual(d._qa_deploy_runs(fixtures.SHA_TIP), [rows[1]])
+
+    def test_ack_requires_current_issue_time_identity_and_human_comment(self):
+        state = dict(owner="admin", tech_lead="lead")
+        row = dict(author_type="member", author_id="lead", issue_id="i", content="/mtw ack",
+                   created_at="1970-01-01T00:01:45Z")
+        for diff in ({}, dict(author_id="other"), dict(issue_id="other"), dict(source_task_id="agent"),
+                     dict(created_at="1970-01-01T00:00:01Z"), dict(content="ok")):
+            with patch.object(watch, "cli", return_value=[dict(row, **diff)]):
+                self.assertEqual(watch.acknowledged(state, "i", 100, 110), not diff)
+
+    def test_assigned_merge_without_run_preserves_fence_until_reconciled(self):
+        cfg, io = self.fixture._merge_ready()
+        d = self.runner(io)
+        def no_run(iid, agent, **kw):
+            io.issues[iid]["assignee_id"] = agent
+        with patch.object(d, "_assign", side_effect=no_run):
+            d.run()
+        control = io.issues["ctrl-1"]["metadata"]
+        first = control[nd.MERGE_SLOT_KEY]
+        self.advance(io)
+        for _ in range(3):
+            self.runner(io).run()
+            self.assertEqual(control[nd.MERGE_SLOT_KEY], first)
+            self.assertFalse(io.runs["bug-ci"])
+        self.assertIsNone(io.issues["bug-ci"]["assignee_id"])
+        self.runner(io).run()
+        self.assertNotIn(nd.MERGE_SLOT_KEY, control)
+        self.assertEqual(self.runner(io).run()["dispatched"], 1)

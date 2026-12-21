@@ -122,7 +122,7 @@ def rules(home, state):
         if lane == "test" and not plan["id"] and not any(n["role"] == "Testbot" for n in state["agents"]):
             continue
         role = "Generalbot" if lane.startswith("general_") else {
-            "dev": "Dispatchbot", "qa": "Dispatchbot", "scan": "Scanbot", "test": "Testbot"}.get(lane)
+            "dev": "Dispatchbot", "qa": "Dispatchbot", "qa_handoff": "Dispatchbot", "scan": "Scanbot", "test": "Testbot"}.get(lane)
         require(data and lane != "ci" and state.get(spec["state_key"]) == plan["id"]
                 and any(n["role"] == role and n["agent_id"] == data["autopilot"]["assignee_id"]
                         for n in state["agents"])
@@ -276,6 +276,8 @@ def refresh(home, repo, set_id, requested, *, apply=False, force=False):
         if requested == "all":
             roles = {n["role"][:-3].lower() for n in workers["agents"] + native.native_agents(state)}
             require(roles <= supported, "Unknown installed role")
+        require("dispatch" not in roles or state.get("qa_handoff_autopilot_id"),
+                "QA handoff protocol requires a full workflow update before refreshing Dispatch")
         api.workspace_id.set(state["workspace"])
         api.profile.set(state.get("profile") or None)
         scripts = runtime_scripts(home, apply=False)

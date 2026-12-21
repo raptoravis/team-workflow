@@ -15,13 +15,13 @@ def path(key="opening", requirements=None):
     return dict(id=key, profile="gameplay", requires=requirements or [], focus="开档", expected="开场完整")
 
 
-def catalog(paths, version=1):
+def catalog(paths, version=1, fid="gameplay-dialogue"):
     cfg = make_config()
     cfg["repository"] = qa_paths.DOKI[0]
     cfg["native_scope"] = scope_digest(cfg)
     io = FakeIO(cfg)
     io.agents[0]["instructions"] += "\n" + qa_paths.PATH_MARKER + "\n" + qa_paths.DOKI_MARKER
-    feature = dict(id="gameplay-dialogue", name="对话", focus="整个旧路径", change="fix", commit=SHA_BASE)
+    feature = dict(id=fid, name="对话", focus="整个旧路径", change="fix", commit=SHA_BASE)
     if paths is not None:
         feature["paths"] = paths
     index = dict(format=f"mtw-features-v{version}", scope=io.scope, repository=cfg["repository"],
@@ -50,6 +50,87 @@ def sessions(io):
 
 
 class QAPathTests(unittest.TestCase):
+    def test_doki_dsh_disabled_checks_still_run_and_remote_checks_are_gaps(self):
+        fid = "dsh-advanced-mode-authoring"
+        for version in (1, 2):
+            checks = [path("session-read-coalescing"), path("session-skill-read-isolation"), path("disabled-api")]
+            io = catalog(checks, version, fid)
+            report = dispatch(io)
+            issue, = sessions(io)
+            self.assertEqual(qa_paths.read_marker(issue)["id"], "disabled-api")
+            self.assertEqual(report["qa_gaps"], {
+                fid + "/" + p["id"]: ["advanced_mode", "remote_read_cache"] for p in checks[:2]})
+            self.assertFalse(report["blocked"])
+            self.assertEqual(qa_paths.paths_for(dict(id=fid, paths=checks), False), checks)
+            self.assertTrue(all(not p["requires"] for p in checks))
+
+    def test_doki_environment_preserves_explicit_restrictions_and_splits_empty_state(self):
+        source = dict(id="dsh-advanced-mode-authoring", paths=[
+            dict(path("disabled-creator"), profile="creator", focus="用新账号直访 /create/dsh?embedded=assistant。",
+                 expected="普通草稿空态可用。"),
+            path("session-read-coalescing", ["ops_write"]),
+            dict(path("future"), focus="在已启用高级模式的 QA 环境中测试。")])
+        paths = qa_paths.paths_for(source, True)
+        self.assertEqual({p["id"]: p["requires"] for p in paths}, {
+            "disabled-entry": [], "disabled-creator": ["fresh_account"], "future": ["advanced_mode"],
+            "session-read-coalescing": ["ops_write", "advanced_mode", "remote_read_cache"]})
+        self.assertEqual(qa_paths.paths_for(dict(source, paths=paths), True), paths)
+        self.assertNotIn("新账号", paths[1]["focus"])
+        deck = dict(id="creator-deck-editor-draft-recovery", paths=[path("embedded-playtest"), path("mobile-playtest")])
+        self.assertEqual([p["requires"] for p in qa_paths.paths_for(deck, True)], [["advanced_mode"], []])
+
+    def test_legacy_guarded_paths_keep_independent_checks(self):
+        for fid, focus, expected in [
+            ("billing-membership-checkout-ledger", "1) /settings/billing；2) 结账", [[], ["paid"]]),
+            ("rbac-permissions-admin", "1) 管理员；2) 普通玩家", [["admin"], []]),
+            ("creator-model-routing-charge-tracking", "1) 报价；2) 禁用。 3) 清除阶段完成标记",
+             [[], ["ops_write", "free_story"], ["ops_write"]]),
+        ]:
+            source = dict(id=fid, focus=focus)
+            self.assertEqual([p["requires"] for p in qa_paths.paths_for(source, True)], expected)
+            self.assertEqual(qa_paths.paths_for(source, False), [None])
+
+    def test_old_qa_todo_does_not_alert_retry_or_use_a_worker(self):
+        for pid, fid, missing in [
+            ("session-read-coalescing", "dsh-advanced-mode-authoring", ["advanced_mode", "remote_read_cache"]),
+            (None, "billing-membership-checkout-ledger", ["paid"]),
+            (None, "guest-trial-save-transfer", ["login_flow"]),
+        ]:
+            io = catalog([path(pid)] if pid else None)
+            dispatch(io)
+            item, = sessions(io)
+            item.update(status="todo", assignee_id=None)
+            for key in ("description", "title"):
+                item[key] = item[key].replace("gameplay-dialogue", fid)
+            meta = item["metadata"]
+            meta["mtw_consumed"] = meta["mtw_ticket"]
+            io.runs[item["id"]][0]["status"] = "completed"
+            report = dispatch(io)
+            self.assertEqual(report["qa_gaps"][fid + "/" + (pid or "legacy")], missing)
+            self.assertFalse(report["blocked"])
+            self.assertIsNone(item["assignee_id"])
+            self.assertEqual(meta["mtw_ticket"], meta["mtw_consumed"])
+            self.assertNotIn("mtw:need-human", nd.issue_labels(item))
+            self.assertEqual(len(sessions(io)), 2)  # Another path still used the free worker.
+
+    def test_existing_guard_wait_becomes_gap_without_exhaustion(self):
+        io = catalog([path("embedded-playtest")])
+        dispatch(io)
+        item, = sessions(io)
+        item["description"] = item["description"].replace("gameplay-dialogue", "creator-deck-editor-draft-recovery")
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        meta["mtw_result"] = ticket + ":wait_fixture"
+        meta["mtw_qa_retry"] = json.dumps(dict(ticket="prior", reason="wait_fixture", retry_at=1, count=1))
+        meta["mtw_consumed"] = "prior"
+        io.runs[item["id"]][0]["status"] = "completed"
+        report = dispatch(io)
+        self.assertEqual(meta["mtw_consumed"], ticket, report)
+        self.assertNotIn("mtw_qa_retry", meta)
+        self.assertNotIn("mtw:need-human", nd.issue_labels(item))
+        self.assertIsNone(item["assignee_id"])
+        self.assertEqual(item["status"], "todo")
+
     def test_session_title_starts_with_feature_and_preserves_path(self):
         io = catalog([path()])
         dispatch(io)

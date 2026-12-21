@@ -1,10 +1,8 @@
 """Serialize Testbot/QAbot creates on their shared Multica CONTROL, across hosts."""
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,9 +10,7 @@ import uuid
 
 import multica_api
 import queue_drain
-from native_contract import (CONTROL_HOLDS, WORK_WINDOW_HOLD_VALUE, WORK_WINDOW_KEY,
-                             matches_control, parse_work_window, scope_digest)
-from runtime_bundle import installed_home
+from native_contract import CONTROL_HOLDS, matches_control
 
 PREFIX = "mtw_finding."
 FIELDS = "id,project_id,identifier,status,status_category,title,description,creator_type,creator_id"
@@ -96,66 +92,7 @@ def scan(cli, project):
     return result
 
 
-def _timestamp(value):
-    if not isinstance(value, str):
-        raise ValueError("Missing Run or work window timestamp")
-    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        raise ValueError("Expected a timezone-aware timestamp")
-    return dt
-
-
-def _inflight_finding(cli, item, scope, agent):
-    """Only the scheduled stop drains existing tasks. Never resume a rule or clear a hold."""
-    window = parse_work_window(item["metadata"].get(WORK_WINDOW_KEY))
-    if not window or window.get("mode") not in ("run_for", "pause_at"):
-        return False
-    # Dispatch writes the hold before it finishes pausing the rules and records paused_at.
-    cutoff = _timestamp(window.get("pause_at"))
-    if window["state"] == "paused":
-        if window.get("paused_by") != "dispatch":
-            return False
-        actual = _timestamp(window.get("paused_at"))
-        if actual < cutoff:
-            return False
-        cutoff = actual
-    if cutoff > datetime.now(timezone.utc) or os.getenv("MULTICA_AGENT_ID", agent) != agent:
-        return False
-
-    # Some runners omit TASK_ID. In that case bind to the unique live task in this workdir.
-    task_id = os.getenv("MULTICA_TASK_ID")
-    directory = Path(os.getenv("MULTICA_TASK_WORK_DIR") or Path.cwd())
-    tasks = cli("agent", "tasks", agent, "--limit", "200")
-    live = [t for t in tasks if t.get("status") == "running" and t.get("agent_id") == agent
-            and t.get("workspace_id") == item["workspace_id"] and t.get("id")
-            and (t["id"] == task_id if task_id else t.get("work_dir") and Path(t["work_dir"]) == directory)]
-    if len(live) != 1 or _timestamp(live[0].get("started_at")) >= cutoff:
-        return False
-    task = live[0]
-    if task.get("issue_id"):
-        source = cli("issue", "get", task["issue_id"])
-        meta = source.get("metadata") or {}
-        claim = json.loads(meta.get("mtw_native_claim") or "{}")
-        return (source.get("id") == task["issue_id"] and source.get("project_id") == item["project_id"]
-                and source.get("status") == "in_progress" and source.get("assignee_id") == agent
-                and meta.get("mtw_native_scope") == scope and claim.get("control_issue") == item["id"]
-                and claim.get("role") == "qa" and claim.get("agent") == agent
-                and claim.get("run_id") == task["id"] and claim.get("ticket")
-                and claim["ticket"] == meta.get("mtw_ticket") != meta.get("mtw_consumed"))
-    home = installed_home(__file__)
-    if task.get("kind") != "autopilot" or not task.get("autopilot_run_id") or not home:
-        return False
-    state = multica_api.load(home / "native.json")
-    rule = state.get("test_autopilot_id")
-    if (not rule or state.get("control_issue") != item["id"] or scope_digest(state) != scope
-            or not any(n["role"] == "Testbot" and n["agent_id"] == agent for n in state["agents"])):
-        return False
-    runs = cli("autopilot", "runs", rule, "--limit", "20")["runs"]
-    return any(r.get("id") == task["autopilot_run_id"] and r.get("autopilot_id") == rule
-               and r.get("task_id") == task["id"] and r.get("status") == "running" for r in runs)
-
-
-def reservations(cli, project, scope, control, agent=None):
+def reservations(cli, project, scope, control):
     item = cli("issue", "get", control)
     meta = item.get("metadata") or {}
     holds = {k for k in CONTROL_HOLDS if meta.get(k)}
@@ -164,10 +101,8 @@ def reservations(cli, project, scope, control, agent=None):
         raise ValueError("Invalid or held CONTROL")
     if queue_drain.intake_closed(meta):
         raise queue_drain.IntakeClosed("Draining existing issues")
-    if holds and not (holds == {"mtw_native_operator_hold"} and agent
-                      and meta["mtw_native_operator_hold"] == WORK_WINDOW_HOLD_VALUE
-                      and _inflight_finding(cli, item, scope, agent)):
-        raise ValueError("Held CONTROL: no eligible in-flight finding")
+    if holds:
+        raise ValueError("Held CONTROL")
     return {k: v for k, v in meta.items() if k.startswith(PREFIX)}
 
 
@@ -179,7 +114,7 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
     title = multica_api.issue_title(title, kind)
 
     def pending():
-        return reservations(cli, project, scope, control, agent)
+        return reservations(cli, project, scope, control)
 
     existing = pending()
     if existing:
@@ -221,7 +156,7 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
         try:
             result = cli("issue", "create", "--project", project, "--status", "todo", "--title", title,
                          "--description-stdin", "--pr-auto-complete", "off",
-                         stdin=description.rstrip() + "\n\n" + marker)
+                         stdin=queue_drain.marked_body(description, marker, scope, title))
             if isinstance(result, dict):
                 created_id = result.get("id")
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:

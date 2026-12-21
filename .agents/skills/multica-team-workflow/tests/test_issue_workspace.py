@@ -7,7 +7,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cleanup
 import setup_workflow as setup
-from issue_workspace import MARKER, issue_path, validate_record, workspace_policy
+from issue_workspace import MARKER, issue_path, validate_record, workspace_names, workspace_policy
 import test_workflow
 
 ISSUE = "11111111-1111-4111-8111-111111111111"
@@ -88,6 +88,45 @@ class IssueWorkspace(unittest.TestCase):
         self.assertEqual(validate_record(record, self.policy, ISSUE, "machine"), path)
         self.assertTrue(path.is_dir())
         self.assertFalse(Path(args.worktree_root).exists())
+
+    def test_readable_names_survive_title_edits_and_regressions(self):
+        issue = dict(id=ISSUE, identifier="BMTX-79", title="mtw:[bug] 登录页 / Locale: ../Switch.lock?")
+        names = workspace_names(issue)
+        name = "bmtx-79-登录页-locale-switch-lock"
+        self.assertEqual(names, dict(directory=name, branch="mtw/" + name, remote="fix/" + name))
+        path = issue_path(self.policy, ISSUE, name=name, identifier="BMTX-79")
+        record = dict(self.record(), path=str(path), branch=names["branch"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        setup.git(self.repo, "worktree", "add", "-b", names["branch"], str(path), record["base_sha"])
+        self.assertEqual(setup.git(path, "branch", "--show-current"), names["branch"])
+        setup.git(path, "check-ref-format", "--branch", names["remote"])
+        self.assertEqual(validate_record(record, self.policy, ISSUE, "machine", identifier="BMTX-79"), path)
+        issue["title"] = "Changed"
+        self.assertEqual(workspace_names(issue, record), names)
+        regression = workspace_names(issue, record, after_pr="12")
+        self.assertEqual(regression, dict(directory=name, branch="mtw/" + name + "-after-12",
+                                          remote="fix/" + name + "-after-12"))
+        record["branch"] = regression["branch"]
+        self.assertEqual(workspace_names(issue, record, after_pr="12"), regression)
+        self.assertEqual(workspace_names(issue, self.record())["remote"], "fix/issue-" + ISSUE)
+        for bad in (dict(record, issue=OTHER), dict(record, path=str(path.parent / "bmtx-790-other")),
+                    dict(record, branch="mtw/" + name + "/other"), dict(record, branch="mtw/other")):
+            with self.assertRaises(ValueError):
+                workspace_names(issue, bad)
+
+    def test_name_bounds_and_identifier_fallback(self):
+        issue = dict(id=ISSUE, identifier="BMTX-79", title=".../💡")
+        self.assertEqual(workspace_names(issue)["directory"], "bmtx-79")
+        issue["title"] = "Fix after 12"
+        self.assertNotEqual(workspace_names(issue)["branch"], "mtw/bmtx-79-fix-after-12")
+        with self.assertRaises(ValueError):
+            workspace_names(issue, after_pr="../other")
+        issue["title"] = "文" * 200
+        self.assertEqual(len(workspace_names(issue)["directory"]), 44)
+        self.assertNotEqual(workspace_names(issue), workspace_names(dict(issue, identifier="BMTX-80")))
+        issue.update(identifier="../outside", title="Fix Login")
+        self.assertEqual(workspace_names(issue)["directory"], "task-111111111111-fix-login")
+        self.assertNotEqual(workspace_names(issue), workspace_names(dict(issue, id=OTHER)))
 
     def test_each_issue_has_a_stable_separate_path_and_branch(self):
         first,path=self.create()

@@ -1,0 +1,142 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_qa_paths as f
+import native_dispatch as nd
+import qa_paths
+import isolated_qa as runner
+
+
+class Sandbox(unittest.TestCase):
+    def test_legacy_issues_are_bound_to_isolated_claims(self):
+        for case, (fid, pid) in runner.SCOPE.items():
+            with self.subTest(case=case):
+                io = f.catalog([f.path(pid)] if pid else None)
+                f.dispatch(io)
+                item, = f.sessions(io)
+                for field in ("title", "description"):
+                    item[field] = item[field].replace("gameplay-dialogue", fid)
+                if pid:
+                    item["description"] = item["description"].replace('"requires":[]',
+                        '"requires":["advanced_mode","remote_read_cache"]')
+                item.update(status="todo", assignee_id=None)
+                meta = item["metadata"]
+                ticket = meta["mtw_ticket"]
+                meta["mtw_consumed"] = ticket
+                io.runs[item["id"]][0]["status"] = "completed"
+                io.agents[0]["instructions"] += "\n" + qa_paths.ISOLATED_MARKER
+                io.issues["ctrl-1"]["metadata"][nd.WORK_WINDOW_KEY] = nd.encode_work_window(
+                    dict(mode="drain", state="armed", timezone="UTC", issue_ids=[item["id"]]))
+                result = f.dispatch(io)
+                self.assertEqual(result["dispatched"], 1, result)
+                claim = json.loads(meta["mtw_native_claim"])
+                self.assertEqual(claim["isolated_case"], case)
+                self.assertNotEqual(claim["ticket"], ticket)
+                self.assertTrue(claim["drain"])
+                self.assertEqual(len(f.sessions(io)), 1)
+
+    def test_new_marker_is_not_a_general_permission(self):
+        for extra in ("ops_write", "admin", "fresh_account", "free_story"):
+            self.assertIsNone(qa_paths.isolated_case("billing-membership-checkout-ledger", None, ["paid", extra]))
+        self.assertIsNone(qa_paths.isolated_case("dsh-advanced-mode-authoring", {"id":"disabled-creator"}, []))
+        self.assertIsNone(qa_paths.isolated_case("unknown", None, ["paid"]))
+        self.assertFalse(qa_paths.supports(dict(qa_paths=True, isolated_qa=True, qa_capabilities=set()),
+                                           {"requires": ["paid"]}))
+
+    def test_only_legacy_guard_wait_can_use_new_capability_early(self):
+        for reason, prior, expected in (("wait_guard", None, 1), ("wait_guard", "billing", 0),
+                                         ("wait_benefit", None, 0), ("wait_account", None, 0)):
+            io = f.catalog(None)
+            f.dispatch(io)
+            item, = f.sessions(io)
+            item.update(status="todo", assignee_id=None)
+            item["description"] = item["description"].replace("gameplay-dialogue", runner.SCOPE["billing"][0])
+            meta = item["metadata"]
+            ticket = meta["mtw_ticket"]
+            meta.update(mtw_consumed=ticket, mtw_qa_retry=json.dumps(dict(
+                ticket=ticket, reason=reason, count=2, retry_at=int(io.now().timestamp())+500)))
+            if prior:
+                meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), isolated_case=prior))
+            io.runs[item["id"]][0]["status"] = "completed"
+            io.agents[0]["instructions"] += "\n" + qa_paths.ISOLATED_MARKER
+            io.issues["ctrl-1"]["metadata"][nd.WORK_WINDOW_KEY] = nd.encode_work_window(
+                dict(mode="drain", state="armed", timezone="UTC", issue_ids=[item["id"]]))
+            self.assertEqual(f.dispatch(io)["dispatched"], expected)
+            self.assertEqual(meta["mtw_consumed"], ticket)
+
+    def test_new_sessions_select_only_capable_nodes(self):
+        for capability in (False, True):
+            io = f.catalog([f.path("session-read-coalescing", ["advanced_mode", "remote_read_cache"])],
+                           fid="dsh-advanced-mode-authoring")
+            if capability:
+                io.agents[0]["instructions"] += "\n" + qa_paths.ISOLATED_MARKER
+            report = f.dispatch(io)
+            self.assertEqual(report["dispatched"], int(capability))
+            if capability:
+                i, = f.sessions(io)
+                self.assertEqual(json.loads(i["metadata"]["mtw_native_claim"])["isolated_case"], "sessions")
+
+    def test_private_runtime_settings_do_not_enter_children(self):
+        with patch.dict(os.environ, DATABASE_URL="live", PAYMENT_PROVIDER="live", OPENAI_API_KEY="secret",
+                        MULTICA_TASK_ENV_FILE="not-for-subprocess", E2E_BASE_URL="https://real"):
+            settings = runner.clean_env(Path("tmp"))
+            self.assertFalse({"DATABASE_URL", "PAYMENT_PROVIDER", "OPENAI_API_KEY", "MULTICA_TASK_ENV_FILE",
+                              "E2E_BASE_URL"} & settings.keys())
+            self.assertEqual(settings["BACKEND_URL"], "http://127.0.0.1:1")
+
+    def test_browser_accepts_only_named_first_attempts_with_telemetry(self):
+        row = dict(status="passed", retry=0, duration=17, stdout=[{"text": "MTW_EVENTS []"}])
+        spec = dict(file="mtw-example.ts", title="expected", ok=True,
+                    tests=[dict(projectName="desktop", expectedStatus="passed", results=[row])])
+        data = dict(stats=dict(expected=1, unexpected=0, flaky=0, skipped=0), errors=[], suites=[dict(specs=[spec])])
+        cases = {"example.ts":["expected"]}
+        self.assertEqual(runner.check_browser(data, cases)[0]["ms"], 17)
+        for key, value in (("retry", 1), ("status", "failed"), ("stdout", []),
+                           ("stdout", [{"text": 'MTW_EVENTS ["pageerror"]'}]),
+                           ("stdout", [{"text": 'MTW_EVENTS ["http-500"]'}])):
+            with patch.dict(row, {key:value}), self.assertRaises(ValueError):
+                runner.check_browser(data, cases)
+        with self.assertRaises(ValueError):
+            runner.check_browser(data, {"other.ts": ["expected"]})
+        for flag in ("unexpected", "skipped", "flaky"):
+            with patch.dict(data["stats"], {flag:1}), self.assertRaises(ValueError):
+                runner.check_browser(data, cases)
+
+    def test_no_receipt_on_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            interp = root / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            interp.parent.mkdir(parents=True)
+            interp.touch()
+            with (patch.object(runner, "versions", side_effect=[dict(deployed_sha="a"*40), dict(deployed_sha="b"*40)]),
+                  patch.object(runner, "extract"), patch.object(runner, "run_backend", return_value={}),
+                  self.assertRaisesRegex(ValueError, "changed")):
+                runner.execute(root, ["sessions"])
+            self.assertFalse(list(root.rglob("result.json")))
+
+    def test_stop_process_tree_handles_missing_psutil_and_exited_pid(self):
+        import sys
+        from unittest.mock import MagicMock
+
+        proc = MagicMock()
+        proc.pid = 424242
+        proc.poll.return_value = None
+
+        fake_psutil = MagicMock()
+        fake_psutil.NoSuchProcess = LookupError
+        fake_psutil.Process.side_effect = LookupError("already exited")
+        with patch.dict(sys.modules, {"psutil": fake_psutil}):
+            runner._stop_process_tree(proc)
+        proc.wait.assert_called()
+
+        proc.reset_mock()
+        proc.poll.return_value = None
+        with patch.dict(sys.modules, {"psutil": None}), patch.object(runner.subprocess, "run") as run_mock, \
+                patch.object(runner, "os") as os_mock:
+            os_mock.name = "nt"
+            runner._stop_process_tree(proc)
+            run_mock.assert_called_once()

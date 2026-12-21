@@ -166,10 +166,8 @@ def check(home, *, apply=False, recover=False, retire_quota_receipts=False, sche
                     current[iid] = prior
                 continue
             if not prior or prior["ticket"] != meta.get("mtw_ticket"):
-                try:
-                    notice = json.loads(meta.get("mtw_pending_human_notice") or "null")
-                except (TypeError, ValueError):
-                    notice = None
+                from dispatch_recovery import parse_json_str
+                notice = parse_json_str(meta.get("mtw_pending_human_notice"))
                 start = notice.get("at") if isinstance(notice, dict) and notice.get("ticket") == meta.get("mtw_ticket") else None
                 prior = dict(ticket=meta.get("mtw_ticket"), since=start if type(start) is int and 0 < start <= now else now)
             current[iid] = prior

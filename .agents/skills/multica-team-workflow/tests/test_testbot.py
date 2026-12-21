@@ -480,6 +480,8 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
                 dict(
                     id=f"tr-{a[2]}",
                     kind="schedule",
+                    autopilot_id=a[2],
+                    next_run_at="2099-01-01T00:00:00Z",
                     enabled=True,
                     cron_expression=a[a.index("--cron") + 1],
                     timezone=a[a.index("--timezone") + 1],
@@ -533,7 +535,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         gid = result["generalbot"]
         state = native.native_state(self.home)
         self.assertEqual(native.native_agents(state)[-1]["role"], "Generalbot")
-        self.assertEqual(len(self.autos), 7)
+        self.assertEqual(len(self.autos), 8)
         general = next(a for a in self.agents if a["id"] == gid)
         self.assertIn("MTW_NATIVE_GENERALBOT 1", general["instructions"])
         self.assertIn("efficiency", general["instructions"])
@@ -559,7 +561,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         self.assertEqual(self.autos[daily]["status"], "paused")
         self.assertIn("--notify", next(a for a in self.agents if a["id"] == gid)["instructions"])
         self.assertNotIn(gid, native.native_state(self.home)["embedded"]["test_origin_agent_ids"])
-        self.assertEqual(len(self.autos), 8)
+        self.assertEqual(len(self.autos), 9)
         self.autos[daily]["assignee_id"] = updated["dispatch"]
         with self.assertRaisesRegex(ValueError, "Generalbot Autopilot"):
             install(False)
@@ -574,7 +576,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
 
         install()
         old = native.native_state(self.home)
-        self.assertEqual(len(self.autos), 3)
+        self.assertEqual(len(self.autos), 4)
         with patch.object(wizard, "cli", side_effect=AssertionError), self.assertRaises(wizard.ChoiceRequired):
             wizard.plan_testbot_upgrade(args, old, False, self.repo)
         args.test_publish = "skip"
@@ -599,7 +601,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         args.test_publish = None
         self.assertTrue(wizard.plan_testbot_upgrade(args, state, False, self.repo))
         self.assertEqual(install()["test_autopilot"], rule)
-        self.assertEqual(len(self.autos), 4)
+        self.assertEqual(len(self.autos), 5)
         args.test_publish = "skip"
         with self.assertRaises(ValueError):
             wizard.plan_testbot_upgrade(args, state, False, self.repo)
@@ -621,8 +623,14 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             work_window.configure(self.home, pause_now=True, apply=True)
             preview = work_window.configure(self.home, run_for="3h", resume=True)
             self.assertEqual(set(preview["still_paused_manual"]), {"qa", "test"})
+            qa = next(a for a in self.agents if a["id"] in state["qa"])
+            self.assertEqual(preview["upgrade_required"], [qa["name"]])
+            with self.assertRaisesRegex(ValueError, "Upgrade drain"):
+                work_window.configure(self.home, run_for="3h", resume=True, apply=True)
+            qa["instructions"] += "\n" + work_window.DRAIN_MARKER
             all_rules = work_window.configure(self.home, run_for="3h", resume_all=True)
-            self.assertEqual(set(all_rules["would_resume"]), {"dev", "qa", "scan", "test"})
+            self.assertFalse(all_rules["upgrade_required"])
+            self.assertEqual(set(all_rules["would_resume"]), {"dev", "qa", "qa_handoff", "scan", "test"})
             self.assertTrue(all(a["status"] == "paused" for a in self.autos.values()))
             done = work_window.configure(self.home, run_for="3h", resume_all=True, apply=True)
             self.assertEqual(set(done["resumed_here"]), set(self.autos))
@@ -650,7 +658,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         self.assertEqual(result["testbot"], "testbot")
         self.assertEqual(result["test_publish"], "allow")
         self.assertEqual(result["test_playwright_setup"]["loop"], "claude")
-        self.assertEqual(len(self.autos), 4)
+        self.assertEqual(len(self.autos), 5)
 
         state = native.native_state(self.home)
         self.assertEqual([n["role"] for n in state["agents"]], ["Dispatchbot", "Issuebot", "Scanbot", "Testbot"])
@@ -738,6 +746,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         meta = {
             "mtw_native_heartbeat": now.isoformat(),
             "mtw_native_qa_heartbeat": now.isoformat(),
+            "mtw_native_qa_handoff_heartbeat": now.isoformat(),
             "mtw_native_ci_heartbeat": now.isoformat(),
             "mtw_native_scan_heartbeat": now.isoformat(),
             "mtw_native_test_heartbeat": now.isoformat(),

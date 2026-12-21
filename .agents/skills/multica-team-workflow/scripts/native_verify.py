@@ -16,6 +16,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 import multica_api
+import baseline_regression
+from issue_workspace import regression_pr, workspace_names
 from verification_receipt import Receipt, _file_hash
 from native_admission import negative_checks, source_type_blocker, stage_one_blocker
 from checks import load_checks_spec, select_commands_for_paths
@@ -536,11 +538,6 @@ class NativeVerifier:
             clean_merge=clean_merge,
         )
 
-    def _remote_branch_name(self, issue_id, labels_set, meta):
-        if "mtw:regression" in labels_set and str(meta.get("mtw_pr", "")).isdigit():
-            return f"fix/issue-{issue_id}-after-{meta['mtw_pr']}"
-        return f"fix/issue-{issue_id}"
-
     def _current_assignment(self, ctx, *, require_active=False):
         """Recheck the original assignment after slow Git or CI reads, before writing."""
         claim, ticket, meta = ctx["claim"], ctx["ticket"], ctx["meta"]
@@ -891,7 +888,17 @@ class NativeVerifier:
             self._report_result(ticket, "human")
             return dict(action="deliver", outcome="human", reasons=["stage1_verify_agent_mismatch"])
 
-        expected_branch = (ctx["ws_meta"] or {}).get("branch")
+        try:
+            if not isinstance(ctx["ws_meta"], dict):
+                raise ValueError("Missing Issue workspace")
+            expected_branch = ctx["ws_meta"]["branch"]
+            names = workspace_names(ctx["issue"], ctx["ws_meta"],
+                                    after_pr=regression_pr(ctx["labels"], meta, ctx["ws_meta"]))
+            if expected_branch != names["branch"] or names["remote"] == self.branch:
+                raise ValueError("Invalid delivery branch")
+        except (KeyError, ValueError):
+            self._report_result(ticket, "human")
+            return dict(action="deliver", outcome="human", reasons=["invalid_issue_branch"])
         snapshot, wt_errs = self._inspect_worktree(worktree, expect_branch=expected_branch)
         if wt_errs:
             if not self._write_preflight(ctx, "blocked", wt_errs):
@@ -1000,7 +1007,7 @@ class NativeVerifier:
             self._report_result(ticket, "human")
             return dict(action="deliver", outcome="human", reasons=["base_not_in_commit"])
 
-        remote_branch = self._remote_branch_name(self.issue_id, ctx["labels"], meta)
+        remote_branch = names["remote"]
         _, ls_out, _ = self.io.git(worktree, "ls-remote", "--heads", "origin", f"refs/heads/{remote_branch}")
         remote_sha = ls_out.split()[0] if ls_out.strip() else "-"
         if remote_sha != "-" and not valid_sha(remote_sha):
@@ -1341,7 +1348,7 @@ class NativeVerifier:
         # Idempotent mtw_merge_request guard
         req_val = f"{ticket}|{pr_num}|{commit_sha}|{base_sha}"
         prior_req = meta.get("mtw_merge_request", "")
-        if prior_req and prior_req != req_val:
+        if prior_req:
             pp = prior_req.split("|")
             if len(pp) == 4 and pp[1] == str(pr_num) and pp[2] == commit_sha:
                 # Never re-send merge request for the same PR+COMMIT
@@ -1468,7 +1475,7 @@ class NativeVerifier:
     # ------------------------------------------------------------------
     # Action: finalize (stage-1 tested or stage-2 passed)
     # ------------------------------------------------------------------
-    def finalize(self, *, tested_shas=None):
+    def finalize(self, *, tested_shas=None, baseline_report=None):
         ctx = self._load_context()
         if ctx["reasons"]:
             return dict(action="finalize", outcome="human", reasons=ctx["reasons"])
@@ -1501,6 +1508,9 @@ class NativeVerifier:
                     or not reviewed or not reviewed.endswith(":" + cand["raw"])
                     or not self._current_assignment(ctx, require_active=True)):
                 return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"])
+            blocked = baseline_regression.record(self, ctx, proof, baseline_report)
+            if blocked:
+                return blocked
             tested_val = f"{ticket}:{reviewed}"
             self._set_meta(self.issue_id, "mtw_tested", tested_val)
             self._report_result(ticket, "tested")
@@ -1560,6 +1570,9 @@ class NativeVerifier:
                     self._report_result(ticket, "reverify")
                     return dict(action="finalize", outcome="reverify", live_tip=live_tip, tested_shas=shas_list)
 
+            blocked = baseline_regression.record(self, ctx, proof, baseline_report)
+            if blocked:
+                return blocked
             dedup = list(dict.fromkeys(shas_list))
             verified_val = f"{ticket}:{pr_num}:{merged_oid}:{live_tip}:{merged_tree}:2:{','.join(dedup)}"
             self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}")
@@ -1595,8 +1608,11 @@ def main(argv=None):
     parser.add_argument("--pr-body-file")
     parser.add_argument("--pr-attribution", help="Attribution line supplied by Multica for this run")
     parser.add_argument("--tested-shas")
+    parser.add_argument("--baseline-report", help="Supplemental baseline comparison JSON for finalize")
     parser.add_argument("--auto-report", action="store_true")
     args = parser.parse_args(argv)
+    if args.baseline_report is not None and args.action != "finalize":
+        parser.error("--baseline-report is only valid for finalize")
     if args.action == "report-failure":
         if not args.ticket or not args.outcome:
             parser.error("--ticket and --outcome are required for report-failure")
@@ -1641,7 +1657,7 @@ def main(argv=None):
     elif args.action == "stage2-plan":
         result = verifier.stage2_plan()
     else:
-        result = verifier.finalize(tested_shas=args.tested_shas)
+        result = verifier.finalize(tested_shas=args.tested_shas, baseline_report=args.baseline_report)
     if args.action == "run-checks" and "results" in result:
         rows = result.pop("results")
         result.pop("changed_paths", None)

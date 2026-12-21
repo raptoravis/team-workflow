@@ -113,11 +113,12 @@ class RuntimeTests(unittest.TestCase):
 
     def test_worker_records_candidate_files_and_rejects_old_ticket(self):
         cfg, io, issue = df.NativeDispatchTests()._finished_dev()
-        work = self.root / "feature"
+        issue["identifier"] = "BMTX-79"
+        work = self.root / "bmtx-79-login"
         work.mkdir()
         meta = issue["metadata"]
         meta["mtw_issue_workspace"] = json.dumps(dict(issue="feature", state="ready",
-                                                      path=str(work), scope=cfg["native_scope"]))
+                                                      path=str(work), branch="mtw/bmtx-79-login", scope=cfg["native_scope"]))
         io.runs["feature"][0]["status"] = "running"
         with patch.object(Path, "cwd", return_value=work), patch(
                 "dispatch_runtime.subprocess.check_output", return_value=b"shared\0other\0") as git:

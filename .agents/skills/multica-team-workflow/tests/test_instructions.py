@@ -113,6 +113,10 @@ class InstructionContracts(unittest.TestCase):
                     self.assertEqual(dispatch.call_args.kwargs["task_id"], "t")
 
     def test_publishers_bind_one_trigger_and_one_publication_checker(self):
+        scan = instructions.template("multica-scanbot-catalog")
+        for condition in ("mtw_native_protection", "mtw_native_activation=active", "Dev 心跳晚于回执 since",
+                          "逐一回读 paused", "禁止自行清除保护或恢复规则"):
+            self.assertIn(condition, scan)
         testbot = instructions.template("multica-testbot-suite")
         self.assertIn("started_at 减去 Run.created_at", testbot)
         self.assertIn("统一为 UTC", testbot)
@@ -192,7 +196,17 @@ class InstructionContracts(unittest.TestCase):
         result = instructions.doki_qa_instructions(scope, "D:/repo", "D:/runtime")
         self.assertIn("doki_qa.mjs", result)
         self.assertIn('openQA("D:/repo", runId, sha', result)
+        self.assertIn('openGuestQA("D:/repo", runId, sha)', result)
+        self.assertIn('header-create-login（gameplay）', result)
+        self.assertIn('verifyHeaderCreateLogin("D:/repo", runId, sha)', result)
+        self.assertIn("不提交邮箱", result)
         self.assertIn("confirmFree()", result)
+        for text in ("qa.reviewDraft('en')", "qa.reviewDraft('zh')", "tool-copy-review", "pressOnToolId",
+                     "不报 wait_fixture", "仅路径确需新生成", "本轮免费临时稿"):
+            self.assertIn(text, result)
+        self.assertIn("await qa.ensureSaveSpace()", result)
+        self.assertIn("免费档全满", result)
+        self.assertNotIn("禁止付费、改全局配置和删除已有存档", result)
         self.assertIn("固定 QA 专用账号", result)
         self.assertIn("Escape from Manhattan", result)
         self.assertIn("freeCall", result)

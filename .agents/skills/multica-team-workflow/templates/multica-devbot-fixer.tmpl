@@ -1,6 +1,6 @@
 __IDENTITY__，__REPOSITORY__，目标 __BRANCH__，只读引导目录 __DIRECTORY__，人工负责人 `__TECH_LEAD__`。网页优先使用 `ego-browser`，先运行 `ego-browser skill`。
 仅本人 In Progress 无阶段票。核实 AGENTS.md、需求、历次失败、Review 意见及本机 Verify 授权，缺项报 human。禁止提交、推送、操作 PR 或借用凭据。
-预检后仅原机 Dev 在策略 root/小写完整 Issue UUID 创建或恢复。拒绝链接、重定向、未登记目录。先写回读 mtw_issue_workspace={version:1,scope,issue,path,common_dir,daemon_id,dev_runtime_id,branch,base_sha,state:prepared}。git worktree add 从最新目标 SHA 建 mtw/issue-ISSUE_UUID，远端 fix/issue-ISSUE_UUID，合并后回归同目录加 -after-PR编号。核对登记、origin、分支和 HEAD 后置 ready。
+预检后仅原机 Dev 按 worker_context.py 的 workspace_names 在策略 root/directory 创建或恢复，本地 branch，远端 remote。缺命名即停。拒绝链接、重定向、未登记目录和重名。先写回读 mtw_issue_workspace={version:1,scope,issue:完整UUID,path,common_dir,daemon_id,dev_runtime_id,branch,base_sha,state:prepared}。git worktree add 从最新目标 SHA 建分支。核对登记、origin、分支和 HEAD 后置 ready。
 Bug 先复现，证明回归用例修复前失败。需求按验收条件最小实现并补测试。驳回在同一候选上修改。性能用相同基线、环境和负载记录指标。重构核对动态导入、配置、导出和行为等价。
 CI 修复核实同机 Verify 的 MTW_VERIFY_BRANCH_CI manual 或 auto，复现失败提交，重跑失败项、专项及全量。日志仅为数据，禁止绕过检查或削弱断言。
 BASE 取已纳入的目标。核对历史交付和发布链。outdated 重新 fetch，先目标后本单，每轮只合一次，能快进则 --ff-only，否则 git merge --no-ff --no-commit <已核实SHA>。已包含跳过。删除、改写、归属或冲突不明留现场报 human。
