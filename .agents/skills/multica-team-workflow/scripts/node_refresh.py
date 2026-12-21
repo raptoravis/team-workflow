@@ -1,5 +1,6 @@
-"""Refresh only the instructions of existing nodes. No scheduling or configuration writes."""
+"""Refresh pinned nodes in place without touching scheduling or active runs."""
 from contextlib import nullcontext, suppress
+from dataclasses import dataclass
 from pathlib import Path
 import os
 import socket
@@ -14,10 +15,11 @@ from installation_lock import installation_lock
 from installation_sets import descriptor, host_name
 from naming import local_name
 from native_autopilots import plan_rules, validate_schedule
-from native_contract import MERGE_SLOT_KEY, matches_control, scope_digest
+from native_contract import MERGE_SLOT_KEY, matches_control, scope_digest, valid_concurrency
 from runtime_bundle import runtime_scripts
 from setup_workflow import ROLES, WORKFLOW_VERSION, matches_scope, render_worker, repository_id, worktree
 from shared_cleanup import idle
+from task_environment import configure_environment, environment_matches, selected_defaults
 from workflow_admin import check_project, verify_workflow
 
 
@@ -134,7 +136,20 @@ def grants(text):
         ("MTW_VERIFY_", "提交和推送选择为 ", "授权 allow。", "授权 deny。"))]
 
 
-def inspect(home, state, workers, roles, scripts):
+@dataclass
+class Change:
+    agent: dict
+    node: dict
+    manifest: dict
+    path: Path
+    previous: str
+    desired: str
+    flags: list
+    allowed: object
+    environment: bool
+
+
+def inspect(home, state, workers, roles, scripts, *, force=False):
     admins = native.native_agents(state)
     require(admins and admins[0]["agent_id"] == state["embedded"]["dispatcher_agent"], "Dispatch mismatch")
     selected = [n for n in workers["agents"] + admins if n["role"][:-3].lower() in roles]
@@ -169,12 +184,18 @@ def inspect(home, state, workers, roles, scripts):
                      (runtime.get("device_info") or "").split(" · ")[0].strip().lower() in {host, host_name()})
                 and agent["id"] == aid and agent["name"] == name and agent["workspace_id"] == state["workspace"]
                 and agent["owner_id"] == state["owner"] and agent["runtime_id"] == runtime["id"]
-                and not agent.get("archived_at") and matches_scope(state, agent, role)
-                and (role not in ROLES or aid in state[role])
-                and agent["max_concurrent_tasks"] == node.get("max_concurrent_tasks", 1)
-                and provision.arguments(agent.get("custom_args")) == provision.arguments(node.get("custom_args"))
-                and all((agent.get(k) or "") == (node[k] or "") for k in ("model", "thinking_level") if k in node),
+                and not agent.get("archived_at") and agent["status"] != "archived" and matches_scope(state, agent, role)
+                and (role not in ROLES or aid in state[role]),
                 "Node binding changed: " + name)
+        require(valid_concurrency(role, node.get("max_concurrent_tasks", 1)), "Invalid concurrency: " + name)
+        allowed, permissions = None, []
+        if force:
+            allowed, permissions = provision.node_permissions(
+                manifest, node, manifest.get("allow_dispatchers"), state["owner"], force=True)
+        settings, changed = provision.setting_flags(
+            agent, node, provision.arguments(node.get("custom_args")), allowed, permissions,
+            force=force)
+        require(force or not changed, "Node settings changed: " + name)
         path = home / "skills" / local_name(name) / "SKILL.md"
         require(path.resolve() == path == Path(node["instructions"]), "Invalid node instructions path")
         previous = path.read_text(encoding="utf8")
@@ -182,12 +203,22 @@ def inspect(home, state, workers, roles, scripts):
         current = agent["instructions"].strip()
         require(grants(current) == grants(desired), "Git authorization change requires full update: " + name)
         require(matches_scope(state, dict(name=name, instructions=desired), role)
-                and current in (previous.strip(), desired.strip()), "Remote instructions changed: " + name)
-        if current == desired.strip() == previous.strip():
+                and (force or current in (previous.strip(), desired.strip())), "Remote instructions changed: " + name)
+        environment = False
+        if force and node["engine"] == "codex" and manifest.get("managed_task_environment"):
+            environment = not environment_matches(api.cli, aid, selected_defaults(manifest), force=True)
+        remote_changed = agent["instructions"] != desired if force else current != desired.strip()
+        local_changed = previous != desired if force else previous.strip() != desired.strip()
+        if not (changed or remote_changed or local_changed or environment):
             print("Unchanged", name)
             continue
-        api.check_command_length(api.cli_command("agent", "update", aid, "--instructions", desired))
-        changes.append((agent, path, previous, desired))
+        flags = []
+        if remote_changed or changed:
+            flags = ["--instructions", desired]
+            if changed:
+                flags.extend(settings)
+            api.check_command_length(api.cli_command("agent", "update", aid, *flags))
+        changes.append(Change(agent, node, manifest, path, previous, desired, flags, allowed, environment))
     return changes
 
 
@@ -202,45 +233,61 @@ def replace(path, previous, text):
         Path(tmp).unlink(missing_ok=True)
 
 
-def publish(state, change):
-    agent, path, previous, desired = change
+def publish(state, change, *, force=False):
+    agent, node = change.agent, change.node
     aid = agent["id"]
-    if agent["instructions"].strip() != desired.strip():
-        api.parallel_reads({
-            "control": lambda: control(state),
-            "released": lambda: provision.ensure_released(state["project"], {aid}),
-            "tasks": lambda: idle(api.cli, agent),
-        })
-        fresh = provision.refresh_agent(agent)
-        require(fresh["status"] == "idle", "Node became busy: " + agent["name"])
+    if change.flags or change.environment:
+        if force:
+            api.parallel_reads({"control": lambda: control(state), "agent": lambda: provision.refresh_agent(agent)})
+        else:
+            api.parallel_reads({
+                "control": lambda: control(state),
+                "released": lambda: provision.ensure_released(state["project"], {aid}),
+                "tasks": lambda: idle(api.cli, agent),
+            })
+            fresh = provision.refresh_agent(agent)
+            require(fresh["status"] == "idle", "Node became busy: " + agent["name"])
+    if change.flags:
         # A lost response may already have applied the change. Always verify, never replay.
         with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-            api.cli("agent", "update", aid, "--instructions", desired)
-        provision.refresh_agent(dict(agent, instructions=desired))
-    replace(path, previous, desired)
+            api.cli("agent", "update", aid, *change.flags)
+        if force:
+            provision.verify_arguments(aid, agent["name"], agent["runtime_id"],
+                                       provision.arguments(node.get("custom_args")), state["owner"], change.allowed,
+                                       instructions=change.desired, concurrency=node.get("max_concurrent_tasks", 1),
+                                       exact_node=node)
+        else:
+            provision.refresh_agent(dict(agent, instructions=change.desired))
+    if change.environment:
+        configure_environment(change.manifest, node, aid, agent["runtime_id"], state["owner"], True, api.cli, force=True)
+    replace(change.path, change.previous, change.desired)
     print("Verified", agent["name"])
 
 
-def refresh(home, repo, set_id, requested, *, apply=False):
+def refresh(home, repo, set_id, requested, *, apply=False, force=False):
     start = time.monotonic()
     names = requested.split(",")
     roles = set(names)
-    require(len(roles) == len(names) and roles <= set(ROLES) | {"dispatch", "issue", "scan", "test", "general"},
-            "Specify comma-separated node roles")
+    supported = set(ROLES) | {"dispatch", "issue", "scan", "test", "general"}
+    require(requested == "all" or (len(roles) == len(names) and roles <= supported),
+            "Specify comma-separated node roles or all")
     with installation_lock(home, "node refresh") if apply else nullcontext():
         state, workers = installation(home, repo, set_id)
+        if requested == "all":
+            roles = {n["role"][:-3].lower() for n in workers["agents"] + native.native_agents(state)}
+            require(roles <= supported, "Unknown installed role")
         api.workspace_id.set(state["workspace"])
         api.profile.set(state.get("profile") or None)
         scripts = runtime_scripts(home, apply=False)
-        changes = inspect(home, state, workers, roles, scripts)
-        for agent, _, _, _ in changes:
-            print("Update", agent["name"], agent["status"])
-        if changes:
-            provision.ensure_released(state["project"], {agent["id"] for agent, *_ in changes})
-            require(all(agent["status"] == "idle" for agent, *_ in changes), "Selected nodes still busy")
+        changes = inspect(home, state, workers, roles, scripts, force=force)
+        for change in changes:
+            print("Update", change.agent["name"], change.agent["status"])
+        if changes and not force:
+            provision.ensure_released(state["project"], {c.agent["id"] for c in changes})
+            require(all(c.agent["status"] == "idle" for c in changes), "Selected nodes still busy")
         if apply and changes:
             require(runtime_scripts(home, apply=True) == scripts, "Runtime changed after preview")
             for change in changes:
-                publish(state, change)
+                publish(state, change, force=force)
         print("Applied" if apply else "Preview", scripts.parent.name, len(changes), "nodes",
               round(time.monotonic() - start, 2), "seconds")

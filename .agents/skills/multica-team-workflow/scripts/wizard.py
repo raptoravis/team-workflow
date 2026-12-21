@@ -749,6 +749,8 @@ def configure(args):
         raise ValueError("不支持重定向的 team.json")
     previous = load(team_file) if team_file.exists() else {}
     manifests = existing(repo, home)
+    if args.force and not manifests:
+        raise ValueError("--force 需要已有的本机节点清单")
     last = manifests[0] if len(manifests) == 1 else (previous or descriptor(home) or native_state(home)) if not manifests else {}
     select_mode(args, last, interactive)
     if args.mode == "cleanup":
@@ -915,6 +917,8 @@ def configure(args):
             interactive=interactive,
         )
     member = valid(args.member or old.get("member") or member_code(user)).lower()
+    if args.force and not old:
+        raise ValueError("--force 未匹配到当前账号和项目的本机节点清单")
     local_ids = {r["id"] for r in rows}
     if not old and any(m["member"] == member for m in manifests):
         if args.member:
@@ -1131,6 +1135,8 @@ def configure(args):
                 removed.add(name)
     registration = dict(
         owner=user["id"],
+        force=args.force,
+        previous=selected_manifest,
         renames=renames,
         local_ids=local_ids,
         allow_members=allow_dispatchers,
@@ -1143,7 +1149,7 @@ def configure(args):
         )
     if removed:
         print("以下节点将停止接单，保留远程记录：", sorted(removed))
-        retire(removed, config, user["id"], False, local_ids=local_ids)
+        retire(removed, config, user["id"], False, local_ids=local_ids, force=args.force)
     register(config, bindings, False, **registration)
     if args.team:
         print("将同步团队队列、Workflow、标签、Dispatch、Issuebot、Scanbot、QA/Dev 派单、CI 失败修复和功能扫描自动化。")
@@ -1172,7 +1178,7 @@ def configure(args):
                 raise ValueError("派单身份在预览后发生变化，请重新预览授权")
         if args.team:
             check_project(cli, config, native_state(home), user["id"])
-            pause_native(home, dict(config, owner=user["id"]))
+            pause_native(home, dict(config, owner=user["id"]), force=args.force)
             migrate_labels(home, dict(config, owner=user["id"]), cli, expected_plan=renaming)
         initialize_home(home)
         begin_set(home,args,config,user["id"])
@@ -1199,7 +1205,7 @@ def configure(args):
                 write_json(pending_file, config)
 
         register(config, bindings, True, checkpoint=checkpoint, **registration)
-        retire(removed, config, user["id"], True, local_ids=local_ids)
+        retire(removed, config, user["id"], True, local_ids=local_ids, force=args.force)
         config.pop("pending_renames", None)
         config.pop("pending_retire", None)
         write_json(manifest, config)
@@ -1246,7 +1252,9 @@ def main(argv=None):
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--state-dir", help="Configuration cache directory, separate from the code repository")
     parser.add_argument("--set", dest="set_id", help="Select a cached bot set by its local ID")
-    parser.add_argument("--refresh-nodes", metavar="ROLES", help="仅更新已安装管理员套件指定角色的脚本和指令，例如 qa,test,dispatch。需 --reuse，保留调度设置")
+    parser.add_argument("--refresh-nodes", metavar="ROLES", help="刷新已安装管理员套件指定角色，例如 qa,test,dispatch 或 all。需 --reuse，保留调度设置")
+    parser.add_argument("--force", action="store_true",
+                        help="立即按本套配置覆盖受管节点设置，跳过忙碌、Run 和交接检查。需 --reuse，写入仍需 --apply")
     parser.add_argument("--new-set", action="store_true", help="Create another independent set, preserving all existing sets")
     parser.add_argument("--postfix", help="Choose the suffix before first bot creation; supports {machine}, {engine}, {provider}, {set}; --postfix= explicitly selects no suffix")
     parser.add_argument("--node-postfix", action="append", help="Override one node's postfix: role.provider=SUFFIX (repeatable)")
@@ -1338,16 +1346,21 @@ def main(argv=None):
     )
     try:
         args = parser.parse_args(argv)
+        if args.force:
+            if not args.reuse or not args.state_dir or args.new_set or args.mode == "cleanup":
+                parser.error("--force requires --reuse --state-dir and cannot create or clean up a set")
+            args.non_interactive = True
+            print("Force：立即同步受管节点设置，不等待任务或交接，不中止在途 Run。")
         if args.refresh_nodes is not None:
             from node_refresh import refresh
-            allowed = {"refresh_nodes", "repo_dir", "state_dir", "set_id", "reuse", "non_interactive", "apply"}
+            allowed = {"refresh_nodes", "repo_dir", "state_dir", "set_id", "reuse", "non_interactive", "apply", "force"}
             defaults = vars(parser.parse_args([]))
             if not args.reuse or not args.state_dir or any(
                     v != defaults[k] for k, v in vars(args).items() if k not in allowed):
                 parser.error("--refresh-nodes requires --reuse --state-dir and cannot change configuration")
             repo = Path(git(args.repo_dir, "rev-parse", "--show-toplevel")).resolve()
             home = select_set(args, repo, choose, False)
-            refresh(home, repo, args.set_id, args.refresh_nodes, apply=args.apply)
+            refresh(home, repo, args.set_id, args.refresh_nodes, apply=args.apply, force=args.force)
             return
         configure(args)
     except ChoiceRequired:

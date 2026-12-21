@@ -826,6 +826,24 @@ class Installation(unittest.TestCase):
         return ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws",
                 "--project", "p", "--tech-lead", "Alex", "--roles", "qa=codex dev=codex"]
 
+    def test_force_updates_busy_workers_and_retires_only_removed_ids(self):
+        run_wizard(self.project_dispatch() + ["--apply"])
+        qa, dev = self.agents
+        qa.update(status="working", model="drift", custom_args=["--extra"])
+        dev.update(status="working")
+        args = ["--repo-dir", str(self.repo), "--state-dir", str(self.repo / ".multica"),
+                "--reuse", "--force", "--roles", "qa=codex"]
+        self.writes.clear()
+        with patch.object(provision, "ensure_released", side_effect=AssertionError("handoff")):
+            run_wizard(args)
+            self.assertFalse(self.writes)
+            run_wizard(args + ["--apply"])
+        self.assertEqual(qa["custom_args"], provision.CODEX_ARGS)
+        self.assertEqual(qa["model"], "test-model")
+        self.assertTrue(dev["instructions"].startswith(provision.INACTIVE))
+        self.assertEqual(dev["permission_mode"], "private")
+        self.assertEqual(self.writes, ["update", "update"])
+
     def test_parallel_worker_defaults_overrides_and_reuse(self):
         args = self.project_dispatch()
         manifest = self.repo / ".multica/local-node-alex.json"

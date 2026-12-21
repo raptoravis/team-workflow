@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import io
+import json
 import os
 from pathlib import Path
 import unittest
@@ -63,9 +64,10 @@ class NodeRefresh(unittest.TestCase):
         path.write_text(agent["instructions"], encoding="utf8")
         return path, agent, text
 
-    def refresh(self, roles="dispatch", apply=True):
+    def refresh(self, roles="dispatch", apply=True, force=False):
         wizard.main(["--repo-dir", str(self.install.repo), "--state-dir", str(self.home),
-                     "--non-interactive", "--reuse", "--refresh-nodes", roles] + (["--apply"] if apply else []))
+                     "--non-interactive", "--reuse", "--refresh-nodes", roles]
+                    + (["--apply"] if apply else []) + (["--force"] if force else []))
 
     def writes(self):
         return [a for a in self.install.calls if a[1] in ("update", "create", "trigger", "delete", "archive")]
@@ -115,6 +117,95 @@ class NodeRefresh(unittest.TestCase):
             self.refresh()
         self.assertFalse(self.writes())
 
+    def test_force_reconciles_only_selected_nodes_without_task_or_handoff_reads(self):
+        path, agent, target = self.stage_old()
+        _, other, _ = self.stage_old("Scanbot")
+        other_before = deepcopy(other)
+        before = deepcopy(self.install.autos)
+        agent.update(status="working", model="drift", thinking_level="low", max_concurrent_tasks=7,
+                     custom_args=["--extra"], public_to_member_ids=["extra"], permission_mode="public_to")
+        agent["instructions"] += "manual edit"
+        self.tasks = [dict(agent_id="dispatch", status="running")]
+        self.install.issues["task"] = dict(id="task", project_id="project", status="in_progress",
+                                           metadata={}, assignee_id="dispatch")
+        with patch.object(fixture.provision, "ensure_released", side_effect=AssertionError("handoff")):
+            self.refresh(apply=False, force=True)
+            self.assertFalse(self.writes())
+            self.assertNotEqual(path.read_text(encoding="utf8"), target)
+            self.refresh(force=True)
+            self.refresh(force=True)
+        self.assertFalse(any(a[:2] == ("agent", "tasks") for a in self.install.calls))
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(path.read_text(encoding="utf8"), target)
+        self.assertEqual(agent["instructions"], target)
+        for key in ("custom_args", "model", "thinking_level"):
+            self.assertEqual(agent[key], self.state["agents"][0][key])
+        self.assertEqual(agent["max_concurrent_tasks"], 1)
+        self.assertEqual(agent["permission_mode"], "private")
+        self.assertEqual(agent["public_to_member_ids"], [])
+        self.assertEqual(agent["status"], "working")
+        self.assertEqual(other, other_before)
+        self.assertEqual(self.install.autos, before)
+
+    def test_force_repairs_environment_only_without_exposing_unmanaged_values(self):
+        self.state["managed_task_environment"] = {"GODEBUG": "tlsmlkem=0"}
+        save(self.home / "native.json", self.state)
+        env = {"SECRET": "hidden", "GODEBUG": "drift"}
+        writes = []
+        def remote(*args, **kw):
+            if args[:3] == ("agent", "env", "get"):
+                values = env.copy() if "--show-values" in args else dict.fromkeys(env, "****")
+                return dict(agent_id=args[3], custom_env=values)
+            if args[:3] == ("agent", "env", "set"):
+                update = json.loads(kw["stdin"])
+                writes.append(update)
+                env["GODEBUG"] = update["GODEBUG"]
+                return {}
+            return self.remote(*args, **kw)
+        with patch.object(api, "cli", remote):
+            self.refresh(apply=False, force=True)
+            self.assertFalse(writes)
+            self.refresh(force=True)
+            self.refresh(force=True)
+        self.assertEqual(writes, [{"SECRET": "****", "GODEBUG": "tlsmlkem=0"}])
+        self.assertFalse(self.writes())
+
+    def test_force_all_covers_installed_roles_without_creating_optional_nodes(self):
+        targets = {}
+        for role in ("Dispatchbot", "Issuebot", "Scanbot"):
+            _, agent, desired = self.stage_old(role)
+            agent["status"] = "running"
+            targets[agent["id"]] = desired
+        self.refresh("all", force=True)
+        self.assertCountEqual([a[2] for a in self.writes()], targets)
+        for aid, desired in targets.items():
+            self.assertEqual(self.remote("agent", "get", aid)["instructions"], desired)
+
+    def test_force_detects_ignored_setting_and_retries_settings_only(self):
+        path, agent, target = self.stage_old()
+        agent["model"] = "drift"
+        self.after_write = lambda: agent.update(model="drift")
+        with self.assertRaises(SystemExit):
+            self.refresh(force=True)
+        self.assertNotEqual(path.read_text(encoding="utf8"), target)
+        self.after_write = lambda: None
+        self.refresh(force=True)
+        self.assertEqual(agent["model"], self.state["agents"][0]["model"])
+        agent["instructions"] += " "
+        self.refresh(force=True)
+        self.assertEqual(agent["instructions"], target)
+        self.assertEqual(len(self.writes()), 3)
+
+    def test_force_still_checks_scope_authority_and_grants(self):
+        _, agent, _ = self.stage_old("Scanbot")
+        for record, delta in [(agent, dict(owner_id="other")), (agent, dict(runtime_id="other")),
+                              (agent, dict(instructions="no scope")),
+                              (agent, dict(instructions=agent["instructions"].replace("选择为 `allow`", "选择为 `deny`"))),
+                              (self.install.issues["control"]["metadata"], {fixture.MERGE_SLOT_KEY: "pending"})]:
+            with self.subTest(fields=tuple(delta)), patch.dict(record, delta), self.assertRaises(SystemExit):
+                self.refresh("scan", force=True)
+        self.assertFalse(self.writes())
+
     def test_identity_and_scope_drift_are_rejected(self):
         path, agent, _ = self.stage_old()
         for record, delta in [(agent, dict(owner_id="other")), (agent, dict(runtime_id="elsewhere")),
@@ -127,6 +218,10 @@ class NodeRefresh(unittest.TestCase):
         self.assertFalse(self.writes())
 
     def test_no_config_changes_or_unknown_roles(self):
+        for args in ([], ["--reuse", "--new-set"], ["--reuse", "--mode", "cleanup"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                wizard.main(["--force", "--state-dir", str(self.home), *args])
+            self.assertEqual(error.exception.code, 2)
         for args in (["--merge-policy", "auto"], ["--team"], ["--new-set"], ["--mode", "cleanup"]):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 wizard.main(["--reuse", "--refresh-nodes", "scan", "--state-dir", str(self.home), *args])

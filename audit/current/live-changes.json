@@ -1,8 +1,8 @@
 {
   "README.md": {
     "selected_sha256": null,
-    "live_sha256": "18c1de28b6dbce8bfbd1feeed2593e86aafd45aa8fdfb48296d3d600a40da613",
-    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark. Document the drain window, reporting and resume semantics."
+    "live_sha256": "45a8ecc3cec0feacbf8338f27b8ae5c17949babc344f1e1cb4d541f1d97445c4",
+    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark. Document the drain window, reporting and resume semantics. Document immediate force refresh and managed setting reconciliation."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
@@ -36,7 +36,7 @@
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "98f354323349283f26ee94ae7ee938b9d2967b1620dcc34f533b88d95f2210a0",
-    "reason": "Prefer scoped refresh for installed admin nodes with instruction or runtime changes only."
+    "live_sha256": "faa31cc7cda79945dbdf6bd6a28a4715cef5d839a00fc3fb5c9bd584994f25c2",
+    "reason": "Prefer scoped refresh for installed admin nodes with instruction or runtime changes only. Document immediate force refresh and managed setting reconciliation."
   }
 }

@@ -906,6 +906,26 @@ class NativeInstallation(unittest.TestCase):
         self.install()
         self.assertEqual(native.native_state(self.home)["embedded"]["qa_origin_agent_ids"],["qa","qa2"])
 
+    def test_force_updates_active_native_nodes_and_preserves_rule_state(self):
+        self.args.issue_members = ["alice"]
+        self.install()
+        self.args.issue_members = None
+        self.args.force = True
+        self.autos["qa-ap"]["status"] = "paused"
+        before = copy.deepcopy(self.autos)
+        issue = next(a for a in self.agents if a["id"] == "issuebot")
+        issue.update(status="running", public_to_member_ids=["extra"])
+        dispatch = next(a for a in self.agents if a["id"] == "dispatch")
+        dispatch.update(status="running", model="outdated")
+        with patch.object(provision, "ensure_released", side_effect=AssertionError("handoff")):
+            self.install(False)
+            self.assertEqual(issue["public_to_member_ids"], ["extra"])
+            native.pause_native(self.home, dict(self.team, owner="owner"), force=True)
+            self.install()
+        self.assertEqual(dispatch["model"], native.native_state(self.home)["agents"][0]["model"])
+        self.assertEqual(issue["public_to_member_ids"], ["alice"])
+        self.assertEqual(self.autos, before)
+
     def test_native_control_identity_and_active_update_are_guarded(self):
         self.install()
         self.issues["control"]["metadata"]["mtw_dispatcher_id"]="other"

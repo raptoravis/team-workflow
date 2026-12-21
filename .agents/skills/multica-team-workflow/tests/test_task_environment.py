@@ -74,6 +74,12 @@ class TaskEnvironment(unittest.TestCase):
         custom["GODEBUG"] = "tlsmlkem=1,manual=1"
         env.configure_environment(config, node, "agent", "r", "me", True, api)
         self.assertEqual(len(writes), 1)
+        state["status"] = "running"
+        env.configure_environment(config, node, "agent", "r", "me", False, api, force=True)
+        self.assertEqual(len(writes), 1)
+        env.configure_environment(config, node, "agent", "r", "me", True, api, force=True)
+        self.assertEqual(custom, {"EXISTING_SECRET":"actual-secret", "GODEBUG":"tlsmlkem=0"})
+        self.assertEqual(writes[-1], {"EXISTING_SECRET":"****", "GODEBUG":"tlsmlkem=0"})
 
     def test_busy_wrong_owner_and_concurrent_environment_changes_block_writes(self):
         config = dict(managed_task_environment={"GODEBUG":"tlsmlkem=0"})

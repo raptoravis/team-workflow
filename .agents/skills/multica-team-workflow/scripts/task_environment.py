@@ -46,7 +46,13 @@ def read_environment(api, agent_id, *, values=False):
     return data["custom_env"]
 
 
-def configure_environment(config, node, agent_id, runtime_id, owner, apply, api):
+def environment_matches(api, agent_id, defaults, *, force=False):
+    """Check only managed values after verifying the binding, without caching secrets."""
+    values = read_environment(api, agent_id, values=True)
+    return all(values.get(k) == v if force else values.get(k) for k, v in defaults.items())
+
+
+def configure_environment(config, node, agent_id, runtime_id, owner, apply, api, *, force=False):
     desired = selected_defaults(config) if "managed_task_environment" in config else {}
     if node["engine"] != "codex" or not desired:
         return
@@ -69,17 +75,17 @@ def configure_environment(config, node, agent_id, runtime_id, owner, apply, api)
             raise ValueError("Agent environment changed after preview; preserve manual settings")
         return {k: values.get(k) for k in desired}
     before = managed_values()
-    missing = {k: v for k, v in desired.items() if not before[k]}
+    missing = {k: v for k, v in desired.items() if not before[k] or (force and before[k] != v)}
     if not missing:
         return
-    if identity().get("status") != "idle":
+    if not force and identity().get("status") != "idle":
         raise ValueError("Agent is busy; wait before updating task environment")
     print("Task environment", node["agent_name"], json.dumps(missing))
     if not apply:
         return
     if read_environment(api, agent_id) != original or managed_values() != before:
         raise ValueError("Agent environment changed after preview; preserve manual settings")
-    if identity().get("status") != "idle":
+    if identity().get("status") != "idle" and not force:
         raise ValueError("Agent became busy before environment update")
     # Official CLI preserves existing secrets represented by ****; never print them.
     api("agent", "env", "set", agent_id, "--custom-env-stdin", stdin=json.dumps(dict(original, **missing)))

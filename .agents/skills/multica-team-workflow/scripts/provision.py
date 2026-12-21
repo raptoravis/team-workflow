@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from setup_workflow import INACTIVE, matches_scope
 from multica_api import check_command_length, check_scope, cli, cli_command, issues, labels, load, parallel_reads, profile
 from native_contract import WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
-from task_environment import configure_environment, read_environment, selected_defaults
+from task_environment import configure_environment, environment_matches, selected_defaults
 from codex_binding import check_account
 
 LABELS = WORKFLOW_LABELS
@@ -73,7 +73,10 @@ def runtime_arguments(node, current, runtime_id):
 
 def refresh_agent(snapshot):
     fresh = cli("agent", "get", snapshot["id"])
-    if any(fresh.get(k) != snapshot.get(k) for k in ("id", "name", "runtime_id", "owner_id")):
+    if fresh.get("archived_at") or fresh.get("status") == "archived":
+        raise ValueError("Agent archived: " + snapshot["name"])
+    if (any(fresh.get(k) != snapshot.get(k) for k in ("id", "name", "runtime_id", "owner_id"))
+            or ("workspace_id" in snapshot and fresh.get("workspace_id") != snapshot["workspace_id"])):
         raise ValueError("Agent identity changed before updating custom_args")
     if "custom_args" not in fresh:
         raise ValueError("Agent custom_args missing from authoritative read-back")
@@ -94,19 +97,24 @@ def refresh_agent(snapshot):
     return fresh
 
 
-def verify_arguments(id_, name, runtime_id, expected, owner=None, allowed=None, *, instructions=None, concurrency=None):
+def verify_arguments(id_, name, runtime_id, expected, owner=None, allowed=None, *, instructions=None, concurrency=None,
+                     exact_node=None):
     saved = cli("agent", "get", id_)
     if (saved.get("id") != id_ or saved.get("name") != name or saved.get("runtime_id") != runtime_id
             or (owner and saved.get("owner_id") != owner)
             or (expected is not None and ("custom_args" not in saved or arguments(saved["custom_args"]) != expected))):
         raise ValueError("Agent custom_args read-back verification failed: " + name)
-    if permissions_need_update(saved, allowed):
+    if permissions_need_update(saved, allowed, exact=exact_node is not None):
         raise ValueError("Agent invocation permission read-back verification failed: " + name)
     if concurrency is not None and (type(saved.get("max_concurrent_tasks")) is not int
                                     or saved["max_concurrent_tasks"] != concurrency):
         raise ValueError("Agent max_concurrent_tasks read-back verification failed: " + name)
     if instructions is not None and (saved.get("instructions") or "").strip() != instructions.strip():
         raise ValueError("Agent instructions read-back failed: " + name)
+    if exact_node is not None:
+        if (saved.get("instructions") != instructions or saved.get("archived_at") or saved.get("status") == "archived"
+                or any((saved.get(k) or "") != (exact_node.get(k) or "") for k in ("model", "thinking_level"))):
+            raise ValueError("Agent settings read-back failed: " + name)
 
 
 def unique(rows, key, value):
@@ -171,15 +179,54 @@ def can_invoke(agent, caller):
     return ("workspace", None) in targets or ("member", caller) in targets
 
 
-def permissions_need_update(current, allowed):
+def permissions_need_update(current, allowed, *, exact=False):
     if allowed is None:
         return False
     mode = current.get("permission_mode") or current.get("visibility")
     if allowed is WORKSPACE_ACCESS:
         return mode not in ("public_to", "workspace") or permission_targets(current) != {("workspace", None)}
     if not allowed:
-        return mode != "private"
+        return mode != "private" or (exact and bool(permission_targets(current)))
     return mode != "public_to" or permission_targets(current) != {("member", m) for m in allowed}
+
+
+def node_permissions(config, node, allow_members, owner, *, force=False):
+    role = node.get("role")
+    if role == "Issuebot":
+        members = config.get("issue_members")
+        if config.get("issue_public_to_workspace") is True:
+            if members is not None:
+                raise ValueError("Issuebot 工作区权限与成员名单互斥")
+            return WORKSPACE_ACCESS, ["--permission-mode", "public_to", "--public-to-workspace"]
+    elif role == "Generalbot" and config.get("general_workspace"):
+        return WORKSPACE_ACCESS, ["--permission-mode", "public_to", "--public-to-workspace"]
+    elif role in ("Scanbot", "Testbot", "Generalbot"):
+        members = []
+    else:
+        members = allow_members
+    if members is None and not force:
+        return None, []
+    return permission_args(members or [], owner)
+
+
+def setting_flags(current, node, desired_args, allowed, permission_flags, *, force=False):
+    """Return CLI settings and whether any managed field differs."""
+    limit = node.get("max_concurrent_tasks", 1)
+    flags = ["--max-concurrent-tasks", str(limit)]
+    current = current or {}
+    changed = current.get("max_concurrent_tasks") != limit
+    for field, flag in (("model", "--model"), ("thinking_level", "--thinking-level")):
+        if field in node or force:
+            value = node.get(field) or ""
+            flags.extend([flag, value])
+            if (current.get(field) or "") != value:
+                changed = True
+    if arguments(current.get("custom_args")) != desired_args:
+        flags.extend(["--custom-args", json.dumps(desired_args)])
+        changed = True
+    if current and permissions_need_update(current, allowed, exact=force):
+        changed = True
+    return flags + permission_flags, changed
 
 
 def ensure_released(project, agents):
@@ -205,7 +252,10 @@ def register(
     local_ids=None,
     allow_members=None,
     checkpoint=None,
+    force=False,
+    previous=None,
 ):
+    cached = {n["agent_id"]: n for n in (previous or {}).get("agents", []) if n.get("agent_id")}
     inventory = parallel_reads({
         "agents": lambda: cli("agent", "list"),
         "runtimes": lambda: cli("runtime", "list"),
@@ -250,11 +300,11 @@ def register(
                 raise ValueError(f"Bot name {name} is already in use; choose a different postfix, never adopt another set by name")
             if local_ids is not None and current["runtime_id"] not in local_ids:
                 raise ValueError(f"{name} 已绑定其他设备，请使用 --machine 指定其他机器名")
-            previous = current.get("instructions") or ""
+            previous_text = current.get("instructions") or ""
             if owner and (
                 current["owner_id"] != owner
-                or f"节点 `{current['name']}`" not in previous
-                or f"Project `{config['project']}`" not in previous
+                or f"节点 `{current['name']}`" not in previous_text
+                or f"Project `{config['project']}`" not in previous_text
             ):
                 raise ValueError(f"Refusing to take over unrelated agent {name}")
             current = refresh_agent(current)
@@ -262,8 +312,7 @@ def register(
             # Return a boolean, never cache secrets or reuse a snapshot for an env write.
             if (defaults and owner and node["engine"] == "codex" and current["name"] == name
                     and current["runtime_id"] == bindings[name]):
-                values = read_environment(cli, current["id"], values=True)
-                return current, all(values.get(key) for key in defaults)
+                return current, environment_matches(cli, current["id"], defaults, force=force)
         return current, False
 
     snapshots = parallel_reads({
@@ -282,61 +331,47 @@ def register(
         instructions = node.get("preview_instructions") or Path(node["instructions"]).read_text(
             encoding="utf-8"
         )
-        intake = node.get("role") == "Issuebot"
-        scanner = node.get("role") in {"Scanbot", "Testbot"}
-        members = [] if scanner else config.get("issue_members") if intake else allow_members
+        desired_permissions, perm_flags = node_permissions(config, node, allow_members, owner, force=force)
         general = node.get("role") == "Generalbot"
-        if general:
-            members = [] if not config.get("general_workspace") else None
-        if (intake and config.get("issue_public_to_workspace") is True) or (general and config.get("general_workspace")):
-            if members is not None:
-                raise ValueError("Issuebot 工作区权限与成员名单互斥")
-            desired_permissions = WORKSPACE_ACCESS
-            perm_flags = ["--permission-mode", "public_to", "--public-to-workspace"]
-        else:
-            allowed, perm_flags = permission_args(members, owner)
-            desired_permissions = allowed if members is not None else None
         verify_text = instructions if node.get("role") in (
             "Issuebot", "Scanbot", "Testbot", "Generalbot", "Dispatchbot", "Devbot", "Verifybot", "QAbot", "Reviewbot"
         ) else None
-        model_flags = []
-        for field, flag in (("model", "--model"), ("thinking_level", "--thinking-level")):
-            if field in node:
-                model_flags.extend([flag, node[field]])
         if "workflow_version" in config and not matches_scope(
             config, {"name": name, "instructions": instructions}, node["role"][:-3].lower()
         ):
             raise ValueError(f"节点 {name} 的注册信息与清单不匹配")
         current, environment_ready = snapshots[index]
-        desired_args = runtime_arguments(node, current, runtime["id"])
+        saved = cached.get(node.get("agent_id"), {})
+        if force and current and (not owner or current.get("archived_at") or current.get("status") == "archived"):
+            raise ValueError("Cannot force update an archived or unmanaged node: " + name)
+        if force and saved.get("engine") == node["engine"] and "custom_args" in saved:
+            desired_args = arguments(saved["custom_args"])
+        else:
+            desired_args = runtime_arguments(node, None if force else current, runtime["id"])
         if apply and general:
             folder = general_directory(node)
             if folder and desired_args[-2:] == record_args(folder):
                 folder.mkdir(exist_ok=True)
         node["custom_args"] = desired_args
-        args_changed = bool(current and arguments(current.get("custom_args")) != desired_args)
-        arg_flags = ["--custom-args", json.dumps(desired_args)] if args_changed or (not current and desired_args) else []
-        if arg_flags:
-            print("Custom args", name, json.dumps(desired_args))
-        flags = ["--name", name, "--runtime-id", runtime["id"], "--max-concurrent-tasks", str(concurrency),
-                 "--instructions", instructions, *model_flags, *arg_flags, *perm_flags]
+        settings, changed = setting_flags(current, node, desired_args, desired_permissions, perm_flags, force=force)
+        if "--custom-args" in settings:
+            print("Custom args", name, "updated" if force else json.dumps(desired_args))
+        flags = ["--name", name, "--runtime-id", runtime["id"], "--instructions", instructions, *settings]
         if current:
-            previous = current.get("instructions") or ""
+            previous_text = current.get("instructions") or ""
             if (
                 current["name"] != name
                 or current["runtime_id"] != runtime["id"]
-                or previous.strip() != instructions.strip()
-                or current["max_concurrent_tasks"] != concurrency
-                or any((current.get(k) or "") != (node[k] or "") for k in ("model", "thinking_level") if k in node)
-                or permissions_need_update(current, desired_permissions)
-                or args_changed
+                or (previous_text != instructions if force else previous_text.strip() != instructions.strip())
+                or changed
             ):
-                if not owner or current["status"] != "idle":
+                if not owner or (not force and current["status"] != "idle"):
                     raise ValueError(f"{name} is busy or unmanaged. Cannot update.")
-                if apply:
-                    ensure_released(config["project"], {current["id"]})
-                else:
-                    pending_release.add(current["id"])
+                if not force:
+                    if apply:
+                        ensure_released(config["project"], {current["id"]})
+                    else:
+                        pending_release.add(current["id"])
                 check_command_length(cli_command("agent", "update", current["id"], *flags))
                 print(
                     "Rename " + current["name"] + " ->" if current["name"] != name else "Update",
@@ -345,12 +380,12 @@ def register(
                 if apply:
                     environment_ready = False
                     current = refresh_agent(current)
-                    if current["status"] != "idle":
+                    if not force and current["status"] != "idle":
                         raise ValueError(f"{name} became busy before update")
                     cli("agent", "update", current["id"], *flags)
                     verify_arguments(current["id"], name, runtime["id"],
-                                     desired_args if arg_flags else None, owner, desired_permissions,
-                                     instructions=verify_text, concurrency=concurrency)
+                                     desired_args if force or "--custom-args" in settings else None, owner, desired_permissions,
+                                     instructions=verify_text, concurrency=concurrency, exact_node=node if force else None)
             else:
                 print("Unchanged", name)
             if current.get("id"):
@@ -358,7 +393,7 @@ def register(
                 if apply and checkpoint:
                     checkpoint(node, ids[name])
                 if not environment_ready:
-                    configure_environment(config, node, ids[name], runtime["id"], owner, apply, cli)
+                    configure_environment(config, node, ids[name], runtime["id"], owner, apply, cli, force=force)
             continue
         check_command_length(cli_command("agent", "create", *flags))
         print("Register", name)
@@ -382,20 +417,21 @@ def register(
                 checkpoint(node, ids[name])
             if name in ids:
                 verify_arguments(ids[name], name, runtime["id"],
-                                 desired_args if arg_flags else None, owner, desired_permissions,
-                                 instructions=verify_text, concurrency=concurrency)
-                configure_environment(config, node, ids[name], runtime["id"], owner, True, cli)
+                                 desired_args if force or "--custom-args" in settings else None, owner, desired_permissions,
+                                 instructions=verify_text, concurrency=concurrency, exact_node=node if force else None)
+                configure_environment(config, node, ids[name], runtime["id"], owner, True, cli, force=force)
     if pending_release:
         ensure_released(config["project"], pending_release)
     return ids
 
 
-def retire(names, config, owner, apply, *, local_ids=None):
+def retire(names, config, owner, apply, *, local_ids=None, force=False):
     if not names:
         return
     agents = cli("agent", "list")
     known = {n["agent_name"]: n.get("agent_id") for n in config.get("retired_agents", [])}
-    ensure_released(config["project"], {a["id"] for a in agents if a["name"] in names})
+    if not force:
+        ensure_released(config["project"], {a["id"] for a in agents if a["name"] in names})
     for name in sorted(names):
         agent = unique(agents, "name", name)
         check_identity(name, known.get(name), agent)
@@ -407,22 +443,31 @@ def retire(names, config, owner, apply, *, local_ids=None):
             or (local_ids is not None and agent["runtime_id"] not in local_ids)
             or f"节点 `{name}`" not in previous
             or f"Project `{config['project']}`" not in previous
-            or agent["status"] != "idle"
+            or (not force and agent["status"] != "idle")
+            or (force and (not known.get(name) or agent.get("archived_at") or agent["status"] == "archived"))
         ):
             raise ValueError(f"不能停用其他人、忙碌或非托管节点 {name}")
         inactive = previous.startswith(INACTIVE)
-        if not inactive or permissions_need_update(agent, []):
+        if not inactive or permissions_need_update(agent, [], exact=force):
             print("Pause", name)
             if apply:
+                if force:
+                    refresh_agent(agent)
+                target = previous if inactive else INACTIVE + "\n" + previous
                 cli(
                     "agent",
                     "update",
                     agent["id"],
                     "--instructions",
-                    previous if inactive else INACTIVE + "\n" + previous,
+                    target,
                     "--permission-mode",
                     "private",
                 )
+                if force:
+                    saved = cli("agent", "get", agent["id"])
+                    if (any(saved.get(k) != agent[k] for k in ("id", "name", "owner_id", "runtime_id"))
+                            or saved.get("instructions") != target or permissions_need_update(saved, [], exact=True)):
+                        raise ValueError("Agent retirement read-back failed: " + name)
 
 
 def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=None):

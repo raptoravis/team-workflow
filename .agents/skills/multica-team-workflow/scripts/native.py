@@ -55,7 +55,7 @@ def native_agents(state):
     return agents
 
 
-def pause_native(home, config):
+def pause_native(home, config, *, force=False):
     """Pause only the pinned native rule before changing worker instructions or the roster."""
     state = native_state(home)
     retire_legacy(Path(home))
@@ -76,6 +76,8 @@ def pause_native(home, config):
             state["paused_for_update_ids"] = sorted(paused)
             save(Path(home) / "native.json", state)
             cli("autopilot", "update", ap["id"], "--status", "paused")
+    if force:
+        return
     statuses = parallel_reads({
         id_: lambda agent=id_: cli("agent", "get", agent)["status"] for id_ in assignees
     })
@@ -322,6 +324,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if transfer is not None:
         raise ValueError("禁止接管现有工作流")
     check_admin(team, user["id"])
+    force = getattr(args, "force", False)
     if cli("user", "profile", "get")["id"] != user["id"]:
         raise ValueError("当前登录账号与安装管理员不一致")
     home = Path(home)
@@ -523,7 +526,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if test_node:
         node_runtimes[test_node["agent_name"]] = test_runtime["id"]
     if general:
-        if general.get("agent_id") and getattr(args, "general_workspace", None) is None:
+        if not force and general.get("agent_id") and getattr(args, "general_workspace", None) is None:
             # Never broaden an ACL manually narrowed since the previous install.
             scope["general_workspace"] = not permissions_need_update(workers[general["agent_id"]], WORKSPACE_ACCESS)
         node_runtimes[general["agent_name"]] = runtime["id"]
@@ -599,6 +602,9 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
           scope["repository"], "origin/" + scope["branch"])
     issue_members = getattr(args, "issue_members", None)
     issue_workspace = getattr(args, "issue_workspace", False) is True
+    if force and issue_members is None and not issue_workspace:
+        issue_workspace = old.get("issue_public_to_workspace", False)
+        issue_members = None if issue_workspace else old.get("issue_members") or []
     if issue_workspace and issue_members is not None:
         raise ValueError("Issuebot 工作区权限与成员名单互斥")
     if not issue_workspace and not intake.get("agent_id") and issue_members is None:
@@ -712,7 +718,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                         bindings=dict(node_runtimes))
     if test_grant:
         registration["test_git_authorization"] = test_grant
-    kwargs = dict(owner=user["id"], local_ids={r["id"] for r in all_rows}, renames=renames)
+    kwargs = dict(owner=user["id"], local_ids={r["id"] for r in all_rows}, renames=renames,
+                  force=force, previous=old)
     register(registration, registration["bindings"], False, **kwargs)
     for lane, plan in plans.items():
         if lane == "ci":
