@@ -1,8 +1,8 @@
 {
   "README.md": {
     "selected_sha256": null,
-    "live_sha256": "45a8ecc3cec0feacbf8338f27b8ae5c17949babc344f1e1cb4d541f1d97445c4",
-    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark. Document the drain window, reporting and resume semantics. Document immediate force refresh and managed setting reconciliation."
+    "live_sha256": "ffd97716ca362999c7204c7fe0b6b671477cedc43991e83999ca824dd9a018c0",
+    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark. Document the drain window, reporting and resume semantics. Document immediate force refresh and managed setting reconciliation. Document Multica scheduled watchdog, pinned task identity, bounded recovery, catalog lag grace, verification and migration."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",

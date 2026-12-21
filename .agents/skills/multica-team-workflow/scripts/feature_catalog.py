@@ -109,17 +109,38 @@ def catalog_delta(config, head, rev):
     return "behind"
 
 
-def catalog_summary(config, *, allow_local_ref=False):
+def remote_tip(config, *, github_fallback=False):
+    ref = "refs/heads/" + config["branch"]
+    try:
+        remote = git(config["repo_dir"], "ls-remote", "--exit-code", "origin", ref, timeout=30).split()
+    except (RuntimeError, subprocess.TimeoutExpired):
+        # Some unattended sessions cannot use Git Credential Manager. Require
+        # independent evidence for the exact branch, never a cached tracking ref.
+        repo = config["repository"]
+        if not github_fallback or not re.fullmatch(r"github\.com/[\w.-]+/[\w.-]+", repo):
+            raise
+        from urllib.parse import quote
+        endpoint = "repos/" + repo.removeprefix("github.com/") + "/git/ref/heads/" + quote(config["branch"], safe="")
+        response = subprocess.run(["gh", "api", "--hostname", "github.com", endpoint],
+                                  cwd=config["repo_dir"], capture_output=True, timeout=30, check=True)
+        data = json.loads(response.stdout)
+        target = data.get("object") if isinstance(data, dict) else None
+        if not isinstance(target, dict) or target.get("type") != "commit":
+            raise ValueError("Missing GitHub branch evidence")
+        remote = [target.get("sha") or "", data.get("ref")]
+    if (len(remote) != 2 or remote[1] != ref or not isinstance(remote[0], str)
+            or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", remote[0])):
+        raise ValueError("Cannot verify Scanbot target ref")
+    return remote[0]
+
+
+def catalog_summary(config, *, allow_local_ref=False, github_fallback=False):
     repo = config["repo_dir"]
     if repository_id(repo) != config["repository"]:
         raise ValueError("Scanbot repository identity changed")
     path = catalog_path(config)
     # A dirty checkout or an unpushed local commit is never publication evidence.
-    ref = "refs/heads/" + config["branch"]
-    remote = git(repo, "ls-remote", "--exit-code", "origin", ref, timeout=30).split()
-    if len(remote) != 2 or remote[1] != ref or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", remote[0]):
-        raise ValueError("Cannot verify Scanbot target ref")
-    tip = remote[0]
+    tip = remote_tip(config, github_fallback=github_fallback)
     rev = tip
     if allow_local_ref:
         try:

@@ -1,6 +1,7 @@
 """Install native dispatch and feature scan schedules. Never run a scheduler here."""
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 
@@ -11,6 +12,7 @@ from setup_workflow import matches_scope
 
 
 DEV_INTERVAL_MINUTES = 5
+SCHEDULE_GRACE = timedelta(minutes=5)
 HISTORY_RETRIES = 3
 TERMINAL = {"completed", "failed", "skipped", "cancelled", "canceled", "timed_out"}
 
@@ -135,6 +137,63 @@ def validate_schedule(triggers, spec):
         raise ValueError("Native dispatch trigger changed; preserve it for review")
 
 
+def schedule_overdue(trigger, now, *, grace=SCHEDULE_GRACE):
+    """A manual Run changes last_run_at but never advances the schedule."""
+    value = trigger.get("next_run_at")
+    if not isinstance(value, str):
+        raise ValueError("Missing next scheduled time")
+    due = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not due.tzinfo:
+        raise ValueError("Ambiguous next scheduled time")
+    return now - due >= grace
+
+
+def scheduled_status(trigger, rows):
+    """Match the trigger receipt, never a manual run of the same automation."""
+    if not trigger.get("last_fired_at"):
+        return None
+    fired = datetime.fromisoformat(trigger["last_fired_at"].replace("Z", "+00:00"))
+    if not fired.tzinfo:
+        raise ValueError("Ambiguous last scheduled time")
+    # The Run and trigger receipt can be persisted on opposite sides of a second.
+    matches = []
+    for row in rows:
+        if (row.get("source") == "schedule" and row.get("trigger_id") == trigger["id"]
+                and row.get("autopilot_id") == trigger["autopilot_id"]):
+            started = datetime.fromisoformat(row["triggered_at"].replace("Z", "+00:00"))
+            if started.tzinfo and timedelta(0) <= fired - started <= timedelta(seconds=1):
+                matches.append(row.get("status") or "unknown")
+    return matches[0] if len(matches) == 1 else "unknown"
+
+
+def refresh_overdue_schedule(api, detail, spec, now):
+    """Recalculate an expired cursor in place, without triggering a catch-up Run."""
+    rule = detail["autopilot"]
+    if "filters" in spec or rule["status"] != "active":
+        return detail
+    validate_schedule(detail["triggers"], spec)
+    trigger, = detail["triggers"]
+    if not trigger.get("next_run_at") or not schedule_overdue(trigger, now):
+        return detail
+    rid, tid = rule["id"], trigger.get("id")
+    if not tid or trigger.get("autopilot_id") != rid:
+        raise ValueError("Unverified schedule identity")
+    api("autopilot", "trigger-update", rid, tid, "--cron", spec["cron"], "--timezone", "Asia/Shanghai")
+    fresh = api("autopilot", "get", rid)
+    validate_schedule(fresh["triggers"], spec)
+    updated, = fresh["triggers"]
+    if (any(fresh["autopilot"].get(k) != rule.get(k) for k in
+            ("id", "workspace_id", "project_id", "status", "created_by_id", "assignee_id", "description", "title"))
+            or updated.get("id") != tid or updated.get("autopilot_id") != rid
+            or schedule_overdue(updated, now, grace=timedelta(0))):
+        raise ValueError("Could not confirm new schedule for " + spec["title"])
+    return fresh
+
+
+# Project reports have their own lifecycle, including during a work-window hold.
+PROJECT_REPORTS = frozenset({"general_daily", "general_weekly"})
+
+
 GENERAL_RULES = {
     "general_patrol": ("项目巡检", "0,30 * * * *"),
     "general_daily": ("项目日报", "0 10 * * *"),
@@ -186,6 +245,8 @@ def qa_prompt(scope):
     return DISPATCH_TRIGGERS["qa"] + " " + scope + " Select an available QA bot, dispatch one play session, and follow its reports using your installed instructions."
 
 
+
+
 def dispatch_specs(config):
     scope = scope_digest(config)
     return {
@@ -196,6 +257,7 @@ def dispatch_specs(config):
                    prompt=qa_prompt(scope),
                    cron="7,37 * * * *", legacy_crons=("0 */2 * * *", "*/30 * * * *"), state_key="qa_autopilot_id"),
     }
+
 
 
 def legacy_ci_spec(config):
@@ -464,6 +526,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         plans = {lane: plan for lane, plan in plans.items() if lane != "ci"}
         save(Path(home) / "native.json", state)
     prepared = []
+    specs = {}
     for lane, plan in plans.items():
         spec, data = plan["spec"], plan["data"]
         if data:
@@ -495,7 +558,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         # Persist the ID and pause intent before a request can succeed remotely
         # while its response is lost. Retry must retain the original active state.
         state[spec["state_key"]] = ap_id
-        if initial in (None, "active") and not quota_blocked:
+        if initial in (None, "active") and (not quota_blocked or lane in PROJECT_REPORTS):
             state["paused_for_update_ids"] = sorted(set(state.get("paused_for_update_ids", [])) | {ap_id})
         save(Path(home) / "native.json", state)
         if plan["data"] is None or changed or not triggers:
@@ -532,8 +595,10 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         update_pauses = set(old.get("paused_for_update_ids", []))
         if old.get("paused_for_update"):
             update_pauses.add(old.get("autopilot_id"))
-        enable = not quota_blocked and not old.get("operator_hold") and ((resume and ap_id in resume_ids)
-                                       or initial in (None, "active") or ap_id in update_pauses)
+        enable = initial in (None, "active") or ap_id in update_pauses
+        if lane not in PROJECT_REPORTS:
+            enable = not quota_blocked and not old.get("operator_hold") and (enable or (resume and ap_id in resume_ids))
+        specs[ap_id] = spec
         prepared.append((ap_id, enable, dict(desired, title=spec["title"], project_id=state["project"])))
     def matches(ap_id, current, expected):
         return current.get("id") == ap_id and all(current.get(k) == v for k, v in expected.items())
@@ -549,15 +614,19 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             if not matches(ap_id, current, expected):
                 raise ValueError("Native Autopilot identity changed before activation")
         for ap_id, enable, expected in prepared:
-            current = api("autopilot", "get", ap_id)["autopilot"]
+            detail = api("autopilot", "get", ap_id)
+            current = detail["autopilot"]
             if not matches(ap_id, current, expected):
                 raise ValueError("Native Autopilot identity changed before activation")
             status = "active" if enable else "paused"
             if current["status"] != status:
                 api("autopilot", "update", ap_id, "--status", status)
-                saved = api("autopilot", "get", ap_id)["autopilot"]
+                detail = api("autopilot", "get", ap_id)
+                saved = detail["autopilot"]
                 if not matches(ap_id, saved, expected) or saved.get("status") != status:
                     raise ValueError("Native Autopilot activation not confirmed")
+            if enable:
+                refresh_overdue_schedule(api, detail, specs[ap_id], datetime.now(timezone.utc))
     except Exception as error:
         pending = []
         for ap_id, _, expected in prepared:
@@ -580,4 +649,6 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
     state.pop("activation_rollback_pending", None)
     state.pop("paused_for_update_ids", None)
     state.pop("paused_for_update", None)
-    return "quota_blocked" if quota_blocked else "awaiting_run" if any(on for _, on, _ in prepared) else "paused"
+    reports = {plan["spec"]["title"] for lane, plan in plans.items() if lane in PROJECT_REPORTS}
+    running = any(on and expected["title"] not in reports for _, on, expected in prepared)
+    return "quota_blocked" if quota_blocked else "awaiting_run" if running else "paused"

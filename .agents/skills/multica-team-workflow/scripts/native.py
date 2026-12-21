@@ -23,7 +23,7 @@ from playwright_agents import (
     playwright_loop_for_engine,
     playwright_loop_guide,
 )
-from native_contract import control_description, matches_control
+from native_contract import CONTROL_HOLDS, control_description, matches_control
 from native_contract import CI_MARKER, ci_settings, verify_merge_grant, worker_concurrency_matches
 from native_contract import BRANCH_CI_MARKER, MERGE_SLOT_KEY, MERGE_SLOT_MARKER, branch_ci_grant
 from native_contract import DEFAULT_ISSUE_CONCURRENCY, valid_concurrency
@@ -83,6 +83,7 @@ def pause_native(home, config, *, force=False):
     })
     if any(status != "idle" for status in statuses.values()):
         raise ValueError("Native dispatch/QA/scan Run is still active; rules paused, wait for completion and retry")
+
 
 
 def select_runtime(rows, owner, previous, requested=None, *, agent_name=None, default_provider="codex"):
@@ -193,6 +194,56 @@ def activation_decision(old, ap_status, resume=False, recovered=False):
     if old.get("autopilot_id") and ap_status == "paused" and not old.get("paused_for_update") and not resume:
         return "paused", False
     return "awaiting_run", True
+
+
+def retire_resumed_protection(home, state, api, receipt, *, backlog_ids=(), recovery_check=None):
+    """Retire one exact pause receipt after recovery. Never enable a rule from a receipt."""
+    if not receipt or state.get("operator_hold") or state.get("activation", {}).get("status") == "quota_blocked":
+        return
+    try:
+        record = json.loads(receipt)
+    except (TypeError, ValueError):
+        return
+    scope = scope_digest(state)
+    if (not isinstance(record, dict) or record.get("scope") != scope or record.get("phase") != "paused"
+            or not isinstance(record.get("id"), str) or not record["id"].strip()
+            or record.get("kind") not in ("quota", "backlog")):
+        return
+    paused = record.get("paused")
+    if (not isinstance(paused, list) or not paused or not all(isinstance(i, str) and i for i in paused)
+            or len(set(paused)) != len(paused)):
+        return
+    # Backlog recovery must still be tied to this invocation's verified pause set.
+    if record["kind"] == "backlog" and not set(paused).issubset(backlog_ids):
+        return
+    plans = plan_rules(home, state, state, api)
+    active = {p["id"] for p in plans.values() if p["data"] and p["data"]["autopilot"]["status"] == "active"}
+    if not set(paused) <= active:
+        return
+
+    control = state["control_issue"]
+    key = "mtw_native_protection"
+
+    def read_control():
+        item = api("issue", "get", control)
+        meta = item.get("metadata") or {}
+        if (not matches_control(item, control, state["project"], scope)
+                or meta.get("mtw_native_scope") != scope
+                or meta.get("mtw_dispatcher_id") != native_agents(state)[0]["agent_id"]):
+            raise ValueError("CONTROL identity changed during protection recovery")
+        return meta
+
+    meta = read_control()
+    if (meta.get(key) != receipt or any(meta.get(k) for k in CONTROL_HOLDS)
+            or meta.get("mtw_native_activation") not in ("active", "awaiting_run")):
+        return meta
+    if recovery_check is not None and not recovery_check(record, plans, meta):
+        return meta
+    api("issue", "metadata", "delete", control, "--key", key)
+    meta = read_control()
+    if meta.get(key) == receipt:
+        raise ValueError("Rules resumed but stale protection removal was not confirmed")
+    return meta
 
 
 def check_admin(team, owner):
@@ -665,6 +716,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     else:
         control = "PREVIEW_CONTROL"
         print("Create native control Issue", description.splitlines()[0])
+    prior_protection = metadata.get("mtw_native_protection")
     if apply:
         labels = [label for label in cli("label", "list") if label["name"] == CONTROL_LABEL and label.get("resource_type", "issue") == "issue"]
         if len(labels) != 1:
@@ -860,6 +912,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         cli("issue","metadata","set",control,"--key","mtw_native_activation","--type","string","--value","awaiting_run")
     save(home / "native.json", state)
     ledger.require_resolved()
+    if resume and runtime_status == "awaiting_run" and prior_protection:
+        metadata = retire_resumed_protection(home, state, cli, prior_protection) or metadata
     if trigger_scan:
         scan_bootstrap = bootstrap_scan_if_needed(state, cli, control_metadata=metadata, apply=True, transfer=transfer)
     else:

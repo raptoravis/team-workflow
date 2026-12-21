@@ -126,6 +126,9 @@ class NativeInstallation(unittest.TestCase):
         if a[:3]==("issue","metadata","set"):
             self.issues[a[3]]["metadata"][a[a.index("--key")+1]]=a[a.index("--value")+1]
             return {}
+        if a[:3] == ("issue", "metadata", "delete"):
+            self.issues[a[3]]["metadata"].pop(a[a.index("--key")+1], None)
+            return {}
         if a[:2]==("issue","runs"):
             return []
         if a[:2]==("issue","delete"):
@@ -160,6 +163,8 @@ class NativeInstallation(unittest.TestCase):
             self.triggers[a[2]].append(
                 dict(
                     id="trigger",
+                    autopilot_id=a[2],
+                    next_run_at="2099-01-01T00:00:00Z",
                     enabled=True,
                     cron_expression=a[a.index("--cron") + 1],
                     timezone=a[a.index("--timezone") + 1],

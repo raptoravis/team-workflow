@@ -481,3 +481,23 @@ python scripts/model_trial.py examples/dev-effort.json --results <trial-results�
 ```
 
 每张票据保留一条去重记录，记录匿名工单和票据标识、配置的模型与推理强度、实际耗时、用量和结果。比较两组的中位耗时、输入、输出和缓存读取，同时核对成功数、实际模型不符数、下游有结论的样本数及驳回数。缺报不计为零，尚无下游结论的工单不算通过。结果不自动改变分流比例或授权。
+
+
+## Multica 巡检与受限恢复
+
+**Multica 定时巡检**　已迁移的项目由专用的私有 Watchdog Agent 接收每五分钟一次的 `run_only` 定时任务。Multica 的自定义 Runtime 使用 `claude` 兼容的 `stream-json` 协议，固定启动 `python -I -B -X utf8 <发布目录>/scripts/watchdog_runtime.py`。它不调用模型，不解释任务正文或自定义命令，只通过 [watchdog_entry.py](.agents/skills/multica-team-workflow/scripts/watchdog_entry.py) 执行单轮检查。巡检使用 Multica 当前任务的 CLI 身份，需要绑定的 Runtime 在线并可访问本机缓存、Git 和飞书通道。Multica 调度或该 Runtime 整体不可用时，这条规则自身也无法送出告警。
+
+管理员缓存中的 `watchdog-binding.json` 固定已发布版本、项目、CONTROL、规则清单、负责人、Agent、Runtime、指令、触发器和时区。脚本将在线任务与定时 Run 逐一核对，拒绝手动触发、身份变化和额外参数。恢复操作只允许对已核实的积压暂停名单执行恢复和失败回滚、按原配置重置逾期触发时间，以及更新对应 CONTROL 保护字段。清理额度回执不能启用规则。更新受管规则 ID 或更换版本时需重新核实绑定。判断巡检是否成功时，核对最近的 `source=schedule`、`status=completed`、`watchdog-run.json` 中的 Run ID、任务 ID、版本和观察时间。仅凭 Agent 完成状态无法证明脚本运行成功。目录落后连续两小时才升级人工告警，其他阻塞独立处理。
+
+**管理员手动诊断**　[原巡检脚本](.agents/skills/multica-team-workflow/scripts/native_watchdog.py) 仍限原安装管理员在 Multica 任务之外运行。安装或更新套件不会自动创建后台进程。已启用 Multica 巡检时不要同时启动外部轮询。
+
+```powershell
+$scripts = ".agents/skills/multica-team-workflow/scripts"
+$state = "<管理员套件缓存绝对路径>"
+# 单次只读预览
+python "$scripts/native_watchdog.py" --state-dir $state
+# 在定时 Run 结束后核对 Multica 配置、版本和本机回执
+python "$scripts/watchdog_verify.py" --state-dir $state
+```
+
+巡检跟踪自动化失败、心跳和保护状态，从首次观察到人工标签或仍待补发的交接记录起满六小时提醒管理员和技术负责人。原安装管理员或技术负责人可在原单发一条内容为 `/mtw ack` 的顶层评论确认接手。巡检在提醒时核对作者和评论时间，确认接手后将提醒延至满 24 小时。确认接手不授权运行，也不移除人工标签。标签移除或结单后发送解除通知。跟踪记录保存在 `watchdog.json`。请监控巡检自身的退出码和输出，尤其是 `failed`、`unconfigured` 和 `unmapped`。

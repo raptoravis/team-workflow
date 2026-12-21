@@ -8,18 +8,21 @@ from pathlib import Path
 
 from multica_api import check_scope, cli, parallel_reads
 from feishu_notify import FeishuNotifier
-from native import native_agents, native_state
+from native import native_agents, native_state, retire_resumed_protection
 from feature_catalog import catalog_summary
-from native_autopilots import DEV_INTERVAL_MINUTES, TERMINAL, execution_history, plan_rules, validate_schedule
+from native_autopilots import (DEV_INTERVAL_MINUTES, PROJECT_REPORTS, TERMINAL, execution_history, plan_rules,
+                               refresh_overdue_schedule, schedule_overdue, scheduled_status, validate_schedule)
 from native_contract import (
     MERGE_SLOT_KEY,
     PROVIDER_RESULTS,
+    WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     matches_control,
     parse_work_window,
     scope_digest,
     work_window_summary,
 )
+
 from resources import save
 from setup_workflow import matches_scope
 
@@ -44,6 +47,29 @@ def run_time(row):
     raise ValueError("Missing or ambiguous native Run timestamp")
 
 
+def intake_closed(meta, now):
+    window = parse_work_window(meta.get(WORK_WINDOW_KEY))
+    if "mtw_native_drain_closing" in meta or (window and window.get("mode") == "drain"):
+        return True
+    return bool(window and window.get("pause_at") and window.get("mode") != "pause_now"
+                and now >= datetime.fromisoformat(window["pause_at"].replace("Z", "+00:00")))
+
+
+def _waiting_after_resume(state, lane, rule_id, now, timeout):
+    # Only a confirmed paused -> active transition starts this clock. A new
+    # window, an awaiting_run flag or a completed Run under hold proves nothing.
+    activation = state.get("activation") or {}
+    rules = activation.get("window_resumed_rules")
+    if (activation.get("status") != "awaiting_run" or not rule_id
+            or not isinstance(rules, dict) or rules.get(lane) != rule_id):
+        return False
+    try:
+        resumed = datetime.fromisoformat(activation["window_resumed_at"])
+        return 0 <= (now - resumed).total_seconds() < timeout
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def health_summary(state, plans, histories, metadata, now=None):
     now = now or datetime.now(timezone.utc)
     window = work_window_summary(metadata.get(WORK_WINDOW_KEY), now=now)
@@ -51,10 +77,25 @@ def health_summary(state, plans, histories, metadata, now=None):
                   merge_slot_held=MERGE_SLOT_KEY in metadata, work_window=window, lanes={})
     pending = dispatch_pending = 0
     blockers = []
-    if window and window.get("state") == "invalid":
+    waiting = []
+    invalid_window = window is not None and window["state"] == "invalid"
+    if invalid_window:
         blockers.append("invalid_work_window")
     for lane, plan in plans.items():
         ap = plan["data"]["autopilot"]
+        spec = plan.get("spec", {})
+        scheduled = None
+        if ap["status"] == "active" and spec.get("cron"):
+            try:
+                triggers = plan["data"].get("triggers")
+                validate_schedule(triggers, spec)
+                if schedule_overdue(triggers[0], now):
+                    blockers.append("schedule_overdue:" + lane)
+                scheduled = scheduled_status(triggers[0], histories[lane])
+                if scheduled == "unknown":
+                    blockers.append("scheduled_run_unverified:" + lane)
+            except (KeyError, AttributeError, TypeError, ValueError):
+                blockers.append("schedule_unverified:" + lane)
         rows = histories[lane]
         ordered = sorted(rows, key=lambda row: (run_time(row), row["id"]))
         latest = ordered[-1] if ordered else None
@@ -63,7 +104,7 @@ def health_summary(state, plans, histories, metadata, now=None):
         settled = terminal[-1] if terminal else None
         outstanding = sum(row["status"] not in TERMINAL for row in rows)
         pending += outstanding
-        if lane in ("dev", "qa", "ci"):
+        if lane in ("dev", "qa", "qa_handoff", "ci"):
             dispatch_pending += outstanding
         heartbeat = metadata.get("mtw_native_heartbeat" if lane == "dev" else f"mtw_native_{lane}_heartbeat")
         # CONTROL survives handover. Only runs of this exact rule can establish
@@ -86,6 +127,8 @@ def health_summary(state, plans, histories, metadata, now=None):
             blockers.append("provider_quota:" + lane)
         if error and not quota_failure(error):
             blockers.append("latest_run_failed:" + lane)
+        if scheduled in ("failed", "timed_out", "canceled", "cancelled") and not error:
+            blockers.append("scheduled_run_failed:" + lane)
         read_only = lane.startswith("general_") or (
             (lane == "scan" and state.get("scan_git_authorization", {}).get("publish") == "deny")
             or (lane == "test" and state.get("test_git_authorization", {}).get("publish") == "deny")
@@ -93,16 +136,41 @@ def health_summary(state, plans, histories, metadata, now=None):
         if ap["status"] == "active" and not completed and not lane.startswith("general_"):
             blockers.append("awaiting_completed_run:" + lane)
         stale_after = {"dev": 3 * DEV_INTERVAL_MINUTES * 60, "ci": 3600}.get(lane, 5400)
-        if ap["status"] == "active" and not read_only and (age is None or age > stale_after):
-            blockers.append("missing_or_stale_heartbeat:" + lane)
+        if ap["status"] == "active" and not read_only:
+            grace = (not result["operator_hold"] and (not window or window["state"] == "armed")
+                     and _waiting_after_resume(state, lane, plan.get("id"), now, stale_after))
+            # With intake closed, Testbot can finish without publishing or writing a heartbeat.
+            if lane == "test" and not invalid_window and intake_closed(metadata, now):
+                # Long-running work may have just finished. Creation time only
+                # serves as a conservative fallback for older Run records.
+                finished = max((run_time(dict(created_at=row.get("completed_at") or row["created_at"]))
+                                for row in completed), default=None)
+                if finished and not 0 <= (now - finished).total_seconds() <= stale_after:
+                    if grace and finished <= now:
+                        waiting.append(lane)
+                    else:
+                        blockers.append("stale_completed_run:test")
+            elif age is None or age > stale_after:
+                # Never excuse malformed, future or unrelated heartbeat evidence.
+                if grace and completed and (heartbeat is None or age is not None):
+                    waiting.append(lane)
+                else:
+                    blockers.append("missing_or_stale_heartbeat:" + lane)
         result["lanes"][lane] = dict(status=ap["status"], runs=len(rows), pending_or_running=outstanding,
+            scheduled_status=scheduled,
             latest_status=latest["status"] if latest else None, latest_error=error,
             latest_terminal_status=settled["status"] if settled else None,
             latest_run_id=latest["id"] if latest else None, heartbeat=heartbeat, heartbeat_age_seconds=age)
     if dispatch_pending > DISPATCH_BACKLOG_LIMIT:
         blockers.append("dispatch_backlog")
+    pipeline = [p for lane, p in plans.items() if lane not in PROJECT_REPORTS]
+    paused = pipeline and all(p["data"]["autopilot"]["status"] == "paused" for p in pipeline)
     result.update(pending_or_running=pending, blockers=blockers,
-        status="paused" if all(p["data"]["autopilot"]["status"] == "paused" for p in plans.values()) else "degraded" if blockers or result["operator_hold"] else "active")
+        status="paused" if paused else "degraded" if blockers or result["operator_hold"] else "active")
+    if waiting:
+        result["waiting_after_resume"] = waiting
+        if result["status"] == "active":
+            result["status"] = "awaiting_run"
     return result
 
 
@@ -122,40 +190,42 @@ def quota_activation(state, plans, paused):
     return activation
 
 
-def _window_resume_ids_and_expired(metadata, now=None):
+def _paused_window_ids(metadata):
     raw = metadata.get(WORK_WINDOW_KEY)
     if raw is None or raw == "":
         return set(), False
     window = parse_work_window(raw)
     if window["state"] == "paused":
         return set(window.get("paused_autopilot_ids") or []), True
-    if window.get("mode") == "drain":
-        return set(), False
-    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    pause_dt = datetime.fromisoformat(window["pause_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
-    return set(), pause_dt <= now_utc
+    # An armed deadline closes intake only. Resume must preserve the batch.
+    return set(), False
 
 
-def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), now=None):
+def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), now=None, api=None):
     """Keep CONTROL guarded until the last rule is confirmed and undo uncertain writes."""
+    api = api or cli
     control = state["control_issue"]
     key = "mtw_native_operator_hold"
     metadata = identity()
-    window_ids, clear_window = _window_resume_ids_and_expired(metadata, now=now)
+    window_ids, clear_window = _paused_window_ids(metadata)
     wanted = (set(state.get("pause_protection", {}).get("paused_here", [])) | window_ids | set(extra_resume_ids)) if resume else set()
     wanted.discard(state.get("retired_ci_autopilot_id"))
+    # Older pause receipts may include reports. Only explicit resume-all can select them.
+    wanted.difference_update(p["id"] for lane, p in plans.items()
+                             if lane in PROJECT_REPORTS and p["id"] not in extra_resume_ids)
     if wanted - {plan["id"] for plan in plans.values()}:
         raise ValueError("Held automation identity changed; re-inspect before resuming")
     for plan in plans.values():
         if plan["id"] in wanted:
             validate_schedule(plan["data"].get("triggers"), plan["spec"])
     hold = metadata.get(key)
+    protection = metadata.get("mtw_native_protection")
     if hold and state.get("operator_hold", hold) != hold:
         raise ValueError("Operator hold changed; re-inspect before proceeding")
     attempted = []
 
     def set_control(field, value):
-        cli("issue", "metadata", "set", control, "--key", field, "--type", "string", "--value", value)
+        api("issue", "metadata", "set", control, "--key", field, "--type", "string", "--value", value)
         if identity().get(field) != value:
             raise ValueError(f"CONTROL update not confirmed: {field}")
 
@@ -178,25 +248,25 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
             if fresh["status"] == "paused":
                 # Include the current write even if its response is lost.
                 attempted.append((lane, fresh["id"]))
-                cli("autopilot", "update", fresh["id"], "--status", "active")
+                api("autopilot", "update", fresh["id"], "--status", "active")
             detail = cli("autopilot", "get", fresh["id"])
             validate_schedule(detail.get("triggers"), plan["spec"])
             current = detail["autopilot"]
             if current.get("id") != plan["id"] or current.get("status") != "active":
                 raise ValueError("Autopilot resume not confirmed")
-            plan["data"]["autopilot"] = current
+            plan["data"] = refresh_overdue_schedule(api, detail, plan["spec"], now or datetime.now(timezone.utc))
         if wanted:
             set_control("mtw_native_activation", "awaiting_run")
         metadata = identity()
         if metadata.get(key) != hold:
             raise ValueError("Operator hold changed during resume")
         if clear_window and WORK_WINDOW_KEY in metadata:
-            cli("issue", "metadata", "delete", control, "--key", WORK_WINDOW_KEY)
+            api("issue", "metadata", "delete", control, "--key", WORK_WINDOW_KEY)
             metadata = identity()
             if WORK_WINDOW_KEY in metadata:
                 raise ValueError("Work window removal was not confirmed")
         if key in metadata:
-            cli("issue", "metadata", "delete", control, "--key", key)
+            api("issue", "metadata", "delete", control, "--key", key)
             metadata = identity()
             if key in metadata:
                 raise ValueError("Operator hold removal was not confirmed")
@@ -208,6 +278,12 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
             updated.pop("pause_protection", None)
         if wanted:
             updated["activation"] = {"status": "awaiting_run"}
+            if hold == WORK_WINDOW_HOLD_VALUE and attempted:
+                # Start after the hold is confirmed gone, not at command start.
+                updated["activation"].update(
+                    window_resumed_at=(now or datetime.now(timezone.utc)).isoformat(),
+                    window_resumed_rules=dict(attempted),
+                )
         save(home / "native.json", updated)
     except Exception as error:
         if not wanted:
@@ -223,7 +299,7 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
                 fresh = plan_rules(home, state, state, cli)[lane]["data"]["autopilot"]
                 identity()
                 if fresh["status"] == "active":
-                    cli("autopilot", "update", rule_id, "--status", "paused")
+                    api("autopilot", "update", rule_id, "--status", "paused")
                 if cli("autopilot", "get", rule_id)["autopilot"]["status"] != "paused":
                     pending.append(rule_id)
             except Exception:
@@ -236,6 +312,10 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
         if pending:
             raise RuntimeError("Resume failed; rollback unconfirmed: " + ", ".join(pending)) from error
         raise
+    if resume and protection and metadata.get("mtw_native_protection") == protection:
+        metadata = retire_resumed_protection(
+            home, updated, api, protection, backlog_ids=wanted if hold == "protection" else (),
+        ) or metadata
     return updated, metadata, [rule_id for _, rule_id in attempted]
 
 
@@ -273,7 +353,48 @@ def read_histories(plans, api):
     })
 
 
-def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, apply=False, notifier=None):
+def reconcile_quota_receipt(home, state, metadata, histories, summary, *, api=None):
+    """Retry interrupted cleanup only after Dev has demonstrably resumed."""
+    key = "mtw_native_protection"
+    receipt = metadata.get(key)
+    if (not receipt or summary["operator_hold"] or metadata.get("mtw_native_activation") != "active"
+            or state.get("activation", {}).get("status") in ("paused", "quota_blocked")
+            or any(state.get(k) for k in ("pause_protection", "paused_for_update", "paused_for_update_ids",
+                                          "pending_registration", "activation_rollback_pending"))
+            or any(b == "dispatch_backlog" or b.startswith("provider_quota:") or b.endswith(":dev")
+                   for b in summary["blockers"])):
+        return False
+
+    def recovered(record, plans, fresh):
+        # Scan may itself be waiting on this receipt. Use independent Dev evidence.
+        window = work_window_summary(fresh.get(WORK_WINDOW_KEY))
+        heartbeat = fresh.get("mtw_native_heartbeat")
+        if (record["kind"] != "quota" or fresh.get("mtw_native_activation") != "active"
+                or plans["dev"]["data"]["autopilot"]["status"] != "active"
+                or (window and window["state"] != "armed")
+                or not isinstance(heartbeat, str) or heartbeat != metadata.get("mtw_native_heartbeat")
+                or not isinstance(record.get("since"), str)):
+            return False
+        try:
+            since = datetime.fromisoformat(record["since"].replace("Z", "+00:00"))
+            stamp = datetime.fromisoformat(heartbeat.replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - stamp).total_seconds()
+            return (0 <= age <= 3 * DEV_INTERVAL_MINUTES * 60
+                    and any(r["status"] == "completed" and since < run_time(r) <= stamp
+                            for r in histories["dev"]))
+        except (ValueError, TypeError, OverflowError):
+            return False
+
+    result = retire_resumed_protection(home, state, api or cli, receipt, recovery_check=recovered)
+    return result is not None and key not in result
+
+
+def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, apply=False, notifier=None,
+            recover_backlog=False, retire_quota_receipts=False, scheduled=False):
+    if retire_quota_receipts and (not apply or hold or protect or unhold or resume):
+        raise ValueError("Quota receipt cleanup requires an independent apply pass")
+    if recover_backlog and (not apply or hold or protect or unhold or resume):
+        raise ValueError("Backlog recovery requires an independent apply pass")
     if unhold and (hold or protect):
         raise ValueError("--unhold cannot be combined with --hold or --protect")
     if resume and not unhold:
@@ -284,13 +405,21 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
     if (home / "cleanup-state.json").exists():
         raise ValueError("Cleanup is in progress")
     state = native_state(home)
-    check_scope(state)
-    user = cli("user", "profile", "get")
-    if user["id"] != state.get("owner"):
-        raise ValueError("Use the original administrator's native cache and account")
-    if apply:
-        from workflow_admin import require_admin
-        require_admin(cli("workspace", "member", "list"), user["id"])
+    if scheduled:
+        from watchdog_identity import authorize, recovery_api
+        if hold or protect or unhold or resume or not apply:
+            raise ValueError("Unsupported watchdog operation")
+        binding, run, task = authorize(home, state, cli)
+        check_scope(dict(state, profile=None))
+        user = {"id": binding["owner"]}
+    else:
+        check_scope(state)
+        user = cli("user", "profile", "get")
+        if user["id"] != state.get("owner"):
+            raise ValueError("Use the original administrator's native cache and account")
+        if apply:
+            from workflow_admin import require_admin
+            require_admin(cli("workspace", "member", "list"), user["id"])
     nodes = native_agents(state)
     node = nodes[0]
     scan = next((n for n in nodes if n.get("role") == "Scanbot"), None)
@@ -312,7 +441,32 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
     should_pause = hold or bool(protect and reasons)
     quota = (state.get("activation", {}).get("status") == "quota_blocked"
              or any(reason.startswith("provider_quota:") for reason in reasons))
-    paused_here = list(state.get("pause_protection", {}).get("paused_here", []))
+    report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
+    paused_here = [rid for rid in state.get("pause_protection", {}).get("paused_here", []) if rid not in report_ids]
+    if retire_quota_receipts:
+        receipt = metadata.get("mtw_native_protection")
+        def retire(*args):
+            return recovery_api(binding, run, cli, plans, receipt)(*args)
+        summary["quota_receipt_retired"] = reconcile_quota_receipt(
+            home, state, metadata, histories, summary, api=retire if scheduled and receipt else None)
+    if recover_backlog and metadata.get("mtw_native_operator_hold") == "protection":
+        from native_watchdog import backlog_ids
+        wanted = backlog_ids(home, state, plans, summary, metadata)
+        if wanted:
+            def unchanged():
+                fresh = identity()
+                if (fresh.get("mtw_native_protection") != metadata.get("mtw_native_protection")
+                        or any(fresh.get(k) for k in ("mtw_admin_transfer", "mtw_native_maintenance",
+                                                      WORK_WINDOW_KEY, MERGE_SLOT_KEY))):
+                    raise ValueError("Protection changed during recovery")
+                return fresh
+
+            if unchanged().get("mtw_native_operator_hold") != "protection":
+                raise ValueError("Hold changed before recovery")
+            api = recovery_api(binding, run, cli, plans, metadata["mtw_native_protection"], wanted) if scheduled else None
+            state, metadata, resumed = release_hold(home, state, plans, unchanged, True, extra_resume_ids=wanted, api=api)
+            summary = health_summary(state, plans, histories, metadata)
+            summary["resumed_here"] = resumed
     if unhold and apply:
         if resume and quota:
             raise ValueError("Installation is quota_blocked; confirm provider quota and resume via wizard --reuse --resume-native")
@@ -323,9 +477,14 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         summary["resumed_here"] = resumed
     if scan:
         try:
-            catalog = catalog_summary(state)
-        except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired):
+            catalog = catalog_summary(state, github_fallback=True) if scheduled else catalog_summary(state)
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
             catalog = dict(status="unverified")
+            if scheduled:
+                import traceback
+                catalog["diagnostic"] = [type(error).__name__, *[
+                    f"{Path(frame.filename).stem}.{frame.name}:{frame.lineno}"
+                    for frame in traceback.extract_tb(error.__traceback__) if Path(frame.filename).parent == Path(__file__).parent]]
         lane = summary["lanes"]["scan"]
         lane["catalog"] = catalog
         lane["publish"] = state.get("scan_git_authorization", {}).get("publish")
@@ -338,6 +497,8 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         test_lane["engine"] = test_node.get("engine")
         if state.get("test_playwright_setup"):
             test_lane["playwright_setup"] = state["test_playwright_setup"]
+    if scheduled:
+        summary.update(watchdog_run=run, watchdog_task=task)
     summary.update(runtime_guard_installed=runtime_guard,
                    queue_protection="read_on_next_guarded_run" if runtime_guard else "requires_dispatch_instruction_upgrade")
     summary.update(pause_requested=should_pause, unhold_requested=unhold, resume_requested=resume, apply=apply)
@@ -355,6 +516,8 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         if identity().get("mtw_native_operator_hold") != hold_value:
             raise ValueError("Operator hold was not confirmed; pause intent remains in the cache")
         for lane, plan in plans.items():
+            if lane in PROJECT_REPORTS:
+                continue
             fresh = plan_rules(home, state, state, cli)[lane]["data"]["autopilot"]
             identity()
             if fresh["status"] == "active":
@@ -373,8 +536,9 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         save(home / "native.json", state)
         summary["status"] = "paused"
         summary["operator_hold"] = state.get("operator_hold")
-        for data in summary["lanes"].values():
-            data["status"] = "paused"
+        for lane, data in summary["lanes"].items():
+            if lane not in PROJECT_REPORTS:
+                data["status"] = "paused"
         if protect and reasons and not hold:
             feishu = notifier
             if feishu is None:

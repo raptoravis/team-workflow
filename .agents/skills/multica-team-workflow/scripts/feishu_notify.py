@@ -34,6 +34,7 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
 
 EVENT_STYLE = {
+    "recovered": ("green", "[MTW] 阻塞已解除"),
     "general_quality": ("blue", "[MTW] 质量审计"),
     "general_commits": ("blue", "[MTW] 提交影响"),
     "general_release": ("blue", "[MTW] 发版追踪"),
@@ -47,6 +48,11 @@ EVENT_STYLE = {
 }
 
 REASON_HINTS = {
+    'intervention_recovered': '该工单已解除人工介入或进入终态，请以原单最新进度为准。',
+    'intervention_pending': '该工单仍等待处理。请技术负责人核对原单处理记录、明确接手人，并在满足恢复条件后解阻。',
+    'protection_recovered': '调度积压已消退，原暂停的受管规则已恢复。请以新心跳为准。',
+    'dispatch_stalled': '请按下方各项现象逐一核查；恢复后等待巡检复查。不要仅凭告警重跑旧任务。',
+
     "unrecognized_worker_result": "节点返回了未识别的结果。请节点负责人核实最后一次 Run 和票据，确认实际完成的步骤。",
     "terminal_claim_mismatch": "已结束 Run 与票据归属不一致。请技术负责人核对节点、票据和最后一次运行结果。",
     "claim_ticket_mismatch": "当前派单记录与票据不匹配。请管理员核对最近一次有效派单，不要手工重跑。",
@@ -207,6 +213,12 @@ def normalize_config(raw):
         cfg["app"]["receive_id_type"] = rid_type
         cfg["app"]["base_url"] = str(raw["app"].get("base_url") or DEFAULT_BASE_URL).strip().rstrip("/")
 
+    routes = raw.get("routes", {})
+    if not isinstance(routes, dict) or not all(
+            isinstance(ids, list) and all(isinstance(uid, str) and uid.strip() and uid != "all" for uid in ids)
+            for ids in routes.values()):
+        raise ValueError("Invalid Feishu routes")
+    cfg["routes"] = routes
     if isinstance(raw.get("members"), dict):
         cleaned_members = {}
         for uid, entry in raw["members"].items():
@@ -243,6 +255,7 @@ def normalize_config(raw):
 
     cfg["multica_app_url"] = str(raw.get("multica_app_url") or "").strip().rstrip("/")
     return cfg
+
 
 
 def load_config(path):
@@ -484,7 +497,8 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
     if agent_name:
         lines.append(f"**关联节点**：`{_escape_md(agent_name)}`")
     if reason:
-        lines.append(f"**触发原因**：`{_escape_md(reason)}`")
+        display_reason = "健康检查发现待核实的问题" if reason == "dispatch_stalled" else f"`{_escape_md(reason)}`"
+        lines.append(f"**触发原因**：{display_reason}")
     hint = action_hint or _reason_hint(reason)
     if hint:
         lines.append(f"**下一步**：{_escape_md(hint)}")
@@ -771,7 +785,8 @@ class FeishuNotifier:
         mapped, unmapped = split_records(records)
 
         # Fallback to tech_lead / fallback_user_ids if no target could be mapped to a Feishu ID.
-        if not mapped and fallback_user_ids:
+        if fallback_user_ids and not any(
+                r["multica_id"] in target_user_ids or r["feishu_id"] in target_user_ids for r in mapped):
             fb_records = []
             for fb in fallback_user_ids:
                 if fb and fb not in seen_keys:
@@ -800,6 +815,7 @@ class FeishuNotifier:
             mapped.append({"multica_id": "", "name": "所有人", "feishu_id": "all", "email": "", "mobile": ""})
 
         return mapped, unmapped
+
 
     def _is_deduped(self, dedupe_key, now_ts):
         dedupe_seconds = self.config.get("dedupe_seconds", DEFAULT_DEDUPE_SECONDS)
@@ -864,7 +880,7 @@ class FeishuNotifier:
     def notify(self, *, event_type, repository, branch, reason, target_user_ids=(),
                fallback_user_ids=(), dedupe_key=None, issue=None, pr_number=None,
                pr_url=None, commit_sha=None, agent_name=None, details=None,
-               action_hint=None, force=False):
+               action_hint=None, force=False, route=None):
         if not self.config or not self.config.get("enabled"):
             return {"status": "disabled", "event_type": event_type, "reason": reason}
         if event_type in EVENT_TYPES and not self.config["events"].get(event_type, True) and not force:
@@ -879,12 +895,24 @@ class FeishuNotifier:
 
         now_dt = self._now().astimezone(timezone.utc)
         now_ts = int(now_dt.timestamp())
-        if not force and self._is_deduped(dedupe_key, now_ts):
-            return {"status": "skipped_dedupe", "event_type": event_type, "reason": reason, "dedupe_key": dedupe_key}
-
+        routes = self.config.get("routes", {})
+        targets = list(routes.get(route, []) or routes.get(reason, []))
+        recipients = [*targets, *target_user_ids]
         mentions, unmapped = self.resolve_mentions(
-            target_user_ids, fallback_user_ids=fallback_user_ids, mode=mode, creds=creds
+            recipients, fallback_user_ids=fallback_user_ids, mode=mode, creds=creds
         )
+        def reached(ids):
+            return any(m["multica_id"] in ids or m["feishu_id"] in ids for m in mentions)
+
+        # A group post or a fallback @ is useful, but must not suppress delivery
+        # to the responsible party when its mapping is repaired.
+        incomplete = bool(event_type in EVENT_TYPES and recipients and not reached(targets or recipients))
+        key = (dedupe_key + ":unmapped") if incomplete and dedupe_key else dedupe_key
+        if not force and self._is_deduped(key, now_ts):
+            return {"status": "unmapped" if incomplete else "skipped_dedupe",
+                    "event_type": event_type, "reason": reason, "dedupe_key": key}
+        if incomplete:
+            details = [*(details or []), "责任人飞书 ID 尚未绑定，请管理员补齐成员映射。"]
         card = build_card(
             event_type=event_type,
             repository=repository,
@@ -921,13 +949,16 @@ class FeishuNotifier:
                 self._send_webhook(creds, card, now_ts)
             else:
                 self._send_app(creds, card)
-            self._record_sent(dedupe_key, now_dt, event_type, reason)
+            self._record_sent(key, now_dt, event_type, reason)
+            if incomplete:
+                result["status"] = "unmapped"
             return result
         except Exception as exc:
             self.flush_state()
             result["status"] = "failed"
             result["error"] = str(exc)
             return result
+
 
 
 # ------------------------------------------------------------------

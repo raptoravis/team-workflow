@@ -14,6 +14,22 @@ from setup_workflow import common, git, repository_id, worktree
 
 
 class CatalogPaths(unittest.TestCase):
+    def test_unattended_git_failure_requires_exact_github_ref_and_commit(self):
+        from unittest.mock import patch
+        from feature_catalog import remote_tip
+        config = dict(repository="github.com/team/app", branch="dev", repo_dir="repo")
+        response = dict(ref="refs/heads/dev", object=dict(type="commit", sha="a" * 40))
+        with patch("feature_catalog.git", side_effect=RuntimeError), patch("feature_catalog.subprocess.run") as gh:
+            with self.assertRaises(RuntimeError):
+                remote_tip(config)
+            gh.assert_not_called()
+            gh.return_value.stdout = json.dumps(response)
+            self.assertEqual(remote_tip(config, github_fallback=True), "a" * 40)
+            for change in (dict(ref="refs/heads/other"), dict(object=dict(type="tree", sha="b" * 40))):
+                gh.return_value.stdout = json.dumps(dict(response, **change))
+                with self.assertRaises(ValueError):
+                    remote_tip(config, github_fallback=True)
+
     def test_only_one_optional_feature_directory(self):
         index = ".mtw/features/index.json"
         for key in ("part-login", "gameplay/part-dialogue", "gameplay/part-combat", "creator-2/part-editor"):
