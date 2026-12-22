@@ -143,6 +143,50 @@ class DevChecks(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertFalse(result["unchanged"])
 
+    def test_scoped_backend_layout_runs_focused_and_skips_unrelated_frontend_build(self):
+        scoped_spec = dict(
+            executor="host",
+            commands=[check_runtime.BATCH[1], check_runtime.BATCH[3], check_runtime.BATCH[4], CLI],
+            scoped_commands=[dict(paths=["backend/"], commands=check_runtime.BACKEND_LANE)],
+        )
+        back_scripts = ["backend/scripts/export_catalog.py", "backend/tests/test_export_catalog.py"]
+        selected_back = dev.plan(scoped_spec, REPO, back_scripts, ordinary=True)
+        self.assertEqual(selected_back["mode"], "focused")
+        back_cmds = [cmd for _, cmd in selected_back["steps"]]
+        self.assertIn(check_runtime.BATCH[0], back_cmds)
+        self.assertNotIn(check_runtime.BATCH[1], back_cmds)
+        self.assertNotIn(check_runtime.BATCH[4], back_cmds)
+
+        selected_front = dev.plan(scoped_spec, REPO, FRONT, ordinary=True)
+        self.assertEqual(selected_front["mode"], "focused")
+        front_cmds = [cmd for _, cmd in selected_front["steps"]]
+        self.assertIn(check_runtime.BATCH[1], front_cmds)
+        self.assertIn(check_runtime.BATCH[3], front_cmds)
+        self.assertNotIn(check_runtime.BATCH[0], front_cmds)
+        self.assertNotIn(check_runtime.BATCH[4], front_cmds)
+
+    def test_full_mode_executes_backend_and_frontend_lanes_in_parallel(self):
+        import threading
+        barrier = threading.Barrier(2, timeout=5)
+        full_spec = dict(
+            executor="host",
+            commands=[check_runtime.BATCH[1], check_runtime.BATCH[3], check_runtime.BATCH[4], CLI],
+            scoped_commands=[dict(paths=["backend/"], commands=check_runtime.BACKEND_LANE)],
+        )
+        selected = dev.plan(full_spec, REPO, FRONT, ordinary=False)
+        self.assertEqual(selected["mode"], "full")
+
+        def run(cwd, cmd, path):
+            if cmd in (check_runtime.BATCH[0], check_runtime.BATCH[1]):
+                barrier.wait()
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = dev.execute(selected, {}, tmp, lambda: True, run=run)
+        self.assertTrue(summary["ok"])
+        self.assertTrue(summary["parallel"])
+        self.assertEqual(summary["passed"], summary["planned"])
+
 
 class ModelTrial(unittest.TestCase):
     def setUp(self):

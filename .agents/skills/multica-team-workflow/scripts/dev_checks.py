@@ -8,10 +8,10 @@ import subprocess
 import tempfile
 import time
 
-from check_runtime import CheckCache, FRONTEND, batch_offset
+from check_runtime import BACKEND_LANE, BATCH, CheckCache, FRONTEND, batch_offset, execute as parallel_execute, parallel_plan
 from checks import load_checks_spec, select_commands_for_paths
 from issue_workspace import workspace_names
-from native_contract import active_claim_run, needs_claim_history, scope_digest
+from native_contract import QA_OPTIMIZATION_LABEL, active_claim_run, needs_claim_history, scope_digest
 from native_contract import parse_candidate, valid_sha
 from native_verify import parse_json_str
 from runtime_bundle import installed_home
@@ -28,18 +28,26 @@ SENSITIVE = re.compile(
 DIFF = ["git", "diff", "--cached", "--check"]
 
 
+def _known_backend_scoped_only(spec):
+    scoped = spec.get("scoped_commands") or []
+    if not scoped:
+        return True
+    return len(scoped) == 1 and scoped[0].get("commands") == BACKEND_LANE
+
+
 def plan(spec, repository, paths, *, ordinary, existing=None):
     """Only narrow a known host layout with matching tests. Never drop custom checks."""
     existing = set(paths) if existing is None else existing
     commands = select_commands_for_paths(spec, None)
     if spec["executor"] != "host":
         raise ValueError("Dev runner requires trusted host checks")
-    full = {"mode": "full", "steps": [(".", DIFF), *((".", cmd) for cmd in commands)]}
-    offset = batch_offset(repository.removeprefix("github.com/"), commands)
-    if (not ordinary or not paths or len(paths) > 16 or spec.get("scoped_commands")
-            or offset is None):
+    repo_name = repository.removeprefix("github.com/")
+    full_cmds = [DIFF, *commands] if commands[:1] != [DIFF] else list(commands)
+    full = {"mode": "full", "steps": [(".", cmd) for cmd in full_cmds]}
+    layout = parallel_plan(repo_name, commands)
+    if (not ordinary or not paths or len(paths) > 16 or not _known_backend_scoped_only(spec)
+            or layout is None):
         return full
-    batch = commands[offset:]
     backend, frontend = [], []
     areas = set()
     for path in sorted(set(paths)):
@@ -50,7 +58,8 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
             backend.append(path.removeprefix("backend/"))
         elif FRONTEND_TEST.fullmatch(path):
             frontend.append(path.removeprefix("frontend/"))
-        elif not path.startswith(("backend/app/", "frontend/src/", "frontend/messages/",
+        elif not path.startswith(("backend/app/", "backend/scripts/", "backend/skills/",
+                                  "frontend/src/", "frontend/messages/",
                                   "packages/doki-cli/src/", "packages/doki-cli/tests/")):
             return full
         areas.add(path.split("/")[0])
@@ -59,16 +68,16 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
         return full
     steps = [(".", DIFF)]
     if backend:
-        steps.extend([(".", batch[0]), ("backend", [
+        steps.extend([(".", BATCH[0]), ("backend", [
             "uv", "run", "--locked", "--python", "3.12", "python", "-m", "pytest",
             "-q", "--tb=short", "--", *backend,
         ])])
     if frontend:
-        steps.extend([(".", batch[1]), (".", batch[3]), ("frontend", [
+        steps.extend([(".", BATCH[1]), (".", BATCH[3]), ("frontend", [
             "npm.cmd", "test", "--", *frontend,
         ])])
     # Keep CLI/SDK/contracts and other trusted tail checks, including added site policy.
-    steps.extend((".", cmd) for cmd in batch[5:])
+    steps.extend((".", commands[idx - 1]) for idx in layout["tail"])
     return {"mode": "focused", "steps": steps}
 
 
@@ -119,7 +128,8 @@ def authorize(cli, args):
     args.run_id = rid
     previous = parse_candidate(claim.get("input"))
     baseline = previous["base"] if previous else record.get("base_sha")
-    ordinary = ({s for s in labels if s.startswith("mtw:type:")} == {"mtw:type:bug"}
+    work_types = {s for s in labels if s.startswith("mtw:type:")}
+    ordinary = (work_types in ({"mtw:type:bug"}, {QA_OPTIMIZATION_LABEL})
                 and "mtw:regression" not in labels and not meta.get("mtw_published")
                 and baseline == args.base)
     return ordinary, previous
@@ -147,10 +157,18 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
         temp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
         temp.replace(target)
 
+    import threading
+    lock = threading.Lock()
     write()
-    rc = 0
-    log = None
-    for number, (cwd, cmd) in enumerate(selected["steps"], 1):
+    steps = selected["steps"]
+    cmds_only = [cmd for _, cmd in steps]
+    can_parallel = (
+        selected["mode"] == "full"
+        and all(cwd == "." for cwd, _ in steps)
+        and parallel_plan("raptoravis/dokiworlds", cmds_only) is not None
+    )
+
+    def run_index(number, cwd, cmd):
         log = folder / f"{number:02d}.log"
         start = time.monotonic()
         install = cache is not None and cwd == "." and cmd == [*FRONTEND, "ci"]
@@ -158,32 +176,50 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
         try:
             if reused:
                 log.write_text("Verified existing Dev dependencies\n", encoding="utf8")
-                rc = 0
+                step_rc = 0
             else:
                 if install:
                     cache.invalidate("npm.json")
-                rc = run(cwd, cmd, log)
-                if install and rc == 0:
+                step_rc = run(cwd, cmd, log)
+                if install and step_rc == 0:
                     cache.remember_npm()
         except subprocess.TimeoutExpired:
-            rc = 124
+            step_rc = 124
         except OSError:
-            rc = 127
-        report["results"].append(dict(index=number, cwd=cwd, command=cmd, exit_code=rc, reused=reused,
-                                      seconds=round(time.monotonic() - start, 3), log=log.name))
-        write()
-        if rc != 0:
-            break
+            step_rc = 127
+        row = dict(index=number, cwd=cwd, command=cmd, exit_code=step_rc, reused=reused,
+                   seconds=round(time.monotonic() - start, 3), log=log.name)
+        with lock:
+            report["results"].append(row)
+            report["results"].sort(key=lambda r: r["index"])
+            write()
+        return row
+
+    if can_parallel:
+        results = parallel_execute(cmds_only, lambda i, cmd: run_index(i, ".", cmd))
+        failed = next((r for r in results if r["exit_code"] != 0), None)
+        rc = failed["exit_code"] if failed else 0
+        log = folder / failed["log"] if failed else None
+    else:
+        rc = 0
+        log = None
+        for number, (cwd, cmd) in enumerate(steps, 1):
+            row = run_index(number, cwd, cmd)
+            rc = row["exit_code"]
+            log = folder / row["log"]
+            if rc != 0:
+                break
     try:
         report["unchanged"] = validate()
     except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError):
         report["unchanged"] = False
     report["ok"] = bool(report["unchanged"] and report["results"] and rc == 0
-                        and len(report["results"]) == len(selected["steps"]))
+                        and len(report["results"]) == len(steps))
     write()
-    return dict(ok=report["ok"], mode=selected["mode"], planned=len(selected["steps"]),
+    return dict(ok=report["ok"], mode=selected["mode"], planned=len(steps),
                 reused=sum(r["reused"] for r in report["results"]),
                 passed=sum(r["exit_code"] == 0 for r in report["results"]),
+                parallel=can_parallel,
                 failed_log=str(log) if rc else None, unchanged=report["unchanged"], summary=str(target))
 
 

@@ -16,7 +16,8 @@ CREDENTIAL_POLICY = (
     "禁止枚举或打印环境变量，禁止直接或间接读取、搜索、复制 MULTICA_TASK_ENV_FILE 指向的文件、"
     ".env、凭据文件和含密钥的会话记录。仅通过本角色获准的 CLI 或脚本自动认证。"
     "排查任务身份时只可检查 MULTICA_TASK_ID 是否存在，不得自行提取、猜测或复用令牌。"
-    "在工具输出前限制返回字段，禁止先打印再脱敏。命令参数、日志、截图、工单和通知均不得包含令牌、"
+    "在工具输出前限制返回字段，禁止先打印再脱敏。代码检索须显式排除 `.env*`（如 `git grep ... -- ':!**/.env*'`），"
+    "避免误扫仓库内测试夹具导致误停。命令参数、日志、截图、工单和通知均不得包含令牌、"
     "密码、Cookie、验证码或认证头。诊断只报告阶段、退出码和脱敏错误。"
     "发现泄露立即停止相关操作，不复述、不重放凭据，按本角色授权渠道报告任务标识、原因和处置建议。"
 )
@@ -36,8 +37,11 @@ def template(name: str) -> str:
                     "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n")
     if name == "multica-verifybot-gatekeeper":
         content += ("\n每个目标单独保留日志。finalize 缺少有效回执须停止，核实原票据后按 report-failure 报 human。"
-                    "仅验收阶段临时网络或服务故障，可安全重试的只读操作先自行复试一次，仍失败用 report-failure 报 retry。"
-                    "权限、身份异常或写入结果不明禁止重放。需要人工时在原单评论原因、已尝试步骤、处理人和恢复条件。\n")
+                    "mtw:verify:deliver、mtw:verify:ci 与 mtw:merge:pending 为纯确定性阶段，直接首步调用 native_verify.py 对应 action，"
+                    "不先读 AGENTS.md、checks.json、评论列表、脚本源码或 --help，成功后发一条简短结果评论即结束。"
+                    "调用 native_verify.py 严禁丢弃 stderr（禁止 2>$null），确保失败时可见脱敏错误。"
+                    "遇到异常先自行排查日志、只读状态与可安全复试项；仅临时网络或服务故障未恢复时报 retry，"
+                    "权限、身份异常、写入结果不明或重试耗尽确需人工介入时才报 human，并在原单评论原因、已尝试步骤、处理人和恢复条件。\n")
     if "__FINDING_INTAKE__" in content:
         intake = template("finding-intake")
         if name == "multica-qabot-runner":
@@ -249,7 +253,10 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "免费权益不足不换号。仅可用等价场景恢复，需真实调用时禁止用模拟代替。受限时报告账号位及 "
         "[...qa.blockedCounts] 中的脱敏方法、路径和次数，不贴邮箱或登录态。"
         "数字人优先通过公开剧本 Richard Vance 测真实通话，私有试玩仅测入口或故障。重试分别计首次即时重试与后续 4 秒间隔。"
-        "故障开关 403 时先核实错误码，不提权。仅验证客户端恢复时可对本页相同响应做等价故障注入，标记模拟范围。"
+        "故障开关 403 时先核实错误码，不提权。仅验证客户端恢复时可对本页相同响应做等价故障注入，标记模拟范围；"
+        "若客户端动态验证与只读核对的后端单测已覆盖核心验收目标，直接记录服务端权限缺口并按实际结果完成结单，不为此阻塞等人工。"
+        "遇入口隐藏、跳转或保留术语等清单口径疑问时，先只读核对仓库源码与对应单测断言；"
+        "若源码与单测已明确其为预期实现，按现行基线直接验收并在报告注明清单差异，不因此转人工。"
         "finally 执行 await qa.browser.close() 释放账号。\n"
     )
 
@@ -266,12 +273,22 @@ def worker_template(skill: str, role: str) -> str:
     if role != "verify":
         worker = template("native-worker")
         if role in ("dev", "review"):
+            worker = worker.replace(
+                "阻塞、mtw:need-human、ai-fix、叫停或身份变化即停，不写入。",
+                "阻塞、mtw:need-human、ai-fix、叫停或身份/票据不符时立即静默退出，不写入、不评论、不继续读取。",
+            )
             worker = worker.replace("接单先 ", (
                 '接单先 python "__SCRIPTS__/worker_context.py" --workspace __WORKSPACE__ --project __PROJECT__ '
                 f'--scope __NATIVE_SCOPE__ --role {role} --agent 本人UUID --issue ISSUE_UUID，非默认加 --profile PROFILE。'
-                "脚本已查工单和活动 Run。返工优先看上次候选后的差异及失败线程，截断、遗漏或冲突时按需补读，"
+                "脚本已查工单、活跃 Run、元数据与最新评论摘要，勿重复调用 issue get/runs/comment list 或 --help，合并只读 git 命令。"
+                "返工优先看上次候选后的差异及失败线程，截断、遗漏或冲突时按需补读，"
                 "仍须核实全部验收条件和审查完整差异。身份不符即停。仅入口缺失或旧 CLI 不支持时手动执行 "
             ))
+        elif role == "qa":
+            worker = worker.replace(
+                "阻塞、mtw:need-human、ai-fix、叫停或身份变化即停，不写入。",
+                "阻塞、mtw:need-human、ai-fix、叫停或身份/票据不符时立即静默退出，不写入、不评论、不继续读取。",
+            )
         parts.append(worker)
     if role in ("dev", "review", "qa"):
         if role in ("dev", "review"):
@@ -284,9 +301,12 @@ def worker_template(skill: str, role: str) -> str:
                     "（有 identifier 加 --identifier IDENTIFIER，有 regression_pr 加 --after-pr PR）"
                     "生成纯英文、总长不超 80 的 workspace_names；禁止使用中文目录或分支名。缺命名即停。",
                 )
+            if role == "review":
+                parts[0] += "\n评论一次写完（约 300–1000 字），禁止反复统计或改写字数。\n"
             parts.append(
-                "操作在授权范围内且可安全重复时，先自行排查并复试一次。仅网络超时、服务暂不可用等"
-                "临时故障仍未恢复才报 retry。不得重放结果不明的写入。权限、身份、需求冲突或可能丢失工作时报 human。"
+                "操作在授权范围内且可安全重复时，遇失败或疑问必须先自行深度排查（核对源码、既有单测、git 历史与脱敏日志）并复试一次，尽可能自主推进。"
+                "仅网络超时、服务暂不可用等临时故障仍未恢复才报 retry。不得重放结果不明的写入。"
+                "仅在自行排查后仍无法解决（如不可调和的需求冲突、缺少外部权限/凭据、或可能丢失工作）时才报 human。"
                 "报 human 前在原单评论【需要人工】写明阻塞原因、已尝试步骤、请谁做什么和恢复条件。"
                 "可写回读 mtw_human_action=TICKET:CODE，CODE 仅 access、decision、workspace、environment。"
             )

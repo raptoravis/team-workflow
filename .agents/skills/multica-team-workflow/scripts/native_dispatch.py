@@ -69,6 +69,7 @@ from native_contract import (
     ci_settings,
     encode_work_window,
     format_utc,
+    is_disjoint_drift_paths,
     is_metadata_only_paths,
     matches_control,
     merge_slot_action,
@@ -2996,9 +2997,21 @@ class NativeDispatcher:
             retries = 0
         if meta.get("mtw_native_retry_run") != run["id"]:
             retries += 1
-        # Back off the failing worker, not every eligible spare. A delivery or
-        # merge may have started publishing, so preserve its conservative delay.
-        fast = self.runtime_home and claim.get("stage") not in ("mtw:verify:deliver", "mtw:verify:ci", PR_MERGE_STAGE)
+        # Back off the failing worker, not every eligible spare. Only keep the
+        # conservative 45m delay when delivery or merge may have started writing.
+        stage = claim.get("stage")
+        deliver_started = (
+            stage == "mtw:verify:deliver"
+            and (
+                str(meta.get("mtw_delivery", "")).startswith(ticket + ":")
+                or str(meta.get("mtw_published", "")).startswith(ticket + ":")
+            )
+        )
+        merge_started = (
+            stage in ("mtw:verify:ci", PR_MERGE_STAGE)
+            and self._has_inflight_merge_request(meta, ticket)
+        )
+        fast = self.runtime_home and not deliver_started and not merge_started
         delay = POLICY["retry_cooldown_seconds"]
         if fast and retries < POLICY["infrastructure_retry_budget"]:
             delay = min(delay, DEV_INTERVAL_MINUTES * 60 * max(1, retries))
@@ -3030,11 +3043,13 @@ class NativeDispatcher:
     # ------------------------------------------------------------------
     def _read_github(self, *args):
         # Only PR and ref reads enter here. Never retry an issue/merge write.
-        for attempt in range(2):
+        for attempt in range(3):
+            if attempt > 0:
+                time.sleep(0.5 * attempt)
             try:
                 return self.io.gh(*args)
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                if attempt:
+                if attempt >= 2:
                     raise GitHubReadUnavailable("GitHub read failed") from exc
 
     def _with_github_evidence(self, item, action, *args):
@@ -3160,23 +3175,51 @@ class NativeDispatcher:
                     return True
         return False
 
+    def _gh_compare_paths(self, base_sha, head_sha):
+        """Return changed paths (including rename sources) when head_sha is strictly ahead of base_sha."""
+        if base_sha == head_sha:
+            return []
+        try:
+            cmp_data = self._read_github("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
+        except (AssertionError, GitHubReadUnavailable):
+            return None
+        if not isinstance(cmp_data, dict) or cmp_data.get("status") != "ahead":
+            return None
+        files = cmp_data.get("files")
+        if not isinstance(files, list) or not 0 < len(files) < 300:
+            return None
+        paths = []
+        for entry in files:
+            if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str):
+                return None
+            paths.append(entry["filename"])
+            prev = entry.get("previous_filename")
+            if isinstance(prev, str) and prev:
+                paths.append(prev)
+        return paths
+
     def _gh_diff_is_metadata_only(self, base_sha, head_sha):
         """Return True when head_sha advances ahead of base_sha touching only .mtw/ files."""
         if base_sha == head_sha:
             return True
-        try:
-            cmp_data = self._read_github("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
-        except AssertionError:
-            return False
-        if not isinstance(cmp_data, dict) or cmp_data.get("status") != "ahead":
-            return False
-        files = cmp_data.get("files")
-        if not isinstance(files, list) or not files:
-            return False
-        paths = [f.get("filename") for f in files if isinstance(f, dict)]
-        if len(paths) != len(files):
+        paths = self._gh_compare_paths(base_sha, head_sha)
+        if not paths:
             return False
         return is_metadata_only_paths(paths)
+
+    def _gh_diff_is_safe_stage2_drift(self, base_sha, head_sha, *, pr_base=None, pr_commit=None):
+        """Return True when stage-2 target drift only touches .mtw/ or files disjoint from the PR."""
+        if base_sha == head_sha:
+            return True
+        drift_paths = self._gh_compare_paths(base_sha, head_sha)
+        if not drift_paths:
+            return False
+        if is_metadata_only_paths(drift_paths):
+            return True
+        if not valid_sha(pr_base) or not valid_sha(pr_commit):
+            return False
+        pr_paths = self._gh_compare_paths(pr_base, pr_commit)
+        return is_disjoint_drift_paths(pr_paths, drift_paths)
 
     def _gh_read_file_at_sha(self, sha, path):
         data = self.io.gh("api", f"repos/{self.repo}/contents/{quote(path, safe='/')}?ref={sha}")
@@ -3318,16 +3361,30 @@ class NativeDispatcher:
             if merged_meta != f"{pr_str}:{merged_sha}" or not all(valid_sha(s) for s in (merged_sha, tip_sha, tree_sha)):
                 return None, "invalid_merged_or_sha"
             tested_list = tested_shas.split(",")
+            pub_parts = meta.get("mtw_published", "").split(":")
+            pr_commit = pub_parts[2] if len(pub_parts) >= 4 and valid_sha(pub_parts[2]) else None
+            cand_parts = meta.get("mtw_candidate", "").split(":")
+            pr_base = cand_parts[1] if len(cand_parts) >= 2 and valid_sha(cand_parts[1]) else None
             expected_shas = list(dict.fromkeys([merged_sha, tip_sha]))
             if tested_list != expected_shas:
-                if not (
+                safe_single = (
                     merged_sha != tip_sha
                     and tested_list == [merged_sha]
-                    and self._gh_diff_is_metadata_only(merged_sha, tip_sha)
-                ):
+                    and self._gh_diff_is_safe_stage2_drift(merged_sha, tip_sha, pr_base=pr_base, pr_commit=pr_commit)
+                )
+                safe_prev_tip = (
+                    len(tested_list) == 2
+                    and tested_list[0] == merged_sha
+                    and valid_sha(tested_list[1])
+                    and self._gh_is_ancestor(merged_sha, tested_list[1])
+                    and self._gh_diff_is_safe_stage2_drift(tested_list[1], tip_sha, pr_base=pr_base, pr_commit=pr_commit)
+                )
+                if not (safe_single or safe_prev_tip):
                     return None, "incomplete_stage2_shas"
             live_tip = self._gh_branch_tip()
-            if live_tip != tip_sha and not self._gh_diff_is_metadata_only(tip_sha, live_tip):
+            if live_tip != tip_sha and not self._gh_diff_is_safe_stage2_drift(
+                tip_sha, live_tip, pr_base=pr_base, pr_commit=pr_commit
+            ):
                 return None, "tip_moved_reverify"
             return verified, None
         return "", None

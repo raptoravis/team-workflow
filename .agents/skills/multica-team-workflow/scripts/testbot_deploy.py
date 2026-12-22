@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from runtime_bundle import installed_home
 
@@ -175,6 +176,45 @@ def validate_results(data):
         raise ValueError("Missing mandatory online E2E cases")
 
 
+_TRANSIENT_E2E_RE = re.compile(
+    r"socket disconnected before secure tls|econnreset|econnrefused|etimedout|err_connection_reset|"
+    r"err_timed_out|err_ssl_|tls handshake|socket hang up|fetch failed|epipe",
+    re.I,
+)
+_HTTP_STATUS_RE = re.compile(r"\b(?:status|http)\s*[:=]?\s*([45][0-9]{2})\b", re.I)
+
+
+def _classify_e2e_failure(spec):
+    """Extract only sanitized location + error class from a Playwright spec. Never emit raw values."""
+    location = spec.get("file") or ""
+    if isinstance(spec.get("line"), int):
+        location = f"{location}:{spec['line']}"
+    kind = "failed"
+    for test in spec.get("tests") or ():
+        for res in test.get("results") or ():
+            err = res.get("error") or {}
+            if not isinstance(err, dict) and res.get("errors"):
+                err = res["errors"][0] if isinstance(res["errors"][0], dict) else {}
+            msg = str(err.get("message") or "")
+            loc = err.get("location") if isinstance(err.get("location"), dict) else None
+            if loc and isinstance(loc.get("file"), str) and isinstance(loc.get("line"), int):
+                fname = Path(loc["file"]).name
+                location = f"{fname}:{loc['line']}"
+            if _TRANSIENT_E2E_RE.search(msg):
+                kind = "tls_socket_disconnect"
+            elif res.get("status") == "timedOut" or "timeout" in msg.lower():
+                kind = "timeout"
+            else:
+                http_m = _HTTP_STATUS_RE.search(msg)
+                if http_m:
+                    code = int(http_m.group(1))
+                    kind = f"http_{code}"
+                elif "expect(" in msg:
+                    kind = "assertion_failed"
+            break
+    return dict(case=spec.get("title", ""), location=location, kind=kind)
+
+
 def online(repo, base, git):
     before = require_version(repo, base, git)
     with tempfile.TemporaryDirectory(prefix="mtw-online-") as tmp:
@@ -188,17 +228,26 @@ def online(repo, base, git):
                "--config=tests/playwright/playwright.config.deploy.ts", "--project=chromium",
                "--workers=1", "--retries=0", "--reporter=json", "--output", str(Path(tmp) / "out"),
                "--grep", titles, *[re.escape(file) + "$" for file in CASES]]
-        # Raw traces and assertion messages may contain session data. Emit only known case names.
-        result = subprocess.run(cmd, cwd=repo / "frontend", env=env, timeout=600,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not report.is_file():
-            raise ValueError(f"Online E2E report missing (exit {result.returncode})")
-        data = json.loads(report.read_text(encoding="utf8"))
-        failed = [spec["title"] for suite in data["suites"] for spec in suite["specs"]
-                  if not spec["ok"] and (spec["file"], spec["title"]) in REQUIRED]
-        if result.returncode or failed:
-            raise ValueError(f"Online E2E exit {result.returncode}, failed cases: {failed}")
-        validate_results(data)
+        # Raw traces and assertion messages may contain session data. Emit only sanitized case summaries.
+        for attempt in range(2):
+            report.unlink(missing_ok=True)
+            result = subprocess.run(cmd, cwd=repo / "frontend", env=env, timeout=600,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not report.is_file():
+                raise ValueError(f"Online E2E report missing (exit {result.returncode})")
+            data = json.loads(report.read_text(encoding="utf8"))
+            failed_specs = [spec for suite in data["suites"] for spec in suite["specs"]
+                            if not spec["ok"] and (spec["file"], spec["title"]) in REQUIRED]
+            if not result.returncode and not failed_specs:
+                validate_results(data)
+                break
+            details = [_classify_e2e_failure(spec) for spec in failed_specs]
+            if (attempt == 0 and details
+                    and all(d["kind"] == "tls_socket_disconnect" for d in details)):
+                time.sleep(2.0)
+                continue
+            failed = [spec["title"] for spec in failed_specs]
+            raise ValueError(f"Online E2E exit {result.returncode}, failed cases: {failed}, diagnostics: {details}")
     after = require_version(repo, base, git)
     if after != before:
         raise ValueError("Deployment changed during online E2E")

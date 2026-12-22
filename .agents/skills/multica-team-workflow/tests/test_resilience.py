@@ -659,3 +659,94 @@ class Resilience(unittest.TestCase):
             result = dr.worker_done(io.cli, "feature", meta["mtw_ticket"])
         self.assertEqual(result["files"], 0)
         self.assertNotIn("mtw_candidate_files", meta)
+
+    def test_prewrite_deliver_infra_retry_uses_short_cooldown_not_45m_freeze(self):
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        ticket = "940.n1.verify.agent-verify"
+        cand = f"100.d1.dev.agent-dev:{fixtures.SHA_BASE}:{fixtures.SHA_BASE}:-:-:{fixtures.SHA_TREE}"
+        tested = f"300.v1.verify.agent-verify:200.r1.review.agent-review:{cand}"
+        claim = dict(ticket=ticket, agent="agent-verify", role="verify", stage="mtw:verify:deliver",
+                     run_id="run-deliv-1", state="assigned", input=tested)
+        item = io.add_issue(
+            "bug-deliver",
+            status="in_review",
+            assignee="agent-verify",
+            labels=("mtw:type:bug", fixtures.QA_BUG_SOURCE_LABEL, "mtw:attempt:0", "mtw:verify:deliver"),
+            metadata=dict(
+                mtw_native_scope=cfg["native_scope"],
+                mtw_ticket=ticket,
+                mtw_candidate=cand,
+                mtw_tested=tested,
+                mtw_native_claim=json.dumps(claim),
+                mtw_result=f"{ticket}:retry",
+            ),
+        )
+        io.runs["bug-deliver"] = [{"id": "run-deliv-1", "agent_id": "agent-verify", "status": "completed"}]
+        runner = self.runner(io)
+        runner.run()
+        meta = item["metadata"]
+        self.assertEqual(meta["mtw_native_retry_until"], "0")
+        cd = json.loads(io.issues["ctrl-1"]["metadata"]["mtw_cooldown.agent-verify"])
+        self.assertLessEqual(cd["until"] - int(io.now().timestamp()), 600)
+
+        # If mtw_delivery already started under this ticket, preserve the conservative 45m cooldown.
+        ticket2 = "941.n2.verify.agent-verify"
+        claim2 = dict(claim, ticket=ticket2, run_id="run-deliv-2")
+        item["assignee_id"] = "agent-verify"
+        meta.update(
+            mtw_ticket=ticket2,
+            mtw_native_claim=json.dumps(claim2),
+            mtw_delivery=f"{ticket2}:300.v1.verify.agent-verify:prepared",
+            mtw_result=f"{ticket2}:retry",
+        )
+        meta.pop("mtw_consumed", None)
+        io.runs["bug-deliver"].append({"id": "run-deliv-2", "agent_id": "agent-verify", "status": "completed"})
+        self.runner(io).run()
+        self.assertGreater(int(meta["mtw_native_retry_until"]) - int(io.now().timestamp()), 2000)
+
+    def test_dispatch_accepts_stage2_passed_with_disjoint_tip_drift(self):
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        ticket = "950.n1.verify.agent-verify"
+        cand = f"100.d1.dev.agent-dev:{fixtures.SHA_BASE}:{fixtures.SHA_BASE}:-:-:{fixtures.SHA_TREE}"
+        pub = f"400.p1.verify.agent-verify:910:{fixtures.SHA_COMMIT}:300.v1.verify.agent-verify:200.r1.review.agent-review:{cand}"
+        merged = "d" * 40
+        tip1 = "e" * 40
+        tip2 = "f" * 40
+        claim = dict(ticket=ticket, agent="agent-verify", role="verify", stage="mtw:verify:stage-2",
+                     run_id="run-s2", state="assigned", input=pub)
+        item = io.add_issue(
+            "bug-s2",
+            status="in_review",
+            assignee="agent-verify",
+            labels=("mtw:type:bug", fixtures.QA_BUG_SOURCE_LABEL, "mtw:attempt:0", "mtw:verify:stage-2"),
+            metadata=dict(
+                mtw_native_scope=cfg["native_scope"],
+                mtw_ticket=ticket,
+                mtw_pr="910",
+                mtw_candidate=cand,
+                mtw_published=pub,
+                mtw_merged=f"910:{merged}",
+                mtw_verified=f"{ticket}:910:{merged}:{tip1}:{fixtures.SHA_TREE}:2:{merged}",
+                mtw_native_claim=json.dumps(claim),
+                mtw_result=f"{ticket}:passed",
+            ),
+        )
+        io.runs["bug-s2"] = [{"id": "run-s2", "agent_id": "agent-verify", "status": "completed"}]
+        io.gh_responses[("pr", "view")] = dict(
+            number=910, state="MERGED", isDraft=False, baseRefName=cfg["branch"],
+            headRefName="fix/s2", headRefOid=fixtures.SHA_COMMIT, mergeCommit=dict(oid=merged), isCrossRepository=False,
+        )
+        io.gh_responses["git/ref/heads/dev"] = {"object": {"sha": tip2}}
+        io.gh_responses[f"compare/{fixtures.SHA_BASE}...{fixtures.SHA_COMMIT}"] = dict(
+            status="ahead", files=[dict(filename="backend/scripts/export_pipeline_catalog.py")]
+        )
+        io.gh_responses[f"compare/{merged}...{tip1}"] = dict(
+            status="ahead", files=[dict(filename="backend/app/dsh/skills.py")]
+        )
+        io.gh_responses[f"compare/{tip1}...{tip2}"] = dict(
+            status="ahead", files=[dict(filename="frontend/src/other.ts")]
+        )
+        self.runner(io).run()
+        self.assertEqual(item["status"], "done")

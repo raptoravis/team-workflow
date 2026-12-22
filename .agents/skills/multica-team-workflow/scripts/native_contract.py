@@ -668,6 +668,54 @@ def is_metadata_only_paths(paths):
     return True
 
 
+SHARED_DRIFT_BASENAMES = frozenset({
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "pyproject.toml",
+    "uv.lock",
+    "poetry.lock",
+    "requirements.txt",
+    "tsconfig.json",
+    "checks.json",
+})
+SHARED_DRIFT_PREFIXES = (".github/", "deploy/")
+
+
+def is_disjoint_drift_paths(pr_paths, drift_paths):
+    """Return True when drift_paths is completely disjoint from pr_paths and has no shared config/lockfile changes."""
+    if not isinstance(pr_paths, (list, tuple, set)) or not pr_paths:
+        return False
+    if not isinstance(drift_paths, (list, tuple, set)) or not drift_paths:
+        return False
+    drift_list = list(drift_paths)
+    if is_metadata_only_paths(drift_list):
+        return True
+    norm_pr = set()
+    for raw in pr_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        norm = raw.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm_pr.add(norm)
+    for raw in drift_list:
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        norm = raw.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm in norm_pr:
+            return False
+        base = norm.rsplit("/", 1)[-1]
+        if base in SHARED_DRIFT_BASENAMES or base.startswith("next.config."):
+            return False
+        if any(norm.startswith(pref) for pref in SHARED_DRIFT_PREFIXES):
+            return False
+    return True
+
+
 def post_merge_plan(*, pr_state, base, commit, head, merged, base_is_ancestor, in_target,
                     published_verified, ci_passed, commit_tree=None, merged_tree=None, file_overlap=None):
     """Overlap or unexpected merge contents need stage-2. Missing evidence stays pending."""

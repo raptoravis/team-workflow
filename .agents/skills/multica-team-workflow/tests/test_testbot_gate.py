@@ -300,6 +300,48 @@ class DeploymentTests(unittest.TestCase):
                 patch.object(deploy.subprocess, "run", side_effect=run), self.assertRaisesRegex(ValueError, "changed"):
             deploy.online(Path("."), "a"*40, None)
 
+    def test_online_e2e_retries_transient_tls_once_and_emits_sanitized_diagnostics(self):
+        fail_report = self.report()
+        first_spec = fail_report["suites"][0]["specs"][0]
+        first_spec["ok"] = False
+        first_spec["tests"][0]["status"] = "unexpected"
+        first_spec["tests"][0]["results"][0] = dict(
+            status="failed",
+            retry=0,
+            error=dict(
+                message="Error: Client network socket disconnected before secure TLS connection was established secret_token=abc123",
+                location=dict(file="frontend/tests/e2e/deploy/helpers.ts", line=42),
+            ),
+        )
+        calls = {"n": 0}
+        def run_then_pass(cmd, **kwargs):
+            calls["n"] += 1
+            data = fail_report if calls["n"] == 1 else self.report()
+            Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(data))
+            return subprocess.CompletedProcess(cmd, 1 if calls["n"] == 1 else 0)
+
+        with patch.object(deploy, "require_version", return_value="a" * 12), \
+                patch.object(deploy.subprocess, "run", side_effect=run_then_pass), \
+                patch.object(deploy.time, "sleep"):
+            proof = deploy.online(Path("."), "a" * 40, None)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(proof["passed"], len(deploy.REQUIRED))
+
+        # Persistent failure emits sanitized location + kind without leaking secret tokens
+        def run_always_fail(cmd, **kwargs):
+            Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(fail_report))
+            return subprocess.CompletedProcess(cmd, 1)
+
+        with patch.object(deploy, "require_version", return_value="a" * 12), \
+                patch.object(deploy.subprocess, "run", side_effect=run_always_fail), \
+                patch.object(deploy.time, "sleep"), self.assertRaises(ValueError) as err:
+            deploy.online(Path("."), "a" * 40, None)
+        msg = str(err.exception)
+        self.assertIn("helpers.ts:42", msg)
+        self.assertIn("tls_socket_disconnect", msg)
+        self.assertNotIn("secret_token", msg)
+        self.assertNotIn("abc123", msg)
+
 
 class RunIdentityTests(unittest.TestCase):
     def setUp(self):

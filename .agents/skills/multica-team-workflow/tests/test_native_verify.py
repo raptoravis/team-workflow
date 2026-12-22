@@ -1145,6 +1145,173 @@ class NativeVerifyTests(unittest.TestCase):
             io.runs[ISSUE_ID][1] = {"id": "run-stray", "agent_id": VER_ID, "status": "running", "attempt": 1}
             self.assertIn("other_agent_run_active", verifier._load_context()["reasons"])
 
+    def test_readonly_gh_and_git_retry_on_transient_network_errors_only(self):
+        io = nv.VerifyIO(workspace_id=WS)
+        self.assertTrue(nv._is_readonly_gh(("pr", "view", "1")))
+        self.assertTrue(nv._is_readonly_gh(("api", "repos/a/b/git/ref/heads/dev")))
+        self.assertFalse(nv._is_readonly_gh(("pr", "merge", "1")))
+        self.assertFalse(nv._is_readonly_gh(("api", "-X", "POST", "repos/a/b/issues")))
+        self.assertFalse(nv._is_readonly_gh(("api", "repos/a/b/issues", "-f", "title=x")))
+        self.assertTrue(nv._is_readonly_network_git(("fetch", "--no-tags", "origin")))
+        self.assertFalse(nv._is_readonly_network_git(("push", "origin", "HEAD:refs/heads/x")))
+
+        git_calls = []
+        def fake_run(cmd, **kw):
+            git_calls.append(cmd)
+            if cmd[0] == "git" and cmd[1] == "fetch" and len(git_calls) < 3:
+                return nv.subprocess.CompletedProcess(cmd, 128, "", "schannel: failed to receive handshake, SSL/TLS connection failed")
+            if cmd[0] == "git" and cmd[1] == "push":
+                return nv.subprocess.CompletedProcess(cmd, 128, "", "schannel: failed to receive handshake")
+            if cmd[0] == "gh" and cmd[1:3] == ["pr", "view"] and len(git_calls) == 1:
+                return nv.subprocess.CompletedProcess(cmd, 1, "", 'Post "https://api.github.com/graphql": EOF')
+            return nv.subprocess.CompletedProcess(cmd, 0, '{"state":"OPEN"}' if cmd[0] == "gh" else "ok", "")
+
+        with patch("native_verify.subprocess.run", side_effect=fake_run), patch("native_verify.time.sleep"):
+            rc, out, _ = io.git(".", "fetch", "--no-tags", "origin")
+            self.assertEqual((rc, out, len(git_calls)), (0, "ok", 3))
+            git_calls.clear()
+            with self.assertRaises(RuntimeError):
+                io.git(".", "push", "origin", "HEAD:refs/heads/x")
+            self.assertEqual(len(git_calls), 1)
+            git_calls.clear()
+            self.assertEqual(io.gh("pr", "view", "1"), {"state": "OPEN"})
+            self.assertEqual(len(git_calls), 2)
+
+    def test_preflight_and_deliver_transient_network_error_reports_retry_not_human(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"930.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            claim = json.loads(io.issues[ISSUE_ID]["metadata"]["mtw_native_claim"])
+            claim.update(run_id="run-1", state="assigned")
+            io.issues[ISSUE_ID]["metadata"]["mtw_native_claim"] = json.dumps(claim)
+            io.runs[ISSUE_ID] = [{"id": "run-1", "agent_id": VER_ID, "status": "running"}]
+
+            orig_git = io.git
+            def flaky_git(cwd, *args, check=True, timeout=120):
+                if args and args[0] == "fetch":
+                    raise RuntimeError("git fetch (exit 128): schannel: failed to receive handshake, SSL/TLS connection failed")
+                return orig_git(cwd, *args, check=check, timeout=timeout)
+
+            io.git = flaky_git
+            verifier = self._make_verifier(io)
+            res = verifier.preflight(auto_report=True)
+            self.assertEqual(res["outcome"], "retry")
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket}:retry")
+
+            # report_failure --outcome retry also succeeds even without ready preflight
+            io.issues[ISSUE_ID]["metadata"].pop("mtw_result", None)
+            rf = verifier.report_failure(ticket, "retry")
+            self.assertTrue(rf["ok"])
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket}:retry")
+
+            # deliver stage pre-commit fetch TLS error reports retry cleanly
+            ticket2 = f"931.n2.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:deliver", ticket=ticket2)
+            claim2 = json.loads(io.issues[ISSUE_ID]["metadata"]["mtw_native_claim"])
+            claim2.update(run_id="run-2", state="assigned")
+            io.issues[ISSUE_ID]["metadata"]["mtw_native_claim"] = json.dumps(claim2)
+            io.runs[ISSUE_ID] = [{"id": "run-2", "agent_id": VER_ID, "status": "running"}]
+            dres = self._make_verifier(io).deliver()
+            self.assertEqual(dres["outcome"], "retry")
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket2}:retry")
+
+    def test_ci_merge_transient_eof_retries_once_when_pr_still_cleanly_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"932.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:ci", ticket=ticket)
+            io.gh_state["pr_view"]["910"] = {
+                "number": 910, "state": "OPEN", "isDraft": False, "baseRefName": BRANCH,
+                "headRefName": f"fix/issue-{ISSUE_ID}", "headRefOid": SHA_COMMIT, "isCrossRepository": False,
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "mergeCommit": None,
+                "url": "https://github.com/acme/demo/pull/910",
+            }
+            io.gh_state["pr_checks"] = [{"name": "Skill validation", "state": "SUCCESS"}]
+            io.gh_state["ref_tip"] = SHA_BASE
+            io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY] = json.dumps({
+                "scope": io.scope, "issue": ISSUE_ID, "pr": 910,
+                "commit": SHA_COMMIT, "base": SHA_BASE, "ticket": ticket, "verify": VER_ID,
+            })
+            merge_calls = {"n": 0}
+            orig_gh = io.gh
+
+            def flaky_merge_gh(*args, parse_json=True):
+                if args[:2] == ("pr", "merge"):
+                    merge_calls["n"] += 1
+                    if merge_calls["n"] == 1:
+                        raise RuntimeError('gh pr merge: Post "https://api.github.com/graphql": EOF')
+                    io.gh_state["pr_view"]["910"]["state"] = "MERGED"
+                    io.gh_state["pr_view"]["910"]["mergeCommit"] = {"oid": SHA_MERGED}
+                    io.gh_state["ref_tip"] = SHA_MERGED
+                    return ""
+                return orig_gh(*args, parse_json=parse_json)
+
+            io.gh = flaky_merge_gh
+            with patch("native_verify.time.sleep"):
+                res = self._make_verifier(io).ci()
+            self.assertEqual(merge_calls["n"], 2)
+            self.assertEqual(res["outcome"], "awaiting_merge")
+            self.assertEqual(res["pr_state"], "MERGED")
+
+            # Non-transient merge failure (e.g. branch policy) must NEVER retry and escalates to human
+            ticket2 = f"933.n2.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:ci", ticket=ticket2)
+            io.issues[ISSUE_ID]["metadata"].pop("mtw_merge_request", None)
+            io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY] = json.dumps({
+                "scope": io.scope, "issue": ISSUE_ID, "pr": 910,
+                "commit": SHA_COMMIT, "base": SHA_BASE, "ticket": ticket2, "verify": VER_ID,
+            })
+            io.gh_state["pr_view"]["910"]["state"] = "OPEN"
+            io.gh_state["pr_view"]["910"]["mergeCommit"] = None
+            io.gh_state["ref_tip"] = SHA_BASE
+            merge_calls["n"] = 0
+
+            def policy_fail_gh(*args, parse_json=True):
+                if args[:2] == ("pr", "merge"):
+                    merge_calls["n"] += 1
+                    raise RuntimeError("gh pr merge: Base branch policy prohibits the merge")
+                return orig_gh(*args, parse_json=parse_json)
+
+            io.gh = policy_fail_gh
+            with patch("native_verify.time.sleep"):
+                res2 = self._make_verifier(io).ci()
+            self.assertEqual(merge_calls["n"], 1)
+            self.assertEqual(res2["outcome"], "human")
+
+    def test_stage2_skips_tip_and_reverify_when_drift_is_disjoint_from_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"934.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
+            io.gh_state["pr_view"]["910"] = {
+                "number": 910, "state": "MERGED", "headRefOid": SHA_COMMIT,
+                "mergeCommit": {"oid": SHA_MERGED}, "baseRefName": BRANCH, "isCrossRepository": False,
+            }
+            io.git_state["fetch_head"] = SHA_TIP
+            io.git_state["diff_names"][f"{SHA_BASE}..{SHA_COMMIT}"] = ["backend/scripts/export_pipeline_catalog.py"]
+            io.git_state["diff_names"][f"{SHA_MERGED}..{SHA_TIP}"] = ["backend/app/dsh/skills.py"]
+
+            plan = self._make_verifier(io).stage2_plan()
+            self.assertEqual(plan["outcome"], "ready")
+            self.assertTrue(plan["disjoint_drift"])
+            self.assertEqual(plan["targets"], [SHA_MERGED])
+            self.check_merged(io, io.issues[ISSUE_ID]["metadata"], tmp)
+
+            # Even if origin/dev advances again to SHA_TIP2 with disjoint files, finalize passes instead of livelocking
+            io.git_state["fetch_head"] = SHA_TIP2
+            io.git_state["ancestors"].add((SHA_MERGED, SHA_TIP2))
+            io.git_state["diff_names"][f"{SHA_MERGED}..{SHA_TIP2}"] = ["frontend/src/unrelated.ts"]
+            fin = self._make_verifier(io).finalize(tested_shas=SHA_MERGED)
+            self.assertEqual(fin["outcome"], "passed")
+
+            # Overlapping file or shared lockfile STILL triggers reverify
+            for risky in (["backend/scripts/export_pipeline_catalog.py"], ["frontend/package-lock.json"]):
+                io.issues[ISSUE_ID]["metadata"].pop("mtw_result", None)
+                io.git_state["diff_names"][f"{SHA_MERGED}..{SHA_TIP2}"] = risky
+                fin_risky = self._make_verifier(io).finalize(tested_shas=SHA_MERGED)
+                self.assertEqual(fin_risky["outcome"], "reverify", risky)
+
 
 if __name__ == "__main__":
     unittest.main()
