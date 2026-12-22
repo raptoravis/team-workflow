@@ -846,6 +846,92 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
                     http_get=server.get,
                 )
 
+    def test_work_window_event_toggle_and_announcement_mentions(self):
+        server = FakeFeishuServer()
+        cfg = {
+            "enabled": True,
+            "mode": "webhook",
+            "webhook": {"url": "https://open.feishu.cn/open-apis/bot/v2/hook/ww-hook"},
+            "default_mentions": ["ou_default"],
+            "fallback_mention_all": True,
+            "members": {"u1": {"name": "Alice", "open_id": "ou_alice"}},
+        }
+        notifier = fn.FeishuNotifier(cfg, http_post=server.post)
+        res = notifier.notify(
+            event_type="work_window",
+            repository="github.com/org/repo",
+            branch="dev",
+            reason="work_window_expired_draining",
+            details=["**窗口运行**：10 小时"],
+        )
+        self.assertEqual(res["status"], "sent")
+        self.assertEqual(res["mentions"], [])
+        card = server.requests[-1]["payload"]["card"]
+        self.assertEqual(card["header"]["template"], "orange")
+        self.assertNotIn("相关人员", card["elements"][0]["content"])
+
+        # Explicit route still allows opting into @mentions for work_window
+        cfg_routed = copy.deepcopy(cfg)
+        cfg_routed["routes"] = {"work_window": ["u1"]}
+        notifier_routed = fn.FeishuNotifier(cfg_routed, http_post=server.post)
+        res2 = notifier_routed.notify(
+            event_type="work_window",
+            repository="github.com/org/repo",
+            branch="dev",
+            reason="work_window_drain_paused",
+            route="work_window",
+        )
+        self.assertEqual(res2["status"], "sent")
+        self.assertEqual(res2["mentions"], ["ou_alice"])
+        self.assertIn('<at id="ou_alice"></at>', server.requests[-1]["payload"]["card"]["elements"][0]["content"])
+
+    def test_flush_state_prunes_malformed_timestamps_and_token_expire_respects_short_ttl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "feishu-notify-state.json"
+            state_path.write_text(json.dumps({
+                "version": 1,
+                "sent": {"corrupt": {"at": None, "event_type": "need_human"}},
+                "open_id_cache": {},
+            }), encoding="utf-8")
+            server = FakeFeishuServer()
+            cfg = {
+                "enabled": True,
+                "mode": "webhook",
+                "webhook": {"url": "https://open.feishu.cn/open-apis/bot/v2/hook/prune-hook"},
+            }
+            notifier = fn.FeishuNotifier(cfg, state_path=state_path, http_post=server.post)
+            res = notifier.notify(
+                event_type="need_human",
+                repository="github.com/org/repo",
+                branch="dev",
+                reason="test",
+                dedupe_key="valid-key",
+            )
+            self.assertEqual(res["status"], "sent")
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("corrupt", saved["sent"])
+            self.assertIn("valid-key", saved["sent"])
+
+        # Short expire (30s) must not be clamped up to 180s and reused past expiry.
+        calls = []
+
+        def post_short_token(url, payload, headers=None, timeout=15):
+            calls.append(url)
+            return 200, {"code": 0, "tenant_access_token": f"tok-{len(calls)}", "expire": 30}
+
+        notifier2 = fn.FeishuNotifier({"enabled": True, "mode": "app"}, http_post=post_short_token)
+        creds = {"base_url": "https://open.feishu.cn", "app_id": "cli_x", "app_secret": "sec_x"}
+        t1 = notifier2._get_tenant_access_token(creds)
+        t2 = notifier2._get_tenant_access_token(creds)
+        self.assertEqual((t1, t2), ("tok-1", "tok-2"))
+
+    def test_dpapi_encrypt_decrypt_roundtrip_on_windows(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows DPAPI only")
+        enc = fn.dpapi_encrypt("super-secret-app-token")
+        self.assertTrue(enc.startswith("dpapi:"))
+        self.assertEqual(fn.dpapi_decrypt(enc), "super-secret-app-token")
+
 
 if __name__ == "__main__":
     unittest.main()

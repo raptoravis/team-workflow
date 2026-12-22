@@ -293,12 +293,14 @@ def playwright_loop_guide(engine, *, playwright_root="", playwright_test_dir=DEF
             f"Planner 写 specs/*.md，Generator 写 {tdir}/*.spec.ts，Healer 仅按确认的 UI 改版修正定位和等待。")
 
 
-def _playwright_command(repo_dir, root):
+def _playwright_command(repo_dir, root, *, worktree_dir=None):
     """Use the preflight package's launcher, including hoisted workspace installs."""
-    if repo_dir:
-        repo = Path(repo_dir).resolve()
+    launcher = "playwright.cmd" if os.name == "nt" else "playwright"
+    for candidate_root in (worktree_dir, repo_dir):
+        if not candidate_root:
+            continue
+        repo = Path(candidate_root).resolve()
         package = Path(find_playwright_package_dir(repo, playwright_root=root) or repo)
-        launcher = "playwright.cmd" if os.name == "nt" else "playwright"
         while package.is_relative_to(repo):
             executable = package / "node_modules" / ".bin" / launcher
             if executable.is_file():
@@ -328,7 +330,7 @@ def init_playwright_agents(worktree_dir, *, engine, playwright_root="", repo_dir
         return dict(mode="init_agents", loop=loop, target=str(target), status="preview")
     if not target.is_dir():
         return dict(mode="init_agents", loop=loop, target=str(target), status="skipped_missing_dir")
-    command = _playwright_command(repo_dir, root)
+    command = _playwright_command(repo_dir, root, worktree_dir=worktree_dir)
     run_fn = subprocess.run if runner is None else runner
     probe = run_fn(
         [*command, "--version"],

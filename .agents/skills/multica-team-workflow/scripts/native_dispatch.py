@@ -48,11 +48,13 @@ from native_contract import (
     PROVIDER_RESULTS,
     PR_MERGE_LABEL,
     PR_MERGE_STAGE,
+    PR_TYPE_LABELS,
     QA_BUG_SOURCE_LABEL,
     QA_OPTIMIZATION_LABEL,
     RUN_TERMINAL,
     TEST_BUG_SOURCE_LABEL,
     WORK_SCHEDULE_KEY,
+    WORK_WINDOW_DEFAULT_TIMEZONE,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     active_claim_run,
@@ -285,6 +287,7 @@ class DispatcherIO:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            stdin=subprocess.DEVNULL,
             timeout=60,
         )
         if result.returncode:
@@ -364,22 +367,28 @@ class NativeDispatcher:
         self._control_meta = {}
         self._maintenance = ""
         self._drain_stalled = {}
+        self._system_blocked = {}
+        self._gh_cache = {}
         self._inactive_notices = set()
         self._failed_alerts = set()
         self._role_pool_alerted = set()
         self._waited_for_worker = False
+        self._drain_started_in_pass = False
+        self._work_window_notified = False
 
     def _compute_write_limit(self):
         if self.mode in ("qa", "qa_handoff"):
-            if any(w.get("max_concurrent_tasks", 1) > 1 for w in self.pools.get("qa", [])):
-                return POLICY["qa_parallel_max_writes_per_pass"]
+            slots = [w.get("max_concurrent_tasks", 1) for w in self.pools.get("qa", [])]
+            if any(s > 1 for s in slots):
+                return min(160, max(POLICY["qa_parallel_max_writes_per_pass"], 10 * sum(slots)))
         elif self.mode == "dev":
-            if any(
-                w.get("max_concurrent_tasks", 1) > 1
-                for role in ("dev", "review", "verify")
+            slots = [
+                w.get("max_concurrent_tasks", 1)
+                for role in ("dev", "review", "verify", "deliver")
                 for w in self.pools.get(role, [])
-            ):
-                return POLICY["dev_parallel_max_writes_per_pass"]
+            ]
+            if any(s > 1 for s in slots):
+                return min(160, max(POLICY["dev_parallel_max_writes_per_pass"], 8 * sum(slots)))
         return POLICY["max_writes_per_pass"]
 
     def _note(self, kind, **details):
@@ -468,13 +477,16 @@ class NativeDispatcher:
                 route = "admin"
             elif event_type == "worker_alert":
                 route = "quota" if "quota" in reason else "runtime"
+            elif event_type == "work_window":
+                route = "work_window"
         clean_targets = list(dict.fromkeys(uid for uid in target_user_ids if uid and not self._is_agent_id(uid)))
         clean_fallbacks = [uid for uid in fallback_user_ids if uid and not self._is_agent_id(uid)]
-        if self.tech_lead and self.tech_lead not in clean_fallbacks:
-            clean_fallbacks.append(self.tech_lead)
-        admin = self._dispatcher_owner_id()
-        if admin and admin not in clean_fallbacks:
-            clean_fallbacks.append(admin)
+        if event_type != "work_window":
+            if self.tech_lead and self.tech_lead not in clean_fallbacks:
+                clean_fallbacks.append(self.tech_lead)
+            admin = self._dispatcher_owner_id()
+            if admin and admin not in clean_fallbacks:
+                clean_fallbacks.append(admin)
         try:
             res = self.notifier.notify(
                 route=route,
@@ -518,7 +530,8 @@ class NativeDispatcher:
                     self._failed_alerts.add(iid)
         bucket = self.report["notifications"]
         if st in ("failed", "unmapped"):
-            self._failed_alerts.add((issue or {}).get("id", self.control_id))
+            if event_type != "work_window":
+                self._failed_alerts.add((issue or {}).get("id", self.control_id))
             if st == "unmapped":
                 bucket["unmapped"] = bucket.get("unmapped", 0) + 1
         if st in ("sent", "skipped_dedupe", "failed", "dry_run"):
@@ -560,6 +573,7 @@ class NativeDispatcher:
         # These states cannot be repaired by reissuing a ticket. Leave ownership
         # and evidence untouched and let subsequent passes notice a correction.
         self._block(item["id"], reason)
+        self._system_blocked[item["id"]] = reason
         claim = parse_json_str(issue_meta(item).get("mtw_native_claim"))
         self._notify_system_block(item["id"], reason, issue=item,
                                   agent_id=claim.get("agent") if isinstance(claim, dict) else None,
@@ -731,40 +745,56 @@ class NativeDispatcher:
         return self.io.cli(*args)
 
     def _list_issues(self, *, include_closed=False):
-        rows = []
-        seen = set()
-        offset = 0
-        while True:
-            args = [
-                "issue", "list",
-                "--project", self.project,
-                "--limit", "100",
-                "--offset", str(offset),
-                "--fields", ISSUE_LIST_FIELDS,
-            ]
-            if self.runtime_home and self.config.get("model_trial"):
-                args[-1] += ",priority"
-            if include_closed:
-                args.append("--include-closed")
-            else:
-                args.extend(["--status", OPEN_STATUSES])
-            page = self.io.cli(*args)
-            if not isinstance(page, dict) or not isinstance(page.get("issues"), list):
-                raise RuntimeError("Incomplete issue list response")
-            batch = page["issues"]
-            has_more = bool(page.get("has_more"))
-            if has_more and not batch:
-                raise RuntimeError("Empty paginated issue page")
-            for item in batch:
-                if item.get("project_id") != self.project or not item.get("id"):
-                    raise RuntimeError("Project mismatch or invalid issue row")
-                if item["id"] in seen:
-                    raise RuntimeError("Duplicate issue page detected")
-                seen.add(item["id"])
-                rows.append(item)
-            if not has_more:
-                return rows
-            offset += len(batch)
+        for attempt in range(4):
+            rows = []
+            seen = set()
+            offset = 0
+            total = None
+            shifted = False
+            while True:
+                args = [
+                    "issue", "list",
+                    "--project", self.project,
+                    "--limit", "100",
+                    "--offset", str(offset),
+                    "--fields", ISSUE_LIST_FIELDS,
+                ]
+                if self.runtime_home and self.config.get("model_trial"):
+                    args[-1] += ",priority"
+                if include_closed:
+                    args.append("--include-closed")
+                else:
+                    args.extend(["--status", OPEN_STATUSES])
+                page = self.io.cli(*args)
+                if not isinstance(page, dict) or not isinstance(page.get("issues"), list):
+                    raise RuntimeError("Incomplete issue list response")
+                batch = page["issues"]
+                has_more = bool(page.get("has_more"))
+                if has_more and not batch:
+                    raise RuntimeError("Empty paginated issue page")
+                if total is None:
+                    total = page.get("total")
+                elif page.get("total") is not None and page.get("total") != total:
+                    if attempt < 3:
+                        shifted = True
+                        break
+                    raise RuntimeError("Issue list changed during pagination")
+                for item in batch:
+                    if item.get("project_id") != self.project or not item.get("id"):
+                        raise RuntimeError("Project mismatch or invalid issue row")
+                    if item["id"] in seen:
+                        if attempt < 3:
+                            shifted = True
+                            break
+                        raise RuntimeError("Duplicate issue page detected")
+                    seen.add(item["id"])
+                    rows.append(item)
+                if shifted:
+                    break
+                if not has_more:
+                    return rows
+                offset += len(batch)
+        raise RuntimeError("Incomplete issue list after 3 retries")
 
     def _issue_runs(self, issue_id, *, active=False):
         args = ["issue", "runs", issue_id]
@@ -935,69 +965,94 @@ class NativeDispatcher:
             return "work_window_paused"
         return None  # Timed windows close intake, not dispatch.
 
+    @contextmanager
+    def _control_lifecycle_lock(self):
+        if not self.runtime_home or self.dry_run:
+            yield True
+            return
+        from installation_lock import installation_lock
+        cm = installation_lock(self.runtime_home / "control-lifecycle", f"{self.mode} control")
+        try:
+            cm.__enter__()
+        except ValueError as exc:
+            if not (isinstance(exc.__cause__, OSError) and "Another administrator operation owns" in str(exc)):
+                raise
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            cm.__exit__(None, None, None)
+
     def _sync_work_schedule(self, open_issues):
         """Materialize or roll over the recurring schedule window without overriding explicit operator windows."""
         window = parse_work_window(self._control_meta.get(WORK_WINDOW_KEY))
         schedule = parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY))
         if not schedule or not schedule["enabled"]:
             return window, None
-        now = self.io.now()
-        st = work_schedule_state(schedule, now=now)
-        if window is None:
-            if st["in_window"]:
-                record = schedule_window_record(schedule, now=now)
-                if self._maintenance or self.dry_run:
-                    self.report["work_window"] = work_window_summary(record, now=now)
-                    return record, None
-                guard = self._check_control_safe_for_write()
-                if guard:
-                    return None, guard
-                if (self._maintenance
-                        or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) is not None
-                        or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
-                    return parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)), None
-                self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
-                self.report["work_window"] = work_window_summary(record, now=now)
-                self._note("work_window_schedule_armed", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
-                return record, None
-            # Outside scheduled hours with no explicit override window: drain existing issues then pause.
-            if (self._maintenance or self.dry_run or queue_drain.intake_pending(self._control_meta)
-                    or any(dispatch_recovery.unfinished_intake(self, row) for row in open_issues)):
-                return None, None
-            rows = queue_drain.inventory(self.project, self.io.cli)
+        with self._control_lifecycle_lock() as locked:
+            if not locked:
+                return parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)), None
             now = self.io.now()
-            record = queue_drain.arm(rows, self.scope, self.control_id, now, schedule["timezone"], None,
-                                     origin="schedule", cutoff_override=now)
-            guard = self._check_control_safe_for_write()
-            if (guard or self._maintenance
-                    or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) is not None
-                    or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule
-                    or queue_drain.CLOSING_KEY in self._control_meta
-                    or queue_drain.intake_pending(self._control_meta)):
-                return None, guard or "drain_changed"
-            self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
-            self.report["work_window"] = work_window_summary(record, now=now)
-            self._note("work_window_drain", origin="schedule", total=len(record["issue_ids"]))
-            return record, None
-        # If a previous schedule-triggered drain is still running when the next workday opens, roll into today's window.
-        if (window.get("mode") == "drain" and window.get("origin") == "schedule"
-                and st["in_window"] and window.get("armed_at")):
-            armed_at = parse_iso(window["armed_at"])
-            if armed_at is not None and armed_at < st["period_start"]:
-                record = schedule_window_record(schedule, now=now)
-                if self._maintenance or self.dry_run:
+            st = work_schedule_state(schedule, now=now)
+            if window is None:
+                if st["in_window"]:
+                    record = schedule_window_record(schedule, now=now)
+                    if self._maintenance or self.dry_run:
+                        self.report["work_window"] = work_window_summary(record, now=now)
+                        return record, None
+                    guard = self._check_control_safe_for_write()
+                    if guard:
+                        return None, guard
+                    if (self._maintenance
+                            or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) is not None
+                            or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
+                        return parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)), None
+                    self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+                    queue_drain.clear_report_parts(self.io.cli, self.control_id, self._control_meta)
                     self.report["work_window"] = work_window_summary(record, now=now)
+                    self._note("work_window_schedule_armed", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
                     return record, None
+                # Outside scheduled hours with no explicit override window: drain existing issues then pause.
+                if (self._maintenance or self.dry_run or queue_drain.intake_pending(self._control_meta)
+                        or any(dispatch_recovery.unfinished_intake(self, row) for row in open_issues)):
+                    return None, None
+                rows = queue_drain.inventory(self.project, self.io.cli)
+                now = self.io.now()
+                record = queue_drain.arm(rows, self.scope, self.control_id, now, schedule["timezone"], None,
+                                         origin="schedule", cutoff_override=now)
                 guard = self._check_control_safe_for_write()
                 if (guard or self._maintenance
-                        or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) != window
-                        or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
+                        or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) is not None
+                        or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule
+                        or queue_drain.CLOSING_KEY in self._control_meta
+                        or queue_drain.intake_pending(self._control_meta)):
                     return None, guard or "drain_changed"
                 self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
                 self.report["work_window"] = work_window_summary(record, now=now)
-                self._note("work_window_schedule_rollover", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
+                self._drain_started_in_pass = True
+                self._note("work_window_drain", origin="schedule", total=len(record["issue_ids"]))
                 return record, None
-        return window, None
+            # If a previous schedule-triggered drain is still running when the next workday opens, roll into today's window.
+            if (window.get("mode") == "drain" and window.get("origin") == "schedule"
+                    and st["in_window"] and window.get("armed_at")):
+                armed_at = parse_iso(window["armed_at"])
+                if armed_at is not None and armed_at < st["period_start"]:
+                    record = schedule_window_record(schedule, now=now)
+                    if self._maintenance or self.dry_run:
+                        self.report["work_window"] = work_window_summary(record, now=now)
+                        return record, None
+                    guard = self._check_control_safe_for_write()
+                    if (guard or self._maintenance
+                            or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) != window
+                            or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
+                        return None, guard or "drain_changed"
+                    self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+                    queue_drain.clear_report_parts(self.io.cli, self.control_id, self._control_meta)
+                    self.report["work_window"] = work_window_summary(record, now=now)
+                    self._note("work_window_schedule_rollover", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
+                    return record, None
+            return window, None
 
     def _start_timed_drain(self, window, cutoff, open_issues):
         """Let interrupted creates reconcile before freezing the pre-deadline batch."""
@@ -1005,19 +1060,22 @@ class NativeDispatcher:
                 or any(dispatch_recovery.unfinished_intake(self, row)
                        and queue_drain.before_cutoff(row, cutoff) for row in open_issues)):
             return None, None
-        rows = queue_drain.inventory(self.project, self.io.cli)
-        now = self.io.now()
-        record = queue_drain.arm(rows, self.scope, self.control_id, now, window["timezone"], window)
-        guard = self._check_control_safe_for_write()
-        if (guard or self._maintenance
-                or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) != window
-                or queue_drain.CLOSING_KEY in self._control_meta
-                or queue_drain.intake_pending(self._control_meta)):
-            return None, guard or "drain_changed"
-        self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
-        self.report["work_window"] = work_window_summary(record, now=now)
-        self._note("work_window_drain", intake_until=window["pause_at"], total=len(record["issue_ids"]))
-        return record, None
+        with self._control_lifecycle_lock() as locked:
+            if not locked:
+                return None, None
+            rows = queue_drain.inventory(self.project, self.io.cli)
+            now = self.io.now()
+            record = queue_drain.arm(rows, self.scope, self.control_id, now, window["timezone"], window)
+            guard = self._check_control_safe_for_write()
+            if (guard or self._maintenance
+                    or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) != window
+                    or queue_drain.CLOSING_KEY in self._control_meta
+                    or queue_drain.intake_pending(self._control_meta)):
+                return None, guard or "drain_changed"
+            self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+            self.report["work_window"] = work_window_summary(record, now=now)
+            self._note("work_window_drain", intake_until=window["pause_at"], total=len(record["issue_ids"]))
+            return record, None
 
     def _pause_window(self, window, found, now):
         if not self.dry_run:
@@ -1116,7 +1174,342 @@ class NativeDispatcher:
             if cause:
                 self._drain_stalled[item["id"]] = (item.get("updated_at"), cause)
 
-    def _finish_drain(self, window):
+    @staticmethod
+    def _format_duration_zh(seconds):
+        total = max(0, int(seconds))
+        if total < 60:
+            return "不足 1 分钟"
+        minutes = total // 60
+        if minutes < 60:
+            return f"{minutes} 分钟"
+        hours, rem_m = divmod(minutes, 60)
+        if hours < 24:
+            return f"{hours} 小时" if rem_m == 0 else f"{hours} 小时 {rem_m} 分钟"
+        days, rem_h = divmod(hours, 24)
+        parts = [f"{days} 天"]
+        if rem_h:
+            parts.append(f"{rem_h} 小时")
+        if rem_m:
+            parts.append(f"{rem_m} 分钟")
+        return " ".join(parts)
+
+    @staticmethod
+    def _short_issue_title(row, limit=48):
+        if not isinstance(row, dict):
+            return ""
+        text = " ".join(str(row.get("title") or "").split()).strip()
+        if not text:
+            return ""
+        return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+    @staticmethod
+    def _issue_stage_label(row, *, is_active=False):
+        if not isinstance(row, dict):
+            return "待确认"
+        labels = issue_labels(row)
+        meta = issue_meta(row)
+        status = row.get("status") or ""
+        assigned = bool(row.get("assignee_id"))
+        wait = meta.get("mtw_native_wait")
+        if meta.get("mtw_native_handoff"):
+            return "交接中"
+        if is_active and queue_drain.closed(row):
+            return "收尾运行中"
+        if PR_MERGE_STAGE in labels:
+            return "PR 合并中" if assigned else "PR 待合并"
+        if "mtw:verify:stage-2" in labels:
+            return "合入后复验中" if assigned else "待合入后复验"
+        if "mtw:verify:ci" in labels:
+            if wait == "ci":
+                return "等待 CI"
+            if wait == "merge":
+                return "等待合并"
+            return "CI/合并处理中" if assigned else "待 CI/合并"
+        if "mtw:verify:deliver" in labels:
+            return "交付 PR 中" if assigned else "待交付 PR"
+        if "mtw:verify:stage-1" in labels:
+            return "验收中" if assigned else "待验收"
+        if "mtw:review:pending" in labels:
+            return "审查中" if assigned else "待审查"
+        if QA_SESSION_LABEL in labels:
+            if wait == "deploy":
+                return "QA 等待部署"
+            if meta.get("mtw_qa_retry"):
+                return "QA 等待重试"
+            return "QA 测试中" if (assigned or status == "in_progress") else "QA 排队中"
+        if status == "in_progress" or assigned:
+            return "开发中"
+        if status == "in_review":
+            return "评审中"
+        if status == "todo":
+            return "排队待处理"
+        return status or "处理中"
+
+    @staticmethod
+    def _deferred_reason_label(code):
+        if not isinstance(code, str) or not code:
+            return "暂缓"
+        if code.startswith("qa_gap:"):
+            return f"缺少测试环境能力（{code.split(':', 1)[1]}）"
+        return {
+            "need_human": "需要人工介入",
+            "blocked": "存在阻塞/依赖未解",
+            "excluded": "已标记排除标签",
+            "backlog": "处于 Backlog",
+            "lane_paused": "对应巡检规则已手动暂停",
+            "worker_pool_paused": "执行节点池已暂停",
+            "required_worker_unavailable": "缺少满足要求的可用执行节点",
+            "merge_policy_manual": "需人工合并 PR",
+            "no_authorized_auto_merge_verify": "无自动合并授权 Verify 节点",
+            "auto_merge_verify_unavailable": "自动合并 Verify 节点不可用",
+        }.get(code, code)
+
+    def _notify_work_window(self, window, rows, drain_report, *, paused, started_now=False, paused_count=None):
+        if self._work_window_notified or self.dry_run or self.mode == "audit":
+            return None
+        self._work_window_notified = True
+        now = self.io.now()
+        tz_name = window.get("timezone") or WORK_WINDOW_DEFAULT_TIMEZONE
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz_name = WORK_WINDOW_DEFAULT_TIMEZONE
+            tz = ZoneInfo(tz_name)
+
+        started_dt = parse_iso(window.get("started_at"))
+        intake_dt = parse_iso(window.get("intake_until"))
+        armed_dt = parse_iso(window.get("armed_at"))
+        origin = window.get("origin")
+        win_mode = window.get("window_mode")
+        if origin == "schedule":
+            source_label = "循环排班"
+        elif win_mode == "run_for":
+            source_label = "限时窗口"
+        elif win_mode == "pause_at":
+            source_label = "定时截止"
+        else:
+            source_label = "手动收尾"
+
+        details = []
+        if started_dt:
+            total_sec = max(0, int((now - started_dt).total_seconds()))
+            start_local = started_dt.astimezone(tz)
+            end_local = now.astimezone(tz)
+            end_str = (
+                end_local.strftime("%H:%M")
+                if end_local.date() == start_local.date()
+                else end_local.strftime("%Y-%m-%d %H:%M")
+            )
+            if paused and not started_now and intake_dt and (now - intake_dt).total_seconds() >= 60:
+                drain_sec = max(0, int((now - intake_dt).total_seconds()))
+                intake_local = intake_dt.astimezone(tz)
+                intake_str = (
+                    intake_local.strftime("%H:%M")
+                    if intake_local.date() == start_local.date()
+                    else intake_local.strftime("%Y-%m-%d %H:%M")
+                )
+                details.append(
+                    f"**总运行时长**：{self._format_duration_zh(total_sec)}"
+                    f"（窗口 {start_local.strftime('%Y-%m-%d %H:%M')} ~ {intake_str}，"
+                    f"收尾耗时 {self._format_duration_zh(drain_sec)}，{tz_name}；{source_label}）"
+                )
+            else:
+                details.append(
+                    f"**窗口运行**：{self._format_duration_zh(total_sec)}"
+                    f"（{start_local.strftime('%Y-%m-%d %H:%M')} ~ {end_str} {tz_name}；{source_label}）"
+                )
+        elif armed_dt and paused:
+            drain_sec = max(0, int((now - armed_dt).total_seconds()))
+            arm_local = armed_dt.astimezone(tz)
+            end_local = now.astimezone(tz)
+            end_str = (
+                end_local.strftime("%H:%M")
+                if end_local.date() == arm_local.date()
+                else end_local.strftime("%Y-%m-%d %H:%M")
+            )
+            details.append(
+                f"**收尾耗时**：{self._format_duration_zh(drain_sec)}"
+                f"（{arm_local.strftime('%Y-%m-%d %H:%M')} ~ {end_str} {tz_name}；{source_label}）"
+            )
+        else:
+            details.append(
+                f"**窗口状态**：已超出工作时段并进入收尾"
+                f"（{now.astimezone(tz).strftime('%Y-%m-%d %H:%M')} {tz_name}；{source_label}）"
+            )
+
+        batch_ids = list(window.get("issue_ids") or [])
+        batch_set = set(batch_ids)
+        business_labels = PR_TYPE_LABELS - {CONTROL_LABEL, QA_SESSION_LABEL}
+        if started_dt:
+            start_ts = int(started_dt.timestamp())
+            done_biz = 0
+            done_qa = 0
+            created_biz = 0
+            created_qa = 0
+            for iid, row in (rows or {}).items():
+                if iid == self.control_id:
+                    continue
+                labels = issue_labels(row)
+                if CONTROL_LABEL in labels:
+                    continue
+                meta = issue_meta(row)
+                owner = meta.get("mtw_native_scope")
+                if QA_SESSION_LABEL in labels and (owner == self.scope or not owner):
+                    kind = "qa"
+                elif owner == self.scope and (labels & business_labels):
+                    kind = "business"
+                else:
+                    continue
+                ticket = parse_ticket(meta.get("mtw_ticket"))
+                ticket_in_window = bool(ticket and ticket["since"] >= start_ts)
+                updated_dt = parse_iso(row.get("updated_at"))
+                updated_in_window = bool(updated_dt and updated_dt >= started_dt)
+                created_dt = parse_iso(row.get("created_at"))
+                created_in_window = bool(created_dt and created_dt >= started_dt)
+                is_done = row.get("status") == "done" or row.get("status_category") == "done"
+                if is_done and (iid in batch_set or updated_in_window or ticket_in_window):
+                    if kind == "qa":
+                        done_qa += 1
+                    else:
+                        done_biz += 1
+                if created_in_window:
+                    if kind == "qa":
+                        created_qa += 1
+                    else:
+                        created_biz += 1
+            done_total = done_biz + done_qa
+            breakdown = []
+            if done_biz:
+                breakdown.append(f"业务单 {done_biz}")
+            if done_qa:
+                breakdown.append(f"QA 会话 {done_qa}")
+            done_text = f"已完成 {done_total} 单" + (f"（{'、'.join(breakdown)}）" if breakdown else "")
+            created_total = created_biz + created_qa
+            created_text = f"，窗口期内新建 {created_total} 单" if created_total else ""
+            details.append(f"**窗口期处理**：{done_text}{created_text}")
+
+        drain_report = drain_report or {}
+        remaining_keys = list(drain_report.get("remaining") or [])
+        active_keys = [k for k in (drain_report.get("active") or []) if k not in remaining_keys]
+        waiting_keys = set(remaining_keys) | set(active_keys)
+        deferred_map = dict(drain_report.get("deferred") or {})
+        missing_ids = list(drain_report.get("missing") or [])
+        batch_done = sum(
+            1
+            for iid in batch_ids
+            if iid in (rows or {})
+            and (rows[iid].get("status") == "done" or rows[iid].get("status_category") == "done")
+        )
+        batch_cancelled = sum(
+            1
+            for iid in batch_ids
+            if iid in (rows or {}) and rows[iid].get("status") in ("cancelled", "canceled")
+        )
+
+        if not batch_ids:
+            details.append("**收尾结果**：无待收尾工单" if paused else "**收尾进度**：批次内无待处理工单，等待在途记录确认")
+        else:
+            parts = [f"本批共 {len(batch_ids)} 单"]
+            if batch_done:
+                parts.append(f"已完成 {batch_done} 单")
+            if batch_cancelled:
+                parts.append(f"已取消 {batch_cancelled} 单")
+            if not paused:
+                parts.append(f"等待完成 {len(waiting_keys)} 单")
+            if deferred_map:
+                parts.append(f"暂缓未完成 {len(deferred_map)} 单")
+            if missing_ids:
+                parts.append(f"缺失待复核 {len(missing_ids)} 单")
+            label = "**收尾结果**" if paused else "**收尾进度**"
+            details.append(f"{label}：{'，'.join(parts)}")
+
+        list_limit = 15
+        if not paused and waiting_keys:
+            waiting_lines = []
+            seen_wait = set()
+            for iid in batch_ids:
+                row = (rows or {}).get(iid)
+                key = (row.get("identifier") if row else None) or iid
+                if key in waiting_keys and key not in seen_wait:
+                    seen_wait.add(key)
+                    title = self._short_issue_title(row)
+                    stage = self._issue_stage_label(row, is_active=(key in active_keys))
+                    waiting_lines.append(f"`{key}` {title}（{stage}）" if title else f"`{key}`（{stage}）")
+            for key in [*remaining_keys, *active_keys]:
+                if key not in seen_wait:
+                    seen_wait.add(key)
+                    waiting_lines.append(f"`{key}`（处理中）")
+            for line in waiting_lines[:list_limit]:
+                details.append(f"等待完成：{line}")
+            if len(waiting_lines) > list_limit:
+                details.append(f"等待完成：…另有 {len(waiting_lines) - list_limit} 张工单仍在等待完成")
+
+        if not paused and drain_report.get("pending"):
+            pending_bits = []
+            if MERGE_SLOT_KEY in self._control_meta:
+                pending_bits.append("合并槽位待确认")
+            if queue_drain.intake_pending(self._control_meta):
+                pending_bits.append("在途建单/发现待核对")
+            if pending_bits:
+                details.append(f"**其他待确认**：{'、'.join(pending_bits)}")
+
+        if deferred_map:
+            deferred_lines = []
+            seen_def = set()
+            for iid in batch_ids:
+                row = (rows or {}).get(iid)
+                key = (row.get("identifier") if row else None) or iid
+                if key in deferred_map and key not in seen_def:
+                    seen_def.add(key)
+                    title = self._short_issue_title(row)
+                    why = self._deferred_reason_label(deferred_map[key])
+                    deferred_lines.append(f"`{key}` {title}（{why}）" if title else f"`{key}`（{why}）")
+            for key, code in deferred_map.items():
+                if key not in seen_def:
+                    seen_def.add(key)
+                    deferred_lines.append(f"`{key}`（{self._deferred_reason_label(code)}）")
+            for line in deferred_lines[:list_limit]:
+                details.append(f"暂缓未完成：{line}")
+            if len(deferred_lines) > list_limit:
+                details.append(f"暂缓未完成：…另有 {len(deferred_lines) - list_limit} 张暂缓工单，请查看 work_window.py 状态或 Dispatch Run 报告")
+
+        if paused and paused_count is not None:
+            details.append(f"**已暂停自动化**：{paused_count} 条")
+
+        if not paused:
+            reason = "work_window_expired_draining"
+            action_hint = "已停止探索新问题和创建新工单；截止前已有的未结工单将继续正常派发、开发、审查、验收与按授权合并，全部收尾后自动暂停并再次通知。"
+            phase = "expired"
+        else:
+            reason = "work_window_expired_paused" if started_now else "work_window_drain_paused"
+            action_hint = "托管自动化已暂停（项目日报/周报保持独立排期）；如需恢复请运行 work_window.py --resume。"
+            raw_sched = self._control_meta.get(WORK_SCHEDULE_KEY)
+            if raw_sched and origin == "schedule":
+                try:
+                    sched = parse_work_schedule(raw_sched)
+                except ValueError:
+                    sched = None
+                if sched and sched.get("enabled"):
+                    next_open = work_schedule_state(sched, now=now).get("next_open_at")
+                    if next_open is not None:
+                        sched_tz = sched["timezone"]
+                        next_str = next_open.astimezone(ZoneInfo(sched_tz)).strftime("%Y-%m-%d %H:%M")
+                        action_hint = (
+                            f"托管自动化已暂停（项目日报/周报保持独立排期）；下个工作窗口 {next_str} ({sched_tz}) "
+                            f"将由本机 Watchdog 自动恢复，如需提前恢复请运行 work_window.py --resume。"
+                        )
+            phase = "paused"
+
+        cycle_id = window.get("intake_until") or window.get("armed_at") or format_utc(now)
+        return self._notify(
+            event_type="work_window",
+            reason=reason,
+            dedupe_key=f"work_window:{self.scope}:{phase}:{cycle_id}",
+            details=details,
+            action_hint=action_hint,
+        )
+
+    def _finish_drain(self, window, *, started_now=False):
         if self._check_control_safe_for_write() or self._maintenance:
             return
         if queue_drain.current(self._control_meta) != window:
@@ -1133,7 +1526,8 @@ class NativeDispatcher:
                            and issue_meta(inventory[i]).get("mtw_pending_manual_merge")
                            and issue_labels(inventory[i]) & {PR_MERGE_LABEL, "mtw:verify:ci"})
             return queue_drain.progress(window, inventory, self._control_meta, self.excluded_labels, self.io.now(),
-                                        stalled=self._drain_stalled, paused_lanes=paused, pending_notices=notices)
+                                        stalled=self._drain_stalled, paused_lanes=paused, pending_notices=notices,
+                                        system_blocked=self._system_blocked)
 
         result = progress(rows)
         self.report["drain"] = result
@@ -1141,32 +1535,74 @@ class NativeDispatcher:
             result["ready"] = False
             result["pending_notifications"] = sorted(self._failed_alerts)
         if not result["ready"]:
+            if started_now:
+                self._notify_work_window(window, rows, result, paused=False)
             return
-        # A self-closed QA issue can still be running. Neither an empty lane nor
-        # a missing item nor a run that is still finishing proves completion.
-        active = multica_api.parallel_reads({
-            iid: lambda i=iid: self._issue_runs(i, active=True) for iid in window["issue_ids"]
-        })
-        result["active"] = [rows[i].get("identifier") or i for i, runs in active.items() if runs]
-        if result["active"]:
-            result["ready"] = False
-            return
-        # A dependency may have cleared or a ticket reopened during the Run checks.
-        refreshed = progress(queue_drain.inventory(self.project, self.io.cli))
-        if refreshed != {k: v for k, v in result.items() if k != "active"}:
-            self.report["drain"] = refreshed
-            return
-        if paused != {lane for lane, rule in self._discover_autopilots().items() if rule.get("status") == "paused"}:
-            return
-        if (self._check_control_safe_for_write() or self._maintenance
-                or queue_drain.current(self._control_meta) != window
-                or queue_drain.intake_pending(self._control_meta) or MERGE_SLOT_KEY in self._control_meta):
-            return
-        if any(w["paused"] != (self._control_meta.get(BOT_PAUSE_PREFIX + w["id"]) is not None)
-               for pool in self._pool_status.values() for w in pool):
-            return  # An operator may have just made a deferred ticket runnable.
-        self._note("drain_complete", deferred=result["deferred"])
-        self.report["exit_reason"] = self._pause_window(dict(window, report=result), self._autopilots, now)
+        with self._control_lifecycle_lock() as locked:
+            if not locked:
+                if started_now:
+                    self._notify_work_window(window, rows, result, paused=False)
+                return
+            # A self-closed QA issue can still be running. Neither an empty lane nor
+            # a missing item nor a run that is still finishing proves completion.
+            active = multica_api.parallel_reads({
+                iid: lambda i=iid: self._issue_runs(i, active=True) for iid in window["issue_ids"]
+            })
+            result["active"] = [rows[i].get("identifier") or i for i, runs in active.items() if runs]
+            if result["active"]:
+                result["ready"] = False
+                if started_now:
+                    self._notify_work_window(window, rows, result, paused=False)
+                return
+            # A dependency may have cleared or a ticket reopened during the Run checks.
+            refreshed_rows = queue_drain.inventory(self.project, self.io.cli)
+            refreshed = progress(refreshed_rows)
+            if refreshed != {k: v for k, v in result.items() if k != "active"}:
+                self.report["drain"] = refreshed
+                if started_now:
+                    self._notify_work_window(window, refreshed_rows, refreshed, paused=False)
+                return
+            live_autopilots = self._discover_autopilots()
+            if paused != {lane for lane, rule in live_autopilots.items() if rule.get("status") == "paused"}:
+                if started_now:
+                    self._notify_work_window(window, refreshed_rows, result, paused=False)
+                return
+            if (self._check_control_safe_for_write() or self._maintenance
+                    or queue_drain.current(self._control_meta) != window
+                    or queue_drain.intake_pending(self._control_meta) or MERGE_SLOT_KEY in self._control_meta):
+                if started_now and queue_drain.current(self._control_meta) == window:
+                    self._notify_work_window(window, refreshed_rows, result, paused=False)
+                return
+            if any(w["paused"] != (self._control_meta.get(BOT_PAUSE_PREFIX + w["id"]) is not None)
+                   for pool in self._pool_status.values() for w in pool):
+                if started_now:
+                    self._notify_work_window(window, refreshed_rows, result, paused=False)
+                return  # An operator may have just made a deferred ticket runnable.
+            now = self.io.now()
+            schedule = parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY))
+            if (window.get("origin") == "schedule" and schedule and schedule.get("enabled")
+                    and work_schedule_state(schedule, now=now)["in_window"]):
+                record = schedule_window_record(schedule, now=now)
+                if not self.dry_run:
+                    self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+                    queue_drain.clear_report_parts(self.io.cli, self.control_id, self._control_meta)
+                self.report["work_window"] = work_window_summary(record, now=now)
+                self._note("work_window_schedule_rollover", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
+                return
+            self._note("drain_complete", deferred=result["deferred"])
+            exit_reason = self._pause_window(dict(window, report=result), live_autopilots, now)
+            self.report["exit_reason"] = exit_reason
+            if exit_reason == "work_window_paused":
+                saved_win = self.report.get("work_window") or window
+                paused_ids = saved_win.get("paused_autopilot_ids")
+                self._notify_work_window(
+                    window,
+                    refreshed_rows,
+                    result,
+                    paused=True,
+                    started_now=started_now,
+                    paused_count=len(paused_ids) if isinstance(paused_ids, list) else None,
+                )
 
     def _check_autopilot_protection_and_staleness(self):
         found = self._discover_autopilots()
@@ -1224,22 +1660,27 @@ class NativeDispatcher:
             reason = f"quota:{quota_breach}" if quota_breach else f"backlog:{total_pending}"
             self._note("protection_pause", reason=reason)
             if not self.dry_run:
-                # Save the exact acknowledged pause set. Unknown or partial pauses
-                # can alert, but never qualify for automatic release.
-                key = "mtw_native_protection"
-                record = dict(kind="quota" if quota_breach else "backlog", since=format_utc(now),
-                              scope=self.scope, id=uuid.uuid4().hex, phase="prepared")
-                self._set_meta(self.control_id, key, compact_json(record), count_budget=False)
-                if self._check_control_safe_for_write() or self._maintenance:
-                    return "operator_hold"
-                self._set_meta(self.control_id, "mtw_native_operator_hold", "protection", count_budget=False)
-                paused = self._pause_managed_autopilots(found)
-                if self._control_meta.get(key) == compact_json(record) and not self.report["blocked"]:
-                    record.update(phase="paused", paused=paused)
+                with self._control_lifecycle_lock() as locked:
+                    if not locked:
+                        return "operator_hold"
+                    # Save the exact acknowledged pause set. Unknown or partial pauses
+                    # can alert, but never qualify for automatic release.
+                    key = "mtw_native_protection"
+                    record = dict(kind="quota" if quota_breach else "backlog", since=format_utc(now),
+                                  scope=self.scope, id=uuid.uuid4().hex, phase="prepared")
+                    if self._check_control_safe_for_write() or self._maintenance:
+                        return "operator_hold"
                     self._set_meta(self.control_id, key, compact_json(record), count_budget=False)
-                    if self.runtime_home and record["kind"] == "backlog":
-                        from resources import save
-                        save(self.runtime_home / "backlog-pause.json", record)
+                    if self._check_control_safe_for_write() or self._maintenance:
+                        return "operator_hold"
+                    self._set_meta(self.control_id, "mtw_native_operator_hold", "protection", count_budget=False)
+                    paused = self._pause_managed_autopilots(found)
+                    if self._control_meta.get(key) == compact_json(record) and not self.report["blocked"]:
+                        record.update(phase="paused", paused=paused)
+                        self._set_meta(self.control_id, key, compact_json(record), count_budget=False)
+                        if self.runtime_home and record["kind"] == "backlog":
+                            from resources import save
+                            save(self.runtime_home / "backlog-pause.json", record)
             self._notify_system_block(
                 self.control_id,
                 "protection_paused",
@@ -1344,13 +1785,19 @@ class NativeDispatcher:
                 cooldown_until = 0
                 cd_raw = self._control_meta.get("mtw_cooldown." + aid)
                 cd = parse_json_str(cd_raw)
-                if isinstance(cd, dict) and isinstance(cd.get("until"), (int, float)) and cd["until"] > now_ts:
+                current_rt_id = (rt or {}).get("id") or (agent or {}).get("runtime_id")
+                cd_runtime = cd.get("runtime_id") if isinstance(cd, dict) else None
+                if (isinstance(cd, dict) and isinstance(cd.get("until"), (int, float))
+                        and cd["until"] > now_ts
+                        and not (cd_runtime and current_rt_id and cd_runtime != current_rt_id)):
                     cooldown_until = int(cd["until"])
 
                 occupied = 0
+                active_keys = set()
                 if agent and not reasons:
                     active_tasks = occupied_by_agent.get(aid, []) if self.runtime_home else self._agent_active_tasks(aid)
-                    occupied = len({t.get("issue_id") or t.get("id") for t in active_tasks})
+                    active_keys = {t.get("issue_id") or t.get("id") for t in active_tasks if t.get("issue_id") or t.get("id")}
+                    occupied = len(active_keys)
 
                 maximum = entry.get("max_concurrent_tasks", 1)
                 limit, expiry = capacity(self._control_meta, self.scope, self.dispatcher_id, aid, maximum, now_ts)
@@ -1388,6 +1835,7 @@ class NativeDispatcher:
                         maximum=maximum,
                         capacity_until=expiry,
                         occupied=occupied,
+                        active_keys=active_keys,
                         reserved=0,
                         paused=paused,
                         cooldown_until=cooldown_until,
@@ -1415,6 +1863,15 @@ class NativeDispatcher:
             if w["id"] == agent_id:
                 return w
         return None
+
+    def _release_worker_slot(self, agent_id, issue_id):
+        if not agent_id or not issue_id:
+            return
+        for members in self._pool_status.values():
+            for w in members:
+                if w["id"] == agent_id and issue_id in w.get("active_keys", set()):
+                    w["active_keys"].discard(issue_id)
+                    w["occupied"] = max(0, w["occupied"] - 1)
 
     def _can_dispatch_worker(self, w):
         return (
@@ -1487,10 +1944,23 @@ class NativeDispatcher:
             trial_item=trial_item, trial_role=trial_role,
         )
 
-    def _set_cooldown(self, agent_id, until_ts, until_utc, reason, *, run_id="", issue_id=""):
-        payload = compact_json(
-            dict(until=until_ts, until_utc=until_utc, reason=reason, run_id=run_id, issue=issue_id)
-        )
+    def _worker_runtime_id(self, agent_id):
+        for members in self._pool_status.values():
+            for w in members:
+                if w["id"] == agent_id:
+                    return (w.get("runtime") or {}).get("id") or (w.get("agent") or {}).get("runtime_id")
+        for members in (self.config.get("pools") or {}).values():
+            for entry in members:
+                if entry.get("id") == agent_id and entry.get("runtime_id"):
+                    return entry["runtime_id"]
+        return None
+
+    def _set_cooldown(self, agent_id, until_ts, until_utc, reason, *, run_id="", issue_id="", runtime_id=""):
+        rt_id = runtime_id or self._worker_runtime_id(agent_id) or ""
+        record = dict(until=until_ts, until_utc=until_utc, reason=reason, run_id=run_id, issue=issue_id)
+        if rt_id:
+            record["runtime_id"] = rt_id
+        payload = compact_json(record)
         self._set_meta(self.control_id, "mtw_cooldown." + agent_id, payload)
         for members in self._pool_status.values():
             for w in members:
@@ -1733,6 +2203,11 @@ class NativeDispatcher:
         iid = item["id"]
         meta = issue_meta(item)
         cur_labels = issue_labels(item)
+        clear_keys = list(dict.fromkeys([
+            *clear_meta,
+            "mtw_observation_wait",
+            *(("mtw_candidate_files",) if next_status == "done" or "mtw:verify:stage-2" in add_labels else ()),
+        ]))
         actual_add = [n for n in add_labels if n not in cur_labels]
         actual_remove = [n for n in remove_labels if n in cur_labels and n not in add_labels]
         if self.runtime_home and extra_meta:
@@ -1741,12 +2216,13 @@ class NativeDispatcher:
             # Prepared marker, consumption and cleanup plus the conditional writes below.
             required = (
                 3 + len(actual_add) + len(actual_remove) + len(extra_meta or {})
-                + sum(k in meta for k in clear_meta) + int(next_key is not None)
+                + sum(k in meta for k in clear_keys) + int(next_key is not None)
                 + int(next_status == "done") + int(item.get("status") != next_status)
                 + int(bool(unassign and item.get("assignee_id")))
             )
             if self.writes + required > self.write_limit:
                 raise WriteBudgetExhausted("Insufficient write budget for a complete handoff")
+        already_consumed = meta.get("mtw_consumed") == ticket
         handoff_doc = dict(
             ticket=ticket,
             owner=item.get("assignee_id"),
@@ -1757,8 +2233,13 @@ class NativeDispatcher:
             remove_labels=actual_remove,
             next_key=next_key,
             result=meta.get("mtw_result"),
+            already_consumed=already_consumed,
             phase="prepared",
         )
+        if already_consumed:
+            pending_clear = [k for k in clear_keys if k in meta]
+            if pending_clear:
+                handoff_doc["clear_meta"] = pending_clear
         try:
             self._set_meta(iid, "mtw_native_handoff", compact_json(handoff_doc))
         except RuntimeError as exc:
@@ -1767,7 +2248,7 @@ class NativeDispatcher:
             raise IssueMetadataCapacityError("handoff metadata capacity exceeded") from exc
         for k, v in (extra_meta or {}).items():
             self._set_meta(iid, k, v)
-        for k in clear_meta:
+        for k in clear_keys:
             if k in meta:
                 self._delete_meta(iid, k)
         for name in actual_add:
@@ -1854,8 +2335,10 @@ class NativeDispatcher:
         plan = parse_json_str(meta.get("mtw_native_handoff"))
         claim = parse_json_str(meta.get("mtw_native_claim"))
         ticket = meta.get("mtw_ticket")
-        if (not isinstance(plan, dict) or not isinstance(claim, dict) or not isinstance(ticket, str) or not ticket
-                or ticket != plan.get("ticket") or ticket != claim.get("ticket")
+        poll_handoff = isinstance(plan, dict) and bool(plan.get("already_consumed")) and plan.get("owner") is None
+        if (not isinstance(plan, dict) or (not poll_handoff and not isinstance(claim, dict))
+                or not isinstance(ticket, str) or not ticket
+                or ticket != plan.get("ticket") or (not poll_handoff and ticket != claim.get("ticket"))
                 or ticket != meta.get("mtw_consumed")):
             self._blocked_handoff(item, "handoff_ticket_mismatch")
             return
@@ -1865,6 +2348,44 @@ class NativeDispatcher:
             self._blocked_handoff(item, "completion_unknown")
             return
         labels = issue_labels(item)
+        if poll_handoff and plan.get("phase") == "prepared" and target in ("todo", "in_review"):
+            raw_clear = plan.get("clear_meta") or []
+            if (item.get("assignee_id") is not None
+                    or item.get("status") not in (plan.get("original_status"), target)
+                    or plan.get("result", meta.get("mtw_result")) != meta.get("mtw_result")
+                    or not isinstance(plan.get("add_labels"), list)
+                    or not isinstance(plan.get("remove_labels"), list)
+                    or not isinstance(raw_clear, list)
+                    or any(not isinstance(n, str) for n in (*plan["add_labels"], *plan["remove_labels"], *raw_clear))):
+                self._blocked_handoff(item, "handoff_state_mismatch")
+                return
+            if self._issue_runs(iid, active=True) or self._check_control_safe_for_write():
+                self.report["waiting"] += 1
+                return
+            if not self._handoff_current(item, item.get("status"), None):
+                return
+            pending_clear = [k for k in raw_clear if k in meta]
+            missing_add = [n for n in plan["add_labels"] if n not in labels]
+            remaining_rm = [n for n in plan["remove_labels"] if n in labels]
+            need_next = plan.get("next_key") is not None and meta.get("mtw_next") != plan.get("next_key")
+            required = (
+                1 + len(pending_clear) + len(missing_add) + len(remaining_rm)
+                + int(need_next) + int(item.get("status") != target)
+            )
+            if not self.dry_run and self.writes + required > self.write_limit:
+                raise WriteBudgetExhausted("Insufficient write budget to resume handoff")
+            for k in pending_clear:
+                self._delete_meta(iid, k)
+            for n in missing_add:
+                self._add_label(iid, n)
+            for n in remaining_rm:
+                self._remove_label(iid, n)
+            if need_next:
+                self._set_meta(iid, "mtw_next", plan["next_key"])
+            if not self.dry_run and (pending_clear or missing_add or remaining_rm or need_next):
+                item = self._get_issue(iid)
+            self._note("resume_handoff", issue=iid, next_status=target)
+            return self._finish_handoff(item, plan, unassign=True, recovering=True)
         if (plan.get("phase") != "prepared" or target not in ("todo", "in_review")
                 or "owner" not in plan or (owner and owner != claim.get("agent"))
                 or item.get("assignee_id") not in (owner, None)
@@ -1935,11 +2456,10 @@ class NativeDispatcher:
             from dispatch_runtime import parallel_reads
             state = parallel_reads({
                 "issue": lambda: self._get_issue(item["id"]),
-                "active": lambda: self._issue_runs(item["id"], active=True),
                 "runs": lambda: self._issue_runs(item["id"]),
             })
             fresh = state["issue"]
-            if (fresh.get("assignee_id") or state["active"]
+            if (fresh.get("assignee_id")
                     or any(r.get("status") not in RUN_TERMINAL for r in state["runs"])):
                 self._note("wait_active", issue=item["id"])
                 self.report["waiting"] += 1
@@ -2060,9 +2580,12 @@ class NativeDispatcher:
         role = claim.get("role")
         labels = issue_labels(item)
         expected_stage = claim.get("stage")
+        role_workers = list(self.pools.get(role, []))
+        if role == "verify" and expected_stage in ("mtw:verify:deliver", "mtw:verify:ci", PR_MERGE_STAGE):
+            role_workers.extend(self.pools.get("deliver", []))
         if (not parsed or parsed["role"] != role or parsed["agent"] != claim.get("agent")
                 or item.get("status") not in {"backlog", "todo", "in_progress", "in_review"}
-                or not any(w["id"] == claim["agent"] for w in self.pools.get(role, []))
+                or not any(w["id"] == claim["agent"] for w in role_workers)
                 or (labels & STAGE_LABELS) != ({expected_stage} if expected_stage else set())
                 or (role in ("qa", "dev") and (expected_stage or item["status"] == "in_review"))
                 or (role not in ("qa", "dev") and not expected_stage)
@@ -2149,7 +2672,8 @@ class NativeDispatcher:
                                or not self._handoff_current(item, item.get("status"), claim["agent"])):
                 return "uncertain", None
         if active:
-            if (claim.get("role") in ("dev", "review") and claim.get("state") == "prepared" and not claim.get("run_id")
+            if (claim.get("role") in ("dev", "review", "verify", "qa") and claim.get("state") == "prepared"
+                    and not claim.get("run_id")
                     and claim.get("ticket") and claim["ticket"] == issue_meta(item).get("mtw_ticket")):
                 rid = active_claim_run(claim, active, self._issue_runs(iid))
                 if rid and not self._check_control_safe_for_write():
@@ -2159,6 +2683,10 @@ class NativeDispatcher:
                             and issue_labels(fresh) == issue_labels(item)):
                         self._set_meta(iid, "mtw_native_claim", compact_json(
                             dict(claim, state="assigned", run_id=rid)))
+                        if claim.get("role") == "qa":
+                            pending_qa = parse_json_str(self._control_meta.get("mtw_native_qa_session"))
+                            if isinstance(pending_qa, dict) and pending_qa.get("issue_id") == iid:
+                                self._delete_meta(self.control_id, "mtw_native_qa_session")
             started = parse_iso(active[0].get("started_at") or active[0].get("created_at"))
             if started and (self.io.now() - started).total_seconds() > POLICY["silent_run_seconds"]:
                 self._block(iid, f"silent_run:{active[0]['id']}")
@@ -2247,8 +2775,24 @@ class NativeDispatcher:
 
     def _handle_quota(self, item, claim, run):
         ticket = claim["ticket"]
-        until_ts, until_utc = next_quota_reset_unix(self.io.now())
-        self._set_cooldown(claim["agent"], until_ts, until_utc, "quota", run_id=run["id"], issue_id=item["id"])
+        agent_id = claim["agent"]
+        run_runtime = run.get("runtime_id")
+        current_runtime = self._worker_runtime_id(agent_id)
+        if run_runtime and current_runtime and run_runtime != current_runtime:
+            self._note(
+                "quota_cooldown_skipped_runtime_changed",
+                agent=agent_id,
+                issue=item["id"],
+                run_id=run["id"],
+                run_runtime=run_runtime,
+                current_runtime=current_runtime,
+            )
+        else:
+            until_ts, until_utc = next_quota_reset_unix(self.io.now())
+            self._set_cooldown(
+                agent_id, until_ts, until_utc, "quota",
+                run_id=run["id"], issue_id=item["id"], runtime_id=current_runtime or run_runtime or "",
+            )
         if self._has_inflight_merge_request(issue_meta(item), ticket):
             self._escalate_human(item, f"merge_request_outcome_unknown:{run['id']}", ticket=ticket, consume=True)
             return
@@ -2380,21 +2924,24 @@ class NativeDispatcher:
     def _gh_strict_branch_protected(self):
         if self.ci_policy["ci_mode"] != "strict":
             return False
-        prot = self._read_github("api", f"repos/{self.repo}/branches/{quote(self.branch, safe='')}/protection")
-        if not isinstance(prot, dict):
-            return False
-        rsc = prot.get("required_status_checks")
-        if not isinstance(rsc, dict) or rsc.get("strict") is not True:
-            return False
-        return bool(rsc.get("contexts") or rsc.get("checks"))
+        if "strict_protected" not in self._gh_cache:
+            prot = self._read_github("api", f"repos/{self.repo}/branches/{quote(self.branch, safe='')}/protection")
+            rsc = prot.get("required_status_checks") if isinstance(prot, dict) else None
+            self._gh_cache["strict_protected"] = bool(
+                isinstance(rsc, dict) and rsc.get("strict") is True and (rsc.get("contexts") or rsc.get("checks"))
+            )
+        return self._gh_cache["strict_protected"]
 
     def _gh_commit(self, sha):
-        return self.io.gh("api", f"repos/{self.repo}/git/commits/{sha}")
+        key = ("commit", sha)
+        if key not in self._gh_cache:
+            self._gh_cache[key] = self._read_github("api", f"repos/{self.repo}/git/commits/{sha}")
+        return self._gh_cache[key]
 
     def _gh_commit_tree(self, sha):
         try:
             data = self._gh_commit(sha)
-        except Exception:
+        except AssertionError:
             return None
         return self._commit_tree_id(data, sha)
 
@@ -2407,7 +2954,7 @@ class NativeDispatcher:
 
     def _gh_tree_entries(self, sha):
         """Read one complete directory. Include modes, symlinks and submodules."""
-        data = self.io.gh("api", f"repos/{self.repo}/git/trees/{sha}")
+        data = self._read_github("api", f"repos/{self.repo}/git/trees/{sha}")
         if (not isinstance(data, dict) or data.get("sha") != sha or data.get("truncated") is not False
                 or not isinstance(data.get("tree"), list)):
             raise ValueError("Incomplete Git tree")
@@ -2470,8 +3017,8 @@ class NativeDispatcher:
         if base_sha == head_sha:
             return True
         try:
-            cmp_data = self.io.gh("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
-        except Exception:
+            cmp_data = self._read_github("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
+        except AssertionError:
             return False
         if not isinstance(cmp_data, dict) or cmp_data.get("status") != "ahead":
             return False
@@ -2804,7 +3351,7 @@ class NativeDispatcher:
                   else "github_check_pending")
         return self._wait_for_evidence(item, reason, timeout=0 if reason == "ci_approval_required" else 900)
 
-    def _wait_for_evidence(self, item, reason, *, timeout=900):
+    def _wait_for_evidence(self, item, reason, *, timeout=900, persist=True):
         """Keep polling without releasing an uncertain merge or replaying a write."""
         self.report["waiting"] += 1
         self._block(item["id"], reason)
@@ -2815,8 +3362,11 @@ class NativeDispatcher:
         ticket = meta.get("mtw_ticket")
         if (not isinstance(mark, dict) or mark.get("ticket") != ticket or mark.get("reason") != reason
                 or type(mark.get("since")) is not int or not 0 < mark["since"] <= now):
-            if not self.dry_run and self.writes < self.write_limit:
-                self._set_meta(item["id"], key, compact_json(dict(ticket=ticket, reason=reason, since=now)))
+            if persist and not self.dry_run and self.writes < self.write_limit:
+                try:
+                    self._set_meta(item["id"], key, compact_json(dict(ticket=ticket, reason=reason, since=now)))
+                except (IssueReadError, RuntimeError, OSError, subprocess.SubprocessError):
+                    pass
             mark = {"since": now}
         age = now - mark["since"]
         if age >= timeout:
@@ -2878,20 +3428,25 @@ class NativeDispatcher:
             merged_tree = None
             file_overlap = None
             if merged_sha != commit and in_target and ci_passed and pr.get("headRefOid") == commit:
-                ct = self._gh_commit_tree(commit)
+                ct = None
+                try:
+                    ct = self._gh_commit_tree(commit)
+                except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                    self._note("merge_evidence_unavailable", issue=iid, error=type(exc).__name__)
                 if ct and cand_tree and ct != cand_tree:
                     self._escalate_human(item, "published_commit_tree_mismatch")
                     return
-                try:
-                    data = self._gh_commit(merged_sha)
-                    mt = self._commit_tree_id(data, merged_sha)
-                    if not ct or not mt:
-                        raise ValueError("Missing commit tree")
-                    commit_tree, merged_tree = ct, mt
-                    if ct != mt:
-                        file_overlap = self._gh_merge_file_overlap(base, commit, ct, mt, data.get("parents"))
-                except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-                    self._note("merge_evidence_unavailable", issue=iid, error=type(exc).__name__)
+                if ct:
+                    try:
+                        data = self._gh_commit(merged_sha)
+                        mt = self._commit_tree_id(data, merged_sha)
+                        if not mt:
+                            raise ValueError("Missing commit tree")
+                        commit_tree, merged_tree = ct, mt
+                        if ct != mt:
+                            file_overlap = self._gh_merge_file_overlap(base, commit, ct, mt, data.get("parents"))
+                    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                        self._note("merge_evidence_unavailable", issue=iid, error=type(exc).__name__)
             plan = post_merge_plan(
                 pr_state="MERGED",
                 base=base,
@@ -2967,7 +3522,7 @@ class NativeDispatcher:
             base_is_ancestor=base_is_anc,
             mergeable=pr.get("mergeable"),
             merge_state=pr.get("mergeStateStatus"),
-            is_ci_repair=False,
+            is_ci_repair=(CI_REPAIR_LABEL in labels_set),
         )
         if drift == "wait":
             return self._wait_for_evidence(item, "mergeability_pending")
@@ -3220,16 +3775,16 @@ class NativeDispatcher:
         try:
             yield
         except IssueReadError:
-            self._wait_for_evidence(item, "issue_io_unavailable")
+            self._wait_for_evidence(item, "issue_io_unavailable", persist=False)
         except IssueMetadataCapacityError:
-            if self._check_control_safe_for_write() or self._maintenance:
+            if self._check_control_safe_for_write():
                 raise
             self._block(item["id"], "issue_metadata_capacity")
             self._notify_system_block(item["id"], "issue_metadata_capacity", issue=item,
                                       details=["工单元数据已达容量上限，交接尚未写入，请归档历史记录后恢复。"])
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, IndexError) as exc:
-            # Never hide a failure to verify the shared control plane.
-            if self._check_control_safe_for_write() or self._maintenance:
+            # Never hide a failure to verify the shared control plane or workspace label catalog.
+            if self._check_control_safe_for_write() or str(exc).startswith(("Missing workflow label:", "Ambiguous label name:")):
                 raise
             self._block(item["id"], "issue_data_invalid")
             invalid = [key for key in ("mtw_native_retry_until", "mtw_native_retries")
@@ -3263,6 +3818,7 @@ class NativeDispatcher:
                 if item.get("assignee_id") and isinstance(claim, dict) and claim.get("ticket") != meta.get("mtw_consumed"):
                     state, run = self._recover_or_wait_claim(item, claim)
                     if state == "terminal" and run:
+                        self._release_worker_slot(claim.get("agent"), item["id"])
                         ready = self._with_github_evidence(item, self._process_dev_handoff, claim, run)
                         if ready:
                             unassigned.append(ready)
@@ -3489,9 +4045,13 @@ class NativeDispatcher:
                 return
             self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
             self._set_meta(iid, "mtw_merged", f"{pr_num}:{merged_sha}")
+            close_ticket = meta.get("mtw_ticket", "")
+            if not close_ticket:
+                close_ticket = f"merged-{pr_num}"
+                self._set_meta(iid, "mtw_ticket", close_ticket)
             self._complete_handoff(
                 item,
-                ticket=meta.get("mtw_ticket", "") or f"merged-{pr_num}",
+                ticket=close_ticket,
                 next_status="done",
                 remove_labels=[PR_MERGE_STAGE],
                 clear_meta=("mtw_native_wait",),
@@ -3855,8 +4415,9 @@ class NativeDispatcher:
             if s.get("status") in OPEN_STATUSES.split(","):
                 occupied.add(key)
             last[key] = s.get("created_at") or ""
+            desc_text = s.get("description") or ""
             for cat, _, _ in groups:
-                if cat in text:
+                if f"- **功能分类**：{cat}（" in desc_text or (f"- **功能分类**：" not in desc_text and cat in text):
                     categories[cat] = last[key]
 
         candidates = []
@@ -4743,6 +5304,16 @@ class NativeDispatcher:
         health["notifications"] = {k: v for k, v in self.report["notifications"].items() if k != "events"}
         if "qa_catalog_error" in self.report:
             health["qa_catalog_error"] = self.report["qa_catalog_error"]
+        if not self.dry_run and self.mode == "dev":
+            now_unix = int(self.io.now().timestamp())
+            for ckey in sorted(k for k in self._control_meta if k.startswith("mtw_cooldown.")):
+                cd = parse_json_str(self._control_meta.get(ckey))
+                aid = ckey.split(".", 1)[1]
+                cur_rt = self._worker_runtime_id(aid)
+                stale_rt = isinstance(cd, dict) and bool(cd.get("runtime_id")) and bool(cur_rt) and cd["runtime_id"] != cur_rt
+                expired = isinstance(cd, dict) and isinstance(cd.get("until"), (int, float)) and cd["until"] <= now_unix
+                if (expired or stale_rt) and self.writes < self.write_limit:
+                    self._delete_meta(self.control_id, ckey)
         self._set_meta(self.control_id, h_key, compact_json(health), count_budget=False)
         self._set_meta(self.control_id, hb_key, utc, count_budget=False)
         if (self._autopilots.get(self.mode, {}).get("status") == "active"
@@ -4792,6 +5363,8 @@ class NativeDispatcher:
                 self.report["exit_reason"] = "audit_ok"
                 return self.report
 
+            drain = None
+            drain_started_now = False
             try:
                 if self.mode == "dev":
                     self._check_branch_ci()
@@ -4801,19 +5374,24 @@ class NativeDispatcher:
                     self.report["exit_reason"] = stop
                     return self.report
                 drain = window if window and window.get("mode") == "drain" else None
+                drain_started_now = bool(drain and self._drain_started_in_pass)
                 cutoff = queue_drain.expired_cutoff(window, self.io.now())
                 if cutoff:
                     drain, stop = self._start_timed_drain(window, cutoff, open_issues)
                     if stop:
                         self.report["exit_reason"] = stop
                         return self.report
-                    if not drain:
+                    if drain:
+                        drain_started_now = True
+                    else:
                         # Pending creates still need ordinary recovery before the snapshot.
                         open_issues = [i for i in open_issues if queue_drain.before_cutoff(i, cutoff)]
                 if self.mode == "dev":
                     try:
                         dispatch_recovery.reconcile_intake(self, open_issues, draining=bool(drain))
-                    except (IssueReadError, TypeError, KeyError, AttributeError):
+                    except IssueReadError:
+                        self._block(self.control_id, "issue_io_unavailable")
+                    except (TypeError, KeyError, AttributeError):
                         self._notify_system_block(self.control_id, "intake_uncertain")
                 if drain:
                     ids = set(drain["issue_ids"])
@@ -4823,7 +5401,9 @@ class NativeDispatcher:
                         recovered = dispatch_recovery.reconcile_merge(self, open_issues)
                         if recovered:
                             open_issues = [i for i in open_issues if i["id"] != recovered]
-                    except (IssueReadError, TypeError, AttributeError, KeyError, OverflowError):
+                    except IssueReadError:
+                        self._block(self.control_id, "issue_io_unavailable")
+                    except (TypeError, AttributeError, KeyError, OverflowError):
                         self._notify_system_block(self.control_id, "merge_slot_uncertain")
                 if not self._pool_status and (self.mode in ("qa", "qa_handoff") or (drain and open_issues) or any(
                         self._is_dev_lane_issue(i) or issue_meta(i).get(NOTICE_KEY) for i in open_issues)):
@@ -4840,10 +5420,23 @@ class NativeDispatcher:
                 elif self.mode in ("qa", "qa_handoff"):
                     self._run_qa_lane(open_issues)
                 if drain:
-                    self._finish_drain(drain)
+                    self._finish_drain(drain, started_now=drain_started_now)
             except WriteBudgetExhausted as exc:
                 self.report["exit_reason"] = "write_budget_reached"
                 self._note("write_budget_reached", detail=str(exc))
+                if drain and drain_started_now and not self._work_window_notified:
+                    try:
+                        rows = queue_drain.inventory(self.project, self.io.cli)
+                        paused = {lane for lane, rule in self._autopilots.items() if rule.get("status") == "paused"}
+                        prog = queue_drain.progress(
+                            drain, rows, self._control_meta, self.excluded_labels, self.io.now(),
+                            stalled=self._drain_stalled, paused_lanes=paused,
+                            system_blocked=self._system_blocked,
+                        )
+                        self.report["drain"] = prog
+                        self._notify_work_window(drain, rows, prog, paused=False)
+                    except Exception:
+                        pass
             self._write_health()
             return self.report
         finally:

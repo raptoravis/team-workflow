@@ -28,20 +28,38 @@ BATCH = [
 TTL = 6 * 3600
 
 
+DIFF_CHECK = ["git", "diff", "--cached", "--check"]
+
+
+def batch_offset(repo, commands):
+    if repo != "raptoravis/dokiworlds":
+        return None
+    if commands[:5] == BATCH:
+        return 0
+    if commands[:1] == [DIFF_CHECK] and commands[1:6] == BATCH:
+        return 1
+    return None
+
+
 def supported(repo, commands):
-    return repo == "raptoravis/dokiworlds" and commands[:5] == BATCH
+    return batch_offset(repo, commands) is not None
 
 
 def execute(commands, execute_one):
     """Keep command indices, log files and report order identical to the serial runner."""
+    offset = 1 if commands[:1] == [DIFF_CHECK] else 0
+
     def lane(indices):
         return [execute_one(i, commands[i - 1]) for i in indices]
 
+    prefix = lane((1,)) if offset else []
+    if prefix and not prefix[0].get("passed", prefix[0].get("exit_code") == 0):
+        return prefix + lane(range(2, len(commands) + 1))
     with ThreadPoolExecutor(max_workers=2) as pool:
-        backend = pool.submit(copy_context().run, lane, (1, 3))
-        frontend = lane((2, 4, 5))
+        backend = pool.submit(copy_context().run, lane, (1 + offset, 3 + offset))
+        frontend = lane((2 + offset, 4 + offset, 5 + offset))
         first = backend.result() + frontend
-    return sorted(first, key=lambda row: row["index"]) + lane(range(6, len(commands) + 1))
+    return prefix + sorted(first, key=lambda row: row["index"]) + lane(range(6 + offset, len(commands) + 1))
 
 
 def digest(value):
@@ -101,11 +119,13 @@ def _dependencies(path):
 
 def _environment(root):
     tools = {}
-    for name in ("node", "npm.cmd", "uv", "powershell", "python"):
-        binary = shutil.which(name)
+    for candidates in (("node",), ("npm.cmd", "npm"), ("uv",), ("powershell", "pwsh"), ("python", "python3")):
+        binary = next((shutil.which(name) for name in candidates if shutil.which(name)), None)
         if not binary:
+            if candidates[0] == "powershell" and os.name != "nt":
+                continue
             raise ValueError("Missing tool")
-        tools[name] = (binary, _file_hash(Path(binary)))
+        tools[candidates[0]] = (binary, _file_hash(Path(binary)))
     files = {}
     for folder in (root, root / "frontend", root / "backend"):
         for p in (*folder.glob(".env*"), folder / ".npmrc", folder / ".python-version"):
@@ -127,13 +147,13 @@ def _environment(root):
     # Exclude only run-local transport identifiers. No environment values go to disk.
     env = {k: v for k, v in os.environ.items() if k not in {
         "MULTICA_TASK_ID", "MULTICA_RUN_ID", "CODEX_THREAD_ID", "MULTICA_AGENT_ID",
-        "MULTICA_SESSION_ID", "MULTICA_TASK_WORK_DIR", "PWD", "OLDPWD",
+        "MULTICA_SESSION_ID", "MULTICA_TASK_WORK_DIR", "MULTICA_TASK_ENV_FILE", "PWD", "OLDPWD",
     }}
     return digest([platform.node(), sys.version, tools, files, env])
 
 
 def _atomic(path, data):
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as f:
         tmp = Path(f.name)
         json.dump(data, f)
     try:
@@ -160,10 +180,16 @@ class CheckCache:
                     or self.root.resolve() != self.root):
                 return
             self.path.mkdir(parents=True, exist_ok=True)
-            self.npm_key = digest([identity[:3], str(root), commands[1], _environment(self.root)])
+            npm_cmd = next((cmd for cmd in commands if cmd == [*FRONTEND, "ci"]), None)
+            if npm_cmd is None:
+                npm_idx = 2 if commands[:1] == [DIFF_CHECK] else 1
+                if npm_idx >= len(commands):
+                    return
+                npm_cmd = commands[npm_idx]
+            self.npm_key = digest([identity[:3], str(root), npm_cmd, _environment(self.root)])
             self.key = digest([identity, commands, self.npm_key])
             self.ready = True
-        except (OSError, ValueError, AttributeError, TypeError):
+        except (OSError, ValueError, AttributeError, TypeError, IndexError):
             pass
 
     def _key(self, name):

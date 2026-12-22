@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from multica_api import load
+from naming import bot_name
 from native_contract import scope_digest
 from resources import save
 from watchdog_identity import pinned_rules
@@ -47,8 +48,13 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
     release = Path(scripts_dir).parent.name
     desired_args = ["-I", "-B", "-X", "utf8", str(Path(scripts_dir) / "watchdog_runtime.py")]
     desired_rules = pinned_rules(state)
-    desired_name = binding.get("agent_name") or f"mtw:Watchdog-{state['member']}{state.get('postfix', '')}".replace(
-        "{machine}", state.get("machine", "")
+    desired_name = binding.get("agent_name") or bot_name(
+        "watchdog",
+        state["member"],
+        state.get("machine", ""),
+        "python",
+        state.get("postfix", ""),
+        state.get("set_id", "default"),
     )
     profile = next((p for p in cli("runtime", "profile", "list") if p["id"] == binding["runtime_profile"]), None)
     if not profile or profile.get("daemon_id") != binding.get("daemon"):
@@ -64,8 +70,14 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
             or rule.get("created_by_type") != "member"):
         raise ValueError("Watchdog autopilot identity changed")
 
+    cmd_name = str(profile.get("command_name") or "")
+    cmd_path = Path(cmd_name)
+    valid_cmd = (
+        cmd_name.lower() in ("python", "python3", "python.exe", "python3.exe")
+        or (cmd_path.is_absolute() and cmd_path.name.lower() in ("python", "python3", "python.exe", "python3.exe"))
+    )
     profile_changed = (
-        profile.get("command_name") != "python"
+        not valid_cmd
         or not profile.get("enabled")
         or profile.get("fixed_args") != desired_args
     )
@@ -99,7 +111,7 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
     if not any((profile_changed, agent_changed, rule_changed, trigger_changed, binding_changed)):
         print("Unchanged watchdog", desired_name, release)
         return binding
-    if not force and not binding_changed and not profile_changed:
+    if not force and (agent_changed or rule_changed or trigger_changed):
         raise ValueError("Watchdog remote settings drifted; run with --force to reconcile")
 
     print("Update watchdog", desired_name, f"{binding.get('release')} -> {release}")
@@ -107,8 +119,9 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
         return dict(binding, release=release, rules=desired_rules, agent_name=desired_name)
 
     if profile_changed:
+        target_cmd = cmd_name if valid_cmd else "python"
         cli("runtime", "profile", "update", binding["runtime_profile"],
-            "--command-name", "python", "--fixed-args", json.dumps(desired_args), "--enabled")
+            "--command-name", target_cmd, "--fixed-args", json.dumps(desired_args), "--enabled")
         refreshed = next((p for p in cli("runtime", "profile", "list") if p["id"] == binding["runtime_profile"]), None)
         if not refreshed or refreshed.get("fixed_args") != desired_args or not refreshed.get("enabled"):
             raise ValueError("Watchdog runtime profile read-back failed")

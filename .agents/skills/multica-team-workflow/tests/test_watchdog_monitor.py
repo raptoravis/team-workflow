@@ -153,4 +153,147 @@ class WatchdogMonitor(unittest.TestCase):
             with patch.object(watch, "cli", return_value=[dict(row, **diff)]):
                 self.assertEqual(watch.acknowledged(state, "i", 100, 110), not diff)
 
+    def test_classify_failure_reason_categorizes_safely_without_leaking_raw_text(self):
+        eof_err = (
+            'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo?token=secret123": '
+            "EOF; agy stderr: error: Eligibility check failed"
+        )
+        cat = watch.classify_failure_reason(eof_err)
+        self.assertEqual(cat, "Runtime 资格校验时网络中断（EOF/超时）")
+        self.assertNotIn("secret123", cat)
+        self.assertEqual(watch.classify_failure_reason("dial tcp 1.2.3.4:443: i/o timeout"), "网络或上游连接中断（EOF/超时/5xx）")
+        self.assertEqual(watch.classify_failure_reason("HTTP 502 Bad Gateway"), "网络或上游连接中断（EOF/超时/5xx）")
+        self.assertEqual(watch.classify_failure_reason("HTTP 429 Too Many Requests"), "上游频率限制（429）")
+        self.assertEqual(watch.classify_failure_reason("oauth invalid_grant for user@example.com"), "Runtime 认证或权限校验失败")
+        self.assertEqual(watch.classify_failure_reason("runtime offline on host"), "Runtime 不可用或进程异常退出")
+        self.assertEqual(watch.classify_failure_reason("MTW_DISPATCH_ERROR RuntimeError"), "调度脚本执行异常")
+        self.assertIsNone(watch.classify_failure_reason("generic error id-401502"))
+        self.assertIsNone(watch.classify_failure_reason("thereof something"))
+        self.assertIsNone(watch.classify_failure_reason(None))
+
+    def test_high_freq_single_run_failure_is_debounced_until_second_failure_and_recovers(self):
+        import os
+        state = dict(fixtures.make_config(), owner="admin-1")
+        raw_err = 'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo?k=secret": EOF'
+        health = dict(
+            status="degraded",
+            operator_hold=None,
+            blockers=["latest_run_failed:dev"],
+            lanes={"dev": dict(consecutive_failures=1, consecutive_scheduled_failures=1, latest_error=raw_err)},
+        )
+        path = self.home / "watchdog.json"
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            # 1st transient failure on high-freq lane: recorded as suppressed, no Feishu alert.
+            first = watch.check(self.home, apply=True)
+            self.assertEqual(first["suppressed_blockers"], ["latest_run_failed:dev"])
+            self.assertEqual(first["blockers"], ["latest_run_failed:dev"])
+            self.alerts.notify.assert_not_called()
+            self.assertIsNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
+
+            # If it self-heals after 1 failure, no spurious recovery notice is sent either.
+            health["blockers"] = []
+            health["status"] = "active"
+            health["lanes"]["dev"]["consecutive_failures"] = 0
+            watch.check(self.home, apply=True)
+            self.alerts.notify.assert_not_called()
+
+            # 2 consecutive failures DO alert with safe classification and count (never raw secret).
+            health["blockers"] = ["latest_run_failed:dev"]
+            health["status"] = "degraded"
+            health["lanes"]["dev"]["consecutive_failures"] = 2
+            second = watch.check(self.home, apply=True)
+            self.assertEqual(second["notices"], {"sent": 1})
+            self.assertNotIn("suppressed_blockers", second)
+            kwargs = self.alerts.notify.call_args.kwargs
+            self.assertEqual(kwargs["reason"], "dispatch_stalled")
+            detail, = kwargs["details"]
+            self.assertIn("已连续失败 2 次", detail)
+            self.assertIn("Runtime 资格校验时网络中断（EOF/超时）", detail)
+            self.assertNotIn("secret", detail)
+            self.assertIsNotNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
+
+            # When it recovers after an alert, recovery notice is sent; retry if delivery fails.
+            health["blockers"] = []
+            health["status"] = "active"
+            health["lanes"]["dev"]["consecutive_failures"] = 0
+            self.alerts.notify.return_value = {"status": "failed"}
+            watch.check(self.home, apply=True)
+            self.assertIsNotNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
+
+            self.alerts.notify.return_value = {"status": "sent"}
+            recovered = watch.check(self.home, apply=True)
+            self.assertEqual(recovered["notices"], {"sent": 1})
+            r_kwargs = self.alerts.notify.call_args.kwargs
+            self.assertEqual(r_kwargs["event_type"], "recovered")
+            self.assertEqual(r_kwargs["reason"], "dispatch_recovered")
+            self.assertIn("mtw:Dispatchbot派发Dev处理工单", r_kwargs["details"][0])
+            self.assertIn("latest_run_failed:dev", r_kwargs["details"][0])
+            self.assertIsNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
+
+            # Subsequent healthy checks stay silent.
+            self.alerts.notify.reset_mock()
+            watch.check(self.home, apply=True)
+            self.alerts.notify.assert_not_called()
+
+    def test_low_freq_and_quota_and_scheduled_run_failure_policies(self):
+        import os
+        state = dict(fixtures.make_config(), owner="admin-1")
+        # Low-frequency daily report alerts on 1st failure immediately.
+        health_daily = dict(
+            status="degraded",
+            operator_hold=None,
+            blockers=["latest_run_failed:general_daily"],
+            lanes={"general_daily": dict(consecutive_failures=1, latest_error="HTTP 502 Bad Gateway")},
+        )
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health_daily),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            res = watch.check(self.home, apply=True)
+            self.assertEqual(res["notices"], {"sent": 1})
+            self.assertIn("网络或上游连接中断", self.alerts.notify.call_args.kwargs["details"][0])
+
+        # High-frequency scheduled_run_failed is debounced on 1st failure, alerts on 2nd.
+        self.alerts.notify.reset_mock()
+        health_sched = dict(
+            status="degraded",
+            operator_hold=None,
+            blockers=["scheduled_run_failed:qa"],
+            lanes={"qa": dict(consecutive_failures=0, consecutive_scheduled_failures=1, latest_error=None)},
+        )
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health_sched),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            # Clear prior active_stalled from daily check
+            (self.home / "watchdog.json").unlink(missing_ok=True)
+            self.assertEqual(watch.check(self.home, apply=True)["suppressed_blockers"], ["scheduled_run_failed:qa"])
+            self.alerts.notify.assert_not_called()
+            health_sched["lanes"]["qa"]["consecutive_scheduled_failures"] = 2
+            self.assertEqual(watch.check(self.home, apply=True)["notices"], {"sent": 1})
+            self.assertIn("已连续失败 2 次", self.alerts.notify.call_args.kwargs["details"][0])
+
+    def test_dispatch_recovered_feishu_card_renders_cleanly(self):
+        import feishu_notify as fn
+        card = fn.build_card(
+            event_type="recovered",
+            repository="github.com/org/repo",
+            branch="dev",
+            reason="dispatch_recovered",
+            mentions=[],
+            unmapped_names=[],
+            details=[watch.describe_recovered_blocker("latest_run_failed:dev")],
+        )
+        self.assertEqual(card["header"]["template"], "green")
+        body = card["elements"][0]["content"]
+        self.assertIn("健康检查告警项已恢复正常", body)
+        self.assertIn("此前巡检告警的异常项已恢复正常", body)
+        self.assertIn("mtw:Dispatchbot派发Dev处理工单", body)
+
 

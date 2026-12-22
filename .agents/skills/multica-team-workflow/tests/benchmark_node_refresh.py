@@ -1,10 +1,13 @@
 """Offline comparison of the admin-node portions of preview + apply, including read-back."""
 import argparse
 from copy import deepcopy
+from pathlib import Path
 from statistics import median
+import sys
 import time
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import test_node_refresh
 import native
 

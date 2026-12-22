@@ -214,3 +214,36 @@ class Delivery(unittest.TestCase):
             return dict(total_count=1, check_runs=[dict(head_sha=B, conclusion="success")])
         self.assertEqual(delivery.pr_status(state(), 11, api)["checks"], "unknown")
 
+    def test_ancestry_returns_none_for_unfetched_commit_on_small_repo(self):
+        import general_quality as gq
+        from repo_fixture import clone_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            clone_fixture(repo)
+            head = gb.subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            parent = gb.subprocess.check_output(["git", "rev-parse", "HEAD~1"], cwd=repo, text=True).strip()
+            includes = gq.ancestry(repo)
+            self.assertIs(includes(parent, head), True)
+            self.assertIs(includes(head, parent), False)
+            # Unfetched commit SHA must return None (unknown), never False.
+            self.assertIsNone(includes("f" * 40, head))
+
+    def test_general_notify_dpapi_failure_returns_failed_without_advancing_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = dict(state(), general_notify=True)
+            (home / gb.GENERAL_FEISHU_CONFIG).write_text(json.dumps({
+                "enabled": True,
+                "mode": "app",
+                "app": {
+                    "app_id": "cli_test",
+                    "app_secret": "dpapi:not-valid-base64!!!",
+                    "chat_id": "oc_chat",
+                    "receive_id_type": "chat_id",
+                    "base_url": "https://open.feishu.cn",
+                },
+            }), encoding="utf-8")
+            result = dict(mode="commits", event_key="ev-1", summary=["change"])
+            status = gb.notify(home, cfg, result, lambda *a: None, NOW, live=dict(id="run-1", source="schedule"))
+            self.assertEqual(status, "failed")
+

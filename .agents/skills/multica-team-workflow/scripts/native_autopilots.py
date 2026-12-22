@@ -161,9 +161,31 @@ def scheduled_status(trigger, rows):
         if (row.get("source") == "schedule" and row.get("trigger_id") == trigger["id"]
                 and row.get("autopilot_id") == trigger["autopilot_id"]):
             started = datetime.fromisoformat(row["triggered_at"].replace("Z", "+00:00"))
-            if started.tzinfo and timedelta(0) <= fired - started <= timedelta(seconds=1):
+            if started.tzinfo and abs(fired - started) <= timedelta(seconds=1):
                 matches.append(row.get("status") or "unknown")
     return matches[0] if len(matches) == 1 else "unknown"
+
+
+def parse_protection_receipt(raw, expected_scope, *, kind=None):
+    """Parse a verified paused CONTROL protection receipt for this installation scope."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return None
+    if (not isinstance(record, dict) or record.get("scope") != expected_scope
+            or record.get("phase") != "paused"
+            or not isinstance(record.get("id"), str) or not record["id"].strip()
+            or record.get("kind") not in ("quota", "backlog")
+            or (kind is not None and record.get("kind") != kind)):
+        return None
+    paused = record.get("paused")
+    if (not isinstance(paused, list) or not paused
+            or not all(isinstance(x, str) and x for x in paused)
+            or len(set(paused)) != len(paused)):
+        return None
+    return record
 
 
 def refresh_overdue_schedule(api, detail, spec, now):
@@ -598,7 +620,8 @@ def retire_ci_rule(plan, api):
 
 
 def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, quota_blocked=False, resume=False,
-                  transfer=None, test_agent=None, general_agent=None, force=False, extras=()):
+                  transfer=None, test_agent=None, general_agent=None, force=False, extras=(),
+                  protection_receipt=None, resumed_rules=None):
     """Migrate in place, preserve each pause, and enable only after all rules validate."""
     if transfer is not None:
         raise ValueError("禁止通过移交记录接管自动化")
@@ -606,8 +629,17 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         allowed = {plans["qa"]["id"]}
         if set(old.get("activation", {}).get("paused_qa_autopilot_ids", [])) - allowed:
             raise ValueError("Quota-paused QA rule identity changed; do not resume it")
+    quota_receipt = parse_protection_receipt(protection_receipt, scope_digest(state), kind="quota")
     activation = old.get("activation", {})
     resume_ids = set(activation.get("paused_qa_autopilot_ids", [])) if activation.get("status") == "quota_blocked" else set()
+    if resume and quota_receipt:
+        known_plan_ids = {p["id"] for p in plans.values() if p.get("id")}
+        retired_ci = old.get("retired_ci_autopilot_id") or (plans.get("ci") or {}).get("id")
+        receipt_ids = {rid for rid in quota_receipt["paused"] if rid != retired_ci}
+        if receipt_ids - known_plan_ids:
+            raise ValueError("Quota-paused rule identity changed; do not resume it")
+        report_plan_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS and p.get("id")}
+        resume_ids.update(receipt_ids - report_plan_ids)
     if activation.get("status") == "quota_blocked":
         # Legacy quota records implicitly paused Dev. Explicit None means a manual pause.
         dev_id = activation.get("paused_dispatch_autopilot_id", old.get("autopilot_id"))
@@ -621,6 +653,10 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
                 if lane not in plans or paused_id != plans[lane]["id"]:
                     raise ValueError(f"Quota-paused {lane} rule identity changed")
                 resume_ids.add(paused_id)
+    effective_hold = (
+        None if (resume and quota_receipt is not None and old.get("operator_hold") == "protection")
+        else old.get("operator_hold")
+    )
     if "ci" in plans:
         state["retired_ci_autopilot_id"] = retire_ci_rule(plans["ci"], api)
         state.pop("ci_autopilot_id", None)
@@ -689,9 +725,10 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             update_pauses.add(old.get("autopilot_id"))
         enable = initial in (None, "active") or ap_id in update_pauses
         if lane not in PROJECT_REPORTS:
-            enable = not quota_blocked and not old.get("operator_hold") and (enable or (resume and ap_id in resume_ids))
+            enable = not quota_blocked and not effective_hold and (enable or (resume and ap_id in resume_ids))
         specs[ap_id] = spec
-        prepared.append((ap_id, enable, dict(desired, title=spec["title"], project_id=state["project"])))
+        resumed_from_pause = bool(resume and lane not in PROJECT_REPORTS and ap_id in resume_ids and initial == "paused")
+        prepared.append((lane, ap_id, enable, resumed_from_pause, dict(desired, title=spec["title"], project_id=state["project"])))
     def matches(ap_id, current, expected):
         return current.get("id") == ap_id and all(current.get(k) == v for k, v in expected.items())
     try:
@@ -699,13 +736,13 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         # again immediately before each status write.
         confirmed = parallel_reads({
             ap_id: lambda rid=ap_id: api("autopilot", "get", rid)["autopilot"]
-            for ap_id, _, _ in prepared
+            for _, ap_id, _, _, _ in prepared
         })
-        for ap_id, _, expected in prepared:
+        for _, ap_id, _, _, expected in prepared:
             current = confirmed[ap_id]
             if not matches(ap_id, current, expected):
                 raise ValueError("Native Autopilot identity changed before activation")
-        for ap_id, enable, expected in prepared:
+        for lane, ap_id, enable, resumed_from_pause, expected in prepared:
             detail = api("autopilot", "get", ap_id)
             current = detail["autopilot"]
             if not matches(ap_id, current, expected):
@@ -719,9 +756,11 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
                     raise ValueError("Native Autopilot activation not confirmed")
             if enable:
                 refresh_overdue_schedule(api, detail, specs[ap_id], datetime.now(timezone.utc))
+                if resumed_rules is not None and resumed_from_pause:
+                    resumed_rules[lane] = ap_id
     except Exception as error:
         pending = []
-        for ap_id, _, expected in prepared:
+        for _, ap_id, _, _, expected in prepared:
             try:
                 current = api("autopilot", "get", ap_id)["autopilot"]
                 if current["status"] == "active":
@@ -757,5 +796,5 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             state.pop("retired_ci_autopilot_id", None)
         save(Path(home) / "native.json", state)
     reports = {plan["spec"]["title"] for lane, plan in plans.items() if lane in PROJECT_REPORTS}
-    running = any(on and expected["title"] not in reports for _, on, expected in prepared)
+    running = any(on and expected["title"] not in reports for _, _, on, _, expected in prepared)
     return "quota_blocked" if quota_blocked else "awaiting_run" if running else "paused"

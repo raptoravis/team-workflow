@@ -76,8 +76,8 @@ class PublisherChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp).resolve()
             base, root = parent / "repo", parent / "registered"
-            subprocess.run(["git", "clone", "--no-local", "--depth", "1", str(SCRIPTS.parents[3]), str(base)],
-                           check=True, capture_output=True)
+            from repo_fixture import clone_fixture
+            clone_fixture(base)
             config = parent / "global"
             config.write_text("[user]\n name = Test fixture\n email = private@example.org\n", encoding="utf8")
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}

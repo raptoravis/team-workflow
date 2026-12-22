@@ -13,8 +13,8 @@ def bot_name(role, member, machine, engine, postfix=None, set_id="default"):
     for key, value in dict(machine=machine, engine=ALIASES.get(engine,engine), provider=engine, set=set_id).items():
         suffix = suffix.replace("{" + key + "}", value)
     name = f"mtw:{prefix}-{member}{suffix}"
-    if name!=name.strip() or any(ord(c)<32 or ord(c)==127 for c in name):
-        raise ValueError("Bot names cannot contain control characters or leading/trailing whitespace")
+    if name != name.strip() or "`" in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError("Bot names cannot contain backticks, control characters, or leading/trailing whitespace")
     return name
 
 

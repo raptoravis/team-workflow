@@ -298,22 +298,47 @@ def valid_retry(record):
 def retry_record(previous, result, ticket, now):
     if valid_retry(previous) and previous["ticket"] == ticket:
         return previous  # interrupted before consumption
-    count = 1
-    if valid_retry(previous) and previous["reason"] == result:
-        count = previous["count"] + 1
+    same_reason = valid_retry(previous) and previous["reason"] == result
+    count = previous["count"] + 1 if same_reason else 1
     delay = min(86400, WAIT_SECONDS[result] * 2 ** min(count - 1, 9))
     since = previous.get("since", now) if valid_retry(previous) else now
     if type(since) is not int or not 0 < since <= now:
         since = now
-    return dict(reason=result, ticket=ticket, count=count, since=since, retry_at=now + delay)
+    reason_since = previous.get("reason_since", since) if same_reason else now
+    if type(reason_since) is not int or not 0 < reason_since <= now:
+        reason_since = now
+    prior_fixtures = (
+        previous.get("fixture_count", previous["count"] if previous["reason"] == "wait_fixture" else 0)
+        if valid_retry(previous)
+        else 0
+    )
+    if type(prior_fixtures) is not int or prior_fixtures < 0:
+        prior_fixtures = 0
+    fixture_count = prior_fixtures + (1 if result == "wait_fixture" else 0)
+    return dict(
+        reason=result,
+        ticket=ticket,
+        count=count,
+        since=since,
+        reason_since=reason_since,
+        fixture_count=fixture_count,
+        retry_at=now + delay,
+    )
 
 
 def retry_exhausted(record, now):
-    # Preserve the cumulative clock even if reasons alternate.
+    # Preserve the cumulative 24h clock across alternating reasons while
+    # evaluating shorter per-reason caps from reason_since.
     since = record.get("since", now)
     if type(since) is not int or not 0 < since <= now:
         return True
+    reason_since = record.get("reason_since", since)
+    if type(reason_since) is not int or not 0 < reason_since <= now:
+        reason_since = since
+    fixture_count = record.get("fixture_count", record["count"] if record.get("reason") == "wait_fixture" else 0)
+    if type(fixture_count) is not int or fixture_count < 0:
+        return True
     return (now - since >= 86400 or
-            (record["reason"] == "wait_fixture" and record["count"] >= 2) or
-            (record["reason"] == "wait_account" and now - since >= 7200) or
-            (record["reason"] == "wait_guard" and now - since >= 21600))
+            (record["reason"] == "wait_fixture" and fixture_count >= 2) or
+            (record["reason"] == "wait_account" and now - reason_since >= 7200) or
+            (record["reason"] == "wait_guard" and now - reason_since >= 21600))

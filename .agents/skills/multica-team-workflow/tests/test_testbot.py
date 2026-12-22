@@ -284,15 +284,8 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
-        setup.git(
-            setup.ROOT,
-            "clone",
-            "--no-local",
-            "--depth",
-            "1",
-            setup.git(setup.ROOT, "rev-parse", "--show-toplevel"),
-            str(self.repo),
-        )
+        from repo_fixture import clone_fixture
+        clone_fixture(self.repo)
         self.home = self.root / "controller" / ".multica" / "cache" / "native-testbot"
         setup.initialize_home(self.home)
         self.user = {"id": "owner"}

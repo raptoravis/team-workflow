@@ -233,6 +233,8 @@ class InstructionContracts(unittest.TestCase):
             for code in codes:
                 self.assertEqual(terminal_result("t", "t:" + code, {}), "quota")
             self.assertEqual("state:prepared" in content, role == "dev")
+            self.assertEqual("needs_english_slug" in content, role == "dev")
+            self.assertEqual("issue_workspace.py" in content, role == "dev")
             self.assertEqual("mtw_consumed=TICKET" in content, role == "qa")
             self.assertEqual("issue status ISSUE done" in content, role == "qa")
 

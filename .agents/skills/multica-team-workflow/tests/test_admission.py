@@ -238,3 +238,25 @@ class AdmissionTests(unittest.TestCase):
             ),
             "ci_origin_unverified",
         )
+
+    def test_ci_origin_now_green_when_newer_branch_tip_passes_failed_workflow(self):
+        config = dispatch.make_config()
+        _, labels, meta = fixture(config, "l")
+        origin = json.loads(meta["mtw_ci_origin"])
+        new_tip = "f" * 40
+        red_origin = snapshot(config, 1, "failure")
+        green_tip = snapshot(config, 1, "success")
+        green_tip["workflow_runs"][0]["head_sha"] = new_tip
+
+        def fake_gh(*args):
+            url = args[1] if len(args) > 1 else ""
+            if "git/ref/heads/" in url:
+                return {"object": {"sha": new_tip}}
+            if f"head_sha={new_tip}" in url:
+                return green_tip
+            return red_origin
+
+        self.assertEqual(
+            stage_one_blocker(config, labels, {}, origin, fake_gh),
+            "ci_origin_now_green",
+        )

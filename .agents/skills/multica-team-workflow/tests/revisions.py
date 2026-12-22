@@ -15,7 +15,7 @@ def approve(item, ticket="100.nonce.review.reviewer"):
 
 def verify(item, tip=MERGED):
     metadata = item["metadata"]
-    recovery = {"name": "mtw:verify:stage-2"} in item["labels"]
+    recovery = any(isinstance(label, dict) and label.get("name") == "mtw:verify:stage-2" for label in item.get("labels", []))
     stage = "2" if recovery else "1"
     tested = ",".join(dict.fromkeys((MERGED, tip))) if recovery else HEAD
     metadata.update(

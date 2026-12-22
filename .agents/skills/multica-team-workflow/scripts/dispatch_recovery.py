@@ -104,7 +104,7 @@ def reconcile_merge(d, items):
                     or not d._gh_is_ancestor(merged, d._gh_branch_tip())):
                 return alert()
         except GitHubReadUnavailable:
-            return alert()
+            return d._wait_for_evidence(item, "github_read_unavailable")
         def current(owner):
             return (not d._check_control_safe_for_write() and not d._maintenance
                     and d._control_meta.get(MERGE_SLOT_KEY) == raw and not d._issue_runs(iid, active=True)
@@ -207,11 +207,13 @@ def reconcile_intake(d, items, *, draining=False):
                     if k.startswith(("mtw_finding.", RESERVATION_PREFIX))}
     candidates = {}
     for row in items:
-        marker = None if draining else intake_marker(d, row)
+        marker = intake_marker(d, row)
         if not marker:
             continue
         body, match = marker
         key = (RESERVATION_PREFIX if match[2] == "ISSUE" else "mtw_finding.") + match[3]
+        if draining and key not in reservations:
+            continue
         if key not in reservations and (issue_labels(row) & {
                 QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL}):
             continue
@@ -219,7 +221,12 @@ def reconcile_intake(d, items, *, draining=False):
             continue
         candidates.setdefault(key, []).append((row, body, match))
     all_rows = d._list_issues(include_closed=True) if reservations else []
-    verify_ids = {w["id"] for w in d.pools.get("verify", []) if isinstance(w, dict) and w.get("id")}
+    verify_ids = {
+        w["id"]
+        for role in ("verify", "deliver")
+        for w in d.pools.get(role, [])
+        if isinstance(w, dict) and w.get("id")
+    }
     for key in sorted(set(reservations) | set(candidates)):
         issuer = key.startswith(RESERVATION_PREFIX)
         raw_owner = reservations.get(key)
@@ -262,7 +269,7 @@ def reconcile_intake(d, items, *, draining=False):
         if creator not in allowed or d._is_dev_lane_issue(row):
             continue
         created = parse_iso(row.get("created_at"))
-        if not created or (d.io.now() - created).total_seconds() < 300:
+        if not created or (key not in reservations and (d.io.now() - created).total_seconds() < 300):
             continue
         title = row.get("title") or ""
         kind = re.match(r"mtw:\[(bug|feature|refactor|opt)\] .+", title)

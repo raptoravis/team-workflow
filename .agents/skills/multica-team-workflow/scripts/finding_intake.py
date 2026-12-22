@@ -23,7 +23,7 @@ def _digest(value):
 def _snapshot(project, rows):
     # Terminal rows have already been filtered. Moving between open states
     # doesn't change the material the agent reviewed.
-    fingerprints = sorted(_digest({k: v for k, v in row.items() if k not in ("status", "status_category")})
+    fingerprints = sorted(_digest({k: v for k, v in row.items() if k not in ("status", "status_category")})[:16]
                           for row in rows)
     token = ".".join(["v2", _digest(project), *fingerprints])
     # Keep --snapshot within the Windows command line budget on large projects.
@@ -70,10 +70,13 @@ def _scan_once(cli, project):
             if row["id"] in seen:
                 raise SnapshotChanged("Repeated issue row")
             seen.add(row["id"])
-            if row.get("status_category") in ("done", "closed") or row["status"] in ("done", "cancelled"):
+            if row.get("status_category") in ("done", "closed") or row["status"] in ("done", "cancelled", "canceled"):
                 continue
             rows[row["id"]] = {k: row.get(k) for k in FIELDS.split(",")}
-        if total is not None and (len(seen) > total or page["has_more"] != (len(seen) < total)):
+        # Multica can report has_more=True on an exact full page (len(seen) == total)
+        # followed by an empty final page with has_more=False. Keep probing so any
+        # extra row or repeated empty has_more=True still fails closed.
+        if total is not None and (len(seen) > total or (not page["has_more"] and len(seen) < total)):
             raise SnapshotChanged("Incomplete issue inventory")
         if not page["has_more"]:
             break
@@ -163,10 +166,14 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
             print(f"Create response unavailable ({type(exc).__name__}), checking {marker}.", file=sys.stderr)
         # Only the marker must be confirmed now. An unrelated edit between
         # two full scans must not strand a successful create's reservation.
-        try:
-            inventory, _ = _scan_once(cli, project)
-        except SnapshotChanged:
-            inventory, _ = _scan_once(cli, project)
+        inventory = None
+        for attempt in range(3):
+            try:
+                inventory, _ = _scan_once(cli, project)
+                break
+            except SnapshotChanged:
+                if attempt == 2:
+                    raise
         matches = [row for row in inventory["issues"]
                    if marker in (row.get("description") or "").splitlines()]
         if (len(matches) != 1 or matches[0]["creator_type"] != "agent" or matches[0]["creator_id"] != agent
@@ -190,14 +197,16 @@ def main(argv=None):
     parser.add_argument("--project", required=True)
     parser.add_argument("--profile")
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("scan")
+    scan_cmd = actions.add_parser("scan")
+    scan_cmd.add_argument("--profile", dest="sub_profile", default=None)
     create = actions.add_parser("create")
+    create.add_argument("--profile", dest="sub_profile", default=None)
     create.add_argument("--kind", choices=("bug", "opt", "refactor"), required=True)
     for flag in ("scope", "control", "agent", "snapshot", "title", "description-file"):
         create.add_argument("--" + flag, required=True)
     args = parser.parse_args(argv)
     multica_api.workspace_id.set(args.workspace)
-    multica_api.profile.set(args.profile or None)
+    multica_api.profile.set(args.sub_profile or args.profile or None)
     if args.action == "scan":
         try:
             result = scan(multica_api.cli, args.project)

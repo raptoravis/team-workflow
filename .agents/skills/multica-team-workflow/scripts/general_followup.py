@@ -6,7 +6,7 @@ from pathlib import Path
 
 from general_quality import closed, labels, time_of
 from multica_api import load, parallel_reads
-from native_contract import CONTROL_LABEL, scope_digest
+from native_contract import BOT_PAUSE_PREFIX, CONTROL_HOLDS, CONTROL_LABEL, scope_digest
 from queue_drain import intake_closed
 from resources import save
 
@@ -60,7 +60,8 @@ def collect_runs(state, data, history, api, now, issue=None):
             continue
         changed = time_of(row.get("last_activity_at") or row["updated_at"])
         pending = row["id"] in tracked or "mtw:need-human" in labels(row)
-        if row["identifier"] == issue or pending or row["status"] in ("in_progress", "in_review"):
+        aged_todo = row["status"] == "todo" and now - changed >= timedelta(hours=2)
+        if row["identifier"] == issue or pending or row["status"] in ("in_progress", "in_review") or aged_todo:
             candidates.append((row["identifier"] != issue, not pending, changed, row["id"]))
     # Rotate through large queues so a long-lived wait does not starve later issues.
     ordered = sorted(candidates)
@@ -117,8 +118,11 @@ def diagnose(state, data, history, now):
             warn(lane, "repeated_failures")
         health = control.get(prefix + "health") or {}
         if isinstance(health, str):
-            health = json.loads(health)
-        if health.get("eligible") and not health.get("dispatched") and health.get("waiting"):
+            try:
+                health = json.loads(health)
+            except ValueError:
+                health = {}
+        if isinstance(health, dict) and health.get("eligible") and not health.get("dispatched") and health.get("waiting"):
             warn(lane, "no_dispatch")
 
     pending = set()
@@ -174,10 +178,28 @@ def diagnose(state, data, history, now):
         if any(t.startswith("mtw:attempt:") and t[12:].isdecimal() and t[12:] not in ("0", "1") for t in names):
             warn(ident, "rework")
     if pending:
-        if state.get("operator_hold") or control.get("mtw_native_operator_hold"):
+        if (state.get("operator_hold") or any(control.get(k) for k in CONTROL_HOLDS)
+                or control.get("mtw_native_activation") in ("paused", "quota_blocked")):
             warn("dispatch", "paused")
         online = {r["id"] for r in data["runtimes"] if r.get("status") == "online"}
-        available = {a["id"] for a in data["agents"] if a.get("runtime_id") in online}
+        now_ts = now.timestamp()
+        available = set()
+        for a in data["agents"]:
+            aid = a.get("id")
+            if not aid or a.get("runtime_id") not in online or BOT_PAUSE_PREFIX + aid in control:
+                continue
+            raw_cd = control.get("mtw_cooldown." + aid)
+            if isinstance(raw_cd, str):
+                try:
+                    raw_cd = json.loads(raw_cd)
+                except ValueError:
+                    raw_cd = None
+            until = raw_cd.get("until") if isinstance(raw_cd, dict) else None
+            cd_rt = raw_cd.get("runtime_id") if isinstance(raw_cd, dict) else None
+            if (isinstance(until, (int, float)) and until > now_ts
+                    and not (cd_rt and a.get("runtime_id") and cd_rt != a.get("runtime_id"))):
+                continue
+            available.add(aid)
         for role in ("dev", "review", "verify", "qa"):
             if state[role] and not available.intersection(state[role]):
                 warn(role, "no_capacity")

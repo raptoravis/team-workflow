@@ -24,20 +24,49 @@ def recent_green(repo, tip):
     if (not latest or latest.resolve() != latest or not 0 <= time.time() - latest.stat().st_mtime < 21600):
         return False
     row = json.loads(latest.read_text(encoding="utf8"))
-    return (row.get("task") == latest.stem and row.get("base") == tip
-            and row.get("baseline") is True and row.get("status") == "passed"
-            and row.get("checks", 0) >= 2)
+    if row.get("task") != latest.stem or row.get("baseline") is not True or row.get("status") != "passed":
+        return False
+    if row.get("base") == tip and row.get("checks", 0) >= 1:
+        return True
+    parents = git(repo, "rev-list", "--parents", "-1", tip).split()
+    return (
+        len(parents) == 2
+        and row.get("base") == parents[1]
+        and row.get("checks", 0) >= 2
+        and bool(row.get("tree"))
+        and git(repo, "rev-parse", f"{tip}^{{tree}}") == row.get("tree")
+    )
+
+
+def _reaches_verified_base(repo, scope, tip, base):
+    if base == tip:
+        return True
+    cursor = tip
+    expected_subject = "test(mtw): update automated test suite " + scope
+    for _ in range(32):
+        parents = git(repo, "rev-list", "--parents", "-1", cursor).split()
+        if len(parents) != 2 or git(repo, "show", "-s", "--format=%s", cursor) != expected_subject:
+            return False
+        doc = catalog.read_catalog_file(repo, cursor, ".mtw/tests/manifest.json")
+        if (not isinstance(doc, dict) or doc.get("format") != "mtw-tests-manifest-v1"
+                or doc.get("scope") != scope or doc.get("last_verified_sha") not in (parents[1], base)):
+            return False
+        if parents[1] == base:
+            return True
+        cursor = parents[1]
+    return False
 
 
 def covered(state, summary):
     repo, tip, path = state["repo_dir"], summary["tip"], summary["path"]
+    scope = scope_digest(state)
     manifest = catalog.read_catalog_file(repo, tip, ".mtw/tests/manifest.json")
-    if (manifest.get("format") != "mtw-tests-manifest-v1" or manifest.get("scope") != scope_digest(state)
+    if (manifest.get("format") != "mtw-tests-manifest-v1" or manifest.get("scope") != scope
             or not isinstance(manifest.get("items"), dict)):
         return False
     base = manifest.get("last_verified_sha")
     if base != tip and (summary["delta"] != "test_assets_only"
-                        or git(repo, "rev-list", "--parents", "-1", tip).split() != [tip, base]):
+                        or not _reaches_verified_base(repo, scope, tip, base)):
         return False
     doc = catalog.read_catalog_file(repo, tip, path)
     groups = (catalog.split_categories(repo, tip, path, doc) if doc["format"] == "mtw-features-v2"

@@ -30,10 +30,11 @@ def codex_catalog(home=None):
     return json.loads(result.stdout)["models"]
 
 
-def select_settings(nodes, previous, models=None, efforts=None, *, codex_home=None):
+def select_settings(nodes, previous, models=None, efforts=None, *, codex_home=None, extra_targets=()):
     model_overrides, effort_overrides = assignments(models), assignments(efforts)
     keys = {key for n in nodes for key in
             (n["engine"], n["role"][:-3].lower(), n["role"][:-3].lower() + "." + n["engine"])}
+    keys.update(k.lower() for k in extra_targets)
     unknown = (model_overrides.keys() | effort_overrides.keys()) - keys
     if unknown:
         raise ValueError("Unknown model/effort target: " + ", ".join(sorted(unknown)))
@@ -70,7 +71,8 @@ def select_settings(nodes, previous, models=None, efforts=None, *, codex_home=No
                 raise ValueError(f"Codex model not in installed catalog: {model}")
             model = selected["slug"]
             supported = {v["effort"] for v in selected.get("supported_reasoning_levels", [])}
-            if not effort or clear_effort:
+            explicit_codex_none = effort == "none" and "none" in supported
+            if (not effort or clear_effort) and not explicit_codex_none:
                 preferred = "medium" if role == "dispatch" else "xhigh" if role in ("dev", "review") else "high"
                 if role == "dispatch" and model == CODEX_DISPATCH_MODEL and preferred not in supported:
                     raise ValueError(f"{model} does not support effort {preferred}")

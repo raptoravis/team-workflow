@@ -1,6 +1,7 @@
 """Multica 0.15 JSON interface. Use a dedicated, fixed CLI profile."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -8,15 +9,22 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from pathlib import Path
 
+if sys.platform == "win32":
+    os.environ.setdefault("GODEBUG", "tlsmlkem=0")
+
 workspace_id = ContextVar("workspace_id", default=None)
 profile = ContextVar("profile", default=None)
 
 # A failed handshake must never replay a mutation (even after a lost response).
 _RETRYABLE_READS = {
-    ("agent", "get"), ("agent", "list"), ("agent", "env", "get"),
+    ("agent", "get"), ("agent", "list"), ("agent", "tasks"), ("agent", "env", "get"),
     ("autopilot", "get"), ("autopilot", "list"), ("autopilot", "runs"),
-    ("issue", "get"), ("issue", "list"), ("runtime", "list"),
-    ("workspace", "member", "list"), ("workspace", "list"), ("project", "list"),
+    ("issue", "get"), ("issue", "list"), ("issue", "runs"), ("issue", "timeline"), ("issue", "comment", "list"),
+    ("runtime", "list"), ("runtime", "profile", "list"),
+    ("workspace", "get"), ("workspace", "member", "list"), ("workspace", "list"),
+    ("project", "get"), ("project", "list"), ("project", "workflow", "get"),
+    ("workflow", "get"), ("workflow", "list"),
+    ("user", "profile", "get"),
     ("label", "list"), ("view", "get"), ("view", "list"),
 }
 
@@ -25,9 +33,15 @@ def parallel_reads(jobs):
     """One independent context per read. Never schedule writes on this executor."""
     if len(jobs) < 2:
         return {key: copy_context().run(job) for key, job in jobs.items()}
-    with ThreadPoolExecutor(max_workers=min(len(jobs), 4)) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(len(jobs), 4))
+    try:
         pending = {key: pool.submit(copy_context().run, job) for key, job in jobs.items()}
         return {key: future.result() for key, future in pending.items()}
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
 
 
 def load(path):
@@ -49,9 +63,7 @@ def check_command_length(command):
 def cli(*args, stdin=None, json_output=True):
     command = cli_command(*args, json_output=json_output)
     check_command_length(command)
-    kwargs = {}
-    if stdin is not None:
-        kwargs["input"] = stdin
+    kwargs = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
 
     def invoke():
         return subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
@@ -92,29 +104,57 @@ def check_scope(config):
 
 
 def issues(project, statuses="todo,in_progress,in_review"):
-    offset = 0
-    while True:
-        page = cli(
-            "issue",
-            "list",
-            "--status",
-            statuses,
-            "--project",
-            project,
-            "--limit",
-            "100",
-            "--offset",
-            str(offset),
-        )
-        if not page["issues"] and page["has_more"]:
-            raise RuntimeError("Empty page")
-        for item in page["issues"]:
-            if item["project_id"] != project:
-                raise ValueError("Project mismatch")
-            yield item
-        if not page["has_more"]:
-            return
-        offset += len(page["issues"])
+    for attempt in range(4):
+        offset = 0
+        total = None
+        seen = set()
+        rows = []
+        shifted = False
+        while True:
+            page = cli(
+                "issue",
+                "list",
+                "--status",
+                statuses,
+                "--project",
+                project,
+                "--limit",
+                "100",
+                "--offset",
+                str(offset),
+            )
+            batch = page.get("issues") or []
+            if not batch and page.get("has_more"):
+                raise RuntimeError("Empty page")
+            if total is None:
+                total = page.get("total")
+            elif page.get("total") is not None and page.get("total") != total:
+                if attempt < 3:
+                    shifted = True
+                    break
+                raise RuntimeError("Issue inventory changed during pagination")
+            for item in batch:
+                if item.get("project_id") != project:
+                    raise ValueError("Project mismatch")
+                iid = item.get("id")
+                if iid in seen:
+                    if attempt < 3:
+                        shifted = True
+                        break
+                    raise RuntimeError("Duplicate issue page")
+                seen.add(iid)
+                rows.append(item)
+            if shifted:
+                break
+            if not page.get("has_more"):
+                if total is not None and len(seen) != total:
+                    if attempt < 3:
+                        shifted = True
+                        break
+                    raise RuntimeError("Incomplete issue inventory")
+                yield from rows
+                return
+            offset += len(batch)
 
 
 def tags(item):
@@ -124,7 +164,7 @@ def tags(item):
 def labels():
     return {
         x["name"]: x["id"]
-        for x in cli("label", "list")
+        for x in (cli("label", "list") or [])
         if x.get("resource_type", "issue") == "issue"
     }
 
@@ -168,10 +208,14 @@ def issue_title(title, kind):
     """Format an MTW issue without stacking current or legacy type markers."""
     if kind not in ISSUE_KINDS:
         raise ValueError("Unknown MTW issue kind")
-    body = title.strip()
-    while body.startswith(("mtw:", "mtw-")):
-        body = body[4:].lstrip()
-    body = ISSUE_PREFIX.sub("", body)
+    body = " ".join(title.splitlines()).strip()
+    while True:
+        prev = body
+        while body.startswith(("mtw:", "mtw-")):
+            body = body[4:].lstrip()
+        body = ISSUE_PREFIX.sub("", body).lstrip()
+        if body == prev:
+            break
     if kind == "qa":
         body = re.sub("^" + QA_DATE_PREFIX, "", body)
     if not body:
@@ -180,19 +224,26 @@ def issue_title(title, kind):
 
 
 def enqueue(project, qa, title, description, *, scope):
-    from queue_drain import reserve_intake
-    catalog = labels()
+    from queue_drain import IntakeClosed, reserve_intake
     kind = "mtw:type:qa-session" if qa else "mtw:type:bug"
     if qa:
         queue = list(issues(project, "backlog,todo,in_progress,in_review,blocked"))
         if any(kind in tags(i) for i in queue) or sum("mtw:type:bug" in tags(i) for i in queue) >= 15:
             return
+    catalog = labels()
     required = [kind] if qa else ["mtw:attempt:0", kind]
     ids = [catalog[x] for x in required]
     title = issue_title(title, "qa" if qa else "bug")
-    with reserve_intake(cli, project, scope, require_control=False):
-        item = cli("issue", "create", "--project", project, "--title", title, "--description-stdin",
-                   "--status", "todo", "--pr-auto-complete", "off", stdin=description)
-        print(item["id"], flush=True)
-        for label in ids:  # Apply the dispatchable type last.
-            cli("issue", "label", "add", item["id"], label)
+    try:
+        with reserve_intake(cli, project, scope, require_control=False):
+            if qa:
+                queue = list(issues(project, "backlog,todo,in_progress,in_review,blocked"))
+                if any(kind in tags(i) for i in queue) or sum("mtw:type:bug" in tags(i) for i in queue) >= 15:
+                    return
+            item = cli("issue", "create", "--project", project, "--title", title, "--description-stdin",
+                       "--status", "todo", "--pr-auto-complete", "off", stdin=description)
+            print(item["id"], flush=True)
+            for label in ids:  # Apply the dispatchable type last.
+                cli("issue", "label", "add", item["id"], label)
+    except IntakeClosed:
+        return

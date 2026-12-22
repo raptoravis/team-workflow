@@ -68,16 +68,16 @@ def _validate_scoped_commands(scoped, path):
 def load_checks_spec(path_or_manifest):
     """Load full trusted checks spec (executor, commands, optional scoped_commands & diff_whitespace_check)."""
     raw = Path(path_or_manifest)
+    if raw.is_symlink():
+        raise ValueError(
+            f"Missing or redirected trusted checks configuration: {raw}. "
+            'Create host checks JSON, e.g. {"executor":"host","commands":[["python","-m","unittest"]]} '
+            "from the target repository's verified test/CI commands."
+        )
     if raw.name == "checks.json":
-        if raw.is_symlink():
-            raise ValueError(
-                f"Missing or redirected trusted checks configuration: {raw}. "
-                'Create host checks JSON, e.g. {"executor":"host","commands":[["python","-m","unittest"]]} '
-                "from the target repository's verified test/CI commands."
-            )
         path = raw.parent.resolve() / raw.name
     else:
-        path = raw.resolve().parent / "checks.json"
+        path = raw.parent.resolve() / "checks.json"
     if path.is_symlink() or path.resolve() != path or not path.is_file():
         raise ValueError(
             f"Missing or redirected trusted checks configuration: {path}. "
@@ -91,6 +91,8 @@ def load_checks_spec(path_or_manifest):
     scoped = _validate_scoped_commands(data.get("scoped_commands") if isinstance(data, dict) else None, path)
     diff_ws = bool(data.get("diff_whitespace_check", False)) if isinstance(data, dict) else False
     executor = data.get("executor", "docker" if image else "host") if isinstance(data, dict) else "docker"
+    if executor == "docker" and not image:
+        image = os.getenv("MTW_CHECK_IMAGE")
     if executor == "host":
         if image:
             raise ValueError("Host checks must not specify a Docker image")
@@ -225,16 +227,18 @@ def run_host_checks(snapshot, sha, commands, check_owner):
     """Materialize only the tested commit; never reset the user's working tree."""
     repo = snapshot.parent
     check_owner()
-    subprocess.run(["git", "checkout", "--detach", sha], cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "--detach", sha], cwd=repo, check=True, timeout=120, stdin=subprocess.DEVNULL)
     for command in commands:
         check_owner()
-        result = subprocess.run(command, cwd=repo, timeout=3600, check=False)
+        result = subprocess.run(command, cwd=repo, timeout=3600, check=False, stdin=subprocess.DEVNULL)
         if result.returncode:
             return False
     check_owner()
     for args, expected in ((["rev-parse", "HEAD"], sha), (["branch", "--show-current"], ""),
                            (["status", "--porcelain"], "")):
-        actual = subprocess.check_output(["git", *args], cwd=repo, encoding="utf-8").strip()
+        actual = subprocess.check_output(
+            ["git", *args], cwd=repo, encoding="utf-8", errors="replace", timeout=120, stdin=subprocess.DEVNULL
+        ).strip()
         if actual != expected:
             raise ValueError("Checks changed the tested revision or left uncommitted files")
     return True

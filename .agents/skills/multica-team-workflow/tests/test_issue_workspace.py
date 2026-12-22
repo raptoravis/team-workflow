@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import sys
 import unittest
@@ -6,8 +8,18 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cleanup
+import issue_workspace
 import setup_workflow as setup
-from issue_workspace import MARKER, issue_path, validate_record, workspace_names, workspace_policy
+from issue_workspace import (
+    MARKER,
+    MAX_BRANCH,
+    MAX_NAME,
+    issue_path,
+    needs_english_slug,
+    validate_record,
+    workspace_names,
+    workspace_policy,
+)
 import test_workflow
 
 ISSUE = "11111111-1111-4111-8111-111111111111"
@@ -91,39 +103,95 @@ class IssueWorkspace(unittest.TestCase):
 
     def test_readable_names_survive_title_edits_and_regressions(self):
         issue = dict(id=ISSUE, identifier="BMTX-79", title="mtw:[bug] 登录页 / Locale: ../Switch.lock?")
+        self.assertTrue(needs_english_slug(issue["title"]))
         names = workspace_names(issue)
-        name = "bmtx-79-登录页-locale-switch-lock"
+        name = "bmtx-79-locale-switch-lock"
         self.assertEqual(names, dict(directory=name, branch="mtw/" + name, remote="fix/" + name))
-        path = issue_path(self.policy, ISSUE, name=name, identifier="BMTX-79")
-        record = dict(self.record(), path=str(path), branch=names["branch"])
+        translated = workspace_names(issue, slug="BMTX-79 Login Page Locale Switch Lock")
+        translated_name = "bmtx-79-login-page-locale-switch-lock"
+        self.assertEqual(
+            translated,
+            dict(directory=translated_name, branch="mtw/" + translated_name, remote="fix/" + translated_name),
+        )
+        path = issue_path(self.policy, ISSUE, name=translated_name, identifier="BMTX-79")
+        record = dict(self.record(), path=str(path), branch=translated["branch"])
         path.parent.mkdir(parents=True, exist_ok=True)
-        setup.git(self.repo, "worktree", "add", "-b", names["branch"], str(path), record["base_sha"])
-        self.assertEqual(setup.git(path, "branch", "--show-current"), names["branch"])
-        setup.git(path, "check-ref-format", "--branch", names["remote"])
+        setup.git(self.repo, "worktree", "add", "-b", translated["branch"], str(path), record["base_sha"])
+        self.assertEqual(setup.git(path, "branch", "--show-current"), translated["branch"])
+        setup.git(path, "check-ref-format", "--branch", translated["remote"])
         self.assertEqual(validate_record(record, self.policy, ISSUE, "machine", identifier="BMTX-79"), path)
         issue["title"] = "Changed"
-        self.assertEqual(workspace_names(issue, record), names)
+        self.assertEqual(workspace_names(issue, record), translated)
         regression = workspace_names(issue, record, after_pr="12")
-        self.assertEqual(regression, dict(directory=name, branch="mtw/" + name + "-after-12",
-                                          remote="fix/" + name + "-after-12"))
+        self.assertEqual(regression, dict(directory=translated_name, branch="mtw/" + translated_name + "-after-12",
+                                          remote="fix/" + translated_name + "-after-12"))
         record["branch"] = regression["branch"]
         self.assertEqual(workspace_names(issue, record, after_pr="12"), regression)
         self.assertEqual(workspace_names(issue, self.record())["remote"], "fix/issue-" + ISSUE)
+        # Existing legacy Chinese workspace records remain valid for in-flight delivery and cleanup.
+        legacy_path = issue_path(self.policy, ISSUE, name="bmtx-79-登录页-cors", identifier="BMTX-79", allow_legacy_cjk=True)
+        legacy_record = dict(self.record(), path=str(legacy_path), branch="mtw/bmtx-79-登录页-cors")
+        self.assertEqual(workspace_names(issue, legacy_record)["remote"], "fix/bmtx-79-登录页-cors")
+        self.assertEqual(validate_record(legacy_record, self.policy, ISSUE, "machine", identifier="BMTX-79"), legacy_path)
+        with self.assertRaises(ValueError):
+            issue_path(self.policy, ISSUE, name="bmtx-79-登录页-cors", identifier="BMTX-79")
+        with self.assertRaises(ValueError):
+            workspace_names(issue, record, slug="override-not-allowed")
         for bad in (dict(record, issue=OTHER), dict(record, path=str(path.parent / "bmtx-790-other")),
-                    dict(record, branch="mtw/" + name + "/other"), dict(record, branch="mtw/other")):
+                    dict(record, branch="mtw/" + translated_name + "/other"), dict(record, branch="mtw/other")):
             with self.assertRaises(ValueError):
                 workspace_names(issue, bad)
 
     def test_name_bounds_and_identifier_fallback(self):
         issue = dict(id=ISSUE, identifier="BMTX-79", title=".../💡")
+        self.assertFalse(needs_english_slug(issue["title"]))
+        self.assertFalse(needs_english_slug("mtw:[bug] Fix login — CORS"))
         self.assertEqual(workspace_names(issue)["directory"], "bmtx-79")
         issue["title"] = "Fix after 12"
         self.assertNotEqual(workspace_names(issue)["branch"], "mtw/bmtx-79-fix-after-12")
         with self.assertRaises(ValueError):
             workspace_names(issue, after_pr="../other")
         issue["title"] = "文" * 200
-        self.assertEqual(len(workspace_names(issue)["directory"]), 44)
+        self.assertTrue(needs_english_slug(issue["title"]))
+        self.assertEqual(workspace_names(issue)["directory"], "bmtx-79")
         self.assertNotEqual(workspace_names(issue), workspace_names(dict(issue, identifier="BMTX-80")))
+        # Single long ASCII token is truncated to MAX_NAME (76) so branch/remote <= 80.
+        issue["title"] = "a" * 200
+        bounded = workspace_names(issue)
+        self.assertEqual(len(bounded["directory"]), MAX_NAME)
+        self.assertEqual(len(bounded["branch"]), MAX_BRANCH)
+        self.assertEqual(len(bounded["remote"]), MAX_BRANCH)
+        # Multi-word English slug trims cleanly at hyphen boundaries within the 80-char branch limit.
+        long_slug = "v3 npc free input quote or preauth failure reopen dialogue stale line retained after close"
+        word_bounded = workspace_names(dict(id=ISSUE, identifier="BMTX-111"), slug=long_slug)
+        self.assertTrue(word_bounded["directory"].isascii())
+        self.assertLessEqual(len(word_bounded["directory"]), MAX_NAME)
+        self.assertLessEqual(len(word_bounded["branch"]), MAX_BRANCH)
+        self.assertLessEqual(len(word_bounded["remote"]), MAX_BRANCH)
+        self.assertTrue(word_bounded["directory"].endswith("-stale"))
+        reg_bounded = workspace_names(dict(id=ISSUE, identifier="BMTX-111"), slug=long_slug, after_pr="123")
+        self.assertLessEqual(len(reg_bounded["branch"]), MAX_BRANCH)
+        self.assertLessEqual(len(reg_bounded["remote"]), MAX_BRANCH)
+        self.assertTrue(reg_bounded["branch"].endswith("-after-123"))
+        for bad_slug in ("登录页优化", "fix-登录", "!!!", "bmtx-79"):
+            with self.assertRaises(ValueError):
+                workspace_names(dict(id=ISSUE, identifier="BMTX-79"), slug=bad_slug)
+        # CLI outputs canonical JSON and rejects Chinese slugs.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            issue_workspace.main(["--issue", ISSUE, "--identifier", "BMTX-109",
+                                  "--slug", "optimize-export-pipeline-catalog-size"])
+        self.assertEqual(
+            json.loads(out.getvalue()),
+            dict(
+                directory="bmtx-109-optimize-export-pipeline-catalog-size",
+                branch="mtw/bmtx-109-optimize-export-pipeline-catalog-size",
+                remote="fix/bmtx-109-optimize-export-pipeline-catalog-size",
+            ),
+        )
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            issue_workspace.main(["--issue", ISSUE, "--identifier", "BMTX-109", "--slug", "优化导出体积"])
+        self.assertEqual(exc.exception.code, 1)
         issue.update(identifier="../outside", title="Fix Login")
         self.assertEqual(workspace_names(issue)["directory"], "task-111111111111-fix-login")
         self.assertNotEqual(workspace_names(issue), workspace_names(dict(issue, id=OTHER)))

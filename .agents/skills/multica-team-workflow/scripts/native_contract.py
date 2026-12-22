@@ -31,6 +31,8 @@ PROVIDER_RESULTS = {
     "resource_exhausted": "quota",
     "quota_exceeded": "quota",
     "quota_exhausted": "quota",
+    "insufficient_quota": "quota",
+    "insufficient_balance": "quota",
 }
 DELIVERY_MARKER = "MTW_NATIVE_PRECOMMIT 2"
 CI_MARKER = "MTW_NATIVE_CI_POLICY 1"
@@ -84,6 +86,7 @@ BOT_PAUSE_MARKER = "MTW_NATIVE_BOT_PAUSE 1"
 BOT_PAUSE_PREFIX = "mtw_dispatch_pause."
 WORK_WINDOW_KEY = "mtw_native_work_window"
 WORK_SCHEDULE_KEY = "mtw_native_work_schedule"
+TEST_BASELINE_BLOCKED_KEY = "mtw_native_test_baseline_blocked"
 WORK_WINDOW_MARKER = "MTW_NATIVE_WORK_WINDOW 1"
 DRAIN_MARKER = "MTW_NATIVE_DRAIN 4"
 WORK_WINDOW_HOLD_VALUE = "scheduled_pause"
@@ -490,11 +493,15 @@ def ci_decision(settings, rows, *, current, protected=False):
             or not isinstance(row.get("state"), str) for row in rows):
         return "human"
     names = [row["name"] for row in rows]
-    if any(names.count(name) != 1 for name in expected):
+    if any(names.count(name) > 1 for name in expected):
         return "human"
     states = {row.get("state") for row in rows}
     if "FAILURE" in states:
         return "reject"
+    if any(names.count(name) != 1 for name in expected):
+        if states & {"PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}:
+            return "awaiting_ci"
+        return "human"
     # A replacement run can supersede a cancelled build. Keep polling the
     # exact head without spending a code attempt or authorizing a rerun.
     if states & {"CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}:
@@ -728,11 +735,19 @@ def parse_pause_at(spec, *, now=None, timezone_name=WORK_WINDOW_DEFAULT_TIMEZONE
         if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
             raise ValueError(f"Invalid time of day: {spec!r}")
         local_now = now_utc.astimezone(tz)
-        candidate = local_now.replace(hour=hour, minute=minute, second=second, microsecond=0)
-        if candidate.astimezone(timezone.utc) <= now_utc:
-            candidate = candidate + timedelta(days=1)
+        cand0 = local_now.replace(hour=hour, minute=minute, second=second, microsecond=0, fold=0)
+        cand1 = local_now.replace(hour=hour, minute=minute, second=second, microsecond=0, fold=1)
+        if cand0.astimezone(timezone.utc) > now_utc:
+            candidate = cand0
+        elif cand1.astimezone(timezone.utc) > now_utc and cand1.astimezone(timezone.utc) != cand0.astimezone(timezone.utc):
+            candidate = cand1
+        else:
+            candidate = (cand0 + timedelta(days=1)).replace(fold=0)
             rolled = True
         pause_utc = candidate.astimezone(timezone.utc)
+        roundtrip = pause_utc.astimezone(tz)
+        if (roundtrip.hour, roundtrip.minute, roundtrip.second) != (hour, minute, second):
+            raise ValueError(f"Nonexistent wall-clock time during DST transition: {spec!r}")
     else:
         normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
         try:
@@ -743,7 +758,14 @@ def parse_pause_at(spec, *, now=None, timezone_name=WORK_WINDOW_DEFAULT_TIMEZONE
             ) from exc
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=tz)
-        pause_utc = parsed.astimezone(timezone.utc).replace(microsecond=0)
+            pause_utc = parsed.astimezone(timezone.utc).replace(microsecond=0)
+            roundtrip = pause_utc.astimezone(tz)
+            if (roundtrip.year, roundtrip.month, roundtrip.day, roundtrip.hour, roundtrip.minute, roundtrip.second) != (
+                parsed.year, parsed.month, parsed.day, parsed.hour, parsed.minute, parsed.second
+            ):
+                raise ValueError(f"Nonexistent wall-clock time during DST transition: {spec!r}")
+        else:
+            pause_utc = parsed.astimezone(timezone.utc).replace(microsecond=0)
         if pause_utc <= now_utc:
             raise ValueError(f"Pause time must be in the future: {spec!r}")
     delta = int((pause_utc - now_utc).total_seconds())
@@ -830,6 +852,10 @@ def work_window_summary(raw, now=None):
             out["intake_until"] = data["intake_until"]
     if data.get("origin"):
         out["origin"] = data["origin"]
+    if data.get("window_mode"):
+        out["window_mode"] = data["window_mode"]
+    if data.get("started_at"):
+        out["started_at"] = data["started_at"]
     if data.get("schedule_date"):
         out["schedule_date"] = data["schedule_date"]
     if data.get("duration_seconds") is not None:
@@ -863,13 +889,15 @@ _DAY_ALIASES = {
 }
 
 
-def _parse_hhmm(spec, *, label="time"):
+def _parse_hhmm(spec, *, label="time", allow_24=False):
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError(f"Invalid {label}: {spec!r}; use HH:MM")
     m = _HHMM_RE.fullmatch(spec.strip())
     if not m:
         raise ValueError(f"Invalid {label}: {spec!r}; use HH:MM")
     hour, minute = int(m.group("hour")), int(m.group("minute"))
+    if allow_24 and hour == 24 and minute == 0:
+        return 24, 0, "24:00"
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError(f"Invalid {label}: {spec!r}; hour must be 00-23 and minute 00-59")
     return hour, minute, f"{hour:02d}:{minute:02d}"
@@ -922,7 +950,7 @@ def parse_work_window_range(spec):
     if len(parts) != 2:
         raise ValueError(f"Invalid work window range {spec!r}; use 'HH:MM-HH:MM' such as '09:00-19:00'")
     sh, sm, start_norm = _parse_hhmm(parts[0], label="start time")
-    eh, em, end_norm = _parse_hhmm(parts[1], label="end time")
+    eh, em, end_norm = _parse_hhmm(parts[1], label="end time", allow_24=True)
     if (sh, sm) >= (eh, em):
         raise ValueError(f"Work window start must be earlier than end: {spec!r}")
     return start_norm, end_norm
@@ -1011,7 +1039,7 @@ def parse_work_schedule(raw):
     if not enabled:
         return dict(version=1, enabled=False, timezone=tz_name)
     sh, sm, start_norm = _parse_hhmm(data.get("start"), label="work schedule start")
-    eh, em, end_norm = _parse_hhmm(data.get("end"), label="work schedule end")
+    eh, em, end_norm = _parse_hhmm(data.get("end"), label="work schedule end", allow_24=True)
     if (sh, sm) >= (eh, em):
         raise ValueError("Work schedule start must be earlier than end")
     days = parse_work_days(data.get("days"))
@@ -1042,11 +1070,14 @@ def work_schedule_state(schedule, now=None):
     tz = ZoneInfo(parsed["timezone"])
     local_now = now_utc.astimezone(tz)
     sh, sm, _ = _parse_hhmm(parsed["start"], label="work schedule start")
-    eh, em, _ = _parse_hhmm(parsed["end"], label="work schedule end")
+    eh, em, _ = _parse_hhmm(parsed["end"], label="work schedule end", allow_24=True)
     allowed = {WEEKDAY_NAMES.index(d) for d in parsed["days"]}
     today = local_now.date()
 
     def local_dt(day, hour, minute):
+        if hour == 24:
+            day = day + timedelta(days=1)
+            hour = 0
         return datetime(day.year, day.month, day.day, hour, minute, 0, tzinfo=tz)
 
     today_start = local_dt(today, sh, sm)

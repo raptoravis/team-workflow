@@ -1,6 +1,7 @@
 """Verify required local host tools (ego-browser and cua-driver) before setup."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -379,19 +380,28 @@ def check_local_tools(
     test_engine=None,
 ):
     platform_name = platform_name or sys.platform
-    ego = check_ego_browser(runner=runner, platform_name=platform_name, home=home, env=env, which=which)
-    cua = check_cua_driver(runner=runner, platform_name=platform_name, home=home, env=env, which=which)
-    tools = [ego, cua]
+    jobs = [
+        lambda: check_ego_browser(runner=runner, platform_name=platform_name, home=home, env=env, which=which),
+        lambda: check_cua_driver(runner=runner, platform_name=platform_name, home=home, env=env, which=which),
+    ]
     if include_playwright:
-        pw = check_playwright_agents(
-            repo_dir=repo_dir,
-            playwright_root=playwright_root,
-            test_engine=test_engine,
-            runner=runner,
-            platform_name=platform_name,
-            which=which,
+        jobs.append(
+            lambda: check_playwright_agents(
+                repo_dir=repo_dir,
+                playwright_root=playwright_root,
+                test_engine=test_engine,
+                runner=runner,
+                platform_name=platform_name,
+                which=which,
+            )
         )
-        tools.append(pw)
+    if runner is not None:
+        # Custom test runners often record ordered calls on a non-threadsafe list.
+        tools = [job() for job in jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [pool.submit(job) for job in jobs]
+            tools = [fut.result() for fut in futures]
     return {"ok": all(item["ok"] for item in tools), "tools": tools}
 
 

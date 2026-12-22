@@ -1054,7 +1054,7 @@ class Installation(unittest.TestCase):
     def test_demoted_after_preview_stops_before_any_apply(self):
         args = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p",
                 "--mode", "admin", "--roles", "dev=codex", "--postfix=-new", "--apply"]
-        def preview(*args):
+        def preview(*args, **_):
             self.workspace_role = "member"
             return {r: [] for r in w.ROLES}
         with patch.object(w, "preview_team", side_effect=preview), patch.object(w, "pause_native") as pause:
@@ -1105,7 +1105,7 @@ class Installation(unittest.TestCase):
     def test_dispatcher_appearing_after_preview_is_checked_before_writes(self):
         common = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p",
                   "--mode", "admin", "--roles", "dev=codex", "--postfix=-new", "--apply"]
-        def preview(*args):
+        def preview(*args, **_):
             self.assertEqual(self.writes, [])
             self.autopilots = [dict(id="original", title="Native dispatch p", project_id="p")]
             return {r: [] for r in w.ROLES}

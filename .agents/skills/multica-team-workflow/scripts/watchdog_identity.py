@@ -20,10 +20,12 @@ def task_id(binding, env, cli):
     if not env.get("MULTICA_TASK_ENV_FILE"):
         raise ValueError("Missing watchdog session")
     # Only the CLI consumes the task environment. Never open or log the file.
-    tasks = cli("agent", "tasks", binding["agent"], "--limit", "20")
-    running = [r for r in tasks if r.get("status") == "running" and r.get("agent_id") == binding["agent"]]
+    tasks = cli("agent", "tasks", binding["agent"], "--limit", "100")
+    if isinstance(tasks, dict):
+        tasks = tasks.get("tasks") or tasks.get("items") or []
+    running = [r for r in (tasks or []) if isinstance(r, dict) and r.get("status") == "running" and r.get("agent_id") == binding["agent"]]
     if (len(running) != 1 or not running[0].get("work_dir")
-            or Path(running[0]["work_dir"]) != Path.cwd() or not running[0].get("id")):
+            or Path(running[0]["work_dir"]).resolve() != Path.cwd().resolve() or not running[0].get("id")):
         raise ValueError("Ambiguous watchdog work directory")
     return running[0]["id"]
 
@@ -56,7 +58,9 @@ def verify(binding, env, cli):
             or triggers[0].get("kind") != "schedule" or triggers[0].get("enabled") is not True):
         raise ValueError("Wrong watchdog schedule")
     tasks = cli("agent", "tasks", binding["agent"], "--limit", "100")
-    found = [row for row in tasks if row.get("id") == task]
+    if isinstance(tasks, dict):
+        tasks = tasks.get("tasks") or tasks.get("items") or []
+    found = [row for row in (tasks or []) if isinstance(row, dict) and row.get("id") == task]
     if len(found) != 1:
         raise ValueError("Watchdog task unavailable")
     current = found[0]
@@ -127,7 +131,7 @@ def recovery_api(binding, run, cli, plans, receipt, wanted=()):
                 continue
             for status in ("active", "paused"):
                 allowed.add(("autopilot", "update", rid, "--status", status))
-            if "cron" in plan["spec"]:
+            if plan["spec"].get("cron"):
                 trigger, = plan["data"]["triggers"]
                 allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
                              plan["spec"]["cron"], "--timezone", "Asia/Shanghai"))
@@ -136,7 +140,11 @@ def recovery_api(binding, run, cli, plans, receipt, wanted=()):
         if (args == ("autopilot", "list") or args == ("issue", "get", control)
                 or (len(args) == 3 and args[:2] == ("autopilot", "get") and args[2] in binding["rules"].values())):
             return cli(*args)
-        if args not in allowed or verify(binding, os.environ, cli) != run:
+        is_drain_report_delete = (
+            len(args) == 6 and args[:5] == ("issue", "metadata", "delete", control, "--key")
+            and isinstance(args[5], str) and args[5].startswith("mtw_drain_report.")
+        )
+        if (args not in allowed and not is_drain_report_delete) or verify(binding, os.environ, cli) != run:
             raise ValueError("Unauthorized watchdog write")
         meta = cli("issue", "get", control)["metadata"]
         if (meta.get("mtw_native_scope") != binding["scope"] or meta.get("mtw_native_protection") != receipt
@@ -197,7 +205,11 @@ def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, n
         if (args == ("autopilot", "list") or args == ("issue", "get", control)
                 or (len(args) == 3 and args[:2] == ("autopilot", "get") and args[2] in binding["rules"].values())):
             return cli(*args)
-        if args not in allowed or verify(binding, os.environ, cli) != run:
+        is_drain_report_delete = (
+            len(args) == 6 and args[:5] == ("issue", "metadata", "delete", control, "--key")
+            and isinstance(args[5], str) and args[5].startswith("mtw_drain_report.")
+        )
+        if (args not in allowed and not is_drain_report_delete) or verify(binding, os.environ, cli) != run:
             raise ValueError("Unauthorized watchdog write")
         meta = cli("issue", "get", control).get("metadata") or {}
         if (meta.get("mtw_native_scope") != binding["scope"]

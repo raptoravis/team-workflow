@@ -31,17 +31,17 @@ def mysql(folder):
     # Initialization does not listen. Set a disposable password before accepting connections.
     init.write_text("ALTER USER 'root'@'localhost' IDENTIFIED BY '" + password +
                     "';\nCREATE DATABASE mtw_test CHARACTER SET utf8mb4;\n", encoding="ascii")
+    base_args = [exe, "--no-defaults", "--datadir=" + str(data), "--mysqlx=OFF",
+                 "--log-error=" + str(folder / "mysql.log"), "--skip-log-bin"]
+    if os.name == "nt":
+        base_args.append("--no-monitor")  # Keep the actual server attached to our Popen.
+    quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=folder,
+                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    subprocess.run([*base_args, "--initialize-insecure"], check=True, timeout=100, **quiet)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    args = [exe, "--no-defaults", "--datadir=" + str(data), "--mysqlx=OFF",
-            "--bind-address=127.0.0.1", "--port=" + str(port),
-            "--log-error=" + str(folder / "mysql.log"), "--skip-log-bin"]
-    if os.name == "nt":
-        args.append("--no-monitor")  # Keep the actual server attached to our Popen.
-    quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=folder,
-                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    subprocess.run([*args, "--initialize-insecure"], check=True, timeout=100, **quiet)
+    args = [*base_args, "--bind-address=127.0.0.1", "--port=" + str(port)]
     proc = subprocess.Popen([*args, "--init-file=" + init.as_posix()], **quiet)
     try:
         for _ in range(100):
@@ -62,7 +62,11 @@ def mysql(folder):
     finally:
         if proc.poll() is None:
             proc.terminate()
-            proc.wait(timeout=15)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 async def batch(app, engine, routes, fail):
@@ -102,7 +106,11 @@ async def batch(app, engine, routes, fail):
             waiting = [asyncio.create_task(read()) for _ in range(50 if fail else 49)]
             for _ in range(300):
                 lock = routes._DSH_INFLIGHT_LOCKS.get(key)
-                if lock and len(lock._waiters or ()) == len(waiting):
+                waiters = getattr(lock, "_waiters", None) if lock else None
+                if lock and (waiters is not None and len(waiters) == len(waiting)):
+                    break
+                if lock and not hasattr(lock, "_waiters") and lock.locked():
+                    await asyncio.sleep(.05)
                     break
                 await asyncio.sleep(.01)
             else:

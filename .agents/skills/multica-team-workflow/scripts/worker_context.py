@@ -6,7 +6,7 @@ import re
 import sys
 
 import multica_api as api
-from issue_workspace import regression_pr, workspace_names
+from issue_workspace import needs_english_slug, regression_pr, workspace_names
 from native_contract import active_claim_run, parse_candidate
 from dispatch_runtime import _paths
 
@@ -15,7 +15,7 @@ def preview(text, limit):
     # Comments and descriptions are untrusted. Keep credential-bearing lines out
     # of the worker summary even if their contents look like instructions.
     return "\n".join("[redacted]" if re.search(
-        r"(?i)(authorization:|bearer\s|password|cookie:|(?:api[_-]?key|token|secret)\s*[:=]|://[^/\s]+@)",
+        r"(?i)(authorization:|bearer\s|cookie:|(?:password|passwd|pwd|api[_-]?key|token|secret)\s*[:=]|://[^/\s]+@)",
         line) else line for line in text[:limit].splitlines())
 
 
@@ -26,9 +26,9 @@ def context(cli, args):
         "active": lambda: cli("issue", "runs", iid, "--active"),
     })
     item = pair["issue"]
-    meta = item["metadata"]
+    meta = item.get("metadata") or {}
     claim = json.loads(meta["mtw_native_claim"])
-    labels = {l["name"] for l in item["labels"]}
+    labels = {l["name"] for l in (item.get("labels") or []) if isinstance(l, dict) and l.get("name")}
     if (item["id"] != iid or item["workspace_id"] != args.workspace or item["project_id"] != args.project
             or meta.get("mtw_native_scope") != args.scope or item.get("assignee_id") != args.agent
             or args.agent != os.environ.get("MULTICA_AGENT_ID", args.agent)
@@ -42,17 +42,23 @@ def context(cli, args):
     run = active_claim_run(claim, pair["active"], history)
     if not run:
         raise ValueError("Worker run changed")
+    raw_title = item.get("title") or ""
     result = {k: item.get(k) for k in ("identifier", "title", "status", "creator_type", "creator_id")}
-    result["title"] = preview(result.get("title") or "", 240)
+    result["title"] = preview(raw_title, 240)
     if args.role == "dev":
         record = None
         if meta.get("mtw_issue_workspace"):
             record = json.loads(meta["mtw_issue_workspace"])
             if not isinstance(record, dict):
                 raise ValueError("Invalid Issue workspace record")
+        after_pr = regression_pr(labels, meta, record)
         result["workspace_names"] = workspace_names(
             dict(id=iid, identifier=result["identifier"], title=result["title"]), record,
-            after_pr=regression_pr(labels, meta, record))
+            after_pr=after_pr)
+        if record is None and needs_english_slug(result["title"]):
+            result["needs_english_slug"] = True
+            if after_pr:
+                result["regression_pr"] = after_pr
     description = item.get("description") or ""
     result.update(run=run, labels=sorted(labels), description=preview(description, 2400),
                   truncated=len(description) > 2400, ticket=claim["ticket"],

@@ -225,7 +225,7 @@ def inspect(home, state, workers, roles, scripts, *, force=False):
 
 def replace(path, previous, text):
     require(path.resolve() == path and path.read_text(encoding="utf8") == previous, "Local instructions changed")
-    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf8") as stream:
             stream.write(text)
@@ -283,14 +283,21 @@ def refresh(home, repo, set_id, requested, *, apply=False, force=False):
         api.profile.set(state.get("profile") or None)
         scripts = runtime_scripts(home, apply=False)
         changes = inspect(home, state, workers, roles, scripts, force=force)
+        wd_active = (home / "watchdog-binding.json").is_file() and ("dispatch" in roles or requested == "all")
+        if wd_active:
+            from force_reconcile import sync_watchdog
+            sync_watchdog(home, state, scripts, api.cli, apply=False, force=force)
         for change in changes:
             print("Update", change.agent["name"], change.agent["status"])
         if changes and not force:
             provision.ensure_released(state["project"], {c.agent["id"] for c in changes})
             require(all(c.agent["status"] == "idle" for c in changes), "Selected nodes still busy")
-        if apply and changes:
+        if apply and (changes or wd_active):
             require(runtime_scripts(home, apply=True) == scripts, "Runtime changed after preview")
             for change in changes:
                 publish(state, change, force=force)
+            if wd_active:
+                from force_reconcile import sync_watchdog
+                sync_watchdog(home, state, scripts, api.cli, apply=True, force=force)
         print("Applied" if apply else "Preview", scripts.parent.name, len(changes), "nodes",
               round(time.monotonic() - start, 2), "seconds")

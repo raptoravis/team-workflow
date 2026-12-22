@@ -1,6 +1,9 @@
 """Shared names and identity checks for per-Issue worktrees."""
 
+import argparse
+import json
 import re
+import sys
 import uuid
 from pathlib import Path, PureWindowsPath
 
@@ -8,7 +11,14 @@ from multica_api import ISSUE_PREFIX
 from native_contract import scope_digest
 
 MARKER = "MTW_NATIVE_ISSUE_WORKTREE 1"
-MAX_NAME = 44
+MAX_BRANCH = 80
+PREFIX_LEN = 4  # len("mtw/") == len("fix/") == 4
+MAX_NAME = MAX_BRANCH - PREFIX_LEN
+LEGACY_MAX_NAME = 44
+
+
+def _is_link(path):
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
 def resolve_worktree_root(repo, worktree_root=None):
@@ -19,7 +29,7 @@ def resolve_worktree_root(repo, worktree_root=None):
     if not raw.is_absolute():
         raise ValueError("worktree_root must be an absolute path")
     root = raw.resolve()
-    if root != raw or (root.exists() and root.is_symlink()):
+    if root != raw or (root.exists() and _is_link(root)):
         raise ValueError("Redirected worktree_root")
     if root == repo or repo in root.parents:
         raise ValueError("worktree_root cannot be inside the target repository")
@@ -54,12 +64,58 @@ def _key(item):
     return "task-" + item["id"].replace("-", "")[-12:]
 
 
-def _valid_name(item, name):
+def _clean_title(title):
+    text = re.sub(r"^mtw[:-]\s*", "", (title or "").strip(), flags=re.I)
+    return ISSUE_PREFIX.sub("", text)
+
+
+def needs_english_slug(title):
+    return any(ch.isalnum() and not ch.isascii() for ch in _clean_title(title))
+
+
+def _slugify_ascii(text):
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+
+
+def _build_name(key, raw_slug, *, max_len=MAX_NAME, strict_ascii=False):
+    if strict_ascii:
+        if not isinstance(raw_slug, str) or any(ch.isalnum() and not ch.isascii() for ch in raw_slug):
+            raise ValueError("English ASCII slug required")
+    slug = _slugify_ascii(_clean_title(raw_slug))
+    if slug == key:
+        slug = ""
+    elif slug.startswith(key + "-"):
+        slug = slug[len(key) + 1:].lstrip("-")
+    if strict_ascii and not slug:
+        raise ValueError("English slug cannot be empty")
+    if not slug:
+        name = key
+    else:
+        candidate = key + "-" + slug
+        if len(candidate) <= max_len:
+            name = candidate
+        else:
+            cut = candidate[:max_len + 1]
+            prefix_end = len(key) + 1
+            if "-" in cut[prefix_end:]:
+                name = cut.rsplit("-", 1)[0]
+            else:
+                name = candidate[:max_len].rstrip("-")
+    # Reserve the exact -after-N suffix for post-merge regression branches.
+    return re.sub(r"-after-([0-9]+)$", r"-after\1", name)
+
+
+def _valid_name(item, name, *, allow_legacy_cjk=False):
     if name == item["id"]:
         return True  # Existing UUID directory.
     key = _key(item)
-    return (len(name) <= MAX_NAME and not re.search(r"-after-[0-9]+$", name)
-            and re.fullmatch(re.escape(key) + r"(?:-[a-z0-9\u3400-\u9fff]+)*", name) is not None)
+    if re.search(r"-after-[0-9]+$", name):
+        return False
+    if len(name) <= MAX_NAME and re.fullmatch(re.escape(key) + r"(?:-[a-z0-9]+)*", name) is not None:
+        return True
+    if allow_legacy_cjk and len(name) <= LEGACY_MAX_NAME:
+        return re.fullmatch(re.escape(key) + r"(?:-[a-z0-9\u3400-\u9fff]+)*", name) is not None
+    return False
 
 
 def regression_pr(labels, meta, record=None):
@@ -77,24 +133,29 @@ def regression_pr(labels, meta, record=None):
     return str((meta or {}).get("mtw_pr") or "")
 
 
-def workspace_names(item, record=None, *, after_pr=None):
+def workspace_names(item, record=None, *, after_pr=None, slug=None):
     """Freeze the first title in the registered path, even if the Issue is retitled."""
     if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", item["id"]):
         raise ValueError("Invalid Issue ID")
+    if after_pr is not None and not re.fullmatch(r"[1-9][0-9]*", str(after_pr)):
+        raise ValueError("Invalid regression PR")
     if record is None:
-        title = re.sub(r"^mtw[:-]\s*", "", (item.get("title") or "").strip())
-        title = ISSUE_PREFIX.sub("", title).lower()
-        slug = re.sub(r"[^a-z0-9\u3400-\u9fff]+", "-", title).strip("-")
-        name = (_key(item) + "-" + slug)[:MAX_NAME].rstrip("-")
-        # Reserve the exact -after-N suffix for post-merge regression branches.
-        name = re.sub(r"-after-([0-9]+)$", r"-after\1", name)
+        key = _key(item)
+        suffix_len = len(f"-after-{after_pr}") if after_pr is not None else 0
+        limit = max(len(key), MAX_NAME - suffix_len)
+        if slug is not None:
+            name = _build_name(key, slug, max_len=limit, strict_ascii=True)
+        else:
+            name = _build_name(key, item.get("title") or "", max_len=limit, strict_ascii=False)
     else:
+        if slug is not None:
+            raise ValueError("Cannot override slug for an existing Issue workspace")
         # Dispatch may run on a different OS from the registered Dev.
         if (not isinstance(record, dict) or record.get("issue") != item["id"]
                 or not isinstance(record.get("path"), str)):
             raise ValueError("Invalid Issue workspace record")
         name = PureWindowsPath(record["path"]).name
-    if not _valid_name(item, name):
+    if not _valid_name(item, name, allow_legacy_cjk=record is not None):
         raise ValueError("Invalid Issue workspace name")
     stem = "issue-" + name if name == item["id"] else name
     if record is not None:
@@ -105,13 +166,11 @@ def workspace_names(item, record=None, *, after_pr=None):
         if after_pr is None:
             stem = branch.removeprefix("mtw/")
     if after_pr is not None:
-        if not re.fullmatch(r"[1-9][0-9]*", str(after_pr)):
-            raise ValueError("Invalid regression PR")
         stem += f"-after-{after_pr}"
     return dict(directory=name, branch="mtw/" + stem, remote="fix/" + stem)
 
 
-def issue_path(policy, issue_id, *, name=None, identifier=None):
+def issue_path(policy, issue_id, *, name=None, identifier=None, allow_legacy_cjk=False):
     if not isinstance(issue_id, str) or str(uuid.UUID(issue_id)) != issue_id:
         raise ValueError("Use the canonical full Issue UUID")
     root = Path(policy["root"])
@@ -119,10 +178,10 @@ def issue_path(policy, issue_id, *, name=None, identifier=None):
         raise ValueError("Redirected or relative Issue worktree root")
     if name is None:
         name = issue_id
-    if not _valid_name(dict(id=issue_id, identifier=identifier), name):
+    if not _valid_name(dict(id=issue_id, identifier=identifier), name, allow_legacy_cjk=allow_legacy_cjk):
         raise ValueError("Invalid Issue worktree name")
     path = root / name
-    if path.resolve() != path or path.is_symlink():
+    if path.resolve() != path or _is_link(path):
         raise ValueError("Redirected Issue worktree")
     return path
 
@@ -131,7 +190,7 @@ def validate_record(record, policy, issue_id, daemon_id, *, identifier=None):
     if not isinstance(record, dict):
         raise ValueError("Missing Issue workspace record")
     names = workspace_names(dict(id=issue_id, identifier=identifier), record)
-    path = issue_path(policy, issue_id, name=names["directory"], identifier=identifier)
+    path = issue_path(policy, issue_id, name=names["directory"], identifier=identifier, allow_legacy_cjk=True)
     if (record.get("version") != 1
             or record.get("scope") != policy["scope"] or record.get("issue") != issue_id
             or record.get("path") != str(path) or record.get("common_dir") != policy["common_dir"]
@@ -142,3 +201,26 @@ def validate_record(record, policy, issue_id, daemon_id, *, identifier=None):
             or set(record["base_sha"]) == {"0"}):
         raise ValueError("Issue worktree identity does not match this Issue, repository and machine")
     return path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Compute canonical English per-Issue worktree and branch names.")
+    parser.add_argument("--issue", required=True, help="Canonical Issue UUID")
+    parser.add_argument("--identifier", default="", help="Issue identifier, e.g. BMTX-109")
+    parser.add_argument("--slug", required=True, help="Concise English kebab-case slug translated from the issue title")
+    parser.add_argument("--after-pr", default=None, help="Merged PR number for post-merge regression")
+    args = parser.parse_args(argv)
+    try:
+        names = workspace_names(
+            dict(id=args.issue, identifier=args.identifier or None),
+            after_pr=args.after_pr,
+            slug=args.slug,
+        )
+    except ValueError as error:
+        print(f"Invalid workspace name: {error}", file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps(names, ensure_ascii=True, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

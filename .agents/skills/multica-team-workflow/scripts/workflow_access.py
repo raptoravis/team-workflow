@@ -10,10 +10,11 @@ import secrets
 import sys
 import tempfile
 import time
+import unicodedata
 import warnings
 
 from multica_api import check_scope, cli, load
-from native_autopilots import TITLES, known_titles
+from native_autopilots import PROJECT_REPORTS, TITLES, known_titles
 from native_contract import (CONTROL_HOLDS, LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, matches_control,
                              scope_digest, work_schedule_summary, work_window_summary)
 from workflow_admin import project_issues, require_admin
@@ -44,6 +45,7 @@ def read_password(prompt):
             value = getpass.getpass(prompt)
         except (getpass.GetPassWarning, EOFError):
             raise ValueError("终端不能安全隐藏输入，已停止") from None
+    value = unicodedata.normalize("NFC", value)
     require(20 <= len(value) <= 512 and value.strip() == value, "请使用 20 至 512 字符的独立长密码，首尾不能有空格")
     return value.encode("utf-8")
 
@@ -86,7 +88,8 @@ def verified_manager(scope, root, slot):
 
 
 def read_thread(api, control, comment_id):
-    rows = api("issue", "comment", "list", control, "--thread", comment_id, "--full")
+    listing = api("issue", "comment", "list", control, "--thread", comment_id, "--full")
+    rows = listing["comments"] if isinstance(listing, dict) and "comments" in listing else listing
     found = [row for row in rows if row["id"] == comment_id and row["issue_id"] == control]
     require(len(found) == 1 and type(found[0]["revision"]) is int and found[0]["revision"] > 0
             and not found[0].get("parent_id") and not found[0].get("content_truncated"), "无法核实授权记录")
@@ -102,7 +105,9 @@ def anchors(api, scope):
     # Any workspace admin may edit another user's comment. Never trust an edited
     # key, even when its original author still displays as the installer.
     result = []
-    for row in api("issue", "comment", "list", scope["control"], "--roots-only"):
+    listing = api("issue", "comment", "list", scope["control"], "--roots-only", "--full")
+    rows = listing["comments"] if isinstance(listing, dict) and "comments" in listing else listing
+    for row in rows:
         if not personal(row, scope["owner"]) or not row.get("content", "").startswith(KEY):
             continue
         current = read_thread(api, scope["control"], row["id"])
@@ -161,22 +166,22 @@ def roots(api, scope):
     return [key] if key else []
 
 
-def shared_rule_titles(lane, project):
+def shared_rule_titles(lane, project, *, uninstall=False):
     # Retired CI and renamed QA rules keep their original titles until upgraded or uninstalled.
-    if lane == "ci":
+    if uninstall or lane == "ci":
         return known_titles(lane, project)
     if lane == "qa":
         return {TITLES["qa"], "mtw:Dispatchbot派发QA"}
     return {TITLES[lane]}
 
 
-def shared_rule(api, scope, lane):
+def shared_rule(api, scope, lane, *, uninstall=False):
     """Only a state toggle on an existing, scoped, installer-created rule."""
     require(lane in TITLES, "未知的 MTW 规则")
     result = api("autopilot", "list")
     listing = result["autopilots"]
     require(result.get("total", len(listing)) == len(listing), "自动化清单不完整")
-    titles = shared_rule_titles(lane, scope["project"])
+    titles = shared_rule_titles(lane, scope["project"], uninstall=uninstall)
     matches = [r for r in listing if r["project_id"] == scope["project"] and r["title"] in titles]
     require(len(matches) == 1, "未找到唯一的托管规则")
     rid = matches[0]["id"]
@@ -231,16 +236,22 @@ def inspect(api, config, *, owner_action=False, owner_reset=False, lane=None, un
                  busy=bool(MERGE_SLOT_KEY in meta or any(meta.get(k) for k in CONTROL_HOLDS)))
     if lane:
         state["rule"] = shared_rule(api, scope, lane)
-        now_utc = datetime.now(timezone.utc)
-        window = work_window_summary(meta.get(WORK_WINDOW_KEY), now=now_utc)
-        schedule = work_schedule_summary(meta.get(WORK_SCHEDULE_KEY), now=now_utc)
-        schedule_blocked = bool(schedule and (
-            schedule.get("state") == "invalid"
-            or (not window and schedule.get("enabled") and not schedule.get("in_window"))
-        ))
-        state["held"] = (meta.get("mtw_native_activation") in ("paused", "quota_blocked")
-                         or schedule_blocked
-                         or bool(window and (window["state"] != "armed" or window.get("expired"))))
+        if lane in PROJECT_REPORTS:
+            state["held"] = meta.get("mtw_native_activation") == "quota_blocked"
+        else:
+            now_utc = datetime.now(timezone.utc)
+            window = work_window_summary(meta.get(WORK_WINDOW_KEY), now=now_utc)
+            schedule = work_schedule_summary(meta.get(WORK_SCHEDULE_KEY), now=now_utc)
+            schedule_blocked = bool(schedule and (
+                schedule.get("state") == "invalid"
+                or (not window and schedule.get("enabled") and not schedule.get("in_window"))
+            ))
+            state["held"] = (
+                meta.get("mtw_native_activation") in ("paused", "quota_blocked")
+                or (meta.get("mtw_native_operator_hold") == "protection" and bool(meta.get("mtw_native_protection")))
+                or schedule_blocked
+                or bool(window and (window["state"] != "armed" or window.get("expired")))
+            )
     if owner_action or (owner_reset and actor == owner) or not records:
         return state
     require(len(records) == 1, "授权记录冲突，请原管理员撤销后重设")
@@ -253,7 +264,8 @@ def create_record(api, scope, body, *, author=None):
     author = author or scope["owner"]
     cid = scope["control"]
     api("issue", "comment", "add", cid, "--content-stdin", stdin=body)
-    rows = api("issue", "comment", "list", cid, "--roots-only")
+    listing = api("issue", "comment", "list", cid, "--roots-only", "--full")
+    rows = listing["comments"] if isinstance(listing, dict) and "comments" in listing else listing
     ids = [r["id"] for r in rows if r.get("content") == body and personal(r, author)]
     require(len(ids) == 1, "未确认授权记录写入，请先检查当前状态")
     fresh = read_thread(api, cid, ids[0])
@@ -369,19 +381,20 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
     issued, _, token = (confirm or "").partition(".")
     require(issued.isdecimal() and 0 <= time.time() - int(issued) < 600
             and token == hashlib.sha256((issued + expected).encode()).hexdigest(), "请重新预览并核对目标和账号")
-    if requires_password:
-        previous = read_password("输入当前授权密码：")
-        signer = authenticate(scope, records[0], previous)
-    if action == "set-password" or rotate:
-        first = read_password("设置新授权密码：")
-        if rotate:
-            require(not secrets.compare_digest(previous, first), "新密码不能与当前密码相同")
-        require(secrets.compare_digest(first, read_password("再次输入：")), "两次密码不一致")
-        salt = secrets.token_hex(16)
-        public = keypair(first, salt, scope).public_key().public_bytes_raw().hex()
-        del first
-    if requires_password:
-        del previous
+    previous = first = None
+    try:
+        if requires_password:
+            previous = read_password("输入当前授权密码：")
+            signer = authenticate(scope, records[0], previous)
+        if action == "set-password" or rotate:
+            first = read_password("设置新授权密码：")
+            if rotate:
+                require(not secrets.compare_digest(previous, first), "新密码不能与当前密码相同")
+            require(secrets.compare_digest(first, read_password("再次输入：")), "两次密码不一致")
+            salt = secrets.token_hex(16)
+            public = keypair(first, salt, scope).public_key().public_bytes_raw().hex()
+    finally:
+        del first, previous
     current = inspect(api, config, **checks)
     require(fingerprint(current, action, changes) == expected and (action != "edit" or not current["busy"]),
             "操作期间角色、授权、工作流或运行状态发生变化")
@@ -404,11 +417,11 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
                 and updated["keys"][0]["public"] == public and updated["manager"] is None, "改密未确认，请先核对授权状态")
         result.update(enabled=True, manager=None)
     elif owner_action:
-        for root in records:
-            replace(api, scope, root["id"], 1, REVOKED)
         if action == "set-password":
             slot = create_record(api, scope, SLOT + secrets.token_hex(16))
             create_record(api, scope, KEY + canonical(dict(scope=scope, salt=salt, public=public, slot=slot)))
+        for root in records:
+            replace(api, scope, root["id"], 1, REVOKED)
         updated = inspect(api, config, owner_action=True)
         require(len(updated["keys"]) == int(action == "set-password"), "请核对原管理员授权状态")
         result.update(enabled=bool(updated["keys"]), manager=None)

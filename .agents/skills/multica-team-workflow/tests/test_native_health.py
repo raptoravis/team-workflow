@@ -798,3 +798,152 @@ class NativeHealth(unittest.TestCase):
         self.assertEqual(scheduled["lanes"]["scan"]["catalog"]["status"], "behind")
         self.assertIn("scan_catalog:behind", scheduled["blockers"])
         self.assertNotIn("scan_catalog:unverified", scheduled["blockers"])
+
+    def test_testbot_baseline_blocked_avoids_false_heartbeat_alert_and_stays_strict(self):
+        import json
+        now = datetime(2026, 12, 22, 2, 10, 0, tzinfo=timezone.utc)
+        plans = {"test": dict(id="ap-test", data=dict(autopilot=dict(status="active")))}
+        old_hb = "2026-12-20T14:52:19Z"
+        run_old = dict(id="r-1", task_id="task-1", status="completed", created_at="2026-12-20T14:40:00Z")
+        run_new = dict(id="r-2", task_id="task-2", status="completed",
+                       created_at="2026-12-22T01:43:18Z", completed_at="2026-12-22T01:49:51Z")
+        marker = dict(at="2026-12-22T01:47:30Z", base="a" * 40, phase="baseline", task_id="task-2")
+        meta = {
+            "mtw_native_test_heartbeat": old_hb,
+            health.TEST_BASELINE_BLOCKED_KEY: json.dumps(marker),
+        }
+        summary = health.health_summary({}, plans, {"test": [run_old, run_new]}, meta, now)
+        self.assertEqual(summary["blockers"], [])
+        self.assertEqual(summary["status"], "active")
+        self.assertEqual(summary["lanes"]["test"]["heartbeat"], old_hb)
+        self.assertEqual(summary["lanes"]["test"]["baseline_blocked"]["task_id"], "task-2")
+        self.assertEqual(summary["lanes"]["test"]["baseline_blocked"]["base"], "a" * 40)
+
+        # Every stale, mismatched, or malformed marker falls back to missing_or_stale_heartbeat:test.
+        for bad in (
+            dict(marker, task_id="task-1"),
+            dict(marker, at="2026-12-22T00:39:59Z"),
+            dict(marker, at="2026-12-22T02:10:01Z"),
+            dict(marker, at="2026-12-22T01:43:17Z"),
+            dict(marker, base="not-a-sha"),
+            dict(marker, phase="final"),
+            "not-json",
+        ):
+            with self.subTest(bad=bad):
+                raw = bad if isinstance(bad, str) else json.dumps(bad)
+                bad_summary = health.health_summary(
+                    {}, plans, {"test": [run_old, run_new]},
+                    {"mtw_native_test_heartbeat": old_hb, health.TEST_BASELINE_BLOCKED_KEY: raw},
+                    now,
+                )
+                self.assertIn("missing_or_stale_heartbeat:test", bad_summary["blockers"])
+                self.assertNotIn("baseline_blocked", bad_summary["lanes"]["test"])
+
+        # A newer failed run is never masked by a prior baseline_blocked marker.
+        failed = dict(id="r-3", task_id="task-3", status="failed",
+                      created_at="2026-12-22T02:05:00Z", failure_reason="runtime crash")
+        failed_summary = health.health_summary({}, plans, {"test": [run_old, run_new, failed]}, meta, now)
+        self.assertIn("latest_run_failed:test", failed_summary["blockers"])
+
+    def test_wizard_resume_native_sets_grace_window_and_clears_quota_cooldown(self):
+        import json
+        from datetime import timedelta
+        case = self.fixture()
+        state = native_state(case.home)
+        scope = health.scope_digest(state)
+        paused_ids = [state["autopilot_id"], state["qa_autopilot_id"], state["qa_handoff_autopilot_id"], state["scan_autopilot_id"]]
+        for ap_id in paused_ids:
+            case.autos[ap_id]["status"] = "paused"
+        receipt = json.dumps(dict(id="q1", kind="quota", phase="paused", scope=scope,
+                                  since="2026-12-22T01:08:26Z", paused=paused_ids))
+        case.issues["control"]["metadata"].update({
+            "mtw_native_operator_hold": "protection",
+            "mtw_native_protection": receipt,
+            "mtw_native_activation": "paused",
+            "mtw_cooldown.qa": json.dumps(dict(until=1797955500, reason="quota", run_id="old-run")),
+        })
+        state["operator_hold"] = "protection"
+        state["activation"] = {"status": "quota_blocked", "paused_dispatch_autopilot_id": state["autopilot_id"]}
+        (case.home / "native.json").write_text(json.dumps(state), encoding="utf-8")
+
+        case.args.resume_native = True
+        result = case.install()
+        self.assertEqual(result["runtime_status"], "awaiting_run")
+        saved = native_state(case.home)
+        self.assertNotIn("mtw_cooldown.qa", case.issues["control"]["metadata"])
+        self.assertEqual(saved["activation"]["status"], "awaiting_run")
+        self.assertIn("window_resumed_at", saved["activation"])
+        self.assertEqual(
+            set(saved["activation"]["window_resumed_rules"].keys()),
+            {"dev", "qa", "qa_handoff", "scan"},
+        )
+        now = datetime.fromisoformat(saved["activation"]["window_resumed_at"]) + timedelta(minutes=2)
+        plans = {
+            lane: dict(id=saved[key], data=dict(autopilot=dict(status="active")))
+            for lane, key in (("dev", "autopilot_id"), ("qa", "qa_autopilot_id"),
+                              ("qa_handoff", "qa_handoff_autopilot_id"), ("scan", "scan_autopilot_id"))
+        }
+        old_ts = (now - timedelta(hours=3)).isoformat()
+        histories = {lane: [dict(id=f"r-{lane}", status="completed", created_at=old_ts)] for lane in plans}
+        meta = {
+            "mtw_native_heartbeat": old_ts,
+            "mtw_native_qa_heartbeat": old_ts,
+            "mtw_native_qa_handoff_heartbeat": old_ts,
+            "mtw_native_scan_heartbeat": old_ts,
+        }
+        summary = health.health_summary(saved, plans, histories, meta, now)
+        self.assertEqual(summary["blockers"], [])
+        self.assertEqual(set(summary["waiting_after_resume"]), {"dev", "qa", "qa_handoff", "scan"})
+
+    def test_consecutive_failure_counts_for_terminal_and_scheduled_runs(self):
+        now = datetime(2026, 12, 22, 4, 20, tzinfo=timezone.utc)
+        spec = dict(title="Dev", cron="*/5 * * * *")
+        trigger = dict(id="tr-dev", autopilot_id="ap-dev", kind="schedule", enabled=True,
+                       timezone="Asia/Shanghai", cron_expression=spec["cron"],
+                       next_run_at="2026-12-22T04:25:00Z", last_fired_at="2026-12-22T04:15:00Z")
+        plans = dict(dev=dict(id="ap-dev", data=dict(autopilot=dict(status="active"), triggers=[trigger]), spec=spec))
+        meta = dict(mtw_native_heartbeat="2026-12-22T04:19:00Z")
+        base_ok = dict(id="r1", source="schedule", trigger_id="tr-dev", autopilot_id="ap-dev",
+                       status="completed", triggered_at="2026-12-22T04:05:00Z", created_at="2026-12-22T04:05:00Z")
+        fail1 = dict(id="r2", source="schedule", trigger_id="tr-dev", autopilot_id="ap-dev",
+                     status="failed", failure_reason="EOF", triggered_at="2026-12-22T04:10:00Z",
+                     created_at="2026-12-22T04:10:00Z")
+        skipped = dict(id="r3", source="schedule", trigger_id="tr-dev", autopilot_id="ap-dev",
+                       status="skipped", triggered_at="2026-12-22T04:12:00Z", created_at="2026-12-22T04:12:00Z")
+        fail2 = dict(id="r4", source="schedule", trigger_id="tr-dev", autopilot_id="ap-dev",
+                     status="failed", failure_reason="EOF", triggered_at="2026-12-22T04:15:00Z",
+                     created_at="2026-12-22T04:15:00Z")
+        running = dict(id="r5", source="schedule", trigger_id="tr-dev", autopilot_id="ap-dev",
+                       status="running", triggered_at="2026-12-22T04:19:00Z", created_at="2026-12-22T04:19:00Z")
+
+        one_fail = health.health_summary({}, plans, dict(dev=[base_ok, fail1, running]), meta, now)
+        self.assertEqual(one_fail["lanes"]["dev"]["consecutive_failures"], 1)
+        self.assertIn("latest_run_failed:dev", one_fail["blockers"])
+
+        two_fails = health.health_summary({}, plans, dict(dev=[base_ok, fail1, skipped, fail2, running]), meta, now)
+        self.assertEqual(two_fails["lanes"]["dev"]["consecutive_failures"], 2)
+        self.assertEqual(two_fails["lanes"]["dev"]["consecutive_scheduled_failures"], 2)
+
+        # A manual success resets consecutive_failures, while scheduled failures remain tracked.
+        manual_ok = dict(id="r6", source="manual", trigger_id=None, autopilot_id="ap-dev",
+                         status="completed", triggered_at="2026-12-22T04:18:00Z", created_at="2026-12-22T04:18:00Z")
+        mixed = health.health_summary({}, plans, dict(dev=[base_ok, fail1, fail2, manual_ok]), meta, now)
+        self.assertEqual(mixed["lanes"]["dev"]["consecutive_failures"], 0)
+        self.assertEqual(mixed["lanes"]["dev"]["consecutive_scheduled_failures"], 2)
+        self.assertNotIn("latest_run_failed:dev", mixed["blockers"])
+        self.assertIn("scheduled_run_failed:dev", mixed["blockers"])
+
+    def test_transient_rate_limit_does_not_trigger_quota_lock_and_dst_pause_at_validation(self):
+        from native_contract import parse_pause_at
+        self.assertFalse(health.quota_failure("HTTP 429 rate_limit_exceeded"))
+        self.assertFalse(health.quota_failure("rate limit hit"))
+        self.assertTrue(health.quota_failure("insufficient_quota"))
+        # Explicit nonexistent spring-forward wall-clock time must be rejected.
+        now_spring = datetime(2026, 3, 7, 12, 0, 0, tzinfo=timezone.utc)
+        with self.assertRaisesRegex(ValueError, "Nonexistent wall-clock time"):
+            parse_pause_at("2026-03-08 02:30", now=now_spring, timezone_name="America/New_York")
+        # Fall-back second occurrence (fold=1) is chosen rather than rolling 24h forward.
+        now_fall_fold1 = datetime(2026, 11, 1, 6, 15, 0, tzinfo=timezone.utc)  # 01:15 EST (fold=1)
+        pause_utc, _, rolled = parse_pause_at("01:30", now=now_fall_fold1, timezone_name="America/New_York")
+        self.assertFalse(rolled)
+        self.assertEqual(pause_utc, datetime(2026, 11, 1, 6, 30, 0, tzinfo=timezone.utc))

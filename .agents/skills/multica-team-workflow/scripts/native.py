@@ -1,5 +1,6 @@
 """Install Multica-native orchestration. No code in this module runs as a scheduler."""
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -23,11 +24,33 @@ from playwright_agents import (
     playwright_loop_for_engine,
     playwright_loop_guide,
 )
-from native_contract import CONTROL_HOLDS, WORK_SCHEDULE_KEY, build_work_schedule, control_description, default_work_schedule, encode_work_schedule, matches_control, parse_work_schedule
+from native_contract import (
+    CONTROL_HOLDS,
+    WORK_SCHEDULE_KEY,
+    WORK_WINDOW_HOLD_VALUE,
+    WORK_WINDOW_KEY,
+    build_work_schedule,
+    control_description,
+    default_work_schedule,
+    encode_work_schedule,
+    encode_work_window,
+    matches_control,
+    parse_work_schedule,
+    parse_work_window,
+)
 from native_contract import CI_MARKER, ci_settings, verify_merge_grant, worker_concurrency_matches
 from native_contract import BRANCH_CI_MARKER, MERGE_SLOT_KEY, MERGE_SLOT_MARKER, branch_ci_grant
 from native_contract import DEFAULT_ISSUE_CONCURRENCY, valid_concurrency
-from native_autopilots import GENERAL_RULES, TERMINAL, execution_history, extra_autopilots, plan_rules, install_rules
+from native_autopilots import (
+    GENERAL_RULES,
+    PROJECT_REPORTS,
+    TERMINAL,
+    execution_history,
+    extra_autopilots,
+    install_rules,
+    parse_protection_receipt,
+    plan_rules,
+)
 from issue_workspace import MARKER as ISSUE_WORKSPACE_MARKER
 from naming import chosen_name, local_name, naming_options
 from provision import WORKSPACE_ACCESS, can_invoke, permissions_need_update, register
@@ -240,7 +263,10 @@ def retire_resumed_protection(home, state, api, receipt, *, backlog_ids=(), reco
         return
     plans = plan_rules(home, state, state, api)
     active = {p["id"] for p in plans.values() if p["data"] and p["data"]["autopilot"]["status"] == "active"}
-    if not set(paused) <= active:
+    report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS and p.get("id")}
+    retired_ci = state.get("retired_ci_autopilot_id")
+    required_active = {rid for rid in paused if rid != retired_ci and rid not in report_ids}
+    if not required_active <= active:
         return
 
     control = state["control_issue"]
@@ -265,6 +291,8 @@ def retire_resumed_protection(home, state, api, receipt, *, backlog_ids=(), reco
     meta = read_control()
     if meta.get(key) == receipt:
         raise ValueError("Rules resumed but stale protection removal was not confirmed")
+    if record["kind"] == "backlog":
+        (Path(home) / "backlog-pause.json").unlink(missing_ok=True)
     return meta
 
 
@@ -612,8 +640,11 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
               "飞书推送" if scope["general_notify"] else "不推送")
     name, issue_name, scan_name = node["agent_name"], intake["agent_name"], scanner["agent_name"]
     test_name = test_node["agent_name"] if test_node else None
-    model = getattr(args, "dispatch_model", None)
-    effort = getattr(args, "dispatch_effort", None)
+    from model_settings import assignments
+    raw_models = assignments(getattr(args, "models", None))
+    raw_efforts = assignments(getattr(args, "efforts", None))
+    model = getattr(args, "dispatch_model", None) or raw_models.get(f"dispatch.{node['engine']}") or raw_models.get("dispatch")
+    effort = getattr(args, "dispatch_effort", None) or raw_efforts.get(f"dispatch.{node['engine']}") or raw_efforts.get("dispatch")
     select_settings([node], old, f"dispatch={model}" if model else None,
                     f"dispatch={effort}" if effort else None,
                     codex_home=pinned["codex_home"] if pinned else None)
@@ -623,8 +654,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         entry.update({k: node[k] for k in ("model", "thinking_level") if k in node})
     test_grant = None
     if test_node:
-        test_model = getattr(args, "test_model", None)
-        test_effort = getattr(args, "test_effort", None)
+        test_model = getattr(args, "test_model", None) or raw_models.get(f"test.{test_node['engine']}") or raw_models.get("test")
+        test_effort = getattr(args, "test_effort", None) or raw_efforts.get(f"test.{test_node['engine']}") or raw_efforts.get("test")
         has_saved_test_model = (
             bool(test_prior.get("model"))
             and test_node["engine"] == (test_prior.get("engine") or "").lower()
@@ -823,19 +854,36 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         from force_reconcile import print_general_feishu_status, sync_watchdog
         listed_ap = (plans["dev"]["data"] or {}).get("autopilot", {})
         resume = getattr(args, "resume_native", False)
-        runtime_status, _ = activation_decision(old, listed_ap.get("status"), resume)
+        quota_receipt = parse_protection_receipt(prior_protection, scope_digest(scope), kind="quota")
+        active_quota_receipt = (
+            quota_receipt is not None
+            and (metadata.get("mtw_native_operator_hold") == "protection"
+                 or metadata.get("mtw_native_activation") in ("paused", "quota_blocked"))
+        )
+        quota_hold_resuming = (
+            resume and active_quota_receipt and old.get("operator_hold") == "protection"
+        )
+        decision_old = dict(old, operator_hold=None) if quota_hold_resuming else old
+        if active_quota_receipt and not resume:
+            decision_old = dict(decision_old, operator_hold=None, activation={"status": "quota_blocked"})
+        runtime_status, _ = activation_decision(decision_old, listed_ap.get("status"), resume)
         if runtime_status == "quota_blocked":
             print(quota_block_message())
-        blocked = old.get("activation", {}).get("status") == "quota_blocked" and not resume
+        blocked = (
+            (old.get("activation", {}).get("status") == "quota_blocked" or active_quota_receipt)
+            and not resume
+        )
+        effective_preview_hold = None if quota_hold_resuming else old.get("operator_hold")
         scan_plan = plans["scan"]
         scan_initial = (scan_plan["data"] or {}).get("autopilot", {}).get("status")
         scan_id = scan_plan["id"]
         paused_scan = old.get("activation", {}).get("paused_scan_autopilot_id")
+        receipt_paused_scan = scan_id and quota_receipt and scan_id in quota_receipt["paused"]
         update_pauses = set(old.get("paused_for_update_ids", []))
-        scan_active = (not blocked and not old.get("operator_hold")
-                       and ((resume and scan_id and scan_id == paused_scan)
+        scan_active = (not blocked and not effective_preview_hold
+                       and ((resume and scan_id and (scan_id == paused_scan or receipt_paused_scan))
                             or scan_initial in (None, "active") or scan_id in update_pauses))
-        preview_state = dict(registration, operator_hold=old.get("operator_hold"),
+        preview_state = dict(registration, operator_hold=effective_preview_hold,
                              control_issue=control,
                              activation={"status": "quota_blocked"} if blocked else {})
         for lane, plan in plans.items():
@@ -862,7 +910,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
             preview_result["generalbot"] = general.get("agent_id", "PREVIEW_GENERALBOT")
         return preview_result
     # Only install-time setup runs locally. All future dispatch state and work run in Multica.
-    git(repo, "fetch", "origin", f"refs/heads/{scope['branch']}:refs/remotes/origin/{scope['branch']}")
+    git(repo, "fetch", "origin", f"+refs/heads/{scope['branch']}:refs/remotes/origin/{scope['branch']}")
     for entry in nodes:
         worktree(repo, Path(entry["working_directory"]), "refs/remotes/origin/" + scope["branch"])
         target = Path(entry["instructions"])
@@ -948,18 +996,106 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         raise ValueError("Verify merge policy read-back failed")
     retire_legacy(home)
     resume = getattr(args, "resume_native", False)
-    blocked = old.get("activation", {}).get("status") == "quota_blocked" and not resume
+    quota_receipt = parse_protection_receipt(prior_protection, scope_digest(scope), kind="quota")
+    active_quota_receipt = (
+        quota_receipt is not None
+        and (metadata.get("mtw_native_operator_hold") == "protection"
+             or metadata.get("mtw_native_activation") in ("paused", "quota_blocked"))
+    )
+    blocked = (
+        (old.get("activation", {}).get("status") == "quota_blocked" or active_quota_receipt)
+        and not resume
+    )
+    newly_created_lanes = [
+        lane for lane, plan in plans.items()
+        if lane != "ci" and lane not in PROJECT_REPORTS and plan.get("data") is None
+    ]
     state["embedded"] = embedded
+    resumed_rules = {}
     runtime_status = install_rules(home, state, old, plans, dispatcher, ids[scan_name], ledger, cli,
                                    quota_blocked=blocked, resume=resume, transfer=transfer,
                                    test_agent=ids[test_name] if test_node else None,
                                    general_agent=ids[general["agent_name"]] if general else None,
-                                   force=force, extras=extras)
+                                   force=force, extras=extras,
+                                   protection_receipt=prior_protection,
+                                   resumed_rules=resumed_rules)
     ap_id = state["autopilot_id"]
+    if newly_created_lanes and metadata.get("mtw_native_operator_hold") == WORK_WINDOW_HOLD_VALUE and metadata.get(WORK_WINDOW_KEY):
+        try:
+            paused_win = parse_work_window(metadata[WORK_WINDOW_KEY])
+        except ValueError:
+            paused_win = None
+        if paused_win and paused_win.get("state") == "paused":
+            existing_paused = list(paused_win.get("paused_autopilot_ids") or [])
+            added = False
+            for lane in newly_created_lanes:
+                new_ap_id = state.get(plans[lane]["spec"]["state_key"])
+                if new_ap_id and new_ap_id not in existing_paused:
+                    existing_paused.append(new_ap_id)
+                    added = True
+            if added:
+                updated_win = dict(paused_win, paused_autopilot_ids=existing_paused)
+                encoded_win = encode_work_window(updated_win)
+                cli("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", encoded_win)
+                metadata = (cli("issue", "get", control).get("metadata") or {})
+                state["work_window"] = updated_win
     if resume and runtime_status == "awaiting_run":
-        state.pop("pause_protection", None)
-        state["activation"] = {"status":"awaiting_run"}
-        cli("issue","metadata","set",control,"--key","mtw_native_activation","--type","string","--value","awaiting_run")
+        try:
+            if quota_receipt is not None and state.get("operator_hold") == "protection":
+                if metadata.get("mtw_native_operator_hold") == "protection":
+                    cli("issue", "metadata", "delete", control, "--key", "mtw_native_operator_hold")
+                    metadata = (cli("issue", "get", control).get("metadata") or {})
+                    if metadata.get("mtw_native_operator_hold") == "protection":
+                        raise ValueError("Quota operator hold removal was not confirmed")
+                state.pop("operator_hold", None)
+            state.pop("pause_protection", None)
+            activation = {"status": "awaiting_run"}
+            if resumed_rules:
+                activation.update(
+                    window_resumed_at=datetime.now(timezone.utc).isoformat(),
+                    window_resumed_rules=dict(resumed_rules),
+                )
+            state["activation"] = activation
+            cli("issue","metadata","set",control,"--key","mtw_native_activation","--type","string","--value","awaiting_run")
+            metadata = (cli("issue", "get", control).get("metadata") or {})
+        except Exception:
+            for ap_rid in reversed(list(resumed_rules.values())):
+                try:
+                    cli("autopilot", "update", ap_rid, "--status", "paused")
+                except Exception:
+                    pass
+            raise
+    # Clear stale worker cooldowns when a worker changed Runtime/engine or after explicit quota resume.
+    old_pool_runtimes = {
+        w["id"]: w.get("runtime_id")
+        for members in (old.get("embedded") or {}).get("pools", {}).values()
+        for w in (members or []) if isinstance(w, dict) and w.get("id")
+    }
+    new_pool_runtimes = {
+        w["id"]: w.get("runtime_id")
+        for members in embedded.get("pools", {}).values()
+        for w in (members or []) if isinstance(w, dict) and w.get("id")
+    }
+    cleared_cooldowns = False
+    for ckey in sorted(k for k in metadata if k.startswith("mtw_cooldown.")):
+        aid = ckey.split(".", 1)[1]
+        raw_cd = metadata.get(ckey)
+        try:
+            cd = json.loads(raw_cd) if isinstance(raw_cd, str) else raw_cd
+        except (ValueError, TypeError):
+            cd = None
+        new_rt = new_pool_runtimes.get(aid)
+        old_rt = old_pool_runtimes.get(aid)
+        cd_rt = cd.get("runtime_id") if isinstance(cd, dict) else None
+        runtime_changed = bool(new_rt) and (
+            (bool(old_rt) and old_rt != new_rt) or (bool(cd_rt) and cd_rt != new_rt)
+        )
+        quota_resumed = bool(resume and runtime_status == "awaiting_run" and isinstance(cd, dict) and cd.get("reason") == "quota")
+        if runtime_changed or quota_resumed:
+            cli("issue", "metadata", "delete", control, "--key", ckey)
+            cleared_cooldowns = True
+    if cleared_cooldowns:
+        metadata = (cli("issue", "get", control).get("metadata") or {})
     save(home / "native.json", state)
     if wd:
         from force_reconcile import sync_watchdog

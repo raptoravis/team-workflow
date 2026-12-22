@@ -1,3 +1,12 @@
-*.pyc
+__pycache__/
+*.py[cod]
 *.log
 .multica
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.venv/
+node_modules/
+.DS_Store
+Thumbs.db

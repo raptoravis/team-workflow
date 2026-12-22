@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 from feishu_notify import _reason_hint
 import general_delivery as delivery
@@ -195,7 +196,12 @@ def recent_blocks(control):
         raw = control.get(f"mtw_native_{lane}health")
         if not raw:
             continue
-        info = json.loads(raw) if isinstance(raw, str) else raw
+        try:
+            info = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(info, dict):
+            continue
         for block in info.get("blocked", []):
             if isinstance(block, dict) and isinstance(block.get("reason"), str):
                 code = block["reason"].split(":")[0]
@@ -219,7 +225,10 @@ def report(state, data, mode, now, issue=None, offset=0):
     snapshots = []
     for key in ("mtw_native_qa_health", "mtw_native_qa_handoff_health"):
         raw = control.get(key)
-        entry = json.loads(raw) if isinstance(raw, str) else raw
+        try:
+            entry = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, TypeError):
+            continue
         if isinstance(entry, dict):
             snapshots.append(entry)
     qa = max(snapshots, key=lambda s: str(s.get("utc") or ""), default=None)
@@ -345,9 +354,9 @@ def authorize(state, mode, api, *, allow_manual=False):
     rid = state[spec["state_key"]]
     detail = api("autopilot", "get", rid)
     rule = detail["autopilot"]
-    if source == "webhook":
+    if source == "webhook" or detail.get("triggers") is not None:
         validate_schedule(detail.get("triggers"), spec)
-    runs = api("autopilot", "runs", rid, "--limit", "5")["runs"]
+    runs = api("autopilot", "runs", rid, "--limit", "50")["runs"]
     live = [r for r in runs if r.get("status") == "running"]
     sources = {source}
     if allow_manual and state.get("general_notify"):
@@ -366,29 +375,35 @@ def authorize(state, mode, api, *, allow_manual=False):
     return live[0]
 
 
-def general_feishu_config(home):
+def general_feishu_config(home, *, raise_on_decrypt_error=False):
     """Require a dedicated app and group. Never inherit Issuebot's environment or webhook."""
-    from feishu_notify import load_config, resolve_app_credentials
+    from feishu_notify import dpapi_decrypt, load_config, resolve_app_credentials
     config = load_config(home / GENERAL_FEISHU_CONFIG)
     if not config or not config["enabled"]:
         return None
     app = config["app"]
     if (config["mode"] != "app" or app["receive_id_type"] != "chat_id"
             or app["base_url"] not in ("https://open.feishu.cn", "https://open.larksuite.com")
-            or not all(app[k] for k in ("app_id", "app_secret", "chat_id"))):
+            or not all(app[k] for k in ("app_id", "app_secret", "chat_id"))
+            or any(str(app[k]).strip().lower().startswith("env:") for k in ("app_id", "app_secret", "chat_id"))):
         return None
     if app["app_secret"].startswith("dpapi:"):
-        # Pass only the protected blob over stdin, never a credential on the command line.
-        command = ("Add-Type -AssemblyName System.Security; "
-                   "$blob=[Convert]::FromBase64String([Console]::In.ReadToEnd()); "
-                   "$bytes=[Security.Cryptography.ProtectedData]::Unprotect($blob,$null,'CurrentUser'); "
-                   "[Console]::Write([Text.Encoding]::UTF8.GetString($bytes))")
-        secret = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-                                input=app["app_secret"][6:], text=True, capture_output=True, timeout=15, check=True)
-        app["app_secret"] = secret.stdout.strip()
-        if not app["app_secret"]:
+        try:
+            app["app_secret"] = dpapi_decrypt(app["app_secret"][6:]).strip()
+        except ValueError:
+            if raise_on_decrypt_error:
+                raise
             return None
-    credentials = resolve_app_credentials(config)
+        if not app["app_secret"]:
+            if raise_on_decrypt_error:
+                raise ValueError("Empty decrypted DPAPI app_secret")
+            return None
+    try:
+        credentials = resolve_app_credentials(config)
+    except ValueError:
+        if raise_on_decrypt_error:
+            raise
+        return None
     if not credentials or not credentials["chat_id"]:
         return None
     config["app"] = credentials
@@ -407,12 +422,13 @@ def verify_general_sender(sender, state):
         raise ValueError("飞书应用与本套 Generalbot 身份不符，已停止推送")
 
 
-def notify(home, state, result, api, now):
+def notify(home, state, result, api, now, *, live=None):
     from feishu_notify import FeishuNotifier, load_state
     lane = "general_" + result["mode"]
     if not state.get("general_notify"):
         raise ValueError("未开启该推送")
-    live = authorize(state, result["mode"], api, allow_manual=True)
+    if live is None:
+        live = authorize(state, result["mode"], api, allow_manual=True)
     manual = live["source"] == "manual"
     if manual:
         key = f"manual:{live['id']}"
@@ -435,7 +451,10 @@ def notify(home, state, result, api, now):
         key = period(result["mode"], now)[0].date().isoformat()
         ttl = 8 * 86400
     with installation_lock(home / "general-notify"):
-        config = general_feishu_config(home)
+        try:
+            config = general_feishu_config(home, raise_on_decrypt_error=True)
+        except ValueError:
+            return "failed"
         if not config:
             return "unconfigured"
         config.update(default_mentions=[], fallback_mention_all=False, routes={}, dedupe_seconds=ttl)
@@ -541,14 +560,17 @@ def commit_section(state, data, result, history, now, offset):
 
 
 def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push=False, suggestions=None):
+    live_run = None
+    if record or push:
+        if push and not state.get("general_notify"):
+            raise ValueError("未开启该推送")
+        live_run = authorize(state, mode, api, allow_manual=push)
     if mode in ("daily", "weekly"):
         # These reports never advance intervention, commit or deployment cursors.
-        if record:
-            authorize(state, mode, api, allow_manual=push)
         result = project_report(state, api, project_issues(state, api), *period(mode, now), mode, now,
                                 issue, offset, PAGE, suggestions)
         if push:
-            result["notification"] = notify(home, state, result, api, now)
+            result["notification"] = notify(home, state, result, api, now, live=live_run)
         if record:
             result["recorded"] = False
         return result
@@ -595,14 +617,39 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
     if mode == "commits":
         commit_section(state, data, result, history, now, offset)
     if push:
-        result["notification"] = notify(home, state, result, api, now)
-    if record and result.get("notification") in (None, "quiet", "sent", "skipped_dedupe"):
-        if authorize(state, mode, api, allow_manual=push)["source"] == "manual":
+        result["notification"] = notify(home, state, result, api, now, live=live_run)
+    if record and result.get("notification") in (None, "unconfigured", "quiet", "sent", "skipped_dedupe"):
+        if live_run and live_run["source"] == "manual":
             result["recorded"] = False
             return result
+        owned_keys = ()
+        if mode in ("overview", "patrol"):
+            owned_keys += ("interventions",)
+        if mode == "release" or (issue and mode == "overview"):
+            owned_keys += ("release",)
+        if mode == "commits":
+            owned_keys += ("commit_tip", "recent_changes")
+        saved = False
         try:
-            followup.store_history(home, state, history)
-            result["recorded"] = True
+            for attempt in range(5):
+                try:
+                    with installation_lock(home / "general-history", "general history"):
+                        latest = followup.read_history(home, state)
+                        for key in owned_keys:
+                            if key in history:
+                                latest[key] = history[key]
+                        followup.store_history(home, state, latest)
+                    saved = True
+                    break
+                except ValueError as exc:
+                    if (attempt < 4 and isinstance(exc.__cause__, OSError)
+                            and "Another administrator operation owns" in str(exc)):
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    if isinstance(exc.__cause__, OSError) and "Another administrator operation owns" in str(exc):
+                        break
+                    raise
+            result["recorded"] = saved
         except PermissionError:
             result["recorded"] = False
             result["summary"].append("巡检历史未保存，请检查 Generalbot 专用记录目录的写入权限")
@@ -635,8 +682,6 @@ def main():
     now = datetime.now(CST)
     if (args.record or args.notify) and (args.issue or args.offset):
         parser.error("自动化只接受完整报告")
-    if args.record or args.notify:
-        authorize(state, args.mode, cli, allow_manual=args.notify)
     suggestions = None
     if args.product_stdin:
         try:

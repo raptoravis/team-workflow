@@ -10,11 +10,13 @@ from multica_api import check_scope, cli, parallel_reads
 from feishu_notify import FeishuNotifier
 from native import native_agents, native_state, retire_resumed_protection
 from feature_catalog import catalog_summary
-from native_autopilots import (DEV_INTERVAL_MINUTES, PROJECT_REPORTS, TERMINAL, execution_history, plan_rules,
+from native_autopilots import (DEV_INTERVAL_MINUTES, PROJECT_REPORTS, TERMINAL, execution_history,
+                               parse_protection_receipt, plan_rules,
                                refresh_overdue_schedule, schedule_overdue, scheduled_status, validate_schedule)
 from native_contract import (
     MERGE_SLOT_KEY,
     PROVIDER_RESULTS,
+    TEST_BASELINE_BLOCKED_KEY,
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
@@ -24,11 +26,12 @@ from native_contract import (
     parse_work_window,
     schedule_window_record,
     scope_digest,
+    valid_sha,
     work_schedule_state,
     work_schedule_summary,
     work_window_summary,
 )
-from queue_drain import intake_closed
+from queue_drain import clear_report_parts, intake_closed
 from resources import save
 from setup_workflow import matches_scope
 
@@ -68,6 +71,38 @@ def _waiting_after_resume(state, lane, rule_id, now, timeout):
         return False
 
 
+def _valid_test_baseline_blocked(raw, completed, now, stale_after):
+    """Accept a baseline-blocked record only when fresh and tied to the latest completed Testbot Run."""
+    if not raw or not completed:
+        return None
+    try:
+        record = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(record, dict) or record.get("phase") != "baseline":
+        return None
+    base = record.get("base")
+    task_id = record.get("task_id")
+    at_raw = record.get("at")
+    if (not valid_sha(base) or not isinstance(task_id, str) or not task_id
+            or not isinstance(at_raw, str) or not at_raw):
+        return None
+    try:
+        stamp = datetime.fromisoformat(at_raw.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            return None
+    except ValueError:
+        return None
+    latest_completed = completed[-1]
+    if latest_completed.get("task_id") != task_id:
+        return None
+    if not run_time(latest_completed) <= stamp <= now:
+        return None
+    if (now - stamp).total_seconds() > stale_after:
+        return None
+    return dict(at=at_raw, base=base, task_id=task_id)
+
+
 def health_summary(state, plans, histories, metadata, now=None):
     now = now or datetime.now(timezone.utc)
     window = work_window_summary(metadata.get(WORK_WINDOW_KEY), now=now)
@@ -104,6 +139,27 @@ def health_summary(state, plans, histories, metadata, now=None):
         # Skipped/cancelled runs do not prove that a provider accepted work.
         terminal = [row for row in ordered if row["status"] in {"completed", "failed"}]
         settled = terminal[-1] if terminal else None
+        consecutive_failures = 0
+        for row in reversed(terminal):
+            if row["status"] == "failed":
+                consecutive_failures += 1
+            else:
+                break
+        consecutive_scheduled_failures = 0
+        if scheduled is not None:
+            triggers = plan["data"].get("triggers") or []
+            trigger_id = triggers[0].get("id") if triggers and isinstance(triggers[0], dict) else None
+            sched_terminal = [
+                row for row in ordered
+                if row.get("source") == "schedule"
+                and (trigger_id is None or row.get("trigger_id") == trigger_id)
+                and row.get("status") in {"completed", "failed", "timed_out", "canceled", "cancelled"}
+            ]
+            for row in reversed(sched_terminal):
+                if row["status"] != "completed":
+                    consecutive_scheduled_failures += 1
+                else:
+                    break
         outstanding = sum(row["status"] not in TERMINAL for row in rows)
         pending += outstanding
         if lane in ("dev", "qa", "qa_handoff", "ci"):
@@ -139,9 +195,14 @@ def health_summary(state, plans, histories, metadata, now=None):
             blockers.append("awaiting_completed_run:" + lane)
         stale_after = {"dev": 3 * DEV_INTERVAL_MINUTES * 60, "qa_handoff": 3 * DEV_INTERVAL_MINUTES * 60,
                        "ci": 3600}.get(lane, 5400)
+        baseline_blocked = None
         if ap["status"] == "active" and not read_only:
             grace = (not result["operator_hold"] and (not window or window["state"] == "armed")
                      and _waiting_after_resume(state, lane, plan.get("id"), now, stale_after))
+            if lane == "test":
+                baseline_blocked = _valid_test_baseline_blocked(
+                    metadata.get(TEST_BASELINE_BLOCKED_KEY), completed, now, stale_after
+                )
             # With intake closed, Testbot can finish without publishing or writing a heartbeat.
             if lane == "test" and not invalid_window and not invalid_schedule and intake_closed(metadata, now):
                 # Long-running work may have just finished. Creation time only
@@ -154,16 +215,24 @@ def health_summary(state, plans, histories, metadata, now=None):
                     else:
                         blockers.append("stale_completed_run:test")
             elif age is None or age > stale_after:
+                # A verified baseline gate failure keeps Testbot alive without faking publication heartbeat.
+                if lane == "test" and baseline_blocked is not None:
+                    pass
                 # Never excuse malformed, future or unrelated heartbeat evidence.
-                if grace and completed and (heartbeat is None or age is not None):
+                elif grace and completed and (heartbeat is None or age is not None):
                     waiting.append(lane)
                 else:
                     blockers.append("missing_or_stale_heartbeat:" + lane)
-        result["lanes"][lane] = dict(status=ap["status"], runs=len(rows), pending_or_running=outstanding,
+        lane_summary = dict(status=ap["status"], runs=len(rows), pending_or_running=outstanding,
             scheduled_status=scheduled,
             latest_status=latest["status"] if latest else None, latest_error=error,
             latest_terminal_status=settled["status"] if settled else None,
+            consecutive_failures=consecutive_failures,
+            consecutive_scheduled_failures=consecutive_scheduled_failures,
             latest_run_id=latest["id"] if latest else None, heartbeat=heartbeat, heartbeat_age_seconds=age)
+        if baseline_blocked is not None:
+            lane_summary["baseline_blocked"] = baseline_blocked
+        result["lanes"][lane] = lane_summary
     if dispatch_pending > DISPATCH_BACKLOG_LIMIT:
         blockers.append("dispatch_backlog")
     pipeline = [p for lane, p in plans.items() if lane not in PROJECT_REPORTS]
@@ -177,20 +246,38 @@ def health_summary(state, plans, histories, metadata, now=None):
     return result
 
 
-def quota_activation(state, plans, paused):
+def quota_activation(state, plans, paused, *, metadata=None):
     """Preserve the exact set eligible for the wizard's explicit quota recovery."""
     activation = dict(state.get("activation", {}), status="quota_blocked")
     # Explicit None distinguishes manual Dev pause from old caches without this key.
     if state.get("activation", {}).get("status") != "quota_blocked":
         activation.setdefault("paused_dispatch_autopilot_id", None)
+    paused_set = set(paused)
+    if metadata:
+        quota_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="quota")
+        if quota_rec:
+            paused_set.update(quota_rec["paused"])
     for lane, plan in plans.items():
-        if plan["id"] in paused:
+        if plan["id"] in paused_set:
             if lane == "qa":
                 activation["paused_qa_autopilot_ids"] = [plan["id"]]
             else:
                 key = "dispatch" if lane == "dev" else lane
                 activation[f"paused_{key}_autopilot_id"] = plan["id"]
     return activation
+
+
+def _verify_live_rule(api, plan, state):
+    """Fetch a single rule and verify its pinned ownership and target identity."""
+    detail = api("autopilot", "get", plan["id"])
+    expected = plan["data"]["autopilot"]
+    current = detail["autopilot"]
+    keys = ("id", "project_id", "title", "description", "assignee_id",
+            "execution_mode", "created_by_type", "created_by_id")
+    if (current.get("status") not in ("active", "paused")
+            or any(k in expected and current.get(k) != expected.get(k) for k in keys)):
+        raise ValueError("Native Autopilot identity changed")
+    return detail
 
 
 def _paused_window_ids(metadata):
@@ -232,6 +319,12 @@ def scheduled_work_window_resume(state, plans, summary, metadata, now):
         return None, None
     if window.get("state") != "paused" or window.get("mode") == "pause_now":
         return None, None
+    if (window.get("origin") != "schedule"
+            and window.get("mode") not in ("schedule", "run_for", "pause_at")
+            and window.get("window_mode") not in ("run_for", "pause_at")):
+        return None, None
+    if window.get("schedule_date") and window.get("schedule_date") >= st["period_date"]:
+        return None, None
     paused_at_raw = window.get("paused_at")
     if not isinstance(paused_at_raw, str) or not paused_at_raw:
         return None, None
@@ -239,8 +332,11 @@ def scheduled_work_window_resume(state, plans, summary, metadata, now):
         paused_at = datetime.fromisoformat(paused_at_raw.replace("Z", "+00:00"))
     except ValueError:
         return None, None
-    if paused_at.tzinfo is None or paused_at.astimezone(timezone.utc) >= st["period_start"]:
+    if paused_at.tzinfo is None:
         return None, None
+    if not (window.get("schedule_date") and window["schedule_date"] < st["period_date"]):
+        if paused_at.astimezone(timezone.utc) >= st["period_start"]:
+            return None, None
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
     retired = state.get("retired_ci_autopilot_id")
     plan_ids = {p["id"] for p in plans.values()}
@@ -299,7 +395,7 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
         for lane, plan in plans.items():
             if plan["id"] not in wanted:
                 continue
-            detail = plan_rules(home, state, state, api)[lane]["data"]
+            detail = _verify_live_rule(api, plan, state)
             validate_schedule(detail.get("triggers"), plan["spec"])
             fresh = detail["autopilot"]
             if identity().get(key) != hold:
@@ -308,7 +404,7 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
                 # Include the current write even if its response is lost.
                 attempted.append((lane, fresh["id"]))
                 api("autopilot", "update", fresh["id"], "--status", "active")
-            detail = api("autopilot", "get", fresh["id"])
+            detail = _verify_live_rule(api, plan, state)
             validate_schedule(detail.get("triggers"), plan["spec"])
             current = detail["autopilot"]
             if current.get("id") != plan["id"] or current.get("status") != "active":
@@ -333,6 +429,9 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
             metadata = identity()
             if key in metadata:
                 raise ValueError("Operator hold removal was not confirmed")
+        if replace_window_encoded is not None or clear_window:
+            if clear_report_parts(api, control, metadata):
+                metadata = identity()
         updated = dict(state)
         updated.pop("operator_hold", None)
         if replacement_window is not None:
@@ -343,7 +442,7 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
             updated.pop("pause_protection", None)
         if wanted:
             updated["activation"] = {"status": "awaiting_run"}
-            if hold == WORK_WINDOW_HOLD_VALUE and attempted:
+            if hold in (WORK_WINDOW_HOLD_VALUE, "protection") and attempted:
                 # Start after the hold is confirmed gone, not at command start.
                 updated["activation"].update(
                     window_resumed_at=(now or datetime.now(timezone.utc)).isoformat(),
@@ -366,7 +465,7 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
                 pending.append(WORK_WINDOW_KEY)
         for lane, rule_id in reversed(attempted):
             try:
-                fresh = plan_rules(home, state, state, api)[lane]["data"]["autopilot"]
+                fresh = _verify_live_rule(api, plans[lane], state)["autopilot"]
                 identity()
                 if fresh["status"] == "active":
                     api("autopilot", "update", rule_id, "--status", "paused")
@@ -512,7 +611,15 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
     summary = health_summary(state, plans, histories, metadata, now=current_now)
     reasons = [b for b in summary["blockers"] if b.startswith("provider_quota:") or b == "dispatch_backlog"]
     should_pause = hold or bool(protect and reasons)
+    quota_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="quota")
+    backlog_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="backlog")
+    active_quota_hold = (
+        quota_rec is not None
+        and (metadata.get("mtw_native_operator_hold") == "protection"
+             or metadata.get("mtw_native_activation") in ("paused", "quota_blocked"))
+    )
     quota = (state.get("activation", {}).get("status") == "quota_blocked"
+             or active_quota_hold
              or any(reason.startswith("provider_quota:") for reason in reasons))
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
     paused_here = [rid for rid in state.get("pause_protection", {}).get("paused_here", []) if rid not in report_ids]
@@ -580,8 +687,15 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         if resume and quota:
             raise ValueError("Installation is quota_blocked; confirm provider quota and resume via wizard --reuse --resume-native")
         if quota:
-            state["activation"] = quota_activation(state, plans, paused_here)
-        state, metadata, resumed = release_hold(home, state, plans, identity, resume, now=current_now)
+            state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
+        extra_backlog_ids = (
+            [rid for rid in backlog_rec["paused"] if rid not in report_ids and rid != state.get("retired_ci_autopilot_id")]
+            if (resume and backlog_rec is not None and metadata.get("mtw_native_operator_hold") == "protection")
+            else ()
+        )
+        state, metadata, resumed = release_hold(
+            home, state, plans, identity, resume, extra_resume_ids=extra_backlog_ids, now=current_now
+        )
         summary = health_summary(state, plans, histories, metadata, now=current_now)
         summary["resumed_here"] = resumed
     if scan:
@@ -619,7 +733,7 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         state.pop("paused_for_update_ids", None)
         state.pop("paused_for_update", None)
         if quota:
-            state["activation"] = quota_activation(state, plans, paused_here)
+            state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
         save(home / "native.json", state)  # Persist intent before a request can lose its response.
         cli("issue", "metadata", "set", state["control_issue"], "--key", "mtw_native_operator_hold", "--type", "string", "--value", hold_value)
         if identity().get("mtw_native_operator_hold") != hold_value:
@@ -627,13 +741,13 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         for lane, plan in plans.items():
             if lane in PROJECT_REPORTS:
                 continue
-            fresh = plan_rules(home, state, state, cli)[lane]["data"]["autopilot"]
+            fresh = _verify_live_rule(cli, plan, state)["autopilot"]
             identity()
             if fresh["status"] == "active":
                 if fresh["id"] not in paused_here:
                     paused_here.append(fresh["id"])
                     if quota:
-                        state["activation"] = quota_activation(state, plans, paused_here)
+                        state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
                     save(home / "native.json", state)
                 cli("autopilot", "update", fresh["id"], "--status", "paused")
             if cli("autopilot", "get", fresh["id"])["autopilot"]["status"] != "paused":

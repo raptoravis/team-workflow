@@ -1,5 +1,7 @@
 """Run-scoped Testbot evidence. A failed or interrupted check blocks this Run."""
 import argparse
+from contextlib import suppress
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import time
 
 from installation_lock import installation_lock
 import multica_api
+from native_contract import TEST_BASELINE_BLOCKED_KEY
 from publisher_check import require_local
 from resources import save
 from runtime_bundle import installed_home
@@ -73,7 +76,7 @@ def daemon_task_id(repo):
     if (task.get("workspace_id") != workspace or task.get("agent_id") != aid
             or task.get("runtime_id") != state["bindings"][node["agent_name"]]
             or task.get("kind") != "autopilot" or not task.get("work_dir")
-            or Path(task["work_dir"]) != directory or run.get("autopilot_id") != rid
+            or Path(task["work_dir"]).resolve() != directory.resolve() or run.get("autopilot_id") != rid
             or run.get("source") not in ("manual", "schedule") or not run.get("id")
             or task.get("autopilot_run_id") != run["id"] or task.get("id") != run.get("task_id")):
         raise ValueError("Testbot task and Run do not match the daemon workdir")
@@ -93,6 +96,12 @@ def receipt_path(repo):
     path = folder / f"mtw-testbot-{task}.json"
     if not folder.is_absolute() or path.is_symlink() or path.resolve() != path:
         raise ValueError("Invalid Testbot receipt path")
+    cutoff = time.time() - 7 * 86400
+    for old in folder.glob("mtw-testbot-*.json"):
+        if old != path and not old.is_symlink():
+            with suppress(OSError):
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
     return path
 
 
@@ -154,6 +163,8 @@ def smoke(repo):
             local = ",".join(filter(None, [os.getenv("NO_PROXY"), "127.0.0.1", "localhost"]))
             result = subprocess.run(cmd, cwd=root, timeout=360,
                                     env=dict(os.environ, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report), NO_PROXY=local))
+            if not report.is_file():
+                raise ValueError(f"{name} report missing, exit {result.returncode}")
             data = json.loads(report.read_text(encoding="utf8"))
             print(name, data["stats"], flush=True)
             if result.returncode:
@@ -193,28 +204,86 @@ def test_argv(command, *, cwd=None, windows=os.name == "nt"):
     if windows and cwd is not None and command[0].replace("\\", "/").removeprefix("./").lower() in (
         ".venv/scripts/python.exe", ".venv/scripts/python",
     ):
-        python = (cwd / ".venv" / "Scripts" / "python.exe").resolve()
-        if not python.is_relative_to(cwd) or not python.is_file():
+        resolved_cwd = Path(cwd).resolve()
+        scripts_dir = resolved_cwd / ".venv" / "Scripts"
+        python = scripts_dir / "python.exe"
+        if (
+            (resolved_cwd / ".venv").is_symlink()
+            or scripts_dir.is_symlink()
+            or not scripts_dir.resolve().is_relative_to(resolved_cwd)
+            or not python.is_file()
+        ):
             raise ValueError("Missing or redirected test environment interpreter")
         return [str(python), *command[1:]]
-    if not windows or command[0].lower() not in ("npm", "npm.cmd"):
+    if not windows or command[0].lower() not in ("npm", "npm.cmd", "npx", "npx.cmd"):
         return command
-    npm = shutil.which("npm.cmd")
+    is_npx = command[0].lower().startswith("npx")
+    shim = shutil.which("npx.cmd" if is_npx else "npm.cmd")
     node = shutil.which("node.exe")
-    if npm and node:
-        entry = Path(npm).parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+    if shim and node:
+        cli_script = "npx-cli.js" if is_npx else "npm-cli.js"
+        entry = Path(shim).parent / "node_modules" / "npm" / "bin" / cli_script
         if entry.is_file():
             return [node, str(entry), *command[1:]]
-    raise ValueError("npm CLI unavailable; use node with the test runner entry point")
+    raise ValueError(f"{'npx' if is_npx else 'npm'} CLI unavailable; use node with the test runner entry point")
+
+
+def _sync_baseline_blocked(repo, base, task_id, *, clear=False):
+    """Best-effort CONTROL status for Testbot baseline gate failures without faking publication heartbeat."""
+    home = installed_home(__file__)
+    if not home:
+        return False
+    try:
+        state = multica_api.load(home / "native.json")
+        nodes = [n for n in state.get("agents", []) if n.get("role") == "Testbot"]
+        if (len(nodes) != 1 or Path(nodes[0]["working_directory"]).resolve() != Path(repo).resolve()
+                or repository_id(repo) != state.get("repository")):
+            return False
+        control = state.get("control_issue")
+        workspace = state.get("workspace")
+        if not control or not workspace:
+            return False
+        token = multica_api.workspace_id.set(workspace)
+        prof = multica_api.profile.set(state.get("profile") or None)
+        try:
+            if clear:
+                meta = (multica_api.cli("issue", "get", control).get("metadata") or {})
+                if TEST_BASELINE_BLOCKED_KEY in meta:
+                    multica_api.cli("issue", "metadata", "delete", control, "--key", TEST_BASELINE_BLOCKED_KEY)
+            else:
+                payload = json.dumps(
+                    dict(
+                        at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        base=base,
+                        phase="baseline",
+                        task_id=task_id,
+                    ),
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                multica_api.cli(
+                    "issue", "metadata", "set", control,
+                    "--key", TEST_BASELINE_BLOCKED_KEY,
+                    "--type", "string",
+                    "--value", payload,
+                )
+            return True
+        finally:
+            multica_api.profile.reset(prof)
+            multica_api.workspace_id.reset(token)
+    except Exception:
+        return False
 
 
 def record(repo, base, phase, cwd, command):
     repo = repo.resolve(strict=True)
     path = receipt_path(repo)
+    task_id = path.stem.removeprefix("mtw-testbot-")
     with installation_lock(path, "Testbot check"):
         state = read_state(path, base)
         state["status"] = "running"
         save(path, state)  # Interrupted processes must never leave an older green receipt.
+        baseline_started = False
         try:
             if git(repo, "rev-parse", "HEAD") != base:
                 raise ValueError("Testbot HEAD changed")
@@ -223,12 +292,15 @@ def record(repo, base, phase, cwd, command):
                 if state.get("baseline"):
                     raise ValueError("This Run already recorded its baseline")
                 if repository_id(repo) == deploy.DOKI:
+                    baseline_started = True
                     state["browser_tests"] = smoke(repo)
                     if deploy.is_dev(repo):
                         state["cli_tests"] = cli_regression(repo)
                         state["online_e2e"] = deploy.online(repo, base, git)
                 elif not command:
                     raise ValueError("A baseline test command is required")
+                else:
+                    baseline_started = True
             elif not state.get("baseline"):
                 raise ValueError("Run the baseline first")
             if phase == "final":
@@ -252,11 +324,15 @@ def record(repo, base, phase, cwd, command):
                     raise ValueError("Test files changed during verification")
                 state["tree"] = tree
             state.update(status="passed", checks=state["checks"] + 1)
-        except BaseException:
+        except BaseException as exc:
             state["status"] = "failed"
             save(path, state)
+            if baseline_started and isinstance(exc, Exception):
+                _sync_baseline_blocked(repo, base, task_id, clear=False)
             raise
         save(path, state)
+        if phase == "baseline":
+            _sync_baseline_blocked(repo, base, task_id, clear=True)
         return state
 
 

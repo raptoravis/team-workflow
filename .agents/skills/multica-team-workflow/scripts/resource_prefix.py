@@ -86,7 +86,8 @@ def migrate_sessions(home, config, apply=False):
         raise ValueError("Issue origin registry changed")
     rows, seen, offset = [], set(), 0
     while True:
-        page = cli("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100", "--offset", str(offset))
+        page = cli("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100", "--offset", str(offset),
+                   "--fields", "id,title,project_id,creator_type,creator_id,metadata,labels")
         batch = page["issues"]
         if any(i["id"] in seen for i in batch) or (page.get("has_more") and not batch):
             raise ValueError("Incomplete project issue inventory")

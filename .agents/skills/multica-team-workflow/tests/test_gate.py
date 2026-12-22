@@ -247,15 +247,8 @@ class GateHelpers(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "repo"
-            git(
-                ROOT,
-                "clone",
-                "--no-local",
-                "--depth",
-                "1",
-                str(Path(git(ROOT, "rev-parse", "--show-toplevel"))),
-                str(repo),
-            )
+            from repo_fixture import clone_fixture
+            clone_fixture(repo)
             sha = git(repo, "rev-parse", "HEAD")
             branch = git(repo, "branch", "--show-current")
 
@@ -366,9 +359,9 @@ class GateHelpers(unittest.TestCase):
             (root / "checks.json").write_text(json.dumps(dict(executor="host", commands=[command])))
             loaded = checks.load_checks(manifest)
             self.assertIsNone(loaded[0])
-            source = git(ROOT, "rev-parse", "--show-toplevel")
             repo = root / "repo"
-            git(ROOT, "clone", "--no-local", "--depth", "1", source, str(repo))
+            from repo_fixture import clone_fixture
+            clone_fixture(repo)
             sha = git(repo, "rev-parse", "HEAD")
             self.assertEqual(gate.test_revision(repo, sha, loaded, lambda: None),
                              git(repo, "rev-parse", "HEAD^{tree}"))
@@ -383,8 +376,8 @@ class GateHelpers(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "repo"
-            git(ROOT, "clone", "--no-local", "--depth", "1",
-                git(ROOT, "rev-parse", "--show-toplevel"), str(repo))
+            from repo_fixture import clone_fixture
+            clone_fixture(repo)
             sha = git(repo, "rev-parse", "HEAD")
             dirty = (None, [[sys.executable, "-c", "from pathlib import Path; Path('.gitignore').write_text('changed')"]])
             with self.assertRaisesRegex(ValueError, "changed the tested revision"):

@@ -1,5 +1,6 @@
 """Opt-in, machine-local Codex account checks for built-in Multica runtimes."""
 
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -70,7 +71,7 @@ def read_limits(home):
                           text=True, encoding="utf-8") as proc:
         # Keep stdin open until the asynchronous response arrives. EOF cancels
         # pending requests, including the quota lookup.
-        timer = Timer(25, proc.stdin.close)
+        timer = Timer(25, proc.kill)
         timer.start()
         try:
             def send(method, params, request_id=None):
@@ -82,7 +83,13 @@ def read_limits(home):
 
             send("initialize", {"clientInfo": {"name": "multica-preflight", "version": "1"}}, 1)
             for line in proc.stdout:
-                message = json.loads(line)
+                stripped = line.strip()
+                if not stripped.startswith("{"):
+                    continue
+                try:
+                    message = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
                 if message.get("id") == 1 and "result" in message:
                     send("initialized", {})
                     send("account/rateLimits/read", None, 2)
@@ -92,7 +99,8 @@ def read_limits(home):
                     break
         finally:
             timer.cancel()
-            proc.stdin.close()
+            with suppress(OSError):
+                proc.stdin.close()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:

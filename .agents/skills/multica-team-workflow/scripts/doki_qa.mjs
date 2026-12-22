@@ -46,7 +46,17 @@ export async function acquireAccount() {
         lock.listen({ host: '127.0.0.1', port: 48660 + slot, exclusive: true }, ready)
       })
       lock.unref()
-      return { slot, email: qaEmail(slot), release: () => lock.close() }
+      let released = false
+      return {
+        slot,
+        email: qaEmail(slot),
+        release: () => {
+          if (!released) {
+            released = true
+            lock.close()
+          }
+        },
+      }
     } catch (error) {
       if (error.code !== 'EADDRINUSE') throw error
     }
@@ -368,7 +378,13 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
     const errors = []
     page.on('pageerror', () => errors.push('pageerror'))
     page.on('console', message => { if (message.type() === 'error') errors.push('console') })
-    page.on('response', response => { if (response.status() >= 400) errors.push(response.status()) })
+    page.on('response', response => {
+      try {
+        if (new URL(response.url()).origin === origin && response.status() >= 400) errors.push(response.status())
+      } catch {
+        // Ignore non-URL or data responses.
+      }
+    })
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame() && new URL(frame.url()).pathname.startsWith('/scripts/')) errors.push('play')
     })
@@ -456,16 +472,18 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
     } })
     const review = freeReviewGuard(session.user.id, verifyAccount, accountApi)
     let submitted = false
+    let submitting = false
     let confirmation
     const blocked = []
     const blockedCounts = new Map()
     const trials = new Set()
     const dialogues = new Set()
-    await context.route('**/api/**', async route => {
+    await context.route('**/*', async route => {
       const req = route.request()
+      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method())) return route.continue()
       const url = new URL(req.url())
       const path = url.pathname
-      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method())) return route.continue()
+      let isPackCreate = false
       try {
         if (url.origin !== origin) {
           if (!rtcHandshake(url, req.method(), req.headers())) throw Error('Outside dev QA write scope')
@@ -500,21 +518,27 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
           throw Error('Outside dev QA write scope')
         }
         if (/^\/api\/creator\/packs(?:\/stream)?\/?$/.test(path)) {
-          if (!creator || !confirmation || submitted || req.method() !== 'POST' ||
+          isPackCreate = true
+          if (!creator || !confirmation || submitted || submitting || req.method() !== 'POST' ||
               req.headers().authorization !== 'DokiSession ' + session.session_id ||
               req.postDataJSON()?.durationTier !== 'short') {
             throw Error('Only one free short story per QA Run')
           }
-          submitted = true
-          if (!(await check()).freeStory) throw Error('Free first short story unavailable')
-          if (!confirmation) throw Error('Free confirmation expired')
-          if (confirmation.preview) {
-            await route.abort('blockedbyclient')
-            confirmation?.resolve()
-            return
+          submitting = true
+          try {
+            if (!(await check()).freeStory) throw Error('Free first short story unavailable')
+            if (!confirmation || submitted) throw Error('Free confirmation expired')
+            if (confirmation.preview) {
+              await route.abort('blockedbyclient')
+              confirmation?.resolve()
+              return
+            }
+            submitted = true
+            if (req.postDataJSON().ephemeralPlaytest === true) review.arm(req.headers()['idempotency-key'])
+            confirmation.resolve()
+          } finally {
+            submitting = false
           }
-          if (req.postDataJSON().ephemeralPlaytest === true) review.arm(req.headers()['idempotency-key'])
-          confirmation.resolve()
         } else if (/^\/api\/creator\/packs\/[^/]+\/(resume|art|generation-checkpoint)(\/|$)/.test(path)) {
           if (!creator || !submitted || url.search || req.headers().authorization !== 'DokiSession ' + session.session_id ||
               !path.endsWith('/generation-checkpoint')) throw Error('Paid retries and extra media are disabled')
@@ -522,6 +546,13 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
           const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('QA review failed') })
           if (response.status() >= 300 && response.status() < 400) throw Error('QA review redirect refused')
           return route.fulfill({ response })
+        } else if (/^\/api\/(creator|studio)(\/|$)/.test(path)) {
+          // Only allow non-publishing draft playtest/framework reads or explicit helpers via accountApi;
+          // block browser-initiated publish, delete, fork, or media generation mutations.
+          if (/\/(publish|unpublish|fork|delete|regenerate|media|voice|tts|video|image)(\/|$)/i.test(path) ||
+              req.method() === 'DELETE') {
+            throw Error('Outside dev QA creator/studio write scope')
+          }
         }
       } catch (error) {
         const reason = error instanceof SyntaxError ? 'Invalid request body' : error.message.split('\n')[0]
@@ -530,7 +561,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
         const message = req.method() + ' ' + (url.origin === origin ? '' : url.origin) + safePath + ' — ' + reason
         blocked.push(message)
         blockedCounts.set(message, (blockedCounts.get(message) ?? 0) + 1)
-        confirmation?.reject(Error(message))
+        if (isPackCreate) confirmation?.reject(Error(message))
         return route.abort('blockedbyclient')
       }
       return route.continue()
@@ -577,8 +608,14 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
     }
     const reviews = new Map()
     const reviewDraft = language => {
-      if (!reviews.has(language)) reviews.set(language, check().then(() =>
-        ensureReviewDraft(language, session.user.id, accountApi, check)))
+      if (!reviews.has(language)) {
+        reviews.set(
+          language,
+          check()
+            .then(() => ensureReviewDraft(language, session.user.id, accountApi, check))
+            .finally(() => reviews.delete(language)),
+        )
+      }
       return reviews.get(language)
     }
     return { slot, browser, context, page, check, story, reviewDraft, ensureSaveSpace, confirmFree, blocked, blockedCounts }

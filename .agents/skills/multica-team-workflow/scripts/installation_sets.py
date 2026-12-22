@@ -51,7 +51,7 @@ def select_set(args, repo, choose, interactive=False):
     if cleanup and new:
         raise ValueError("cleanup cannot create a new bot set")
     if requested!=base and not new and not explicit:
-        explicit = meta["set_id"]
+        explicit = meta.get("set_id") or requested.name[len(base.name)+2:]
     rows=[]
     for home in [base,*sorted(base.parent.glob(base.name+"--*"))]:
         if not home.is_dir() or home.is_symlink() or home.resolve()!=home or not populated(home):
@@ -71,7 +71,8 @@ def select_set(args, repo, choose, interactive=False):
         if explicit:
             id_=valid_set(explicit)
         else:
-            seed=valid_set(re.sub(r"[^a-z0-9_-]+","-",getattr(args,"machine",None) or host_name())[:36].strip("-_") or "set")
+            seed_source = (getattr(args,"machine",None) or host_name()).lower()
+            seed=valid_set(re.sub(r"[^a-z0-9_-]+","-",seed_source)[:36].strip("-_") or "set")
             id_=seed
             counter=2
             while any(r["id"]==id_ for r in rows) or (base.parent/(base.name+"--"+id_)).exists():

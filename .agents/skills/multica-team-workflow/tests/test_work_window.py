@@ -1174,5 +1174,267 @@ class RecurringWorkScheduleTests(unittest.TestCase):
             self.assertEqual(case.autos["native-ap"]["status"], "paused")
 
 
+class WorkWindowFeishuNotificationTests(unittest.TestCase):
+    def _make_io(self, now):
+        cfg = tnd.make_config()
+        io = tnd.FakeIO(cfg, now=now)
+        scan_spec = rule_specs(cfg)["scan"]
+        io.autopilots["ap-scan"] = {
+            "id": "ap-scan",
+            "workspace_id": cfg["workspace"],
+            "project_id": cfg["project"],
+            "title": scan_spec["title"],
+            "description": scan_spec["prompt"],
+            "execution_mode": "run_only",
+            "assignee_id": "agent-scan",
+            "status": "active",
+        }
+        io.ap_runs["ap-scan"] = []
+        return cfg, io
+
+    def _make_notifier(self, sent, *, fail=False, enabled_event=True, routes=None):
+        import feishu_notify as fn
+
+        def post(url, payload, headers=None, timeout=15):
+            if fail:
+                raise RuntimeError("simulated feishu outage")
+            sent.append(copy.deepcopy(payload))
+            return 200, {"code": 0, "msg": "success"}
+
+        cfg = {
+            "enabled": True,
+            "mode": "webhook",
+            "webhook": {"url": "https://open.feishu.cn/open-apis/bot/v2/hook/test-ww-hook"},
+            "default_mentions": ["ou_default"],
+            "fallback_mention_all": True,
+            "events": {"work_window": enabled_event},
+            "routes": routes or {},
+            "members": {"u1": {"name": "Alice", "open_id": "ou_alice"}},
+        }
+        return fn.FeishuNotifier(cfg, http_post=post)
+
+    def test_schedule_expiry_notifies_draining_then_pause_with_duration_counts_and_waiting(self):
+        # Tuesday 2026-12-22 09:00 CST == 01:00Z -> armed at 09:00 CST, closes 19:00 CST (11:00Z)
+        start_utc = datetime(2026, 12, 22, 1, 0, 0, tzinfo=timezone.utc)
+        expire_utc = datetime(2026, 12, 22, 11, 0, 5, tzinfo=timezone.utc)
+        cfg, io = self._make_io(expire_utc)
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(
+            version=1,
+            state="armed",
+            mode="schedule",
+            origin="schedule",
+            schedule_date="2026-12-22",
+            armed_at=nd.format_utc(start_utc),
+            pause_at="2026-12-22T11:00:00Z",
+            timezone="Asia/Shanghai",
+        ))
+        # Two issues completed during the 09:00-19:00 window (1 business + 1 QA)
+        done_bug = io.add_issue(
+            "bug-done",
+            status="done",
+            title="mtw:[bug] 已修复的导出问题",
+            labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+            metadata={"mtw_native_scope": io.scope},
+        )
+        done_bug["created_at"] = "2026-12-22T02:00:00Z"
+        done_bug["updated_at"] = "2026-12-22T06:00:00Z"
+        done_qa = io.add_issue(
+            "qa-done",
+            status="done",
+            title="mtw:[qa] login / desktop",
+            labels=("mtw:type:qa-session",),
+            metadata={"mtw_native_scope": io.scope},
+        )
+        done_qa["created_at"] = "2026-12-22T03:00:00Z"
+        done_qa["updated_at"] = "2026-12-22T04:00:00Z"
+        # An old issue done yesterday must NOT be counted in today's window
+        old_done = io.add_issue(
+            "bug-old",
+            status="done",
+            title="mtw:[bug] 昨天已结单",
+            labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+            metadata={"mtw_native_scope": io.scope},
+        )
+        old_done["created_at"] = "2026-12-21T02:00:00Z"
+        old_done["updated_at"] = "2026-12-21T08:00:00Z"
+        # One issue still waiting in review, one deferred needing human
+        wait_bug = io.add_issue(
+            "bug-wait",
+            status="in_review",
+            title="mtw:[bug] 登录按钮防连点",
+            labels=("mtw:type:bug", "mtw:source:qabot", "mtw:review:pending", "mtw:attempt:0"),
+            metadata={"mtw_native_scope": io.scope, "mtw_candidate": f"100.n.dev.agent-dev:{tnd.SHA_BASE}:{tnd.SHA_COMMIT}:-:-:{tnd.SHA_TREE}"},
+        )
+        wait_bug["created_at"] = "2026-12-22T08:00:00Z"
+        wait_bug["updated_at"] = "2026-12-22T10:30:00Z"
+        human_bug = io.add_issue(
+            "bug-human",
+            status="todo",
+            title="mtw:[bug] 支付回调超时",
+            labels=("mtw:type:bug", "mtw:source:qabot", "mtw:need-human", "mtw:attempt:0"),
+            metadata={"mtw_native_scope": io.scope},
+        )
+        human_bug["created_at"] = "2026-12-22T09:00:00Z"
+        human_bug["updated_at"] = "2026-12-22T09:30:00Z"
+
+        sent = []
+        notifier = self._make_notifier(sent)
+        res1 = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+        self.assertEqual(res1["exit_reason"], "completed")
+        self.assertEqual(len(sent), 1)
+        card1 = sent[0]["card"]
+        self.assertEqual(card1["header"]["template"], "orange")
+        self.assertIn("已到期，正在收尾剩余工单", card1["header"]["title"]["content"])
+        md1 = card1["elements"][0]["content"]
+        self.assertNotIn("相关人员", md1)
+        self.assertNotIn('<at id="all">', md1)
+        self.assertIn("10 小时", md1)
+        self.assertIn("循环排班", md1)
+        self.assertIn("已完成 2 单（业务单 1、QA 会话 1）", md1)
+        self.assertIn("本批共 2 单，等待完成 1 单，暂缓未完成 1 单", md1)
+        self.assertIn("等待完成：`BUG-WAIT` mtw:[bug] 登录按钮防连点", md1)
+        self.assertIn("暂缓未完成：`BUG-HUMAN` mtw:[bug] 支付回调超时（需要人工介入）", md1)
+
+        # Second pass while still draining does NOT send a duplicate notice
+        io.now_dt = datetime(2026, 12, 22, 11, 5, 0, tzinfo=timezone.utc)
+        nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+        self.assertEqual(len(sent), 1)
+
+        # Complete waiting issue 22 minutes after 19:00 -> pauses and sends completion notice
+        io.now_dt = datetime(2026, 12, 22, 11, 22, 0, tzinfo=timezone.utc)
+        io.issues["bug-wait"]["status"] = "done"
+        io.issues["bug-wait"]["assignee_id"] = None
+        io.issues["bug-wait"]["updated_at"] = "2026-12-22T11:21:00Z"
+        for run in io.runs.get("bug-wait", []):
+            run["status"] = "completed"
+        res3 = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+        self.assertEqual(res3["exit_reason"], "work_window_paused")
+        self.assertEqual(len(sent), 2)
+        card2 = sent[1]["card"]
+        self.assertEqual(card2["header"]["template"], "green")
+        self.assertIn("收尾完成，托管自动化已暂停", card2["header"]["title"]["content"])
+        md2 = card2["elements"][0]["content"]
+        self.assertIn("10 小时 22 分钟", md2)
+        self.assertIn("收尾耗时 22 分钟", md2)
+        self.assertIn("已完成 3 单（业务单 2、QA 会话 1）", md2)
+        self.assertIn("本批共 2 单，已完成 1 单，暂缓未完成 1 单", md2)
+        self.assertIn("暂缓未完成：`BUG-HUMAN`", md2)
+        self.assertIn("2026-12-23 09:00 (Asia/Shanghai)", md2)
+        self.assertIn("已暂停自动化", md2)
+
+    def test_empty_single_shot_expiry_coalesces_into_one_paused_notice_and_outage_never_blocks_pause(self):
+        start_utc = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        expire_utc = datetime(2026, 12, 22, 8, 0, 5, tzinfo=timezone.utc)
+        cfg, io = self._make_io(expire_utc)
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(
+            version=1,
+            state="armed",
+            mode="run_for",
+            duration_seconds=7200,
+            armed_at=nd.format_utc(start_utc),
+            pause_at="2026-12-22T08:00:00Z",
+            timezone="Asia/Shanghai",
+        ))
+        sent = []
+        notifier = self._make_notifier(sent)
+        res = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+        self.assertEqual(res["exit_reason"], "work_window_paused")
+        # Coalesced into ONE notification (not two!)
+        self.assertEqual(len(sent), 1)
+        card = sent[0]["card"]
+        self.assertEqual(card["header"]["template"], "blue")
+        self.assertIn("已到期，托管自动化已暂停", card["header"]["title"]["content"])
+        md = card["elements"][0]["content"]
+        self.assertIn("2 小时", md)
+        self.assertIn("限时窗口", md)
+        self.assertIn("无待收尾工单", md)
+        # Single-shot run_for does NOT claim Watchdog auto-resume
+        self.assertNotIn("Watchdog 自动恢复", md)
+
+        # Feishu outage NEVER blocks pause
+        cfg2, io2 = self._make_io(expire_utc)
+        io2.issues[cfg2["control_issue"]]["metadata"][WORK_WINDOW_KEY] = encode_work_window(dict(
+            version=1,
+            state="armed",
+            mode="run_for",
+            duration_seconds=7200,
+            armed_at=nd.format_utc(start_utc),
+            pause_at="2026-12-22T08:00:00Z",
+            timezone="Asia/Shanghai",
+        ))
+        failing = self._make_notifier([], fail=True)
+        res_fail = nd.NativeDispatcher(cfg2, mode="dev", io=io2, notifier=failing).run()
+        self.assertEqual(res_fail["exit_reason"], "work_window_paused")
+        self.assertEqual(res_fail["notifications"]["failed"], 1)
+
+        # Disabling work_window event suppresses the notice cleanly
+        cfg3, io3 = self._make_io(expire_utc)
+        io3.issues[cfg3["control_issue"]]["metadata"][WORK_WINDOW_KEY] = encode_work_window(dict(
+            version=1,
+            state="armed",
+            mode="run_for",
+            duration_seconds=7200,
+            armed_at=nd.format_utc(start_utc),
+            pause_at="2026-12-22T08:00:00Z",
+            timezone="Asia/Shanghai",
+        ))
+        sent_off = []
+        muted = self._make_notifier(sent_off, enabled_event=False)
+        res_off = nd.NativeDispatcher(cfg3, mode="dev", io=io3, notifier=muted).run()
+        self.assertEqual(res_off["exit_reason"], "work_window_paused")
+        self.assertEqual(len(sent_off), 0)
+
+    def test_manual_drain_after_paused_schedule_does_not_inherit_schedule_metadata(self):
+        import queue_drain
+        now = datetime(2026, 12, 22, 3, 0, 0, tzinfo=timezone.utc)
+        paused_schedule = dict(
+            version=1,
+            state="paused",
+            mode="drain",
+            origin="schedule",
+            window_mode="schedule",
+            schedule_date="2026-12-21",
+            started_at="2026-12-21T01:00:00Z",
+            armed_at="2026-12-21T11:00:00Z",
+            paused_at="2026-12-21T11:10:00Z",
+            timezone="Asia/Shanghai",
+            issue_ids=[],
+        )
+        record = queue_drain.arm({}, "scope", "ctrl-1", now, "Asia/Shanghai", paused_schedule)
+        self.assertNotIn("origin", record)
+        self.assertNotIn("schedule_date", record)
+        self.assertNotIn("window_mode", record)
+        self.assertNotIn("started_at", record)
+
+    def test_scheduled_resume_handles_drained_run_for_and_pause_at_windows(self):
+        from native_health import scheduled_work_window_resume
+        from native_contract import default_work_schedule, encode_work_schedule, encode_work_window, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY
+        # Wednesday 09:05 CST (01:05Z) after Tuesday run_for window drained and paused at 18:10 CST (10:10Z)
+        now = datetime(2026, 12, 23, 1, 5, 0, tzinfo=timezone.utc)
+        meta = {
+            WORK_SCHEDULE_KEY: encode_work_schedule(default_work_schedule()),
+            WORK_WINDOW_KEY: encode_work_window(dict(
+                version=1,
+                state="paused",
+                mode="drain",
+                window_mode="run_for",
+                armed_at="2026-12-22T10:00:00Z",
+                paused_at="2026-12-22T10:10:00Z",
+                timezone="Asia/Shanghai",
+                issue_ids=[],
+                paused_autopilot_ids=["ap-dev"],
+            )),
+            "mtw_native_operator_hold": "scheduled_pause",
+        }
+        plans = {"dev": dict(id="ap-dev", data=dict(autopilot=dict(status="paused")))}
+        summary = dict(operator_hold="scheduled_pause")
+        ids, replacement = scheduled_work_window_resume({}, plans, summary, meta, now)
+        self.assertEqual(ids, ["ap-dev"])
+        self.assertEqual(replacement["mode"], "schedule")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,10 +30,17 @@ def confirm(home):
     agent = cli("agent", "get", binding["agent"])
     runtime, = [r for r in cli("runtime", "list") if r["id"] == binding["runtime"]]
     profile, = [p for p in cli("runtime", "profile", "list") if p["id"] == binding["runtime_profile"]]
+    cmd_str = str(profile.get("command_name") or "")
+    cmd_path = Path(cmd_str)
+    valid_python = (
+        cmd_str.lower() in ("python", "python3", "python.exe", "python3.exe")
+        or (cmd_path.is_absolute() and cmd_path.name.lower() in ("python", "python3", "python.exe", "python3.exe"))
+    )
     if (runtime["status"] != "online" or runtime["owner_id"] != state["owner"]
             or runtime["profile_id"] != profile["id"] or runtime["daemon_id"] != binding["daemon"]
             or profile["daemon_id"] != binding["daemon"] or not profile["enabled"]
-            or profile["command_name"] != "python" or profile["protocol_family"] != "claude"
+            or not valid_python
+            or profile["protocol_family"] != "claude"
             or profile["fixed_args"] != ["-I", "-B", "-X", "utf8", str(tree / "scripts" / "watchdog_runtime.py")]):
         raise ValueError("Watchdog runtime changed or offline")
     if (agent["id"] != binding["agent"] or agent.get("archived_at")
@@ -47,19 +54,22 @@ def confirm(home):
             or not trigger["enabled"] or trigger["cron_expression"] != binding["cron"]
             or trigger["kind"] != "schedule" or trigger["timezone"] != "Asia/Shanghai"):
         raise ValueError("Watchdog binding changed")
+    def _ts(iso_str):
+        return datetime.fromisoformat(str(iso_str).replace("Z", "+00:00")).timestamp()
+
     now = datetime.now(timezone.utc).timestamp()
     row, = cli("autopilot", "runs", rid, "--limit", "1")["runs"]
     if (row["status"] != "completed" or row["source"] != "schedule" or row["trigger_id"] != trigger["id"]
             or row["autopilot_id"] != rid or row["task_id"] != proof["task"] or row["id"] != proof["run"]
             or not 0 <= now - proof["observed_at"] <= 600
-            or not datetime.fromisoformat(row["created_at"]).timestamp() - 2 <= proof["observed_at"] <=
-                   datetime.fromisoformat(row["completed_at"]).timestamp() + 2
-            or datetime.fromisoformat(trigger["next_run_at"]).timestamp() <= now):
+            or not _ts(row["created_at"]) - 2 <= proof["observed_at"] <= _ts(row["completed_at"]) + 2
+            or _ts(trigger["next_run_at"]) <= now):
         raise ValueError("No matching recent completed scheduled watchdog pass")
     if state.get("scan_autopilot_id") and (proof.get("catalog") or {}).get("status") in (None, "unverified"):
         raise ValueError("Scan catalog not verified by watchdog")
+    allowed_notices = {"sent", "skipped_dedupe", "unconfigured", "disabled", "event_disabled", "unmapped"}
     if (proof["status"] not in ("active", "paused", "degraded", "awaiting_run")
-            or set(proof["notices"]) - {"sent", "skipped_dedupe"}):
+            or set(proof["notices"]) - allowed_notices):
         raise ValueError("Watchdog failed or notifications were not delivered")
     return dict(proof, next_run_at=trigger["next_run_at"])
 

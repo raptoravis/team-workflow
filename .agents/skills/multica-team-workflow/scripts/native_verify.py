@@ -63,7 +63,10 @@ VERIFY_STAGES = frozenset({
     PR_MERGE_STAGE,
 })
 WORK_TYPES = frozenset({"mtw:type:bug", FEATURE_LABEL, QA_OPTIMIZATION_LABEL, CI_REPAIR_LABEL, PR_MERGE_LABEL})
-AUTOCLOSE_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#[0-9]+\b", re.I)
+AUTOCLOSE_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+\b",
+    re.I,
+)
 
 
 def parse_json_str(value):
@@ -362,7 +365,36 @@ class NativeVerifier:
         reason = source_type_blocker(next(iter(sources)), wtype)
         if reason:
             return None, reason
-        creator = self.io.cli("agent", "get", issue["creator_id"])
+        try:
+            creator = self.io.cli("agent", "get", issue["creator_id"])
+        except RuntimeError as exc:
+            err = str(exc).lower()
+            is_perm = any(tok in err for tok in ("403", "forbidden", "permission", "unauthorized", "access denied"))
+            meta = issue_meta(issue)
+            claim = parse_json_str(meta.get("mtw_native_claim"))
+            ticket = meta.get("mtw_ticket")
+            ctrl_id = claim.get("control_issue") if isinstance(claim, dict) else None
+            dispatcher_id = claim.get("dispatcher_agent") if isinstance(claim, dict) else None
+            if (is_perm and meta.get("mtw_native_scope") == self.scope
+                    and isinstance(ticket, str) and ticket
+                    and isinstance(claim, dict)
+                    and claim.get("agent") == self.agent_id
+                    and claim.get("role") == "verify"
+                    and claim.get("ticket") == ticket
+                    and isinstance(ctrl_id, str) and ctrl_id
+                    and isinstance(dispatcher_id, str) and dispatcher_id):
+                try:
+                    ctrl = self.io.cli("issue", "get", ctrl_id)
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    return None, "creator_lookup_unavailable"
+                cmeta = issue_meta(ctrl)
+                if (matches_control(ctrl, ctrl_id, self.project, self.scope)
+                        and cmeta.get("mtw_native_scope") == self.scope
+                        and cmeta.get("mtw_dispatcher_id") == dispatcher_id):
+                    return wtype, None
+            return None, "creator_lookup_unavailable"
+        except (OSError, subprocess.SubprocessError):
+            return None, "creator_lookup_unavailable"
         clines = (creator.get("instructions") or "").splitlines() if isinstance(creator, dict) else []
         if has_qa:
             if "MTW_NATIVE_WORKER 1" not in clines or not matches_scope(self.scope_cfg, creator, "qa"):
@@ -633,7 +665,16 @@ class NativeVerifier:
                 elif snapshot and not reasons:
                     cand = tested["candidate"]
                     existing_deliv = meta.get("mtw_delivery", "")
-                    if not existing_deliv and (
+                    dparts = existing_deliv.split(":") if existing_deliv else []
+                    reusable_deliv = (
+                        len(dparts) == 3
+                        and dparts[1] == tested["verify_ticket"]
+                        and valid_sha(dparts[2])
+                        and snapshot["head"] == dparts[2]
+                        and snapshot["merge"] == "-"
+                        and snapshot["tree"] == cand["tree"]
+                    )
+                    if not reusable_deliv and (
                         snapshot["head"] != cand["head"]
                         or snapshot["merge"] != cand["merge"]
                         or snapshot["tree"] != cand["tree"]
@@ -644,8 +685,8 @@ class NativeVerifier:
                             ctx["worktree"],
                             ci_mode=claim.get("ci_mode"),
                             base=cand["base"],
-                            tree_or_commit=cand["tree"],
-                            is_commit=False,
+                            tree_or_commit=dparts[2] if reusable_deliv else cand["tree"],
+                            is_commit=reusable_deliv,
                             is_ci_repair=(ctx["work_type"] == CI_REPAIR_LABEL),
                         )
                         if drift["action"] != "ok":
@@ -760,17 +801,19 @@ class NativeVerifier:
             if parallel:
                 cache = stage_one_cache(self, ctx, before, spec, commands)
 
+        npm_idx = 2 + (1 if commands[:1] == [["git", "diff", "--cached", "--check"]] else 0)
+
         def run_one(idx, cmd):
             log_file = ev_dir / f"{idx:02d}-check.log"
-            if idx == 2 and cache and cache.npm_ready():
+            if idx == npm_idx and cache and cache.npm_ready():
                 log_file.write_text("npm ci reused after dependency integrity check\n", encoding="utf8")
                 return dict(index=idx, command=cmd, exit_code=0, passed=True, duration_seconds=0,
                             log_file=str(log_file), tail=[], reused="npm")
-            if idx == 2 and cache:
+            if idx == npm_idx and cache:
                 cache.invalidate("npm.json")
             rc, elapsed, tail = self.io.run_cmd(worktree, cmd, str(log_file), timeout=3600)
             passed = (rc == 0)
-            if passed and cache and idx == 2:
+            if passed and cache and idx == npm_idx:
                 cache.remember_npm()
             return dict(
                 index=idx,
@@ -976,6 +1019,8 @@ class NativeVerifier:
                 ident = ctx["issue"].get("identifier") or self.issue_id
                 title = (ctx["issue"].get("title") or "fix issue").strip()
                 msg = commit_message or f"fix: {title} ({ident})"
+                if AUTOCLOSE_RE.search(msg):
+                    msg = AUTOCLOSE_RE.sub("[ref]", msg)
                 self.io.git(worktree, "commit", "-m", msg)
                 _, commit_sha, _ = self.io.git(worktree, "rev-parse", "HEAD")
             _, post_errs = self._inspect_worktree(worktree, expect_branch=expected_branch)
@@ -1048,6 +1093,8 @@ class NativeVerifier:
 
         ident = ctx["issue"].get("identifier") or self.issue_id
         title = pr_title or f"fix: {(ctx['issue'].get('title') or '').strip()} ({ident})"
+        if AUTOCLOSE_RE.search(title):
+            title = AUTOCLOSE_RE.sub("[ref]", title)
         if ident not in title:
             title = f"{title} ({ident})"
         if pr_body_file and Path(pr_body_file).is_file():
@@ -1179,10 +1226,15 @@ class NativeVerifier:
         return []
 
     def _gh_strict_branch_protected(self):
-        try:
-            prot = self.io.gh("api", f"repos/{self.repo}/branches/{quote(self.branch, safe='')}/protection")
-        except Exception:
-            return False
+        prot = None
+        for attempt in range(2):
+            try:
+                prot = self.io.gh("api", f"repos/{self.repo}/branches/{quote(self.branch, safe='')}/protection")
+                break
+            except Exception as exc:
+                if attempt == 1 or "404" in str(exc):
+                    return False
+                time.sleep(0.5)
         if not isinstance(prot, dict):
             return False
         rsc = prot.get("required_status_checks")
@@ -1354,13 +1406,13 @@ class NativeVerifier:
                 # Never re-send merge request for the same PR+COMMIT
                 self._report_result(ticket, "human", action="merge")
                 return dict(action="ci", outcome="human", reasons=["duplicate_merge_request_same_commit"])
-        self._set_meta(self.issue_id, "mtw_merge_request", req_val)
 
-        # Final re-verify immediately before merge
+        # Final re-verify immediately before recording mtw_merge_request and merging
         slot_errs_2 = self._verify_control_and_slot(claim, pr_num, commit_sha, base_sha, ticket)
         if slot_errs_2:
             self._report_result(ticket, "human")
             return dict(action="ci", outcome="human", reasons=slot_errs_2)
+        self._set_meta(self.issue_id, "mtw_merge_request", req_val)
 
         # Execute single merge
         merge_err = None

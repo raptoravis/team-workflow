@@ -1,5 +1,6 @@
 """Validate the records shared by Review, Verify and the dispatcher."""
 
+import json
 import re
 
 from multica_api import meta, tags
@@ -7,6 +8,8 @@ from multica_api import meta, tags
 
 def valid_ticket(ticket, role, owner=None):
     # Older assignments omitted the role, but still carried a timestamp, nonce and owner.
+    if not isinstance(ticket, str):
+        return False
     parts = ticket.split(".")
     return (
         (len(parts) == 3 or (len(parts) == 4 and parts[2] == role))
@@ -48,20 +51,33 @@ def reviewed_revision(item):
     return base, head
 
 
+def _valid_remote_branch(item, remote_name):
+    if re.fullmatch(r"fix/issue-" + re.escape(item["id"]) + r"(?:-after-[0-9]+)?", remote_name):
+        return True
+    raw_ws = meta(item, "issue_workspace")
+    if not raw_ws:
+        return False
+    try:
+        from issue_workspace import workspace_names
+        expected = workspace_names(item, json.loads(raw_ws))["remote"]
+    except (ValueError, TypeError, KeyError):
+        return False
+    return bool(re.fullmatch(re.escape(expected) + r"(?:-after-[1-9][0-9]*)?", remote_name))
+
+
 def handoff_evidence(item, result):
     """Snapshot the fields that must remain unchanged through a resumable handoff."""
     ticket = meta(item, "ticket")
     review = reviewed_revision(item)
     owner = item.get("assignee_id")
     role = "review" if result == "approved" else "verify"
+    remote_name = meta(item, "remote")
     if (
         not review
         or not owner
         or not valid_ticket(ticket, role, owner)
         or meta(item, "result") != f"{ticket}:{result}"
-        or not re.fullmatch(
-            r"fix/issue-" + re.escape(item["id"]) + r"(?:-after-[0-9]+)?", meta(item, "remote")
-        )
+        or not _valid_remote_branch(item, remote_name)
     ):
         return None
     fields = ("pr", "remote", "review_input", "reviewed", "result")

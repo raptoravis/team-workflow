@@ -58,27 +58,46 @@ def verify_workflow(api, config, ledger, *, resuming=False):
 
 
 def project_issues(config, api, *, fields="id,project_id,metadata,assignee_id,status"):
-    seen = set()
-    total = None
-    while True:
-        page = api("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100", "--offset", str(len(seen)),
-                   "--fields", fields)
-        if total is None:
-            total = page.get("total")
-        if (page.get("offset", len(seen)) != len(seen) or page.get("total") != total
-                or not isinstance(page.get("issues"), list) or type(page.get("has_more")) is not bool):
-            raise ValueError("Incomplete project issue inventory")
-        for issue in page["issues"]:
-            if issue["id"] in seen or issue["project_id"] != config["project"]:
-                raise ValueError("Invalid project issue inventory")
-            seen.add(issue["id"])
-            yield issue
-        if not page["has_more"]:
-            if total is not None and len(seen) != total:
+    for attempt in range(3):
+        seen = set()
+        rows = []
+        total = None
+        retry = False
+        while True:
+            page = api("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100", "--offset", str(len(seen)),
+                       "--fields", fields)
+            if total is None:
+                total = page.get("total")
+            if (not isinstance(page.get("issues"), list) or type(page.get("has_more")) is not bool
+                    or page.get("offset", len(seen)) != len(seen)):
                 raise ValueError("Incomplete project issue inventory")
-            break
-        if not page["issues"]:
-            raise ValueError("Incomplete project issue inventory")
+            if page.get("total") != total:
+                if attempt < 2:
+                    retry = True
+                    break
+                raise ValueError("Incomplete project issue inventory")
+            for issue in page["issues"]:
+                if issue["project_id"] != config["project"]:
+                    raise ValueError("Invalid project issue inventory")
+                if issue["id"] in seen:
+                    if attempt < 2:
+                        retry = True
+                        break
+                    raise ValueError("Invalid project issue inventory")
+                seen.add(issue["id"])
+                rows.append(issue)
+            if retry:
+                break
+            if not page["has_more"]:
+                if total is not None and len(seen) != total:
+                    if attempt < 2:
+                        retry = True
+                        break
+                    raise ValueError("Incomplete project issue inventory")
+                yield from rows
+                return
+            if not page["issues"]:
+                raise ValueError("Incomplete project issue inventory")
 
 
 def check_project(api, config, state, actor):

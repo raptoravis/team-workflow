@@ -35,14 +35,54 @@ def local_tip(state):
 
 
 def ancestry(repo):
+    reachable_cache = {}
+    commit_exists_cache = {}
+    shallow_res = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=repo, capture_output=True, encoding="utf-8", errors="replace",
+        timeout=10, stdin=subprocess.DEVNULL,
+    )
+    is_shallow = shallow_res.returncode != 0 or shallow_res.stdout.strip() == "true"
+
+    def _commit_exists(sha):
+        if sha not in commit_exists_cache:
+            res = subprocess.run(
+                ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                cwd=repo, capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
+            )
+            commit_exists_cache[sha] = (res.returncode == 0)
+        return commit_exists_cache[sha]
+
+    def _reachable(tip):
+        if tip not in reachable_cache:
+            res = subprocess.run(
+                ["git", "rev-list", "--max-count=5000", tip],
+                cwd=repo, capture_output=True, encoding="utf-8", errors="replace",
+                timeout=10, stdin=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                shas = res.stdout.splitlines()
+                # Only treat a rev-list window as authoritative for False when full history reached roots (< 5000).
+                reachable_cache[tip] = (set(shas), (not is_shallow) and len(shas) < 5000)
+            else:
+                reachable_cache[tip] = None
+        return reachable_cache[tip]
+
     @lru_cache(maxsize=4096)
     def includes(base, tip):
         if not valid_sha(base) or not valid_sha(tip):
             return None
         if base == tip:
             return True
+        cached = _reachable(tip)
+        if cached is not None:
+            ancestors, complete = cached
+            if base in ancestors:
+                return True
+            if complete:
+                return False if _commit_exists(base) else None
         status = subprocess.run(["git", "merge-base", "--is-ancestor", base, tip], cwd=repo,
-                                capture_output=True, timeout=10).returncode
+                                capture_output=True, timeout=10, stdin=subprocess.DEVNULL).returncode
         return {0: True, 1: False}.get(status)
     return includes
 
@@ -161,7 +201,8 @@ def patterns(rows):
         paths = _paths(row)
         for path in paths:
             files[path].append(ident)
-        text = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", row["title"].lower())[:180]
+        raw_title = re.sub(r"^(?:mtw:(?:\[[a-z-]+\]\s*)?|mtw-)", "", row["title"].strip(), flags=re.I)
+        text = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", raw_title.lower())[:180]
         tokens = {text[i:i+2] for i in range(len(text)-1)}
         candidates = Counter(i for t in tokens for i in words[t][-100:])
         for old, hits in candidates.most_common(12):

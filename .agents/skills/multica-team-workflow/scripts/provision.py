@@ -29,14 +29,18 @@ def arguments(value):
     return list(value or [])
 
 
-def general_directory(node):
-    if node.get("role") != "Generalbot" or node.get("engine") != "codex" or not node.get("instructions"):
+def _general_record_dir(node):
+    if node.get("role") != "Generalbot" or not node.get("instructions"):
         return None
     skill = Path(node["instructions"]).absolute()
     if skill.name != "SKILL.md" or skill.parent.parent.name != "skills" or skill.resolve() != skill:
         raise ValueError("Generalbot instruction path mismatch")
     from general_followup import history_file
     return history_file(skill.parents[2]).parent
+
+
+def general_directory(node):
+    return _general_record_dir(node) if node.get("engine") == "codex" else None
 
 
 def record_args(folder):
@@ -54,7 +58,13 @@ def runtime_arguments(node, current, runtime_id):
             flags = list(ISSUEBOT_WINDOWS_ARGS) if platform == "win32" else []
             if existing in ([], flags, [*flags, "--add-dir", str(folder)], [*flags, *record_args(folder)]):
                 return [*flags, *record_args(folder)]
-        if existing and existing != ISSUEBOT_WINDOWS_ARGS:
+        prior_folder = _general_record_dir(node) if node.get("role") == "Generalbot" and node.get("engine") != "codex" else None
+        managed_codex_variants = {tuple(ISSUEBOT_WINDOWS_ARGS)}
+        if prior_folder:
+            for base_flags in ([], list(ISSUEBOT_WINDOWS_ARGS)):
+                managed_codex_variants.add(tuple([*base_flags, "--add-dir", str(prior_folder)]))
+                managed_codex_variants.add(tuple([*base_flags, *record_args(prior_folder)]))
+        if existing and tuple(existing) not in managed_codex_variants:
             if current.get("runtime_id") != runtime_id:
                 raise ValueError(f"Check {node['role']} custom_args before switching Runtime")
             return existing
@@ -319,7 +329,7 @@ def register(
         index: lambda n=node: inspect_node(n) for index, node in enumerate(config["agents"])
     })
     pending_release = set()
-    ids = {}
+    planned = []
     for index, node in enumerate(config["agents"]):
         name = node["agent_name"]
         concurrency = node.get("max_concurrent_tasks", 1)
@@ -348,31 +358,43 @@ def register(
             desired_args = arguments(saved["custom_args"])
         else:
             desired_args = runtime_arguments(node, None if force else current, runtime["id"])
-        if apply and general:
-            folder = general_directory(node)
-            if folder and desired_args[-2:] == record_args(folder):
-                folder.mkdir(exist_ok=True)
         node["custom_args"] = desired_args
         settings, changed = setting_flags(current, node, desired_args, desired_permissions, perm_flags, force=force)
-        if "--custom-args" in settings:
-            print("Custom args", name, "updated" if force else json.dumps(desired_args))
         flags = ["--name", name, "--runtime-id", runtime["id"], "--instructions", instructions, *settings]
+        needs_update = False
         if current:
             previous_text = current.get("instructions") or ""
-            if (
+            needs_update = (
                 current["name"] != name
                 or current["runtime_id"] != runtime["id"]
                 or (previous_text != instructions if force else previous_text.strip() != instructions.strip())
                 or changed
-            ):
+            )
+            if needs_update:
                 if not owner or (not force and current["status"] != "idle"):
                     raise ValueError(f"{name} is busy or unmanaged. Cannot update.")
                 if not force:
-                    if apply:
-                        ensure_released(config["project"], {current["id"]})
-                    else:
-                        pending_release.add(current["id"])
+                    pending_release.add(current["id"])
                 check_command_length(cli_command("agent", "update", current["id"], *flags))
+        else:
+            check_command_length(cli_command("agent", "create", *flags))
+        planned.append((node, name, concurrency, runtime, instructions, desired_permissions,
+                        general, verify_text, current, environment_ready, desired_args,
+                        settings, flags, needs_update))
+    if apply and pending_release:
+        ensure_released(config["project"], pending_release)
+    ids = {}
+    for (node, name, concurrency, runtime, instructions, desired_permissions,
+         general, verify_text, current, environment_ready, desired_args,
+         settings, flags, needs_update) in planned:
+        if apply and general:
+            folder = general_directory(node)
+            if folder and desired_args[-2:] == record_args(folder):
+                folder.mkdir(exist_ok=True)
+        if "--custom-args" in settings:
+            print("Custom args", name, "updated" if force else json.dumps(desired_args))
+        if current:
+            if needs_update:
                 print(
                     "Rename " + current["name"] + " ->" if current["name"] != name else "Update",
                     name,
@@ -397,7 +419,6 @@ def register(
                     env_runtime = runtime["id"] if apply else current["runtime_id"]
                     configure_environment(config, env_node, ids[name], env_runtime, owner, apply, cli, force=force)
             continue
-        check_command_length(cli_command("agent", "create", *flags))
         print("Register", name)
         if apply:
             created = cli("agent", "create", *flags)
@@ -422,7 +443,7 @@ def register(
                                  desired_args if force or "--custom-args" in settings else None, owner, desired_permissions,
                                  instructions=verify_text, concurrency=concurrency, exact_node=node if force else None)
                 configure_environment(config, node, ids[name], runtime["id"], owner, True, cli, force=force)
-    if pending_release:
+    if not apply and pending_release:
         ensure_released(config["project"], pending_release)
     return ids
 
@@ -555,9 +576,10 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=N
     if current["uses_default"] or (force and (current.get("workflow") or {}).get("id") != item["id"]):
         print("Bind workflow", name)
         cmd = ("project", "workflow", "set", project, item["id"])
-        cli(*cmd, "--dry-run")
         if apply:
             cli(*cmd)
+        else:
+            cli(*cmd, "--dry-run")
     if force:
         extra_ids = []
         for other in all_workflows:

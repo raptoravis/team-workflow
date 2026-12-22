@@ -11,7 +11,7 @@ def parse_switches(raw):
         source, sep, target = token.partition("=")
         source = source.lower()
         if (not sep or not target or source in result
-                or not re.fullmatch(r"(?:(?:qa|dev|review|verify|dispatch|test)\.)?[a-z0-9_-]+", source)):
+                or not re.fullmatch(r"(?:(?:qa|dev|review|verify|dispatch|test|issue|scan|general)\.)?[a-z0-9_-]+", source)):
             raise ValueError("Use --switch-engine 'codex=antigravity dev.claude=RUNTIME_UUID' without duplicate sources")
         result[source] = target
     return result

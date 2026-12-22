@@ -17,7 +17,11 @@ STATES = {"done": "完成", "cancelled": "取消", "canceled": "取消", "closed
 
 def public_text(value):
     text = " ".join(value.split())
-    if re.search(r"https?://|@|(?:token|password|secret|密钥|密码)\s*[:=]|[A-Za-z0-9_-]{32,}", text, re.I):
+    if re.search(
+        r"https?://|(?:[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|@[A-Za-z0-9_-]+)|"
+        r"(?:token|password|secret|密钥|密码)\s*[:=]|(?:[A-Fa-f0-9]{32,}|[A-Za-z0-9_-]{40,})",
+        text, re.I,
+    ):
         return ""
     text = re.sub(r"[`*~<>\[\]\\|\u202a-\u202e\u2066-\u2069]", "", text)
     return text[:64] + ("…" if len(text) > 64 else "")
@@ -30,12 +34,22 @@ def status_at_end(api, row, start, end):
         entries = api("issue", "timeline", row["id"], "--action", "status_changed", "--since", since)
         if not isinstance(entries, list):
             return None
+        ordered = sorted(entries, key=lambda e: time_of(e["created_at"]))
         last = ""
-        for entry in sorted(entries, key=lambda e: time_of(e["created_at"])):
+        first_after = None
+        for entry in ordered:
             if entry["action"] != "status_changed":
                 return None
-            if start <= time_of(entry["created_at"]) < end:
+            ts = time_of(entry["created_at"])
+            if start <= ts < end:
                 last = entry["details"]["to"]
+            elif ts >= end and first_after is None:
+                first_after = entry
+        if not last and time_of(row["created_at"]) >= start:
+            if first_after is not None and isinstance(first_after.get("details"), dict) and first_after["details"].get("from"):
+                return first_after["details"]["from"]
+            if not ordered:
+                return row["status"]
         return last
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
         return None
@@ -43,7 +57,8 @@ def status_at_end(api, row, start, end):
 
 def deployed_work(state, completed):
     """Only check the merged work from the report, independently of CI and retests."""
-    if (state["repository"], state["branch"]) != delivery.DOKI or not completed:
+    merged_completed = [item for item in completed if item.get("merge_sha")]
+    if (state["repository"], state["branch"]) != delivery.DOKI or not merged_completed:
         return []
     try:
         local_tip(state)
@@ -56,13 +71,13 @@ def deployed_work(state, completed):
         if not head:
             return f"{branch} 版本未核实"
         counts = Counter()
-        for item in completed:
+        for item in merged_completed:
             try:
                 counts[includes(item["merge_sha"], head)] += 1
             except delivery.READ_ERRORS:
                 counts[None] += 1
         unknown = f"（{counts[None]} 项未核实）" if counts[None] else ""
-        return f"{branch} {counts[True]}/{len(completed)}{unknown}"
+        return f"{branch} {counts[True]}/{len(merged_completed)}{unknown}"
 
     versions = parallel_reads({b: lambda b=b: status(b) for b in ("dev", "test", "master")})
     return ["当前版本已包含的本期完成单　" + "、".join(versions.values()) + "（按合并提交核对）"]

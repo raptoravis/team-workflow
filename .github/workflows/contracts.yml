@@ -1,5 +1,8 @@
 name: Workflow contracts
 on: [pull_request, push]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -22,7 +25,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: .agents/skills/multica-team-workflow/requirements-workflow-access.txt
       - run: python -m pip install -r .agents/skills/multica-team-workflow/requirements-workflow-access.txt
+      - if: matrix.suite == 'audit'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - if: matrix.suite == 'audit'
         run: |
           python audit/check.py audit/evidence/01-coding.zip

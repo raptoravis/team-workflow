@@ -277,6 +277,13 @@ def worker_template(skill: str, role: str) -> str:
         if role in ("dev", "review"):
             if role == "dev":
                 parts[0] = parts[0].replace("环境问题报 human", "暂时性环境故障按下述规则处理")
+                parts[0] = parts[0].replace(
+                    "缺命名即停。",
+                    "若尚未登记且 needs_english_slug 为 true，先将工单标题意译为简短英文 kebab-case，执行 "
+                    'python "__SCRIPTS__/issue_workspace.py" --issue ISSUE_UUID --slug "<英文slug>"'
+                    "（有 identifier 加 --identifier IDENTIFIER，有 regression_pr 加 --after-pr PR）"
+                    "生成纯英文、总长不超 80 的 workspace_names；禁止使用中文目录或分支名。缺命名即停。",
+                )
             parts.append(
                 "操作在授权范围内且可安全重复时，先自行排查并复试一次。仅网络超时、服务暂不可用等"
                 "临时故障仍未恢复才报 retry。不得重放结果不明的写入。权限、身份、需求冲突或可能丢失工作时报 human。"

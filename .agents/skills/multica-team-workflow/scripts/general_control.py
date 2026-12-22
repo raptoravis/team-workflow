@@ -164,7 +164,7 @@ def unblock_plan(state, api, item, dispatcher, evidence):
                 and {s for s in names if s.startswith("mtw:attempt:")} == {f"mtw:attempt:{POLICY['failure_budget'] - 1}"})
     if reverify:
         candidate = parse_candidate(meta.get("mtw_candidate"))
-        require(candidate and candidate["tree"] and item["status"] == "in_review"
+        require(candidate and candidate["tree"] and item["status"] in ("in_review", "blocked")
                 and meta.get("mtw_reviewed") == meta.get("mtw_review_input") == claim.get("input")
                 and str(claim.get("input")).endswith(":" + candidate["raw"])
                 and not meta.get("mtw_published") and not meta.get("mtw_delivery"),
@@ -224,8 +224,10 @@ def unblock_plan(state, api, item, dispatcher, evidence):
         matches = [c for c in comments if c["id"] == evidence and c["issue_id"] == item["id"]]
         require(len(matches) == 1, "未找到指定的原单处理记录")
         comment = matches[0]
+        finished_at = last.get("completed_at") or last["created_at"]
         require(comment["author_type"] in ("member", "user") and comment["author_id"] in {state["owner"], tech}
-                and not comment.get("source_task_id") and time_of(comment["created_at"]) >= time_of(last["completed_at"])
+                and not comment.get("parent_id")
+                and not comment.get("source_task_id") and time_of(comment["created_at"]) >= time_of(finished_at)
                 and comment["content"].strip(), "需要管理员或技术负责人在原 Run 结束后记录处理结果")
         if reverify:
             require(f"MTW_REVERIFY {candidate['tree']}" in comment["content"].splitlines(),
@@ -269,7 +271,8 @@ def execute(state, api, args, approved, now):
         api("autopilot", "trigger", target)
         runs = api("autopilot", "runs", target, "--limit", "5")["runs"]
         require(any(r["autopilot_id"] == target and r["source"] == "manual"
-                    and time_of(r["triggered_at"]).timestamp() >= int(now.timestamp()) for r in runs),
+                    and r.get("id") != approved.get("failed_run")
+                    and time_of(r["triggered_at"]).timestamp() >= int(now.timestamp()) - 5 for r in runs),
                 "未确认新 Run，请核对运行历史，勿重复触发")
         return "triggered"
     require(approved["evidence"], "解阻前需提供原单处理记录")

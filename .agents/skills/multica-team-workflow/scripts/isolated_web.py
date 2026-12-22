@@ -143,8 +143,11 @@ test('MTW offered quest switches to an active goal and survives refresh', async 
 def prepare(frontend: Path):
     tests = frontend / "tests/e2e"
     for name in (GUEST, ACCOUNT, HOME, LANDING):
-        original = (tests / name).read_text("utf8")
+        original = (tests / name).read_text(encoding="utf8")
         if name == ACCOUNT:
+            for needle in ("/orders?checkout_session_id=", "    reads++", "  await seedSignedInSession(page)"):
+                if needle not in original:
+                    raise ValueError(f"Unexpected {ACCOUNT} template structure: missing {needle!r}")
             # The deployed reconciliation endpoint is a POST, not the retired GET.
             original = original.replace("/orders?checkout_session_id=", "/orders/reconcile?checkout_session_id=")
             original = original.replace("正在核对本笔订单", "支付完成，正在同步到賬").replace("钻石已到账", "鑽石已到賬")
@@ -159,10 +162,12 @@ def prepare(frontend: Path):
             original = original.replace("if (await skip.isVisible()) await skip.click()",
                                         "if (await skip.isVisible()) await skip.press('Enter')")
         if name == HOME:
+            if "test('journey follows" not in original:
+                raise ValueError(f"Unexpected {HOME} template structure")
             original = original[:original.index("test('journey follows")] + JOURNEY
         if name == LANDING:
             original = original.replace("route.abort()", "route.abort('blockedbyclient')")
-        (tests / ("mtw-" + name)).write_text(GUARD + original, "utf8")
+        (tests / ("mtw-" + name)).write_text(GUARD + original, encoding="utf8")
 
 
 def landing_server(backend):
@@ -171,7 +176,7 @@ def landing_server(backend):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlsplit, parse_qs
 
-    payload = json.loads((backend / "app/lp/three-heirs.json").read_text("utf8"))
+    payload = json.loads((backend / "app/lp/three-heirs.json").read_text(encoding="utf8"))
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):

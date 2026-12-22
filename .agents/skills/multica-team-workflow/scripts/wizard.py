@@ -29,7 +29,7 @@ from native import (bootstrap_scan_if_needed, merge_policy, native_state, pause_
 from playwright_agents import allowlist_patterns, find_playwright_package_dir
 from native_contract import CI_MODES, CI_DELIVERY, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, PARALLEL_ROLES, ci_settings, worker_concurrency_matches
 from native_autopilots import discover_dispatcher, known_titles
-from installation_sets import begin_set, complete_set, descriptor, select_set
+from installation_sets import begin_set, complete_set, descriptor, host_name, select_set
 from workflow_admin import check_project, project_rules, require_creator, verify_workflow
 from provision import INACTIVE, permissions_need_update, register, retire, team
 from setup_workflow import bot_name, initialize_home, matches_scope, repository_id
@@ -286,9 +286,9 @@ def local_runtimes(user, workspace, start=False, device=None, interactive=False,
             if binding:
                 environment = dict(os.environ, CODEX_HOME=binding["codex_home"])
                 print("Start saved daemon with expected CODEX_HOME", binding["codex_home"])
-                subprocess.run(multica_cmd("daemon", "start", "--daemon-id", binding["daemon_id"]), check=True, env=environment)
+                subprocess.run(multica_cmd("daemon", "start", "--daemon-id", binding["daemon_id"]), check=True, env=environment, timeout=120)
             else:
-                subprocess.run(multica_cmd("daemon", "start"), check=True)
+                subprocess.run(multica_cmd("daemon", "start"), check=True, timeout=120)
         for _ in range(10):
             time.sleep(2)
             rows = read(allow_device=bool(device))
@@ -991,11 +991,14 @@ def configure(args):
                 if tail == bare_name:
                     continue
                 if tail.endswith(suffix):
-                    machines.add(tail[: -len(suffix)])
+                    m_slug = tail[: -len(suffix)]
+                    if m_slug:
+                        machines.add(m_slug)
                 elif tail != engine:
                     continue
+                role_prefix = "QA" if role == "qa" else role.capitalize()
                 recovered.append(
-                    dict(agent_name=a["name"], agent_id=a["id"], role=role + "bot", engine=engine)
+                    dict(agent_name=a["name"], agent_id=a["id"], role=role_prefix + "bot", engine=engine)
                 )
                 saved[a["name"]] = a["runtime_id"]
         if len(machines) > 1:
@@ -1084,10 +1087,16 @@ def configure(args):
             print("未发现可确认的原生派单入口，新节点仅本人可调用。")
     codex_ids = {engines["codex"] for engines in roles.values() if "codex" in engines}
     pins = [pin for r in rows if r["id"] in codex_ids and (pin := device_binding(r))]
+    extra_model_targets = (
+        ("dispatch", "dispatch.codex", "dispatch.claude", "dispatch.agy",
+         "test", "test.codex", "test.claude", "test.agy")
+        if args.team else ()
+    )
     options.model_settings = select_settings(config["agents"], old,
                                              getattr(args, "models", None),
                                              getattr(args, "efforts", None),
-                                             codex_home=pins[0]["codex_home"] if pins else None)
+                                             codex_home=pins[0]["codex_home"] if pins else None,
+                                             extra_targets=extra_model_targets)
     if profile.get():
         config["profile"] = profile.get()
     bindings = {
@@ -1178,6 +1187,9 @@ def configure(args):
         return
     from installation_lock import installation_lock
     with installation_lock(home, "wizard apply"):
+        stored_host = descriptor(home).get("hostname")
+        if stored_host and stored_host != host_name():
+            raise ValueError("Cached set belongs to another computer; use --new-set with another --set ID")
         if select_project_mode(args, home, project_scope):
             options.mode = "member"
             config["installation_mode"] = "member"

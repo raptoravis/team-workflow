@@ -37,14 +37,8 @@ def registered(repo):
     return entries
 
 
-def remote_heads(repo, target, remote):
-    """Read the actual upstream refs, including the default branch, without fetching."""
+def _parse_ls_remote(listing, target):
     refs = {}
-    try:
-        listing = git(repo, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/" + target,
-                      "refs/heads/" + remote, timeout=60)
-    except (RuntimeError, subprocess.TimeoutExpired):
-        raise ValueError("无法读取 origin 分支") from None
     for line in listing.splitlines():
         value, ref = line.split("\t")
         if value.startswith("ref: refs/heads/") and ref == "HEAD":
@@ -55,6 +49,32 @@ def remote_heads(repo, target, remote):
             raise ValueError("无法核实 origin 引用")
     if not refs.get("refs/heads/" + target) or not refs.get("HEAD"):
         raise ValueError("无法核实 origin 目标分支或默认分支")
+    return refs
+
+
+def batch_remote_heads(repo, target, remotes):
+    """Read upstream HEAD, target branch, and candidate delivery branches in batched ls-remote calls."""
+    unique_remotes = sorted({r for r in remotes if r})
+    chunks = [unique_remotes[i : i + 64] for i in range(0, len(unique_remotes), 64)] or [[]]
+    merged = {}
+    for chunk in chunks:
+        try:
+            listing = git(
+                repo, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/" + target,
+                *(f"refs/heads/{r}" for r in chunk), timeout=60,
+            )
+        except (RuntimeError, subprocess.TimeoutExpired):
+            raise ValueError("无法读取 origin 分支") from None
+        parsed = _parse_ls_remote(listing, target)
+        if merged and (merged["HEAD"] != parsed["HEAD"] or merged["refs/heads/" + target] != parsed["refs/heads/" + target]):
+            raise ValueError("origin 目标分支或默认分支在扫描期间发生变化，请重试")
+        merged.update(parsed)
+    return merged
+
+
+def remote_heads(repo, target, remote):
+    """Read the actual upstream refs, including the default branch, without fetching."""
+    refs = batch_remote_heads(repo, target, [remote])
     return refs["HEAD"], refs["refs/heads/" + target], refs.get("refs/heads/" + remote)
 
 
@@ -156,7 +176,27 @@ def local_check(repo, path, row, include_caches, *, doki, snapshot=False):
     return check_files(path, row, include_caches, doki=doki, snapshot=snapshot)
 
 
-def plan_branches(repo, config, item, record, path, row, include_caches):
+def _is_merged_sha(repo, sha, target_sha, item):
+    try:
+        git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", sha, target_sha)
+        return True
+    except RuntimeError:
+        pass
+    meta = item.get("metadata") or {}
+    merged = meta.get("mtw_merged") or ""
+    pr_num, sep, merge_sha = merged.partition(":")
+    if item.get("status") == "done" and sep and pr_num.isdigit() and valid_sha(merge_sha):
+        pub_parts = (meta.get("mtw_published") or "").split(":", 3)
+        if len(pub_parts) == 4 and pub_parts[1] == pr_num and valid_sha(pub_parts[2]) and sha == pub_parts[2]:
+            try:
+                git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", merge_sha, target_sha)
+                return True
+            except RuntimeError:
+                pass
+    return False
+
+
+def plan_branches(repo, config, item, record, path, row, include_caches, *, cached_refs=None):
     target = config["branch"]
     remote = workspace_names(item, record)["remote"]
     row["remote"] = remote
@@ -165,15 +205,18 @@ def plan_branches(repo, config, item, record, path, row, include_caches):
     reason = local_check(repo, path, row, include_caches, doki=config["repository"] == DOKI_REPO, snapshot=True)
     if reason:
         return reason
-    default, row["target_sha"], row["remote_sha"] = remote_heads(repo, target, remote)
+    if cached_refs is not None:
+        default = cached_refs["HEAD"]
+        row["target_sha"] = cached_refs["refs/heads/" + target]
+        row["remote_sha"] = cached_refs.get("refs/heads/" + remote)
+    else:
+        default, row["target_sha"], row["remote_sha"] = remote_heads(repo, target, remote)
     if default in (row["branch"], remote):
         return "禁止删除默认分支"
     if row["remote_sha"] and item["metadata"].get("mtw_remote") != remote:
         return "远端分支缺少匹配的工单交付登记"
     for sha in {row["head"], row["local_sha"], row["remote_sha"]} - {None}:
-        try:
-            git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", sha, row["target_sha"])
-        except RuntimeError:
+        if not _is_merged_sha(repo, sha, row["target_sha"], item):
             return "无法确认工作树和分支均已合入 origin 目标分支，请核对本地历史"
     return None
 
@@ -225,7 +268,7 @@ def check_issue(item, record, path, config, policy, daemons):
         return "工作树、分支或机器登记不符"
     if expected != path:
         return "登记路径不符"
-    if item.get("status") not in ("done", "cancelled"):
+    if item.get("status") not in ("done", "cancelled", "canceled"):
         return "工单尚未关闭"
     if meta.get("mtw_native_handoff") or meta.get("mtw_ticket") != meta.get("mtw_consumed"):
         return "仍有交接或未消费的票据"
@@ -249,6 +292,9 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
         raise ValueError("工单工作树根目录发生重定向")
     dev_ids = {n["runtime_id"] for n in nodes if n["role"] == "Devbot"
                and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
+    if not dev_ids:
+        dev_ids = {n["runtime_id"] for n in nodes if n["role"] in ("Devbot", "Reviewbot", "Verifybot")
+                   and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
     if not dev_ids:
         raise ValueError("未找到本套登记的 Dev 工单工作树策略")
     output = dict(mode="apply" if apply else "preview", root=str(root), target=config["branch"],
@@ -274,6 +320,20 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
             by_path.setdefault(Path(record["path"]), []).append((item, record))
 
     selected = {key.casefold() for key in issues}
+    candidate_remotes = []
+    for path in paths:
+        matches = by_path.get(path, [])
+        if len(matches) != 1:
+            continue
+        item, record = matches[0]
+        if selected and not selected.intersection({item["id"], (item.get("identifier") or "").casefold()}):
+            continue
+        if not check_issue(item, record, path, config, policy, daemons):
+            try:
+                candidate_remotes.append(workspace_names(item, record)["remote"])
+            except (ValueError, TypeError):
+                pass
+    cached_refs = batch_remote_heads(repo, config["branch"], candidate_remotes) if candidate_remotes else None
     for path in paths:
         matches = by_path.get(path, [])
         if selected and not any(selected.intersection({i["id"], (i.get("identifier") or "").casefold()})
@@ -288,12 +348,14 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
         row.update(issue=item.get("identifier") or iid, branch=record.get("branch"))
         reason = check_issue(item, record, path, config, policy, daemons)
         if not reason:
-            reason = plan_branches(repo, config, item, record, path, row, include_caches)
+            reason = plan_branches(repo, config, item, record, path, row, include_caches, cached_refs=cached_refs)
         if not reason and apply:
             fresh = api.cli("issue", "get", iid)
             if (fresh["id"] != iid or fresh.get("workspace_id") != workspace
+                    or fresh.get("status") != item.get("status")
                     or any((fresh.get("metadata") or {}).get(k) != item["metadata"].get(k)
-                           for k in ("mtw_issue_workspace", "mtw_remote", "mtw_ticket"))):
+                           for k in ("mtw_issue_workspace", "mtw_remote", "mtw_ticket",
+                                     "mtw_merged", "mtw_published"))):
                 reason = "工单登记已变化"
             else:
                 reason = check_issue(fresh, record, path, config, policy, daemons)

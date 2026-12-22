@@ -7,7 +7,7 @@ import re
 import socket
 import subprocess
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from checks import load_checks
 from instructions import doki_qa_instructions, render, worker_template
@@ -98,9 +98,10 @@ def parse_repo_url(url):
     path = path.strip("/")
     if path.endswith(".git"):
         path = path[:-4]
-    if not host or path.count("/") != 1:
+    parts = [segment for segment in path.split("/") if segment]
+    if not host or len(parts) < 2:
         raise ValueError("Unsupported GitHub remote URL")
-    return host.lower(), path.lower()
+    return host.lower(), "/".join(parts).lower()
 
 
 WORKFLOW_VERSION = 3
@@ -109,7 +110,21 @@ INACTIVE = "MTW_INACTIVE 本节点已从本机配置移除，停止执行任务�
 
 def repository_id(repo):
     url = git(repo, "remote", "get-url", "origin")
-    if Path(url).is_absolute() or url.startswith(("./", "../")):
+    if url.startswith("file://"):
+        parsed = urlparse(url)
+        raw_path = unquote(parsed.path)
+        netloc = unquote(parsed.netloc)
+        if re.fullmatch(r"[A-Za-z]:", netloc):
+            local_url = netloc + raw_path
+        elif netloc and netloc.lower() != "localhost":
+            local_url = f"//{netloc}{raw_path}"
+        elif re.match(r"^/[A-Za-z]:", raw_path):
+            local_url = raw_path[1:]
+        else:
+            local_url = raw_path
+        path = str(Path(local_url).resolve())
+        return "local-" + hashlib.sha256(path.encode()).hexdigest()
+    if Path(url).is_absolute() or url.startswith(("./", "../", ".\\", "..\\")):
         # Local test clones must not publish host paths.
         path = str((Path(repo) / url).resolve())
         return "local-" + hashlib.sha256(path.encode()).hexdigest()
@@ -191,8 +206,10 @@ def initialize_home(home):
                 "local-node-*.json\nskills/\nbindings.json\nteam.json\nchecks.json\ndispatch-*\n*.new\n*.tmp\n"
                 "resources.json\nnative.json\nset.json\ncleanup-state.json\nadmin-switch.json\ndispatcher-service.json\n"
                 "releases/\nverify-cache/\ntrial-results/\n"
-                "feishu-notify.json\nfeishu-notify-state.json\ngeneral-feishu-notify.json\ngeneral-records/\n"
-                "general-operations.json\nbacklog-pause.json\nwatchdog*.json\n*.log\ninstall-dispatcher.ps1\n"
+                "feishu-notify.json\nfeishu-notify-state.json\ngeneral-feishu-notify.json\ngeneral-notify-state.json\n"
+                "general-history.json\ngeneral-records/\ngeneral-operations.json\ngeneral-receipts.json\n"
+                "runtime-source-change.json\nresource-prefix-pending.json\nissue-view-rename.json\n"
+                "backlog-pause.json\nwatchdog*.json\n*.log\ninstall-dispatcher.ps1\n"
             )
 
 
@@ -256,7 +273,7 @@ def install(args, *, preview=False, write_manifest=True):
         if isinstance(trusted_checks, tuple) and trusted_checks[0] is not None:
             raise ValueError("Native Verify requires direct host checks; configure executor=host")
     if not preview:
-        git(repo, "fetch", "origin", f"refs/heads/{args.branch}:{base}")
+        git(repo, "fetch", "origin", f"+refs/heads/{args.branch}:{base}")
     key = hashlib.sha256(f"{common(repo)}|{args.workspace}|{args.project}".encode()).hexdigest()[
         :12
     ]

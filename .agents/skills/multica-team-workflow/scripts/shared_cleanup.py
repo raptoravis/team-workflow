@@ -5,7 +5,7 @@ import json
 from issue_views import VIEW_LABELS, validate_view
 from native_autopilots import TITLES, TERMINAL
 from native_contract import (BOT_PAUSE_PREFIX, MERGE_SLOT_KEY, matches_control, scope_digest)
-from setup_workflow import matches_scope
+from setup_workflow import INACTIVE, matches_scope
 from workflow_admin import project_issues, project_rules, require_admin
 from workflow_access import canonical, require, roots, shared_rule, shared_rule_titles
 
@@ -31,7 +31,8 @@ def node(agent, scope):
     if (workspace != scope["workspace"] or project != scope["project"] or scope_digest(config) != scope["native"]
             or agent["name"] != name or not agent.get("owner_id") or not agent.get("runtime_id")):
         return None
-    require(role in WORKERS | ADMINS and matches_scope(config, agent, role), "节点角色或版本无法核实")
+    clean_text = text.removeprefix(INACTIVE + "\n")
+    require(role in WORKERS | ADMINS and matches_scope(config, dict(agent, instructions=clean_text), role), "节点角色或版本无法核实")
     marker = ("MTW_NATIVE_WORKER 1" if role in WORKERS else "MTW_NATIVE_DISPATCHER 1" if role == "dispatch"
               else f"MTW_NATIVE_{role.upper()}BOT 1")
     require(marker in text.splitlines(), "节点缺少 MTW 身份标记")
@@ -127,9 +128,9 @@ def rules(api, scope, targets, whole):
     result = []
     if whole:
         for row in listed:
-            lane = next((key for key in TITLES if row["title"] in shared_rule_titles(key, scope["project"])), None)
+            lane = next((key for key in TITLES if row["title"] in shared_rule_titles(key, scope["project"], uninstall=True)), None)
             require(lane, "存在无法识别的托管规则")
-            rule = shared_rule(api, scope, lane)
+            rule = shared_rule(api, scope, lane, uninstall=True)
             role = ("general" if lane.startswith("general_") else lane if lane in ("test", "scan") else "dispatch")
             require(rule["id"] == row["id"] and targets.get(rule["agent"]) == role, "规则执行人不属于对应管理节点")
             result.append(rule)
@@ -237,11 +238,11 @@ def execute(api, state, changes, signer):
             "清理范围不明确")
     if whole:
         for rule in changes["delete_rules"]:
-            require(shared_rule(api, scope, rule["lane"]) == rule, "自动化身份变化")
+            require(shared_rule(api, scope, rule["lane"], uninstall=True) == rule, "自动化身份变化")
             if rule["status"] == "active":
                 api("autopilot", "update", rule["id"], "--status", "paused")
         for rule in changes["delete_rules"]:
-            require(shared_rule(api, scope, rule["lane"]) == dict(rule, status="paused"), "未确认暂停")
+            require(shared_rule(api, scope, rule["lane"], uninstall=True) == dict(rule, status="paused"), "未确认暂停")
             runs = api("autopilot", "runs", rule["id"], "--limit", "20")["runs"]
             require(all(r["autopilot_id"] == rule["id"] and r["status"] in TERMINAL for r in runs), "自动化仍有活动 Run")
     else:
@@ -255,7 +256,7 @@ def execute(api, state, changes, signer):
     recheck(api, state)
     for rule in changes["delete_rules"]:
         recheck(api, state)
-        require(shared_rule(api, scope, rule["lane"]) == dict(rule, status="paused"), "自动化变化，停止删除")
+        require(shared_rule(api, scope, rule["lane"], uninstall=True) == dict(rule, status="paused"), "自动化变化，停止删除")
         api("autopilot", "delete", rule["id"], json_output=False)
     for entry in changes["archive"]:
         aid = entry["id"]
@@ -265,6 +266,8 @@ def execute(api, state, changes, signer):
         meta = recheck(api, state)
         require(whole or meta.get(BOT_PAUSE_PREFIX+aid) == "paused", "未确认停止派单")
         released(api, scope, {aid}, whole)
+        if (fresh.get("permission_mode") or fresh.get("visibility")) not in (None, "private"):
+            api("agent", "update", aid, "--permission-mode", "private")
         api("agent", "archive", aid)
         require(any(a["id"] == aid and a.get("archived_at") for a in api("agent", "list", "--include-archived")),
                 "归档未确认，请核实实际状态")

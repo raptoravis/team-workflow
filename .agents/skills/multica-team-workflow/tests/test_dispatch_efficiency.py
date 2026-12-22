@@ -183,11 +183,40 @@ class DispatchRegression(unittest.TestCase):
                                scope=self.io.scope, agent="agent-dev", role="dev")
         result = worker_context.context(self.io.cli, args)
         self.assertTrue(result["truncated"])
-        self.assertEqual(result["workspace_names"]["directory"], "bmtx-79-登录页-cors")
+        self.assertEqual(result["workspace_names"]["directory"], "bmtx-79-cors")
+        self.assertTrue(result["needs_english_slug"])
         self.assertNotIn("do not print", json.dumps(result))
+        item["title"] = "mtw:[bug] Fix login / CORS"
+        english_result = worker_context.context(self.io.cli, args)
+        self.assertEqual(english_result["workspace_names"]["directory"], "bmtx-79-fix-login-cors")
+        self.assertNotIn("needs_english_slug", english_result)
+        item["title"] = "mtw:[bug] Fix auth token=ghp_supersecret99"
+        redacted_result = worker_context.context(self.io.cli, args)
+        self.assertNotIn("ghp_supersecret99", json.dumps(redacted_result))
         item["assignee_id"] = "someone_else"
         with self.assertRaises(ValueError):
             worker_context.context(self.io.cli, args)
+
+    def test_dev_checks_plan_handles_diff_check_prefix_and_single_command_cache(self):
+        import check_runtime
+        import dev_checks
+        spec = dict(executor="host", commands=[check_runtime.DIFF_CHECK, *check_runtime.BATCH])
+        selected = dev_checks.plan(
+            spec,
+            "github.com/raptoravis/dokiworlds",
+            ["backend/app/a.py", "backend/tests/test_a.py", "frontend/src/a.ts", "frontend/tests/unit/a.test.ts"],
+            ordinary=True,
+            existing={"backend/app/a.py", "backend/tests/test_a.py", "frontend/src/a.ts", "frontend/tests/unit/a.test.ts"},
+        )
+        self.assertEqual(selected["mode"], "focused")
+        cmds = [cmd for _, cmd in selected["steps"]]
+        self.assertIn(check_runtime.BATCH[0], cmds)
+        self.assertIn(check_runtime.BATCH[1], cmds)
+        self.assertIn(check_runtime.BATCH[3], cmds)
+        self.assertNotIn(check_runtime.BATCH[4], cmds)
+        # Single-command CheckCache must not raise IndexError.
+        cache = check_runtime.CheckCache(self.home, self.home / "repo", ["a", "b", "c"], [["pytest"]], "t1", None)
+        self.assertFalse(cache.ready)
 
     def test_recent_rework_and_redacted_comment_previews(self):
         import dispatch_runtime

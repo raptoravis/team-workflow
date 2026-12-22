@@ -971,6 +971,67 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(second["pr"], 910)
             self.assertEqual(second["remote"], "fix/bmtx-99-登录-after-120")
 
+    def test_ci_no_checks_reported_retries_instead_of_escalating_human(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"910.n9.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:ci", ticket=ticket)
+            io.gh_state["pr_view"]["910"] = {
+                "number": 910, "state": "OPEN", "isDraft": False, "isCrossRepository": False,
+                "baseRefName": BRANCH, "headRefName": f"fix/issue-{ISSUE_ID}", "headRefOid": SHA_COMMIT,
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            }
+            orig_gh = io.gh
+
+            def gh_no_checks(*args, **kw):
+                if args[:2] == ("pr", "checks"):
+                    raise RuntimeError("no checks reported on the 'fix/issue' branch")
+                return orig_gh(*args, **kw)
+
+            io.gh = gh_no_checks
+            res = self._make_verifier(io).ci()
+            self.assertEqual(res["outcome"], "retry")
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"].get("mtw_result"), f"{ticket}:retry")
+
+    def test_validate_source_permission_fallback_requires_verified_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"911.n9.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            labels_set = nv.issue_labels(io.issues[ISSUE_ID])
+            orig_cli = io.cli
+
+            # Non-permission failure (e.g., 500) must fail closed even with valid claim + control.
+            def cli_500(*args, **kw):
+                if args[:2] == ("agent", "get"):
+                    raise RuntimeError("HTTP 500 internal server error")
+                return orig_cli(*args, **kw)
+
+            io.cli = cli_500
+            verifier = self._make_verifier(io)
+            wtype, err = verifier._validate_source(io.issues[ISSUE_ID], labels_set)
+            self.assertIsNone(wtype)
+            self.assertEqual(err, "creator_lookup_unavailable")
+
+            # Permission error (403) passes ONLY when CONTROL matches scope + dispatcher_agent.
+            def cli_403(*args, **kw):
+                if args[:2] == ("agent", "get"):
+                    raise RuntimeError("HTTP 403 Forbidden")
+                return orig_cli(*args, **kw)
+
+            io.cli = cli_403
+            wtype_ok, err_ok = verifier._validate_source(io.issues[ISSUE_ID], labels_set)
+            self.assertEqual(wtype_ok, "mtw:type:bug")
+            self.assertIsNone(err_ok)
+
+            # Tampered dispatcher_agent on claim must fail closed even on 403.
+            claim = json.loads(io.issues[ISSUE_ID]["metadata"]["mtw_native_claim"])
+            claim["dispatcher_agent"] = "evil-agent"
+            io.issues[ISSUE_ID]["metadata"]["mtw_native_claim"] = json.dumps(claim)
+            wtype_bad, err_bad = verifier._validate_source(io.issues[ISSUE_ID], labels_set)
+            self.assertIsNone(wtype_bad)
+            self.assertEqual(err_bad, "creator_lookup_unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

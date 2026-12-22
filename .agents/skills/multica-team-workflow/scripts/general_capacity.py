@@ -7,7 +7,7 @@ MARKER = "MTW_NATIVE_GENERAL_CAPACITY 1"
 
 def capacity(metadata, scope, dispatcher, worker, maximum, now):
     key = PREFIX + worker
-    if key not in metadata:
+    if metadata.get(key) is None:
         return maximum, None
     value = metadata[key]
     try:
@@ -15,7 +15,7 @@ def capacity(metadata, scope, dispatcher, worker, maximum, now):
         if (not isinstance(grant, dict) or grant["scope"] != scope or grant["dispatcher"] != dispatcher
                 or grant["worker"] != worker or type(grant["slots"]) is not int
                 or type(grant["until"]) is not int or type(grant["start"]) is not int
-                or not 0 < grant["until"] - grant["start"] <= 86400 or grant["start"] > now
+                or not 0 < grant["until"] - grant["start"] <= 86400 or grant["start"] > now + 60
                 or grant["slots"] < 0):
             raise ValueError
         if grant["until"] <= now:

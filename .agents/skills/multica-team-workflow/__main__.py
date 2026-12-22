@@ -19,6 +19,8 @@ def arguments(argv: list[str]) -> list[str]:
     home = options.project_dir.resolve() / ".multica" / "cache" / options.repo_code
     if home != home.resolve():
         parser.error("Redirected cache directory")
+    if remaining[:1] == ["--workflow-access"]:
+        return [*remaining, "--state-dir", str(home)]
     return [*remaining, "--non-interactive", "--repo-dir", str(options.repo_dir.resolve()), "--state-dir", str(home)]
 
 

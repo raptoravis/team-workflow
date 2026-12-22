@@ -1,12 +1,13 @@
 """A frozen set of managed issues, shared by the admin preview and both dispatch lanes."""
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import uuid
 
-from native_contract import (CONTROL_LABEL, MERGE_SLOT_KEY, PR_TYPE_LABELS, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY,
-                             format_utc, parse_work_schedule, parse_work_window, work_schedule_state)
+from native_contract import (CONTROL_LABEL, ISSUE_BUG_SOURCE_LABEL, MERGE_SLOT_KEY, POLICY, PR_TYPE_LABELS,
+                             WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, format_utc, parse_work_schedule,
+                             parse_work_window, work_schedule_state)
 from workflow_admin import project_issues
 
 CLOSING_KEY = "mtw_native_drain_closing"
@@ -38,6 +39,15 @@ def saved_report(window, meta):
     return json.loads(raw)
 
 
+def clear_report_parts(api, control, meta):
+    """Remove any sharded mtw_drain_report.* keys left by a previous drain pause."""
+    removed = []
+    for key in sorted(k for k in (meta or {}) if k.startswith(REPORT_PREFIX)):
+        api("issue", "metadata", "delete", control, "--key", key)
+        removed.append(key)
+    return removed
+
+
 class IntakeClosed(ValueError):
     """A drain is intentional. Report findings on the existing issue instead."""
 
@@ -64,21 +74,32 @@ def intake_closed(meta, now=None):
     return False
 
 
-def _check_control(api, iid, project, scope):
+def _check_control(api, iid, project, scope, *, followup_issue=None):
     from native_contract import matches_control
     item = api("issue", "get", iid)
     meta = item.get("metadata") or {}
     if (not matches_control(item, iid, project, scope) or meta.get("mtw_native_scope") != scope
             or not meta.get("mtw_dispatcher_id")):
         raise ValueError("Invalid intake CONTROL")
-    if intake_closed(meta):
+    if followup_issue is not None:
+        if CLOSING_KEY in meta:
+            raise IntakeClosed("Closing intake snapshot")
+        window = parse_work_window(meta.get(WORK_WINDOW_KEY))
+        if window is not None:
+            if window.get("state") == "paused":
+                raise IntakeClosed("Work window is paused")
+            if window.get("mode") == "drain" and followup_issue not in (window.get("issue_ids") or ()):
+                raise IntakeClosed("Issue not in active drain batch")
+    elif intake_closed(meta):
         raise IntakeClosed("Draining existing issues")
     return meta
 
 
 @contextmanager
-def reserve_intake(api, project, scope, *, require_control=True, owner=None):
+def reserve_intake(api, project, scope, *, require_control=True, owner=None, followup_issue=None):
     """Publish intent before the final gate read. An uncertain create must be reconciled."""
+    if followup_issue is not None and not (isinstance(owner, str) and owner.startswith("followup:")):
+        raise ValueError("Invalid follow-up reservation")
     controls = [row for row in project_issues({"project": project}, api)
                 if (row.get("metadata") or {}).get("mtw_dispatcher_id")
                 and row["metadata"].get("mtw_native_scope") == scope]
@@ -88,13 +109,13 @@ def reserve_intake(api, project, scope, *, require_control=True, owner=None):
     if len(controls) != 1:
         raise ValueError("No unique CONTROL")
     iid = controls[0]["id"]
-    _check_control(api, iid, project, scope)
+    _check_control(api, iid, project, scope, followup_issue=followup_issue)
     holder = owner or scope
     key = RESERVATION_PREFIX + uuid.uuid4().hex
     api("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", holder)
     uncertain = False
     try:
-        if _check_control(api, iid, project, scope).get(key) != holder:
+        if _check_control(api, iid, project, scope, followup_issue=followup_issue).get(key) != holder:
             raise RuntimeError("Missing intake reservation")
         uncertain = True
         yield key.removeprefix(RESERVATION_PREFIX)
@@ -115,12 +136,12 @@ def intake_pending(meta):
 
 
 def inventory(project, api):
-    fields = "id,identifier,project_id,status,status_category,assignee_id,assignee_type,labels,metadata,blocked_count,created_at,updated_at"
+    fields = "id,identifier,project_id,title,status,status_category,assignee_id,assignee_type,labels,metadata,blocked_count,created_at,updated_at"
     return {r["id"]: r for r in project_issues({"project": project}, api, fields=fields)}
 
 
 def closed(row):
-    return row["status"] in ("done", "cancelled") or row.get("status_category") in ("done", "closed")
+    return row["status"] in ("done", "cancelled", "canceled") or row.get("status_category") in ("done", "closed", "cancelled", "canceled")
 
 
 def before_cutoff(row, cutoff):
@@ -146,20 +167,40 @@ def snapshot(rows, scope, control, *, cutoff=None):
 
 def arm(rows, scope, control, now, timezone_name, prior, *, origin=None, cutoff_override=None):
     """Both automatic and explicit drains respect an already elapsed deadline."""
+    active_prior = prior if prior and prior.get("state") == "armed" else None
     cutoff = cutoff_override if cutoff_override is not None else (
-        expired_cutoff(prior, now) if prior and prior["state"] == "armed" else None
+        expired_cutoff(active_prior, now) if active_prior else None
     )
     record = dict(version=1, state="armed", mode="drain", timezone=timezone_name,
                   armed_at=format_utc(now), issue_ids=snapshot(rows, scope, control, cutoff=cutoff))
-    resolved_origin = origin or (prior.get("origin") if prior else None) or (
-        "schedule" if prior and prior.get("mode") == "schedule" else None
+    resolved_origin = origin or (active_prior.get("origin") if active_prior else None) or (
+        "schedule" if active_prior and active_prior.get("mode") == "schedule" else None
     )
     if resolved_origin:
         record["origin"] = resolved_origin
-    if prior and prior.get("schedule_date"):
-        record["schedule_date"] = prior["schedule_date"]
-    if cutoff and prior and prior.get("pause_at"):
-        record["intake_until"] = prior["pause_at"]
+    if active_prior and active_prior.get("schedule_date"):
+        record["schedule_date"] = active_prior["schedule_date"]
+    window_mode = None
+    if active_prior:
+        if active_prior.get("window_mode") in ("schedule", "run_for", "pause_at"):
+            window_mode = active_prior["window_mode"]
+        elif active_prior.get("mode") in ("schedule", "run_for", "pause_at"):
+            window_mode = active_prior["mode"]
+    if window_mode:
+        record["window_mode"] = window_mode
+    started_at = None
+    if active_prior:
+        started_at = active_prior.get("started_at") or active_prior.get("armed_at")
+        if not started_at and active_prior.get("duration_seconds") and active_prior.get("pause_at"):
+            try:
+                end_dt = datetime.fromisoformat(active_prior["pause_at"].replace("Z", "+00:00"))
+                started_at = format_utc(end_dt - timedelta(seconds=int(active_prior["duration_seconds"])))
+            except (ValueError, TypeError):
+                started_at = None
+    if started_at:
+        record["started_at"] = started_at
+    if cutoff and active_prior and active_prior.get("pause_at"):
+        record["intake_until"] = active_prior["pause_at"]
     elif cutoff_override is not None:
         record["intake_until"] = format_utc(cutoff_override)
     return record
@@ -173,12 +214,16 @@ def reason(row, excluded, now):
         return "blocked"
     if labels.intersection(excluded):
         return "excluded"
+    if row["status"] == "backlog":
+        if ISSUE_BUG_SOURCE_LABEL not in labels or (labels & set(POLICY["stage_roles"])):
+            return "backlog"
     # QA enforces retry_at at admission. A future retry still needs its
     # scheduler. Both lanes must see it until it runs or a real blocker is found.
     return None
 
 
-def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=(), pending_notices=()):
+def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=(), pending_notices=(),
+             system_blocked=None):
     remaining, deferred, missing = [], {}, []
     for iid in window["issue_ids"]:
         row = rows.get(iid)
@@ -187,7 +232,11 @@ def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=()
             continue
         key = row.get("identifier") or iid
         fields = row.get("metadata") or {}
-        if fields.get("mtw_native_handoff") or iid in pending_notices:
+        if iid in pending_notices:
+            remaining.append(key)
+        elif system_blocked and iid in system_blocked and not closed(row):
+            deferred[key] = system_blocked[iid]
+        elif fields.get("mtw_native_handoff"):
             remaining.append(key)
         elif not closed(row):
             why = reason(row, excluded, now)

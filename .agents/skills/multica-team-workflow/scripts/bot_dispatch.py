@@ -42,9 +42,10 @@ def _manage(home, *, pause=(), resume=(), apply=False):
     if not isinstance(embedded, dict) or not isinstance(embedded.get("pools"), dict):
         raise ValueError("Missing native worker pool record")
     pools = embedded["pools"]
-    if any(not isinstance(pools.get(role, []), list) for role in ROLES):
+    pool_roles = (*ROLES, *(("deliver",) if "deliver" in pools else ()))
+    if any(not isinstance(pools.get(role, []), list) for role in pool_roles):
         raise ValueError("Invalid native worker pool record")
-    entries = [(role, node) for role in ROLES for node in pools.get(role, [])]
+    entries = [(role, node) for role in pool_roles for node in pools.get(role, [])]
     if any(not isinstance(node, dict) or any(not isinstance(node.get(k), str) or not node[k]
                for k in ("id", "name", "runtime_id")) for _, node in entries):
         raise ValueError("Incomplete native worker identity record")
@@ -78,8 +79,13 @@ def _manage(home, *, pause=(), resume=(), apply=False):
 
     def worker(role, node):
         agent = cli("agent", "get", node["id"])
+        valid_role = (
+            (matches_scope(state, agent, "deliver") or matches_scope(state, agent, "verify"))
+            if role == "deliver"
+            else matches_scope(state, agent, role)
+        )
         if (agent.get("id") != node["id"] or agent.get("name") != node["name"]
-                or agent.get("runtime_id") != node["runtime_id"] or not matches_scope(state, agent, role)
+                or agent.get("runtime_id") != node["runtime_id"] or not valid_role
                 or "MTW_NATIVE_WORKER 1" not in (agent.get("instructions") or "").splitlines()):
             raise ValueError("Native worker identity changed: " + node["name"])
 

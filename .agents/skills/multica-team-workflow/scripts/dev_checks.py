@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from check_runtime import CheckCache, FRONTEND, supported
+from check_runtime import CheckCache, FRONTEND, batch_offset
 from checks import load_checks_spec, select_commands_for_paths
 from issue_workspace import workspace_names
 from native_contract import active_claim_run, scope_digest
@@ -35,9 +35,11 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
     if spec["executor"] != "host":
         raise ValueError("Dev runner requires trusted host checks")
     full = {"mode": "full", "steps": [(".", DIFF), *((".", cmd) for cmd in commands)]}
+    offset = batch_offset(repository.removeprefix("github.com/"), commands)
     if (not ordinary or not paths or len(paths) > 16 or spec.get("scoped_commands")
-            or not supported(repository.removeprefix("github.com/"), commands)):
+            or offset is None):
         return full
+    batch = commands[offset:]
     backend, frontend = [], []
     areas = set()
     for path in sorted(set(paths)):
@@ -57,21 +59,21 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
         return full
     steps = [(".", DIFF)]
     if backend:
-        steps.extend([(".", commands[0]), ("backend", [
+        steps.extend([(".", batch[0]), ("backend", [
             "uv", "run", "--locked", "--python", "3.12", "python", "-m", "pytest",
             "-q", "--tb=short", "--", *backend,
         ])])
     if frontend:
-        steps.extend([(".", commands[1]), (".", commands[3]), ("frontend", [
+        steps.extend([(".", batch[1]), (".", batch[3]), ("frontend", [
             "npm.cmd", "test", "--", *frontend,
         ])])
     # Keep CLI/SDK/contracts and other trusted tail checks, including added site policy.
-    steps.extend((".", cmd) for cmd in commands[5:])
+    steps.extend((".", cmd) for cmd in batch[5:])
     return {"mode": "focused", "steps": steps}
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], timeout=45, stderr=subprocess.PIPE).decode("utf8")
+    return subprocess.check_output(["git", *args], timeout=45, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE).decode("utf8")
 
 
 def snapshot(base):
@@ -92,8 +94,9 @@ def authorize(cli, args):
     meta = issue.get("metadata") or {}
     claim = parse_json_str(meta.get("mtw_native_claim"))
     record = parse_json_str(meta.get("mtw_issue_workspace"))
-    labels = {row["name"] for row in issue.get("labels", [])}
+    labels = {row["name"] for row in (issue.get("labels") or [])}
     agent = issue.get("assignee_id")
+    cwd_resolved = Path.cwd().resolve()
     if (issue["id"] != args.issue or issue.get("project_id") != args.project
             or issue.get("workspace_id") != args.workspace or meta.get("mtw_native_scope") != args.scope
             or issue.get("status") != "in_progress" or issue.get("blocked_count") or not agent
@@ -103,10 +106,10 @@ def authorize(cli, args):
             or meta.get("mtw_ticket") != args.ticket or meta.get("mtw_consumed") == args.ticket
             or not isinstance(record, dict) or record.get("state") != "ready"
             or record.get("issue") != args.issue or record.get("scope") != args.scope
-            or Path(record["path"]) != Path.cwd()
-            or Path.cwd().name != workspace_names(issue, record)["directory"]
+            or Path(record["path"]).resolve() != cwd_resolved
+            or cwd_resolved.name != workspace_names(issue, record)["directory"]
             or git("branch", "--show-current").strip() != record["branch"]
-            or Path(git("rev-parse", "--git-common-dir").strip()).resolve() != Path(record["common_dir"])):
+            or Path(git("rev-parse", "--git-common-dir").strip()).resolve() != Path(record["common_dir"]).resolve()):
         raise ValueError("Dev ticket, active run or registered worktree mismatch")
     active = cli("issue", "runs", args.issue, "--active")
     history = None if claim.get("run_id") else cli("issue", "runs", args.issue)
@@ -132,7 +135,7 @@ def run_step(root, command, log):
 def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
     """Persist a receipt even on timeout. Tool output never enters the JSON response."""
     evidence = Path(evidence).resolve()
-    if evidence.is_relative_to(Path.cwd()):
+    if evidence.is_relative_to(Path.cwd().resolve()):
         raise ValueError("Evidence must be outside the worktree")
     evidence.mkdir(exist_ok=True, parents=True)
     folder = Path(tempfile.mkdtemp(prefix="dev-", dir=evidence))
@@ -145,6 +148,8 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
         temp.replace(target)
 
     write()
+    rc = 0
+    log = None
     for number, (cwd, cmd) in enumerate(selected["steps"], 1):
         log = folder / f"{number:02d}.log"
         start = time.monotonic()
@@ -201,14 +206,15 @@ def main():
     before = snapshot(args.base)
     if not before["paths"]:
         raise ValueError("Empty candidate")
-    existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == Path.cwd() / p}
+    cwd_resolved = Path.cwd().resolve()
+    existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
     spec = load_checks_spec(home / "checks.json")
     selected = plan(spec, args.repository, before["paths"], ordinary=ordinary, existing=existing)
     cache = None
-    if selected["mode"] == "focused" and (".", [*FRONTEND, "ci"]) in selected["steps"]:
+    if (".", [*FRONTEND, "ci"]) in selected["steps"]:
         # Separate namespace: Dev can never produce a Verify acceptance receipt.
         identity = ["dev-" + args.scope, args.issue, Path(__file__).resolve().parents[1].name]
-        cache = CheckCache(home, Path.cwd(), identity, spec["commands"], args.ticket, None)
+        cache = CheckCache(home, cwd_resolved, identity, spec["commands"], args.ticket, None)
     if previous and valid_sha(previous["tree"]):
         try:
             delta = git("diff", "--name-only", "--no-renames", "-z", previous["tree"], before["tree"], "--")

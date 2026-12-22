@@ -1,5 +1,6 @@
 """Scoped model usage and time-weighted worker occupancy for Generalbot."""
 from collections import Counter, defaultdict
+from datetime import timedelta
 from statistics import median
 import json
 import subprocess
@@ -34,9 +35,8 @@ def history(api, state, aid, issue_ids, start):
         if len(batch) < 200:
             return rows, False
         tail = batch[-1]
-        if time_of(tail["created_at"]) < start:
-            # Include the boundary page. Older overlapping runs cannot be ruled out.
-            return rows, True
+        if time_of(tail["created_at"]) < start - timedelta(hours=24):
+            return rows, False
         before = ["--before", tail["created_at"] + "|" + tail["id"]]
     return rows, True
 
@@ -88,6 +88,10 @@ def summarize_runs(rows, start, end, slots):
             waiting.append((began - created).total_seconds())
         if not terminal:
             count["running" if began else "queued"] += 1
+            continue
+        if began is None and row["status"] in ("cancelled", "canceled", "skipped"):
+            continue
+        if (finished and finished < start) or created >= end:
             continue
         if not finished or not began or began > finished:
             count["missing_times"] += 1
@@ -187,7 +191,10 @@ def metrics(home, state, data, api, start, end, now):
     agents = {a["id"]: a for a in data["agents"]}
     online = {r["id"] for r in data["runtimes"] if r["status"] == "online"}
     control = data["control"].get("metadata") or {}
-    dispatcher = state["agents"][0]["agent_id"]
+    dispatcher = state.get("embedded", {}).get("dispatcher_agent") or next(
+        (n["agent_id"] for n in state.get("agents", []) if n.get("role") == "Dispatchbot"),
+        state["agents"][0]["agent_id"],
+    )
     scope = scope_digest(state)
     pools = state.get("embedded", {}).get("pools", {})
 

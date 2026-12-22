@@ -109,6 +109,8 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
                     raise ValueError("Managed issue view changed ownership or project; preserve it for review")
                 if any(n not in labels for n in names):
                     raise ValueError("Create workflow labels before installing issue views")
+                if any(n in duplicate_labels for n in names):
+                    raise ValueError("Ambiguous workflow label for issue views")
                 query = {"labelFilters": [labels[n] for n in names]}
                 if name == "mtw:业务看板":
                     query["negatedFilters"] = ["label"]

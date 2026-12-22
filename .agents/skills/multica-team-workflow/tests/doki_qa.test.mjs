@@ -1,13 +1,26 @@
 import test from 'node:test'
+import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { ensureReviewDraft, freeReviewGuard } from '../scripts/doki_qa.mjs'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import assert from 'node:assert/strict'
-import { acquireAccount, ensureStory, freeDialogue, freeReceipt, freeRequest, openGuestQA, qaEmail, rtcHandshake, saveSpaceGuard, verifyDeployment, verifyHeaderCreateLogin } from '../scripts/doki_qa.mjs'
+import {
+  acquireAccount,
+  ensureReviewDraft,
+  ensureStory,
+  freeDialogue,
+  freeReceipt,
+  freeRequest,
+  freeReviewGuard,
+  openGuestQA,
+  qaEmail,
+  rtcHandshake,
+  saveSpaceGuard,
+  verifyDeployment,
+  verifyHeaderCreateLogin,
+} from '../scripts/doki_qa.mjs'
 
 test('guest and header login helpers require a run before opening a browser', async () => {
   for (const open of [openGuestQA, verifyHeaderCreateLogin]) {
@@ -326,6 +339,7 @@ test('fixed dev emails are reused after release and never shared concurrently', 
     await assert.rejects(acquireAccount, /busy/)
     const first = pool.shift()
     first.release()
+    first.release() // idempotent double release
     pool.push(await acquireAccount())
     assert.equal(pool.at(-1).email, first.email)
     assert.match(first.email, /^qa-mtw-dev-.*@e2e\.dokiworlds\.local$/)

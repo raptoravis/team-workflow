@@ -8,10 +8,11 @@ from check_runtime import _atomic, _file_hash, digest
 
 class Receipt:
     def __init__(self, worker, ctx):
-        root = Path(worker.runtime_home or (Path.home() / ".cache" / "multica-workflow"))
+        root = Path(worker.runtime_home or (Path.home() / ".cache" / "multica-workflow")).expanduser().resolve()
         key = digest(["verify", worker.scope, worker.issue_id, worker.agent_id])
+        self.worktree_root = Path(ctx["worktree"]).resolve()
         self.path = root / "verify-cache" / key / "receipt.json"
-        if self.path.resolve() != self.path or self.path.is_relative_to(Path(ctx["worktree"]).resolve()):
+        if self.path.is_symlink() or self.path.resolve() != self.path or self.path.is_relative_to(self.worktree_root):
             raise ValueError("Unsafe verification receipt path")
         self.trusted = root / "checks.json" if worker.runtime_home else None
         self.identity = digest([key, ctx["ticket"], ctx["stage"], ctx["claim"], ctx["worktree"],
@@ -24,7 +25,7 @@ class Receipt:
             if not isinstance(data, dict) or data.get("identity") != self.identity:
                 return []
             spec = Path(data["spec"])
-            if ((self.trusted and spec != self.trusted) or spec.resolve() != spec
+            if ((self.trusted and spec != self.trusted) or spec.is_symlink() or spec.resolve() != spec
                     or _file_hash(spec) != data["hash"]):
                 return []
             rows = data["rows"]
@@ -34,7 +35,9 @@ class Receipt:
                 if not row["logs"] or not row["commands"] or not row["head"] or not row["tree"]:
                     return []
                 for path, expected in row["logs"]:
-                    if _file_hash(Path(path)) != expected:
+                    log_path = Path(path)
+                    if (log_path.is_symlink() or not log_path.is_file()
+                            or _file_hash(log_path) != expected):
                         return []
             return rows
         except (KeyError, OSError, TypeError, ValueError):

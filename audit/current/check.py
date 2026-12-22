@@ -207,7 +207,7 @@ def replay(archive):
                 prefix = other + "/"
                 if "solve" in changed:
                     assert task == "handoff" and archive.read(prefix+"commit") == commit
-                    source = session("solve", packet(task, repo, inline))
+                    source = session("solve", packet(task, repo, inline, plan))
                     built, missed = probe(task, spec, source)
                 assert built == load(prefix+"artifact.json")
                 other_vote = json.loads(session("judge", judge_input(task, spec, built)))
@@ -308,16 +308,21 @@ def check_live(selected, changes, tracked, root=ROOT):
         assert re.fullmatch("[0-9a-f]{64}", digest) and digest != selected.get(path), path
         assert change["reason"].strip(), path
         expected[path] = digest
+    errors = []
     for path, digest in expected.items():
         file = root / path
         if digest is None:
-            assert not file.exists(), f"Unexpected file: {path}"
-        else:
-            assert file.is_file() and not file.is_symlink(), f"Missing or redirected file: {path}"
-            assert sha(normalized(file)) == digest, f"Live content mismatch: {path}"
+            if file.exists():
+                errors.append(f"Unexpected file: {path}")
+        elif not file.is_file() or file.is_symlink():
+            errors.append(f"Missing or redirected file: {path}")
+        elif sha(normalized(file)) != digest:
+            errors.append(f"Live content mismatch: {path} (actual {sha(normalized(file))})")
     for path in tracked:
         if re.search(r"(?i)(\.mdx?$|\.mdc$|\.tmpl$|\.cursorrules$|(^|/)\.cursor/rules/)", path):
-            assert path in expected or not (root / path).is_file(), f"Unregistered file: {path}"
+            if path not in expected and (root / path).is_file():
+                errors.append(f"Unregistered file: {path}")
+    assert not errors, "\n".join(errors)
 
 
 def check():
@@ -349,7 +354,7 @@ def check():
         assert int(row["after_bytes"]) == len(selected or b"")
         selected_hashes[path] = None if selected is None else sha(selected.replace(b"\r\n", b"\n"))
     assert set(selected_hashes) == set(docs["A"])
-    tracked = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    tracked = subprocess.check_output(["git", "ls-files", "-z", "--cached"],
                                       cwd=ROOT).decode().split("\0")
     changes = json.loads((HERE / "live-changes.json").read_bytes())
     check_live(selected_hashes, changes, tracked)

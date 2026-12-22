@@ -44,7 +44,8 @@ def compare(report, ticket, candidate, trees):
     failures = {}
     for cases in [baseline, *report["targets"].values()]:
         if not isinstance(cases, dict) or not all(
-                isinstance(s, str) and s.strip() and len(s) <= 500 and len(s.splitlines()) == 1
+                isinstance(s, str) and s.strip() and len(s) <= 500
+                and s.splitlines() == [s] and not s.lstrip().startswith("MTW_")
                 for pair in cases.items() for s in pair):
             raise ValueError("invalid failure map")
     for cases in report["targets"].values():
@@ -58,19 +59,30 @@ def compare(report, ticket, candidate, trees):
 
 
 def tracking_issue(worker, ctx, base, failures):
-    """An existing open follow-up can also be reused while intake is closed."""
+    """Reuse an open follow-up, or create a backlog follow-up (including during an active drain)."""
     api = worker.io.cli
-    marker = f"MTW_BASELINE {worker.issue_id} {base}"
+    base_marker = f"MTW_BASELINE {worker.issue_id} {base}"
+    scoped_marker = f"{base_marker} {digest(sorted(failures))[:12]}"
+    has_partial = False
 
     def find(expected_nonce=None):
+        nonlocal has_partial
         matches = []
         for row in project_issues({"project": worker.project}, api,
                                   fields="id,project_id,identifier,description,status,status_category"):
             body = row.get("description") or ""
             lines = body.splitlines()
-            if (row["id"] != worker.issue_id and not closed(row)
-                    and (marker in lines or (expected_nonce and f"MTW_FOLLOWUP {expected_nonce}" in lines))):
+            if row["id"] == worker.issue_id or closed(row):
+                continue
+            if expected_nonce and f"MTW_FOLLOWUP {expected_nonce}" in lines:
                 matches.append(row)
+            elif not expected_nonce and (base_marker in lines or scoped_marker in lines):
+                if all("MTW_TEST " + name in lines for name in failures):
+                    matches.append(row)
+                else:
+                    has_partial = True
+            elif not expected_nonce and any(line.startswith(base_marker + " ") for line in lines):
+                has_partial = True
         if len(matches) > 1:
             raise ValueError("ambiguous follow-up")
         if matches:
@@ -78,7 +90,8 @@ def tracking_issue(worker, ctx, base, failures):
             lines = (row.get("description") or "").splitlines()
             if (row["id"] != matches[0]["id"] or row.get("project_id") != worker.project
                     or row.get("workspace_id") != worker.workspace or closed(row)
-                    or marker not in lines or not all("MTW_TEST " + name in lines for name in failures)
+                    or not (base_marker in lines or scoped_marker in lines)
+                    or not all("MTW_TEST " + name in lines for name in failures)
                     or (expected_nonce and f"MTW_FOLLOWUP {expected_nonce}" not in lines)):
                 raise ValueError("follow-up mismatch")
             return row
@@ -86,16 +99,24 @@ def tracking_issue(worker, ctx, base, failures):
     existing = find()
     if existing:
         return existing
-    with reserve_intake(api, worker.project, worker.scope, owner="followup:" + worker.agent_id) as nonce:
+    with reserve_intake(
+        api,
+        worker.project,
+        worker.scope,
+        owner="followup:" + worker.agent_id,
+        followup_issue=worker.issue_id,
+    ) as nonce:
+        has_partial = False
         existing = find()
         if existing:
             return existing
         if not worker._current_assignment(ctx, require_active=True):
             raise ValueError("ownership changed")
+        marker = scoped_marker if has_partial else base_marker
         ref = ctx["issue"].get("identifier") or worker.issue_id
         body = (f"来源 [{ref}](mention://issue/{worker.issue_id})，基线 {base}。"
                 "核实以下扩展用例的预期，修复原有失败并在相同环境复测，命令和日志见原单验收记录。\n\n"
-                + "\n".join(f"MTW_TEST {name}\n{failures[name]}" for name in sorted(failures))
+                + "\n".join(f"MTW_TEST {name}\n  {failures[name]}" for name in sorted(failures))
                 + f"\n\n{marker}\nMTW_FOLLOWUP {nonce}")
         created_id = None
         try:
@@ -122,7 +143,12 @@ def record(worker, ctx, proof, path):
         if source.is_relative_to(Path(ctx["worktree"]).resolve()) or source.stat().st_size > 131072:
             raise ValueError("unsafe report")
         report = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
-        candidate = parse_candidate(ctx["meta"].get("mtw_candidate"))
+        is_stage2 = (ctx["stage"] == "mtw:verify:stage-2")
+        candidate = parse_candidate(ctx["meta"].get("mtw_candidate"), allow_legacy=is_stage2)
+        if not candidate and is_stage2:
+            from native_verify import parse_published
+            pub = parse_published(ctx["meta"].get("mtw_published", ""), allow_legacy=True)
+            candidate = pub["tested"]["candidate"] if pub else None
         trees = [r["tree"] for r in proof]
         failures = compare(report, ctx["ticket"], candidate, trees)
         if failures is None:

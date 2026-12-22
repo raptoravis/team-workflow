@@ -8,8 +8,9 @@ import sys
 import time
 import uuid
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from evidence import STAGES, handoff_evidence, valid_oid, valid_ticket, verification_stage
 from multica_api import (
@@ -38,7 +39,7 @@ QUOTA = re.compile(
     re.I,
 )
 OPEN_STATUSES = ("backlog", "todo", "in_progress", "in_review", "blocked")
-REMOTE_ERRORS = (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired)
+REMOTE_ERRORS = (RuntimeError, ValueError, KeyError, AttributeError, OSError, subprocess.TimeoutExpired)
 REJECTED = re.compile(
     r"\b(?:denied|forbidden|unauthorized|not allowed)\b|"
     r"\b(?:HTTP|status)[: ]+(?:400|401|403|422)\b",
@@ -141,6 +142,8 @@ def transition(item, role, result):
 
 
 def timestamp(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError("Missing timestamp")
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
@@ -258,7 +261,8 @@ class Dispatcher:
     def finish(self, item, role, result):
         owner, key = item.get("assignee_id"), item["id"]
         if result == "quota" and owner:
-            reset = datetime.fromtimestamp(self.now).replace(
+            tz = ZoneInfo("Asia/Shanghai")
+            reset = datetime.fromtimestamp(self.now, tz=timezone.utc).astimezone(tz).replace(
                 hour=0, minute=5, second=0, microsecond=0
             )
             if reset.timestamp() <= self.now:

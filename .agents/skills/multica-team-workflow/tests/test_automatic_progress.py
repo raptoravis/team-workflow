@@ -234,7 +234,11 @@ class AutomaticProgress(unittest.TestCase):
         self.assertNotIn("mtw_native_operator_hold", control)
         server.fail = False
         result = run()
-        self.assertEqual(result["notifications"]["sent"], 1)
+        self.assertEqual(result["notifications"]["sent"], 2)
+        self.assertEqual(
+            [ev["event_type"] for ev in result["notifications"]["events"]],
+            ["need_human", "work_window"],
+        )
         self.assertNotIn(nd.NOTICE_KEY, meta)
         self.assertEqual(result["exit_reason"], "work_window_paused")
         self.assertEqual(result["drain"]["deferred"], {"FEATURE": "need_human"})

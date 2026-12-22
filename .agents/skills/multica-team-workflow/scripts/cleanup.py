@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 from multica_api import check_scope, cli, load, profile
-from native_contract import MERGE_SLOT_KEY, canonical_text
+from native_contract import MERGE_SLOT_KEY, canonical_text, scope_digest
 from provision import ensure_released
 from resources import SCOPE, save
 from workflow_admin import project_issues, project_rules, require_creator, require_operator, verify_workflow
@@ -38,20 +38,29 @@ def safe_home(home, repo):
             or (home / ".git").exists()):
         raise ValueError("Unsafe cleanup cache path")
     allowed = {".gitignore", "resources.json", "cleanup-state.json", "bindings.json", "checks.json",
-               "team.json", "native.json", "set.json", "dispatcher-service.json", "dispatcher.log", "install-dispatcher.ps1", "skills",
+               "team.json", "native.json", "set.json", "dispatch-config.json",
+               "dispatcher-service.json", "dispatcher.log", "install-dispatcher.ps1", "skills",
                "backlog-pause.json", "watchdog.json", "watchdog-binding.json", "watchdog-run.json",
                "feishu-notify.json", "feishu-notify-state.json", "general-feishu-notify.json",
-               "general-notify-state.json", "general-history.json", "general-records", "general-operations.json", "releases", "verify-cache", "trial-results"}
+               "general-notify-state.json", "general-history.json", "general-records",
+               "general-operations.json", "general-receipts.json", "runtime-source-change.json",
+               "resource-prefix-pending.json", "issue-view-rename.json",
+               "releases", "verify-cache", "trial-results"}
     for entry in home.iterdir():
         if entry.name not in allowed and not re.fullmatch(
-            r"local-node-[A-Za-z0-9_-]+\.json(?:\.new)?|dispatch-[A-Za-z0-9_-]+\.(?:json|lock)(?:-journal)?|.+\.tmp", entry.name
+            r"local-node-[A-Za-z0-9_-]+\.json(?:\.new)?|(?:dispatch|control-lifecycle|feishu-state|general-history|general-notify)(?:-[A-Za-z0-9_-]+)?\.(?:json|lock)(?:-journal)?|.+\.tmp", entry.name
         ):
             raise ValueError(f"Unrecognized cache entry; preserve it: {entry}")
     for entry in home.rglob("*"):
         if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()) or entry.resolve() != entry:
             raise ValueError(f"Redirected cache entry: {entry}")
+    resuming_rmtree = (
+        (home / "cleanup-state.json").is_file()
+        and not (home / "cleanup-state.json").is_symlink()
+        and load(home / "cleanup-state.json").get("ready_for_rmtree") is True
+    )
     for folder in ("releases", "verify-cache"):
-        if (home / folder).exists():
+        if (home / folder).exists() and not resuming_rmtree:
             from runtime_bundle import validate_cache_entry
             validate_cache_entry(home / folder)
     records = home / "general-records"
@@ -193,7 +202,7 @@ def service_control(home, *, apply=False):
     if not file.exists():
         return None
     data = load(file)
-    if (Path(data["config"]) != home / "team.json" or Path(data["runner"]) != ROOT / "scripts" / "service.py"
+    if (Path(data["config"]) != home / "team.json" or Path(data["runner"]).name != "service.py"
             or data.get("service_manager") != "Windows Task Scheduler"):
         raise ValueError("Unrecognized dispatcher service identity")
     if os.name != "nt":
@@ -235,6 +244,60 @@ if ($d.apply) {
     return json.loads(result.stdout)
 
 
+def _plan_watchdog(home, config, remote):
+    path = home / "watchdog-binding.json"
+    if not path.is_file():
+        return None
+    binding = load(path)
+    if not isinstance(binding, dict) or not any(binding.get(k) for k in ("autopilot", "agent", "runtime_profile")):
+        return None
+    if (binding.get("owner") != config["owner"] or binding.get("workspace") != config["workspace"]
+            or binding.get("project") != config["project"] or binding.get("scope") != scope_digest(config)):
+        raise ValueError("Watchdog binding belongs to another installation")
+    wd = {"autopilot": None, "agent": None, "runtime_profile": None}
+    ap_id = binding.get("autopilot")
+    if ap_id and any(a["id"] == ap_id for a in cli("autopilot", "list")["autopilots"]):
+        ap = cli("autopilot", "get", ap_id)["autopilot"]
+        require_creator(ap, config["owner"])
+        if ap.get("project_id") != config["project"] or ap.get("workspace_id") != config["workspace"]:
+            raise ValueError("Watchdog autopilot changed project or workspace")
+        wd["autopilot"] = dict(id=ap_id, title=ap.get("title", "mtw:Watchdog 健康巡检"), status=ap.get("status"))
+    ag_id = binding.get("agent")
+    if ag_id:
+        ag = next((a for a in remote if a["id"] == ag_id), None)
+        if ag:
+            if ag.get("owner_id") != config["owner"] or ag.get("workspace_id") != config["workspace"]:
+                raise ValueError("Watchdog agent ownership changed")
+            if not ag.get("archived_at") and ag.get("status") != "idle":
+                raise ValueError("Watchdog agent has an unfinished run")
+            if not ag.get("archived_at") or (ag.get("permission_mode") or ag.get("visibility")) != "private":
+                wd["agent"] = dict(id=ag_id, name=ag.get("name", binding.get("agent_name", "Watchdog")),
+                                   archived=bool(ag.get("archived_at")))
+    rp_id = binding.get("runtime_profile")
+    if rp_id:
+        rp = next((p for p in cli("runtime", "profile", "list") if p["id"] == rp_id), None)
+        if rp and rp.get("enabled") and rp.get("daemon_id") == binding.get("daemon"):
+            wd["runtime_profile"] = rp_id
+    return wd if any(wd.values()) else None
+
+
+def _check_labels_unreferenced(config, remote, labels, label_ids):
+    if not label_ids:
+        return
+    if any(labels[id_].get("usage_count") != 0 for id_ in label_ids):
+        for issue in workspace_issues():
+            if issue.get("project_id") != config["project"] and label_ids.intersection(label["id"] for label in issue.get("labels", [])):
+                raise ValueError(f"Created label is used by another project: {issue['id']}")
+    for agent in remote:
+        if agent.get("archived_at"):
+            continue
+        for line in (agent.get("instructions") or "").splitlines():
+            if line.startswith("MTW_SCOPE "):
+                scope = json.loads(line.removeprefix("MTW_SCOPE "))
+                if scope[1] == config["workspace"] and scope[2] != config["project"]:
+                    raise ValueError("Another workflow installation may share these workspace labels")
+
+
 def build_plan(home, config, nodes, ledger):
     repo = Path(config["repo_dir"])
     safe_home(home, repo)
@@ -242,11 +305,43 @@ def build_plan(home, config, nodes, ledger):
         raise ValueError("Target origin no longer matches this installation")
     remote = cli("agent", "list", "--include-archived")
     validate_nodes(config, nodes, remote)
+    wd_plan = _plan_watchdog(home, config, remote)
     if config.get("remote_uninstalled"):
         if any(not a.get("archived_at") and a["id"] in {n["agent_id"] for n in nodes} for a in remote):
             raise ValueError("远端仍有活动节点，禁止清理本机缓存")
         paths, branches = local_paths(config, nodes)
-        return dict(service=service_control(home), resources=[], worktrees=paths, branches=branches, agents=[])
+        actions = []
+        if ledger and not any(ledger.get(k) != config.get(k) for k in SCOPE):
+            entries = [e for e in ledger.get("created", []) if e["kind"] == "label"]
+            labels = {label["id"]: label for label in cli("label", "list")} if entries else {}
+            owned_ids = {n["agent_id"] for n in nodes}
+            same_project_other = any(
+                a["id"] not in owned_ids and not a.get("archived_at")
+                and any(
+                    line.startswith("MTW_SCOPE ")
+                    and json.loads(line.removeprefix("MTW_SCOPE "))[1:5]
+                    == [config[k] for k in ("workspace", "project", "repository", "branch")]
+                    for line in (a.get("instructions") or "").splitlines()
+                )
+                for a in remote
+            )
+            if not same_project_other:
+                candidate_actions, label_ids = [], set()
+                for entry in entries:
+                    current = labels.get(entry["id"])
+                    if current:
+                        if current["name"] != entry["name"]:
+                            raise ValueError("Created label has been repurposed")
+                        label_ids.add(entry["id"])
+                        candidate_actions.append(entry)
+                if label_ids:
+                    try:
+                        _check_labels_unreferenced(config, remote, labels, label_ids)
+                        actions = candidate_actions
+                    except ValueError:
+                        # Another project shares these workspace labels; preserve them and still clean local state.
+                        actions = []
+        return dict(service=service_control(home), resources=actions, worktrees=paths, branches=branches, agents=[], watchdog=wd_plan)
     if (home/"native.json").exists():
         controller=load(home/"native.json")
         served={n["agent_id"] for n in nodes}
@@ -342,25 +437,13 @@ def build_plan(home, config, nodes, ledger):
             raise ValueError(f"Unknown created resource kind: {kind}")
         if current:
             actions.append(entry)
-    if label_ids:
-        if any(labels[id_].get("usage_count") != 0 for id_ in label_ids):
-            for issue in workspace_issues():
-                if issue.get("project_id") != config["project"] and label_ids.intersection(label["id"] for label in issue.get("labels", [])):
-                    raise ValueError(f"Created label is used by another project: {issue['id']}")
-        for agent in remote:
-            if agent.get("archived_at"):
-                continue
-            for line in (agent.get("instructions") or "").splitlines():
-                if line.startswith("MTW_SCOPE "):
-                    scope = json.loads(line.removeprefix("MTW_SCOPE "))
-                    if scope[1] == config["workspace"] and scope[2] != config["project"]:
-                        raise ValueError("Another workflow installation may share these workspace labels")
+    _check_labels_unreferenced(config, remote, labels, label_ids)
     agents = []
     for node in nodes:
         current = next((a for a in remote if a["id"] == node["agent_id"]), None)
         if current and (not current.get("archived_at") or current.get("permission_mode", current.get("visibility")) != "private"):
             agents.append(dict(node, archived=bool(current.get("archived_at"))))
-    return dict(service=service, resources=actions, worktrees=paths, branches=branches, agents=agents)
+    return dict(service=service, resources=actions, worktrees=paths, branches=branches, agents=agents, watchdog=wd_plan)
 
 
 def check_cleanup_owner(home, config, ledger):
@@ -439,6 +522,14 @@ def _run_cleanup(args, home):
         print("Delete", entry["kind"], entry["name"], entry["id"])
     for node in plan["agents"]:
         print("Archive agent (Multica retains history)", node["agent_name"], node["agent_id"])
+    wd = plan.get("watchdog")
+    if wd:
+        if wd["autopilot"]:
+            print("Delete watchdog autopilot", wd["autopilot"]["title"], wd["autopilot"]["id"])
+        if wd["agent"]:
+            print("Archive watchdog agent", wd["agent"]["name"], wd["agent"]["id"])
+        if wd["runtime_profile"]:
+            print("Disable watchdog runtime profile", wd["runtime_profile"])
     for path in plan["worktrees"]:
         print("Remove worktree", path)
     for branch in plan["branches"]:
@@ -479,6 +570,39 @@ def _run_cleanup(args, home):
 
     service_control(home, apply=True)
     finish("service")
+    if wd:
+        if wd["autopilot"]:
+            from native_autopilots import TERMINAL
+            ap = cli("autopilot", "get", wd["autopilot"]["id"])["autopilot"]
+            require_creator(ap, config["owner"])
+            if (ap.get("id") != wd["autopilot"]["id"]
+                    or ap.get("project_id") != config["project"]
+                    or (ap.get("workspace_id") and ap["workspace_id"] != config["workspace"])):
+                raise ValueError("Watchdog autopilot changed before deletion")
+            if ap.get("status") == "active":
+                cli("autopilot", "update", wd["autopilot"]["id"], "--status", "paused")
+            runs = (cli("autopilot", "runs", wd["autopilot"]["id"], "--limit", "20") or {}).get("runs") or []
+            if any(r.get("status") not in TERMINAL for r in runs):
+                raise ValueError("Watchdog autopilot still has an active run")
+            cli("autopilot", "delete", wd["autopilot"]["id"], json_output=False)
+            finish("watchdog_autopilot:" + wd["autopilot"]["id"])
+        if wd["agent"]:
+            fresh_wd = next(
+                (a for a in cli("agent", "list", "--include-archived") if a.get("id") == wd["agent"]["id"]),
+                None,
+            )
+            if (not fresh_wd or fresh_wd.get("owner_id") != config["owner"]
+                    or (fresh_wd.get("workspace_id") and fresh_wd["workspace_id"] != config["workspace"])):
+                raise ValueError("Watchdog agent ownership changed")
+            if not fresh_wd.get("archived_at") and fresh_wd.get("status") != "idle":
+                raise ValueError("Watchdog agent has an unfinished run")
+            cli("agent", "update", wd["agent"]["id"], "--permission-mode", "private")
+            if not fresh_wd.get("archived_at"):
+                cli("agent", "archive", wd["agent"]["id"])
+            finish("watchdog_agent:" + wd["agent"]["id"])
+        if wd["runtime_profile"]:
+            cli("runtime", "profile", "update", wd["runtime_profile"], "--disabled")
+            finish("watchdog_profile:" + wd["runtime_profile"])
     # Delete both dispatch rules before archiving nodes; recheck last queued runs.
     for entry in plan["resources"]:
         if entry["kind"] == "autopilot":
@@ -537,11 +661,13 @@ def _run_cleanup(args, home):
         git(repo, "branch", "-d", "--", branch)
         finish("branch:" + branch)
     remaining = build_plan(home, config, nodes, ledger)
-    if remaining["agents"] or remaining["resources"] or remaining["worktrees"] or remaining["branches"]:
+    if remaining["agents"] or remaining["resources"] or remaining["worktrees"] or remaining["branches"] or remaining.get("watchdog"):
         raise ValueError("Cleanup is incomplete; preserve cache and retry")
     if remaining["service"] and (remaining["service"]["task_exists"] or remaining["service"]["worker_count"]):
         raise ValueError("Dispatcher still exists; preserve cache")
     safe_home(home, repo)
+    state["ready_for_rmtree"] = True
+    save(journal, state)
     # Exact, resolved installation directory has been checked again immediately before removal.
     recovery = {p.name: p.read_bytes() for p in home.iterdir()
                 if p.is_file() and (p.suffix in {".json", ".new"} or p.name == ".gitignore")}

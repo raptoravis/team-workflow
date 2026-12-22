@@ -1,6 +1,7 @@
 """Verify an exact GitHub PR revision, then verify the published result."""
 
 import json
+import re
 import subprocess
 import tempfile
 import time
@@ -48,7 +49,9 @@ def prepare(repo, branch, remote=None, name=None):
 
 
 def github(repo, *args):
-    return subprocess.check_output(["gh", *args], cwd=repo, encoding="utf-8", timeout=120)
+    return subprocess.check_output(
+        ["gh", *args], cwd=repo, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL
+    )
 
 
 def verify_github_origin(repo):
@@ -59,9 +62,12 @@ def verify_github_origin(repo):
 
 
 def required_checks(repo, pr):
+    pr_str = str(pr)
+    if not re.fullmatch(r"[1-9][0-9]*", pr_str):
+        raise ValueError("Invalid PR number")
     # gh may return non-zero with structured results for failed or pending checks.
     try:
-        raw = github(repo, "pr", "checks", pr, "--required", "--json", "bucket")
+        raw = github(repo, "pr", "checks", pr_str, "--required", "--json", "bucket")
     except subprocess.CalledProcessError as error:
         if error.returncode not in (1, 8) or not error.output:
             raise
@@ -75,19 +81,23 @@ def required_checks(repo, pr):
     checks = json.loads(raw)
     if any(c.get("bucket") in ("fail", "cancel") for c in checks):
         return False
-    if not checks or any(c.get("bucket") != "pass" for c in checks):
+    if (not checks or any(c.get("bucket") not in ("pass", "skipping") for c in checks)
+            or not any(c.get("bucket") == "pass" for c in checks)):
         raise ValueError("Required CI is missing or not green")
     return True
 
 
 def view(repo, pr, branch, remote):
+    pr_str = str(pr)
+    if not re.fullmatch(r"[1-9][0-9]*", pr_str):
+        raise ValueError("Invalid PR number")
     verify_github_origin(repo)
     item = json.loads(
         github(
             repo,
             "pr",
             "view",
-            pr,
+            pr_str,
             "--json",
             "baseRefName,headRefName,headRefOid,isCrossRepository,state,mergeCommit,isDraft",
         )
@@ -182,13 +192,20 @@ def verify(repo, branch, item, remote, commands, check_owner, merge):
             print("Stage 1 passed. Explicit --merge required to publish.")
             return None
         check_owner()
-        github(repo, "pr", "merge", pr, "--merge", "--match-head-commit", head)
+        merge_error = None
+        try:
+            github(repo, "pr", "merge", pr, "--merge", "--match-head-commit", head)
+        except subprocess.CalledProcessError as exc:
+            merge_error = exc
         for delay in (0, 1, 2):
             if delay:
                 time.sleep(delay)
             info = view(repo, pr, branch, remote)
             if info["state"] == "MERGED" and info.get("mergeCommit"):
+                merge_error = None
                 break
+        if merge_error is not None and (info["state"] != "MERGED" or not info.get("mergeCommit")):
+            raise merge_error
     if info["state"] != "MERGED" or not info.get("mergeCommit"):
         raise ValueError("Merge not confirmed. Leave issue open.")
     if info["headRefOid"] != head:

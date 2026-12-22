@@ -23,7 +23,7 @@ class WorktreeCleanup(unittest.TestCase):
         clone_fixture(self.repo)
         # Every remote mutation stays inside this test's private bare repository.
         self.origin = root / "origin.git"
-        git(root, "clone", "--bare", "--no-local", "--depth", "1", str(self.repo), str(self.origin))
+        git(root, "clone", "--bare", str(self.repo), str(self.origin))
         git(self.repo, "remote", "set-url", "origin", str(self.origin))
         self.home = root / ".multica" / "cache" / "demo"
         self.home.mkdir(parents=True)
@@ -300,3 +300,27 @@ class WorktreeCleanup(unittest.TestCase):
             self.assertIn("backend/data/", preview["eligible"][0]["outputs"])
             self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
             self.assertFalse(self.path.exists())
+
+    def test_squash_merge_fallback_requires_matching_pr_and_published_commit(self):
+        # Commit an unmerged follow-up change on the issue branch.
+        extra = self.path / "unmerged.txt"
+        extra.write_text("rework\n", encoding="utf-8")
+        git(self.path, "add", "unmerged.txt")
+        git(self.path, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-m", "rework")
+        unmerged_sha = git(self.path, "rev-parse", "HEAD")
+        git(self.origin, "fetch", str(self.path), "HEAD:refs/heads/fix/bmtx-79-登录")
+        target_sha = git(self.repo, "rev-parse", "HEAD")
+
+        # PR #10 was squash-merged, but mtw_candidate / PR #11 contains an unmerged commit.
+        self.item["status"] = "done"
+        self.item["metadata"]["mtw_merged"] = f"10:{target_sha}"
+        self.item["metadata"]["mtw_candidate"] = f"t1:{target_sha}:{unmerged_sha}:-:{unmerged_sha}:{'a' * 40}"
+        self.item["metadata"]["mtw_published"] = f"t2:11:{unmerged_sha}:v1"
+        preview = self.run_cli()
+        self.assertEqual(preview["eligible"], [])
+        self.assertEqual(len(preview["kept"]), 1)
+
+        # When mtw_published matches PR #10 and the exact commit SHA, squash-merge fallback allows cleanup.
+        self.item["metadata"]["mtw_published"] = f"t2:10:{unmerged_sha}:v1"
+        preview_ok = self.run_cli()
+        self.assertEqual(len(preview_ok["eligible"]), 1)

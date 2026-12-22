@@ -95,16 +95,34 @@ def catalog_delta(config, head, rev):
             for path in paths):
         return "behind"
     try:
-        manifest = read_catalog_file(repo, rev, TEST_MANIFEST_PATH)
-        parent = git(repo, "rev-list", "--parents", "-1", rev).split()
-        if (isinstance(manifest, dict) and manifest.get("format") == "mtw-tests-manifest-v1"
-                and manifest.get("scope") == scope_digest(config) and isinstance(manifest.get("items"), dict)
-                and parent == [rev, manifest.get("last_verified_sha")]
-                and git(repo, "show", "-s", "--format=%s", rev)
-                == "test(mtw): update automated test suite " + scope_digest(config)
-                and paths == changed_since(parent[1])):
-            return "test_assets_only"
-    except (ValueError, RuntimeError):
+        scope = scope_digest(config)
+        expected_subject = "test(mtw): update automated test suite " + scope
+        cursor = rev
+        walked = 0
+        for _ in range(32):
+            manifest = read_catalog_file(repo, cursor, TEST_MANIFEST_PATH)
+            parent = git(repo, "rev-list", "--parents", "-1", cursor).split()
+            if (not isinstance(manifest, dict) or manifest.get("format") != "mtw-tests-manifest-v1"
+                    or manifest.get("scope") != scope or not isinstance(manifest.get("items"), dict)
+                    or len(parent) != 2 or parent[1] != manifest.get("last_verified_sha")
+                    or git(repo, "show", "-s", "--format=%s", cursor) != expected_subject):
+                break
+            walked += 1
+            step_raw = subprocess.check_output(
+                ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+                 parent[1], cursor, "--", ".", ":(exclude).mtw/features/**"], cwd=repo, timeout=15)
+            step_paths = set(step_raw.decode("utf8").split("\0")) - {""}
+            if not step_paths or not all(
+                is_testbot_allowed_path(p, playwright_root=grant.get("playwright_root", ""),
+                                        playwright_test_dir=grant.get("playwright_test_dir", "tests/e2e"))
+                for p in step_paths
+            ):
+                walked = 0
+                break
+            cursor = parent[1]
+            if paths == changed_since(cursor):
+                return "test_assets_only"
+    except (ValueError, RuntimeError, subprocess.SubprocessError):
         pass
     return "behind"
 
@@ -254,9 +272,17 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
     ).decode("utf-8").split("\0")
     if not count or diff.pop() or not diff or len(diff) % 2:
         raise ValueError("Empty or incomplete catalog publication")
+    part_prefix = parts_root(path) + "/"
     for status, name in zip(diff[::2], diff[1::2]):
-        if status not in ("A", "M") or name not in allowed:
-            raise ValueError(f"Outside Scanbot publication scope: {name!r}")
+        if status in ("A", "M") and name in allowed:
+            continue
+        if (mode == "split" and status == "D" and name not in allowed
+                and name.startswith(part_prefix) and name.endswith(".json")):
+            rel_key = name[len(part_prefix):-5]
+            match = PART_KEY.fullmatch(rel_key)
+            if match and not RESERVED_AREA.fullmatch(match["area"] or ""):
+                continue
+        raise ValueError(f"Outside Scanbot publication scope: {name!r}")
     return {"revision": revision, "features": count}
 
 

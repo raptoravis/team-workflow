@@ -383,7 +383,7 @@ Testbot 先在干净基线上验证受影响的测试，再生成新用例和账
 
 新安装和首次升级的管理员套件**默认启用周一至周五 09:00–19:00（Asia/Shanghai）循环工作时间窗口**（写入 CONTROL 的 `mtw_native_work_schedule` 与本地 `native.json`，已有自定义或已关闭配置在后续更新中保持原样）。安装或更新时可用 `--work-window 09:00-19:00`、`--work-window off`（全天运行）、`--work-days mon-fri` / `daily` 和 `--work-timezone` 调整，或随时通过 `work_window.py --schedule` 预览并修改。
 
-**时间限制只适用于探索新问题和创建新工单。** 循环窗口每个工作日 19:00 自动进入 `--drain` 收尾已有未结工单，没有可推进的工单后自动暂停托管自动化（保留日报、周报和原本手动暂停的规则），并在下个工作日 09:00 由本机已绑定的 Watchdog 自动恢复；周末不自动恢复。临时加班或单次调整可用原管理员套件的 `--run-for 2h`、`--run-for 4h` 或 `--pause-at 18:00` 覆盖当次（不影响已保存的循环排班）。直接用 `--drain` 可立即停止探索建单并收尾，只有 `--pause-now` 会立即暂停托管自动化（且不会随下个工作日排班自动恢复，需手动 `--resume`）。
+**时间限制只适用于探索新问题和创建新工单。** 循环窗口每个工作日 19:00 自动进入 `--drain` 收尾已有未结工单，没有可推进的工单后自动暂停托管自动化（保留日报、周报和原本手动暂停的规则），并在下个工作日 09:00 由本机已绑定的 Watchdog 自动恢复；周末不自动恢复。已配置飞书群通知时，工作窗口到期进入收尾及收尾完成自动暂停时会自动向飞书群发送状态卡片，说明本轮运行时长、窗口期内已处理工单数、仍在等待完成的工单与阶段、暂缓未完成工单及原因，以及下次自动恢复时间（如需静音可在 `feishu_notify.py` 使用 `--event work_window=off`）。临时加班或单次调整可用原管理员套件的 `--run-for 2h`、`--run-for 4h` 或 `--pause-at 18:00` 覆盖当次（不影响已保存的循环排班）。直接用 `--drain` 可立即停止探索建单并收尾，只有 `--pause-now` 会立即暂停托管自动化（且不会随下个工作日排班自动恢复，需手动 `--resume`）。
 
 ```powershell
 # 查看当前工作窗口、循环排班与上次暂停报告
@@ -599,7 +599,7 @@ python "$scripts/isolated_qa.py" --repo-dir "D:/dev/dokiworlds.git" --case billi
 
 标准检查、工单验收、原单要修复的失败项、CI、安全和数据完整性检查必须通过。Verify 对额外扩展回归使用相同环境、数据和命令，在隔离的原始 BASE 与每个待验目标上逐项复测。新增或恶化的失败在首次验收用 `reject`，合并后用 `regression`。无法确认、结果波动或证据不足时用 `human`。通过 `--action report-failure --ticket TICKET --outcome RESULT` 回报一次。
 
-仅当扩展失败能在基线稳定复现且不影响本单验收时，Verify 在原单记录版本、命令、环境、对照结果和日志位置，使用 `--action finalize --baseline-report <树外 JSON 文件>`。报告包含 `ticket`、`base`、`command`、`environment`、`baseline` 和 `targets`。`baseline` 以完整用例 ID 为键、脱敏失败特征为值，`targets` 以每个受测 TREE 为键、对应的失败映射为值。保留参数、断言及预期与实际值。脚本核对原有检查回执、票据、版本和各项失败特征，复用同项目内匹配来源单、基线及用例的未结跟踪单，或在允许建单时创建独立待办。记录写入 `mtw_baseline_regression`。收尾期间只能复用已有跟踪单。若返回 `reported=false`，按结果报告失败，禁止去掉报告重试。
+仅当扩展失败能在基线稳定复现且不影响本单验收时，Verify 在原单记录版本、命令、环境、对照结果和日志位置，使用 `--action finalize --baseline-report <树外 JSON 文件>`。报告包含 `ticket`、`base`、`command`、`environment`、`baseline` 和 `targets`。`baseline` 以完整用例 ID 为键、脱敏失败特征为值，`targets` 以每个受测 TREE 为键、对应的失败映射为值。保留参数、断言及预期与实际值。脚本核对原有检查回执、票据、版本和各项失败特征，复用同项目内匹配来源单、基线及用例的未结跟踪单，或在非暂停状态下创建 `backlog` 跟踪待办（收尾期间的在途工单也可创建，不进入收尾派发）。记录写入 `mtw_baseline_regression`。若返回 `reported=false`，按结果报告失败，禁止去掉报告重试。
 
 第一阶段验收退回达到上限后，原安装管理员或技术负责人可在原单根评论说明复验依据，单独一行写入 `MTW_REVERIFY <完整候选 TREE>`。通过 `general_control.py --unblock` 的原有预览、证据和确认流程，重新派发同一份已审候选。保留已有退回次数，重新执行验收，不能直接标记通过。
 

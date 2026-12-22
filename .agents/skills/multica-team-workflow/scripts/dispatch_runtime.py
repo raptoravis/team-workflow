@@ -61,7 +61,7 @@ def overlap_map(items, now):
             age = (now - datetime.fromisoformat(item["updated_at"].replace("Z", "+00:00"))).total_seconds()
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
-        if 0 <= age < 1800 and not prior:
+        if -300 <= age < 1800 and not prior:
             for path in paths:
                 owners[path] = item.get("identifier") or item["id"]
     return blocked
@@ -90,7 +90,7 @@ def wake_dispatch(cli, issue, claim, now):
         return "not_eligible"
     qa = claim.get("role") == "qa"
     seconds = DEV_INTERVAL_MINUTES * 60
-    # QA runs at :07 and :37, Dev at five-minute boundaries.
+    # Dev and QA handoff both run on five-minute boundaries.
     if seconds - int(now.timestamp()) % seconds <= 75:
         return "schedule_due"
     try:
@@ -114,7 +114,10 @@ def wake_dispatch(cli, issue, claim, now):
             return "rule_changed"
         recent = cli("autopilot", "runs", rule["id"], "--limit", "10")["runs"]
         for row in recent:
-            started = datetime.fromisoformat(row["triggered_at"].replace("Z", "+00:00"))
+            raw_ts = row.get("triggered_at") or row.get("created_at")
+            if not isinstance(raw_ts, str) or not raw_ts:
+                return "coalesced"
+            started = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
             if (row["autopilot_id"] != rule["id"] or row["status"] not in TERMINAL
                     or (now - started).total_seconds() < 30):
                 return "coalesced"
@@ -148,13 +151,15 @@ def worker_done(cli, iid, ticket, *, now=None):
         candidate = meta["mtw_candidate"]
         parsed = parse_candidate(candidate)
         ws = json.loads(meta["mtw_issue_workspace"])
+        cwd_resolved = Path.cwd().resolve()
         if (not parsed or parsed["dev_ticket"] != ticket or not parsed["tree"]
                 or ws["issue"] != iid or ws["state"] != "ready" or ws["scope"] != meta["mtw_native_scope"]
-                or Path(ws["path"]).resolve() != Path.cwd()
-                or Path.cwd().name != workspace_names(item, ws)["directory"]):
+                or Path(ws["path"]).resolve() != cwd_resolved
+                or cwd_resolved.name != workspace_names(item, ws)["directory"]):
             raise ValueError("Invalid candidate workspace")
         raw = subprocess.check_output(["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                                       "--name-only", "-z", parsed["base"], parsed["tree"], "--"], timeout=30)
+                                       "--name-only", "-z", parsed["base"], parsed["tree"], "--"],
+                                      timeout=30, stdin=subprocess.DEVNULL)
         paths = sorted(set(raw.decode("utf-8").rstrip("\0").split("\0"))) if raw else []
         payload = dict(candidate=candidate, files=paths)
         value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
@@ -163,15 +168,15 @@ def worker_done(cli, iid, ticket, *, now=None):
             try:
                 diff = subprocess.check_output(
                     ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
-                     previous["tree"], parsed["tree"], "--"], timeout=15, stderr=subprocess.DEVNULL)
+                     previous["tree"], parsed["tree"], "--"], timeout=15, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 delta = diff.decode("utf8").rstrip("\0").split("\0") if diff else []
                 extended = json.dumps(dict(payload, rework=delta), separators=(",", ":"), ensure_ascii=False)
-                if len(extended.encode()) <= 12000:
+                if len(extended.encode()) <= 3500:
                     value = extended
             except (OSError, UnicodeError, subprocess.SubprocessError):
                 pass  # Optional hint. Always retain the complete overlap list.
 
-        if paths and len(value.encode()) <= 12000:
+        if paths and len(value.encode()) <= 3500:
             cli("issue", "metadata", "set", iid, "--key", "mtw_candidate_files", "--type", "string", "--value", value)
             count = len(paths)
     return dict(files=count, wake=wake_dispatch(cli, item, claim, now or datetime.now(timezone.utc)))

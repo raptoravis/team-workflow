@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from multica_api import check_scope, cli
 import queue_drain
 from native import native_agents, native_state
-from native_autopilots import PROJECT_REPORTS, plan_rules, validate_schedule
+from native_autopilots import PROJECT_REPORTS, parse_protection_receipt, plan_rules, validate_schedule
 from native_contract import (
     DRAIN_MARKER,
     WORK_SCHEDULE_KEY,
@@ -33,7 +33,7 @@ from native_contract import (
     work_schedule_summary,
     work_window_summary,
 )
-from native_health import control_snapshot, health_summary, quota_activation, read_histories, release_hold
+from native_health import _verify_live_rule, control_snapshot, health_summary, quota_activation, read_histories, release_hold
 from resources import save
 
 
@@ -169,8 +169,16 @@ def configure(
         del plans["test"]
     histories = read_histories(plans, cli)
     summary = health_summary(state, plans, histories, metadata, now=now_utc)
+    quota_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="quota")
+    backlog_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="backlog")
+    active_quota_hold = (
+        quota_rec is not None
+        and (metadata.get("mtw_native_operator_hold") == "protection"
+             or metadata.get("mtw_native_activation") in ("paused", "quota_blocked"))
+    )
     quota = (
         state.get("activation", {}).get("status") == "quota_blocked"
+        or active_quota_hold
         or any(b.startswith("provider_quota:") for b in summary["blockers"])
     )
     current_window_raw = metadata.get(WORK_WINDOW_KEY)
@@ -205,6 +213,8 @@ def configure(
                 raise ValueError("Malformed mtw_native_work_window on CONTROL; clear or replace it first")
 
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
+    if backlog_rec is not None and metadata.get("mtw_native_operator_hold") == "protection":
+        prior_window_ids.update(backlog_rec["paused"])
     prior_window_ids.difference_update(report_ids)
     paused_here = [rid for rid in state.get("pause_protection", {}).get("paused_here", []) if rid not in report_ids]
     retired = state.get("retired_ci_autopilot_id")
@@ -354,7 +364,7 @@ def configure(
         state.pop("paused_for_update_ids", None)
         state.pop("paused_for_update", None)
         if quota:
-            state["activation"] = quota_activation(state, plans, paused_here)
+            state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
         save(home / "native.json", state)
         cli("issue", "metadata", "set", control_id, "--key", "mtw_native_operator_hold", "--type", "string", "--value", WORK_WINDOW_HOLD_VALUE)
         if identity().get("mtw_native_operator_hold") != WORK_WINDOW_HOLD_VALUE:
@@ -362,13 +372,13 @@ def configure(
         for lane, plan in plans.items():
             if lane in PROJECT_REPORTS:
                 continue
-            fresh = plan_rules(home, state, state, cli)[lane]["data"]["autopilot"]
+            fresh = _verify_live_rule(cli, plan, state)["autopilot"]
             identity()
             if fresh["status"] == "active":
                 if fresh["id"] not in paused_here:
                     paused_here.append(fresh["id"])
                     if quota:
-                        state["activation"] = quota_activation(state, plans, paused_here)
+                        state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
                     save(home / "native.json", state)
                 cli("autopilot", "update", fresh["id"], "--status", "paused")
             if cli("autopilot", "get", fresh["id"])["autopilot"]["status"] != "paused":
@@ -390,6 +400,15 @@ def configure(
         return result
 
     if action in ("run_for", "pause_at", "drain"):
+        if prior_window_ids and not resume:
+            state["pause_protection"] = dict(
+                state.get("pause_protection", {}),
+                observed_at=summary["observed_at"],
+                paused_here=list(paused_here),
+            )
+            if metadata.get("mtw_native_operator_hold") and not state.get("operator_hold"):
+                state["operator_hold"] = metadata["mtw_native_operator_hold"]
+            save(home / "native.json", state)
         with _close_intake(control_id, identity, current_window_raw) if drain else nullcontext() as verify:
             if drain:
                 # A Run may have started after the preview. Once fenced, even a
@@ -400,22 +419,14 @@ def configure(
                 planned_record, result["drain"] = plan_drain(metadata)
                 result["planned_work_window"] = work_window_summary(planned_record, now=now_utc)
                 verify()
-            else:
-                identity()
             encoded = encode_work_window(planned_record)
             cli("issue", "metadata", "set", control_id, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", encoded)
             metadata = identity()
             if metadata.get(WORK_WINDOW_KEY) != encoded:
                 raise ValueError("Work window write was not confirmed on CONTROL")
+            if queue_drain.clear_report_parts(cli, control_id, metadata):
+                metadata = identity()
         state["work_window"] = planned_record
-        if prior_window_ids and not resume:
-            state["pause_protection"] = dict(
-                state.get("pause_protection", {}),
-                observed_at=summary["observed_at"],
-                paused_here=list(paused_here),
-            )
-            if metadata.get("mtw_native_operator_hold") and not state.get("operator_hold"):
-                state["operator_hold"] = metadata["mtw_native_operator_hold"]
         save(home / "native.json", state)
         if resume:
             state, metadata, resumed = release_hold(
@@ -437,6 +448,15 @@ def configure(
 
     if action == "clear":
         metadata = identity()
+        if prior_window_ids and not resume:
+            state["pause_protection"] = dict(
+                state.get("pause_protection", {}),
+                observed_at=summary["observed_at"],
+                paused_here=list(paused_here),
+            )
+            if metadata.get("mtw_native_operator_hold") and not state.get("operator_hold"):
+                state["operator_hold"] = metadata["mtw_native_operator_hold"]
+            save(home / "native.json", state)
         if queue_drain.CLOSING_KEY in metadata:
             cli("issue", "metadata", "delete", control_id, "--key", queue_drain.CLOSING_KEY)
             metadata = identity()
@@ -447,15 +467,9 @@ def configure(
             metadata = identity()
             if WORK_WINDOW_KEY in metadata:
                 raise ValueError("Work window removal was not confirmed on CONTROL")
+        if queue_drain.clear_report_parts(cli, control_id, metadata):
+            metadata = identity()
         state.pop("work_window", None)
-        if prior_window_ids and not resume:
-            state["pause_protection"] = dict(
-                state.get("pause_protection", {}),
-                observed_at=summary["observed_at"],
-                paused_here=list(paused_here),
-            )
-            if metadata.get("mtw_native_operator_hold") and not state.get("operator_hold"):
-                state["operator_hold"] = metadata["mtw_native_operator_hold"]
         save(home / "native.json", state)
         if resume:
             state, metadata, resumed = release_hold(
@@ -485,7 +499,12 @@ def configure(
         state["work_schedule"] = planned_schedule
         # Keep an existing schedule-generated armed window aligned with the updated schedule.
         live_window = parse_work_window(metadata.get(WORK_WINDOW_KEY)) if metadata.get(WORK_WINDOW_KEY) else None
-        if live_window and live_window.get("state") == "armed" and live_window.get("mode") == "schedule":
+        is_sched_window = bool(
+            live_window and live_window.get("state") == "armed"
+            and (live_window.get("mode") == "schedule"
+                 or (live_window.get("mode") == "drain" and live_window.get("origin") == "schedule"))
+        )
+        if is_sched_window:
             if planned_schedule["enabled"] and work_schedule_state(planned_schedule, now=now_utc)["in_window"]:
                 refreshed_win = schedule_window_record(planned_schedule, now=now_utc)
                 encoded_win = encode_work_window(refreshed_win)
@@ -493,8 +512,10 @@ def configure(
                 metadata = identity()
                 if metadata.get(WORK_WINDOW_KEY) != encoded_win:
                     raise ValueError("Work window alignment write was not confirmed on CONTROL")
+                if queue_drain.clear_report_parts(cli, control_id, metadata):
+                    metadata = identity()
                 state["work_window"] = refreshed_win
-            else:
+            elif live_window.get("mode") == "schedule":
                 cli("issue", "metadata", "delete", control_id, "--key", WORK_WINDOW_KEY)
                 metadata = identity()
                 if WORK_WINDOW_KEY in metadata:

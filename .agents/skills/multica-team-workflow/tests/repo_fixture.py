@@ -1,4 +1,4 @@
-"""One immutable seed per test process. Each test owns its checkout and refs."""
+"""One immutable lightweight seed per test process. Each test owns its checkout and refs."""
 import atexit
 from functools import lru_cache
 from pathlib import Path
@@ -11,13 +11,24 @@ from setup_workflow import ROOT, git
 def seed():
     tmp = tempfile.TemporaryDirectory()
     atexit.register(tmp.cleanup)
-    source = git(ROOT, "rev-parse", "--show-toplevel")
+    branch = git(ROOT, "branch", "--show-current") or "main"
     bare = Path(tmp.name) / "seed.git"
-    git(ROOT, "clone", "--bare", "--no-local", "--depth", "1", source, str(bare))
-    return bare, source
+    work = Path(tmp.name) / "work"
+    git(ROOT, "init", "--bare", f"--initial-branch={branch}", str(bare))
+    git(ROOT, "init", f"--initial-branch={branch}", str(work))
+    git(work, "config", "user.name", "Workflow Fixture")
+    git(work, "config", "user.email", "fixture@localhost")
+    (work / ".gitignore").write_text(".multica\n", encoding="utf-8")
+    (work / "README.md").write_text("# Fixture\n", encoding="utf-8")
+    git(work, "add", ".gitignore", "README.md")
+    git(work, "commit", "-m", "initial")
+    (work / "README.md").write_text("# Fixture\nReady.\n", encoding="utf-8")
+    git(work, "add", "README.md")
+    git(work, "commit", "-m", "second")
+    git(work, "push", str(bare), f"HEAD:refs/heads/{branch}")
+    return bare
 
 
 def clone_fixture(target):
-    bare, source = seed()
-    git(ROOT, "clone", "--no-local", "--depth", "1", str(bare), str(target))
-    git(target, "remote", "set-url", "origin", source)
+    bare = seed()
+    git(ROOT, "clone", str(bare), str(target))

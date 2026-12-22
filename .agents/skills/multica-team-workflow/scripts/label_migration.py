@@ -87,8 +87,9 @@ def migrate_labels(home, config, api, *, expected_plan=None):
         print("Rename label", key, old, "->", new)
     if expected_plan is not None:
         # Lost responses and failed ledger writes are recoverable by the same exact IDs.
+        live_catalog = _catalog(api, plan)
         for key, (old, new) in plan.items():
-            current = _catalog(api, plan)[key]
+            current = live_catalog[key]
             if current.get("usage_count") != catalog[key].get("usage_count"):
                 raise ValueError(f"更新期间标签使用范围变化 {old}")
             if current["name"] == old:

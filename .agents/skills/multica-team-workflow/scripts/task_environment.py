@@ -8,7 +8,12 @@ from multica_api import profile
 
 def host_defaults(environ=None, config_path=None, *, user_home=None):
     env = os.environ if environ is None else environ
-    settings = dict(item.split("=", 1) for item in env.get("GODEBUG", "").split(",") if "=" in item)
+    settings = dict(
+        (k.strip(), v.strip())
+        for item in env.get("GODEBUG", "").split(",")
+        if "=" in item
+        for k, v in [item.split("=", 1)]
+    )
     if "tlsmlkem" in settings:
         return {"GODEBUG": "tlsmlkem=0"} if settings["tlsmlkem"] == "0" else {}
     if config_path is not None:
@@ -65,7 +70,7 @@ def configure_environment(config, node, agent_id, runtime_id, owner, apply, api,
             raise ValueError("Agent identity changed before environment update")
         return agent
 
-    identity()
+    initial_agent = identity()
     original = read_environment(api, agent_id)
     # CLI masks even empty strings. Inspect only managed values in memory;
     # always send the masked map back to preserve unrelated credentials.
@@ -78,7 +83,7 @@ def configure_environment(config, node, agent_id, runtime_id, owner, apply, api,
     missing = {k: v for k, v in desired.items() if not before[k] or (force and before[k] != v)}
     if not missing:
         return
-    if not force and identity().get("status") != "idle":
+    if not force and initial_agent.get("status") != "idle":
         raise ValueError("Agent is busy; wait before updating task environment")
     print("Task environment", node["agent_name"], json.dumps(missing))
     if not apply:
@@ -89,7 +94,6 @@ def configure_environment(config, node, agent_id, runtime_id, owner, apply, api,
         raise ValueError("Agent became busy before environment update")
     # Official CLI preserves existing secrets represented by ****; never print them.
     api("agent", "env", "set", agent_id, "--custom-env-stdin", stdin=json.dumps(dict(original, **missing)))
-    identity()
     saved = read_environment(api, agent_id, values=True)
     if any(saved.get(k) != v for k, v in missing.items()):
         raise ValueError("Agent task environment read-back verification failed")

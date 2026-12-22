@@ -1800,6 +1800,123 @@ class NativeDispatchTests(unittest.TestCase):
             })
         self.assertEqual(len(set(seen_ids)), len(nd.REFACTOR_LENSES) * 2)
 
+    def test_quota_failure_on_old_runtime_skips_cooldown_after_engine_switch(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        ticket = "100.n1.qa.agent-qa"
+        issue = io.add_issue(
+            "session",
+            status="in_progress",
+            assignee="agent-qa",
+            labels=("mtw:type:qa-session",),
+            metadata=dict(
+                mtw_ticket=ticket,
+                mtw_native_scope=cfg["native_scope"],
+                mtw_native_claim=json.dumps(dict(
+                    ticket=ticket, agent="agent-qa", role="qa", run_id="qa-run-old", state="assigned",
+                )),
+            ),
+        )
+        # Run failed on previous Codex runtime, while agent-qa is already switched to current rt-1.
+        io.runs["session"].append(dict(
+            id="qa-run-old", agent_id="agent-qa", runtime_id="rt-codex-old",
+            status="failed", failure_reason="agent_error.provider_quota_limit",
+            error="You've hit your usage limit.",
+        ))
+        notifier = unittest.mock.Mock()
+        notifier.notify.return_value = {"status": "sent"}
+        nd.NativeDispatcher(cfg, mode="qa_handoff", io=io, notifier=notifier).run()
+        self.assertEqual(issue["status"], "todo")
+        self.assertIsNone(issue["assignee_id"])
+        self.assertEqual(issue["metadata"]["mtw_consumed"], ticket)
+        self.assertNotIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
+        self.assertFalse(any(c.kwargs.get("reason") == "worker_cooldown:quota" for c in notifier.notify.call_args_list))
+
+        # Same-runtime quota failure still applies cooldown and stamps runtime_id.
+        cfg2 = make_config()
+        io2 = FakeIO(cfg2)
+        io2.add_issue(
+            "session2",
+            status="in_progress",
+            assignee="agent-qa",
+            labels=("mtw:type:qa-session",),
+            metadata=dict(
+                mtw_ticket=ticket,
+                mtw_native_scope=cfg2["native_scope"],
+                mtw_native_claim=json.dumps(dict(
+                    ticket=ticket, agent="agent-qa", role="qa", run_id="qa-run-cur", state="assigned",
+                )),
+            ),
+        )
+        io2.runs["session2"].append(dict(
+            id="qa-run-cur", agent_id="agent-qa", runtime_id="rt-1",
+            status="failed", failure_reason="quota exceeded",
+        ))
+        nd.NativeDispatcher(cfg2, mode="qa_handoff", io=io2).run()
+        cd = json.loads(io2.issues["ctrl-1"]["metadata"]["mtw_cooldown.agent-qa"])
+        self.assertEqual(cd["runtime_id"], "rt-1")
+        self.assertEqual(cd["run_id"], "qa-run-cur")
+
+    def test_stale_runtime_cooldown_ignored_and_swept_on_dev_pass(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.issues["ctrl-1"]["metadata"]["mtw_cooldown.agent-qa"] = json.dumps(dict(
+            until=int(io.now().timestamp()) + 36000,
+            until_utc="2026-12-23T00:05:00Z",
+            reason="quota",
+            run_id="qa-run-old",
+            issue="session",
+            runtime_id="rt-codex-old",
+        ))
+        disp = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        disp._check_control_safe_for_write()
+        pools = disp._inspect_pools()
+        qa_worker = next(w for w in pools["qa"] if w["id"] == "agent-qa")
+        self.assertEqual(qa_worker["cooldown_until"], 0)
+        nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertNotIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
+
+    def test_poll_handoff_recovery_updates_labels_clears_wait_and_finishes_in_one_pass(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        ticket = "100.n1.verify.agent-ver"
+        handoff_doc = dict(
+            ticket=ticket,
+            owner=None,
+            original_status="in_review",
+            next_status="todo",
+            add_labels=["mtw:attempt:1"],
+            remove_labels=["mtw:verify:ci", "mtw:attempt:0"],
+            next_key=f"{ticket}||pub",
+            result=f"{ticket}:published",
+            already_consumed=True,
+            clear_meta=["mtw_native_wait"],
+            phase="prepared",
+        )
+        issue = io.add_issue(
+            "bug-poll",
+            status="in_review",
+            assignee=None,
+            labels=("mtw:type:bug", "mtw:source:qabot", "mtw:verify:ci", "mtw:attempt:0"),
+            metadata=dict(
+                mtw_native_scope=cfg["native_scope"],
+                mtw_ticket=ticket,
+                mtw_consumed=ticket,
+                mtw_result=f"{ticket}:published",
+                mtw_published="pub",
+                mtw_native_wait="ci",
+                mtw_native_handoff=json.dumps(handoff_doc),
+            ),
+        )
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["blocked"], [])
+        self.assertNotIn("mtw_native_handoff", issue["metadata"])
+        self.assertNotIn("mtw_native_wait", issue["metadata"])
+        self.assertEqual(issue["metadata"].get("mtw_next"), f"{ticket}||pub")
+        labels = nd.issue_labels(issue)
+        self.assertIn("mtw:attempt:1", labels)
+        self.assertNotIn("mtw:verify:ci", labels)
+
 
 if __name__ == "__main__":
     unittest.main()

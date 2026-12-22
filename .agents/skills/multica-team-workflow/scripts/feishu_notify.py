@@ -10,6 +10,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,7 +26,7 @@ from resources import save
 
 FEISHU_CONFIG_FILENAME = "feishu-notify.json"
 FEISHU_STATE_FILENAME = "feishu-notify-state.json"
-EVENT_TYPES = ("need_human", "manual_merge", "system_block", "worker_alert")
+EVENT_TYPES = ("need_human", "manual_merge", "system_block", "worker_alert", "work_window")
 MODES = ("auto", "webhook", "app")
 RECEIVE_ID_TYPES = ("chat_id", "open_id", "user_id")
 DEFAULT_RECEIVE_ID_TYPE = "chat_id"
@@ -46,6 +48,13 @@ EVENT_STYLE = {
     "manual_merge": ("blue", "🔀 [MTW] PR 已通过 CI，等待人工合并"),
     "system_block": ("red", "⛔ [MTW] 调度/系统异常需要人工处理"),
     "worker_alert": ("orange", "⚠️ [MTW] 节点异常/额度冷却提醒"),
+    "work_window": ("blue", "⏰ [MTW] 工作时间窗口通知"),
+}
+
+WORK_WINDOW_STYLE = {
+    "work_window_expired_draining": ("orange", "⏰ [MTW] 工作时间窗口已到期，正在收尾剩余工单"),
+    "work_window_expired_paused": ("blue", "⏸️ [MTW] 工作时间窗口已到期，托管自动化已暂停"),
+    "work_window_drain_paused": ("green", "✅ [MTW] 工作窗口收尾完成，托管自动化已暂停"),
 }
 
 REASON_HINTS = {
@@ -69,6 +78,7 @@ REASON_HINTS = {
     "intake_uncertain": "请管理员按 CONTROL 保留键及工单标记核对提单 Run 和唯一原单，避免重复创建。核对完成后复查来源与类型。",
     "dispatch_failure": "请安装管理员检查调度 Run 中的 MTW_DISPATCH_ERROR、运行环境和工作区连接。恢复前勿重放写入。",
     "dispatch_stalled": "请按下方各项现象逐一核查；恢复后等待巡检复查。不要仅凭告警重跑旧任务。",
+    "dispatch_recovered": "此前巡检告警的异常项已恢复正常，无需再人工介入。",
     "handoff_incomplete": "请技术负责人对照负责人、票据及最后一次 Run 核对中断的交接，勿重跑旧票。",
     "uncertain_assignment": "请管理员核对原单负责人、票据与 Run 历史。确认没有重复执行后恢复原阶段。",
     "claim_assignee_mismatch": "请管理员核实原 Run 和现负责人，确认是否已人工接手，勿重复派单。",
@@ -113,6 +123,9 @@ REASON_HINTS = {
     "auto_merge_verify_unavailable": "具备自动合并授权的 Verify 节点当前离线、冷却或配置不匹配，请人工合并或恢复对应节点。",
     "invalid_work_window": "CONTROL 工单中的工作窗口配置格式异常，调度已停止写入，请人工修复。",
     "invalid_work_schedule": "CONTROL 工单中的循环工作时间排班配置格式异常，调度已停止写入，请人工修复。",
+    "work_window_expired_draining": "已停止探索新问题和创建新工单；截止前已有的未结工单将继续正常派发、开发、审查、验收与按授权合并，全部收尾后自动暂停并再次通知。",
+    "work_window_expired_paused": "托管自动化已暂停（项目日报/周报保持独立排期）；如需恢复请运行 work_window.py --resume。",
+    "work_window_drain_paused": "托管自动化已暂停（项目日报/周报保持独立排期）；如需恢复请运行 work_window.py --resume。",
     "protection_paused": "检测到额度耗尽或派单队列积压，自动化已触发保护暂停，请核查并在确认恢复后人工解冻。",
     "native_health_protection_pause": "健康检查保护已暂停全部受管自动化，请确认额度与运行队列恢复后再手动恢复。",
     "all_workers_cooling": "该角色的可用节点都处于冷却期。到期后自动恢复派发，如需提前处理请管理员核对备用节点和额度。",
@@ -154,6 +167,88 @@ def _check_safe_file(path):
     return path
 
 
+_DPAPI_LOCK = threading.Lock()
+_DPAPI_BINDING = None
+
+
+def _dpapi_binding():
+    global _DPAPI_BINDING
+    with _DPAPI_LOCK:
+        if _DPAPI_BINDING is None:
+            import ctypes
+            from ctypes import wintypes
+
+            class _DATA_BLOB(ctypes.Structure):
+                _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+            crypt32 = ctypes.WinDLL("crypt32")
+            kernel32 = ctypes.WinDLL("kernel32")
+            crypt32.CryptProtectData.argtypes = [
+                ctypes.POINTER(_DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(_DATA_BLOB),
+                ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DATA_BLOB),
+            ]
+            crypt32.CryptProtectData.restype = wintypes.BOOL
+            crypt32.CryptUnprotectData.argtypes = [
+                ctypes.POINTER(_DATA_BLOB), ctypes.c_void_p, ctypes.POINTER(_DATA_BLOB),
+                ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DATA_BLOB),
+            ]
+            crypt32.CryptUnprotectData.restype = wintypes.BOOL
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            kernel32.LocalFree.restype = wintypes.HLOCAL
+            _DPAPI_BINDING = (ctypes, wintypes, _DATA_BLOB, crypt32, kernel32)
+        return _DPAPI_BINDING
+
+
+def dpapi_encrypt(plaintext):
+    """Encrypt a secret string using Windows current-user DPAPI, returning 'dpapi:<base64>'."""
+    if sys.platform != "win32":
+        raise ValueError("DPAPI secret encryption requires Windows")
+    if not isinstance(plaintext, str) or not plaintext:
+        raise ValueError("Cannot DPAPI-encrypt an empty secret")
+    ctypes, wintypes, DATA_BLOB, crypt32, kernel32 = _dpapi_binding()
+    raw = plaintext.encode("utf-8")
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out_blob = DATA_BLOB()
+    if not crypt32.CryptProtectData(ctypes.byref(in_blob), "mtw-feishu", None, None, None, 0x1, ctypes.byref(out_blob)):
+        raise ValueError("Windows DPAPI encryption failed")
+    try:
+        encrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, wintypes.HLOCAL))
+    return "dpapi:" + base64.b64encode(encrypted).decode("ascii")
+
+
+def dpapi_decrypt(token):
+    """Decrypt a base64 Windows current-user DPAPI payload."""
+    if sys.platform != "win32":
+        raise ValueError("DPAPI secrets require Windows")
+    payload = (token or "").strip()
+    if payload.startswith("dpapi:"):
+        payload = payload[6:].strip()
+    if not payload:
+        return ""
+    try:
+        encrypted = base64.b64decode(payload, validate=True)
+    except Exception as exc:
+        raise ValueError("Malformed DPAPI secret payload") from exc
+    if not encrypted:
+        return ""
+    ctypes, wintypes, DATA_BLOB, crypt32, kernel32 = _dpapi_binding()
+    buf = ctypes.create_string_buffer(encrypted, len(encrypted))
+    in_blob = DATA_BLOB(len(encrypted), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out_blob = DATA_BLOB()
+    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x1, ctypes.byref(out_blob)):
+        raise ValueError("Windows DPAPI decryption failed for current user")
+    try:
+        decrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, wintypes.HLOCAL))
+    return decrypted.decode("utf-8").strip()
+
+
 def _resolve_secret_value(raw, env_fallback=None):
     val = (raw or "").strip() if isinstance(raw, str) else ""
     if val.startswith("env:"):
@@ -161,6 +256,8 @@ def _resolve_secret_value(raw, env_fallback=None):
         if not var_name:
             return ""
         return os.environ.get(var_name, "").strip()
+    if val.startswith("dpapi:"):
+        return dpapi_decrypt(val)
     if val:
         return val
     if env_fallback:
@@ -186,6 +283,8 @@ def _mask_secret(value):
     s = value.strip()
     if s.startswith("env:"):
         return s
+    if s.startswith("dpapi:"):
+        return "dpapi:****"
     if s.startswith("http://") or s.startswith("https://"):
         parsed = urllib.parse.urlparse(s)
         parts = parsed.path.rstrip("/").split("/")
@@ -194,7 +293,7 @@ def _mask_secret(value):
             masked_tail = ("****" + tail[-4:]) if len(tail) > 4 else "****"
             parts[-1] = masked_tail
         return parsed._replace(path="/".join(parts), query="", fragment="").geturl()
-    if len(s) <= 6:
+    if len(s) <= 12:
         return "****"
     return s[:2] + "****" + s[-4:]
 
@@ -274,7 +373,8 @@ def normalize_config(raw):
             if name in raw["events"]:
                 cfg["events"][name] = bool(raw["events"][name])
 
-    cfg["multica_app_url"] = str(raw.get("multica_app_url") or "").strip().rstrip("/")
+    app_url = str(raw.get("multica_app_url") or "").strip().rstrip("/")
+    cfg["multica_app_url"] = _validate_url(app_url, "multica_app_url") if app_url else ""
     return cfg
 
 
@@ -503,6 +603,8 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
                agent_name=None, details=None, action_hint=None,
                multica_app_url="", now_utc=None):
     color, title = EVENT_STYLE.get(event_type, ("orange", "⚠️ [MTW] 需要人工干预"))
+    if event_type == "work_window" and reason in WORK_WINDOW_STYLE:
+        color, title = WORK_WINDOW_STYLE[reason]
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(SHANGHAI_TZ)
     time_str = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
     if event_type in ("general_daily", "general_weekly") and isinstance(details, dict):
@@ -523,7 +625,7 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
         f"**相关人员**：{mention_line}",
         f"**仓库 / 分支**：`{_escape_md(repository)}` (`{_escape_md(branch)}`)",
     ]
-    if event_type.startswith("general_"):
+    if event_type.startswith("general_") or (event_type == "work_window" and not mentions and not unmapped_names):
         lines = lines[1:]
     if issue:
         ident = issue.get("identifier") or issue.get("id") or ""
@@ -541,7 +643,13 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
     if agent_name:
         lines.append(f"**关联节点**：`{_escape_md(agent_name)}`")
     if reason:
-        display_reason = "健康检查发现待核实的问题" if reason == "dispatch_stalled" else f"`{_escape_md(reason)}`"
+        display_reason = {
+            "dispatch_stalled": "健康检查发现待核实的问题",
+            "dispatch_recovered": "健康检查告警项已恢复正常",
+            "work_window_expired_draining": "工作时间窗口已到期，已停止探索新问题与创建新工单，正在收尾已有工单",
+            "work_window_expired_paused": "工作时间窗口已到期且无可推进工单，托管自动化已自动暂停",
+            "work_window_drain_paused": "工作窗口收尾已完成，托管自动化已自动暂停",
+        }.get(reason, f"`{_escape_md(reason)}`")
         lines.append(f"**触发原因**：{display_reason}")
     hint = action_hint or _reason_hint(reason)
     if hint:
@@ -550,10 +658,15 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
         lines = ["**手动运行**" if reason == "手动运行" else "**定时汇报**"]
     for item in (details or []):
         if item:
-            lines.append(f"- {_escape_md(item)}")
-    lines.append(f"\n_触发时间：{time_str}_")
-
-    elements = [{"tag": "markdown", "content": "\n".join(lines)}]
+            text_item = _escape_md(item)
+            if len(text_item) > 800:
+                text_item = text_item[:797] + "..."
+            lines.append(f"- {text_item}")
+    footer = f"\n_触发时间：{time_str}_"
+    body_md = "\n".join(lines)
+    if len(body_md) > 18000:
+        body_md = body_md[:17940].rstrip() + "\n…（内容过长已截断，请查看原单或巡检输出）"
+    elements = [{"tag": "markdown", "content": body_md + "\n" + footer}]
 
     actions = []
     if pr_url:
@@ -641,14 +754,22 @@ class FeishuNotifier:
         return self._members_index
 
     def _get_tenant_access_token(self, creds):
-        if self._tenant_token:
-            return self._tenant_token
+        now_ts = int(self._now().timestamp())
+        if isinstance(self._tenant_token, tuple) and len(self._tenant_token) == 3:
+            cached_app_id, cached_tok, expires_at = self._tenant_token
+            if cached_app_id == creds["app_id"] and cached_tok and now_ts < expires_at - 120:
+                return cached_tok
         url = f"{creds['base_url']}/open-apis/auth/v3/tenant_access_token/internal"
         _, data = self._http_post(url, {"app_id": creds["app_id"], "app_secret": creds["app_secret"]})
         if data.get("code") != 0 or not data.get("tenant_access_token"):
             raise RuntimeError(f"Feishu tenant_access_token failed: code={data.get('code')} msg={data.get('msg')}")
-        self._tenant_token = data["tenant_access_token"]
-        return self._tenant_token
+        try:
+            expire_sec = max(int(data.get("expire") or 7200), 0)
+        except (TypeError, ValueError):
+            expire_sec = 7200
+        tok = data["tenant_access_token"]
+        self._tenant_token = (creds["app_id"], tok, now_ts + expire_sec)
+        return tok
 
     def list_chats(self, creds):
         """Return all Feishu groups the app/bot belongs to: [{chat_id, name, description}]."""
@@ -779,7 +900,7 @@ class FeishuNotifier:
             "mobile": final_mobile,
         }
 
-    def resolve_mentions(self, target_user_ids, *, fallback_user_ids=(), mode=None, creds=None, allow_remote_lookup=True):
+    def resolve_mentions(self, target_user_ids, *, fallback_user_ids=(), mode=None, creds=None, allow_remote_lookup=True, include_defaults=True):
         """Resolve ordered, deduplicated Feishu mentions and unmapped display names."""
         ws_members = self._load_workspace_members()
         ordered_refs = []
@@ -795,8 +916,9 @@ class FeishuNotifier:
 
         for r in target_user_ids or ():
             add_ref(r)
-        for r in self.config.get("default_mentions") or ():
-            add_ref(r)
+        if include_defaults:
+            for r in self.config.get("default_mentions") or ():
+                add_ref(r)
 
         records = [self._lookup_member(r, ws_members) for r in ordered_refs]
 
@@ -857,7 +979,7 @@ class FeishuNotifier:
                 if name not in unmapped:
                     unmapped.append(name)
 
-        if not mapped and self.config.get("fallback_mention_all"):
+        if include_defaults and not mapped and self.config.get("fallback_mention_all"):
             mapped.append({"multica_id": "", "name": "所有人", "feishu_id": "all", "email": "", "mobile": ""})
 
         return mapped, unmapped
@@ -884,7 +1006,12 @@ class FeishuNotifier:
             self._state_dirty = True
         # Prune stale dedupe entries so state stays bounded.
         retention = max(self.config.get("dedupe_seconds", DEFAULT_DEDUPE_SECONDS) * 4, 7 * 86400)
-        stale = [k for k, v in self._state["sent"].items() if not isinstance(v, dict) or (now_ts - v.get("at", 0)) > retention]
+        stale = [
+            k for k, v in self._state["sent"].items()
+            if not isinstance(v, dict)
+            or not isinstance(v.get("at"), (int, float))
+            or (now_ts - v["at"]) > retention
+        ]
         for k in stale:
             del self._state["sent"][k]
             self._state_dirty = True
@@ -893,9 +1020,51 @@ class FeishuNotifier:
     def flush_state(self):
         if self.dry_run or not self._state_dirty or not self.state_path:
             return
+        from contextlib import nullcontext
+        from installation_lock import installation_lock
         _check_safe_file(self.state_path)
-        save(self.state_path, self._state)
-        self._state_dirty = False
+
+        def _entry_ts(entry):
+            if isinstance(entry, dict) and isinstance(entry.get("at"), (int, float)):
+                return entry["at"]
+            return None
+
+        def _write_merged():
+            disk = load_state(self.state_path)
+            merged_sent = dict(disk.get("sent") or {})
+            for k, v in (self._state.get("sent") or {}).items():
+                new_ts = _entry_ts(v)
+                old_ts = _entry_ts(merged_sent.get(k))
+                if new_ts is not None and (old_ts is None or new_ts >= old_ts):
+                    merged_sent[k] = v
+            retention = max((self.config or {}).get("dedupe_seconds", DEFAULT_DEDUPE_SECONDS) * 4, 7 * 86400)
+            now_ts = int(self._now().timestamp())
+            for k in [
+                k for k, v in merged_sent.items()
+                if _entry_ts(v) is None or (now_ts - _entry_ts(v)) > retention
+            ]:
+                merged_sent.pop(k, None)
+            merged_cache = dict(disk.get("open_id_cache") or {})
+            merged_cache.update(self._state.get("open_id_cache") or {})
+            self._state = {"version": 1, "sent": merged_sent, "open_id_cache": merged_cache}
+            save(self.state_path, self._state)
+            self._state_dirty = False
+
+        if not self.state_path.parent.exists():
+            with nullcontext():
+                _write_merged()
+            return
+        for attempt in range(5):
+            try:
+                with installation_lock(self.state_path.parent / "feishu-state", "feishu notify state"):
+                    _write_merged()
+                return
+            except ValueError as exc:
+                if (attempt < 4 and isinstance(exc.__cause__, OSError)
+                        and "Another administrator operation owns" in str(exc)):
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise
 
     def _send_webhook(self, creds, card, now_ts):
         payload = {"msg_type": "interactive", "card": card}
@@ -941,17 +1110,40 @@ class FeishuNotifier:
         now_dt = self._now().astimezone(timezone.utc)
         now_ts = int(now_dt.timestamp())
         routes = self.config.get("routes", {})
-        targets = list(routes.get(route, []) or routes.get(reason, []))
-        recipients = [*targets, *target_user_ids]
-        mentions, unmapped = self.resolve_mentions(
-            recipients, fallback_user_ids=fallback_user_ids, mode=mode, creds=creds
-        )
+        targets = [t.strip() for t in (routes.get(route, []) or routes.get(reason, [])) if isinstance(t, str) and t.strip()]
+        clean_targets = [
+            (r.strip() if isinstance(r, str) else r)
+            for r in (target_user_ids or ())
+            if (isinstance(r, str) and r.strip()) or (isinstance(r, dict) and r)
+        ]
+        recipients = [*targets, *clean_targets]
+        if event_type == "work_window" and not recipients:
+            mentions, unmapped = [], []
+        else:
+            mentions, unmapped = self.resolve_mentions(
+                recipients,
+                fallback_user_ids=fallback_user_ids,
+                mode=mode,
+                creds=creds,
+                include_defaults=(event_type != "work_window"),
+            )
         def reached(ids):
-            return any(m["multica_id"] in ids or m["feishu_id"] in ids for m in mentions)
+            wanted_ids = {
+                (x.strip() if isinstance(x, str) else (x.get("user_id") or x.get("id") or x.get("open_id") or ""))
+                for x in ids if x
+            } - {""}
+            if not wanted_ids:
+                return True
+            return any(
+                (bool(m.get("multica_id")) and m["multica_id"] in wanted_ids)
+                or (bool(m.get("feishu_id")) and m["feishu_id"] in wanted_ids)
+                for m in mentions
+            )
 
         # A group post or a fallback @ is useful, but must not suppress delivery
         # to the responsible party when its mapping is repaired.
-        incomplete = bool(event_type in EVENT_TYPES and recipients and not reached(targets or recipients))
+        incomplete = bool(event_type in EVENT_TYPES and event_type != "work_window"
+                          and recipients and not reached(targets or recipients))
         key = (dedupe_key + ":unmapped") if incomplete and dedupe_key else dedupe_key
         if not force and self._is_deduped(key, now_ts):
             return {"status": "unmapped" if incomplete else "skipped_dedupe",
@@ -994,15 +1186,22 @@ class FeishuNotifier:
                 self._send_webhook(creds, card, now_ts)
             else:
                 self._send_app(creds, card)
-            self._record_sent(key, now_dt, event_type, reason)
-            if incomplete:
-                result["status"] = "unmapped"
-            return result
         except Exception as exc:
-            self.flush_state()
+            try:
+                self.flush_state()
+            except Exception:
+                pass
             result["status"] = "failed"
             result["error"] = str(exc)
             return result
+
+        try:
+            self._record_sent(key, now_dt, event_type, reason)
+        except Exception:
+            pass
+        if incomplete:
+            result["status"] = "unmapped"
+        return result
 
 
 # ------------------------------------------------------------------
@@ -1672,7 +1871,7 @@ def main(argv=None):
     parser.add_argument("--default-mention", action="append", default=[], help="Always @mention this member/open_id/all")
     parser.add_argument("--clear-default-mentions", action="store_true", help="Clear default_mentions list")
     parser.add_argument("--fallback-mention-all", choices=("on", "off"), help="Fallback to @all when no target has a Feishu ID")
-    parser.add_argument("--event", action="append", default=[], help="Toggle event category: '<need_human|manual_merge|system_block|worker_alert>=on|off'")
+    parser.add_argument("--event", action="append", default=[], help="Toggle event category: '<need_human|manual_merge|system_block|worker_alert|work_window>=on|off'")
     parser.add_argument("--dedupe-seconds", type=int, help="Deduplication window in seconds (0 disables dedupe)")
     parser.add_argument("--multica-app-url", help="Optional Multica web app base URL for issue link buttons")
     parser.add_argument("--clear-state", action="store_true", help="Clear local dedupe and open_id cache state")

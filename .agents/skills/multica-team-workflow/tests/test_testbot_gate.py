@@ -375,3 +375,43 @@ class RunIdentityTests(unittest.TestCase):
             del os.environ["MULTICA_TASK_ID"]
             with self.assertRaises(ValueError):
                 gate.receipt_path(tmp)
+
+    def test_baseline_failure_records_and_green_baseline_clears_control_marker(self):
+        control_meta = {}
+        self.cfg["control_issue"] = "ctrl-1"
+        (self.home / "native.json").write_text(json.dumps(self.cfg))
+        head = "a" * 40
+        receipt_fail = self.home / f"mtw-testbot-{self.task_id}.json"
+
+        def fake_cli(*args):
+            if args[:4] == ("issue", "metadata", "set", "ctrl-1"):
+                key = args[args.index("--key") + 1]
+                val = args[args.index("--value") + 1]
+                control_meta[key] = val
+                return control_meta
+            if args[:3] == ("issue", "get", "ctrl-1"):
+                return {"id": "ctrl-1", "metadata": dict(control_meta)}
+            if args[:4] == ("issue", "metadata", "delete", "ctrl-1"):
+                key = args[args.index("--key") + 1]
+                control_meta.pop(key, None)
+                return control_meta
+            raise AssertionError(args)
+
+        with patch.object(gate, "installed_home", return_value=self.home), \
+                patch.object(gate, "require_local"), \
+                patch.object(gate, "git", return_value=head), \
+                patch.object(gate, "repository_id", return_value=self.cfg["repository"]), \
+                patch.object(gate, "receipt_path", return_value=receipt_fail), \
+                patch.object(gate.multica_api, "cli", side_effect=fake_cli):
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.record(self.repo, head, "baseline", ".", [sys.executable, "-c", "raise SystemExit(1)"])
+            self.assertIn(gate.TEST_BASELINE_BLOCKED_KEY, control_meta)
+            self.assertNotIn("mtw_native_test_heartbeat", control_meta)
+            rec = json.loads(control_meta[gate.TEST_BASELINE_BLOCKED_KEY])
+            self.assertEqual((rec["phase"], rec["base"], rec["task_id"]), ("baseline", head, self.task_id))
+
+            # Subsequent green baseline on a new task clears the blocked marker.
+            receipt_ok = self.home / f"mtw-testbot-{uuid.uuid4()}.json"
+            with patch.object(gate, "receipt_path", return_value=receipt_ok):
+                gate.record(self.repo, head, "baseline", ".", [sys.executable, "-c", "pass"])
+            self.assertNotIn(gate.TEST_BASELINE_BLOCKED_KEY, control_meta)

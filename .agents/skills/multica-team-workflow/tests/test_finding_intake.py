@@ -360,6 +360,70 @@ class FindingTests(unittest.TestCase):
             self.publish("test")
         self.assertEqual(self.server.create_count, 0)
 
+    def test_exact_page_boundary_has_more_probe_and_fail_closed(self):
+        rows = [issue(f"i-{n}") for n in range(100)]
+        calls = []
+
+        def exact_full_page(*args, **kwargs):
+            if args[:2] != ("issue", "list"):
+                raise AssertionError(args)
+            offset = int(args[args.index("--offset") + 1])
+            limit = int(args[args.index("--limit") + 1])
+            calls.append(offset)
+            batch = rows[offset:offset + limit]
+            # Reproduce Multica's offset=0, len(issues)==limit==total quirk.
+            has_more = (offset + len(batch) < len(rows)) or (offset == 0 and len(batch) == limit)
+            return dict(issues=batch, has_more=has_more, offset=offset, limit=limit, total=len(rows))
+
+        data = intake.scan(exact_full_page, "p")
+        self.assertEqual(len(data["issues"]), 100)
+        # Paginated scan confirms twice: [0, 100] then [0, 100].
+        self.assertEqual(calls, [0, 100, 0, 100])
+
+        # Creating the 100th issue must also pass post-create inventory readback.
+        server = Server()
+        server.rows = [issue(f"i-{n}") for n in range(99)]
+        base_cli = server.client("qa")
+
+        def create_hits_100(*args, **kwargs):
+            if args[:2] != ("issue", "list"):
+                return base_cli(*args, **kwargs)
+            offset = int(args[args.index("--offset") + 1])
+            limit = int(args[args.index("--limit") + 1])
+            batch = server.rows[offset:offset + limit]
+            has_more = (offset + len(batch) < len(server.rows)) or (offset == 0 and len(batch) == limit)
+            return dict(issues=batch, has_more=has_more, offset=offset, limit=limit, total=len(server.rows))
+
+        token = intake.scan(create_hits_100, "p")["snapshot"]
+        created = intake.submit(create_hits_100, "p", "s", "ctrl", "qa", token, "title", "steps")
+        self.assertEqual(created["status"], "created")
+        self.assertEqual(len(server.rows), 100)
+        self.assertEqual(intake.reservations(create_hits_100, "p", "s", "ctrl"), {})
+
+        # Truncated inventory (has_more=False before total) still raises SnapshotChanged.
+        with self.assertRaises(intake.SnapshotChanged):
+            intake.scan(lambda *args: dict(issues=rows[:99], has_more=False, offset=0, total=100), "p")
+
+        # Extra row after reaching total still raises SnapshotChanged.
+        def extra_after_total(*args):
+            offset = int(args[args.index("--offset") + 1])
+            if offset == 0:
+                return dict(issues=rows, has_more=True, offset=0, total=100)
+            return dict(issues=[issue("extra")], has_more=False, offset=100, total=100)
+
+        with self.assertRaises(intake.SnapshotChanged):
+            intake.scan(extra_after_total, "p")
+
+        # Repeated empty has_more=True after reaching total fails closed without looping.
+        def stuck_empty_probe(*args):
+            offset = int(args[args.index("--offset") + 1])
+            if offset == 0:
+                return dict(issues=rows, has_more=True, offset=0, total=100)
+            return dict(issues=[], has_more=True, offset=100, total=100)
+
+        with self.assertRaisesRegex(ValueError, "Incomplete issue list"):
+            intake.scan(stuck_empty_probe, "p")
+
     def test_both_templates_use_the_same_gate(self):
         for role in ("multica-qabot-runner", "multica-testbot-suite"):
             body = instructions.template(role)

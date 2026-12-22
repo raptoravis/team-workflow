@@ -68,9 +68,23 @@ def clean_env(root):
 
 
 def run(args, cwd, env, timeout=240):
-    return subprocess.run(args, cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    str_args = [os.fspath(a) for a in args]
+    with subprocess.Popen(
+        str_args,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        start_new_session=(os.name != "nt"),
+    ) as proc:
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _stop_process_tree(proc)
+            raise
+        return subprocess.CompletedProcess(str_args, proc.returncode, stdout, None)
 
 
 def extract(repo, dest, sha, web):
@@ -220,12 +234,12 @@ def _stop_process_tree(proc):
 @contextmanager
 def web_server(frontend, env):
     import threading
+    for script in ("generate-gameplay-i18n-slice.mjs", "generate-world-first-screen-css.mjs"):
+        require(run(["node", "scripts/" + script], frontend, env).returncode == 0, "asset build failed")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
-    for script in ("generate-gameplay-i18n-slice.mjs", "generate-world-first-screen-css.mjs"):
-        require(run(["node", "scripts/" + script], frontend, env).returncode == 0, "asset build failed")
     with isolated_web.landing_server(frontend.parent / "backend") as lp:
         thread = threading.Thread(target=lp.serve_forever, daemon=True)
         thread.start()
@@ -349,7 +363,9 @@ def execute(repo, cases):
                 if case not in web:
                     row["passed"] = True
             except Exception as exc:
-                row["failure"] = "backend:" + type(exc).__name__
+                code = "backend:" + type(exc).__name__
+                row.setdefault("failure", code)
+                row.setdefault("failures", []).append(code)
             print(case, "backend", row.get("pytest", row.get("failure")), flush=True)
         if web:
             frontend = src / "frontend"
@@ -359,7 +375,9 @@ def execute(repo, cases):
                     try:
                         result["cases"][case].update(run_unit(case, frontend, env))
                     except Exception as exc:
-                        result["cases"][case]["failure"] = "unit:" + type(exc).__name__
+                        code = "unit:" + type(exc).__name__
+                        result["cases"][case].setdefault("failure", code)
+                        result["cases"][case].setdefault("failures", []).append(code)
                 with web_server(frontend, env) as url:
                     for case in web:
                         row = result["cases"][case]
@@ -367,7 +385,9 @@ def execute(repo, cases):
                             row.update(run_browser(case, frontend, env, url, evidence))
                             row["passed"] = "failure" not in row
                         except Exception as exc:
-                            row["failure"] = "browser:" + type(exc).__name__
+                            code = "browser:" + type(exc).__name__
+                            row.setdefault("failure", code)
+                            row.setdefault("failures", []).append(code)
                         print(case, row.get("failure", "passed"), flush=True)
     require(versions(repo) == before, "version changed during isolated checks")
     result.update(passed=all(row["passed"] for row in result["cases"].values()),

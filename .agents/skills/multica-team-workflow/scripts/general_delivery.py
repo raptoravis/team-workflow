@@ -22,7 +22,7 @@ def github(state, endpoint):
         raise ValueError("No GitHub repository")
     root = "repos/" + repo.split("/", 1)[1]
     result = subprocess.run(["gh", "api", "--hostname", "github.com", root + "/" + endpoint],
-                            capture_output=True, timeout=20, check=False)
+                            capture_output=True, timeout=20, check=False, stdin=subprocess.DEVNULL)
     if result.returncode:
         raise RuntimeError("GitHub read unavailable")
     return json.loads(result.stdout)
@@ -31,23 +31,41 @@ def github(state, endpoint):
 def commit_window(state, cursor, since, api=github):
     """Read a bounded feed. Do not advance the cursor across a missing page."""
     branch = quote(state["branch"], safe="")
-    history = api(state, f"commits?sha={branch}&per_page=100")
-    if not history:
-        raise ValueError("Empty commit feed")
-    tip = history[0]["sha"]
+    tip = None
     commits = []
     seen = set()
-    for entry in history:
-        sha = entry["sha"]
-        if not valid_sha(sha) or sha in seen:
-            raise ValueError("Invalid commit feed")
-        seen.add(sha)
-        if cursor and sha == cursor:
+    max_pages = 3 if cursor else 1
+    exhausted = False
+    for page_num in range(1, max_pages + 1):
+        ref = branch if page_num == 1 else tip
+        suffix = f"&page={page_num}" if page_num > 1 else ""
+        history = api(state, f"commits?sha={ref}&per_page=100{suffix}")
+        if not history:
+            if page_num == 1:
+                raise ValueError("Empty commit feed")
+            exhausted = True
             break
-        if not cursor and time_of(entry["commit"]["committer"]["date"]) < since:
+        if page_num == 1:
+            tip = history[0]["sha"]
+        reached_boundary = False
+        for entry in history:
+            sha = entry["sha"]
+            if not valid_sha(sha) or sha in seen:
+                raise ValueError("Invalid commit feed")
+            seen.add(sha)
+            if cursor and sha == cursor:
+                reached_boundary = True
+                break
+            if not cursor and time_of(entry["commit"]["committer"]["date"]) < since:
+                reached_boundary = True
+                break
+            commits.append(dict(sha=sha, title=entry["commit"]["message"].split("\n")[0][:300]))
+        if reached_boundary:
+            exhausted = True
             break
-        commits.append(dict(sha=sha, title=entry["commit"]["message"].split("\n")[0][:300]))
-    incomplete = bool(cursor and cursor not in seen) or len(commits) == 100
+        if len(history) < 100:
+            break
+    incomplete = (bool(cursor and cursor not in seen)) or (not exhausted and len(commits) >= 100 * max_pages)
     return dict(tip=tip, commits=commits, incomplete=incomplete)
 
 
@@ -55,14 +73,19 @@ def changed_files(state, sha, api=github):
     try:
         # Local object reads do not fetch, check out, or move a working tree.
         local_tip(state)
-        names = git(state["repo_dir"], "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z",
+        names = git(state["repo_dir"], "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z",
                     sha + "^1", sha, "--", timeout=8)
         return set(names.split("\0")) - {""}
     except READ_ERRORS:
         data = api(state, "commits/" + sha)
         if data["sha"] != sha or len(data["files"]) >= 300:
             raise ValueError("Incomplete diff")
-        return {entry["filename"] for entry in data["files"]}
+        paths = set()
+        for entry in data["files"]:
+            paths.add(entry["filename"])
+            if entry.get("previous_filename"):
+                paths.add(entry["previous_filename"])
+        return paths
 
 
 def known_changes(rows):
@@ -253,7 +276,7 @@ def pr_status(state, number, api=github):
             ci = "unknown"
         elif any(v in ("failure", "timed_out", "action_required", "cancelled") for v in conclusions):
             ci = "failed"
-        elif all(v == "success" for v in conclusions):
+        elif any(v == "success" for v in conclusions) and all(v in ("success", "skipped", "neutral") for v in conclusions):
             ci = "success"
         else:
             ci = "pending_or_other"
