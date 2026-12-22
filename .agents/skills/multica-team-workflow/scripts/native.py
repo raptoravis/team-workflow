@@ -27,7 +27,7 @@ from native_contract import CONTROL_HOLDS, control_description, matches_control
 from native_contract import CI_MARKER, ci_settings, verify_merge_grant, worker_concurrency_matches
 from native_contract import BRANCH_CI_MARKER, MERGE_SLOT_KEY, MERGE_SLOT_MARKER, branch_ci_grant
 from native_contract import DEFAULT_ISSUE_CONCURRENCY, valid_concurrency
-from native_autopilots import GENERAL_RULES, TERMINAL, execution_history, plan_rules, install_rules
+from native_autopilots import GENERAL_RULES, TERMINAL, execution_history, extra_autopilots, plan_rules, install_rules
 from issue_workspace import MARKER as ISSUE_WORKSPACE_MARKER
 from naming import chosen_name, local_name, naming_options
 from provision import WORKSPACE_ACCESS, can_invoke, permissions_need_update, register
@@ -442,7 +442,12 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if general_enabled:
         scope["general_enabled"] = True
         scope["general_version"] = 2
-    plans = plan_rules(home, scope, old, cli)
+    plans = plan_rules(home, scope, old, cli, force=force)
+    wd = None
+    if old.get("control_issue"):
+        from force_reconcile import watchdog_binding
+        wd = watchdog_binding(home, dict(scope, control_issue=old["control_issue"]))
+    extras = extra_autopilots(home, scope, old, plans, cli, watchdog_id=wd["autopilot"] if wd else None) if force else []
     test_enabled = testbot_enabled_for_install(old, args, transfer)
     if not test_enabled and plans.get("test", {}).get("id"):
         raise ValueError("Testbot 自动化已存在，但本套缺少 Testbot 节点，拒绝覆盖")
@@ -788,7 +793,10 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                          else test_name if lane == "test" else name)
         print("Native Autopilot", plan["spec"]["title"], plan["spec"]["cron"] or "Webhook", "Asia/Shanghai" if plan["spec"]["cron"] else "",
               assignee_name, "max_concurrent_tasks=1")
+    for extra in extras:
+        print("Delete extra autopilot", extra.get("title", ""), extra["id"])
     if not apply:
+        from force_reconcile import print_general_feishu_status, sync_watchdog
         listed_ap = (plans["dev"]["data"] or {}).get("autopilot", {})
         resume = getattr(args, "resume_native", False)
         runtime_status, _ = activation_decision(old, listed_ap.get("status"), resume)
@@ -804,13 +812,20 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                        and ((resume and scan_id and scan_id == paused_scan)
                             or scan_initial in (None, "active") or scan_id in update_pauses))
         preview_state = dict(registration, operator_hold=old.get("operator_hold"),
+                             control_issue=control,
                              activation={"status": "quota_blocked"} if blocked else {})
+        for lane, plan in plans.items():
+            if plan.get("id"):
+                preview_state[plan["spec"]["state_key"]] = plan["id"]
+        if wd:
+            sync_watchdog(home, preview_state, scripts_dir, cli, apply=False, force=force)
         scan_bootstrap = bootstrap_scan_if_needed(preview_state, cli, control_metadata=metadata,
                                                   apply=False, scan_active=scan_active, transfer=transfer)
         print_scan_bootstrap(scan_bootstrap)
         from feishu_notify import setup_guidance
         feishu_guide = setup_guidance(home, issuebot_name=issue_name)
         print(feishu_guide["summary_line"])
+        print_general_feishu_status(home, scope, general, renamed_from=renames.get(general["agent_name"]) if general else None)
         preview_result = dict(team, **ci, worker_limits=scope["worker_limits"], merge_policy=scope["merge_policy"], dispatch_backend="multica-native", dispatch=node.get("agent_id", "PREVIEW_DISPATCH"),
                     issuebot=intake.get("agent_id", "PREVIEW_ISSUEBOT"), scanbot=scanner.get("agent_id", "PREVIEW_SCANBOT"),
                     issue_concurrency=issue_limit, issue_public_to_workspace=workspace_access,
@@ -909,13 +924,17 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     runtime_status = install_rules(home, state, old, plans, dispatcher, ids[scan_name], ledger, cli,
                                    quota_blocked=blocked, resume=resume, transfer=transfer,
                                    test_agent=ids[test_name] if test_node else None,
-                                   general_agent=ids[general["agent_name"]] if general else None)
+                                   general_agent=ids[general["agent_name"]] if general else None,
+                                   force=force, extras=extras)
     ap_id = state["autopilot_id"]
     if resume and runtime_status == "awaiting_run":
         state.pop("pause_protection", None)
         state["activation"] = {"status":"awaiting_run"}
         cli("issue","metadata","set",control,"--key","mtw_native_activation","--type","string","--value","awaiting_run")
     save(home / "native.json", state)
+    if wd:
+        from force_reconcile import sync_watchdog
+        sync_watchdog(home, state, scripts_dir, cli, apply=True, force=force)
     ledger.require_resolved()
     if resume and runtime_status == "awaiting_run" and prior_protection:
         metadata = retire_resumed_protection(home, state, cli, prior_protection) or metadata
@@ -931,8 +950,10 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         print("Testbot", test_name, ids[test_name], "Autopilot", state["test_autopilot_id"],
               f"publish={test_grant['publish']}", f"setup={test_setup['status'] if test_setup else 'none'}")
     from feishu_notify import setup_guidance
+    from force_reconcile import print_general_feishu_status
     feishu_guide = setup_guidance(home, issuebot_name=issue_name)
     print(feishu_guide["summary_line"])
+    print_general_feishu_status(home, scope, general, renamed_from=renames.get(general["agent_name"]) if general else None)
     if trigger_scan:
         print_scan_bootstrap(scan_bootstrap)
     result = dict(team, **ci, worker_limits=scope["worker_limits"], merge_policy=scope["merge_policy"], dispatch_backend="multica-native", dispatch=dispatcher,

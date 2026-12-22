@@ -393,7 +393,9 @@ def register(
                 if apply and checkpoint:
                     checkpoint(node, ids[name])
                 if not environment_ready:
-                    configure_environment(config, node, ids[name], runtime["id"], owner, apply, cli, force=force)
+                    env_node = node if apply else dict(node, agent_name=current["name"])
+                    env_runtime = runtime["id"] if apply else current["runtime_id"]
+                    configure_environment(config, env_node, ids[name], env_runtime, owner, apply, cli, force=force)
             continue
         check_command_length(cli_command("agent", "create", *flags))
         print("Register", name)
@@ -470,10 +472,32 @@ def retire(names, config, owner, apply, *, local_ids=None, force=False):
                         raise ValueError("Agent retirement read-back failed: " + name)
 
 
-def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=None):
+WORKFLOW_STATUS_KEYS = (
+    "backlog",
+    "todo",
+    "in_progress",
+    "in_review",
+    "blocked",
+    "done",
+    "cancelled",
+)
+
+
+def workflow_steps_exact(steps):
+    if not isinstance(steps, list) or len(steps) != len(WORKFLOW_STATUS_KEYS):
+        return False
+    return all(
+        s.get("status_key") == key
+        and (s.get("handler") or {}).get("type", "none") == "none"
+        and not (s.get("instructions") or "")
+        for s, key in zip(steps, WORKFLOW_STATUS_KEYS)
+    )
+
+
+def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=None, force=False, home=None):
     name = "mtw:QA-Dev-Verify " + project
     current = cli("project", "workflow", "get", project)
-    if not current["uses_default"] and current["workflow"]["name"] != name:
+    if not force and not current["uses_default"] and current["workflow"]["name"] != name:
         # Reuse a compatible custom workflow without replacing or renaming it.
         if not current["workflow"].get("id"):
             raise ValueError("Cannot validate existing custom workflow")
@@ -485,8 +509,9 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=N
             raise ValueError("Custom workflow conflicts with dispatcher; preserve it for manual review")
         print("Reuse workflow", current["workflow"]["name"])
         return
-    item = unique(cli("workflow", "list"), "name", name)
-    if apply and (not item or current["uses_default"]):
+    all_workflows = cli("workflow", "list")
+    item = unique(all_workflows, "name", name)
+    if apply and (not item or current["uses_default"] or force):
         from workflow_admin import require_operator
         require_operator(cli, caller)
     if not item:
@@ -496,20 +521,7 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=N
         with TemporaryDirectory() as directory:
             file = Path(directory) / "steps.json"
             file.write_text(
-                json.dumps(
-                    [
-                        {"status_key": k}
-                        for k in (
-                            "backlog",
-                            "todo",
-                            "in_progress",
-                            "in_review",
-                            "blocked",
-                            "done",
-                            "cancelled",
-                        )
-                    ]
-                ),
+                json.dumps([{"status_key": k} for k in WORKFLOW_STATUS_KEYS]),
                 encoding="utf-8",
             )
             if resource_begin:
@@ -519,22 +531,53 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=N
                 resource_log("workflow", item.get("id"), name, restore="default")
     detail = cli("workflow", "get", item["id"])
     if (detail.get("owner_id") != caller or not caller or detail.get("id") != item["id"]
-            or (not current["uses_default"] and current["workflow"].get("id") != item["id"])):
+            or (not force and not current["uses_default"] and current["workflow"].get("id") != item["id"])):
         raise ValueError("托管工作流归属或绑定不符，禁止覆盖")
     steps = detail["steps"]
-    if not {"todo", "in_progress", "in_review", "done"}.issubset(
+    if force and (not workflow_steps_exact(steps) or (detail.get("description") or "")):
+        print("Update workflow", name)
+        if apply:
+            with TemporaryDirectory() as directory:
+                file = Path(directory) / "steps.json"
+                file.write_text(
+                    json.dumps([{"status_key": k} for k in WORKFLOW_STATUS_KEYS]),
+                    encoding="utf-8",
+                )
+                cli("workflow", "update", item["id"], "--name", name, "--description", "", "--steps-file", str(file))
+            detail = cli("workflow", "get", item["id"])
+            steps = detail["steps"]
+            if not workflow_steps_exact(steps) or (detail.get("description") or ""):
+                raise ValueError("Workflow force update read-back failed")
+    elif not {"todo", "in_progress", "in_review", "done"}.issubset(
         {s["status_key"] for s in steps}
     ) or any((s.get("handler") or {}).get("type", "none") != "none" for s in steps):
         raise ValueError("Workflow steps conflict with dispatcher")
-    if current["uses_default"]:
+    if current["uses_default"] or (force and (current.get("workflow") or {}).get("id") != item["id"]):
         print("Bind workflow", name)
         cmd = ("project", "workflow", "set", project, item["id"])
         cli(*cmd, "--dry-run")
         if apply:
             cli(*cmd)
+    if force:
+        extra_ids = []
+        for other in all_workflows:
+            oid = other.get("id")
+            if not oid or oid == item["id"] or other.get("owner_id") != caller:
+                continue
+            if not (other.get("name") or "").startswith("mtw:"):
+                continue
+            pids = set(other.get("project_ids") or [])
+            if pids <= {project}:
+                print("Delete extra workflow", other["name"], oid)
+                if apply:
+                    cli("workflow", "delete", oid)
+                    extra_ids.append(oid)
+        if apply and extra_ids and home:
+            from force_reconcile import prune_ledger
+            prune_ledger(home, "workflow", extra_ids)
 
 
-def team(config, apply, *, caller=None, agents=None, resource_log=None, resource_begin=None, planned_labels=(), admin_state=None):
+def team(config, apply, *, caller=None, agents=None, resource_log=None, resource_begin=None, planned_labels=(), admin_state=None, force=False, home=None):
     if apply:
         from workflow_admin import check_project
         check_project(cli, config, admin_state or {}, caller)
@@ -563,8 +606,9 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
                     f"请由节点归属者使用 --allow-dispatcher {caller} 更新权限。"
                 )
             selected.append(id_)
-    workflow(project, apply, resource_log=resource_log, resource_begin=resource_begin, caller=caller)
-    for name in sorted(LABELS - labels().keys() - set(planned_labels)):
+    workflow(project, apply, resource_log=resource_log, resource_begin=resource_begin, caller=caller, force=force, home=home)
+    live_labels = labels()
+    for name in sorted(LABELS - live_labels.keys() - set(planned_labels)):
         print("Create label", name)
         if apply:
             if resource_begin:
@@ -572,6 +616,25 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
             created = cli("label", "create", "--name", name, "--color", "#4768B2")
             if resource_log:
                 resource_log("label", (created or {}).get("id"), name)
+    if force and home:
+        ledger_path = Path(home) / "resources.json"
+        if ledger_path.is_file() and not ledger_path.is_symlink() and ledger_path.resolve() == ledger_path:
+            created_labels = [
+                e for e in load(ledger_path).get("created", [])
+                if e.get("kind") == "label" and e.get("name") not in LABELS
+            ]
+            deleted = []
+            for entry in created_labels:
+                if entry["id"] in set(live_labels.values()):
+                    print("Delete extra label", entry["name"], entry["id"])
+                    if apply:
+                        cli("label", "delete", entry["id"])
+                        deleted.append(entry["id"])
+                elif apply:
+                    deleted.append(entry["id"])
+            if apply and deleted:
+                from force_reconcile import prune_ledger
+                prune_ledger(home, "label", deleted)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ DEFAULT_POSTFIX = "-{machine}-{engine}"
 
 
 def bot_name(role, member, machine, engine, postfix=None, set_id="default"):
-    prefix = {"qa": "QA", "general": "Generalbot"}.get(role, role.capitalize())
+    prefix = {"qa": "QA"}.get(role, role.capitalize())
     suffix = DEFAULT_POSTFIX if postfix is None else postfix
     for key, value in dict(machine=machine, engine=ALIASES.get(engine,engine), provider=engine, set=set_id).items():
         suffix = suffix.replace("{" + key + "}", value)
@@ -47,5 +47,8 @@ def chosen_name(role, member, machine, engine, args, old, previous, set_id="defa
     machine_changed = bool(getattr(args,"machine",None) and old.get("machine") != machine and "{machine}" in pattern)
     explicit = getattr(args,"postfix",None) is not None or key in supplied or machine_changed or old.get("_recovered")
     if previous.get("agent_name") and not explicit:
-        return previous["agent_name"] if previous["agent_name"].startswith("mtw:") else "mtw:" + previous["agent_name"]
+        name = previous["agent_name"] if previous["agent_name"].startswith("mtw:") else "mtw:" + previous["agent_name"]
+        if role == "general" and name.startswith("mtw:Generalbot-"):
+            return "mtw:General-" + name.removeprefix("mtw:Generalbot-")
+        return name
     return bot_name(role,member,machine,engine,pattern,set_id)

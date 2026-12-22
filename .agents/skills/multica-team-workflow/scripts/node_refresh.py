@@ -126,6 +126,7 @@ def rules(home, state):
         require(data and lane != "ci" and state.get(spec["state_key"]) == plan["id"]
                 and any(n["role"] == role and n["agent_id"] == data["autopilot"]["assignee_id"]
                         for n in state["agents"])
+                and data["autopilot"]["title"] == spec["title"]
                 and data["autopilot"]["description"] == spec["prompt"], "Rule migration requires full update")
         validate_schedule(data["triggers"], spec)
 

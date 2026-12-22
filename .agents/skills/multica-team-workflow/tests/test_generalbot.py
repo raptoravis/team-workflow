@@ -266,7 +266,7 @@ class GeneralbotTests(unittest.TestCase):
 
     def configure_general_sender(self, home):
         node = next(n for n in self.state["agents"] if n["role"] == "Generalbot")
-        node["agent_name"] = "mtw:Generalbot-example"
+        node["agent_name"] = "mtw:General-example"
         config = dict(enabled=True, mode="app", default_mentions=["all"], fallback_mention_all=True,
                       app=dict(app_id="general", app_secret="fake", chat_id="oc_group"))
         (home / gb.GENERAL_FEISHU_CONFIG).write_text(json.dumps(config))
@@ -286,9 +286,10 @@ class GeneralbotTests(unittest.TestCase):
             identity = self.configure_general_sender(home)
             sender = feishu_notify.FeishuNotifier(gb.general_feishu_config(home))
             self.assertEqual(sender.config["app"]["app_id"], "general")
-            identity.return_value = (200, {"code": 0, "bot": {"app_name": "mtw:Issue-example"}})
-            with self.assertRaisesRegex(ValueError, "身份不符"):
-                gb.verify_general_sender(sender, self.state)
+            for wrong in ("mtw:Issue-example", "mtw:Generalbot-example"):
+                identity.return_value = (200, {"code": 0, "bot": {"app_name": wrong}})
+                with self.assertRaisesRegex(ValueError, "身份不符"):
+                    gb.verify_general_sender(sender, self.state)
 
     def test_manual_runs_send_once_per_run_even_when_quiet_and_preserve_history(self):
         lane = "general_patrol"

@@ -41,3 +41,16 @@ class Naming(unittest.TestCase):
         self.assertEqual(overrides,{"dev.codex":"-A","dev.claude":"-B"})
         self.assertEqual(chosen_name("dev","me","pc","codex",args,{},{}),"mtw:Dev-me-A")
         self.assertEqual(chosen_name("dev","me","pc","claude",args,{},{}),"mtw:Dev-me-B")
+
+    def test_general_uses_mtw_general_prefix_and_migrates_legacy_generalbot_name(self):
+        self.assertEqual(bot_name("general","raptoravis","pc-work","codex","-{machine}"),"mtw:General-raptoravis-pc-work")
+        old={"machine":"pc-work","postfix":"-{machine}"}
+        args=argparse.Namespace(postfix=None,node_postfix=None,machine=None)
+        self.assertEqual(
+            chosen_name("general","raptoravis","pc-work","codex",args,old,{"agent_name":"mtw:Generalbot-raptoravis-pc-work"}),
+            "mtw:General-raptoravis-pc-work",
+        )
+        self.assertEqual(
+            chosen_name("general","raptoravis","pc-work","codex",args,old,{"agent_name":"Generalbot-raptoravis-pc-work"}),
+            "mtw:General-raptoravis-pc-work",
+        )

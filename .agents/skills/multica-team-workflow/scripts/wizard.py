@@ -698,7 +698,7 @@ def projected_agents(remote, config, owner, renames, removed, bindings=None):
     return simulated
 
 
-def preview_team(config, agents, previous, caller, planned_labels=()):
+def preview_team(config, agents, previous, caller, planned_labels=(), *, force=False, home=None):
     data = roster(config, agents, previous)
     by_id = {a["id"]: a["name"] for a in agents}
     for role in ROLES:
@@ -708,7 +708,7 @@ def preview_team(config, agents, previous, caller, planned_labels=()):
     if missing:
         print("提示：当前团队仍缺少角色：" + ", ".join(missing) + "，待其他成员注册后重试 --team。")
         return data
-    team(data, False, caller=caller, agents=agents, planned_labels=planned_labels)
+    team(data, False, caller=caller, agents=agents, planned_labels=planned_labels, force=force, home=home)
     return data
 
 
@@ -1158,12 +1158,21 @@ def configure(args):
         planned_labels = {new for _, new in renaming.values()}
         from resource_prefix import migrate_resources
         migrate_resources(home, dict(config, owner=user["id"]), False)
-        planned = preview_team(config, simulated, previous, user["id"], planned_labels)
+        planned = preview_team(config, simulated, previous, user["id"], planned_labels, force=args.force, home=home)
         from issue_views import ensure_issue_views
-        ensure_issue_views(home, dict(planned, owner=user["id"]), False)
+        ensure_issue_views(home, dict(planned, owner=user["id"]), False, force=args.force)
         if all(planned[r] for r in ROLES):
             select_admin_options(args, config, user["id"], native_state(home), interactive)
-            provision_native(planned, home, user, member=member, rows=rows, args=args, agents=simulated, apply=False)
+            preview_native = provision_native(planned, home, user, member=member, rows=rows, args=args, agents=simulated, apply=False)
+            if args.force:
+                from force_reconcile import prune_extra_agents, watchdog_binding
+                keep = {a["id"] for a in simulated if any(a["id"] in planned[r] for r in ROLES)}
+                keep |= {n["agent_id"] for n in config.get("agents", []) if n.get("agent_id")}
+                keep |= {preview_native.get(k) for k in ("dispatch", "issuebot", "scanbot", "testbot", "generalbot") if preview_native.get(k)}
+                wd = watchdog_binding(home, dict(planned, owner=user["id"], control_issue=preview_native.get("control_issue"))) if preview_native.get("control_issue") else None
+                if wd:
+                    keep.add(wd["agent"])
+                prune_extra_agents(home, dict(planned, owner=user["id"]), keep, cli, apply=False, agents=remote)
     if not args.apply and (not interactive or input("应用以上变更？[y/N] ").strip().lower() != "y"):
         print("仅预览，未修改项目或节点。")
         return
@@ -1220,10 +1229,19 @@ def configure(args):
             check_project(cli, data, native_state(home), user["id"])
             from resource_prefix import migrate_resources
             migrate_resources(home, dict(data, owner=user["id"]), True)
-            team(data, True, caller=user["id"], agents=agents, resource_log=ledger.record, resource_begin=ledger.begin, admin_state=native_state(home))
+            team(data, True, caller=user["id"], agents=agents, resource_log=ledger.record, resource_begin=ledger.begin, admin_state=native_state(home), force=args.force, home=home)
             from issue_views import ensure_issue_views
-            ensure_issue_views(home, dict(data, owner=user["id"]), True)
+            ensure_issue_views(home, dict(data, owner=user["id"]), True, force=args.force)
             data = provision_native(data, home, user, member=member, rows=rows, args=args, apply=True, trigger_scan=False)
+            if args.force:
+                from force_reconcile import prune_extra_agents, watchdog_binding
+                live_state = native_state(home)
+                keep = {id_ for r in ROLES for id_ in data[r]}
+                keep |= {n["agent_id"] for n in live_state.get("agents", []) if n.get("agent_id")}
+                wd = watchdog_binding(home, live_state)
+                if wd:
+                    keep.add(wd["agent"])
+                prune_extra_agents(home, dict(data, owner=user["id"]), keep, cli, apply=True)
             ledger.require_resolved()
             write_json(team_file, data)
             print("团队配置已同步", team_file)

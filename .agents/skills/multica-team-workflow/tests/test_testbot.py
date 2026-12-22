@@ -470,6 +470,12 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
                 ap["status"] = a[a.index("--status") + 1]
             if "--title" in a:
                 ap["title"] = a[a.index("--title") + 1]
+            if "--description" in a:
+                ap["description"] = a[a.index("--description") + 1]
+            if "--agent" in a:
+                ap["assignee_id"] = a[a.index("--agent") + 1]
+            if "--mode" in a:
+                ap["execution_mode"] = a[a.index("--mode") + 1]
             return {"autopilot": copy.deepcopy(ap)}
         if a[:2] == ("autopilot", "trigger-add"):
             if "--event-filters-file" in a:
@@ -565,6 +571,65 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         self.autos[daily]["assignee_id"] = updated["dispatch"]
         with self.assertRaisesRegex(ValueError, "Generalbot Autopilot"):
             install(False)
+
+    def test_generalbot_renames_in_place_to_mtw_general_and_migrates_autopilot_titles(self):
+        self.team["repository"] = "github.com/org/demo"
+        for worker in self.workers + self.agents:
+            worker["instructions"] = worker["instructions"].split("MTW_SCOPE ")[0] + setup.scope_marker(
+                self.team, worker["name"], worker["id"])
+        args = argparse.Namespace(machine="home", scan_publish="deny", ci_mode="configured",
+                                  ci_checks=["Skill validation"], generalbot=True, test_publish=None, force=True)
+
+        def install(apply=True):
+            return native.provision_native(self.team, self.home, self.user, member="alice",
+                                           rows=self.rows, args=args, apply=apply, trigger_scan=False)
+
+        first = install()
+        gid = first["generalbot"]
+        state = native.native_state(self.home)
+        gnode = next(n for n in state["agents"] if n["role"] == "Generalbot")
+        new_name = gnode["agent_name"]
+        self.assertTrue(new_name.startswith("mtw:General-"))
+        old_name = new_name.replace("mtw:General-", "mtw:Generalbot-", 1)
+        gagent = next(a for a in self.agents if a["id"] == gid)
+        gagent["name"] = old_name
+        gagent["instructions"] = gagent["instructions"].replace(new_name, old_name).split("MTW_SCOPE ")[0] + setup.scope_marker(
+            state, old_name, "general")
+        gnode["agent_name"] = old_name
+        state["bindings"][old_name] = state["bindings"].pop(new_name)
+        (self.home / "native.json").write_text(json.dumps(state), encoding="utf8")
+        ledger = json.loads((self.home / "resources.json").read_text(encoding="utf8"))
+        daily = first["general_autopilots"]["general_daily"]
+        self.autos[daily]["status"] = "paused"
+        for lane, rid in first["general_autopilots"].items():
+            legacy_title = self.autos[rid]["title"].replace("mtw:General", "mtw:Generalbot", 1)
+            legacy_desc = self.autos[rid]["description"].replace("mtw:General", "mtw:Generalbot", 1)
+            self.autos[rid]["title"] = legacy_title
+            self.autos[rid]["description"] = legacy_desc
+            for entry in ledger["created"]:
+                if entry["kind"] == "autopilot" and entry["id"] == rid:
+                    entry["name"] = legacy_title
+                    entry["details"]["description"] = legacy_desc
+        (self.home / "resources.json").write_text(json.dumps(ledger), encoding="utf8")
+
+        migrated = install()
+        self.assertEqual(migrated["generalbot"], gid)
+        self.assertEqual(migrated["general_autopilots"], first["general_autopilots"])
+        self.assertEqual(next(a for a in self.agents if a["id"] == gid)["name"], new_name)
+        updated_state = native.native_state(self.home)
+        updated_node = next(n for n in updated_state["agents"] if n["role"] == "Generalbot")
+        self.assertEqual(updated_node["agent_name"], new_name)
+        self.assertEqual(updated_node["local_name"], gnode["local_name"])
+        self.assertEqual(self.autos[daily]["status"], "paused")
+        updated_ledger = json.loads((self.home / "resources.json").read_text(encoding="utf8"))
+        for lane, rid in migrated["general_autopilots"].items():
+            self.assertTrue(self.autos[rid]["title"].startswith("mtw:General"))
+            self.assertFalse(self.autos[rid]["title"].startswith("mtw:Generalbot"))
+            self.assertIn("mtw:General", self.autos[rid]["description"])
+            self.assertNotIn("mtw:Generalbot", self.autos[rid]["description"])
+            entry = next(e for e in updated_ledger["created"] if e["kind"] == "autopilot" and e["id"] == rid)
+            self.assertEqual(entry["name"], self.autos[rid]["title"])
+            self.assertEqual(entry["details"]["description"], self.autos[rid]["description"])
 
     def test_admin_upgrade_offers_testbot_before_remote_reads_and_remembers_skip(self):
         args = argparse.Namespace(machine="home", scan_publish="deny", ci_mode="configured",

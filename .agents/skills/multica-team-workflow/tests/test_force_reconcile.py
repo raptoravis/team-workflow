@@ -1,0 +1,290 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import force_reconcile as fr
+import issue_views
+import native_autopilots as na
+import provision
+from native_contract import INTERNAL_ISSUE_LABELS, scope_digest
+from resources import save
+
+
+class ForceReconcileTests(unittest.TestCase):
+    def test_force_workflow_repairs_drifted_steps_and_deletes_extra_managed_workflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            save(home / "resources.json", dict(
+                owner="me", workspace="ws", project="proj", repository="r", repo_dir="repo",
+                created=[
+                    dict(kind="workflow", id="wf-main", name="mtw:QA-Dev-Verify proj", details={"restore": "default"}),
+                    dict(kind="workflow", id="wf-extra", name="mtw:Old proj", details={"restore": "default"}),
+                ],
+            ))
+            workflows = {
+                "wf-main": dict(id="wf-main", name="mtw:QA-Dev-Verify proj", owner_id="me", description="drifted",
+                                project_ids=["proj"], steps=[{"status_key": "todo", "handler": {"type": "none"}}]),
+                "wf-extra": dict(id="wf-extra", name="mtw:Old proj", owner_id="me", description="",
+                                 project_ids=[], steps=[]),
+                "wf-other": dict(id="wf-other", name="Custom User Workflow", owner_id="me", description="",
+                                 project_ids=[], steps=[]),
+            }
+            binding = {"uses_default": False, "workflow": workflows["wf-main"]}
+
+            def api(*args):
+                if args == ("user", "profile", "get"):
+                    return {"id": "me"}
+                if args == ("workspace", "member", "list"):
+                    return [{"user_id": "me", "role": "admin"}]
+                if args[:3] == ("project", "workflow", "get"):
+                    return binding
+                if args == ("workflow", "list"):
+                    return list(workflows.values())
+                if args[:2] == ("workflow", "get"):
+                    return workflows[args[2]]
+                if args[:2] == ("workflow", "update"):
+                    wf = workflows[args[2]]
+                    wf["name"] = args[args.index("--name") + 1]
+                    wf["description"] = args[args.index("--description") + 1]
+                    wf["steps"] = [dict(s, handler={"type": "none"}, instructions="")
+                                   for s in json.loads(Path(args[args.index("--steps-file") + 1]).read_text())]
+                    return wf
+                if args[:2] == ("workflow", "delete"):
+                    workflows.pop(args[2])
+                    return {}
+                raise AssertionError(args)
+
+            with patch.object(provision, "cli", side_effect=api), \
+                    patch("workflow_admin.require_operator"):
+                provision.workflow("proj", True, caller="me", force=True, home=home)
+            self.assertEqual([s["status_key"] for s in workflows["wf-main"]["steps"]], list(provision.WORKFLOW_STATUS_KEYS))
+            self.assertEqual(workflows["wf-main"]["description"], "")
+            self.assertNotIn("wf-extra", workflows)
+            self.assertIn("wf-other", workflows)
+            saved = json.loads((home / "resources.json").read_text())["created"]
+            self.assertEqual([e["id"] for e in saved], ["wf-main"])
+
+    def test_force_views_repair_drifted_query_and_prune_extra_mtw_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = dict(owner="me", workspace="ws", project="proj", repository="r", repo_dir="repo")
+            lbls = [{"id": f"l-{i}", "name": n, "resource_type": "issue"}
+                    for i, n in enumerate(INTERNAL_ISSUE_LABELS)]
+            expected_ids = [f"l-{i}" for i in range(len(INTERNAL_ISSUE_LABELS))]
+            views = {
+                "v-biz": dict(id="v-biz", name="mtw:业务看板", workspace_id="ws", owner_id="me",
+                              scope_type="project", scope_id="proj", visibility="private",
+                              query={"labelFilters": ["wrong"]}, display={"viewMode": "list"}),
+                "v-int": dict(id="v-int", name="mtw:内部调度记录", workspace_id="ws", owner_id="me",
+                              scope_type="project", scope_id="proj", visibility="workspace",
+                              query={"labelFilters": expected_ids}, display={"viewMode": "board"}),
+                "v-extra": dict(id="v-extra", name="mtw:旧视图", workspace_id="ws", owner_id="me",
+                                scope_type="project", scope_id="proj", visibility="workspace", query={}),
+                "v-user": dict(id="v-user", name="My Personal View", workspace_id="ws", owner_id="me",
+                               scope_type="project", scope_id="proj", visibility="private", query={}),
+            }
+            save(home / "resources.json", dict(cfg, created=[
+                dict(kind="issue_view", id="v-biz", name="mtw:业务看板",
+                     details={"query": {"labelFilters": expected_ids, "negatedFilters": ["label"]}}),
+                dict(kind="issue_view", id="v-int", name="mtw:内部调度记录",
+                     details={"query": {"labelFilters": expected_ids}}),
+                dict(kind="issue_view", id="v-extra", name="mtw:旧视图", details={"query": {}}),
+            ]))
+
+            def api(*args):
+                if args == ("view", "list"):
+                    return list(views.values())
+                if args == ("label", "list"):
+                    return lbls
+                if args[:2] == ("view", "get"):
+                    return views[args[2]]
+                if args[:2] == ("view", "update"):
+                    v = views[args[2]]
+                    v["name"] = args[args.index("--name") + 1]
+                    v["visibility"] = args[args.index("--visibility") + 1]
+                    v["display"] = {"viewMode": args[args.index("--view-mode") + 1]}
+                    ls = [args[i + 1] for i, tok in enumerate(args) if tok == "--label"]
+                    q = {"labelFilters": ls}
+                    if "--negate" in args:
+                        q["negatedFilters"] = [args[args.index("--negate") + 1]]
+                    v["query"] = q
+                    return v
+                if args[:2] == ("view", "delete"):
+                    views.pop(args[2])
+                    return {}
+                raise AssertionError(args)
+
+            with patch.object(issue_views, "cli", side_effect=api):
+                issue_views.ensure_issue_views(home, cfg, True, force=True)
+            self.assertEqual(views["v-biz"]["visibility"], "workspace")
+            self.assertEqual(views["v-biz"]["query"], {"labelFilters": expected_ids, "negatedFilters": ["label"]})
+            self.assertNotIn("v-extra", views)
+            self.assertIn("v-user", views)
+            saved_ids = [e["id"] for e in json.loads((home / "resources.json").read_text())["created"]]
+            self.assertEqual(saved_ids, ["v-biz", "v-int"])
+
+    def test_force_trigger_reconcile_and_extra_autopilot_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = dict(owner="me", workspace="ws", project="proj", repository="github.com/org/demo", branch="dev")
+            triggers = [
+                dict(id="t1", kind="schedule", cron_expression="*/99 * * * *", timezone="UTC", enabled=False),
+                dict(id="t2", kind="schedule", cron_expression="*/5 * * * *", timezone="Asia/Shanghai", enabled=True),
+            ]
+            deleted_triggers = []
+
+            def api(*args):
+                if args[:2] == ("autopilot", "trigger-delete"):
+                    deleted_triggers.append(args[3])
+                    triggers[:] = [t for t in triggers if t["id"] != args[3]]
+                    return {}
+                if args[:2] == ("autopilot", "trigger-update"):
+                    for t in triggers:
+                        if t["id"] == args[3]:
+                            t["cron_expression"] = args[args.index("--cron") + 1]
+                            t["timezone"] = args[args.index("--timezone") + 1]
+                            t["enabled"] = True
+                    return {}
+                if args[:2] == ("autopilot", "get"):
+                    return {"triggers": list(triggers)}
+                if args == ("autopilot", "list"):
+                    return {"autopilots": [
+                        dict(id="ap-keep", project_id="proj", workspace_id="ws", created_by_type="member",
+                             created_by_id="me", title="mtw:Dispatchbot派发Dev处理工单", description="MTW_NATIVE_DISPATCH x"),
+                        dict(id="ap-wd", project_id="proj", workspace_id="ws", created_by_type="member",
+                             created_by_id="me", title="mtw:Watchdog 健康巡检", description="MTW_WATCHDOG x"),
+                        dict(id="ap-extra", project_id="proj", workspace_id="ws", created_by_type="member",
+                             created_by_id="me", title="mtw:旧规则", description="old"),
+                        dict(id="ap-user", project_id="proj", workspace_id="ws", created_by_type="member",
+                             created_by_id="me", title="User Custom Rule", description="custom"),
+                    ]}
+                raise AssertionError(args)
+
+            spec = dict(title="mtw:Dispatchbot派发Dev处理工单", cron="*/5 * * * *")
+            reconciled = na.reconcile_triggers(api, "ap-keep", spec, list(triggers), force=True)
+            self.assertEqual(deleted_triggers, ["t2"])
+            self.assertEqual(len(reconciled), 1)
+            self.assertEqual(reconciled[0]["cron_expression"], "*/5 * * * *")
+            self.assertEqual(reconciled[0]["timezone"], "Asia/Shanghai")
+            self.assertTrue(reconciled[0]["enabled"])
+
+            extras = na.extra_autopilots(home, cfg, {}, {"dev": {"id": "ap-keep"}}, api, watchdog_id="ap-wd")
+            self.assertEqual([e["id"] for e in extras], ["ap-extra"])
+
+    def test_sync_watchdog_updates_release_profile_agent_and_trigger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            state = dict(
+                workspace="ws", project="proj", owner="me", control_issue="ctrl",
+                tech_lead="me", repository="github.com/org/demo", branch="dev",
+                member="alice", machine="pc", postfix="-{machine}",
+                autopilot_id="ap-dev", qa_autopilot_id="ap-qa",
+            )
+            scope = scope_digest(state)
+            binding = dict(
+                workspace="ws", project="proj", owner="me", control_issue="ctrl", tech_lead="me",
+                repository="github.com/org/demo", branch="dev", scope=scope,
+                agent="ag-wd", runtime="rt-wd", runtime_profile="rp-wd", daemon="d-1",
+                release="000000000000000000000000",
+                cron="4,9 * * * *", trigger="tr-wd", autopilot="ap-wd",
+                rules={"autopilot_id": "ap-dev"},
+                instructions=f"MTW_WATCHDOG {scope} Fixed",
+                prompt=f"MTW_WATCHDOG {scope} Run",
+                custom_args=[], agent_name="mtw:Watchdog-alice-pc",
+            )
+            save(home / "watchdog-binding.json", binding)
+            scripts_dir = home / "releases" / ("1" * 24) / "scripts"
+            profile = dict(id="rp-wd", daemon_id="d-1", command_name="python", enabled=True,
+                           fixed_args=["-I", "-B", "-X", "utf8", "old.py"])
+            agent = dict(id="ag-wd", name="mtw:Watchdog-alice-pc", owner_id="me", workspace_id="ws",
+                         runtime_id="rt-wd", permission_mode="public_to", max_concurrent_tasks=2,
+                         instructions="drifted", custom_args=["--extra"], archived_at=None)
+            ap = dict(id="ap-wd", project_id="proj", workspace_id="ws", created_by_type="member",
+                      created_by_id="me", assignee_id="ag-wd", execution_mode="run_only", description="drifted")
+            triggers = [
+                dict(id="tr-wd", kind="schedule", cron_expression="* * * * *", timezone="UTC", enabled=False),
+                dict(id="tr-extra", kind="schedule", cron_expression="*/5 * * * *", timezone="Asia/Shanghai", enabled=True),
+            ]
+
+            def api(*args):
+                if args == ("runtime", "profile", "list"):
+                    return [dict(profile)]
+                if args[:3] == ("runtime", "profile", "update"):
+                    profile["fixed_args"] = json.loads(args[args.index("--fixed-args") + 1])
+                    profile["enabled"] = True
+                    return dict(profile)
+                if args == ("agent", "get", "ag-wd"):
+                    return dict(agent)
+                if args[:3] == ("agent", "update", "ag-wd"):
+                    agent["name"] = args[args.index("--name") + 1]
+                    agent["instructions"] = args[args.index("--instructions") + 1]
+                    agent["permission_mode"] = args[args.index("--permission-mode") + 1]
+                    agent["max_concurrent_tasks"] = int(args[args.index("--max-concurrent-tasks") + 1])
+                    agent["custom_args"] = json.loads(args[args.index("--custom-args") + 1])
+                    return dict(agent)
+                if args == ("autopilot", "get", "ap-wd"):
+                    return {"autopilot": dict(ap), "triggers": [dict(t) for t in triggers]}
+                if args[:3] == ("autopilot", "update", "ap-wd"):
+                    ap["description"] = args[args.index("--description") + 1]
+                    return dict(ap)
+                if args[:2] == ("autopilot", "trigger-delete"):
+                    triggers[:] = [t for t in triggers if t["id"] != args[3]]
+                    return {}
+                if args[:2] == ("autopilot", "trigger-update"):
+                    for t in triggers:
+                        if t["id"] == args[3]:
+                            t["cron_expression"] = args[args.index("--cron") + 1]
+                            t["timezone"] = args[args.index("--timezone") + 1]
+                            t["enabled"] = True
+                    return {}
+                raise AssertionError(args)
+
+            updated = fr.sync_watchdog(home, state, scripts_dir, api, apply=True, force=True)
+            self.assertEqual(updated["release"], "1" * 24)
+            self.assertEqual(updated["rules"], {"autopilot_id": "ap-dev", "qa_autopilot_id": "ap-qa"})
+            self.assertEqual(profile["fixed_args"][-1], str(scripts_dir / "watchdog_runtime.py"))
+            self.assertEqual(agent["permission_mode"], "private")
+            self.assertEqual(agent["custom_args"], [])
+            self.assertEqual(len(triggers), 1)
+            self.assertEqual(triggers[0]["cron_expression"], "4,9 * * * *")
+
+    def test_prune_extra_agents_archives_only_owned_project_scoped_extras(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = dict(owner="me", workspace="ws", project="proj", repository="r", branch="dev")
+            agents = {
+                "a-keep": dict(id="a-keep", name="mtw:Dev-me", owner_id="me", workspace_id="ws",
+                               instructions="Project `proj`", archived_at=None),
+                "a-extra": dict(id="a-extra", name="mtw:Old-me", owner_id="me", workspace_id="ws",
+                                instructions="Project `proj`", archived_at=None),
+                "a-other-proj": dict(id="a-other-proj", name="mtw:Dev-me-2", owner_id="me", workspace_id="ws",
+                                     instructions="Project `other`", archived_at=None),
+                "a-other-user": dict(id="a-other-user", name="mtw:Dev-bob", owner_id="bob", workspace_id="ws",
+                                     instructions="Project `proj`", archived_at=None),
+            }
+
+            def api(*args):
+                if args == ("agent", "list"):
+                    return list(agents.values())
+                if args[:2] == ("agent", "update"):
+                    return agents[args[2]]
+                if args[:2] == ("agent", "archive"):
+                    agents[args[2]]["archived_at"] = "now"
+                    return agents[args[2]]
+                if args[:2] == ("agent", "get"):
+                    return agents[args[2]]
+                raise AssertionError(args)
+
+            archived = fr.prune_extra_agents(home, cfg, {"a-keep"}, api, apply=True)
+            self.assertEqual(archived, ["a-extra"])
+            self.assertIsNotNone(agents["a-extra"]["archived_at"])
+            self.assertIsNone(agents["a-other-proj"]["archived_at"])
+            self.assertIsNone(agents["a-other-user"]["archived_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()

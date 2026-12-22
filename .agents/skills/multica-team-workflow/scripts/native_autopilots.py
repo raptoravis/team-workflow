@@ -204,7 +204,7 @@ GENERAL_RULES = {
 }
 
 TITLES = {
-    **{lane: "mtw:Generalbot" + title for lane, (title, _) in GENERAL_RULES.items()},
+    **{lane: "mtw:General" + title for lane, (title, _) in GENERAL_RULES.items()},
     "dev": "mtw:Dispatchbot派发Dev处理工单",
     "qa": "mtw:Dispatchbot派发QA提单",
     "qa_handoff": "mtw:Dispatchbot推进QA会话",
@@ -220,6 +220,9 @@ def known_titles(lane, project):
     names = {title, "mtw-" + title.removeprefix("mtw:")}
     if lane not in ("ci", "test"):
         names.add(title.removeprefix("mtw:"))
+    if lane in GENERAL_RULES:
+        legacy = "mtw:Generalbot" + GENERAL_RULES[lane][0]
+        names.update((legacy, "mtw-" + legacy.removeprefix("mtw:"), legacy.removeprefix("mtw:")))
     if lane == "dev":
         names.update(("Dispatchbot派发Dev开发", "mtw-Dispatchbot派发Dev开发", "mtw:Dispatchbot派发Dev开发"))
         names.update(("Dispatchbot派发Dev", "mtw-Dispatchbot派发Dev", "mtw:Dispatchbot派发Dev"))
@@ -382,7 +385,93 @@ def discover_dispatcher(config, members, agents, api):
     return dict(account=account, agent_id=agent_id, schedules=schedules)
 
 
-def plan_rules(home, config, old, api):
+def known_prompts(lane, config):
+    """Recognize exact prompts plus legacy Generalbot titles in General prompts."""
+    if lane == "ci":
+        return {legacy_ci_spec(config)["prompt"]}
+    spec = rule_specs(config).get(lane)
+    if not spec:
+        return set()
+    prompts = {spec["prompt"]}
+    if lane in GENERAL_RULES:
+        prompts.add(f"MTW_NATIVE_{lane.upper()} {scope_digest(config)} mtw:Generalbot{GENERAL_RULES[lane][0]}")
+    return prompts
+
+
+def reconcile_triggers(api, ap_id, spec, triggers, *, force=False):
+    if not force:
+        if not triggers:
+            add_trigger(api, ap_id, spec)
+            triggers = api("autopilot", "get", ap_id)["triggers"]
+        elif ("filters" not in spec and len(triggers) == 1 and triggers[0]["enabled"]
+              and triggers[0]["timezone"] == "Asia/Shanghai"
+              and triggers[0]["cron_expression"] in (
+                  spec.get("legacy_crons") or ((spec["legacy_cron"],) if "legacy_cron" in spec else ())
+              )):
+            api("autopilot", "trigger-update", ap_id, triggers[0]["id"], "--cron", spec["cron"])
+            triggers = api("autopilot", "get", ap_id)["triggers"]
+        validate_schedule(triggers, spec)
+        return triggers
+    kind = "webhook" if "filters" in spec else "schedule"
+    matching = [t for t in (triggers or []) if isinstance(t, dict) and t.get("kind", "schedule") == kind]
+    keep = matching[0] if matching else None
+    for t in triggers or []:
+        if not keep or t.get("id") != keep.get("id"):
+            api("autopilot", "trigger-delete", ap_id, t["id"])
+    if not keep:
+        add_trigger(api, ap_id, spec)
+    elif kind == "webhook":
+        if keep.get("event_filters") != spec["filters"] or keep.get("enabled") is not True:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "filters.json"
+                path.write_text(json.dumps(spec["filters"]), encoding="utf8")
+                api("autopilot", "trigger-update", ap_id, keep["id"], "--event-filters-file", str(path), "--enabled")
+    else:
+        if (keep.get("cron_expression") != spec["cron"]
+                or keep.get("timezone") != "Asia/Shanghai"
+                or keep.get("enabled") is not True):
+            api("autopilot", "trigger-update", ap_id, keep["id"],
+                "--cron", spec["cron"], "--timezone", "Asia/Shanghai", "--enabled")
+    fresh = api("autopilot", "get", ap_id)["triggers"]
+    validate_schedule(fresh, spec)
+    return fresh
+
+
+def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
+    """Find extra online MTW-managed autopilots in this project owned by this admin."""
+    path = Path(home) / "resources.json"
+    ledger = load(path) if path.is_file() else {}
+    recorded_ids = {e["id"] for e in ledger.get("created", []) if e.get("kind") == "autopilot" and e.get("id")}
+    if old.get("retired_ci_autopilot_id"):
+        recorded_ids.add(old["retired_ci_autopilot_id"])
+    keep_ids = {plan["id"] for plan in plans.values() if plan.get("id")}
+    if watchdog_id:
+        keep_ids.add(watchdog_id)
+    listing = api("autopilot", "list")
+    listed = listing["autopilots"]
+    if listing.get("total", len(listed)) != len(listed):
+        raise ValueError("Incomplete Autopilot inventory")
+    markers = tuple(p + " " for p in (
+        *DISPATCH_TRIGGERS.values(), LEGACY_CI_TRIGGER, "MTW_NATIVE_SCAN", "MTW_NATIVE_TEST", "MTW_WATCHDOG",
+        *(f"MTW_NATIVE_{k.upper()}" for k in GENERAL_RULES),
+    ))
+    extras = []
+    for ap in listed:
+        aid = ap.get("id")
+        if not aid or aid in keep_ids or ap.get("project_id") != config["project"]:
+            continue
+        if ap.get("workspace_id") != config["workspace"]:
+            continue
+        if ap.get("created_by_type") != "member" or ap.get("created_by_id") != config["owner"]:
+            continue
+        title = ap.get("title") or ""
+        desc = ap.get("description") or ""
+        if aid in recorded_ids or title.startswith(("mtw:", "mtw-")) or desc.startswith(markers):
+            extras.append(ap)
+    return sorted(extras, key=lambda a: (a.get("title") or "", a["id"]))
+
+
+def plan_rules(home, config, old, api, *, force=False):
     """Resolve exact IDs, rejecting unknown names and repurposed recorded resources."""
     path = Path(home) / "resources.json"
     if path.is_symlink() or path.resolve() != path:
@@ -414,7 +503,9 @@ def plan_rules(home, config, old, api):
         pinned = next(iter(ids), None)
         prefix = spec["prompt"].split(" ", 1)[0] + " "
         if any(a.get("project_id") == config["project"] and a["id"] != pinned
-               and (a.get("title") in names or (a.get("description") or "").startswith(prefix)) for a in listed):
+               and (a.get("title") in names or (a.get("description") or "").startswith(prefix))
+               and not (force and pinned and a.get("created_by_type") == "member" and a.get("created_by_id") == config["owner"])
+               for a in listed):
             raise ValueError("A native dispatcher already owns this project; reuse its recorded identity")
         if lane == "ci" and not pinned:
             continue
@@ -439,31 +530,35 @@ def plan_rules(home, config, old, api):
             raise ValueError("Native Autopilot identity changed")
         if ap.get("created_by_type") != "member" or ap.get("created_by_id") != config["owner"]:
             raise ValueError("Native Autopilot owner changed; only the original administrator may update")
-        same_target = (ap.get("description") == spec["prompt"] and assignee
+        prompts = known_prompts(lane, config)
+        same_target = (ap.get("description") in prompts and assignee
                        and ap.get("assignee_id") == assignee and ap.get("assignee_type", "agent") == "agent")
         desired = ap.get("title") == spec["title"] and same_target
-        if lane in GENERAL_RULES and data["triggers"]:
-            validate_schedule(data["triggers"], spec)
-        if lane in GENERAL_RULES and not desired:
-            raise ValueError("Native Generalbot Autopilot identity changed")
-        if lane == "scan" and (not same_target or ap.get("title") not in names):
-            raise ValueError("Native Scanbot Autopilot identity changed")
-        if lane == "test" and (not same_target or ap.get("title") not in names):
-            raise ValueError("Native Testbot Autopilot identity changed")
-        if lane == "ci" and (not same_target or ap.get("title") not in names):
-            raise ValueError("Native CI repair Autopilot identity changed")
+        if not force:
+            if lane in GENERAL_RULES and data["triggers"]:
+                validate_schedule(data["triggers"], spec)
+            if lane in GENERAL_RULES and (not same_target or ap.get("title") not in names):
+                raise ValueError("Native Generalbot Autopilot identity changed")
+            if lane == "scan" and (not same_target or ap.get("title") not in names):
+                raise ValueError("Native Scanbot Autopilot identity changed")
+            if lane == "test" and (not same_target or ap.get("title") not in names):
+                raise ValueError("Native Testbot Autopilot identity changed")
+            if lane == "ci" and (not same_target or ap.get("title") not in names):
+                raise ValueError("Native CI repair Autopilot identity changed")
         recorded = (record and ap.get("title") == record["name"]
                     and all(ap.get(k) == v for k, v in record["details"].items()))
         # Exact referenced IDs can retain known older display names; they
         # must still match this lane's scope prompt and Dispatcher identity.
-        pinned_identity = (old.get(spec["state_key"]) == pinned or (lane == "ci" and old.get("retired_ci_autopilot_id") == pinned)) and ap.get("title") in names and same_target
+        pinned_identity = (old.get(spec["state_key"]) == pinned or (lane == "ci" and old.get("retired_ci_autopilot_id") == pinned)) and (force or (ap.get("title") in names and same_target))
         if not (desired or recorded or pinned_identity):
             raise ValueError("Native Autopilot identity changed; do not adopt a repurposed rule")
         plan["data"] = data
-    if old.get("retired_ci_autopilot_id"):
+    if old.get("retired_ci_autopilot_id") and not force:
         if plans["ci"]["data"]["autopilot"]["status"] != "paused":
             raise ValueError("Retired CI automation is active; pause it before continuing")
         del plans["ci"]
+    elif old.get("retired_ci_autopilot_id") and force:
+        plans.pop("ci", None)
     return plans
 
 
@@ -503,7 +598,7 @@ def retire_ci_rule(plan, api):
 
 
 def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, quota_blocked=False, resume=False,
-                  transfer=None, test_agent=None, general_agent=None):
+                  transfer=None, test_agent=None, general_agent=None, force=False, extras=()):
     """Migrate in place, preserve each pause, and enable only after all rules validate."""
     if transfer is not None:
         raise ValueError("禁止通过移交记录接管自动化")
@@ -588,16 +683,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         if not triggers:
             if ap.get("status") != "paused":
                 raise ValueError("Autopilot pause was not confirmed before scheduling")
-            add_trigger(api, ap_id, spec)
-            triggers = api("autopilot", "get", ap_id)["triggers"]
-        elif ("filters" not in spec and len(triggers) == 1 and triggers[0]["enabled"]
-              and triggers[0]["timezone"] == "Asia/Shanghai"
-              and triggers[0]["cron_expression"] in (
-                  spec.get("legacy_crons") or ((spec["legacy_cron"],) if "legacy_cron" in spec else ())
-              )):
-            api("autopilot", "trigger-update", ap_id, triggers[0]["id"], "--cron", spec["cron"])
-            triggers = api("autopilot", "get", ap_id)["triggers"]
-        validate_schedule(triggers, spec)
+        triggers = reconcile_triggers(api, ap_id, spec, triggers, force=force)
         update_pauses = set(old.get("paused_for_update_ids", []))
         if old.get("paused_for_update"):
             update_pauses.add(old.get("autopilot_id"))
@@ -655,6 +741,21 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
     state.pop("activation_rollback_pending", None)
     state.pop("paused_for_update_ids", None)
     state.pop("paused_for_update", None)
+    if force and extras:
+        from force_reconcile import prune_ledger
+        deleted = []
+        for extra in extras:
+            eid = extra["id"]
+            print("Delete extra autopilot", extra.get("title", ""), eid)
+            api("autopilot", "delete", eid)
+            deleted.append(eid)
+        remaining = {a["id"] for a in api("autopilot", "list")["autopilots"]}
+        if any(eid in remaining for eid in deleted):
+            raise ValueError("Extra autopilot deletion not confirmed")
+        prune_ledger(home, "autopilot", deleted)
+        if state.get("retired_ci_autopilot_id") in deleted:
+            state.pop("retired_ci_autopilot_id", None)
+        save(Path(home) / "native.json", state)
     reports = {plan["spec"]["title"] for lane, plan in plans.items() if lane in PROJECT_REPORTS}
     running = any(on and expected["title"] not in reports for _, on, expected in prepared)
     return "quota_blocked" if quota_blocked else "awaiting_run" if running else "paused"

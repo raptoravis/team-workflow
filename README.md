@@ -121,7 +121,7 @@ uv @access cleanup @target --whole-workflow --apply --confirm "<整套卸载本�
 ```mermaid
 flowchart TB
     User[团队成员] -->|需求与问题| Issue[mtw:Issuebot]
-    User <-->|项目问答与汇报| General[mtw:Generalbot]
+    User <-->|项目问答与汇报| General[mtw:General]
     Issue --> Pool[Multica 工单池]
     Scan[mtw:Scanbot] -->|功能清单| QA[mtw:QAbot]
     Dispatch[mtw:Dispatchbot] -->|派发测试| QA
@@ -160,7 +160,7 @@ flowchart TB
 | Verifybot | 验收候选版本，按授权交付、跟踪 CI 与合并结果 |
 | Generalbot | 回答项目问题，诊断运行异常，跟踪人工介入、外部提交与发版，审计 QA 覆盖和重复缺陷，分析模型和资源利用率，提供调度建议与日报、周报 |
 
-### 启用 mtw:Generalbot
+### 启用 mtw:General
 
 在管理员套件安装或更新时加 `--generalbot`。未选择的套件保持原样，已安装的套件随 `--reuse` 升级。Generalbot 沿用 Dispatch 的 Runtime 和模型，独立节点串行运行。默认仅本人可调用，关闭飞书推送。聊天和自动化只读查询项目、Git 历史和部署信息，不建单、不改工单、不发起重试、不写仓库。需求全部由 Issuebot 处理，执行调度与合并继续走原工作流。解阻、恢复和资源调整使用独立的本机管理员入口。
 
@@ -186,12 +186,12 @@ python "$scripts/wizard.py" @general
 
 | 自动化 | 触发方式（北京时间） | 输出 |
 | --- | --- | --- |
-| `mtw:Generalbot项目巡检` | 每半小时 | 检查本套节点、Runtime、自动化最近运行和暂停状态，列出需人工介入、阻塞、超过截止日及 48 小时无活动的未结单。无异常不推送，同一组风险 24 小时内去重 |
-| `mtw:Generalbot项目日报` | 每天 10:00 | 按功能点总结线上项目昨天给用户带来的变化，可展开缺陷、优化、功能等分类明细 |
-| `mtw:Generalbot项目周报` | 每周一 10:10 | 按相同方式总结上周一至周日的产品进展、质量和未完事项 |
-| `mtw:Generalbot质量审计` | 每天 09:15 | 按模块和路径核查 QA 证据、自动化测试清单、历史相似缺陷和共同修改的文件 |
-| `mtw:Generalbot提交监听` | GitHub `push` | 排除已知工作流提交，列出关联工单、可能解除的依赖和并行修改风险 |
-| `mtw:Generalbot发版追踪` | GitHub `workflow_run.completed` | 分别核对 PR、检查结果、合并版本、部署流程、实际版本与复验回执 |
+| `mtw:General项目巡检` | 每半小时 | 检查本套节点、Runtime、自动化最近运行和暂停状态，列出需人工介入、阻塞、超过截止日及 48 小时无活动的未结单。无异常不推送，同一组风险 24 小时内去重 |
+| `mtw:General项目日报` | 每天 10:00 | 按功能点总结线上项目昨天给用户带来的变化，可展开缺陷、优化、功能等分类明细 |
+| `mtw:General项目周报` | 每周一 10:10 | 按相同方式总结上周一至周日的产品进展、质量和未完事项 |
+| `mtw:General质量审计` | 每天 09:15 | 按模块和路径核查 QA 证据、自动化测试清单、历史相似缺陷和共同修改的文件 |
+| `mtw:General提交监听` | GitHub `push` | 排除已知工作流提交，列出关联工单、可能解除的依赖和并行修改风险 |
+| `mtw:General发版追踪` | GitHub `workflow_run.completed` | 分别核对 PR、检查结果、合并版本、部署流程、实际版本与复验回执 |
 
 **独立排期**　工作窗口收尾、立即暂停和流水线保护会保留日报、周报各自的开关。暂停流水线后，两份报告仍按北京时间运行。单独手动暂停的报告保持暂停。报告仍需 Generalbot 的 Runtime 在线、模型可用、飞书专用应用已配置并开启推送。
 

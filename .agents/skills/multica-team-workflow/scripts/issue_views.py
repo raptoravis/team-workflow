@@ -51,7 +51,7 @@ def validate_view(view, entry, config):
         raise ValueError("Managed issue view changed identity or filters; preserve it for review")
 
 
-def ensure_issue_views(home, config, apply=False):
+def ensure_issue_views(home, config, apply=False, *, force=False):
     home = Path(home).resolve()
     path = home / "resources.json"
     saved = load(path) if path.exists() else {}
@@ -91,15 +91,53 @@ def ensure_issue_views(home, config, apply=False):
         if row["name"] in labels:
             duplicate_labels.add(row["name"])
         labels[row["name"]] = row["id"]
+    keep_ids = set()
     for name, names in VIEW_LABELS.items():
         tracked = [e for e in entries if e["kind"] == "issue_view" and e["name"] in (name, name.removeprefix("mtw:"))]
         if len(tracked) > 1:
             raise ValueError("Ambiguous managed issue view")
         if tracked:
+            keep_ids.add(tracked[0]["id"])
             if tracked[0]["name"] != name:
                 rename_view(home, config, tracked[0], name, apply, existing)
                 continue
             view = cli("view", "get", tracked[0]["id"])
+            if force:
+                if (view.get("id") != tracked[0]["id"] or view.get("workspace_id") != config["workspace"]
+                        or view.get("owner_id") != config["owner"] or view.get("scope_type") != "project"
+                        or view.get("scope_id") != config["project"]):
+                    raise ValueError("Managed issue view changed ownership or project; preserve it for review")
+                if any(n not in labels for n in names):
+                    raise ValueError("Create workflow labels before installing issue views")
+                query = {"labelFilters": [labels[n] for n in names]}
+                if name == "mtw:业务看板":
+                    query["negatedFilters"] = ["label"]
+                target_entry = dict(tracked[0], name=name, details=dict(query=query))
+                drifted = (
+                    view.get("name") != name
+                    or view.get("visibility") != "workspace"
+                    or view.get("query") != query
+                    or (view.get("display") or {}).get("viewMode", "board") != "board"
+                )
+                if not drifted:
+                    print("Unchanged view", name)
+                    continue
+                print("Update view", name, tracked[0]["id"])
+                if not apply:
+                    continue
+                update_args = ["--clear-filters", "--name", name, "--visibility", "workspace", "--view-mode", "board"]
+                for n in names:
+                    update_args += ["--label", labels[n]]
+                if name == "mtw:业务看板":
+                    update_args += ["--negate", "label"]
+                cli("view", "update", tracked[0]["id"], *update_args)
+                validate_view(cli("view", "get", tracked[0]["id"]), target_entry, config)
+                data = load(path)
+                for row in data["created"]:
+                    if row["kind"] == "issue_view" and row["id"] == tracked[0]["id"]:
+                        row.update(name=name, details=dict(query=query))
+                save(path, data)
+                continue
             validate_view(view, tracked[0], config)
             print("Unchanged view", name)
             continue
@@ -126,3 +164,25 @@ def ensure_issue_views(home, config, apply=False):
         validate_view(view, entry, config)
         ledger.record("issue_view", view["id"], name, query=query)
         validate_view(cli("view", "get", view["id"]), entry, config)
+        keep_ids.add(view["id"])
+    if force:
+        recorded_view_ids = {e["id"] for e in entries if e.get("kind") == "issue_view"}
+        deleted = []
+        for v in existing:
+            vid = v.get("id")
+            if not vid or vid in keep_ids:
+                continue
+            if (v.get("scope_type") != "project" or v.get("scope_id") != config["project"]
+                    or v.get("owner_id") != config["owner"]):
+                continue
+            if (v.get("name") or "").startswith("mtw:") or vid in recorded_view_ids:
+                print("Delete extra view", v.get("name", ""), vid)
+                if apply:
+                    cli("view", "delete", vid)
+                    deleted.append(vid)
+        if apply and deleted:
+            remaining = {v["id"] for v in cli("view", "list")}
+            if any(vid in remaining for vid in deleted):
+                raise ValueError("Extra view deletion not confirmed")
+            from force_reconcile import prune_ledger
+            prune_ledger(home, "issue_view", deleted)

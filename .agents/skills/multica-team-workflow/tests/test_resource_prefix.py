@@ -85,12 +85,18 @@ class Prefix(unittest.TestCase):
             ("test", "Testbot测试"),
             ("test", "Testbot测试自动化"),
             ("ci", "CI失败修复自动化"),
+            ("general_patrol", "Generalbot项目巡检"),
+            ("general_daily", "Generalbot项目日报"),
+            ("general_weekly", "Generalbot项目周报"),
+            ("general_quality", "Generalbot质量审计"),
+            ("general_commits", "Generalbot提交监听"),
+            ("general_release", "Generalbot发版追踪"),
         ):
             with self.subTest(lane=lane):
                 names = known_titles(lane, "p")
                 self.assertIn("mtw:" + old, names)
                 self.assertIn("mtw-" + old, names)
-                self.assertEqual(old in names, lane == "scan")
+                self.assertEqual(old in names, lane == "scan" or lane.startswith("general_"))
 
     def test_workflow_rename_keeps_id_and_can_resume_lost_response(self):
         with tempfile.TemporaryDirectory() as d:

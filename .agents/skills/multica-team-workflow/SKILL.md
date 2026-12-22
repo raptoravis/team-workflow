@@ -7,7 +7,7 @@ description: 安装、更新、清理 Multica 团队工作流，清理已结工�
 
 安装或更新使用 python "<技能目录>/scripts/wizard.py" --non-interactive --repo-dir "<目标仓库>" --state-dir "<项目>/.multica/cache/<仓库代号>"。默认先预览，获准后用相同参数加 --apply。已安装的管理员套件仅更新脚本或指令时，优先追加 --reuse --refresh-nodes 受影响角色（如 qa,test,dispatch），共享脚本须覆盖所有调用方。涉及授权、配置变更或不确定影响范围时走完整更新。普通更新用 Run 和心跳核实上线。
 
-用户要求 force、强制刷新或不等交接时，加 --reuse --force。管理员套件按现有配置刷新用 --refresh-nodes all，指定角色时只传这些角色。成员套件或完整更新省略 --refresh-nodes。已获准上线时直接加 --apply，利用内置预检立即写入。按本套清单和模板覆盖受管设置，清除多余参数和调用授权，以线上回读核实结果。不等待空闲、Run、handoff 或下一轮心跳，不取消在途任务。
+用户要求 force、强制刷新或不等交接时，加 --reuse --force。默认省略 --refresh-nodes，走完整强制刷新，一并同步所有受管节点、工作流、标签、视图、自动化规则及触发器、Watchdog 绑定与飞书通知配置，并清理线上多余的受管资源，使线上与本套配置完全一致；仅当用户明确限定部分角色时，才加 --refresh-nodes 指定角色。已获准上线时直接加 --apply，利用内置预检立即写入。按本套清单和模板覆盖受管设置，清除多余参数和调用授权，以线上回读核实结果。不等待空闲、Run、handoff 或下一轮心跳，不取消在途任务。
 
 用户要求“把剩余工作做完”时，用原管理员缓存运行 python "<技能目录>/scripts/work_window.py" --state-dir "<管理员缓存>" --drain。限时工作时把 --drain 换成 --run-for 2h、--run-for 4h 等，指定截止时间用 --pause-at 18:00。若上个窗口已暂停，加 --resume。先预览并检查 upgrade_required，获准后加 --apply。
 
