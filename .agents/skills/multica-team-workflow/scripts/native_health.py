@@ -570,7 +570,9 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         raise ValueError("--unhold cannot be combined with --hold or --protect")
     if resume and not unhold:
         raise ValueError("--resume requires --unhold")
-    current_now = now or datetime.now(timezone.utc)
+    def observe_now():
+        return now or datetime.now(timezone.utc)
+
     home = Path(home).expanduser().resolve()
     if apply and (home / "admin-switch.json").exists():
         raise ValueError("管理员切换中，不能修改自动化")
@@ -608,6 +610,7 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
     if "test" in plans and not test_node and not plans["test"]["id"]:
         del plans["test"]  # Testbot is optional per installation.
     histories = read_histories(plans, cli)
+    current_now = observe_now()
     summary = health_summary(state, plans, histories, metadata, now=current_now)
     reasons = [b for b in summary["blockers"] if b.startswith("provider_quota:") or b == "dispatch_backlog"]
     should_pause = hold or bool(protect and reasons)
@@ -645,7 +648,8 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
                 raise ValueError("Hold changed before recovery")
             api = recovery_api(binding, run, cli, plans, metadata["mtw_native_protection"], wanted) if scheduled else None
             state, metadata, resumed = release_hold(home, state, plans, unchanged, True, extra_resume_ids=wanted,
-                                                    now=current_now, api=api)
+                                                    now=now, api=api)
+            current_now = observe_now()
             summary = health_summary(state, plans, histories, metadata, now=current_now)
             summary["resumed_here"] = resumed
     if recover_work_window and metadata.get("mtw_native_operator_hold") == WORK_WINDOW_HOLD_VALUE:
@@ -677,10 +681,11 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
                 True,
                 extra_resume_ids=wanted,
                 only_ids=wanted,
-                now=current_now,
+                now=now,
                 api=api,
                 replace_window_encoded=next_encoded,
             )
+            current_now = observe_now()
             summary = health_summary(state, plans, histories, metadata, now=current_now)
             summary["work_window_resumed"] = resumed
     if unhold and apply:
@@ -694,8 +699,9 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
             else ()
         )
         state, metadata, resumed = release_hold(
-            home, state, plans, identity, resume, extra_resume_ids=extra_backlog_ids, now=current_now
+            home, state, plans, identity, resume, extra_resume_ids=extra_backlog_ids, now=now
         )
+        current_now = observe_now()
         summary = health_summary(state, plans, histories, metadata, now=current_now)
         summary["resumed_here"] = resumed
     if scan:

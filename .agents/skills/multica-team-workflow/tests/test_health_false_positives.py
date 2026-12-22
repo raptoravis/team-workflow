@@ -136,6 +136,163 @@ class HealthFalsePositives(unittest.TestCase):
             self.assertTrue(notifier.notify.called)
             self.assertEqual(notifier.notify.call_args.kwargs["reason"], "qa_precheck_timeout")
 
+    def test_inspect_samples_now_after_slow_snapshot_and_history_reads(self):
+        from datetime import datetime, timezone
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        clock = [datetime(2026, 12, 22, 9, 14, 4, tzinfo=timezone.utc)]
+
+        class AdvancingDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock[0] if tz is None else clock[0].astimezone(tz)
+
+        state = {
+            "owner": "u1",
+            "control_issue": "ctrl-1",
+            "project": "proj-1",
+            "workspace": "ws-1",
+            "repository": "github.com/org/repo",
+            "branch": "dev",
+            "agents": [
+                {"agent_id": "a-dispatch", "agent_name": "mtw:Dispatch", "role": "Dispatchbot"},
+                {"agent_id": "a-test", "agent_name": "mtw:Test", "role": "Testbot", "engine": "antigravity"},
+            ],
+            "test_git_authorization": {"publish": "allow"},
+        }
+        plans = {
+            "dev": {"id": "ap-dev", "spec": {}, "data": {"autopilot": {"id": "ap-dev", "status": "active"}, "triggers": []}},
+            "test": {"id": "ap-test", "spec": {}, "data": {"autopilot": {"id": "ap-test", "status": "active"}, "triggers": []}},
+            "scan": {"id": None, "spec": {}, "data": None},
+        }
+
+        def fake_control_snapshot(*args, **kwargs):
+            # Heartbeat lands after inspect() starts, before CONTROL is read.
+            clock[0] = datetime(2026, 12, 22, 9, 14, 15, tzinfo=timezone.utc)
+            meta = {
+                "mtw_native_heartbeat": "2026-12-22T09:14:12Z",
+                health.WORK_WINDOW_KEY: dict(state="armed", mode="drain", issue_ids=["i1"]),
+            }
+            return meta, {"instructions": "MTW_NATIVE_DISPATCH_GUARDS 1"}
+
+        def fake_read_histories(*args, **kwargs):
+            # Testbot run finishes after inspect() starts, before history pagination completes.
+            clock[0] = datetime(2026, 12, 22, 9, 14, 30, tzinfo=timezone.utc)
+            return {
+                "dev": [
+                    {"id": "d1", "status": "completed", "created_at": "2026-12-22T09:08:48Z", "completed_at": "2026-12-22T09:09:44Z"},
+                    {"id": "d2", "status": "completed", "created_at": "2026-12-22T09:13:33Z", "completed_at": "2026-12-22T09:14:23Z"},
+                ],
+                "test": [
+                    {"id": "t1", "status": "completed", "created_at": "2026-12-22T09:13:18Z", "completed_at": "2026-12-22T09:14:05Z"},
+                ],
+            }
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(health, "datetime", AdvancingDateTime),
+            patch.object(health, "native_state", return_value=state),
+            patch.object(health, "check_scope"),
+            patch.object(health, "cli", return_value={"id": "u1"}),
+            patch.object(health, "native_agents", return_value=state["agents"]),
+            patch.object(health, "control_snapshot", side_effect=fake_control_snapshot),
+            patch.object(health, "plan_rules", side_effect=lambda *a, **kw: copy.deepcopy(plans)),
+            patch.object(health, "read_histories", side_effect=fake_read_histories),
+        ):
+            summary = health.inspect(tmp)
+        self.assertEqual(summary["blockers"], [])
+        self.assertEqual(summary["status"], "active")
+        self.assertEqual(summary["observed_at"], "2026-12-22T09:14:30+00:00")
+        self.assertEqual(summary["lanes"]["dev"]["heartbeat_age_seconds"], 18.0)
+
+        # A timestamp strictly in the future even after read_histories completes is still rejected.
+        def future_snapshot(*args, **kwargs):
+            clock[0] = datetime(2026, 12, 22, 9, 14, 15, tzinfo=timezone.utc)
+            meta = {
+                "mtw_native_heartbeat": "2026-12-22T09:15:00Z",
+                health.WORK_WINDOW_KEY: dict(state="armed", mode="drain", issue_ids=["i1"]),
+            }
+            return meta, {"instructions": "MTW_NATIVE_DISPATCH_GUARDS 1"}
+
+        clock[0] = datetime(2026, 12, 22, 9, 14, 4, tzinfo=timezone.utc)
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(health, "datetime", AdvancingDateTime),
+            patch.object(health, "native_state", return_value=state),
+            patch.object(health, "check_scope"),
+            patch.object(health, "cli", return_value={"id": "u1"}),
+            patch.object(health, "native_agents", return_value=state["agents"]),
+            patch.object(health, "control_snapshot", side_effect=future_snapshot),
+            patch.object(health, "plan_rules", side_effect=lambda *a, **kw: copy.deepcopy(plans)),
+            patch.object(health, "read_histories", side_effect=fake_read_histories),
+        ):
+            bad = health.inspect(tmp)
+        self.assertIn("missing_or_stale_heartbeat:dev", bad["blockers"])
+
+    def test_work_window_status_samples_now_after_history_reads(self):
+        from datetime import datetime, timezone
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import work_window
+
+        clock = [datetime(2026, 12, 22, 9, 14, 4, tzinfo=timezone.utc)]
+
+        class AdvancingDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock[0] if tz is None else clock[0].astimezone(tz)
+
+        state = {
+            "owner": "u1",
+            "control_issue": "ctrl-1",
+            "project": "proj-1",
+            "workspace": "ws-1",
+            "repository": "github.com/org/repo",
+            "branch": "dev",
+            "agents": [
+                {"agent_id": "a-dispatch", "agent_name": "mtw:Dispatch", "role": "Dispatchbot"},
+                {"agent_id": "a-test", "agent_name": "mtw:Test", "role": "Testbot", "engine": "antigravity"},
+            ],
+            "test_git_authorization": {"publish": "allow"},
+        }
+        plans = {
+            "dev": {"id": "ap-dev", "spec": {}, "data": {"autopilot": {"id": "ap-dev", "status": "active"}, "triggers": []}},
+            "test": {"id": "ap-test", "spec": {}, "data": {"autopilot": {"id": "ap-test", "status": "active"}, "triggers": []}},
+            "scan": {"id": None, "spec": {}, "data": None},
+        }
+
+        def fake_control_snapshot(*args, **kwargs):
+            clock[0] = datetime(2026, 12, 22, 9, 14, 15, tzinfo=timezone.utc)
+            meta = {
+                "mtw_native_heartbeat": "2026-12-22T09:14:12Z",
+                health.WORK_WINDOW_KEY: dict(state="armed", mode="drain", issue_ids=["i1"]),
+            }
+            return meta, {"instructions": "MTW_NATIVE_DISPATCH_GUARDS 1\nMTW_NATIVE_WORK_WINDOW 2"}
+
+        def fake_read_histories(*args, **kwargs):
+            clock[0] = datetime(2026, 12, 22, 9, 14, 30, tzinfo=timezone.utc)
+            return {
+                "dev": [{"id": "d1", "status": "completed", "created_at": "2026-12-22T09:08:48Z", "completed_at": "2026-12-22T09:09:44Z"}],
+                "test": [{"id": "t1", "status": "completed", "created_at": "2026-12-22T09:13:18Z", "completed_at": "2026-12-22T09:14:05Z"}],
+            }
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(work_window, "datetime", AdvancingDateTime),
+            patch.object(health, "datetime", AdvancingDateTime),
+            patch.object(work_window, "native_state", return_value=state),
+            patch.object(work_window, "check_scope"),
+            patch.object(work_window, "cli", return_value={"id": "u1"}),
+            patch.object(work_window, "native_agents", return_value=state["agents"]),
+            patch.object(work_window, "control_snapshot", side_effect=fake_control_snapshot),
+            patch.object(work_window, "plan_rules", side_effect=lambda *a, **kw: copy.deepcopy(plans)),
+            patch.object(work_window, "read_histories", side_effect=fake_read_histories),
+            patch.object(work_window.queue_drain, "inventory", return_value={}),
+        ):
+            report = work_window.configure(tmp)
+        self.assertEqual(report["status"], "active")
+
 
 if __name__ == "__main__":
     unittest.main()
