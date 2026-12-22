@@ -1,11 +1,15 @@
 """Multica 0.15 JSON interface. Use a dedicated, fixed CLI profile."""
 
+import copy
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from pathlib import Path
 
@@ -14,6 +18,7 @@ if sys.platform == "win32":
 
 workspace_id = ContextVar("workspace_id", default=None)
 profile = ContextVar("profile", default=None)
+_api_session = ContextVar("api_session", default=None)
 
 # A failed handshake must never replay a mutation (even after a lost response).
 _RETRYABLE_READS = {
@@ -28,12 +33,100 @@ _RETRYABLE_READS = {
     ("label", "list"), ("view", "get"), ("view", "list"),
 }
 
+_SESSION_CACHEABLE_READS = {
+    ("workspace", "list"), ("workspace", "get"), ("workspace", "member", "list"),
+    ("user", "profile", "get"),
+    ("project", "list"), ("project", "get"), ("project", "workflow", "get"),
+    ("runtime", "list"), ("runtime", "profile", "list"),
+    ("agent", "list"), ("agent", "get"),
+    ("autopilot", "list"), ("autopilot", "get"),
+    ("label", "list"),
+    ("view", "list"), ("view", "get"),
+    ("workflow", "list"), ("workflow", "get"),
+    ("issue", "get"),
+}
 
-def parallel_reads(jobs):
-    """One independent context per read. Never schedule writes on this executor."""
+
+class ApiSession:
+    """Thread-safe per-run read cache with single-flight deduplication and write invalidation."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = {}
+        self.inflight = {}
+        self.versions = defaultdict(int)
+        self.project_issues = {}
+        self.git_fetched = set()
+        self.common_dir = {}
+        self.worktrees = {}
+        self.catalog_summaries = {}
+
+    def invalidate_for(self, args):
+        res = args[0] if args else ""
+        with self.lock:
+            self.versions[res] += 1
+            if res == "agent":
+                target = args[2] if len(args) >= 3 else None
+                for k in [k for k in self.cache if k[2][:2] == ("agent", "list") or (
+                    k[2][:2] == ("agent", "get") and (target is None or k[2][2:3] == (target,))
+                )]:
+                    self.cache.pop(k, None)
+            elif res == "autopilot":
+                target = args[2] if len(args) >= 3 else None
+                for k in [k for k in self.cache if k[2][:2] == ("autopilot", "list") or (
+                    k[2][:2] == ("autopilot", "get") and (target is None or k[2][2:3] == (target,))
+                )]:
+                    self.cache.pop(k, None)
+            elif res == "issue":
+                self.project_issues.clear()
+                target = args[2] if len(args) >= 3 else None
+                for k in [k for k in self.cache if k[2][:2] == ("issue", "get") and (
+                    target is None or k[2][2:3] == (target,)
+                )]:
+                    self.cache.pop(k, None)
+            elif res == "label":
+                self.versions["view"] += 1
+                for k in [k for k in self.cache if k[2][:1] in (("label",), ("view",))]:
+                    self.cache.pop(k, None)
+            elif res == "view":
+                for k in [k for k in self.cache if k[2][:1] == ("view",)]:
+                    self.cache.pop(k, None)
+            elif res in ("workflow", "project"):
+                self.versions["workflow"] += 1
+                self.versions["project"] += 1
+                for k in [k for k in self.cache if k[2][:1] in (("workflow",), ("project",))]:
+                    self.cache.pop(k, None)
+            elif res in ("runtime", "workspace"):
+                for k in [k for k in self.cache if k[2][:1] == (res,)]:
+                    self.cache.pop(k, None)
+            else:
+                self.cache.clear()
+                self.project_issues.clear()
+
+
+def current_session():
+    return _api_session.get()
+
+
+@contextmanager
+def api_session():
+    existing = _api_session.get()
+    if existing is not None:
+        yield existing
+        return
+    session = ApiSession()
+    token = _api_session.set(session)
+    try:
+        yield session
+    finally:
+        _api_session.reset(token)
+
+
+def parallel_calls(jobs, *, max_workers=8):
+    """Run independent tasks concurrently with isolated ContextVar copies."""
     if len(jobs) < 2:
         return {key: copy_context().run(job) for key, job in jobs.items()}
-    pool = ThreadPoolExecutor(max_workers=min(len(jobs), 4))
+    pool = ThreadPoolExecutor(max_workers=min(len(jobs), max_workers))
     try:
         pending = {key: pool.submit(copy_context().run, job) for key, job in jobs.items()}
         return {key: future.result() for key, future in pending.items()}
@@ -42,6 +135,11 @@ def parallel_reads(jobs):
         raise
     else:
         pool.shutdown(wait=True)
+
+
+def parallel_reads(jobs, *, max_workers=8):
+    """One independent context per read. Never schedule writes on this executor."""
+    return parallel_calls(jobs, max_workers=max_workers)
 
 
 def load(path):
@@ -93,19 +191,96 @@ def cli(*args, stdin=None, json_output=True):
     check_command_length(command)
     kwargs = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     retryable = stdin is None and (args[:2] in _RETRYABLE_READS or args[:3] in _RETRYABLE_READS)
+    session = _api_session.get()
+    cacheable = bool(
+        session is not None
+        and stdin is None
+        and json_output
+        and (args[:2] in _SESSION_CACHEABLE_READS or args[:3] in _SESSION_CACHEABLE_READS)
+    )
 
     def invoke():
-        return subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
+        if result.returncode and retryable and is_transient_transport_error(result.stderr):
+            time.sleep(0.15)
+            result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
+        if result.returncode:
+            raise RuntimeError(f"{args[:2]}: {result.stderr.strip()}")
+        if not json_output:
+            return result.stdout.strip()
+        return json.loads(result.stdout) if result.stdout.strip() else None
 
-    result = invoke()
-    if result.returncode and retryable and is_transient_transport_error(result.stderr):
-        time.sleep(0.15)
-        result = invoke()
-    if result.returncode:
-        raise RuntimeError(f"{args[:2]}: {result.stderr.strip()}")
-    if not json_output:
-        return result.stdout.strip()
-    return json.loads(result.stdout) if result.stdout.strip() else None
+    if session is None:
+        return invoke()
+
+    if not cacheable:
+        if not retryable:
+            session.invalidate_for(args)
+            try:
+                return invoke()
+            finally:
+                session.invalidate_for(args)
+        return invoke()
+
+    key = (profile.get(), workspace_id.get(), args)
+    res = args[0] if args else ""
+    while True:
+        leader = False
+        with session.lock:
+            if key in session.cache:
+                return copy.deepcopy(session.cache[key])
+            entry = session.inflight.get(key)
+            if entry is None:
+                event = threading.Event()
+                entry = {"event": event, "value": None, "error": None, "ver": session.versions[res]}
+                session.inflight[key] = entry
+                leader = True
+        if not leader:
+            entry["event"].wait()
+            if entry["error"] is not None:
+                raise entry["error"]
+            # If a concurrent mutation invalidated during flight, retry fresh.
+            with session.lock:
+                if key in session.cache:
+                    return copy.deepcopy(session.cache[key])
+            continue
+        try:
+            data = invoke()
+            with session.lock:
+                if session.versions[res] == entry["ver"]:
+                    session.cache[key] = copy.deepcopy(data)
+                    if isinstance(data, list):
+                        if args == ("agent", "list"):
+                            for item in data:
+                                if (isinstance(item, dict) and item.get("id")
+                                        and "custom_args" in item and "invocation_targets" in item):
+                                    session.cache[(key[0], key[1], ("agent", "get", item["id"]))] = copy.deepcopy(item)
+                        elif args == ("view", "list"):
+                            for item in data:
+                                if (isinstance(item, dict) and item.get("id")
+                                        and "query" in item and "scope_id" in item):
+                                    session.cache[(key[0], key[1], ("view", "get", item["id"]))] = copy.deepcopy(item)
+                        elif args == ("workflow", "list"):
+                            for item in data:
+                                if isinstance(item, dict) and item.get("id") and "steps" in item:
+                                    session.cache[(key[0], key[1], ("workflow", "get", item["id"]))] = copy.deepcopy(item)
+            entry["value"] = data
+            return data
+        except BaseException as exc:
+            entry["error"] = exc
+            raise
+        finally:
+            with session.lock:
+                if session.inflight.get(key) is entry:
+                    session.inflight.pop(key, None)
+            entry["event"].set()
+
+
+_REAL_CLI = cli
+
+
+def is_real_cli(fn):
+    return fn is _REAL_CLI
 
 
 def check_scope(config):

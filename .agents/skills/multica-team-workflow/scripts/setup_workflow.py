@@ -165,21 +165,52 @@ def engines(raw):
     return list(dict.fromkeys(valid(e.strip().lower()) for e in raw.split(",")))
 
 
+def fetch_branch(repo, branch):
+    from multica_api import current_session
+    session = current_session()
+    key = (str(Path(repo).resolve()), branch)
+    if session is not None:
+        with session.lock:
+            if key in session.git_fetched:
+                return
+    git(repo, "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    if session is not None:
+        with session.lock:
+            session.git_fetched.add(key)
+
+
 def worktree(repo, path, base):
+    from multica_api import current_session
     if path.is_symlink() or path.resolve() != path:
         raise ValueError(f"Unexpected redirected path {path}")
+    session = current_session()
+    repo_key = str(Path(repo))
     if not path.exists():
         if path.parent.is_symlink() or path.parent.resolve() != path.parent:
             raise ValueError(f"Unexpected redirected parent path {path.parent}")
         path.parent.mkdir(parents=True, exist_ok=True)
+        if session is not None:
+            with session.lock:
+                session.worktrees.pop(repo_key, None)
         git(repo, "worktree", "add", "--detach", str(path), base)
-    registered = {
-        Path(line[9:]).resolve()
-        for line in git(
-            repo, "-c", "core.quotePath=false", "worktree", "list", "--porcelain"
-        ).splitlines()
-        if line.startswith("worktree ")
-    }
+        if session is not None:
+            with session.lock:
+                session.worktrees.pop(repo_key, None)
+    registered = None
+    if session is not None:
+        with session.lock:
+            registered = session.worktrees.get(repo_key)
+    if registered is None:
+        registered = {
+            Path(line[9:]).resolve()
+            for line in git(
+                repo, "-c", "core.quotePath=false", "worktree", "list", "--porcelain"
+            ).splitlines()
+            if line.startswith("worktree ")
+        }
+        if session is not None:
+            with session.lock:
+                session.worktrees[repo_key] = registered
     if (
         not (path / ".git").is_file()
         or Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path
@@ -190,7 +221,19 @@ def worktree(repo, path, base):
 
 
 def common(repo):
-    return Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    from multica_api import current_session
+    session = current_session()
+    key = str(Path(repo))
+    if session is not None:
+        with session.lock:
+            cached = session.common_dir.get(key)
+        if cached is not None:
+            return cached
+    resolved = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    if session is not None:
+        with session.lock:
+            session.common_dir[key] = resolved
+    return resolved
 
 
 def initialize_home(home):
@@ -273,7 +316,7 @@ def install(args, *, preview=False, write_manifest=True):
         if isinstance(trusted_checks, tuple) and trusted_checks[0] is not None:
             raise ValueError("Native Verify requires direct host checks; configure executor=host")
     if not preview:
-        git(repo, "fetch", "origin", f"+refs/heads/{args.branch}:{base}")
+        fetch_branch(repo, args.branch)
     key = hashlib.sha256(f"{common(repo)}|{args.workspace}|{args.project}".encode()).hexdigest()[
         :12
     ]

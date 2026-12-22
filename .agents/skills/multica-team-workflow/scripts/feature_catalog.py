@@ -1,10 +1,13 @@
 """Read-only checks on Scanbot's committed catalog for native health reports."""
 
 import argparse
+import copy
 import json
 import re
 import subprocess
+from pathlib import Path
 
+from multica_api import current_session
 from native_contract import CATALOG_FORMAT, scope_digest
 from qa_paths import validate_paths
 from setup_workflow import git, repository_id
@@ -153,6 +156,27 @@ def remote_tip(config, *, github_fallback=False):
 
 
 def catalog_summary(config, *, allow_local_ref=False, github_fallback=False):
+    session = current_session() if allow_local_ref and not github_fallback else None
+    cache_key = None
+    if session is not None:
+        cache_key = (
+            str(Path(config["repo_dir"]).resolve()),
+            config["repository"],
+            config["branch"],
+            scope_digest(config),
+        )
+        with session.lock:
+            cached = session.catalog_summaries.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+    summary = _compute_catalog_summary(config, allow_local_ref=allow_local_ref, github_fallback=github_fallback)
+    if session is not None and cache_key is not None:
+        with session.lock:
+            session.catalog_summaries[cache_key] = copy.deepcopy(summary)
+    return summary
+
+
+def _compute_catalog_summary(config, *, allow_local_ref=False, github_fallback=False):
     repo = config["repo_dir"]
     if repository_id(repo) != config["repository"]:
         raise ValueError("Scanbot repository identity changed")

@@ -4,8 +4,10 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
+import threading
 
-from multica_api import load, parallel_reads
+import multica_api
+from multica_api import current_session, load, parallel_calls, parallel_reads
 from native_contract import LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, scope_digest
 from resources import SCOPE, save
 from setup_workflow import matches_scope
@@ -437,24 +439,29 @@ def reconcile_triggers(api, ap_id, spec, triggers, *, force=False):
     kind = "webhook" if "filters" in spec else "schedule"
     matching = [t for t in (triggers or []) if isinstance(t, dict) and t.get("kind", "schedule") == kind]
     keep = matching[0] if matching else None
+    mutated = False
     for t in triggers or []:
         if not keep or t.get("id") != keep.get("id"):
             api("autopilot", "trigger-delete", ap_id, t["id"])
+            mutated = True
     if not keep:
         add_trigger(api, ap_id, spec)
+        mutated = True
     elif kind == "webhook":
         if keep.get("event_filters") != spec["filters"] or keep.get("enabled") is not True:
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "filters.json"
                 path.write_text(json.dumps(spec["filters"]), encoding="utf8")
                 api("autopilot", "trigger-update", ap_id, keep["id"], "--event-filters-file", str(path), "--enabled")
+            mutated = True
     else:
         if (keep.get("cron_expression") != spec["cron"]
                 or keep.get("timezone") != "Asia/Shanghai"
                 or keep.get("enabled") is not True):
             api("autopilot", "trigger-update", ap_id, keep["id"],
                 "--cron", spec["cron"], "--timezone", "Asia/Shanghai", "--enabled")
-    fresh = api("autopilot", "get", ap_id)["triggers"]
+            mutated = True
+    fresh = api("autopilot", "get", ap_id)["triggers"] if mutated else list(triggers or [])
     validate_schedule(fresh, spec)
     return fresh
 
@@ -662,17 +669,26 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         state.pop("ci_autopilot_id", None)
         plans = {lane: plan for lane, plan in plans.items() if lane != "ci"}
         save(Path(home) / "native.json", state)
-    prepared = []
+    state_lock = threading.Lock()
+    refreshed_existing = parallel_reads({
+        lane: lambda rid=plan["id"]: api("autopilot", "get", rid)
+        for lane, plan in plans.items() if plan["data"]
+    })
+    for lane, fresh in refreshed_existing.items():
+        data = plans[lane]["data"]
+        if any(fresh["autopilot"].get(k) != data["autopilot"].get(k)
+               for k in ("id", "project_id", "title", "description", "assignee_id", "execution_mode",
+                         "created_by_type", "created_by_id")):
+            raise ValueError("Native Autopilot identity changed after preview")
+
+    prepared = {}
     specs = {}
-    for lane, plan in plans.items():
-        spec, data = plan["spec"], plan["data"]
-        if data:
-            fresh = api("autopilot", "get", plan["id"])
-            if any(fresh["autopilot"].get(k) != data["autopilot"].get(k)
-                   for k in ("id", "project_id", "title", "description", "assignee_id", "execution_mode",
-                             "created_by_type", "created_by_id")):
-                raise ValueError("Native Autopilot identity changed after preview")
-            data = fresh
+    update_pauses = set(old.get("paused_for_update_ids", []))
+    if old.get("paused_for_update"):
+        update_pauses.add(old.get("autopilot_id"))
+
+    def _prepare_one(lane, plan, data):
+        spec = plan["spec"]
         initial = data["autopilot"]["status"] if data else None
         assignee = (general_agent if lane in GENERAL_RULES else scanner if lane == "scan"
                     else test_agent if lane == "test" else dispatcher)
@@ -680,11 +696,13 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             raise ValueError("Missing Autopilot agent for " + lane)
         desired = dict(assignee_id=assignee, description=spec["prompt"], execution_mode="run_only")
         if data is None:
-            ledger.begin("autopilot", spec["title"], **desired)
+            with state_lock:
+                ledger.begin("autopilot", spec["title"], **desired)
             result = api("autopilot", "create", "--title", spec["title"], "--description", spec["prompt"],
                          "--project", state["project"], "--mode", "run_only", "--agent", assignee)
             ap_id = result.get("autopilot", result)["id"]
-            ledger.record("autopilot", ap_id, spec["title"], **desired)
+            with state_lock:
+                ledger.record("autopilot", ap_id, spec["title"], **desired)
             data = api("autopilot", "get", ap_id)
         else:
             ap_id = plan["id"]
@@ -692,12 +710,11 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         target_changed = any(ap.get(k) != v for k, v in desired.items())
         changed = ap.get("title") != spec["title"] or target_changed
         triggers = data["triggers"]
-        # Persist the ID and pause intent before a request can succeed remotely
-        # while its response is lost. Retry must retain the original active state.
-        state[spec["state_key"]] = ap_id
-        if initial in (None, "active") and (not quota_blocked or lane in PROJECT_REPORTS):
-            state["paused_for_update_ids"] = sorted(set(state.get("paused_for_update_ids", [])) | {ap_id})
-        save(Path(home) / "native.json", state)
+        with state_lock:
+            state[spec["state_key"]] = ap_id
+            if initial in (None, "active") and (not quota_blocked or lane in PROJECT_REPORTS):
+                state["paused_for_update_ids"] = sorted(set(state.get("paused_for_update_ids", [])) | {ap_id})
+            save(Path(home) / "native.json", state)
         if plan["data"] is None or changed or not triggers:
             if ap["status"] == "active":
                 api("autopilot", "update", ap_id, "--status", "paused")
@@ -714,38 +731,51 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
                 or ap.get("title") != spec["title"] or any(ap.get(k) != v for k, v in desired.items())):
             raise ValueError("Native Autopilot update was not confirmed")
         if plan["record"] and (plan["record"]["name"] != spec["title"] or plan["record"]["details"] != desired):
-            revise_record(ledger, plan["record"], spec["title"], desired)
-        save(Path(home) / "native.json", state)
+            with state_lock:
+                revise_record(ledger, plan["record"], spec["title"], desired)
         if not triggers:
             if ap.get("status") != "paused":
                 raise ValueError("Autopilot pause was not confirmed before scheduling")
         triggers = reconcile_triggers(api, ap_id, spec, triggers, force=force)
-        update_pauses = set(old.get("paused_for_update_ids", []))
-        if old.get("paused_for_update"):
-            update_pauses.add(old.get("autopilot_id"))
         enable = initial in (None, "active") or ap_id in update_pauses
         if lane not in PROJECT_REPORTS:
             enable = not quota_blocked and not effective_hold and (enable or (resume and ap_id in resume_ids))
-        specs[ap_id] = spec
         resumed_from_pause = bool(resume and lane not in PROJECT_REPORTS and ap_id in resume_ids and initial == "paused")
-        prepared.append((lane, ap_id, enable, resumed_from_pause, dict(desired, title=spec["title"], project_id=state["project"])))
+        return (lane, ap_id, enable, resumed_from_pause, dict(desired, title=spec["title"], project_id=state["project"]), spec)
+
+    existing_jobs = {}
+    for lane, plan in plans.items():
+        if plan["data"]:
+            fresh = refreshed_existing[lane]
+            existing_jobs[lane] = lambda _l=lane, _p=plan, _f=fresh: _prepare_one(_l, _p, _f)
+        else:
+            res = _prepare_one(lane, plan, None)
+            prepared[lane] = res[:5]
+            specs[res[1]] = res[5]
+    if existing_jobs:
+        for lane, res in parallel_calls(existing_jobs).items():
+            prepared[lane] = res[:5]
+            specs[res[1]] = res[5]
+    save(Path(home) / "native.json", state)
+    prepared_list = [prepared[lane] for lane in plans]
+
     def matches(ap_id, current, expected):
         return current.get("id") == ap_id and all(current.get(k) == v for k, v in expected.items())
     try:
-        # Validate the whole set before activating any entry, then check
-        # again immediately before each status write.
-        confirmed = parallel_reads({
-            ap_id: lambda rid=ap_id: api("autopilot", "get", rid)["autopilot"]
-            for _, ap_id, _, _, _ in prepared
+        # Validate the whole set before activating any entry, then activate in parallel.
+        confirmed_details = parallel_reads({
+            ap_id: lambda rid=ap_id: api("autopilot", "get", rid)
+            for _, ap_id, _, _, _ in prepared_list
         })
-        for _, ap_id, _, _, expected in prepared:
-            current = confirmed[ap_id]
+        for _, ap_id, _, _, expected in prepared_list:
+            current = confirmed_details[ap_id]["autopilot"]
             if not matches(ap_id, current, expected):
                 raise ValueError("Native Autopilot identity changed before activation")
-        for lane, ap_id, enable, resumed_from_pause, expected in prepared:
-            detail = api("autopilot", "get", ap_id)
+
+        def _activate_one(lane, ap_id, enable, resumed_from_pause, expected, *, recheck=False):
+            detail = api("autopilot", "get", ap_id) if recheck else confirmed_details[ap_id]
             current = detail["autopilot"]
-            if not matches(ap_id, current, expected):
+            if recheck and not matches(ap_id, current, expected):
                 raise ValueError("Native Autopilot identity changed before activation")
             status = "active" if enable else "paused"
             if current["status"] != status:
@@ -757,21 +787,37 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             if enable:
                 refresh_overdue_schedule(api, detail, specs[ap_id], datetime.now(timezone.utc))
                 if resumed_rules is not None and resumed_from_pause:
-                    resumed_rules[lane] = ap_id
+                    with state_lock:
+                        resumed_rules[lane] = ap_id
+
+        if multica_api.is_real_cli(api) and current_session() is not None:
+            parallel_calls({
+                lane: (lambda _l=lane, _id=ap_id, _en=enable, _res=resumed_from_pause, _exp=expected:
+                       _activate_one(_l, _id, _en, _res, _exp))
+                for lane, ap_id, enable, resumed_from_pause, expected in prepared_list
+            })
+        else:
+            for lane, ap_id, enable, resumed_from_pause, expected in prepared_list:
+                _activate_one(lane, ap_id, enable, resumed_from_pause, expected, recheck=True)
     except Exception as error:
-        pending = []
-        for _, ap_id, _, _, expected in prepared:
+        def _rollback_one(ap_id, expected):
             try:
                 current = api("autopilot", "get", ap_id)["autopilot"]
                 if current["status"] == "active":
                     if not matches(ap_id, current, expected):
-                        pending.append(ap_id)  # Never modify a repurposed rule.
-                        continue
+                        return ap_id  # Never modify a repurposed rule.
                     api("autopilot", "update", ap_id, "--status", "paused")
                     if api("autopilot", "get", ap_id)["autopilot"]["status"] != "paused":
-                        pending.append(ap_id)
+                        return ap_id
             except Exception:
-                pending.append(ap_id)
+                return ap_id
+            return None
+
+        rb = parallel_calls({
+            ap_id: lambda _id=ap_id, _exp=expected: _rollback_one(_id, _exp)
+            for _, ap_id, _, _, expected in prepared_list
+        })
+        pending = [ap_id for _, ap_id, _, _, _ in prepared_list if rb.get(ap_id)]
         state["activation_rollback_pending"] = pending
         save(Path(home) / "native.json", state)
         if pending:
@@ -783,11 +829,13 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
     if force and extras:
         from force_reconcile import prune_ledger
         deleted = []
+        del_jobs = {}
         for extra in extras:
             eid = extra["id"]
             print("Delete extra autopilot", extra.get("title", ""), eid)
-            api("autopilot", "delete", eid)
             deleted.append(eid)
+            del_jobs[eid] = lambda _id=eid: api("autopilot", "delete", _id)
+        parallel_calls(del_jobs)
         remaining = {a["id"] for a in api("autopilot", "list")["autopilots"]}
         if any(eid in remaining for eid in deleted):
             raise ValueError("Extra autopilot deletion not confirmed")
@@ -796,5 +844,5 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             state.pop("retired_ci_autopilot_id", None)
         save(Path(home) / "native.json", state)
     reports = {plan["spec"]["title"] for lane, plan in plans.items() if lane in PROJECT_REPORTS}
-    running = any(on and expected["title"] not in reports for _, _, on, _, expected in prepared)
+    running = any(on and expected["title"] not in reports for _, _, on, _, expected in prepared_list)
     return "quota_blocked" if quota_blocked else "awaiting_run" if running else "paused"

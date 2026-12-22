@@ -5,9 +5,11 @@ import json
 from pathlib import Path
 from sys import platform
 from tempfile import TemporaryDirectory
+import threading
 
+import multica_api
 from setup_workflow import INACTIVE, matches_scope
-from multica_api import check_command_length, check_scope, cli, cli_command, issues, labels, load, parallel_reads, profile
+from multica_api import check_command_length, check_scope, cli, cli_command, current_session, issues, labels, load, parallel_calls, parallel_reads, profile
 from native_contract import WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
 from task_environment import configure_environment, environment_matches, selected_defaults
 from codex_binding import check_account
@@ -125,6 +127,7 @@ def verify_arguments(id_, name, runtime_id, expected, owner=None, allowed=None, 
         if (saved.get("instructions") != instructions or saved.get("archived_at") or saved.get("status") == "archived"
                 or any((saved.get(k) or "") != (exact_node.get(k) or "") for k in ("model", "thinking_level"))):
             raise ValueError("Agent settings read-back failed: " + name)
+    return saved
 
 
 def unique(rows, key, value):
@@ -264,6 +267,7 @@ def register(
     checkpoint=None,
     force=False,
     previous=None,
+    out_agents=None,
 ):
     cached = {n["agent_id"]: n for n in (previous or {}).get("agents", []) if n.get("agent_id")}
     inventory = parallel_reads({
@@ -384,6 +388,9 @@ def register(
     if apply and pending_release:
         ensure_released(config["project"], pending_release)
     ids = {}
+    ckpt_lock = threading.Lock()
+    existing_jobs = {}
+    in_session = multica_api.is_real_cli(cli) and current_session() is not None
     for (node, name, concurrency, runtime, instructions, desired_permissions,
          general, verify_text, current, environment_ready, desired_args,
          settings, flags, needs_update) in planned:
@@ -399,25 +406,46 @@ def register(
                     "Rename " + current["name"] + " ->" if current["name"] != name else "Update",
                     name,
                 )
-                if apply:
-                    environment_ready = False
-                    current = refresh_agent(current)
-                    if not force and current["status"] != "idle":
-                        raise ValueError(f"{name} became busy before update")
-                    cli("agent", "update", current["id"], *flags)
-                    verify_arguments(current["id"], name, runtime["id"],
-                                     desired_args if force or "--custom-args" in settings else None, owner, desired_permissions,
-                                     instructions=verify_text, concurrency=concurrency, exact_node=node if force else None)
             else:
                 print("Unchanged", name)
             if current.get("id"):
                 ids[name] = current["id"]
-                if apply and checkpoint:
-                    checkpoint(node, ids[name])
-                if not environment_ready:
-                    env_node = node if apply else dict(node, agent_name=current["name"])
-                    env_runtime = runtime["id"] if apply else current["runtime_id"]
-                    configure_environment(config, env_node, ids[name], env_runtime, owner, apply, cli, force=force)
+                keep_env = environment_ready and (not apply or current["runtime_id"] == runtime["id"])
+                if (apply and needs_update) or not keep_env:
+                    def _apply_existing(
+                        _node=node, _name=name, _conc=concurrency, _rt=runtime,
+                        _perm=desired_permissions, _vtext=verify_text, _cur=current,
+                        _env_ok=keep_env, _dargs=desired_args, _settings=settings,
+                        _flags=flags, _needs=needs_update,
+                    ):
+                        if apply and _needs:
+                            if not in_session:
+                                _cur = refresh_agent(_cur)
+                            if not force and _cur["status"] != "idle":
+                                raise ValueError(f"{_name} became busy before update")
+                            cli("agent", "update", _cur["id"], *_flags)
+                            saved = verify_arguments(
+                                _cur["id"], _name, _rt["id"],
+                                _dargs if force or "--custom-args" in _settings else None,
+                                owner, _perm,
+                                instructions=_vtext, concurrency=_conc,
+                                exact_node=_node if force else None,
+                            )
+                            if out_agents is not None:
+                                with ckpt_lock:
+                                    out_agents[_cur["id"]] = saved
+                        if apply and checkpoint:
+                            with ckpt_lock:
+                                checkpoint(_node, _cur["id"])
+                        if not _env_ok:
+                            env_node = _node if apply else dict(_node, agent_name=_cur["name"])
+                            env_runtime = _rt["id"] if apply else _cur["runtime_id"]
+                            configure_environment(config, env_node, _cur["id"], env_runtime, owner, apply, cli, force=force)
+
+                    existing_jobs[name] = _apply_existing
+                elif apply and checkpoint:
+                    with ckpt_lock:
+                        checkpoint(node, ids[name])
             continue
         print("Register", name)
         if apply:
@@ -437,12 +465,15 @@ def register(
                     raise ValueError(f"无法确认新节点 {name} 的身份，请核对后重试")
                 ids[name] = confirmed["id"]
             if checkpoint and name in ids:
-                checkpoint(node, ids[name])
+                with ckpt_lock:
+                    checkpoint(node, ids[name])
             if name in ids:
                 verify_arguments(ids[name], name, runtime["id"],
                                  desired_args if force or "--custom-args" in settings else None, owner, desired_permissions,
                                  instructions=verify_text, concurrency=concurrency, exact_node=node if force else None)
                 configure_environment(config, node, ids[name], runtime["id"], owner, True, cli, force=force)
+    if existing_jobs:
+        parallel_calls(existing_jobs)
     if not apply and pending_release:
         ensure_released(config["project"], pending_release)
     return ids

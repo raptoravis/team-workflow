@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from multica_api import load
+from multica_api import load, parallel_calls, parallel_reads
 from naming import bot_name
 from native_contract import scope_digest
 from resources import save
@@ -56,14 +56,19 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
         state.get("postfix", ""),
         state.get("set_id", "default"),
     )
-    profile = next((p for p in cli("runtime", "profile", "list") if p["id"] == binding["runtime_profile"]), None)
+    initial = parallel_reads({
+        "profiles": lambda: cli("runtime", "profile", "list"),
+        "agent": lambda: cli("agent", "get", binding["agent"]),
+        "autopilot": lambda: cli("autopilot", "get", binding["autopilot"]),
+    })
+    profile = next((p for p in initial["profiles"] if p["id"] == binding["runtime_profile"]), None)
     if not profile or profile.get("daemon_id") != binding.get("daemon"):
         raise ValueError("Watchdog runtime profile missing or moved")
-    agent = cli("agent", "get", binding["agent"])
+    agent = initial["agent"]
     if (agent.get("id") != binding["agent"] or agent.get("archived_at")
             or agent.get("owner_id") != binding["owner"] or agent.get("workspace_id") != binding["workspace"]):
         raise ValueError("Watchdog agent identity changed")
-    detail = cli("autopilot", "get", binding["autopilot"])
+    detail = initial["autopilot"]
     rule = detail["autopilot"]
     if (rule.get("id") != binding["autopilot"] or rule.get("project_id") != binding["project"]
             or rule.get("workspace_id") != binding["workspace"] or rule.get("created_by_id") != binding["owner"]
@@ -118,59 +123,73 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
     if not apply:
         return dict(binding, release=release, rules=desired_rules, agent_name=desired_name)
 
+    write_jobs = {}
     if profile_changed:
-        target_cmd = cmd_name if valid_cmd else "python"
-        cli("runtime", "profile", "update", binding["runtime_profile"],
-            "--command-name", target_cmd, "--fixed-args", json.dumps(desired_args), "--enabled")
-        refreshed = next((p for p in cli("runtime", "profile", "list") if p["id"] == binding["runtime_profile"]), None)
-        if not refreshed or refreshed.get("fixed_args") != desired_args or not refreshed.get("enabled"):
-            raise ValueError("Watchdog runtime profile read-back failed")
+        def _sync_profile():
+            target_cmd = cmd_name if valid_cmd else "python"
+            cli("runtime", "profile", "update", binding["runtime_profile"],
+                "--command-name", target_cmd, "--fixed-args", json.dumps(desired_args), "--enabled")
+            refreshed = next((p for p in cli("runtime", "profile", "list") if p["id"] == binding["runtime_profile"]), None)
+            if not refreshed or refreshed.get("fixed_args") != desired_args or not refreshed.get("enabled"):
+                raise ValueError("Watchdog runtime profile read-back failed")
+        write_jobs["profile"] = _sync_profile
     if agent_changed:
-        cli("agent", "update", binding["agent"],
-            "--name", desired_name,
-            "--runtime-id", binding["runtime"],
-            "--instructions", binding["instructions"],
-            "--permission-mode", "private",
-            "--max-concurrent-tasks", "1",
-            "--custom-args", json.dumps(binding.get("custom_args", [])))
-        saved_agent = cli("agent", "get", binding["agent"])
-        if (saved_agent.get("name") != desired_name or saved_agent.get("instructions") != binding["instructions"]
-                or saved_agent.get("permission_mode") != "private" or saved_agent.get("max_concurrent_tasks") != 1
-                or (saved_agent.get("custom_args") or []) != binding.get("custom_args", [])):
-            raise ValueError("Watchdog agent read-back failed")
-    if rule_changed:
-        cli("autopilot", "update", binding["autopilot"],
-            "--description", binding["prompt"],
-            "--agent", binding["agent"],
-            "--mode", "run_only")
+        def _sync_agent():
+            cli("agent", "update", binding["agent"],
+                "--name", desired_name,
+                "--runtime-id", binding["runtime"],
+                "--instructions", binding["instructions"],
+                "--permission-mode", "private",
+                "--max-concurrent-tasks", "1",
+                "--custom-args", json.dumps(binding.get("custom_args", [])))
+            saved_agent = cli("agent", "get", binding["agent"])
+            if (saved_agent.get("name") != desired_name or saved_agent.get("instructions") != binding["instructions"]
+                    or saved_agent.get("permission_mode") != "private" or saved_agent.get("max_concurrent_tasks") != 1
+                    or (saved_agent.get("custom_args") or []) != binding.get("custom_args", [])):
+                raise ValueError("Watchdog agent read-back failed")
+        write_jobs["agent"] = _sync_agent
     new_trigger_id = binding["trigger"]
-    if trigger_changed:
-        keep = next((t for t in triggers if t.get("id") == binding["trigger"] and t.get("kind", "schedule") == "schedule"), None)
-        if not keep:
-            keep = next((t for t in triggers if t.get("kind", "schedule") == "schedule"), None)
-        for t in triggers:
-            if not keep or t.get("id") != keep.get("id"):
-                cli("autopilot", "trigger-delete", binding["autopilot"], t["id"])
-        if keep:
-            cli("autopilot", "trigger-update", binding["autopilot"], keep["id"],
-                "--cron", binding["cron"], "--timezone", "Asia/Shanghai", "--enabled")
-            new_trigger_id = keep["id"]
-        else:
-            cli("autopilot", "trigger-add", binding["autopilot"], "--kind", "schedule",
-                "--cron", binding["cron"], "--timezone", "Asia/Shanghai")
-            fresh_triggers = cli("autopilot", "get", binding["autopilot"])["triggers"]
-            if len(fresh_triggers) != 1:
-                raise ValueError("Watchdog trigger recreation failed")
-            new_trigger_id = fresh_triggers[0]["id"]
-    fresh_detail = cli("autopilot", "get", binding["autopilot"])
-    fresh_rule = fresh_detail["autopilot"]
-    fresh_triggers = fresh_detail["triggers"]
-    if (fresh_rule.get("description") != binding["prompt"] or fresh_rule.get("assignee_id") != binding["agent"]
-            or len(fresh_triggers) != 1 or fresh_triggers[0].get("id") != new_trigger_id
-            or fresh_triggers[0].get("cron_expression") != binding["cron"]
-            or fresh_triggers[0].get("timezone") != "Asia/Shanghai"
-            or fresh_triggers[0].get("enabled") is not True):
-        raise ValueError("Watchdog autopilot read-back failed")
+    if rule_changed or trigger_changed:
+        def _sync_autopilot():
+            if rule_changed:
+                cli("autopilot", "update", binding["autopilot"],
+                    "--description", binding["prompt"],
+                    "--agent", binding["agent"],
+                    "--mode", "run_only")
+            tid = binding["trigger"]
+            if trigger_changed:
+                keep = next((t for t in triggers if t.get("id") == binding["trigger"] and t.get("kind", "schedule") == "schedule"), None)
+                if not keep:
+                    keep = next((t for t in triggers if t.get("kind", "schedule") == "schedule"), None)
+                for t in triggers:
+                    if not keep or t.get("id") != keep.get("id"):
+                        cli("autopilot", "trigger-delete", binding["autopilot"], t["id"])
+                if keep:
+                    cli("autopilot", "trigger-update", binding["autopilot"], keep["id"],
+                        "--cron", binding["cron"], "--timezone", "Asia/Shanghai", "--enabled")
+                    tid = keep["id"]
+                else:
+                    cli("autopilot", "trigger-add", binding["autopilot"], "--kind", "schedule",
+                        "--cron", binding["cron"], "--timezone", "Asia/Shanghai")
+                    fresh_triggers = cli("autopilot", "get", binding["autopilot"])["triggers"]
+                    if len(fresh_triggers) != 1:
+                        raise ValueError("Watchdog trigger recreation failed")
+                    tid = fresh_triggers[0]["id"]
+            fresh_detail = cli("autopilot", "get", binding["autopilot"])
+            fresh_rule = fresh_detail["autopilot"]
+            fresh_triggers = fresh_detail["triggers"]
+            if (fresh_rule.get("description") != binding["prompt"] or fresh_rule.get("assignee_id") != binding["agent"]
+                    or len(fresh_triggers) != 1 or fresh_triggers[0].get("id") != tid
+                    or fresh_triggers[0].get("cron_expression") != binding["cron"]
+                    or fresh_triggers[0].get("timezone") != "Asia/Shanghai"
+                    or fresh_triggers[0].get("enabled") is not True):
+                raise ValueError("Watchdog autopilot read-back failed")
+            return tid
+        write_jobs["autopilot"] = _sync_autopilot
+    if write_jobs:
+        write_results = parallel_calls(write_jobs)
+        if "autopilot" in write_results:
+            new_trigger_id = write_results["autopilot"]
 
     updated = dict(binding, release=release, rules=desired_rules, agent_name=desired_name, trigger=new_trigger_id)
     save(Path(home) / "watchdog-binding.json", updated)

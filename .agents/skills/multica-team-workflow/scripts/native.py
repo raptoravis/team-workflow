@@ -14,7 +14,8 @@ from engine_switch import switch_target
 from feature_catalog import catalog_needs_bootstrap, catalog_path, legacy_catalog_path, part_patterns, parts_root
 from issue_workspace import installation_root
 from runtime_auth import auth_context_message, saved_auth_context, quota_block_message
-from multica_api import cli, issue_title, load, parallel_reads
+import multica_api
+from multica_api import cli, current_session, issue_title, load, parallel_calls, parallel_reads
 from native_contract import CONTROL_LABEL, CONTROL_STATUS, DELIVERY_MARKER, ISSUE_BUG_SOURCE_LABEL, PROTOCOL, QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, scope_digest
 from playwright_agents import (
     DEFAULT_TEST_DIR,
@@ -55,7 +56,7 @@ from issue_workspace import MARKER as ISSUE_WORKSPACE_MARKER
 from naming import chosen_name, local_name, naming_options
 from provision import WORKSPACE_ACCESS, can_invoke, permissions_need_update, register
 from resources import Ledger, save
-from setup_workflow import ROOT, ROLES, common, git, machine_name, matches_scope, scope_marker, valid, worktree
+from setup_workflow import ROOT, ROLES, common, fetch_branch, git, machine_name, matches_scope, scope_marker, valid, worktree
 
 
 def native_state(home):
@@ -89,16 +90,32 @@ def pause_native(home, config, *, force=False):
     plans = plan_rules(home, state, state, cli)
     paused = set(state.get("paused_for_update_ids", []))
     assignees = {state["agents"][0]["agent_id"]}
-    for plan in plans.values():
+    to_pause = []
+    for lane, plan in plans.items():
         if not plan["data"]:
+            continue
+        if force and lane in PROJECT_REPORTS:
             continue
         ap = plan["data"]["autopilot"]
         assignees.add(ap["assignee_id"])
         if ap["status"] == "active":
             paused.add(ap["id"])
+            to_pause.append(ap["id"])
+    if to_pause:
+        if multica_api.is_real_cli(cli) and current_session() is not None:
             state["paused_for_update_ids"] = sorted(paused)
             save(Path(home) / "native.json", state)
-            cli("autopilot", "update", ap["id"], "--status", "paused")
+            parallel_calls({
+                apid: (lambda rid=apid: cli("autopilot", "update", rid, "--status", "paused"))
+                for apid in to_pause
+            })
+        else:
+            incremental = set(state.get("paused_for_update_ids", []))
+            for apid in to_pause:
+                incremental.add(apid)
+                state["paused_for_update_ids"] = sorted(incremental)
+                save(Path(home) / "native.json", state)
+                cli("autopilot", "update", apid, "--status", "paused")
     if not state.get("qa_handoff_autopilot_id"):
         legacy_qa = plans.get("qa", {}).get("id")
         if legacy_qa and any(run.get("status") not in TERMINAL for run in execution_history(cli, legacy_qa)):
@@ -742,6 +759,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     description = control_description(scope_digest(scope))
     control = old.get("control_issue") or (controls[0]["id"] if controls else None)
     metadata = {}
+    created_control = False
     if control:
         item = cli("issue", "get", control)
         if not matches_control(item, control, scope["project"], scope_digest(scope)):
@@ -770,6 +788,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         item = cli("issue", "create", "--project", scope["project"], "--status", CONTROL_STATUS,
                    "--title", control_title, "--description-stdin", "--pr-auto-complete", "off", stdin=description)
         control = item["id"]
+        created_control = True
         ledger.record("control_issue", control, control_title, description=description)
     else:
         control = "PREVIEW_CONTROL"
@@ -843,7 +862,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         registration["test_git_authorization"] = test_grant
     kwargs = dict(owner=user["id"], local_ids={r["id"] for r in all_rows}, renames=renames,
                   force=force, previous=old)
-    register(registration, registration["bindings"], False, **kwargs)
+    if not apply:
+        register(registration, registration["bindings"], False, **kwargs)
     for lane, plan in plans.items():
         if lane == "ci":
             print("Retire CI repair Autopilot", plan["id"], "暂停并保留历史，由 Dev 每 20 分钟检查")
@@ -916,7 +936,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
             preview_result["generalbot"] = general.get("agent_id", "PREVIEW_GENERALBOT")
         return preview_result
     # Only install-time setup runs locally. All future dispatch state and work run in Multica.
-    git(repo, "fetch", "origin", f"+refs/heads/{scope['branch']}:refs/remotes/origin/{scope['branch']}")
+    fetch_branch(repo, scope["branch"])
     for entry in nodes:
         worktree(repo, Path(entry["working_directory"]), "refs/remotes/origin/" + scope["branch"])
         target = Path(entry["instructions"])
@@ -989,12 +1009,23 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                                    merge_slot=MERGE_SLOT_KEY, max_concurrent_merges=1),
                               ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     encoded_schedule = encode_work_schedule(work_schedule)
-    for key, value in dict(mtw_native_scope=scope_digest(scope), mtw_dispatcher_id=dispatcher,
-                           mtw_native_version=str(PROTOCOL), mtw_native_merge_policy=merge_config,
-                           **{WORK_SCHEDULE_KEY: encoded_schedule}).items():
-        if (item.get("metadata") or {}).get(key) != value:
-            cli("issue", "metadata", "set", control, "--key", key, "--type", "string", "--value", value)
-    confirmed_control = cli("issue", "get", control)
+    meta_updates = {
+        key: value
+        for key, value in dict(
+            mtw_native_scope=scope_digest(scope),
+            mtw_dispatcher_id=dispatcher,
+            mtw_native_version=str(PROTOCOL),
+            mtw_native_merge_policy=merge_config,
+            **{WORK_SCHEDULE_KEY: encoded_schedule},
+        ).items()
+        if (item.get("metadata") or {}).get(key) != value
+    }
+    if meta_updates:
+        parallel_calls({
+            key: (lambda k=key, v=value: cli("issue", "metadata", "set", control, "--key", k, "--type", "string", "--value", v))
+            for key, value in meta_updates.items()
+        })
+    confirmed_control = cli("issue", "get", control) if (meta_updates or created_control) else item
     metadata = confirmed_control.get("metadata") or {}
     if (MERGE_SLOT_KEY in metadata or metadata.get("mtw_native_merge_policy") != merge_config or metadata.get("mtw_dispatcher_id") != dispatcher
             or metadata.get("mtw_native_scope") != scope_digest(scope)
@@ -1103,16 +1134,22 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if cleared_cooldowns:
         metadata = (cli("issue", "get", control).get("metadata") or {})
     save(home / "native.json", state)
+    post_jobs = {}
     if wd:
         from force_reconcile import sync_watchdog
-        sync_watchdog(home, state, scripts_dir, cli, apply=True, force=force)
-    ledger.require_resolved()
+        post_jobs["watchdog"] = lambda: sync_watchdog(home, state, scripts_dir, cli, apply=True, force=force)
     if resume and runtime_status == "awaiting_run" and prior_protection:
-        metadata = retire_resumed_protection(home, state, cli, prior_protection) or metadata
-    if trigger_scan:
-        scan_bootstrap = bootstrap_scan_if_needed(state, cli, control_metadata=metadata, apply=True, transfer=transfer)
-    else:
-        scan_bootstrap = dict(action="deferred")
+        def _retire_and_scan():
+            meta = retire_resumed_protection(home, state, cli, prior_protection) or metadata
+            if trigger_scan:
+                return bootstrap_scan_if_needed(state, cli, control_metadata=meta, apply=True, transfer=transfer)
+            return dict(action="deferred")
+        post_jobs["scan"] = _retire_and_scan
+    elif trigger_scan:
+        post_jobs["scan"] = lambda: bootstrap_scan_if_needed(state, cli, control_metadata=metadata, apply=True, transfer=transfer)
+    post_results = parallel_calls(post_jobs) if post_jobs else {}
+    ledger.require_resolved()
+    scan_bootstrap = post_results.get("scan", dict(action="deferred"))
     print("Native dispatch configured", dispatcher, ap_id, "control", control, "runtime",runtime_status)
     print("如需授权其他管理员，请原管理员在交互终端使用 wizard.py --workflow-access set-password --state-dir", home)
     print("Issuebot", issue_name, ids[issue_name], "飞书接入请核对该 Agent 的 Messaging → Feishu 绑定")

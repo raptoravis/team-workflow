@@ -285,6 +285,77 @@ class ForceReconcileTests(unittest.TestCase):
             self.assertIsNone(agents["a-other-proj"]["archived_at"])
             self.assertIsNone(agents["a-other-user"]["archived_at"])
 
+    def test_api_session_caches_reads_deduplicates_inflight_and_invalidates_on_writes(self):
+        import threading
+        import time
+        import multica_api as api
+
+        calls = []
+        lock = threading.Lock()
+        agent_state = {"id": "a1", "name": "Dev", "model": "old"}
+
+        def fake_run(cmd, *args, **kwargs):
+            # cmd format: ['multica', ..., *cli_args, '--output', 'json']
+            idx = 1
+            while idx < len(cmd) and cmd[idx] in ("--profile", "--workspace-id"):
+                idx += 2
+            cli_args = tuple(cmd[idx:-2] if cmd[-2:] == ["--output", "json"] else cmd[idx:])
+            with lock:
+                calls.append(cli_args)
+            if cli_args == ("agent", "list"):
+                time.sleep(0.03)
+                payload = [dict(agent_state)]
+            elif cli_args == ("agent", "get", "a1"):
+                payload = dict(agent_state)
+            elif cli_args == ("agent", "get", "a2"):
+                payload = {"id": "a2", "name": "QA"}
+            elif cli_args[:3] == ("agent", "update", "a1"):
+                agent_state["model"] = "new"
+                payload = dict(agent_state)
+            else:
+                raise AssertionError(cli_args)
+            import subprocess
+            import json as _json
+            return subprocess.CompletedProcess(cmd, 0, stdout=_json.dumps(payload), stderr="")
+
+        with patch.object(api.subprocess, "run", side_effect=fake_run), api.api_session():
+            # Concurrent duplicate reads collapse to a single subprocess invocation.
+            res = api.parallel_reads({
+                "one": lambda: api.cli("agent", "list"),
+                "two": lambda: api.cli("agent", "list"),
+                "a1": lambda: api.cli("agent", "get", "a1"),
+                "a2": lambda: api.cli("agent", "get", "a2"),
+            })
+            self.assertEqual(len(res["one"]), 1)
+            self.assertEqual(res["a1"]["model"], "old")
+            self.assertEqual(calls.count(("agent", "list")), 1)
+
+            # Subsequent cached reads hit memory.
+            self.assertEqual(api.cli("agent", "get", "a1")["model"], "old")
+            self.assertEqual(calls.count(("agent", "get", "a1")), 1)
+
+            # Mutating a1 invalidates agent list and a1, while keeping unrelated a2 cached.
+            api.cli("agent", "update", "a1", "--model", "new")
+            self.assertEqual(api.cli("agent", "get", "a1")["model"], "new")
+            self.assertEqual(api.cli("agent", "get", "a2")["name"], "QA")
+            self.assertEqual(calls.count(("agent", "get", "a1")), 2)
+            self.assertEqual(calls.count(("agent", "get", "a2")), 1)
+            api.cli("agent", "list")
+            self.assertEqual(calls.count(("agent", "list")), 2)
+
+    def test_reconcile_triggers_skips_redundant_get_when_unchanged(self):
+        spec = dict(title="mtw:Dispatchbot派发Dev处理工单", cron="*/5 * * * *")
+        triggers = [dict(id="t1", kind="schedule", cron_expression="*/5 * * * *", timezone="Asia/Shanghai", enabled=True)]
+        called = []
+
+        def api(*args):
+            called.append(args)
+            raise AssertionError(f"Unexpected call: {args}")
+
+        res = na.reconcile_triggers(api, "ap-1", spec, triggers, force=True)
+        self.assertEqual(res, triggers)
+        self.assertEqual(called, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 """Install business and internal orchestration views without changing issues."""
 
 from pathlib import Path
-from multica_api import cli, load
+from multica_api import cli, load, parallel_reads
 from resources import Ledger, save
 from native_contract import INTERNAL_ISSUE_LABELS
 
@@ -58,7 +58,11 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
     if any(k in saved and saved[k] != config.get(k) for k in ("owner", "workspace", "project", "repository", "repo_dir")):
         raise ValueError("Issue view ledger belongs to another installation")
     entries = saved.get("created", [])
-    existing = cli("view", "list")
+    initial = parallel_reads({
+        "views": lambda: cli("view", "list"),
+        "labels": lambda: cli("label", "list"),
+    })
+    existing = initial["views"]
     if not isinstance(existing, list):
         raise ValueError("Incomplete saved view inventory")
     ledger = Ledger(home, config) if apply else None
@@ -84,26 +88,35 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
             raise ValueError("Redundant view ledger changed")
         data["created"].remove(entry)
         save(path, data)
-    raw_labels = [x for x in cli("label", "list") if x.get("resource_type", "issue") == "issue"]
+    raw_labels = [x for x in initial["labels"] if x.get("resource_type", "issue") == "issue"]
     labels = {}
     duplicate_labels = set()
     for row in raw_labels:
         if row["name"] in labels:
             duplicate_labels.add(row["name"])
         labels[row["name"]] = row["id"]
-    keep_ids = set()
-    for name, names in VIEW_LABELS.items():
+    tracked_by_name = {}
+    for name in VIEW_LABELS:
         tracked = [e for e in entries if e["kind"] == "issue_view" and e["name"] in (name, name.removeprefix("mtw:"))]
         if len(tracked) > 1:
             raise ValueError("Ambiguous managed issue view")
         if tracked:
-            keep_ids.add(tracked[0]["id"])
-            if tracked[0]["name"] != name:
-                rename_view(home, config, tracked[0], name, apply, existing)
+            tracked_by_name[name] = tracked[0]
+    fetched_views = parallel_reads({
+        entry["id"]: (lambda eid=entry["id"]: cli("view", "get", eid))
+        for name, entry in tracked_by_name.items() if entry["name"] == name
+    })
+    keep_ids = set()
+    for name, names in VIEW_LABELS.items():
+        tracked_entry = tracked_by_name.get(name)
+        if tracked_entry:
+            keep_ids.add(tracked_entry["id"])
+            if tracked_entry["name"] != name:
+                rename_view(home, config, tracked_entry, name, apply, existing)
                 continue
-            view = cli("view", "get", tracked[0]["id"])
+            view = fetched_views[tracked_entry["id"]]
             if force:
-                if (view.get("id") != tracked[0]["id"] or view.get("workspace_id") != config["workspace"]
+                if (view.get("id") != tracked_entry["id"] or view.get("workspace_id") != config["workspace"]
                         or view.get("owner_id") != config["owner"] or view.get("scope_type") != "project"
                         or view.get("scope_id") != config["project"]):
                     raise ValueError("Managed issue view changed ownership or project; preserve it for review")
@@ -114,7 +127,7 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
                 query = {"labelFilters": [labels[n] for n in names]}
                 if name == "mtw:业务看板":
                     query["negatedFilters"] = ["label"]
-                target_entry = dict(tracked[0], name=name, details=dict(query=query))
+                target_entry = dict(tracked_entry, name=name, details=dict(query=query))
                 drifted = (
                     view.get("name") != name
                     or view.get("visibility") != "workspace"
@@ -124,7 +137,7 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
                 if not drifted:
                     print("Unchanged view", name)
                     continue
-                print("Update view", name, tracked[0]["id"])
+                print("Update view", name, tracked_entry["id"])
                 if not apply:
                     continue
                 update_args = ["--clear-filters", "--name", name, "--visibility", "workspace", "--view-mode", "board"]
@@ -132,15 +145,15 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
                     update_args += ["--label", labels[n]]
                 if name == "mtw:业务看板":
                     update_args += ["--negate", "label"]
-                cli("view", "update", tracked[0]["id"], *update_args)
-                validate_view(cli("view", "get", tracked[0]["id"]), target_entry, config)
+                cli("view", "update", tracked_entry["id"], *update_args)
+                validate_view(cli("view", "get", tracked_entry["id"]), target_entry, config)
                 data = load(path)
                 for row in data["created"]:
-                    if row["kind"] == "issue_view" and row["id"] == tracked[0]["id"]:
+                    if row["kind"] == "issue_view" and row["id"] == tracked_entry["id"]:
                         row.update(name=name, details=dict(query=query))
                 save(path, data)
                 continue
-            validate_view(view, tracked[0], config)
+            validate_view(view, tracked_entry, config)
             print("Unchanged view", name)
             continue
         if any(v["name"].casefold() == name.casefold() and v.get("scope_id") == config["project"] for v in existing):

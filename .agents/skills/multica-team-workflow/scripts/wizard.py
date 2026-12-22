@@ -10,9 +10,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from multica_api import cli, load, parallel_reads, profile, workspace_id
+import multica_api
+from multica_api import api_session, cli, load, parallel_reads, profile, workspace_id
 from model_settings import select_settings
 from engine_switch import parse_switches, switch_workers, validate_switches
 from naming import naming_options
@@ -33,7 +35,7 @@ from installation_sets import begin_set, complete_set, descriptor, host_name, se
 from workflow_admin import check_project, project_rules, require_creator, verify_workflow
 from provision import INACTIVE, permissions_need_update, register, retire, team
 from setup_workflow import bot_name, initialize_home, matches_scope, repository_id
-from setup_workflow import ALIASES, ROLES, git, install, machine_name, valid, add_concurrency_options, parse_concurrency
+from setup_workflow import ALIASES, ROLES, fetch_branch, git, install, machine_name, valid, add_concurrency_options, parse_concurrency
 
 
 class ChoiceRequired(Exception):
@@ -767,32 +769,90 @@ def configure(args):
         return cleanup(args)
     if (home / "cleanup-state.json").exists():
         raise ValueError("Cleanup is in progress; resume with --mode cleanup before installing again")
+    with api_session():
+        return _configure_in_session(args, repo, home, team_file, previous, manifests, last, interactive, concurrency, general_options)
+
+
+def _configure_in_session(args, repo, home, team_file, previous, manifests, last, interactive, concurrency, general_options):
     saved_native_preflight = native_state(home) if home.exists() else {}
     test_preflight = args.team and plan_testbot_upgrade(args, saved_native_preflight, interactive, repo)
-    if test_preflight:
-        test_prev_scope = (saved_native_preflight.get("test_git_authorization") or {}).get("scope") or {}
-        pw_root_preflight = (
-            args.playwright_root if getattr(args, "playwright_root", None) is not None else test_prev_scope.get("playwright_root", "")
-        )
-        test_engine_preflight = getattr(args, "test_engine", None) or next(
-            (n.get("engine") for n in saved_native_preflight.get("agents", []) if n.get("role") == "Testbot"),
-            getattr(args, "dispatch_engine", None),
-        )
-        tools_report = ensure_local_tools(
-            include_playwright=True,
-            repo_dir=str(repo),
-            playwright_root=pw_root_preflight,
-            test_engine=test_engine_preflight,
-        )
-    else:
-        tools_report = ensure_local_tools()
-    for tool in (tools_report or {}).get("tools", []):
-        if tool.get("note"):
-            print("提示：", tool["note"])
+    def _run_tools_check():
+        if test_preflight:
+            test_prev_scope = (saved_native_preflight.get("test_git_authorization") or {}).get("scope") or {}
+            pw_root_preflight = (
+                args.playwright_root if getattr(args, "playwright_root", None) is not None else test_prev_scope.get("playwright_root", "")
+            )
+            test_engine_preflight = getattr(args, "test_engine", None) or next(
+                (n.get("engine") for n in saved_native_preflight.get("agents", []) if n.get("role") == "Testbot"),
+                getattr(args, "dispatch_engine", None),
+            )
+            return ensure_local_tools(
+                include_playwright=True,
+                repo_dir=str(repo),
+                playwright_root=pw_root_preflight,
+                test_engine=test_engine_preflight,
+            )
+        return ensure_local_tools()
+
+    def _build_prefetch_jobs(space_id, project_id):
+        from workflow_admin import project_issues
+        jobs = {
+            "user": lambda: cli("user", "profile", "get"),
+            "members": lambda: cli("workspace", "member", "list"),
+            "agents": lambda: cli("agent", "list"),
+            "runtimes": lambda: cli("runtime", "list"),
+        }
+        if args.team:
+            jobs.update({
+                "autopilots": lambda: cli("autopilot", "list"),
+                "labels": lambda: cli("label", "list"),
+                "views": lambda: cli("view", "list"),
+                "workflows": lambda: cli("workflow", "list"),
+                "proj_wf": lambda _pid=project_id: cli("project", "workflow", "get", _pid),
+                "profiles": lambda: cli("runtime", "profile", "list"),
+                "issues": lambda _sid=space_id, _pid=project_id: list(project_issues(
+                    dict(workspace=_sid, project=_pid),
+                    cli,
+                    fields="id,title,project_id,creator_type,creator_id,metadata,labels,assignee_id,status",
+                )),
+            })
+            if saved_native_preflight.get("control_issue"):
+                cid = saved_native_preflight["control_issue"]
+                jobs["control"] = lambda _cid=cid: cli("issue", "get", _cid)
+        if args.reuse:
+            if args.team:
+                wb_path = home / "watchdog-binding.json"
+                if wb_path.is_file() and not wb_path.is_symlink():
+                    try:
+                        wb = load(wb_path)
+                        if wb.get("autopilot"):
+                            jobs[f"ap:{wb['autopilot']}"] = lambda _id=wb["autopilot"]: cli("autopilot", "get", _id)
+                    except (OSError, ValueError):
+                        pass
+                for k, v in saved_native_preflight.items():
+                    if ((k == "autopilot_id" or k.endswith("_autopilot_id"))
+                            and isinstance(v, str) and v and k != "retired_ci_autopilot_id"):
+                        jobs[f"ap:{v}"] = lambda _id=v: cli("autopilot", "get", _id)
+        prefetch_branch = args.branch or (last.get("branch") if args.reuse else None)
+        if args.apply and not interactive and prefetch_branch:
+            def _fetch_and_catalog(_b=prefetch_branch, _sid=space_id, _pid=project_id):
+                fetch_branch(repo, _b)
+                if args.team:
+                    from feature_catalog import catalog_summary
+                    try:
+                        catalog_summary(
+                            dict(repo_dir=str(repo), repository=repository_id(repo), branch=_b,
+                                 workspace=_sid, project=_pid),
+                            allow_local_ref=True,
+                        )
+                    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
+            jobs["git_fetch"] = _fetch_and_catalog
+        return jobs
+
     if not args.team:
         previous = {}
     profile.set(args.profile or last.get("profile") or None)
-    spaces = login(interactive=interactive, allow_cloud_setup=args.setup_cloud)
     if args.reuse and last:
         args.workspace = args.workspace or last["workspace"]
         if args.workspace == last["workspace"]:
@@ -801,28 +861,94 @@ def configure(args):
             for field in ("branch", "tech_lead", "member", "machine"):
                 if not getattr(args, field) and last.get(field):
                     setattr(args, field, last[field])
-    space = choose(
-        "workspace", "Workspace", spaces, "name", args.workspace, last.get("workspace"), interactive
+
+    import uuid as _uuid
+    def _is_uuid(val):
+        try:
+            _uuid.UUID(str(val))
+            return True
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    fast_wave = (
+        args.reuse
+        and multica_api.is_real_cli(cli)
+        and _is_uuid(args.workspace)
+        and _is_uuid(args.project)
+        and args.workspace == last.get("workspace")
+        and args.project == last.get("project")
     )
-    workspace_id.set(space["id"])
-    projects = [
-        p
-        for p in cli("project", "list")
-        if p["workspace_id"] == space["id"] and not p.get("archived_at")
-    ]
-    project = choose(
-        "project",
-        "项目",
-        projects,
-        "title",
-        args.project,
-        last.get("project") if last.get("workspace") == space["id"] else None,
-        interactive,
-    )
-    people = parallel_reads({
-        "user": lambda: cli("user", "profile", "get"),
-        "members": lambda: cli("workspace", "member", "list"),
-    })
+    if fast_wave:
+        workspace_id.set(args.workspace)
+        wave1_jobs = {
+            "tools": _run_tools_check,
+            "spaces": lambda: login(interactive=interactive, allow_cloud_setup=args.setup_cloud),
+            "projects": lambda: cli("project", "list"),
+            **_build_prefetch_jobs(args.workspace, args.project),
+        }
+        people = parallel_reads(wave1_jobs)
+        tools_report = people["tools"]
+        spaces = people["spaces"]
+        space = choose(
+            "workspace", "Workspace", spaces, "name", args.workspace, last.get("workspace"), interactive
+        )
+        workspace_id.set(space["id"])
+        projects = [
+            p
+            for p in people["projects"]
+            if p["workspace_id"] == space["id"] and not p.get("archived_at")
+        ]
+        project = choose(
+            "project",
+            "项目",
+            projects,
+            "title",
+            args.project,
+            last.get("project") if last.get("workspace") == space["id"] else None,
+            interactive,
+        )
+    else:
+        tools_pool = None
+        tools_future = None
+        if args.reuse and multica_api.is_real_cli(cli):
+            tools_pool = ThreadPoolExecutor(max_workers=1)
+            tools_future = tools_pool.submit(_run_tools_check)
+            try:
+                spaces = login(interactive=interactive, allow_cloud_setup=args.setup_cloud)
+                tools_report = tools_future.result()
+            finally:
+                tools_pool.shutdown(wait=True)
+        else:
+            tools_report = _run_tools_check()
+            spaces = login(interactive=interactive, allow_cloud_setup=args.setup_cloud)
+        space = choose(
+            "workspace", "Workspace", spaces, "name", args.workspace, last.get("workspace"), interactive
+        )
+        workspace_id.set(space["id"])
+        projects = [
+            p
+            for p in cli("project", "list")
+            if p["workspace_id"] == space["id"] and not p.get("archived_at")
+        ]
+        project = choose(
+            "project",
+            "项目",
+            projects,
+            "title",
+            args.project,
+            last.get("project") if last.get("workspace") == space["id"] else None,
+            interactive,
+        )
+        if multica_api.is_real_cli(cli):
+            people = parallel_reads(_build_prefetch_jobs(space["id"], project["id"]))
+        else:
+            people = parallel_reads({
+                "user": lambda: cli("user", "profile", "get"),
+                "members": lambda: cli("workspace", "member", "list"),
+            })
+    for tool in (tools_report or {}).get("tools", []):
+        if tool.get("note"):
+            print("提示：", tool["note"])
     user = people["user"]
     defaults=getattr(args,"set_defaults",{})
     if args.new_set and not args.member and defaults.get("owner")==user["id"]:
@@ -1150,6 +1276,8 @@ def configure(args):
         local_ids=local_ids,
         allow_members=allow_dispatchers,
     )
+    skip_preview = bool(args.apply and not interactive and args.reuse and multica_api.is_real_cli(cli))
+    renaming = {}
     if allow_dispatchers is not None:
         print(
             "调度权限",
@@ -1158,30 +1286,36 @@ def configure(args):
         )
     if removed:
         print("以下节点将停止接单，保留远程记录：", sorted(removed))
-        retire(removed, config, user["id"], False, local_ids=local_ids, force=args.force)
-    register(config, bindings, False, **registration)
+        if not skip_preview:
+            retire(removed, config, user["id"], False, local_ids=local_ids, force=args.force)
+    if not skip_preview:
+        register(config, bindings, False, **registration)
     if args.team:
         print("将同步团队队列、Workflow、标签、Dispatch、Issuebot、Scanbot、QA/Dev 派单、CI 失败修复和功能扫描自动化。")
         simulated = projected_agents(remote, config, user["id"], renames, removed, bindings)
         renaming = migrate_labels(home, dict(config, owner=user["id"]), cli)
         planned_labels = {new for _, new in renaming.values()}
-        from resource_prefix import migrate_resources
-        migrate_resources(home, dict(config, owner=user["id"]), False)
-        planned = preview_team(config, simulated, previous, user["id"], planned_labels, force=args.force, home=home)
-        from issue_views import ensure_issue_views
-        ensure_issue_views(home, dict(planned, owner=user["id"]), False, force=args.force)
-        if all(planned[r] for r in ROLES):
-            select_admin_options(args, config, user["id"], native_state(home), interactive)
-            preview_native = provision_native(planned, home, user, member=member, rows=rows, args=args, agents=simulated, apply=False)
-            if args.force:
-                from force_reconcile import prune_extra_agents, watchdog_binding
-                keep = {a["id"] for a in simulated if any(a["id"] in planned[r] for r in ROLES)}
-                keep |= {n["agent_id"] for n in config.get("agents", []) if n.get("agent_id")}
-                keep |= {preview_native.get(k) for k in ("dispatch", "issuebot", "scanbot", "testbot", "generalbot") if preview_native.get(k)}
-                wd = watchdog_binding(home, dict(planned, owner=user["id"], control_issue=preview_native.get("control_issue"))) if preview_native.get("control_issue") else None
-                if wd:
-                    keep.add(wd["agent"])
-                prune_extra_agents(home, dict(planned, owner=user["id"]), keep, cli, apply=False, agents=remote)
+        if skip_preview:
+            if all(roster(config, simulated, previous)[r] for r in ROLES):
+                select_admin_options(args, config, user["id"], native_state(home), interactive)
+        else:
+            from resource_prefix import migrate_resources
+            migrate_resources(home, dict(config, owner=user["id"]), False)
+            planned = preview_team(config, simulated, previous, user["id"], planned_labels, force=args.force, home=home)
+            from issue_views import ensure_issue_views
+            ensure_issue_views(home, dict(planned, owner=user["id"]), False, force=args.force)
+            if all(planned[r] for r in ROLES):
+                select_admin_options(args, config, user["id"], native_state(home), interactive)
+                preview_native = provision_native(planned, home, user, member=member, rows=rows, args=args, agents=simulated, apply=False)
+                if args.force:
+                    from force_reconcile import prune_extra_agents, watchdog_binding
+                    keep = {a["id"] for a in simulated if any(a["id"] in planned[r] for r in ROLES)}
+                    keep |= {n["agent_id"] for n in config.get("agents", []) if n.get("agent_id")}
+                    keep |= {preview_native.get(k) for k in ("dispatch", "issuebot", "scanbot", "testbot", "generalbot") if preview_native.get(k)}
+                    wd = watchdog_binding(home, dict(planned, owner=user["id"], control_issue=preview_native.get("control_issue"))) if preview_native.get("control_issue") else None
+                    if wd:
+                        keep.add(wd["agent"])
+                    prune_extra_agents(home, dict(planned, owner=user["id"]), keep, cli, apply=False, agents=remote)
     if not args.apply and (not interactive or input("应用以上变更？[y/N] ").strip().lower() != "y"):
         print("仅预览，未修改项目或节点。")
         return
@@ -1200,7 +1334,8 @@ def configure(args):
         if args.team:
             check_project(cli, config, native_state(home), user["id"])
             pause_native(home, dict(config, owner=user["id"]), force=args.force)
-            migrate_labels(home, dict(config, owner=user["id"]), cli, expected_plan=renaming)
+            if renaming:
+                migrate_labels(home, dict(config, owner=user["id"]), cli, expected_plan=renaming)
         initialize_home(home)
         begin_set(home,args,config,user["id"])
         config = install(options, write_manifest=False)
@@ -1225,14 +1360,24 @@ def configure(args):
                 node["agent_id"] = agent_id
                 write_json(pending_file, config)
 
-        register(config, bindings, True, checkpoint=checkpoint, **registration)
+        updated_workers = {}
+        reg_kwargs = dict(registration, out_agents=updated_workers) if multica_api.is_real_cli(cli) else registration
+        register(config, bindings, True, checkpoint=checkpoint, **reg_kwargs)
         retire(removed, config, user["id"], True, local_ids=local_ids, force=args.force)
         config.pop("pending_renames", None)
         config.pop("pending_retire", None)
         write_json(manifest, config)
         pending_file.unlink()
         if args.team:
-            agents = cli("agent", "list")
+            if (
+                multica_api.is_real_cli(cli)
+                and not renames
+                and not removed
+                and all(n.get("agent_id") for n in config.get("agents", []))
+            ):
+                agents = [updated_workers.get(a["id"], a) for a in remote]
+            else:
+                agents = cli("agent", "list")
             data = roster(config, agents, previous)
             if not all(data[r] for r in ROLES):
                 raise ValueError("节点安装已完成，团队仍缺少角色。待其他成员完成注册后重试 --team。")
@@ -1244,7 +1389,7 @@ def configure(args):
             team(data, True, caller=user["id"], agents=agents, resource_log=ledger.record, resource_begin=ledger.begin, admin_state=native_state(home), force=args.force, home=home)
             from issue_views import ensure_issue_views
             ensure_issue_views(home, dict(data, owner=user["id"]), True, force=args.force)
-            data = provision_native(data, home, user, member=member, rows=rows, args=args, apply=True, trigger_scan=False)
+            data = provision_native(data, home, user, member=member, rows=rows, args=args, agents=agents, apply=True, trigger_scan=False)
             if args.force:
                 from force_reconcile import prune_extra_agents, watchdog_binding
                 live_state = native_state(home)
@@ -1253,7 +1398,10 @@ def configure(args):
                 wd = watchdog_binding(home, live_state)
                 if wd:
                     keep.add(wd["agent"])
-                prune_extra_agents(home, dict(data, owner=user["id"]), keep, cli, apply=True)
+                saved_admin_ids = {n.get("agent_id") for n in saved_native_preflight.get("agents", []) if n.get("agent_id")}
+                current_admin_ids = {n.get("agent_id") for n in live_state.get("agents", []) if n.get("agent_id")}
+                reuse_inventory = agents if (multica_api.is_real_cli(cli) and current_admin_ids <= saved_admin_ids) else None
+                prune_extra_agents(home, dict(data, owner=user["id"]), keep, cli, apply=True, agents=reuse_inventory)
             ledger.require_resolved()
             write_json(team_file, data)
             print("团队配置已同步", team_file)
