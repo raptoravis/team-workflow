@@ -379,17 +379,21 @@ Testbot 先在干净基线上验证受影响的测试，再生成新用例和账
 
 更新会保留暂停状态。用 `python "$scripts/work_window.py" --state-dir $state --run-for 3h --resume` 预览恢复范围，核对 `would_resume` 和 `still_paused_manual`。仅在用户明确要求恢复全部托管规则时，把 `--resume` 换成 `--resume-all`，这也包含手动暂停的 QA 和新装的 Testbot。获准后才加 `--apply`。
 
-### 处理已有工单后暂停
+### 工作时间窗口与收尾暂停
 
-**时间限制只适用于探索新问题和创建新工单。** 用原管理员套件的 `--run-for 2h`、`--run-for 4h` 或 `--pause-at 18:00` 设置截止时间。到点自动进入 `--drain`，在途任务也停止探索和建单。截止前已创建的工单继续正常派发和处理，直到没有可推进的工单。直接用 `--drain` 可立即执行这一规则。只有 `--pause-now` 会立即暂停托管自动化。
+新安装和首次升级的管理员套件**默认启用周一至周五 09:00–19:00（Asia/Shanghai）循环工作时间窗口**（写入 CONTROL 的 `mtw_native_work_schedule` 与本地 `native.json`，已有自定义或已关闭配置在后续更新中保持原样）。安装或更新时可用 `--work-window 09:00-19:00`、`--work-window off`（全天运行）、`--work-days mon-fri` / `daily` 和 `--work-timezone` 调整，或随时通过 `work_window.py --schedule` 预览并修改。
+
+**时间限制只适用于探索新问题和创建新工单。** 循环窗口每个工作日 19:00 自动进入 `--drain` 收尾已有未结工单，没有可推进的工单后自动暂停托管自动化（保留日报、周报和原本手动暂停的规则），并在下个工作日 09:00 由本机已绑定的 Watchdog 自动恢复；周末不自动恢复。临时加班或单次调整可用原管理员套件的 `--run-for 2h`、`--run-for 4h` 或 `--pause-at 18:00` 覆盖当次（不影响已保存的循环排班）。直接用 `--drain` 可立即停止探索建单并收尾，只有 `--pause-now` 会立即暂停托管自动化（且不会随下个工作日排班自动恢复，需手动 `--resume`）。
 
 ```powershell
-# 从已暂停状态预览。正在运行的套件无需 --resume
+# 查看当前工作窗口、循环排班与上次暂停报告
+python "$scripts/work_window.py" --state-dir $state
+# 调整循环排班（或用 --schedule off 关闭改为全天运行，--schedule default 恢复缺省工作日 09:00-19:00）
+python "$scripts/work_window.py" --state-dir $state --schedule 09:00-19:00 --days mon-fri
+# 单次临时覆盖（从已暂停状态恢复需加 --resume；正在运行无需 --resume）
 python "$scripts/work_window.py" --state-dir $state --run-for 2h --resume
 # 或者立即停止探索和建单
 python "$scripts/work_window.py" --state-dir $state --drain --resume
-# 查看当前进度或上次暂停时的报告
-python "$scripts/work_window.py" --state-dir $state
 ```
 
 检查 `upgrade_required` 和 `would_resume`。先更新 Dispatch、Issuebot、所有 QA 及已安装的 Testbot，确认这些节点都带有 `MTW_NATIVE_DRAIN 4`，再对预览命令追加 `--apply`。直接启用 `--drain` 时还要检查 `drain` 并等建单节点空闲。只恢复上个工作窗口暂停的规则。手动暂停的规则保持原样。

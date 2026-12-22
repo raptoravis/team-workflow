@@ -112,6 +112,7 @@ REASON_HINTS = {
     "no_authorized_auto_merge_verify": "当前项目虽为自动合并模式，但没有获授权且可用的 Verify 节点可执行合并，请人工合并或补齐 Verify 合并授权。",
     "auto_merge_verify_unavailable": "具备自动合并授权的 Verify 节点当前离线、冷却或配置不匹配，请人工合并或恢复对应节点。",
     "invalid_work_window": "CONTROL 工单中的工作窗口配置格式异常，调度已停止写入，请人工修复。",
+    "invalid_work_schedule": "CONTROL 工单中的循环工作时间排班配置格式异常，调度已停止写入，请人工修复。",
     "protection_paused": "检测到额度耗尽或派单队列积压，自动化已触发保护暂停，请核查并在确认恢复后人工解冻。",
     "native_health_protection_pause": "健康检查保护已暂停全部受管自动化，请确认额度与运行队列恢复后再手动恢复。",
     "all_workers_cooling": "该角色的可用节点都处于冷却期。到期后自动恢复派发，如需提前处理请管理员核对备用节点和额度。",

@@ -52,6 +52,7 @@ from native_contract import (
     QA_OPTIMIZATION_LABEL,
     RUN_TERMINAL,
     TEST_BUG_SOURCE_LABEL,
+    WORK_SCHEDULE_KEY,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     active_claim_run,
@@ -72,13 +73,17 @@ from native_contract import (
     parse_ticket,
     valid_sha,
     parse_pr_request,
+    parse_work_schedule,
     parse_work_window,
     post_merge_plan,
     pr_merge_request_valid,
     qa_deploy_action,
+    schedule_window_record,
     transition,
     verify_merge_grant,
     work_item_source_valid,
+    work_schedule_state,
+    work_schedule_summary,
     work_window_summary,
     worker_concurrency_matches,
 )
@@ -907,6 +912,15 @@ class NativeDispatcher:
         return queue_drain.intake_closed(self._control_meta, self.io.now())
 
     def _check_work_window_pause(self):
+        raw_schedule = self._control_meta.get(WORK_SCHEDULE_KEY)
+        if raw_schedule is not None and raw_schedule != "":
+            try:
+                parse_work_schedule(raw_schedule)
+            except ValueError as exc:
+                self._block(self.control_id, "invalid_work_schedule")
+                self._note("invalid_work_schedule", error=str(exc))
+                self._notify_system_block(self.control_id, "invalid_work_schedule", details=[str(exc)])
+                return "invalid_work_schedule"
         raw = self._control_meta.get(WORK_WINDOW_KEY)
         if raw is None or raw == "":
             return None
@@ -920,6 +934,70 @@ class NativeDispatcher:
         if window["state"] == "paused":
             return "work_window_paused"
         return None  # Timed windows close intake, not dispatch.
+
+    def _sync_work_schedule(self, open_issues):
+        """Materialize or roll over the recurring schedule window without overriding explicit operator windows."""
+        window = parse_work_window(self._control_meta.get(WORK_WINDOW_KEY))
+        schedule = parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY))
+        if not schedule or not schedule["enabled"]:
+            return window, None
+        now = self.io.now()
+        st = work_schedule_state(schedule, now=now)
+        if window is None:
+            if st["in_window"]:
+                record = schedule_window_record(schedule, now=now)
+                if self._maintenance or self.dry_run:
+                    self.report["work_window"] = work_window_summary(record, now=now)
+                    return record, None
+                guard = self._check_control_safe_for_write()
+                if guard:
+                    return None, guard
+                if (self._maintenance
+                        or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) is not None
+                        or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
+                    return parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)), None
+                self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+                self.report["work_window"] = work_window_summary(record, now=now)
+                self._note("work_window_schedule_armed", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
+                return record, None
+            # Outside scheduled hours with no explicit override window: drain existing issues then pause.
+            if (self._maintenance or self.dry_run or queue_drain.intake_pending(self._control_meta)
+                    or any(dispatch_recovery.unfinished_intake(self, row) for row in open_issues)):
+                return None, None
+            rows = queue_drain.inventory(self.project, self.io.cli)
+            now = self.io.now()
+            record = queue_drain.arm(rows, self.scope, self.control_id, now, schedule["timezone"], None,
+                                     origin="schedule", cutoff_override=now)
+            guard = self._check_control_safe_for_write()
+            if (guard or self._maintenance
+                    or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) is not None
+                    or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule
+                    or queue_drain.CLOSING_KEY in self._control_meta
+                    or queue_drain.intake_pending(self._control_meta)):
+                return None, guard or "drain_changed"
+            self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+            self.report["work_window"] = work_window_summary(record, now=now)
+            self._note("work_window_drain", origin="schedule", total=len(record["issue_ids"]))
+            return record, None
+        # If a previous schedule-triggered drain is still running when the next workday opens, roll into today's window.
+        if (window.get("mode") == "drain" and window.get("origin") == "schedule"
+                and st["in_window"] and window.get("armed_at")):
+            armed_at = parse_iso(window["armed_at"])
+            if armed_at is not None and armed_at < st["period_start"]:
+                record = schedule_window_record(schedule, now=now)
+                if self._maintenance or self.dry_run:
+                    self.report["work_window"] = work_window_summary(record, now=now)
+                    return record, None
+                guard = self._check_control_safe_for_write()
+                if (guard or self._maintenance
+                        or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) != window
+                        or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
+                    return None, guard or "drain_changed"
+                self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+                self.report["work_window"] = work_window_summary(record, now=now)
+                self._note("work_window_schedule_rollover", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
+                return record, None
+        return window, None
 
     def _start_timed_drain(self, window, cutoff, open_issues):
         """Let interrupted creates reconcile before freezing the pre-deadline batch."""
@@ -1098,6 +1176,8 @@ class NativeDispatcher:
             self.report["autopilot_status"] = "audit"
         now = self.io.now()
         self.report["work_window"] = work_window_summary(self._control_meta.get(WORK_WINDOW_KEY), now=now)
+        if self._control_meta.get(WORK_SCHEDULE_KEY):
+            self.report["work_schedule"] = work_schedule_summary(self._control_meta.get(WORK_SCHEDULE_KEY), now=now)
         total_pending = 0
         quota_breach = None
         lane_runs = {}
@@ -4716,7 +4796,10 @@ class NativeDispatcher:
                 if self.mode == "dev":
                     self._check_branch_ci()
                 open_issues = self._list_issues(include_closed=False)
-                window = parse_work_window(self._control_meta.get(WORK_WINDOW_KEY))
+                window, stop = self._sync_work_schedule(open_issues)
+                if stop:
+                    self.report["exit_reason"] = stop
+                    return self.report
                 drain = window if window and window.get("mode") == "drain" else None
                 cutoff = queue_drain.expired_cutoff(window, self.io.now())
                 if cutoff:

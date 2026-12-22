@@ -14,8 +14,8 @@ import warnings
 
 from multica_api import check_scope, cli, load
 from native_autopilots import TITLES, known_titles
-from native_contract import (CONTROL_HOLDS, LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, WORK_WINDOW_KEY, matches_control,
-                             scope_digest, work_window_summary)
+from native_contract import (CONTROL_HOLDS, LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, matches_control,
+                             scope_digest, work_schedule_summary, work_window_summary)
 from workflow_admin import project_issues, require_admin
 
 KEY = "MTW_WORKFLOW_KEY_V1 "
@@ -231,8 +231,15 @@ def inspect(api, config, *, owner_action=False, owner_reset=False, lane=None, un
                  busy=bool(MERGE_SLOT_KEY in meta or any(meta.get(k) for k in CONTROL_HOLDS)))
     if lane:
         state["rule"] = shared_rule(api, scope, lane)
-        window = work_window_summary(meta.get(WORK_WINDOW_KEY), now=datetime.now(timezone.utc))
+        now_utc = datetime.now(timezone.utc)
+        window = work_window_summary(meta.get(WORK_WINDOW_KEY), now=now_utc)
+        schedule = work_schedule_summary(meta.get(WORK_SCHEDULE_KEY), now=now_utc)
+        schedule_blocked = bool(schedule and (
+            schedule.get("state") == "invalid"
+            or (not window and schedule.get("enabled") and not schedule.get("in_window"))
+        ))
         state["held"] = (meta.get("mtw_native_activation") in ("paused", "quota_blocked")
+                         or schedule_blocked
                          or bool(window and (window["state"] != "armed" or window.get("expired"))))
     if owner_action or (owner_reset and actor == owner) or not records:
         return state

@@ -83,11 +83,16 @@ WORKFLOW_LABELS = frozenset({
 BOT_PAUSE_MARKER = "MTW_NATIVE_BOT_PAUSE 1"
 BOT_PAUSE_PREFIX = "mtw_dispatch_pause."
 WORK_WINDOW_KEY = "mtw_native_work_window"
+WORK_SCHEDULE_KEY = "mtw_native_work_schedule"
 WORK_WINDOW_MARKER = "MTW_NATIVE_WORK_WINDOW 1"
 DRAIN_MARKER = "MTW_NATIVE_DRAIN 4"
 WORK_WINDOW_HOLD_VALUE = "scheduled_pause"
 FEISHU_NOTIFY_MARKER = "MTW_NATIVE_FEISHU_NOTIFY 1"
 WORK_WINDOW_DEFAULT_TIMEZONE = "Asia/Shanghai"
+WORK_SCHEDULE_DEFAULT_START = "09:00"
+WORK_SCHEDULE_DEFAULT_END = "19:00"
+WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+WORK_SCHEDULE_DEFAULT_DAYS = ("mon", "tue", "wed", "thu", "fri")
 WORK_WINDOW_MIN_SECONDS = 60
 WORK_WINDOW_MAX_SECONDS = 30 * 86400
 DEV_FOLLOWERS = ("review", "verify")
@@ -823,6 +828,10 @@ def work_window_summary(raw, now=None):
         out["issue_count"] = len(data["issue_ids"])
         if data.get("intake_until"):
             out["intake_until"] = data["intake_until"]
+    if data.get("origin"):
+        out["origin"] = data["origin"]
+    if data.get("schedule_date"):
+        out["schedule_date"] = data["schedule_date"]
     if data.get("duration_seconds") is not None:
         out["duration_seconds"] = data["duration_seconds"]
     if data.get("pause_at"):
@@ -838,3 +847,288 @@ def work_window_summary(raw, now=None):
 def encode_work_window(record):
     parsed = parse_work_window(record)
     return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+_HHMM_RE = re.compile(r"^(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2})$")
+_RANGE_SEP_RE = re.compile(r"\s*(?:-|–|~|to)\s*", re.I)
+_DAY_ALIASES = {
+    "weekdays": list(WORK_SCHEDULE_DEFAULT_DAYS),
+    "weekday": list(WORK_SCHEDULE_DEFAULT_DAYS),
+    "workdays": list(WORK_SCHEDULE_DEFAULT_DAYS),
+    "daily": list(WEEKDAY_NAMES),
+    "everyday": list(WEEKDAY_NAMES),
+    "all": list(WEEKDAY_NAMES),
+    "weekend": ["sat", "sun"],
+    "weekends": ["sat", "sun"],
+}
+
+
+def _parse_hhmm(spec, *, label="time"):
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"Invalid {label}: {spec!r}; use HH:MM")
+    m = _HHMM_RE.fullmatch(spec.strip())
+    if not m:
+        raise ValueError(f"Invalid {label}: {spec!r}; use HH:MM")
+    hour, minute = int(m.group("hour")), int(m.group("minute"))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Invalid {label}: {spec!r}; hour must be 00-23 and minute 00-59")
+    return hour, minute, f"{hour:02d}:{minute:02d}"
+
+
+def parse_work_days(spec):
+    """Parse weekday selection like 'mon-fri', 'weekdays', 'daily', or 'mon,wed,fri'."""
+    if isinstance(spec, (list, tuple)):
+        if not spec or any(not isinstance(d, str) or d.lower() not in WEEKDAY_NAMES for d in spec):
+            raise ValueError(f"Invalid work days: {spec!r}")
+        chosen = {d.lower() for d in spec}
+        if len(chosen) != len(spec):
+            raise ValueError(f"Duplicate work days: {spec!r}")
+        return [d for d in WEEKDAY_NAMES if d in chosen]
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("Work days must be non-empty (e.g. mon-fri, weekdays, daily, or mon,tue,wed,thu,fri)")
+    low = spec.strip().lower()
+    if low in _DAY_ALIASES:
+        return list(_DAY_ALIASES[low])
+    chosen = set()
+    for part in low.split(","):
+        token = part.strip()
+        if not token:
+            raise ValueError(f"Invalid work days: {spec!r}")
+        if token in _DAY_ALIASES:
+            chosen.update(_DAY_ALIASES[token])
+            continue
+        if "-" in token:
+            pieces = [p.strip() for p in token.split("-")]
+            if len(pieces) != 2 or any(p not in WEEKDAY_NAMES for p in pieces):
+                raise ValueError(f"Invalid work day range: {token!r}")
+            start_idx, end_idx = WEEKDAY_NAMES.index(pieces[0]), WEEKDAY_NAMES.index(pieces[1])
+            if start_idx > end_idx:
+                raise ValueError(f"Invalid work day range: {token!r}")
+            chosen.update(WEEKDAY_NAMES[start_idx : end_idx + 1])
+        elif token in WEEKDAY_NAMES:
+            chosen.add(token)
+        else:
+            raise ValueError(f"Invalid work day: {token!r}")
+    if not chosen:
+        raise ValueError(f"Invalid work days: {spec!r}")
+    return [d for d in WEEKDAY_NAMES if d in chosen]
+
+
+def parse_work_window_range(spec):
+    """Parse a daily working hours range like '09:00-19:00' into normalized ('09:00', '19:00')."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("Work window range must be like '09:00-19:00'")
+    parts = _RANGE_SEP_RE.split(spec.strip())
+    if len(parts) != 2:
+        raise ValueError(f"Invalid work window range {spec!r}; use 'HH:MM-HH:MM' such as '09:00-19:00'")
+    sh, sm, start_norm = _parse_hhmm(parts[0], label="start time")
+    eh, em, end_norm = _parse_hhmm(parts[1], label="end time")
+    if (sh, sm) >= (eh, em):
+        raise ValueError(f"Work window start must be earlier than end: {spec!r}")
+    return start_norm, end_norm
+
+
+def default_work_schedule(timezone_name=WORK_WINDOW_DEFAULT_TIMEZONE):
+    try:
+        ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid work schedule timezone: {timezone_name!r}") from exc
+    return dict(
+        version=1,
+        enabled=True,
+        start=WORK_SCHEDULE_DEFAULT_START,
+        end=WORK_SCHEDULE_DEFAULT_END,
+        days=list(WORK_SCHEDULE_DEFAULT_DAYS),
+        timezone=timezone_name,
+    )
+
+
+def build_work_schedule(spec=None, *, days=None, timezone_name=None, previous=None):
+    """Build a normalized recurring work schedule from CLI options and optional prior state."""
+    prior = parse_work_schedule(previous) if previous else None
+    tz_name = timezone_name or (prior["timezone"] if prior else WORK_WINDOW_DEFAULT_TIMEZONE)
+    try:
+        ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid work schedule timezone: {tz_name!r}") from exc
+    low = spec.strip().lower() if isinstance(spec, str) else None
+    if low in ("off", "none", "disable", "disabled"):
+        if days is not None:
+            raise ValueError("--days cannot be combined with disabling the work schedule")
+        return dict(version=1, enabled=False, timezone=tz_name)
+    if low == "default":
+        start, end = WORK_SCHEDULE_DEFAULT_START, WORK_SCHEDULE_DEFAULT_END
+        resolved_days = parse_work_days(days) if days is not None else list(WORK_SCHEDULE_DEFAULT_DAYS)
+        return dict(version=1, enabled=True, start=start, end=end, days=resolved_days, timezone=tz_name)
+    if spec is not None:
+        start, end = parse_work_window_range(spec)
+        if days is not None:
+            resolved_days = parse_work_days(days)
+        elif prior and prior.get("enabled"):
+            resolved_days = list(prior["days"])
+        else:
+            resolved_days = list(WORK_SCHEDULE_DEFAULT_DAYS)
+        return dict(version=1, enabled=True, start=start, end=end, days=resolved_days, timezone=tz_name)
+    if prior and not prior.get("enabled") and days is None:
+        return dict(version=1, enabled=False, timezone=tz_name)
+    base = prior if prior and prior.get("enabled") else default_work_schedule(tz_name)
+    resolved_days = parse_work_days(days) if days is not None else list(base["days"])
+    return dict(
+        version=1,
+        enabled=True,
+        start=base["start"],
+        end=base["end"],
+        days=resolved_days,
+        timezone=tz_name,
+    )
+
+
+def parse_work_schedule(raw):
+    """Validate and parse CONTROL mtw_native_work_schedule metadata. Returns None if unset."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError("Malformed mtw_native_work_schedule JSON") from exc
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        raise ValueError("Malformed mtw_native_work_schedule value")
+    if not isinstance(data, dict):
+        raise ValueError("Malformed mtw_native_work_schedule object")
+    if data.get("version", 1) != 1:
+        raise ValueError(f"Unsupported work schedule version: {data.get('version')!r}")
+    enabled = data.get("enabled")
+    if type(enabled) is not bool:
+        raise ValueError("Work schedule enabled must be boolean")
+    tz_name = data.get("timezone") or WORK_WINDOW_DEFAULT_TIMEZONE
+    try:
+        ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid work schedule timezone: {tz_name!r}") from exc
+    if not enabled:
+        return dict(version=1, enabled=False, timezone=tz_name)
+    sh, sm, start_norm = _parse_hhmm(data.get("start"), label="work schedule start")
+    eh, em, end_norm = _parse_hhmm(data.get("end"), label="work schedule end")
+    if (sh, sm) >= (eh, em):
+        raise ValueError("Work schedule start must be earlier than end")
+    days = parse_work_days(data.get("days"))
+    return dict(version=1, enabled=True, start=start_norm, end=end_norm, days=days, timezone=tz_name)
+
+
+def encode_work_schedule(record):
+    parsed = parse_work_schedule(record)
+    if parsed is None:
+        raise ValueError("Work schedule cannot be empty")
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def work_schedule_state(schedule, now=None):
+    """Evaluate a validated recurring work schedule at `now`."""
+    parsed = parse_work_schedule(schedule)
+    if not parsed or not parsed["enabled"]:
+        return dict(
+            enabled=False,
+            in_window=True,
+            period_date=None,
+            period_start=None,
+            period_end=None,
+            last_end=None,
+            next_open_at=None,
+        )
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    tz = ZoneInfo(parsed["timezone"])
+    local_now = now_utc.astimezone(tz)
+    sh, sm, _ = _parse_hhmm(parsed["start"], label="work schedule start")
+    eh, em, _ = _parse_hhmm(parsed["end"], label="work schedule end")
+    allowed = {WEEKDAY_NAMES.index(d) for d in parsed["days"]}
+    today = local_now.date()
+
+    def local_dt(day, hour, minute):
+        return datetime(day.year, day.month, day.day, hour, minute, 0, tzinfo=tz)
+
+    today_start = local_dt(today, sh, sm)
+    today_end = local_dt(today, eh, em)
+    in_window = today.weekday() in allowed and today_start <= local_now < today_end
+
+    next_open = None
+    for offset in range(8):
+        day = today + timedelta(days=offset)
+        if day.weekday() in allowed:
+            candidate = local_dt(day, sh, sm)
+            if candidate > local_now:
+                next_open = candidate.astimezone(timezone.utc)
+                break
+
+    last_end = None
+    for offset in range(8):
+        day = today - timedelta(days=offset)
+        if day.weekday() in allowed:
+            candidate = local_dt(day, eh, em)
+            if candidate <= local_now:
+                last_end = candidate.astimezone(timezone.utc)
+                break
+
+    return dict(
+        enabled=True,
+        in_window=in_window,
+        period_date=today.isoformat() if in_window else None,
+        period_start=today_start.astimezone(timezone.utc) if in_window else None,
+        period_end=today_end.astimezone(timezone.utc) if in_window else None,
+        last_end=last_end,
+        next_open_at=next_open,
+    )
+
+
+def schedule_window_record(schedule, now=None):
+    """Build today's armed mtw_native_work_window record for an active schedule period."""
+    parsed = parse_work_schedule(schedule)
+    if not parsed or not parsed["enabled"]:
+        raise ValueError("Recurring work schedule is not enabled")
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    st = work_schedule_state(parsed, now=now_utc)
+    if not st["in_window"]:
+        raise ValueError("Current time is outside the recurring work schedule")
+    return dict(
+        version=1,
+        state="armed",
+        mode="schedule",
+        origin="schedule",
+        schedule_date=st["period_date"],
+        pause_at=format_utc(st["period_end"]),
+        timezone=parsed["timezone"],
+        armed_at=format_utc(now_utc),
+    )
+
+
+def work_schedule_summary(raw, now=None):
+    """Return a JSON-safe summary of mtw_native_work_schedule, or None if absent."""
+    if raw is None or raw == "":
+        return None
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    try:
+        parsed = parse_work_schedule(raw)
+    except ValueError as exc:
+        return dict(state="invalid", error=str(exc))
+    if not parsed["enabled"]:
+        return dict(enabled=False, timezone=parsed["timezone"], in_window=True)
+    tz = ZoneInfo(parsed["timezone"])
+    st = work_schedule_state(parsed, now=now_utc)
+    out = dict(
+        enabled=True,
+        start=parsed["start"],
+        end=parsed["end"],
+        days=list(parsed["days"]),
+        timezone=parsed["timezone"],
+        in_window=st["in_window"],
+        period_date=st["period_date"],
+    )
+    if st["period_end"] is not None:
+        out["current_close_at"] = format_utc(st["period_end"])
+        out["current_close_at_local"] = st["period_end"].astimezone(tz).isoformat()
+    if st["next_open_at"] is not None:
+        out["next_open_at"] = format_utc(st["next_open_at"])
+        out["next_open_at_local"] = st["next_open_at"].astimezone(tz).isoformat()
+    return out

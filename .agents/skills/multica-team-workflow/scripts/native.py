@@ -23,7 +23,7 @@ from playwright_agents import (
     playwright_loop_for_engine,
     playwright_loop_guide,
 )
-from native_contract import CONTROL_HOLDS, control_description, matches_control
+from native_contract import CONTROL_HOLDS, WORK_SCHEDULE_KEY, build_work_schedule, control_description, default_work_schedule, encode_work_schedule, matches_control, parse_work_schedule
 from native_contract import CI_MARKER, ci_settings, verify_merge_grant, worker_concurrency_matches
 from native_contract import BRANCH_CI_MARKER, MERGE_SLOT_KEY, MERGE_SLOT_MARKER, branch_ci_grant
 from native_contract import DEFAULT_ISSUE_CONCURRENCY, valid_concurrency
@@ -164,6 +164,23 @@ def merge_policy(old, requested=None, transfer=None):
     if requested not in ("auto", "manual"):
         raise ValueError("Invalid merge policy; specify --merge-policy auto or manual")
     return requested
+
+
+def work_schedule_setting(old, metadata, args):
+    """Default new and upgraded installations to weekday 09:00-19:00 Asia/Shanghai; preserve saved choices."""
+    spec = getattr(args, "work_window", None)
+    days = getattr(args, "work_days", None)
+    tz = getattr(args, "work_timezone", None)
+    prior = None
+    if metadata and metadata.get(WORK_SCHEDULE_KEY):
+        prior = parse_work_schedule(metadata[WORK_SCHEDULE_KEY])
+    elif old and old.get("work_schedule"):
+        prior = parse_work_schedule(old["work_schedule"])
+    if spec is not None or days is not None or tz is not None:
+        return build_work_schedule(spec, days=days, timezone_name=tz, previous=prior)
+    if prior is not None:
+        return prior
+    return default_work_schedule()
 
 
 def saved_ci(old, transfer=None):
@@ -741,6 +758,13 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                           "verify-only": "仅依赖本地验收，仍遵守 GitHub 合并限制"}[mode])
     print("CI 失败修复仅检查", scope["repository"], "refs/heads/" + scope["branch"], "最新 push",
           "Verify 授权", [(workers[i]["name"], ci_workers.get(i, "deny")) for i in team["verify"]])
+    work_schedule = work_schedule_setting(old, metadata, args)
+    if work_schedule["enabled"]:
+        print("工作时间窗口", ",".join(work_schedule["days"]),
+              f"{work_schedule['start']}-{work_schedule['end']}", work_schedule["timezone"],
+              "（到点停探索建单并收尾已有工单后暂停，下个工作日开班自动恢复）")
+    else:
+        print("工作时间窗口", "关闭（全天运行）")
     embedded = {k:scope[k] for k in ("workspace", "project", "repository", "branch", "tech_lead", "merge_policy")}
     embedded.update(**ci, protocol=PROTOCOL, native_scope=scope_digest(scope), control_issue=control,
                     workspace_mode="issue-shared", ci_workers=ci_workers, qa_deploy_precheck=True,
@@ -829,7 +853,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         preview_result = dict(team, **ci, worker_limits=scope["worker_limits"], merge_policy=scope["merge_policy"], dispatch_backend="multica-native", dispatch=node.get("agent_id", "PREVIEW_DISPATCH"),
                     issuebot=intake.get("agent_id", "PREVIEW_ISSUEBOT"), scanbot=scanner.get("agent_id", "PREVIEW_SCANBOT"),
                     issue_concurrency=issue_limit, issue_public_to_workspace=workspace_access,
-                    control_issue=control, runtime_status=runtime_status, scan_bootstrap=scan_bootstrap)
+                    control_issue=control, runtime_status=runtime_status, scan_bootstrap=scan_bootstrap,
+                    work_schedule=work_schedule)
         if test_node:
             preview_result["testbot"] = test_node.get("agent_id", "PREVIEW_TESTBOT")
             preview_result["test_publish"] = test_grant["publish"]
@@ -863,9 +888,10 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if engine == "codex":
         state["auth_context"] = auth_context
     for key in ("activation", "embedded", "autopilot_id", "qa_autopilot_id", "qa_handoff_autopilot_id", "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id", "retired_ci_autopilot_id", "paused_for_update",
-                "paused_for_update_ids", "operator_hold", "pause_protection"):
+                "paused_for_update_ids", "operator_hold", "pause_protection", "work_window"):
         if key in old:
             state[key] = old[key]
+    state["work_schedule"] = work_schedule
     # Save old identities for nodes whose rename or Runtime update is still pending.
     for lane in GENERAL_RULES:
         key = lane + "_autopilot_id"
@@ -908,14 +934,17 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     merge_config = json.dumps(dict(**ci, merge_policy=scope["merge_policy"], merge_role="verify",
                                    merge_slot=MERGE_SLOT_KEY, max_concurrent_merges=1),
                               ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    encoded_schedule = encode_work_schedule(work_schedule)
     for key, value in dict(mtw_native_scope=scope_digest(scope), mtw_dispatcher_id=dispatcher,
-                           mtw_native_version=str(PROTOCOL), mtw_native_merge_policy=merge_config).items():
+                           mtw_native_version=str(PROTOCOL), mtw_native_merge_policy=merge_config,
+                           **{WORK_SCHEDULE_KEY: encoded_schedule}).items():
         if (item.get("metadata") or {}).get(key) != value:
             cli("issue", "metadata", "set", control, "--key", key, "--type", "string", "--value", value)
     confirmed_control = cli("issue", "get", control)
     metadata = confirmed_control.get("metadata") or {}
     if (MERGE_SLOT_KEY in metadata or metadata.get("mtw_native_merge_policy") != merge_config or metadata.get("mtw_dispatcher_id") != dispatcher
-            or metadata.get("mtw_native_scope") != scope_digest(scope)):
+            or metadata.get("mtw_native_scope") != scope_digest(scope)
+            or metadata.get(WORK_SCHEDULE_KEY) != encoded_schedule):
         raise ValueError("Verify merge policy read-back failed")
     retire_legacy(home)
     resume = getattr(args, "resume_native", False)
@@ -962,7 +991,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                 scanbot=ids[scan_name], scan_autopilot=state["scan_autopilot_id"],
                 ci_workers=ci_workers,
                 qa_dispatch_autopilot=state["qa_autopilot_id"], runtime_status=runtime_status,
-                scan_bootstrap=scan_bootstrap)
+                scan_bootstrap=scan_bootstrap, work_schedule=work_schedule)
     result.pop("ci_autopilot", None)
     if general:
         result["generalbot"] = ids[general["agent_name"]]

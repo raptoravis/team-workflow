@@ -13,8 +13,8 @@ from installation_lock import installation_lock
 from multica_api import check_scope, cli, load
 from native import native_agents, native_state
 from native_autopilots import TERMINAL, rule_specs, validate_schedule
-from native_contract import (valid_sha, parse_candidate, POLICY, PR_MERGE_STAGE, pr_merge_request_valid, BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_WINDOW_KEY,
-                             matches_control, parse_ticket, scope_digest, work_window_summary, work_item_source_valid)
+from native_contract import (valid_sha, parse_candidate, POLICY, PR_MERGE_STAGE, pr_merge_request_valid, BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY,
+                             matches_control, parse_ticket, scope_digest, work_schedule_summary, work_window_summary, work_item_source_valid)
 from native_health import quota_failure
 from resources import save
 from setup_workflow import matches_scope
@@ -48,10 +48,16 @@ def guard(state, api, now):
             and control["workspace_id"] == state["workspace"] and meta.get("mtw_native_scope") == scope
             and meta.get("mtw_dispatcher_id") == dispatch["id"], "CONTROL 身份变化")
     window = work_window_summary(meta.get(WORK_WINDOW_KEY), now=now)
+    schedule = work_schedule_summary(meta.get(WORK_SCHEDULE_KEY), now=now)
+    schedule_closed = (not window and bool(schedule) and (
+        schedule.get("state") == "invalid" or (schedule.get("enabled") and not schedule.get("in_window"))
+    ))
     require(not any(meta.get(k) for k in CONTROL_HOLDS) and not state.get("operator_hold")
             and not state.get("pending_registration") and not state.get("paused_for_update_ids")
             and state.get("activation", {}).get("status") != "quota_blocked"
             and meta.get("mtw_native_activation") not in ("paused", "quota_blocked")
+            and (not schedule or schedule.get("state") != "invalid")
+            and not schedule_closed
             and (not window or (window["state"] == "armed" and not window.get("expired"))),
             "维护、暂停、额度保护或工作窗口不允许执行")
     return dispatch, meta

@@ -16,13 +16,21 @@ import issue_intake
 import queue_drain
 from native_autopilots import rule_specs
 from native_contract import (
+    WORK_SCHEDULE_KEY,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     WORK_WINDOW_MARKER,
+    build_work_schedule,
+    default_work_schedule,
+    encode_work_schedule,
     encode_work_window,
     parse_duration_seconds,
     parse_pause_at,
+    parse_work_days,
+    parse_work_schedule,
     parse_work_window,
+    parse_work_window_range,
+    work_schedule_state,
 )
 from resources import save
 import test_native
@@ -896,6 +904,274 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         case.user = {"id": "other-user"}
         with self.assertRaisesRegex(ValueError, "original administrator"):
             ww.configure(case.home)
+
+
+class RecurringWorkScheduleTests(unittest.TestCase):
+    def test_default_schedule_and_weekday_window_evaluation(self):
+        sched = default_work_schedule()
+        self.assertEqual(sched, dict(
+            version=1,
+            enabled=True,
+            start="09:00",
+            end="19:00",
+            days=["mon", "tue", "wed", "thu", "fri"],
+            timezone="Asia/Shanghai",
+        ))
+        self.assertEqual(parse_work_days("weekdays"), ["mon", "tue", "wed", "thu", "fri"])
+        self.assertEqual(parse_work_days("daily"), ["mon", "tue", "wed", "thu", "fri", "sat", "sun"])
+        self.assertEqual(parse_work_days("fri,mon,wed"), ["mon", "wed", "fri"])
+        self.assertEqual(parse_work_window_range("9:00-19:00"), ("09:00", "19:00"))
+        for bad in ("19:00-09:00", "09:00-09:00", "25:00-26:00", "abc"):
+            with self.assertRaises(ValueError):
+                parse_work_window_range(bad)
+
+        # 2026-12-21 is Monday.
+        # Monday 08:59 CST == 00:59Z -> outside window, opens Monday 09:00 CST (01:00Z)
+        mon_before = datetime(2026, 12, 21, 0, 59, 0, tzinfo=timezone.utc)
+        st = work_schedule_state(sched, now=mon_before)
+        self.assertFalse(st["in_window"])
+        self.assertEqual(st["next_open_at"], datetime(2026, 12, 21, 1, 0, 0, tzinfo=timezone.utc))
+
+        # Monday 09:00 CST == 01:00Z -> inside window, closes Monday 19:00 CST (11:00Z)
+        mon_open = datetime(2026, 12, 21, 1, 0, 0, tzinfo=timezone.utc)
+        st = work_schedule_state(sched, now=mon_open)
+        self.assertTrue(st["in_window"])
+        self.assertEqual(st["period_date"], "2026-12-21")
+        self.assertEqual(st["period_end"], datetime(2026, 12, 21, 11, 0, 0, tzinfo=timezone.utc))
+
+        # Friday 19:00 CST (2026-12-25 11:00Z) -> outside window, next open Monday 2026-12-28 09:00 CST (01:00Z)
+        fri_close = datetime(2026, 12, 25, 11, 0, 0, tzinfo=timezone.utc)
+        st = work_schedule_state(sched, now=fri_close)
+        self.assertFalse(st["in_window"])
+        self.assertEqual(st["next_open_at"], datetime(2026, 12, 28, 1, 0, 0, tzinfo=timezone.utc))
+
+        # Saturday 10:00 CST (2026-12-26 02:00Z) -> outside window, next open Monday 09:00 CST
+        sat_morning = datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc)
+        st = work_schedule_state(sched, now=sat_morning)
+        self.assertFalse(st["in_window"])
+        self.assertEqual(st["next_open_at"], datetime(2026, 12, 28, 1, 0, 0, tzinfo=timezone.utc))
+
+        # Disabled schedule is always open
+        off = build_work_schedule("off")
+        self.assertFalse(off["enabled"])
+        self.assertTrue(work_schedule_state(off, now=sat_morning)["in_window"])
+
+    def _make_io(self, now):
+        cfg = tnd.make_config()
+        io = tnd.FakeIO(cfg, now=now)
+        scan_spec = rule_specs(cfg)["scan"]
+        io.autopilots["ap-scan"] = {
+            "id": "ap-scan",
+            "workspace_id": cfg["workspace"],
+            "project_id": cfg["project"],
+            "title": scan_spec["title"],
+            "description": scan_spec["prompt"],
+            "execution_mode": "run_only",
+            "assignee_id": "agent-scan",
+            "status": "active",
+        }
+        io.ap_runs["ap-scan"] = []
+        return cfg, io
+
+    def test_dispatch_arms_daily_window_at_workday_and_drains_at_19_00(self):
+        # Tuesday 2026-12-22 10:00 CST == 02:00Z
+        tue_morning = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
+        cfg, io = self._make_io(tue_morning)
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        io.add_issue("bug-1", status="todo",
+                     labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                     metadata={"mtw_native_scope": io.scope})
+
+        res = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(res["exit_reason"], "completed")
+        self.assertEqual(res["dispatched"], 1)
+        armed = parse_work_window(meta[WORK_WINDOW_KEY])
+        self.assertEqual(armed["mode"], "schedule")
+        self.assertEqual(armed["origin"], "schedule")
+        self.assertEqual(armed["schedule_date"], "2026-12-22")
+        self.assertEqual(armed["pause_at"], "2026-12-22T11:00:00Z")
+        self.assertFalse(queue_drain.intake_closed(meta, tue_morning))
+
+        # Advance to Tuesday 19:00 CST (11:00Z) -> intake closes immediately, existing issue continues draining
+        io.now_dt = datetime(2026, 12, 22, 11, 0, 5, tzinfo=timezone.utc)
+        self.assertTrue(queue_drain.intake_closed(meta, io.now_dt))
+        with patch.object(queue_drain, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = io.now_dt
+            self.assertEqual(issue_intake.create(io.cli, cfg["project"], io.scope, "mtw:[bug] late", "steps"),
+                             {"status": "draining"})
+        res2 = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(res2["exit_reason"], "completed")
+        draining = parse_work_window(meta[WORK_WINDOW_KEY])
+        self.assertEqual(draining["mode"], "drain")
+        self.assertEqual(draining["origin"], "schedule")
+        self.assertEqual(draining["issue_ids"], ["bug-1"])
+        self.assertNotIn("mtw_native_operator_hold", meta)
+
+        # Finish bug-1 -> dispatch pauses managed automations
+        io.issues["bug-1"]["status"] = "done"
+        io.runs["bug-1"][0]["status"] = "completed"
+        res3 = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(res3["exit_reason"], "work_window_paused")
+        self.assertEqual(meta["mtw_native_operator_hold"], WORK_WINDOW_HOLD_VALUE)
+        paused = parse_work_window(meta[WORK_WINDOW_KEY])
+        self.assertEqual(paused["state"], "paused")
+        self.assertEqual(paused["origin"], "schedule")
+
+    def test_weekend_closes_intake_and_explicit_run_for_overrides_schedule(self):
+        # Saturday 2026-12-26 10:00 CST == 02:00Z
+        sat = datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc)
+        cfg, io = self._make_io(sat)
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        self.assertTrue(queue_drain.intake_closed(meta, sat))
+        # Explicit operator overtime override allows intake and dispatch
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(
+            version=1, state="armed", mode="run_for",
+            pause_at="2026-12-26T04:00:00Z", timezone="Asia/Shanghai",
+            armed_at="2026-12-26T02:00:00Z", duration_seconds=7200,
+        ))
+        self.assertFalse(queue_drain.intake_closed(meta, sat))
+        io.add_issue("ot-bug", status="todo",
+                     labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                     metadata={"mtw_native_scope": io.scope})
+        res = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(res["dispatched"], 1)
+        self.assertEqual(parse_work_window(meta[WORK_WINDOW_KEY])["mode"], "run_for")
+
+    def test_overnight_schedule_drain_rolls_into_next_workday_but_manual_drain_does_not(self):
+        # Wednesday 09:05 CST == 01:05Z
+        wed_open = datetime(2026, 12, 23, 1, 5, 0, tzinfo=timezone.utc)
+        cfg, io = self._make_io(wed_open)
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        io.add_issue("carry", status="todo",
+                     labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                     metadata={"mtw_native_scope": io.scope})
+        # Schedule-origin drain from Tuesday night rolls over to Wednesday's 09:00-19:00 window
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(
+            version=1, state="armed", mode="drain", origin="schedule",
+            armed_at="2026-12-22T11:01:00Z", timezone="Asia/Shanghai", issue_ids=["carry"],
+        ))
+        res = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(res["exit_reason"], "completed")
+        rolled = parse_work_window(meta[WORK_WINDOW_KEY])
+        self.assertEqual(rolled["mode"], "schedule")
+        self.assertEqual(rolled["schedule_date"], "2026-12-23")
+        self.assertEqual(rolled["pause_at"], "2026-12-23T11:00:00Z")
+
+        # Manual drain (no origin="schedule") stays in drain mode
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(
+            version=1, state="armed", mode="drain",
+            armed_at="2026-12-22T11:01:00Z", timezone="Asia/Shanghai", issue_ids=["carry"],
+        ))
+        nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(parse_work_window(meta[WORK_WINDOW_KEY])["mode"], "drain")
+
+    def test_malformed_work_schedule_fails_closed(self):
+        cfg, io = self._make_io(datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc))
+        io.issues[cfg["control_issue"]]["metadata"][WORK_SCHEDULE_KEY] = "{broken"
+        res = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(res["exit_reason"], "invalid_work_schedule")
+        self.assertEqual(res["dispatched"], 0)
+
+    def test_install_defaults_to_weekday_schedule_and_preserves_operator_choices(self):
+        case = test_native.NativeInstallation()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.install()
+        meta = case.issues["control"]["metadata"]
+        self.assertEqual(parse_work_schedule(meta[WORK_SCHEDULE_KEY]), default_work_schedule())
+
+        # Upgrading an older installation without mtw_native_work_schedule enables the default
+        del meta[WORK_SCHEDULE_KEY]
+        state = health.native_state(case.home)
+        state.pop("work_schedule", None)
+        save(case.home / "native.json", state)
+        case.install()
+        self.assertEqual(parse_work_schedule(meta[WORK_SCHEDULE_KEY]), default_work_schedule())
+
+        # Disabling via work_window.py --schedule off persists across subsequent upgrades
+        next(agent for agent in case.agents if agent["id"] == "qa")["instructions"] += "\n" + ww.DRAIN_MARKER
+        def api(*a):
+            if a[:2] == ("autopilot", "runs"):
+                return dict(runs=[], total=0)
+            if a[:3] == ("issue", "metadata", "delete"):
+                case.issues[a[3]]["metadata"].pop(a[a.index("--key") + 1], None)
+                return {}
+            return case.remote(*a)
+        with (patch.object(ww, "check_scope"), patch.object(health, "check_scope"),
+              patch.object(ww, "cli", side_effect=api), patch.object(health, "cli", side_effect=api)):
+            off_res = ww.configure(case.home, schedule="off", apply=True)
+        self.assertFalse(off_res["work_schedule"]["enabled"])
+        case.install()
+        self.assertFalse(parse_work_schedule(meta[WORK_SCHEDULE_KEY])["enabled"])
+
+    def test_watchdog_auto_resumes_on_next_workday_09_00_and_never_resumes_weekend_or_manual_pause(self):
+        case = test_native.NativeInstallation()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.install()
+        case.autos["qa-ap"]["status"] = "paused"  # Manually paused beforehand
+        for ap_id in ("native-ap", "qa-handoff-ap", "scan-ap"):
+            case.autos[ap_id]["status"] = "paused"
+        meta = case.issues["control"]["metadata"]
+        meta["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
+        meta["mtw_native_activation"] = "paused"
+        # Paused Friday 19:05 CST (2026-12-25 11:05Z)
+        meta[WORK_WINDOW_KEY] = encode_work_window(dict(
+            version=1, state="paused", mode="drain", origin="schedule",
+            paused_at="2026-12-25T11:05:00Z", paused_by="dispatch",
+            timezone="Asia/Shanghai", issue_ids=[],
+            paused_autopilot_ids=["native-ap", "qa-handoff-ap", "scan-ap"],
+        ))
+        def api(*a):
+            if a[:2] == ("autopilot", "runs"):
+                return dict(runs=[], total=0)
+            if a[:3] == ("issue", "metadata", "delete"):
+                case.issues[a[3]]["metadata"].pop(a[a.index("--key") + 1], None)
+                return {}
+            return case.remote(*a)
+
+        with patch.object(health, "check_scope"), patch.object(health, "cli", side_effect=api):
+            # Saturday 10:00 CST -> stays paused
+            sat = health.inspect(case.home, apply=True, recover_work_window=True,
+                                 now=datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc))
+            self.assertNotIn("work_window_resumed", sat)
+            self.assertEqual(case.autos["native-ap"]["status"], "paused")
+
+            # Monday 08:59 CST -> stays paused
+            mon_early = health.inspect(case.home, apply=True, recover_work_window=True,
+                                       now=datetime(2026, 12, 28, 0, 59, 0, tzinfo=timezone.utc))
+            self.assertNotIn("work_window_resumed", mon_early)
+            self.assertEqual(case.autos["native-ap"]["status"], "paused")
+
+            # Monday 09:00 CST (01:00Z) -> auto-resumes paused rules (keeping manual qa-ap paused)
+            mon_open = health.inspect(case.home, apply=True, recover_work_window=True,
+                                      now=datetime(2026, 12, 28, 1, 0, 0, tzinfo=timezone.utc))
+            self.assertEqual(set(mon_open["work_window_resumed"]), {"native-ap", "qa-handoff-ap", "scan-ap"})
+            self.assertIsNone(mon_open["operator_hold"])
+            self.assertEqual(case.autos["qa-ap"]["status"], "paused")
+            self.assertEqual(case.autos["native-ap"]["status"], "active")
+            rearmed = parse_work_window(meta[WORK_WINDOW_KEY])
+            self.assertEqual(rearmed["mode"], "schedule")
+            self.assertEqual(rearmed["schedule_date"], "2026-12-28")
+            self.assertEqual(rearmed["pause_at"], "2026-12-28T11:00:00Z")
+
+            # Manual pause_now is NEVER auto-resumed
+            for ap_id in ("native-ap", "qa-handoff-ap", "scan-ap"):
+                case.autos[ap_id]["status"] = "paused"
+            meta["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
+            meta[WORK_WINDOW_KEY] = encode_work_window(dict(
+                version=1, state="paused", mode="pause_now",
+                pause_at="2026-12-28T02:00:00Z", paused_at="2026-12-28T02:00:00Z",
+                paused_by="operator", timezone="Asia/Shanghai",
+                paused_autopilot_ids=["native-ap", "qa-handoff-ap", "scan-ap"],
+            ))
+            tue_open = health.inspect(case.home, apply=True, recover_work_window=True,
+                                      now=datetime(2026, 12, 29, 1, 0, 0, tzinfo=timezone.utc))
+            self.assertNotIn("work_window_resumed", tue_open)
+            self.assertEqual(case.autos["native-ap"]["status"], "paused")
 
 
 if __name__ == "__main__":

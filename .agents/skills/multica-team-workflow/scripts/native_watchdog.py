@@ -39,6 +39,7 @@ def describe_blocker(blocker):
         "provider_quota": "检测到额度相关失败且没有更新的成功 Run。请核对 Runtime 使用的账号和额度，恢复后检查保护状态。",
         "dispatch_backlog": "派单相关自动化存在超过 6 个未结束 Run。请检查排队和运行中的 Run、Runtime 容量及是否有卡住的任务。",
         "invalid_work_window": "CONTROL 的工作窗口配置无法解析。请核对原安装配置和 CONTROL 中的工作窗口记录，确认后修复。",
+        "invalid_work_schedule": "CONTROL 的循环工作时间排班配置无法解析。请核对原安装配置和 CONTROL 中的工作时间排班记录，确认后修复。",
         "scan_catalog": "Scanbot 功能清单状态异常。请检查 Scanbot 最近 Run 和功能清单的发布、读取状态。",
     }
     explanation = guidance.get(code, "未识别的健康检查阻塞。请查看巡检输出和对应自动化的最近 Run，保留此代码供排查。")
@@ -97,7 +98,8 @@ def check(home, *, apply=False, recover=False, retire_quota_receipts=False, sche
     with installation_lock(home, "watchdog") if apply else nullcontext():
         state = native_state(home)
         health = inspect(home, apply=apply, recover_backlog=recover and apply,
-                         retire_quota_receipts=retire_quota_receipts and apply, scheduled=scheduled)
+                         retire_quota_receipts=retire_quota_receipts and apply,
+                         recover_work_window=recover and apply, scheduled=scheduled)
         scope = scope_digest(state)
         notifier = FeishuNotifier.from_cache_dir(home, cli_fn=cli, dry_run=not apply)
         path = home / "watchdog.json"
@@ -117,6 +119,8 @@ def check(home, *, apply=False, recover=False, retire_quota_receipts=False, sche
                           or now - catalog_since >= CATALOG_LAG_GRACE_SECONDS]
         result = dict(status=health["status"], hold=health.get("operator_hold"),
                       resumed=health.get("resumed_here", []), notices={}, pending=0, acknowledged=0)
+        if health.get("work_window_resumed"):
+            result["work_window_resumed"] = health["work_window_resumed"]
         if "quota_receipt_retired" in health:
             result["quota_receipt_retired"] = health["quota_receipt_retired"]
         if health.get("waiting_after_resume"):

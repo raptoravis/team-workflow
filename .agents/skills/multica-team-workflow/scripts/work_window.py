@@ -14,16 +14,23 @@ from native import native_agents, native_state
 from native_autopilots import PROJECT_REPORTS, plan_rules, validate_schedule
 from native_contract import (
     DRAIN_MARKER,
+    WORK_SCHEDULE_KEY,
     WORK_WINDOW_DEFAULT_TIMEZONE,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     WORK_WINDOW_MARKER,
+    build_work_schedule,
+    encode_work_schedule,
     encode_work_window,
     format_utc,
     parse_duration_seconds,
     parse_pause_at,
+    parse_work_schedule,
     parse_work_window,
+    schedule_window_record,
     scope_digest,
+    work_schedule_state,
+    work_schedule_summary,
     work_window_summary,
 )
 from native_health import control_snapshot, health_summary, quota_activation, read_histories, release_hold
@@ -89,10 +96,13 @@ def configure(
     clear=False,
     resume=False,
     resume_all=False,
-    timezone_name=WORK_WINDOW_DEFAULT_TIMEZONE,
+    schedule=None,
+    days=None,
+    timezone_name=None,
     apply=False,
     now=None,
 ):
+    schedule_requested = schedule is not None or days is not None
     actions = [
         name
         for name, enabled in (
@@ -101,15 +111,17 @@ def configure(
             ("drain", drain),
             ("pause_now", pause_now),
             ("clear", clear),
+            ("schedule", schedule_requested),
         )
         if enabled
     ]
     if len(actions) > 1:
-        raise ValueError("Specify at most one of --run-for, --pause-at, --drain, --pause-now, or --clear")
+        raise ValueError("Specify at most one of --run-for, --pause-at, --drain, --pause-now, --clear, or --schedule/--days")
     resume = resume or resume_all
     if resume and pause_now:
         raise ValueError("--resume cannot be combined with --pause-now")
-    tz_name = _validate_timezone(timezone_name)
+    explicit_tz = timezone_name
+    tz_name = _validate_timezone(timezone_name or WORK_WINDOW_DEFAULT_TIMEZONE)
     action = actions[0] if actions else ("resume" if resume else "status")
 
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
@@ -147,7 +159,7 @@ def configure(
 
     metadata, dispatch = control_snapshot(state, user["id"], node, scan, test_node, cli)
     support = _runtime_support(dispatch.get("instructions"))
-    if action in ("run_for", "pause_at") and support == "unsupported":
+    if action in ("run_for", "pause_at", "schedule") and support == "unsupported":
         raise ValueError("Installed Dispatch does not support scheduled work windows; upgrade this native installation first")
 
     plans = plan_rules(home, state, state, cli)
@@ -163,6 +175,25 @@ def configure(
     )
     current_window_raw = metadata.get(WORK_WINDOW_KEY)
     current_window = work_window_summary(current_window_raw, now=now_utc)
+    current_schedule_raw = metadata.get(WORK_SCHEDULE_KEY)
+    current_schedule = work_schedule_summary(current_schedule_raw, now=now_utc)
+    parsed_schedule = None
+    if current_schedule_raw:
+        try:
+            parsed_schedule = parse_work_schedule(current_schedule_raw)
+        except ValueError:
+            if action != "schedule":
+                raise ValueError("Malformed mtw_native_work_schedule on CONTROL; update or disable it with --schedule")
+    planned_schedule = None
+    if action == "schedule":
+        planned_schedule = build_work_schedule(
+            schedule,
+            days=days,
+            timezone_name=explicit_tz,
+            previous=parsed_schedule,
+        )
+    effective_schedule = planned_schedule if planned_schedule is not None else parsed_schedule
+    watchdog_configured = (home / "watchdog-binding.json").is_file()
     prior_window_ids = set()
     if current_window_raw:
         try:
@@ -241,6 +272,13 @@ def configure(
     if action in ("run_for", "pause_at", "drain") and not resume:
         if summary["operator_hold"] or any(p["data"]["autopilot"]["status"] != "active" for p in plans.values()):
             warnings.append("Managed automations are currently paused or held; pass --resume to resume them now.")
+    if effective_schedule and effective_schedule.get("enabled") and not watchdog_configured:
+        warnings.append("未检测到本机 Watchdog 绑定，到点收尾暂停后不会在下个工作日自动恢复；请安装 Watchdog 或手动运行 --resume。")
+    if action == "resume" and effective_schedule and effective_schedule.get("enabled"):
+        if not work_schedule_state(effective_schedule, now=now_utc)["in_window"]:
+            warnings.append("当前时间不在循环工作时段内；如要临时加班运行，请配合 --run-for 或 --pause-at，或用 --schedule off 关闭排班。")
+    if action == "pause_now" and effective_schedule and effective_schedule.get("enabled"):
+        warnings.append("--pause-now 属于显式立即暂停，不会在下个工作日由排班自动恢复；恢复请运行 --resume。")
 
     still_paused_manual = sorted(
         lane
@@ -252,6 +290,9 @@ def configure(
     effective = planned_record or (current_window if action in ("status", "resume") else None)
     if drain or (effective and effective.get("state") == "armed"):
         policy = DRAIN_POLICY if drain or effective.get("mode") == "drain" or effective.get("expired") else TIMED_POLICY
+    elif effective_schedule and effective_schedule.get("enabled") and action in ("status", "schedule", "resume"):
+        st_sched = work_schedule_state(effective_schedule, now=now_utc)
+        policy = TIMED_POLICY if st_sched["in_window"] else DRAIN_POLICY
     result = dict(
         observed_at=now_utc.isoformat(),
         action=action,
@@ -264,11 +305,14 @@ def configure(
         lanes={lane: data["status"] for lane, data in summary["lanes"].items()},
         current_work_window=current_window,
         planned_work_window=work_window_summary(planned_record, now=now_utc) if planned_record else None,
+        current_work_schedule=current_schedule,
+        planned_work_schedule=work_schedule_summary(planned_schedule, now=now_utc) if planned_schedule is not None else None,
+        watchdog_configured=watchdog_configured,
         warnings=warnings,
     )
     if action == "pause_at":
         result["rolled_to_next_day"] = rolled_to_next_day
-    if action in ("run_for", "pause_at", "drain"):
+    if action in ("run_for", "pause_at", "drain") or (action == "schedule" and planned_schedule and planned_schedule.get("enabled")):
         creators = set(state["qa"]) | {n["agent_id"] for n in nodes if n.get("role", "Dispatchbot") in (
             "Dispatchbot", "Issuebot", "Testbot")}
         agents = {a["id"]: a for a in cli("agent", "list")}
@@ -431,10 +475,76 @@ def configure(
         result["lanes"] = {lane: data["status"] for lane, data in refreshed["lanes"].items()}
         return result
 
+    if action == "schedule":
+        metadata = identity()
+        encoded_schedule = encode_work_schedule(planned_schedule)
+        cli("issue", "metadata", "set", control_id, "--key", WORK_SCHEDULE_KEY, "--type", "string", "--value", encoded_schedule)
+        metadata = identity()
+        if metadata.get(WORK_SCHEDULE_KEY) != encoded_schedule:
+            raise ValueError("Work schedule write was not confirmed on CONTROL")
+        state["work_schedule"] = planned_schedule
+        # Keep an existing schedule-generated armed window aligned with the updated schedule.
+        live_window = parse_work_window(metadata.get(WORK_WINDOW_KEY)) if metadata.get(WORK_WINDOW_KEY) else None
+        if live_window and live_window.get("state") == "armed" and live_window.get("mode") == "schedule":
+            if planned_schedule["enabled"] and work_schedule_state(planned_schedule, now=now_utc)["in_window"]:
+                refreshed_win = schedule_window_record(planned_schedule, now=now_utc)
+                encoded_win = encode_work_window(refreshed_win)
+                cli("issue", "metadata", "set", control_id, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", encoded_win)
+                metadata = identity()
+                if metadata.get(WORK_WINDOW_KEY) != encoded_win:
+                    raise ValueError("Work window alignment write was not confirmed on CONTROL")
+                state["work_window"] = refreshed_win
+            else:
+                cli("issue", "metadata", "delete", control_id, "--key", WORK_WINDOW_KEY)
+                metadata = identity()
+                if WORK_WINDOW_KEY in metadata:
+                    raise ValueError("Stale schedule window removal was not confirmed on CONTROL")
+                state.pop("work_window", None)
+        save(home / "native.json", state)
+        if resume:
+            replace_win = None
+            if planned_schedule["enabled"] and work_schedule_state(planned_schedule, now=now_utc)["in_window"]:
+                live_after = parse_work_window(metadata.get(WORK_WINDOW_KEY)) if metadata.get(WORK_WINDOW_KEY) else None
+                if not live_after or live_after.get("state") == "paused":
+                    replace_win = encode_work_window(schedule_window_record(planned_schedule, now=now_utc))
+            state, metadata, resumed = release_hold(
+                home,
+                state,
+                plans,
+                identity,
+                True,
+                extra_resume_ids=extra_ids,
+                now=now,
+                replace_window_encoded=replace_win,
+            )
+            result["resumed_here"] = resumed
+        refreshed = health_summary(state, plans, histories, metadata, now=now)
+        result["work_schedule"] = refreshed["work_schedule"]
+        result["work_window"] = refreshed["work_window"]
+        result["operator_hold"] = refreshed["operator_hold"]
+        result["status"] = refreshed["status"]
+        result["lanes"] = {lane: data["status"] for lane, data in refreshed["lanes"].items()}
+        return result
+
     # action == "resume"
-    state, metadata, resumed = release_hold(home, state, plans, identity, True, extra_resume_ids=extra_ids, now=now)
+    replace_win = None
+    if parsed_schedule and parsed_schedule.get("enabled") and work_schedule_state(parsed_schedule, now=now_utc)["in_window"]:
+        live_now = parse_work_window(metadata.get(WORK_WINDOW_KEY)) if metadata.get(WORK_WINDOW_KEY) else None
+        if not live_now or live_now.get("state") == "paused":
+            replace_win = encode_work_window(schedule_window_record(parsed_schedule, now=now_utc))
+    state, metadata, resumed = release_hold(
+        home,
+        state,
+        plans,
+        identity,
+        True,
+        extra_resume_ids=extra_ids,
+        now=now,
+        replace_window_encoded=replace_win,
+    )
     refreshed = health_summary(state, plans, histories, metadata, now=now)
     result["resumed_here"] = resumed
+    result["work_schedule"] = refreshed["work_schedule"]
     result["work_window"] = refreshed["work_window"]
     result["operator_hold"] = refreshed["operator_hold"]
     result["status"] = refreshed["status"]
@@ -445,12 +555,14 @@ def configure(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, help="Selected administrator set's exact cache directory")
+    parser.add_argument("--schedule", help="设置循环工作时间窗口（如 09:00-19:00、default 恢复缺省工作日 09:00-19:00，或 off 关闭改为全天运行）")
+    parser.add_argument("--days", help="配合 --schedule 设置生效星期（如 mon-fri、weekdays、daily 或 mon,tue,wed,thu,fri）")
     parser.add_argument("--drain", action="store_true", help="停止探索新问题和新建工单，继续派发并完成已有工单，自动暂停时汇报未完成项")
-    parser.add_argument("--run-for", help="限时探索和建单（如 2h、4h），到期后继续处理已有工单，完成后暂停")
-    parser.add_argument("--pause-at", help="指定停止探索和建单的时间（如 18:00 或 ISO-8601），已有工单处理完后暂停")
-    parser.add_argument("--timezone", default=WORK_WINDOW_DEFAULT_TIMEZONE, help="IANA timezone for naive --pause-at and display (default Asia/Shanghai)")
+    parser.add_argument("--run-for", help="限时探索和建单（如 2h、4h），到期后继续处理已有工单，完成后暂停（单次覆盖）")
+    parser.add_argument("--pause-at", help="指定停止探索和建单的时间（如 18:00 或 ISO-8601），已有工单处理完后暂停（单次覆盖）")
+    parser.add_argument("--timezone", default=None, help="IANA timezone for naive --pause-at, --schedule and display (default Asia/Shanghai)")
     parser.add_argument("--pause-now", action="store_true", help="Pause all managed automations immediately without killing in-flight runs")
-    parser.add_argument("--clear", action="store_true", help="Clear any scheduled work window from CONTROL and local cache")
+    parser.add_argument("--clear", action="store_true", help="Clear any active/paused work window from CONTROL and local cache (preserves --schedule)")
     parser.add_argument("--resume", action="store_true", help="Clear non-quota hold and resume rules paused by hold/work-window")
     parser.add_argument("--resume-all", action="store_true", help="Explicitly resume all managed rules including manual pauses and newly installed Testbot")
     parser.add_argument("--apply", action="store_true", help="Apply changes (default is read-only preview)")
@@ -467,6 +579,8 @@ def main(argv=None):
                 clear=args.clear,
                 resume=args.resume,
                 resume_all=args.resume_all,
+                schedule=args.schedule,
+                days=args.days,
                 timezone_name=args.timezone,
                 apply=args.apply,
             )

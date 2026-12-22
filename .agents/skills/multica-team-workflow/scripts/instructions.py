@@ -42,17 +42,17 @@ def template(name: str) -> str:
         intake = template("finding-intake")
         if name == "multica-qabot-runner":
             content = (
-                f"接单时及每轮探索、提单前回读 mtw_native_claim.control_issue 对应 CONTROL 的 {contract.WORK_WINDOW_KEY}，"
-                "按带时区的 pause_at 核对当前时间。到点立即停止探索，即使本次 Run 在截止前启动。"
-                "已到期、mode=drain、mtw_native_claim.drain 为 true 或存在 mtw_native_drain_closing 时只完成原单指定的路径或审计范围，"
+                f"接单时及每轮探索、提单前回读 mtw_native_claim.control_issue 对应 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，"
+                "按带时区的 pause_at 或启用的循环排班核对当前时间。到点或处于排班时段外立即停止探索，即使本次 Run 在截止前启动。"
+                "已到期、无临时覆盖且不在排班时段内、mode=drain、mtw_native_claim.drain 为 true 或存在 mtw_native_drain_closing 时只完成原单指定的路径或审计范围，"
                 "禁止探索新问题、另选路径或新建工单。跳过下文查重、提单和贴标签步骤，"
                 "偶遇问题和证据记在原单，按实际结果正常报告和交接。\n"
             ) + content
             intake = intake.replace("__SCOPE__", "__NATIVE_SCOPE__").replace("__CONTROL__", "CLAIM_CONTROL")
         elif name == "multica-testbot-suite":
             content = (
-                f"开始测试、每轮选例和提单前回读 CONTROL 的 {contract.WORK_WINDOW_KEY}，按带时区的 pause_at 核对当前时间。"
-                "到期（含在途 Run）、mode=drain 或存在 mtw_native_drain_closing 时立即"
+                f"开始测试、每轮选例和提单前回读 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，按带时区的 pause_at 或启用的循环排班核对当前时间。"
+                "到期（含在途 Run）、无临时覆盖且不在排班时段内、mode=drain 或存在 mtw_native_drain_closing 时立即"
                 "停止探索新问题、补选新用例和建单。仅执行已有工单所需的回归验证，偶遇问题记入本轮报告。"
                 "没有对应验证任务就结束本轮，不发布、不写心跳。\n"
             ) + content

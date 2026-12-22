@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from watchdog_identity import recovery_api, verify
+from watchdog_identity import recovery_api, verify, work_window_resume_api
 
 
 class WatchdogIdentityTests(unittest.TestCase):
@@ -93,6 +93,62 @@ class WatchdogIdentityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quota(*action)
         self.assertEqual(writes, [action])
+
+    def test_work_window_resume_api_restricts_mutations_and_rechecks_live_state(self):
+        from native_contract import (
+            WORK_SCHEDULE_KEY,
+            WORK_WINDOW_HOLD_VALUE,
+            WORK_WINDOW_KEY,
+            default_work_schedule,
+            encode_work_schedule,
+            encode_work_window,
+        )
+
+        sched_raw = encode_work_schedule(default_work_schedule())
+        win_raw = encode_work_window(dict(
+            version=1, state="paused", mode="drain", origin="schedule",
+            paused_at="2026-12-25T11:05:00Z", paused_by="dispatch",
+            timezone="Asia/Shanghai", issue_ids=[], paused_autopilot_ids=["dev"],
+        ))
+        next_raw = encode_work_window(dict(
+            version=1, state="armed", mode="schedule", origin="schedule",
+            schedule_date="2026-12-28", pause_at="2026-12-28T11:00:00Z",
+            armed_at="2026-12-28T01:00:00Z", timezone="Asia/Shanghai",
+        ))
+        meta = {
+            "mtw_native_scope": "scope",
+            "mtw_native_operator_hold": WORK_WINDOW_HOLD_VALUE,
+            WORK_SCHEDULE_KEY: sched_raw,
+            WORK_WINDOW_KEY: win_raw,
+        }
+        writes = []
+
+        def api(*args):
+            if args[:2] == ("issue", "get"):
+                return dict(metadata=meta)
+            if args[:2] == ("autopilot", "update") or args[:3] == ("issue", "metadata", "set"):
+                writes.append(args)
+                return {}
+            return self.cli(*args)
+
+        plans = {"dev": dict(id="dev", spec={})}
+        scoped = work_window_resume_api(self.binding, "run", api, plans, sched_raw, win_raw, next_raw, ["dev"])
+        action = ("autopilot", "update", "dev", "--status", "active")
+        with patch.dict("os.environ", self.env):
+            scoped(*action)
+            scoped("issue", "metadata", "set", "ctrl", "--key", WORK_WINDOW_KEY, "--type", "string", "--value", next_raw)
+            for forbidden in (
+                ("autopilot", "update", "qa", "--status", "active"),
+                ("autopilot", "trigger", "dev"),
+                ("issue", "metadata", "delete", "ctrl", "--key", WORK_SCHEDULE_KEY),
+            ):
+                with self.assertRaises(ValueError):
+                    scoped(*forbidden)
+            with patch.dict(meta, mtw_native_operator_hold="optimization"), self.assertRaises(ValueError):
+                scoped(*action)
+            with patch.dict(self.run, status="completed"), self.assertRaises(ValueError):
+                scoped(*action)
+        self.assertEqual(len(writes), 2)
 
     def test_changed_authority_or_run_fails_closed(self):
         for name, field, value in (("agent", "owner_id", "other"), ("agent", "runtime_id", "other"),

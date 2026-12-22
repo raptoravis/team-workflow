@@ -5,8 +5,8 @@ import hashlib
 import json
 import uuid
 
-from native_contract import (CONTROL_LABEL, MERGE_SLOT_KEY, PR_TYPE_LABELS, WORK_WINDOW_KEY,
-                             format_utc, parse_work_window)
+from native_contract import (CONTROL_LABEL, MERGE_SLOT_KEY, PR_TYPE_LABELS, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY,
+                             format_utc, parse_work_schedule, parse_work_window, work_schedule_state)
 from workflow_admin import project_issues
 
 CLOSING_KEY = "mtw_native_drain_closing"
@@ -51,9 +51,17 @@ def expired_cutoff(window, now):
 
 
 def intake_closed(meta, now=None):
+    current_now = now or datetime.now(timezone.utc)
+    if CLOSING_KEY in meta:
+        return True
     window = parse_work_window(meta.get(WORK_WINDOW_KEY))
-    return (CLOSING_KEY in meta or bool(window and window.get("mode") == "drain")
-            or expired_cutoff(window, now or datetime.now(timezone.utc)) is not None)
+    if window is not None:
+        return (window.get("mode") == "drain" or window.get("state") == "paused"
+                or expired_cutoff(window, current_now) is not None)
+    schedule = parse_work_schedule(meta.get(WORK_SCHEDULE_KEY))
+    if schedule and schedule["enabled"]:
+        return not work_schedule_state(schedule, current_now)["in_window"]
+    return False
 
 
 def _check_control(api, iid, project, scope):
@@ -136,13 +144,24 @@ def snapshot(rows, scope, control, *, cutoff=None):
     return sorted(ids)
 
 
-def arm(rows, scope, control, now, timezone_name, prior):
+def arm(rows, scope, control, now, timezone_name, prior, *, origin=None, cutoff_override=None):
     """Both automatic and explicit drains respect an already elapsed deadline."""
-    cutoff = expired_cutoff(prior, now) if prior and prior["state"] == "armed" else None
+    cutoff = cutoff_override if cutoff_override is not None else (
+        expired_cutoff(prior, now) if prior and prior["state"] == "armed" else None
+    )
     record = dict(version=1, state="armed", mode="drain", timezone=timezone_name,
                   armed_at=format_utc(now), issue_ids=snapshot(rows, scope, control, cutoff=cutoff))
-    if cutoff:
+    resolved_origin = origin or (prior.get("origin") if prior else None) or (
+        "schedule" if prior and prior.get("mode") == "schedule" else None
+    )
+    if resolved_origin:
+        record["origin"] = resolved_origin
+    if prior and prior.get("schedule_date"):
+        record["schedule_date"] = prior["schedule_date"]
+    if cutoff and prior and prior.get("pause_at"):
         record["intake_until"] = prior["pause_at"]
+    elif cutoff_override is not None:
+        record["intake_until"] = format_utc(cutoff_override)
     return record
 
 

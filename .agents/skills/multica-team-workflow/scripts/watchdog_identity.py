@@ -148,3 +148,67 @@ def recovery_api(binding, run, cli, plans, receipt, wanted=()):
             raise ValueError("Watchdog protection changed")
         return cli(*args)
     return scoped
+
+
+def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, next_window_encoded, wanted):
+    """Scoped capability allowing Watchdog to resume rules paused by a recurring work window."""
+    from native_autopilots import PROJECT_REPORTS
+    from native_contract import (
+        WORK_SCHEDULE_KEY,
+        WORK_WINDOW_HOLD_VALUE,
+        WORK_WINDOW_KEY,
+        parse_work_schedule,
+        parse_work_window,
+    )
+
+    schedule = parse_work_schedule(schedule_raw)
+    window = parse_work_window(window_raw)
+    next_window = parse_work_window(next_window_encoded)
+    targets = set(wanted)
+    report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
+    if (not schedule or not schedule["enabled"]
+            or not window or window.get("state") != "paused" or window.get("mode") == "pause_now"
+            or not next_window or next_window.get("state") != "armed" or next_window.get("mode") != "schedule"
+            or not targets or targets & report_ids
+            or not targets <= set(window.get("paused_autopilot_ids") or [])
+            or not targets <= set(binding["rules"].values())):
+        raise ValueError("Wrong work window resume authorization")
+    control = binding["control_issue"]
+    allowed = {
+        ("issue", "metadata", "delete", control, "--key", "mtw_native_operator_hold"),
+        ("issue", "metadata", "set", control, "--key", "mtw_native_operator_hold", "--type", "string", "--value", WORK_WINDOW_HOLD_VALUE),
+        ("issue", "metadata", "set", control, "--key", "mtw_native_activation", "--type", "string", "--value", "awaiting_run"),
+        ("issue", "metadata", "set", control, "--key", "mtw_native_activation", "--type", "string", "--value", "paused"),
+        ("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", next_window_encoded),
+        ("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", window_raw),
+    }
+    for plan in plans.values():
+        rid = plan["id"]
+        if rid not in targets:
+            continue
+        for status in ("active", "paused"):
+            allowed.add(("autopilot", "update", rid, "--status", status))
+        if "cron" in plan["spec"] and plan["spec"]["cron"]:
+            trigger, = plan["data"]["triggers"]
+            allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
+                         plan["spec"]["cron"], "--timezone", "Asia/Shanghai"))
+
+    def scoped(*args):
+        if (args == ("autopilot", "list") or args == ("issue", "get", control)
+                or (len(args) == 3 and args[:2] == ("autopilot", "get") and args[2] in binding["rules"].values())):
+            return cli(*args)
+        if args not in allowed or verify(binding, os.environ, cli) != run:
+            raise ValueError("Unauthorized watchdog write")
+        meta = cli("issue", "get", control).get("metadata") or {}
+        if (meta.get("mtw_native_scope") != binding["scope"]
+                or meta.get(WORK_SCHEDULE_KEY) != schedule_raw
+                or meta.get(WORK_WINDOW_KEY) not in (window_raw, next_window_encoded)
+                or any(meta.get(k) for k in ("mtw_admin_transfer", "mtw_native_maintenance",
+                                             "mtw_native_protection", "mtw_native_merge_slot"))
+                or meta.get("mtw_native_operator_hold") not in (None, WORK_WINDOW_HOLD_VALUE)
+                or (((args[:2] == ("autopilot", "update") and args[-1] == "active")
+                     or (args[:3] == ("issue", "metadata", "set") and WORK_WINDOW_KEY in args and next_window_encoded in args))
+                    and meta.get("mtw_native_operator_hold") != WORK_WINDOW_HOLD_VALUE)):
+            raise ValueError("Watchdog work window state changed")
+        return cli(*args)
+    return scoped

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from issue_workspace import workspace_names
 from multica_api import parallel_reads as parallel_reads
-from native_contract import CONTROL_HOLDS, WORK_WINDOW_KEY, active_claim_run, matches_control, parse_candidate, work_window_summary
+from native_contract import CONTROL_HOLDS, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, active_claim_run, matches_control, parse_candidate, work_schedule_summary, work_window_summary
 from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt, qa_handoff_prompt
 
 
@@ -98,10 +98,12 @@ def wake_dispatch(cli, issue, claim, now):
         ctrl = cli("issue", "get", wake["control"])
         cm = ctrl.get("metadata") or {}
         window = work_window_summary(cm.get(WORK_WINDOW_KEY), now=now)
+        schedule = work_schedule_summary(cm.get(WORK_SCHEDULE_KEY), now=now)
         if (not matches_control(ctrl, wake["control"], project, scope)
                 or cm.get("mtw_native_scope") != scope or cm.get("mtw_dispatcher_id") != wake["agent"]
                 or cm.get("mtw_native_activation") in ("paused", "quota_blocked")
                 or (window and window["state"] != "armed")
+                or (schedule and schedule.get("state") == "invalid")
                 or any(cm.get(k) for k in CONTROL_HOLDS)):
             return "held"
         rule = cli("autopilot", "get", wake["rule"])["autopilot"]
