@@ -44,6 +44,7 @@ jobs:
           git config --global user.name "Workflow tests"
           git config --global user.email "tests@localhost"
           python .agents/skills/multica-team-workflow/tests/contracts.py ${{ matrix.suite }}
+          python .agents/skills/orca-team-workflow/tests/contracts.py ${{ matrix.suite }}
   contracts:
     needs: checks
     if: always()

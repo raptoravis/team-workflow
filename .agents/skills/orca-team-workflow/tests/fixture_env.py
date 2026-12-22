@@ -1,0 +1,436 @@
+"""Offline test fixtures: real local bare Git remote + clone, plus FakeGitHubClient & FakeOrcaClient."""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from contracts import MANAGED_LABELS, format_utc, scope_digest
+from state_store import default_runtime_state, save_config, save_ledger, save_runtime_state
+from work_window import default_work_window_doc, save_work_window
+
+
+def run_git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+class FakeGitHubClient:
+    """In-memory GitHub Issues / Labels / PRs / Actions double matching GitHubClient's interface."""
+
+    def __init__(self, repository: str = "acme/demo", *, bare_remote: Path | None = None):
+        self.repository = repository
+        self.bare_remote = bare_remote
+        self.labels: dict[str, dict[str, str]] = {}
+        self.issues: dict[int, dict[str, Any]] = {}
+        self.prs: dict[int, dict[str, Any]] = {}
+        self.workflow_runs: list[dict[str, Any]] = []
+        self._next_issue = 1
+        self._next_pr = 100
+
+    def auth_status(self) -> str:
+        return "Logged in to github.com as test-user"
+
+    def list_labels(self) -> list[dict[str, Any]]:
+        return list(self.labels.values())
+
+    def sync_managed_labels(self, *, apply: bool = False) -> dict[str, Any]:
+        created, updated, unchanged = [], [], []
+        for name, (color, desc) in sorted(MANAGED_LABELS.items()):
+            cur = self.labels.get(name)
+            if cur is None:
+                created.append(name)
+                if apply:
+                    self.labels[name] = {"name": name, "color": color, "description": desc}
+            elif cur["color"].lower() != color.lower() or cur["description"] != desc:
+                updated.append(name)
+                if apply:
+                    self.labels[name] = {"name": name, "color": color, "description": desc}
+            else:
+                unchanged.append(name)
+        return {"created": created, "updated": updated, "unchanged": unchanged, "applied": apply}
+
+    def list_issues(self, *, state: str = "open", labels: list[str] | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        rows = []
+        for item in self.issues.values():
+            if state != "all" and item["state"].lower() != state.lower():
+                continue
+            if labels and not set(labels).issubset(set(item["label_names"])):
+                continue
+            rows.append(dict(item))
+        return rows[:limit]
+
+    def get_issue(self, number: int) -> dict[str, Any]:
+        if number not in self.issues:
+            raise KeyError(f"Issue #{number} not found")
+        return dict(self.issues[number])
+
+    def create_issue(self, *, title: str, body: str, labels: list[str] | None = None, created_at: str | None = None) -> dict[str, Any]:
+        num = self._next_issue
+        self._next_issue += 1
+        ts = created_at or format_utc(datetime.now(timezone.utc))
+        row = {
+            "number": num,
+            "title": title,
+            "body": body,
+            "state": "OPEN",
+            "label_names": list(labels or []),
+            "labels": [{"name": n} for n in (labels or [])],
+            "url": f"https://github.com/{self.repository}/issues/{num}",
+            "createdAt": ts,
+            "updatedAt": ts,
+            "closedAt": None,
+            "comments": [],
+        }
+        self.issues[num] = row
+        return dict(row)
+
+    def edit_issue_labels(self, number: int, *, add=(), remove=()) -> None:
+        row = self.issues[number]
+        lbls = [l for l in row["label_names"] if l not in set(remove)]
+        for a in add:
+            if a not in lbls:
+                lbls.append(a)
+        row["label_names"] = lbls
+        row["labels"] = [{"name": n} for n in lbls]
+
+    def close_issue(self, number: int, *, comment: str | None = None, reason: str = "completed") -> None:
+        row = self.issues[number]
+        row["state"] = "CLOSED"
+        row["closedAt"] = format_utc(datetime.now(timezone.utc))
+        if comment:
+            self.comment_issue(number, comment)
+
+    def comment_issue(self, number: int, body: str, *, meta: dict[str, Any] | None = None) -> None:
+        row = self.issues[number]
+        row.setdefault("comments", []).append({"body": body, "meta": meta})
+
+    def list_prs(self, *, head: str | None = None, base: str | None = None, state: str = "all", limit: int = 50) -> list[dict[str, Any]]:
+        out = []
+        for pr in self.prs.values():
+            if state != "all" and pr["state"].lower() != state.lower():
+                continue
+            if head and pr["headRefName"] != head:
+                continue
+            if base and pr["baseRefName"] != base:
+                continue
+            out.append(dict(pr))
+        return out[:limit]
+
+    def get_pr(self, pr_number: int) -> dict[str, Any]:
+        return dict(self.prs[pr_number])
+
+    def create_pr(self, *, head: str, base: str, title: str, body: str) -> dict[str, Any]:
+        num = self._next_pr
+        self._next_pr += 1
+        head_oid = ""
+        if self.bare_remote:
+            head_oid = run_git(self.bare_remote, "rev-parse", f"refs/heads/{head}")
+        pr = {
+            "number": num,
+            "title": title,
+            "body": body,
+            "state": "OPEN",
+            "url": f"https://github.com/{self.repository}/pull/{num}",
+            "headRefName": head,
+            "baseRefName": base,
+            "headRefOid": head_oid,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [],
+            "mergeCommit": None,
+        }
+        self.prs[num] = pr
+        return dict(pr)
+
+    def merge_pr(self, pr_number: int, *, method: str = "merge", match_head_sha: str | None = None) -> str:
+        pr = self.prs[pr_number]
+        if match_head_sha and pr.get("headRefOid") and pr["headRefOid"] != match_head_sha:
+            raise RuntimeError("Head SHA mismatch during merge")
+        pr["state"] = "MERGED"
+        pr["mergedAt"] = format_utc(datetime.now(timezone.utc))
+        # Advance bare remote base branch if present.
+        merge_oid = pr["headRefOid"]
+        if self.bare_remote and pr["headRefOid"]:
+            if method == "merge":
+                run_git(self.bare_remote, "update-ref", f"refs/heads/{pr['baseRefName']}", pr["headRefOid"])
+            merge_oid = run_git(self.bare_remote, "rev-parse", f"refs/heads/{pr['baseRefName']}")
+        pr["mergeCommit"] = {"oid": merge_oid}
+        return "Merged"
+
+    def list_workflow_runs(self, *, branch: str | None = None, event: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        rows = [
+            r for r in self.workflow_runs
+            if (not branch or r.get("headBranch") == branch) and (not event or r.get("event") == event)
+        ]
+        return rows[:limit]
+
+
+class FakeOrcaClient:
+    """In-memory Orca CLI double matching OrcaClient's interface."""
+
+    def __init__(self, *, repo_path: str = "", repository: str = "acme/demo", bots: list[str] | None = None):
+        self.repos = [
+            {
+                "id": "repo-fake-1",
+                "path": repo_path,
+                "gitRemoteIdentity": {"canonicalKey": f"github.com/{repository}"},
+            }
+        ]
+        self.bots = [{"id": f"bot-{i}", "name": name, "agent": "codex"} for i, name in enumerate(bots or ["空明"], 1)]
+        self.automations: dict[str, dict[str, Any]] = {}
+        self.workers: dict[str, dict[str, Any]] = {}
+        self.worker_outputs: dict[str, Any] = {}
+        self.released_workers: list[str] = []
+        self.worktrees: list[dict[str, Any]] = []
+        self.external_visibility: dict[str, str] = {}
+        self.bot_posts: list[dict[str, Any]] = []
+        self.runs: list[dict[str, Any]] = []
+        self.automation_runs: list[str] = []
+        self._auto_seq = 1
+        self._worker_seq = 1
+
+    def status(self) -> dict[str, Any]:
+        return {"app": {"running": True}, "runtime": {"reachable": True, "state": "ready"}}
+
+    def repo_list(self) -> list[dict[str, Any]]:
+        return list(self.repos)
+
+    def installed_agents(self) -> list[dict[str, Any]]:
+        return [{"id": "codex", "name": "Codex", "default": True}, {"id": "claude", "name": "Claude", "default": False}]
+
+    def bot_list(self) -> list[dict[str, Any]]:
+        return list(self.bots)
+
+    def repo_set_external_worktree_visibility(self, repo_id: str, mode: str = "show") -> dict[str, Any]:
+        self.external_visibility[repo_id] = mode
+        return {"repoId": repo_id, "externalWorktreeVisibility": mode}
+
+    def worktree_list(self, *, repo_id: str | None = None) -> list[dict[str, Any]]:
+        return list(self.worktrees)
+
+    def bot_post(self, message: str, *, bot: str | None = None) -> dict[str, Any]:
+        rec = {"bot": bot, "message": message}
+        self.bot_posts.append(rec)
+        return rec
+
+    def worktree_set(self, selector: str, **kwargs) -> dict[str, Any]:
+        return {"selector": selector, **kwargs}
+
+    def worktree_rm(self, selector: str, *, force: bool = False) -> dict[str, Any]:
+        return {"removed": selector, "force": force}
+
+    def reference_add(self, selector: str, *urls: str) -> dict[str, Any]:
+        return {"selector": selector, "urls": list(urls)}
+
+    def automations_list(self) -> list[dict[str, Any]]:
+        return list(self.automations.values())
+
+    def automations_create(self, **kwargs) -> dict[str, Any]:
+        aid = f"auto-{self._auto_seq}"
+        self._auto_seq += 1
+        row = {
+            "id": aid,
+            "name": kwargs["name"],
+            "prompt": kwargs["prompt"],
+            "trigger": kwargs.get("trigger"),
+            "time": kwargs.get("time_hhmm"),
+            "day": kwargs.get("day"),
+            "timezone": kwargs.get("timezone"),
+            "precheck": kwargs.get("precheck"),
+            "workspace": kwargs.get("workspace"),
+            "repo": kwargs.get("repo"),
+            "reuse_session": kwargs.get("reuse_session", False),
+            "enabled": not kwargs.get("disabled", False),
+            "status": "paused" if kwargs.get("disabled") else "active",
+            "bot": kwargs.get("bot"),
+            "agent": kwargs.get("agent"),
+            "model": kwargs.get("model"),
+            "effort": kwargs.get("effort"),
+        }
+        self.automations[aid] = row
+        return dict(row)
+
+    def automations_edit(self, automation_id: str, **kwargs) -> dict[str, Any]:
+        row = self.automations[automation_id]
+        for k, target_k in (
+            ("name", "name"),
+            ("prompt", "prompt"),
+            ("trigger", "trigger"),
+            ("time_hhmm", "time"),
+            ("day", "day"),
+            ("timezone", "timezone"),
+            ("precheck", "precheck"),
+            ("agent", "agent"),
+            ("model", "model"),
+            ("effort", "effort"),
+        ):
+            if kwargs.get(k) is not None:
+                row[target_k] = kwargs[k]
+        if kwargs.get("enabled") is True:
+            row["enabled"] = True
+            row["status"] = "active"
+        elif kwargs.get("enabled") is False:
+            row["enabled"] = False
+            row["status"] = "paused"
+        return dict(row)
+
+    def automations_remove(self, automation_id: str) -> dict[str, Any]:
+        self.automations.pop(automation_id, None)
+        return {"removed": automation_id}
+
+    def automations_run(self, automation_id: str) -> dict[str, Any]:
+        self.automation_runs.append(automation_id)
+        return {"automationId": automation_id, "runId": f"run-{len(self.automation_runs)}"}
+
+    def run_create(self, objective: str) -> dict[str, Any]:
+        rid = f"orca-run-{len(self.runs) + 1}"
+        rec = {"runId": rid, "objective": objective}
+        self.runs.append(rec)
+        return rec
+
+    def worker_start(self, **kwargs) -> dict[str, Any]:
+        worktree = kwargs.get("worktree")
+        creates = worktree in ("new-child", "new-top-level")
+        if not creates and any(kwargs.get(k) is not None for k in ("repo", "name", "base_branch", "setup")):
+            raise ValueError("FakeOrcaClient: creation flags (repo, name, base_branch, setup) rejected for existing worktree")
+        if kwargs.get("effort") and not kwargs.get("model"):
+            raise ValueError("FakeOrcaClient: --effort requires --model")
+        did = f"disp-{self._worker_seq}"
+        self._worker_seq += 1
+        ws_out = f"remote-ws-{self._worker_seq}" if (creates and kwargs.get("on_server")) else worktree
+        rec = {
+            "dispatchId": did,
+            "state": "running",
+            "liveness": "live",
+            "agent": kwargs.get("agent"),
+            "worktree": worktree,
+            "workspace": ws_out,
+            "task_title": kwargs.get("task_title"),
+            "spec": kwargs.get("spec"),
+            "on_server": kwargs.get("on_server"),
+            "model": kwargs.get("model"),
+            "effort": kwargs.get("effort"),
+        }
+        self.workers[did] = rec
+        return {"dispatchId": did, "state": "running", "workspace": ws_out}
+
+    def worker_list(self, *, run_id: str | None = None, include_remote: bool = False) -> list[dict[str, Any]]:
+        return list(self.workers.values())
+
+    def worker_show(self, dispatch_id: str) -> dict[str, Any]:
+        return dict(self.workers[dispatch_id])
+
+    def worker_read(
+        self,
+        dispatch_id: str,
+        *,
+        source: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        stored = self.worker_outputs.get(dispatch_id, "")
+        if isinstance(stored, dict):
+            return stored
+        # Return real Orca transcript structure by default so tests exercise real transcript extraction!
+        return {
+            "dispatchId": dispatch_id,
+            "source": "transcript",
+            "transcript": {
+                "messages": [
+                    {"role": "user", "blocks": [{"type": "text", "text": self.workers.get(dispatch_id, {}).get("spec", "")}]},
+                    {"role": "assistant", "blocks": [{"type": "text", "text": str(stored)}]},
+                ],
+                "limited": False,
+            },
+        }
+
+    def worker_release(self, dispatch_id: str) -> dict[str, Any]:
+        self.released_workers.append(dispatch_id)
+        if dispatch_id in self.workers:
+            self.workers[dispatch_id]["terminalState"] = "released"
+        return {"dispatchId": dispatch_id, "releaseState": "released"}
+
+
+def create_test_repo(tmp_root: Path, *, repository: str = "acme/demo", branch: str = "main") -> tuple[Path, Path, Path]:
+    """Create a real bare origin repo + local working clone + state dir with an initial commit."""
+    bare = (tmp_root / "origin.git").resolve()
+    work = (tmp_root / "repo").resolve()
+    state = (tmp_root / "state").resolve()
+    bare.mkdir(parents=True)
+    run_git(bare, "init", "--bare", "--initial-branch", branch)
+    subprocess.run(["git", "clone", str(bare), str(work)], check=True, capture_output=True, text=True)
+    # Set origin URL to fake github URL? Keep local bare as pushurl so real pushes work while origin matches repository!
+    run_git(work, "remote", "set-url", "origin", f"https://github.com/{repository}.git")
+    run_git(work, "config", f"url.{bare.as_uri()}.insteadOf", f"https://github.com/{repository}.git")
+    run_git(work, "checkout", "-B", branch)
+    (work / "README.md").write_text("# Demo\n", encoding="utf-8")
+    run_git(work, "add", "README.md")
+    run_git(work, "commit", "-m", "init")
+    run_git(work, "push", "-u", "origin", branch)
+    run_git(bare, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    state.mkdir(parents=True)
+    return bare, work, state
+
+
+def seed_installation(
+    state: Path,
+    repo: Path,
+    *,
+    repository: str = "acme/demo",
+    branch: str = "main",
+    merge_policy: str = "auto",
+    ci_mode: str = "configured",
+    ci_checks: list[str] | None = None,
+    verify_commit: str = "allow",
+    verify_push: str = "allow",
+    verify_merge: str = "allow",
+) -> dict[str, Any]:
+    scope = scope_digest(repository, branch, "default")
+    config = {
+        "version": 1,
+        "repository": repository,
+        "repo_dir": str(repo.resolve()),
+        "branch": branch,
+        "set_id": "default",
+        "scope": scope,
+        "state_dir": str(state.resolve()),
+        "worktree_root": str((state.parent / "worktrees").resolve()),
+        "tech_lead": "alice",
+        "bot_name": "空明",
+        "default_agent": "codex",
+        "orca_repo_id": "repo-fake-1",
+        "role_models": {},
+        "concurrency": {"dev": 2, "review": 2, "verify": 2, "qa": 2},
+        "ci_policy": {"ci_mode": ci_mode, "ci_checks": ci_checks if ci_checks is not None else ["CI / test"]},
+        "merge_policy": merge_policy,
+        "merge_method": "merge",
+        "verify_git_authorization": {
+            "commit": verify_commit,
+            "push": verify_push,
+            "merge": verify_merge,
+            "ci_branch": "manual",
+            "optimization": {"commit": "deny", "push": "deny", "merge": "deny"},
+        },
+        "scan_publish": "split",
+        "test_publish": "deny",
+        "enable_qa": True,
+        "generalbot": True,
+        "general_notify": False,
+        "excluded_labels": ["ai-fix"],
+    }
+    save_config(state, config)
+    save_ledger(state, {"version": 1, "labels": list(MANAGED_LABELS.keys()), "automations": {}})
+    save_runtime_state(state, default_runtime_state(scope))
+    save_work_window(state, default_work_window_doc())
+    return config

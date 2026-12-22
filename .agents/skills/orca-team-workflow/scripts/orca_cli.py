@@ -1,0 +1,517 @@
+"""Orca CLI resolution and typed wrappers for automations, orchestration, worktrees, bots, and agents."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from contracts import extract_worker_output_text
+
+
+class OrcaCliError(RuntimeError):
+    """Raised when an Orca CLI invocation fails or returns an error payload."""
+
+    def __init__(self, message: str, *, code: str | None = None, payload: Any = None):
+        super().__init__(message)
+        self.code = code
+        self.payload = payload
+
+
+def resolve_orca_executable() -> str:
+    """Follow Orca's official executable resolution precedence."""
+    env_cmd = (os.environ.get("ORCA_CLI_COMMAND") or "").strip()
+    if env_cmd:
+        return env_cmd
+    if (os.environ.get("ORCA_DEV_REPO_ROOT") or "").strip():
+        return "orca-dev"
+    if sys.platform.startswith("linux") and not os.environ.get("ORCA_TERMINAL_HANDLE"):
+        return "orca-ide"
+    return "orca"
+
+
+def _command_prefix(executable: str | None = None) -> list[str]:
+    exe = executable or resolve_orca_executable()
+    # Allow tests to point ORCA_CLI_COMMAND at a python script ("python path/to/fake_orca.py").
+    if exe.endswith(".py") and Path(exe).is_file():
+        return [sys.executable, exe]
+    if " " in exe and not Path(exe).exists():
+        import shlex
+        return shlex.split(exe, posix=(os.name != "nt"))
+    return [exe]
+
+
+def run_orca(
+    *args: str,
+    expect_json: bool = True,
+    timeout: int = 60,
+    retries: int = 2,
+    cwd: str | Path | None = None,
+    executable: str | None = None,
+) -> Any:
+    """Invoke the resolved Orca CLI with transient runtime_unavailable retry handling."""
+    cmd = [*_command_prefix(executable), *args]
+    if expect_json and "--json" not in cmd:
+        cmd.append("--json")
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd) if cwd else None,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise OrcaCliError(f"Orca CLI executable not found: {cmd[0]}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise OrcaCliError(f"Orca CLI timed out after {timeout}s: {' '.join(args[:3])}") from exc
+
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        parsed: Any = None
+        if expect_json and stdout:
+            try:
+                parsed = json.loads(stdout)
+            except json.JSONDecodeError:
+                parsed = None
+
+        if proc.returncode == 0:
+            if not expect_json:
+                return stdout
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                err = parsed.get("error") or {}
+                code = err.get("code") if isinstance(err, dict) else None
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                if code == "runtime_unavailable" and attempt < retries:
+                    time.sleep(2)
+                    continue
+                raise OrcaCliError(msg or "Orca command returned ok=false", code=code, payload=parsed)
+            if isinstance(parsed, dict) and "result" in parsed:
+                return parsed["result"]
+            return parsed if parsed is not None else stdout
+
+        code = None
+        msg = stderr or stdout or f"orca exited with code {proc.returncode}"
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                code = err.get("code")
+                msg = err.get("message") or msg
+        if (code == "runtime_unavailable" or "runtime_unavailable" in msg) and attempt < retries:
+            time.sleep(2)
+            last_error = OrcaCliError(msg, code=code, payload=parsed)
+            continue
+        raise OrcaCliError(msg, code=code, payload=parsed)
+
+    raise last_error or OrcaCliError("Orca CLI failed")
+
+
+class OrcaClient:
+    """High-level interface to Orca runtime primitives used by OTW."""
+
+    def __init__(
+        self,
+        *,
+        executable: str | None = None,
+        cwd: str | Path | None = None,
+        environment: str | None = "local",
+    ):
+        self.executable = executable
+        self.cwd = cwd
+        self.environment = environment
+
+    def _call(self, *args: str, expect_json: bool = True, timeout: int = 60, retries: int = 2) -> Any:
+        call_args = list(args)
+        if self.environment and "--environment" not in call_args and "--pairing-code" not in call_args:
+            call_args.extend(["--environment", self.environment])
+        return run_orca(
+            *call_args,
+            expect_json=expect_json,
+            timeout=timeout,
+            retries=retries,
+            cwd=self.cwd,
+            executable=self.executable,
+        )
+
+    # --- Runtime / discovery ---
+    def status(self) -> dict[str, Any]:
+        return self._call("status")
+
+    def repo_list(self) -> list[dict[str, Any]]:
+        res = self._call("repo", "list")
+        if isinstance(res, dict):
+            return list(res.get("repos") or [])
+        return list(res or [])
+
+    def installed_agents(self) -> list[dict[str, Any]]:
+        res = self._call("agent", "installed")
+        if isinstance(res, dict):
+            return list(res.get("agents") or [])
+        return list(res or [])
+
+    def bot_list(self) -> list[dict[str, Any]]:
+        res = self._call("bot", "list")
+        if isinstance(res, dict):
+            return list(res.get("bots") or [])
+        return list(res or [])
+
+    def host_list(self) -> list[dict[str, Any]]:
+        res = self._call("host", "list")
+        if isinstance(res, dict):
+            return list(res.get("hosts") or [])
+        return list(res or [])
+
+    def repo_set_external_worktree_visibility(self, repo_id: str, mode: str = "show") -> Any:
+        return self._call(
+            "repo", "set", "--repo", f"id:{repo_id}", "--external-worktree-visibility", mode,
+            retries=0,
+        )
+
+    def bot_post(self, message: str, *, bot: str | None = None) -> Any:
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix="otw-bot-post-", suffix=".txt", delete=False
+            ) as handle:
+                handle.write(message)
+                tmp_path = Path(handle.name)
+            args = ["bot", "post", "--to", "owner", "--text-file", str(tmp_path)]
+            if bot:
+                args.extend(["--bot", bot])
+            return self._call(*args, retries=0)
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    # --- Worktrees ---
+    def worktree_list(self, *, repo_id: str | None = None) -> list[dict[str, Any]]:
+        args = ["worktree", "list"]
+        if repo_id:
+            args.extend(["--repo", f"id:{repo_id}"])
+        res = self._call(*args)
+        if isinstance(res, dict):
+            return list(res.get("worktrees") or [])
+        return list(res or [])
+
+    def worktree_ps(self) -> list[dict[str, Any]]:
+        res = self._call("worktree", "ps")
+        if isinstance(res, dict):
+            return list(res.get("worktrees") or res.get("rows") or [])
+        return list(res or [])
+
+    def worktree_set(
+        self,
+        selector: str,
+        *,
+        comment: str | None = None,
+        workspace_status: str | None = None,
+        pr: int | None = None,
+        unread: bool = False,
+    ) -> Any:
+        args = ["worktree", "set", "--worktree", selector]
+        if comment is not None:
+            args.extend(["--comment", comment])
+        if workspace_status is not None:
+            args.extend(["--workspace-status", workspace_status])
+        if pr is not None:
+            args.extend(["--pr", str(pr)])
+        if unread:
+            args.append("--unread")
+        return self._call(*args)
+
+    def worktree_rm(self, selector: str, *, force: bool = False) -> Any:
+        args = ["worktree", "rm", "--worktree", selector]
+        if force:
+            args.append("--force")
+        return self._call(*args, retries=0)
+
+    def reference_add(self, selector: str, *urls: str) -> Any:
+        if not urls:
+            return None
+        return self._call("reference", "add", *urls, "--worktree", selector)
+
+    # --- Automations ---
+    def automations_list(self) -> list[dict[str, Any]]:
+        res = self._call("automations", "list")
+        if isinstance(res, dict):
+            return list(res.get("automations") or [])
+        return list(res or [])
+
+    def automations_show(self, automation_id: str) -> dict[str, Any]:
+        return self._call("automations", "show", automation_id)
+
+    def automations_create(
+        self,
+        *,
+        name: str,
+        prompt: str,
+        trigger: str | None = None,
+        time_hhmm: str | None = None,
+        day: int | None = None,
+        timezone: str | None = None,
+        on_events: list[str] | None = None,
+        bot: str | None = None,
+        provider: str | None = None,
+        repo: str | None = None,
+        workspace: str | None = None,
+        workspace_mode: str | None = None,
+        reuse_session: bool = False,
+        setup: str | None = None,
+        precheck: str | None = None,
+        precheck_timeout: int | None = None,
+        agent: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        extra_agent_args: str | None = None,
+        runs_in: str | None = None,
+        results_to: str | None = None,
+        disabled: bool = False,
+    ) -> dict[str, Any]:
+        args = ["automations", "create", "--name", name, "--prompt", prompt]
+        if trigger:
+            args.extend(["--trigger", trigger])
+        if time_hhmm:
+            args.extend(["--time", time_hhmm])
+        if day is not None:
+            args.extend(["--day", str(day)])
+        if timezone:
+            args.extend(["--timezone", timezone])
+        for ev in on_events or ():
+            args.extend(["--on", ev])
+        if bot:
+            args.extend(["--bot", bot])
+            if agent:
+                args.extend(["--agent", agent])
+            if model:
+                args.extend(["--model", model])
+            if effort and model:
+                args.extend(["--effort", effort])
+            if runs_in:
+                args.extend(["--runs-in", runs_in])
+            if results_to:
+                args.extend(["--results-to", results_to])
+        else:
+            if provider:
+                args.extend(["--provider", provider])
+            if workspace:
+                args.extend(["--workspace", workspace])
+            elif repo:
+                args.extend(["--repo", repo])
+            if workspace_mode:
+                args.extend(["--workspace-mode", workspace_mode])
+            if reuse_session and workspace:
+                args.append("--reuse-session")
+            if setup and not workspace:
+                args.extend(["--setup", setup])
+            if extra_agent_args:
+                args.append(f"--extra-agent-args={extra_agent_args}")
+        if precheck:
+            args.extend(["--precheck", precheck])
+        if precheck_timeout is not None:
+            args.extend(["--precheck-timeout", str(precheck_timeout)])
+        if disabled:
+            args.append("--disabled")
+        return self._call(*args, retries=0)
+
+    def automations_edit(
+        self,
+        automation_id: str,
+        *,
+        name: str | None = None,
+        prompt: str | None = None,
+        trigger: str | None = None,
+        time_hhmm: str | None = None,
+        day: int | None = None,
+        timezone: str | None = None,
+        precheck: str | None = None,
+        precheck_timeout: int | None = None,
+        enabled: bool | None = None,
+        agent: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        args = ["automations", "edit", automation_id]
+        if name is not None:
+            args.extend(["--name", name])
+        if prompt is not None:
+            args.extend(["--prompt", prompt])
+        if trigger is not None:
+            args.extend(["--trigger", trigger])
+        if time_hhmm is not None:
+            args.extend(["--time", time_hhmm])
+        if day is not None:
+            args.extend(["--day", str(day)])
+        if timezone is not None:
+            args.extend(["--timezone", timezone])
+        if precheck is not None:
+            args.extend(["--precheck", precheck])
+        if precheck_timeout is not None:
+            args.extend(["--precheck-timeout", str(precheck_timeout)])
+        if enabled is True:
+            args.append("--enabled")
+        elif enabled is False:
+            args.append("--disabled")
+        if agent is not None:
+            args.extend(["--agent", agent])
+        if model is not None:
+            args.extend(["--model", model])
+        if effort is not None and model is not None:
+            args.extend(["--effort", effort])
+        return self._call(*args, retries=0)
+
+    def automations_remove(self, automation_id: str) -> Any:
+        return self._call("automations", "remove", automation_id, retries=0)
+
+    def automations_run(self, automation_id: str) -> dict[str, Any]:
+        return self._call("automations", "run", automation_id, retries=0)
+
+    def automations_runs(self, automation_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        res = self._call("automations", "runs", "--id", automation_id, "--limit", str(limit))
+        if isinstance(res, dict):
+            return list(res.get("runs") or [])
+        return list(res or [])
+
+    # --- Orchestration (Runs / Tasks / Workers) ---
+    def run_create(self, objective: str) -> dict[str, Any]:
+        return self._call("orchestration", "run-create", "--objective", objective, retries=0)
+
+    def run_list(self) -> list[dict[str, Any]]:
+        res = self._call("orchestration", "run-list")
+        if isinstance(res, dict):
+            return list(res.get("runs") or [])
+        return list(res or [])
+
+    def worker_start(
+        self,
+        *,
+        spec: str,
+        agent: str,
+        worktree: str | None = None,
+        task_title: str | None = None,
+        repo: str | None = None,
+        name: str | None = None,
+        base_branch: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        on_server: str | None = None,
+        run_id: str | None = None,
+        keep_open: bool = False,
+        setup: str | None = None,
+    ) -> dict[str, Any]:
+        if effort and not model:
+            raise ValueError("orca orchestration worker-start requires --model whenever --effort is specified")
+        creates_worktree = worktree in ("new-child", "new-top-level")
+        if not creates_worktree and any(v is not None for v in (repo, name, base_branch, setup)):
+            raise ValueError(
+                "Creation flags (repo, name, base_branch, setup) are only valid with worktree='new-child' or 'new-top-level'"
+            )
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix="otw-spec-", suffix=".md", delete=False
+            ) as handle:
+                handle.write(spec)
+                tmp_path = Path(handle.name)
+            args = ["orchestration", "worker-start", "--agent", agent, "--spec-file", str(tmp_path)]
+            if worktree:
+                args.extend(["--worktree", worktree])
+            if task_title:
+                args.extend(["--task-title", task_title])
+            if creates_worktree:
+                if repo:
+                    args.extend(["--repo", repo])
+                if name:
+                    args.extend(["--name", name])
+                if base_branch:
+                    args.extend(["--base-branch", base_branch])
+                if setup:
+                    args.extend(["--setup", setup])
+            if model:
+                args.extend(["--model", model])
+                if effort:
+                    args.extend(["--effort", effort])
+            if on_server:
+                args.extend(["--on", on_server])
+            if run_id:
+                args.extend(["--run", run_id])
+            if keep_open:
+                args.append("--keep-open")
+            return self._call(*args, timeout=120, retries=0)
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    def worker_list(self, *, run_id: str | None = None, include_remote: bool = False) -> list[dict[str, Any]]:
+        args = ["orchestration", "worker-list"]
+        if run_id:
+            args.extend(["--run", run_id])
+        if include_remote:
+            args.append("--include-remote")
+        res = self._call(*args)
+        if isinstance(res, dict):
+            return list(res.get("workers") or res.get("dispatches") or [])
+        return list(res or [])
+
+    def worker_show(self, dispatch_id: str) -> dict[str, Any]:
+        return self._call("orchestration", "worker-show", "--dispatch", dispatch_id)
+
+    def worker_read(
+        self,
+        dispatch_id: str,
+        *,
+        source: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        args = ["orchestration", "worker-read", "--dispatch", dispatch_id]
+        if source:
+            args.extend(["--source", source])
+        if cursor:
+            args.extend(["--cursor", cursor])
+        if limit is not None:
+            args.extend(["--limit", str(limit)])
+        return self._call(*args)
+
+    def worker_read_all_text(self, dispatch_id: str, *, max_pages: int = 12) -> str:
+        """Read and concatenate bounded pages from a worker Dispatch across transcript or terminal sources."""
+        pages: list[str] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(max_pages):
+            res = self.worker_read(dispatch_id, cursor=cursor)
+            text = extract_worker_output_text(res)
+            if text:
+                pages.append(text)
+            if not isinstance(res, dict):
+                break
+            transcript = res.get("transcript") if isinstance(res.get("transcript"), dict) else {}
+            limited = bool(res.get("limited") or transcript.get("limited"))
+            next_cursor = transcript.get("nextCursor") or res.get("nextCursor")
+            if not limited or not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return "\n".join(pages)
+
+    def worker_stop(self, dispatch_id: str) -> dict[str, Any]:
+        return self._call("orchestration", "worker-stop", "--dispatch", dispatch_id, retries=0)
+
+    def worker_release(self, dispatch_id: str) -> dict[str, Any]:
+        return self._call("orchestration", "worker-release", "--dispatch", dispatch_id, retries=0)
+
+    def is_available(self) -> bool:
+        exe = resolve_orca_executable()
+        if exe.endswith(".py") and Path(exe).is_file():
+            return True
+        return bool(shutil.which(exe) or Path(exe).is_file())

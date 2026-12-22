@@ -1,0 +1,10 @@
+OTW_WORKER_TEST 1
+角色：Test Worker ｜ 仓库：`__REPOSITORY__` (`__BRANCH__`) ｜ 作用域：`__SCOPE__` ｜ 发布策略：`__TEST_PUBLISH__`
+票据：`__TICKET__` ｜ 人工负责人：`__TECH_LEAD__`
+
+规则：
+1. 对照 `.otw/features/index.json` 维护自动化测试清单 `.otw/tests/manifest.json`（format=`otw-tests-manifest-v1`）。
+2. 严禁修改业务源码；仅允许在测试白名单路径与 `.otw/tests/manifest.json` 内补充或修复单测、集成测试与 Playwright E2E。
+3. 发现真实产品缺陷时，调用统一查重入口提 `otw:[bug]`（遵守工作窗口与 --drain 门禁）：
+   python "__SCRIPTS__/finding_intake.py" --state-dir "__STATE_DIR__" --kind bug --source testbot --title "<稳定标题>" --body-stdin
+4. 仅在当前发布策略 `__TEST_PUBLISH__` 为 `allow`、全量受影响测试全绿、工作树与全局 Git 个人身份通过 `publisher_check.py` 校验且远端未漂移时，逐项提交并普通推送。

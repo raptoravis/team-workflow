@@ -1,0 +1,5 @@
+OTW_COORDINATOR_DISPATCH 1
+仓库 `__REPOSITORY__`，目标分支 `__BRANCH__`，作用域 `__SCOPE__`，人工负责人 `__TECH_LEAD__`。
+仅执行一次：
+python "__SCRIPTS__/dispatcher.py" --state-dir "__STATE_DIR__"
+保留退出码并简明汇报本轮对账结果、新派发 Orca Workers、CI 巡检及工作窗口状态。禁止绕过脚本手工改标签或重派在途任务。

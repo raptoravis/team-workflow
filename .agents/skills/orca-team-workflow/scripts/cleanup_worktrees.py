@@ -1,0 +1,374 @@
+"""Preview or safely clean up closed OTW issue worktrees, local otw/* branches, and origin fix/* branches."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from contracts import valid_sha
+from github_api import GitHubClient
+from issue_workspace import validate_workspace_record, workspace_policy
+from orca_cli import OrcaClient
+from publisher_check import check_origin, common_git_dir, git
+from state_store import ensure_safe_path, load_config, load_runtime_state, save_runtime_state, state_lock
+
+TEST_CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+DEPENDENCIES = {"node_modules", ".venv"}
+GIT_OPERATIONS = (
+    "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+    "rebase-apply", "rebase-merge", "sequencer", "BISECT_START", "index.lock",
+)
+
+
+def registered_worktrees(repo: Path) -> dict[Path, dict[str, str]]:
+    entries: dict[Path, dict[str, str]] = {}
+    raw = git(repo, "worktree", "list", "--porcelain", "-z")
+    for block in raw.split("\0\0"):
+        if not block:
+            continue
+        fields: dict[str, str] = {}
+        for line in block.split("\0"):
+            if not line:
+                continue
+            k, sep, v = line.partition(" ")
+            fields[k] = v if sep else "1"
+        if "worktree" in fields:
+            entries[Path(fields["worktree"]).resolve()] = fields
+    return entries
+
+
+def _parse_ls_remote(listing: str, target: str) -> dict[str, str]:
+    refs: dict[str, str] = {}
+    for line in listing.splitlines():
+        if "\t" not in line:
+            continue
+        value, ref = line.split("\t", 1)
+        if value.startswith("ref: refs/heads/") and ref == "HEAD":
+            refs["HEAD"] = value.removeprefix("ref: refs/heads/")
+        elif ref.startswith("refs/heads/") and valid_sha(value):
+            refs[ref] = value
+    if not refs.get("refs/heads/" + target) or not refs.get("HEAD"):
+        raise ValueError("无法核实 origin 目标分支或默认分支")
+    return refs
+
+
+def remote_heads(repo: Path, target: str, remote: str | None) -> tuple[str, str, str | None]:
+    args = ["ls-remote", "--symref", "origin", "HEAD", f"refs/heads/{target}"]
+    if remote:
+        args.append(f"refs/heads/{remote}")
+    listing = git(repo, *args, timeout=60)
+    refs = _parse_ls_remote(listing, target)
+    return refs["HEAD"], refs[f"refs/heads/{target}"], refs.get(f"refs/heads/{remote}") if remote else None
+
+
+def local_tip(repo: Path, branch: str) -> str | None:
+    ref = f"refs/heads/{branch}"
+    rows = git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)", ref, check=False)
+    if not rows:
+        return None
+    parts = rows.split("\t")
+    if len(parts) != 2 or parts[0] != ref or not valid_sha(parts[1]):
+        raise ValueError(f"本地分支引用异常: {branch}")
+    return parts[1]
+
+
+def check_worktree_files(path: Path, row: dict[str, Any], include_caches: bool, *, snapshot: bool) -> str | None:
+    status = git(
+        path, "--no-optional-locks", "status", "--porcelain=v2", "-z",
+        "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none",
+    )
+    dependencies: list[str] = []
+    for line in status.split("\0"):
+        if not line:
+            continue
+        if not line.startswith("! "):
+            return "有改动或未跟踪文件"
+        name = line[2:]
+        ignored = PurePosixPath(name)
+        dirs = ignored.parts if name.endswith("/") else ignored.parts[:-1]
+        if TEST_CACHES.intersection(dirs):
+            continue
+        if name.endswith("/") and ignored.name in DEPENDENCIES:
+            dependencies.append(name)
+        else:
+            return f"有其他 Git 忽略的文件 {name}"
+    if dependencies and not include_caches:
+        return "有被忽略的依赖目录 " + ", ".join(sorted(dependencies))
+    deps_sorted = sorted(dependencies)
+    if snapshot:
+        row["caches"] = deps_sorted
+    elif row.get("caches") != deps_sorted:
+        return "缓存清单在清理前已变化"
+    return None
+
+
+def local_check(repo: Path, path: Path, row: dict[str, Any], include_caches: bool, *, snapshot: bool = False) -> str | None:
+    entries = registered_worktrees(repo)
+    entry = entries.get(path)
+    if not entry or "locked" in entry or "prunable" in entry:
+        return "未登记、已锁定或登记失效"
+    if (
+        path == repo
+        or path.resolve() != path
+        or Path.cwd().resolve().is_relative_to(path)
+        or not (path / ".git").is_file()
+        or (path / ".git").is_symlink()
+        or common_git_dir(path) != common_git_dir(repo)
+    ):
+        return "当前目录或仓库归属异常"
+    ref = f"refs/heads/{row['branch']}"
+    if entry.get("branch") != ref and "detached" not in entry:
+        return "本地分支与登记不符"
+    if any(p != path and other.get("branch") == ref for p, other in entries.items()):
+        return "另一工作树正在使用本地分支"
+    tip = local_tip(repo, row["branch"])
+    if snapshot:
+        row["head"] = entry.get("HEAD")
+        row["local_sha"] = tip
+    elif entry.get("HEAD") != row.get("head") or tip != row.get("local_sha"):
+        return "工作树或本地分支已变化"
+    git_dir = Path(git(path, "rev-parse", "--absolute-git-dir"))
+    if any((git_dir / op).exists() for op in GIT_OPERATIONS):
+        return "Git 操作尚未结束"
+    return check_worktree_files(path, row, include_caches, snapshot=snapshot)
+
+
+def _is_merged(repo: Path, sha: str, target_sha: str, entry: dict[str, Any]) -> bool:
+    try:
+        git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", sha, target_sha)
+        return True
+    except RuntimeError:
+        pass
+    # Handle squash/merge commits recorded in state when PR head was squashed into target.
+    merged = entry.get("merged") or {}
+    pub = entry.get("published") or {}
+    merge_sha = merged.get("merge_sha")
+    if valid_sha(merge_sha) and pub.get("head_sha") == sha:
+        try:
+            git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", merge_sha, target_sha)
+            return True
+        except RuntimeError:
+            pass
+    return False
+
+
+def _check_branch_only(repo: Path, row: dict[str, Any], *, snapshot: bool = False) -> str | None:
+    """Validate state when the worktree directory was already removed in a prior partial cleanup."""
+    entries = registered_worktrees(repo)
+    ref = f"refs/heads/{row['branch']}"
+    if any(other.get("branch") == ref for other in entries.values()):
+        return "另一工作树正在使用本地分支"
+    tip = local_tip(repo, row["branch"])
+    if snapshot:
+        row["head"] = None
+        row["local_sha"] = tip
+        row["caches"] = []
+    elif tip != row.get("local_sha"):
+        return "本地分支已变化"
+    return None
+
+
+def remove_group(repo: Path, config: dict[str, Any], path: Path, row: dict[str, Any], include_caches: bool, *, orca: OrcaClient | None = None) -> None:
+    target = config["branch"]
+    remote = row.get("remote")
+    check_origin(repo, config["repository"])
+    state_validator = (lambda: local_check(repo, path, row, include_caches)) if path.exists() else (lambda: _check_branch_only(repo, row))
+
+    if row.get("remote_sha") and remote:
+        default, target_sha, remote_sha = remote_heads(repo, target, remote)
+        if (
+            target_sha != row["target_sha"]
+            or remote_sha != row["remote_sha"]
+            or default in (remote, row["branch"])
+            or state_validator()
+        ):
+            raise ValueError("清理前远端分支或工作树状态已变化")
+        ref = f"refs/heads/{remote}"
+        git(
+            repo,
+            "-c", "remote.origin.mirror=false",
+            "push", "--no-follow-tags", "--recurse-submodules=no",
+            f"--force-with-lease={ref}:{row['remote_sha']}",
+            "origin", ":" + ref,
+            timeout=90,
+        )
+        row["completed"].append("remote")
+
+    default, target_sha, remote_sha = remote_heads(repo, target, remote)
+    if remote_sha or target_sha != row["target_sha"] or default in (row["branch"], remote):
+        raise ValueError("远端分支回读校验不符")
+    if state_validator():
+        raise ValueError("本地工作树或分支状态变化")
+
+    # Best-effort unregister from Orca before git worktree remove if tracked.
+    if orca and row.get("orca_worktree_id"):
+        try:
+            orca.worktree_rm(f"id:{row['orca_worktree_id']}")
+        except Exception:
+            pass
+
+    if path.exists():
+        git(repo, "worktree", "remove", "--", str(path))
+        row["completed"].append("worktree")
+
+    if row.get("local_sha"):
+        ref = f"refs/heads/{row['branch']}"
+        if any(e.get("branch") == ref for e in registered_worktrees(repo).values()):
+            raise ValueError("本地分支仍被其他工作树检出")
+        git(repo, "update-ref", "--no-deref", "-d", ref, row["local_sha"])
+        row["completed"].append("local")
+
+    if local_tip(repo, row["branch"]) or path.exists():
+        raise ValueError("本地清理结果核验失败")
+
+
+def cleanup(
+    home: Path,
+    *,
+    issues: tuple[int, ...] = (),
+    apply: bool = False,
+    include_caches: bool = False,
+    gh: GitHubClient | None = None,
+    orca: OrcaClient | None = None,
+) -> dict[str, Any]:
+    safe_home = ensure_safe_path(home)
+    config = load_config(safe_home)
+    repo = ensure_safe_path(Path(config["repo_dir"]).expanduser())
+    check_origin(repo, config["repository"])
+    policy = workspace_policy(repo, config)
+    target = config["branch"]
+
+    gh = gh or GitHubClient(config["repository"], cwd=repo)
+    state = load_runtime_state(safe_home, config["scope"])
+
+    issue_filter = set(issues)
+    eligible: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    for num_str, entry in sorted((state.get("issues") or {}).items(), key=lambda kv: int(kv[0])):
+        num = int(num_str)
+        if issue_filter and num not in issue_filter:
+            continue
+        ws = entry.get("workspace")
+        if not isinstance(ws, dict) or not ws.get("path"):
+            continue
+        row: dict[str, Any] = {
+            "issue": num,
+            "path": ws["path"],
+            "branch": ws.get("branch"),
+            "remote": ws.get("remote"),
+            "orca_worktree_id": ws.get("orca_worktree_id"),
+            "completed": [],
+        }
+
+        try:
+            path = validate_workspace_record(ws, policy, num)
+        except Exception as exc:
+            kept.append({**row, "reason": f"登记校验失败: {exc}"})
+            continue
+
+        has_worktree = path.exists()
+        has_local_branch = bool(local_tip(repo, row["branch"]))
+        if ws.get("state") == "cleaned" and not has_worktree and not has_local_branch:
+            continue
+
+        if entry.get("active_worker"):
+            kept.append({**row, "reason": "仍有活动 Worker 在途"})
+            continue
+
+        try:
+            gh_issue = gh.get_issue(num)
+        except Exception as exc:
+            kept.append({**row, "reason": f"无法读取 GitHub 工单状态: {exc}"})
+            continue
+
+        if gh_issue.get("state") != "CLOSED":
+            kept.append({**row, "reason": "工单尚未关闭"})
+            continue
+
+        if target in (row["branch"], row["remote"]):
+            kept.append({**row, "reason": "禁止删除目标分支"})
+            continue
+
+        try:
+            default, target_sha, remote_sha = remote_heads(repo, target, row["remote"])
+        except Exception as exc:
+            kept.append({**row, "reason": f"无法核实 origin 引用: {exc}"})
+            continue
+        row["target_sha"] = target_sha
+        row["remote_sha"] = remote_sha
+
+        if not has_worktree and not has_local_branch and not remote_sha:
+            continue
+
+        if has_worktree:
+            local_reason = local_check(repo, path, row, include_caches, snapshot=True)
+        else:
+            local_reason = _check_branch_only(repo, row, snapshot=True)
+        if local_reason:
+            kept.append({**row, "reason": local_reason})
+            continue
+
+        if default in (row["branch"], row["remote"]):
+            kept.append({**row, "reason": "禁止删除默认分支"})
+            continue
+
+        shas_to_verify = {s for s in (row.get("head"), row.get("local_sha"), row.get("remote_sha")) if s}
+        if any(not _is_merged(repo, sha, target_sha, entry) for sha in shas_to_verify):
+            kept.append({**row, "reason": "无法确认工作树、本地分支和远端分支均已合入 origin 目标分支"})
+            continue
+
+        eligible.append(row)
+
+    if apply and eligible:
+        with state_lock(safe_home):
+            live_state = load_runtime_state(safe_home, config["scope"])
+            for row in eligible:
+                try:
+                    remove_group(repo, config, Path(row["path"]), row, include_caches, orca=orca)
+                    removed.append(row)
+                    item = live_state.get("issues", {}).get(str(row["issue"]))
+                    if isinstance(item, dict) and isinstance(item.get("workspace"), dict):
+                        item["workspace"]["state"] = "cleaned"
+                except Exception as exc:
+                    failed.append({**row, "error": str(exc)})
+            save_runtime_state(safe_home, live_state)
+
+    return {
+        "mode": "apply" if apply else "preview",
+        "repository": config["repository"],
+        "target": target,
+        "root": policy["root"],
+        "include_caches": include_caches,
+        "eligible": eligible,
+        "kept": kept,
+        "removed": removed,
+        "failed": failed,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Preview or clean up closed OTW issue worktrees and branches.")
+    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--issue", type=int, action="append", default=[], help="Restrict cleanup to specific issue number(s)")
+    parser.add_argument("--include-caches", action="store_true", help="Also allow removing ignored node_modules/.venv")
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args(argv)
+    res = cleanup(
+        Path(args.state_dir).expanduser().resolve(),
+        issues=tuple(args.issue),
+        apply=args.apply,
+        include_caches=args.include_caches,
+        orca=OrcaClient(),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if not res["failed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

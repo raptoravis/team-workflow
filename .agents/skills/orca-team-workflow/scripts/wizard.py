@@ -1,0 +1,784 @@
+"""Interactive & non-interactive installer, updater, force reconciler, and uninstaller for Orca Team Workflow."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from contracts import (
+    ALL_ROLES,
+    CI_DELIVERY_POLICIES,
+    CI_MODES,
+    DEFAULT_CONCURRENCY,
+    MERGE_POLICIES,
+    PARALLEL_ROLES,
+    SCAN_PUBLISH_MODES,
+    TEST_PUBLISH_MODES,
+    WORKFLOW_VERSION,
+    WORK_WINDOW_DEFAULT_TIMEZONE,
+    build_work_schedule,
+    ci_settings,
+    format_utc,
+    render_template,
+    scope_digest,
+    valid_concurrency,
+)
+from github_api import GitHubClient
+from orca_cli import OrcaClient
+from publisher_check import check_git_identity, detect_default_branch, git, repo_origin
+from state_store import (
+    SKILL_ROOT,
+    ensure_safe_path,
+    load_config,
+    load_ledger,
+    load_runtime_state,
+    publish_release,
+    read_json,
+    save_config,
+    save_ledger,
+    save_runtime_state,
+)
+from work_window import default_work_window_doc, load_work_window, save_work_window
+
+
+class ChoiceRequired(Exception):
+    """Raised in non-interactive mode when required explicit options are missing (exit code 2)."""
+
+
+def _parse_role_models(items: list[str]) -> dict[str, dict[str, str]]:
+    """Parse --role-model entries like 'dev=codex:gpt-5:high' or 'review=claude'."""
+    result: dict[str, dict[str, str]] = {}
+    for raw in items:
+        role, sep, spec = raw.partition("=")
+        role = role.strip().lower()
+        if not sep or role not in ALL_ROLES:
+            raise ValueError(f"Invalid --role-model {raw!r}; expected <role>=<agent>[:<model>[:<effort>]]")
+        parts = [p.strip() for p in spec.split(":")]
+        cfg: dict[str, str] = {}
+        if parts and parts[0]:
+            cfg["agent"] = parts[0]
+        if len(parts) >= 2 and parts[1]:
+            cfg["model"] = parts[1]
+        if len(parts) >= 3 and parts[2]:
+            cfg["effort"] = parts[2]
+        if not cfg.get("agent"):
+            raise ValueError(f"Missing agent in --role-model {raw!r}")
+        if cfg.get("effort") and not cfg.get("model"):
+            raise ValueError(f"--role-model {raw!r} specifies effort without model (--effort requires --model)")
+        result[role] = cfg
+    return result
+
+
+def _parse_role_servers(items: list[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for raw in items:
+        role, sep, server = raw.partition("=")
+        role = role.strip().lower()
+        server = server.strip()
+        if not sep or role not in ALL_ROLES or not server:
+            raise ValueError(f"Invalid --role-server {raw!r}; expected <role>=<orca-server-id>")
+        result[role] = server
+    return result
+
+
+def _repo_slug(repository: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_.-]+", "-", repository.split("/")[-1]).strip("-").lower() or "repo"
+
+
+def _precheck_command(py: str, script: Path, *extra_args: str) -> str:
+    """Build a cross-shell (cmd.exe, pwsh, POSIX sh) precheck command string."""
+    quoted_args = " ".join(f'"{a}"' if (" " in a or "\t" in a) else a for a in (str(script), *extra_args))
+    if " " not in py:
+        return f"{py} {quoted_args}"
+    if os.name == "nt":
+        return f'cmd /d /s /c ""{py}" {quoted_args}"'
+    return f'"{py}" {quoted_args}'
+
+
+def _load_and_render_template(templates_dir: Path, filename: str, replacements: dict[str, Any], fallback: str) -> str:
+    candidate = templates_dir / filename
+    if not candidate.is_file():
+        candidate = SKILL_ROOT / "templates" / filename
+    raw = candidate.read_text(encoding="utf-8").strip() if candidate.is_file() else fallback
+    return render_template(raw, replacements)
+
+
+def _automation_specs(
+    config: dict[str, Any],
+    release: dict[str, Any],
+    schedule: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Compile the exact set of managed Orca Automations for this installation."""
+    slug = _repo_slug(config["repository"])
+    prefix = f"otw:{slug}:{config['set_id']}"
+    scripts_dir = Path(release["scripts_dir"])
+    templates_dir = Path(release["templates_dir"])
+    state_dir = config["state_dir"]
+    tz_name = (schedule or {}).get("timezone") or WORK_WINDOW_DEFAULT_TIMEZONE
+    py = sys.executable
+
+    base_vars = {
+        "__REPOSITORY__": config["repository"],
+        "__BRANCH__": config["branch"],
+        "__SCOPE__": config["scope"],
+        "__STATE_DIR__": state_dir,
+        "__SCRIPTS__": str(scripts_dir),
+        "__TECH_LEAD__": config.get("tech_lead") or "owner",
+        "__SCAN_PUBLISH__": config.get("scan_publish", "deny"),
+        "__TEST_PUBLISH__": config.get("test_publish", "skip"),
+        "__TICKET__": f"scheduled.{config['scope']}",
+    }
+
+    dispatch_prompt = _load_and_render_template(
+        templates_dir,
+        "coordinator-dispatch.tmpl",
+        base_vars,
+        f'Run OTW dispatcher once and report summary:\npython "{scripts_dir / "dispatcher.py"}" --state-dir "{state_dir}"',
+    )
+    general_header = _load_and_render_template(
+        templates_dir,
+        "coordinator-general.tmpl",
+        base_vars,
+        "OTW General read-only reporting node.",
+    )
+    intake_precheck = _precheck_command(py, scripts_dir / "finding_intake.py", "--state-dir", state_dir, "--check-window")
+
+    specs: dict[str, dict[str, Any]] = {
+        "dispatch": {
+            "name": f"{prefix}:dispatch",
+            "trigger": "*/5 * * * *",
+            "timezone": tz_name,
+            "precheck": _precheck_command(py, scripts_dir / "dispatcher.py", "--state-dir", state_dir, "--precheck"),
+            "prompt": dispatch_prompt,
+            "role": "dispatch",
+            "use_existing_workspace": True,
+        },
+        "watchdog": {
+            "name": f"{prefix}:watchdog",
+            "trigger": "*/10 * * * *",
+            "timezone": tz_name,
+            "precheck": _precheck_command(py, scripts_dir / "watchdog.py", "--state-dir", state_dir, "--precheck"),
+            "prompt": (
+                f"OTW Watchdog detected a stalled dispatcher for `{config['repository']}` (`{config['branch']}`).\n"
+                f'Inspect health via: python "{scripts_dir / "health.py"}" --state-dir "{state_dir}"'
+            ),
+            "role": "dispatch",
+            "use_existing_workspace": True,
+        },
+    }
+
+    if config.get("enable_qa", True):
+        specs["qa"] = {
+            "name": f"{prefix}:qa",
+            "trigger": "0 */2 * * *",
+            "timezone": tz_name,
+            "precheck": intake_precheck,
+            "prompt": (
+                f"Check OTW QA coverage for `{config['repository']}` (`{config['branch']}`) and queue at most one uncovered QA session if work window allows:\n"
+                f'1. python "{scripts_dir / "general.py"}" --state-dir "{state_dir}" --mode quality\n'
+                f'2. Queue uncovered path via: python "{scripts_dir / "finding_intake.py"}" --state-dir "{state_dir}" --kind qa --source qabot --title "<feature / path>" --body "<scope & budget>"'
+            ),
+            "role": "qa",
+            "use_existing_workspace": True,
+        }
+
+    if config.get("scan_publish") in ("split", "allow"):
+        scan_prompt = _load_and_render_template(
+            templates_dir,
+            "scan-worker.tmpl",
+            base_vars,
+            f"Run OTW Scanbot incremental catalog update for {config['repository']}@{config['branch']}.",
+        )
+        specs["scan"] = {
+            "name": f"{prefix}:scan",
+            "trigger": "daily",
+            "time_hhmm": "08:30",
+            "timezone": tz_name,
+            "precheck": intake_precheck,
+            "prompt": scan_prompt,
+            "role": "scan",
+            "use_existing_workspace": False,
+        }
+
+    if config.get("test_publish") in ("allow", "deny"):
+        test_prompt = _load_and_render_template(
+            templates_dir,
+            "test-worker.tmpl",
+            base_vars,
+            f"Run OTW Testbot suite check for {config['repository']}@{config['branch']}.",
+        )
+        specs["test"] = {
+            "name": f"{prefix}:test",
+            "trigger": "daily",
+            "time_hhmm": "08:50",
+            "timezone": tz_name,
+            "precheck": intake_precheck,
+            "prompt": test_prompt,
+            "role": "test",
+            "use_existing_workspace": False,
+        }
+
+    if config.get("generalbot"):
+        notify_flag = " --notify" if config.get("general_notify") else ""
+        specs["general_patrol"] = {
+            "name": f"{prefix}:general-patrol",
+            "trigger": "*/30 * * * *",
+            "timezone": tz_name,
+            "prompt": (
+                f"{general_header}\n\n本次自动任务仅执行：\n"
+                f'python "{scripts_dir / "general.py"}" --state-dir "{state_dir}" --mode patrol{notify_flag}'
+            ),
+            "role": "general",
+            "use_existing_workspace": True,
+        }
+        specs["general_daily"] = {
+            "name": f"{prefix}:general-daily",
+            "trigger": "daily",
+            "time_hhmm": "10:00",
+            "timezone": tz_name,
+            "prompt": (
+                f"{general_header}\n\n本次自动任务仅执行：\n"
+                f'python "{scripts_dir / "general.py"}" --state-dir "{state_dir}" --mode daily{notify_flag}'
+            ),
+            "role": "general",
+            "use_existing_workspace": True,
+        }
+        specs["general_weekly"] = {
+            "name": f"{prefix}:general-weekly",
+            "trigger": "weekly",
+            "day": 1,
+            "time_hhmm": "10:10",
+            "timezone": tz_name,
+            "prompt": (
+                f"{general_header}\n\n本次自动任务仅执行：\n"
+                f'python "{scripts_dir / "general.py"}" --state-dir "{state_dir}" --mode weekly{notify_flag}'
+            ),
+            "role": "general",
+            "use_existing_workspace": True,
+        }
+        specs["general_quality"] = {
+            "name": f"{prefix}:general-quality",
+            "trigger": "daily",
+            "time_hhmm": "09:15",
+            "timezone": tz_name,
+            "prompt": (
+                f"{general_header}\n\n本次自动任务仅执行：\n"
+                f'python "{scripts_dir / "general.py"}" --state-dir "{state_dir}" --mode quality{notify_flag}'
+            ),
+            "role": "general",
+            "use_existing_workspace": True,
+        }
+
+    return specs
+
+
+def _resolve_orca_repo_id(orca: OrcaClient, repo_path: Path, repository: str) -> str | None:
+    try:
+        repos = orca.repo_list()
+    except Exception:
+        return None
+    norm_path = str(repo_path).casefold().replace("\\", "/").rstrip("/")
+    for row in repos:
+        if not isinstance(row, dict):
+            continue
+        rpath = str(row.get("path") or "").casefold().replace("\\", "/").rstrip("/")
+        if rpath == norm_path:
+            return row.get("id")
+        remote_key = ((row.get("gitRemoteIdentity") or {}).get("canonicalKey") or "").casefold()
+        if remote_key and remote_key.endswith(repository.casefold()):
+            return row.get("id")
+    return None
+
+
+def _resolve_default_agent(orca: OrcaClient, requested: str | None, previous: dict[str, Any]) -> str:
+    if requested:
+        return requested
+    if previous.get("default_agent"):
+        return previous["default_agent"]
+    try:
+        installed = orca.installed_agents()
+        for row in installed:
+            if row.get("default"):
+                return row["id"]
+        if installed:
+            return installed[0]["id"]
+    except Exception:
+        pass
+    return "codex"
+
+
+def _sync_automations(
+    config: dict[str, Any],
+    release: dict[str, Any],
+    schedule: dict[str, Any] | None,
+    ledger: dict[str, Any],
+    orca: OrcaClient,
+    *,
+    apply: bool,
+    force: bool,
+    refresh_roles: set[str] | None,
+) -> dict[str, Any]:
+    desired = _automation_specs(config, release, schedule)
+    slug = _repo_slug(config["repository"])
+    managed_prefix = f"otw:{slug}:{config['set_id']}:"
+    recorded = dict(ledger.get("automations") or {})
+    live_list = orca.automations_list()
+    live_by_id = {a["id"]: a for a in live_list if isinstance(a, dict) and a.get("id")}
+    live_by_name = {a["name"]: a for a in live_list if isinstance(a, dict) and a.get("name")}
+
+    plan: dict[str, Any] = {"create": [], "update": [], "remove_extra": [], "unchanged": [], "verified": False}
+    new_recorded: dict[str, str] = {}
+    bot_name = config.get("bot_name") or None
+    repo_selector = f"id:{config['orca_repo_id']}" if config.get("orca_repo_id") else f"path:{config['repo_dir']}"
+    workspace_selector = f"path:{config['repo_dir']}"
+
+    for lane, spec in desired.items():
+        role = spec["role"]
+        role_cfg = (config.get("role_models") or {}).get(role) or {}
+        role_agent = role_cfg.get("agent")
+        role_model = role_cfg.get("model")
+        role_effort = role_cfg.get("effort") if role_model else None
+
+        if refresh_roles is not None and role not in refresh_roles:
+            if lane in recorded:
+                new_recorded[lane] = recorded[lane]
+            plan["unchanged"].append(lane)
+            continue
+
+        existing_id = recorded.get(lane)
+        live = live_by_id.get(existing_id) if existing_id else live_by_name.get(spec["name"])
+        if live is None:
+            plan["create"].append(lane)
+            if apply:
+                use_existing = bool(spec.get("use_existing_workspace")) and not bot_name
+                create_kwargs: dict[str, Any] = {
+                    "name": spec["name"],
+                    "prompt": spec["prompt"],
+                    "trigger": spec["trigger"],
+                    "time_hhmm": spec.get("time_hhmm"),
+                    "day": spec.get("day"),
+                    "timezone": spec.get("timezone"),
+                    "bot": bot_name,
+                    "agent": role_agent if bot_name else None,
+                    "model": role_model if bot_name else None,
+                    "effort": role_effort if bot_name else None,
+                    "provider": None if bot_name else (role_agent or config["default_agent"]),
+                    "workspace": workspace_selector if use_existing else None,
+                    "reuse_session": True if use_existing else False,
+                    "repo": None if (bot_name or use_existing) else repo_selector,
+                    "precheck": spec.get("precheck"),
+                }
+                created = orca.automations_create(**create_kwargs)
+                aid = created.get("id") or (created.get("automation") or {}).get("id")
+                if not aid:
+                    raise RuntimeError(f"Orca did not return an automation id for lane {lane}")
+                new_recorded[lane] = aid
+        else:
+            aid = live["id"]
+            needs_edit = (
+                force
+                or live.get("name") != spec["name"]
+                or live.get("prompt") != spec["prompt"]
+                or live.get("precheck") != spec.get("precheck")
+                or live.get("trigger") != spec["trigger"]
+                or (spec.get("time_hhmm") and live.get("time", spec.get("time_hhmm")) != spec["time_hhmm"])
+                or (spec.get("timezone") and live.get("timezone", spec.get("timezone")) != spec["timezone"])
+                or (bot_name and role_model and live.get("model") != role_model)
+            )
+            if needs_edit:
+                plan["update"].append(lane)
+                if apply:
+                    orca.automations_edit(
+                        aid,
+                        name=spec["name"],
+                        prompt=spec["prompt"],
+                        trigger=spec["trigger"],
+                        time_hhmm=spec.get("time_hhmm"),
+                        day=spec.get("day"),
+                        timezone=spec.get("timezone"),
+                        precheck=spec.get("precheck") or "",
+                        agent=role_agent if bot_name else None,
+                        model=role_model if bot_name else None,
+                        effort=role_effort if bot_name else None,
+                    )
+            else:
+                plan["unchanged"].append(lane)
+            new_recorded[lane] = aid
+
+    # Remove recorded automations whose feature was disabled on full update, plus stray prefix matches on --force.
+    if refresh_roles is None:
+        keep_ids = set(new_recorded.values())
+        removed_ids: set[str] = set()
+        for old_lane, old_id in sorted(recorded.items()):
+            if old_lane not in desired and old_id and old_id in live_by_id and old_id not in keep_ids:
+                plan["remove_extra"].append({"id": old_id, "name": live_by_id[old_id].get("name", old_lane)})
+                removed_ids.add(old_id)
+                if apply:
+                    orca.automations_remove(old_id)
+        if force:
+            for live in live_list:
+                if not isinstance(live, dict) or not live.get("id"):
+                    continue
+                lid = live["id"]
+                name = live.get("name") or ""
+                if name.startswith(managed_prefix) and lid not in keep_ids and lid not in removed_ids:
+                    plan["remove_extra"].append({"id": lid, "name": name})
+                    removed_ids.add(lid)
+                    if apply:
+                        orca.automations_remove(lid)
+
+    if apply:
+        ledger["automations"] = new_recorded
+        # Read-back verification on force or apply.
+        post_live = {a["id"]: a for a in orca.automations_list() if isinstance(a, dict) and a.get("id")}
+        missing = [lane for lane, aid in new_recorded.items() if aid not in post_live]
+        if missing:
+            raise RuntimeError(f"Read-back verification failed; missing automations: {missing}")
+        plan["verified"] = True
+    return plan
+
+
+def run_cleanup_uninstall(
+    home: Path,
+    *,
+    apply: bool,
+    orca: OrcaClient,
+) -> dict[str, Any]:
+    """Uninstall managed OTW automations and local cache (never touches repo code or business issues)."""
+    config = load_config(home)
+    ledger = load_ledger(home)
+    automations = ledger.get("automations") or {}
+    live_ids = {a["id"] for a in orca.automations_list() if isinstance(a, dict) and a.get("id")}
+    to_remove = [{"lane": lane, "id": aid} for lane, aid in sorted(automations.items()) if aid in live_ids]
+
+    if apply:
+        for row in to_remove:
+            orca.automations_remove(row["id"])
+        ledger["automations"] = {}
+        ledger["uninstalled_at"] = format_utc(datetime.now(timezone.utc))
+        save_ledger(home, ledger)
+
+    return {
+        "mode": "cleanup",
+        "action": "apply" if apply else "preview",
+        "repository": config["repository"],
+        "branch": config["branch"],
+        "automations_to_remove": to_remove,
+        "business_issues_preserved": True,
+        "repo_files_preserved": True,
+    }
+
+
+def run_wizard(
+    args: argparse.Namespace,
+    *,
+    orca: OrcaClient | None = None,
+    gh: GitHubClient | None = None,
+) -> dict[str, Any]:
+    home = ensure_safe_path(Path(args.state_dir).expanduser())
+    orca = orca or OrcaClient(cwd=args.repo_dir)
+
+    if args.mode == "cleanup":
+        if args.force:
+            raise ValueError("卸载模式 --mode cleanup 不支持 --force")
+        return run_cleanup_uninstall(home, apply=args.apply, orca=orca)
+
+    repo = ensure_safe_path(Path(git(args.repo_dir, "rev-parse", "--show-toplevel")), must_exist=True)
+    previous = read_json(home / "config.json", default={}) or {}
+    if args.force and not previous:
+        raise ValueError("--force 需要已有的安装配置，请先正常安装")
+    if args.reuse and not previous:
+        raise ValueError("--reuse 需要已有的安装配置")
+
+    repository = args.repository or previous.get("repository") or repo_origin(repo)
+    branch = args.branch or previous.get("branch") or detect_default_branch(repo)
+    set_id = (args.set_id or previous.get("set_id") or "default").strip().lower()
+    scope = scope_digest(repository, branch, set_id)
+
+    gh = gh or GitHubClient(repository, cwd=repo)
+
+    # Validate explicit choices (exit code 2 on missing choices in non-interactive mode).
+    missing_prompts: list[str] = []
+
+    prev_auth = previous.get("verify_git_authorization") or {}
+    verify_commit = args.verify_commit or prev_auth.get("commit")
+    verify_push = args.verify_push or prev_auth.get("push")
+    verify_merge = args.verify_merge or prev_auth.get("merge")
+    for flag, val, desc in (
+        ("--verify-commit", verify_commit, "提交修复到本单 otw/ 分支"),
+        ("--verify-push", verify_push, "普通推送到远端 fix/otw- 分支并创建/更新 PR"),
+        ("--verify-merge", verify_merge, "仅在自动合并模式下按 CI 策略合并 PR"),
+    ):
+        if val not in ("allow", "deny"):
+            missing_prompts.append(f"请选择 {flag} allow|deny（{desc}）")
+
+    scan_publish = args.scan_publish or previous.get("scan_publish")
+    if scan_publish not in SCAN_PUBLISH_MODES:
+        missing_prompts.append("请选择 --scan-publish split|allow|deny（Scanbot 功能清单写入授权）")
+
+    test_publish = args.test_publish or previous.get("test_publish")
+    if test_publish not in TEST_PUBLISH_MODES:
+        missing_prompts.append("请选择 --test-publish allow|deny|skip（Testbot 自动化测试授权）")
+
+    prev_ci = previous.get("ci_policy") or {}
+    ci_mode = args.ci_mode or prev_ci.get("ci_mode") or "configured"
+    ci_checks = args.ci_check if args.ci_check else list(prev_ci.get("ci_checks") or [])
+    if ci_mode == "configured" and not ci_checks:
+        missing_prompts.append('CI 模式为 configured，请传入 --ci-check "<实际检查名>"（可重复），或改用 --ci-mode strict|verify-only')
+
+    if missing_prompts:
+        for line in missing_prompts:
+            print(line)
+        raise ChoiceRequired("\n".join(missing_prompts))
+
+    ci_pol = ci_settings(ci_mode, ci_checks)
+    merge_policy = args.merge_policy or previous.get("merge_policy") or "manual"
+    if merge_policy not in MERGE_POLICIES:
+        raise ValueError(f"Invalid --merge-policy {merge_policy!r}")
+
+    verify_ci_branch = args.verify_ci_branch or prev_auth.get("ci_branch") or "deny"
+    if verify_ci_branch not in CI_DELIVERY_POLICIES:
+        raise ValueError(f"Invalid --verify-ci-branch {verify_ci_branch!r}")
+
+    prev_opt = prev_auth.get("optimization") or {}
+    opt_auth = {
+        "commit": args.verify_opt_commit or prev_opt.get("commit") or "deny",
+        "push": args.verify_opt_push or prev_opt.get("push") or "deny",
+        "merge": args.verify_opt_merge or prev_opt.get("merge") or "deny",
+    }
+
+    # Concurrency per parallel role.
+    concurrency = dict(previous.get("concurrency") or {r: DEFAULT_CONCURRENCY for r in PARALLEL_ROLES})
+    for role in PARALLEL_ROLES:
+        val = getattr(args, f"{role}_concurrency", None)
+        if val is not None:
+            if not valid_concurrency(role, val):
+                raise ValueError(f"Invalid concurrency for {role}: {val}")
+            concurrency[role] = val
+
+    # Bot & Agent & per-role models/servers.
+    bot_name = args.bot if args.bot is not None else previous.get("bot_name", "")
+    if bot_name:
+        bots = orca.bot_list()
+        if bots and not any(b.get("name") == bot_name for b in bots):
+            raise ValueError(f"Orca bot {bot_name!r} not found in `orca bot list`")
+
+    default_agent = _resolve_default_agent(orca, args.agent, previous)
+    role_models = dict(previous.get("role_models") or {})
+    for role, model_cfg in _parse_role_models(args.role_model or []).items():
+        role_models[role] = {**role_models.get(role, {}), **model_cfg}
+    for role, srv in _parse_role_servers(args.role_server or []).items():
+        role_models.setdefault(role, {})["on_server"] = srv
+
+    # Work schedule (defaults to Mon-Fri 09:00-17:00 Asia/Shanghai on fresh install).
+    existing_ww = load_work_window(home) if (home / "work-window.json").exists() else None
+    if args.work_window is not None or args.work_days is not None or args.work_timezone is not None:
+        schedule = build_work_schedule(
+            args.work_window,
+            days=args.work_days,
+            timezone_name=args.work_timezone,
+            previous=(existing_ww or {}).get("schedule"),
+        )
+    elif existing_ww and isinstance(existing_ww.get("schedule"), dict):
+        schedule = existing_ww["schedule"]
+    else:
+        schedule = build_work_schedule("default", timezone_name=WORK_WINDOW_DEFAULT_TIMEZONE)
+
+    # Refresh-nodes parsing.
+    refresh_roles: set[str] | None = None
+    if args.refresh_nodes:
+        raw_roles = [r.strip().lower() for r in args.refresh_nodes.split(",") if r.strip()]
+        if "all" not in raw_roles:
+            unknown = [r for r in raw_roles if r not in ALL_ROLES]
+            if unknown:
+                raise ValueError(f"Unknown roles in --refresh-nodes: {unknown}")
+            refresh_roles = set(raw_roles)
+
+    orca_repo_id = _resolve_orca_repo_id(orca, repo, repository)
+    git_identity = check_git_identity(repo)
+    release = publish_release(home, source_root=SKILL_ROOT, apply=args.apply)
+
+    enable_qa = previous.get("enable_qa", True) if args.enable_qa is None else bool(args.enable_qa)
+    generalbot = previous.get("generalbot", False) if args.generalbot is None else bool(args.generalbot)
+    general_notify = previous.get("general_notify", False)
+    if args.general_notify is True:
+        general_notify = True
+    elif args.general_notify is False:
+        general_notify = False
+
+    issue_prompt_path = home / "coordinator-issue-prompt.md"
+    config = {
+        "version": WORKFLOW_VERSION,
+        "repository": repository,
+        "repo_dir": str(repo),
+        "branch": branch,
+        "set_id": set_id,
+        "scope": scope,
+        "state_dir": str(home),
+        "worktree_root": args.worktree_root or previous.get("worktree_root") or "",
+        "tech_lead": args.tech_lead or previous.get("tech_lead") or "",
+        "bot_name": bot_name,
+        "default_agent": default_agent,
+        "orca_repo_id": orca_repo_id,
+        "role_models": role_models,
+        "concurrency": concurrency,
+        "ci_policy": ci_pol,
+        "merge_policy": merge_policy,
+        "merge_method": args.merge_method or previous.get("merge_method") or "merge",
+        "verify_git_authorization": {
+            "commit": verify_commit,
+            "push": verify_push,
+            "merge": verify_merge,
+            "ci_branch": verify_ci_branch,
+            "optimization": opt_auth,
+        },
+        "scan_publish": scan_publish,
+        "test_publish": test_publish,
+        "enable_qa": enable_qa,
+        "generalbot": generalbot,
+        "general_notify": general_notify,
+        "excluded_labels": previous.get("excluded_labels") or ["ai-fix"],
+        "release_version": release["version"],
+        "release_scripts_dir": release["scripts_dir"],
+        "release_templates_dir": release["templates_dir"],
+        "coordinator_issue_prompt_file": str(issue_prompt_path),
+        "updated_at": format_utc(datetime.now(timezone.utc)),
+    }
+
+    # Sync GitHub labels (skipped only during narrow --refresh-nodes without --force).
+    sync_labels = (refresh_roles is None) or bool(args.force)
+    labels_plan = gh.sync_managed_labels(apply=args.apply) if sync_labels else {"skipped": True}
+
+    ledger = load_ledger(home)
+    auto_plan = _sync_automations(
+        config,
+        release,
+        schedule,
+        ledger,
+        orca,
+        apply=args.apply,
+        force=bool(args.force),
+        refresh_roles=refresh_roles,
+    )
+
+    if args.apply:
+        home.mkdir(parents=True, exist_ok=True)
+        if orca_repo_id and hasattr(orca, "repo_set_external_worktree_visibility"):
+            try:
+                orca.repo_set_external_worktree_visibility(orca_repo_id, "show")
+            except Exception:
+                pass
+        issue_prompt = _load_and_render_template(
+            Path(release["templates_dir"]),
+            "coordinator-issue.tmpl",
+            {
+                "__REPOSITORY__": repository,
+                "__BRANCH__": branch,
+                "__SCOPE__": scope,
+                "__STATE_DIR__": str(home),
+                "__SCRIPTS__": release["scripts_dir"],
+                "__TECH_LEAD__": config["tech_lead"] or "owner",
+            },
+            "OTW Issue Intake Coordinator",
+        )
+        issue_prompt_path.write_text(issue_prompt + "\n", encoding="utf-8")
+        save_config(home, config)
+        save_ledger(home, ledger)
+        if not (home / "state.json").exists():
+            save_runtime_state(home, load_runtime_state(home, scope))
+        ww_doc = existing_ww or default_work_window_doc(schedule)
+        ww_doc["schedule"] = schedule
+        save_work_window(home, ww_doc)
+
+    return {
+        "mode": "apply" if args.apply else "preview",
+        "force": bool(args.force),
+        "refresh_nodes": sorted(refresh_roles) if refresh_roles is not None else "all",
+        "repository": repository,
+        "branch": branch,
+        "scope": scope,
+        "bot_name": bot_name or None,
+        "default_agent": default_agent,
+        "orca_repo_id": orca_repo_id,
+        "git_identity_ok": git_identity["ok"],
+        "git_identity_note": "本机 worktree 沿用全局 Git 个人身份，不披露凭据。",
+        "release": release,
+        "work_schedule": schedule,
+        "labels": labels_plan,
+        "automations": auto_plan,
+        "verify_git_authorization": config["verify_git_authorization"],
+        "ci_policy": ci_pol,
+        "merge_policy": merge_policy,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Install, update, force-reconcile, or uninstall Orca Team Workflow.")
+    parser.add_argument("--non-interactive", action="store_true")
+    parser.add_argument("--mode", choices=("install", "cleanup"), default="install")
+    parser.add_argument("--repo-dir", required=True)
+    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--repository", help="GitHub owner/repo (defaults to origin)")
+    parser.add_argument("--branch", help="Target branch (defaults to origin HEAD)")
+    parser.add_argument("--set", dest="set_id", default=None)
+    parser.add_argument("--worktree-root")
+    parser.add_argument("--tech-lead")
+    parser.add_argument("--bot", default=None, help="Existing Orca Bot name for coordinator automations")
+    parser.add_argument("--agent", help="Default Orca agent id (e.g. codex, claude, antigravity)")
+    parser.add_argument("--role-model", action="append", default=[], help="role=agent[:model[:effort]]")
+    parser.add_argument("--role-server", action="append", default=[], help="role=paired-orca-server")
+    for role in PARALLEL_ROLES:
+        parser.add_argument(f"--{role}-concurrency", type=int, default=None)
+
+    parser.add_argument("--verify-commit", choices=("allow", "deny"))
+    parser.add_argument("--verify-push", choices=("allow", "deny"))
+    parser.add_argument("--verify-merge", choices=("allow", "deny"))
+    parser.add_argument("--verify-ci-branch", choices=CI_DELIVERY_POLICIES)
+    parser.add_argument("--verify-opt-commit", choices=("allow", "deny"))
+    parser.add_argument("--verify-opt-push", choices=("allow", "deny"))
+    parser.add_argument("--verify-opt-merge", choices=("allow", "deny"))
+
+    parser.add_argument("--scan-publish", choices=SCAN_PUBLISH_MODES)
+    parser.add_argument("--test-publish", choices=TEST_PUBLISH_MODES)
+    parser.add_argument("--ci-mode", choices=CI_MODES)
+    parser.add_argument("--ci-check", action="append", default=[])
+    parser.add_argument("--merge-policy", choices=MERGE_POLICIES)
+    parser.add_argument("--merge-method", choices=("merge", "squash", "rebase"))
+
+    parser.add_argument("--work-window", help="HH:MM-HH:MM, default, or off")
+    parser.add_argument("--work-days", help="mon-fri, daily, or comma-separated days")
+    parser.add_argument("--work-timezone", default=None)
+
+    parser.add_argument("--qa", dest="enable_qa", action="store_true", default=None)
+    parser.add_argument("--no-qa", dest="enable_qa", action="store_false")
+    parser.add_argument("--generalbot", dest="generalbot", action="store_true", default=None)
+    parser.add_argument("--no-generalbot", dest="generalbot", action="store_false")
+    parser.add_argument("--general-notify", dest="general_notify", action="store_true", default=None)
+    parser.add_argument("--no-general-notify", dest="general_notify", action="store_false")
+
+    parser.add_argument("--reuse", action="store_true")
+    parser.add_argument("--refresh-nodes", help="Comma-separated roles (e.g. dispatch,qa,verify) or all")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--apply", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        res = run_wizard(args)
+    except ChoiceRequired:
+        return 2
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

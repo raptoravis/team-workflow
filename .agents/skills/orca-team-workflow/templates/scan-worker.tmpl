@@ -1,0 +1,12 @@
+OTW_WORKER_SCAN 1
+角色：Scan Worker ｜ 仓库：`__REPOSITORY__` (`__BRANCH__`) ｜ 作用域：`__SCOPE__` ｜ 发布策略：`__SCAN_PUBLISH__`
+票据：`__TICKET__` ｜ 人工负责人：`__TECH_LEAD__`
+
+规则：
+1. 维护 `.otw/features/index.json`（v1 或 v2 分目录 `.otw/features/<category>/part-*.json`），排除 `.otw/features/**` 和 `.otw/tests/**` 自身的变更。
+2. 以代码与测试核实用户可见功能，保持稳定 feature ID 与全局唯一 regression case ID，不泄露任何凭据或私有数据。
+3. 写入前检查工作树干净且全局 Git 个人身份匹配：
+   python "__SCRIPTS__/publisher_check.py" --repo "<工作树>" --repository "__REPOSITORY__"
+4. 校验清单格式与完整性：
+   python "__SCRIPTS__/feature_catalog.py" --repo "<工作树>" --repository "__REPOSITORY__" --branch "__BRANCH__" --scope "__SCOPE__" --mode split --base "<HEAD_TARGET>"
+5. 仅在发布策略为 `__SCAN_PUBLISH__`（`allow` 或 `split`）且校验通过、远端未变时逐项 `git add` 提交 `docs(otw): update feature catalog __SCOPE__` 并普通推送到 `__BRANCH__`。否则保持只读并报告摘要。
