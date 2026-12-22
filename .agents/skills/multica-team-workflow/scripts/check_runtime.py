@@ -29,6 +29,9 @@ TTL = 6 * 3600
 
 
 DIFF_CHECK = ["git", "diff", "--cached", "--check"]
+NPM_CI = [*FRONTEND, "ci"]
+BACKEND_LANE = [BATCH[0], BATCH[2]]
+FRONTEND_LANE = [BATCH[1], BATCH[3], BATCH[4]]
 
 
 def batch_offset(repo, commands):
@@ -41,25 +44,48 @@ def batch_offset(repo, commands):
     return None
 
 
+def parallel_plan(repo, commands):
+    if repo != "raptoravis/dokiworlds":
+        return None
+    prefix = (1,) if commands[:1] == [DIFF_CHECK] else ()
+    start = len(prefix) + 1
+    indices = {}
+    for target in (*BACKEND_LANE, *FRONTEND_LANE):
+        matches = [i for i in range(start, len(commands) + 1) if commands[i - 1] == target]
+        if len(matches) != 1:
+            return None
+        indices[tuple(target)] = matches[0]
+    backend = tuple(indices[tuple(cmd)] for cmd in BACKEND_LANE)
+    frontend = tuple(indices[tuple(cmd)] for cmd in FRONTEND_LANE)
+    if not (backend[0] < backend[1] and frontend[0] < frontend[1] < frontend[2]):
+        return None
+    used = set(prefix) | set(backend) | set(frontend)
+    tail = tuple(i for i in range(1, len(commands) + 1) if i not in used)
+    return dict(prefix=prefix, backend=backend, frontend=frontend, tail=tail)
+
+
 def supported(repo, commands):
-    return batch_offset(repo, commands) is not None
+    return parallel_plan(repo, commands) is not None
 
 
 def execute(commands, execute_one):
     """Keep command indices, log files and report order identical to the serial runner."""
-    offset = 1 if commands[:1] == [DIFF_CHECK] else 0
+    plan = parallel_plan("raptoravis/dokiworlds", commands)
+    if not plan:
+        return [execute_one(i, cmd) for i, cmd in enumerate(commands, 1)]
 
     def lane(indices):
         return [execute_one(i, commands[i - 1]) for i in indices]
 
-    prefix = lane((1,)) if offset else []
+    prefix = lane(plan["prefix"]) if plan["prefix"] else []
     if prefix and not prefix[0].get("passed", prefix[0].get("exit_code") == 0):
         return prefix + lane(range(2, len(commands) + 1))
     with ThreadPoolExecutor(max_workers=2) as pool:
-        backend = pool.submit(copy_context().run, lane, (1 + offset, 3 + offset))
-        frontend = lane((2 + offset, 4 + offset, 5 + offset))
+        backend = pool.submit(copy_context().run, lane, plan["backend"])
+        frontend = lane(plan["frontend"])
         first = backend.result() + frontend
-    return prefix + sorted(first, key=lambda row: row["index"]) + lane(range(6 + offset, len(commands) + 1))
+    tail = lane(plan["tail"])
+    return sorted(prefix + first + tail, key=lambda row: row["index"])
 
 
 def digest(value):
@@ -117,12 +143,12 @@ def _dependencies(path):
     return digest(sorted(inventory))
 
 
-def _environment(root):
+def _environment(root, *, require_npm=True):
     tools = {}
     for candidates in (("node",), ("npm.cmd", "npm"), ("uv",), ("powershell", "pwsh"), ("python", "python3")):
         binary = next((shutil.which(name) for name in candidates if shutil.which(name)), None)
         if not binary:
-            if candidates[0] == "powershell" and os.name != "nt":
+            if not require_npm or (candidates[0] == "powershell" and os.name != "nt"):
                 continue
             raise ValueError("Missing tool")
         tools[candidates[0]] = (binary, _file_hash(Path(binary)))
@@ -132,18 +158,19 @@ def _environment(root):
             _plain(p)
             if p.is_file():
                 files[str(p)] = _file_hash(p)
-    for p in (Path.home() / ".npmrc", root / "frontend/package-lock.json", root / "frontend/package.json",
-              root / "packages/dokiworlds-ext-sdk/package.json"):
-        _plain(p)
-        if p.is_file():
-            files[str(p)] = _file_hash(p)
-        elif p.name != ".npmrc":
-            raise ValueError("Missing npm manifest")
-        if p.name == "package.json":
-            scripts = json.loads(p.read_text(encoding="utf8")).get("scripts", {})
-            if set(scripts).intersection({"preinstall", "install", "postinstall", "prepare", "prepublish",
-                                          "preprepare", "postprepare"}):
-                raise ValueError("Install lifecycle requires npm ci")
+    if require_npm:
+        for p in (Path.home() / ".npmrc", root / "frontend/package-lock.json", root / "frontend/package.json",
+                  root / "packages/dokiworlds-ext-sdk/package.json"):
+            _plain(p)
+            if p.is_file():
+                files[str(p)] = _file_hash(p)
+            elif p.name != ".npmrc":
+                raise ValueError("Missing npm manifest")
+            if p.name == "package.json":
+                scripts = json.loads(p.read_text(encoding="utf8")).get("scripts", {})
+                if set(scripts).intersection({"preinstall", "install", "postinstall", "prepare", "prepublish",
+                                              "preprepare", "postprepare"}):
+                    raise ValueError("Install lifecycle requires npm ci")
     # Exclude only run-local transport identifiers. No environment values go to disk.
     env = {k: v for k, v in os.environ.items() if k not in {
         "MULTICA_TASK_ID", "MULTICA_RUN_ID", "CODEX_THREAD_ID", "MULTICA_AGENT_ID",
@@ -163,9 +190,9 @@ def _atomic(path, data):
 
 
 class CheckCache:
-    """Cache only validated Stage 1 runs in the install state, never in the candidate."""
+    """Cache validated Verify runs and npm installs in the install state, never in the candidate."""
 
-    def __init__(self, home, root, identity, commands, ticket, resume_from):
+    def __init__(self, home, root, identity, commands, ticket, resume_from, *, mode="stage1"):
         self.root = Path(root)
         # Different candidates in one issue may reuse the installed dependencies,
         # never the previous candidate's acceptance results.
@@ -173,21 +200,31 @@ class CheckCache:
         self.commands = commands
         self.ticket = ticket
         self.resume = resume_from
+        self.mode = mode
         self.npm = None
+        self.npm_key = None
+        self.key = None
         self.ready = False
         try:
             if (self.path.resolve() != self.path or self.path.is_relative_to(self.root.resolve())
                     or self.root.resolve() != self.root):
                 return
             self.path.mkdir(parents=True, exist_ok=True)
-            npm_cmd = next((cmd for cmd in commands if cmd == [*FRONTEND, "ci"]), None)
-            if npm_cmd is None:
-                npm_idx = 2 if commands[:1] == [DIFF_CHECK] else 1
-                if npm_idx >= len(commands):
-                    return
-                npm_cmd = commands[npm_idx]
-            self.npm_key = digest([identity[:3], str(root), npm_cmd, _environment(self.root)])
-            self.key = digest([identity, commands, self.npm_key])
+            npm_cmd = next((cmd for cmd in commands if cmd == NPM_CI), None)
+            if mode == "stage1":
+                if npm_cmd is None:
+                    npm_idx = 2 if commands[:1] == [DIFF_CHECK] else 1
+                    if npm_idx >= len(commands):
+                        return
+                    npm_cmd = commands[npm_idx]
+                env_digest = _environment(self.root)
+                self.npm_key = digest([identity[:3], str(root), npm_cmd, env_digest])
+                self.key = digest([identity, commands, self.npm_key])
+            else:
+                env_digest = _environment(self.root) if npm_cmd is not None else _environment(self.root, require_npm=False)
+                if npm_cmd is not None:
+                    self.npm_key = digest([identity[:3], str(root), npm_cmd, env_digest])
+                self.key = digest([mode, identity, commands, env_digest])
             self.ready = True
         except (OSError, ValueError, AttributeError, TypeError, IndexError):
             pass
@@ -196,7 +233,7 @@ class CheckCache:
         return self.npm_key if name == "npm.json" else self.key
 
     def _read(self, name):
-        if not self.ready:
+        if not self.ready or not self._key(name):
             return {}
         try:
             path = self.path / name
@@ -210,14 +247,16 @@ class CheckCache:
         return {}
 
     def _write(self, name, **fields):
-        if self.ready:
+        if self.ready and self._key(name):
             try:
                 _atomic(self.path / name, dict(key=self._key(name), time=time.time(), **fields))
             except OSError:
                 self.ready = False
 
     def invalidate(self, name):
-        if self.ready:
+        if self.mode == "stage2_tip" and name == "checks.json":
+            return
+        if self.ready and self._key(name):
             try:
                 (self.path / name).unlink(missing_ok=True)
             except OSError:
@@ -234,37 +273,69 @@ class CheckCache:
             return False
 
     def remember_npm(self):
-        if self.ready:
+        if self.ready and self.npm_key:
             try:
                 self.npm = _dependencies(self.root / "frontend/node_modules")
                 self._write("npm.json", npm=self.npm)
             except (ValueError, OSError, KeyError, TypeError, AttributeError):
                 self.npm = None
 
+    def _uses_backend_venv(self):
+        return any(cmd in BACKEND_LANE for cmd in self.commands)
+
     def record(self, rows):
-        if not self.ready or not self.npm or len(rows) != len(self.commands):
+        if self.mode == "stage2_tip" or not self.ready or len(rows) != len(self.commands):
             return
         try:
             if not all(row["passed"] and row["exit_code"] == 0 for row in rows):
                 return
             logs = [(row["log_file"], _file_hash(Path(row["log_file"]))) for row in rows]
-            self._write("checks.json", ticket=self.ticket, npm=self.npm,
-                        backend=_dependencies(self.root / "backend/.venv"), logs=logs)
+            if self.mode == "stage2_merged":
+                self._write("checks.json", mode="stage2_merged", ticket=self.ticket, logs=logs)
+                return
+            if not self.npm:
+                return
+            backend = _dependencies(self.root / "backend/.venv") if self._uses_backend_venv() else None
+            self._write("checks.json", ticket=self.ticket, npm=self.npm, backend=backend, logs=logs)
         except (OSError, ValueError):
             return
 
     def restore(self):
+        if self.mode == "stage2_tip":
+            return None
+        if self.mode == "stage2_merged":
+            obj = self._read("checks.json")
+            try:
+                if (not obj or obj.get("mode") != "stage2_merged"
+                        or not obj.get("ticket") or obj["ticket"] == self.ticket
+                        or len(obj["logs"]) != len(self.commands)):
+                    return None
+                rows = []
+                for i, (path, expected) in enumerate(obj["logs"], 1):
+                    log_path = Path(path)
+                    _plain(log_path)
+                    if not log_path.is_file() or _file_hash(log_path) != expected:
+                        return None
+                    rows.append(dict(index=i, command=self.commands[i - 1], passed=True, exit_code=0,
+                                     duration_seconds=0, log_file=path, tail=[], reused="stage2_merged_reuse"))
+                return rows
+            except (OSError, ValueError, TypeError, KeyError):
+                return None
         if not self.resume or self.resume == self.ticket:
             return None
         obj = self._read("checks.json")
         try:
-            if (not obj or obj["ticket"] != self.resume or len(obj["logs"]) != len(self.commands)
+            backend = _dependencies(self.root / "backend/.venv") if self._uses_backend_venv() else None
+            if (not obj or obj.get("mode") == "stage2_merged" or obj["ticket"] != self.resume
+                    or len(obj["logs"]) != len(self.commands)
                     or not self.npm_ready() or obj["npm"] != self.npm
-                    or obj["backend"] != _dependencies(self.root / "backend/.venv")):
+                    or obj.get("backend") != backend):
                 return None
             rows = []
             for i, (path, expected) in enumerate(obj["logs"], 1):
-                if not Path(path).is_file() or _file_hash(Path(path)) != expected:
+                log_path = Path(path)
+                _plain(log_path)
+                if not log_path.is_file() or _file_hash(log_path) != expected:
                     return None
                 rows.append(dict(index=i, command=self.commands[i - 1], passed=True, exit_code=0,
                                  duration_seconds=0, log_file=path, tail=[], reused="quota_resume"))
@@ -293,3 +364,28 @@ def stage_one_cache(verifier, ctx, before, spec, commands):
     identity = [verifier.scope, verifier.issue_id, Path(__file__).resolve().parents[1].name,
                 before["branch"], before["head"], before["tree"], claim["input"], digest(spec)]
     return CheckCache(verifier.runtime_home, ctx["worktree"], identity, commands, ctx["ticket"], resume)
+
+
+def stage_two_cache(verifier, ctx, before, spec, commands, *, is_merged_target):
+    from native_verify import parse_json_str, parse_published
+    if (ctx["stage"] != "mtw:verify:stage-2" or not before
+            or Path(spec["path"]) != verifier.runtime_home / "checks.json"):
+        return None
+    meta, claim = ctx["meta"], ctx["claim"]
+    pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True)
+    preflight = parse_json_str(meta.get("mtw_native_preflight"))
+    targets = preflight.get("targets") if isinstance(preflight, dict) else None
+    if (not pub or not isinstance(preflight, dict) or preflight.get("status") != "ready"
+            or preflight.get("ticket") != ctx["ticket"] or preflight.get("agent") != verifier.agent_id
+            or not claim.get("input") or claim["input"] != pub["raw"]
+            or not isinstance(targets, list) or not 1 <= len(targets) <= 2
+            or before["branch"] or before["merge"] != "-"):
+        return None
+    if is_merged_target and before["head"] != targets[0]:
+        return None
+    if not is_merged_target and (len(targets) < 2 or before["head"] != targets[1]):
+        return None
+    mode = "stage2_merged" if is_merged_target else "stage2_tip"
+    identity = [verifier.scope, verifier.issue_id, Path(__file__).resolve().parents[1].name,
+                verifier.agent_id, "mtw:verify:stage-2", pub["raw"], before["head"], before["tree"], digest(spec)]
+    return CheckCache(verifier.runtime_home, ctx["worktree"], identity, commands, ctx["ticket"], None, mode=mode)

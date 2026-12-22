@@ -287,6 +287,61 @@ class VerificationRegression(unittest.TestCase):
             self.assertEqual(verifier.finalize(tested_shas=merged+","+tip)["outcome"], "passed")
             self.assertEqual(len(list((home / "logs").glob("*/*.log"))), 2)
 
+    def test_stage2_target2_failure_preserves_target1_receipt_but_invalidates_prior_target2_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            work = home / "work"
+            work.mkdir()
+            io = verify.FakeVerifyIO(work)
+            fixture = verify.NativeVerifyTests()
+            claim, meta = fixture._seed_issue(io, stage="mtw:verify:stage-2", ticket="801.n8.verify."+verify.VER_ID)
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run"))
+            io.runs[verify.ISSUE_ID].append(dict(id="run", status="running", agent_id=verify.VER_ID))
+            verifier = fixture._make_verifier(io)
+            verifier.runtime_home = home
+            spec = home / "checks.json"
+            spec.write_text(json.dumps(dict(executor="host", commands=[["pytest"]])))
+            merged, tip = verify.SHA_MERGED, verify.SHA_TIP
+            io.gh_state["pr_view"]["910"] = dict(state="MERGED", baseRefName=verify.BRANCH,
+                headRefOid=verify.SHA_COMMIT, mergeCommit=dict(oid=merged), isCrossRepository=False)
+            io.git_state.update(fetch_head=tip, branch="")
+            io.git_state["diff_names"][merged+".."+tip] = ["src/app.py"]
+            self.assertEqual(verifier.stage2_plan()["targets"], [merged, tip])
+
+            # Target 1 passes
+            io.git_state.update(head=merged, tree=verify.SHA_MERGED_TREE, head_tree=verify.SHA_MERGED_TREE)
+            self.assertTrue(verifier.run_checks(checks_file=spec, evidence_dir=home / "logs")["ok"])
+
+            # Target 2 fails transiently: finalize must still reject, but Target 1 receipt is preserved
+            io.git_state.update(head=tip, tree=verify.SHA_TREE, head_tree=verify.SHA_TREE)
+            io.cmd_results[("pytest",)] = 1
+            failed = verifier.run_checks(checks_file=spec, evidence_dir=home / "logs")
+            self.assertFalse(failed["ok"])
+            self.assertEqual(verifier.finalize(tested_shas=merged+","+tip)["outcome"], "human")
+
+            # Retrying Target 2 directly succeeds without unexpected_stage2_target
+            io.cmd_results[("pytest",)] = 0
+            retried = verifier.run_checks(checks_file=spec, evidence_dir=home / "logs")
+            self.assertTrue(retried["ok"])
+            self.assertNotIn("unexpected_stage2_target", retried.get("reasons", []))
+
+            # Re-running Target 2 after it passed and failing invalidates the old Target 2 pass
+            io.cmd_results[("pytest",)] = 1
+            self.assertFalse(verifier.run_checks(checks_file=spec, evidence_dir=home / "logs")["ok"])
+            self.assertEqual(verifier.finalize(tested_shas=merged+","+tip)["outcome"], "human")
+
+            # Changing checks.json invalidates Target 1's receipt and blocks jumping straight to Target 2
+            spec.write_text(json.dumps(dict(executor="host", commands=[["pytest", "-q"]])))
+            bad = verifier.run_checks(checks_file=spec, evidence_dir=home / "logs")
+            self.assertFalse(bad["ok"])
+            self.assertIn("unexpected_stage2_target", bad["reasons"])
+
+            # Restoring checks.json and passing Target 2 again allows finalize to succeed
+            spec.write_text(json.dumps(dict(executor="host", commands=[["pytest"]])))
+            io.cmd_results[("pytest",)] = 0
+            self.assertTrue(verifier.run_checks(checks_file=spec, evidence_dir=home / "logs")["ok"])
+            self.assertEqual(verifier.finalize(tested_shas=merged+","+tip)["outcome"], "passed")
+
     def test_finalize_requires_current_green_receipt(self):
         for change in ("missing", "failed", "tampered", "config", "rerun", "ok"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:

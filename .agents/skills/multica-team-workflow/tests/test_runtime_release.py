@@ -362,3 +362,145 @@ class RuntimeTests(unittest.TestCase):
         result = run()
         self.assertTrue(result["ok"])
         self.assertFalse(result["resumed"])
+
+    def test_scoped_command_order_runs_lanes_in_parallel_and_preserves_indices(self):
+        barrier = threading.Barrier(2, timeout=5)
+        finished = []
+        cli = ["npm.cmd", "--prefix", "packages/doki-cli", "test"]
+        sdk = ["npm.cmd", "--prefix", "packages/dokiworlds-app-sdk", "test"]
+        # Mirrors dokiworlds checks.json: frontend commands first, serial tools middle, scoped backend last.
+        commands = [
+            checks.BATCH[1],  # 1: npm ci
+            checks.BATCH[3],  # 2: typecheck
+            checks.BATCH[4],  # 3: build
+            cli,              # 4: serial barrier
+            sdk,              # 5: serial barrier
+            checks.BATCH[0],  # 6: uv sync (scoped)
+            checks.BATCH[2],  # 7: check_release_safety (scoped)
+        ]
+        self.assertTrue(checks.supported("raptoravis/dokiworlds", commands))
+        self.assertFalse(checks.supported("raptoravis/dokiworlds", commands + [checks.BATCH[0]]))
+        def execute(i, cmd):
+            if i in (1, 6):
+                barrier.wait()
+            if i in (4, 5):
+                self.assertCountEqual(finished[:5], [1, 2, 3, 6, 7])
+            finished.append(i)
+            return {"index": i, "command": cmd, "passed": True}
+        result = checks.execute(commands, execute)
+        self.assertEqual([r["index"] for r in result], [1, 2, 3, 4, 5, 6, 7])
+        self.assertLess(finished.index(1), finished.index(2))
+        self.assertLess(finished.index(2), finished.index(3))
+        self.assertLess(finished.index(6), finished.index(7))
+
+    @patch("check_runtime._environment", return_value="same")
+    def test_stage2_reuses_verified_merged_target_across_reverify_and_npm_across_targets(self, env):
+        work = self.root / "work"
+        work.mkdir()
+        home = self.root / "trusted"
+        home.mkdir()
+        cli = ["npm.cmd", "--prefix", "packages/doki-cli", "test"]
+        spec_data = dict(
+            executor="host",
+            commands=[checks.BATCH[1], checks.BATCH[3], checks.BATCH[4], cli],
+            scoped_commands=[dict(paths=["backend/"], commands=[checks.BATCH[0], checks.BATCH[2]])],
+        )
+        spec = home / "checks.json"
+        spec.write_text(json.dumps(spec_data), encoding="utf8")
+        io = vf.FakeVerifyIO(work)
+        fx = vf.NativeVerifyTests()
+        merged, tip1, tip2 = vf.SHA_MERGED, vf.SHA_TIP, vf.SHA_TIP2
+        tip2_tree = "9" * 40
+        ticket1 = "810.n1.verify." + vf.VER_ID
+        claim, meta = fx._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket1)
+        meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run-1"))
+        io.runs[vf.ISSUE_ID].append(dict(id="run-1", status="running", agent_id=vf.VER_ID))
+        verifier = fx._make_verifier(io)
+        verifier.repo = "raptoravis/dokiworlds"
+        verifier.runtime_home = home
+        for folder in ("frontend/node_modules", "backend/.venv"):
+            (work / folder).mkdir(parents=True)
+            (work / folder / "file").write_text("v1")
+        calls = []
+        def run_cmd(cwd, cmd, log, **kwargs):
+            calls.append(cmd)
+            Path(log).write_text("OK")
+            return 0, 1, "passed"
+        io.run_cmd = run_cmd
+        io.gh_state["pr_view"]["910"] = dict(
+            state="MERGED", baseRefName=vf.BRANCH, headRefOid=vf.SHA_COMMIT,
+            mergeCommit=dict(oid=merged), isCrossRepository=False,
+        )
+        io.git_state.update(fetch_head=tip1, branch="")
+        io.git_state["diff_names"][merged + ".." + tip1] = ["src/a.py"]
+
+        # Round 1: Target 1 runs all 6 commands in parallel; Target 2 reuses npm ci (5 commands)
+        self.assertEqual(verifier.stage2_plan()["targets"], [merged, tip1])
+        io.git_state.update(head=merged, tree=vf.SHA_MERGED_TREE, head_tree=vf.SHA_MERGED_TREE)
+        r1_t1 = verifier.run_checks(checks_file=spec, evidence_dir=self.root / "ev1")
+        self.assertTrue(r1_t1["ok"])
+        self.assertTrue(r1_t1["parallel"])
+        self.assertFalse(r1_t1["resumed"])
+        self.assertEqual(len(calls), 6)
+
+        io.git_state.update(head=tip1, tree=vf.SHA_TREE, head_tree=vf.SHA_TREE)
+        r1_t2 = verifier.run_checks(checks_file=spec, evidence_dir=self.root / "ev1")
+        self.assertTrue(r1_t2["ok"])
+        self.assertTrue(r1_t2["parallel"])
+        self.assertFalse(r1_t2["resumed"])
+        self.assertEqual(r1_t2["results"][0]["reused"], "npm")
+        self.assertEqual(len(calls), 11)
+
+        # Drift during round 1 finalize triggers reverify
+        io.git_state["fetch_head"] = tip2
+        io.git_state["ancestors"].update({(merged, tip2), (tip1, tip2)})
+        io.git_state["diff_names"][tip1 + ".." + tip2] = ["src/b.py"]
+        io.git_state["diff_names"][merged + ".." + tip2] = ["src/a.py", "src/b.py"]
+        self.assertEqual(verifier.finalize(tested_shas=merged + "," + tip1)["outcome"], "reverify")
+
+        # Round 2 (new ticket after reverify): Target 1 is reused in 0 commands; Target 2 runs fresh with npm reuse
+        ticket2 = "811.n2.verify." + vf.VER_ID
+        claim2 = dict(claim, ticket=ticket2, run_id="run-2")
+        meta.update(mtw_ticket=ticket2, mtw_native_claim=json.dumps(claim2))
+        meta.pop("mtw_result", None)
+        io.runs[vf.ISSUE_ID] = [dict(id="run-2", status="running", agent_id=vf.VER_ID)]
+        self.assertEqual(verifier.stage2_plan()["targets"], [merged, tip2])
+
+        io.git_state.update(head=merged, tree=vf.SHA_MERGED_TREE, head_tree=vf.SHA_MERGED_TREE)
+        r2_t1 = verifier.run_checks(checks_file=spec, evidence_dir=self.root / "ev2")
+        self.assertTrue(r2_t1["ok"])
+        self.assertTrue(r2_t1["resumed"])
+        self.assertEqual(len(calls), 11)
+        self.assertTrue(all(row["reused"] == "stage2_merged_reuse" for row in r2_t1["results"]))
+
+        # An explicit second run of Target 1 inside the same ticket must run freshly (never reuse same ticket)
+        r2_t1_again = verifier.run_checks(checks_file=spec, evidence_dir=self.root / "ev2-again")
+        self.assertTrue(r2_t1_again["ok"])
+        self.assertFalse(r2_t1_again["resumed"])
+        self.assertEqual(len(calls), 16)  # 5 commands (npm ci reused)
+
+        # Target 2 runs freshly (never full-reused) and finalize succeeds
+        io.git_state.update(head=tip2, tree=tip2_tree, head_tree=tip2_tree)
+        r2_t2 = verifier.run_checks(checks_file=spec, evidence_dir=self.root / "ev2")
+        self.assertTrue(r2_t2["ok"])
+        self.assertFalse(r2_t2["resumed"])
+        self.assertEqual(r2_t2["results"][0]["reused"], "npm")
+        self.assertEqual(len(calls), 21)
+        self.assertEqual(verifier.finalize(tested_shas=merged + "," + tip2)["outcome"], "passed")
+
+        # Cache directory stays valid under runtime_bundle.validate_cache_entry
+        bundle.validate_cache_entry(home / "verify-cache")
+
+        # Damaged log file forces fresh run on next reverify ticket
+        ticket3 = "812.n3.verify." + vf.VER_ID
+        claim3 = dict(claim, ticket=ticket3, run_id="run-3")
+        meta.update(mtw_ticket=ticket3, mtw_native_claim=json.dumps(claim3))
+        meta.pop("mtw_result", None)
+        io.runs[vf.ISSUE_ID] = [dict(id="run-3", status="running", agent_id=vf.VER_ID)]
+        self.assertEqual(verifier.stage2_plan()["targets"], [merged, tip2])
+        Path(r2_t1_again["results"][0]["log_file"]).write_text("tampered")
+        io.git_state.update(head=merged, tree=vf.SHA_MERGED_TREE, head_tree=vf.SHA_MERGED_TREE)
+        r3_t1 = verifier.run_checks(checks_file=spec, evidence_dir=self.root / "ev3")
+        self.assertTrue(r3_t1["ok"])
+        self.assertFalse(r3_t1["resumed"])
+        self.assertEqual(len(calls), 26)

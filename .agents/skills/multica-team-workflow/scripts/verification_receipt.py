@@ -19,7 +19,7 @@ class Receipt:
                                 ctx["meta"].get("mtw_candidate"), ctx["meta"].get("mtw_native_preflight"),
                                 Path(__file__).resolve().parents[1].name])
 
-    def read(self):
+    def read(self, *, expected_spec=None, expected_hash=None):
         try:
             data = json.loads(self.path.read_text(encoding="utf8"))
             if not isinstance(data, dict) or data.get("identity") != self.identity:
@@ -27,6 +27,10 @@ class Receipt:
             spec = Path(data["spec"])
             if ((self.trusted and spec != self.trusted) or spec.is_symlink() or spec.resolve() != spec
                     or _file_hash(spec) != data["hash"]):
+                return []
+            if expected_spec is not None and spec != Path(expected_spec).absolute():
+                return []
+            if expected_hash is not None and data["hash"] != expected_hash:
                 return []
             rows = data["rows"]
             if not isinstance(rows, list) or len(rows) > 2:
@@ -45,6 +49,15 @@ class Receipt:
 
     def reset(self):
         self.path.unlink(missing_ok=True)
+
+    def retain(self, path, fingerprint, rows):
+        if not rows:
+            self.reset()
+            return
+        if _file_hash(path) != fingerprint:
+            raise ValueError("Checks changed before receipt")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic(self.path, dict(identity=self.identity, spec=str(path), hash=fingerprint, rows=list(rows)))
 
     def record(self, path, fingerprint, previous, snapshot, results):
         if _file_hash(path) != fingerprint or not results or not all(

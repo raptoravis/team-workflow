@@ -836,16 +836,25 @@ class NativeVerifier:
                 commands = [ws_cmd, *commands]
 
         receipt = Receipt(self, ctx)
-        previous = receipt.read()
-        receipt.reset()  # Never accept an older success after a failed or interrupted retry.
+        previous = receipt.read(expected_spec=path, expected_hash=fingerprint)
         before, before_errors = self._inspect_worktree(worktree, expect_clean_unstaged=bool(self.runtime_home))
-        if before_errors:
-            return dict(action="run-checks", ok=False, reasons=before_errors)
         if stage_one:
+            receipt.reset()  # Never accept an older success after a failed or interrupted retry.
             previous = []
+            if before_errors:
+                return dict(action="run-checks", ok=False, reasons=before_errors)
+            targets = []
         else:
             preflight = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
             targets = preflight.get("targets", []) if isinstance(preflight, dict) else []
+            if before_errors:
+                if (before and len(targets) == 2 and before["head"] == targets[1]
+                        and previous and previous[0]["head"] == targets[0]):
+                    # Keep Target 1's validated proof; drop any older Target 2 pass.
+                    receipt.retain(path, fingerprint, previous[:1])
+                else:
+                    receipt.reset()
+                return dict(action="run-checks", ok=False, reasons=before_errors)
             if (not isinstance(targets, list) or not 1 <= len(targets) <= 2 or not before
                     or preflight.get("ticket") != ctx["ticket"] or preflight.get("status") != "ready"
                     or preflight.get("agent") != self.agent_id or before["branch"] or before["merge"] != "-"
@@ -853,33 +862,44 @@ class NativeVerifier:
                 return dict(action="run-checks", ok=False, reasons=["invalid_stage2_checkout"])
             if before["head"] == targets[0]:
                 previous = []
-            if [r["head"] for r in previous] + [before["head"]] != targets[:len(previous)+1]:
-                return dict(action="run-checks", ok=False, reasons=["unexpected_stage2_target"])
+                receipt.reset()  # Re-running Target 1 invalidates all prior target receipts for this ticket.
+            else:
+                if len(targets) == 2 and before["head"] == targets[1] and previous and previous[0]["head"] == targets[0]:
+                    # Keep Target 1's validated proof when running or retrying Target 2; drop any prior Target 2 pass.
+                    previous = previous[:1]
+                if [r["head"] for r in previous] + [before["head"]] != targets[:len(previous)+1]:
+                    return dict(action="run-checks", ok=False, reasons=["unexpected_stage2_target"])
+                receipt.retain(path, fingerprint, previous)
         ev_dir = Path(evidence_dir).absolute()
         if not stage_one:
             ev_dir = ev_dir / before["head"]
         ev_dir.mkdir(parents=True, exist_ok=True)
         cache = None
         parallel = False
+        npm_idx = None
         if self.runtime_home:
-            from check_runtime import execute, stage_one_cache, supported
+            from check_runtime import NPM_CI, execute, stage_one_cache, stage_two_cache, supported
             parallel = supported(self.repo, commands)
-            if parallel:
+            npm_idx = next((idx for idx, cmd in enumerate(commands, 1) if cmd == NPM_CI), None)
+            if stage_one:
                 cache = stage_one_cache(self, ctx, before, spec, commands)
-
-        npm_idx = 2 + (1 if commands[:1] == [["git", "diff", "--cached", "--check"]] else 0)
+            else:
+                cache = stage_two_cache(
+                    self, ctx, before, spec, commands,
+                    is_merged_target=(before["head"] == targets[0]),
+                )
 
         def run_one(idx, cmd):
             log_file = ev_dir / f"{idx:02d}-check.log"
-            if idx == npm_idx and cache and cache.npm_ready():
+            if npm_idx is not None and idx == npm_idx and cache and cache.npm_ready():
                 log_file.write_text("npm ci reused after dependency integrity check\n", encoding="utf8")
                 return dict(index=idx, command=cmd, exit_code=0, passed=True, duration_seconds=0,
                             log_file=str(log_file), tail=[], reused="npm")
-            if idx == npm_idx and cache:
+            if npm_idx is not None and idx == npm_idx and cache:
                 cache.invalidate("npm.json")
             rc, elapsed, tail = self.io.run_cmd(worktree, cmd, str(log_file), timeout=3600)
             passed = (rc == 0)
-            if passed and cache and idx == npm_idx:
+            if passed and cache and npm_idx is not None and idx == npm_idx:
                 cache.remember_npm()
             return dict(
                 index=idx,
@@ -913,7 +933,7 @@ class NativeVerifier:
                 after_errs.append("incomplete_checks")
             else:
                 receipt.record(path, fingerprint, previous, after, results)
-                if cache and not resumed:
+                if cache and (not resumed or cache.mode == "stage2_merged"):
                     cache.record(results)
         return dict(
             action="run-checks",
