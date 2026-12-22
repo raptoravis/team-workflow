@@ -482,3 +482,180 @@ class Resilience(unittest.TestCase):
         self.runner(io).run()
         self.assertNotIn(nd.MERGE_SLOT_KEY, control)
         self.assertEqual(self.runner(io).run()["dispatched"], 1)
+
+    def test_handoff_pre_clears_stale_keys_under_8kb_limit_on_merged_ci(self):
+        cfg, io = self.fixture._merge_ready()
+        issue = io.issues["bug-ci"]
+        meta = issue["metadata"]
+        # Dispatch merge first so a live mtw:verify:ci ticket + merge slot exist.
+        self.assertEqual(self.runner(io).run()["dispatched"], 1)
+        ticket = meta["mtw_ticket"]
+        io.runs["bug-ci"][-1]["status"] = "completed"
+        io.gh_responses["pr", "view"].update(state="MERGED", mergeCommit={"oid": fixtures.SHA_COMMIT})
+        io.gh_responses["compare"] = {"status": "identical"}
+        # Pack realistic BMTX-109-style bloat (~7.5 KB) with stale/obsolete keys + candidate files.
+        files = [f"frontend/src/components/creator/file_{i:02d}_long_component_name.tsx" for i in range(22)]
+        meta.update(
+            mtw_result=ticket + ":awaiting_merge",
+            mtw_native_wait="merge",
+            mtw_observation_wait=json.dumps({"reason": "mergeability_pending", "since": 1, "ticket": "old"}),
+            mtw_native_preflight=json.dumps({"ticket": ticket, "agent": "agent-verify", "status": "ready", "reasons": []}),
+            mtw_human_action="100.old.dev.agent-dev:decision",
+            mtw_native_retry_run="old-run-id-0000-0000-0000-000000000001",
+            mtw_native_retry_until="0",
+            mtw_review_input="200.r.review.agent-review:" + meta["mtw_candidate"],
+            mtw_reviewed="200.r.review.agent-review:" + meta["mtw_candidate"],
+            mtw_tested="300.v.verify.agent-verify:200.r.review.agent-review:" + meta["mtw_candidate"],
+            mtw_delivery=f"400.d.verify.agent-verify:300.v.verify.agent-verify:{fixtures.SHA_COMMIT}",
+            mtw_candidate_files=json.dumps({"candidate": meta["mtw_candidate"], "files": files}),
+            mtw_extra_pad="x" * 3400,
+        )
+        # Ensure current metadata is close to 8 KB so naive handoff marker write would overflow.
+        cur_bytes = len(json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+        self.assertGreater(cur_bytes, 7300)
+        self.assertLess(cur_bytes, 8192)
+
+        d = self.runner(io)
+        original_set = d._set_meta
+
+        def enforce_8kb(iid, key, value, **kwargs):
+            if iid == "bug-ci":
+                trial = dict(issue["metadata"], **{key: value})
+                if len(json.dumps(trial, separators=(",", ":")).encode("utf-8")) > 8192:
+                    raise RuntimeError("Invalid request: metadata exceeds the 8KB size limit")
+            return original_set(iid, key, value, **kwargs)
+
+        with patch.object(d, "_set_meta", side_effect=enforce_8kb):
+            report = d.run()
+        self.assertEqual(report["blocked"], [])
+        self.assertEqual(meta["mtw_consumed"], ticket)
+        for stale in ("mtw_observation_wait", "mtw_native_preflight", "mtw_human_action",
+                      "mtw_native_retry_run", "mtw_native_retry_until", "mtw_candidate_files",
+                      "mtw_review_input", "mtw_delivery", "mtw_tested", "mtw_reviewed"):
+            self.assertNotIn(stale, meta)
+        self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+
+    def test_emergency_reclaim_drops_candidate_files_on_8kb_handoff_overflow(self):
+        _, io, item = self.fixture._finished_dev()
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        files = [f"backend/app/module_{i:02d}_extra_long_path.py" for i in range(25)]
+        meta["mtw_candidate_files"] = json.dumps({"candidate": meta["mtw_candidate"], "files": files})
+        meta["mtw_extra_pad"] = "p" * 6200
+        self.assertGreater(len(json.dumps(meta, separators=(",", ":")).encode("utf-8")), 7900)
+        self.assertLess(len(json.dumps(meta, separators=(",", ":")).encode("utf-8")), 8192)
+        d = self.runner(io)
+        original_set = d._set_meta
+
+        def enforce_8kb(iid, key, value, **kwargs):
+            if iid == item["id"]:
+                trial = dict(meta, **{key: value})
+                if len(json.dumps(trial, separators=(",", ":")).encode("utf-8")) > 8192:
+                    raise RuntimeError("Invalid request: metadata exceeds the 8KB size limit")
+            return original_set(iid, key, value, **kwargs)
+
+        with patch.object(d, "_set_meta", side_effect=enforce_8kb):
+            with d._isolate_issue(item):
+                d._complete_handoff(item, ticket=ticket, next_status="in_review",
+                                    add_labels=["mtw:review:pending"], unassign=True)
+        self.assertEqual(d.report["blocked"], [])
+        self.assertEqual(meta["mtw_consumed"], ticket)
+        self.assertNotIn("mtw_candidate_files", meta)
+
+    def test_merge_claim_releases_slot_on_unrecoverable_8kb_error(self):
+        _, io = self.fixture._merge_ready()
+        d = self.runner(io)
+        original_set = d._set_meta
+
+        def reject_claim(iid, key, value, **kwargs):
+            if iid == "bug-ci" and key == "mtw_native_claim":
+                raise RuntimeError("Invalid request: metadata exceeds the 8KB size limit")
+            return original_set(iid, key, value, **kwargs)
+
+        with patch.object(d, "_set_meta", side_effect=reject_claim):
+            report = d.run()
+        self.assertEqual(report["blocked"], [{"id": "bug-ci", "reason": "issue_metadata_capacity"}])
+        self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+
+    def test_platform_auto_retry_run_accepted_by_workers_and_dispatch(self):
+        import dispatch_runtime as dr
+        import native_contract as nc
+        import worker_context as wc
+
+        cfg, io, item = self.fixture._finished_dev()
+        item["workspace_id"] = "ws-1"
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        claim = json.loads(meta["mtw_native_claim"])
+        r1 = io.runs[item["id"]][0]
+        r1["status"] = "failed"
+        r1["attempt"] = 1
+        r2 = {
+            "id": "dev-run-retry-2",
+            "agent_id": claim["agent"],
+            "status": "running",
+            "attempt": 2,
+            "parent_task_id": r1["id"],
+            "attribution": {"retry_of_task_id": r1["id"]},
+        }
+        io.runs[item["id"]].append(r2)
+
+        # Active auto-retry is accepted by active_claim_run, worker_context and worker_done.
+        self.assertEqual(nc.active_claim_run(claim, [r2], [r1, r2]), "dev-run-retry-2")
+        ctx_args = type("Args", (), dict(
+            workspace="ws-1", project="proj-1", scope=cfg["native_scope"],
+            agent=claim["agent"], issue=item["id"], role="dev",
+        ))()
+        ctx_cli = lambda *a, **kw: [] if a[:3] == ("issue", "comment", "list") else io.cli(*a, **kw)
+        ctx = wc.context(ctx_cli, ctx_args)
+        self.assertEqual(ctx["run"], "dev-run-retry-2")
+        meta["mtw_result"] = ticket + ":fail"
+        self.assertEqual(dr.worker_done(io.cli, item["id"], ticket)["files"], 0)
+
+        # Unrelated run without retry_of_task_id is still rejected.
+        stray = {"id": "stray-run", "agent_id": claim["agent"], "status": "running", "attempt": 1}
+        self.assertIsNone(nc.active_claim_run(claim, [stray], [r1, stray]))
+
+        # Dispatch advances claim.run_id to retry run while active, keeping r1 in prior_run_ids.
+        d = self.runner(io)
+        d.run()
+        synced = json.loads(meta["mtw_native_claim"])
+        self.assertEqual(synced["run_id"], "dev-run-retry-2")
+        self.assertIn(r1["id"], synced["prior_run_ids"])
+
+        # Chained attempt 3 completes and Dispatch processes its terminal result cleanly.
+        r2["status"] = "failed"
+        r3 = {
+            "id": "dev-run-retry-3",
+            "agent_id": claim["agent"],
+            "status": "completed",
+            "attempt": 3,
+            "parent_task_id": r2["id"],
+            "attribution": {"retry_of_task_id": r2["id"]},
+        }
+        io.runs[item["id"]].append(r3)
+        meta["mtw_result"] = ticket + ":review"
+        report = self.runner(io).run()
+        self.assertEqual(report["handoffs"], 1)
+        self.assertEqual(meta["mtw_consumed"], ticket)
+        self.assertEqual(item["status"], "in_review")
+
+    def test_worker_done_skips_candidate_files_when_metadata_near_capacity(self):
+        import dispatch_runtime as dr
+
+        cfg, io, issue = self.fixture._finished_dev()
+        issue["identifier"] = "BMTX-109"
+        work = self.home / "bmtx-109-opt"
+        work.mkdir()
+        meta = issue["metadata"]
+        meta["mtw_issue_workspace"] = json.dumps(dict(
+            issue="feature", state="ready", path=str(work), branch="mtw/bmtx-109-opt", scope=cfg["native_scope"],
+        ))
+        meta["mtw_big_pad"] = "z" * 4900
+        io.runs["feature"][0]["status"] = "running"
+        files = b"\0".join(f"frontend/src/file_{i:02d}.ts".encode() for i in range(20)) + b"\0"
+        with patch.object(Path, "cwd", return_value=work), patch(
+                "dispatch_runtime.subprocess.check_output", return_value=files):
+            result = dr.worker_done(io.cli, "feature", meta["mtw_ticket"])
+        self.assertEqual(result["files"], 0)
+        self.assertNotIn("mtw_candidate_files", meta)

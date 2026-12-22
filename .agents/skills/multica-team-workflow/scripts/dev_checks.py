@@ -11,7 +11,7 @@ import time
 from check_runtime import CheckCache, FRONTEND, batch_offset
 from checks import load_checks_spec, select_commands_for_paths
 from issue_workspace import workspace_names
-from native_contract import active_claim_run, scope_digest
+from native_contract import active_claim_run, needs_claim_history, scope_digest
 from native_contract import parse_candidate, valid_sha
 from native_verify import parse_json_str
 from runtime_bundle import installed_home
@@ -112,7 +112,7 @@ def authorize(cli, args):
             or Path(git("rev-parse", "--git-common-dir").strip()).resolve() != Path(record["common_dir"]).resolve()):
         raise ValueError("Dev ticket, active run or registered worktree mismatch")
     active = cli("issue", "runs", args.issue, "--active")
-    history = None if claim.get("run_id") else cli("issue", "runs", args.issue)
+    history = cli("issue", "runs", args.issue) if needs_claim_history(claim, active) else None
     rid = active_claim_run(claim, active, history)
     if not rid or rid != getattr(args, "run_id", rid):
         raise ValueError("Dev active run changed or ambiguous")

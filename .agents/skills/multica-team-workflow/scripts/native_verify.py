@@ -43,9 +43,11 @@ from native_contract import (
     ci_settings,
     is_metadata_only_paths,
     matches_control,
+    needs_claim_history,
     optimization_grant,
     parse_candidate,
     parse_ticket,
+    run_retry_parent,
     valid_sha,
     parse_pr_request,
     pr_merge_request_valid,
@@ -247,20 +249,69 @@ class NativeVerifier:
     # ------------------------------------------------------------------
     # Metadata & Auth helpers
     # ------------------------------------------------------------------
-    def _set_meta(self, issue_id, key, value):
-        self.io.cli("issue", "metadata", "set", issue_id, "--key", key, "--type", "string", "--value", str(value))
-        refreshed = self.io.cli("issue", "get", issue_id)
-        actual = issue_meta(refreshed).get(key)
-        if actual != str(value):
-            raise RuntimeError(f"Metadata readback mismatch for {key}: expected {value!r}, got {actual!r}")
-        return refreshed
+    @staticmethod
+    def _is_transient_multica_error(exc):
+        msg = str(exc or "").lower()
+        return (
+            multica_api.is_transient_transport_error(msg)
+            or "i/o timeout" in msg
+        )
+
+    def _read_issue_retry(self, issue_id, *, delay_base=0.0):
+        last_exc = None
+        for read_attempt in range(2):
+            if delay_base > 0 or read_attempt > 0:
+                time.sleep(min(delay_base + read_attempt, 3.0))
+            try:
+                return self.io.cli("issue", "get", issue_id)
+            except RuntimeError as exc:
+                if not self._is_transient_multica_error(exc):
+                    raise
+                last_exc = exc
+        return None
+
+    def _set_meta(self, issue_id, key, value, *, ticket=None, max_retries=2):
+        target = str(value)
+        last_exc = None
+        for attempt in range(max_retries + 1):
+            if attempt > 0:
+                refreshed = self._read_issue_retry(issue_id, delay_base=float(attempt))
+                if refreshed is None:
+                    continue
+                if issue_meta(refreshed).get(key) == target:
+                    return refreshed
+                if ticket is None:
+                    raise last_exc
+                # Only retry an idempotent ticket-scoped metadata write while ownership still holds.
+                self._report_metadata(refreshed, ticket)
+            try:
+                self.io.cli("issue", "metadata", "set", issue_id, "--key", key, "--type", "string", "--value", target)
+            except RuntimeError as exc:
+                if not self._is_transient_multica_error(exc):
+                    raise
+                last_exc = exc
+                if attempt >= max_retries:
+                    # One final read-back in case the last write actually landed before the transport dropped.
+                    refreshed = self._read_issue_retry(issue_id, delay_base=float(attempt + 1))
+                    if refreshed is not None and issue_meta(refreshed).get(key) == target:
+                        return refreshed
+                    raise last_exc
+                continue
+            refreshed = self._read_issue_retry(issue_id, delay_base=0.0)
+            if refreshed is None:
+                raise RuntimeError(f"Failed to read back metadata {key} on {issue_id}")
+            actual = issue_meta(refreshed).get(key)
+            if actual != target:
+                raise RuntimeError(f"Metadata readback mismatch for {key}: expected {value!r}, got {actual!r}")
+            return refreshed
+        raise last_exc
 
     def _report_result(self, ticket, outcome, *, action=None):
         """Recheck ticket ownership after each read-back, before the next write."""
         fresh = self.io.cli("issue", "get", self.issue_id)
         meta = self._report_metadata(fresh, ticket)
         if outcome == "human" and action:
-            fresh = self._set_meta(self.issue_id, "mtw_human_action", f"{ticket}:{action}")
+            fresh = self._set_meta(self.issue_id, "mtw_human_action", f"{ticket}:{action}", ticket=ticket)
             meta = self._report_metadata(fresh, ticket)
         return self._publish_result(ticket, outcome, meta)
 
@@ -276,7 +327,7 @@ class NativeVerifier:
         return meta
 
     def _publish_result(self, ticket, outcome, meta):
-        reported = self._set_meta(self.issue_id, "mtw_result", f"{ticket}:{outcome}")
+        reported = self._set_meta(self.issue_id, "mtw_result", f"{ticket}:{outcome}", ticket=ticket)
         if self.runtime_home:
             from dispatch_runtime import wake_dispatch
             claim = parse_json_str(meta.get("mtw_native_claim"))
@@ -409,10 +460,19 @@ class NativeVerifier:
 
     def _contended(self, claim):
         runs = self.io.cli("issue", "runs", self.issue_id, "--active") or []
-        return len(runs) > 1 or any(
-            r.get("agent_id") != self.agent_id or (claim.get("run_id") and r.get("id") != claim["run_id"])
-            for r in runs
-        )
+        if not runs:
+            return False
+        if len(runs) > 1:
+            return True
+        run = runs[0]
+        if run.get("agent_id") != self.agent_id:
+            return True
+        if claim.get("run_id") and run.get("id") != claim["run_id"]:
+            if not run_retry_parent(run):
+                return True
+            history = self.io.cli("issue", "runs", self.issue_id) or []
+            return not active_claim_run(claim, runs, history)
+        return False
 
     def _load_context(self):
         issue = self.io.cli("issue", "get", self.issue_id)
@@ -575,7 +635,7 @@ class NativeVerifier:
         claim, ticket, meta = ctx["claim"], ctx["ticket"], ctx["meta"]
         if require_active or claim.get("run_id") or claim.get("state") == "prepared":
             runs = self.io.cli("issue", "runs", self.issue_id, "--active")
-            history = None if claim.get("run_id") else self.io.cli("issue", "runs", self.issue_id)
+            history = self.io.cli("issue", "runs", self.issue_id) if needs_claim_history(claim, runs) else None
             if not active_claim_run(claim, runs, history):
                 return None
         elif self._contended(claim):
@@ -605,7 +665,7 @@ class NativeVerifier:
             status=status,
             reasons=list(reasons), **details,
         ))
-        self._set_meta(self.issue_id, "mtw_native_preflight", payload)
+        self._set_meta(self.issue_id, "mtw_native_preflight", payload, ticket=ctx["ticket"])
         return True
 
     # ------------------------------------------------------------------
@@ -994,7 +1054,7 @@ class NativeVerifier:
         # Commit step (or safe reuse)
         if reused_commit:
             commit_sha = reused_commit
-            self._set_meta(self.issue_id, "mtw_delivery", f"{ticket}:{v_ticket}:{commit_sha}")
+            self._set_meta(self.issue_id, "mtw_delivery", f"{ticket}:{v_ticket}:{commit_sha}", ticket=ticket)
         else:
             if (
                 snapshot["head"] != cand["head"]
@@ -1012,7 +1072,7 @@ class NativeVerifier:
                         return dict(action="deliver", outcome="human", reasons=["ownership_changed"])
                     self._report_result(ticket, "human", action="git_identity")
                     return dict(action="deliver", outcome="human", reasons=[error])
-            self._set_meta(self.issue_id, "mtw_delivery", f"{ticket}:{v_ticket}:prepared")
+            self._set_meta(self.issue_id, "mtw_delivery", f"{ticket}:{v_ticket}:prepared", ticket=ticket)
             if not needs_commit:
                 commit_sha = snapshot["head"]
             else:
@@ -1032,7 +1092,7 @@ class NativeVerifier:
                     reasons=["post_commit_verification_failed", *post_errs],
                     commit=commit_sha,
                 )
-            self._set_meta(self.issue_id, "mtw_delivery", f"{ticket}:{v_ticket}:{commit_sha}")
+            self._set_meta(self.issue_id, "mtw_delivery", f"{ticket}:{v_ticket}:{commit_sha}", ticket=ticket)
 
         # Pre-push re-fetch & remote branch check
         post_drift = self._check_target_drift_local(
@@ -1157,9 +1217,9 @@ class NativeVerifier:
                 return dict(action="deliver", outcome="human", reasons=["early_merge_commit_not_in_target"])
 
         published_val = f"{ticket}:{pr_num}:{commit_sha}:{tested['raw']}"
-        self._set_meta(self.issue_id, "mtw_pr", str(pr_num))
-        self._set_meta(self.issue_id, "mtw_remote", remote_branch)
-        self._set_meta(self.issue_id, "mtw_published", published_val)
+        self._set_meta(self.issue_id, "mtw_pr", str(pr_num), ticket=ticket)
+        self._set_meta(self.issue_id, "mtw_remote", remote_branch, ticket=ticket)
+        self._set_meta(self.issue_id, "mtw_published", published_val, ticket=ticket)
         self._report_result(ticket, "published")
         return dict(
             action="deliver",
@@ -1323,17 +1383,17 @@ class NativeVerifier:
         if pr_state == "MERGED":
             merged_oid = (pr.get("mergeCommit") or {}).get("oid") or ""
             if ci_res in ("retry", "awaiting_ci") and valid_sha(merged_oid):
-                self._set_meta(self.issue_id, "mtw_native_wait", "merge")
+                self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
                 self._report_result(ticket, "awaiting_merge")
                 return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED")
             if not valid_sha(merged_oid) or not gh_is_ancestor(merged_oid, tip_sha) or ci_res not in ("pass", "not_requested"):
                 self._report_result(ticket, "human")
                 return dict(action="ci", outcome="human", reasons=["merged_pr_verification_failed", f"ci={ci_res}"])
             if is_pr_ticket:
-                self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}")
+                self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}", ticket=ticket)
                 self._report_result(ticket, "merged")
                 return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid)
-            self._set_meta(self.issue_id, "mtw_native_wait", "merge")
+            self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid)
 
@@ -1362,7 +1422,7 @@ class NativeVerifier:
                 is_ci_repair=False,
             )
         if drift_action == "wait":
-            self._set_meta(self.issue_id, "mtw_native_wait", "ci")
+            self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
             self._report_result(ticket, "awaiting_ci")
             return dict(action="ci", outcome="awaiting_ci", pr=pr_num, reasons=["mergeability_unknown"])
         if drift_action != "ok":
@@ -1370,7 +1430,7 @@ class NativeVerifier:
             return dict(action="ci", outcome=drift_action, pr=pr_num, reasons=[f"drift:{drift_action}"])
 
         if ci_res == "awaiting_ci":
-            self._set_meta(self.issue_id, "mtw_native_wait", "ci")
+            self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
             self._report_result(ticket, "awaiting_ci")
             return dict(action="ci", outcome="awaiting_ci", pr=pr_num)
         if ci_res in ("reject", "human", "retry", "outdated"):
@@ -1384,7 +1444,7 @@ class NativeVerifier:
             and claim.get("merge_role") == "verify"
         )
         if not auto_requested:
-            self._set_meta(self.issue_id, "mtw_native_wait", "merge")
+            self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="OPEN", mode="manual")
 
@@ -1412,7 +1472,7 @@ class NativeVerifier:
         if slot_errs_2:
             self._report_result(ticket, "human")
             return dict(action="ci", outcome="human", reasons=slot_errs_2)
-        self._set_meta(self.issue_id, "mtw_merge_request", req_val)
+        self._set_meta(self.issue_id, "mtw_merge_request", req_val, ticket=ticket)
 
         # Execute single merge
         merge_err = None
@@ -1441,10 +1501,10 @@ class NativeVerifier:
                 self._report_result(ticket, "human")
                 return dict(action="ci", outcome="human", reasons=["post_merge_readback_invalid"])
             if is_pr_ticket:
-                self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}")
+                self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}", ticket=ticket)
                 self._report_result(ticket, "merged")
                 return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid)
-            self._set_meta(self.issue_id, "mtw_native_wait", "merge")
+            self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid)
 
@@ -1564,7 +1624,8 @@ class NativeVerifier:
             if blocked:
                 return blocked
             tested_val = f"{ticket}:{reviewed}"
-            self._set_meta(self.issue_id, "mtw_tested", tested_val)
+            if meta.get("mtw_tested") != tested_val:
+                self._set_meta(self.issue_id, "mtw_tested", tested_val, ticket=ticket)
             self._report_result(ticket, "tested")
             return dict(action="finalize", outcome="tested", mtw_tested=tested_val)
 
@@ -1627,8 +1688,11 @@ class NativeVerifier:
                 return blocked
             dedup = list(dict.fromkeys(shas_list))
             verified_val = f"{ticket}:{pr_num}:{merged_oid}:{live_tip}:{merged_tree}:2:{','.join(dedup)}"
-            self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}")
-            self._set_meta(self.issue_id, "mtw_verified", verified_val)
+            merged_val = f"{pr_num}:{merged_oid}"
+            if meta.get("mtw_merged") != merged_val:
+                self._set_meta(self.issue_id, "mtw_merged", merged_val, ticket=ticket)
+            if meta.get("mtw_verified") != verified_val:
+                self._set_meta(self.issue_id, "mtw_verified", verified_val, ticket=ticket)
             self._report_result(ticket, "passed")
             return dict(action="finalize", outcome="passed", mtw_verified=verified_val)
 

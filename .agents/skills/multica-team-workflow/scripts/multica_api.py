@@ -60,6 +60,19 @@ def check_command_length(command):
         raise ValueError("Multica command exceeds the Windows command-line limit (32767 UTF-16 units including NUL)")
 
 
+_TRANSIENT_READ_ERRORS = (
+    "tls handshake timed out",
+    "could not reach the multica server",
+    "connection reset",
+    "unexpected eof",
+)
+
+
+def is_transient_transport_error(text):
+    lower = str(text or "").lower()
+    return any(marker in lower for marker in _TRANSIENT_READ_ERRORS)
+
+
 def cli(*args, stdin=None, json_output=True):
     command = cli_command(*args, json_output=json_output)
     check_command_length(command)
@@ -71,7 +84,7 @@ def cli(*args, stdin=None, json_output=True):
     result = invoke()
     if (result.returncode and stdin is None
             and (args[:2] in _RETRYABLE_READS or args[:3] in _RETRYABLE_READS)
-            and "tls handshake timed out" in result.stderr.lower()):
+            and is_transient_transport_error(result.stderr)):
         result = invoke()
     if result.returncode:
         raise RuntimeError(f"{args[:2]}: {result.stderr.strip()}")

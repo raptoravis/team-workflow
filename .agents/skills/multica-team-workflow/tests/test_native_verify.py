@@ -1032,6 +1032,119 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertIsNone(wtype_bad)
             self.assertEqual(err_bad, "creator_lookup_unavailable")
 
+    def test_finalize_recovers_from_transient_network_errors(self):
+        # Case A: transient write failure where write did NOT land -> retries safely after ownership readback.
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"920.n1.verify.{VER_ID}"
+            claim, meta = self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            io.runs[ISSUE_ID].append({"id": "run-fin-a", "status": "running", "agent_id": VER_ID})
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run-fin-a", state="assigned"))
+            verifier = self._make_verifier(io)
+            spec = Path(tmp) / "checks.json"
+            spec.write_text(json.dumps({"commands": [["pytest", "-q"]]}), encoding="utf-8")
+            self.assertEqual(verifier.preflight()["outcome"], "ready")
+            self.assertTrue(verifier.run_checks(checks_file=str(spec), evidence_dir=str(Path(tmp) / "ev"))["ok"])
+
+            orig_cli = io.cli
+            result_attempts = {"n": 0}
+
+            def flaky_cli(*args, **kw):
+                if args[:3] == ("issue", "metadata", "set") and "--key" in args:
+                    key = args[args.index("--key") + 1]
+                    if key == "mtw_result":
+                        result_attempts["n"] += 1
+                        if result_attempts["n"] == 1:
+                            raise RuntimeError("('issue', 'metadata'): Could not reach the Multica server. Check your network connection.")
+                return orig_cli(*args, **kw)
+
+            io.cli = flaky_cli
+            with patch("native_verify.time.sleep"):
+                res = verifier.finalize()
+            self.assertEqual(res["outcome"], "tested")
+            self.assertEqual(result_attempts["n"], 2)
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket}:tested")
+
+        # Case B: lost response (write DID land before network error) -> confirms via readback, no replay.
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"921.n1.verify.{VER_ID}"
+            claim, meta = self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            io.runs[ISSUE_ID].append({"id": "run-fin-b", "status": "running", "agent_id": VER_ID})
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run-fin-b", state="assigned"))
+            verifier = self._make_verifier(io)
+            spec = Path(tmp) / "checks.json"
+            spec.write_text(json.dumps({"commands": [["pytest", "-q"]]}), encoding="utf-8")
+            self.assertEqual(verifier.preflight()["outcome"], "ready")
+            self.assertTrue(verifier.run_checks(checks_file=str(spec), evidence_dir=str(Path(tmp) / "ev"))["ok"])
+
+            orig_cli = io.cli
+            result_attempts = {"n": 0}
+
+            def lost_ack_cli(*args, **kw):
+                if args[:3] == ("issue", "metadata", "set") and "--key" in args:
+                    key = args[args.index("--key") + 1]
+                    if key == "mtw_result":
+                        result_attempts["n"] += 1
+                        orig_cli(*args, **kw)
+                        raise RuntimeError("('issue', 'metadata'): Could not reach the Multica server.")
+                return orig_cli(*args, **kw)
+
+            io.cli = lost_ack_cli
+            with patch("native_verify.time.sleep"):
+                res = verifier.finalize()
+            self.assertEqual(res["outcome"], "tested")
+            self.assertEqual(result_attempts["n"], 1)
+
+        # Case C: ownership changed during transient outage -> aborts without replaying write.
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"922.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            verifier = self._make_verifier(io)
+            orig_cli = io.cli
+            attempts = {"n": 0}
+
+            def hijacked_cli(*args, **kw):
+                if args[:3] == ("issue", "metadata", "set") and "--key" in args and args[args.index("--key") + 1] == "mtw_result":
+                    attempts["n"] += 1
+                    io.issues[ISSUE_ID]["assignee_id"] = "other-agent"
+                    raise RuntimeError("('issue', 'metadata'): Could not reach the Multica server.")
+                return orig_cli(*args, **kw)
+
+            io.cli = hijacked_cli
+            with patch("native_verify.time.sleep"), self.assertRaisesRegex(RuntimeError, "Ticket ownership changed"):
+                verifier._report_result(ticket, "tested")
+            self.assertEqual(attempts["n"], 1)
+
+    def test_verify_accepts_platform_auto_retry_run_and_rejects_stray_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"923.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            claim = json.loads(io.issues[ISSUE_ID]["metadata"]["mtw_native_claim"])
+            claim.update(run_id="run-1", state="assigned")
+            io.issues[ISSUE_ID]["metadata"]["mtw_native_claim"] = json.dumps(claim)
+            io.runs[ISSUE_ID] = [
+                {"id": "run-1", "agent_id": VER_ID, "status": "failed", "attempt": 1},
+                {
+                    "id": "run-2",
+                    "agent_id": VER_ID,
+                    "status": "running",
+                    "attempt": 2,
+                    "parent_task_id": "run-1",
+                    "attribution": {"retry_of_task_id": "run-1"},
+                },
+            ]
+            verifier = self._make_verifier(io)
+            ctx = verifier._load_context()
+            self.assertEqual(ctx["reasons"], [])
+            self.assertIsNotNone(verifier._current_assignment(ctx, require_active=True))
+
+            # Unrelated run without retry_of_task_id is rejected as contended.
+            io.runs[ISSUE_ID][1] = {"id": "run-stray", "agent_id": VER_ID, "status": "running", "attempt": 1}
+            self.assertIn("other_agent_run_active", verifier._load_context()["reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()

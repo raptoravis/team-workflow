@@ -70,9 +70,13 @@ from native_contract import (
     is_metadata_only_paths,
     matches_control,
     merge_slot_action,
+    needs_claim_history,
     optimization_grant,
     parse_candidate,
     parse_ticket,
+    resolve_claim_run_chain,
+    resolve_prepared_run_chain,
+    run_retry_parent,
     valid_sha,
     parse_pr_request,
     parse_work_schedule,
@@ -2198,30 +2202,123 @@ class NativeDispatcher:
         if not self.dry_run:
             self._note("notice_retry_pending", issue=iid, status=status or "unconfigured")
 
+    def _is_metadata_capacity_error(self, exc):
+        return "metadata exceeds the 8kb size limit" in str(exc).lower()
+
+    @staticmethod
+    def _candidate_files_stale(meta):
+        raw = meta.get("mtw_candidate_files")
+        if not raw:
+            return False
+        payload = parse_json_str(raw)
+        return not (
+            isinstance(payload, dict)
+            and payload.get("candidate")
+            and payload["candidate"] == meta.get("mtw_candidate")
+        )
+
+    def _reclaimable_meta_keys(self, meta, cur_labels, *, next_status=None, add_labels=(),
+                               extra_meta=None, clear_meta=(), emergency=False):
+        """Keys safe to delete before writing a handoff marker, claim or merge record."""
+        keep = set((extra_meta or {}).keys())
+        keys = []
+        for k in ("mtw_observation_wait", "mtw_native_preflight", "mtw_human_action"):
+            if k in meta and k not in keep:
+                keys.append(k)
+        if (extra_meta or {}).get("mtw_native_retries") == "0":
+            for k in ("mtw_native_retry_run", "mtw_native_retry_until"):
+                if k in meta and k not in keep:
+                    keys.append(k)
+        if ("mtw_candidate_files" in meta and "mtw_candidate_files" not in keep and (
+                emergency
+                or "mtw_candidate_files" in clear_meta
+                or next_status == "done"
+                or "mtw:verify:stage-2" in add_labels
+                or self._candidate_files_stale(meta))):
+            keys.append("mtw_candidate_files")
+        past_deliver = (
+            "mtw:verify:deliver" not in cur_labels
+            and (
+                next_status == "done"
+                or (bool(cur_labels & {"mtw:verify:ci", "mtw:verify:stage-2"}) and bool(meta.get("mtw_published")))
+            )
+        )
+        if past_deliver:
+            for k in ("mtw_review_input", "mtw_delivery", "mtw_tested", "mtw_reviewed"):
+                if k in meta and k not in keep:
+                    keys.append(k)
+        return list(dict.fromkeys(keys))
+
+    def _set_issue_meta_resilient(self, item, key, value, *, cur_labels=None, next_status=None,
+                                  add_labels=(), extra_meta=None, clear_meta=(),
+                                  convert_capacity_error=True):
+        """Write an issue metadata key, reclaiming stale/advisory keys once on 8 KB limit."""
+        iid = item["id"]
+        meta = issue_meta(item)
+        labels = cur_labels if cur_labels is not None else issue_labels(item)
+        try:
+            return self._set_meta(iid, key, value)
+        except RuntimeError as exc:
+            if not self._is_metadata_capacity_error(exc):
+                raise
+            reclaim = [
+                k for k in self._reclaimable_meta_keys(
+                    meta, labels, next_status=next_status, add_labels=add_labels,
+                    extra_meta=extra_meta, clear_meta=clear_meta, emergency=True,
+                )
+                if k != key and k in meta
+            ]
+            if reclaim and (self.dry_run or self.writes + len(reclaim) + 1 <= self.write_limit):
+                for k in reclaim:
+                    self._delete_meta(iid, k)
+                    meta.pop(k, None)
+                try:
+                    return self._set_meta(iid, key, value)
+                except RuntimeError as retry_exc:
+                    if not self._is_metadata_capacity_error(retry_exc):
+                        raise
+                    exc = retry_exc
+            if convert_capacity_error:
+                raise IssueMetadataCapacityError(f"{key} metadata capacity exceeded") from exc
+            raise
+
     def _complete_handoff(self, item, *, ticket, next_status, add_labels=(), remove_labels=(),
                           next_key=None, unassign=False, extra_meta=None, clear_meta=()):
         iid = item["id"]
-        meta = issue_meta(item)
+        meta = dict(issue_meta(item))
         cur_labels = issue_labels(item)
-        clear_keys = list(dict.fromkeys([
-            *clear_meta,
-            "mtw_observation_wait",
-            *(("mtw_candidate_files",) if next_status == "done" or "mtw:verify:stage-2" in add_labels else ()),
-        ]))
+        post_deliver = "mtw:verify:ci" in add_labels and "mtw:verify:deliver" in cur_labels
+        pre_clear = self._reclaimable_meta_keys(
+            meta, cur_labels, next_status=next_status, add_labels=add_labels,
+            extra_meta=extra_meta, clear_meta=clear_meta, emergency=False,
+        )
+        pre_clear_set = set(pre_clear)
+        clear_keys = [
+            k for k in dict.fromkeys([
+                *clear_meta,
+                "mtw_observation_wait",
+                *(("mtw_candidate_files",) if next_status == "done" or "mtw:verify:stage-2" in add_labels else ()),
+                *(("mtw_review_input", "mtw_delivery", "mtw_tested", "mtw_reviewed") if post_deliver else ()),
+            ])
+            if k not in pre_clear_set
+        ]
         actual_add = [n for n in add_labels if n not in cur_labels]
         actual_remove = [n for n in remove_labels if n in cur_labels and n not in add_labels]
         if self.runtime_home and extra_meta:
             extra_meta = {key: value for key, value in extra_meta.items() if meta.get(key) != value}
         if not self.dry_run:
-            # Prepared marker, consumption and cleanup plus the conditional writes below.
+            # Pre-marker reclaim, prepared marker, consumption and cleanup plus conditional writes.
             required = (
-                3 + len(actual_add) + len(actual_remove) + len(extra_meta or {})
+                3 + len(pre_clear) + len(actual_add) + len(actual_remove) + len(extra_meta or {})
                 + sum(k in meta for k in clear_keys) + int(next_key is not None)
                 + int(next_status == "done") + int(item.get("status") != next_status)
                 + int(bool(unassign and item.get("assignee_id")))
             )
             if self.writes + required > self.write_limit:
                 raise WriteBudgetExhausted("Insufficient write budget for a complete handoff")
+        for k in pre_clear:
+            self._delete_meta(iid, k)
+            meta.pop(k, None)
         already_consumed = meta.get("mtw_consumed") == ticket
         handoff_doc = dict(
             ticket=ticket,
@@ -2240,17 +2337,24 @@ class NativeDispatcher:
             pending_clear = [k for k in clear_keys if k in meta]
             if pending_clear:
                 handoff_doc["clear_meta"] = pending_clear
-        try:
-            self._set_meta(iid, "mtw_native_handoff", compact_json(handoff_doc))
-        except RuntimeError as exc:
-            if "metadata exceeds the 8kb size limit" not in str(exc).lower():
-                raise
-            raise IssueMetadataCapacityError("handoff metadata capacity exceeded") from exc
+        item_view = dict(item, metadata=meta)
+        self._set_issue_meta_resilient(
+            item_view,
+            "mtw_native_handoff",
+            compact_json(handoff_doc),
+            cur_labels=cur_labels,
+            next_status=next_status,
+            add_labels=add_labels,
+            extra_meta=extra_meta,
+            clear_meta=clear_meta,
+            convert_capacity_error=True,
+        )
         for k, v in (extra_meta or {}).items():
             self._set_meta(iid, k, v)
         for k in clear_keys:
             if k in meta:
                 self._delete_meta(iid, k)
+                meta.pop(k, None)
         for name in actual_add:
             self._add_label(iid, name)
         for name in actual_remove:
@@ -2541,7 +2645,7 @@ class NativeDispatcher:
                 raise WriteBudgetExhausted("Insufficient write budget for a complete claim")
             self._consume_write()
             self.io.cli("issue", "update", item["id"], "--pr-auto-complete", "off", "--no-start")
-        self._set_meta(item["id"], "mtw_native_claim", compact_json(claim))
+        self._set_issue_meta_resilient(fresh, "mtw_native_claim", compact_json(claim))
         self._set_meta(item["id"], "mtw_ticket", ticket)
         if fresh.get("status") != target_status:
             self._set_status(item["id"], target_status)
@@ -2664,7 +2768,8 @@ class NativeDispatcher:
         if (self.runtime_home and not self.dry_run and not self._waited_for_worker
                 and ticket and ticket == issue_meta(item).get("mtw_ticket")
                 and str(issue_meta(item).get("mtw_result", "")).startswith(ticket + ":")
-                and claim.get("run_id") and active_claim_run(claim, active)):
+                and claim.get("run_id")
+                and active_claim_run(claim, active, self._issue_runs(iid) if needs_claim_history(claim, active) else None)):
             self._waited_for_worker = True
             time.sleep(2)
             active = self._issue_runs(iid, active=True)
@@ -2675,18 +2780,41 @@ class NativeDispatcher:
             if (claim.get("role") in ("dev", "review", "verify", "qa") and claim.get("state") == "prepared"
                     and not claim.get("run_id")
                     and claim.get("ticket") and claim["ticket"] == issue_meta(item).get("mtw_ticket")):
-                rid = active_claim_run(claim, active, self._issue_runs(iid))
+                history = self._issue_runs(iid)
+                rid = active_claim_run(claim, active, history)
                 if rid and not self._check_control_safe_for_write():
                     fresh = self._get_issue(iid)
                     if (fresh.get("assignee_id") == claim["agent"] and issue_meta(fresh) == issue_meta(item)
                             and fresh.get("status") == item.get("status") and not fresh.get("blocked_count")
                             and issue_labels(fresh) == issue_labels(item)):
-                        self._set_meta(iid, "mtw_native_claim", compact_json(
-                            dict(claim, state="assigned", run_id=rid)))
+                        prior_list = list(claim.get("prior_run_ids") or [])
+                        _, earlier = resolve_prepared_run_chain(set(prior_list), claim["agent"], history)
+                        updated_prior = list(dict.fromkeys([*prior_list, *earlier]))
+                        updated_claim = dict(claim, state="assigned", run_id=rid)
+                        if updated_prior != prior_list:
+                            updated_claim["prior_run_ids"] = updated_prior
+                        self._set_issue_meta_resilient(fresh, "mtw_native_claim", compact_json(updated_claim))
                         if claim.get("role") == "qa":
                             pending_qa = parse_json_str(self._control_meta.get("mtw_native_qa_session"))
                             if isinstance(pending_qa, dict) and pending_qa.get("issue_id") == iid:
                                 self._delete_meta(self.control_id, "mtw_native_qa_session")
+            elif (claim.get("role") in ("dev", "review", "verify", "qa") and claim.get("state") == "assigned"
+                    and claim.get("run_id") and len(active) == 1 and active[0].get("id") != claim["run_id"]
+                    and run_retry_parent(active[0])
+                    and claim.get("ticket") and claim["ticket"] == issue_meta(item).get("mtw_ticket")):
+                history = self._issue_runs(iid)
+                latest, earlier = resolve_claim_run_chain(claim["run_id"], claim["agent"], history)
+                if (latest and latest["id"] == active[0].get("id")
+                        and latest.get("status") not in RUN_TERMINAL
+                        and not self._check_control_safe_for_write()):
+                    fresh = self._get_issue(iid)
+                    if (fresh.get("assignee_id") == claim["agent"] and issue_meta(fresh) == issue_meta(item)
+                            and fresh.get("status") == item.get("status") and not fresh.get("blocked_count")
+                            and issue_labels(fresh) == issue_labels(item)):
+                        prior_list = list(claim.get("prior_run_ids") or [])
+                        updated_prior = list(dict.fromkeys([*prior_list, *earlier]))
+                        updated_claim = dict(claim, state="assigned", run_id=latest["id"], prior_run_ids=updated_prior)
+                        self._set_issue_meta_resilient(fresh, "mtw_native_claim", compact_json(updated_claim))
             started = parse_iso(active[0].get("started_at") or active[0].get("created_at"))
             if started and (self.io.now() - started).total_seconds() > POLICY["silent_run_seconds"]:
                 self._block(iid, f"silent_run:{active[0]['id']}")
@@ -2705,16 +2833,19 @@ class NativeDispatcher:
             self.report["waiting"] += 1
             return "active", None
         if claim.get("state") == "prepared" or not claim.get("run_id"):
-            prior = set(claim.get("prior_run_ids") or [])
-            matches = [r for r in runs if r.get("id") not in prior and r.get("agent_id") == claim.get("agent")]
-            if len(matches) == 1:
+            prior_list = list(claim.get("prior_run_ids") or [])
+            prior = set(prior_list)
+            tip, earlier = resolve_prepared_run_chain(prior, claim.get("agent"), runs)
+            if tip:
                 if not claim.get("ticket") or claim["ticket"] != issue_meta(item).get("mtw_ticket"):
                     self._blocked_handoff(item, "claim_ticket_mismatch")
                     return "uncertain", None
-                claim = dict(claim, run_id=matches[0]["id"], state="assigned")
-                self._set_meta(iid, "mtw_native_claim", compact_json(claim))
-                run = matches[0]
-                return ("terminal" if run.get("status") in RUN_TERMINAL else "active"), run
+                updated_prior = list(dict.fromkeys([*prior_list, *earlier]))
+                claim = dict(claim, run_id=tip["id"], state="assigned")
+                if updated_prior != prior_list:
+                    claim["prior_run_ids"] = updated_prior
+                self._set_issue_meta_resilient(item, "mtw_native_claim", compact_json(claim))
+                return ("terminal" if tip.get("status") in RUN_TERMINAL else "active"), tip
             age = int(self.io.now().timestamp()) - int(claim.get("since") or 0)
             misses = int(claim.get("misses") or 0) + 1
             if age >= POLICY["claim_grace_seconds"] and misses >= POLICY["claim_absence_reads"]:
@@ -2749,8 +2880,8 @@ class NativeDispatcher:
             self.report["waiting"] += 1
             return "uncertain", None
 
-        run = next((r for r in runs if r.get("id") == claim.get("run_id")), None)
-        if not run:
+        raw_run = next((r for r in runs if r.get("id") == claim.get("run_id")), None)
+        if not raw_run:
             self._block(iid, f"missing_claimed_run:{claim.get('run_id')}")
             self._notify_system_block(
                 iid,
@@ -2760,13 +2891,23 @@ class NativeDispatcher:
                 details=[f"工单声明的 Run `{claim.get('run_id')}` 未在平台历史中找到。"],
             )
             return "uncertain", None
-        if run.get("status") not in RUN_TERMINAL:
-            self.report["waiting"] += 1
-            return "active", run
-        if (run.get("agent_id") != claim["agent"] or not claim.get("ticket")
+        if (raw_run.get("agent_id") != claim["agent"] or not claim.get("ticket")
                 or claim["ticket"] != issue_meta(item).get("mtw_ticket")):
             self._blocked_handoff(item, "terminal_claim_mismatch")
             return "uncertain", None
+        run, earlier = resolve_claim_run_chain(claim["run_id"], claim["agent"], runs)
+        if not run:
+            self._blocked_handoff(item, "ambiguous_retry_run")
+            return "uncertain", None
+        if run["id"] != claim["run_id"] and not self._check_control_safe_for_write():
+            prior_list = list(claim.get("prior_run_ids") or [])
+            updated_prior = list(dict.fromkeys([*prior_list, *earlier]))
+            claim["run_id"] = run["id"]
+            claim["prior_run_ids"] = updated_prior
+            self._set_issue_meta_resilient(item, "mtw_native_claim", compact_json(claim))
+        if run.get("status") not in RUN_TERMINAL:
+            self.report["waiting"] += 1
+            return "active", run
         return "terminal", run
 
     def _has_inflight_merge_request(self, meta, ticket):
@@ -3302,6 +3443,7 @@ class NativeDispatcher:
                 next_key=next_val,
                 unassign=True,
                 extra_meta={"mtw_native_retries": "0"},
+                clear_meta=("mtw_candidate_files",) if pr_state == "MERGED" else (),
             )
             if pr_state == "MERGED" and self._maintenance != "handoff-only":
                 return ready
@@ -3472,7 +3614,7 @@ class NativeDispatcher:
                 self._escalate_human(item, "post_merge_verification_failed")
                 return
             self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
-            self._set_meta(iid, "mtw_merged", f"{pr_num}:{merged_sha}")
+            self._set_issue_meta_resilient(item, "mtw_merged", f"{pr_num}:{merged_sha}")
             trial = self.config.get("model_trial")
             if self.runtime_home and trial and trial["role"] == "merge" and not self.dry_run:
                 from model_trial import confirm_merge
@@ -3703,7 +3845,11 @@ class NativeDispatcher:
         )
         if iid in self._trial_assignments:
             claim["trial"] = self._trial_assignments.pop(iid)
-        self._set_meta(iid, "mtw_native_claim", compact_json(claim))
+        try:
+            self._set_issue_meta_resilient(item, "mtw_native_claim", compact_json(claim))
+        except IssueMetadataCapacityError:
+            self._release_merge_slot_if_held(ticket)
+            raise
         self._set_meta(iid, "mtw_ticket", ticket)
         self._assign(iid, verify_w["id"])
         verify_w["reserved"] += 1
@@ -4044,7 +4190,7 @@ class NativeDispatcher:
                 self._escalate_human(item, "pr_request_merged_verification_failed")
                 return
             self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
-            self._set_meta(iid, "mtw_merged", f"{pr_num}:{merged_sha}")
+            self._set_issue_meta_resilient(item, "mtw_merged", f"{pr_num}:{merged_sha}")
             close_ticket = meta.get("mtw_ticket", "")
             if not close_ticket:
                 close_ticket = f"merged-{pr_num}"
@@ -4166,7 +4312,11 @@ class NativeDispatcher:
         if not self.dry_run:
             self._consume_write()
             self.io.cli("issue", "update", iid, "--pr-auto-complete", "off", "--no-start")
-        self._set_meta(iid, "mtw_native_claim", compact_json(claim))
+        try:
+            self._set_issue_meta_resilient(item, "mtw_native_claim", compact_json(claim))
+        except IssueMetadataCapacityError:
+            self._release_merge_slot_if_held(ticket)
+            raise
         self._set_meta(iid, "mtw_ticket", ticket)
         if item.get("status") != "in_review":
             self._set_status(iid, "in_review")

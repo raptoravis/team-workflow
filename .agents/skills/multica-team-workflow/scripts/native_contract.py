@@ -93,7 +93,7 @@ WORK_WINDOW_HOLD_VALUE = "scheduled_pause"
 FEISHU_NOTIFY_MARKER = "MTW_NATIVE_FEISHU_NOTIFY 1"
 WORK_WINDOW_DEFAULT_TIMEZONE = "Asia/Shanghai"
 WORK_SCHEDULE_DEFAULT_START = "09:00"
-WORK_SCHEDULE_DEFAULT_END = "19:00"
+WORK_SCHEDULE_DEFAULT_END = "17:00"
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 WORK_SCHEDULE_DEFAULT_DAYS = ("mon", "tue", "wed", "thu", "fri")
 WORK_WINDOW_MIN_SECONDS = 60
@@ -211,8 +211,89 @@ POLICY = {
 }
 
 
+def run_retry_parent(run):
+    """Return the retried task ID for a platform auto-retry run, or None."""
+    if not isinstance(run, dict):
+        return None
+    attempt = run.get("attempt")
+    if attempt is not None and (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 2):
+        return None
+    attr = run.get("attribution")
+    retry_of = attr.get("retry_of_task_id") if isinstance(attr, dict) else None
+    parent = run.get("parent_task_id")
+    if isinstance(retry_of, str) and retry_of:
+        if parent is not None and parent != retry_of:
+            return None
+        return retry_of
+    return None
+
+
+def needs_claim_history(claim, active):
+    """Fetch full run history only for unbound claims or platform auto-retries."""
+    if not isinstance(claim, dict) or not claim.get("run_id"):
+        return True
+    return (isinstance(active, list) and len(active) == 1
+            and isinstance(active[0], dict)
+            and active[0].get("id") != claim["run_id"]
+            and bool(run_retry_parent(active[0])))
+
+
+def resolve_claim_run_chain(root_id, agent_id, history):
+    """Follow a unique linear platform auto-retry chain starting from root_id."""
+    if (not isinstance(root_id, str) or not root_id or not isinstance(agent_id, str) or not agent_id
+            or not isinstance(history, list)
+            or any(not isinstance(row, dict) or not row.get("id") for row in history)):
+        return None, []
+    by_id = {row["id"]: row for row in history}
+    cur = by_id.get(root_id)
+    if not cur or cur.get("agent_id") != agent_id:
+        return None, []
+    children = {}
+    for row in history:
+        parent = run_retry_parent(row)
+        if parent:
+            children.setdefault(parent, []).append(row)
+    seen = {root_id}
+    earlier = []
+    while True:
+        nxt = children.get(cur["id"], [])
+        if not nxt:
+            return cur, earlier
+        if len(nxt) != 1 or cur.get("status") not in RUN_TERMINAL:
+            return None, []
+        child = nxt[0]
+        cid = child.get("id")
+        if not cid or cid in seen or child.get("agent_id") != agent_id:
+            return None, []
+        earlier.append(cur["id"])
+        seen.add(cid)
+        cur = child
+
+
+def resolve_prepared_run_chain(prior_ids, agent_id, history):
+    """Identify a single new run (or unique linear auto-retry chain) after prior_ids."""
+    if (not isinstance(agent_id, str) or not agent_id or not isinstance(history, list)
+            or any(not isinstance(row, dict) or not row.get("id") for row in history)):
+        return None, []
+    new = [row for row in history if row["id"] not in prior_ids]
+    if not new or any(row.get("agent_id") != agent_id for row in new):
+        return None, []
+    if len(new) == 1:
+        if run_retry_parent(new[0]) is not None:
+            return None, []
+        return new[0], []
+    new_ids = {row["id"] for row in new}
+    roots = [row for row in new if run_retry_parent(row) not in new_ids]
+    if len(roots) != 1 or run_retry_parent(roots[0]) is not None:
+        return None, []
+    tip, earlier = resolve_claim_run_chain(roots[0]["id"], agent_id, new)
+    if not tip or len(earlier) + 1 != len(new):
+        return None, []
+    return tip, earlier
+
+
 def active_claim_run(claim, active, history=None):
-    """Allow a delayed Run only when both views identify the same unique new Run."""
+    """Allow a delayed Run or platform auto-retry only when views identify one unique Run."""
     if not isinstance(active, list) or len(active) != 1 or not isinstance(active[0], dict):
         return None
     run = active[0]
@@ -221,17 +302,26 @@ def active_claim_run(claim, active, history=None):
             or run.get("agent_id") != claim["agent"] or run.get("status") in RUN_TERMINAL):
         return None
     if claim.get("run_id"):
-        return rid if rid == claim["run_id"] else None
+        if rid == claim["run_id"]:
+            return rid
+        parent = run_retry_parent(run)
+        prior_ids = set(claim.get("prior_run_ids") or [])
+        if not parent or rid in prior_ids:
+            return None
+        if history is None:
+            return rid if parent == claim["run_id"] else None
+        latest, _ = resolve_claim_run_chain(claim["run_id"], claim["agent"], history)
+        if latest and latest["id"] == rid and latest.get("status") not in RUN_TERMINAL:
+            return rid
+        return None
     prior = claim.get("prior_run_ids")
     if (claim.get("state") != "prepared" or not isinstance(prior, list)
             or any(not isinstance(rid_before, str) or not rid_before for rid_before in prior)
             or rid in prior or not isinstance(history, list)
             or any(not isinstance(row, dict) or not row.get("id") for row in history)):
         return None
-    prior_ids = set(prior)
-    new = [r for r in history if r["id"] not in prior_ids]
-    if (len(new) == 1 and new[0]["id"] == rid and new[0].get("agent_id") == claim["agent"]
-            and new[0].get("status") not in RUN_TERMINAL):
+    tip, _ = resolve_prepared_run_chain(set(prior), claim["agent"], history)
+    if tip and tip["id"] == rid and tip.get("status") not in RUN_TERMINAL:
         return rid
     return None
 
@@ -943,12 +1033,12 @@ def parse_work_days(spec):
 
 
 def parse_work_window_range(spec):
-    """Parse a daily working hours range like '09:00-19:00' into normalized ('09:00', '19:00')."""
+    """Parse a daily working hours range like '09:00-17:00' into normalized ('09:00', '17:00')."""
     if not isinstance(spec, str) or not spec.strip():
-        raise ValueError("Work window range must be like '09:00-19:00'")
+        raise ValueError("Work window range must be like '09:00-17:00'")
     parts = _RANGE_SEP_RE.split(spec.strip())
     if len(parts) != 2:
-        raise ValueError(f"Invalid work window range {spec!r}; use 'HH:MM-HH:MM' such as '09:00-19:00'")
+        raise ValueError(f"Invalid work window range {spec!r}; use 'HH:MM-HH:MM' such as '09:00-17:00'")
     sh, sm, start_norm = _parse_hhmm(parts[0], label="start time")
     eh, em, end_norm = _parse_hhmm(parts[1], label="end time", allow_24=True)
     if (sh, sm) >= (eh, em):

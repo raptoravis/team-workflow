@@ -107,12 +107,12 @@ class WatchdogIdentityTests(unittest.TestCase):
         sched_raw = encode_work_schedule(default_work_schedule())
         win_raw = encode_work_window(dict(
             version=1, state="paused", mode="drain", origin="schedule",
-            paused_at="2026-12-25T11:05:00Z", paused_by="dispatch",
+            paused_at="2026-12-25T09:05:00Z", paused_by="dispatch",
             timezone="Asia/Shanghai", issue_ids=[], paused_autopilot_ids=["dev"],
         ))
         next_raw = encode_work_window(dict(
             version=1, state="armed", mode="schedule", origin="schedule",
-            schedule_date="2026-12-28", pause_at="2026-12-28T11:00:00Z",
+            schedule_date="2026-12-28", pause_at="2026-12-28T09:00:00Z",
             armed_at="2026-12-28T01:00:00Z", timezone="Asia/Shanghai",
         ))
         meta = {

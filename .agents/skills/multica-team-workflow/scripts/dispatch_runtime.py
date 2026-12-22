@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from issue_workspace import workspace_names
 from multica_api import parallel_reads as parallel_reads
-from native_contract import CONTROL_HOLDS, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, active_claim_run, matches_control, parse_candidate, work_schedule_summary, work_window_summary
+from native_contract import CONTROL_HOLDS, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, active_claim_run, matches_control, needs_claim_history, parse_candidate, work_schedule_summary, work_window_summary
 from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt, qa_handoff_prompt
 
 
@@ -143,7 +143,7 @@ def worker_done(cli, iid, ticket, *, now=None):
                                                 for label in item.get("labels", []))):
         raise ValueError("No active handoff for this ticket")
     runs = cli("issue", "runs", iid, "--active")
-    history = None if claim.get("run_id") else cli("issue", "runs", iid)
+    history = cli("issue", "runs", iid) if needs_claim_history(claim, runs) else None
     if not active_claim_run(claim, runs, history):
         raise ValueError("Worker run changed")
     count = 0
@@ -161,6 +161,9 @@ def worker_done(cli, iid, ticket, *, now=None):
                                        "--name-only", "-z", parsed["base"], parsed["tree"], "--"],
                                       timeout=30, stdin=subprocess.DEVNULL)
         paths = sorted(set(raw.decode("utf-8").rstrip("\0").split("\0"))) if raw else []
+        other_meta = {k: v for k, v in meta.items() if k != "mtw_candidate_files"}
+        other_bytes = len(json.dumps(other_meta, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        max_bytes = min(2000, max(0, 5200 - other_bytes))
         payload = dict(candidate=candidate, files=paths)
         value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         previous = parse_candidate(claim.get("input"))
@@ -171,14 +174,18 @@ def worker_done(cli, iid, ticket, *, now=None):
                      previous["tree"], parsed["tree"], "--"], timeout=15, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 delta = diff.decode("utf8").rstrip("\0").split("\0") if diff else []
                 extended = json.dumps(dict(payload, rework=delta), separators=(",", ":"), ensure_ascii=False)
-                if len(extended.encode()) <= 3500:
+                if len(extended.encode()) <= max_bytes:
                     value = extended
             except (OSError, UnicodeError, subprocess.SubprocessError):
                 pass  # Optional hint. Always retain the complete overlap list.
 
-        if paths and len(value.encode()) <= 3500:
-            cli("issue", "metadata", "set", iid, "--key", "mtw_candidate_files", "--type", "string", "--value", value)
-            count = len(paths)
+        if paths and len(value.encode()) <= max_bytes:
+            try:
+                cli("issue", "metadata", "set", iid, "--key", "mtw_candidate_files", "--type", "string", "--value", value)
+                count = len(paths)
+            except RuntimeError as exc:
+                if "metadata exceeds the 8kb size limit" not in str(exc).lower():
+                    raise
     return dict(files=count, wake=wake_dispatch(cli, item, claim, now or datetime.now(timezone.utc)))
 
 

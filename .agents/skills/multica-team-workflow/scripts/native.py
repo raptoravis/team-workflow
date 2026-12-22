@@ -190,7 +190,7 @@ def merge_policy(old, requested=None, transfer=None):
 
 
 def work_schedule_setting(old, metadata, args):
-    """Default new and upgraded installations to weekday 09:00-19:00 Asia/Shanghai; preserve saved choices."""
+    """Default new and upgraded installations to weekday 09:00-17:00 Asia/Shanghai; preserve saved choices."""
     spec = getattr(args, "work_window", None)
     days = getattr(args, "work_days", None)
     tz = getattr(args, "work_timezone", None)

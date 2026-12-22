@@ -14,21 +14,22 @@ import multica_api
 
 class RuntimeArguments(unittest.TestCase):
     def test_tls_retry_is_bounded_to_reads(self):
-        error = SimpleNamespace(returncode=1, stderr="TLS handshake timed out")
-        ok = SimpleNamespace(returncode=0, stdout="{}")
-        with patch.object(multica_api.subprocess, "run", side_effect=[error, ok]) as run:
-            self.assertEqual(multica_api.cli("issue", "get", "ctrl"), {})
-            self.assertEqual(run.call_count, 2)
-        for command, count in [
-            (("issue", "get", "ctrl"), 2),
-            (("issue", "metadata", "set", "ctrl"), 1),
-            (("autopilot", "update", "a"), 1),
-            (("agent", "env", "set", "a"), 1),
-        ]:
-            with patch.object(multica_api.subprocess, "run", return_value=error) as run:
-                with self.assertRaises(RuntimeError):
-                    multica_api.cli(*command)
-                self.assertEqual(run.call_count, count)
+        for stderr in ("TLS handshake timed out", "Could not reach the Multica server. Check your network connection."):
+            error = SimpleNamespace(returncode=1, stderr=stderr)
+            ok = SimpleNamespace(returncode=0, stdout="{}")
+            with patch.object(multica_api.subprocess, "run", side_effect=[error, ok]) as run:
+                self.assertEqual(multica_api.cli("issue", "get", "ctrl"), {})
+                self.assertEqual(run.call_count, 2)
+            for command, count in [
+                (("issue", "get", "ctrl"), 2),
+                (("issue", "metadata", "set", "ctrl"), 1),
+                (("autopilot", "update", "a"), 1),
+                (("agent", "env", "set", "a"), 1),
+            ]:
+                with patch.object(multica_api.subprocess, "run", return_value=error) as run:
+                    with self.assertRaises(RuntimeError):
+                        multica_api.cli(*command)
+                    self.assertEqual(run.call_count, count)
 
     def test_preview_reads_each_bound_environment_once_and_batches_release_checks(self):
         agents, nodes = {}, []

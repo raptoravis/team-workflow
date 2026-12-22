@@ -7,7 +7,7 @@ import sys
 
 import multica_api as api
 from issue_workspace import needs_english_slug, regression_pr, workspace_names
-from native_contract import active_claim_run, parse_candidate
+from native_contract import active_claim_run, needs_claim_history, parse_candidate
 from dispatch_runtime import _paths
 
 
@@ -38,7 +38,7 @@ def context(cli, args):
             or labels & {"mtw:need-human", "ai-fix"}
             or item.get("status") != ("in_progress" if args.role == "dev" else "in_review")):
         raise ValueError("Worker identity changed")
-    history = None if claim.get("run_id") else cli("issue", "runs", iid)
+    history = cli("issue", "runs", iid) if needs_claim_history(claim, pair["active"]) else None
     run = active_claim_run(claim, pair["active"], history)
     if not run:
         raise ValueError("Worker run changed")

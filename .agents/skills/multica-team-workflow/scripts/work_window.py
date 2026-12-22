@@ -576,7 +576,7 @@ def configure(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, help="Selected administrator set's exact cache directory")
-    parser.add_argument("--schedule", help="设置循环工作时间窗口（如 09:00-19:00、default 恢复缺省工作日 09:00-19:00，或 off 关闭改为全天运行）")
+    parser.add_argument("--schedule", help="设置循环工作时间窗口（如 09:00-17:00、default 恢复缺省工作日 09:00-17:00，或 off 关闭改为全天运行）")
     parser.add_argument("--days", help="配合 --schedule 设置生效星期（如 mon-fri、weekdays、daily 或 mon,tue,wed,thu,fri）")
     parser.add_argument("--drain", action="store_true", help="停止探索新问题和新建工单，继续派发并完成已有工单，自动暂停时汇报未完成项")
     parser.add_argument("--run-for", help="限时探索和建单（如 2h、4h），到期后继续处理已有工单，完成后暂停（单次覆盖）")

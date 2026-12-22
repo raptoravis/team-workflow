@@ -913,15 +913,15 @@ class RecurringWorkScheduleTests(unittest.TestCase):
             version=1,
             enabled=True,
             start="09:00",
-            end="19:00",
+            end="17:00",
             days=["mon", "tue", "wed", "thu", "fri"],
             timezone="Asia/Shanghai",
         ))
         self.assertEqual(parse_work_days("weekdays"), ["mon", "tue", "wed", "thu", "fri"])
         self.assertEqual(parse_work_days("daily"), ["mon", "tue", "wed", "thu", "fri", "sat", "sun"])
         self.assertEqual(parse_work_days("fri,mon,wed"), ["mon", "wed", "fri"])
-        self.assertEqual(parse_work_window_range("9:00-19:00"), ("09:00", "19:00"))
-        for bad in ("19:00-09:00", "09:00-09:00", "25:00-26:00", "abc"):
+        self.assertEqual(parse_work_window_range("9:00-17:00"), ("09:00", "17:00"))
+        for bad in ("17:00-09:00", "09:00-09:00", "25:00-26:00", "abc"):
             with self.assertRaises(ValueError):
                 parse_work_window_range(bad)
 
@@ -932,15 +932,15 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         self.assertFalse(st["in_window"])
         self.assertEqual(st["next_open_at"], datetime(2026, 12, 21, 1, 0, 0, tzinfo=timezone.utc))
 
-        # Monday 09:00 CST == 01:00Z -> inside window, closes Monday 19:00 CST (11:00Z)
+        # Monday 09:00 CST == 01:00Z -> inside window, closes Monday 17:00 CST (09:00Z)
         mon_open = datetime(2026, 12, 21, 1, 0, 0, tzinfo=timezone.utc)
         st = work_schedule_state(sched, now=mon_open)
         self.assertTrue(st["in_window"])
         self.assertEqual(st["period_date"], "2026-12-21")
-        self.assertEqual(st["period_end"], datetime(2026, 12, 21, 11, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(st["period_end"], datetime(2026, 12, 21, 9, 0, 0, tzinfo=timezone.utc))
 
-        # Friday 19:00 CST (2026-12-25 11:00Z) -> outside window, next open Monday 2026-12-28 09:00 CST (01:00Z)
-        fri_close = datetime(2026, 12, 25, 11, 0, 0, tzinfo=timezone.utc)
+        # Friday 17:00 CST (2026-12-25 09:00Z) -> outside window, next open Monday 2026-12-28 09:00 CST (01:00Z)
+        fri_close = datetime(2026, 12, 25, 9, 0, 0, tzinfo=timezone.utc)
         st = work_schedule_state(sched, now=fri_close)
         self.assertFalse(st["in_window"])
         self.assertEqual(st["next_open_at"], datetime(2026, 12, 28, 1, 0, 0, tzinfo=timezone.utc))
@@ -973,7 +973,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         io.ap_runs["ap-scan"] = []
         return cfg, io
 
-    def test_dispatch_arms_daily_window_at_workday_and_drains_at_19_00(self):
+    def test_dispatch_arms_daily_window_at_workday_and_drains_at_17_00(self):
         # Tuesday 2026-12-22 10:00 CST == 02:00Z
         tue_morning = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
         cfg, io = self._make_io(tue_morning)
@@ -990,11 +990,11 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         self.assertEqual(armed["mode"], "schedule")
         self.assertEqual(armed["origin"], "schedule")
         self.assertEqual(armed["schedule_date"], "2026-12-22")
-        self.assertEqual(armed["pause_at"], "2026-12-22T11:00:00Z")
+        self.assertEqual(armed["pause_at"], "2026-12-22T09:00:00Z")
         self.assertFalse(queue_drain.intake_closed(meta, tue_morning))
 
-        # Advance to Tuesday 19:00 CST (11:00Z) -> intake closes immediately, existing issue continues draining
-        io.now_dt = datetime(2026, 12, 22, 11, 0, 5, tzinfo=timezone.utc)
+        # Advance to Tuesday 17:00 CST (09:00Z) -> intake closes immediately, existing issue continues draining
+        io.now_dt = datetime(2026, 12, 22, 9, 0, 5, tzinfo=timezone.utc)
         self.assertTrue(queue_drain.intake_closed(meta, io.now_dt))
         with patch.object(queue_drain, "datetime", wraps=datetime) as clock:
             clock.now.return_value = io.now_dt
@@ -1048,22 +1048,22 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         io.add_issue("carry", status="todo",
                      labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
                      metadata={"mtw_native_scope": io.scope})
-        # Schedule-origin drain from Tuesday night rolls over to Wednesday's 09:00-19:00 window
+        # Schedule-origin drain from Tuesday night rolls over to Wednesday's 09:00-17:00 window
         meta[WORK_WINDOW_KEY] = encode_work_window(dict(
             version=1, state="armed", mode="drain", origin="schedule",
-            armed_at="2026-12-22T11:01:00Z", timezone="Asia/Shanghai", issue_ids=["carry"],
+            armed_at="2026-12-22T09:01:00Z", timezone="Asia/Shanghai", issue_ids=["carry"],
         ))
         res = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(res["exit_reason"], "completed")
         rolled = parse_work_window(meta[WORK_WINDOW_KEY])
         self.assertEqual(rolled["mode"], "schedule")
         self.assertEqual(rolled["schedule_date"], "2026-12-23")
-        self.assertEqual(rolled["pause_at"], "2026-12-23T11:00:00Z")
+        self.assertEqual(rolled["pause_at"], "2026-12-23T09:00:00Z")
 
         # Manual drain (no origin="schedule") stays in drain mode
         meta[WORK_WINDOW_KEY] = encode_work_window(dict(
             version=1, state="armed", mode="drain",
-            armed_at="2026-12-22T11:01:00Z", timezone="Asia/Shanghai", issue_ids=["carry"],
+            armed_at="2026-12-22T09:01:00Z", timezone="Asia/Shanghai", issue_ids=["carry"],
         ))
         nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(parse_work_window(meta[WORK_WINDOW_KEY])["mode"], "drain")
@@ -1118,10 +1118,10 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         meta = case.issues["control"]["metadata"]
         meta["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
         meta["mtw_native_activation"] = "paused"
-        # Paused Friday 19:05 CST (2026-12-25 11:05Z)
+        # Paused Friday 17:05 CST (2026-12-25 09:05Z)
         meta[WORK_WINDOW_KEY] = encode_work_window(dict(
             version=1, state="paused", mode="drain", origin="schedule",
-            paused_at="2026-12-25T11:05:00Z", paused_by="dispatch",
+            paused_at="2026-12-25T09:05:00Z", paused_by="dispatch",
             timezone="Asia/Shanghai", issue_ids=[],
             paused_autopilot_ids=["native-ap", "qa-handoff-ap", "scan-ap"],
         ))
@@ -1156,7 +1156,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
             rearmed = parse_work_window(meta[WORK_WINDOW_KEY])
             self.assertEqual(rearmed["mode"], "schedule")
             self.assertEqual(rearmed["schedule_date"], "2026-12-28")
-            self.assertEqual(rearmed["pause_at"], "2026-12-28T11:00:00Z")
+            self.assertEqual(rearmed["pause_at"], "2026-12-28T09:00:00Z")
 
             # Manual pause_now is NEVER auto-resumed
             for ap_id in ("native-ap", "qa-handoff-ap", "scan-ap"):
@@ -1214,9 +1214,9 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
         return fn.FeishuNotifier(cfg, http_post=post)
 
     def test_schedule_expiry_notifies_draining_then_pause_with_duration_counts_and_waiting(self):
-        # Tuesday 2026-12-22 09:00 CST == 01:00Z -> armed at 09:00 CST, closes 19:00 CST (11:00Z)
+        # Tuesday 2026-12-22 09:00 CST == 01:00Z -> armed at 09:00 CST, closes 17:00 CST (09:00Z)
         start_utc = datetime(2026, 12, 22, 1, 0, 0, tzinfo=timezone.utc)
-        expire_utc = datetime(2026, 12, 22, 11, 0, 5, tzinfo=timezone.utc)
+        expire_utc = datetime(2026, 12, 22, 9, 0, 5, tzinfo=timezone.utc)
         cfg, io = self._make_io(expire_utc)
         meta = io.issues[cfg["control_issue"]]["metadata"]
         meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
@@ -1227,10 +1227,10 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
             origin="schedule",
             schedule_date="2026-12-22",
             armed_at=nd.format_utc(start_utc),
-            pause_at="2026-12-22T11:00:00Z",
+            pause_at="2026-12-22T09:00:00Z",
             timezone="Asia/Shanghai",
         ))
-        # Two issues completed during the 09:00-19:00 window (1 business + 1 QA)
+        # Two issues completed during the 09:00-17:00 window (1 business + 1 QA)
         done_bug = io.add_issue(
             "bug-done",
             status="done",
@@ -1268,7 +1268,7 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
             metadata={"mtw_native_scope": io.scope, "mtw_candidate": f"100.n.dev.agent-dev:{tnd.SHA_BASE}:{tnd.SHA_COMMIT}:-:-:{tnd.SHA_TREE}"},
         )
         wait_bug["created_at"] = "2026-12-22T08:00:00Z"
-        wait_bug["updated_at"] = "2026-12-22T10:30:00Z"
+        wait_bug["updated_at"] = "2026-12-22T08:30:00Z"
         human_bug = io.add_issue(
             "bug-human",
             status="todo",
@@ -1276,8 +1276,8 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
             labels=("mtw:type:bug", "mtw:source:qabot", "mtw:need-human", "mtw:attempt:0"),
             metadata={"mtw_native_scope": io.scope},
         )
-        human_bug["created_at"] = "2026-12-22T09:00:00Z"
-        human_bug["updated_at"] = "2026-12-22T09:30:00Z"
+        human_bug["created_at"] = "2026-12-22T07:00:00Z"
+        human_bug["updated_at"] = "2026-12-22T07:30:00Z"
 
         sent = []
         notifier = self._make_notifier(sent)
@@ -1290,7 +1290,7 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
         md1 = card1["elements"][0]["content"]
         self.assertNotIn("相关人员", md1)
         self.assertNotIn('<at id="all">', md1)
-        self.assertIn("10 小时", md1)
+        self.assertIn("8 小时", md1)
         self.assertIn("循环排班", md1)
         self.assertIn("已完成 2 单（业务单 1、QA 会话 1）", md1)
         self.assertIn("本批共 2 单，等待完成 1 单，暂缓未完成 1 单", md1)
@@ -1298,15 +1298,15 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
         self.assertIn("暂缓未完成：`BUG-HUMAN` mtw:[bug] 支付回调超时（需要人工介入）", md1)
 
         # Second pass while still draining does NOT send a duplicate notice
-        io.now_dt = datetime(2026, 12, 22, 11, 5, 0, tzinfo=timezone.utc)
+        io.now_dt = datetime(2026, 12, 22, 9, 5, 0, tzinfo=timezone.utc)
         nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
         self.assertEqual(len(sent), 1)
 
-        # Complete waiting issue 22 minutes after 19:00 -> pauses and sends completion notice
-        io.now_dt = datetime(2026, 12, 22, 11, 22, 0, tzinfo=timezone.utc)
+        # Complete waiting issue 22 minutes after 17:00 -> pauses and sends completion notice
+        io.now_dt = datetime(2026, 12, 22, 9, 22, 0, tzinfo=timezone.utc)
         io.issues["bug-wait"]["status"] = "done"
         io.issues["bug-wait"]["assignee_id"] = None
-        io.issues["bug-wait"]["updated_at"] = "2026-12-22T11:21:00Z"
+        io.issues["bug-wait"]["updated_at"] = "2026-12-22T09:21:00Z"
         for run in io.runs.get("bug-wait", []):
             run["status"] = "completed"
         res3 = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
@@ -1316,7 +1316,7 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
         self.assertEqual(card2["header"]["template"], "green")
         self.assertIn("收尾完成，托管自动化已暂停", card2["header"]["title"]["content"])
         md2 = card2["elements"][0]["content"]
-        self.assertIn("10 小时 22 分钟", md2)
+        self.assertIn("8 小时 22 分钟", md2)
         self.assertIn("收尾耗时 22 分钟", md2)
         self.assertIn("已完成 3 单（业务单 2、QA 会话 1）", md2)
         self.assertIn("本批共 2 单，已完成 1 单，暂缓未完成 1 单", md2)
