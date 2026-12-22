@@ -750,3 +750,108 @@ class Resilience(unittest.TestCase):
         )
         self.runner(io).run()
         self.assertEqual(item["status"], "done")
+
+    def test_verify_report_failure_covers_deliver_and_ci_and_recovers_committed_delivery_fast(self):
+        import test_native_verify as vf
+
+        helper = vf.NativeVerifyTests()
+        io_v = vf.FakeVerifyIO(self.home)
+        for stage in ("mtw:verify:deliver", "mtw:verify:ci", "mtw:merge:pending"):
+            ticket = f"600.n6.verify.{vf.VER_ID}"
+            claim, meta = helper._seed_issue(io_v, stage=stage, ticket=ticket)
+            io_v.runs[vf.ISSUE_ID] = [dict(id="run-v", status="running", agent_id=vf.VER_ID)]
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run-v"))
+            verifier = helper._make_verifier(io_v)
+            self.assertTrue(verifier.report_failure(ticket, "human")["ok"], stage)
+
+            # Safe pre-publish / pre-merge retry is also accepted
+            ticket_r = f"601.n7.verify.{vf.VER_ID}"
+            claim_r, meta_r = helper._seed_issue(io_v, stage=stage, ticket=ticket_r)
+            io_v.runs[vf.ISSUE_ID] = [dict(id="run-vr", status="running", agent_id=vf.VER_ID)]
+            meta_r["mtw_native_claim"] = json.dumps(dict(claim_r, run_id="run-vr"))
+            verifier_r = helper._make_verifier(io_v)
+            self.assertTrue(verifier_r.report_failure(ticket_r, "retry")["ok"], stage)
+
+        # In NativeDispatcher, a recorded valid commit SHA in mtw_delivery without mtw_published uses fast 5m retry!
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        ticket_d = "700.d1.verify.agent-verify"
+        cand = f"100.c1.dev.agent-dev:{fixtures.SHA_BASE}:{fixtures.SHA_BASE}:-:-:{fixtures.SHA_TREE}"
+        tested = f"300.v1.verify.agent-verify:200.r1.review.agent-review:{cand}"
+        claim_d = dict(ticket=ticket_d, agent="agent-verify", role="verify", stage="mtw:verify:deliver",
+                       run_id="run-d1", state="assigned", input=tested)
+        item = io.add_issue(
+            "bug-deliv-fast",
+            status="in_review",
+            assignee="agent-verify",
+            labels=("mtw:type:bug", fixtures.QA_BUG_SOURCE_LABEL, "mtw:attempt:0", "mtw:verify:deliver"),
+            metadata=dict(
+                mtw_native_scope=cfg["native_scope"],
+                mtw_ticket=ticket_d,
+                mtw_candidate=cand,
+                mtw_tested=tested,
+                mtw_delivery=f"{ticket_d}:300.v1.verify.agent-verify:{fixtures.SHA_COMMIT}",
+                mtw_native_claim=json.dumps(claim_d),
+                mtw_result=f"{ticket_d}:retry",
+            ),
+        )
+        io.runs["bug-deliv-fast"] = [{"id": "run-d1", "agent_id": "agent-verify", "status": "completed"}]
+        self.runner(io).run()
+        self.assertLessEqual(int(item["metadata"]["mtw_native_retry_until"]) - int(io.now().timestamp()), 300)
+
+    def test_fresh_pr_empty_checks_waits_gracefully_and_wake_does_not_coalesce_completed_run(self):
+        import check_runtime
+        import dispatch_runtime
+        import worker_context
+
+        # 1. Brand-new PR (<120s since mtw_published) with rows == [] waits for GitHub Actions check registration instead of need-human
+        cfg, io = self.fixture._merge_ready()
+        item = io.issues["bug-ci"]
+        now_ts = int(io.now().timestamp())
+        fresh_pub_ticket = f"{now_ts - 15}.p1.verify.agent-verify"
+        old_pub = item["metadata"]["mtw_published"]
+        item["metadata"]["mtw_published"] = fresh_pub_ticket + ":" + old_pub.split(":", 1)[1]
+        io.gh_responses["pr", "checks"] = []
+        self.runner(io).run()
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.assertEqual(json.loads(item["metadata"]["mtw_observation_wait"])["reason"], "github_check_pending")
+
+        # 2. wake_dispatch triggers immediately even if an already-completed autopilot run started <30s ago
+        row = io.ap_runs["ap-dev"][0]
+        row["status"] = "completed"
+        row["triggered_at"] = (io.now() - timedelta(seconds=5)).isoformat()
+        _, io_dev, dev_item = self.fixture._finished_dev()
+        dev_item["workspace_id"] = io_dev.config["workspace"]
+        io_dev.ap_runs["ap-dev"][0]["status"] = "completed"
+        io_dev.ap_runs["ap-dev"][0]["triggered_at"] = (io_dev.now() - timedelta(seconds=5)).isoformat()
+        dev_claim = json.loads(dev_item["metadata"]["mtw_native_claim"])
+        dev_claim["dispatch_wake"] = dict(rule="ap-dev", agent=cfg["dispatcher_agent"], control="ctrl-1")
+        triggered = []
+        def wake_cli(*args):
+            if args[:2] == ("autopilot", "trigger"):
+                triggered.append(args[-1])
+                return {}
+            return io_dev.cli(*args)
+        # Ensure we test outside the 75s schedule_due window
+        wake_now = io_dev.now().replace(minute=1, second=10)
+        self.assertEqual(dispatch_runtime.wake_dispatch(wake_cli, dev_item, dev_claim, wake_now), "requested")
+        self.assertEqual(triggered, ["ap-dev"])
+
+        # 3. check_runtime.execute(..., stop_on_failure=True) short-circuits immediately when prefix fails
+        executed = []
+        cmds = [check_runtime.DIFF_CHECK, *check_runtime.BATCH]
+        def fail_prefix(idx, cmd):
+            executed.append(idx)
+            return {"index": idx, "exit_code": 1 if idx == 1 else 0}
+        res_short = check_runtime.execute(cmds, fail_prefix, stop_on_failure=True)
+        self.assertEqual([r["index"] for r in res_short], [1])
+        self.assertEqual(executed, [1])
+
+        # 4. worker_context.preview redacts URL credentials BEFORE boundary slicing without wiping whole titles
+        url_line = "prefix-" + ("x" * 20) + " https://admin:superSecretPass@internal.example.com/api"
+        clipped = worker_context.preview(url_line, 42)
+        self.assertNotIn("superSecret", clipped)
+        self.assertNotIn("admin:", clipped)
+        title_line = worker_context.preview("mtw:[bug] Fix auth refresh token=ghp_abc123", 120)
+        self.assertIn("Fix auth refresh", title_line)
+        self.assertNotIn("ghp_abc123", title_line)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,12 +19,28 @@ from contracts import (
     TYPE_CI_REPAIR,
     TYPE_OPTIMIZATION,
     format_utc,
+    is_disjoint_drift_paths,
+    is_metadata_only_paths,
+    is_transient_network_error,
     valid_sha,
 )
+from dev_checks import execute_check_commands
+from finding_intake import create_finding_issue
 from github_api import GitHubClient
 from orca_cli import OrcaClient
 from publisher_check import check_git_identity, check_origin, git
 from state_store import load_config, load_runtime_state, save_runtime_state, state_lock
+
+_RUN_URL_ID_RE = re.compile(r"/actions/runs/(\d+)")
+_CONFLICT_OR_BEHIND_MARKERS = (
+    "not mergeable",
+    "merge conflict",
+    "conflicting",
+    "out-of-date",
+    "out of date",
+    "head branch is behind",
+    "base branch was modified",
+)
 
 
 def _issue_git_auth(config: dict[str, Any], issue_labels: list[str]) -> dict[str, str]:
@@ -77,9 +95,16 @@ def _classify_rollup_item(item: dict[str, Any]) -> dict[str, Any]:
 
     status = str(item.get("status") or "").upper()
     conclusion = str(item.get("conclusion") or "").upper()
+    details_url = str(item.get("detailsUrl") or item.get("url") or "")
+    run_match = _RUN_URL_ID_RE.search(details_url)
+    run_id = int(run_match.group(1)) if run_match else None
+    transient_ci = conclusion in ("TIMED_OUT", "STARTUP_FAILURE")
+
     if status in ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED") or (status and status != "COMPLETED" and not conclusion):
         bucket = "pending"
-    elif conclusion in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE") or status in ("FAILURE", "ERROR"):
+    elif conclusion == "ACTION_REQUIRED":
+        bucket = "action_required"
+    elif conclusion in ("FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "STALE") or status in ("FAILURE", "ERROR"):
         bucket = "failed"
     elif conclusion in ("SUCCESS", "NEUTRAL") or (not conclusion and status == "SUCCESS"):
         bucket = "passed"
@@ -93,6 +118,8 @@ def _classify_rollup_item(item: dict[str, Any]) -> dict[str, Any]:
         "status": status,
         "conclusion": conclusion,
         "bucket": bucket,
+        "transient_ci": transient_ci,
+        "run_id": run_id,
     }
 
 
@@ -102,6 +129,13 @@ def evaluate_ci_checks(pr: dict[str, Any], ci_policy: dict[str, Any]) -> dict[st
     expected_checks = list(ci_policy.get("ci_checks") or [])
     rollup = pr.get("statusCheckRollup") or []
 
+    mergeable = str(pr.get("mergeable") or "").upper()
+    merge_state = str(pr.get("mergeStateStatus") or "").upper()
+    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+        return {"decision": "outdated", "mode": mode, "merge_state": merge_state or mergeable, "reason": "pr_merge_conflict"}
+    if mode == "strict" and merge_state == "BEHIND":
+        return {"decision": "outdated", "mode": mode, "merge_state": merge_state, "reason": "strict_branch_behind"}
+
     parsed: list[dict[str, Any]] = []
     for item in rollup:
         if isinstance(item, dict):
@@ -110,16 +144,28 @@ def evaluate_ci_checks(pr: dict[str, Any], ci_policy: dict[str, Any]) -> dict[st
     if mode == "verify-only":
         return {"decision": "pass", "mode": mode, "checks": parsed, "reason": "verify_only_mode"}
 
+    action_req = [c for c in parsed if c["bucket"] == "action_required"]
+    if action_req:
+        return {"decision": "human", "mode": mode, "checks": parsed, "action_required": action_req, "reason": "ci_action_required"}
+
     pending = [c for c in parsed if c["bucket"] == "pending"]
     failed = [c for c in parsed if c["bucket"] == "failed"]
     if failed:
-        return {"decision": "fail", "mode": mode, "checks": parsed, "failed": failed, "reason": "ci_failed"}
+        all_transient = all(bool(c.get("transient_ci")) for c in failed)
+        return {
+            "decision": "fail",
+            "mode": mode,
+            "checks": parsed,
+            "failed": failed,
+            "all_transient": all_transient,
+            "reason": "ci_failed",
+        }
     if pending:
         return {"decision": "pending", "mode": mode, "checks": parsed, "pending": pending, "reason": "ci_pending"}
 
     if mode == "configured":
         # Index under both job name ("test") and "Workflow / job" ("CI / test"); worst bucket wins on duplicates.
-        severity = {"failed": 4, "pending": 3, "other": 2, "skipped": 1, "passed": 0}
+        severity = {"action_required": 5, "failed": 4, "pending": 3, "other": 2, "skipped": 1, "passed": 0}
         by_name: dict[str, dict[str, Any]] = {}
         for c in parsed:
             for alias in c["aliases"]:
@@ -139,10 +185,38 @@ def evaluate_ci_checks(pr: dict[str, Any], ci_policy: dict[str, Any]) -> dict[st
         return {"decision": "human", "mode": mode, "reason": "strict_requires_checks"}
     if any(c["bucket"] == "other" for c in parsed):
         return {"decision": "human", "mode": mode, "reason": "strict_unrecognized_check_state"}
-    merge_state = (pr.get("mergeStateStatus") or "").upper()
-    if merge_state in ("BLOCKED", "BEHIND", "DIRTY"):
+    if merge_state == "BLOCKED":
         return {"decision": "human", "mode": mode, "merge_state": merge_state, "reason": "strict_merge_state_blocked"}
     return {"decision": "pass", "mode": mode, "checks": parsed, "reason": "strict_checks_passed"}
+
+
+def _check_target_drift(worktree: Path, config: dict[str, Any], base_sha: str | None, tree_sha: str) -> str | None:
+    """Detect early target-branch conflict (or strict behind) before expensive test runs or PR push."""
+    if not valid_sha(base_sha) or not valid_sha(tree_sha):
+        return None
+    target = config["branch"]
+    try:
+        git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{target}", timeout=45)
+        target_sha = git(worktree, "rev-parse", "FETCH_HEAD")
+    except RuntimeError:
+        return None
+    if not valid_sha(target_sha) or target_sha == base_sha:
+        return None
+    ci_mode = (config.get("ci_policy") or {}).get("ci_mode", "configured")
+    if ci_mode == "strict":
+        return "strict_target_advanced"
+    proc = subprocess.run(
+        ["git", "-C", str(worktree), "merge-tree", "--write-tree", "--merge-base", base_sha, target_sha, tree_sha],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    # Exit code 1 indicates a genuine 3-way merge conflict; >1 or unknown option on older Git is ignored.
+    if proc.returncode == 1:
+        return "target_merge_conflict"
+    return None
 
 
 def verify_stage1(
@@ -167,19 +241,26 @@ def verify_stage1(
     if actual_tree != cand.get("tree_sha"):
         return {"ok": False, "outcome": "outdated", "reason": "tree_changed_since_review"}
 
+    drift_reason = _check_target_drift(worktree, config, cand.get("base_sha"), actual_tree)
+    if drift_reason:
+        return {"ok": False, "outcome": "outdated", "reason": drift_reason}
+
     resolved_commands = [c for c in (commands or config.get("verify_commands") or ()) if str(c).strip()]
     if require_checks and not resolved_commands:
         return {"ok": False, "outcome": "human", "reason": "missing_verification_commands"}
 
-    results = []
-    for cmd in resolved_commands:
-        proc = subprocess.run(
-            cmd, shell=True, cwd=str(worktree),
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, check=False,
-        )
-        results.append({"command": cmd, "returncode": proc.returncode, "ok": proc.returncode == 0})
-        if proc.returncode != 0:
-            return {"ok": False, "outcome": "reject", "reason": f"check_failed:{cmd}", "commands": results}
+    verify_cache_dir = Path(home) / "verify-cache"
+    results = execute_check_commands(
+        worktree,
+        resolved_commands,
+        tree_sha=actual_tree,
+        cache_dir=verify_cache_dir,
+        timeout=900,
+        parallel=True,
+    )
+    failed_cmd = next((r for r in results if not r["ok"]), None)
+    if failed_cmd is not None:
+        return {"ok": False, "outcome": "reject", "reason": f"check_failed:{failed_cmd['command']}", "commands": results}
 
     with state_lock(home):
         live = load_runtime_state(home, config["scope"])
@@ -225,6 +306,10 @@ def verify_deliver(
     actual_tree = git(worktree, "write-tree")
     if actual_tree != tested.get("tree_sha"):
         return {"ok": False, "outcome": "outdated", "reason": "tree_changed_since_stage1"}
+
+    drift_reason = _check_target_drift(worktree, config, tested.get("base_sha") or (entry.get("candidate") or {}).get("base_sha"), actual_tree)
+    if drift_reason:
+        return {"ok": False, "outcome": "outdated", "reason": drift_reason}
 
     staged = git(worktree, "diff", "--cached", "--name-only")
     if staged:
@@ -323,7 +408,38 @@ def verify_ci(
     ci_eval = evaluate_ci_checks(pr, config.get("ci_policy") or {"ci_mode": "configured", "ci_checks": []})
     if ci_eval["decision"] == "pending":
         return {"ok": True, "outcome": "awaiting_ci", "ci": ci_eval}
+    if ci_eval["decision"] == "outdated":
+        return {"ok": False, "outcome": "outdated", "reason": ci_eval["reason"], "ci": ci_eval}
     if ci_eval["decision"] == "fail":
+        # Auto-rerun transient GitHub runner timeouts/startup failures ONCE per PR head before rejecting back to Dev.
+        if ci_eval.get("all_transient") and not pub.get("ci_reran_once") and hasattr(gh, "rerun_failed_workflow"):
+            run_ids = sorted({int(c["run_id"]) for c in (ci_eval.get("failed") or []) if c.get("run_id")})
+            if not run_ids and hasattr(gh, "list_workflow_runs"):
+                try:
+                    runs = gh.list_workflow_runs(branch=pub.get("remote_branch"), limit=10)
+                    run_ids = [
+                        int(r["databaseId"])
+                        for r in runs
+                        if r.get("databaseId")
+                        and r.get("headSha") == pub.get("head_sha")
+                        and str(r.get("conclusion") or "").upper() in ("TIMED_OUT", "STARTUP_FAILURE", "FAILURE")
+                    ][:2]
+                except Exception:
+                    run_ids = []
+            reran_any = False
+            for rid in run_ids:
+                try:
+                    gh.rerun_failed_workflow(rid)
+                    reran_any = True
+                except Exception:
+                    pass
+            if reran_any:
+                with state_lock(home):
+                    live = load_runtime_state(home, config["scope"])
+                    item_pub = live["issues"][str(issue_number)].setdefault("published", {})
+                    item_pub["ci_reran_once"] = True
+                    save_runtime_state(home, live)
+                return {"ok": True, "outcome": "awaiting_ci", "reason": "transient_ci_auto_rerun", "reran_runs": run_ids}
         return {"ok": False, "outcome": "reject", "reason": "ci_failed", "ci": ci_eval}
     if ci_eval["decision"] != "pass":
         return {"ok": False, "outcome": "human", "reason": ci_eval["reason"], "ci": ci_eval}
@@ -352,22 +468,42 @@ def verify_ci(
 
     release_slot = False
     try:
-        try:
-            gh.merge_pr(pr_number, method=config.get("merge_method", "merge"), match_head_sha=pub.get("head_sha"))
-        except Exception as merge_exc:
+        for merge_attempt in range(2):
             try:
-                probed = gh.get_pr(pr_number)
-            except Exception:
-                return {"ok": False, "outcome": "human", "reason": "merge_slot_uncertain", "detail": str(merge_exc)}
-            probed_state = (probed.get("state") or "").upper()
-            if probed_state == "MERGED":
-                release_slot = True
-                merge_sha = (probed.get("mergeCommit") or {}).get("oid") or pub.get("head_sha")
-                return _record_merge(home, config, issue_number, pr_number, merge_sha, pub.get("head_sha"))
-            if probed_state == "OPEN":
-                release_slot = True
-                return {"ok": False, "outcome": "human", "reason": "merge_rejected", "detail": str(merge_exc)}
-            return {"ok": False, "outcome": "human", "reason": "merge_slot_uncertain", "detail": str(merge_exc)}
+                gh.merge_pr(pr_number, method=config.get("merge_method", "merge"), match_head_sha=pub.get("head_sha"))
+                break
+            except Exception as merge_exc:
+                err_str = str(merge_exc)
+                try:
+                    probed = gh.get_pr(pr_number)
+                except Exception:
+                    return {"ok": False, "outcome": "human", "reason": "merge_slot_uncertain", "detail": err_str}
+                probed_state = (probed.get("state") or "").upper()
+                if probed_state == "MERGED":
+                    release_slot = True
+                    merge_sha = (probed.get("mergeCommit") or {}).get("oid") or pub.get("head_sha")
+                    return _record_merge(home, config, issue_number, pr_number, merge_sha, pub.get("head_sha"))
+                if probed_state == "OPEN":
+                    probed_mergeable = str(probed.get("mergeable") or "").upper()
+                    probed_mstate = str(probed.get("mergeStateStatus") or "").upper()
+                    if (
+                        merge_attempt == 0
+                        and is_transient_network_error(err_str)
+                        and (not probed.get("headRefOid") or probed.get("headRefOid") == pub.get("head_sha"))
+                        and probed_mergeable != "CONFLICTING"
+                        and probed_mstate not in ("DIRTY", "BEHIND")
+                    ):
+                        time.sleep(1.5)
+                        continue
+                    release_slot = True
+                    if (
+                        probed_mergeable == "CONFLICTING"
+                        or probed_mstate in ("DIRTY", "BEHIND")
+                        or any(m in err_str.lower() for m in _CONFLICT_OR_BEHIND_MARKERS)
+                    ):
+                        return {"ok": False, "outcome": "outdated", "reason": "merge_conflict_or_behind", "detail": err_str}
+                    return {"ok": False, "outcome": "human", "reason": "merge_rejected", "detail": err_str}
+                return {"ok": False, "outcome": "human", "reason": "merge_slot_uncertain", "detail": err_str}
 
         merged_pr = gh.get_pr(pr_number)
         if (merged_pr.get("state") or "").upper() != "MERGED":
@@ -384,6 +520,28 @@ def verify_ci(
                     save_runtime_state(home, live)
 
 
+def merged_tree_matches_tested(
+    repo_dir: str | Path,
+    target_branch: str,
+    merge_sha: str | None,
+    tested_tree_sha: str | None,
+) -> bool:
+    """Return True when merge_sha's root git tree is byte-for-byte identical to the already-verified stage1 tree."""
+    if not valid_sha(merge_sha) or not valid_sha(tested_tree_sha):
+        return False
+    repo = Path(repo_dir).expanduser().resolve()
+    if not repo.is_dir():
+        return False
+    merge_tree = git(repo, "rev-parse", f"{merge_sha}^{{tree}}", check=False)
+    if not valid_sha(merge_tree):
+        try:
+            git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{target_branch}", timeout=45)
+        except RuntimeError:
+            return False
+        merge_tree = git(repo, "rev-parse", f"{merge_sha}^{{tree}}", check=False)
+    return bool(valid_sha(merge_tree) and merge_tree == tested_tree_sha)
+
+
 def _record_merge(
     home: Path,
     config: dict[str, Any],
@@ -393,6 +551,13 @@ def _record_merge(
     head_sha: str | None,
 ) -> dict[str, Any]:
     fast_forward = bool(merge_sha and head_sha and merge_sha == head_sha)
+    tree_verified = False
+    if not fast_forward:
+        cur_state = load_runtime_state(home, config["scope"])
+        tested_tree = (((cur_state.get("issues") or {}).get(str(issue_number)) or {}).get("tested") or {}).get("tree_sha")
+        tree_verified = merged_tree_matches_tested(
+            config["repo_dir"], config["branch"], merge_sha, tested_tree
+        )
     with state_lock(home):
         live = load_runtime_state(home, config["scope"])
         item = live["issues"][str(issue_number)]
@@ -400,12 +565,50 @@ def _record_merge(
             "pr_number": pr_number,
             "merge_sha": merge_sha,
             "fast_forward": fast_forward,
+            "tree_verified": fast_forward or tree_verified,
             "merged_at": format_utc(datetime.now(timezone.utc)),
         }
+        if fast_forward or tree_verified:
+            item["verified"] = {
+                "target_sha": merge_sha,
+                "merge_sha": merge_sha,
+                "tree_verified": True,
+                "verified_at": format_utc(datetime.now(timezone.utc)),
+            }
         save_runtime_state(home, live)
-    if fast_forward:
-        return {"ok": True, "outcome": "passed", "fast_forward": True, "merge_sha": merge_sha}
+    if fast_forward or tree_verified:
+        return {"ok": True, "outcome": "passed", "fast_forward": fast_forward, "tree_verified": True, "merge_sha": merge_sha}
     return {"ok": True, "outcome": "stage2", "fast_forward": False, "merge_sha": merge_sha}
+
+
+def _command_fails_on_baseline(repo: Path, home: Path, issue_number: int, base_sha: str | None, cmd: str) -> bool:
+    """Check whether a failing stage-2 command already fails on the original candidate base_sha."""
+    if not valid_sha(base_sha):
+        return False
+    if not git(repo, "cat-file", "-t", base_sha, check=False):
+        return False
+    base_dir = Path(home) / "stage2-check" / f"baseline-{issue_number}"
+    if base_dir.exists():
+        git(repo, "worktree", "remove", "--force", str(base_dir), check=False)
+    base_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        git(repo, "worktree", "add", "--detach", str(base_dir), base_sha)
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(base_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=900,
+            check=False,
+        )
+        return proc.returncode != 0
+    except Exception:
+        return False
+    finally:
+        git(repo, "worktree", "remove", "--force", str(base_dir), check=False)
 
 
 def verify_stage2(
@@ -414,6 +617,7 @@ def verify_stage2(
     *,
     commands: list[str] | None = None,
     require_checks: bool = False,
+    gh: GitHubClient | None = None,
 ) -> dict[str, Any]:
     config = load_config(home)
     state = load_runtime_state(home, config["scope"])
@@ -425,7 +629,13 @@ def verify_stage2(
     if not valid_sha(merge_sha):
         return {"ok": False, "outcome": "human", "reason": "post_merge_verification_failed"}
 
-    resolved_commands = [c for c in (commands or config.get("verify_commands") or ()) if str(c).strip()]
+    tested = entry.get("tested") or {}
+    stage1_cmds = [
+        str(r["command"]).strip()
+        for r in (tested.get("commands") or ())
+        if isinstance(r, dict) and str(r.get("command") or "").strip()
+    ]
+    resolved_commands = [c for c in (commands or config.get("verify_commands") or stage1_cmds) if str(c).strip()]
     if require_checks and not resolved_commands:
         return {"ok": False, "outcome": "human", "reason": "missing_verification_commands"}
 
@@ -438,34 +648,111 @@ def verify_stage2(
     except RuntimeError:
         return {"ok": False, "outcome": "human", "reason": "merge_sha_not_in_target_branch"}
 
-    # Run stage-2 commands in a temporary clean detached worktree at target_sha.
+    # Determine whether post-merge drift on target_sha is disjoint from the PR's changed files.
+    cand = entry.get("candidate") or {}
+    base_sha = tested.get("base_sha") or cand.get("base_sha")
+    head_sha = (entry.get("published") or {}).get("head_sha")
+    check_sha = target_sha
+    if target_sha != merge_sha:
+        drift_files = [
+            f.strip()
+            for f in git(repo, "diff", "--name-only", f"{merge_sha}..{target_sha}", check=False).splitlines()
+            if f.strip()
+        ]
+        pr_files = list(cand.get("staged_files") or ())
+        if not pr_files and valid_sha(base_sha) and valid_sha(head_sha):
+            pr_files = [
+                f.strip()
+                for f in git(repo, "diff", "--name-only", f"{base_sha}..{head_sha}", check=False).splitlines()
+                if f.strip()
+            ]
+        if is_metadata_only_paths(drift_files) or is_disjoint_drift_paths(pr_files, drift_files):
+            check_sha = merge_sha
+
+    check_tree = git(repo, "rev-parse", f"{check_sha}^{{tree}}", check=False)
+    # Fast-path: if check_tree equals already-tested stage1 tree and stage1 already passed these exact commands!
+    if (
+        valid_sha(check_tree)
+        and check_tree == tested.get("tree_sha")
+        and stage1_cmds
+        and set(resolved_commands).issubset(set(stage1_cmds))
+    ):
+        with state_lock(home):
+            live = load_runtime_state(home, config["scope"])
+            live["issues"][str(issue_number)]["verified"] = {
+                "target_sha": target_sha,
+                "checked_sha": check_sha,
+                "merge_sha": merge_sha,
+                "reused_stage1_tree": True,
+                "verified_at": format_utc(datetime.now(timezone.utc)),
+            }
+            save_runtime_state(home, live)
+        return {"ok": True, "outcome": "passed", "target_sha": target_sha, "merge_sha": merge_sha, "reused_stage1_tree": True}
+
+    # Run stage-2 commands in a temporary clean detached worktree at check_sha.
     stage2_dir = Path(home) / "stage2-check" / f"issue-{issue_number}"
     if stage2_dir.exists():
         git(repo, "worktree", "remove", "--force", str(stage2_dir), check=False)
     stage2_dir.parent.mkdir(parents=True, exist_ok=True)
-    git(repo, "worktree", "add", "--detach", str(stage2_dir), target_sha)
+    git(repo, "worktree", "add", "--detach", str(stage2_dir), check_sha)
+    verify_cache_dir = Path(home) / "verify-cache"
+    baseline_excused: list[str] = []
     try:
-        results = []
-        for cmd in resolved_commands:
-            proc = subprocess.run(
-                cmd, shell=True, cwd=str(stage2_dir),
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, check=False,
-            )
-            results.append({"command": cmd, "returncode": proc.returncode, "ok": proc.returncode == 0})
-            if proc.returncode != 0:
-                return {"ok": False, "outcome": "regression", "reason": f"stage2_failed:{cmd}", "commands": results}
+        results = execute_check_commands(
+            stage2_dir,
+            resolved_commands,
+            tree_sha=check_tree if valid_sha(check_tree) else None,
+            cache_dir=verify_cache_dir,
+            timeout=900,
+            parallel=True,
+        )
+        for row in results:
+            if not row["ok"]:
+                if _command_fails_on_baseline(repo, home, issue_number, base_sha, row["command"]):
+                    baseline_excused.append(row["command"])
+                else:
+                    return {"ok": False, "outcome": "regression", "reason": f"stage2_failed:{row['command']}", "commands": results}
     finally:
         git(repo, "worktree", "remove", "--force", str(stage2_dir), check=False)
 
+    followup_info = None
+    if baseline_excused:
+        try:
+            gh_client = gh or GitHubClient(config["repository"], cwd=config["repo_dir"])
+            cmd_bullets = "\n".join(f"- `{c}`" for c in baseline_excused)
+            followup_info = create_finding_issue(
+                home,
+                kind="bug",
+                title=f"[基线回归] 修复 #{issue_number} 合并后复验发现的既有测试失败",
+                body=(
+                    f"工单 #{issue_number} 合并后复验 (`{check_sha}`) 发现以下命令在原始基线 `{base_sha}` 上同样失败，"
+                    f"判定为既有基线缺陷而非本单引入的回归：\n\n{cmd_bullets}"
+                ),
+                source="verifybot",
+                gh=gh_client,
+                bypass_window_for_followup=True,
+            )
+        except Exception:
+            followup_info = {"created": False, "error": "followup_intake_unavailable"}
+
     with state_lock(home):
         live = load_runtime_state(home, config["scope"])
-        live["issues"][str(issue_number)]["verified"] = {
+        verified_rec: dict[str, Any] = {
             "target_sha": target_sha,
+            "checked_sha": check_sha,
             "merge_sha": merge_sha,
             "verified_at": format_utc(datetime.now(timezone.utc)),
         }
+        if baseline_excused:
+            verified_rec["baseline_excused_commands"] = baseline_excused
+            verified_rec["baseline_followup"] = followup_info
+        live["issues"][str(issue_number)]["verified"] = verified_rec
         save_runtime_state(home, live)
-    return {"ok": True, "outcome": "passed", "target_sha": target_sha, "merge_sha": merge_sha}
+    out: dict[str, Any] = {"ok": True, "outcome": "passed", "target_sha": target_sha, "merge_sha": merge_sha}
+    if baseline_excused:
+        out["baseline_excused_commands"] = baseline_excused
+        out["baseline_followup"] = followup_info
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

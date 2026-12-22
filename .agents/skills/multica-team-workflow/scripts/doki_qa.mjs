@@ -82,10 +82,23 @@ function gateCookie(repo) {
 }
 
 async function json(client, path, options = {}) {
-  const response = await client.fetch(origin + path, {
+  const isGet = !options.method || options.method.toUpperCase() === 'GET'
+  const fetchOnce = () => client.fetch(origin + path, {
     ...options, maxRedirects: 0, timeout: 30000,
     headers: { Origin: origin, 'Cache-Control': 'no-cache', ...options.headers },
-  }).catch(() => { throw Error('dev request failed at ' + path) })
+  })
+  let response
+  try {
+    response = await fetchOnce()
+  } catch {
+    if (!isGet) throw Error('dev request failed at ' + path)
+    await new Promise(r => setTimeout(r, 200))
+    response = await fetchOnce().catch(() => { throw Error('dev request failed at ' + path) })
+  }
+  if (!response.ok() && isGet && [502, 503, 504].includes(response.status())) {
+    await new Promise(r => setTimeout(r, 200))
+    response = await fetchOnce().catch(() => { throw Error('dev request failed at ' + path) })
+  }
   if (!response.ok()) throw Error(path + ' HTTP ' + response.status())
   return response.json().catch(() => { throw Error('Invalid dev response at ' + path) })
 }

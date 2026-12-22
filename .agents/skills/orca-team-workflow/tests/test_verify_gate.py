@@ -170,6 +170,155 @@ class VerifyGateTests(unittest.TestCase):
             d2 = verify_deliver(state, issue["number"], gh=gh)
             self.assertTrue(d2["ok"], d2)
 
+    def test_conflict_returns_outdated_transient_ci_reruns_and_3way_conflict_staging(self):
+        # 1. Merge conflicts and strict BEHIND return 'outdated' (auto-rebase) instead of 'human', while ACTION_REQUIRED returns 'human'
+        pr_conflict = {
+            "mergeable": "CONFLICTING",
+            "mergeStateStatus": "DIRTY",
+            "statusCheckRollup": [{"name": "CI / test", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        self.assertEqual(evaluate_ci_checks(pr_conflict, {"ci_mode": "configured", "ci_checks": ["CI / test"]})["decision"], "outdated")
+        pr_behind_strict = {
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BEHIND",
+            "statusCheckRollup": [{"name": "CI / test", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        self.assertEqual(evaluate_ci_checks(pr_behind_strict, {"ci_mode": "strict", "ci_checks": []})["decision"], "outdated")
+        pr_action_req = {
+            "statusCheckRollup": [{"name": "CI / test", "status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}],
+        }
+        self.assertEqual(evaluate_ci_checks(pr_action_req, {"ci_mode": "configured", "ci_checks": ["CI / test"]})["decision"], "human")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            bare, repo, state = create_test_repo(root)
+            config = seed_installation(state, repo, merge_policy="auto", verify_commit="allow", verify_push="allow", verify_merge="allow")
+            gh = FakeGitHubClient(bare_remote=bare)
+
+            # 2. Transient TIMED_OUT check triggers one automatic workflow rerun before rejecting
+            issue = gh.create_issue(title="otw:[bug] flaky ci", body="d", labels=[TYPE_BUG, STAGE_CI])
+            pr = gh.create_pr(head="main", base="main", title="pr", body="Refs #1")
+            gh.prs[pr["number"]]["headRefOid"] = "a" * 40
+            gh.prs[pr["number"]]["statusCheckRollup"] = [{
+                "name": "CI / test",
+                "status": "COMPLETED",
+                "conclusion": "TIMED_OUT",
+                "detailsUrl": "https://github.com/acme/demo/actions/runs/54321/job/99",
+            }]
+            rt = load_runtime_state(state)
+            rt["issues"][str(issue["number"])] = {
+                "issue_number": issue["number"],
+                "stage": STAGE_CI,
+                "published": {"pr_number": pr["number"], "head_sha": "a" * 40, "remote_branch": "fix/otw-1"},
+            }
+            save_runtime_state(state, rt)
+
+            rerun_res = verify_ci(state, issue["number"], gh=gh)
+            self.assertEqual(rerun_res["outcome"], "awaiting_ci")
+            self.assertEqual(rerun_res["reason"], "transient_ci_auto_rerun")
+            self.assertEqual(gh.reran_workflows, [54321])
+            # Second timeout on same head_sha is not endlessly re-triggered -> rejects to Dev
+            second_res = verify_ci(state, issue["number"], gh=gh)
+            self.assertEqual(second_res["outcome"], "reject")
+
+            # 3. 3-way conflict staging in sync_worktree_to_target advances base_sha and stages conflict markers without losing work
+            (repo / "shared.txt").write_text("line1\norig\nline3\n", encoding="utf-8")
+            run_git(repo, "add", "shared.txt")
+            run_git(repo, "commit", "-m", "add shared")
+            run_git(repo, "push", "origin", "main")
+
+            i2 = gh.create_issue(title="otw:[bug] conflict sync", body="d", labels=[TYPE_BUG])
+            ws2 = ensure_issue_worktree(repo, config, i2["number"], i2["title"])
+            wt2 = Path(ws2["path"])
+            (wt2 / "shared.txt").write_text("line1\ncandidate-side\nline3\n", encoding="utf-8")
+            run_git(wt2, "add", "shared.txt")
+            rt = load_runtime_state(state)
+            rt["issues"][str(i2["number"])] = {"issue_number": i2["number"], "workspace": ws2}
+            save_runtime_state(state, rt)
+
+            # Upstream modifies the same line on origin/main
+            (repo / "shared.txt").write_text("line1\nupstream-side\nline3\n", encoding="utf-8")
+            run_git(repo, "add", "shared.txt")
+            run_git(repo, "commit", "-m", "upstream edit")
+            run_git(repo, "push", "origin", "main")
+            latest_main = run_git(repo, "rev-parse", "HEAD")
+
+            sync_conflict = sync_worktree_to_target(state, i2["number"])
+            self.assertFalse(sync_conflict["ok"])
+            self.assertTrue(sync_conflict["conflicts_staged"])
+            self.assertEqual(sync_conflict["base_sha"], latest_main)
+            self.assertIn("shared.txt", sync_conflict["conflicted_files"])
+            # Dev resolves markers directly in worktree without needing `git commit`!
+            (wt2 / "shared.txt").write_text("line1\nresolved-both\nline3\n", encoding="utf-8")
+            run_git(wt2, "add", "shared.txt")
+            dev_resolved = run_dev_checks(
+                wt2, repository="acme/demo", branch="main", issue_number=i2["number"],
+                ticket="t-res", base_sha=latest_main,
+            )
+            self.assertTrue(dev_resolved["ok"], dev_resolved)
+
+    def test_parallel_tree_cache_and_stage2_baseline_failure_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            bare, repo, state = create_test_repo(root)
+            config = seed_installation(state, repo)
+            gh = FakeGitHubClient(bare_remote=bare)
+
+            # Commit a pre-existing broken test file on base main
+            (repo / "check_suite.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            run_git(repo, "add", "check_suite.py")
+            run_git(repo, "commit", "-m", "baseline with pre-existing failure")
+            run_git(repo, "push", "origin", "main")
+            base_sha = run_git(repo, "rev-parse", "HEAD")
+
+            issue = gh.create_issue(title="otw:[bug] unrelated fix", body="d", labels=[TYPE_BUG, STAGE_VERIFY_2])
+            ws = ensure_issue_worktree(repo, config, issue["number"], issue["title"])
+            wt = Path(ws["path"])
+            (wt / "feature.py").write_text("X = 42\n", encoding="utf-8")
+            run_git(wt, "add", "feature.py")
+
+            # Parallel dev_checks + tree cache reuse on second run
+            cache_dir = state / "dev-check-cache"
+            cmds = ['python -c "import feature; assert feature.X == 42"', 'python -c "print(123)"']
+            first_check = run_dev_checks(
+                wt, repository="acme/demo", branch="main", issue_number=issue["number"],
+                ticket="t1", base_sha=base_sha, commands=cmds, cache_dir=cache_dir,
+            )
+            self.assertTrue(first_check["ok"])
+            self.assertTrue(all(not c["reused"] for c in first_check["commands"]))
+            second_check = run_dev_checks(
+                wt, repository="acme/demo", branch="main", issue_number=issue["number"],
+                ticket="t1", base_sha=base_sha, commands=cmds, cache_dir=cache_dir,
+            )
+            self.assertTrue(second_check["ok"])
+            self.assertTrue(all(c["reused"] for c in second_check["commands"]))
+
+            # Merge feature onto origin/main, then run stage2 including the pre-existing failing check_suite.py
+            run_git(wt, "commit", "-m", "merge feature")
+            run_git(wt, "push", "origin", "HEAD:refs/heads/main")
+            merge_sha = run_git(wt, "rev-parse", "HEAD")
+
+            rt = load_runtime_state(state)
+            rt["issues"][str(issue["number"])] = {
+                "issue_number": issue["number"],
+                "stage": STAGE_VERIFY_2,
+                "candidate": {"base_sha": base_sha, "tree_sha": first_check["candidate"]["tree_sha"], "staged_files": ["feature.py"]},
+                "merged": {"pr_number": 101, "merge_sha": merge_sha, "fast_forward": False},
+            }
+            save_runtime_state(state, rt)
+
+            s2 = verify_stage2(
+                state,
+                issue["number"],
+                commands=['python -c "import feature; assert feature.X == 42"', "python check_suite.py"],
+                require_checks=True,
+                gh=gh,
+            )
+            self.assertTrue(s2["ok"], s2)
+            self.assertEqual(s2["outcome"], "passed")
+            self.assertEqual(s2["baseline_excused_commands"], ["python check_suite.py"])
+            self.assertTrue(s2["baseline_followup"]["created"])
+
 
 if __name__ == "__main__":
     unittest.main()

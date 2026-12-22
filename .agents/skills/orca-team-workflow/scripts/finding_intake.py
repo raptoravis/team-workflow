@@ -147,6 +147,13 @@ def main(argv: list[str] | None = None) -> int:
         body=body,
         source=args.source,
     )
+    if res.get("created"):
+        try:
+            from dispatcher import wake_dispatch
+
+            wake_dispatch(home, delay_seconds=0.5, background=True)
+        except Exception:
+            pass
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if (res.get("created") or res.get("duplicate")) else 2
 

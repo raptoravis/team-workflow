@@ -13,6 +13,7 @@ from contracts import (
     ATTEMPT_LABELS,
     DEFAULT_CONCURRENCY,
     LABEL_NEED_HUMAN,
+    LABEL_QUOTA_RETRY,
     PARALLEL_ROLES,
     STAGE_IN_PROGRESS,
     STAGE_LABELS,
@@ -110,6 +111,8 @@ def execute_control(
         cur_labels = set(issue.get("label_names") or [])
         cur_stages = [l for l in STAGE_LABELS if l in cur_labels]
         remove_labels = [LABEL_NEED_HUMAN]
+        if LABEL_QUOTA_RETRY in cur_labels:
+            remove_labels.append(LABEL_QUOTA_RETRY)
         add_labels: list[str] = []
         # If the issue was stranded in otw:stage:in-progress (or has no/conflicting stage), reset to otw:stage:todo.
         if not cur_stages or len(cur_stages) > 1 or cur_stages == [STAGE_IN_PROGRESS]:
@@ -139,9 +142,13 @@ def execute_control(
             rec = live.setdefault("issues", {}).setdefault(str(unblock), {"issue_number": unblock})
             rec["stage"] = target_stage
             rec["deploy_wait_count"] = 0
+            rec["infra_retries"] = 0
+            rec["quota_retries"] = 0
             rec.pop("blocked_reason", None)
             rec.pop("wait_reason", None)
             rec.pop("cooldown_until", None)
+            if (live.get("merge_slot") or {}).get("issue_number") == unblock:
+                live["merge_slot"] = None
             save_runtime_state(home, live)
         outcome = {"unblocked": unblock, "stage": target_stage}
         _log_history(home, plan, outcome, now_utc, confirm)

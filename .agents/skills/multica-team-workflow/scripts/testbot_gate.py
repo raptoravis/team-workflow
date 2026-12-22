@@ -168,7 +168,12 @@ def smoke(repo):
             data = json.loads(report.read_text(encoding="utf8"))
             print(name, data["stats"], flush=True)
             if result.returncode:
-                raise ValueError(f"{name} failed, exit {result.returncode}")
+                failed_cases = [
+                    deploy._classify_e2e_failure(spec)
+                    for spec in deploy._iter_specs(data.get("suites"))
+                    if isinstance(spec, dict) and not spec.get("ok", True)
+                ][:10]
+                raise ValueError(f"{name} failed, exit {result.returncode}, diagnostics: {failed_cases}")
             total += check_report(data, minimum)
     return total
 
@@ -293,8 +298,11 @@ def record(repo, base, phase, cwd, command):
                     raise ValueError("This Run already recorded its baseline")
                 if repository_id(repo) == deploy.DOKI:
                     baseline_started = True
+                    is_dev_target = deploy.is_dev(repo)
+                    if is_dev_target:
+                        deploy.require_version(repo, base, git)
                     state["browser_tests"] = smoke(repo)
-                    if deploy.is_dev(repo):
+                    if is_dev_target:
                         state["cli_tests"] = cli_regression(repo)
                         state["online_e2e"] = deploy.online(repo, base, git)
                 elif not command:

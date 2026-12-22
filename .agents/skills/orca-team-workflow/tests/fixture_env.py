@@ -35,6 +35,7 @@ class FakeGitHubClient:
         self.issues: dict[int, dict[str, Any]] = {}
         self.prs: dict[int, dict[str, Any]] = {}
         self.workflow_runs: list[dict[str, Any]] = []
+        self.reran_workflows: list[int] = []
         self._next_issue = 1
         self._next_pr = 100
 
@@ -175,6 +176,10 @@ class FakeGitHubClient:
         ]
         return rows[:limit]
 
+    def rerun_failed_workflow(self, run_id: int) -> str:
+        self.reran_workflows.append(int(run_id))
+        return "Rerunning"
+
 
 class FakeOrcaClient:
     """In-memory Orca CLI double matching OrcaClient's interface."""
@@ -192,6 +197,7 @@ class FakeOrcaClient:
         self.workers: dict[str, dict[str, Any]] = {}
         self.worker_outputs: dict[str, Any] = {}
         self.released_workers: list[str] = []
+        self.denied_prompts: list[dict[str, Any]] = []
         self.worktrees: list[dict[str, Any]] = []
         self.external_visibility: dict[str, str] = {}
         self.bot_posts: list[dict[str, Any]] = []
@@ -360,6 +366,16 @@ class FakeOrcaClient:
         if dispatch_id in self.workers:
             self.workers[dispatch_id]["terminalState"] = "released"
         return {"dispatchId": dispatch_id, "releaseState": "released"}
+
+    def worker_deny(self, dispatch_id: str, prompt_id: str, reason: str) -> dict[str, Any]:
+        rec = {"dispatchId": dispatch_id, "promptId": prompt_id, "reason": reason}
+        self.denied_prompts.append(rec)
+        if dispatch_id in self.workers:
+            self.workers[dispatch_id].pop("observation", None)
+        return rec
+
+    def automations_runs(self, automation_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        return list(getattr(self, "automation_run_history", {}).get(automation_id, []))[:limit]
 
 
 def create_test_repo(tmp_root: Path, *, repository: str = "acme/demo", branch: str = "main") -> tuple[Path, Path, Path]:

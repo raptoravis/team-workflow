@@ -59,17 +59,28 @@ def is_dev(repo):
 
 
 def deployment():
-    conn = HTTPSConnection(HOST, timeout=12)
-    try:
-        conn.request("GET", "/api/deploy-info", headers={"Cache-Control": "no-cache", "Pragma": "no-cache"})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError(f"Deployment lookup HTTP {response.status}")
-        return json.loads(response.read(16384))
-    except HTTPException as exc:
-        raise ValueError("Unable to read dev deployment") from exc
-    finally:
-        conn.close()
+    last_exc = None
+    for attempt in range(2):
+        if attempt > 0:
+            time.sleep(1.0)
+        conn = HTTPSConnection(HOST, timeout=12)
+        try:
+            conn.request("GET", "/api/deploy-info", headers={"Cache-Control": "no-cache", "Pragma": "no-cache"})
+            response = conn.getresponse()
+            if response.status in (502, 503, 504) and attempt == 0:
+                last_exc = ValueError(f"Deployment lookup HTTP {response.status}")
+                continue
+            if response.status != 200:
+                raise ValueError(f"Deployment lookup HTTP {response.status}")
+            return json.loads(response.read(16384))
+        except (HTTPException, OSError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                continue
+            raise ValueError("Unable to read dev deployment") from exc
+        finally:
+            conn.close()
+    raise last_exc or ValueError("Unable to read dev deployment")
 
 
 def _version(info, tip):
@@ -154,24 +165,32 @@ def qa_versions(repo):
     return dict(catalog_sha=tip, deployed_sha=live)
 
 
+def _iter_specs(suites):
+    for suite in suites or ():
+        if not isinstance(suite, dict):
+            continue
+        yield from (suite.get("specs") or ())
+        if suite.get("suites"):
+            yield from _iter_specs(suite["suites"])
+
+
 def validate_results(data):
     stats = data["stats"]
     if (data.get("errors") != [] or stats.get("expected") != len(REQUIRED)
             or any(stats.get(key) != 0 for key in ("unexpected", "flaky", "skipped"))):
         raise ValueError("Online E2E failed, skipped, flaky or incomplete")
     seen = set()
-    for suite in data["suites"]:
-        for spec in suite["specs"]:
-            key = (spec["file"], spec["title"])
-            if key not in REQUIRED or key in seen or not spec["ok"] or len(spec["tests"]) != 1:
-                raise ValueError("Unexpected or duplicate online E2E case")
-            test = spec["tests"][0]
-            results = test["results"]
-            if (test["projectName"] != "chromium" or test["expectedStatus"] != "passed"
-                    or test["status"] != "expected" or len(results) != 1
-                    or results[0]["status"] != "passed" or results[0]["retry"] != 0):
-                raise ValueError("Online E2E requires first-attempt passes")
-            seen.add(key)
+    for spec in _iter_specs(data.get("suites")):
+        key = (spec["file"], spec["title"])
+        if key not in REQUIRED or key in seen or not spec["ok"] or len(spec["tests"]) != 1:
+            raise ValueError("Unexpected or duplicate online E2E case")
+        test = spec["tests"][0]
+        results = test["results"]
+        if (test["projectName"] != "chromium" or test["expectedStatus"] != "passed"
+                or test["status"] != "expected" or len(results) != 1
+                or results[0]["status"] != "passed" or results[0]["retry"] != 0):
+            raise ValueError("Online E2E requires first-attempt passes")
+        seen.add(key)
     if seen != REQUIRED:
         raise ValueError("Missing mandatory online E2E cases")
 
@@ -192,9 +211,11 @@ def _classify_e2e_failure(spec):
     kind = "failed"
     for test in spec.get("tests") or ():
         for res in test.get("results") or ():
-            err = res.get("error") or {}
-            if not isinstance(err, dict) and res.get("errors"):
+            err = res.get("error")
+            if not (isinstance(err, dict) and err) and res.get("errors"):
                 err = res["errors"][0] if isinstance(res["errors"][0], dict) else {}
+            if not isinstance(err, dict):
+                err = {}
             msg = str(err.get("message") or "")
             loc = err.get("location") if isinstance(err.get("location"), dict) else None
             if loc and isinstance(loc.get("file"), str) and isinstance(loc.get("line"), int):
@@ -236,14 +257,21 @@ def online(repo, base, git):
             if not report.is_file():
                 raise ValueError(f"Online E2E report missing (exit {result.returncode})")
             data = json.loads(report.read_text(encoding="utf8"))
-            failed_specs = [spec for suite in data["suites"] for spec in suite["specs"]
+            failed_specs = [spec for spec in _iter_specs(data.get("suites"))
                             if not spec["ok"] and (spec["file"], spec["title"]) in REQUIRED]
             if not result.returncode and not failed_specs:
                 validate_results(data)
                 break
             details = [_classify_e2e_failure(spec) for spec in failed_specs]
-            if (attempt == 0 and details
-                    and all(d["kind"] == "tls_socket_disconnect" for d in details)):
+            top_errors = [
+                "tls_socket_disconnect"
+                for e in (data.get("errors") or ())
+                if isinstance(e, dict) and _TRANSIENT_E2E_RE.search(str(e.get("message") or ""))
+            ]
+            if attempt == 0 and (
+                (details and all(d["kind"] == "tls_socket_disconnect" for d in details))
+                or (not details and top_errors)
+            ):
                 time.sleep(2.0)
                 continue
             failed = [spec["title"] for spec in failed_specs]

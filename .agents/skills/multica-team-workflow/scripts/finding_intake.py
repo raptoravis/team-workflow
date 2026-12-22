@@ -209,7 +209,18 @@ def main(argv=None):
     multica_api.profile.set(args.sub_profile or args.profile or None)
     if args.action == "scan":
         try:
-            result = scan(multica_api.cli, args.project)
+            raw_scan = scan(multica_api.cli, args.project)
+            compact_issues = []
+            for row in raw_scan.get("issues") or ():
+                desc = str(row.get("description") or "")
+                if desc.startswith(("MTW_NATIVE_CONTROL ", "MTW_QA_SESSION ")):
+                    continue
+                entry = {k: row.get(k) for k in ("id", "identifier", "status", "title") if k in row}
+                entry["description"] = desc[:400]
+                if len(desc) > 400:
+                    entry["truncated"] = True
+                compact_issues.append(entry)
+            result = dict(issues=compact_issues, snapshot=raw_scan["snapshot"])
         except SnapshotChanged:
             result = dict(status="rescan")
     else:

@@ -173,12 +173,18 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
     if existing:
         return existing
     label_ids = _followup_label_ids(api)
+    ctrl_kw = (
+        {"control_id": ctx["claim"]["control_issue"]}
+        if isinstance(ctx.get("claim"), dict) and ctx["claim"].get("control_issue")
+        else {}
+    )
     with reserve_intake(
         api,
         worker.project,
         worker.scope,
         owner="followup:" + worker.agent_id,
         followup_issue=worker.issue_id,
+        **ctrl_kw,
     ) as nonce:
         has_partial = False
         existing = find()
@@ -280,6 +286,15 @@ def record(worker, ctx, proof, path):
         worker._set_meta(worker.issue_id, "mtw_baseline_regression", json.dumps(summary, separators=(",", ":")))
         if not worker._current_assignment(ctx, require_active=True):
             raise ValueError("ownership changed")
-    except (ValueError, KeyError, TypeError, OSError, RuntimeError):
-        return dict(action="finalize", outcome="human", reasons=["invalid_baseline_or_unconfirmed_followup"], reported=False)
+    except Exception as exc:
+        from queue_drain import IntakeClosed
+        from multica_api import is_transient_transport_error
+
+        if isinstance(exc, IntakeClosed) and "Closing intake snapshot" in str(exc):
+            return dict(action="finalize", outcome="retry", reasons=["intake_closing_retry"], reported=False)
+        if isinstance(exc, RuntimeError) and is_transient_transport_error(str(exc)):
+            return dict(action="finalize", outcome="retry", reasons=["transient_transport_retry"], reported=False)
+        if isinstance(exc, (ValueError, KeyError, TypeError, OSError, RuntimeError)):
+            return dict(action="finalize", outcome="human", reasons=["invalid_baseline_or_unconfirmed_followup"], reported=False)
+        raise
     return None

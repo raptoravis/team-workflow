@@ -68,22 +68,41 @@ def supported(repo, commands):
     return parallel_plan(repo, commands) is not None
 
 
-def execute(commands, execute_one):
+def execute(commands, execute_one, *, stop_on_failure=False):
     """Keep command indices, log files and report order identical to the serial runner."""
     plan = parallel_plan("raptoravis/dokiworlds", commands)
     if not plan:
-        return [execute_one(i, cmd) for i, cmd in enumerate(commands, 1)]
+        rows = []
+        for i, cmd in enumerate(commands, 1):
+            row = execute_one(i, cmd)
+            rows.append(row)
+            if stop_on_failure and not row.get("passed", row.get("exit_code") == 0):
+                break
+        return rows
+
+    def _ok(row):
+        return bool(row.get("passed", row.get("exit_code") == 0))
 
     def lane(indices):
-        return [execute_one(i, commands[i - 1]) for i in indices]
+        out = []
+        for i in indices:
+            row = execute_one(i, commands[i - 1])
+            out.append(row)
+            if stop_on_failure and not _ok(row):
+                break
+        return out
 
     prefix = lane(plan["prefix"]) if plan["prefix"] else []
-    if prefix and not prefix[0].get("passed", prefix[0].get("exit_code") == 0):
+    if prefix and not _ok(prefix[0]):
+        if stop_on_failure:
+            return prefix
         return prefix + lane(range(2, len(commands) + 1))
     with ThreadPoolExecutor(max_workers=2) as pool:
         backend = pool.submit(copy_context().run, lane, plan["backend"])
         frontend = lane(plan["frontend"])
         first = backend.result() + frontend
+    if stop_on_failure and not all(_ok(r) for r in first):
+        return sorted(prefix + first, key=lambda row: row["index"])
     tail = lane(plan["tail"])
     return sorted(prefix + first + tail, key=lambda row: row["index"])
 
@@ -171,11 +190,18 @@ def _environment(root, *, require_npm=True):
                 if set(scripts).intersection({"preinstall", "install", "postinstall", "prepare", "prepublish",
                                               "preprepare", "postprepare"}):
                     raise ValueError("Install lifecycle requires npm ci")
-    # Exclude only run-local transport identifiers. No environment values go to disk.
-    env = {k: v for k, v in os.environ.items() if k not in {
-        "MULTICA_TASK_ID", "MULTICA_RUN_ID", "CODEX_THREAD_ID", "MULTICA_AGENT_ID",
-        "MULTICA_SESSION_ID", "MULTICA_TASK_WORK_DIR", "MULTICA_TASK_ENV_FILE", "PWD", "OLDPWD",
-    }}
+    # Exclude run-local transport, session, and ephemeral temp identifiers so CheckCache npm reuse survives across runs.
+    _EPHEMERAL_ENV_EXACT = {
+        "PWD", "OLDPWD", "SHLVL", "_", "TEMP", "TMP", "TMPDIR",
+        "WT_SESSION", "WT_PROFILE_ID", "TERM_SESSION_ID",
+    }
+    _EPHEMERAL_ENV_PREFIXES = (
+        "MULTICA_", "CODEX_", "CLAUDE_", "ORCA_", "ANTIGRAVITY_", "VSCODE_",
+    )
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in _EPHEMERAL_ENV_EXACT and not k.startswith(_EPHEMERAL_ENV_PREFIXES)
+    }
     return digest([platform.node(), sys.version, tools, files, env])
 
 

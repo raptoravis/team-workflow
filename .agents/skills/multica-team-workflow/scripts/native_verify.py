@@ -604,13 +604,15 @@ class NativeVerifier:
         # Active runs and prior run termination check
         if self._contended(claim):
             reasons.append("other_agent_run_active")
-        all_runs = self.io.cli("issue", "runs", self.issue_id) or []
-        runs_by_id = {r.get("id"): r for r in all_runs if isinstance(r, dict) and r.get("id")}
-        for prior_id in (claim.get("prior_run_ids") or [])[:5]:
-            prun = runs_by_id.get(prior_id)
-            if prun and prun.get("status") not in RUN_TERMINAL:
-                reasons.append(f"prior_run_not_terminal:{prior_id}")
-                break
+        prior_ids = list(claim.get("prior_run_ids") or [])[:5]
+        if prior_ids:
+            all_runs = self.io.cli("issue", "runs", self.issue_id) or []
+            runs_by_id = {r.get("id"): r for r in all_runs if isinstance(r, dict) and r.get("id")}
+            for prior_id in prior_ids:
+                prun = runs_by_id.get(prior_id)
+                if prun and prun.get("status") not in RUN_TERMINAL:
+                    reasons.append(f"prior_run_not_terminal:{prior_id}")
+                    break
 
         work_type, src_err = self._validate_source(issue, labels_set)
         if src_err:
@@ -1053,13 +1055,24 @@ class NativeVerifier:
         reasons = list(ctx["reasons"])
         if not ticket or ticket != ctx["ticket"]:
             reasons.append("ticket_mismatch")
-        deliver_prewrite_retry = (
+        deliver_safe_retry = (
             stage == "mtw:verify:deliver"
             and outcome == "retry"
-            and not str(meta.get("mtw_delivery", "")).startswith(f"{ticket}:")
             and not str(meta.get("mtw_published", "")).startswith(f"{ticket}:")
+            and not str(meta.get("mtw_delivery", "")).endswith(":prepared")
         )
-        if not deliver_prewrite_retry and (stage not in allowed or outcome not in ("human", "retry", allowed.get(stage))):
+        ci_safe_retry = (
+            stage in ("mtw:verify:ci", PR_MERGE_STAGE)
+            and outcome == "retry"
+            and not str(meta.get("mtw_merge_request", "")).startswith(f"{ticket}|")
+        )
+        human_any_verify_stage = stage in VERIFY_STAGES and outcome == "human"
+        if not (
+            human_any_verify_stage
+            or deliver_safe_retry
+            or ci_safe_retry
+            or (stage in allowed and outcome in ("human", "retry", allowed.get(stage)))
+        ):
             reasons.append("invalid_failure_outcome")
         if outcome != "human":
             pf = parse_json_str(meta.get("mtw_native_preflight"))
@@ -1076,12 +1089,13 @@ class NativeVerifier:
                     and pf.get("reasons") == ["transient_network_error"]
                 )
             )
-            if not pf_ok and not deliver_prewrite_retry:
+            if not pf_ok and not deliver_safe_retry and not ci_safe_retry:
                 reasons.append("missing_ready_preflight")
             field = {
                 "mtw:verify:stage-1": "mtw_reviewed",
                 "mtw:verify:stage-2": "mtw_published",
                 "mtw:verify:deliver": "mtw_tested",
+                "mtw:verify:ci": "mtw_published",
             }.get(stage)
             if field and (not meta.get(field) or meta[field] != ctx["claim"].get("input")):
                 reasons.append("stage_input_mismatch")
@@ -1178,8 +1192,18 @@ class NativeVerifier:
                     self._report_result(ticket, "human")
                     return dict(action="deliver", outcome="human", reasons=["existing_delivery_mismatch"])
             elif len(dparts) == 3 and dparts[1] == v_ticket and dparts[2] == "prepared":
-                self._report_result(ticket, "human", action="delivery")
-                return dict(action="deliver", outcome="human", reasons=["ambiguous_prepared_delivery"])
+                # Local pre-push marker: recover deterministically if local commit either completed or had not run yet.
+                if snapshot["merge"] == "-" and _commit_matches_candidate(snapshot["head"]) and snapshot["head"] != cand["head"]:
+                    reused_commit = snapshot["head"]
+                elif (
+                    snapshot["head"] == cand["head"]
+                    and snapshot["merge"] == cand["merge"]
+                    and snapshot["tree"] == cand["tree"]
+                ):
+                    reused_commit = None
+                else:
+                    self._report_result(ticket, "human", action="delivery")
+                    return dict(action="deliver", outcome="human", reasons=["ambiguous_prepared_delivery"])
 
         # Pre-commit target drift check
         try:
@@ -1245,58 +1269,59 @@ class NativeVerifier:
                 )
             self._set_meta(self.issue_id, "mtw_delivery", f"{ticket}:{v_ticket}:{commit_sha}", ticket=ticket)
 
-        # Pre-push re-fetch & remote branch check
-        post_drift = self._check_target_drift_local(
-            worktree,
-            ci_mode=claim.get("ci_mode"),
-            base=cand["base"],
-            tree_or_commit=commit_sha,
-            is_commit=True,
-            is_ci_repair=(work_type == CI_REPAIR_LABEL),
-        )
-        if post_drift["action"] != "ok":
-            self._report_result(ticket, post_drift["action"])
-            return dict(action="deliver", outcome=post_drift["action"], commit=commit_sha, drift=post_drift)
+        # Pre-push re-fetch & remote branch check (retryable on transient network errors since local commit is recorded)
+        try:
+            post_drift = self._check_target_drift_local(
+                worktree,
+                ci_mode=claim.get("ci_mode"),
+                base=cand["base"],
+                tree_or_commit=commit_sha,
+                is_commit=True,
+                is_ci_repair=(work_type == CI_REPAIR_LABEL),
+            )
+            if post_drift["action"] != "ok":
+                self._report_result(ticket, post_drift["action"])
+                return dict(action="deliver", outcome=post_drift["action"], commit=commit_sha, drift=post_drift)
 
-        rc_base_in, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", cand["base"], commit_sha, check=False)
-        if rc_base_in != 0:
-            self._report_result(ticket, "human")
-            return dict(action="deliver", outcome="human", reasons=["base_not_in_commit"])
-
-        remote_branch = names["remote"]
-        _, ls_out, _ = self.io.git(worktree, "ls-remote", "--heads", "origin", f"refs/heads/{remote_branch}")
-        remote_sha = ls_out.split()[0] if ls_out.strip() else "-"
-        if remote_sha != "-" and not valid_sha(remote_sha):
-            self._report_result(ticket, "human")
-            return dict(action="deliver", outcome="human", reasons=["invalid_remote_sha"])
-
-        if remote_sha != commit_sha:
-            if cand["remote"] != "-" and remote_sha == "-":
+            rc_base_in, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", cand["base"], commit_sha, check=False)
+            if rc_base_in != 0:
                 self._report_result(ticket, "human")
-                return dict(action="deliver", outcome="human", reasons=["remote_branch_deleted"], commit=commit_sha)
-            if remote_sha != cand["remote"]:
-                if remote_sha != "-":
+                return dict(action="deliver", outcome="human", reasons=["base_not_in_commit"])
+
+            remote_branch = names["remote"]
+            _, ls_out, _ = self.io.git(worktree, "ls-remote", "--heads", "origin", f"refs/heads/{remote_branch}")
+            remote_sha = ls_out.split()[0] if ls_out.strip() else "-"
+            if remote_sha != "-" and not valid_sha(remote_sha):
+                self._report_result(ticket, "human")
+                return dict(action="deliver", outcome="human", reasons=["invalid_remote_sha"])
+
+            if remote_sha != commit_sha:
+                if remote_sha != "-" and remote_sha != cand["remote"]:
                     self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
                     if cand["remote"] != "-":
                         rc_hist, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", cand["remote"], remote_sha, check=False)
                         if rc_hist != 0:
                             self._report_result(ticket, "human")
                             return dict(action="deliver", outcome="human", reasons=["remote_branch_rewritten"], commit=commit_sha)
-                self._report_result(ticket, "outdated")
-                return dict(action="deliver", outcome="outdated", reasons=["remote_branch_changed"], commit=commit_sha)
-            if remote_sha != "-":
-                self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
-                rc_rem, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", remote_sha, commit_sha, check=False)
-                if rc_rem != 0:
                     self._report_result(ticket, "outdated")
-                    return dict(action="deliver", outcome="outdated", reasons=["remote_branch_diverged"], commit=commit_sha)
-            self.io.git(worktree, "push", "origin", f"{commit_sha}:refs/heads/{remote_branch}")
+                    return dict(action="deliver", outcome="outdated", reasons=["remote_branch_changed"], commit=commit_sha)
+                if remote_sha != "-":
+                    self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
+                    rc_rem, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", remote_sha, commit_sha, check=False)
+                    if rc_rem != 0:
+                        self._report_result(ticket, "outdated")
+                        return dict(action="deliver", outcome="outdated", reasons=["remote_branch_diverged"], commit=commit_sha)
+                self.io.git(worktree, "push", "origin", f"{commit_sha}:refs/heads/{remote_branch}")
 
-        # Create or update single non-draft PR in same repo
-        existing_prs = self.io.gh(
-            "pr", "list", "--repo", self.repo, "--base", self.branch, "--head", remote_branch, "--state", "all",
-            "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,url,mergeCommit",
-        ) or []
+            existing_prs = self.io.gh(
+                "pr", "list", "--repo", self.repo, "--base", self.branch, "--head", remote_branch, "--state", "all",
+                "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,url,mergeCommit",
+            ) or []
+        except RuntimeError as exc:
+            if not _is_transient_network_error(exc):
+                raise
+            self._report_result(ticket, "retry")
+            return dict(action="deliver", outcome="retry", commit=commit_sha, reasons=["transient_network_error", str(exc)[:240]])
         open_or_merged = [p for p in existing_prs if p.get("state") in ("OPEN", "MERGED")]
         if len(open_or_merged) > 1:
             self._report_result(ticket, "human", action="pr")

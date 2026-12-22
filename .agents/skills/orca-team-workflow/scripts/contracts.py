@@ -7,6 +7,7 @@ import json
 import re
 from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, NamedTuple
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 WORKFLOW_VERSION = 1
@@ -141,12 +142,18 @@ DEFAULT_CONCURRENCY = 3
 MAX_CONCURRENCY = 20
 FAILURE_BUDGET = 3
 RETRY_COOLDOWN_SECONDS = 2700
-REJECTION_COOLDOWN_SECONDS = 60
-CI_POLL_COOLDOWN_SECONDS = 120
+REJECTION_COOLDOWN_SECONDS = 15
+CI_POLL_COOLDOWN_SECONDS = 45
+CI_PATROL_MIN_INTERVAL_SECONDS = 180
 DEPLOY_WAIT_COOLDOWN_SECONDS = 300
 STALE_WORKER_SECONDS = 2700
 QA_DEPLOY_WAIT_SECONDS = 5400
 QA_DEPLOY_WAIT_BUDGET = 3
+INFRA_RETRY_COOLDOWN_SECONDS = 30
+INFRA_RETRY_BUDGET = 2
+QUOTA_RETRY_COOLDOWN_SECONDS = 900
+QUOTA_RETRY_BUDGET = 4
+MERGE_SLOT_STALE_SECONDS = 120
 
 # --- Work Window Defaults ---
 WORK_WINDOW_DEFAULT_TIMEZONE = "Asia/Shanghai"
@@ -585,3 +592,177 @@ def issue_matches_scope(issue: dict[str, Any], expected_scope: str | None) -> bo
         return True
     found = extract_issue_scope(issue)
     return found is None or found == expected_scope
+
+
+_TRANSIENT_NETWORK_MARKERS = (
+    "schannel",
+    "ssl/tls",
+    "tls handshake",
+    "tls:",
+    "unexpected eof",
+    ": eof",
+    "eof\n",
+    "connection reset",
+    "connection refused",
+    "timed out",
+    "i/o timeout",
+    "could not resolve host",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "http 502",
+    "http 503",
+    "http 504",
+    "remote end hung up unexpectedly",
+    "unable to access",
+    "could not reach",
+    "stream error",
+    "temporary failure in name resolution",
+)
+
+_QUOTA_OR_RATE_LIMIT_MARKERS = (
+    "insufficient_quota",
+    "quota exceeded",
+    "quota_exceeded",
+    "usage limit",
+    "usage_limit",
+    "rate limit exceeded",
+    "rate_limit_exceeded",
+    "too many requests",
+    "http 429",
+    "status 429",
+    "credit balance is too low",
+    "billing hard limit",
+    "overloaded_error",
+)
+
+_CREDENTIAL_LINE_RE = re.compile(
+    r"(?i)(authorization\s*:|bearer\s+[A-Za-z0-9._\-]{8,}|cookie\s*:|"
+    r"(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|token)\s*[:=]\s*\S+|"
+    r"://[^/\s:@]+:[^/\s@]+@)"
+)
+
+SHARED_DRIFT_BASENAMES = frozenset({
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "pyproject.toml",
+    "uv.lock",
+    "poetry.lock",
+    "requirements.txt",
+    "tsconfig.json",
+    "Cargo.toml",
+    "Cargo.lock",
+    "go.mod",
+    "go.sum",
+})
+SHARED_DRIFT_PREFIXES = (".github/", "deploy/")
+
+
+def is_transient_network_error(text: Any) -> bool:
+    lower = str(text or "").strip().lower()
+    if not lower:
+        return False
+    if lower.endswith(" eof") or lower == "eof":
+        return True
+    return any(marker in lower for marker in _TRANSIENT_NETWORK_MARKERS)
+
+
+def is_quota_or_rate_limit_error(text: Any) -> bool:
+    lower = str(text or "").strip().lower()
+    if not lower:
+        return False
+    return any(marker in lower for marker in _QUOTA_OR_RATE_LIMIT_MARKERS)
+
+
+def is_metadata_only_paths(paths: list[str] | tuple[str, ...] | set[str]) -> bool:
+    items = list(paths or ())
+    if not items:
+        return False
+    for raw in items:
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        norm = raw.replace("\\", "/").lstrip("./")
+        if not norm.startswith(OTW_METADATA_PREFIX):
+            return False
+    return True
+
+
+def is_disjoint_drift_paths(
+    pr_paths: list[str] | tuple[str, ...] | set[str],
+    drift_paths: list[str] | tuple[str, ...] | set[str],
+) -> bool:
+    """Return True when target drift touches only .otw/ metadata or files completely disjoint from PR paths & shared configs."""
+    if not pr_paths or not drift_paths:
+        return False
+    drift_list = list(drift_paths)
+    if is_metadata_only_paths(drift_list):
+        return True
+    norm_pr: set[str] = set()
+    for raw in pr_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        norm_pr.add(raw.replace("\\", "/").lstrip("./"))
+    for raw in drift_list:
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        norm = raw.replace("\\", "/").lstrip("./")
+        if norm in norm_pr:
+            return False
+        base = norm.rsplit("/", 1)[-1]
+        if base in SHARED_DRIFT_BASENAMES or base.startswith("next.config."):
+            return False
+        if any(norm.startswith(pref) for pref in SHARED_DRIFT_PREFIXES):
+            return False
+    return True
+
+
+def redact_untrusted_text(text: str | None, *, limit: int = 2400) -> str:
+    """Sanitize and bound untrusted issue/comment text before injecting into worker briefs."""
+    if not text:
+        return ""
+    cleaned = META_COMMENT_RE.sub("", str(text)).strip()
+    clipped = cleaned[:limit]
+    out_lines = [
+        "[redacted]" if _CREDENTIAL_LINE_RE.search(line) else line
+        for line in clipped.splitlines()
+    ]
+    result = "\n".join(out_lines).strip()
+    if len(cleaned) > limit:
+        result += "\n...[truncated]"
+    return result
+
+
+def discover_project_checks(worktree: str | Path) -> list[str]:
+    """Infer fast, non-destructive verification commands from repository manifests."""
+    root = Path(worktree)
+    if not root.is_dir():
+        return []
+    commands: list[str] = []
+    if (
+        (root / "pyproject.toml").is_file()
+        or (root / "pytest.ini").is_file()
+        or (root / "tests").is_dir()
+    ):
+        if (root / "uv.lock").is_file():
+            commands.append("uv run pytest -q")
+        else:
+            commands.append("python -m pytest -q")
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+            scripts = pkg.get("scripts") if isinstance(pkg, dict) else {}
+            if isinstance(scripts, dict):
+                for key in ("typecheck", "lint", "test"):
+                    val = str(scripts.get(key) or "").strip()
+                    if val and "no test specified" not in val.lower():
+                        commands.append(f"npm run {key}" if key != "test" else "npm test")
+        except (OSError, json.JSONDecodeError):
+            pass
+    if (root / "Cargo.toml").is_file():
+        commands.append("cargo test")
+    if (root / "go.mod").is_file():
+        commands.append("go test ./...")
+    return commands

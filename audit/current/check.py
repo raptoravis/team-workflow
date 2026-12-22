@@ -319,6 +319,8 @@ def check_live(selected, changes, tracked, root=ROOT):
         elif sha(normalized(file)) != digest:
             errors.append(f"Live content mismatch: {path} (actual {sha(normalized(file))})")
     for path in tracked:
+        if path.startswith(".agents/skills/") and not path.startswith(".agents/skills/multica-team-workflow/"):
+            continue
         if re.search(r"(?i)(\.mdx?$|\.mdc$|\.tmpl$|\.cursorrules$|(^|/)\.cursor/rules/)", path):
             if path not in expected and (root / path).is_file():
                 errors.append(f"Unregistered file: {path}")

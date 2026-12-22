@@ -117,9 +117,7 @@ def wake_dispatch(cli, issue, claim, now):
             raw_ts = row.get("triggered_at") or row.get("created_at")
             if not isinstance(raw_ts, str) or not raw_ts:
                 return "coalesced"
-            started = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-            if (row["autopilot_id"] != rule["id"] or row["status"] not in TERMINAL
-                    or (now - started).total_seconds() < 30):
+            if row["autopilot_id"] != rule["id"] or row["status"] not in TERMINAL:
                 return "coalesced"
         cli("autopilot", "trigger", rule["id"])
         return "requested"

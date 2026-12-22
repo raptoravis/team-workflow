@@ -3,8 +3,8 @@
 `orca-team-workflow`（简称 **OTW**）是专门为 **Orca** 原生架构打造的研发团队自动化工作流，参考 `multica-team-workflow` 的完整流水线和工程门禁，同时彻底消除外部平台耦合，原生基于：
 
 - **GitHub Issues & PRs (`gh` CLI)**：作为唯一工单池、标签状态机与交付基线
-- **Orca 协调 Bot + Orca Automations (`orca automations`)**：负责需求受理、定时/事件驱动调度（带 `--precheck` 零 Token 空转跳过）与项目巡检/日报/周报
-- **Orca Orchestration Workers (`orca orchestration worker-start`)**：按需在独立 worktree 拉起 Dev / Review / Verify / QA / Scan / Test 执行节点，支持跨机器 `--on <server>`、结构化回执对账与自动回收
+- **Orca 协调 Bot + Orca Automations (`orca automations`)**：负责需求受理（先检索代码库、单测与历史工单再按需追问）、定时/即时唤醒调度（2 分钟轮询 + Worker 结束即时 `--wake` + `--precheck` 零 Token 空转跳过，含 `general-patrol` 零 Token 预检）与项目巡检/日报/周报
+- **Orca Orchestration Workers (`orca orchestration worker-start`)**：按需在独立 worktree 拉起 Dev / Review / Verify / QA / Scan / Test 执行节点，内置脱敏工单上下文直注、并行测试与树哈希缓存、`deliver`/`ci` 零 Token 内联快通、相同目录树免二次复验、既有基线失败自动建跟踪单解锁、三方冲突自动暂存、配额/瞬时故障自愈与交互权限弹窗自动拒绝（`worker_deny`）
 - **飞书通知 (`feishu_notify.py`)**：支持 Webhook（签名校验）、飞书自建应用（支持 `@` 成员）、以及直接复用 Orca Bot 已绑定的飞书通道（`orca bot post`），密钥支持 `env:` 和 Windows `dpapi:`
 
 ## 架构总览
@@ -69,6 +69,7 @@ python "$skill/scripts/wizard.py" ... --apply
 - **局部刷新**（仅更新脚本和受影响角色）：`--reuse --refresh-nodes dispatch,qa,verify`
 - **立即强制全量对齐**（同步标签、Automations、配置并清理多余受管 Automation，不取消在途 Worker）：`--reuse --force`
 - **按角色指定模型与远端机器**：`--role-model dev=codex:gpt-5:high --role-server verify=mac-mini`
+- **预设验证命令**（可重复，加速并统一验收门禁）：`--verify-check "python -m pytest -q" --verify-check "npm test"`
 - **卸载整套自动化**（保留代码仓库与业务工单）：`--mode cleanup`
 
 ### 2. 工作时间窗口与收尾暂停 (`work_window.py`)

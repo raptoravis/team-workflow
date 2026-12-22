@@ -152,7 +152,7 @@ def _automation_specs(
     specs: dict[str, dict[str, Any]] = {
         "dispatch": {
             "name": f"{prefix}:dispatch",
-            "trigger": "*/5 * * * *",
+            "trigger": "*/2 * * * *",
             "timezone": tz_name,
             "precheck": _precheck_command(py, scripts_dir / "dispatcher.py", "--state-dir", state_dir, "--precheck"),
             "prompt": dispatch_prompt,
@@ -226,10 +226,14 @@ def _automation_specs(
 
     if config.get("generalbot"):
         notify_flag = " --notify" if config.get("general_notify") else ""
+        patrol_precheck_args = ["--state-dir", state_dir, "--mode", "patrol", "--precheck"]
+        if config.get("general_notify"):
+            patrol_precheck_args.append("--notify")
         specs["general_patrol"] = {
             "name": f"{prefix}:general-patrol",
             "trigger": "*/30 * * * *",
             "timezone": tz_name,
+            "precheck": _precheck_command(py, scripts_dir / "general.py", *patrol_precheck_args),
             "prompt": (
                 f"{general_header}\n\n本次自动任务仅执行：\n"
                 f'python "{scripts_dir / "general.py"}" --state-dir "{state_dir}" --mode patrol{notify_flag}'
@@ -381,6 +385,7 @@ def _sync_automations(
                 new_recorded[lane] = aid
         else:
             aid = live["id"]
+            desired_provider = None if bot_name else (role_agent or config["default_agent"])
             needs_edit = (
                 force
                 or live.get("name") != spec["name"]
@@ -390,6 +395,7 @@ def _sync_automations(
                 or (spec.get("time_hhmm") and live.get("time", spec.get("time_hhmm")) != spec["time_hhmm"])
                 or (spec.get("timezone") and live.get("timezone", spec.get("timezone")) != spec["timezone"])
                 or (bot_name and role_model and live.get("model") != role_model)
+                or (desired_provider and live.get("provider", desired_provider) != desired_provider)
             )
             if needs_edit:
                 plan["update"].append(lane)
@@ -403,6 +409,7 @@ def _sync_automations(
                         day=spec.get("day"),
                         timezone=spec.get("timezone"),
                         precheck=spec.get("precheck") or "",
+                        provider=desired_provider,
                         agent=role_agent if bot_name else None,
                         model=role_model if bot_name else None,
                         effort=role_effort if bot_name else None,
@@ -612,6 +619,12 @@ def run_wizard(
     elif args.general_notify is False:
         general_notify = False
 
+    verify_commands = (
+        [c.strip() for c in args.verify_check if c.strip()]
+        if args.verify_check
+        else list(previous.get("verify_commands") or [])
+    )
+
     issue_prompt_path = home / "coordinator-issue-prompt.md"
     config = {
         "version": WORKFLOW_VERSION,
@@ -629,6 +642,7 @@ def run_wizard(
         "role_models": role_models,
         "concurrency": concurrency,
         "ci_policy": ci_pol,
+        "verify_commands": verify_commands,
         "merge_policy": merge_policy,
         "merge_method": args.merge_method or previous.get("merge_method") or "merge",
         "verify_git_authorization": {
@@ -748,6 +762,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test-publish", choices=TEST_PUBLISH_MODES)
     parser.add_argument("--ci-mode", choices=CI_MODES)
     parser.add_argument("--ci-check", action="append", default=[])
+    parser.add_argument("--verify-check", action="append", default=[], help="Trusted verification shell command (repeatable)")
     parser.add_argument("--merge-policy", choices=MERGE_POLICIES)
     parser.add_argument("--merge-method", choices=("merge", "squash", "rebase"))
 

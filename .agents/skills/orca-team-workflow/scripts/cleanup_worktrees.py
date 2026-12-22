@@ -55,6 +55,17 @@ def _parse_ls_remote(listing: str, target: str) -> dict[str, str]:
     return refs
 
 
+def remote_heads_batch(repo: Path, target: str, remotes: list[str]) -> tuple[str, str, dict[str, str]]:
+    """Fetch origin HEAD, target branch, and all candidate remote branches in a single ls-remote call."""
+    unique_remotes = [r for r in dict.fromkeys(remotes) if r]
+    args = ["ls-remote", "--symref", "origin", "HEAD", f"refs/heads/{target}"]
+    args.extend(f"refs/heads/{r}" for r in unique_remotes)
+    listing = git(repo, *args, timeout=60)
+    refs = _parse_ls_remote(listing, target)
+    remote_map = {r: refs[f"refs/heads/{r}"] for r in unique_remotes if f"refs/heads/{r}" in refs}
+    return refs["HEAD"], refs[f"refs/heads/{target}"], remote_map
+
+
 def remote_heads(repo: Path, target: str, remote: str | None) -> tuple[str, str, str | None]:
     args = ["ls-remote", "--symref", "origin", "HEAD", f"refs/heads/{target}"]
     if remote:
@@ -250,6 +261,31 @@ def cleanup(
     removed: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
 
+    # Pre-fetch GitHub issue states in one bulk query when possible to avoid N serial `gh issue view` calls.
+    bulk_issues: dict[int, dict[str, Any]] = {}
+    if hasattr(gh, "list_issues"):
+        try:
+            for item in gh.list_issues(state="all", limit=1000):
+                if isinstance(item, dict) and item.get("number") is not None:
+                    bulk_issues[int(item["number"])] = item
+        except Exception:
+            bulk_issues = {}
+
+    # Pre-fetch all candidate remote branch heads in a single `git ls-remote` round-trip.
+    candidate_remotes: list[str] = []
+    for num_str, entry in (state.get("issues") or {}).items():
+        if issue_filter and int(num_str) not in issue_filter:
+            continue
+        ws = entry.get("workspace")
+        if isinstance(ws, dict) and ws.get("remote"):
+            candidate_remotes.append(str(ws["remote"]))
+    batched_origin: tuple[str, str, dict[str, str]] | None = None
+    if candidate_remotes:
+        try:
+            batched_origin = remote_heads_batch(repo, target, candidate_remotes)
+        except Exception:
+            batched_origin = None
+
     for num_str, entry in sorted((state.get("issues") or {}).items(), key=lambda kv: int(kv[0])):
         num = int(num_str)
         if issue_filter and num not in issue_filter:
@@ -281,11 +317,13 @@ def cleanup(
             kept.append({**row, "reason": "仍有活动 Worker 在途"})
             continue
 
-        try:
-            gh_issue = gh.get_issue(num)
-        except Exception as exc:
-            kept.append({**row, "reason": f"无法读取 GitHub 工单状态: {exc}"})
-            continue
+        gh_issue = bulk_issues.get(num)
+        if gh_issue is None:
+            try:
+                gh_issue = gh.get_issue(num)
+            except Exception as exc:
+                kept.append({**row, "reason": f"无法读取 GitHub 工单状态: {exc}"})
+                continue
 
         if gh_issue.get("state") != "CLOSED":
             kept.append({**row, "reason": "工单尚未关闭"})
@@ -295,11 +333,15 @@ def cleanup(
             kept.append({**row, "reason": "禁止删除目标分支"})
             continue
 
-        try:
-            default, target_sha, remote_sha = remote_heads(repo, target, row["remote"])
-        except Exception as exc:
-            kept.append({**row, "reason": f"无法核实 origin 引用: {exc}"})
-            continue
+        if batched_origin is not None:
+            default, target_sha, remote_map = batched_origin
+            remote_sha = remote_map.get(row["remote"]) if row.get("remote") else None
+        else:
+            try:
+                default, target_sha, remote_sha = remote_heads(repo, target, row["remote"])
+            except Exception as exc:
+                kept.append({**row, "reason": f"无法核实 origin 引用: {exc}"})
+                continue
         row["target_sha"] = target_sha
         row["remote_sha"] = remote_sha
 

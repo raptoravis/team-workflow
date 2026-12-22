@@ -204,6 +204,129 @@ class DispatcherTests(unittest.TestCase):
             res2 = run_pass(state, gh=gh, orca=orca, now=t)
             self.assertIsNone(res2["ci_patrol"])
 
+    def test_zero_token_fast_track_chains_stage1_through_deliver_ci_merge_and_identical_tree_close(self):
+        """After stage-1 passes, a single run_pass delivers PR, merges, verifies identical tree, and closes with 0 extra LLM workers."""
+        from dev_checks import run_dev_checks
+        from fixture_env import run_git
+        from issue_workspace import ensure_issue_worktree
+        from verify_gate import verify_stage1
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            bare, repo, state = create_test_repo(root)
+            cfg = seed_installation(
+                state, repo,
+                merge_policy="auto",
+                ci_mode="verify-only",
+                ci_checks=[],
+                verify_commit="allow",
+                verify_push="allow",
+                verify_merge="allow",
+            )
+            gh = FakeGitHubClient(bare_remote=bare)
+            orca = FakeOrcaClient(repo_path=str(repo))
+            t = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
+
+            issue = gh.create_issue(title="otw:[bug] fast track fix", body="login crash", labels=[TYPE_BUG, STAGE_VERIFY_1, "otw:attempt:0"])
+            ws = ensure_issue_worktree(repo, cfg, issue["number"], issue["title"])
+            wt = Path(ws["path"])
+            (wt / "fast.txt").write_text("fast-fix\n", encoding="utf-8")
+            run_git(wt, "add", "fast.txt")
+            dev_res = run_dev_checks(wt, repository="acme/demo", branch="main", issue_number=issue["number"], ticket="t-dev", base_sha=ws["base_sha"])
+            self.assertTrue(dev_res["ok"])
+
+            rt = load_runtime_state(state)
+            rt["issues"][str(issue["number"])] = {
+                "issue_number": issue["number"],
+                "stage": STAGE_VERIFY_1,
+                "workspace": ws,
+                "candidate": dev_res["candidate"],
+            }
+            save_runtime_state(state, rt)
+
+            # Pass 1 dispatches stage-1 Verify worker
+            r1 = run_pass(state, gh=gh, orca=orca, now=t)
+            self.assertEqual(len(r1["dispatched"]), 1)
+            aw = load_runtime_state(state)["issues"][str(issue["number"])]["active_worker"]
+            s1 = verify_stage1(state, issue["number"], commands=['python -c "print(1)"'], require_checks=True)
+            self.assertTrue(s1["ok"])
+            orca.workers[aw["dispatch_id"]]["state"] = "succeeded"
+            orca.worker_outputs[aw["dispatch_id"]] = "OTW_WORKER_RESULT " + json.dumps(
+                {"ticket": aw["ticket"], "outcome": "tested", "summary": "stage1 ok"}
+            )
+
+            # Pass 2 reconciles stage1 -> fast-tracks deliver -> fast-tracks ci & non-FF squash/merge -> closes issue with ZERO new workers!
+            workers_before = len(orca.workers)
+            r2 = run_pass(state, gh=gh, orca=orca, now=t + timedelta(seconds=10))
+            self.assertEqual(len(orca.workers), workers_before)
+            self.assertEqual(r2["dispatched"], [])
+            self.assertEqual(gh.get_issue(issue["number"])["state"], "CLOSED")
+            actions = [e["action"] for e in r2["reconciled"]]
+            self.assertIn("fast_deliver", actions)
+            self.assertIn("fast_ci_merged_closed", actions)
+
+    def test_quota_and_transient_crash_self_heal_prompt_deny_and_orphaned_stage_recovery(self):
+        from contracts import LABEL_QUOTA_RETRY
+        from dispatcher import wake_dispatch
+        from state_store import load_ledger, save_ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            _, repo, state = create_test_repo(Path(td))
+            seed_installation(state, repo)
+            gh = FakeGitHubClient()
+            orca = FakeOrcaClient(repo_path=str(repo))
+            a_disp = orca.automations_create(name="otw:demo:default:dispatch", prompt="d")
+            ledger = load_ledger(state)
+            ledger["automations"] = {"dispatch": a_disp["id"]}
+            save_ledger(state, ledger)
+            t = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
+
+            # 1. Unstaged managed issue (`otw:type:bug` with no stage label) self-heals to STAGE_TODO and dispatches!
+            issue = gh.create_issue(title="otw:[bug] unstaged bug", body="token=supersecret123\nreal bug details", labels=[TYPE_BUG])
+            self.assertTrue(run_precheck(state, gh=gh, orca=orca, now=t)["should_run"])
+            r1 = run_pass(state, gh=gh, orca=orca, now=t)
+            self.assertEqual(len(r1["dispatched"]), 1)
+            aw1 = load_runtime_state(state)["issues"][str(issue["number"])]["active_worker"]
+            # Redacted untrusted context injected into spec without leaking raw token
+            self.assertNotIn("supersecret123", orca.workers[aw1["dispatch_id"]]["spec"])
+            self.assertIn("real bug details", orca.workers[aw1["dispatch_id"]]["spec"])
+
+            # 2. Active worker parked on interactive permission prompt is auto-denied so it does not hang!
+            orca.workers[aw1["dispatch_id"]]["observation"] = {"agentWait": {"approvalId": "apr-77"}}
+            r_wait = run_pass(state, gh=gh, orca=orca, now=t + timedelta(seconds=20))
+            self.assertEqual(len(orca.denied_prompts), 1)
+            self.assertEqual(orca.denied_prompts[0]["promptId"], "apr-77")
+            self.assertTrue(any(e["action"] == "denied_interactive_prompt" for e in r_wait["reconciled"]))
+
+            # 3. Provider quota failure auto-schedules quota_retry without burning attempt budget or escalating to human!
+            orca.workers[aw1["dispatch_id"]]["state"] = "failed"
+            orca.worker_outputs[aw1["dispatch_id"]] = "Error: HTTP 429 rate_limit_exceeded: usage limit reached"
+            r_quota = run_pass(state, gh=gh, orca=orca, now=t + timedelta(minutes=1))
+            self.assertEqual(r_quota["reconciled"][0]["action"], "quota_retry")
+            lbls_after_quota = gh.get_issue(issue["number"])["label_names"]
+            self.assertNotIn(LABEL_NEED_HUMAN, lbls_after_quota)
+            self.assertIn(LABEL_QUOTA_RETRY, lbls_after_quota)
+            self.assertIn(STAGE_TODO, lbls_after_quota)
+            self.assertIn("otw:attempt:0", lbls_after_quota)
+
+            # After quota cooldown expires, dispatches again; transient empty crash retries once via infra_retry!
+            r_re1 = run_pass(state, gh=gh, orca=orca, now=t + timedelta(minutes=20))
+            self.assertEqual(len(r_re1["dispatched"]), 1)
+            aw2 = load_runtime_state(state)["issues"][str(issue["number"])]["active_worker"]
+            orca.workers[aw2["dispatch_id"]]["state"] = "failed"
+            orca.worker_outputs[aw2["dispatch_id"]] = "Subprocess exited unexpectedly"
+            r_infra = run_pass(state, gh=gh, orca=orca, now=t + timedelta(minutes=21))
+            self.assertEqual(r_infra["reconciled"][0]["action"], "infra_retry")
+            self.assertNotIn(LABEL_NEED_HUMAN, gh.get_issue(issue["number"])["label_names"])
+
+            # 4. Coalesced wake_dispatch triggers automation once and skips while active
+            w1 = wake_dispatch(state, orca=orca, background=False)
+            self.assertTrue(w1["woken"])
+            orca.automation_run_history = {a_disp["id"]: [{"id": "r-live", "status": "running"}]}
+            w2 = wake_dispatch(state, orca=orca, background=False)
+            self.assertFalse(w2["woken"])
+            self.assertEqual(w2["reason"], "already_running")
+
 
 if __name__ == "__main__":
     unittest.main()

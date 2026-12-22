@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -81,13 +82,21 @@ def validate_workspace_record(record: dict[str, Any], policy: dict[str, Any], is
     return path
 
 
-def _lookup_orca_worktree_id(orca: Any, repo_id: str | None, path: Path) -> str | None:
-    if orca is None or not hasattr(orca, "worktree_list"):
-        return None
-    try:
-        rows = orca.worktree_list(repo_id=repo_id)
-    except Exception:
-        return None
+def _lookup_orca_worktree_id(
+    orca: Any,
+    repo_id: str | None,
+    path: Path,
+    *,
+    orca_worktrees: list[dict[str, Any]] | None = None,
+) -> str | None:
+    rows = orca_worktrees
+    if rows is None:
+        if orca is None or not hasattr(orca, "worktree_list"):
+            return None
+        try:
+            rows = orca.worktree_list(repo_id=repo_id)
+        except Exception:
+            return None
     target_norm = str(path).casefold().replace("\\", "/").rstrip("/")
     for row in rows or ():
         if not isinstance(row, dict):
@@ -107,6 +116,7 @@ def ensure_issue_worktree(
     base_sha: str | None = None,
     existing_record: dict[str, Any] | None = None,
     orca: Any = None,
+    orca_worktrees: list[dict[str, Any]] | None = None,
     refresh_base: bool = False,
 ) -> dict[str, Any]:
     """Create or verify the dedicated git worktree for a GitHub issue."""
@@ -122,8 +132,11 @@ def ensure_issue_worktree(
             record = dict(existing_record)
             head = git(path, "rev-parse", "HEAD")
             if refresh_base:
-                git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{target_branch}", timeout=60)
-                latest_base = git(repo, "rev-parse", "FETCH_HEAD")
+                if valid_sha(base_sha):
+                    latest_base = base_sha
+                else:
+                    git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{target_branch}", timeout=60)
+                    latest_base = git(repo, "rev-parse", "FETCH_HEAD")
                 if valid_sha(latest_base):
                     record["latest_target_sha"] = latest_base
                     dirty = git(path, "status", "--porcelain", check=False)
@@ -138,7 +151,9 @@ def ensure_issue_worktree(
                         except RuntimeError:
                             pass
             if not record.get("orca_worktree_id"):
-                wt_id = _lookup_orca_worktree_id(orca, config.get("orca_repo_id"), path)
+                wt_id = _lookup_orca_worktree_id(
+                    orca, config.get("orca_repo_id"), path, orca_worktrees=orca_worktrees
+                )
                 if wt_id:
                     record["orca_worktree_id"] = wt_id
             record["state"] = "ready"
@@ -162,7 +177,9 @@ def ensure_issue_worktree(
         git(repo, "worktree", "add", "-b", names["branch"], str(path), base_sha)
 
     head = git(path, "rev-parse", "HEAD")
-    wt_id = _lookup_orca_worktree_id(orca, config.get("orca_repo_id"), path)
+    wt_id = _lookup_orca_worktree_id(
+        orca, config.get("orca_repo_id"), path, orca_worktrees=orca_worktrees
+    )
     out = {
         "version": 1,
         "scope": policy["scope"],
@@ -180,8 +197,13 @@ def ensure_issue_worktree(
     return out
 
 
-def sync_worktree_to_target(home: Path, issue_number: int) -> dict[str, Any]:
-    """Rebase an outdated issue worktree onto latest origin/<branch>, keeping candidate changes staged on top."""
+def sync_worktree_to_target(home: Path, issue_number: int, *, stage_conflicts: bool = True) -> dict[str, Any]:
+    """Rebase an outdated issue worktree onto latest origin/<branch>, keeping candidate changes staged on top.
+
+    When rebase conflicts occur and stage_conflicts=True, safely snapshots the candidate under
+    refs/otw-backup/issue-<N>, advances HEAD and base_sha onto latest_base, and applies a 3-way patch
+    so Dev can resolve standard conflict markers directly without needing git commit/rebase.
+    """
     config = load_config(home)
     state = load_runtime_state(home, config["scope"])
     entry = (state.get("issues") or {}).get(str(issue_number)) or {}
@@ -204,11 +226,52 @@ def sync_worktree_to_target(home: Path, issue_number: int) -> dict[str, Any]:
         git(path, "add", "-A")
         git(path, "-c", "user.name=otw-sync", "-c", "user.email=otw-sync@localhost", "commit", "-m", "temp: otw sync snapshot")
         temp_committed = True
+    cand_commit = git(path, "rev-parse", "HEAD")
+    backup_ref = f"refs/otw-backup/issue-{issue_number}"
+    git(path, "update-ref", backup_ref, cand_commit)
 
     try:
         git(path, "rebase", "--onto", latest_base, old_base)
     except RuntimeError as exc:
         git(path, "rebase", "--abort", check=False)
+        if stage_conflicts and cand_commit != old_base:
+            diff_proc = subprocess.run(
+                ["git", "-C", str(path), "diff", "--binary", old_base, cand_commit],
+                capture_output=True,
+                check=False,
+            )
+            git(path, "checkout", "-B", ws["branch"], latest_base)
+            if diff_proc.stdout:
+                subprocess.run(
+                    ["git", "-C", str(path), "apply", "--3way"],
+                    input=diff_proc.stdout,
+                    capture_output=True,
+                    check=False,
+                )
+            conflicted = [
+                f.strip()
+                for f in git(path, "diff", "--name-only", "--diff-filter=U", check=False).splitlines()
+                if f.strip()
+            ]
+            with state_lock(home):
+                live = load_runtime_state(home, config["scope"])
+                rec = live.setdefault("issues", {}).setdefault(str(issue_number), {"issue_number": issue_number})
+                rec_ws = dict(rec.get("workspace") or ws)
+                rec_ws["base_sha"] = latest_base
+                rec_ws["head_sha"] = latest_base
+                rec_ws["latest_target_sha"] = latest_base
+                rec["workspace"] = rec_ws
+                save_runtime_state(home, live)
+            return {
+                "ok": False,
+                "reason": "rebase_conflict",
+                "conflicts_staged": True,
+                "conflicted_files": conflicted,
+                "backup_ref": backup_ref,
+                "base_sha": latest_base,
+                "latest_base": latest_base,
+                "detail": str(exc),
+            }
         if temp_committed:
             git(path, "reset", "--mixed", "HEAD~1", check=False)
         return {"ok": False, "reason": "rebase_conflict", "detail": str(exc), "latest_base": latest_base}

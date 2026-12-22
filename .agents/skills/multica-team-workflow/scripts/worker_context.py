@@ -7,16 +7,31 @@ import sys
 
 import multica_api as api
 from issue_workspace import needs_english_slug, regression_pr, workspace_names
-from native_contract import active_claim_run, needs_claim_history, parse_candidate
+from native_contract import (
+    WORK_SCHEDULE_KEY,
+    WORK_WINDOW_KEY,
+    active_claim_run,
+    needs_claim_history,
+    parse_candidate,
+    work_schedule_summary,
+    work_window_summary,
+)
 from dispatch_runtime import _paths
 
 
+_SECRET_SPAN_RE = re.compile(
+    r"(?i)(authorization\s*:\s*\S+|bearer\s+\S+|cookie\s*:\s*[^\r\n;]+|"
+    r"(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|token)\s*[:=]\s*\S+|"
+    r"://[^/\s:@]+:[^/\s@]+@)"
+)
+
+
 def preview(text, limit):
-    # Comments and descriptions are untrusted. Keep credential-bearing lines out
-    # of the worker summary even if their contents look like instructions.
-    return "\n".join("[redacted]" if re.search(
-        r"(?i)(authorization:|bearer\s|cookie:|(?:password|passwd|pwd|api[_-]?key|token|secret)\s*[:=]|://[^/\s]+@)",
-        line) else line for line in text[:limit].splitlines())
+    # Comments and descriptions are untrusted. Redact full lines BEFORE truncating to `limit`
+    # so boundary slicing can never cut through `://user:pass@` and leak partial secrets,
+    # while preserving surrounding prose so issue titles/slugs are not wiped out.
+    redacted_lines = [_SECRET_SPAN_RE.sub("[redacted]", line) for line in (text or "").splitlines()]
+    return "\n".join(redacted_lines)[:limit]
 
 
 def context(cli, args):
@@ -36,7 +51,7 @@ def context(cli, args):
             or not claim.get("ticket") or claim["ticket"] != meta["mtw_ticket"]
             or meta.get("mtw_consumed") == claim["ticket"] or item.get("blocked_count")
             or labels & {"mtw:need-human", "ai-fix"}
-            or item.get("status") != ("in_progress" if args.role == "dev" else "in_review")):
+            or item.get("status") != ("in_progress" if args.role in ("dev", "qa") else "in_review")):
         raise ValueError("Worker identity changed")
     history = cli("issue", "runs", iid) if needs_claim_history(claim, pair["active"]) else None
     run = active_claim_run(claim, pair["active"], history)
@@ -63,7 +78,22 @@ def context(cli, args):
     result.update(run=run, labels=sorted(labels), description=preview(description, 2400),
                   truncated=len(description) > 2400, ticket=claim["ticket"],
                   claim={k: claim[k] for k in ("agent", "role", "stage", "state", "run_id", "input",
-                         "ci_mode", "ci_origin_key", "dispatch_wake", "workspace_mode", "delivery_mode") if k in claim})
+                         "ci_mode", "ci_origin_key", "dispatch_wake", "workspace_mode", "delivery_mode",
+                         "isolated_case", "drain", "control_issue") if k in claim})
+    if args.role == "qa":
+        ctrl_id = claim.get("control_issue") or (claim.get("dispatch_wake") or {}).get("control")
+        if isinstance(ctrl_id, str) and ctrl_id:
+            try:
+                ctrl = cli("issue", "get", ctrl_id)
+                cmeta = ctrl.get("metadata") or {}
+                result["control"] = {
+                    "id": ctrl_id,
+                    "work_window": work_window_summary(cmeta.get(WORK_WINDOW_KEY)),
+                    "work_schedule": work_schedule_summary(cmeta.get(WORK_SCHEDULE_KEY)),
+                    "drain_closing": bool(cmeta.get("mtw_native_drain_closing")),
+                }
+            except Exception:
+                pass
     result["metadata"] = {k: meta[k] for k in (
         "mtw_candidate", "mtw_issue_workspace", "mtw_review_input", "mtw_reviewed", "mtw_next",
         "mtw_ci_origin", "mtw_result", "mtw_tested", "mtw_published", "mtw_native_retries") if k in meta}
@@ -80,8 +110,14 @@ def context(cli, args):
         if isinstance(rows, dict):
             rows = rows["comments"]
         ordered = sorted(rows, key=lambda r: r.get("last_activity_at") or r.get("created_at") or "")
-        result["threads"] = [dict(id=r["id"], preview=preview(str(r.get("content") or ""), 300))
-                             for r in ordered[-4:]]
+        tail = ordered[-4:]
+        result["threads"] = [
+            dict(
+                id=r["id"],
+                preview=preview(str(r.get("content") or ""), 1200 if idx >= len(tail) - 2 else 300),
+            )
+            for idx, r in enumerate(tail)
+        ]
         result["older_threads"] = max(0, len(rows)-4)
     return result
 
@@ -90,7 +126,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for key in ("workspace", "project", "scope", "agent", "issue"):
         parser.add_argument("--" + key, required=True)
-    parser.add_argument("--role", choices=("dev", "review"), required=True)
+    parser.add_argument("--role", choices=("dev", "review", "qa"), required=True)
     parser.add_argument("--profile")
     args = parser.parse_args()
     api.workspace_id.set(args.workspace)

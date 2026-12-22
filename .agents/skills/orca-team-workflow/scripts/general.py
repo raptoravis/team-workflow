@@ -277,6 +277,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--issue", type=int)
     parser.add_argument("--notify", action="store_true")
+    parser.add_argument(
+        "--precheck",
+        action="store_true",
+        help="Zero-token precheck mode for patrol: exit 1 when healthy or already notified so LLM wakeup is skipped",
+    )
     args = parser.parse_args(argv)
     res = run_general(
         Path(args.state_dir).expanduser().resolve(),
@@ -285,6 +290,9 @@ def main(argv: list[str] | None = None) -> int:
         notify=args.notify,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    if args.precheck and args.mode == "patrol":
+        has_blockers = bool((res.get("health") or {}).get("blockers"))
+        return 0 if (has_blockers and not args.notify) else 1
     return 0
 
 

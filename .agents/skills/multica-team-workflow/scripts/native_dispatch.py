@@ -903,7 +903,9 @@ class NativeDispatcher:
                 raise ValueError("Autopilot identity changed")
             return current
 
-        found = parallel_reads({lane: lambda r=rule: detail(r) for lane, rule in selected.items()})
+        needs_detail = {lane: rule for lane, rule in selected.items() if "status" not in rule}
+        fetched = parallel_reads({lane: lambda r=rule: detail(r) for lane, rule in needs_detail.items()}) if needs_detail else {}
+        found = {lane: fetched.get(lane, dict(rule)) for lane, rule in selected.items()}
         self._scan_autopilot = found.pop("scan", None)
         self._test_autopilot = found.pop("test", None)
         self._autopilots = found
@@ -2692,6 +2694,21 @@ class NativeDispatcher:
         role = claim.get("role")
         labels = issue_labels(item)
         expected_stage = claim.get("stage")
+        if expected_stage in ("mtw:verify:ci", PR_MERGE_STAGE) and (labels & STAGE_LABELS) == {expected_stage}:
+            slot = parse_json_str(self._control_meta.get(MERGE_SLOT_KEY))
+            if (
+                isinstance(slot, dict)
+                and slot.get("issue") == iid
+                and slot.get("ticket") == ticket
+                and slot.get("verify") == claim.get("agent")
+                and merge_slot_action(self._control_meta, slot, ready=True) == "resume"
+                and parsed
+                and isinstance(parsed.get("since"), int)
+                and (self.io.now().timestamp() - parsed["since"]) < POLICY["claim_grace_seconds"]
+            ):
+                # Owned by reconcile_merge during its grace window; avoid false-positive Feishu alert.
+                self.report["waiting"] += 1
+                return True
         role_workers = list(self.pools.get(role, []))
         if role == "verify" and expected_stage in ("mtw:verify:deliver", "mtw:verify:ci", PR_MERGE_STAGE):
             role_workers.extend(self.pools.get("deliver", []))
@@ -3000,10 +3017,16 @@ class NativeDispatcher:
         # Back off the failing worker, not every eligible spare. Only keep the
         # conservative 45m delay when delivery or merge may have started writing.
         stage = claim.get("stage")
+        deliv_meta = str(meta.get("mtw_delivery", ""))
+        deliv_parts = deliv_meta.split(":")
+        deliv_unrecoverable = (
+            deliv_meta.startswith(ticket + ":")
+            and not (len(deliv_parts) == 3 and valid_sha(deliv_parts[2]))
+        )
         deliver_started = (
             stage == "mtw:verify:deliver"
             and (
-                str(meta.get("mtw_delivery", "")).startswith(ticket + ":")
+                deliv_unrecoverable
                 or str(meta.get("mtw_published", "")).startswith(ticket + ":")
             )
         )
@@ -3773,6 +3796,16 @@ class NativeDispatcher:
                 )
             return
         if ci_res == "human":
+            # Newly opened PRs often take 5-30s for GitHub Actions to register check runs (`rows == []`).
+            pub_ticket_info = parse_ticket(parts[0])
+            pub_since = pub_ticket_info.get("since") if isinstance(pub_ticket_info, dict) else None
+            if (
+                rows == []
+                and self.ci_policy["ci_mode"] in ("configured", "strict")
+                and isinstance(pub_since, int)
+                and 0 <= (int(self.io.now().timestamp()) - pub_since) < 120
+            ):
+                return self._wait_for_evidence(item, "github_check_pending")
             if not self._has_inflight_merge_request(meta, meta.get("mtw_ticket", "")):
                 self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
             self._escalate_human(item, "ci_check_policy_human")
@@ -4938,6 +4971,7 @@ class NativeDispatcher:
                         continue
                     if state != "terminal" or not run:
                         continue
+                    self._release_worker_slot(claim.get("agent"), item["id"])
                     ticket = claim["ticket"]
                     result = terminal_result(ticket, meta.get("mtw_result"), run)
                     if result == "done":

@@ -99,7 +99,18 @@ def snapshot(base):
 
 
 def authorize(cli, args):
-    issue = cli("issue", "get", args.issue)
+    real_cli = getattr(sys.modules.get("multica_api"), "cli", None)
+    if cli is real_cli and real_cli is not None:
+        from multica_api import parallel_reads
+        pair = parallel_reads({
+            "issue": lambda: cli("issue", "get", args.issue),
+            "active": lambda: cli("issue", "runs", args.issue, "--active"),
+        })
+        issue = pair["issue"]
+        prefetched_active = pair["active"]
+    else:
+        issue = cli("issue", "get", args.issue)
+        prefetched_active = None
     meta = issue.get("metadata") or {}
     claim = parse_json_str(meta.get("mtw_native_claim"))
     record = parse_json_str(meta.get("mtw_issue_workspace"))
@@ -120,7 +131,7 @@ def authorize(cli, args):
             or git("branch", "--show-current").strip() != record["branch"]
             or Path(git("rev-parse", "--git-common-dir").strip()).resolve() != Path(record["common_dir"]).resolve()):
         raise ValueError("Dev ticket, active run or registered worktree mismatch")
-    active = cli("issue", "runs", args.issue, "--active")
+    active = prefetched_active if prefetched_active is not None else cli("issue", "runs", args.issue, "--active")
     history = cli("issue", "runs", args.issue) if needs_claim_history(claim, active) else None
     rid = active_claim_run(claim, active, history)
     if not rid or rid != getattr(args, "run_id", rid):
@@ -162,10 +173,32 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
     write()
     steps = selected["steps"]
     cmds_only = [cmd for _, cmd in steps]
+    def _focused_lanes(step_list):
+        if selected["mode"] != "focused" or not step_list or step_list[0] != (".", DIFF):
+            return None
+        b_idx, f_idx, t_idx = [], [], []
+        phase = "lanes"
+        for idx in range(2, len(step_list) + 1):
+            cwd_i, cmd_i = step_list[idx - 1]
+            is_b = (cwd_i == "." and cmd_i == BATCH[0]) or cwd_i == "backend"
+            is_f = (cwd_i == "." and cmd_i in (BATCH[1], BATCH[3])) or cwd_i == "frontend"
+            if phase == "lanes" and is_b and not f_idx and not t_idx:
+                b_idx.append(idx)
+            elif phase == "lanes" and is_f and not t_idx:
+                f_idx.append(idx)
+            else:
+                phase = "tail"
+                if is_b or is_f:
+                    return None
+                t_idx.append(idx)
+        return (b_idx, f_idx, t_idx) if (b_idx and f_idx) else None
+
+    focused_plan = _focused_lanes(steps)
     can_parallel = (
-        selected["mode"] == "full"
-        and all(cwd == "." for cwd, _ in steps)
-        and parallel_plan("raptoravis/dokiworlds", cmds_only) is not None
+        (selected["mode"] == "full"
+         and all(cwd == "." for cwd, _ in steps)
+         and parallel_plan("raptoravis/dokiworlds", cmds_only) is not None)
+        or focused_plan is not None
     )
 
     def run_index(number, cwd, cmd):
@@ -195,11 +228,40 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
             write()
         return row
 
-    if can_parallel:
-        results = parallel_execute(cmds_only, lambda i, cmd: run_index(i, ".", cmd))
+    if can_parallel and focused_plan is None:
+        results = parallel_execute(cmds_only, lambda i, cmd: run_index(i, ".", cmd), stop_on_failure=True)
         failed = next((r for r in results if r["exit_code"] != 0), None)
         rc = failed["exit_code"] if failed else 0
         log = folder / failed["log"] if failed else None
+    elif focused_plan is not None:
+        b_idx, f_idx, t_idx = focused_plan
+        first = run_index(1, *steps[0])
+        if first["exit_code"] != 0:
+            rc = first["exit_code"]
+            log = folder / first["log"]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _run_seq(indices):
+                for idx in indices:
+                    row = run_index(idx, *steps[idx - 1])
+                    if row["exit_code"] != 0:
+                        return row
+                return None
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fb = pool.submit(_run_seq, b_idx)
+                ff = pool.submit(_run_seq, f_idx)
+                fail_b = fb.result()
+                fail_f = ff.result()
+            lane_failures = sorted([r for r in (fail_b, fail_f) if r is not None], key=lambda r: r["index"])
+            if lane_failures:
+                rc = lane_failures[0]["exit_code"]
+                log = folder / lane_failures[0]["log"]
+            else:
+                tail_fail = _run_seq(t_idx)
+                rc = tail_fail["exit_code"] if tail_fail else 0
+                log = folder / tail_fail["log"] if tail_fail else None
     else:
         rc = 0
         log = None

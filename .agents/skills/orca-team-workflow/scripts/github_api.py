@@ -7,10 +7,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
-from contracts import MANAGED_LABELS, canonical_repo, encode_meta_comment
+from contracts import MANAGED_LABELS, canonical_repo, encode_meta_comment, is_transient_network_error
 
 
 class GitHubApiError(RuntimeError):
@@ -26,24 +27,54 @@ def _gh_prefix() -> list[str]:
     return ["gh"]
 
 
+def _is_readonly_gh(args: tuple[str, ...]) -> bool:
+    if len(args) < 2:
+        return False
+    return args[:2] in (
+        ("auth", "status"),
+        ("label", "list"),
+        ("issue", "list"),
+        ("issue", "view"),
+        ("pr", "list"),
+        ("pr", "view"),
+        ("pr", "checks"),
+        ("run", "list"),
+        ("run", "view"),
+    )
+
+
 def run_gh(*args: str, cwd: str | Path | None = None, timeout: int = 60, expect_json: bool = False) -> Any:
     cmd = [*_gh_prefix(), *args]
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd) if cwd else None,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise GitHubApiError("gh CLI is not installed or not in PATH") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise GitHubApiError(f"gh command timed out after {timeout}s") from exc
+    max_attempts = 3 if _is_readonly_gh(args) else 1
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(max_attempts):
+        if attempt > 0:
+            time.sleep(0.5 * attempt)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd) if cwd else None,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise GitHubApiError("gh CLI is not installed or not in PATH") from exc
+        except subprocess.TimeoutExpired as exc:
+            if attempt + 1 < max_attempts:
+                continue
+            raise GitHubApiError(f"gh command timed out after {timeout}s") from exc
 
+        if proc.returncode == 0:
+            break
+        err_msg = (proc.stderr or proc.stdout or "").strip()
+        if attempt + 1 >= max_attempts or not is_transient_network_error(err_msg):
+            break
+
+    assert proc is not None
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
     if proc.returncode != 0:
@@ -256,6 +287,9 @@ class GitHubClient:
         if event:
             args.extend(["--event", event])
         return list(self._call(*args, expect_json=True) or [])
+
+    def rerun_failed_workflow(self, run_id: int) -> str:
+        return self._call("run", "rerun", str(run_id), "-R", self.repository, "--failed", timeout=60)
 
     @staticmethod
     def _normalize_issue(raw: dict[str, Any]) -> dict[str, Any]:

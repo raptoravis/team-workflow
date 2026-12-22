@@ -62,29 +62,44 @@ def check_command_length(command):
 
 _TRANSIENT_READ_ERRORS = (
     "tls handshake timed out",
+    "ssl/tls",
+    "schannel",
     "could not reach the multica server",
     "connection reset",
+    "connection refused",
     "unexpected eof",
+    "i/o timeout",
+    "timed out",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "remote end hung up",
 )
 
 
 def is_transient_transport_error(text):
-    lower = str(text or "").lower()
+    lower = str(text or "").strip().lower()
+    if not lower:
+        return False
+    if lower.endswith(" eof") or lower == "eof":
+        return True
     return any(marker in lower for marker in _TRANSIENT_READ_ERRORS)
 
 
 def cli(*args, stdin=None, json_output=True):
+    import time
+
     command = cli_command(*args, json_output=json_output)
     check_command_length(command)
     kwargs = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
+    retryable = stdin is None and (args[:2] in _RETRYABLE_READS or args[:3] in _RETRYABLE_READS)
 
     def invoke():
         return subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
 
     result = invoke()
-    if (result.returncode and stdin is None
-            and (args[:2] in _RETRYABLE_READS or args[:3] in _RETRYABLE_READS)
-            and is_transient_transport_error(result.stderr)):
+    if result.returncode and retryable and is_transient_transport_error(result.stderr):
+        time.sleep(0.15)
         result = invoke()
     if result.returncode:
         raise RuntimeError(f"{args[:2]}: {result.stderr.strip()}")

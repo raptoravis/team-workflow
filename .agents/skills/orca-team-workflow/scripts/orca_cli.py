@@ -337,6 +337,7 @@ class OrcaClient:
         precheck: str | None = None,
         precheck_timeout: int | None = None,
         enabled: bool | None = None,
+        provider: str | None = None,
         agent: str | None = None,
         model: str | None = None,
         effort: str | None = None,
@@ -362,6 +363,8 @@ class OrcaClient:
             args.append("--enabled")
         elif enabled is False:
             args.append("--disabled")
+        if provider is not None:
+            args.extend(["--provider", provider])
         if agent is not None:
             args.extend(["--agent", agent])
         if model is not None:
@@ -487,9 +490,22 @@ class OrcaClient:
         """Read and concatenate bounded pages from a worker Dispatch across transcript or terminal sources."""
         pages: list[str] = []
         cursor: str | None = None
+        source: str | None = None
         seen_cursors: set[str] = set()
+        reset_once = False
         for _ in range(max_pages):
-            res = self.worker_read(dispatch_id, cursor=cursor)
+            try:
+                res = self.worker_read(dispatch_id, source=source, cursor=cursor)
+            except OrcaCliError as exc:
+                # Real Orca pins cursors to the active source; restart fresh once if source switched mid-read.
+                if not reset_once and (exc.code == "source_changed" or "source_changed" in str(exc)):
+                    reset_once = True
+                    pages.clear()
+                    seen_cursors.clear()
+                    cursor = None
+                    source = "transcript"
+                    continue
+                raise
             text = extract_worker_output_text(res)
             if text:
                 pages.append(text)
@@ -503,6 +519,15 @@ class OrcaClient:
             seen_cursors.add(next_cursor)
             cursor = next_cursor
         return "\n".join(pages)
+
+    def worker_deny(self, dispatch_id: str, prompt_id: str, reason: str) -> dict[str, Any]:
+        return self._call(
+            "orchestration", "deny",
+            "--dispatch", dispatch_id,
+            "--prompt", prompt_id,
+            "--reason", reason,
+            retries=0,
+        )
 
     def worker_stop(self, dispatch_id: str) -> dict[str, Any]:
         return self._call("orchestration", "worker-stop", "--dispatch", dispatch_id, retries=0)

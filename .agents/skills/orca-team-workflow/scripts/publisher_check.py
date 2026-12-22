@@ -5,22 +5,43 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
-from contracts import canonical_repo
+from contracts import canonical_repo, is_transient_network_error
+
+
+def _is_readonly_network_git(args: tuple[str, ...]) -> bool:
+    return bool(args and args[0] in ("fetch", "ls-remote"))
 
 
 def git(repo: str | Path, *args: str, timeout: int = 60, check: bool = True) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
+    max_attempts = 3 if _is_readonly_network_git(args) else 1
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(max_attempts):
+        if attempt > 0:
+            time.sleep(0.5 * attempt)
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if attempt + 1 < max_attempts:
+                continue
+            raise RuntimeError(f"git {' '.join(args[:3])} timed out after {timeout}s") from exc
+        if proc.returncode == 0:
+            break
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if attempt + 1 >= max_attempts or not is_transient_network_error(detail):
+            break
+    assert proc is not None
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"git exited {proc.returncode}").strip()
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {detail}")
