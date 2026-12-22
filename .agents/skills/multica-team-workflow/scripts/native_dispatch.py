@@ -52,7 +52,9 @@ from native_contract import (
     QA_BUG_SOURCE_LABEL,
     QA_OPTIMIZATION_LABEL,
     RUN_TERMINAL,
+    SOURCE_LABELS as CONTRACT_SOURCE_LABELS,
     TEST_BUG_SOURCE_LABEL,
+    VERIFY_BUG_SOURCE_LABEL,
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_DEFAULT_TIMEZONE,
     WORK_WINDOW_HOLD_VALUE,
@@ -169,7 +171,7 @@ TYPE_LABELS = {
     QA_SESSION_LABEL,
     CONTROL_LABEL,
 }
-SOURCE_LABELS = {QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL}
+SOURCE_LABELS = set(CONTRACT_SOURCE_LABELS)
 
 
 def _is_refactor_qa_session(item):
@@ -338,6 +340,10 @@ class NativeDispatcher:
         self.test_origin_ids = set(config.get("test_origin_agent_ids", []))
         self.ci_workers = dict(config.get("ci_workers", {}))
         self.pools = config.get("pools", {})
+        self.verify_origin_ids = (
+            set(config.get("verify_origin_agent_ids", []))
+            | {w["id"] for w in self.pools.get("verify", []) if isinstance(w, dict) and w.get("id")}
+        )
         self.writes = 0
         self.write_limit = self._compute_write_limit()
         self.label_ids = None
@@ -450,7 +456,8 @@ class NativeDispatcher:
             return False
         if uid == self.dispatcher_id or uid in self._agents_by_id:
             return True
-        if uid in self.qa_origin_ids or uid in self.issue_origin_ids or uid in self.test_origin_ids:
+        if (uid in self.qa_origin_ids or uid in self.issue_origin_ids
+                or uid in self.test_origin_ids or uid in self.verify_origin_ids):
             return True
         return any(entry.get("id") == uid for members in self.pools.values() for entry in members)
 
@@ -3192,7 +3199,7 @@ class NativeDispatcher:
         meta = issue_meta(item)
         if meta.get("mtw_native_scope") != self.scope:
             return False
-        if work_item_source_valid(item, self.qa_origin_ids, self.issue_origin_ids, self.scope, self.project, self.test_origin_ids):
+        if work_item_source_valid(item, self.qa_origin_ids, self.issue_origin_ids, self.scope, self.project, self.test_origin_ids, self.verify_origin_ids):
             return True
         if (labels_set & TYPE_LABELS) == {CI_REPAIR_LABEL} and not (labels_set & SOURCE_LABELS):
             if item.get("creator_type") == "agent" and item.get("creator_id") == self.dispatcher_id:
@@ -3899,7 +3906,7 @@ class NativeDispatcher:
             return
         source = next(iter(sources))
         owners = {QA_BUG_SOURCE_LABEL: self.qa_origin_ids, TEST_BUG_SOURCE_LABEL: self.test_origin_ids,
-                  ISSUE_BUG_SOURCE_LABEL: self.issue_origin_ids}
+                  ISSUE_BUG_SOURCE_LABEL: self.issue_origin_ids, VERIFY_BUG_SOURCE_LABEL: self.verify_origin_ids}
         if item.get("creator_id") in owners[source]:
             reason = source_type_blocker(source, next(iter(types)))
             if reason:

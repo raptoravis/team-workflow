@@ -15,7 +15,7 @@ from feature_catalog import catalog_needs_bootstrap, catalog_path, legacy_catalo
 from issue_workspace import installation_root
 from runtime_auth import auth_context_message, saved_auth_context, quota_block_message
 from multica_api import cli, issue_title, load, parallel_reads
-from native_contract import CONTROL_LABEL, CONTROL_STATUS, DELIVERY_MARKER, ISSUE_BUG_SOURCE_LABEL, PROTOCOL, QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, scope_digest
+from native_contract import CONTROL_LABEL, CONTROL_STATUS, DELIVERY_MARKER, ISSUE_BUG_SOURCE_LABEL, PROTOCOL, QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, scope_digest
 from playwright_agents import (
     DEFAULT_TEST_DIR,
     allowlist_patterns,
@@ -803,6 +803,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                     qa_bug_source_label=QA_BUG_SOURCE_LABEL,
                     issue_bug_source_label=ISSUE_BUG_SOURCE_LABEL,
                     test_bug_source_label=TEST_BUG_SOURCE_LABEL,
+                    verify_bug_source_label=VERIFY_BUG_SOURCE_LABEL,
                     qa_origin_agent_ids=sorted(set(team["qa"]) | set(old.get("embedded", {}).get("qa_origin_agent_ids", []))
                                               | {a["id"] for a in old.get("embedded", {}).get("pools", {}).get("qa", [])}),
                     issue_origin_agent_ids=sorted(
@@ -814,6 +815,11 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                         ({test_node["agent_id"]} if test_node and test_node.get("agent_id") else set())
                         | set(old.get("embedded", {}).get("test_origin_agent_ids", []))
                         | ({test_prior["agent_id"]} if test_prior.get("agent_id") else set())
+                    ),
+                    verify_origin_agent_ids=sorted(
+                        set(team["verify"])
+                        | set(old.get("embedded", {}).get("verify_origin_agent_ids", []))
+                        | {a["id"] for a in old.get("embedded", {}).get("pools", {}).get("verify", [])}
                     ),
                     excluded_labels=team.get("excluded_labels", ["ai-fix"]),
                     pools={r: [{"id": id_, "runtime_id": workers[id_]["runtime_id"], "name": workers[id_]["name"],

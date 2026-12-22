@@ -263,7 +263,7 @@ def report(state, data, mode, now, issue=None, offset=0):
             statuses[status] += 1
             counts["新增业务单"] += new
             counts["新增缺陷"] += new and "mtw:type:bug" in labels
-            for source in ("qabot", "testbot"):
+            for source in ("qabot", "testbot", "verifybot"):
                 counts[source] += new and "mtw:type:bug" in labels and f"mtw:source:{source}" in labels
             counts["已完成业务单"] += touched and done
         else:
@@ -294,8 +294,11 @@ def report(state, data, mode, now, issue=None, offset=0):
     counts["候选提交"] = len(commits)
     checks = health(state, data, now)
     interval = f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d %H:%M}（北京时间，右端不含）"
+    source_parts = [f"QA {counts['qabot']}", f"Testbot {counts['testbot']}"]
+    if counts["verifybot"]:
+        source_parts.append(f"Verify {counts['verifybot']}")
     lines = [interval, f"新增业务单 {counts['新增业务单']}，其中缺陷 {counts['新增缺陷']} "
-             f"（QA {counts['qabot']}，Testbot {counts['testbot']}）",
+             f"（{'，'.join(source_parts)}）",
              f"期内最后活跃的业务单中，候选提交去重 {len(commits)} 个，当前完成 {counts['已完成业务单']}，有关联 PR {counts['有关联PR']}，"
              f"有合并记录 {counts['有合并记录']}。不代表部署或上线",
              f"新增 QA 会话 {counts['新增QA会话']}，期内最后活跃且当前完成 {counts['已完成QA会话']}，可辨识功能 {len(features)} 项。会话数不等于覆盖率",

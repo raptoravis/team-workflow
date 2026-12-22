@@ -188,7 +188,7 @@ class InstructionContracts(unittest.TestCase):
                              labels=[{"name": name} for name in (source, kind, extra) if name])
                 self.assertEqual(contract.work_item_source_valid(
                     issue, {contract.QA_BUG_SOURCE_LABEL}, {contract.ISSUE_BUG_SOURCE_LABEL},
-                    "s", "p", {contract.TEST_BUG_SOURCE_LABEL}
+                    "s", "p", {contract.TEST_BUG_SOURCE_LABEL}, {contract.VERIFY_BUG_SOURCE_LABEL}
                 ), not extra and kind in contract.SOURCE_TYPES[source])
 
     def test_qa_dev_login_and_blocker_report(self):

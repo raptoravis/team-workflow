@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 
 from native_contract import (MERGE_SLOT_KEY, PR_MERGE_STAGE, RUN_TERMINAL, POLICY,
                              parse_ticket, parse_pr_request, valid_sha, merge_slot_action,
-                             QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL)
+                             QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL,
+                             VERIFY_BUG_SOURCE_LABEL, SOURCE_LABELS)
 from queue_drain import marked_body, RESERVATION_PREFIX
 
 
@@ -176,11 +177,20 @@ def reconcile_merge(d, items):
     return iid if matches else None
 
 
+def _verify_origin_ids(d):
+    return set(getattr(d, "verify_origin_ids", ())) | {
+        w["id"]
+        for role in ("verify", "deliver")
+        for w in d.pools.get(role, [])
+        if isinstance(w, dict) and w.get("id")
+    }
+
+
 def intake_marker(d, row):
     if row.get("creator_type") != "agent" or not isinstance(row.get("description"), str):
         return None
     body = row["description"].replace("\r\n", "\n").rstrip()
-    match = re.search(r"\n\n(MTW_(ISSUE|FINDING) ([0-9a-f]{32}))\nMTW_INTAKE \S+ [0-9a-f]{64}$", body)
+    match = re.search(r"\n\n(MTW_(ISSUE|FINDING|FOLLOWUP) ([0-9a-f]{32}))\nMTW_INTAKE \S+ [0-9a-f]{64}$", body)
     if not match or body.splitlines()[-1].split()[1] != d.scope:
         return None
     return body, match
@@ -188,13 +198,17 @@ def intake_marker(d, row):
 
 def unfinished_intake(d, row):
     """Catch the gap between a confirmed create and its separate label writes."""
-    if issue_labels(row) & {QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL}:
+    if issue_labels(row) & SOURCE_LABELS:
         return False
     marker = intake_marker(d, row)
     if not marker:
         return False
     body, match = marker
-    allowed = d.issue_origin_ids if match[2] == "ISSUE" else d.qa_origin_ids | d.test_origin_ids
+    allowed = (
+        _verify_origin_ids(d) if match[2] == "FOLLOWUP"
+        else d.issue_origin_ids if match[2] == "ISSUE"
+        else d.qa_origin_ids | d.test_origin_ids
+    )
     return (row.get("creator_id") in allowed
             and body == marked_body(body[:match.start()], match[1], d.scope, row.get("title") or ""))
 
@@ -211,28 +225,26 @@ def reconcile_intake(d, items, *, draining=False):
         if not marker:
             continue
         body, match = marker
-        key = (RESERVATION_PREFIX if match[2] == "ISSUE" else "mtw_finding.") + match[3]
+        key = (RESERVATION_PREFIX if match[2] in ("ISSUE", "FOLLOWUP") else "mtw_finding.") + match[3]
         if draining and key not in reservations:
             continue
-        if key not in reservations and (issue_labels(row) & {
-                QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL}):
+        if key not in reservations and (issue_labels(row) & SOURCE_LABELS):
             continue
         if key not in reservations and (issue_meta(row).get("mtw_ticket") or row.get("assignee_id")):
             continue
         candidates.setdefault(key, []).append((row, body, match))
     all_rows = d._list_issues(include_closed=True) if reservations else []
-    verify_ids = {
-        w["id"]
-        for role in ("verify", "deliver")
-        for w in d.pools.get(role, [])
-        if isinstance(w, dict) and w.get("id")
-    }
+    verify_ids = _verify_origin_ids(d)
     for key in sorted(set(reservations) | set(candidates)):
         issuer = key.startswith(RESERVATION_PREFIX)
         raw_owner = reservations.get(key)
-        followup = issuer and isinstance(raw_owner, str) and raw_owner.startswith("followup:")
-        agent = raw_owner.removeprefix("followup:") if followup else raw_owner
         rows = candidates.get(key, [])
+        row_kind = rows[0][2][2] if len(rows) == 1 else None
+        followup = issuer and (
+            (isinstance(raw_owner, str) and raw_owner.startswith("followup:"))
+            or (raw_owner is None and row_kind == "FOLLOWUP")
+        )
+        agent = raw_owner.removeprefix("followup:") if (followup and isinstance(raw_owner, str)) else raw_owner
         nonce = key.split(".", 1)[1]
         marker = ("MTW_FOLLOWUP " if followup else "MTW_ISSUE " if issuer else "MTW_FINDING ") + nonce
         known = [r for r in all_rows if marker in (r.get("description") or "").splitlines()]
@@ -246,7 +258,6 @@ def reconcile_intake(d, items, *, draining=False):
         if key in reservations:
             if (len(known) != 1 or known[0].get("creator_type") != "agent"
                     or known[0].get("creator_id") not in allowed
-                    or (followup and known[0].get("status") != "backlog")
                     or (agent != d.scope if (issuer and not followup) else known[0].get("creator_id") != agent)):
                 if issuer and not followup and agent == d.scope and any(d._agent_active_tasks(uid) for uid in allowed):
                     continue
@@ -259,7 +270,7 @@ def reconcile_intake(d, items, *, draining=False):
                 continue
             d._delete_meta(d.control_id, key)
             d._note("intake_reconciled", issue=known[0]["id"])
-        if followup or not rows:
+        if not rows:
             continue
         if len(rows) != 1:
             unresolved()
@@ -276,15 +287,18 @@ def reconcile_intake(d, items, *, draining=False):
         if not kind or body != marked_body(body[:match.start()], match[1], d.scope, title):
             unresolved()
             continue
-        source = ISSUE_BUG_SOURCE_LABEL if issuer else (
-            QA_BUG_SOURCE_LABEL if creator in d.qa_origin_ids else TEST_BUG_SOURCE_LABEL)
+        source = (VERIFY_BUG_SOURCE_LABEL if followup else
+                  ISSUE_BUG_SOURCE_LABEL if issuer else
+                  (QA_BUG_SOURCE_LABEL if creator in d.qa_origin_ids else TEST_BUG_SOURCE_LABEL))
         label = "mtw:type:" + ({"opt": "optimization", "refactor": "optimization"}.get(kind[1], kind[1]))
         expected = ["mtw:attempt:0", label, source]
         meta = issue_meta(row)
-        if (row["status"] != ("backlog" if issuer else "todo") or row.get("blocked_count")
+        expected_status = "backlog" if (issuer and not followup) else "todo"
+        if (row["status"] != expected_status or row.get("blocked_count")
                 or row.get("assignee_id") or not issue_labels(row) <= set(expected)
                 or meta not in ({}, {"mtw_native_scope": d.scope})
-                or (not issuer and kind[1] == "feature") or (source == TEST_BUG_SOURCE_LABEL and kind[1] != "bug")):
+                or (not (issuer and not followup) and kind[1] == "feature")
+                or (source in (TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL) and kind[1] != "bug")):
             unresolved()
             continue
         if d._agent_active_tasks(creator) or d._issue_runs(row["id"]):

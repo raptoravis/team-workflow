@@ -599,7 +599,7 @@ python "$scripts/isolated_qa.py" --repo-dir "D:/dev/dokiworlds.git" --case billi
 
 标准检查、工单验收、原单要修复的失败项、CI、安全和数据完整性检查必须通过。Verify 对额外扩展回归使用相同环境、数据和命令，在隔离的原始 BASE 与每个待验目标上逐项复测。新增或恶化的失败在首次验收用 `reject`，合并后用 `regression`。无法确认、结果波动或证据不足时用 `human`。通过 `--action report-failure --ticket TICKET --outcome RESULT` 回报一次。
 
-仅当扩展失败能在基线稳定复现且不影响本单验收时，Verify 在原单记录版本、命令、环境、对照结果和日志位置，使用 `--action finalize --baseline-report <树外 JSON 文件>`。报告包含 `ticket`、`base`、`command`、`environment`、`baseline` 和 `targets`。`baseline` 以完整用例 ID 为键、脱敏失败特征为值，`targets` 以每个受测 TREE 为键、对应的失败映射为值。保留参数、断言及预期与实际值。脚本核对原有检查回执、票据、版本和各项失败特征，复用同项目内匹配来源单、基线及用例的未结跟踪单，或在非暂停状态下创建 `backlog` 跟踪待办（收尾期间的在途工单也可创建，不进入收尾派发）。记录写入 `mtw_baseline_regression`。若返回 `reported=false`，按结果报告失败，禁止去掉报告重试。
+仅当扩展失败能在基线稳定复现且不影响本单验收时，Verify 在原单记录版本、命令、环境、对照结果和日志位置，使用 `--action finalize --baseline-report <树外 JSON 文件>`。报告包含 `ticket`、`base`、`command`、`environment`、`baseline` 和 `targets`。`baseline` 以完整用例 ID 为键、脱敏失败特征为值，`targets` 以每个受测 TREE 为键、对应的失败映射为值。保留参数、断言及预期与实际值。原单自身 `MTW_TEST` 要求修复的失败项不可通过基线报告豁免。脚本核对原有检查回执、票据、版本和各项失败特征，优先复用同项目内已覆盖该批用例的未结跟踪单，或在非暂停状态下创建带 `mtw:[bug]` 前缀、写入 `mtw_native_scope` 并贴齐 `mtw:type:bug`、`mtw:attempt:0` 与 `mtw:source:verifybot` 的 `todo` 缺陷单自动进入研发队列（收尾期间的在途工单也可创建，不进入当轮收尾派发，留待下个工作窗口接手）。记录写入 `mtw_baseline_regression`。若返回 `reported=false`，按结果报告失败，禁止去掉报告重试。
 
 第一阶段验收退回达到上限后，原安装管理员或技术负责人可在原单根评论说明复验依据，单独一行写入 `MTW_REVERIFY <完整候选 TREE>`。通过 `general_control.py --unblock` 的原有预览、证据和确认流程，重新派发同一份已审候选。保留已有退回次数，重新执行验收，不能直接标记通过。
 

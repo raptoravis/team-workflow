@@ -57,6 +57,8 @@ class FakeIO:
                 "mtw:type:pr",
                 "mtw:source:qabot",
                 "mtw:source:issuebot",
+                "mtw:source:testbot",
+                "mtw:source:verifybot",
                 "mtw:review:pending",
                 "mtw:verify:stage-1",
                 "mtw:verify:deliver",

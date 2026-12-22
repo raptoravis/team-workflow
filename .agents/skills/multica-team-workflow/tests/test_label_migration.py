@@ -37,7 +37,7 @@ class LabelMigration(unittest.TestCase):
         self.catalog[args[2]] = args[4]
 
     def test_exact_catalog_and_result_protocol(self):
-        names = {"source:qabot", "source:issuebot", "source:testbot", "type:bug", "type:feature", "type:optimization", "type:ci-repair", "type:qa-session", "type:dispatch-control", "type:pr",
+        names = {"source:qabot", "source:issuebot", "source:testbot", "source:verifybot", "type:bug", "type:feature", "type:optimization", "type:ci-repair", "type:qa-session", "type:dispatch-control", "type:pr",
                  "review:pending", "verify:stage-1", "verify:stage-2", "verify:deliver", "verify:ci", "merge:pending", "need-human",
                  "quota-retry", "regression", *(f"attempt:{i}" for i in range(4))}
         self.assertEqual(WORKFLOW_LABELS, {"mtw:" + name for name in names})

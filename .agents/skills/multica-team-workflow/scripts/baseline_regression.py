@@ -5,10 +5,13 @@ from pathlib import Path
 import subprocess
 
 from check_runtime import digest
-from native_contract import parse_candidate
-from queue_drain import closed, reserve_intake
+from multica_api import issue_title
+from native_contract import VERIFY_BUG_SOURCE_LABEL, parse_candidate
+from queue_drain import closed, marked_body, reserve_intake
 from workflow_admin import project_issues
 
+
+FOLLOWUP_LABELS = ("mtw:type:bug", "mtw:attempt:0", VERIFY_BUG_SOURCE_LABEL)
 
 POLICY = (
     "MTW_BASELINE_REGRESSION 1 仅限额外扩展回归。标准 run-checks、原单验收、原单要求修复的失败项、CI、安全及数据完整性必过。"
@@ -16,7 +19,7 @@ POLICY = (
     "用相同命令、依赖、数据和环境对照本轮各目标，核对测试未被削弱。"
     "新增或恶化按阶段报 reject/regression。缺证据、波动或无法判断报 human。"
     "仅原有且不影响本单验收的稳定失败，在原单记录对照、命令、环境和日志位置，"
-    "用 --action finalize --baseline-report 树外JSON，脚本会复用或创建独立待办。"
+    "用 --action finalize --baseline-report 树外JSON，脚本会复用或创建带 mtw:[bug] 前缀的 todo 跟踪单。"
     "JSON 包含 ticket、base（完整 BASE）、command、environment、baseline 和 targets。"
     "baseline 为 {用例ID:脱敏失败特征}，targets 为 {完整TREE:{用例ID:脱敏失败特征}}，"
     "包含每个已验目标树。pytest 用 tests/文件.py::函数[参数]，特征保留断言、期望和实际值，"
@@ -31,6 +34,59 @@ def unique_fields(pairs):
     if len(obj) != len(pairs):
         raise ValueError("duplicate fields")
     return obj
+
+
+def _issue_label_names(row):
+    return {
+        label["name"]
+        for label in (row.get("labels") or [])
+        if isinstance(label, dict) and isinstance(label.get("name"), str)
+    }
+
+
+def _is_managed_followup(row, scope):
+    meta = row.get("metadata")
+    if not isinstance(meta, dict) or meta.get("mtw_native_scope") != scope:
+        return False
+    labels = _issue_label_names(row)
+    sources = {name for name in labels if name.startswith("mtw:source:")}
+    kinds = {name for name in labels if name.startswith("mtw:type:")}
+    return (
+        row.get("creator_type") == "agent"
+        and bool(row.get("creator_id"))
+        and sources == {VERIFY_BUG_SOURCE_LABEL}
+        and kinds == {"mtw:type:bug"}
+    )
+
+
+def _followup_label_ids(api):
+    raw = api("label", "list")
+    if not isinstance(raw, list):
+        raise ValueError("invalid label catalog")
+    ids = {}
+    duplicates = set()
+    for row in raw:
+        if not isinstance(row, dict) or row.get("resource_type", "issue") != "issue":
+            continue
+        name, lid = row.get("name"), row.get("id")
+        if not isinstance(name, str) or not isinstance(lid, str) or not lid:
+            continue
+        if name in ids:
+            duplicates.add(name)
+        ids[name] = lid
+    missing = [name for name in FOLLOWUP_LABELS if name not in ids or name in duplicates]
+    if missing:
+        raise ValueError("missing or duplicate workflow labels: " + ", ".join(missing))
+    return {name: ids[name] for name in FOLLOWUP_LABELS}
+
+
+def _required_test_cases(issue):
+    body = (issue or {}).get("description") or ""
+    return {
+        line.removeprefix("MTW_TEST ").strip()
+        for line in body.splitlines()
+        if line.startswith("MTW_TEST ") and line.removeprefix("MTW_TEST ").strip()
+    }
 
 
 def compare(report, ticket, candidate, trees):
@@ -58,8 +114,8 @@ def compare(report, ticket, candidate, trees):
     return failures
 
 
-def tracking_issue(worker, ctx, base, failures):
-    """Reuse an open follow-up, or create a backlog follow-up (including during an active drain)."""
+def tracking_issue(worker, ctx, base, failures, *, command=None, environment=None):
+    """Reuse an open follow-up, or create a managed todo follow-up (including during an active drain)."""
     api = worker.io.cli
     base_marker = f"MTW_BASELINE {worker.issue_id} {base}"
     scoped_marker = f"{base_marker} {digest(sorted(failures))[:12]}"
@@ -68,8 +124,9 @@ def tracking_issue(worker, ctx, base, failures):
     def find(expected_nonce=None):
         nonlocal has_partial
         matches = []
-        for row in project_issues({"project": worker.project}, api,
-                                  fields="id,project_id,identifier,description,status,status_category"):
+        cross_matches = []
+        fields = "id,project_id,identifier,title,description,status,status_category,creator_type,creator_id,created_at,labels,metadata"
+        for row in project_issues({"project": worker.project}, api, fields=fields):
             body = row.get("description") or ""
             lines = body.splitlines()
             if row["id"] == worker.issue_id or closed(row):
@@ -83,6 +140,10 @@ def tracking_issue(worker, ctx, base, failures):
                     has_partial = True
             elif not expected_nonce and any(line.startswith(base_marker + " ") for line in lines):
                 has_partial = True
+            elif (not expected_nonce and _is_managed_followup(row, worker.scope)
+                    and any(line.startswith("MTW_BASELINE ") for line in lines)
+                    and all("MTW_TEST " + name in lines for name in failures)):
+                cross_matches.append(row)
         if len(matches) > 1:
             raise ValueError("ambiguous follow-up")
         if matches:
@@ -95,10 +156,23 @@ def tracking_issue(worker, ctx, base, failures):
                     or (expected_nonce and f"MTW_FOLLOWUP {expected_nonce}" not in lines)):
                 raise ValueError("follow-up mismatch")
             return row
+        if not expected_nonce and cross_matches:
+            candidate_row = min(cross_matches, key=lambda r: (r.get("created_at") or "", r["id"]))
+            row = api("issue", "get", candidate_row["id"])
+            lines = (row.get("description") or "").splitlines()
+            if (row["id"] != candidate_row["id"] or row.get("project_id") != worker.project
+                    or row.get("workspace_id") != worker.workspace or closed(row)
+                    or not _is_managed_followup(row, worker.scope)
+                    or not any(line.startswith("MTW_BASELINE ") for line in lines)
+                    or not all("MTW_TEST " + name in lines for name in failures)):
+                raise ValueError("follow-up mismatch")
+            return row
+        return None
 
     existing = find()
     if existing:
         return existing
+    label_ids = _followup_label_ids(api)
     with reserve_intake(
         api,
         worker.project,
@@ -114,14 +188,25 @@ def tracking_issue(worker, ctx, base, failures):
             raise ValueError("ownership changed")
         marker = scoped_marker if has_partial else base_marker
         ref = ctx["issue"].get("identifier") or worker.issue_id
-        body = (f"来源 [{ref}](mention://issue/{worker.issue_id})，基线 {base}。"
-                "核实以下扩展用例的预期，修复原有失败并在相同环境复测，命令和日志见原单验收记录。\n\n"
-                + "\n".join(f"MTW_TEST {name}\n  {failures[name]}" for name in sorted(failures))
-                + f"\n\n{marker}\nMTW_FOLLOWUP {nonce}")
+        title = issue_title(f"[基线回归] 修复 {ref} 验收发现的既有测试失败", "bug")
+        sections = [
+            f"来源 [{ref}](mention://issue/{worker.issue_id})，基线 {base}。"
+            "核实以下扩展用例的预期，修复原有失败并在相同环境复测，对照日志见原单验收记录。",
+        ]
+        details = []
+        if isinstance(command, str) and command.strip():
+            details.append(f"- 复测命令：`{' '.join(command.split())[:500]}`")
+        if isinstance(environment, str) and environment.strip():
+            details.append(f"- 复测环境：`{' '.join(environment.split())[:500]}`")
+        if details:
+            sections.append("\n".join(details))
+        sections.append("\n".join(f"MTW_TEST {name}\n  {failures[name]}" for name in sorted(failures)))
+        sections.append(marker)
+        body = marked_body("\n\n".join(sections), f"MTW_FOLLOWUP {nonce}", worker.scope, title)
         created_id = None
         try:
-            created = api("issue", "create", "--project", worker.project, "--status", "backlog",
-                          "--title", f"[基线回归] 修复 {ref} 验收发现的既有测试失败",
+            created = api("issue", "create", "--project", worker.project, "--status", "todo",
+                          "--title", title,
                           "--description-stdin", "--pr-auto-complete", "off", stdin=body)
             if isinstance(created, dict):
                 created_id = created.get("id")
@@ -129,10 +214,36 @@ def tracking_issue(worker, ctx, base, failures):
             pass
         row = find(nonce)
         if (not row or (created_id and row["id"] != created_id)
+                or row.get("status") != "todo"
+                or (row.get("title") and row.get("title") != title)
                 or (row.get("creator_id") and (row.get("creator_type") != "agent"
                                                or row.get("creator_id") != worker.agent_id))):
             raise RuntimeError("follow-up not confirmed")
-        return row
+        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        if meta.get("mtw_native_scope") != worker.scope:
+            api("issue", "metadata", "set", row["id"], "--key", "mtw_native_scope",
+                "--type", "string", "--value", worker.scope)
+        existing_labels = _issue_label_names(row)
+        for name in FOLLOWUP_LABELS:
+            if name not in existing_labels:
+                api("issue", "label", "add", row["id"], label_ids[name])
+        confirmed = api("issue", "get", row["id"])
+        confirmed_labels = _issue_label_names(confirmed)
+        confirmed_sources = {name for name in confirmed_labels if name.startswith("mtw:source:")}
+        confirmed_types = {name for name in confirmed_labels if name.startswith("mtw:type:")}
+        confirmed_meta = confirmed.get("metadata") if isinstance(confirmed.get("metadata"), dict) else {}
+        if (confirmed["id"] != row["id"] or confirmed.get("project_id") != worker.project
+                or confirmed.get("workspace_id") != worker.workspace
+                or confirmed.get("status") != "todo"
+                or (confirmed.get("title") and confirmed.get("title") != title)
+                or (confirmed.get("creator_id") and (confirmed.get("creator_type") != "agent"
+                                                     or confirmed.get("creator_id") != worker.agent_id))
+                or confirmed_meta.get("mtw_native_scope") != worker.scope
+                or confirmed_sources != {VERIFY_BUG_SOURCE_LABEL}
+                or confirmed_types != {"mtw:type:bug"}
+                or "mtw:attempt:0" not in confirmed_labels):
+            raise RuntimeError("follow-up labels or scope not confirmed")
+        return confirmed
 
 
 def record(worker, ctx, proof, path):
@@ -154,7 +265,14 @@ def record(worker, ctx, proof, path):
         if failures is None:
             outcome = "reject" if ctx["stage"] == "mtw:verify:stage-1" else "regression"
             return dict(action="finalize", outcome=outcome, reasons=["new_or_changed_failure"], reported=False)
-        tracking = tracking_issue(worker, ctx, candidate["base"], failures)
+        required_cases = _required_test_cases(ctx.get("issue"))
+        if required_cases and any(name in required_cases for name in failures):
+            outcome = "reject" if ctx["stage"] == "mtw:verify:stage-1" else "regression"
+            return dict(action="finalize", outcome=outcome, reasons=["required_case_excused_as_baseline"], reported=False)
+        tracking = tracking_issue(
+            worker, ctx, candidate["base"], failures,
+            command=report.get("command"), environment=report.get("environment"),
+        )
         if not worker._current_assignment(ctx, require_active=True):
             raise ValueError("ownership changed")
         summary = dict(ticket=ctx["ticket"], base=candidate["base"], trees=trees, issue=tracking["id"],

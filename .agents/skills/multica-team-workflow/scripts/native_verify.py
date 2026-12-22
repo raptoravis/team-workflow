@@ -34,7 +34,9 @@ from native_contract import (
     QA_BUG_SOURCE_LABEL,
     QA_OPTIMIZATION_LABEL,
     RUN_TERMINAL,
+    SOURCE_LABELS,
     TEST_BUG_SOURCE_LABEL,
+    VERIFY_BUG_SOURCE_LABEL,
     SOURCE_TYPES,
     active_claim_run,
     base_drift_action,
@@ -399,17 +401,18 @@ class NativeVerifier:
             )
             return (wtype, None) if ok else (None, "invalid_pr_merge_request")
         if wtype == CI_REPAIR_LABEL:
-            if labels_set & {QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL}:
+            if labels_set & SOURCE_LABELS:
                 return None, "ci_repair_has_source_label"
             if issue.get("creator_type") != "agent" or not parse_json_str(issue_meta(issue).get("mtw_ci_origin")):
                 return None, "invalid_ci_repair_origin"
             return wtype, None
 
-        # Business work items: QAbot, Issuebot, or Testbot strictly paired
+        # Business work items: QAbot, Issuebot, Testbot, or Verifybot strictly paired
         has_qa = QA_BUG_SOURCE_LABEL in labels_set
         has_ib = ISSUE_BUG_SOURCE_LABEL in labels_set
         has_test = TEST_BUG_SOURCE_LABEL in labels_set
-        if sum((has_qa, has_ib, has_test)) != 1:
+        has_ver = VERIFY_BUG_SOURCE_LABEL in labels_set
+        if sum((has_qa, has_ib, has_test, has_ver)) != 1:
             return None, "missing_or_conflicting_source_label"
         if issue.get("creator_type") != "agent" or not issue.get("creator_id"):
             return None, "invalid_creator_type"
@@ -453,9 +456,12 @@ class NativeVerifier:
         elif has_ib:
             if "MTW_NATIVE_ISSUEBOT 1" not in clines or not matches_scope(self.scope_cfg, creator, "issue"):
                 return None, "issuebot_creator_scope_mismatch"
-        else:
+        elif has_test:
             if "MTW_NATIVE_TESTBOT 1" not in clines or not matches_scope(self.scope_cfg, creator, "test"):
                 return None, "testbot_creator_scope_mismatch"
+        else:
+            if "MTW_NATIVE_WORKER 1" not in clines or not matches_scope(self.scope_cfg, creator, "verify"):
+                return None, "verifybot_creator_scope_mismatch"
         return wtype, None
 
     def _contended(self, claim):

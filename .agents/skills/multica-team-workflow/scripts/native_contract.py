@@ -44,16 +44,19 @@ LABEL_PREFIX = "mtw:"
 QA_BUG_SOURCE_LABEL = "mtw:source:qabot"
 ISSUE_BUG_SOURCE_LABEL = "mtw:source:issuebot"
 TEST_BUG_SOURCE_LABEL = "mtw:source:testbot"
+VERIFY_BUG_SOURCE_LABEL = "mtw:source:verifybot"
 FEATURE_LABEL = "mtw:type:feature"
 QA_OPTIMIZATION_LABEL = "mtw:type:optimization"
 QA_FINDING_TYPES = frozenset({"mtw:type:bug", QA_OPTIMIZATION_LABEL})
 ISSUEBOT_TYPES = frozenset({"mtw:type:bug", FEATURE_LABEL, QA_OPTIMIZATION_LABEL})
 TESTBOT_FINDING_TYPES = frozenset({"mtw:type:bug"})
-SOURCE_LABELS = frozenset({QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL})
+VERIFY_FOLLOWUP_TYPES = frozenset({"mtw:type:bug"})
+SOURCE_LABELS = frozenset({QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL})
 SOURCE_TYPES = {
     QA_BUG_SOURCE_LABEL: QA_FINDING_TYPES,
     ISSUE_BUG_SOURCE_LABEL: ISSUEBOT_TYPES,
     TEST_BUG_SOURCE_LABEL: TESTBOT_FINDING_TYPES,
+    VERIFY_BUG_SOURCE_LABEL: VERIFY_FOLLOWUP_TYPES,
 }
 OPTIMIZATION_GRANT = "MTW_VERIFY_OPTIMIZATION "
 CI_REPAIR_LABEL = "mtw:type:ci-repair"
@@ -77,7 +80,7 @@ CATALOG_FORMAT = {"allow": "mtw-features-v1", "split": "mtw-features-v2"}
 CONTROL_STATUS = "cancelled"
 CONTROL_ALLOWED_STATUSES = frozenset({CONTROL_STATUS, "blocked"})
 WORKFLOW_LABELS = frozenset({
-    QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, FEATURE_LABEL, QA_OPTIMIZATION_LABEL, CONTROL_LABEL, CI_REPAIR_LABEL, "mtw:type:bug", "mtw:type:qa-session", PR_MERGE_LABEL,
+    QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, FEATURE_LABEL, QA_OPTIMIZATION_LABEL, CONTROL_LABEL, CI_REPAIR_LABEL, "mtw:type:bug", "mtw:type:qa-session", PR_MERGE_LABEL,
     "mtw:regression", "mtw:need-human", "mtw:quota-retry", "mtw:review:pending",
     "mtw:verify:stage-1", "mtw:verify:deliver", "mtw:verify:ci", "mtw:verify:stage-2", PR_MERGE_STAGE,
     *(f"mtw:attempt:{n}" for n in range(4)),
@@ -165,6 +168,7 @@ POLICY = {
     "qa_bug_source_label": QA_BUG_SOURCE_LABEL,
     "issue_bug_source_label": ISSUE_BUG_SOURCE_LABEL,
     "test_bug_source_label": TEST_BUG_SOURCE_LABEL,
+    "verify_bug_source_label": VERIFY_BUG_SOURCE_LABEL,
     "failure_budget": 3, "infrastructure_retry_budget": 3,
     "claim_grace_seconds": 120, "claim_absence_reads": 3,
     "uncertain_claim_budget": 3,
@@ -466,11 +470,16 @@ def testbot_source_valid(issue, test_ids, scope, project):
     return _source_valid(issue, TEST_BUG_SOURCE_LABEL, test_ids, scope, project)
 
 
-def work_item_source_valid(issue, qa_ids, issue_ids, scope, project, test_ids=()):
-    """Accept strictly paired QAbot, Issuebot, or Testbot origins for automated Dev->Review->Verify intake."""
+def verifybot_source_valid(issue, verify_ids, scope, project):
+    return _source_valid(issue, VERIFY_BUG_SOURCE_LABEL, verify_ids, scope, project)
+
+
+def work_item_source_valid(issue, qa_ids, issue_ids, scope, project, test_ids=(), verify_ids=()):
+    """Accept strictly paired QAbot, Issuebot, Testbot, or Verifybot origins for automated Dev->Review->Verify intake."""
     return (qa_finding_source_valid(issue, qa_ids, scope, project)
             or issuebot_source_valid(issue, issue_ids, scope, project)
-            or testbot_source_valid(issue, test_ids, scope, project))
+            or testbot_source_valid(issue, test_ids, scope, project)
+            or verifybot_source_valid(issue, verify_ids, scope, project))
 
 
 def latest_branch_runs(config, tip, runs, *, complete):

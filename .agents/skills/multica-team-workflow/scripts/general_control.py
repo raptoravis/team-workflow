@@ -189,8 +189,13 @@ def unblock_plan(state, api, item, dispatcher, evidence):
                 "QA 会话来源不符")
     else:
         origin = state["embedded"]
+        verify_origins = (
+            set(origin.get("verify_origin_agent_ids", []))
+            | {w["id"] for w in origin.get("pools", {}).get("verify", []) if isinstance(w, dict) and w.get("id")}
+        )
         normal = work_item_source_valid(item, origin["qa_origin_agent_ids"], origin["issue_origin_agent_ids"],
-                                        scope, state["project"], origin.get("test_origin_agent_ids", []))
+                                        scope, state["project"], origin.get("test_origin_agent_ids", []),
+                                        verify_origins)
         ci = ("mtw:type:ci-repair" in names and item.get("creator_type") == "agent"
               and item.get("creator_id") == dispatcher and bool(meta.get("mtw_ci_origin")))
         if stage == PR_MERGE_STAGE:

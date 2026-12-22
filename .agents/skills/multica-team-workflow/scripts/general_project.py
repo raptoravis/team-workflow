@@ -170,7 +170,8 @@ def project_report(state, api, rows, start, end, mode, now, issue, offset, page,
         records.append(dict(id=r["identifier"], kind=kind, new=new, stage=stage,
                             title=public_text(title[1]) if title else "", pr=pr if merged else None,
                             merge_sha=sha if merged else None,
-                            qa="mtw:source:qabot" in tags, test="mtw:source:testbot" in tags))
+                            qa="mtw:source:qabot" in tags, test="mtw:source:testbot" in tags,
+                            verify="mtw:source:verifybot" in tags))
     completed = [r for r in records if r["stage"] == "done"]
     other = [r for r in records if r["stage"] != "done"]
     added = [r for r in records if r["new"]]
@@ -178,10 +179,14 @@ def project_report(state, api, rows, start, end, mode, now, issue, offset, page,
     dates = f"{start:%Y-%m-%d}" if mode == "daily" else f"{start:%Y-%m-%d} 至 {end - timedelta(days=1):%Y-%m-%d}"
     product = product_summary(completed, suggestions, missing)
     heading = f"**{name}** · {dates}（北京时间）"
+    verify_bugs = sum(r["verify"] for r in bugs)
+    bug_sources = (
+        f"QA 发现 {sum(r['qa'] for r in bugs)} 个，Testbot 发现 {sum(r['test'] for r in bugs)} 个"
+        + (f"，Verify 基线回归 {verify_bugs} 个" if verify_bugs else "")
+    )
     metrics = [f"新增业务单 {len(added)} 张，本期完成 {len(completed)} 张"
              + ("（仅含已核实记录）" if missing else ""),
-             f"新建 QA 会话 {len(sessions)} 次，新增缺陷 {len(bugs)} 个，其中 QA 发现 {sum(r['qa'] for r in bugs)} 个，"
-             f"Testbot 发现 {sum(r['test'] for r in bugs)} 个"]
+             f"新建 QA 会话 {len(sessions)} 次，新增缺陷 {len(bugs)} 个，其中 {bug_sources}"]
     if missing:
         metrics.append(f"{len(missing)} 张工单的状态历史未核实，完成数可能偏低。")
     if risks:

@@ -9,6 +9,14 @@ import test_native_verify as fx
 import baseline_regression as baseline
 
 
+LABEL_CATALOG = [
+    dict(id="lbl-bug", name="mtw:type:bug", resource_type="issue"),
+    dict(id="lbl-att0", name="mtw:attempt:0", resource_type="issue"),
+    dict(id="lbl-ver", name="mtw:source:verifybot", resource_type="issue"),
+]
+LABEL_NAMES = {row["id"]: row["name"] for row in LABEL_CATALOG}
+
+
 class BaselineRegression(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -36,6 +44,57 @@ class BaselineRegression(unittest.TestCase):
     def checks(self):
         return self.worker.run_checks(checks_file=self.spec, evidence_dir=self.spec.parent / "logs")
 
+    def _wire_live_intake_cli(self, *, label_catalog=None):
+        tracking = []
+        label_ops = []
+        original = self.io.cli
+        catalog = list(LABEL_CATALOG if label_catalog is None else label_catalog)
+        by_id = {row["id"]: row["name"] for row in catalog}
+
+        def cli(*args, **kw):
+            if args == ("label", "list"):
+                return list(catalog)
+            if args[:2] == ("issue", "list"):
+                items = [self.io.issues[fx.CTRL_ID], *tracking]
+                return dict(issues=items, has_more=False)
+            if args[:2] == ("issue", "create"):
+                status = args[args.index("--status") + 1]
+                title = args[args.index("--title") + 1]
+                item = dict(
+                    id=f"track-{len(tracking) + 1}",
+                    status=status,
+                    title=title,
+                    project_id=fx.PROJ,
+                    workspace_id=fx.WS,
+                    creator_type="agent",
+                    creator_id=fx.VER_ID,
+                    identifier=f"TRACK-{len(tracking) + 1}",
+                    description=kw["stdin"],
+                    created_at=f"2026-12-22T05:20:{len(tracking):02d}Z",
+                    labels=[],
+                    metadata={},
+                )
+                self.io.issues[item["id"]] = item
+                tracking.append(item)
+                return item
+            if args[:3] == ("issue", "label", "add"):
+                iid, lid = args[3], args[4]
+                name = by_id[lid]
+                label_ops.append((iid, name))
+                labels = self.io.issues[iid].setdefault("labels", [])
+                if not any(lab["name"] == name for lab in labels):
+                    labels.append(dict(id=lid, name=name))
+                return {}
+            if args[:3] == ("issue", "metadata", "delete"):
+                iid = args[3]
+                key = args[args.index("--key") + 1]
+                self.io.issues[iid]["metadata"].pop(key, None)
+                return {}
+            return original(*args, **kw)
+
+        self.io.cli = cli
+        return tracking, label_ops
+
     def test_required_check_failure_cannot_be_excused(self):
         self.io.cmd_results[("pytest",)] = 1
         self.assertFalse(self.checks()["ok"])
@@ -57,30 +116,82 @@ class BaselineRegression(unittest.TestCase):
             self.assertFalse(res["reported"])
             self.assertNotIn("mtw_result", self.meta)
 
-    def test_followup_is_created_once_and_reused_during_drain(self):
+    def test_required_mtw_test_case_on_current_issue_cannot_be_excused(self):
         self.assertTrue(self.checks()["ok"])
-        tracking = []
-        original = self.io.cli
-        def cli(*args, **kw):
-            if args[:2] == ("issue", "list"):
-                return dict(issues=tracking, has_more=False)
-            if args[:2] == ("issue", "create"):
-                self.assertIn("backlog", args)
-                item = dict(id="track", status="backlog", project_id=fx.PROJ, workspace_id=fx.WS,
-                            identifier="TRACK-1", description=kw["stdin"])
-                self.io.issues["track"] = item
-                tracking.append(item)
-                return item
-            return original(*args, **kw)
-        self.io.cli = cli
-        with patch.object(baseline, "reserve_intake", return_value=nullcontext("nonce")) as reserve:
-            row = baseline.tracking_issue(self.worker, self.worker._load_context(), fx.SHA_BASE, self.cases)
-            self.assertEqual(row["id"], "track")
+        self.io.issues[fx.ISSUE_ID]["description"] = (
+            "来源 BMTX-100。\n\nMTW_TEST tests/test_old.py::test_case[1]\n  AssertionError: 93 != 79\n"
+        )
+        tracking, _ = self._wire_live_intake_cli()
+        res = self.worker.finalize(baseline_report=self.report)
+        self.assertEqual(res["outcome"], "reject")
+        self.assertEqual(res["reasons"], ["required_case_excused_as_baseline"])
+        self.assertFalse(res["reported"])
+        self.assertEqual(tracking, [])
+        self.assertNotIn("mtw_result", self.meta)
+
+    def test_missing_verifybot_label_fails_closed_before_creating_issue(self):
+        self.assertTrue(self.checks()["ok"])
+        partial_catalog = [row for row in LABEL_CATALOG if row["name"] != "mtw:source:verifybot"]
+        tracking, _ = self._wire_live_intake_cli(label_catalog=partial_catalog)
+        res = self.worker.finalize(baseline_report=self.report)
+        self.assertEqual(res["outcome"], "human")
+        self.assertEqual(res["reasons"], ["invalid_baseline_or_unconfirmed_followup"])
+        self.assertEqual(tracking, [])
+        self.assertNotIn("mtw_result", self.meta)
+
+    def test_followup_is_created_as_managed_mtw_todo_bug_once_and_reused(self):
+        self.assertTrue(self.checks()["ok"])
+        tracking, label_ops = self._wire_live_intake_cli()
+        with patch.object(baseline, "reserve_intake", return_value=nullcontext("a" * 32)) as reserve:
+            row = baseline.tracking_issue(
+                self.worker, self.worker._load_context(), fx.SHA_BASE, self.cases,
+                command="pytest tests/test_old.py", environment="sqlite",
+            )
+            self.assertEqual(row["id"], "track-1")
             result = self.worker.finalize(baseline_report=self.report)
             reserve.assert_called_once()
         self.assertEqual(result["outcome"], "tested")
         self.assertEqual(len(tracking), 1)
+        created = tracking[0]
+        self.assertEqual(created["status"], "todo")
+        self.assertTrue(created["title"].startswith("mtw:[bug] [基线回归] "))
+        self.assertEqual(created["metadata"].get("mtw_native_scope"), self.worker.scope)
+        self.assertEqual([name for _, name in label_ops], ["mtw:type:bug", "mtw:attempt:0", "mtw:source:verifybot"])
+        self.assertIn("- 复测命令：`pytest tests/test_old.py`", created["description"])
+        self.assertIn("- 复测环境：`sqlite`", created["description"])
+        self.assertIn(f"MTW_INTAKE {self.worker.scope} ", created["description"])
         self.assertEqual(json.loads(self.meta["mtw_baseline_regression"])["identifier"], "TRACK-1")
+
+    def test_cross_issue_dedup_reuses_open_managed_verifybot_followup(self):
+        self.assertTrue(self.checks()["ok"])
+        tracking, _ = self._wire_live_intake_cli()
+        existing = dict(
+            id="track-existing",
+            status="todo",
+            title="mtw:[bug] [基线回归] 修复 OTHER-1 验收发现的既有测试失败",
+            project_id=fx.PROJ,
+            workspace_id=fx.WS,
+            creator_type="agent",
+            creator_id=fx.VER_ID,
+            identifier="TRACK-99",
+            created_at="2026-12-22T04:00:00Z",
+            labels=[
+                dict(id="lbl-bug", name="mtw:type:bug"),
+                dict(id="lbl-att0", name="mtw:attempt:0"),
+                dict(id="lbl-ver", name="mtw:source:verifybot"),
+            ],
+            metadata={"mtw_native_scope": self.worker.scope},
+            description=(
+                "MTW_TEST tests/test_old.py::test_case[1]\n  AssertionError: 93 != 79\n\n"
+                f"MTW_BASELINE other-issue {fx.SHA_BASE}"
+            ),
+        )
+        tracking.append(existing)
+        self.io.issues[existing["id"]] = existing
+        result = self.worker.finalize(baseline_report=self.report)
+        self.assertEqual(result["outcome"], "tested")
+        self.assertEqual(len(tracking), 1)
+        self.assertEqual(json.loads(self.meta["mtw_baseline_regression"])["identifier"], "TRACK-99")
 
     def test_missing_tracking_is_not_silently_accepted(self):
         self.assertTrue(self.checks()["ok"])
@@ -89,9 +200,10 @@ class BaselineRegression(unittest.TestCase):
         self.assertEqual(result["outcome"], "human")
         self.assertNotIn("mtw_result", self.meta)
 
-    def test_live_followup_reservation_reconciles_with_dispatcher(self):
+    def test_live_followup_reservation_reconciles_legacy_and_managed_with_dispatcher(self):
         import test_native_dispatch as nd_fx
         import native_dispatch as nd
+        import queue_drain
 
         cfg = nd_fx.make_config()
         io = nd_fx.FakeIO(cfg)
@@ -109,7 +221,7 @@ class BaselineRegression(unittest.TestCase):
         alerts.notify.assert_not_called()
         self.assertEqual(ctrl_meta.get(key), "followup:agent-verify")
 
-        # Verifybot finishes creating the backlog tracking issue, then crashes before deleting mtw_intake.<nonce>.
+        # Legacy backlog follow-up without MTW_INTAKE reconciles reservation without modifying issue.
         io.agent_tasks["agent-verify"] = []
         track = io.add_issue(
             "track-base",
@@ -127,43 +239,109 @@ class BaselineRegression(unittest.TestCase):
         self.assertIsNone(track["assignee_id"])
         self.assertNotIn("mtw_native_scope", track["metadata"])
 
-    def _wire_live_intake_cli(self):
-        tracking = []
-        original = self.io.cli
+        # New-format todo follow-up interrupted before label writes is repaired and dispatched!
+        nonce2 = "d" * 32
+        key2 = "mtw_intake." + nonce2
+        ctrl_meta[key2] = "followup:agent-verify"
+        title2 = "mtw:[bug] [基线回归] 修复 BMTX-2 验收发现的既有测试失败"
+        body2 = queue_drain.marked_body(
+            f"MTW_TEST tests/test_old.py::test_case[2]\n  AssertionError\n\nMTW_BASELINE bug-2 {fx.SHA_BASE}",
+            f"MTW_FOLLOWUP {nonce2}",
+            cfg["native_scope"],
+            title2,
+        )
+        track2 = io.add_issue(
+            "track-managed",
+            status="todo",
+            creator_id="agent-verify",
+            creator_type="agent",
+            title=title2,
+            description=body2,
+        )
+        d3 = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=alerts)
+        report3 = d3.run()
+        self.assertEqual(report3["blocked"], [])
+        alerts.notify.assert_not_called()
+        self.assertNotIn(key2, ctrl_meta)
+        self.assertEqual(track2["metadata"].get("mtw_native_scope"), cfg["native_scope"])
+        labels2 = {lab["name"] for lab in track2["labels"]}
+        self.assertTrue({"mtw:type:bug", "mtw:attempt:0", "mtw:source:verifybot"} <= labels2)
+        d4 = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=alerts)
+        report4 = d4.run()
+        self.assertEqual(report4["blocked"], [])
+        self.assertEqual(track2["status"], "in_progress")
+        self.assertEqual(track2["assignee_id"], "agent-dev")
 
-        def cli(*args, **kw):
-            if args[:2] == ("issue", "list"):
-                items = [self.io.issues[fx.CTRL_ID], *tracking]
-                return dict(issues=items, has_more=False)
-            if args[:2] == ("issue", "create"):
-                self.assertIn("backlog", args)
-                item = dict(
-                    id=f"track-{len(tracking) + 1}",
-                    status="backlog",
-                    project_id=fx.PROJ,
-                    workspace_id=fx.WS,
-                    creator_type="agent",
-                    creator_id=fx.VER_ID,
-                    identifier=f"TRACK-{len(tracking) + 1}",
-                    description=kw["stdin"],
-                )
-                self.io.issues[item["id"]] = item
-                tracking.append(item)
-                return item
-            if args[:3] == ("issue", "metadata", "delete"):
-                iid = args[3]
-                key = args[args.index("--key") + 1]
-                self.io.issues[iid]["metadata"].pop(key, None)
-                return {}
-            return original(*args, **kw)
+    def test_verifybot_source_admission_in_dispatcher_and_verifier(self):
+        import test_native_dispatch as nd_fx
+        import native_dispatch as nd
+        import native_contract as contract
 
-        self.io.cli = cli
-        return tracking
+        self.assertIn(contract.VERIFY_BUG_SOURCE_LABEL, contract.WORKFLOW_LABELS)
+        self.assertIn(contract.VERIFY_BUG_SOURCE_LABEL, contract.SOURCE_LABELS)
+        self.assertEqual(contract.SOURCE_TYPES[contract.VERIFY_BUG_SOURCE_LABEL], frozenset({"mtw:type:bug"}))
 
-    def test_followup_is_created_for_issue_in_active_drain(self):
+        cfg = nd_fx.make_config()
+        io = nd_fx.FakeIO(cfg)
+        bug = io.add_issue(
+            "ver-bug",
+            status="todo",
+            creator_id="agent-verify",
+            creator_type="agent",
+            title="mtw:[bug] [基线回归] 修复 BMTX-116 验收发现的既有测试失败",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:verifybot"),
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        spoofed = io.add_issue(
+            "ver-spoofed",
+            status="todo",
+            creator_id="agent-qa",
+            creator_type="agent",
+            title="mtw:[bug] spoofed verify source",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:verifybot"),
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        self.assertTrue(d._is_dev_lane_issue(bug))
+        self.assertFalse(d._is_dev_lane_issue(spoofed))
+        report = d.run()
+        self.assertEqual(report["blocked"], [])
+        self.assertEqual(bug["status"], "in_progress")
+        self.assertEqual(bug["assignee_id"], "agent-dev")
+        self.assertEqual(spoofed["status"], "todo")
+        self.assertIsNone(spoofed["assignee_id"])
+
+        # Verifier _validate_source accepts verify-created mtw:source:verifybot bug and rejects non-bug/non-verify.
+        ver_bug = dict(
+            id="vb-1",
+            project_id=fx.PROJ,
+            creator_type="agent",
+            creator_id=fx.VER_ID,
+            labels=[{"name": "mtw:type:bug"}, {"name": "mtw:source:verifybot"}, {"name": "mtw:attempt:0"}],
+            metadata={"mtw_native_scope": self.worker.scope},
+        )
+        wtype, err = self.worker._validate_source(ver_bug, {"mtw:type:bug", "mtw:source:verifybot", "mtw:attempt:0"})
+        self.assertEqual((wtype, err), ("mtw:type:bug", None))
+
+        bad_feat = dict(ver_bug, labels=[{"name": "mtw:type:feature"}, {"name": "mtw:source:verifybot"}])
+        self.assertEqual(
+            self.worker._validate_source(bad_feat, {"mtw:type:feature", "mtw:source:verifybot"}),
+            (None, "verifybot_disallowed_type"),
+        )
+
+        bad_creator = dict(ver_bug, creator_id=fx.QA_ID)
+        self.assertEqual(
+            self.worker._validate_source(bad_creator, {"mtw:type:bug", "mtw:source:verifybot", "mtw:attempt:0"}),
+            (None, "verifybot_creator_scope_mismatch"),
+        )
+
+    def test_followup_is_created_for_issue_in_active_drain_and_excluded_from_drain_dispatch(self):
         import queue_drain
+        import test_native_dispatch as nd_fx
+        import native_dispatch as nd
+
         self.assertTrue(self.checks()["ok"])
-        tracking = self._wire_live_intake_cli()
+        tracking, _ = self._wire_live_intake_cli()
         ctrl_meta = self.io.issues[fx.CTRL_ID]["metadata"]
         ctrl_meta["mtw_native_work_window"] = json.dumps(dict(
             version=1,
@@ -178,13 +356,48 @@ class BaselineRegression(unittest.TestCase):
         result = self.worker.finalize(baseline_report=self.report)
         self.assertEqual(result["outcome"], "tested")
         self.assertEqual(len(tracking), 1)
+        self.assertEqual(tracking[0]["status"], "todo")
         self.assertEqual(json.loads(self.meta["mtw_baseline_regression"])["identifier"], "TRACK-1")
         self.assertFalse(any(k.startswith(queue_drain.RESERVATION_PREFIX) for k in ctrl_meta))
+
+        # Dispatcher in active drain does NOT pick up the newly created todo follow-up until next window.
+        cfg = nd_fx.make_config()
+        io = nd_fx.FakeIO(cfg)
+        io.issues["ctrl-1"]["metadata"]["mtw_native_work_window"] = json.dumps(dict(
+            version=1,
+            state="armed",
+            mode="drain",
+            timezone="Asia/Shanghai",
+            armed_at="2026-12-22T05:15:26Z",
+            issue_ids=["existing-issue"],
+        ))
+        io.add_issue(
+            "existing-issue",
+            status="in_progress",
+            assignee="agent-dev",
+            creator_id="agent-qa",
+            creator_type="agent",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot"),
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        followup_during_drain = io.add_issue(
+            "drain-followup",
+            status="todo",
+            creator_id="agent-verify",
+            creator_type="agent",
+            title="mtw:[bug] [基线回归] 修复 BMTX-116 验收发现的既有测试失败",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:verifybot"),
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        d.run()
+        self.assertEqual(followup_during_drain["status"], "todo")
+        self.assertIsNone(followup_during_drain["assignee_id"])
 
     def test_followup_is_blocked_outside_drain_batch_or_when_paused_or_closing(self):
         import queue_drain
         self.assertTrue(self.checks()["ok"])
-        tracking = self._wire_live_intake_cli()
+        tracking, _ = self._wire_live_intake_cli()
         ctrl_meta = self.io.issues[fx.CTRL_ID]["metadata"]
 
         for label, setup in [
@@ -226,7 +439,7 @@ class BaselineRegression(unittest.TestCase):
     def test_followup_allowed_when_schedule_closed_before_drain_arms(self):
         import queue_drain
         self.assertTrue(self.checks()["ok"])
-        tracking = self._wire_live_intake_cli()
+        tracking, _ = self._wire_live_intake_cli()
         ctrl_meta = self.io.issues[fx.CTRL_ID]["metadata"]
         ctrl_meta["mtw_native_work_schedule"] = json.dumps(dict(
             version=1, enabled=True, start="09:00", end="19:00",
@@ -272,15 +485,24 @@ class BaselineRegression(unittest.TestCase):
         # An open scoped follow-up for {A, B} must cause a superset {A, B, C} to also use a scoped marker,
         # so a later lookup for {A, B} never hits ambiguous follow-up.
         self.assertTrue(self.checks()["ok"])
-        tracking = self._wire_live_intake_cli()
+        tracking, _ = self._wire_live_intake_cli()
         base_marker = f"MTW_BASELINE {fx.ISSUE_ID} {fx.SHA_BASE}"
         scoped_ab = f"{base_marker} {br.digest(['test_a', 'test_b'])[:12]}"
         tracking.append(dict(
             id="track-ab",
-            status="backlog",
+            status="todo",
+            title="mtw:[bug] [基线回归] 修复 BMTX-1 验收发现的既有测试失败",
             project_id=fx.PROJ,
             workspace_id=fx.WS,
+            creator_type="agent",
+            creator_id=fx.VER_ID,
             identifier="TRACK-AB",
+            labels=[
+                dict(id="lbl-bug", name="mtw:type:bug"),
+                dict(id="lbl-att0", name="mtw:attempt:0"),
+                dict(id="lbl-ver", name="mtw:source:verifybot"),
+            ],
+            metadata={"mtw_native_scope": self.worker.scope},
             description=f"MTW_TEST test_a\n  errA\nMTW_TEST test_b\n  errB\n\n{scoped_ab}",
         ))
         self.io.issues["track-ab"] = tracking[-1]
