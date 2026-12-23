@@ -13,6 +13,7 @@ import queue_drain
 from native_contract import CONTROL_HOLDS, matches_control
 
 PREFIX = "mtw_finding."
+LIST_FIELDS = "id,project_id,identifier,status,status_category,title,creator_type,creator_id"
 FIELDS = "id,project_id,identifier,status,status_category,title,description,creator_type,creator_id"
 
 
@@ -53,7 +54,7 @@ def _scan_once(cli, project):
     paginated = False
     while True:
         page = cli("issue", "list", "--project", project, "--sort", "created_at", "--direction", "asc",
-                   "--limit", "100", "--offset", str(len(seen)), "--fields", FIELDS)
+                   "--limit", "100", "--offset", str(len(seen)), "--fields", LIST_FIELDS)
         if (not isinstance(page, dict) or type(page.get("has_more")) is not bool
                 or not isinstance(page.get("issues"), list) or (page["has_more"] and not page["issues"])):
             raise ValueError("Incomplete issue list")
@@ -80,7 +81,9 @@ def _scan_once(cli, project):
             raise SnapshotChanged("Incomplete issue inventory")
         if not page["has_more"]:
             break
-    return dict(issues=list(rows.values()), snapshot=_snapshot(project, rows.values())), paginated
+    values = list(rows.values())
+    multica_api.hydrate_descriptions(values, cli)
+    return dict(issues=values, snapshot=_snapshot(project, values)), paginated
 
 
 def scan(cli, project):

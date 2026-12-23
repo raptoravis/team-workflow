@@ -2130,6 +2130,105 @@ class NativeDispatchTests(unittest.TestCase):
         # A tag glued to a word is not an explicit priority marker.
         self.assertNotEqual(rank(dict(title="abc[P0] x", description="")), 0)
 
+    def test_issue_list_omits_description_and_hydrates_on_demand(self):
+        self.assertNotIn("description", nd.ISSUE_LIST_FIELDS.split(","))
+        self.assertEqual(
+            nd._failure_reason(RuntimeError('("issue", "list"): Invalid request: invalid fields parameter: field "description" is not returned by this endpoint')),
+            "invalid_fields_parameter",
+        )
+        cfg = make_config()
+        io = FakeIO(cfg)
+        base_cli = io.cli
+
+        def strict_cli(*args, stdin=None, json_output=True):
+            if args[:2] == ("issue", "list") and "--fields" in args:
+                fields = args[args.index("--fields") + 1].split(",")
+                if "description" in fields:
+                    raise RuntimeError('("issue", "list"): Invalid request: invalid fields parameter: field "description" is not returned by this endpoint')
+                res = base_cli(*args, stdin=stdin, json_output=json_output)
+                for row in res["issues"]:
+                    row.pop("description", None)
+                return res
+            return base_cli(*args, stdin=stdin, json_output=json_output)
+
+        io.cli = strict_cli
+        # 1) Normal Dev issue dispatches without hydrating description via extra issue get before claim.
+        dev_item = io.add_issue(
+            "dev-no-desc",
+            status="todo",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot"),
+            creator_type="agent",
+            creator_id="agent-qa",
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+            description="full bug body",
+        )
+        # 2) QA session hydrates description via issue get to respect P0 priority and path eligibility.
+        qa_p2 = io.add_issue(
+            "qa-no-desc-p2",
+            status="todo",
+            labels=("mtw:type:qa-session",),
+            title="mtw:[qa] misc-a",
+            description=f"MTW_QA_SESSION {cfg['native_scope']} n1\n- **模块优先级**：P2（次要边缘模块）",
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        qa_p2["created_at"] = "2026-12-20T09:00:00Z"
+        qa_p0 = io.add_issue(
+            "qa-no-desc-p0",
+            status="todo",
+            labels=("mtw:type:qa-session",),
+            title="mtw:[qa] misc-b",
+            description=f"MTW_QA_SESSION {cfg['native_scope']} n2\n- **模块优先级**：P0（核心重要模块）",
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        qa_p0["created_at"] = "2026-12-20T10:00:00Z"
+
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["exit_reason"], "completed")
+        self.assertEqual(dev_item["status"], "in_progress")
+
+        io.agent_tasks["agent-qa"] = [
+            {"id": "t-busy-1", "status": "running", "issue_id": "other-1"},
+            {"id": "t-busy-2", "status": "running", "issue_id": "other-2"},
+        ]
+        qa_report = nd.NativeDispatcher(cfg, mode="qa_handoff", io=io).run()
+        self.assertEqual(qa_report["dispatched"], 1)
+        self.assertEqual(qa_p0["status"], "in_progress")
+        self.assertEqual(qa_p2["status"], "todo")
+
+    def test_recover_unassigned_tolerates_list_rows_without_description(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        since = int(io.now().timestamp()) - nd.POLICY["claim_grace_seconds"] - 10
+        ticket = f"{since}.{'a' * 32}.dev.agent-dev"
+        item = io.add_issue(
+            "dev-recover",
+            status="in_progress",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot"),
+            creator_type="agent",
+            creator_id="agent-qa",
+            description="real body from issue get",
+            metadata={
+                "mtw_native_scope": cfg["native_scope"],
+                "mtw_ticket": ticket,
+                "mtw_native_claim": json.dumps({
+                    "ticket": ticket,
+                    "agent": "agent-dev",
+                    "role": "dev",
+                    "since": since,
+                    "prior_run_ids": [],
+                    "original_status": "todo",
+                    "previous_ticket": None,
+                    "run_id": None,
+                    "state": "prepared",
+                    "misses": nd.POLICY["claim_absence_reads"] - 1,
+                }),
+            },
+        )
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["exit_reason"], "completed")
+        self.assertEqual(item["status"], "todo")
+        self.assertNotIn("mtw_native_claim", item["metadata"])
+
 
 if __name__ == "__main__":
     unittest.main()

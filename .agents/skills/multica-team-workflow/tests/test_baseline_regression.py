@@ -589,3 +589,25 @@ class BaselineRegression(unittest.TestCase):
         self.assertTrue(fres["comment_posted"])
         self.assertEqual([e[0] for e in events], ["comment", "mtw_result"])
         self.assertEqual(events[0][1], "新增失败，退回修复")
+
+    def test_tracking_issue_hydrates_description_when_issue_list_omits_it(self):
+        self.assertTrue(self.checks()["ok"])
+        tracking, _ = self._wire_live_intake_cli()
+        base_cli = self.io.cli
+
+        def strict_cli(*args, **kw):
+            if args[:2] == ("issue", "list"):
+                if "--fields" in args and "description" in args[args.index("--fields") + 1].split(","):
+                    raise RuntimeError('invalid fields parameter: field "description" is not returned by this endpoint')
+                res = base_cli(*args, **kw)
+                return dict(
+                    res,
+                    issues=[{k: v for k, v in row.items() if k != "description"} for row in res["issues"]],
+                )
+            return base_cli(*args, **kw)
+
+        self.io.cli = strict_cli
+        res = self.worker.finalize(baseline_report=self.report)
+        self.assertEqual(res["outcome"], "tested")
+        self.assertEqual(res["baseline_issue"], "TRACK-1")
+        self.assertEqual(len(tracking), 1)

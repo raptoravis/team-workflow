@@ -43,12 +43,20 @@ def template(name: str) -> str:
     if name == "multica-devbot-fixer":
         content += (
             "\n自测优先定向运行本次修改及直接受影响用例（多文件 pytest 可用 -n auto 加速），"
-            "避免单次命令串行堆砌十几分钟无关扩展大套件；标准门禁统一由 dev_checks.py 执行。\n"
+            "避免单次命令串行堆砌十几分钟无关扩展大套件；标准门禁统一由 dev_checks.py 执行。"
+            "修改共享工具函数或处理 [基线回归] 单时，提审前先 git grep 同仓调用方并定向复测关联用例，减少返工轮次。"
+            "前端若由 npm ci / package-lock.json 托管，跑 vitest 用 npm --prefix frontend exec -- vitest 或 ./node_modules/.bin/vitest，"
+            "禁止混跑 pnpm 覆盖 node_modules 导致 CheckCache 失效。"
+            "Windows 工作树的 git 命令在 Windows 侧执行（勿在 WSL 内对 Windows 路径 worktree 调 git）。"
+            "性能优化单可将可复现 A/B 基准脚本留在树外或评论给出最小复现命令，便于 Verify 审计后直接复跑。"
+            "合并只读命令，等待后台命令时禁止输出多余“正在等待”中间回合以节省上下文 Token。\n"
         )
     if name == "multica-reviewbot-reviewer":
         content += (
             "\n审查以静态读 diff 为主；如确需复现疑点，仅跑极小定向单测（单次不超 60 秒、"
-            "不串行堆砌整套扩展回归或重型集成文件），扩展回归与性能对照统一留给 Verify，禁止与 Dev/Verify 重复跑慢速大套件。\n"
+            "不串行堆砌整套扩展回归或重型集成文件），扩展回归与性能对照统一留给 Verify，禁止与 Dev/Verify 重复跑慢速大套件。"
+            "Windows 工作树的 git 命令在 Windows 侧执行（勿在 WSL 内对 Windows 路径 worktree 调 git）。"
+            "合并只读命令，等待后台命令时禁止输出多余“正在等待”中间回合。\n"
         )
     if name == "multica-verifybot-gatekeeper":
         content = content.replace(
@@ -56,16 +64,23 @@ def template(name: str) -> str:
             "网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯命令行/单测/确定性阶段禁止调用）。",
         )
         content += ("\n每个目标单独保留日志。finalize 缺少有效回执须停止，核实原票据后按 report-failure 报 human。"
-                    "mtw:verify:stage-1 与 mtw:verify:stage-2 首步直接运行 preflight --auto-report / stage2-plan，非 ready 立即结束。"
-                    "mtw:verify:deliver、mtw:verify:ci 与 mtw:merge:pending 为纯确定性阶段，直接首步调用 native_verify.py 对应 action，"
-                    "不先读 AGENTS.md、checks.json、评论列表、脚本源码或 --help，成功后发一条简短结果评论即结束。"
+                    "mtw:verify:stage-1 与 mtw:verify:stage-2 首步直接运行 preflight --auto-report / stage2-plan，非 ready 立即结束；"
+                    "stage-1 preflight 已附带最近评论摘要 threads，非截断或缺失勿重复串行拉取 comment list。"
+                    "mtw:verify:deliver、mtw:verify:ci 与 mtw:merge:pending 为纯确定性阶段，直接首步单次调用 "
+                    "native_verify.py --action deliver --auto-comment 或 --action ci --auto-comment 并立即结束，"
+                    "不先读 AGENTS.md、checks.json、issue get、评论列表、脚本源码或 --help，也不另写评论文件或重复唤醒。"
+                    "mtw:verify:stage-2 如遇 run-checks 失败且疑似上游合入（非本 PR）引入，对 run-checks 加 --allow-upstream-baseline "
+                    "自动在隔离 merged^1 核对；若确认上游已有同特征失败，用 --action finalize --baseline-report（base 填 stage2-plan 返回的 parent）自动建跟踪单并通过，勿误报 human。"
                     "调用 native_verify.py 严禁丢弃 stderr（禁止 2>$null），确保失败时可见脱敏错误。"
                     "阶段验收报告先写入树外 Markdown 文件，随 --action finalize --comment-file 文件路径（或 --action report-failure --comment-file）"
                     "一并在唤醒 Dispatch 前发布（配合 --baseline-report 时可用 {{MTW_BASELINE_ISSUE}} 占位符由脚本自动填入跟踪单链接），"
                     "避免写完结果后才写评论导致 Dispatch 错过唤醒；若在 finalize/deliver/ci 之后才补发评论，发完后可调用一次 dispatch_runtime.py 补唤醒再退出。"
+                    "前端若由 npm ci 托管，单测用 npm --prefix frontend exec -- vitest 或 ./node_modules/.bin/vitest，勿混跑 pnpm；"
+                    "Windows 下 run-checks 若生成 frontend/.next/BUILD_ID，在 WSL 跑跨 OS 测试前留意仅由 Windows 构建产物触发的 Linux 依赖差异。"
+                    "性能优化单如 Dev 已给出只读可审计基准脚本或复现命令，优先核验逻辑后独立复跑，避免从零重复写大型基准脚本。"
                     "遇扩展测试失败先单次复跑并在树外用 git archive 导出完整 BASE 仓库树（含前后端与配置目录）对照，避免缺目录导致跨目录校验误报并重复复跑："
                     "BASE 通过而候选失败报 reject/regression，BASE 同特征失败走 --baseline-report 自动建跟踪单，勿未经对照直接报 human；"
-                    "多文件独立 pytest 扩展回归可按文件并行（如 -n auto）缩短耗时。"
+                    "多文件独立 pytest 扩展回归可按文件并行（如 -n auto）缩短耗时，等待后台命令时禁止输出多余中间回合。"
                     "遇到异常先自行排查日志、只读状态与可安全复试项；仅临时网络或服务故障未恢复时报 retry，"
                     "权限、身份异常、写入结果不明或重试耗尽确需人工介入时才报 human，并在原单评论原因、已尝试步骤、处理人和恢复条件。\n")
     if "__FINDING_INTAKE__" in content:
@@ -77,7 +92,8 @@ def template(name: str) -> str:
                 "已到期、无临时覆盖且不在排班时段内、mode=drain、mtw_native_claim.drain 为 true 或存在 mtw_native_drain_closing 时只完成原单指定的路径或审计范围，"
                 "禁止探索新问题、另选路径或新建工单。跳过下文查重、提单和贴标签步骤，"
                 "偶遇问题和证据记在原单，按实际结果正常报告和交接。\n"
-                "refactor 审计发现多类互不依赖的优化项时，须按独立主题拆单（每单聚焦 1 类问题、控制改动规模），禁止将多类无关优化打包进同一张超大工单。\n"
+                "refactor 审计发现多类互不依赖的优化项时，须按独立主题拆单（每单严格聚焦 1 个优化主题且目标文件不超过 8 个），禁止将多类无关优化或 20+ 文件打包进同一张超大工单；"
+                "若前端由 package-lock.json 托管，工单验证命令建议写 npm --prefix frontend exec -- vitest（勿写 pnpm）。\n"
             ) + content
             intake = intake.replace("__SCOPE__", "__NATIVE_SCOPE__").replace("__CONTROL__", "CLAIM_CONTROL")
         elif name == "multica-testbot-suite":
@@ -255,7 +271,9 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "仅脚本通过时允许部署与远端仅差 .mtw/features/。清单用 catalog_sha（远端），"
         "复测、代码和下列脚本的 sha 用 deployed_sha（实际部署）。记录两者。仅清单变化时复核当前用例，"
-        "用例及部署未变可继续。脚本失败按 awaiting_deploy 处理，部署变化重新复现和取证。\n"
+        "用例及部署未变可继续。开始前脚本失败按 awaiting_deploy 处理；若开始时已核实 deployed_sha 并完成全部无缺陷验收，"
+        "仅在结束收尾时遇到 dev 滚动发布或仅合入与本功能无关文件的新提交，保留已完成实测版本并按 done 结单，勿为此丢弃已测证据反复重跑。"
+        "仅发现缺陷或新提交改动本功能相关代码时才按 awaiting_deploy 在新版本复测。\n"
         "dev 登录用 Playwright 自动邮箱验证，复用本机 3 个固定 QA 专用账号，自动锁定空闲位。"
         "不借个人登录态，不输出凭据，不换号领取权益。核实派单后用当前 Run UUID 和完整部署 SHA 执行 Node ESM。"
         f"\nconst {{openGuestQA, verifyHeaderCreateLogin, openQA}} = await import({json.dumps(helper)})\n"
@@ -373,11 +391,28 @@ def worker_template(skill: str, role: str) -> str:
                 "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )
         condition = "非 done 结果" if role == "qa" else "结果"
-        parts.append(
-            f"{condition}回读成功且 claim.dispatch_wake 存在时，最后执行一次以下命令后立即结束 Run。"
-            "Dev 在本单工作树执行。非默认配置加 --profile PROFILE。唤醒失败由定时巡检接手，禁止重报或自行派单。\n"
-            'python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET'
-        )
+        if role in ("dev", "review"):
+            submit_hint = (
+                "（Dev 交接附 --base BASE [--expected-tree TREE]，报 human 可附 --human-action CODE）"
+                if role == "dev" else
+                "（Review preflight 自动写 mtw_review_input；approved 自动复核并写 mtw_reviewed）"
+            )
+            parts.append(
+                "预检与交接优先直接用下列统一入口（勿手拼多段 metadata set 脚本、查 --help 或读 native_verify.py 源码）："
+                f"加 --action preflight --role {role} --agent 本人UUID 一次写回读 preflight；"
+                f"加 --action submit --role {role} --agent 本人UUID --outcome RESULT --comment-file 树外评论文件{submit_hint}一次完成登记、评论、写回读 {condition}与唤醒 Dispatch 后立即结束 Run。"
+                "Dev 在本单工作树执行。非默认配置加 --profile PROFILE。若已手动写完结果，省略 --action 仅唤醒一次。唤醒失败由定时巡检接手，禁止重报或自行派单。\n"
+                'python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET'
+            )
+        else:
+            parts.append(
+                "预检与收尾优先用下列统一入口（勿手查 metadata --help 或重复发评）："
+                "加 --action preflight --role qa --agent 本人UUID 写回读 preflight；"
+                "加 --action submit --role qa --agent 本人UUID --outcome RESULT --comment-file 树外评论文件"
+                "（done 自动消费票据并关单；awaiting_deploy 自动写 mtw_native_wait=deploy；报 human 可附 --qa-action CODE）"
+                "一次完成评论、写回读结果与唤醒 Dispatch 后立即结束 Run。若已手动写完结果，省略 --action 仅唤醒一次。非默认配置加 --profile PROFILE。\n"
+                'python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET'
+            )
     if role in ("dev", "review", "verify"):
         parts.extend([
             WORKTREE_MARKER, contract.DELIVERY_MARKER, contract.BRANCH_CI_MARKER,

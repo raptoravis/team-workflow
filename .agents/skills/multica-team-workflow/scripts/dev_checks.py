@@ -315,51 +315,62 @@ def main():
     home = installed_home(__file__)
     if not home:
         parser.error("Run from the installed runtime")
-    multica_api.workspace_id.set(args.workspace)
-    multica_api.profile.set(args.profile)
-    args.scope = scope_digest(dict(workspace=args.workspace, project=args.project,
-                                   repository=args.repository, branch=args.branch,
-                                   workflow_version=WORKFLOW_VERSION))
-    ordinary, previous = authorize(multica_api.cli, args)
-    before = snapshot(args.base)
-    if not before["paths"]:
-        raise ValueError("Empty candidate")
-    cwd_resolved = Path.cwd().resolve()
-    existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
-    spec = load_checks_spec(home / "checks.json")
-    spec_digest = digest(spec)
-    if previous and valid_sha(previous["tree"]):
-        try:
-            delta = git("diff", "--name-only", "--no-renames", "-z", previous["tree"], before["tree"], "--")
-            before["rework_paths"] = delta.rstrip("\0").split("\0") if delta else []
-        except subprocess.CalledProcessError:
-            before["rework_paths"] = None
-    selected = plan(spec, args.repository, before["paths"], ordinary=ordinary, existing=existing)
-    # Separate checks.json namespace: Dev can never produce a Verify acceptance receipt,
-    # while npm.json is shared by worktree path after cryptographic dependency verification.
-    identity = ["dev-" + args.scope, args.issue, Path(__file__).resolve().parents[1].name]
-    all_cmds = select_commands_for_paths(spec, None)
-    cache = CheckCache(home, cwd_resolved, identity, all_cmds, args.ticket, None, mode="dev")
-    rework_scoped = False
-    if (selected["mode"] == "full" and ordinary and previous and valid_sha(previous["tree"])
-            and before.get("rework_paths") and cache.has_dev_full(previous["tree"], spec_digest)):
-        rework_candidate = plan(spec, args.repository, before["rework_paths"], ordinary=True, existing=existing)
-        if rework_candidate["mode"] == "focused":
-            selected = rework_candidate
-            rework_scoped = True
-    npm_cache = cache if (".", [*FRONTEND, "ci"]) in selected["steps"] else None
-    def valid():
-        return (authorize(multica_api.cli, args) == (ordinary, previous)
-                and all(before[key] == value for key, value in snapshot(args.base).items()))
-    summary = execute(selected, before, args.evidence_dir, valid, cache=npm_cache)
-    if summary["ok"] and selected["mode"] == "full":
-        cache.record_dev_full(before["tree"], spec_digest)
-    if rework_scoped:
-        summary["rework_scoped"] = True
-    if "rework_paths" in before:
-        summary["rework_paths"] = (before["rework_paths"] or [])[:12] if before["rework_paths"] is not None else None
-    print(json.dumps(summary, ensure_ascii=False))
-    return 0 if summary["ok"] else 1
+    ws_tok = multica_api.workspace_id.set(args.workspace)
+    prof_tok = multica_api.profile.set(args.profile)
+    try:
+        args.scope = scope_digest(dict(workspace=args.workspace, project=args.project,
+                                       repository=args.repository, branch=args.branch,
+                                       workflow_version=WORKFLOW_VERSION))
+        ordinary, previous = authorize(multica_api.cli, args)
+        before = snapshot(args.base)
+        if not before["paths"]:
+            raise ValueError("Empty candidate")
+        cwd_resolved = Path.cwd().resolve()
+        existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
+        spec = load_checks_spec(home / "checks.json")
+        spec_digest = digest(spec)
+        if previous and valid_sha(previous["tree"]):
+            try:
+                delta = git("diff", "--name-only", "--no-renames", "-z", previous["tree"], before["tree"], "--")
+                before["rework_paths"] = delta.rstrip("\0").split("\0") if delta else []
+            except subprocess.CalledProcessError:
+                before["rework_paths"] = None
+        selected = plan(spec, args.repository, before["paths"], ordinary=ordinary, existing=existing)
+        # Separate checks.json namespace: Dev can never produce a Verify acceptance receipt,
+        # while npm.json is shared by worktree path after cryptographic dependency verification.
+        identity = ["dev-" + args.scope, args.issue, Path(__file__).resolve().parents[1].name]
+        all_cmds = select_commands_for_paths(spec, None)
+        cache = CheckCache(home, cwd_resolved, identity, all_cmds, args.ticket, None, mode="dev")
+        rework_scoped = False
+        if (selected["mode"] == "full" and ordinary and previous and valid_sha(previous["tree"])
+                and before.get("rework_paths") and cache.has_dev_full(previous["tree"], spec_digest)):
+            rework_paths = before["rework_paths"]
+            rework_candidate = plan(spec, args.repository, rework_paths, ordinary=True, existing=existing)
+            safe_rework_delta = all(
+                SAFE_PATH.fullmatch(p) and ".." not in p.split("/") and p in existing and not SENSITIVE.search(p)
+                for p in rework_paths
+            )
+            if rework_candidate["mode"] == "focused" or (
+                safe_rework_delta and len(rework_candidate["steps"]) < len(selected["steps"])
+            ):
+                selected = rework_candidate
+                rework_scoped = True
+        npm_cache = cache if (".", [*FRONTEND, "ci"]) in selected["steps"] else None
+        def valid():
+            return (authorize(multica_api.cli, args) == (ordinary, previous)
+                    and all(before[key] == value for key, value in snapshot(args.base).items()))
+        summary = execute(selected, before, args.evidence_dir, valid, cache=npm_cache)
+        if summary["ok"] and selected["mode"] == "full" and not rework_scoped:
+            cache.record_dev_full(before["tree"], spec_digest)
+        if rework_scoped:
+            summary["rework_scoped"] = True
+        if "rework_paths" in before:
+            summary["rework_paths"] = (before["rework_paths"] or [])[:12] if before["rework_paths"] is not None else None
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0 if summary["ok"] else 1
+    finally:
+        multica_api.profile.reset(prof_tok)
+        multica_api.workspace_id.reset(ws_tok)
 
 
 if __name__ == "__main__":

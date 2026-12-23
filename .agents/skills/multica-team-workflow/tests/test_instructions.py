@@ -260,7 +260,17 @@ class InstructionContracts(unittest.TestCase):
             self.assertIn(text, role)
         self.assertIn("单次不超 60 秒", instructions.template("multica-reviewbot-reviewer"))
         self.assertIn("dev_checks.py", instructions.template("multica-devbot-fixer"))
+        self.assertIn("npm --prefix frontend exec -- vitest", instructions.template("multica-devbot-fixer"))
         self.assertIn("独立主题拆单", instructions.template("multica-qabot-runner"))
+        self.assertIn("stage-1 preflight 已附带最近评论摘要 threads", role)
+        self.assertIn("--action deliver --auto-comment", role)
+        self.assertIn("--allow-upstream-baseline", role)
+        self.assertIn("目标文件不超过 8 个", instructions.template("multica-qabot-runner"))
+        for role_name in ("dev", "review", "qa"):
+            wt = instructions.worker_template("multica-" + ROLES[role_name], role_name)
+            self.assertEqual(wt.count("dispatch_runtime.py"), 1)
+            self.assertIn("--action preflight", wt)
+            self.assertIn("--action submit", wt)
         for marker in ("MTW_NATIVE_WORKER 1", "MTW_NATIVE_LABEL_PREFIX mtw:",
                        "MTW_NATIVE_QA_FINDINGS 1", contract.DELIVERY_MARKER,
                        contract.BRANCH_CI_MARKER, contract.VERIFY_PY_MARKER,

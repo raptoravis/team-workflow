@@ -668,32 +668,85 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     from model_settings import assignments
     raw_models = assignments(getattr(args, "models", None))
     raw_efforts = assignments(getattr(args, "efforts", None))
-    model = getattr(args, "dispatch_model", None) or raw_models.get(f"dispatch.{node['engine']}") or raw_models.get("dispatch")
-    effort = getattr(args, "dispatch_effort", None) or raw_efforts.get(f"dispatch.{node['engine']}") or raw_efforts.get("dispatch")
+    model_tier = getattr(args, "model_tier", None)
+
+    def _role_override(table, role_key, eng_name):
+        return table.get(f"{role_key}.{eng_name}") or table.get(role_key)
+
+    model = getattr(args, "dispatch_model", None) or _role_override(raw_models, "dispatch", node["engine"])
+    effort = getattr(args, "dispatch_effort", None) or _role_override(raw_efforts, "dispatch", node["engine"])
     select_settings([node], old, f"dispatch={model}" if model else None,
                     f"dispatch={effort}" if effort else None,
-                    codex_home=pinned["codex_home"] if pinned else None)
+                    codex_home=pinned["codex_home"] if pinned else None,
+                    model_tier=model_tier)
+    dispatch_explicit_only = bool(model or effort) and model_tier is None
     for entry in (intake, scanner, general):
         if entry is None:
             continue
-        entry.update({k: node[k] for k in ("model", "thinking_level") if k in node})
+        erole = entry["role"][:-3].lower()
+        emodel = _role_override(raw_models, erole, entry["engine"])
+        eeffort = _role_override(raw_efforts, erole, entry["engine"])
+        prior_entry = next(
+            (n for n in old.get("agents", []) if n.get("role") == entry["role"] and (n.get("engine") or "").lower() == entry["engine"]),
+            {},
+        )
+        # Tier this entry independently of Dispatch only when the operator asked for it
+        # (explicit override or --model-tier), when Generalbot has no saved model on a
+        # catalog engine, or when its saved model already diverged from Dispatch.
+        explicit_request = bool(emodel or eeffort or model_tier is not None)
+        first_general_on_catalog = (
+            erole == "general"
+            and entry["engine"] in ("codex", "antigravity")
+            and not dispatch_explicit_only
+            and not prior_entry.get("model")
+        )
+        diverged_from_dispatch = bool(prior_entry.get("model") and prior_entry.get("model") != node.get("model"))
+        if explicit_request or first_general_on_catalog or diverged_from_dispatch:
+            try:
+                select_settings(
+                    [entry],
+                    old,
+                    f"{erole}={emodel}" if emodel else None,
+                    f"{erole}={eeffort}" if eeffort else None,
+                    codex_home=pinned["codex_home"] if pinned else None,
+                    model_tier=model_tier,
+                )
+            except ValueError:
+                if emodel or eeffort or model_tier is not None:
+                    raise
+                entry.update({k: node[k] for k in ("model", "thinking_level") if k in node})
+        else:
+            entry.update({k: node[k] for k in ("model", "thinking_level") if k in node})
     test_grant = None
     if test_node:
-        test_model = getattr(args, "test_model", None) or raw_models.get(f"test.{test_node['engine']}") or raw_models.get("test")
-        test_effort = getattr(args, "test_effort", None) or raw_efforts.get(f"test.{test_node['engine']}") or raw_efforts.get("test")
+        test_model = getattr(args, "test_model", None) or _role_override(raw_models, "test", test_node["engine"])
+        test_effort = getattr(args, "test_effort", None) or _role_override(raw_efforts, "test", test_node["engine"])
         has_saved_test_model = (
             bool(test_prior.get("model"))
             and test_node["engine"] == (test_prior.get("engine") or "").lower()
         )
-        if test_model or test_effort or test_node["engine"] != node["engine"] or has_saved_test_model:
+        if (
+            test_model
+            or test_effort
+            or model_tier is not None
+            or test_node["engine"] != node["engine"]
+            or has_saved_test_model
+            or (test_node["engine"] in ("codex", "antigravity") and not dispatch_explicit_only)
+        ):
             test_pinned = device_binding(test_runtime) if test_node["engine"] == "codex" else None
-            select_settings(
-                [test_node],
-                old,
-                f"test={test_model}" if test_model else None,
-                f"test={test_effort}" if test_effort else None,
-                codex_home=test_pinned["codex_home"] if test_pinned else None,
-            )
+            try:
+                select_settings(
+                    [test_node],
+                    old,
+                    f"test={test_model}" if test_model else None,
+                    f"test={test_effort}" if test_effort else None,
+                    codex_home=test_pinned["codex_home"] if test_pinned else None,
+                    model_tier=model_tier,
+                )
+            except ValueError:
+                if test_model or test_effort or model_tier is not None or test_node["engine"] != node["engine"]:
+                    raise
+                test_node.update({k: node[k] for k in ("model", "thinking_level") if k in node})
         else:
             test_node.update({k: node[k] for k in ("model", "thinking_level") if k in node})
         test_grant = test_authorization(

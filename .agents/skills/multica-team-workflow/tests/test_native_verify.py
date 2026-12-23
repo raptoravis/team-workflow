@@ -197,6 +197,10 @@ class FakeVerifyIO:
         if len(args) == 2 and args[0] == "rev-parse" and args[1].endswith("^{tree}"):
             sha = args[1].removesuffix("^{tree}")
             return 0, st["commits"][sha]["tree"], ""
+        if len(args) == 2 and args[0] == "rev-parse" and args[1].endswith("^1"):
+            sha = args[1].removesuffix("^1")
+            parents = st["commits"].get(sha, {}).get("parents") or []
+            return (0, parents[0], "") if parents else (1, "", "")
         if args == ("write-tree",):
             return 0, st["tree"], ""
         if args == ("branch", "--show-current"):

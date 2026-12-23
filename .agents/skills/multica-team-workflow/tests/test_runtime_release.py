@@ -243,7 +243,7 @@ class RuntimeTests(unittest.TestCase):
         row["triggered_at"] = row["created_at"]
         def wake(instant):
             return dispatch.wake_dispatch(cli, item, claim, instant)
-        self.assertEqual(wake(io.now() + timedelta(minutes=4)), "schedule_due")
+        self.assertEqual(wake(io.now() + timedelta(minutes=4, seconds=40)), "schedule_due")
         row["status"] = "running"
         self.assertEqual(wake(io.now()), "coalesced")
         row["status"] = "completed"
@@ -547,8 +547,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(dispatch.wake_dispatch(cli, item, claim, base_now), "requested")
         self.assertEqual(calls, ["ap-dev"])
 
-        # At 06:17:45 real next fire (06:18:33) is 48s away (<= 75s) -> genuinely schedule_due.
-        near_real = base_now.replace(minute=17, second=45)
+        # At 06:18:15 real next fire (06:18:33) is 18s away (<= SCHEDULE_DUE_SECONDS=25s) -> genuinely schedule_due.
+        near_real = base_now.replace(minute=18, second=15)
         self.assertEqual(dispatch.wake_dispatch(cli, item, claim, near_real), "schedule_due")
         self.assertEqual(calls, ["ap-dev"])
 

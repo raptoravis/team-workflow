@@ -353,3 +353,42 @@ class GeneralbotTests(unittest.TestCase):
                 send.assert_called_once()
                 self.assertNotIn("<at ", str(send.call_args))
                 self.assertFalse((home / feishu_notify.FEISHU_STATE_FILENAME).exists())
+
+    def test_project_issues_omits_description_and_quality_hydrates_done_qa_sessions_only(self):
+        self.assertNotIn("description", gb.FIELDS.split(","))
+        scope = gb.scope_digest(self.state)
+        qa_done = issue(
+            10,
+            "mtw:type:qa-session",
+            status="done",
+            metadata={"mtw_native_scope": scope, "mtw_ticket": "t1", "mtw_result": "t1:done"},
+        )
+        qa_done.pop("description", None)
+        bug = issue(11, "mtw:type:bug", status="in_progress")
+        bug.pop("description", None)
+        get_calls = []
+
+        def api(*args):
+            if args[:2] == ("issue", "get"):
+                get_calls.append(args[2])
+                return dict(
+                    id=args[2],
+                    description=f"MTW_QA_SESSION {scope} nonce\n- 功能 ID：`feat-a`\n- 派单时 HEAD：`{'a' * 40}`\n",
+                )
+            raise AssertionError(args)
+
+        data = dict(issues=[qa_done, bug])
+        result = dict(summary=[])
+        source = dict(
+            tip="a" * 40,
+            baseline="a" * 40,
+            groups={"core": [{"id": "feat-a", "name": "Feat A", "commit": "a" * 40}]},
+            manifest=None,
+            includes=lambda a, b: True,
+            catalog_behind=False,
+            catalog_delta="current",
+        )
+        with patch.object(gb.quality, "read_quality", return_value=source):
+            gb.quality_section(self.state, data, result, NOW, 0, api=api)
+        self.assertEqual(get_calls, ["10"])
+        self.assertEqual(result["quality"]["totals"]["covered_paths"], 1)

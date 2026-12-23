@@ -121,7 +121,10 @@ def reconcile_merge(d, items):
     if (not d._is_dev_lane_issue(item) or item.get("assignee_id") or meta.get("mtw_native_handoff")
             or meta.get("mtw_native_scope") != d.scope):
         return alert()
-    req = parse_pr_request(item.get("description") or "") if "mtw:type:pr" in issue_labels(item) else None
+    req = None
+    if "mtw:type:pr" in issue_labels(item):
+        desc = d._ensure_description(item) if hasattr(d, "_ensure_description") else (item.get("description") or "")
+        req = parse_pr_request(desc)
     if req:
         evidence = (int(req["number"]), req["head"], req["base"])
     else:
@@ -200,6 +203,11 @@ def unfinished_intake(d, row):
     """Catch the gap between a confirmed create and its separate label writes."""
     if issue_labels(row) & SOURCE_LABELS:
         return False
+    all_allowed = _verify_origin_ids(d) | d.issue_origin_ids | d.qa_origin_ids | d.test_origin_ids
+    if row.get("creator_type") != "agent" or row.get("creator_id") not in all_allowed:
+        return False
+    if hasattr(d, "_ensure_description"):
+        d._ensure_description(row)
     marker = intake_marker(d, row)
     if not marker:
         return False
@@ -219,6 +227,25 @@ def reconcile_intake(d, items, *, draining=False):
         return
     reservations = {k: v for k, v in d._control_meta.items()
                     if k.startswith(("mtw_finding.", RESERVATION_PREFIX))}
+    verify_ids = _verify_origin_ids(d)
+    all_allowed = verify_ids | d.issue_origin_ids | d.qa_origin_ids | d.test_origin_ids
+    if hasattr(d, "_ensure_descriptions"):
+        d._ensure_descriptions(
+            items,
+            predicate=lambda row: (
+                row.get("creator_type") == "agent"
+                and row.get("creator_id") in all_allowed
+                and (
+                    bool(reservations)
+                    or (
+                        not draining
+                        and not (issue_labels(row) & SOURCE_LABELS)
+                        and not issue_meta(row).get("mtw_ticket")
+                        and not row.get("assignee_id")
+                    )
+                )
+            ),
+        )
     candidates = {}
     for row in items:
         marker = intake_marker(d, row)
@@ -234,7 +261,11 @@ def reconcile_intake(d, items, *, draining=False):
             continue
         candidates.setdefault(key, []).append((row, body, match))
     all_rows = d._list_issues(include_closed=True) if reservations else []
-    verify_ids = _verify_origin_ids(d)
+    if reservations and hasattr(d, "_ensure_descriptions"):
+        d._ensure_descriptions(
+            all_rows,
+            predicate=lambda r: "mtw:type:dispatch-control" not in issue_labels(r),
+        )
     for key in sorted(set(reservations) | set(candidates)):
         issuer = key.startswith(RESERVATION_PREFIX)
         raw_owner = reservations.get(key)

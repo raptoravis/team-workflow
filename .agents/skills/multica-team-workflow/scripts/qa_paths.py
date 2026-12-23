@@ -295,12 +295,16 @@ def valid_retry(record):
             and type(record.get("count")) is int and record["count"] > 0 and type(record.get("retry_at")) is int)
 
 
-def retry_record(previous, result, ticket, now):
+def retry_record(previous, result, ticket, now, *, release=None):
     if valid_retry(previous) and previous["ticket"] == ticket:
         return previous  # interrupted before consumption
     same_reason = valid_retry(previous) and previous["reason"] == result
     count = previous["count"] + 1 if same_reason else 1
-    delay = min(86400, WAIT_SECONDS[result] * 2 ** min(count - 1, 9))
+    if result == "wait_guard" and count >= 2 and release and previous.get("release") == release:
+        # Unchanged static runtime guard: back off one extra step to avoid burning tokens.
+        delay = min(86400, WAIT_SECONDS[result] * 2 ** min(count, 9))
+    else:
+        delay = min(86400, WAIT_SECONDS[result] * 2 ** min(count - 1, 9))
     since = previous.get("since", now) if valid_retry(previous) else now
     if type(since) is not int or not 0 < since <= now:
         since = now
@@ -315,7 +319,7 @@ def retry_record(previous, result, ticket, now):
     if type(prior_fixtures) is not int or prior_fixtures < 0:
         prior_fixtures = 0
     fixture_count = prior_fixtures + (1 if result == "wait_fixture" else 0)
-    return dict(
+    rec = dict(
         reason=result,
         ticket=ticket,
         count=count,
@@ -324,6 +328,9 @@ def retry_record(previous, result, ticket, now):
         fixture_count=fixture_count,
         retry_at=now + delay,
     )
+    if isinstance(release, str) and release:
+        rec["release"] = release
+    return rec
 
 
 def retry_exhausted(record, now):

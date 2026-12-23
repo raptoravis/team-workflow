@@ -59,12 +59,20 @@ class Receipt:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _atomic(self.path, dict(identity=self.identity, spec=str(path), hash=fingerprint, rows=list(rows)))
 
-    def record(self, path, fingerprint, previous, snapshot, results):
-        if _file_hash(path) != fingerprint or not results or not all(
-                r["passed"] and r["exit_code"] == 0 for r in results):
+    def record(self, path, fingerprint, previous, snapshot, results, *, upstream_failed=None):
+        if _file_hash(path) != fingerprint or not results:
+            raise ValueError("Checks changed before receipt")
+        if upstream_failed:
+            allowed = {tuple(cmd) for cmd in upstream_failed}
+            bad = [r for r in results if not (r["passed"] and r["exit_code"] == 0)]
+            if not bad or any(tuple(r["command"]) not in allowed for r in bad):
+                raise ValueError("Checks changed before receipt")
+        elif not all(r["passed"] and r["exit_code"] == 0 for r in results):
             raise ValueError("Checks changed before receipt")
         logs = [[str(Path(r["log_file"]).absolute()), _file_hash(Path(r["log_file"]))] for r in results]
         row = dict(head=snapshot["head"], tree=snapshot["tree"], logs=logs,
                    commands=digest([r["command"] for r in results]))
+        if upstream_failed:
+            row["upstream_failed"] = [list(cmd) for cmd in upstream_failed]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _atomic(self.path, dict(identity=self.identity, spec=str(path), hash=fingerprint, rows=previous + [row]))

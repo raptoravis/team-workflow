@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-def _lock_root():
+def lock_root():
     # Outside the target cache so cleanup can delete its state directory on Windows,
     # and inside a user-private directory rather than shared world-writable /tmp.
     if os.name == "nt":
@@ -39,9 +39,9 @@ def _lock_root():
 @contextmanager
 def installation_lock(home, purpose="installation update"):
     home = Path(home).resolve()
-    lock_root = _lock_root()
+    root = lock_root()
     identity = hashlib.sha256(os.path.normcase(str(home)).encode()).hexdigest()
-    path = lock_root / (identity + ".lock")
+    path = root / (identity + ".lock")
     if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
         raise ValueError("Redirected installation management lock")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)

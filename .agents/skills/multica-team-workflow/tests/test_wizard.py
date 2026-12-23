@@ -695,9 +695,12 @@ class Installation(unittest.TestCase):
         self.addCleanup(native.stop)
         catalog = patch.object(model_settings, "codex_catalog", return_value=[dict(
             slug="test-model", priority=1, visibility="list", default_reasoning_level="high",
-            supported_reasoning_levels=[{"effort": "high"}, {"effort": "xhigh"}])])
+            supported_reasoning_levels=[{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}])])
         catalog.start()
         self.addCleanup(catalog.stop)
+        agy_catalog = patch.object(model_settings, "antigravity_catalog", side_effect=ValueError("Antigravity executable not found"))
+        agy_catalog.start()
+        self.addCleanup(agy_catalog.stop)
         tools_ok = patch.object(w, "ensure_local_tools", return_value={"ok": True, "tools": []})
         tools_ok.start()
         self.addCleanup(tools_ok.stop)
@@ -774,7 +777,7 @@ class Installation(unittest.TestCase):
                     id=f"id-{len(self.agents) + 1}",
                     name=a[a.index("--name") + 1],
                     status="idle",
-                    runtime_id="r",
+                    runtime_id=a[a.index("--runtime-id") + 1] if "--runtime-id" in a else "r",
                     owner_id="me",
                     max_concurrent_tasks=int(a[a.index("--max-concurrent-tasks") + 1]),
                     instructions=a[a.index("--instructions") + 1],
@@ -1433,13 +1436,16 @@ class Installation(unittest.TestCase):
         common = ["--repo-dir", str(self.repo), "--non-interactive", "--apply"]
         run_wizard(common + ["--workspace", "ws", "--project", "p", "--roles", "dev=codex"])
         self.assertEqual(self.agents[0]["model"], "test-model")
-        self.assertEqual(self.agents[0]["thinking_level"], "xhigh")
-        run_wizard(common + ["--reuse", "--efforts", "dev=high"])
         self.assertEqual(self.agents[0]["thinking_level"], "high")
+        run_wizard(common + ["--reuse", "--efforts", "dev=xhigh"])
+        self.assertEqual(self.agents[0]["thinking_level"], "xhigh")
         manifest = api.load(self.repo / ".multica/local-node-alex.json")
-        self.assertEqual(manifest["agents"][0]["thinking_level"], "high")
+        self.assertEqual(manifest["agents"][0]["thinking_level"], "xhigh")
         run_wizard(common + ["--reuse"])
         self.assertEqual(self.writes, ["create", "update"])
+        run_wizard(common + ["--reuse", "--model-tier", "fast"])
+        self.assertEqual(self.agents[0]["thinking_level"], "medium")
+        self.assertEqual(api.load(self.repo / ".multica/local-node-alex.json")["agents"][0]["thinking_level"], "medium")
 
     def test_provider_switch_updates_same_bot_and_replays_without_new_resources(self):
         common = ["--repo-dir", str(self.repo), "--non-interactive"]
@@ -1479,6 +1485,35 @@ class Installation(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run_wizard(args + ["--models", "antigravity=gemini-test", "--apply"])
         self.assertEqual(self.writes, ["create"])
+
+    def test_antigravity_auto_role_tiering_and_reuse_model_tier_rebalance(self):
+        common = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p"]
+        self.extra_runtimes = [dict(
+            id="agy", provider="antigravity", name="Antigravity", owner_id="me", workspace_id="ws",
+            status="online", device_info=w.socket.gethostname() + " · release",
+            daemon_id=w.os.environ.get("MULTICA_DAEMON_ID") or "daemon",
+        )]
+        agy_models = [
+            "gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low",
+            "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low",
+        ]
+        w.write_json(self.repo / ".multica/checks.json", dict(executor="host", commands=[["python", "-m", "unittest"]]))
+        with patch.object(model_settings, "antigravity_catalog", return_value=agy_models):
+            run_wizard(common + [
+                "--roles", "qa=antigravity dev=antigravity review=antigravity verify=antigravity",
+                "--verify-commit", "deny", "--verify-push", "deny", "--verify-merge", "deny", "--apply",
+            ])
+            by_role = {a["name"].split(":")[1].split("-")[0]: (a["model"], a["thinking_level"]) for a in self.agents}
+            self.assertEqual(by_role["Dev"], ("gemini-4-neon-high", ""))
+            self.assertEqual(by_role["Review"], ("gemini-4-neon-medium", ""))
+            self.assertEqual(by_role["QA"], ("gemini-4-carbon-medium", ""))
+            self.assertEqual(by_role["Verify"], ("gemini-4-carbon-low", ""))
+            run_wizard(common + ["--reuse", "--model-tier", "fast", "--apply"])
+            by_role_fast = {a["name"].split(":")[1].split("-")[0]: (a["model"], a["thinking_level"]) for a in self.agents}
+            self.assertEqual(by_role_fast["Dev"], ("gemini-4-neon-medium", ""))
+            self.assertEqual(by_role_fast["Review"], ("gemini-4-carbon-medium", ""))
+            self.assertEqual(by_role_fast["QA"], ("gemini-4-carbon-low", ""))
+            self.assertEqual(by_role_fast["Verify"], ("gemini-4-carbon-low", ""))
 
     def test_provider_switch_preserves_exclusive_legacy_worktree(self):
         common = ["--repo-dir", str(self.repo), "--non-interactive", "--apply"]

@@ -938,6 +938,47 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         self.assertEqual(test_after["model"], "gpt-5.4")
         self.assertEqual(test_after["thinking_level"], "high")
 
+    def test_balanced_and_fast_model_tiers_differentiate_dispatch_from_test_and_general(self):
+        rich_codex = [
+            dict(slug="gpt-6.3-astra", priority=1, visibility="list", default_reasoning_level="medium",
+                 supported_reasoning_levels=[{"effort": e} for e in ("low", "medium", "high", "xhigh")]),
+            dict(slug="gpt-6.2-sol", priority=3, visibility="list", default_reasoning_level="low",
+                 supported_reasoning_levels=[{"effort": e} for e in ("low", "medium", "high")]),
+        ]
+        args = argparse.Namespace(
+            machine="home",
+            dispatch_engine="codex",
+            dispatch_model=None,
+            dispatch_effort=None,
+            scan_publish="allow",
+            ci_mode="configured",
+            ci_checks=["Skill validation"],
+            test_publish="allow",
+            test_engine="codex",
+            test_model=None,
+            test_effort=None,
+            generalbot=True,
+            playwright_root="frontend",
+            playwright_test_dir="tests/e2e",
+        )
+        with patch.object(model_settings, "codex_catalog", return_value=rich_codex):
+            native.provision_native(
+                self.team, self.home, self.user, member="alice", rows=self.rows, args=args, apply=True, trigger_scan=False
+            )
+            by_id = {a["id"]: (a.get("model"), a.get("thinking_level")) for a in self.agents}
+            self.assertEqual(by_id["dispatch"], ("gpt-6.2-sol", "low"))
+            self.assertEqual(by_id["testbot"], ("gpt-6.2-sol", "medium"))
+            self.assertEqual(by_id["generalbot"], ("gpt-6.2-sol", "medium"))
+
+            fast_args = argparse.Namespace(**vars(args), model_tier="fast")
+            native.provision_native(
+                self.team, self.home, self.user, member="alice", rows=self.rows, args=fast_args, apply=True, trigger_scan=False
+            )
+            by_id_fast = {a["id"]: (a.get("model"), a.get("thinking_level")) for a in self.agents}
+            self.assertEqual(by_id_fast["dispatch"], ("gpt-6.2-sol", "low"))
+            self.assertEqual(by_id_fast["testbot"], ("gpt-6.2-sol", "low"))
+            self.assertEqual(by_id_fast["generalbot"], ("gpt-6.2-sol", "low"))
+
 
 if __name__ == "__main__":
     unittest.main()

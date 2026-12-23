@@ -21,12 +21,12 @@ class RuntimeArguments(unittest.TestCase):
                 self.assertEqual(multica_api.cli("issue", "get", "ctrl"), {})
                 self.assertEqual(run.call_count, 2)
             for command, count in [
-                (("issue", "get", "ctrl"), 2),
+                (("issue", "get", "ctrl"), 1 + len(multica_api._TRANSIENT_READ_BACKOFF)),
                 (("issue", "metadata", "set", "ctrl"), 1),
                 (("autopilot", "update", "a"), 1),
                 (("agent", "env", "set", "a"), 1),
             ]:
-                with patch.object(multica_api.subprocess, "run", return_value=error) as run:
+                with patch.object(multica_api.subprocess, "run", return_value=error) as run, patch("time.sleep"):
                     with self.assertRaises(RuntimeError):
                         multica_api.cli(*command)
                     self.assertEqual(run.call_count, count)

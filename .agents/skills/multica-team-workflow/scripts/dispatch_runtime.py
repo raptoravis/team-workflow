@@ -1,29 +1,163 @@
-"""Read batching, local scheduling and completion hints for installed MTW releases."""
+"""Read batching, local scheduling, worker handoff helpers and completion hints for installed MTW releases."""
 
+import hashlib
 import json
+import os
 import subprocess
+import sys
+import tempfile
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from issue_workspace import workspace_names
 from multica_api import parallel_reads as parallel_reads
-from native_contract import CONTROL_HOLDS, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, active_claim_run, matches_control, needs_claim_history, parse_candidate, work_schedule_summary, work_window_summary
+from native_contract import (
+    CONTROL_HOLDS,
+    WORK_SCHEDULE_KEY,
+    WORK_WINDOW_KEY,
+    active_claim_run,
+    matches_control,
+    needs_claim_history,
+    parse_candidate,
+    valid_sha,
+    work_schedule_summary,
+    work_window_summary,
+)
 from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt, qa_handoff_prompt
 
+_HUMAN_ACTION_CODES = ("access", "decision", "workspace", "environment")
+_QA_ACTION_CODES = ("model", "art", "identity", "billing", "decision", "access", "scope")
+_DEV_OUTCOMES = ("review", "fail", "retry", "human", "quota", "provider_limit")
+_REVIEW_OUTCOMES = ("approved", "reject", "outdated", "retry", "human", "quota", "provider_limit")
+_QA_OUTCOMES = (
+    "done", "wait_account", "wait_fixture", "wait_guard", "wait_benefit",
+    "awaiting_deploy", "retry", "human", "quota", "provider_limit",
+)
+SCHEDULE_DUE_SECONDS = 25
+RECHECK_SKEW_SECONDS = 1.0
 
-def run_exclusive(dispatcher):
+
+def _recheck_path(home, lane):
+    from installation_lock import lock_root
+
+    target = (Path(home).resolve() / (lane + "-pass"))
+    identity = hashlib.sha256(os.path.normcase(str(target)).encode()).hexdigest()
+    path = lock_root() / (identity + ".recheck")
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        raise ValueError("Redirected dispatch recheck marker")
+    return path
+
+
+def _request_recheck(home, lane, now, issue_id=None, ticket=None):
+    if not home:
+        return False
+    try:
+        path = _recheck_path(home, lane)
+        payload = json.dumps(
+            dict(at=float(now.timestamp()), wall=time.time(), issue=issue_id, ticket=ticket),
+            separators=(",", ":"),
+        )
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            f.write(payload)
+        try:
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _consume_recheck(home, lane, since_ts, since_wall):
+    if not home:
+        return False
+    try:
+        path = _recheck_path(home, lane)
+        if not path.is_file():
+            return False
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink(missing_ok=True)
+        if not isinstance(raw, dict):
+            return False
+        at = raw.get("at")
+        wall = raw.get("wall")
+        fresh_clock = isinstance(at, (int, float)) and at >= since_ts - RECHECK_SKEW_SECONDS
+        fresh_wall = isinstance(wall, (int, float)) and wall >= since_wall - RECHECK_SKEW_SECONDS
+        return bool(fresh_clock or fresh_wall)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _merge_notifications(target, extra):
+    if not isinstance(target, dict) or not isinstance(extra, dict):
+        return
+    for key in ("sent", "skipped_dedupe", "failed", "dry_run"):
+        if isinstance(extra.get(key), int):
+            target[key] = int(target.get(key, 0)) + extra[key]
+    if isinstance(extra.get("events"), list):
+        target.setdefault("events", []).extend(extra["events"])
+
+
+def _merge_reports(first, second, dispatcher):
+    merged = dict(first)
+    for key in ("scanned", "dispatched", "handoffs", "closed", "writes", "eligible", "preflight_blocked", "unconsumed_handoffs"):
+        if key in first or key in second:
+            merged[key] = int(first.get(key, 0)) + int(second.get(key, 0))
+    for key in ("waiting", "blocked", "exit_reason", "drain", "deployment_wait"):
+        if key in second:
+            merged[key] = second[key]
+    if isinstance(first.get("actions"), list) and isinstance(second.get("actions"), list):
+        merged["actions"] = [*first["actions"], *second["actions"]]
+    if isinstance(second.get("notifications"), dict):
+        merged_notif = dict(first.get("notifications") or {})
+        if isinstance(merged_notif.get("events"), list):
+            merged_notif["events"] = list(merged_notif["events"])
+        _merge_notifications(merged_notif, second["notifications"])
+        merged["notifications"] = merged_notif
+        if isinstance(getattr(dispatcher, "report", None), dict) and isinstance(dispatcher.report.get("notifications"), dict):
+            _merge_notifications(dispatcher.report["notifications"], second["notifications"])
+    merged["rechecked"] = True
+    return merged
+
+
+def run_exclusive(dispatcher, *, rerun_factory=None):
     """A completion hint and the next scheduled pass can arrive together."""
     from contextlib import ExitStack
     from installation_lock import installation_lock
     with ExitStack() as stack:
+        lane = "qa" if dispatcher.mode in ("qa", "qa_handoff") else "dev"
         try:
-            lane = "qa" if dispatcher.mode in ("qa", "qa_handoff") else "dev"
             stack.enter_context(installation_lock(dispatcher.runtime_home / (lane + "-pass"), lane + " pass"))
         except ValueError as exc:
             if not isinstance(exc.__cause__, OSError):
                 raise
             dispatcher.report["exit_reason"] = "pass_already_running"
             return dispatcher.report
-        return dispatcher.run()
+        pass_start = dispatcher.io.now().timestamp()
+        pass_wall = time.time()
+        result = dispatcher.run()
+        if (result.get("exit_reason") in (None, "completed")
+                and _consume_recheck(dispatcher.runtime_home, lane, pass_start, pass_wall)):
+            if rerun_factory is not None:
+                follow = rerun_factory()
+            else:
+                follow = type(dispatcher)(
+                    dispatcher.config,
+                    mode=dispatcher.mode,
+                    io=dispatcher.io,
+                    task_id=dispatcher.task_id,
+                    dry_run=dispatcher.dry_run,
+                    notifier=dispatcher.notifier,
+                )
+                follow.require_live_trigger = getattr(dispatcher, "require_live_trigger", False)
+                follow.runtime_home = dispatcher.runtime_home
+                if hasattr(dispatcher, "write_limit"):
+                    follow.write_limit = dispatcher.write_limit
+            second = follow.run()
+            result = _merge_reports(result, second, dispatcher)
+        return result
 
 
 def _paths(item):
@@ -87,7 +221,7 @@ def _parse_iso(value):
 
 
 def _schedule_due(rule_res, now, seconds):
-    """Decide whether a scheduled pass is genuinely imminent (<= 75s).
+    """Decide whether a scheduled pass is genuinely imminent (<= SCHEDULE_DUE_SECONDS).
 
     When the platform returns schedule triggers, prefer each enabled trigger's
     real firing cadence (`last_fired_at + seconds`) over nominal wall-clock
@@ -103,17 +237,17 @@ def _schedule_due(rule_res, now, seconds):
             if last_fired is not None:
                 elapsed = (now - last_fired).total_seconds()
                 if 0 <= elapsed < seconds:
-                    if seconds - elapsed <= 75:
+                    if seconds - elapsed <= SCHEDULE_DUE_SECONDS:
                         return True
                     continue
-            if next_run is not None and 0 <= (next_run - now).total_seconds() <= 75:
+            if next_run is not None and 0 <= (next_run - now).total_seconds() <= SCHEDULE_DUE_SECONDS:
                 return True
         return False
     # Fallback when the CLI response omits trigger metadata.
-    return seconds - int(now.timestamp()) % seconds <= 75
+    return seconds - int(now.timestamp()) % seconds <= SCHEDULE_DUE_SECONDS
 
 
-def wake_dispatch(cli, issue, claim, now):
+def wake_dispatch(cli, issue, claim, now, *, home=None):
     """Only nudge the already-bound rule. Failure never retries a result write."""
     meta = issue.get("metadata") or {}
     ticket = claim.get("ticket")
@@ -126,6 +260,7 @@ def wake_dispatch(cli, issue, claim, now):
             or not str(meta.get("mtw_result", "")).startswith(ticket + ":")):
         return "not_eligible"
     qa = claim.get("role") == "qa"
+    lane = "qa" if qa else "dev"
     seconds = DEV_INTERVAL_MINUTES * 60
     try:
         project, scope = issue["project_id"], meta["mtw_native_scope"]
@@ -155,6 +290,14 @@ def wake_dispatch(cli, issue, claim, now):
             if not isinstance(raw_ts, str) or not raw_ts:
                 return "coalesced"
             if row["autopilot_id"] != rule["id"] or row["status"] not in TERMINAL:
+                target_home = home
+                if target_home is None:
+                    try:
+                        from runtime_bundle import installed_home
+                        target_home = installed_home(__file__)
+                    except (ImportError, OSError, ValueError):
+                        target_home = None
+                _request_recheck(target_home, lane, now, issue.get("id"), ticket)
                 return "coalesced"
         cli("autopilot", "trigger", rule["id"])
         return "requested"
@@ -162,9 +305,233 @@ def wake_dispatch(cli, issue, claim, now):
         return "schedule_fallback"
 
 
-def worker_done(cli, iid, ticket, *, now=None):
+def _set_and_verify_meta(cli, iid, key, value):
+    cli("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", value)
+    fresh = cli("issue", "get", iid)
+    actual = (fresh.get("metadata") or {}).get(key)
+    if actual != value:
+        raise ValueError(f"Metadata read-back mismatch for {key}")
+    return fresh
+
+
+def _verify_worker_assignment(cli, iid, ticket, role, agent):
+    if role not in ("dev", "review", "qa"):
+        raise ValueError(f"Unsupported worker role: {role}")
+    env_agent = os.environ.get("MULTICA_AGENT_ID")
+    if env_agent and env_agent != agent:
+        raise ValueError("Worker agent environment mismatch")
+    pair = parallel_reads({
+        "issue": lambda: cli("issue", "get", iid),
+        "active": lambda: cli("issue", "runs", iid, "--active"),
+    })
+    item = pair["issue"]
+    meta = item.get("metadata") or {}
+    claim = json.loads(meta["mtw_native_claim"])
+    labels = {label["name"] for label in (item.get("labels") or []) if isinstance(label, dict) and label.get("name")}
+    expected_status = "in_progress" if role in ("dev", "qa") else "in_review"
+    if (item.get("id") != iid or not ticket or claim.get("ticket") != ticket
+            or meta.get("mtw_ticket") != ticket or ticket == meta.get("mtw_consumed")
+            or item.get("assignee_id") != agent or claim.get("agent") != agent
+            or claim.get("role") != role or item.get("status") != expected_status
+            or item.get("blocked_count") or labels.intersection({"ai-fix", "mtw:need-human"})):
+        raise ValueError("Worker ticket, status or ownership mismatch")
+    if role == "review" and "mtw:review:pending" not in labels:
+        raise ValueError("Review stage label missing")
+    if role == "qa" and "mtw:type:qa-session" not in labels:
+        raise ValueError("QA session label missing")
+    history = cli("issue", "runs", iid) if needs_claim_history(claim, pair["active"]) else None
+    run = active_claim_run(claim, pair["active"], history)
+    if not run:
+        raise ValueError("Worker run changed")
+    return item, meta, claim, run
+
+
+def _git_output(*args):
+    return subprocess.check_output(["git", *args], timeout=45, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE).decode("utf-8")
+
+
+def _dev_worktree_snapshot(item, meta, base, expected_tree=None):
+    if not valid_sha(base):
+        raise ValueError("BASE must be a full commit ID")
+    ws = json.loads(meta["mtw_issue_workspace"])
+    cwd_resolved = Path.cwd().resolve()
+    if (not isinstance(ws, dict) or ws.get("state") != "ready"
+            or ws.get("issue") != item["id"] or ws.get("scope") != meta.get("mtw_native_scope")
+            or Path(ws["path"]).resolve() != cwd_resolved
+            or cwd_resolved.name != workspace_names(item, ws)["directory"]
+            or _git_output("branch", "--show-current").strip() != ws.get("branch")
+            or Path(_git_output("rev-parse", "--git-common-dir").strip()).resolve() != Path(ws["common_dir"]).resolve()):
+        raise ValueError("Invalid Dev worktree for candidate submission")
+    if (_git_output("diff", "--name-only", "-z") or _git_output("ls-files", "-u")
+            or _git_output("ls-files", "--others", "--exclude-standard", "-z")):
+        raise ValueError("Unstaged, untracked or unmerged paths in worktree")
+    head = _git_output("rev-parse", "HEAD").strip()
+    merge_proc = subprocess.run(
+        ["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+        capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+    )
+    merge = merge_proc.stdout.strip() if merge_proc.returncode == 0 and valid_sha(merge_proc.stdout.strip()) else "-"
+    tree = _git_output("write-tree").strip()
+    if expected_tree and tree != expected_tree:
+        raise ValueError("Worktree TREE does not match expected TREE")
+    return dict(base=base, head=head, merge=merge, tree=tree, worktree=cwd_resolved)
+
+
+def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=None, review_input=None, now=None):
+    """Verify active Dev/Review claim and atomically record + read back preflight (and review_input)."""
+    if status not in ("ready", "blocked"):
+        raise ValueError("Invalid preflight status")
+    item, meta, claim, run = _verify_worker_assignment(cli, iid, ticket, role, agent)
+    now = now or datetime.now(timezone.utc)
+    payload = json.dumps(
+        dict(
+            ticket=ticket,
+            agent=agent,
+            checked_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            status=status,
+            reasons=list(reasons or []),
+        ),
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    _set_and_verify_meta(cli, iid, "mtw_native_preflight", payload)
+    result = dict(action="preflight", role=role, ticket=ticket, run=run, status=status)
+    if role == "review":
+        cand = claim.get("input") if review_input in (None, "", "auto") else review_input
+        if not cand or cand != meta.get("mtw_candidate") or cand != claim.get("input"):
+            raise ValueError("Review candidate input mismatch")
+        val = f"{ticket}:{cand}"
+        _set_and_verify_meta(cli, iid, "mtw_review_input", val)
+        result["review_input"] = val
+    return result
+
+
+def worker_submit(
+    cli,
+    iid,
+    ticket,
+    role,
+    agent,
+    outcome,
+    *,
+    base=None,
+    expected_tree=None,
+    human_action=None,
+    qa_action=None,
+    comment_file=None,
+    now=None,
+    home=None,
+):
+    """Single-command Dev/Review/QA handoff: verify ownership, record state, post comment, set result, wake Dispatch."""
+    allowed = _DEV_OUTCOMES if role == "dev" else (_REVIEW_OUTCOMES if role == "review" else _QA_OUTCOMES)
+    if outcome not in allowed:
+        raise ValueError(f"Invalid {role} outcome: {outcome}")
+    if human_action is not None and human_action not in _HUMAN_ACTION_CODES:
+        raise ValueError(f"Invalid human_action code: {human_action}")
+    if qa_action is not None and qa_action not in _QA_ACTION_CODES:
+        raise ValueError(f"Invalid qa_action code: {qa_action}")
+    item, meta, claim, run = _verify_worker_assignment(cli, iid, ticket, role, agent)
+    if str(meta.get("mtw_result", "")).startswith(ticket + ":"):
+        raise ValueError("Ticket result already reported")
+    now = now or datetime.now(timezone.utc)
+
+    ws_path = None
+    if meta.get("mtw_issue_workspace"):
+        try:
+            ws_doc = json.loads(meta["mtw_issue_workspace"])
+            if isinstance(ws_doc, dict) and ws_doc.get("path"):
+                ws_path = Path(ws_doc["path"]).resolve()
+        except (ValueError, TypeError, OSError):
+            ws_path = None
+
+    comment_body = None
+    if comment_file:
+        cpath = Path(comment_file)
+        if cpath.is_symlink() or not cpath.is_file():
+            raise ValueError("Comment file must be a regular file")
+        resolved = cpath.resolve()
+        if ws_path and resolved.is_relative_to(ws_path):
+            raise ValueError("Comment file must be outside the worktree")
+        comment_body = resolved.read_text(encoding="utf-8")
+        if not comment_body.strip():
+            raise ValueError("Comment file is empty")
+
+    candidate_val = None
+    reviewed_val = None
+    if role == "dev":
+        if outcome == "review" and not base:
+            raise ValueError("--base is required when submitting Dev outcome=review")
+        if base:
+            snap = _dev_worktree_snapshot(item, meta, base, expected_tree=expected_tree)
+            candidate_val = f"{ticket}:{snap['base']}:{snap['head']}:{snap['merge']}:-:{snap['tree']}"
+            _set_and_verify_meta(cli, iid, "mtw_candidate", candidate_val)
+    elif role == "review" and outcome == "approved":
+        expected_input = f"{ticket}:{claim.get('input')}"
+        if (not claim.get("input") or meta.get("mtw_candidate") != claim.get("input")
+                or meta.get("mtw_review_input") != expected_input):
+            raise ValueError("Review input or candidate changed before approval")
+        reviewed_val = expected_input
+        _set_and_verify_meta(cli, iid, "mtw_reviewed", reviewed_val)
+    elif role == "qa":
+        if outcome == "awaiting_deploy":
+            _set_and_verify_meta(cli, iid, "mtw_native_wait", "deploy")
+        if qa_action:
+            _set_and_verify_meta(cli, iid, "mtw_qa_action", f"{ticket}:{qa_action}")
+
+    if human_action:
+        _set_and_verify_meta(cli, iid, "mtw_human_action", f"{ticket}:{human_action}")
+
+    comment_posted = False
+    if comment_body is not None:
+        # A retry after a partial failure must not post the same handoff comment twice.
+        comment_marker = f"{ticket}:{outcome}"
+        if meta.get("mtw_submit_comment") != comment_marker:
+            cli("issue", "comment", "add", iid, "--content-stdin", stdin=comment_body)
+            _set_and_verify_meta(cli, iid, "mtw_submit_comment", comment_marker)
+        comment_posted = True
+
+    # Re-confirm ownership right before setting terminal result.
+    _verify_worker_assignment(cli, iid, ticket, role, agent)
+    result_val = f"{ticket}:{outcome}"
+    _set_and_verify_meta(cli, iid, "mtw_result", result_val)
+    if role == "qa" and outcome == "done":
+        _set_and_verify_meta(cli, iid, "mtw_consumed", ticket)
+        for stale_key in ("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"):
+            if stale_key in meta:
+                try:
+                    cli("issue", "metadata", "delete", iid, "--key", stale_key)
+                except RuntimeError as exc:
+                    print(f"warning: could not delete stale metadata {stale_key}: {exc}", file=sys.stderr)
+        cli("issue", "status", iid, "done")
+        return dict(
+            action="submit",
+            role=role,
+            ticket=ticket,
+            run=run,
+            outcome=outcome,
+            comment_posted=comment_posted,
+            closed=True,
+        )
+    done = worker_done(cli, iid, ticket, now=now, home=home)
+    out = dict(
+        action="submit",
+        role=role,
+        ticket=ticket,
+        run=run,
+        outcome=outcome,
+        comment_posted=comment_posted,
+        files=done["files"],
+        wake=done["wake"],
+    )
+    if candidate_val is not None:
+        out["candidate"] = candidate_val
+    if reviewed_val is not None:
+        out["reviewed"] = reviewed_val
+    return out
+
+
+def worker_done(cli, iid, ticket, *, now=None, home=None):
     """Wake Dispatch after a worker's ordinary result read-back."""
-    from pathlib import Path
     item = cli("issue", "get", iid)
     meta = item.get("metadata") or {}
     claim = json.loads(meta["mtw_native_claim"])
@@ -221,7 +588,7 @@ def worker_done(cli, iid, ticket, *, now=None):
             except RuntimeError as exc:
                 if "metadata exceeds the 8kb size limit" not in str(exc).lower():
                     raise
-    return dict(files=count, wake=wake_dispatch(cli, item, claim, now or datetime.now(timezone.utc)))
+    return dict(files=count, wake=wake_dispatch(cli, item, claim, now or datetime.now(timezone.utc), home=home))
 
 
 if __name__ == "__main__":
@@ -233,7 +600,35 @@ if __name__ == "__main__":
     parser.add_argument("--profile")
     parser.add_argument("--issue", required=True)
     parser.add_argument("--ticket", required=True)
+    parser.add_argument("--action", choices=("wake", "preflight", "submit"), default="wake")
+    parser.add_argument("--role", choices=("dev", "review", "qa"))
+    parser.add_argument("--agent")
+    parser.add_argument("--status", choices=("ready", "blocked"), default="ready")
+    parser.add_argument("--reason", action="append", default=[])
+    parser.add_argument("--review-input")
+    parser.add_argument("--outcome")
+    parser.add_argument("--base")
+    parser.add_argument("--expected-tree")
+    parser.add_argument("--human-action", choices=_HUMAN_ACTION_CODES)
+    parser.add_argument("--qa-action", choices=_QA_ACTION_CODES)
+    parser.add_argument("--comment-file")
     args = parser.parse_args()
     multica_api.workspace_id.set(args.workspace)
     multica_api.profile.set(args.profile)
-    print(json.dumps(worker_done(multica_api.cli, args.issue, args.ticket)))
+    if args.action == "wake":
+        print(json.dumps(worker_done(multica_api.cli, args.issue, args.ticket), ensure_ascii=False))
+    elif args.action == "preflight":
+        if not args.role or not args.agent:
+            parser.error("--role and --agent are required for --action preflight")
+        print(json.dumps(worker_preflight(
+            multica_api.cli, args.issue, args.ticket, args.role, args.agent,
+            status=args.status, reasons=args.reason, review_input=args.review_input,
+        ), ensure_ascii=False))
+    else:
+        if not args.role or not args.agent or not args.outcome:
+            parser.error("--role, --agent and --outcome are required for --action submit")
+        print(json.dumps(worker_submit(
+            multica_api.cli, args.issue, args.ticket, args.role, args.agent, args.outcome,
+            base=args.base, expected_tree=args.expected_tree,
+            human_action=args.human_action, qa_action=args.qa_action, comment_file=args.comment_file,
+        ), ensure_ascii=False))

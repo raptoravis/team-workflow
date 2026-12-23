@@ -175,6 +175,7 @@ def check_command_length(command):
 
 _TRANSIENT_READ_ERRORS = (
     "tls handshake timed out",
+    "tls handshake timeout",
     "ssl/tls",
     "schannel",
     "could not reach the multica server",
@@ -183,11 +184,19 @@ _TRANSIENT_READ_ERRORS = (
     "unexpected eof",
     "i/o timeout",
     "timed out",
+    "500 internal server error",
     "502 bad gateway",
     "503 service unavailable",
     "504 gateway timeout",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "429 too many requests",
+    "too many requests",
+    "rate limit",
     "remote end hung up",
 )
+_TRANSIENT_READ_BACKOFF = (0.2, 0.6)
 
 
 def is_transient_transport_error(text):
@@ -216,9 +225,14 @@ def cli(*args, stdin=None, json_output=True):
 
     def invoke():
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
-        if result.returncode and retryable and is_transient_transport_error(result.stderr):
-            time.sleep(0.15)
-            result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
+        if result.returncode and retryable:
+            for delay in _TRANSIENT_READ_BACKOFF:
+                if not is_transient_transport_error(result.stderr):
+                    break
+                time.sleep(delay)
+                result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
+                if not result.returncode:
+                    break
         if result.returncode:
             raise RuntimeError(f"{args[:2]}: {result.stderr.strip()}")
         if not json_output:
@@ -296,6 +310,42 @@ _REAL_CLI = cli
 
 def is_real_cli(fn):
     return fn is _REAL_CLI
+
+
+def hydrate_descriptions(rows, api, *, predicate=None, fetcher=None, parallel=None):
+    """Fill missing issue descriptions via `issue get <id>`.
+
+    Multica's `issue list` endpoint no longer returns `description` and rejects
+    `--fields` containing `description`. Rows that already carry a string
+    `description` (for example from a prior `issue get` or unit-test fakes)
+    are left untouched.
+    """
+    by_id = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        iid = row.get("id")
+        if not iid or isinstance(row.get("description"), str):
+            continue
+        if predicate is not None and not predicate(row):
+            continue
+        by_id.setdefault(iid, []).append(row)
+    if not by_id:
+        return rows
+    read = fetcher or (lambda iid: api("issue", "get", iid))
+    use_parallel = is_real_cli(api) if parallel is None else bool(parallel)
+    if use_parallel and len(by_id) > 1:
+        fetched = parallel_reads({iid: (lambda i=iid: read(i)) for iid in by_id})
+    else:
+        fetched = {iid: read(iid) for iid in by_id}
+    for iid, group in by_id.items():
+        detail = fetched.get(iid)
+        if isinstance(detail, dict):
+            desc = detail.get("description")
+            text = desc if isinstance(desc, str) else ""
+            for row in group:
+                row["description"] = text
+    return rows
 
 
 def check_scope(config):

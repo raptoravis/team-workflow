@@ -257,6 +257,75 @@ class DevChecks(unittest.TestCase):
             )
             self.assertEqual(unsafe_rework["mode"], "full")
 
+    def test_dev_rework_narrowing_skips_untouched_scoped_lanes_for_non_sensitive_full_rework(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / "home"
+            work = Path(tmp).resolve() / "work"
+            (home / "releases" / "rel1" / "scripts").mkdir(parents=True)
+            (home / "releases" / "rel1" / ".mtw-release").write_text("rel1", encoding="ascii")
+            work.mkdir()
+            (work / "deploy").mkdir()
+            (work / "frontend" / "internal-worlds").mkdir(parents=True)
+            (work / "deploy" / "deploy-branch.sh").write_text("#!/bin/sh\n", encoding="utf8")
+            (work / "frontend" / "internal-worlds" / "worlds.py").write_text("x = 1\n", encoding="utf8")
+            (work / "frontend" / "internal-worlds" / "test_worlds.py").write_text("x = 1\n", encoding="utf8")
+
+            both_scoped = dict(
+                executor="host",
+                commands=[CLI],
+                scoped_commands=[
+                    dict(paths=["frontend/", "deploy/"], commands=check_runtime.FRONTEND_LANE),
+                    dict(paths=["backend/", "deploy/"], commands=check_runtime.BACKEND_LANE),
+                ],
+            )
+            (home / "checks.json").write_text(json.dumps(both_scoped), encoding="utf8")
+            spec = dev.load_checks_spec(home / "checks.json")
+            spec_digest = check_runtime.digest(spec)
+            prev_tree = "a" * 40
+            new_tree = "b" * 40
+            scope = dev.scope_digest(dict(workspace="ws", project="p", repository=REPO, branch="dev",
+                                          workflow_version=dev.WORKFLOW_VERSION))
+            cache = check_runtime.CheckCache(
+                home, work, ["dev-" + scope, "issue-1", "rel1"],
+                dev.select_commands_for_paths(spec, None), "t1", None, mode="dev",
+            )
+            cache.record_dev_full(prev_tree, spec_digest)
+
+            # Rework only edits frontend/internal-worlds/{worlds.py,test_worlds.py} (non-sensitive),
+            # while the full candidate also touched deploy/deploy-branch.sh.
+            full_paths = ["deploy/deploy-branch.sh", "frontend/internal-worlds/worlds.py", "frontend/internal-worlds/test_worlds.py"]
+            rework_paths = ["frontend/internal-worlds/worlds.py", "frontend/internal-worlds/test_worlds.py"]
+            captured = {}
+            def fake_execute(selected, before, evidence, validate, *, run=None, cache=None):
+                captured["selected"] = selected
+                return dict(ok=True, mode=selected["mode"], planned=len(selected["steps"]),
+                            reused=0, passed=len(selected["steps"]), parallel=False,
+                            failed_log=None, unchanged=True, summary=str(home / "summary.json"))
+
+            argv = [
+                "dev_checks.py", "--workspace", "ws", "--project", "p", "--repository", REPO,
+                "--branch", "dev", "--issue", "issue-1", "--ticket", "t1", "--base", "0" * 40,
+                "--evidence-dir", str(home / "ev"),
+            ]
+            import contextlib
+            with contextlib.chdir(work), \
+                    patch.object(sys, "argv", argv), \
+                    patch.object(dev, "installed_home", return_value=home), \
+                    patch.object(dev, "__file__", str(home / "releases" / "rel1" / "scripts" / "dev_checks.py")), \
+                    patch.object(dev, "authorize", return_value=(True, dict(tree=prev_tree))), \
+                    patch.object(dev, "snapshot", return_value=dict(base="0" * 40, head="0" * 40, tree=new_tree, paths=full_paths)), \
+                    patch.object(dev, "git", return_value="\0".join(rework_paths) + "\0"), \
+                    patch.object(dev, "execute", side_effect=fake_execute), \
+                    patch("builtins.print") as printed:
+                rc = dev.main()
+            self.assertEqual(rc, 0)
+            out = json.loads(printed.call_args.args[0])
+            self.assertTrue(out["rework_scoped"])
+            cmds = [cmd for _, cmd in captured["selected"]["steps"]]
+            self.assertIn(check_runtime.BATCH[1], cmds)  # frontend lane kept
+            self.assertNotIn(check_runtime.BATCH[2], cmds)  # backend lane skipped
+            self.assertFalse(cache.has_dev_full(new_tree, spec_digest))
+
 
 class ModelTrial(unittest.TestCase):
     def setUp(self):

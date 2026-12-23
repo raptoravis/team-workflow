@@ -1460,15 +1460,19 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
     codex_ids = {engines["codex"] for engines in roles.values() if "codex" in engines}
     pins = [pin for r in rows if r["id"] in codex_ids and (pin := device_binding(r))]
     extra_model_targets = (
-        ("dispatch", "dispatch.codex", "dispatch.claude", "dispatch.agy",
-         "test", "test.codex", "test.claude", "test.agy")
+        tuple(
+            f"{role}{suffix}"
+            for role in ("dispatch", "issue", "scan", "test", "general")
+            for suffix in ("", ".codex", ".claude", ".antigravity", ".agy")
+        )
         if args.team else ()
     )
     options.model_settings = select_settings(config["agents"], old,
                                              getattr(args, "models", None),
                                              getattr(args, "efforts", None),
                                              codex_home=pins[0]["codex_home"] if pins else None,
-                                             extra_targets=extra_model_targets)
+                                             extra_targets=extra_model_targets,
+                                             model_tier=getattr(args, "model_tier", None))
     if profile.get():
         config["profile"] = profile.get()
     bindings = {
@@ -1760,7 +1764,9 @@ def main(argv=None):
     intake.add_argument("--allow-issue-member", action="append", help="Admin: set Issuebot's member allow-list (repeat for each name or ID)")
     intake.add_argument("--issue-private", action="store_true", help="Admin: restrict Issuebot to its owner")
     parser.add_argument("--dispatch-model", help="Native coordinator model; defaults to the installed model catalog")
-    parser.add_argument("--dispatch-effort", help="Native coordinator effort; new Codex Dispatch defaults to medium, saved choices are preserved")
+    parser.add_argument("--dispatch-effort", help="Native coordinator effort; new Codex Dispatch defaults to low/medium by tier, saved choices are preserved")
+    parser.add_argument("--model-tier", choices=("balanced", "fast", "quality"),
+                        help="按角色分层配置模型与推理档位（Codex 与 Antigravity 均支持）：balanced（默认：Dev 高、Review/QA/Test/General 中、Verify/Dispatch/Issue/Scan 轻快低档）、fast（极致省时省 Token）、quality（高推理保守档）。配合 --reuse 可一键重配已有节点")
     parser.add_argument("--model-trial", help="管理员套件可选的单角色模型对照实验 JSON 路径，off 关闭")
     parser.add_argument("--worktree-root", help="Absolute directory where bootstrap and per-Issue worktrees are created (default: parent of --repo-dir)")
     parser.add_argument("--switch-engine", help="Explicitly change cached bots in place: 'codex=antigravity dev.claude=RUNTIME_UUID'; requires --reuse, preserves IDs and names")

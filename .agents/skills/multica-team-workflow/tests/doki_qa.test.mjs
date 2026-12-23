@@ -482,3 +482,28 @@ test('refuse to sign in on the wrong branch or build', () => {
   }
   assert.throws(() => verifyDeployment(dev, dev.commit))
 })
+
+test('acquireAccount waits briefly and acquires a slot released within waitMs', async t => {
+  const listen = Server.prototype.listen
+  const ports = new Map()
+  t.mock.method(Server.prototype, 'listen', function (options, ready) {
+    const slot = options.port
+    return listen.call(this, { ...options, port: ports.get(slot) ?? 0 }, () => {
+      ports.set(slot, this.address().port)
+      ready()
+    })
+  })
+  const held = [await acquireAccount(), await acquireAccount(), await acquireAccount()]
+  try {
+    await assert.rejects(() => acquireAccount({ waitMs: 0 }), /All three dedicated dev QA account slots are busy/)
+    setTimeout(() => held[1].release(), 60)
+    const acquired = await acquireAccount({ waitMs: 800, pollMs: 25 })
+    try {
+      assert.equal(acquired.slot, held[1].slot)
+    } finally {
+      acquired.release()
+    }
+  } finally {
+    for (const h of held) h.release()
+  }
+})

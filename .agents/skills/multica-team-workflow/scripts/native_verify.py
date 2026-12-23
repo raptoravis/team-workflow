@@ -883,6 +883,30 @@ class NativeVerifier:
                 self._report_result(ctx["ticket"], reported)
                 outcome = reported
 
+        threads = None
+        older_threads = None
+        if stage == "mtw:verify:stage-1" and pf_status == "ready" and outcome == "ready":
+            try:
+                from worker_context import preview as _preview
+                rows = self.io.cli("issue", "comment", "list", self.issue_id, "--roots-only", "--summary", "--compact")
+                if isinstance(rows, dict):
+                    rows = rows.get("comments") or []
+                if isinstance(rows, list):
+                    ordered = sorted(rows, key=lambda r: r.get("last_activity_at") or r.get("created_at") or "")
+                    tail = ordered[-4:]
+                    threads = [
+                        dict(
+                            id=r["id"],
+                            preview=_preview(str(r.get("content") or ""), 1200 if idx >= len(tail) - 2 else 300),
+                        )
+                        for idx, r in enumerate(tail)
+                        if isinstance(r, dict) and r.get("id")
+                    ]
+                    older_threads = max(0, len(rows) - 4)
+            except Exception:
+                threads = None
+                older_threads = None
+
         return dict(
             action="preflight",
             status=pf_status,
@@ -895,13 +919,34 @@ class NativeVerifier:
             drift=drift,
             grants=ctx["grants"],
             reasons=pf_reasons,
+            **(dict(threads=threads, older_threads=older_threads) if threads is not None else {}),
             **(dict(error=transient_error) if transient_error else {}),
         )
 
     # ------------------------------------------------------------------
     # Action: run-checks
     # ------------------------------------------------------------------
-    def run_checks(self, *, checks_file, evidence_dir, base_sha=None, scope_by_diff=False):
+    def _verify_parent_failures(self, worktree, ev_dir, parent_sha, failed_rows):
+        """Run only the failed stage-2 commands on merged^1 in an isolated detached worktree."""
+        parent_wt = ev_dir / "_parent_baseline"
+        if parent_wt.exists():
+            self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
+        rc_add, _, _ = self.io.git(worktree, "worktree", "add", "--detach", str(parent_wt), parent_sha, check=False)
+        if rc_add != 0:
+            return False, []
+        logs = []
+        try:
+            for row in failed_rows:
+                plog = ev_dir / f"{row['index']:02d}-parent-check.log"
+                rc, _, _ = self.io.run_cmd(str(parent_wt), row["command"], str(plog), timeout=3600)
+                logs.append(str(plog))
+                if rc == 0:
+                    return False, logs
+            return True, logs
+        finally:
+            self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
+
+    def run_checks(self, *, checks_file, evidence_dir, base_sha=None, scope_by_diff=False, allow_upstream_baseline=False):
         ctx = self._load_context()
         if ctx["reasons"]:
             return dict(action="run-checks", ok=False, reasons=ctx["reasons"])
@@ -1024,24 +1069,40 @@ class NativeVerifier:
         if self.runtime_home and (not after or not before or before["branch"] != after["branch"]
                                   or before["merge"] != after["merge"]):
             tree_unchanged = False
-        if all_passed and tree_unchanged and not after_errs:
+        upstream_failed = None
+        upstream_baseline_matched = None
+        parent_check_logs = []
+        if (not stage_one and allow_upstream_baseline and not all_passed and tree_unchanged and not after_errs):
+            pf_doc = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
+            parent_sha = pf_doc.get("parent") if isinstance(pf_doc, dict) else None
+            failed_rows = [r for r in results if not r["passed"]]
+            if valid_sha(parent_sha) and failed_rows:
+                matched, parent_check_logs = self._verify_parent_failures(worktree, ev_dir, parent_sha, failed_rows)
+                upstream_baseline_matched = matched
+                if matched:
+                    upstream_failed = [r["command"] for r in failed_rows]
+        checks_accepted = all_passed or bool(upstream_failed)
+        if checks_accepted and tree_unchanged and not after_errs:
             fresh = self._current_assignment(ctx)
             if not fresh or issue_meta(fresh).get("mtw_native_preflight") != ctx["meta"].get("mtw_native_preflight"):
                 after_errs.append("ownership_changed")
             elif len(results) != len(commands) or [r["command"] for r in results] != commands:
                 after_errs.append("incomplete_checks")
             else:
-                receipt.record(path, fingerprint, previous, after, results)
-                if cache and (not resumed or cache.mode == "stage2_merged"):
+                receipt.record(path, fingerprint, previous, after, results, upstream_failed=upstream_failed)
+                if all_passed and cache and (not resumed or cache.mode == "stage2_merged"):
                     cache.record(results)
         return dict(
             action="run-checks",
-            ok=all_passed and tree_unchanged and not after_errs,
+            ok=checks_accepted and tree_unchanged and not after_errs,
             all_passed=all_passed,
             passed_count=sum(1 for r in results if r["passed"]),
             failed_count=sum(1 for r in results if not r["passed"]),
             changed_paths=changed_paths,
             **(dict(parallel=parallel, resumed=resumed) if self.runtime_home else {}),
+            **(dict(upstream_baseline_matched=upstream_baseline_matched,
+                    upstream_failed_commands=upstream_failed,
+                    parent_check_logs=parent_check_logs) if upstream_baseline_matched is not None else {}),
             tree_unchanged=tree_unchanged,
             workspace_errors=after_errs,
             results=results,
@@ -1152,7 +1213,7 @@ class NativeVerifier:
     def _personal_identity_error(self, worktree):
         return personal_identity_error(worktree, self.io.git)
 
-    def deliver(self, *, commit_message=None, pr_title=None, pr_body_file=None, pr_attribution=None):
+    def deliver(self, *, commit_message=None, pr_title=None, pr_body_file=None, pr_attribution=None, auto_comment=False):
         ctx = self._load_context()
         if ctx["reasons"] or ctx["stage"] != "mtw:verify:deliver":
             reasons = list(ctx["reasons"])
@@ -1434,6 +1495,17 @@ class NativeVerifier:
         self._set_meta(self.issue_id, "mtw_pr", str(pr_num), ticket=ticket)
         self._set_meta(self.issue_id, "mtw_remote", remote_branch, ticket=ticket)
         self._set_meta(self.issue_id, "mtw_published", published_val, ticket=ticket)
+        comment_posted = False
+        if auto_comment:
+            pr_ref = f"[#{pr_num}]({pr.get('url')})" if pr.get("url") else f"`#{pr_num}`"
+            summary_md = (
+                f"已完成 `mtw:verify:deliver` 交付（`outcome=published`）：\n\n"
+                f"- **PR**：{pr_ref}（状态：`{pr.get('state')}`）\n"
+                f"- **远端分支**：`{remote_branch}` → `{self.branch}`\n"
+                f"- **提交 SHA**：`{commit_sha}`\n"
+                f"- **票据**：`{ticket}`"
+            )
+            comment_posted = self._post_comment(summary_md)
         self._report_result(ticket, "published")
         return dict(
             action="deliver",
@@ -1444,6 +1516,7 @@ class NativeVerifier:
             commit=commit_sha,
             remote=remote_branch,
             published=published_val,
+            **(dict(comment_posted=comment_posted) if auto_comment else {}),
         )
 
     # ------------------------------------------------------------------
@@ -1516,7 +1589,22 @@ class NativeVerifier:
             return False
         return bool(rsc.get("contexts") or rsc.get("checks"))
 
-    def ci(self):
+    MERGEABILITY_POLL_DELAYS = (6.0, 6.0, 6.0)
+
+    def _ci_auto_comment(self, *, enabled, stage, outcome, pr_num, url="", pr_state="", merged="", reason="", ticket=""):
+        if not enabled:
+            return False
+        pr_ref = f"[#{pr_num}]({url})" if url else f"`#{pr_num}`"
+        lines = [f"已完成 `{stage}` 核验（`outcome={outcome}`）：", "", f"- **PR**：{pr_ref}" + (f"（状态：`{pr_state}`）" if pr_state else "")]
+        if merged:
+            lines.append(f"- **合并提交 SHA**：`{merged}`")
+        if reason:
+            lines.append(f"- **说明**：`{reason}`")
+        if ticket:
+            lines.append(f"- **票据**：`{ticket}`")
+        return self._post_comment("\n".join(lines))
+
+    def ci(self, *, auto_comment=False):
         ctx = self._load_context()
         stage = ctx["stage"]
         if ctx["reasons"] or stage not in ("mtw:verify:ci", PR_MERGE_STAGE):
@@ -1598,55 +1686,96 @@ class NativeVerifier:
             merged_oid = (pr.get("mergeCommit") or {}).get("oid") or ""
             if ci_res in ("retry", "awaiting_ci") and valid_sha(merged_oid):
                 self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
+                posted = self._ci_auto_comment(
+                    enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
+                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                )
                 self._report_result(ticket, "awaiting_merge")
-                return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED")
+                return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED",
+                            **(dict(comment_posted=posted) if auto_comment else {}))
             if not valid_sha(merged_oid) or not gh_is_ancestor(merged_oid, tip_sha) or ci_res not in ("pass", "not_requested"):
                 self._report_result(ticket, "human")
                 return dict(action="ci", outcome="human", reasons=["merged_pr_verification_failed", f"ci={ci_res}"])
             if is_pr_ticket:
                 self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}", ticket=ticket)
+                posted = self._ci_auto_comment(
+                    enabled=auto_comment, stage=stage, outcome="merged", pr_num=pr_num,
+                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                )
                 self._report_result(ticket, "merged")
-                return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid)
+                return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid,
+                            **(dict(comment_posted=posted) if auto_comment else {}))
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
+            posted = self._ci_auto_comment(
+                enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
+                url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+            )
             self._report_result(ticket, "awaiting_merge")
-            return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid)
+            return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid,
+                        **(dict(comment_posted=posted) if auto_comment else {}))
 
         if pr_state != "OPEN":
             self._report_result(ticket, "human")
             return dict(action="ci", outcome="human", reasons=[f"unexpected_pr_state:{pr_state}"])
 
-        mergeable_val = pr.get("mergeable")
-        merge_state_val = pr.get("mergeStateStatus")
-        if is_pr_ticket:
-            if mergeable_val == "UNKNOWN" or merge_state_val == "UNKNOWN":
-                drift_action = "wait"
-            elif mergeable_val == "CONFLICTING" or merge_state_val in ("DIRTY", "BEHIND"):
-                drift_action = "outdated"
-            elif mergeable_val not in (None, "MERGEABLE"):
-                drift_action = "human"
-            else:
-                drift_action = "ok"
-        else:
-            drift_action = base_drift_action(
+        def _compute_drift(pr_doc):
+            m_val = pr_doc.get("mergeable")
+            ms_val = pr_doc.get("mergeStateStatus")
+            if is_pr_ticket:
+                if m_val == "UNKNOWN" or ms_val == "UNKNOWN":
+                    return "wait"
+                if m_val == "CONFLICTING" or ms_val in ("DIRTY", "BEHIND"):
+                    return "outdated"
+                if m_val not in (None, "MERGEABLE"):
+                    return "human"
+                return "ok"
+            return base_drift_action(
                 ci_policy["ci_mode"],
                 same_base=(tip_sha == base_sha) if valid_sha(base_sha) else False,
                 base_is_ancestor=base_is_anc,
-                mergeable=mergeable_val,
-                merge_state=merge_state_val,
+                mergeable=m_val,
+                merge_state=ms_val,
                 is_ci_repair=False,
             )
+
+        drift_action = _compute_drift(pr)
+        if drift_action == "wait":
+            for delay in self.MERGEABILITY_POLL_DELAYS:
+                time.sleep(delay)
+                refreshed_pr = self.io.gh(
+                    "pr", "view", str(pr_num), "--repo", self.repo,
+                    "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,mergeStateStatus,mergedAt,mergeCommit,url",
+                )
+                if not isinstance(refreshed_pr, dict) or refreshed_pr.get("headRefOid") != commit_sha:
+                    break
+                pr = refreshed_pr
+                if pr.get("state") != "OPEN":
+                    break
+                drift_action = _compute_drift(pr)
+                if drift_action != "wait":
+                    break
         if drift_action == "wait":
             self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
+            posted = self._ci_auto_comment(
+                enabled=auto_comment, stage=stage, outcome="awaiting_ci", pr_num=pr_num,
+                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="mergeability_unknown", ticket=ticket,
+            )
             self._report_result(ticket, "awaiting_ci")
-            return dict(action="ci", outcome="awaiting_ci", pr=pr_num, reasons=["mergeability_unknown"])
+            return dict(action="ci", outcome="awaiting_ci", pr=pr_num, reasons=["mergeability_unknown"],
+                        **(dict(comment_posted=posted) if auto_comment else {}))
         if drift_action != "ok":
             self._report_result(ticket, drift_action)
             return dict(action="ci", outcome=drift_action, pr=pr_num, reasons=[f"drift:{drift_action}"])
 
         if ci_res == "awaiting_ci":
             self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
+            posted = self._ci_auto_comment(
+                enabled=auto_comment, stage=stage, outcome="awaiting_ci", pr_num=pr_num,
+                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="ci_running", ticket=ticket,
+            )
             self._report_result(ticket, "awaiting_ci")
-            return dict(action="ci", outcome="awaiting_ci", pr=pr_num)
+            return dict(action="ci", outcome="awaiting_ci", pr=pr_num,
+                        **(dict(comment_posted=posted) if auto_comment else {}))
         if ci_res in ("reject", "human", "retry", "outdated"):
             self._report_result(ticket, ci_res)
             return dict(action="ci", outcome=ci_res, pr=pr_num, reasons=[f"ci:{ci_res}"])
@@ -1659,8 +1788,13 @@ class NativeVerifier:
         )
         if not auto_requested:
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
+            posted = self._ci_auto_comment(
+                enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
+                url=pr.get("url", ""), pr_state="OPEN", reason="manual_merge", ticket=ticket,
+            )
             self._report_result(ticket, "awaiting_merge")
-            return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="OPEN", mode="manual")
+            return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="OPEN", mode="manual",
+                        **(dict(comment_posted=posted) if auto_comment else {}))
 
         if not self._can_merge(work_type, ctx["grants"]) or not ctx["grants"].get("merge_slot"):
             self._report_result(ticket, "human", action="access")
@@ -1731,11 +1865,21 @@ class NativeVerifier:
                 return dict(action="ci", outcome="human", reasons=["post_merge_readback_invalid"])
             if is_pr_ticket:
                 self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}", ticket=ticket)
+                posted = self._ci_auto_comment(
+                    enabled=auto_comment, stage=stage, outcome="merged", pr_num=pr_num,
+                    url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                )
                 self._report_result(ticket, "merged")
-                return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid)
+                return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid,
+                            **(dict(comment_posted=posted) if auto_comment else {}))
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
+            posted = self._ci_auto_comment(
+                enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
+                url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+            )
             self._report_result(ticket, "awaiting_merge")
-            return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid)
+            return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid,
+                        **(dict(comment_posted=posted) if auto_comment else {}))
 
         # Still OPEN after merge attempt
         if pr_after.get("headRefOid") != commit_sha or pr_after.get("mergeable") == "CONFLICTING" or pr_after.get("mergeStateStatus") in ("DIRTY", "BEHIND"):
@@ -1793,6 +1937,8 @@ class NativeVerifier:
         self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
         _, tip_sha, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
         _, merged_tree, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^{{tree}}")
+        rc_parent, parent_raw, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^1", check=False)
+        parent_sha = parent_raw.strip() if rc_parent == 0 and valid_sha(parent_raw.strip()) else None
         rc_anc, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", merged_oid, tip_sha, check=False)
         if rc_anc != 0:
             return dict(action="stage2-plan", outcome="human", reasons=["merged_not_ancestor_of_tip"])
@@ -1818,7 +1964,10 @@ class NativeVerifier:
             else:
                 targets = [merged_oid, tip_sha]
 
-        if not self._write_preflight(ctx, "ready", [], targets=targets):
+        pf_extra = dict(targets=targets)
+        if parent_sha:
+            pf_extra["parent"] = parent_sha
+        if not self._write_preflight(ctx, "ready", [], **pf_extra):
             return dict(action="stage2-plan", outcome="human", reasons=["ownership_changed"])
         return dict(
             action="stage2-plan",
@@ -1829,6 +1978,7 @@ class NativeVerifier:
             merged=merged_oid,
             tip=tip_sha,
             merged_tree=merged_tree,
+            **(dict(parent=parent_sha) if parent_sha else {}),
             metadata_only_drift=metadata_only_drift,
             disjoint_drift=disjoint_drift,
             targets=targets,
@@ -1876,6 +2026,8 @@ class NativeVerifier:
                     or not reviewed or not reviewed.endswith(":" + cand["raw"])
                     or not self._current_assignment(ctx, require_active=True)):
                 return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"])
+            if any(r.get("upstream_failed") for r in proof) and baseline_report is None:
+                return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"])
             blocked = baseline_regression.record(self, ctx, proof, baseline_report)
             if blocked:
                 return blocked
@@ -1954,6 +2106,8 @@ class NativeVerifier:
                     self._report_result(ticket, "reverify")
                     return dict(action="finalize", outcome="reverify", live_tip=live_tip, tested_shas=shas_list)
 
+            if any(r.get("upstream_failed") for r in proof) and baseline_report is None:
+                return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"])
             blocked = baseline_regression.record(self, ctx, proof, baseline_report)
             if blocked:
                 return blocked
@@ -2008,11 +2162,19 @@ def main(argv=None):
     parser.add_argument("--baseline-report", help="Supplemental baseline comparison JSON for finalize")
     parser.add_argument("--comment-file", help="UTF-8 markdown comment file outside worktree to post before waking Dispatch")
     parser.add_argument("--auto-report", action="store_true")
+    parser.add_argument("--auto-comment", action="store_true",
+                        help="Post a concise deterministic summary comment before waking Dispatch (deliver/ci)")
+    parser.add_argument("--allow-upstream-baseline", action="store_true",
+                        help="Stage-2 only: verify failed commands against merged^1 before failing run-checks")
     args = parser.parse_args(argv)
     if args.baseline_report is not None and args.action != "finalize":
         parser.error("--baseline-report is only valid for finalize")
     if args.comment_file is not None and args.action not in ("finalize", "report-failure"):
         parser.error("--comment-file is only valid for finalize and report-failure")
+    if args.auto_comment and args.action not in ("deliver", "ci"):
+        parser.error("--auto-comment is only valid for deliver and ci")
+    if args.allow_upstream_baseline and args.action != "run-checks":
+        parser.error("--allow-upstream-baseline is only valid for run-checks")
     if args.action == "report-failure":
         if not args.ticket or not args.outcome:
             parser.error("--ticket and --outcome are required for report-failure")
@@ -2042,6 +2204,7 @@ def main(argv=None):
             evidence_dir=args.evidence_dir,
             base_sha=args.base_sha,
             scope_by_diff=args.scope_by_diff,
+            allow_upstream_baseline=args.allow_upstream_baseline,
         )
     elif args.action == "report-failure":
         result = verifier.report_failure(args.ticket, args.outcome, comment_file=args.comment_file)
@@ -2051,9 +2214,10 @@ def main(argv=None):
             pr_title=args.pr_title,
             pr_body_file=args.pr_body_file,
             pr_attribution=args.pr_attribution,
+            auto_comment=args.auto_comment,
         )
     elif args.action == "ci":
-        result = verifier.ci()
+        result = verifier.ci(auto_comment=args.auto_comment)
     elif args.action == "stage2-plan":
         result = verifier.stage2_plan()
     else:

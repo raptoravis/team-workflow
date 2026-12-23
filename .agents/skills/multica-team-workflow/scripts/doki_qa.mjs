@@ -37,29 +37,36 @@ export function qaEmail(slot) {
 }
 
 // Only one local browser can use a slot. OS releases the lock even on process exit.
-export async function acquireAccount() {
-  for (const slot of [1, 2, 3]) {
-    const lock = createServer(socket => socket.destroy())
-    try {
-      await new Promise((ready, reject) => {
-        lock.once('error', reject)
-        lock.listen({ host: '127.0.0.1', port: 48660 + slot, exclusive: true }, ready)
-      })
-      lock.unref()
-      let released = false
-      return {
-        slot,
-        email: qaEmail(slot),
-        release: () => {
-          if (!released) {
-            released = true
-            lock.close()
-          }
-        },
+export async function acquireAccount({ waitMs = 0, pollMs = 2000 } = {}) {
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0)
+  const stepMs = Math.max(50, Number(pollMs) || 2000)
+  while (true) {
+    for (const slot of [1, 2, 3]) {
+      const lock = createServer(socket => socket.destroy())
+      try {
+        await new Promise((ready, reject) => {
+          lock.once('error', reject)
+          lock.listen({ host: '127.0.0.1', port: 48660 + slot, exclusive: true }, ready)
+        })
+        lock.unref()
+        let released = false
+        return {
+          slot,
+          email: qaEmail(slot),
+          release: () => {
+            if (!released) {
+              released = true
+              lock.close()
+            }
+          },
+        }
+      } catch (error) {
+        if (error.code !== 'EADDRINUSE') throw error
       }
-    } catch (error) {
-      if (error.code !== 'EADDRINUSE') throw error
     }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await new Promise(r => setTimeout(r, Math.min(stepMs, remaining)))
   }
   throw Error('All three dedicated dev QA account slots are busy')
 }
@@ -499,7 +506,7 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
     await dialog.waitFor()
     await check()
     const code = fixedCode(repo)
-    account = await acquireAccount()
+    account = await acquireAccount({ waitMs: 30000, pollMs: 2000 })
     let session
     try {
       if (new URL(page.url()).origin !== origin) throw Error()
@@ -539,7 +546,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
   let browser, account
   try {
     verifyDeployment(await json(client, '/api/deploy-info'), sha)
-    account = await acquireAccount()
+    account = await acquireAccount({ waitMs: 30000, pollMs: 2000 })
     const { email, slot } = account
     await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } })
     const session = await json(client, '/api/auth/email/verify', {

@@ -24,17 +24,21 @@ def create(cli, project, scope, title, body):
                            "--description-stdin", "--pr-auto-complete", "off", stdin=marked)
             except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
                 try:
-                    rows = project_issues(
+                    rows = list(project_issues(
                         {"project": project},
                         cli,
-                        fields="id,identifier,title,description",
-                        include_closed=True,
-                    )
+                        fields="id,project_id,identifier,title,status",
+                    ))
+                    candidates = [
+                        row for row in rows
+                        if isinstance(row, dict) and row.get("title") == title
+                    ]
+                    multica_api.hydrate_descriptions(candidates, cli)
                 except Exception:
                     raise exc
                 matches = [
-                    row for row in rows
-                    if isinstance(row, dict) and marker in (row.get("description") or "").splitlines()
+                    row for row in candidates
+                    if marker in (row.get("description") or "").splitlines()
                 ]
                 if len(matches) == 1 and matches[0].get("id"):
                     return matches[0]

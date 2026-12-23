@@ -435,3 +435,501 @@ class VerificationRegression(unittest.TestCase):
                 result = verifier.finalize()
                 self.assertEqual(result["outcome"], "tested" if change == "ok" else "human")
                 self.assertEqual("mtw_tested" in meta, change == "ok")
+
+    def test_stage1_preflight_includes_redacted_comment_threads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            work = home / "work"
+            work.mkdir()
+            io = verify.FakeVerifyIO(work)
+            fixture = verify.NativeVerifyTests()
+            claim, meta = fixture._seed_issue(io, stage="mtw:verify:stage-1", ticket="501.n5.verify." + verify.VER_ID)
+            meta.pop("mtw_tested")
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run"))
+            io.runs[verify.ISSUE_ID].append(dict(id="run", status="running", agent_id=verify.VER_ID))
+            orig_cli = io.cli
+            def cli_with_comments(*args, **kwargs):
+                if args[:3] == ("issue", "comment", "list"):
+                    return [dict(id=f"c{i}", content=f"msg {i} token=secret{i}", created_at=f"2026-12-23T0{i}:00:00Z") for i in range(6)]
+                return orig_cli(*args, **kwargs)
+            io.cli = cli_with_comments
+            verifier = fixture._make_verifier(io)
+            verifier.runtime_home = home
+            res = verifier.preflight(auto_report=True)
+            self.assertEqual(res["outcome"], "ready")
+            self.assertEqual(len(res["threads"]), 4)
+            self.assertEqual(res["older_threads"], 2)
+            self.assertNotIn("secret", json.dumps(res["threads"]))
+
+
+class HandoffAndDiagnosticsRegression(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_multica_api_transient_retries_and_dispatch_diagnostics(self):
+        import io as pyio
+        import subprocess
+        import multica_api
+        import native_dispatch as nd
+
+        for msg in ("500 Internal Server Error", "429 Too Many Requests", "TLS handshake timeout"):
+            self.assertTrue(multica_api.is_transient_transport_error(msg), msg)
+
+        attempts = {"n": 0}
+        def fake_run(cmd, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="503 Service Unavailable")
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+
+        with patch.object(multica_api.subprocess, "run", side_effect=fake_run), patch("time.sleep"):
+            self.assertEqual(multica_api.cli("issue", "get", "id-1"), {"ok": True})
+        self.assertEqual(attempts["n"], 3)
+
+        # Writes must never be replayed even on transient transport errors.
+        write_attempts = {"n": 0}
+        def fake_write(cmd, **kwargs):
+            write_attempts["n"] += 1
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="503 Service Unavailable")
+        with patch.object(multica_api.subprocess, "run", side_effect=fake_write), patch("time.sleep"):
+            with self.assertRaises(RuntimeError):
+                multica_api.cli("issue", "update", "id-1", "--status", "done")
+        self.assertEqual(write_attempts["n"], 1)
+
+        # Sanitized error reason + CLI verb in MTW_DISPATCH_ERROR (never raw stderr).
+        self.assertEqual(nd._failure_reason(RuntimeError("('issue', 'list'): 502 Bad Gateway")), "upstream_server_error")
+        self.assertEqual(nd._failure_reason(RuntimeError("('issue', 'list'): 429 Too Many Requests")), "rate_limited")
+        self.assertEqual(nd._failure_reason(RuntimeError("('issue', 'list'): could not reach the multica server")), "server_unreachable")
+        self.assertEqual(nd._failure_reason(RuntimeError("('issue', 'list'): unexpected EOF")), "connection_eof")
+        self.assertEqual(nd._failure_command(RuntimeError("('issue', 'list'): secret=abc")), "issue.list")
+        self.assertIsNone(nd._failure_command(RuntimeError("('BAD!', 'cmd'): secret=abc")))
+
+        buf = pyio.StringIO()
+        args = SimpleNamespace(task_id=None, mode="dev", dry_run=True)
+        with patch("sys.stderr", buf):
+            nd._report_failure(args, RuntimeError("('issue', 'list'): 503 Service Unavailable token=leak"))
+        out = buf.getvalue()
+        self.assertIn("cmd=issue.list", out)
+        self.assertIn("reason=upstream_server_error", out)
+        self.assertNotIn("leak", out)
+
+    def test_coalesced_wake_triggers_followup_recheck_pass_under_lock(self):
+        import dispatch_runtime
+        from native_autopilots import dev_prompt
+
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        item["workspace_id"] = cfg["workspace"]
+        claim = json.loads(item["metadata"]["mtw_native_claim"])
+        claim["dispatch_wake"] = dict(control=cfg["control_issue"], rule="ap-dev", agent=cfg["dispatcher_agent"])
+        item["metadata"]["mtw_native_claim"] = json.dumps(claim)
+        io.autopilots["ap-dev"]["description"] = dev_prompt(cfg["native_scope"])
+        io.ap_runs["ap-dev"][0]["triggered_at"] = io.ap_runs["ap-dev"][0]["created_at"]
+        io.ap_runs["ap-dev"][0]["status"] = "running"
+
+        # Simulate worker finishing while pass #1 is running under run_exclusive.
+        calls = []
+        class FakeRunner:
+            def __init__(self, n):
+                self.n = n
+                self.config = cfg
+                self.mode = "dev"
+                self.io = io
+                self.task_id = "t1"
+                self.dry_run = False
+                self.notifier = None
+                self.runtime_home = None
+                self.report = {"notifications": {"sent": 0, "skipped_dedupe": 0, "failed": 0, "dry_run": 0, "events": []}}
+
+            def run(self):
+                calls.append(self.n)
+                if self.n == 1:
+                    wake = dispatch_runtime.wake_dispatch(io.cli, item, claim, io.now(), home=self.runtime_home)
+                    assert wake == "coalesced"
+                    return dict(exit_reason="completed", scanned=2, dispatched=0, handoffs=0, waiting=1, closed=0, writes=0,
+                                blocked=[], notifications={"sent": 0, "skipped_dedupe": 0, "failed": 0, "dry_run": 0, "events": []})
+                return dict(exit_reason="completed", scanned=2, dispatched=1, handoffs=1, waiting=0, closed=0, writes=3,
+                            blocked=[], notifications={"sent": 1, "skipped_dedupe": 0, "failed": 0, "dry_run": 0, "events": ["ev1"]})
+
+        first = FakeRunner(1)
+        first.runtime_home = self.home
+        second = FakeRunner(2)
+        second.runtime_home = self.home
+        merged = dispatch_runtime.run_exclusive(first, rerun_factory=lambda: second)
+        self.assertEqual(calls, [1, 2])
+        self.assertTrue(merged["rechecked"])
+        self.assertEqual(merged["dispatched"], 1)
+        self.assertEqual(merged["handoffs"], 1)
+        self.assertEqual(merged["writes"], 3)
+        self.assertEqual(merged["notifications"]["sent"], 1)
+        self.assertEqual(first.report["notifications"]["sent"], 1)
+
+    def test_worker_preflight_and_submit_for_dev_and_review(self):
+        import dispatch_runtime
+        from native_autopilots import dev_prompt
+
+        # Dev preflight + submit
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        item["workspace_id"] = cfg["workspace"]
+        item["status"] = "in_progress"
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        dev_claim = json.loads(meta["mtw_native_claim"])
+        dev_claim["dispatch_wake"] = dict(control=cfg["control_issue"], rule="ap-dev", agent=cfg["dispatcher_agent"])
+        meta["mtw_native_claim"] = json.dumps(dev_claim)
+        meta.pop("mtw_result", None)
+        meta.pop("mtw_candidate", None)
+        io.autopilots["ap-dev"]["description"] = dev_prompt(cfg["native_scope"])
+        io.ap_runs["ap-dev"][0]["triggered_at"] = io.ap_runs["ap-dev"][0]["created_at"]
+        io.runs["feature"][0]["status"] = "running"
+
+        work = self.home / "feature"
+        work.mkdir()
+        meta["mtw_issue_workspace"] = json.dumps(dict(
+            version=1, scope=cfg["native_scope"], issue="feature", path=str(work),
+            common_dir=str(self.home), branch="mtw/issue-feature", state="ready",
+        ))
+        comments = []
+        triggers = []
+        orig_cli = io.cli
+        def cli(*args, stdin=None, **kwargs):
+            if args[:3] == ("issue", "comment", "add"):
+                comments.append(stdin)
+                return {"id": "c-new"}
+            if args[:2] == ("autopilot", "trigger"):
+                triggers.append(args)
+                return {}
+            return orig_cli(*args)
+
+        pf = dispatch_runtime.worker_preflight(cli, "feature", ticket, "dev", "agent-dev", now=io.now())
+        self.assertEqual(pf["status"], "ready")
+        self.assertEqual(json.loads(meta["mtw_native_preflight"])["ticket"], ticket)
+
+        # Reject comment file inside worktree.
+        inside = work / "reply.md"
+        inside.write_text("bad", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            dispatch_runtime.worker_submit(cli, "feature", ticket, "dev", "agent-dev", "review",
+                                           base="a" * 40, comment_file=str(inside), now=io.now())
+        inside.unlink()
+
+        outside = self.home / "reply.md"
+        outside.write_text("Dev summary body", encoding="utf-8")
+        def fake_git(*args):
+            if args[0] == "branch":
+                return "mtw/issue-feature\n"
+            if args[0] == "rev-parse" and args[1] == "--git-common-dir":
+                return str(self.home) + "\n"
+            if args[0] == "rev-parse" and args[1] == "HEAD":
+                return "b" * 40 + "\n"
+            if args[0] == "write-tree":
+                return "c" * 40 + "\n"
+            return ""
+
+        with patch.object(Path, "cwd", return_value=work), \
+                patch.object(dispatch_runtime, "_git_output", side_effect=fake_git), \
+                patch.object(dispatch_runtime.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="")), \
+                patch.object(dispatch_runtime.subprocess, "check_output", return_value=b"frontend/a.py\0"):
+            res = dispatch_runtime.worker_submit(
+                cli, "feature", ticket, "dev", "agent-dev", "review",
+                base="a" * 40, expected_tree="c" * 40, comment_file=str(outside), now=io.now(),
+            )
+        self.assertTrue(res["comment_posted"])
+        self.assertEqual(comments, ["Dev summary body"])
+        self.assertEqual(meta["mtw_candidate"], f"{ticket}:{'a'*40}:{'b'*40}:-:-:{'c'*40}")
+        self.assertEqual(meta["mtw_result"], f"{ticket}:review")
+        self.assertEqual(res["files"], 1)
+        self.assertEqual(res["wake"], "requested")
+
+        # Review preflight + submit approved
+        rev_ticket = "600.n6.review.agent-review"
+        cand = meta["mtw_candidate"]
+        item["status"] = "in_review"
+        item["assignee_id"] = "agent-review"
+        item["labels"] = [{"name": "mtw:review:pending"}]
+        meta["mtw_ticket"] = rev_ticket
+        meta.pop("mtw_result", None)
+        meta["mtw_native_claim"] = json.dumps(dict(
+            json.loads(meta["mtw_native_claim"]),
+            role="review", agent="agent-review", stage="mtw:review:pending",
+            ticket=rev_ticket, input=cand, run_id="rev-run-1",
+        ))
+        io.runs["feature"] = [dict(id="rev-run-1", status="running", agent_id="agent-review")]
+
+        rpf = dispatch_runtime.worker_preflight(cli, "feature", rev_ticket, "review", "agent-review", now=io.now())
+        self.assertEqual(rpf["review_input"], f"{rev_ticket}:{cand}")
+        self.assertEqual(meta["mtw_review_input"], f"{rev_ticket}:{cand}")
+
+        rev_reply = self.home / "rev.md"
+        rev_reply.write_text("Approved!", encoding="utf-8")
+        rsub = dispatch_runtime.worker_submit(
+            cli, "feature", rev_ticket, "review", "agent-review", "approved",
+            comment_file=str(rev_reply), now=io.now(),
+        )
+        self.assertEqual(rsub["reviewed"], f"{rev_ticket}:{cand}")
+        self.assertEqual(meta["mtw_reviewed"], f"{rev_ticket}:{cand}")
+        self.assertEqual(meta["mtw_result"], f"{rev_ticket}:approved")
+        self.assertTrue(rsub["comment_posted"])
+        self.assertEqual(rsub["wake"], "requested")
+
+    def test_worker_submit_retry_does_not_repost_comment(self):
+        import dispatch_runtime
+        from native_autopilots import qa_handoff_prompt
+
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        io.autopilots["ap-qa_handoff"]["description"] = qa_handoff_prompt(cfg["native_scope"])
+        io.ap_runs["ap-qa_handoff"][0]["triggered_at"] = io.ap_runs["ap-qa_handoff"][0]["created_at"]
+        qa_ticket = "701.n7.qa.agent-qa"
+        claim = dict(
+            agent="agent-qa", role="qa", ticket=qa_ticket, run_id="qa-run-1", qa_paths=1,
+            dispatch_wake=dict(control=cfg["control_issue"], rule="ap-qa_handoff", agent=cfg["dispatcher_agent"]),
+        )
+        item = io.add_issue(
+            "qa-1", status="in_progress", assignee="agent-qa", labels=("mtw:type:qa-session",),
+            metadata=dict(mtw_native_scope=cfg["native_scope"], mtw_ticket=qa_ticket, mtw_native_claim=json.dumps(claim)),
+        )
+        item["workspace_id"] = cfg["workspace"]
+        io.runs["qa-1"] = [dict(id="qa-run-1", status="running", agent_id="agent-qa")]
+        comments = []
+        fail_result = [True]
+        orig_cli = io.cli
+        def cli(*args, stdin=None, **kwargs):
+            if args[:3] == ("issue", "comment", "add"):
+                comments.append(stdin)
+                return {"id": "c"}
+            if args[:2] == ("autopilot", "trigger"):
+                return {}
+            if args[:3] == ("issue", "metadata", "set") and "mtw_result" in args and fail_result[0]:
+                fail_result[0] = False
+                raise RuntimeError("('issue', 'metadata'): 503 service unavailable")
+            return orig_cli(*args)
+
+        reply = self.home / "retry.md"
+        reply.write_text("deploying", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            dispatch_runtime.worker_submit(cli, "qa-1", qa_ticket, "qa", "agent-qa", "awaiting_deploy",
+                                           comment_file=str(reply), now=io.now())
+        self.assertEqual(comments, ["deploying"])
+        self.assertNotIn("mtw_result", item["metadata"])
+        res = dispatch_runtime.worker_submit(cli, "qa-1", qa_ticket, "qa", "agent-qa", "awaiting_deploy",
+                                             comment_file=str(reply), now=io.now())
+        self.assertEqual(comments, ["deploying"])
+        self.assertTrue(res["comment_posted"])
+        self.assertEqual(item["metadata"]["mtw_result"], f"{qa_ticket}:awaiting_deploy")
+
+    def test_qa_preflight_submit_and_wait_guard_release_backoff(self):
+        import dispatch_runtime
+        import qa_paths
+        from native_autopilots import qa_handoff_prompt
+
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        io.autopilots["ap-qa_handoff"]["description"] = qa_handoff_prompt(cfg["native_scope"])
+        io.ap_runs["ap-qa_handoff"][0]["triggered_at"] = io.ap_runs["ap-qa_handoff"][0]["created_at"]
+        qa_ticket = "700.n7.qa.agent-qa"
+        claim = dict(
+            agent="agent-qa", role="qa", ticket=qa_ticket, run_id="qa-run-1", qa_paths=1,
+            dispatch_wake=dict(control=cfg["control_issue"], rule="ap-qa_handoff", agent=cfg["dispatcher_agent"]),
+        )
+        item = io.add_issue(
+            "qa-1", status="in_progress", assignee="agent-qa",
+            labels=("mtw:type:qa-session",),
+            metadata=dict(
+                mtw_native_scope=cfg["native_scope"],
+                mtw_ticket=qa_ticket,
+                mtw_native_claim=json.dumps(claim),
+            ),
+        )
+        item["workspace_id"] = cfg["workspace"]
+        io.runs["qa-1"] = [dict(id="qa-run-1", status="running", agent_id="agent-qa")]
+        comments = []
+        statuses = []
+        orig_cli = io.cli
+        def cli(*args, stdin=None, **kwargs):
+            if args[:3] == ("issue", "comment", "add"):
+                comments.append(stdin)
+                return {"id": "c-qa"}
+            if args[:2] == ("issue", "status"):
+                statuses.append(args[3])
+                item["status"] = args[3]
+                return {}
+            if args[:2] == ("autopilot", "trigger"):
+                return {}
+            return orig_cli(*args)
+
+        pf = dispatch_runtime.worker_preflight(cli, "qa-1", qa_ticket, "qa", "agent-qa", now=io.now())
+        self.assertEqual(pf["status"], "ready")
+        reply = self.home / "qa-wait.md"
+        reply.write_text("deploying", encoding="utf-8")
+        res_wait = dispatch_runtime.worker_submit(
+            cli, "qa-1", qa_ticket, "qa", "agent-qa", "awaiting_deploy",
+            comment_file=str(reply), now=io.now(),
+        )
+        self.assertEqual(item["metadata"]["mtw_native_wait"], "deploy")
+        self.assertEqual(item["metadata"]["mtw_result"], f"{qa_ticket}:awaiting_deploy")
+        self.assertEqual(res_wait["wake"], "requested")
+
+        # Reset for done closure
+        item["metadata"].pop("mtw_result")
+        done_reply = self.home / "qa-done.md"
+        done_reply.write_text("all passed", encoding="utf-8")
+        res_done = dispatch_runtime.worker_submit(
+            cli, "qa-1", qa_ticket, "qa", "agent-qa", "done",
+            comment_file=str(done_reply), now=io.now(),
+        )
+        self.assertTrue(res_done["closed"])
+        self.assertEqual(item["metadata"]["mtw_consumed"], qa_ticket)
+        self.assertEqual(statuses, ["done"])
+        self.assertNotIn("mtw_native_wait", item["metadata"])
+
+        # wait_guard exponential backoff on unchanged release vs normal backoff on changed release
+        r1 = qa_paths.retry_record(None, "wait_guard", "t1", 1000, release="rel-a")
+        self.assertEqual(r1["retry_at"] - 1000, 3600)
+        r2_same = qa_paths.retry_record(r1, "wait_guard", "t2", 5000, release="rel-a")
+        self.assertEqual(r2_same["retry_at"] - 5000, 14400)  # 3600 * 2^2 (extra step for unchanged static guard)
+        r2_new = qa_paths.retry_record(r1, "wait_guard", "t2", 5000, release="rel-b")
+        self.assertEqual(r2_new["retry_at"] - 5000, 7200)
+
+    def test_verify_deliver_and_ci_auto_comment_and_mergeability_poll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            work = home / "work"
+            work.mkdir()
+            io = verify.FakeVerifyIO(work)
+            fixture = verify.NativeVerifyTests()
+            # 1. deliver --auto-comment posts comment before reporting published
+            claim, meta = fixture._seed_issue(io, stage="mtw:verify:deliver", ticket="710.n7.verify." + verify.VER_ID)
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run-d"))
+            io.runs[verify.ISSUE_ID].append(dict(id="run-d", status="running", agent_id=verify.VER_ID))
+            comments = []
+            orig_cli = io.cli
+            def cli_rec(*args, stdin=None, **kwargs):
+                if args[:3] == ("issue", "comment", "add"):
+                    comments.append(stdin)
+                    return {"id": "c1"}
+                return orig_cli(*args)
+            io.cli = cli_rec
+            verifier = fixture._make_verifier(io)
+            verifier.runtime_home = home
+            res_del = verifier.deliver(auto_comment=True)
+            self.assertEqual(res_del["outcome"], "published")
+            self.assertTrue(res_del["comment_posted"])
+            self.assertEqual(len(comments), 1)
+            self.assertIn("mtw:verify:deliver", comments[0])
+
+            # 2. ci --auto-comment polls through transient mergeability_unknown -> MERGEABLE -> merges & comments
+            claim2, meta2 = fixture._seed_issue(io, stage="mtw:verify:ci", ticket="711.n7.verify." + verify.VER_ID)
+            meta2["mtw_native_claim"] = json.dumps(dict(claim2, run_id="run-c"))
+            io.runs[verify.ISSUE_ID] = [dict(id="run-c", status="running", agent_id=verify.VER_ID)]
+            io.issues[verify.CTRL_ID]["metadata"][verify.MERGE_SLOT_KEY] = json.dumps(dict(
+                scope=io.scope, issue=verify.ISSUE_ID, pr=910,
+                commit=verify.SHA_COMMIT, base=verify.SHA_BASE,
+                ticket="711.n7.verify." + verify.VER_ID, verify=verify.VER_ID,
+            ))
+            io.gh_state["pr_checks"] = [dict(name="Skill validation", state="SUCCESS")]
+            views = [
+                dict(number=910, state="OPEN", isDraft=False, baseRefName=verify.BRANCH,
+                     headRefName=f"fix/issue-{verify.ISSUE_ID}", headRefOid=verify.SHA_COMMIT, isCrossRepository=False,
+                     mergeable="UNKNOWN", mergeStateStatus="UNKNOWN", url="https://example/pull/910"),
+                dict(number=910, state="OPEN", isDraft=False, baseRefName=verify.BRANCH,
+                     headRefName=f"fix/issue-{verify.ISSUE_ID}", headRefOid=verify.SHA_COMMIT, isCrossRepository=False,
+                     mergeable="MERGEABLE", mergeStateStatus="CLEAN", url="https://example/pull/910"),
+                dict(number=910, state="MERGED", isDraft=False, baseRefName=verify.BRANCH,
+                     headRefName=f"fix/issue-{verify.ISSUE_ID}", headRefOid=verify.SHA_COMMIT, isCrossRepository=False,
+                     mergeCommit=dict(oid=verify.SHA_MERGED), url="https://example/pull/910"),
+            ]
+            orig_gh = io.gh
+            io.gh_state["ref_sha"] = verify.SHA_TIP
+            io.gh_state["compare"][f"{verify.SHA_BASE}...{verify.SHA_TIP}"] = {"status": "ahead"}
+            io.gh_state["pr_view"]["910"] = dict(views[1])
+            def gh_poll(*args, **kwargs):
+                if args[:2] == ("pr", "view"):
+                    return views.pop(0) if len(views) > 1 else views[0]
+                return orig_gh(*args, **kwargs)
+            io.gh = gh_poll
+            io.git_state["ancestors"].add((verify.SHA_MERGED, verify.SHA_TIP))
+            with patch("native_verify.time.sleep") as mock_sleep:
+                res_ci = verifier.ci(auto_comment=True)
+            self.assertEqual(mock_sleep.call_count, 1)
+            self.assertEqual(res_ci["outcome"], "awaiting_merge")
+            self.assertTrue(res_ci["comment_posted"])
+            self.assertEqual(len(comments), 2)
+            self.assertIn("MERGED", comments[1])
+
+    def test_stage2_upstream_parent_baseline_avoids_false_human_and_requires_baseline_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            work = home / "work"
+            work.mkdir()
+            io = verify.FakeVerifyIO(work)
+            fixture = verify.NativeVerifyTests()
+            ticket = "810.n8.verify." + verify.VER_ID
+            claim, meta = fixture._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run-s2"))
+            io.runs[verify.ISSUE_ID].append(dict(id="run-s2", status="running", agent_id=verify.VER_ID))
+            parent_sha = "d" * 40
+            merged = verify.SHA_MERGED
+            io.gh_state["pr_view"]["910"] = dict(
+                state="MERGED", baseRefName=verify.BRANCH,
+                headRefOid=verify.SHA_COMMIT, mergeCommit=dict(oid=merged), isCrossRepository=False,
+            )
+            io.git_state.update(fetch_head=merged, branch="", head=merged, tree=verify.SHA_MERGED_TREE, head_tree=verify.SHA_MERGED_TREE)
+            orig_git = io.git
+            def git_with_parent(cwd, *args, check=True):
+                if args == ("rev-parse", f"{merged}^1"):
+                    return 0, parent_sha, ""
+                if args[:2] == ("worktree", "add"):
+                    Path(args[3]).mkdir(parents=True, exist_ok=True)
+                    return 0, "", ""
+                if args[:2] == ("worktree", "remove"):
+                    return 0, "", ""
+                return orig_git(cwd, *args, check=check)
+            io.git = git_with_parent
+
+            verifier = fixture._make_verifier(io)
+            verifier.runtime_home = home
+            spec = home / "checks.json"
+            spec.write_text(json.dumps(dict(executor="host", commands=[["pytest"]])))
+
+            plan = verifier.stage2_plan()
+            self.assertEqual(plan["outcome"], "ready")
+            self.assertEqual(plan["parent"], parent_sha)
+
+            # Case 1: command fails on merged, PASSES on parent -> real regression -> ok=False, no receipt
+            def run_cmd_reg(cwd, cmd, log_file, timeout=3600):
+                Path(log_file).write_text("output\n", encoding="utf-8")
+                is_parent = "_parent_baseline" in str(cwd)
+                return (0 if is_parent else 1), 0.1, "fail"
+            io.run_cmd = run_cmd_reg
+            reg = verifier.run_checks(checks_file=spec, evidence_dir=home / "logs1", allow_upstream_baseline=True)
+            self.assertFalse(reg["ok"])
+            self.assertFalse(reg["upstream_baseline_matched"])
+
+            # Case 2: command fails on BOTH merged and parent -> receipt recorded with upstream_failed
+            def run_cmd_up(cwd, cmd, log_file, timeout=3600):
+                Path(log_file).write_text("same upstream error\n", encoding="utf-8")
+                return 1, 0.1, "same upstream error"
+            io.run_cmd = run_cmd_up
+            up = verifier.run_checks(checks_file=spec, evidence_dir=home / "logs2", allow_upstream_baseline=True)
+            self.assertTrue(up["ok"])
+            self.assertTrue(up["upstream_baseline_matched"])
+
+            # Finalize WITHOUT baseline_report must be rejected!
+            no_rep = verifier.finalize(tested_shas=merged)
+            self.assertEqual(no_rep["outcome"], "human")
+            self.assertIn("missing_upstream_baseline_report", no_rep["reasons"])
+
+            # Finalize WITH baseline_report against parent_sha succeeds and files [基线回归]
+            rep_file = home / "baseline.json"
+            rep_file.write_text(json.dumps(dict(
+                ticket=ticket,
+                base=parent_sha,
+                command="pytest",
+                environment="windows",
+                baseline={"tests/test_up.py::test_symlink": "PermissionError: WinError 5"},
+                targets={verify.SHA_MERGED_TREE: {"tests/test_up.py::test_symlink": "PermissionError: WinError 5"}},
+            )), encoding="utf-8")
+            with patch("baseline_regression.tracking_issue", return_value=dict(id="b-track", identifier="BMTX-999")):
+                fin = verifier.finalize(tested_shas=merged, baseline_report=str(rep_file))
+            self.assertEqual(fin["outcome"], "passed")
+            self.assertEqual(fin["baseline_issue"], "BMTX-999")

@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 
 from check_runtime import digest
-from multica_api import issue_title
+from multica_api import hydrate_descriptions, issue_title
 from native_contract import VERIFY_BUG_SOURCE_LABEL, parse_candidate
 from queue_drain import closed, marked_body, reserve_intake
 from workflow_admin import project_issues
@@ -109,10 +109,13 @@ def _required_test_cases(issue):
     }
 
 
-def compare(report, ticket, candidate, trees):
+def compare(report, ticket, candidate, trees, *, allowed_bases=None):
     """Only an exact subset of known failures may remain on each tested tree."""
+    valid_bases = {candidate["base"]} if candidate and candidate.get("base") else set()
+    if allowed_bases:
+        valid_bases.update(b for b in allowed_bases if isinstance(b, str) and b.strip())
     if (not isinstance(report, dict) or not candidate or report.get("ticket") != ticket
-            or report.get("base") != candidate["base"] or not trees
+            or report.get("base") not in valid_bases or not trees
             or not isinstance(report.get("targets"), dict) or set(report["targets"]) != set(trees)
             or not all(isinstance(report.get(k), str) and report[k].strip() for k in ("command", "environment"))):
         raise ValueError("missing or stale baseline evidence")
@@ -145,12 +148,15 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
         nonlocal has_partial
         matches = []
         cross_matches = []
-        fields = "id,project_id,identifier,title,description,status,status_category,creator_type,creator_id,created_at,labels,metadata"
-        for row in project_issues({"project": worker.project}, api, fields=fields):
+        fields = "id,project_id,identifier,title,status,status_category,creator_type,creator_id,created_at,labels,metadata"
+        open_rows = [
+            row for row in project_issues({"project": worker.project}, api, fields=fields)
+            if row["id"] != worker.issue_id and not closed(row)
+        ]
+        hydrate_descriptions(open_rows, api)
+        for row in open_rows:
             body = row.get("description") or ""
             lines = body.splitlines()
-            if row["id"] == worker.issue_id or closed(row):
-                continue
             if expected_nonce and f"MTW_FOLLOWUP {expected_nonce}" in lines:
                 matches.append(row)
             elif not expected_nonce and (base_marker in lines or scoped_marker in lines):
@@ -287,7 +293,14 @@ def record(worker, ctx, proof, path):
             pub = parse_published(ctx["meta"].get("mtw_published", ""), allow_legacy=True)
             candidate = pub["tested"]["candidate"] if pub else None
         trees = [r["tree"] for r in proof]
-        failures = compare(report, ctx["ticket"], candidate, trees)
+        allowed_bases = None
+        if is_stage2:
+            from native_verify import parse_json_str
+            pf = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
+            parent = pf.get("parent") if isinstance(pf, dict) else None
+            if isinstance(parent, str) and parent:
+                allowed_bases = {parent}
+        failures = compare(report, ctx["ticket"], candidate, trees, allowed_bases=allowed_bases)
         if failures is None:
             outcome = "reject" if ctx["stage"] == "mtw:verify:stage-1" else "regression"
             return dict(action="finalize", outcome=outcome, reasons=["new_or_changed_failure"], reported=False)
@@ -295,13 +308,14 @@ def record(worker, ctx, proof, path):
         if required_cases and any(name in required_cases for name in failures):
             outcome = "reject" if ctx["stage"] == "mtw:verify:stage-1" else "regression"
             return dict(action="finalize", outcome=outcome, reasons=["required_case_excused_as_baseline"], reported=False)
+        baseline_sha = report["base"]
         tracking = tracking_issue(
-            worker, ctx, candidate["base"], failures,
+            worker, ctx, baseline_sha, failures,
             command=report.get("command"), environment=report.get("environment"),
         )
         if not worker._current_assignment(ctx, require_active=True):
             raise ValueError("ownership changed")
-        summary = dict(ticket=ctx["ticket"], base=candidate["base"], trees=trees, issue=tracking["id"],
+        summary = dict(ticket=ctx["ticket"], base=baseline_sha, trees=trees, issue=tracking["id"],
                        identifier=tracking["identifier"], count=len(failures), evidence=digest(report))
         worker._set_meta(worker.issue_id, "mtw_baseline_regression", json.dumps(summary, separators=(",", ":")))
         if not worker._current_assignment(ctx, require_active=True):

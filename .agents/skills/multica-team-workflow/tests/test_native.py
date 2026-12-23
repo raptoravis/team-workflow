@@ -76,6 +76,8 @@ class NativeInstallation(unittest.TestCase):
             role = "issuebot" if "MTW_NATIVE_ISSUEBOT 1" in lines else "dispatch"
             if "MTW_NATIVE_SCANBOT 1" in lines:
                 role = "scanbot"
+            if "MTW_NATIVE_GENERALBOT 1" in lines:
+                role = "generalbot"
             agent=dict(id=role,workspace_id="ws",name=a[a.index("--name")+1],owner_id="owner",runtime_id=a[a.index("--runtime-id")+1],status="idle",permission_mode="private",max_concurrent_tasks=int(a[a.index("--max-concurrent-tasks")+1]),
                        instructions=a[a.index("--instructions")+1],model=a[a.index("--model")+1],thinking_level=a[a.index("--thinking-level")+1])
             if "--permission-mode" in a:
@@ -1059,6 +1061,32 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(sum(a[:2] == ("agent", "update") for a in self.calls), update_count)
         self.assertEqual(len(self.agents), 7)
         self.assertEqual(len(self.autos), 4)
+
+    def test_native_role_tiering_for_codex_and_antigravity_and_model_tier_rebalance(self):
+        rich_codex = [
+            dict(slug="gpt-6.3-astra", priority=1, visibility="list", default_reasoning_level="medium",
+                 supported_reasoning_levels=[{"effort": e} for e in ("low", "medium", "high", "xhigh")]),
+            dict(slug="gpt-6.2-sol", priority=3, visibility="list", default_reasoning_level="low",
+                 supported_reasoning_levels=[{"effort": e} for e in ("low", "medium", "high")]),
+        ]
+        with patch.object(model_settings, "codex_catalog", return_value=rich_codex):
+            self.install()
+            state = native.native_state(self.home)
+            by_role = {a["role"]: (a["model"], a["thinking_level"]) for a in state["agents"]}
+            self.assertEqual(by_role["Dispatchbot"], ("gpt-6.2-sol", "low"))
+            self.assertEqual(by_role["Issuebot"], ("gpt-6.2-sol", "low"))
+            self.assertEqual(by_role["Scanbot"], ("gpt-6.2-sol", "low"))
+            self.args.model_tier = "quality"
+            self.install()
+            state_q = native.native_state(self.home)
+            by_role_q = {a["role"]: (a["model"], a["thinking_level"]) for a in state_q["agents"]}
+            self.assertEqual(by_role_q["Dispatchbot"], ("gpt-6.2-sol", "medium"))
+            self.assertEqual(by_role_q["Issuebot"], ("gpt-6.2-sol", "medium"))
+            self.assertEqual(by_role_q["Scanbot"], ("gpt-6.2-sol", "medium"))
+            self.args.model_tier = "fast"
+            self.install()
+            state_f = native.native_state(self.home)
+            self.assertEqual(state_f["agents"][0]["thinking_level"], "low")
 
     def test_explicit_resume_only_restarts_recorded_quota_paused_rules(self):
         self.install()

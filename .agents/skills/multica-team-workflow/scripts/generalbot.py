@@ -18,14 +18,14 @@ import general_quality as quality
 import general_metrics
 from general_project import project_report
 from installation_lock import installation_lock
-from multica_api import QA_TITLE_PREFIX, check_scope, cli, load, parallel_reads
+from multica_api import QA_TITLE_PREFIX, check_scope, cli, hydrate_descriptions, load, parallel_reads
 from native_autopilots import (GENERAL_RULES, execution_history, general_rule_assignee, general_rule_matches,
                                rule_specs, schedule_overdue, scheduled_status, validate_schedule)
 from native_contract import CONTROL_LABEL, matches_control, parse_candidate, scope_digest
 from setup_workflow import matches_scope
 
 CST = timezone(timedelta(hours=8))
-FIELDS = ("id,identifier,project_id,workspace_id,title,description,status,status_category,labels,metadata,"
+FIELDS = ("id,identifier,project_id,workspace_id,title,status,status_category,labels,metadata,"
           "created_at,updated_at,last_activity_at,due_date,blocked_count")
 PAGE = 30
 GENERAL_FEISHU_CONFIG = "general-feishu-notify.json"
@@ -578,12 +578,25 @@ def notify(home, state, result, api, now, *, live=None):
                              dedupe_key=f"{scope_digest(state)}:{lane}:{destination}:{key}")["status"]
 
 
-def quality_section(state, data, result, now, offset):
+def quality_section(state, data, result, now, offset, api=None):
     findings = quality.patterns(data["issues"])
     pairs, files = findings["similar"], findings["common_files"]
     result["patterns"] = dict(similar=pairs[offset:offset+PAGE], common_files=files[offset:offset+PAGE],
                               pair_count=len(pairs), file_count=len(files))
     result["summary"].append(f"历史缺陷相似 {len(pairs)} 对，涉及多单的文件 {len(files)} 个，需核实根因")
+    if api is not None:
+        scope = scope_digest(state)
+        hydrate_descriptions(
+            data["issues"],
+            api,
+            predicate=lambda row: (
+                "mtw:type:qa-session" in quality.labels(row)
+                and row.get("status") == "done"
+                and (row.get("metadata") or {}).get("mtw_native_scope") == scope
+                and bool((row.get("metadata") or {}).get("mtw_ticket"))
+                and (row.get("metadata") or {}).get("mtw_result") == f"{(row.get('metadata') or {})['mtw_ticket']}:done"
+            ),
+        )
     try:
         audit = quality.coverage(state, data["issues"], quality.read_quality(state), now)
     except delivery.READ_ERRORS:
@@ -726,7 +739,7 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         lines.extend(f"{s['node']} · {s['advice']}" for s in stats["suggestions"][:5])
         lines.extend(f"{s['role']} · {s['advice']}" for s in stats["comparisons"])
     if mode == "quality":
-        quality_section(state, data, result, now, offset)
+        quality_section(state, data, result, now, offset, api=api)
     if mode == "release" or (issue and mode == "overview"):
         delivery_section(home, state, data, result, history, now, issue, offset)
     if mode == "commits":

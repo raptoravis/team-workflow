@@ -459,3 +459,62 @@ class FindingTests(unittest.TestCase):
             self.assertIn("到期后在途任务也禁止提单", rendered)
             self.assertIn("--control " + ("control" if "testbot" in role else "CLAIM_CONTROL"), rendered)
             self.assertNotIn("multica issue create", rendered)
+
+    def test_scan_and_submit_hydrate_descriptions_when_issue_list_omits_description(self):
+        self.assertNotIn("description", intake.LIST_FIELDS.split(","))
+        server = Server()
+        server.rows = [issue("open-1", title="mtw:[bug] existing", description="existing body")]
+        base = server.client("qa")
+
+        def strict_cli(*args, stdin=None):
+            if args[:2] == ("issue", "list"):
+                if "--fields" in args and "description" in args[args.index("--fields") + 1].split(","):
+                    raise RuntimeError('invalid fields parameter: field "description" is not returned by this endpoint')
+                res = base(*args, stdin=stdin)
+                return dict(
+                    res,
+                    issues=[{k: v for k, v in row.items() if k != "description"} for row in res["issues"]],
+                )
+            if args[:2] == ("issue", "get") and args[2] != "ctrl":
+                return next(row.copy() for row in server.rows if row["id"] == args[2])
+            return base(*args, stdin=stdin)
+
+        scanned = intake.scan(strict_cli, "p")
+        self.assertEqual(scanned["issues"][0]["description"], "existing body")
+        created = intake.submit(strict_cli, "p", "s", "ctrl", "qa", scanned["snapshot"], "new bug", "steps")
+        self.assertEqual(created["status"], "created")
+
+    def test_issue_intake_recovers_after_lost_create_without_list_description(self):
+        import issue_intake
+
+        created_rows = []
+
+        def cli(*args, stdin=None):
+            if args[:2] == ("issue", "create"):
+                created_rows.append(dict(
+                    id="i-lost",
+                    project_id="p",
+                    identifier="T-9",
+                    title=args[args.index("--title") + 1],
+                    status="backlog",
+                    description=stdin,
+                ))
+                raise subprocess.TimeoutExpired("multica", 60)
+            if args[:2] == ("issue", "list"):
+                if "--fields" in args and "description" in args[args.index("--fields") + 1].split(","):
+                    raise RuntimeError('invalid fields parameter: field "description" is not returned by this endpoint')
+                return dict(
+                    issues=[{k: v for k, v in row.items() if k != "description"} for row in created_rows],
+                    has_more=False,
+                    offset=0,
+                    total=len(created_rows),
+                )
+            if args[:2] == ("issue", "get"):
+                return next(row.copy() for row in created_rows if row["id"] == args[2])
+            raise AssertionError(args)
+
+        with patch.object(issue_intake, "reserve_intake") as reserve:
+            reserve.return_value.__enter__.return_value = "a" * 32
+            reserve.return_value.__exit__.return_value = False
+            row = issue_intake.create(cli, "p", "s", "mtw:[bug] 补齐描述", "详细复现步骤")
+        self.assertEqual(row["id"], "i-lost")
