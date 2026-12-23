@@ -1,6 +1,7 @@
 """Offline integration tests. No real Multica CLI, deployment or application credentials."""
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -48,6 +49,18 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(SyntaxError):
             bundle.runtime_scripts(self.root, apply=True, source=src)
         self.assertFalse(any(p.is_dir() for p in (self.root / "releases").iterdir()))
+
+    def test_undefined_name_in_function_blocks_release_and_all_skill_scripts_are_clean(self):
+        src = self.root / "src-undef"
+        (src / "scripts").mkdir(parents=True)
+        (src / "scripts/dev_checks.py").write_text("def authorize():\n    return sys.modules\n", encoding="utf8")
+        with self.assertRaisesRegex(NameError, "authorize:sys"):
+            bundle.runtime_scripts(self.root, apply=True, source=src)
+        self.assertFalse(any(p.is_dir() for p in (self.root / "releases").iterdir()))
+        skills_root = Path(__file__).resolve().parents[2]
+        for script in sorted(skills_root.glob("*/scripts/*.py")):
+            with self.subTest(script=script.relative_to(skills_root).as_posix()):
+                self.assertEqual(bundle.check_undefined_names(script.read_text(encoding="utf8"), str(script)), [])
 
     def test_cleanup_preserves_unmanaged_release_entries_but_accepts_bytecode(self):
         home = self.root / ".multica"
@@ -504,3 +517,112 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(r3_t1["ok"])
         self.assertFalse(r3_t1["resumed"])
         self.assertEqual(len(calls), 26)
+
+    def test_wake_uses_trigger_phase_cadence_and_worker_done_accepts_verify(self):
+        cfg, io, item = df.NativeDispatchTests()._finished_dev()
+        item["workspace_id"] = cfg["workspace"]
+        claim = json.loads(item["metadata"]["mtw_native_claim"])
+        claim["dispatch_wake"] = dict(control=cfg["control_issue"], rule="ap-dev", agent=cfg["dispatcher_agent"])
+        row = io.ap_runs["ap-dev"][0]
+        row["triggered_at"] = row["created_at"]
+        base_now = io.now().replace(hour=6, minute=14, second=50)
+        triggers = [dict(
+            kind="schedule",
+            enabled=True,
+            cron_expression="*/5 * * * *",
+            last_fired_at=base_now.replace(minute=13, second=33).isoformat().replace("+00:00", "Z"),
+            next_run_at=base_now.replace(minute=15, second=0).isoformat().replace("+00:00", "Z"),
+        )]
+        calls = []
+
+        def cli(*args):
+            if args[:2] == ("autopilot", "get"):
+                return {"autopilot": dict(io.autopilots[args[2]]), "triggers": list(triggers)}
+            if args[:2] == ("autopilot", "trigger"):
+                calls.append(args[-1])
+                return {}
+            return io.cli(*args)
+
+        # At 06:14:50 nominal next_run_at is 10s away, but real cadence fired at 06:13:33 -> next is ~06:18:33 (223s away).
+        self.assertEqual(dispatch.wake_dispatch(cli, item, claim, base_now), "requested")
+        self.assertEqual(calls, ["ap-dev"])
+
+        # At 06:17:45 real next fire (06:18:33) is 48s away (<= 75s) -> genuinely schedule_due.
+        near_real = base_now.replace(minute=17, second=45)
+        self.assertEqual(dispatch.wake_dispatch(cli, item, claim, near_real), "schedule_due")
+        self.assertEqual(calls, ["ap-dev"])
+
+        # worker_done also allows verify role so Verify can wake Dispatch after posting a final comment.
+        v_ticket = "500.n5.verify.agent-verify"
+        v_claim = dict(claim, role="verify", agent="agent-verify", stage="mtw:verify:stage-1", ticket=v_ticket, run_id="run-v1")
+        item["assignee_id"] = "agent-verify"
+        item["metadata"]["mtw_ticket"] = v_ticket
+        item["metadata"]["mtw_result"] = v_ticket + ":tested"
+        item["metadata"]["mtw_native_claim"] = json.dumps(v_claim)
+        io.runs["feature"] = [dict(id="run-v1", status="running", agent_id="agent-verify")]
+        res = dispatch.worker_done(cli, "feature", v_ticket, now=base_now)
+        self.assertEqual(res, {"files": 0, "wake": "requested"})
+        self.assertEqual(calls, ["ap-dev", "ap-dev"])
+
+    def test_ephemeral_starship_env_preserves_cache_and_dev_shares_npm_only_with_verify(self):
+        work = self.root / "shared-wt"
+        work.mkdir()
+        home = self.root / "shared-home"
+        home.mkdir()
+        for folder in ("frontend/node_modules", "backend/.venv"):
+            (work / folder).mkdir(parents=True)
+            (work / folder / "file").write_text("pkg-v1")
+        (work / "frontend/package.json").write_text(json.dumps({"name": "fe", "scripts": {"build": "next build"}}))
+        (work / "frontend/package-lock.json").write_text(json.dumps({"packages": {}}))
+        (work / "packages/dokiworlds-ext-sdk").mkdir(parents=True)
+        (work / "packages/dokiworlds-ext-sdk/package.json").write_text(json.dumps({"name": "ext-sdk"}))
+
+        with patch.dict(os.environ, {"STARSHIP_SESSION_KEY": "sess-1", "AGY_TEST_VAR": "a", "TERM": "xterm-256color"}):
+            env1 = checks._environment(work, require_npm=True)
+        with patch.dict(os.environ, {"STARSHIP_SESSION_KEY": "sess-2", "AGY_TEST_VAR": "b", "TERM": "dumb"}):
+            env2 = checks._environment(work, require_npm=True)
+        self.assertEqual(env1, env2)
+
+        dev_cache = checks.CheckCache(
+            home, work, ["dev-scope1", "issue-1", "rel-1"], checks.BATCH, "t-dev", None, mode="dev",
+        )
+        self.assertTrue(dev_cache.ready)
+        dev_cache.remember_npm()
+        dev_cache.record_dev_full("a" * 40, "spec-1")
+        self.assertTrue(dev_cache.has_dev_full("a" * 40, "spec-1"))
+
+        # Verify in the same worktree reuses Dev's verified npm.json, but NEVER Dev's checks.json.
+        verify_cache = checks.CheckCache(
+            home, work, ["scope1", "issue-1", "rel-1", "b", "h", "t", "in", "spec"],
+            checks.BATCH, "t-ver", "t-dev", mode="stage1",
+        )
+        self.assertTrue(verify_cache.ready)
+        self.assertTrue(verify_cache.npm_ready())
+        self.assertIsNone(verify_cache.restore())
+        bundle.validate_cache_entry(home / "verify-cache")
+
+    @patch("check_runtime._environment", return_value="same")
+    def test_stage1_cache_without_npm_lane_still_resumes_after_quota(self, env):
+        work = self.root / "be-wt"
+        work.mkdir()
+        home = self.root / "be-home"
+        home.mkdir()
+        (work / "backend/.venv").mkdir(parents=True)
+        (work / "backend/.venv/file").write_text("v1")
+        be_cmds = list(checks.BACKEND_LANE)
+        log1 = self.root / "l1.log"
+        log2 = self.root / "l2.log"
+        log1.write_text("ok1")
+        log2.write_text("ok2")
+        c1 = checks.CheckCache(home, work, ["s", "i", "r", "b", "h", "t", "in", "sp"], be_cmds, "t1", None, mode="stage1")
+        self.assertTrue(c1.ready)
+        self.assertIsNone(c1.npm_key)
+        c1.record([
+            dict(index=1, command=be_cmds[0], passed=True, exit_code=0, log_file=str(log1)),
+            dict(index=2, command=be_cmds[1], passed=True, exit_code=0, log_file=str(log2)),
+        ])
+        c2 = checks.CheckCache(home, work, ["s", "i", "r", "b", "h", "t", "in", "sp"], be_cmds, "t2", "t1", mode="stage1")
+        restored = c2.restore()
+        self.assertIsNotNone(restored)
+        self.assertEqual([r["reused"] for r in restored], ["quota_resume", "quota_resume"])
+        bundle.validate_cache_entry(home / "verify-cache")

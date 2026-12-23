@@ -6,6 +6,8 @@ import unittest
 from datetime import datetime, timezone
 
 from contracts import (
+    ISSUE_TITLE_PREFIX_RE,
+    KIND_TO_TYPE_LABEL,
     WORK_WINDOW_DEFAULT_TIMEZONE,
     build_work_schedule,
     canonical_repo,
@@ -36,7 +38,13 @@ class ContractsTests(unittest.TestCase):
     def test_format_issue_title_prevents_double_prefix(self):
         self.assertEqual(format_issue_title("bug", "保存失败"), "otw:[bug] 保存失败")
         self.assertEqual(format_issue_title("bug", "otw:[bug] 保存失败"), "otw:[bug] 保存失败")
-        self.assertEqual(format_issue_title("refactor", "拆分鉴权模块"), "otw:[refactor] 拆分鉴权模块")
+        self.assertEqual(format_issue_title("opt", "otw:[refactor] 拆分鉴权模块"), "otw:[opt] 拆分鉴权模块")
+        # `refactor` is a deprecated alias of `opt`.
+        self.assertEqual(format_issue_title("refactor", "拆分鉴权模块"), "otw:[opt] 拆分鉴权模块")
+        self.assertEqual(KIND_TO_TYPE_LABEL["refactor"], KIND_TO_TYPE_LABEL["opt"])
+        self.assertTrue(ISSUE_TITLE_PREFIX_RE.match("otw:[refactor] 拆分鉴权模块"))
+        self.assertTrue(ISSUE_TITLE_PREFIX_RE.match("otw:[opt] 拆分鉴权模块"))
+        self.assertIsNone(ISSUE_TITLE_PREFIX_RE.match("otw:[unknown] x"))
         with self.assertRaises(ValueError):
             format_issue_title("unknown", "test")
 

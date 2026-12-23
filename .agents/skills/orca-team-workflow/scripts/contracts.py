@@ -68,7 +68,7 @@ SOURCE_LABELS = (
 MANAGED_LABELS: dict[str, tuple[str, str]] = {
     TYPE_BUG: ("d73a4a", "Orca Team Workflow: defect / bug"),
     TYPE_FEATURE: ("0075ca", "Orca Team Workflow: feature request"),
-    TYPE_OPTIMIZATION: ("a2eeef", "Orca Team Workflow: performance or refactor optimization"),
+    TYPE_OPTIMIZATION: ("a2eeef", "Orca Team Workflow: performance, memory, or code-quality optimization"),
     TYPE_QA_SESSION: ("7057ff", "Orca Team Workflow: QA exploration session"),
     TYPE_CI_REPAIR: ("e99695", "Orca Team Workflow: target branch CI failure repair"),
     SOURCE_ISSUEBOT: ("c5def5", "Created by OTW Issue intake"),
@@ -92,7 +92,9 @@ MANAGED_LABELS: dict[str, tuple[str, str]] = {
     "otw:attempt:3": ("e99695", "OTW retry counter 3 (budget limit)"),
 }
 
+# `refactor` is a deprecated alias of `opt`: legacy `otw:[refactor]` issues must still be accepted.
 ISSUE_TITLE_PREFIX_RE = re.compile(r"^otw:\[(bug|feature|opt|refactor|qa|ci)\]\s+.+$")
+DEPRECATED_KIND_ALIASES = {"refactor": "opt"}
 KIND_TO_TYPE_LABEL = {
     "bug": TYPE_BUG,
     "feature": TYPE_FEATURE,
@@ -187,7 +189,7 @@ class ExplorationBudget(NamedTuple):
 QA_BUDGETS = {
     "standard": ExplorationBudget("常规探索", 60, 80, 8, 55, 68),
     "story": ExplorationBudget("长路径/剧本测试", 120, 160, 10, 110, 140),
-    "refactor": ExplorationBudget("重构机会只读审计", 60, 80, 4, 55, 68),
+    "refactor": ExplorationBudget("代码质量与重构只读审计", 60, 80, 4, 55, 68),
 }
 
 # --- State Machine Transitions ---
@@ -256,8 +258,36 @@ def canonical_repo(url_or_slug: str) -> str:
     raise ValueError(f"Unsupported GitHub repository identifier: {url_or_slug!r}")
 
 
+_URL_IN_TEXT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\"<>|]*")
+_POSIX_PATH_IN_TEXT_RE = re.compile(r"(?<![\w:/])/(?:[\w.~-]+/)+[\w.~-]*")
+
+
+def sanitize_error_text(raw: Any, *, max_len: int = 160) -> str:
+    """Redact URLs / filesystem paths, collapse whitespace and truncate arbitrary error text for display."""
+    text = " ".join(str(raw if raw is not None else "").split())
+    text = _URL_IN_TEXT_RE.sub("<url>", text)
+    text = _WIN_PATH_IN_TEXT_RE.sub("<path>", text)
+    text = _POSIX_PATH_IN_TEXT_RE.sub("<path>", text)
+    if len(text) > max_len:
+        text = text[: max(max_len - 1, 0)] + "…"
+    return text
+
+
+def sanitize_exception(exc: BaseException, *, max_len: int = 160) -> str:
+    """`ExceptionName: redacted, truncated message` suitable for status output and chat cards."""
+    detail = sanitize_error_text(exc, max_len=max_len)
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+
+
+def normalize_issue_kind(kind: str) -> str:
+    """Lower-case the kind and map deprecated aliases (e.g. refactor) to their canonical kind."""
+    k = (kind or "").strip().lower()
+    return DEPRECATED_KIND_ALIASES.get(k, k)
+
+
 def format_issue_title(kind: str, title: str) -> str:
-    kind = kind.strip().lower()
+    kind = normalize_issue_kind(kind)
     if kind not in KIND_TO_TYPE_LABEL:
         raise ValueError(f"Unsupported issue kind: {kind!r}")
     clean = re.sub(r"^(?:otw:\[[a-z]+\]\s*)+", "", (title or "").strip(), flags=re.IGNORECASE).strip()

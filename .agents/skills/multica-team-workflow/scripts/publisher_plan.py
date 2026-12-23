@@ -86,6 +86,72 @@ def covered(state, summary):
     return True
 
 
+_TEST_STATUS_ORDER = {"stale": 0, "missing": 1, "unverified": 2, "partial": 3, "blocked": 4}
+
+
+def recommended_targets(state, summary, *, limit=5):
+    """Return uncovered/stale features ordered by core-module priority (P0 > P1 > P2) for Testbot."""
+    if not isinstance(summary, dict) or summary.get("status") not in ("valid", "behind") or not summary.get("features"):
+        return []
+    repo, tip, path = state["repo_dir"], summary["tip"], summary["path"]
+    scope = scope_digest(state)
+    doc = catalog.read_catalog_file(repo, tip, path)
+    groups = (
+        catalog.split_categories(repo, tip, path, doc)
+        if doc.get("format") == "mtw-features-v2"
+        else (doc.get("categories") or {})
+    )
+    part_paths = {}
+    if doc.get("format") == "mtw-features-v2":
+        for key, cat in (doc.get("parts") or {}).items():
+            part_paths[cat] = catalog.part_path(path, key)
+    items = {}
+    try:
+        manifest = catalog.read_catalog_file(repo, tip, ".mtw/tests/manifest.json")
+        if (isinstance(manifest, dict) and manifest.get("format") == "mtw-tests-manifest-v1"
+                and manifest.get("scope") == scope and isinstance(manifest.get("items"), dict)):
+            items = manifest["items"]
+    except (ValueError, RuntimeError, subprocess.SubprocessError):
+        items = {}
+    includes = ancestry(repo)
+    candidates = []
+    for category, features in groups.items():
+        p_path = part_paths.get(category)
+        for feature in features:
+            fid = feature["id"]
+            commit = feature["commit"]
+            entry = items.get(fid)
+            status = "missing"
+            if isinstance(entry, dict):
+                raw_status = entry.get("status") or "missing"
+                if entry.get("feature_commit") != commit:
+                    status = "stale"
+                elif raw_status == "qa_only" and entry.get("reason"):
+                    continue
+                elif raw_status == "covered":
+                    if (includes(commit, entry.get("last_passed_sha"))
+                            and includes(entry.get("last_passed_sha"), tip)
+                            and any(entry.get(k) for k in ("unit", "integration", "e2e"))):
+                        continue
+                    status = "unverified"
+                else:
+                    status = raw_status if raw_status in _TEST_STATUS_ORDER else "partial"
+            prio_rank, prio_label = catalog.feature_priority_rank(category, feature, p_path)
+            candidates.append((
+                (prio_rank, _TEST_STATUS_ORDER.get(status, 5), category, fid),
+                dict(
+                    id=fid,
+                    name=feature.get("name") or fid,
+                    category=category,
+                    priority=prio_label,
+                    status=status,
+                    commit=commit,
+                ),
+            ))
+    candidates.sort(key=lambda row: row[0])
+    return [row[1] for row in candidates[:limit]]
+
+
 def plan(state, role, tip):
     repo = state["repo_dir"]
     if not valid_sha(tip) or git(repo, "rev-parse", "HEAD") != tip:
@@ -105,6 +171,19 @@ def plan(state, role, tip):
     return "idle" if role == "scan" or covered(state, summary) else "run"
 
 
+def plan_details(state, role, tip, *, limit=5):
+    action = plan(state, role, tip)
+    payload = dict(action=action, tip=tip)
+    if role == "test" and action == "run":
+        try:
+            summary = catalog.catalog_summary(state)
+            if summary.get("tip") == tip:
+                payload["recommended_targets"] = recommended_targets(state, summary, limit=limit)
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError):
+            payload["recommended_targets"] = []
+    return payload
+
+
 def main():
     parser = argparse.ArgumentParser()
     for field in ("workspace", "project", "repository", "branch", "repo", "tip"):
@@ -116,10 +195,10 @@ def main():
     args["repo_dir"] = repo
     role, tip = args.pop("role"), args.pop("tip")
     try:
-        action = plan(args, role, tip)
+        result = plan_details(args, role, tip)
     except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError):
-        action = "run"  # Missing evidence cannot suppress normal checks.
-    print(json.dumps(dict(action=action, tip=tip)))
+        result = dict(action="run", tip=tip)  # Missing evidence cannot suppress normal checks.
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":

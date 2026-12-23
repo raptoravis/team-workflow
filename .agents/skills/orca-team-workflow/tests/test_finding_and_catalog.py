@@ -92,6 +92,85 @@ class FindingAndCatalogTests(unittest.TestCase):
             self.assertFalse(res2["ok"])
             self.assertTrue(any("duplicate feature id" in e for e in res2["errors"]))
 
+    def test_quality_mode_prioritizes_core_modules_for_qa_and_testbot(self):
+        from contracts import TEST_MANIFEST_FORMAT, TEST_MANIFEST_PATH, TYPE_QA_SESSION
+        from general import run_general
+
+        with tempfile.TemporaryDirectory() as td:
+            _, repo, state = create_test_repo(Path(td))
+            cfg = seed_installation(state, repo)
+            head = run_git(repo, "rev-parse", "HEAD")
+            old_sha = "1" * 40
+            gh = FakeGitHubClient()
+
+            idx_path = repo / CATALOG_INDEX_PATH
+            idx_path.parent.mkdir(parents=True, exist_ok=True)
+            v1 = {
+                "format": CATALOG_FORMAT_V1,
+                "scope": cfg["scope"],
+                "repository": "acme/demo",
+                "branch": "main",
+                "head": head,
+                "categories": {
+                    "遥测后台": [
+                        {"id": "telemetry-sync", "name": "遥测", "priority": "P2", "commit": head, "change": "c", "focus": "f"},
+                    ],
+                    "常规模块": [
+                        {"id": "profile-bio", "name": "个人简介", "priority": "P1", "commit": head, "change": "c", "focus": "f"},
+                    ],
+                    "核心链路": [
+                        {"id": "auth-login", "name": "登录鉴权", "priority": "P0", "commit": head, "change": "c", "focus": "f"},
+                        {"id": "billing-checkout", "name": "支付结账", "priority": "P0", "commit": head, "change": "c", "focus": "f"},
+                        {"id": "core-active-qa", "name": "进行中核心", "priority": "P0", "commit": head, "change": "c", "focus": "f"},
+                    ],
+                },
+            }
+            idx_path.write_text(json.dumps(v1), encoding="utf-8")
+            res_ok = validate_catalog(repo, repository="acme/demo", branch="main", scope=cfg["scope"], mode="allow", expected_base=head)
+            self.assertTrue(res_ok["ok"], res_ok)
+
+            manifest = repo / TEST_MANIFEST_PATH
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text(json.dumps({
+                "format": TEST_MANIFEST_FORMAT,
+                "scope": cfg["scope"],
+                "last_verified_sha": head,
+                "items": {
+                    "billing-checkout": {"status": "covered", "feature_commit": old_sha, "unit": ["t.py"]},
+                    "core-active-qa": {"status": "covered", "feature_commit": head, "unit": ["t.py"]},
+                },
+            }), encoding="utf-8")
+
+            # core-active-qa already has an open QA session -> excluded from qa_recommended_targets.
+            gh.create_issue(title="otw:[qa] core-active-qa", body="testing core-active-qa", labels=[TYPE_QA_SESSION])
+
+            q = run_general(state, mode="quality", gh=gh)
+            self.assertEqual(
+                [(t["id"], t["priority"]) for t in q["qa_recommended_targets"]],
+                [
+                    ("auth-login", "P0"),
+                    ("billing-checkout", "P0"),
+                    ("profile-bio", "P1"),
+                    ("telemetry-sync", "P2"),
+                ],
+            )
+            self.assertEqual(
+                [(t["id"], t["priority"], t["status"]) for t in q["test_recommended_targets"]],
+                [
+                    ("billing-checkout", "P0", "stale"),
+                    ("auth-login", "P0", "missing"),
+                    ("profile-bio", "P1", "missing"),
+                    ("telemetry-sync", "P2", "missing"),
+                ],
+            )
+
+            # Invalid priority must fail catalog validation.
+            v1["categories"]["遥测后台"][0]["priority"] = "P9"
+            idx_path.write_text(json.dumps(v1), encoding="utf-8")
+            res_bad = validate_catalog(repo, repository="acme/demo", branch="main", scope=cfg["scope"], mode="allow", expected_base=head)
+            self.assertFalse(res_bad["ok"])
+            self.assertTrue(any("invalid priority" in e for e in res_bad["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

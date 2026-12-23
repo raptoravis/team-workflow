@@ -172,7 +172,7 @@ POLICY = {
     "failure_budget": 3, "infrastructure_retry_budget": 3,
     "claim_grace_seconds": 120, "claim_absence_reads": 3,
     "uncertain_claim_budget": 3,
-    "silent_run_seconds": 2700, "missing_report_grace_seconds": 60,
+    "silent_run_seconds": 7200, "missing_report_grace_seconds": 60,
     "retry_cooldown_seconds": 2700, "rejection_cooldown_seconds": 60,
     "qa_deploy_wait_seconds": 5400, "qa_deploy_wait_budget": 3,
     "quota_reset_timezone": "Asia/Shanghai", "quota_reset_time": "00:05",

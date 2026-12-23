@@ -137,7 +137,13 @@ def pause_managed_automations(
     return paused_ids
 
 
-def resume_managed_automations(home: Path, orca: OrcaClient, *, resume_all: bool = False) -> dict[str, list[str]]:
+def resume_managed_automations(
+    home: Path,
+    orca: OrcaClient,
+    *,
+    resume_all: bool = False,
+    now: datetime | None = None,
+) -> dict[str, list[str]]:
     ledger = load_ledger(home)
     automations = ledger.get("automations") or {}
     rt = load_runtime_state(home)
@@ -169,6 +175,9 @@ def resume_managed_automations(home: Path, orca: OrcaClient, *, resume_all: bool
         live_rt = load_runtime_state(home)
         live_rt["paused_automations"] = []
         live_rt.pop("pause_reason", None)
+        if resumed:
+            # Health ignores stale-heartbeat blockers until resumed_at + stale_after (heartbeats are stale by design).
+            live_rt["resumed_at"] = format_utc((now or datetime.now(timezone.utc)).astimezone(timezone.utc))
         save_runtime_state(home, live_rt)
     return {"resumed": resumed, "still_paused_manual": still_paused_manual}
 

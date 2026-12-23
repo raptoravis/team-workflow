@@ -400,9 +400,11 @@ class BaselineRegression(unittest.TestCase):
         tracking, _ = self._wire_live_intake_cli()
         ctrl_meta = self.io.issues[fx.CTRL_ID]["metadata"]
 
-        for label, setup in [
+        for label, expected_outcome, expected_reason, setup in [
             (
                 "not_in_drain_batch",
+                "human",
+                "invalid_baseline_or_unconfirmed_followup",
                 dict(mtw_native_work_window=json.dumps(dict(
                     version=1, state="armed", mode="drain", timezone="Asia/Shanghai",
                     armed_at="2026-12-22T05:15:26Z", issue_ids=["other-issue"],
@@ -410,6 +412,8 @@ class BaselineRegression(unittest.TestCase):
             ),
             (
                 "paused_window",
+                "human",
+                "invalid_baseline_or_unconfirmed_followup",
                 dict(mtw_native_work_window=json.dumps(dict(
                     version=1, state="paused", mode="drain", timezone="Asia/Shanghai",
                     armed_at="2026-12-22T05:15:26Z", issue_ids=[fx.ISSUE_ID],
@@ -417,6 +421,8 @@ class BaselineRegression(unittest.TestCase):
             ),
             (
                 "closing_snapshot",
+                "retry",
+                "intake_closing_retry",
                 {
                     queue_drain.CLOSING_KEY: "token",
                     "mtw_native_work_window": json.dumps(dict(
@@ -431,7 +437,8 @@ class BaselineRegression(unittest.TestCase):
                 ctrl_meta.pop("mtw_native_work_window", None)
                 ctrl_meta.update(setup)
                 res = self.worker.finalize(baseline_report=self.report)
-                self.assertEqual(res["outcome"], "human")
+                self.assertEqual(res["outcome"], expected_outcome)
+                self.assertIn(expected_reason, res["reasons"])
                 self.assertFalse(res["reported"])
                 self.assertEqual(tracking, [])
                 self.assertNotIn("mtw_result", self.meta)
@@ -518,3 +525,67 @@ class BaselineRegression(unittest.TestCase):
                 {"test_a": "errA", "test_b": "errB"},
             )
             self.assertEqual(reused["id"], "track-ab")
+
+    def test_long_nodeid_command_is_summarized_without_mid_token_truncation(self):
+        self.assertTrue(self.checks()["ok"])
+        tracking, _ = self._wire_live_intake_cli()
+        many_cases = {
+            f"tests/test_long_suite_module_{i:02d}.py::test_really_long_case_name_with_parameters[param_{i:02d}]": f"AssertionError: {i}"
+            for i in range(15)
+        }
+        long_cmd = "python -X utf8 -m pytest -q --tb=short " + " ".join(sorted(many_cases))
+        self.assertGreater(len(long_cmd), 500)
+        self.report.write_text(json.dumps(dict(
+            self.data, command=long_cmd, baseline=many_cases, targets={fx.SHA_TREE: many_cases},
+        )))
+        res = self.worker.finalize(baseline_report=self.report)
+        self.assertEqual(res["outcome"], "tested")
+        self.assertEqual(len(tracking), 1)
+        desc = tracking[0]["description"]
+        self.assertIn("- 复测命令：`python -X utf8 -m pytest -q --tb=short <下方全部 15 条 MTW_TEST 用例>`", desc)
+        self.assertNotIn("test_long_suite_module_05.py::`", desc)
+
+    def test_finalize_and_report_failure_post_comment_file_before_waking_dispatch(self):
+        self.assertTrue(self.checks()["ok"])
+        tracking, _ = self._wire_live_intake_cli()
+        events = []
+        base_cli = self.io.cli
+
+        def spy_cli(*args, **kw):
+            if args[:3] == ("issue", "comment", "add"):
+                events.append(("comment", kw.get("stdin", "")))
+                return {"id": "c-1"}
+            if args[:3] == ("issue", "metadata", "set") and "--key" in args:
+                k = args[args.index("--key") + 1]
+                if k == "mtw_result":
+                    events.append(("mtw_result", args[args.index("--value") + 1]))
+            return base_cli(*args, **kw)
+
+        self.io.cli = spy_cli
+        # Comment file inside worktree must be refused without mutating mtw_result.
+        bad_file = self.work / "inside.md"
+        bad_file.write_text("unsafe", encoding="utf8")
+        bad_res = self.worker.finalize(baseline_report=self.report, comment_file=bad_file)
+        self.assertEqual(bad_res["reasons"], ["invalid_comment_file"])
+        self.assertFalse(bad_res["reported"])
+        self.assertNotIn("mtw_result", self.meta)
+
+        comment_file = self.spec.parent / "stage1_reply.md"
+        comment_file.write_text("验证通过，跟踪单：{{MTW_BASELINE_ISSUE}}\n", encoding="utf8")
+        res = self.worker.finalize(baseline_report=self.report, comment_file=comment_file)
+        self.assertEqual(res["outcome"], "tested")
+        self.assertTrue(res["comment_posted"])
+        self.assertEqual(res["baseline_issue"], "TRACK-1")
+        self.assertEqual([e[0] for e in events], ["comment", "mtw_result"])
+        self.assertIn("[TRACK-1](mention://issue/track-1)", events[0][1])
+
+        # Also verify report_failure posts comment before mtw_result.
+        events.clear()
+        self.meta.pop("mtw_result", None)
+        fail_file = self.spec.parent / "fail_reply.md"
+        fail_file.write_text("新增失败，退回修复\n", encoding="utf8")
+        fres = self.worker.report_failure(self.ticket, "reject", comment_file=fail_file)
+        self.assertTrue(fres["ok"])
+        self.assertTrue(fres["comment_posted"])
+        self.assertEqual([e[0] for e in events], ["comment", "mtw_result"])
+        self.assertEqual(events[0][1], "新增失败，退回修复")

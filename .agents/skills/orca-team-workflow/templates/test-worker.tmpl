@@ -3,7 +3,7 @@ OTW_WORKER_TEST 1
 票据：`__TICKET__` ｜ 人工负责人：`__TECH_LEAD__`
 
 规则：
-1. 对照 `.otw/features/index.json` 维护自动化测试清单 `.otw/tests/manifest.json`（format=`otw-tests-manifest-v1`）。
+1. 优先处理核心重要模块：先运行 `python "__SCRIPTS__/general.py" --state-dir "__STATE_DIR__" --mode quality` 查看 `test_recommended_targets`，并对照 `.otw/features/index.json` 中的 `priority`（`P0` 核心重要模块/主链路 > `P1` 重要高频功能 > `P2` 边缘/辅助，同级内优先近期变更 stale 与零覆盖 missing）维护自动化测试清单 `.otw/tests/manifest.json`（format=`otw-tests-manifest-v1`）。`P0`/`P1` 核心重要模块仍有未覆盖或陈旧项时，不得先补 `P2` 边缘模块。
 2. 严禁修改业务源码；仅允许在测试白名单路径与 `.otw/tests/manifest.json` 内补充或修复单测、集成测试与 Playwright E2E。
 3. 发现真实产品缺陷时，调用统一查重入口提 `otw:[bug]`（遵守工作窗口与 --drain 门禁）：
    python "__SCRIPTS__/finding_intake.py" --state-dir "__STATE_DIR__" --kind bug --source testbot --title "<稳定标题>" --body-stdin

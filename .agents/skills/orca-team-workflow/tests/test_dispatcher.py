@@ -327,6 +327,20 @@ class DispatcherTests(unittest.TestCase):
             self.assertFalse(w2["woken"])
             self.assertEqual(w2["reason"], "already_running")
 
+    def test_select_dispatchable_issues_prioritizes_core_qa_sessions(self):
+        from contracts import TYPE_QA_SESSION
+        from dispatcher import select_dispatchable_issues
+
+        cfg = {"scope": "s1", "excluded_labels": ["ai-fix"]}
+        state = {"issues": {}}
+        open_issues = [
+            {"number": 10, "title": "otw:[qa] [P2] posthog-telemetry", "body": "模块优先级：P2", "label_names": [TYPE_QA_SESSION, STAGE_TODO]},
+            {"number": 11, "title": "otw:[qa] [P1] profile-bio", "body": "模块优先级：P1", "label_names": [TYPE_QA_SESSION, STAGE_TODO]},
+            {"number": 12, "title": "otw:[qa] [P0] billing-checkout", "body": "模块优先级：P0", "label_names": [TYPE_QA_SESSION, STAGE_TODO]},
+        ]
+        ordered = select_dispatchable_issues(open_issues, state, cfg)
+        self.assertEqual([row[2]["number"] for row in ordered], [12, 11, 10])
+
 
 if __name__ == "__main__":
     unittest.main()

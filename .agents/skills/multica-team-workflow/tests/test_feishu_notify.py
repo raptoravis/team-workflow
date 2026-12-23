@@ -554,6 +554,69 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
             reasons_off = [ev["reason"] for ev in r_off["notifications"]["events"]]
             self.assertIn("all_workers_unavailable", reasons_off)
 
+    def test_silent_run_threshold_and_soft_orange_worker_alert_card(self):
+        cfg = make_config()
+        ticket = "1700000000.abcdef.dev.agent-dev"
+
+        def run_with_age(age_seconds):
+            io = FakeIO(cfg)
+            self._wire_agent_owners(io)
+            started_iso = (io.now() - timedelta(seconds=age_seconds)).isoformat().replace("+00:00", "Z")
+            io.add_issue(
+                "iss-long",
+                status="in_progress",
+                assignee="agent-dev",
+                labels=["mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"],
+                metadata={
+                    "mtw_native_scope": cfg["native_scope"],
+                    "mtw_ticket": ticket,
+                    "mtw_native_claim": json.dumps({
+                        "ticket": ticket, "agent": "agent-dev", "role": "dev",
+                        "run_id": "run-long-1", "state": "assigned",
+                    }),
+                },
+            )
+            io.runs["iss-long"] = [{
+                "id": "run-long-1", "agent_id": "agent-dev", "status": "running", "started_at": started_iso,
+            }]
+            with tempfile.TemporaryDirectory() as tmp:
+                server = FakeFeishuServer()
+                notifier = self._make_notifier(tmp, server)
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+                return report, server.requests
+
+        # 45 minutes and 119 minutes must NOT fire silent_run alert (threshold is 7200s / 2h)
+        for quiet_age in (2701, 7140):
+            report, reqs = run_with_age(quiet_age)
+            self.assertEqual(report["blocked"], [])
+            self.assertEqual(reqs, [])
+
+        # Past 2 hours fires soft orange worker_alert card (not red system_block)
+        report, reqs = run_with_age(7320)
+        self.assertEqual(report["blocked"], [{"id": "iss-long", "reason": "silent_run:run-long-1"}])
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(report["notifications"]["events"][0]["event_type"], "worker_alert")
+        card = reqs[0]["payload"]["card"]
+        self.assertEqual(card["header"]["template"], "orange")
+        self.assertIn("长耗时提醒", card["header"]["title"]["content"])
+        self.assertIn("流程未中断", card["header"]["title"]["content"])
+        md = card["elements"][0]["content"]
+        self.assertIn("调度正常等待中", md)
+        self.assertIn("提醒阈值 120 分钟", md)
+        self.assertIn("调度器未中断且会继续等待", md)
+
+        # Fallback: even legacy event_type="system_block" with silent_run reason renders soft orange card
+        legacy_card = fn.build_card(
+            event_type="system_block",
+            repository="github.com/org/repo",
+            branch="dev",
+            reason="silent_run:run-legacy",
+            mentions=[],
+            unmapped_names=[],
+        )
+        self.assertEqual(legacy_card["header"]["template"], "orange")
+        self.assertIn("长耗时提醒", legacy_card["header"]["title"]["content"])
+
 
 class FeishuCliHealthAndCleanupTests(unittest.TestCase):
     def test_cli_preview_apply_bind_sync_test_and_gitignore_and_cleanup(self):

@@ -1,16 +1,66 @@
 """Publish self-contained local runtime snapshots without changing a running release."""
 
+import ast
+import builtins
 import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
+import symtable
 import sys
 import tempfile
 
 
 SOURCE = Path(__file__).resolve().parents[1]
 _SOURCE_CACHE = {}
+_IMPLICIT_NAMES = frozenset(dir(builtins)) | frozenset({
+    "__name__", "__file__", "__doc__", "__package__", "__loader__",
+    "__spec__", "__annotations__", "__builtins__", "__cached__", "__path__",
+    "__all__", "__class__", "__qualname__", "__module__", "__conditional_annotations__",
+    "__firstlineno__", "__static_attributes__",  # Python 3.13+ class-body implicit names.
+})
+
+
+def check_undefined_names(source, filename="<string>"):
+    """Fail fast on undefined global/free names inside module, class, or function bodies."""
+    tree = ast.parse(source, filename=filename, mode="exec")
+    if any(isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names)
+           for node in ast.walk(tree)):
+        return []
+    root = symtable.symtable(source, filename, "exec")
+    defined = set(_IMPLICIT_NAMES)
+    for sym in root.get_symbols():
+        if sym.is_assigned() or sym.is_imported() or sym.is_namespace():
+            defined.add(sym.get_name())
+
+    def collect_global_assigns(tbl):
+        for sym in tbl.get_symbols():
+            if sym.is_declared_global() and (sym.is_assigned() or sym.is_imported()):
+                defined.add(sym.get_name())
+        for child in tbl.get_children():
+            collect_global_assigns(child)
+
+    collect_global_assigns(root)
+    missing = []
+
+    def walk(tbl):
+        if tbl.get_type() == "annotation":
+            return
+        for sym in tbl.get_symbols():
+            name = sym.get_name()
+            if name in defined:
+                continue
+            if tbl.get_type() == "module":
+                if sym.is_referenced() and not (sym.is_assigned() or sym.is_imported() or sym.is_namespace()):
+                    missing.append((tbl.get_name(), name))
+            elif sym.is_global() and sym.is_referenced() and not (sym.is_assigned() or sym.is_imported()):
+                missing.append((tbl.get_name(), name))
+        for child in tbl.get_children():
+            walk(child)
+
+    walk(root)
+    return sorted(set(missing))
 
 
 def _files(root, *, use_cache=True):
@@ -101,13 +151,18 @@ def runtime_scripts(home, *, apply, source=SOURCE):
                 path.write_bytes(body)
                 if name.endswith(".py"):
                     compile(body, name, "exec")
+                    undefined = check_undefined_names(body.decode("utf8"), name)
+                    if undefined:
+                        detail = ", ".join(f"{scope}:{ident}" for scope, ident in undefined)
+                        raise NameError(f"Undefined names in {name}: {detail}")
             (stage / ".mtw-release").write_text(version, encoding="ascii")
             # Catch inconsistent imports before any agent gets this path.
             subprocess.run(
                 [sys.executable, "-I", "-B", "-c",
                  "import sys; sys.path.insert(0,sys.argv[1]); "
                  "import native_dispatch,native_verify,feature_catalog,playwright_agents,"
-                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,testbot_gate,publisher_plan,dispatch_entry,worker_context", str(stage / "scripts")],
+                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,testbot_gate,publisher_plan,dispatch_entry,worker_context,"
+                 "general_patrol_runtime,general_patrol_entry,general_patrol_identity,general_patrol_setup", str(stage / "scripts")],
                 check=True, timeout=30, capture_output=True,
             )
             try:

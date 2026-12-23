@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
-from check_runtime import BACKEND_LANE, BATCH, CheckCache, FRONTEND, batch_offset, execute as parallel_execute, parallel_plan
+from check_runtime import BACKEND_LANE, BATCH, CheckCache, FRONTEND, FRONTEND_LANE, digest, execute as parallel_execute, parallel_plan
 from checks import load_checks_spec, select_commands_for_paths
 from issue_workspace import workspace_names
 from native_contract import QA_OPTIMIZATION_LABEL, active_claim_run, needs_claim_history, scope_digest
@@ -28,25 +29,44 @@ SENSITIVE = re.compile(
 DIFF = ["git", "diff", "--cached", "--check"]
 
 
-def _known_backend_scoped_only(spec):
+def _known_scoped_lanes_only(spec):
     scoped = spec.get("scoped_commands") or []
     if not scoped:
         return True
-    return len(scoped) == 1 and scoped[0].get("commands") == BACKEND_LANE
+    seen = set()
+    for group in scoped:
+        cmds = group.get("commands")
+        if cmds == BACKEND_LANE:
+            key = "backend"
+        elif cmds == FRONTEND_LANE:
+            key = "frontend"
+        else:
+            return False
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
 
 
 def plan(spec, repository, paths, *, ordinary, existing=None):
     """Only narrow a known host layout with matching tests. Never drop custom checks."""
     existing = set(paths) if existing is None else existing
-    commands = select_commands_for_paths(spec, None)
+    all_commands = select_commands_for_paths(spec, None)
     if spec["executor"] != "host":
         raise ValueError("Dev runner requires trusted host checks")
     repo_name = repository.removeprefix("github.com/")
-    full_cmds = [DIFF, *commands] if commands[:1] != [DIFF] else list(commands)
+    known_lanes = _known_scoped_lanes_only(spec)
+    safe_for_scoped = (
+        ordinary
+        and known_lanes
+        and bool(paths)
+        and all(isinstance(p, str) and SAFE_PATH.fullmatch(p) and ".." not in p.split("/") for p in paths)
+    )
+    full_selected = select_commands_for_paths(spec, paths) if safe_for_scoped else all_commands
+    full_cmds = [DIFF, *full_selected] if full_selected[:1] != [DIFF] else list(full_selected)
     full = {"mode": "full", "steps": [(".", cmd) for cmd in full_cmds]}
-    layout = parallel_plan(repo_name, commands)
-    if (not ordinary or not paths or len(paths) > 16 or not _known_backend_scoped_only(spec)
-            or layout is None):
+    layout = parallel_plan(repo_name, all_commands)
+    if not ordinary or not paths or len(paths) > 16 or not known_lanes or layout is None:
         return full
     backend, frontend = [], []
     areas = set()
@@ -64,7 +84,7 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
             return full
         areas.add(path.split("/")[0])
     if (("backend" in areas and not backend) or ("frontend" in areas and not frontend)
-            or ("packages" in areas and ["npm.cmd", "--prefix", "packages/doki-cli", "test"] not in commands)):
+            or ("packages" in areas and ["npm.cmd", "--prefix", "packages/doki-cli", "test"] not in all_commands)):
         return full
     steps = [(".", DIFF)]
     if backend:
@@ -77,7 +97,7 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
             "npm.cmd", "test", "--", *frontend,
         ])])
     # Keep CLI/SDK/contracts and other trusted tail checks, including added site policy.
-    steps.extend((".", commands[idx - 1]) for idx in layout["tail"])
+    steps.extend((".", all_commands[idx - 1]) for idx in layout["tail"])
     return {"mode": "focused", "steps": steps}
 
 
@@ -307,22 +327,35 @@ def main():
     cwd_resolved = Path.cwd().resolve()
     existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
     spec = load_checks_spec(home / "checks.json")
-    selected = plan(spec, args.repository, before["paths"], ordinary=ordinary, existing=existing)
-    cache = None
-    if (".", [*FRONTEND, "ci"]) in selected["steps"]:
-        # Separate namespace: Dev can never produce a Verify acceptance receipt.
-        identity = ["dev-" + args.scope, args.issue, Path(__file__).resolve().parents[1].name]
-        cache = CheckCache(home, cwd_resolved, identity, spec["commands"], args.ticket, None)
+    spec_digest = digest(spec)
     if previous and valid_sha(previous["tree"]):
         try:
             delta = git("diff", "--name-only", "--no-renames", "-z", previous["tree"], before["tree"], "--")
             before["rework_paths"] = delta.rstrip("\0").split("\0") if delta else []
         except subprocess.CalledProcessError:
             before["rework_paths"] = None
+    selected = plan(spec, args.repository, before["paths"], ordinary=ordinary, existing=existing)
+    # Separate checks.json namespace: Dev can never produce a Verify acceptance receipt,
+    # while npm.json is shared by worktree path after cryptographic dependency verification.
+    identity = ["dev-" + args.scope, args.issue, Path(__file__).resolve().parents[1].name]
+    all_cmds = select_commands_for_paths(spec, None)
+    cache = CheckCache(home, cwd_resolved, identity, all_cmds, args.ticket, None, mode="dev")
+    rework_scoped = False
+    if (selected["mode"] == "full" and ordinary and previous and valid_sha(previous["tree"])
+            and before.get("rework_paths") and cache.has_dev_full(previous["tree"], spec_digest)):
+        rework_candidate = plan(spec, args.repository, before["rework_paths"], ordinary=True, existing=existing)
+        if rework_candidate["mode"] == "focused":
+            selected = rework_candidate
+            rework_scoped = True
+    npm_cache = cache if (".", [*FRONTEND, "ci"]) in selected["steps"] else None
     def valid():
         return (authorize(multica_api.cli, args) == (ordinary, previous)
                 and all(before[key] == value for key, value in snapshot(args.base).items()))
-    summary = execute(selected, before, args.evidence_dir, valid, cache=cache)
+    summary = execute(selected, before, args.evidence_dir, valid, cache=npm_cache)
+    if summary["ok"] and selected["mode"] == "full":
+        cache.record_dev_full(before["tree"], spec_digest)
+    if rework_scoped:
+        summary["rework_scoped"] = True
     if "rework_paths" in before:
         summary["rework_paths"] = (before["rework_paths"] or [])[:12] if before["rework_paths"] is not None else None
     print(json.dumps(summary, ensure_ascii=False))

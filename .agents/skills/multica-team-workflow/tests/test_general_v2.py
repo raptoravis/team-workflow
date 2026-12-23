@@ -48,8 +48,9 @@ class Quality(unittest.TestCase):
         self.assertEqual(result["totals"]["automated"], 1)
         source["groups"]["accounts"][0]["commit"] = C
         result = quality.coverage(cfg, rows, source, NOW)
-        self.assertEqual(result["gaps"][0]["qa"], "version_unconfirmed")
-        self.assertEqual(result["gaps"][0]["automation"], "stale")
+        gap = next(g for g in result["gaps"] if g["path"] == "ok")
+        self.assertEqual(gap["qa"], "version_unconfirmed")
+        self.assertEqual(gap["automation"], "stale")
 
     def test_no_credit_for_foreign_scope_or_failed_result(self):
         cfg = state()

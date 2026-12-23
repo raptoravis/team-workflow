@@ -40,6 +40,16 @@ def template(name: str) -> str:
     if name == "multica-dispatchbot-coordinator":
         content += ("drain 期间停止探索新问题和建单，继续正常调度已有工单直至完成。"
                     "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n")
+    if name == "multica-devbot-fixer":
+        content += (
+            "\n自测优先定向运行本次修改及直接受影响用例（多文件 pytest 可用 -n auto 加速），"
+            "避免单次命令串行堆砌十几分钟无关扩展大套件；标准门禁统一由 dev_checks.py 执行。\n"
+        )
+    if name == "multica-reviewbot-reviewer":
+        content += (
+            "\n审查以静态读 diff 为主；如确需复现疑点，仅跑极小定向单测（单次不超 60 秒、"
+            "不串行堆砌整套扩展回归或重型集成文件），扩展回归与性能对照统一留给 Verify，禁止与 Dev/Verify 重复跑慢速大套件。\n"
+        )
     if name == "multica-verifybot-gatekeeper":
         content = content.replace(
             "网页优先使用 `ego-browser`，先运行 `ego-browser skill`。",
@@ -50,7 +60,12 @@ def template(name: str) -> str:
                     "mtw:verify:deliver、mtw:verify:ci 与 mtw:merge:pending 为纯确定性阶段，直接首步调用 native_verify.py 对应 action，"
                     "不先读 AGENTS.md、checks.json、评论列表、脚本源码或 --help，成功后发一条简短结果评论即结束。"
                     "调用 native_verify.py 严禁丢弃 stderr（禁止 2>$null），确保失败时可见脱敏错误。"
-                    "遇扩展测试失败先单次复跑并在树外导出 BASE 对照：BASE 通过而候选失败报 reject/regression，BASE 同特征失败走 --baseline-report 自动建跟踪单，勿未经对照直接报 human。"
+                    "阶段验收报告先写入树外 Markdown 文件，随 --action finalize --comment-file 文件路径（或 --action report-failure --comment-file）"
+                    "一并在唤醒 Dispatch 前发布（配合 --baseline-report 时可用 {{MTW_BASELINE_ISSUE}} 占位符由脚本自动填入跟踪单链接），"
+                    "避免写完结果后才写评论导致 Dispatch 错过唤醒；若在 finalize/deliver/ci 之后才补发评论，发完后可调用一次 dispatch_runtime.py 补唤醒再退出。"
+                    "遇扩展测试失败先单次复跑并在树外用 git archive 导出完整 BASE 仓库树（含前后端与配置目录）对照，避免缺目录导致跨目录校验误报并重复复跑："
+                    "BASE 通过而候选失败报 reject/regression，BASE 同特征失败走 --baseline-report 自动建跟踪单，勿未经对照直接报 human；"
+                    "多文件独立 pytest 扩展回归可按文件并行（如 -n auto）缩短耗时。"
                     "遇到异常先自行排查日志、只读状态与可安全复试项；仅临时网络或服务故障未恢复时报 retry，"
                     "权限、身份异常、写入结果不明或重试耗尽确需人工介入时才报 human，并在原单评论原因、已尝试步骤、处理人和恢复条件。\n")
     if "__FINDING_INTAKE__" in content:
@@ -62,6 +77,7 @@ def template(name: str) -> str:
                 "已到期、无临时覆盖且不在排班时段内、mode=drain、mtw_native_claim.drain 为 true 或存在 mtw_native_drain_closing 时只完成原单指定的路径或审计范围，"
                 "禁止探索新问题、另选路径或新建工单。跳过下文查重、提单和贴标签步骤，"
                 "偶遇问题和证据记在原单，按实际结果正常报告和交接。\n"
+                "refactor 审计发现多类互不依赖的优化项时，须按独立主题拆单（每单聚焦 1 类问题、控制改动规模），禁止将多类无关优化打包进同一张超大工单。\n"
             ) + content
             intake = intake.replace("__SCOPE__", "__NATIVE_SCOPE__").replace("__CONTROL__", "CLAIM_CONTROL")
         elif name == "multica-testbot-suite":
@@ -95,6 +111,12 @@ def template(name: str) -> str:
             '--workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__"\n'
         )
         if name == "multica-testbot-suite":
+            content = content.replace(
+                "按优先级及近期变更对照 __CATALOG__（__PARTS_ROOT__）补 1–2 项回归。主观或长剧情标 qa_only。",
+                "优先处理核心重要模块：严格按 publisher_plan.py 返回的 recommended_targets 及 __CATALOG__（__PARTS_ROOT__）中的 priority"
+                "（P0 核心重要模块/主链路 > P1 重要高频功能 > P2 边缘/辅助，同级内优先近期变更 stale 与零覆盖 missing）补 1–2 项回归；"
+                "P0/P1 核心重要模块仍有未覆盖或陈旧项时，不得先补 P2 边缘模块。主观或长剧情标 qa_only。",
+            )
             guard += (
                 "排队时间取本轮 agent tasks 中与 Run 的 task_id 匹配的 started_at 减去 Run.created_at，"
                 "按带时区的 ISO 时间统一为 UTC 计算。不要把本地时间当 UTC 或用当前时间代替启动时间。"
@@ -134,7 +156,11 @@ def template(name: str) -> str:
                 "仅目录自身变更不推进。上次索引以来仅有已验证的 Testbot 测试资产发布时不空转。"
                 "禁止未扫描就推进 head，禁止仅为修改版本而虚构功能变化。\n"
             )
-            content += "\n" + qa_paths.catalog_policy() + "\n"
+            content += (
+                "\n为每个功能标注重要度 priority（P0 核心重要模块/主链路、鉴权、计费交易、核心玩法与创作、关键数据流；"
+                "P1 重要高频功能；P2 边缘、后台管理、埋点遥测、营销活动与低频辅助功能）。\n"
+                + qa_paths.catalog_policy() + "\n"
+            )
         guard += "MTW_PUBLISH_POLICY " + json.dumps(policy, separators=(",", ":"))
         content = content.replace("__PUBLISHER__", guard.strip())
     return content
@@ -183,6 +209,8 @@ def general_instructions(config, home, scripts_dir):
     routes = []
     for lane in GENERAL_RULES:
         if lane in specs:
+            if lane == "general_patrol" and config.get("general_patrol_agent_id"):
+                continue
             route = command + lane.removeprefix("general_")
             steps = (f"先 {route} --brief，再把总结 JSON 通过标准输入传给 {route} --record{notify} --product-stdin"
                      if lane in PROJECT_REPORTS else f"{route} --record{notify}")
@@ -340,6 +368,7 @@ def worker_template(skill: str, role: str) -> str:
             )
         else:
             parts.append(
+                "优先处理核心重要模块（P0 核心主链路/鉴权/计费/核心业务 > P1 重要功能 > P2 边缘/后台），未覆盖核心模块前勿先在边缘模块消耗预算。"
                 "优先在前 60% 调用预算内完成核心验收条件验证；若核心验收已通过而临近软上限，记录次要未展开项并正常按 done 结单，不为此报 human。"
                 "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )

@@ -1,13 +1,13 @@
 {
   "README.md": {
     "selected_sha256": null,
-    "live_sha256": "ff26544bef2af6b138386b554cc413386284fe42a73c9ac95635f07ce32e93ab",
-    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark. Document the drain window, reporting and resume semantics. Document immediate force refresh and managed setting reconciliation. Document Multica scheduled watchdog, pinned task identity, bounded recovery, catalog lag grace, verification and migration. Document interruption reconciliation, bounded waits, guarded stage recovery, Feishu routing, reminders and independent backlog monitoring. Describe the drain window's limits on exploration and continued processing of existing issues. Document QA environment requirements and the treatment of unavailable paths on initial dispatch and retry. Explain timed intake cutoffs, automatic drain and continued dispatch. Explain how Testbot health is checked during drain. Document read-only manual previews, scheduled-run evidence and overdue schedule recovery. Describe reviewDraft QA fixture preparation. Document quota receipt reconciliation and Scanbot recovery checks. Document independent watchdog cleanup after an interrupted quota recovery. Document readable Issue names and selective local worktree cleanup. Describe guarded deletion of merged local and remote Issue branches. Specify disposable generated files, test databases and cache directories. Keep scheduled QA retries in the drain queue. Document the independent daily and weekly report schedule during a pipeline pause. Document bounded per-rule heartbeat waiting after a confirmed work window resume. Document the five scoped DokiWorlds sandbox suites, prerequisites and evidence boundaries. Document supplemental regression evidence and resuming the reviewed tree after a final rejection. Document Feishu group notifications on work window expiry and drain pause. Update default recurring weekday work window to 09:00-17:00 and document managed baseline regression follow-up todo routing."
+    "live_sha256": "152118cab24dc1e5263e3d911b356e9cee7f20da34269df60d79059b2c203c19",
+    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark. Document the drain window, reporting and resume semantics. Document immediate force refresh and managed setting reconciliation. Document Multica scheduled watchdog, pinned task identity, bounded recovery, catalog lag grace, verification and migration. Document interruption reconciliation, bounded waits, guarded stage recovery, Feishu routing, reminders and independent backlog monitoring. Describe the drain window's limits on exploration and continued processing of existing issues. Document QA environment requirements and the treatment of unavailable paths on initial dispatch and retry. Explain timed intake cutoffs, automatic drain and continued dispatch. Explain how Testbot health is checked during drain. Document read-only manual previews, scheduled-run evidence and overdue schedule recovery. Describe reviewDraft QA fixture preparation. Document quota receipt reconciliation and Scanbot recovery checks. Document independent watchdog cleanup after an interrupted quota recovery. Document readable Issue names and selective local worktree cleanup. Describe guarded deletion of merged local and remote Issue branches. Specify disposable generated files, test databases and cache directories. Keep scheduled QA retries in the drain queue. Document the independent daily and weekly report schedule during a pipeline pause. Document bounded per-rule heartbeat waiting after a confirmed work window resume. Document the five scoped DokiWorlds sandbox suites, prerequisites and evidence boundaries. Document supplemental regression evidence and resuming the reviewed tree after a final rejection. Document Feishu group notifications on work window expiry and drain pause. Update default recurring weekday work window to 09:00-17:00 and document managed baseline regression follow-up todo routing. Update admin update examples to use --set admin for first admin setups (noting legacy caches keep default) and document first-time admin workflow password setup. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
-    "live_sha256": "5e6087094c23befc2f6baba98e2ebee078f76db1afc911baee82433c722f1545",
-    "reason": "QA now uses the shared finding intake and records actionable human handoffs. Respect project-specific cleanup rules for fixed test accounts and disable fallback exploration during drain."
+    "live_sha256": "b115667a77f37a6b21241bbaa0d91de4436d741cc9d8902104d18a6b603b3069",
+    "reason": "QA now uses the shared finding intake and records actionable human handoffs. Respect project-specific cleanup rules for fixed test accounts and disable fallback exploration during drain. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
@@ -16,13 +16,13 @@
   },
   ".agents/skills/multica-team-workflow/templates/finding-intake.tmpl": {
     "selected_sha256": null,
-    "live_sha256": "8f6283659b732c75a7a07f5f39ba033239d04daa68e745d12e14828c3792de8d",
-    "reason": "Shared instructions for deduplication and serialized issue creation. Document the mtw:[kind] issue title format. Clarify scheduled pause handling and safe error reporting. Close intake at the deadline even for runs already in progress."
+    "live_sha256": "63e596ce41914e5a675e89a019da1f340a1742ef9990f3352a8823212876b4dd",
+    "reason": "Shared instructions for deduplication and serialized issue creation. Document the mtw:[kind] issue title format. Clarify scheduled pause handling and safe error reporting. Close intake at the deadline even for runs already in progress. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
-    "live_sha256": "02de98f2c6ee1a5a8c61778dd0b89a7912687aab36486ab030cdfbbdf7a53a58",
-    "reason": "Issuebot creates and verifies mtw:[kind] issue titles. Use the scoped intake gate during queue drain."
+    "live_sha256": "c6d6301da7828fe7d365dd0e33d678c20591032eb82f04fcd420cf357eef65e5",
+    "reason": "Issuebot creates and verifies mtw:[kind] issue titles. Use the scoped intake gate during queue drain. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
   },
   ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
@@ -36,8 +36,8 @@
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "c98ae456768aeac7e7f1c08df26ae1cfb0632e6cedb568d17a895115e149d29d",
-    "reason": "Prefer scoped refresh for installed admin nodes with instruction or runtime changes only. Document immediate force refresh and managed setting reconciliation. Route requests to finish remaining issues to the drain window and explain its scope. Limit timed windows to exploration and creation, then drain existing issues. Route worktree cleanup to the dedicated preview and removal command. Include both local and origin branches in the approved cleanup scope. Explain which test and build outputs can be removed with Issue worktrees. Document Feishu group notifications on work window expiry and drain pause. Update default recurring weekday work window to 09:00-17:00."
+    "live_sha256": "f7e5f7fd61cc66d7f28d2f17e9245bc9c6f9aeb059ac169f9ad49670ec70f5a8",
+    "reason": "Prefer scoped refresh for installed admin nodes with instruction or runtime changes only. Document immediate force refresh and managed setting reconciliation. Route requests to finish remaining issues to the drain window and explain its scope. Limit timed windows to exploration and creation, then drain existing issues. Route worktree cleanup to the dedicated preview and removal command. Include both local and origin branches in the approved cleanup scope. Explain which test and build outputs can be removed with Issue worktrees. Document Feishu group notifications on work window expiry and drain pause. Update default recurring weekday work window to 09:00-17:00. Instruct agents to hand off first-time admin workflow password setup to the interactive terminal without requesting or passing passwords in chat or CLI args."
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",
@@ -46,12 +46,12 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl": {
     "selected_sha256": "398c7c6336d836164cefe5ff9b0200275ad42dbd81cd96f83ea3168f490c5dba",
-    "live_sha256": "c0d964ce5522518e3c03ecf02597e313b3ea8ad3972ccff4dae1baa6cccd0235",
-    "reason": "Use the registered worktree and branch names from worker context for both readable and legacy workspaces."
+    "live_sha256": "1f60948a4209cc9c3d1df51d0c56219c91acabb3173bc8ebc22365327a2b6b05",
+    "reason": "Use the registered worktree and branch names from worker context for both readable and legacy workspaces. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
   },
   ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl": {
     "selected_sha256": "89a584cf7a0223e11a394d4f4e6f24f51da47b8dd90978336c3656f049ad3955",
-    "live_sha256": "123d27cf1212c285c2631d8f37928beece2a1c93829b1b0d2878e17fa840563e",
-    "reason": "Require mandatory checks and classify supplemental baseline failures separately."
+    "live_sha256": "67f045203c3074cbf677e7de56a9c885cf4132e3bd2f231c969e5d544b9a6c97",
+    "reason": "Require mandatory checks and classify supplemental baseline failures separately. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
   }
 }

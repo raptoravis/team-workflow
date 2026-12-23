@@ -234,9 +234,9 @@ def configure(
             raise ValueError("Installation is quota_blocked; confirm provider quota and resume via wizard --reuse --resume-native")
         if set(resume_candidates) - plan_id_set:
             raise ValueError("Held automation identity changed; re-inspect before resuming")
-        for plan in plans.values():
+        for lane, plan in plans.items():
             if plan["id"] in resume_candidates:
-                validate_schedule(plan["data"].get("triggers"), plan["spec"])
+                validate_schedule(plan["data"].get("triggers"), plan["spec"], allow_legacy=(lane == "general_patrol"))
 
     def plan_drain(live):
         rows = queue_drain.inventory(state["project"], cli)

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
 import contextlib
 import hashlib
 import json
 import os
 import py_compile
 import shutil
+import subprocess
+import symtable
+import sys
 import tempfile
 import threading
 import time
@@ -16,6 +21,53 @@ from typing import Any, Iterator
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 _THREAD_LOCKS = threading.local()
+_IMPLICIT_NAMES = frozenset(dir(builtins)) | frozenset({
+    "__name__", "__file__", "__doc__", "__package__", "__loader__",
+    "__spec__", "__annotations__", "__builtins__", "__cached__", "__path__",
+    "__all__", "__class__", "__qualname__", "__module__", "__conditional_annotations__",
+    "__firstlineno__", "__static_attributes__",  # Python 3.13+ class-body implicit names.
+})
+
+
+def check_undefined_names(source: str, filename: str = "<string>") -> list[tuple[str, str]]:
+    """Fail fast on undefined global/free names inside module, class, or function bodies."""
+    tree = ast.parse(source, filename=filename, mode="exec")
+    if any(isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names)
+           for node in ast.walk(tree)):
+        return []
+    root = symtable.symtable(source, filename, "exec")
+    defined = set(_IMPLICIT_NAMES)
+    for sym in root.get_symbols():
+        if sym.is_assigned() or sym.is_imported() or sym.is_namespace():
+            defined.add(sym.get_name())
+
+    def collect_global_assigns(tbl: symtable.SymbolTable) -> None:
+        for sym in tbl.get_symbols():
+            if sym.is_declared_global() and (sym.is_assigned() or sym.is_imported()):
+                defined.add(sym.get_name())
+        for child in tbl.get_children():
+            collect_global_assigns(child)
+
+    collect_global_assigns(root)
+    missing: list[tuple[str, str]] = []
+
+    def walk(tbl: symtable.SymbolTable) -> None:
+        if tbl.get_type() == "annotation":
+            return
+        for sym in tbl.get_symbols():
+            name = sym.get_name()
+            if name in defined:
+                continue
+            if tbl.get_type() == "module":
+                if sym.is_referenced() and not (sym.is_assigned() or sym.is_imported() or sym.is_namespace()):
+                    missing.append((tbl.get_name(), name))
+            elif sym.is_global() and sym.is_referenced() and not (sym.is_assigned() or sym.is_imported()):
+                missing.append((tbl.get_name(), name))
+        for child in tbl.get_children():
+            walk(child)
+
+    walk(root)
+    return sorted(set(missing))
 
 
 def _held_lock_counts() -> dict[str, int]:
@@ -320,9 +372,39 @@ def publish_release(home: Path, *, source_root: Path = SKILL_ROOT, apply: bool =
                     staging / folder,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
                 )
-        # Validate syntax of every shipped Python script before publishing.
-        for py_file in sorted((staging / "scripts").glob("*.py")):
+        # Validate syntax and static name resolution of every shipped Python script before publishing.
+        py_files = sorted((staging / "scripts").glob("*.py"))
+        for py_file in py_files:
             py_compile.compile(str(py_file), doraise=True)
+            undefined = check_undefined_names(py_file.read_text(encoding="utf-8"), py_file.name)
+            if undefined:
+                detail = ", ".join(f"{scope}:{ident}" for scope, ident in undefined)
+                raise NameError(f"Undefined names in {py_file.name}: {detail}")
+        if py_files:
+            mod_names = [f.stem for f in py_files if f.stem != "__init__"]
+            if mod_names:
+                probe = (
+                    "import importlib, sys; sys.path.insert(0, sys.argv[1]); "
+                    "[importlib.import_module(m) for m in sys.argv[2:]]"
+                )
+                # `-I` implies `-s` (no user site), which breaks `zoneinfo` imports when tzdata is installed only in the
+                # user site. Keep isolation from env vars / cwd (`-E`, neutral cwd) and bytecode (`-B`) but allow user site.
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-E", "-B", "-c", probe, str(staging / "scripts"), *mod_names],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                        check=False,
+                        cwd=str(staging),
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise ImportError("Release import smoke check timed out after 30s") from exc
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                    raise ImportError(f"Release import smoke check failed: {err}")
         os.replace(staging, target)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)

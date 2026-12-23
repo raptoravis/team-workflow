@@ -129,7 +129,7 @@ class WorkflowAuthorization(unittest.TestCase):
             auth.verify_workflow(api, config, ledger)
 
     def test_missing_primary_rule_does_not_mean_unowned(self):
-        self.rules[0].update(title="mtw:Dispatchbot派发QA提单", id="qa")
+        self.rules[0].update(title="mtw:Dispatchbot派发QA探索提单", id="qa")
         with self.assertRaisesRegex(ValueError, "原管理员绑定"):
             auth.check_project(self.api, self.config, {}, "me")
         with self.assertRaisesRegex(ValueError, "派单规则缺失"):

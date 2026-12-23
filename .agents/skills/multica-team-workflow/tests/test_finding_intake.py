@@ -151,11 +151,34 @@ class FindingTests(unittest.TestCase):
 
     def test_finding_title_is_prefixed_once(self):
         for agent, kind, title in (("qa", "opt", "保存失败"), ("test", "bug", " mtw:保存失败 "),
-                                   ("qa", "refactor", "mtw:[refactor] 保存失败"), ("qa", "bug", "mtw-保存失败")):
+                                   ("qa", "opt", "mtw:[refactor] 保存失败"), ("qa", "refactor", "mtw:[refactor] 保存失败"),
+                                   ("qa", "bug", "mtw-保存失败")):
             with self.subTest(agent=agent, title=title):
                 server = Server()
                 intake.submit(server.client(agent), "p", "s", "ctrl", agent, self.token, title, "steps", kind)
-                self.assertEqual(server.rows[0]["title"], f"mtw:[{kind}] 保存失败")
+                expected = "opt" if kind == "refactor" else kind  # refactor is a deprecated alias of opt
+                self.assertEqual(server.rows[0]["title"], f"mtw:[{expected}] 保存失败")
+        with self.assertRaises(ValueError):
+            intake.submit(Server().client("qa"), "p", "s", "ctrl", "qa", self.token, "简化模块", "steps", "feature")
+
+    def test_deprecated_refactor_kind_is_accepted_by_issue_intake(self):
+        import issue_intake
+        created = []
+
+        def cli(*args, **kwargs):
+            if args[:2] == ("issue", "create"):
+                created.append(args[args.index("--title") + 1])
+                return dict(id="i-1")
+            raise AssertionError(args)
+
+        with patch.object(issue_intake, "reserve_intake") as reserve:
+            reserve.return_value.__enter__.return_value = "nonce"
+            reserve.return_value.__exit__.return_value = False
+            issue_intake.create(cli, "p", "s", "mtw:[refactor] 简化模块", "body")
+        self.assertEqual(created, ["mtw:[opt] 简化模块"])
+        with self.assertRaises(ValueError):
+            issue_intake.create(cli, "p", "s", "mtw:[unknown] x", "body")
+
 
     def test_inflight_create_then_stale_snapshot_with_different_title(self):
         entered, release = threading.Event(), threading.Event()

@@ -62,7 +62,8 @@ class Prefix(unittest.TestCase):
                 if action == "runs":
                     return ["run"] if key == "active" else []
                 if action == "update":
-                    expected = {"opt": "mtw:[opt] 加速", "feature": "mtw:[feature] 标题", "ci": "mtw:[ci] dev"}
+                    expected = {"opt": "mtw:[opt] 加速", "refactor": "mtw:[opt] 重构",
+                                "feature": "mtw:[feature] 标题", "ci": "mtw:[ci] dev"}
                     self.assertEqual(args, ("--title", expected.get(key, "mtw:[bug] 标题"), "--no-start"))
                     updates.append(key)
                     by_id[key]["title"] = args[1]
@@ -72,7 +73,7 @@ class Prefix(unittest.TestCase):
                 self.assertEqual(updates, [])
                 r.migrate_sessions(home, c, True)
                 r.migrate_sessions(home, c, True)
-            self.assertEqual(updates, ["qa", "test", "issue", "opt", "feature", "ci"])
+            self.assertEqual(updates, ["qa", "test", "issue", "opt", "refactor", "feature", "ci"])
 
     def test_all_automation_titles_have_prefix_and_accept_old_exact_ids(self):
         for lane, title in TITLES.items():
@@ -97,6 +98,11 @@ class Prefix(unittest.TestCase):
                 self.assertIn("mtw:" + old, names)
                 self.assertIn("mtw-" + old, names)
                 self.assertEqual(old in names, lane == "scan" or lane.startswith("general_"))
+        for old in ("Dispatchbot派发QA提单", "Dispatchbot派发QA"):
+            names = known_titles("qa", "p")
+            self.assertIn("mtw:" + old, names)
+            self.assertIn("mtw-" + old, names)
+            self.assertIn(old, names)
 
     def test_workflow_rename_keeps_id_and_can_resume_lost_response(self):
         with tempfile.TemporaryDirectory() as d:

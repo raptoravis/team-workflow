@@ -29,7 +29,16 @@ from general_capacity import capacity
 import qa_paths
 import queue_drain
 from native_admission import branch_push_runs, negative_checks, source_type_blocker, stage_one_blocker
-from feature_catalog import PART_KEY, RESERVED_AREA, part_path, unique_keys
+from feature_catalog import (
+    PART_KEY,
+    PRIORITY_LABELS,
+    PRIORITY_RANK,
+    RESERVED_AREA,
+    feature_priority_rank,
+    module_priority_rank,
+    part_path,
+    unique_keys,
+)
 from feishu_notify import FeishuNotifier, intervention_hint
 from native_autopilots import DEV_INTERVAL_MINUTES, GENERAL_RULES, PROJECT_REPORTS, TERMINAL, execution_history, general_rule_matches, rule_specs
 from native_contract import (
@@ -108,11 +117,58 @@ ISSUE_LIST_FIELDS = (
 STALE_LIMIT_SECONDS = {"dev": 2 * DEV_INTERVAL_MINUTES * 60, "qa": 3600, "qa_handoff": 2 * DEV_INTERVAL_MINUTES * 60}
 CI_INTERVAL_MINUTES = 20
 ATTEMPT_RE = re.compile(r"^mtw:attempt:([0-9]+)$")
-NON_CODE_CI_FAIL_RE = re.compile(
+NON_CODE_INFRA_CI_FAIL_RE = re.compile(
     r"cancel|timeout|timed out|quota|429|resource_exhausted|rate limit|"
-    r"runner|network|dns|connection reset|permission denied|unauthorized|deploy",
+    r"runner|network|dns|connection reset|permission denied|unauthorized",
     re.I,
 )
+DEPLOY_CI_NAME_RE = re.compile(r"deploy|部署", re.I)
+NON_CODE_CI_FAIL_RE = re.compile(
+    NON_CODE_INFRA_CI_FAIL_RE.pattern + r"|deploy",
+    re.I,
+)
+DEPLOY_NON_CODE_STEP_RE = re.compile(
+    r"deploy|部署|publish\b.*\bstatus|\bbuild status\b|\bassign version\b|"
+    r"\b(?:to|on)\s+host\b|\bupload\b|\bsync\b|\bssh\b|\bscp\b|\brsync\b|"
+    r"\bsmoke\s+test\b|冒烟测试|\bhealth\s*check\b|健康检查|\bnotify\b|通知|feishu|slack|webhook|"
+    r"\bset up job\b|\bcomplete job\b|\bcheckout\b|\bsetup-[a-z0-9_-]+\b",
+    re.I,
+)
+DEPLOY_CODE_STEP_RE = re.compile(
+    r"(?:\b(?:build|compile|compiler|bundle|pack|package|packaging|tarball|archive|"
+    r"typecheck|type-check|lint|test|tests|pytest|vitest|jest|check|checks|"
+    r"gate|verify|validate|deps|dependencies|codegen|generate|webpack|vite|next|tsc|ruff|mypy|eslint)\b"
+    r"|编译|构建|打包|类型检查|单测|测试|校验|门禁)",
+    re.I,
+)
+
+
+def _code_ci_failure_steps(job):
+    """Return failing code-step names for an actionable CI failure job, or None if non-code."""
+    job_name = (job.get("name") or "").strip()
+    failed_steps = [
+        (step.get("name") or "").strip()
+        for step in (job.get("steps") or [])
+        if step.get("conclusion") == "failure" and (step.get("name") or "").strip()
+    ]
+    if NON_CODE_INFRA_CI_FAIL_RE.search(job_name):
+        return None
+    if any(NON_CODE_INFRA_CI_FAIL_RE.search(step) for step in failed_steps):
+        return None
+    if not DEPLOY_CI_NAME_RE.search(job_name):
+        if any(DEPLOY_CI_NAME_RE.search(step) for step in failed_steps):
+            return None
+        return failed_steps
+    # Monolithic deploy jobs (such as Deploy dev's single `deploy` job) run both
+    # code compilation/packaging/gate steps and host rollout steps. Only treat
+    # failing code/build/package/gate steps as actionable CI repairs.
+    if not failed_steps:
+        return None
+    code_steps = [
+        step for step in failed_steps
+        if not DEPLOY_NON_CODE_STEP_RE.search(step) and DEPLOY_CODE_STEP_RE.search(step)
+    ]
+    return code_steps or None
 QA_SESSION_MARKER_RE = re.compile(r"^MTW_QA_SESSION\s+(\S+)\s+(\S+)\s*$", re.M)
 CI_REPAIR_MARKER_RE = re.compile(r"^MTW_BRANCH_CI\s+(\S+)\s+([0-9a-f]{40})\s+(\S+)\s*$", re.M)
 FEATURE_ID_RE = re.compile(
@@ -147,8 +203,8 @@ REFACTOR_LENSES = (
     ),
     (
         "architecture-bloat",
-        "模块边界与架构不合理重构",
-        "排查上帝文件、循环依赖、过度抽象层层透传、职责错位或紧耦合链路，合并或拆解为更简洁可维护的结构",
+        "模块边界与代码质量简化优化",
+        "排查上帝文件、循环依赖、过度抽象层层透传、复杂绕路、职责错位或紧耦合链路，用更直接、更简单、更少代码量且行为等价的结构替代",
     ),
     (
         "perf-memory-structure",
@@ -195,6 +251,46 @@ def _qa_eligibility(item):
     if path or issue_meta(item).get("mtw_qa_retry"):
         return lambda worker: worker["qa_paths"] and qa_paths.supports(worker, path)
     return None
+
+
+_QA_PRIORITY_RE = re.compile(
+    r"(?:模块优先级|优先级)[：:\s`*]*(?<![A-Za-z0-9])(P[012])(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])\[(P[012])\]"
+)
+
+
+def _qa_issue_priority_rank(item):
+    """Extract explicit or inferred core-module priority rank (0=P0, 1=P1, 2=P2) from a QA session issue."""
+    title = item.get("title") or ""
+    desc = item.get("description") or ""
+    text = title + "\n" + desc
+    m = _QA_PRIORITY_RE.search(text)
+    if m:
+        label = m.group(1) or m.group(2)
+        return PRIORITY_RANK[label]
+    if _is_refactor_qa_session(item):
+        mod_m = re.search(r"审计代码范围[：:\s*]*`([^`\r\n]+)`", desc)
+        if mod_m:
+            return module_priority_rank(mod_m.group(1))
+    cat_m = re.search(r"功能分类[：:\s*]*([^（\r\n]+)", desc)
+    fid_m = _qa_feature(item)
+    return feature_priority_rank(
+        cat_m.group(1).strip() if cat_m else "",
+        {"id": fid_m.group(1) if fid_m else "", "name": title},
+    )[0]
+
+
+def _qa_effective_revisit_key(ts, prio_rank):
+    """Bias already-tested revisit order toward core modules (P0 -14d, P1 -7d, P2 0d) without starving secondary modules."""
+    bias_days = {0: 14, 1: 7, 2: 0}.get(prio_rank, 0)
+    if isinstance(ts, str) and ts.strip():
+        try:
+            dt = parse_iso(ts)
+            if dt is not None:
+                return (0, format_utc(dt - timedelta(days=bias_days)), prio_rank)
+        except Exception:
+            pass
+    return (1, ts or "", prio_rank)
 
 
 def _refactor_slug(value):
@@ -552,6 +648,36 @@ class NativeDispatcher:
             compact = {k: v for k, v in res.items() if k != "card"}
             bucket["events"].append(compact)
         return res
+
+    def _notify_silent_run(self, target_id, run_id, elapsed_seconds, *, issue=None, agent_id=None):
+        targets = []
+        if agent_id:
+            owner = self._agent_owner_id(agent_id)
+            if owner:
+                targets.append(owner)
+        admin = self._dispatcher_owner_id()
+        if admin:
+            targets.append(admin)
+        if self.tech_lead:
+            targets.append(self.tech_lead)
+        pr = issue_meta(issue or {}).get("mtw_pr")
+        if issue and PR_MERGE_LABEL in issue_labels(issue):
+            request = parse_pr_request(issue.get("description") or "")
+            pr = request.get("number") if request else None
+        number = int(pr) if isinstance(pr, str) and re.fullmatch("[1-9][0-9]{0,10}", pr) else None
+        threshold_min = POLICY["silent_run_seconds"] // 60
+        elapsed_min = max(int(elapsed_seconds // 60), threshold_min)
+        self._notify(
+            event_type="worker_alert",
+            pr_number=number, pr_url=f"https://github.com/{self.repo}/pull/{number}" if number else None,
+            reason=f"silent_run:{run_id}",
+            target_user_ids=targets,
+            fallback_user_ids=[self.tech_lead],
+            dedupe_key=f"worker_alert:{self.scope}:{target_id}:silent_run:{run_id}",
+            issue=issue,
+            agent_name=self._agent_name(agent_id) if agent_id else None,
+            details=[f"Run `{run_id}` 已持续运行约 {elapsed_min} 分钟（提醒阈值 {threshold_min} 分钟）仍未进入终态；调度未中断，将继续等待其完成。"],
+        )
 
     def _notify_system_block(self, target_id, reason, *, issue=None, agent_id=None, details=None):
         targets = []
@@ -2841,14 +2967,15 @@ class NativeDispatcher:
                         updated_claim = dict(claim, state="assigned", run_id=latest["id"], prior_run_ids=updated_prior)
                         self._set_issue_meta_resilient(fresh, "mtw_native_claim", compact_json(updated_claim))
             started = parse_iso(active[0].get("started_at") or active[0].get("created_at"))
-            if started and (self.io.now() - started).total_seconds() > POLICY["silent_run_seconds"]:
+            elapsed = (self.io.now() - started).total_seconds() if started else 0
+            if started and elapsed > POLICY["silent_run_seconds"]:
                 self._block(iid, f"silent_run:{active[0]['id']}")
-                self._notify_system_block(
+                self._notify_silent_run(
                     iid,
-                    f"silent_run:{active[0]['id']}",
+                    active[0]["id"],
+                    elapsed,
                     issue=item,
                     agent_id=claim.get("agent"),
-                    details=[f"Run `{active[0]['id']}` 运行超过 {POLICY['silent_run_seconds']} 秒无终态更新。"],
                 )
             self.report["waiting"] += 1
             return "active", active[0]
@@ -4573,7 +4700,11 @@ class NativeDispatcher:
         )
         ordered_modules = sorted(
             modules,
-            key=lambda mod: (1 if mod in recent_modules else 0, recent_modules.index(mod) if mod in recent_modules else -1),
+            key=lambda mod: (
+                1 if mod in recent_modules else 0,
+                module_priority_rank(mod),
+                recent_modules.index(mod) if mod in recent_modules else -1,
+            ),
         )
         chosen = None
         for lens in ordered_lenses:
@@ -4589,11 +4720,14 @@ class NativeDispatcher:
             lens = ordered_lenses[0]
             chosen = (mod, lens, f"{_refactor_slug(mod)}-{lens[0]}")
         mod, (lid, lname, lfocus), tid = chosen
+        prio_rank = module_priority_rank(mod)
         siblings = [m for m in modules if m != mod][:8]
         return dict(
             mode="refactor",
             target_id=tid,
             module_path=mod,
+            priority=PRIORITY_LABELS.get(prio_rank, "P1"),
+            priority_rank=prio_rank,
             lens_id=lid,
             lens_name=lname,
             lens_focus=lfocus,
@@ -4606,17 +4740,20 @@ class NativeDispatcher:
         lid = target["lens_id"]
         lname = target["lens_name"]
         lfocus = target["lens_focus"]
+        prio = target.get("priority") or PRIORITY_LABELS.get(module_priority_rank(mod), "P1")
+        prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要辅助模块"}.get(prio, "重要业务模块")
         siblings = ", ".join(f"`{m}`" for m in target.get("sibling_modules") or []) or "（无其他同级目录）"
         return (
             f"MTW_QA_SESSION {self.scope} {nonce}\n\n"
             f"## 重构审计目标（单模块单视角只读代码审计）\n"
             f"- 重构目标 ID：`{tid}`\n"
+            f"- **模块优先级**：{prio}（{prio_desc}）\n"
             f"- **审计代码范围**：`{mod}`（必要时对照兄弟模块排查重复/并行系统：{siblings}）\n"
             f"- **主审计视角**：`{lid}` — {lname}\n"
             f"- **审计重点**：{lfocus}\n"
             f"- **目标仓库与分支**：`{self.repository}` @ `{self.branch}`（派单时 HEAD：`{sha}`）\n\n"
             f"{budget_line('refactor')}\n"
-            f"无需等待或核对线上网页部署。仅有可核实收益时提 {QA_OPTIMIZATION_LABEL}，附实测 SHA、路径、符号、等价边界和验证方式。\n"
+            f"无需等待或核对线上网页部署。仅有可核实收益（性能、内存/资源或代码质量优化：更直接、更简单、更少代码量且行为等价）时用 `--kind opt` 提 {QA_OPTIMIZATION_LABEL}，附实测 SHA、路径、符号、等价边界和验证方式。\n"
         )
 
     def _select_next_qa_target(self, sha, all_qa_sessions):
@@ -4695,9 +4832,15 @@ class NativeDispatcher:
                         if path and not any(qa_paths.supports(w, path) for w in self._pool_status.get("qa", [])):
                             gaps[f"{fid}/{path['id']}"] = path["requires"] or ["qa_paths"]
                         continue
-                    rank = (key in last, categories.get(cat, ""), last.get(key, ""))
+                    prio_rank, prio_label = feature_priority_rank(cat, feat, p_path)
+                    tested = key in last
+                    if not tested:
+                        rank = (0, prio_rank, categories.get(cat, ""), "")
+                    else:
+                        rank = (1, _qa_effective_revisit_key(last.get(key, ""), prio_rank), categories.get(cat, ""))
                     candidates.append((rank, dict(category=cat, part_path=p_path, feature=feat,
-                                                  path=path, worker=worker)))
+                                                  path=path, worker=worker, priority=prio_label,
+                                                  priority_rank=prio_rank)))
         if not candidates:
             self._note("qa_no_available_path")
             return None
@@ -4710,6 +4853,8 @@ class NativeDispatcher:
         focus = feat.get("focus", "").strip()
         cat = target["category"]
         p_path = target.get("part_path") or ".mtw/features/index.json"
+        prio = target.get("priority") or feature_priority_rank(cat, feat, p_path)[1]
+        prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要边缘模块"}.get(prio, "重要业务模块")
         reg = feat.get("regression")
         reg_line = f"- **回归用例 ID**：`{reg['id']}`（优先级 {reg['priority']}）\n" if isinstance(reg, dict) else ""
         expected = reg["expected"] if isinstance(reg, dict) else "实测路径核心功能正常完成，无控制台未捕获报错或 4xx/5xx 失败。"
@@ -4721,6 +4866,7 @@ class NativeDispatcher:
         return (
             f"MTW_QA_SESSION {self.scope} {nonce}\n{qa_paths.marker(path)}\n"
             f"## 探索目标（单功能单路径）\n"
+            f"- **模块优先级**：{prio}（{prio_desc}）\n"
             f"- **功能分类**：{cat}（`{p_path}`）\n"
             f"- 功能 ID：`{fid}`（{fname}）\n"
             f"{reg_line}"
@@ -5137,11 +5283,25 @@ class NativeDispatcher:
                 for item in deploy_waiting:
                     self._escalate_human(item, "deploy_workflow_failed")
             else:
+                resumed_ids = set()
                 for item in deploy_waiting:
                     self._delete_meta(item["id"], "mtw_native_wait")
+                    resumed_ids.add(item["id"])
                     unassigned_todo.insert(0, item)
+                unassigned_todo.sort(
+                    key=lambda x: (
+                        0 if x["id"] in resumed_ids else 1,
+                        _qa_issue_priority_rank(x),
+                        x.get("created_at") or "",
+                        x["id"],
+                    )
+                )
 
-        # Phase 3: dispatch existing unassigned todo QA sessions
+        # Phase 3: dispatch existing unassigned todo QA sessions (core modules first)
+        if not deploy_waiting:
+            unassigned_todo.sort(
+                key=lambda x: (_qa_issue_priority_rank(x), x.get("created_at") or "", x["id"])
+            )
         for item in unassigned_todo:
             with self._isolate_issue(item):
                 self.report["eligible"] += 1
@@ -5389,13 +5549,11 @@ class NativeDispatcher:
             if not failed_jobs:
                 continue
             for job in failed_jobs:
-                names = " ".join([job.get("name") or "", *[
-                    step.get("name") or "" for step in job.get("steps") or []
-                    if step.get("conclusion") == "failure"]])
-                if NON_CODE_CI_FAIL_RE.search(names):
+                code_steps = _code_ci_failure_steps(job)
+                if code_steps is None:
                     self._note("ci_skipped_non_code_failure", run_id=r["id"])
                     continue
-                code_failures.append((r, job))
+                code_failures.append((r, job, code_steps))
                 break
 
         if not code_failures:
@@ -5424,7 +5582,7 @@ class NativeDispatcher:
         now_ts = int(self.io.now().timestamp())
         failures_meta = [
             dict(workflow_id=r["workflow_id"], run_id=r["id"], attempt=r["run_attempt"], job_id=j.get("databaseId") or 1)
-            for r, j in code_failures
+            for r, j, _ in code_failures
         ]
         if self._check_control_safe_for_write() or self._maintenance or self._intake_closed():
             return
@@ -5451,7 +5609,8 @@ class NativeDispatcher:
         )
         summary_lines = "\n".join(
             f"- Run `{r['id']}` (workflow `{r['workflow_id']}`, attempt {r['run_attempt']}): job `{j.get('name', 'unknown')}`"
-            for r, j in code_failures
+            + (f" (step: {', '.join(f'`{s}`' for s in steps)})" if steps else "")
+            for r, j, steps in code_failures
         )
         desc = (
             f"MTW_BRANCH_CI {self.scope} {tip} {nonce}\n\n"

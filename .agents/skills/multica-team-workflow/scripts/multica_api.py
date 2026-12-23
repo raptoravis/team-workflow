@@ -1,6 +1,7 @@
 """Multica 0.15 JSON interface. Use a dedicated, fixed CLI profile."""
 
 import copy
+import functools
 import json
 import os
 import re
@@ -102,6 +103,20 @@ class ApiSession:
             else:
                 self.cache.clear()
                 self.project_issues.clear()
+
+
+def restore_api_context(fn):
+    """Run ``fn`` and restore the workspace/profile ContextVars it set."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        ws_token = workspace_id.set(workspace_id.get())
+        prof_token = profile.set(profile.get())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            profile.reset(prof_token)
+            workspace_id.reset(ws_token)
+    return wrapper
 
 
 def current_session():
@@ -400,8 +415,9 @@ def put(issue, key, value):
     )
 
 
-ISSUE_KINDS = ("bug", "opt", "refactor", "feature", "qa", "ci", "control")
-ISSUE_PREFIX = re.compile(r"^\[(" + "|".join(ISSUE_KINDS) + r"|QA Session|CI Repair)\]\s*")
+ISSUE_KINDS = ("bug", "opt", "feature", "qa", "ci", "control")
+LEGACY_ISSUE_KINDS = ("refactor",)
+ISSUE_PREFIX = re.compile(r"^\[(" + "|".join((*ISSUE_KINDS, *LEGACY_ISSUE_KINDS)) + r"|QA Session|CI Repair)\]\s*")
 # Older sessions put the dispatch date before the feature or refactor target.
 QA_DATE_PREFIX = r"\d{4}-\d{2}-\d{2}[ \t]+(?=[^\s/])"
 QA_TITLE_PREFIX = rf"\[(?:qa|QA Session)\][ \t]+(?:{QA_DATE_PREFIX})?"

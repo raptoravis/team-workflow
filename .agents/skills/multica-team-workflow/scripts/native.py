@@ -448,6 +448,9 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     home = Path(home)
     member=valid(member.strip()).lower()
     old = native_state(home)
+    # Read before this run: the descriptor is always "provisioning" while this very run executes.
+    from installation_sets import descriptor as _set_descriptor
+    set_was_provisioning = bool(_set_descriptor(home).get("provisioning"))
     scope = dict(team, owner=user["id"], member=member, machine=machine_name(getattr(args, "machine", None) or old.get("machine") or team.get("machine")))
     from model_trial import load_policy, validate
     trial_file = getattr(args, "model_trial", None)
@@ -504,11 +507,16 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if general_enabled:
         scope["general_enabled"] = True
         scope["general_version"] = 2
+        if old.get("general_patrol_agent_id"):
+            scope["general_patrol_agent_id"] = old["general_patrol_agent_id"]
     plans = plan_rules(home, scope, old, cli, force=force)
     wd = None
+    gp = None
     if old.get("control_issue"):
-        from force_reconcile import watchdog_binding
+        from force_reconcile import general_patrol_binding, watchdog_binding
         wd = watchdog_binding(home, dict(scope, control_issue=old["control_issue"]))
+        if general_enabled:
+            gp = general_patrol_binding(home, dict(scope, control_issue=old["control_issue"]))
     extras = extra_autopilots(home, scope, old, plans, cli, watchdog_id=wd["autopilot"] if wd else None) if force else []
     test_enabled = testbot_enabled_for_install(old, args, transfer)
     if not test_enabled and plans.get("test", {}).get("id"):
@@ -714,9 +722,19 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         )
     from runtime_bundle import runtime_scripts
     scripts_dir = runtime_scripts(home, apply=apply)
+    patrol_daemon = None
+    patrol_preview_name = None
     if general:
+        patrol_daemon = (gp.get("daemon") if gp else None) or (wd.get("daemon") if wd else None) or runtime.get("daemon_id")
+        if patrol_daemon:
+            from general_patrol_setup import patrol_agent_name
+            patrol_preview_name = (gp.get("agent_name") if gp else None) or patrol_agent_name(dict(scope, member=member))
+        general_scope = (
+            dict(scope, general_patrol_agent_id=scope.get("general_patrol_agent_id") or "zero-token")
+            if patrol_daemon else scope
+        )
         general["preview_instructions"] = render_admin_node(
-            scope, general, scripts_dir=scripts_dir, HOME=home)
+            general_scope, general, scripts_dir=scripts_dir, HOME=home)
     intake["preview_instructions"] = render_admin_node(scope, intake, scripts_dir=scripts_dir, SCOPE=scope_digest(scope))
     grant = scan_authorization(team, user["id"], old, getattr(args, "scan_publish", None))
     catalog = grant["scope"]["path"]
@@ -870,14 +888,15 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
             continue
         if plan["data"] and plan["data"]["autopilot"]["title"] != plan["spec"]["title"]:
             print("Rename Autopilot", plan["id"], plan["data"]["autopilot"]["title"], "→", plan["spec"]["title"])
-        assignee_name = (general["agent_name"] if lane in GENERAL_RULES else scan_name if lane == "scan"
+        assignee_name = ((patrol_preview_name if (lane == "general_patrol" and patrol_preview_name) else general["agent_name"])
+                         if lane in GENERAL_RULES else scan_name if lane == "scan"
                          else test_name if lane == "test" else name)
         print("Native Autopilot", plan["spec"]["title"], plan["spec"]["cron"] or "Webhook", "Asia/Shanghai" if plan["spec"]["cron"] else "",
               assignee_name, "max_concurrent_tasks=1")
     for extra in extras:
         print("Delete extra autopilot", extra.get("title", ""), extra["id"])
     if not apply:
-        from force_reconcile import print_general_feishu_status, sync_watchdog
+        from force_reconcile import print_general_feishu_status, sync_general_patrol, sync_watchdog
         listed_ap = (plans["dev"]["data"] or {}).get("autopilot", {})
         resume = getattr(args, "resume_native", False)
         quota_receipt = parse_protection_receipt(prior_protection, scope_digest(scope), kind="quota")
@@ -917,6 +936,10 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                 preview_state[plan["spec"]["state_key"]] = plan["id"]
         if wd:
             sync_watchdog(home, preview_state, scripts_dir, cli, apply=False, force=force)
+        if gp:
+            sync_general_patrol(home, preview_state, scripts_dir, cli, apply=False, force=force)
+        elif general and patrol_daemon:
+            print("Setup zero-token general patrol", patrol_preview_name, scripts_dir.parent.name, f"daemon={patrol_daemon}")
         scan_bootstrap = bootstrap_scan_if_needed(preview_state, cli, control_metadata=metadata,
                                                   apply=False, scan_active=scan_active, transfer=transfer)
         print_scan_bootstrap(scan_bootstrap)
@@ -934,6 +957,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
             preview_result["test_publish"] = test_grant["publish"]
         if general:
             preview_result["generalbot"] = general.get("agent_id", "PREVIEW_GENERALBOT")
+            if patrol_daemon:
+                preview_result["general_patrol_agent"] = gp["agent"] if gp else "PREVIEW_GENERAL_PATROL"
         return preview_result
     # Only install-time setup runs locally. All future dispatch state and work run in Multica.
     fetch_branch(repo, scope["branch"])
@@ -961,7 +986,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         state["test_playwright_setup"] = test_setup
     if engine == "codex":
         state["auth_context"] = auth_context
-    for key in ("activation", "embedded", "autopilot_id", "qa_autopilot_id", "qa_handoff_autopilot_id", "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id", "retired_ci_autopilot_id", "paused_for_update",
+    for key in ("activation", "embedded", "autopilot_id", "qa_autopilot_id", "qa_handoff_autopilot_id", "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id", "retired_ci_autopilot_id", "general_patrol_agent_id", "paused_for_update",
                 "paused_for_update_ids", "operator_hold", "pause_protection", "work_window"):
         if key in old:
             state[key] = old[key]
@@ -1048,6 +1073,18 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         if lane != "ci" and lane not in PROJECT_REPORTS and plan.get("data") is None
     ]
     state["embedded"] = embedded
+    new_patrol_runner = None
+    if general and not gp and patrol_daemon:
+        from general_patrol_setup import provision_patrol_runner
+        new_patrol_runner = provision_patrol_runner(
+            home,
+            dict(state, member=member),
+            scripts_dir,
+            cli,
+            daemon_id=patrol_daemon,
+        )
+        state["general_patrol_agent_id"] = new_patrol_runner["agent"]
+        save(home / "native.json", state)
     resumed_rules = {}
     runtime_status = install_rules(home, state, old, plans, dispatcher, ids[scan_name], ledger, cli,
                                    quota_blocked=blocked, resume=resume, transfer=transfer,
@@ -1056,6 +1093,10 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                                    force=force, extras=extras,
                                    protection_receipt=prior_protection,
                                    resumed_rules=resumed_rules)
+    if new_patrol_runner is not None:
+        from general_patrol_setup import save_general_patrol_binding
+        gp = save_general_patrol_binding(home, state, new_patrol_runner, cli)
+        print("Configured zero-token general patrol", gp["agent_name"], gp["release"])
     ap_id = state["autopilot_id"]
     if newly_created_lanes and metadata.get("mtw_native_operator_hold") == WORK_WINDOW_HOLD_VALUE and metadata.get(WORK_WINDOW_KEY):
         try:
@@ -1138,6 +1179,9 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if wd:
         from force_reconcile import sync_watchdog
         post_jobs["watchdog"] = lambda: sync_watchdog(home, state, scripts_dir, cli, apply=True, force=force)
+    if gp and new_patrol_runner is None:
+        from force_reconcile import sync_general_patrol
+        post_jobs["general_patrol"] = lambda: sync_general_patrol(home, state, scripts_dir, cli, apply=True, force=force)
     if resume and runtime_status == "awaiting_run" and prior_protection:
         def _retire_and_scan():
             meta = retire_resumed_protection(home, state, cli, prior_protection) or metadata
@@ -1151,7 +1195,14 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     ledger.require_resolved()
     scan_bootstrap = post_results.get("scan", dict(action="deferred"))
     print("Native dispatch configured", dispatcher, ap_id, "control", control, "runtime",runtime_status)
-    print("如需授权其他管理员，请原管理员在交互终端使用 wizard.py --workflow-access set-password --state-dir", home)
+    had_completed_admin = bool(
+        old.get("control_issue")
+        and (old.get("embedded") or {}).get("dispatcher_agent")
+        and not old.get("pending_registration")
+        and not set_was_provisioning
+    )
+    if had_completed_admin:
+        print("如需授权其他管理员，请原管理员在交互终端使用 wizard.py --workflow-access set-password --state-dir", home)
     print("Issuebot", issue_name, ids[issue_name], "飞书接入请核对该 Agent 的 Messaging → Feishu 绑定")
     print("Scanbot", scan_name, ids[scan_name], "Autopilot", state["scan_autopilot_id"], catalog)
     if test_node:
@@ -1175,6 +1226,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if general:
         result["generalbot"] = ids[general["agent_name"]]
         result["general_autopilots"] = {lane: state[lane + "_autopilot_id"] for lane in GENERAL_RULES if lane in plans}
+        if state.get("general_patrol_agent_id"):
+            result["general_patrol_agent"] = state["general_patrol_agent_id"]
     if test_node:
         result["testbot"] = ids[test_name]
         result["test_autopilot"] = state["test_autopilot_id"]

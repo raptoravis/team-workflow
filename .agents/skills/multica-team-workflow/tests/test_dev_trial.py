@@ -114,6 +114,11 @@ class DevChecks(unittest.TestCase):
                 meta["mtw_consumed"] = ticket
                 with self.assertRaises(ValueError):
                     dev.authorize(io.cli, args)
+                del meta["mtw_consumed"]
+                args.base = "a" * 40
+                import multica_api
+                with patch.object(multica_api, "cli", side_effect=io.cli):
+                    self.assertTrue(dev.authorize(multica_api.cli, args)[0])
 
     def test_rejects_untrusted_revision(self):
         with self.assertRaises(ValueError):
@@ -186,6 +191,71 @@ class DevChecks(unittest.TestCase):
         self.assertTrue(summary["ok"])
         self.assertTrue(summary["parallel"])
         self.assertEqual(summary["passed"], summary["planned"])
+
+    def test_scoped_frontend_and_backend_lanes_skip_frontend_on_pure_backend_full_plan(self):
+        both_scoped = dict(
+            executor="host",
+            commands=[CLI],
+            scoped_commands=[
+                dict(paths=["frontend/", "packages/", ".yunxing/", "deploy/"], commands=check_runtime.FRONTEND_LANE),
+                dict(paths=["backend/", "deploy/", ".yunxing/", "packages/"], commands=check_runtime.BACKEND_LANE),
+            ],
+        )
+        # Sensitive backend change (conftest.py) falls back to mode="full",
+        # but ordinary pure-backend work still omits unrelated frontend build/ci/typecheck.
+        be_sensitive = ["backend/tests/conftest.py", "backend/tests/test_a.py"]
+        selected = dev.plan(both_scoped, REPO, be_sensitive, ordinary=True)
+        self.assertEqual(selected["mode"], "full")
+        cmds = [cmd for _, cmd in selected["steps"]]
+        self.assertIn(check_runtime.BATCH[0], cmds)
+        self.assertIn(check_runtime.BATCH[2], cmds)
+        self.assertIn(CLI, cmds)
+        self.assertNotIn(check_runtime.BATCH[1], cmds)
+        self.assertNotIn(check_runtime.BATCH[3], cmds)
+        self.assertNotIn(check_runtime.BATCH[4], cmds)
+
+        # Focused mode still works for ordinary backend or frontend changes.
+        focused_be = dev.plan(both_scoped, REPO, BACK, ordinary=True)
+        self.assertEqual(focused_be["mode"], "focused")
+        focused_fe = dev.plan(both_scoped, REPO, FRONT, ordinary=True)
+        self.assertEqual(focused_fe["mode"], "focused")
+
+    def test_dev_rework_narrowing_uses_focused_plan_only_after_recorded_dev_full(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / "home"
+            work = Path(tmp).resolve() / "work"
+            home.mkdir()
+            work.mkdir()
+            both_scoped = dict(
+                executor="host",
+                commands=[CLI],
+                scoped_commands=[
+                    dict(paths=["frontend/"], commands=check_runtime.FRONTEND_LANE),
+                    dict(paths=["backend/"], commands=check_runtime.BACKEND_LANE),
+                ],
+            )
+            spec_digest = check_runtime.digest(both_scoped)
+            prev_tree = "b" * 40
+            cache = check_runtime.CheckCache(
+                home, work, ["dev-scope", "issue-1", "rel-1"],
+                dev.select_commands_for_paths(both_scoped, None), "t1", None, mode="dev",
+            )
+            self.assertTrue(cache.ready)
+            self.assertFalse(cache.has_dev_full(prev_tree, spec_digest))
+            cache.record_dev_full(prev_tree, spec_digest)
+            self.assertTrue(cache.has_dev_full(prev_tree, spec_digest))
+            self.assertFalse(cache.has_dev_full("c" * 40, spec_digest))
+            rework_plan = dev.plan(
+                both_scoped, REPO, ["backend/tests/test_dynamic_parity.py"],
+                ordinary=True, existing={"backend/tests/test_dynamic_parity.py"},
+            )
+            self.assertEqual(rework_plan["mode"], "focused")
+            self.assertNotIn(check_runtime.BATCH[2], [cmd for _, cmd in rework_plan["steps"]])
+            unsafe_rework = dev.plan(
+                both_scoped, REPO, ["backend/tests/conftest.py"],
+                ordinary=True, existing={"backend/tests/conftest.py"},
+            )
+            self.assertEqual(unsafe_rework["mode"], "full")
 
 
 class ModelTrial(unittest.TestCase):

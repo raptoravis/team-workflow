@@ -12,6 +12,7 @@ from typing import Any
 
 from contracts import (
     KIND_TO_TYPE_LABEL,
+    normalize_issue_kind,
     SOURCE_ISSUEBOT,
     SOURCE_QABOT,
     SOURCE_TESTBOT,
@@ -105,12 +106,12 @@ def create_finding_issue(
             }
 
     labels = [
-        KIND_TO_TYPE_LABEL[kind.strip().lower()],
+        KIND_TO_TYPE_LABEL[normalize_issue_kind(kind)],
         SOURCE_MAP[source],
         STAGE_TODO,
         "otw:attempt:0",
     ]
-    meta_footer = "\n\n" + encode_meta_comment({"scope": config["scope"], "source": source, "kind": kind})
+    meta_footer = "\n\n" + encode_meta_comment({"scope": config["scope"], "source": source, "kind": normalize_issue_kind(kind)})
     created = gh.create_issue(title=formatted_title, body=(body or "").rstrip() + meta_footer, labels=labels)
     return {
         "created": True,
@@ -126,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Create a deduplicated OTW GitHub issue.")
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--check-window", action="store_true", help="Precheck whether work window allows new intake")
-    parser.add_argument("--kind", choices=("bug", "feature", "opt", "refactor", "qa"))
+    parser.add_argument("--kind", choices=("bug", "feature", "opt", "refactor", "qa"), help="'refactor' is a deprecated alias of 'opt'")
     parser.add_argument("--source", choices=tuple(SOURCE_MAP.keys()))
     parser.add_argument("--title")
     parser.add_argument("--body")

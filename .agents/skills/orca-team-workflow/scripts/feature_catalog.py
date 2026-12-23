@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -14,12 +15,80 @@ from contracts import (
     CATALOG_INDEX_PATH,
     CATALOG_PART_FORMAT,
     CATALOG_PARTS_ROOT,
+    TEST_MANIFEST_FORMAT,
+    TEST_MANIFEST_PATH,
     canonical_repo,
     valid_sha,
 )
 from publisher_check import git
 from session_cache import current_session
 from state_store import ensure_safe_path
+
+FEATURE_PRIORITIES = ("P0", "P1", "P2")
+PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
+_TEST_STATUS_ORDER = {"stale": 0, "missing": 1, "unverified": 2, "partial": 3, "blocked": 4}
+
+_SECONDARY_FEATURE_RE = re.compile(
+    r"(?:^|[\s/._·\-:])(?:"
+    r"telemetry|analytics|posthog|metrics|tracking|promo|campaign|ad-landing|landing|banner|"
+    r"marketing|seo|admin|ops|rbac|moderation|appeals?|audit|docs?|documentation|"
+    r"theme|styles?|i18n|locales?|localization|settings?|preferences?|misc|other|"
+    r"scripts?|tools?|utils?|helpers?|examples?|demos?|sandbox|fixtures?|mocks?|benchmarks?"
+    r")(?:$|[\s/._·\-:])|"
+    r"(?:埋点|统计|遥测|运营|后台|(?:后台|运营|内容|系统|站点)管理|审核|申诉|推广|活动|落地页|营销|主题|样式|多语言|本地化|设置|文案|杂项|辅助|脚本|工具|示例)",
+    re.I,
+)
+_CORE_FEATURE_RE = re.compile(
+    r"(?:^|[\s/._·\-:])(?:"
+    r"core|engine|kernel|runtime|domain|auth|login|oauth|session|account|"
+    r"billing|payment|checkout|order|ledger|subscription|wallet|credit|quota|"
+    r"gameplay|dialogue|story|play|playtest|chat|combat|quest|quests|character|"
+    r"creator|editor|draft|publish|workflow|dispatch|scheduler|save|transfer"
+    r")(?:$|[\s/._·\-:])|"
+    r"(?:核心|主链路|主流程|玩法|对话|剧情|剧本|创作|编辑|发布|鉴权|登录|账号|"
+    r"支付|计费|结账|账本|订单|会员|存档|引擎|调度|工作流)",
+    re.I,
+)
+
+
+def feature_priority_rank(category: str, feature: Any, part_path: str | None = None) -> tuple[int, str]:
+    """Return (rank, label) with P0 (0) core > P1 (1) important > P2 (2) secondary."""
+    if isinstance(feature, dict):
+        explicit = feature.get("priority")
+        if isinstance(explicit, str) and explicit.strip().upper() in PRIORITY_RANK:
+            label = explicit.strip().upper()
+            return PRIORITY_RANK[label], label
+        reg = feature.get("regression")
+        if isinstance(reg, dict):
+            rp = reg.get("priority")
+            if isinstance(rp, str) and rp.strip().upper() in PRIORITY_RANK:
+                label = rp.strip().upper()
+                return PRIORITY_RANK[label], label
+        elif isinstance(reg, list):
+            best_rank: int | None = None
+            best_label = "P1"
+            for case in reg:
+                if isinstance(case, dict):
+                    rp = case.get("priority")
+                    if isinstance(rp, str) and rp.strip().upper() in PRIORITY_RANK:
+                        lbl = rp.strip().upper()
+                        rk = PRIORITY_RANK[lbl]
+                        if best_rank is None or rk < best_rank:
+                            best_rank, best_label = rk, lbl
+            if best_rank is not None:
+                return best_rank, best_label
+        text = " ".join(
+            str(x) for x in (category or "", part_path or "", feature.get("id") or "", feature.get("name") or "") if x
+        )
+    else:
+        text = " ".join(str(x) for x in (category or "", part_path or "", feature or "") if x)
+    # CORE wins ties (e.g. `admin login`, `audit ledger`, 账号管理, 订单管理): secondary keywords only demote
+    # features that carry no core signal at all.
+    if _CORE_FEATURE_RE.search(text):
+        return 0, "P0"
+    if _SECONDARY_FEATURE_RE.search(text):
+        return 2, "P2"
+    return 1, "P1"
 
 
 def _check_feature_item(item: Any, seen_feature_ids: set[str], seen_case_ids: set[str], errors: list[str], loc: str) -> None:
@@ -38,6 +107,8 @@ def _check_feature_item(item: Any, seen_feature_ids: set[str], seen_case_ids: se
             errors.append(f"{loc}({fid}): missing {req}")
     if isinstance(item.get("commit"), str) and not valid_sha(item["commit"]):
         errors.append(f"{loc}({fid}): invalid commit sha")
+    if "priority" in item and item["priority"] not in FEATURE_PRIORITIES:
+        errors.append(f"{loc}({fid}): invalid priority {item['priority']!r} (expected one of {FEATURE_PRIORITIES})")
     regression = item.get("regression")
     if regression is not None:
         if not isinstance(regression, list):
@@ -47,6 +118,8 @@ def _check_feature_item(item: Any, seen_feature_ids: set[str], seen_case_ids: se
                 if not isinstance(case, dict):
                     errors.append(f"{loc}({fid}).regression[{idx}]: must be object")
                     continue
+                if "priority" in case and case["priority"] not in FEATURE_PRIORITIES:
+                    errors.append(f"{loc}({fid}).regression[{idx}]: invalid priority {case['priority']!r}")
                 cid = case.get("id")
                 if not isinstance(cid, str) or not cid.strip():
                     errors.append(f"{loc}({fid}).regression[{idx}]: missing case id")
@@ -206,6 +279,203 @@ def _compute_validate_catalog(
         "regression_cases": len(seen_cases),
         "head": head,
         "errors": errors,
+    }
+
+
+def load_catalog_features(
+    repo_dir: str | Path,
+    *,
+    index_path: str = CATALOG_INDEX_PATH,
+) -> list[dict[str, Any]]:
+    """Read v1 or v2 catalog entries from the local repo with resolved core-module priority."""
+    repo = Path(repo_dir).expanduser().resolve()
+    full_index = ensure_safe_path((repo / index_path).resolve(), must_exist=True)
+    data = json.loads(full_index.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Catalog index must be a JSON object")
+    fmt = data.get("format")
+    entries: list[dict[str, Any]] = []
+    if fmt == CATALOG_FORMAT_V1:
+        cats = data.get("categories") or {}
+        if not isinstance(cats, dict):
+            raise ValueError("v1 catalog requires categories object")
+        for cname, items in cats.items():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
+                    continue
+                prio_rank, prio_label = feature_priority_rank(cname, item, index_path)
+                entries.append({
+                    "id": item["id"].strip(),
+                    "name": (item.get("name") or item["id"]).strip(),
+                    "category": cname,
+                    "part_path": index_path,
+                    "commit": item.get("commit") or "",
+                    "focus": item.get("focus") or "",
+                    "priority": prio_label,
+                    "priority_rank": prio_rank,
+                })
+    elif fmt == CATALOG_FORMAT_V2:
+        parts = data.get("parts") or {}
+        if not isinstance(parts, dict):
+            raise ValueError("v2 catalog requires parts mapping")
+        for key, rel in parts.items():
+            if not isinstance(rel, str):
+                continue
+            part_file = _safe_relative_part(repo, rel)
+            part_data = json.loads(part_file.read_text(encoding="utf-8"))
+            if not isinstance(part_data, dict):
+                continue
+            cname = str(part_data.get("category") or key)
+            for item in part_data.get("features") or ():
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
+                    continue
+                prio_rank, prio_label = feature_priority_rank(cname, item, rel)
+                entries.append({
+                    "id": item["id"].strip(),
+                    "name": (item.get("name") or item["id"]).strip(),
+                    "category": cname,
+                    "part_path": rel,
+                    "commit": item.get("commit") or "",
+                    "focus": item.get("focus") or "",
+                    "priority": prio_label,
+                    "priority_rank": prio_rank,
+                })
+    else:
+        raise ValueError(f"Unsupported catalog format {fmt!r}")
+    return entries
+
+
+# Structured feature references in QA issue bodies, e.g. `feature: auth-login` / `功能：auth-login`.
+_STRUCTURED_FEATURE_LINE_RE = re.compile(
+    r"^[ \t>*`-]*(?:target[ _-]?)?(?:features?|feature[ _-]?ids?|功能|目标功能)[ \t*`]*[:：][ \t*`]*(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_QA_TEXT_MAX_CHARS = 8000
+
+
+def _qa_issue_feature_texts(issue: dict[str, Any]) -> tuple[str, str]:
+    """Return (focused, full) text: title + structured `feature:` lines vs. title + bounded free body."""
+    title = str(issue.get("title") or "")
+    body = str(issue.get("body") or "")[:_QA_TEXT_MAX_CHARS]
+    structured = "\n".join(m.group(1).strip() for m in _STRUCTURED_FEATURE_LINE_RE.finditer(body))
+    return f"{title}\n{structured}", f"{title}\n{body}"
+
+
+def recommend_priority_targets(
+    repo_dir: str | Path,
+    *,
+    qa_sessions: list[dict[str, Any]] | None = None,
+    scope: str | None = None,
+    index_path: str = CATALOG_INDEX_PATH,
+    manifest_path: str = TEST_MANIFEST_PATH,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Compute core-module-first QA and Testbot priority queues from the local catalog and test manifest."""
+    repo = Path(repo_dir).expanduser().resolve()
+    features = load_catalog_features(repo, index_path=index_path)
+
+    # Determine already-covered or currently open QA session feature IDs.
+    qa_open_ids: set[str] = set()
+    qa_closed_ids: set[str] = set()
+    # Compile each feature-id matcher once (not per feature x issue); prefilter with a cheap substring test.
+    fid_patterns = {
+        feat["id"]: re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(feat['id'])}(?![A-Za-z0-9._-])")
+        for feat in features
+    }
+
+    def _matched_ids(text: str) -> set[str]:
+        return {fid for fid, pat in fid_patterns.items() if fid in text and pat.search(text)}
+
+    for issue in qa_sessions or ():
+        focused, full = _qa_issue_feature_texts(issue)
+        # Prefer title / structured `feature:` lines; only fall back to free body text when they name nothing.
+        matched = _matched_ids(focused) or _matched_ids(full)
+        is_closed = str(issue.get("state") or "").upper() == "CLOSED"
+        (qa_closed_ids if is_closed else qa_open_ids).update(matched)
+
+    # Read optional Testbot manifest.
+    manifest_items: dict[str, Any] = {}
+    full_manifest = (repo / manifest_path).resolve()
+    if full_manifest.is_file() and full_manifest.is_relative_to(repo):
+        try:
+            doc = json.loads(full_manifest.read_text(encoding="utf-8"))
+            if (isinstance(doc, dict) and doc.get("format") == TEST_MANIFEST_FORMAT
+                    and (not scope or doc.get("scope") == scope) and isinstance(doc.get("items"), dict)):
+                manifest_items = doc["items"]
+        except (OSError, json.JSONDecodeError):
+            manifest_items = {}
+
+    qa_candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    test_candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    summary = {p: {"total": 0, "qa_uncovered": 0, "test_uncovered": 0} for p in FEATURE_PRIORITIES}
+
+    for feat in features:
+        fid = feat["id"]
+        prio = feat["priority"]
+        prio_rank = feat["priority_rank"]
+        summary[prio]["total"] += 1
+
+        # QA recommendation: skip currently open sessions; uncovered before revisit; P0 > P1 > P2.
+        if fid not in qa_open_ids:
+            tested = fid in qa_closed_ids
+            if not tested:
+                summary[prio]["qa_uncovered"] += 1
+            qa_candidates.append((
+                (1 if tested else 0, prio_rank, feat["category"], fid),
+                {
+                    "id": fid,
+                    "name": feat["name"],
+                    "category": feat["category"],
+                    "priority": prio,
+                    "qa_status": "revisit" if tested else "uncovered",
+                    "commit": feat["commit"],
+                },
+            ))
+
+        # Testbot recommendation: P0 > P1 > P2; stale > missing > unverified > partial > blocked.
+        entry = manifest_items.get(fid)
+        test_status: str | None = "missing"
+        if isinstance(entry, dict):
+            raw_status = str(entry.get("status") or "missing")
+            recorded_commit = entry.get("feature_commit")
+            commit_unconfirmed = not (isinstance(recorded_commit, str) and recorded_commit.strip())
+            if feat["commit"] and not commit_unconfirmed and recorded_commit != feat["commit"]:
+                test_status = "stale"
+            elif raw_status == "qa_only" and entry.get("reason"):
+                test_status = None
+            elif raw_status == "covered":
+                if not any(entry.get(k) for k in ("unit", "integration", "e2e")):
+                    test_status = "unverified"
+                elif feat["commit"] and commit_unconfirmed:
+                    # Legacy/hand-written manifest entry without feature_commit: cannot confirm it matches the
+                    # current feature commit, so surface it as unverified instead of claiming stale or covered.
+                    test_status = "unverified"
+                else:
+                    test_status = None
+            else:
+                test_status = raw_status if raw_status in _TEST_STATUS_ORDER else "partial"
+        if test_status is not None:
+            summary[prio]["test_uncovered"] += 1
+            test_candidates.append((
+                (prio_rank, _TEST_STATUS_ORDER.get(test_status, 5), feat["category"], fid),
+                {
+                    "id": fid,
+                    "name": feat["name"],
+                    "category": feat["category"],
+                    "priority": prio,
+                    "status": test_status,
+                    "commit": feat["commit"],
+                },
+            ))
+
+    qa_candidates.sort(key=lambda row: row[0])
+    test_candidates.sort(key=lambda row: row[0])
+    return {
+        "priority_summary": summary,
+        "qa_recommended_targets": [row[1] for row in qa_candidates[:limit]],
+        "test_recommended_targets": [row[1] for row in test_candidates[:limit]],
     }
 
 

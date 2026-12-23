@@ -27,7 +27,7 @@ class InstructionContracts(unittest.TestCase):
         self.assertTrue(discovery[2].startswith("description: "))
         self.assertEqual(discovery[3], "---")
         self.assertLessEqual(sum(len(p.read_text(encoding="utf8").encode())
-                                 for p in instructions.TEMPLATES.glob("*.tmpl")), 19543)
+                                 for p in instructions.TEMPLATES.glob("*.tmpl")), 19998)
 
     def test_install_example_resolves_from_the_installed_skill_directory(self):
         import wizard
@@ -248,6 +248,11 @@ class InstructionContracts(unittest.TestCase):
         self.assertTrue(body.startswith(role))
         extra = body[len(role):].strip().splitlines()
         self.assertTrue(all(line.startswith("MTW_") for line in extra))
+        for text in ("--comment-file", "{{MTW_BASELINE_ISSUE}}", "git archive"):
+            self.assertIn(text, role)
+        self.assertIn("单次不超 60 秒", instructions.template("multica-reviewbot-reviewer"))
+        self.assertIn("dev_checks.py", instructions.template("multica-devbot-fixer"))
+        self.assertIn("独立主题拆单", instructions.template("multica-qabot-runner"))
         for marker in ("MTW_NATIVE_WORKER 1", "MTW_NATIVE_LABEL_PREFIX mtw:",
                        "MTW_NATIVE_QA_FINDINGS 1", contract.DELIVERY_MARKER,
                        contract.BRANCH_CI_MARKER, contract.VERIFY_PY_MARKER,

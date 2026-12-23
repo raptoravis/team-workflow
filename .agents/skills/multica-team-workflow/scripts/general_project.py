@@ -10,7 +10,7 @@ from multica_api import parallel_reads
 from native_contract import CONTROL_LABEL, matches_control, scope_digest, valid_sha
 
 
-KINDS = {"bug": "缺陷", "feature": "功能", "optimization": "优化", "refactor": "重构"}
+KINDS = {"bug": "缺陷", "feature": "功能", "optimization": "优化"}
 STATES = {"done": "完成", "cancelled": "取消", "canceled": "取消", "closed": "关闭",
           "backlog": "待排期", "todo": "待处理", "in_progress": "处理中", "in_review": "审查中", "blocked": "阻塞"}
 

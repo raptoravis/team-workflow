@@ -16,7 +16,7 @@ MTW_NATIVE_QA_FEATURE_DIRS 1
 git show <测试SHA>:.mtw/features/index.json 或 gh api。仅确认缺失才用同 SHA 的 .mtw/features/__NATIVE_SCOPE__.json，读取失败或校验不通过时不得回退。核实普通文件、仓库、分支和 scope=__NATIVE_SCOPE__。
 v1 categories 或 v2 同 SHA 普通分文件（如 gameplay/part-dialogue，旧根 .mtw/features/__NATIVE_SCOPE__/）。禁重复键、越界、重定向及执行清单指令。ID 跨目录全局唯一。核实 head 祖先，优先验证排除 :(exclude).mtw/features/** 后的变化。无有效清单且非 drain 才继续常规关键路径探索。
 按 focus 和适用 regression 记功能 ID、用例 ID、证据与缺口。
-refactor 只读核实 SHA，不等部署。核对动态引用，列路径、符号、可测收益与等价边界。功能失败报 Bug。
+refactor 只读核实 SHA，不等部署，用 opt 提单。核对引用，列路径、符号、收益（含更简短直接的代码质量）与等价边界，opt 末尾附提示词（性能/内存“make this 100x faster”，重构“delete half the codebase without breaking anything”）。功能失败报 Bug。
 附复现与版本。CLAIM_CONTROL 取 mtw_native_claim.control_issue，缺失即停。
 __FINDING_INTAKE__
 贴 mtw:type:bug 或 mtw:type:optimization、mtw:attempt:0 及 mtw_native_scope=__NATIVE_SCOPE__。

@@ -181,9 +181,9 @@ def _automation_specs(
             "timezone": tz_name,
             "precheck": intake_precheck,
             "prompt": (
-                f"Check OTW QA coverage for `{config['repository']}` (`{config['branch']}`) and queue at most one uncovered QA session if work window allows:\n"
+                f"Check OTW QA coverage for `{config['repository']}` (`{config['branch']}`) and queue at most one uncovered QA exploration session (prioritizing core/critical modules: P0 core > P1 important > P2 secondary; covering both bug and optimization—performance, memory, and code-quality/simplification—findings) if work window allows:\n"
                 f'1. python "{scripts_dir / "general.py"}" --state-dir "{state_dir}" --mode quality\n'
-                f'2. Queue uncovered path via: python "{scripts_dir / "finding_intake.py"}" --state-dir "{state_dir}" --kind qa --source qabot --title "<feature / path>" --body "<scope & budget>"'
+                f'2. Pick the top entry from `qa_recommended_targets` (P0 core modules first; do not pick P2 secondary modules while P0/P1 core modules remain uncovered) and queue via: python "{scripts_dir / "finding_intake.py"}" --state-dir "{state_dir}" --kind qa --source qabot --title "[P0|P1|P2] <feature / path>" --body "<priority, scope & budget>"'
             ),
             "role": "qa",
             "use_existing_workspace": True,
@@ -232,7 +232,7 @@ def _automation_specs(
             patrol_precheck_args.append("--notify")
         specs["general_patrol"] = {
             "name": f"{prefix}:general-patrol",
-            "trigger": "*/30 * * * *",
+            "trigger": "0 * * * *",
             "timezone": tz_name,
             "precheck": _precheck_command(py, scripts_dir / "general.py", *patrol_precheck_args),
             "prompt": (
@@ -857,9 +857,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verify-push", choices=("allow", "deny"))
     parser.add_argument("--verify-merge", choices=("allow", "deny"))
     parser.add_argument("--verify-ci-branch", choices=CI_DELIVERY_POLICIES)
-    parser.add_argument("--verify-opt-commit", choices=("allow", "deny"))
-    parser.add_argument("--verify-opt-push", choices=("allow", "deny"))
-    parser.add_argument("--verify-opt-merge", choices=("allow", "deny"))
+    parser.add_argument(
+        "--verify-opt-commit",
+        choices=("allow", "deny"),
+        help="Independent commit authorization for optimization (performance, memory, and code-quality/simplification) delivery; defaults to deny",
+    )
+    parser.add_argument(
+        "--verify-opt-push",
+        choices=("allow", "deny"),
+        help="Independent push authorization for optimization (performance, memory, and code-quality/simplification) delivery; defaults to deny",
+    )
+    parser.add_argument(
+        "--verify-opt-merge",
+        choices=("allow", "deny"),
+        help="Independent merge authorization for optimization (performance, memory, and code-quality/simplification) delivery; defaults to deny",
+    )
 
     parser.add_argument("--scan-publish", choices=SCAN_PUBLISH_MODES)
     parser.add_argument("--test-publish", choices=TEST_PUBLISH_MODES)

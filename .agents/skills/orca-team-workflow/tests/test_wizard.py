@@ -61,6 +61,10 @@ class WizardTests(unittest.TestCase):
             self.assertGreater(len(gh.labels), 15)
             self.assertIn("dispatch", load_ledger(state)["automations"])
             self.assertIn("general_daily", load_ledger(state)["automations"])
+            patrol_auto = orca.automations[load_ledger(state)["automations"]["general_patrol"]]
+            self.assertEqual(patrol_auto["trigger"], "0 * * * *")
+            qa_auto = orca.automations[load_ledger(state)["automations"]["qa"]]
+            self.assertIn("code-quality/simplification", qa_auto["prompt"])
             self.assertEqual(app["work_schedule"]["start"], "09:00")
             self.assertEqual(app["work_schedule"]["end"], "17:00")
             self.assertTrue(Path(load_config(state)["release_scripts_dir"]).is_dir())

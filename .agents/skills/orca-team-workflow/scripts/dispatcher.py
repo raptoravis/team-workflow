@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -55,6 +56,7 @@ from contracts import (
     redact_untrusted_text,
     render_template,
     valid_sha,
+    work_schedule_state,
 )
 from feishu_notify import send_notification
 from finding_intake import intake_allowed
@@ -1124,6 +1126,28 @@ def patrol_branch_ci(
     return {"created_ci_issue": created["number"], "issue": created, "run_id": run_id, "head_sha": head_sha}
 
 
+_QA_PRIORITY_RE = re.compile(
+    r"(?:模块优先级|优先级)[：:\s`*]*(?<![A-Za-z0-9])(P[012])(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])\[(P[012])\]"
+)
+
+
+def _qa_issue_priority_rank(issue: dict[str, Any]) -> int:
+    """Rank QA exploration sessions by core-module priority: 0 (P0 core) < 1 (P1 important) < 2 (P2 secondary)."""
+    from feature_catalog import PRIORITY_RANK, feature_priority_rank
+
+    title = str(issue.get("title") or "")
+    body = str(issue.get("body") or "")
+    text = title + "\n" + body
+    # `\b` never matches between `:`/`]`/CJK and `[`, so use explicit alphanumeric look-arounds instead.
+    m = _QA_PRIORITY_RE.search(text)
+    if m:
+        label = m.group(1) or m.group(2)
+        return PRIORITY_RANK[label]
+    # Keyword fallback is restricted to the title; free body text is too noisy to classify priority.
+    return feature_priority_rank("", {"id": title, "name": ""})[0]
+
+
 def select_dispatchable_issues(
     open_issues: list[dict[str, Any]],
     state: dict[str, Any],
@@ -1135,7 +1159,7 @@ def select_dispatchable_issues(
     """Return sorted (priority, stage, issue) tuples eligible for worker dispatch."""
     excluded = set(config.get("excluded_labels") or ["ai-fix"])
     scope = config.get("scope")
-    candidates: list[tuple[int, int, str, dict[str, Any]]] = []
+    candidates: list[tuple[int, float, int, str, dict[str, Any]]] = []
     for issue in open_issues:
         num = int(issue["number"])
         labels = set(issue.get("label_names") or [])
@@ -1162,9 +1186,16 @@ def select_dispatchable_issues(
         if stage == STAGE_CI and entry.get("wait_reason") == "merge_manual":
             continue
         prio = STAGE_PRIORITY.get(stage, 99)
-        candidates.append((prio, num, stage, issue))
-    candidates.sort(key=lambda row: (row[0], row[1]))
-    return [(row[0], row[2], row[3]) for row in candidates]
+        # QA sessions must never jump ahead of ordinary TODO issues: non-QA uses sub-priority 1, QA uses
+        # 1 + rank/10 (P0 ties with non-QA and falls back to issue number; P1/P2 queue behind them).
+        sub_prio = (
+            1 + _qa_issue_priority_rank(issue) / 10
+            if (stage == STAGE_TODO and TYPE_QA_SESSION in labels)
+            else 1
+        )
+        candidates.append((prio, sub_prio, num, stage, issue))
+    candidates.sort(key=lambda row: (row[0], row[1], row[2]))
+    return [(row[0], row[3], row[4]) for row in candidates]
 
 
 def _has_manual_merge_activity(state: dict[str, Any], gh: GitHubClient) -> bool:
@@ -1241,6 +1272,38 @@ def run_precheck(home: Path, *, gh: GitHubClient | None = None, orca: OrcaClient
                 "manual_merge_ready": manual_merge_ready,
                 "healable": healable,
             }
+
+        sched_state = work_schedule_state(ww.get("schedule"), now=now_utc)
+        window_due = False
+        if isinstance(win, dict) and win.get("state") == "armed":
+            if win.get("mode") == "drain":
+                window_due = True
+            elif win.get("mode") in ("run_for", "pause_at") and win.get("pause_at"):
+                try:
+                    window_due = now_utc >= parse_utc(win["pause_at"])
+                except ValueError:
+                    window_due = False
+        elif win is None and sched_state["enabled"] and not sched_state["in_window"]:
+            window_due = True
+
+        with state_lock(home, name="dispatch.lock"):
+            live = load_runtime_state(home, config["scope"])
+            ww_phase = "active"
+            if window_due:
+                ww_res = tick_work_window(
+                    home,
+                    open_issues=open_issues,
+                    runtime_state=live,
+                    orca=orca or OrcaClient(cwd=config["repo_dir"]),
+                    now=now_utc,
+                    notify=True,
+                )
+                ww_phase = str(ww_res.get("phase") or "active")
+                live = load_runtime_state(home, config["scope"])
+            live.setdefault("heartbeats", {})["dispatch"] = format_utc(now_utc)
+            _persist_runtime_state(home, config["scope"], live)
+        if ww_phase == "paused":
+            return {"should_run": False, "reason": "work_window_paused"}
         return {"should_run": False, "reason": "idle_queue"}
 
 

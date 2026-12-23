@@ -112,7 +112,9 @@ def reservations(cli, project, scope, control):
 def submit(cli, project, scope, control, agent, snapshot, title, description, kind="bug"):
     if not all(s.strip() for s in (project, scope, control, agent, snapshot, title, description)):
         raise ValueError("Missing finding input")
-    if kind not in ("bug", "opt", "refactor"):
+    if kind == "refactor":  # Deprecated alias: refactor findings are filed as opt.
+        kind = "opt"
+    if kind not in ("bug", "opt"):
         raise ValueError("Invalid finding kind")
     title = multica_api.issue_title(title, kind)
 
@@ -201,7 +203,8 @@ def main(argv=None):
     scan_cmd.add_argument("--profile", dest="sub_profile", default=None)
     create = actions.add_parser("create")
     create.add_argument("--profile", dest="sub_profile", default=None)
-    create.add_argument("--kind", choices=("bug", "opt", "refactor"), required=True)
+    create.add_argument("--kind", choices=("bug", "opt", "refactor"), required=True,
+                        help="refactor is a deprecated alias of opt")
     for flag in ("scope", "control", "agent", "snapshot", "title", "description-file"):
         create.add_argument("--" + flag, required=True)
     args = parser.parse_args(argv)

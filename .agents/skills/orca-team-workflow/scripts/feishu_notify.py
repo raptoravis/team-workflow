@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from contracts import format_utc
 from orca_cli import OrcaClient
-from state_store import ensure_safe_path, read_json, write_json
+from state_store import ensure_safe_path, read_json, state_lock, write_json
 
 FEISHU_CONFIG_FILENAME = "feishu-notify.json"
 FEISHU_STATE_FILENAME = "feishu-notify-state.json"
@@ -58,6 +58,22 @@ WORK_WINDOW_STYLE = {
     "work_window_expired_draining": ("orange", "⏰ [OTW] 工作时间窗口已到期，正在收尾剩余工单"),
     "work_window_expired_paused": ("blue", "⏸️ [OTW] 工作时间窗口已到期，托管自动化已暂停"),
     "work_window_drain_paused": ("green", "✅ [OTW] 工作窗口收尾完成，托管自动化已暂停"),
+}
+
+SYSTEM_BLOCK_STYLE = {
+    "auxiliary_stalled": ("orange", "⚠️ [OTW] 辅助自动化巡检提醒（主派单正常）"),
+}
+
+REASON_HINTS = {
+    "dispatch_stalled": "请按下方各项现象逐一核查；恢复后等待巡检复查。不要仅凭告警重跑旧任务。",
+    "auxiliary_stalled": "主开发/派单链路未受影响；请按下方各项现象逐一核查，恢复后等待巡检复查。不要仅凭告警重跑旧任务。",
+    "dispatch_recovered": "此前巡检告警的异常项已恢复正常，无需再人工介入。",
+}
+
+DISPLAY_REASONS = {
+    "dispatch_stalled": "健康检查发现待核实的问题",
+    "auxiliary_stalled": "辅助自动化健康检查发现待核实的问题（主派单正常）",
+    "dispatch_recovered": "健康检查告警项已恢复正常",
 }
 
 
@@ -280,6 +296,12 @@ def _select_transport(cfg: dict[str, Any]) -> str | None:
     return None
 
 
+def _is_reason_line(line: str) -> bool:
+    """True when a card line is itself the reason line (label prefix), not merely a line that mentions 原因."""
+    stripped = str(line).lstrip("-> \t")
+    return stripped.startswith(("**原因**", "原因：", "原因:"))
+
+
 def send_notification(
     home: Path,
     *,
@@ -288,6 +310,7 @@ def send_notification(
     lines: list[str],
     dedupe_key: str | None = None,
     color: str | None = None,
+    reason: str | None = None,
     mentions: list[str] | None = None,
     orca: OrcaClient | None = None,
     http_post=_http_post_json,
@@ -314,8 +337,17 @@ def send_notification(
             return {"sent": False, "skipped": True, "reason": "deduplicated", "dedupe_key": dedupe_key}
 
     default_color, default_title = EVENT_STYLE.get(event, ("blue", f"[OTW] {event}"))
+    if event == "work_window" and reason in WORK_WINDOW_STYLE:
+        default_color, default_title = WORK_WINDOW_STYLE[reason]
+    elif event == "system_block" and reason in SYSTEM_BLOCK_STYLE:
+        default_color, default_title = SYSTEM_BLOCK_STYLE[reason]
     final_title = title or default_title
     final_color = color or default_color
+    final_lines = list(lines)
+    if reason in DISPLAY_REASONS and not any(_is_reason_line(ln) or DISPLAY_REASONS[reason] in ln for ln in final_lines):
+        final_lines.insert(0, f"**原因**：{DISPLAY_REASONS[reason]}")
+    if reason in REASON_HINTS and not any(REASON_HINTS[reason] in ln for ln in final_lines):
+        final_lines.append(f"**建议**：{REASON_HINTS[reason]}")
     resolved_mentions = list(mentions or cfg.get("default_mentions") or [])
 
     if transport == "webhook":
@@ -323,7 +355,7 @@ def send_notification(
         secret = resolve_secret(cfg["webhook"].get("secret"))
         payload: dict[str, Any] = {
             "msg_type": "interactive",
-            "card": build_card(final_title, final_color, lines, mentions=resolved_mentions),
+            "card": build_card(final_title, final_color, final_lines, mentions=resolved_mentions),
         }
         if secret:
             ts_str = str(int(now_epoch))
@@ -344,7 +376,7 @@ def send_notification(
         token = token_resp.get("tenant_access_token")
         if not token:
             raise RuntimeError(f"Failed to acquire Feishu tenant_access_token: {token_resp}")
-        card = build_card(final_title, final_color, lines, mentions=resolved_mentions)
+        card = build_card(final_title, final_color, final_lines, mentions=resolved_mentions)
         receive_type = app.get("receive_id_type") or "chat_id"
         msg_resp = http_post(
             f"{base_url}/open-apis/im/v1/messages?receive_id_type={urllib.parse.quote(receive_type)}",
@@ -360,16 +392,19 @@ def send_notification(
     else:
         bot_name = (cfg.get("orca_bot") or {}).get("bot_name")
         client = orca or OrcaClient()
-        plain_text = "\n".join([final_title, "", *lines])
+        plain_text = "\n".join([final_title, "", *final_lines])
         client.bot_post(plain_text, bot=bot_name)
 
     if dedupe_key:
-        state.setdefault("sent", {})[dedupe_key] = now_epoch
-        # Prune entries older than 7 days.
-        state["sent"] = {k: v for k, v in state["sent"].items() if isinstance(v, (int, float)) and now_epoch - v < 7 * 86400}
-        write_json(state_path, state)
+        # Re-read under a lock so concurrent senders (watchdog / patrol / dispatch) cannot lose each other's updates.
+        with state_lock(Path(home), "feishu-notify.lock"):
+            fresh = read_json(state_path, default={"sent": {}}) or {"sent": {}}
+            fresh.setdefault("sent", {})[dedupe_key] = now_epoch
+            # Prune entries older than 7 days.
+            fresh["sent"] = {k: v for k, v in fresh["sent"].items() if isinstance(v, (int, float)) and now_epoch - v < 7 * 86400}
+            write_json(state_path, fresh)
 
-    return {"sent": True, "transport": transport, "event": event, "title": final_title}
+    return {"sent": True, "transport": transport, "event": event, "reason": reason, "title": final_title, "color": final_color}
 
 
 def send_work_window_alert(

@@ -258,6 +258,65 @@ class DispatchRegression(unittest.TestCase):
             covered.return_value = True
             self.assertEqual(publisher_plan.plan(state, "test", tip), "idle")
 
+    def test_testbot_recommended_targets_prioritize_core_modules_and_stale_changes(self):
+        state = dict(self.io.config, repo_dir=self.home)
+        tip = fixtures.SHA_TIP
+        old_sha = fixtures.SHA_BASE
+        scope = publisher_plan.scope_digest(state)
+        catalog_doc = {
+            "format": "mtw-features-v1",
+            "scope": scope,
+            "repository": state["repository"],
+            "branch": state["branch"],
+            "head": tip,
+            "categories": {
+                "埋点遥测": [
+                    {"id": "telemetry-sync", "name": "埋点", "priority": "P2", "commit": tip, "change": "c", "focus": "f"},
+                ],
+                "个人资料": [
+                    {"id": "profile-bio", "name": "简介", "priority": "P1", "commit": tip, "change": "c", "focus": "f"},
+                ],
+                "核心主链路": [
+                    {"id": "auth-login", "name": "登录鉴权", "priority": "P0", "commit": tip, "change": "c", "focus": "f"},
+                    {"id": "billing-checkout", "name": "计费结账", "priority": "P0", "commit": tip, "change": "c", "focus": "f"},
+                    {"id": "core-done", "name": "已覆盖核心", "priority": "P0", "commit": tip, "change": "c", "focus": "f"},
+                    {"id": "story-qa-only", "name": "长剧情", "priority": "P0", "commit": tip, "change": "c", "focus": "f"},
+                ],
+            },
+        }
+        manifest_doc = {
+            "format": "mtw-tests-manifest-v1",
+            "scope": scope,
+            "last_verified_sha": tip,
+            "items": {
+                "billing-checkout": {"status": "covered", "feature_commit": old_sha, "unit": ["t.py"], "last_passed_sha": old_sha},
+                "core-done": {"status": "covered", "feature_commit": tip, "unit": ["t.py"], "last_passed_sha": tip},
+                "story-qa-only": {"status": "qa_only", "feature_commit": tip, "reason": "subjective"},
+            },
+        }
+        files = {
+            ".mtw/features/index.json": catalog_doc,
+            ".mtw/tests/manifest.json": manifest_doc,
+        }
+        summary = dict(tip=tip, status="valid", features=6, path=".mtw/features/index.json", delta="none")
+        with patch.object(publisher_plan.catalog, "read_catalog_file", side_effect=lambda _r, _t, p: files[p]), \
+                patch.object(publisher_plan, "ancestry", return_value=lambda _a, _b: True), \
+                patch.object(publisher_plan, "git", return_value=tip), \
+                patch.object(publisher_plan.catalog, "catalog_summary", return_value=summary), \
+                patch.object(publisher_plan, "recent_green", return_value=False):
+            details = publisher_plan.plan_details(state, "test", tip)
+        self.assertEqual(details["action"], "run")
+        recs = details["recommended_targets"]
+        self.assertEqual(
+            [(r["id"], r["priority"], r["status"]) for r in recs],
+            [
+                ("billing-checkout", "P0", "stale"),
+                ("auth-login", "P0", "missing"),
+                ("profile-bio", "P1", "missing"),
+                ("telemetry-sync", "P2", "missing"),
+            ],
+        )
+
 
 class VerificationRegression(unittest.TestCase):
     def test_both_stage2_targets_must_have_independent_receipts(self):

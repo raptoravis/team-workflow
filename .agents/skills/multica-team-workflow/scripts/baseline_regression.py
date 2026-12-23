@@ -80,6 +80,26 @@ def _followup_label_ids(api):
     return {name: ids[name] for name in FOLLOWUP_LABELS}
 
 
+def _format_retest_command(command, failures):
+    """Keep short commands verbatim; avoid mid-nodeid truncation on large failure lists."""
+    cmd = " ".join(command.split())
+    if len(cmd) <= 500:
+        return cmd
+    tokens = cmd.split(" ")
+    failure_set = set(failures)
+    matched = [tok for tok in tokens if tok in failure_set]
+    if len(matched) >= 2:
+        base = " ".join(tok for tok in tokens if tok not in failure_set).strip()
+        if base:
+            summary = f"{base} <下方全部 {len(failures)} 条 MTW_TEST 用例>"
+            if len(summary) <= 500:
+                return summary
+    if len(cmd) <= 1500:
+        return cmd
+    clipped = cmd[:1500].rsplit(" ", 1)[0].rstrip()
+    return (clipped or cmd[:1500]) + " ..."
+
+
 def _required_test_cases(issue):
     body = (issue or {}).get("description") or ""
     return {
@@ -201,7 +221,7 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
         ]
         details = []
         if isinstance(command, str) and command.strip():
-            details.append(f"- 复测命令：`{' '.join(command.split())[:500]}`")
+            details.append(f"- 复测命令：`{_format_retest_command(command, failures)}`")
         if isinstance(environment, str) and environment.strip():
             details.append(f"- 复测环境：`{' '.join(environment.split())[:500]}`")
         if details:

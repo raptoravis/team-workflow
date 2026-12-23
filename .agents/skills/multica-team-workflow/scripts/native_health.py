@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +38,101 @@ from setup_workflow import matches_scope
 
 
 DISPATCH_BACKLOG_LIMIT = 6
+
+_WAIT_DEPLOYMENT_RE = re.compile(r"\bwait_deployment\b", re.IGNORECASE)
+_TIP_CHANGED_RE = re.compile(r"\btip_changed\b", re.IGNORECASE)
+_ENV_DEPENDENCY_RE = re.compile(
+    r"modulenotfounderror|failed to resolve import|cannot find module|no module named"
+    r"|node_modules.{0,40}(?:未安装|尚未安装|缺包|missing)"
+    r"|\.venv.{0,40}(?:未同步|尚未同步|缺包|missing)"
+    r"|(?:缺包|依赖未同步|同步最新依赖)",
+    re.IGNORECASE,
+)
+_PREFLIGHT_FAILED_RE = re.compile(
+    r"publisher_check\.py.{0,40}(?:失败|退出码\s*[1-9]|返回码\s*[1-9]|不干净|冲突)"
+    r"|工作树(?:不干净|预检失败)",
+    re.IGNORECASE,
+)
+_TEST_GATE_FAILED_RE = re.compile(
+    r"testbot gate blocked|testbot_gate\.py.{0,60}(?:失败|退出码\s*[1-9]|blocked)",
+    re.IGNORECASE,
+)
+_WINDOW_STOP_RE = re.compile(
+    r"\bmode=drain\b|超出排班时段|命中排班与收口停止条件|非排班时段",
+    re.IGNORECASE,
+)
+
+
+def _classify_heartbeat(heartbeat, completed, now, stale_after):
+    """Return (age_seconds, state) while preserving strict rule-scoped heartbeat matching."""
+    if heartbeat is None or heartbeat == "":
+        return None, "missing"
+    if not isinstance(heartbeat, str):
+        return None, "invalid"
+    try:
+        stamp = datetime.fromisoformat(heartbeat.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            return None, "invalid"
+    except (ValueError, TypeError):
+        return None, "invalid"
+    if stamp > now:
+        return None, "future"
+    if not completed:
+        return None, "unmatched"
+    start = run_time(completed[0])
+    if stamp < start:
+        return None, "unmatched"
+    age = (now - stamp).total_seconds()
+    return age, ("stale" if age > stale_after else "fresh")
+
+
+def _completed_timestamp(row):
+    """Best-effort completion timestamp (falling back to created_at for legacy Run records)."""
+    value = row.get("completed_at")
+    if isinstance(value, str) and value:
+        try:
+            return value, run_time(dict(created_at=value))
+        except ValueError:
+            pass
+    return row["created_at"], run_time(row)
+
+
+def _classify_completed_run_hint(lane, row):
+    """Map a completed Run's output to a closed-set safe hint without retaining raw text."""
+    if lane not in ("test", "scan") or not isinstance(row, dict):
+        return None
+    result = row.get("result")
+    output = result.get("output") if isinstance(result, dict) else None
+    if not isinstance(output, str) or not output.strip():
+        return None
+    if _WAIT_DEPLOYMENT_RE.search(output):
+        return "wait_deployment"
+    if _TIP_CHANGED_RE.search(output):
+        return "tip_changed"
+    if _ENV_DEPENDENCY_RE.search(output):
+        return "env_dependency_missing"
+    if _PREFLIGHT_FAILED_RE.search(output):
+        return "preflight_failed"
+    if _TEST_GATE_FAILED_RE.search(output):
+        return "test_gate_failed"
+    if _WINDOW_STOP_RE.search(output):
+        return "window_stopped"
+    return None
+
+
+def _recent_root_blocker_hint(lane, completed, now, stale_after):
+    """Look back over recent completed runs when the latest run only waited on deploy/tip drift."""
+    if lane not in ("test", "scan") or len(completed) < 2:
+        return None
+    window = 2 * stale_after
+    for row in reversed(completed[:-1][-4:]):
+        _, ts = _completed_timestamp(row)
+        if not 0 <= (now - ts).total_seconds() <= window:
+            continue
+        hint = _classify_completed_run_hint(lane, row)
+        if hint in ("env_dependency_missing", "preflight_failed", "test_gate_failed"):
+            return dict(hint=hint, run_id=row["id"])
+    return None
 
 
 def quota_failure(reason):
@@ -125,7 +221,7 @@ def health_summary(state, plans, histories, metadata, now=None):
         if ap["status"] == "active" and spec.get("cron"):
             try:
                 triggers = plan["data"].get("triggers")
-                validate_schedule(triggers, spec)
+                validate_schedule(triggers, spec, allow_legacy=(lane == "general_patrol"))
                 if schedule_overdue(triggers[0], now):
                     blockers.append("schedule_overdue:" + lane)
                 scheduled = scheduled_status(triggers[0], histories[lane])
@@ -164,20 +260,21 @@ def health_summary(state, plans, histories, metadata, now=None):
         pending += outstanding
         if lane in ("dev", "qa", "qa_handoff", "ci"):
             dispatch_pending += outstanding
+        stale_after = {"dev": 3 * DEV_INTERVAL_MINUTES * 60, "qa_handoff": 3 * DEV_INTERVAL_MINUTES * 60,
+                       "ci": 3600,
+                       "scan": 6 * 3600, "test": 6 * 3600,
+                       "general_patrol": 3 * 3600}.get(lane, 5400)
         heartbeat = metadata.get("mtw_native_heartbeat" if lane == "dev" else f"mtw_native_{lane}_heartbeat")
         # CONTROL survives handover. Only runs of this exact rule can establish
         # when its own heartbeats could have started.
         completed = [row for row in terminal if row["status"] == "completed"]
         last_completed = run_time(completed[-1]) if completed else None
-        age = None
-        if isinstance(heartbeat, str) and completed:
-            try:
-                stamp = datetime.fromisoformat(heartbeat.replace("Z", "+00:00"))
-                start = run_time(completed[0])
-                if start <= stamp <= now:
-                    age = (now - stamp).total_seconds()
-            except (ValueError, TypeError):
-                pass
+        age, heartbeat_state = _classify_heartbeat(heartbeat, completed, now, stale_after)
+        latest_completed_at = latest_completed_run_id = latest_completed_age = None
+        if completed:
+            latest_completed_run_id = completed[-1]["id"]
+            latest_completed_at, completed_dt = _completed_timestamp(completed[-1])
+            latest_completed_age = (now - completed_dt).total_seconds()
         error = settled.get("failure_reason") if settled and settled["status"] == "failed" else None
         # A different failure is useful diagnostic information, not proof of quota recovery.
         if any(row["status"] == "failed" and quota_failure(row.get("failure_reason"))
@@ -193,8 +290,6 @@ def health_summary(state, plans, histories, metadata, now=None):
         )
         if ap["status"] == "active" and not completed and not lane.startswith("general_"):
             blockers.append("awaiting_completed_run:" + lane)
-        stale_after = {"dev": 3 * DEV_INTERVAL_MINUTES * 60, "qa_handoff": 3 * DEV_INTERVAL_MINUTES * 60,
-                       "ci": 3600}.get(lane, 5400)
         baseline_blocked = None
         if ap["status"] == "active" and not read_only:
             grace = (not result["operator_hold"] and (not window or window["state"] == "armed")
@@ -209,8 +304,11 @@ def health_summary(state, plans, histories, metadata, now=None):
                 # serves as a conservative fallback for older Run records.
                 finished = max((run_time(dict(created_at=row.get("completed_at") or row["created_at"]))
                                 for row in completed), default=None)
-                if finished and not 0 <= (now - finished).total_seconds() <= stale_after:
-                    if grace and finished <= now:
+                drain_stale_after = 5400
+                drain_grace = (not result["operator_hold"] and (not window or window["state"] == "armed")
+                               and _waiting_after_resume(state, lane, plan.get("id"), now, drain_stale_after))
+                if finished and not 0 <= (now - finished).total_seconds() <= drain_stale_after:
+                    if drain_grace and finished <= now:
                         waiting.append(lane)
                     else:
                         blockers.append("stale_completed_run:test")
@@ -223,13 +321,26 @@ def health_summary(state, plans, histories, metadata, now=None):
                     waiting.append(lane)
                 else:
                     blockers.append("missing_or_stale_heartbeat:" + lane)
+        latest_completed_hint = _classify_completed_run_hint(lane, completed[-1]) if completed else None
+        recent_blocker_hint = (
+            _recent_root_blocker_hint(lane, completed, now, stale_after)
+            if latest_completed_hint in ("wait_deployment", "tip_changed")
+            else None
+        )
         lane_summary = dict(status=ap["status"], runs=len(rows), pending_or_running=outstanding,
             scheduled_status=scheduled,
             latest_status=latest["status"] if latest else None, latest_error=error,
             latest_terminal_status=settled["status"] if settled else None,
             consecutive_failures=consecutive_failures,
             consecutive_scheduled_failures=consecutive_scheduled_failures,
-            latest_run_id=latest["id"] if latest else None, heartbeat=heartbeat, heartbeat_age_seconds=age)
+            latest_run_id=latest["id"] if latest else None, heartbeat=heartbeat, heartbeat_age_seconds=age,
+            heartbeat_state=heartbeat_state, stale_after_seconds=stale_after,
+            latest_completed_at=latest_completed_at, latest_completed_run_id=latest_completed_run_id,
+            latest_completed_age_seconds=latest_completed_age)
+        if latest_completed_hint is not None:
+            lane_summary["latest_completed_hint"] = latest_completed_hint
+        if recent_blocker_hint is not None:
+            lane_summary["recent_blocker_hint"] = recent_blocker_hint
         if baseline_blocked is not None:
             lane_summary["baseline_blocked"] = baseline_blocked
         result["lanes"][lane] = lane_summary
@@ -369,9 +480,9 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
                              if lane in PROJECT_REPORTS and p["id"] not in extra_resume_ids)
     if wanted - {plan["id"] for plan in plans.values()}:
         raise ValueError("Held automation identity changed; re-inspect before resuming")
-    for plan in plans.values():
+    for lane, plan in plans.items():
         if plan["id"] in wanted:
-            validate_schedule(plan["data"].get("triggers"), plan["spec"])
+            validate_schedule(plan["data"].get("triggers"), plan["spec"], allow_legacy=(lane == "general_patrol"))
     hold = metadata.get(key)
     protection = metadata.get("mtw_native_protection")
     if hold and state.get("operator_hold", hold) != hold:
@@ -396,7 +507,7 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
             if plan["id"] not in wanted:
                 continue
             detail = _verify_live_rule(api, plan, state)
-            validate_schedule(detail.get("triggers"), plan["spec"])
+            validate_schedule(detail.get("triggers"), plan["spec"], allow_legacy=(lane == "general_patrol"))
             fresh = detail["autopilot"]
             if identity().get(key) != hold:
                 raise ValueError("Operator hold changed during resume")
@@ -405,11 +516,14 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
                 attempted.append((lane, fresh["id"]))
                 api("autopilot", "update", fresh["id"], "--status", "active")
             detail = _verify_live_rule(api, plan, state)
-            validate_schedule(detail.get("triggers"), plan["spec"])
+            validate_schedule(detail.get("triggers"), plan["spec"], allow_legacy=(lane == "general_patrol"))
             current = detail["autopilot"]
             if current.get("id") != plan["id"] or current.get("status") != "active":
                 raise ValueError("Autopilot resume not confirmed")
-            plan["data"] = refresh_overdue_schedule(api, detail, plan["spec"], now or datetime.now(timezone.utc))
+            plan["data"] = refresh_overdue_schedule(
+                api, detail, plan["spec"], now or datetime.now(timezone.utc),
+                allow_legacy=(lane == "general_patrol"),
+            )
         if wanted:
             set_control("mtw_native_activation", "awaiting_run")
         metadata = identity()

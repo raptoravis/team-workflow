@@ -140,7 +140,7 @@ class NativeInstallation(unittest.TestCase):
             return {"autopilots":copy.deepcopy(list(self.autos.values()))}
         if a[:2]==("autopilot","create"):
             title=a[a.index("--title")+1]
-            ap_id = {"mtw:Dispatchbot派发QA提单":"qa-ap", "mtw:Dispatchbot推进QA会话":"qa-handoff-ap", "mtw:Dispatchbot派发Dev处理工单":"native-ap", "mtw:Scanbot功能扫描":"scan-ap"}[title]
+            ap_id = {"mtw:Dispatchbot派发QA探索提单":"qa-ap", "mtw:Dispatchbot推进QA会话":"qa-handoff-ap", "mtw:Dispatchbot派发Dev处理工单":"native-ap", "mtw:Scanbot功能扫描":"scan-ap"}[title]
             ap=dict(id=ap_id,workspace_id="ws",title=title,project_id=a[a.index("--project")+1],assignee_id=a[a.index("--agent")+1],description=a[a.index("--description")+1],execution_mode="run_only",status="active",created_by_id=self.user["id"],created_by_type="member")
             self.autos[ap["id"]] = ap
             self.triggers[ap["id"]] = []
@@ -1216,7 +1216,7 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(set(self.autos),{"native-ap","qa-ap","qa-handoff-ap","scan-ap"})
         self.assertEqual({a["assignee_id"] for a in self.autos.values()},{"dispatch","scanbot"})
         self.assertEqual({a["status"] for a in self.autos.values()},{"paused"})
-        self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA提单")
+        self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA探索提单")
         self.assertEqual(self.autos["native-ap"]["title"],"mtw:Dispatchbot派发Dev处理工单")
         entries=json.loads((self.home/"resources.json").read_text(encoding="utf-8"))["created"]
         self.assertEqual({e["details"]["assignee_id"] for e in entries if e["kind"]=="autopilot"},{"dispatch","scanbot"})
@@ -1232,7 +1232,7 @@ class NativeInstallation(unittest.TestCase):
     def test_display_names_are_project_scoped_and_preserved_on_reuse(self):
         self.autos["foreign"] = dict(id="foreign", title="mtw:Dispatchbot派发Dev处理工单", project_id="another-project")
         self.install()
-        self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA提单")
+        self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA探索提单")
         self.assertEqual(self.autos["native-ap"]["title"],"mtw:Dispatchbot派发Dev处理工单")
         self.assertEqual(self.autos["scan-ap"]["title"],"mtw:Scanbot功能扫描")
         before=copy.deepcopy(self.autos)
@@ -1282,6 +1282,9 @@ class NativeInstallation(unittest.TestCase):
     def test_dev_development_title_migrates_in_place(self):
         self.assert_titles_migrate({"native-ap": "mtw:Dispatchbot派发Dev开发"})
 
+    def test_qa_intake_title_migrates_in_place(self):
+        self.assert_titles_migrate({"qa-ap": "mtw:Dispatchbot派发QA提单"})
+
     def assert_titles_migrate(self, old_titles):
         self.install()
         expected = copy.deepcopy(self.autos)
@@ -1314,7 +1317,7 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(set(self.autos),set(old_titles) | {"qa-handoff-ap"})
         self.assertEqual(self.triggers,triggers)
         self.assertEqual(self.autos["native-ap"]["title"],"mtw:Dispatchbot派发Dev处理工单")
-        self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA提单")
+        self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA探索提单")
 
     def test_pinned_english_references_without_creation_ledger_are_preserved(self):
         self.install()
@@ -1325,7 +1328,7 @@ class NativeInstallation(unittest.TestCase):
         save(self.home/"resources.json",ledger)
         self.install()
         self.assertEqual(self.autos["native-ap"]["title"],"mtw:Dispatchbot派发Dev处理工单")
-        self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA提单")
+        self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA探索提单")
         self.assertFalse(any(e["kind"]=="autopilot" for e in json.loads((self.home/"resources.json").read_text(encoding="utf-8"))["created"]))
 
     def test_rule_repurposed_before_activation_is_left_paused(self):

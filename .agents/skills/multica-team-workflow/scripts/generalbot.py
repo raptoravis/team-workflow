@@ -19,8 +19,8 @@ import general_metrics
 from general_project import project_report
 from installation_lock import installation_lock
 from multica_api import QA_TITLE_PREFIX, check_scope, cli, load, parallel_reads
-from native_autopilots import (GENERAL_RULES, execution_history, general_rule_matches, rule_specs, schedule_overdue,
-                               scheduled_status, validate_schedule)
+from native_autopilots import (GENERAL_RULES, execution_history, general_rule_assignee, general_rule_matches,
+                               rule_specs, schedule_overdue, scheduled_status, validate_schedule)
 from native_contract import CONTROL_LABEL, matches_control, parse_candidate, scope_digest
 from setup_workflow import matches_scope
 
@@ -75,6 +75,11 @@ def project_issues(state, api):
             raise ValueError("工单分页不完整")
 
 
+def _is_patrol_spec(spec):
+    """Only the General Patrol rule may still carry its legacy half-hour cron when read."""
+    return spec.get("state_key") == "general_patrol_autopilot_id"
+
+
 def scheduled_run(api, rule, spec):
     """Read the scheduled execution separately from the latest (possibly manual) Run."""
     try:
@@ -83,7 +88,7 @@ def scheduled_run(api, rule, spec):
         if any(detail["autopilot"].get(k) != rule.get(k) for k in
                ("id", "workspace_id", "project_id", "assignee_id", "description", "status")):
             raise ValueError("Rule changed during inspection")
-        validate_schedule(detail["triggers"], spec)
+        validate_schedule(detail["triggers"], spec, allow_legacy=_is_patrol_spec(spec))
         trigger, = detail["triggers"]
         if trigger.get("autopilot_id") != rid or not trigger.get("id"):
             raise ValueError("Schedule identity mismatch")
@@ -101,7 +106,74 @@ def scheduled_run(api, rule, spec):
         return {"status": "unknown"}
 
 
-def snapshot(state, api):
+def _watchdog_autopilot_id(home, state):
+    """Return the pinned Watchdog autopilot ID when a matching local binding exists."""
+    if not home:
+        return None
+    path = Path(home) / "watchdog-binding.json"
+    if not path.is_file() or path.is_symlink() or path.resolve() != path:
+        return None
+    try:
+        binding = load(path)
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(binding, dict)
+            or binding.get("scope") != scope_digest(state)
+            or binding.get("workspace") != state.get("workspace")
+            or binding.get("project") != state.get("project")
+            or not isinstance(binding.get("autopilot"), str) or not binding["autopilot"]):
+        return None
+    return binding["autopilot"]
+
+
+def _watchdog_is_active(home, state, rules):
+    wd_id = _watchdog_autopilot_id(home, state)
+    if not wd_id:
+        return False
+    rule = next((r for r in rules if r.get("id") == wd_id), None)
+    return bool(
+        rule and rule.get("status") == "active"
+        and rule.get("workspace_id") == state.get("workspace")
+        and rule.get("project_id") == state.get("project")
+    )
+
+
+WATCHDOG_FRESH_SECONDS = 20 * 60  # Watchdog runs every five minutes; allow a few missed ticks.
+
+
+def _run_stamp(row):
+    value = row.get("completed_at") or row.get("created_at")
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else None
+
+
+def _watchdog_delegation_live(api, rule, now=None):
+    """Delegate rule/heartbeat checks only while Watchdog's own schedule is demonstrably succeeding.
+
+    An "active" rule alone proves nothing: its Runtime may be offline or its schedule
+    stalled, in which case nobody else would notice rule or heartbeat faults.
+    """
+    now = now or datetime.now(timezone.utc)
+    try:
+        runs = api("autopilot", "runs", rule["id"], "--limit", "20")["runs"]
+        scheduled = [(_run_stamp(r), r) for r in runs
+                     if isinstance(r, dict) and r.get("source") == "schedule"
+                     and r.get("status") in ("completed", "failed")]
+        scheduled = [(stamp, r) for stamp, r in scheduled if stamp]
+        if not scheduled:
+            return False
+        stamp, latest = max(scheduled, key=lambda item: item[0])
+        return latest["status"] == "completed" and 0 <= (now - stamp).total_seconds() <= WATCHDOG_FRESH_SECONDS
+    except (OSError, RuntimeError, KeyError, TypeError, AttributeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def snapshot(state, api, *, skip_schedules_for_watchdog=None, now=None):
     jobs = {
         "issues": lambda: project_issues(state, api),
         "control": lambda: api("issue", "get", state["control_issue"]),
@@ -114,17 +186,26 @@ def snapshot(state, api):
     if not matches_control(control, state["control_issue"], state["project"], scope_digest(state)):
         raise ValueError("CONTROL 与当前套件不符")
     rules = {r["id"]: r for r in data["rules"]["autopilots"]}
+    wd_rule = rules.get(skip_schedules_for_watchdog) if skip_schedules_for_watchdog else None
+    wd_live = bool(
+        wd_rule and wd_rule.get("status") == "active"
+        and wd_rule.get("workspace_id") == state["workspace"]
+        and wd_rule.get("project_id") == state["project"]
+    )
+    wd_live = wd_live and _watchdog_delegation_live(api, wd_rule, now)
+    data["watchdog_delegated"] = wd_live
     schedules = {}
-    for lane, spec in rule_specs(state).items():
-        rule = rules.get(state.get(spec["state_key"]))
-        if (rule and rule.get("status") == "active" and spec.get("cron")
-                and rule.get("workspace_id") == state["workspace"] and rule.get("project_id") == state["project"]):
-            schedules[lane] = lambda r=rule, s=spec: scheduled_run(api, r, s)
-    data["schedules"] = parallel_reads(schedules)
+    if not wd_live:
+        for lane, spec in rule_specs(state).items():
+            rule = rules.get(state.get(spec["state_key"]))
+            if (rule and rule.get("status") == "active" and spec.get("cron")
+                    and rule.get("workspace_id") == state["workspace"] and rule.get("project_id") == state["project"]):
+                schedules[lane] = lambda r=rule, s=spec: scheduled_run(api, r, s)
+    data["schedules"] = parallel_reads(schedules) if schedules else {}
     return data
 
 
-def health(state, data, now):
+def health(state, data, now, *, check_rules=True):
     agents = {a["id"]: a for a in data["agents"]}
     runtimes = {r["id"]: r for r in data["runtimes"]}
     admins = {n["role"][:-3].lower(): n["agent_id"] for n in state["agents"]}
@@ -141,6 +222,16 @@ def health(state, data, now):
         nodes[a["name"]] = [a["status"], rt.get("status", "unknown")]
         if rt.get("status") != "online" or a["status"] in ("error", "failed", "offline"):
             faults.append(f"{a['name']} 节点或 Runtime 异常")
+    patrol_aid = state.get("general_patrol_agent_id")
+    if patrol_aid and patrol_aid not in roster:
+        pa = agents.get(patrol_aid)
+        if not pa or pa.get("workspace_id") != state["workspace"] or pa.get("archived_at"):
+            faults.append("general_patrol 节点不可见或已归档")
+        else:
+            rt = runtimes.get(pa.get("runtime_id"), {})
+            nodes[pa["name"]] = [pa["status"], rt.get("status", "unknown")]
+            if rt.get("status") != "online" or pa["status"] in ("error", "failed", "offline"):
+                faults.append(f"{pa['name']} 节点或 Runtime 异常")
     rules = {r["id"]: r for r in data["rules"]["autopilots"]}
     summary = {}
     awaiting = []
@@ -149,10 +240,15 @@ def health(state, data, now):
         if not rid and lane == "test" and "test" not in admins:
             continue
         r = rules.get(rid)
+        if not check_rules:
+            if r:
+                summary[lane] = [r["status"], r.get("last_run_status"), r.get("last_run_at")]
+            continue
         role = "general" if lane in GENERAL_RULES else lane if lane in ("scan", "test") else "dispatch"
+        expected_assignee = general_rule_assignee(state, lane) if lane in GENERAL_RULES else admins.get(role)
         if (not r or r.get("workspace_id") != state["workspace"] or r.get("project_id") != state["project"]
                 or (lane in GENERAL_RULES and not general_rule_matches(state, lane, r))
-                or not admins.get(role) or r["assignee_id"] != admins[role] or r["description"] != spec["prompt"]):
+                or not expected_assignee or r["assignee_id"] != expected_assignee or r["description"] != spec["prompt"]):
             faults.append(spec["title"] + " 缺失或身份不符")
             continue
         schedule = data.get("schedules", {}).get(lane)
@@ -177,7 +273,7 @@ def health(state, data, now):
                 if not last:
                     awaiting.append(spec["title"])
                     continue
-        limit = {"dev": 15, "qa_handoff": 15, "general_quality": 1500, "general_daily": 1500,
+        limit = {"dev": 15, "qa_handoff": 15, "general_patrol": 120, "general_quality": 1500, "general_daily": 1500,
                  "general_weekly": 10140}.get(lane, 90)
         if status in ("failed", "timed_out", "canceled", "cancelled"):
             faults.append(spec["title"] + " 最近运行异常")
@@ -185,7 +281,10 @@ def health(state, data, now):
             continue
         elif last and now - stamp(last) > timedelta(minutes=limit):
             faults.append(spec["title"] + " 长时间未运行")
-    return dict(nodes=nodes, rules=summary, faults=sorted(faults), awaiting_schedule=awaiting)
+    result = dict(nodes=nodes, rules=summary, faults=sorted(faults), awaiting_schedule=awaiting)
+    if not check_rules:
+        result["rules_delegated_to"] = "watchdog"
+    return result
 
 
 def recent_blocks(control):
@@ -210,7 +309,7 @@ def recent_blocks(control):
     return reasons
 
 
-def report(state, data, mode, now, issue=None, offset=0):
+def report(state, data, mode, now, issue=None, offset=0, *, check_rules=True):
     start, end = period(mode, now)
     today = now.astimezone(CST).date()
     counts = Counter(dict.fromkeys(("新增业务单", "新增缺陷", "qabot", "testbot", "已完成业务单",
@@ -292,7 +391,7 @@ def report(state, data, mode, now, issue=None, offset=0):
     records.sort(key=lambda r: (bool(r["risks"]), r["last_activity"], r["id"]), reverse=True)
     counts["QA功能数"] = len(features)
     counts["候选提交"] = len(commits)
-    checks = health(state, data, now)
+    checks = health(state, data, now, check_rules=check_rules)
     interval = f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d %H:%M}（北京时间，右端不含）"
     source_parts = [f"QA {counts['qabot']}", f"Testbot {counts['testbot']}"]
     if counts["verifybot"]:
@@ -307,7 +406,10 @@ def report(state, data, mode, now, issue=None, offset=0):
         lines = []
     else:
         lines.append("当前业务单状态 " + ("、".join(f"{k} {v}" for k, v in sorted(statuses.items())) or "无"))
-    lines.append(f"当前巡检 {len(checks['nodes'])} 个节点、{len(checks['rules'])} 条规则，异常 {len(checks['faults'])} 项")
+    if checks.get("rules_delegated_to") == "watchdog":
+        lines.append(f"当前巡检 {len(checks['nodes'])} 个节点（规则与心跳由 Watchdog 巡检），节点异常 {len(checks['faults'])} 项")
+    else:
+        lines.append(f"当前巡检 {len(checks['nodes'])} 个节点、{len(checks['rules'])} 条规则，异常 {len(checks['faults'])} 项")
     lines.extend(checks["faults"][:8])
     if checks["awaiting_schedule"]:
         lines.append("已排期，尚无定时执行记录：" + "、".join(checks["awaiting_schedule"]))
@@ -358,7 +460,7 @@ def authorize(state, mode, api, *, allow_manual=False):
     detail = api("autopilot", "get", rid)
     rule = detail["autopilot"]
     if source == "webhook" or detail.get("triggers") is not None:
-        validate_schedule(detail.get("triggers"), spec)
+        validate_schedule(detail.get("triggers"), spec, allow_legacy=_is_patrol_spec(spec))
     runs = api("autopilot", "runs", rid, "--limit", "50")["runs"]
     live = [r for r in runs if r.get("status") == "running"]
     sources = {source}
@@ -562,12 +664,12 @@ def commit_section(state, data, result, history, now, offset):
             result["summary"].append(change["sha"][:10] + " " + change["related"][0]["action"])
 
 
-def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push=False, suggestions=None):
-    live_run = None
+def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push=False, suggestions=None, live_run=None):
     if record or push:
         if push and not state.get("general_notify"):
             raise ValueError("未开启该推送")
-        live_run = authorize(state, mode, api, allow_manual=push)
+        if live_run is None:
+            live_run = authorize(state, mode, api, allow_manual=push)
     if mode in ("daily", "weekly"):
         # These reports never advance intervention, commit or deployment cursors.
         result = project_report(state, api, project_issues(state, api), *period(mode, now), mode, now,
@@ -577,14 +679,24 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         if record:
             result["recorded"] = False
         return result
-    data = snapshot(state, api)
+    wd_id = _watchdog_autopilot_id(home, state) if mode == "patrol" else None
+    data = snapshot(state, api, skip_schedules_for_watchdog=wd_id, now=now) if wd_id else snapshot(state, api)
+    # Watchdog only takes over when it is active AND its own schedule recently succeeded.
+    check_rules = not (mode == "patrol" and data.get("watchdog_delegated")
+                       and _watchdog_is_active(home, state, data["rules"]["autopilots"]))
     history = followup.read_history(home, state)
-    result = report(state, data, mode, now, issue, offset)
+    result = report(state, data, mode, now, issue, offset, check_rules=check_rules)
     if mode in ("quality", "commits", "release"):
         result["summary"] = []
     if mode in ("overview", "patrol"):
-        data["runs"], data["unchecked"] = followup.collect_runs(state, data, history, api, now, issue)
-        diag = followup.diagnose(state, data, history, now)
+        data["runs"], data["unchecked"] = (
+            followup.collect_runs(state, data, history, api, now, issue, check_rules=check_rules)
+            if not check_rules else followup.collect_runs(state, data, history, api, now, issue)
+        )
+        diag = (
+            followup.diagnose(state, data, history, now, check_rules=check_rules)
+            if not check_rules else followup.diagnose(state, data, history, now)
+        )
         history["interventions"] = diag["interventions"]
         result["diagnostics"] = diag
         result["summary"].append(f"流程异常线索 {len(diag['alerts'])} 项，未核查运行记录 {diag['unchecked']} 项")

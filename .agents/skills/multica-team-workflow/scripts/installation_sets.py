@@ -12,6 +12,13 @@ def host_name():
     return socket.gethostname().split(".")[0].lower()
 
 
+def default_set_id(args):
+    mode = getattr(args, "mode", None)
+    if mode == "admin" or (mode is None and getattr(args, "team", False)):
+        return "admin"
+    return "default"
+
+
 def valid_set(value):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}",value):
         raise ValueError("Set ID must contain 1–48 letters, digits, hyphens or underscores")
@@ -59,14 +66,20 @@ def select_set(args, repo, choose, interactive=False):
         d=descriptor(home)
         if d and family_name(d,home)!=base.name:
             continue
-        id_=d.get("set_id","default" if home==base else home.name[len(base.name)+2:])
-        expected="default" if home==base else home.name[len(base.name)+2:]
-        if id_!=expected or any(r["id"]==id_ for r in rows):
+        if home == base:
+            id_ = d.get("set_id", "default")
+            valid_dir_id = id_ in ("default", "admin")
+        else:
+            expected = home.name[len(base.name) + 2:]
+            id_ = d.get("set_id", expected)
+            valid_dir_id = id_ == expected
+        if not valid_dir_id or any(r["id"]==id_ for r in rows):
             raise ValueError("Cached set ID does not match its directory; preserve it for inspection")
         manifests=list(home.glob("local-node-*.json"))
         settings=load(manifests[0]) if manifests else (load(home/"native.json") if (home/"native.json").exists() else {})
         label=f"{id_} · {settings.get('member','')} · {settings.get('machine',d.get('hostname',''))}"
         rows.append(dict(id=id_,name=label,home=str(home)))
+    implicit_first = False
     if new:
         if explicit:
             id_=valid_set(explicit)
@@ -78,7 +91,13 @@ def select_set(args, repo, choose, interactive=False):
             while any(r["id"]==id_ for r in rows) or (base.parent/(base.name+"--"+id_)).exists():
                 id_ = f"{seed}-{counter}"
                 counter += 1
-        home=base if id_=="default" else base.parent/(base.name+"--"+id_)
+        existing_match = next((r for r in rows if r["id"] == id_), None)
+        if existing_match:
+            home = Path(existing_match["home"])
+        elif id_ in ("default", "admin") and not populated(base) and not (base.parent/(base.name+"--"+id_)).exists():
+            home = base
+        else:
+            home = base.parent/(base.name+"--"+id_)
         if home.exists() and populated(home):
             d=descriptor(home)
             if not d or d.get("set_id")!=id_ or d.get("hostname")!=host_name():
@@ -107,13 +126,15 @@ def select_set(args, repo, choose, interactive=False):
         match=next((r for r in rows if r["id"]==id_),None)
         if not match:
             if cleanup and not rows:
-                home=base if id_=="default" else base.parent/(base.name+"--"+id_)
+                suffixed = base.parent/(base.name+"--"+id_)
+                home = base if id_ in ("default", "admin") and not suffixed.exists() else suffixed
             else:
                 raise ValueError("Unknown cached bot set; use --new-set to create it")
         else:
             home=Path(match["home"])
     elif not rows:
-        id_,home="default",base
+        id_,home=default_set_id(args),base
+        implicit_first = True
     elif cleanup or getattr(args,"reuse",False):
         selected=choose("set","缓存套件",rows,"name",interactive=interactive)
         id_,home=selected["id"],Path(selected["home"])
@@ -129,13 +150,29 @@ def select_set(args, repo, choose, interactive=False):
     args.set_id = id_
     args.set_base = str(base)
     args.state_dir = str(home)
+    args._implicit_first_set = implicit_first
     stored=descriptor(home)
     if getattr(args,"apply",False) and stored.get("hostname") and stored["hostname"]!=host_name():
         raise ValueError("Cached set belongs to another computer; use --new-set with another --set ID")
     if not args.new_set and populated(home):
         args.reuse = True
-    print("配置套件",id_,"·",home)
+    deferred = bool(implicit_first and getattr(args, "mode", None) is None and not getattr(args, "team", False))
+    args._deferred_set_print = deferred
+    if not deferred:
+        print("配置套件",id_,"·",home)
     return home
+
+
+def sync_first_set_id(args, home):
+    if not getattr(args, "_implicit_first_set", False) or populated(home):
+        return False
+    desired = default_set_id(args)
+    changed = getattr(args, "set_id", None) != desired
+    args.set_id = desired
+    if changed or getattr(args, "_deferred_set_print", False):
+        args._deferred_set_print = False
+        print("配置套件", desired, "·", home)
+    return changed
 
 
 def begin_set(home,args,config,owner):

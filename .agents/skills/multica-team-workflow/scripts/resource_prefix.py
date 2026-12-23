@@ -106,7 +106,7 @@ def migrate_sessions(home, config, apply=False):
                                   origins.get("issue_origin_agent_ids", []), scope, config["project"],
                                   origins.get("test_origin_agent_ids", [])):
             if QA_OPTIMIZATION_LABEL in tags(item):
-                return "refactor" if item["title"].removeprefix("mtw:").startswith("[refactor]") else "opt"
+                return "opt"
             return "feature" if FEATURE_LABEL in tags(item) else "bug"
         if (item.get("project_id") == config["project"] and item.get("creator_type") == "agent"
                 and item.get("creator_id") == dispatcher

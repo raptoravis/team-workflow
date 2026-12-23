@@ -28,6 +28,10 @@ REQUIRED = {"backlog", "todo", "in_progress", "in_review", "done", "cancelled"}
 ACTIONS = ("status", "set-password", "change-password", "revoke", "takeover", "edit", "cleanup")
 
 
+class PasswordInputError(ValueError):
+    """Retryable interactive password validation error."""
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -46,7 +50,8 @@ def read_password(prompt):
         except (getpass.GetPassWarning, EOFError):
             raise ValueError("终端不能安全隐藏输入，已停止") from None
     value = unicodedata.normalize("NFC", value)
-    require(20 <= len(value) <= 512 and value.strip() == value, "请使用 20 至 512 字符的独立长密码，首尾不能有空格")
+    if not (20 <= len(value) <= 512 and value.strip() == value):
+        raise PasswordInputError("请使用 20 至 512 字符的独立长密码，首尾不能有空格")
     return value.encode("utf-8")
 
 
@@ -171,7 +176,7 @@ def shared_rule_titles(lane, project, *, uninstall=False):
     if uninstall or lane == "ci":
         return known_titles(lane, project)
     if lane == "qa":
-        return {TITLES["qa"], "mtw:Dispatchbot派发QA"}
+        return {TITLES["qa"], "mtw:Dispatchbot派发QA提单", "mtw:Dispatchbot派发QA"}
     return {TITLES[lane]}
 
 
@@ -388,9 +393,10 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
             signer = authenticate(scope, records[0], previous)
         if action == "set-password" or rotate:
             first = read_password("设置新授权密码：")
-            if rotate:
-                require(not secrets.compare_digest(previous, first), "新密码不能与当前密码相同")
-            require(secrets.compare_digest(first, read_password("再次输入：")), "两次密码不一致")
+            if rotate and secrets.compare_digest(previous, first):
+                raise PasswordInputError("新密码不能与当前密码相同")
+            if not secrets.compare_digest(first, read_password("再次输入：")):
+                raise PasswordInputError("两次密码不一致")
             salt = secrets.token_hex(16)
             public = keypair(first, salt, scope).public_key().public_bytes_raw().hex()
     finally:

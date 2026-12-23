@@ -45,6 +45,7 @@ else:
             "test_work_window",
             "test_feishu_notify",
             "test_general_and_control",
+            "test_review_fixes",
         ],
     }
 

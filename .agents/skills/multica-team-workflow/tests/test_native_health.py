@@ -883,7 +883,7 @@ class NativeHealth(unittest.TestCase):
             for lane, key in (("dev", "autopilot_id"), ("qa", "qa_autopilot_id"),
                               ("qa_handoff", "qa_handoff_autopilot_id"), ("scan", "scan_autopilot_id"))
         }
-        old_ts = (now - timedelta(hours=3)).isoformat()
+        old_ts = (now - timedelta(hours=7)).isoformat()
         histories = {lane: [dict(id=f"r-{lane}", status="completed", created_at=old_ts)] for lane in plans}
         meta = {
             "mtw_native_heartbeat": old_ts,
@@ -947,3 +947,39 @@ class NativeHealth(unittest.TestCase):
         pause_utc, _, rolled = parse_pause_at("01:30", now=now_fall_fold1, timezone_name="America/New_York")
         self.assertFalse(rolled)
         self.assertEqual(pause_utc, datetime(2026, 11, 1, 6, 30, 0, tzinfo=timezone.utc))
+
+    def test_scan_and_test_heartbeats_use_six_hour_stale_threshold(self):
+        from datetime import timedelta
+        now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+        plans = {lane: dict(data=dict(autopilot=dict(status="active"))) for lane in ("scan", "test")}
+        first_run = (now - timedelta(hours=8)).isoformat()
+        recent_run = (now - timedelta(minutes=20)).isoformat()
+        runs = {
+            lane: [
+                dict(id=f"{lane}-1", status="completed", created_at=first_run),
+                dict(id=f"{lane}-2", status="completed", created_at=recent_run),
+            ]
+            for lane in ("scan", "test")
+        }
+        # 5h59m59s old heartbeat is still fresh for scan/test (threshold is 6h)
+        within_threshold = (now - timedelta(hours=6) + timedelta(seconds=1)).isoformat()
+        fresh = health.health_summary(
+            {}, plans, runs,
+            dict(mtw_native_scan_heartbeat=within_threshold, mtw_native_test_heartbeat=within_threshold),
+            now,
+        )
+        self.assertEqual(fresh["blockers"], [])
+        self.assertEqual(fresh["lanes"]["scan"]["stale_after_seconds"], 6 * 3600)
+        self.assertEqual(fresh["lanes"]["test"]["stale_after_seconds"], 6 * 3600)
+
+        # 6h0m1s old heartbeat becomes stale
+        past_threshold = (now - timedelta(hours=6, seconds=1)).isoformat()
+        stale = health.health_summary(
+            {}, plans, runs,
+            dict(mtw_native_scan_heartbeat=past_threshold, mtw_native_test_heartbeat=past_threshold),
+            now,
+        )
+        self.assertEqual(
+            set(stale["blockers"]),
+            {"missing_or_stale_heartbeat:scan", "missing_or_stale_heartbeat:test"},
+        )

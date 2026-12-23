@@ -296,4 +296,199 @@ class WatchdogMonitor(unittest.TestCase):
         self.assertIn("此前巡检告警的异常项已恢复正常", body)
         self.assertIn("mtw:Dispatchbot派发Dev处理工单", body)
 
+    def test_testbot_stale_heartbeat_surfaces_actionable_reason_recent_blocker_and_auxiliary_card(self):
+        import os
+        from datetime import datetime, timezone
+        import feishu_notify as fn
+        from native_health import health_summary
+
+        now = datetime(2026, 12, 23, 3, 50, 0, tzinfo=timezone.utc)
+        state = dict(fixtures.make_config(), owner="admin-1")
+        plans = {"test": dict(id="ap-test", data=dict(autopilot=dict(status="active")))}
+        rows = {
+            "test": [
+                dict(id="01a29bd8-1111", status="completed", created_at="2026-12-22T03:43:00Z", completed_at="2026-12-22T03:52:45Z"),
+                dict(
+                    id="01a2a0c7-e0af",
+                    status="completed",
+                    created_at="2026-12-23T02:43:03Z",
+                    completed_at="2026-12-23T02:53:56Z",
+                    result={"output": "Failed to resolve import \"@noble/hashes/sha2\"; secret=top_secret_token"},
+                ),
+                dict(
+                    id="01a2a0fe-cd66",
+                    status="completed",
+                    created_at="2026-12-23T03:43:03Z",
+                    completed_at="2026-12-23T03:44:11Z",
+                    result={"output": "publisher_plan.py 返回 {\"action\": \"wait_deployment\"}，token=should_not_leak"},
+                ),
+            ]
+        }
+        health = health_summary(state, plans, rows, {"mtw_native_test_heartbeat": "2026-12-22T03:52:45Z"}, now)
+        test_lane = health["lanes"]["test"]
+        self.assertEqual(health["blockers"], ["missing_or_stale_heartbeat:test"])
+        self.assertEqual(test_lane["heartbeat_state"], "stale")
+        self.assertEqual(test_lane["latest_completed_hint"], "wait_deployment")
+        self.assertEqual(test_lane["recent_blocker_hint"], {"hint": "env_dependency_missing", "run_id": "01a2a0c7-e0af"})
+
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            watch.check(self.home, apply=True)
+            kwargs = self.alerts.notify.call_args.kwargs
+            self.assertEqual(kwargs["reason"], "auxiliary_stalled")
+            detail, = kwargs["details"]
+            self.assertIn("心跳已过期", detail)
+            self.assertIn("阈值 6 小时", detail)
+            self.assertIn("调度与 Runtime 正常", detail)
+            self.assertIn("01a2a0fe", detail)
+            self.assertIn("wait_deployment", detail)
+            self.assertIn("01a2a0c7", detail)
+            self.assertIn("依赖未同步", detail)
+            self.assertNotIn("top_secret_token", detail)
+            self.assertNotIn("should_not_leak", detail)
+
+        card = fn.build_card(
+            event_type="system_block",
+            repository="github.com/org/repo",
+            branch="dev",
+            reason="auxiliary_stalled",
+            mentions=[],
+            unmapped_names=[],
+            details=[detail],
+        )
+        self.assertEqual(card["header"]["template"], "orange")
+        self.assertIn("主派单正常", card["header"]["title"]["content"])
+        self.assertIn("主开发/派单链路未受影响", card["elements"][0]["content"])
+
+    def test_heartbeat_blocker_distinguishes_states_and_running_or_old_runs(self):
+        # Pending/running Run
+        running_detail = watch.describe_blocker("missing_or_stale_heartbeat:dev", {
+            "heartbeat": "2026-12-23T03:00:00Z",
+            "heartbeat_age_seconds": 1800,
+            "heartbeat_state": "stale",
+            "stale_after_seconds": 900,
+            "pending_or_running": 1,
+            "latest_status": "running",
+            "latest_run_id": "run-12345678-abcd",
+        })
+        self.assertIn("心跳已过期", running_detail)
+        self.assertIn("已滞后 30 分钟", running_detail)
+        self.assertIn("阈值 15 分钟", running_detail)
+        self.assertIn("1 个未结束 Run", running_detail)
+        self.assertIn("run-1234", running_detail)
+
+        # Unmatched historical heartbeat
+        unmatched = watch.describe_blocker("missing_or_stale_heartbeat:scan", {
+            "heartbeat": "2026-12-20T00:00:00Z",
+            "heartbeat_age_seconds": None,
+            "heartbeat_state": "unmatched",
+            "stale_after_seconds": 5400,
+            "pending_or_running": 0,
+            "latest_status": "completed",
+            "latest_run_id": "run-scan1234",
+            "latest_completed_run_id": "run-scan1234",
+            "latest_completed_at": "2026-12-23T03:40:00Z",
+            "latest_completed_age_seconds": 600,
+            "latest_completed_hint": "preflight_failed",
+        })
+        self.assertIn("历史规则遗留", unmatched)
+        self.assertIn("publisher_check", unmatched)
+
+        # Invalid & future heartbeats
+        self.assertIn("格式无效", watch.describe_blocker("missing_or_stale_heartbeat:dev", {
+            "heartbeat": "not-a-date", "heartbeat_state": "invalid", "pending_or_running": 0,
+        }))
+        self.assertIn("时钟偏移", watch.describe_blocker("missing_or_stale_heartbeat:dev", {
+            "heartbeat": "2099-01-01T00:00:00Z", "heartbeat_state": "future", "pending_or_running": 0,
+        }))
+
+        # Mixed core + auxiliary blockers keep red dispatch_stalled
+        import os
+        state = dict(fixtures.make_config(), owner="admin-1")
+        mixed_health = dict(status="degraded", operator_hold=None,
+                            blockers=["missing_or_stale_heartbeat:dev", "missing_or_stale_heartbeat:test"])
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=mixed_health),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            watch.check(self.home, apply=True)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "dispatch_stalled")
+
+    def test_aux_unmatched_heartbeat_gets_grace_while_runs_complete_and_alerts_after_threshold(self):
+        import os
+        import time
+        state = dict(fixtures.make_config(), owner="admin-1")
+
+        def make_health(**lane_overrides):
+            lane = dict(
+                status="active",
+                pending_or_running=0,
+                latest_status="completed",
+                latest_terminal_status="completed",
+                latest_run_id="run-scan-1",
+                latest_completed_run_id="run-scan-1",
+                latest_completed_at="2026-12-23T03:50:00Z",
+                latest_completed_age_seconds=300,
+                heartbeat=None,
+                heartbeat_age_seconds=None,
+                heartbeat_state="missing",
+                stale_after_seconds=6 * 3600,
+                latest_completed_hint="tip_changed",
+            )
+            lane.update(lane_overrides)
+            return dict(
+                status="degraded",
+                operator_hold=None,
+                blockers=["missing_or_stale_heartbeat:scan"],
+                lanes={"scan": lane},
+            )
+
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            # Recent completed run with missing heartbeat is suppressed during grace window
+            with patch.object(watch, "inspect", return_value=make_health()):
+                res = watch.check(self.home, apply=True)
+            self.assertEqual(res["suppressed_blockers"], ["missing_or_stale_heartbeat:scan"])
+            self.alerts.notify.assert_not_called()
+
+            # A single in-flight run during normal 30-min cadence still stays within grace
+            with patch.object(watch, "inspect", return_value=make_health(
+                    pending_or_running=1, latest_status="running")):
+                res_running = watch.check(self.home, apply=True)
+            self.assertEqual(res_running["suppressed_blockers"], ["missing_or_stale_heartbeat:scan"])
+            self.alerts.notify.assert_not_called()
+
+            # Once grace threshold elapses, soft orange auxiliary_stalled reminder fires
+            path = self.home / "watchdog.json"
+            record = json.loads(path.read_text(encoding="utf-8"))
+            record["aux_heartbeat_since"]["missing_or_stale_heartbeat:scan"] = (
+                int(time.time()) - watch.AUX_HEARTBEAT_GRACE_SECONDS
+            )
+            path.write_text(json.dumps(record), encoding="utf-8")
+            with patch.object(watch, "inspect", return_value=make_health()):
+                watch.check(self.home, apply=True)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "auxiliary_stalled")
+
+            # Failed terminal status, backlog > 1, stale completion, or invalid heartbeat bypass grace immediately
+            for bad_overrides in (
+                dict(latest_terminal_status="failed", latest_status="failed"),
+                dict(pending_or_running=2, latest_status="running"),
+                dict(latest_completed_age_seconds=watch.AUX_RECENT_COMPLETED_MAX_AGE_SECONDS + 1),
+                dict(heartbeat="bad", heartbeat_state="invalid"),
+                dict(heartbeat="2099-01-01T00:00:00Z", heartbeat_state="future"),
+            ):
+                with self.subTest(bad_overrides=bad_overrides):
+                    self.alerts.notify.reset_mock()
+                    path.unlink(missing_ok=True)
+                    with patch.object(watch, "inspect", return_value=make_health(**bad_overrides)):
+                        watch.check(self.home, apply=True)
+                    self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "auxiliary_stalled")
+
+
 

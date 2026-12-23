@@ -99,7 +99,7 @@ def bound_rule(state, api, lane, dispatcher):
                     assignee_id=dispatcher, status="active", execution_mode="run_only", title=spec["title"],
                     description=spec["prompt"])
     require(all(rule.get(k) == v for k, v in expected.items()), "规则身份变化或已暂停")
-    validate_schedule(detail["triggers"], spec)
+    validate_schedule(detail["triggers"], spec, allow_legacy=(lane == "general_patrol"))
     trigger = detail["triggers"][0]
     require(trigger.get("autopilot_id", rid) == rid, "触发器与规则不匹配")
     return rule, trigger

@@ -12,6 +12,7 @@ ADMIN_MODULES = {
     "test_force_reconcile",
     "test_generalbot",
     "test_general_control",
+    "test_general_patrol_optimization",
     "test_general_v2",
     "test_feishu_notify",
     "test_watchdog_identity",

@@ -167,6 +167,7 @@ def coverage(state, rows, source, now):
             if paths and paths[0] and evidence.get((fid, None)):
                 area["feature_only"] += 1
             tested = 0
+            prio_rank, prio_label = catalog.feature_priority_rank(category, feature)
             for path in paths:
                 pid = path["id"] if path else None
                 history = evidence[fid, pid]
@@ -180,13 +181,21 @@ def coverage(state, rows, source, now):
                 area["paths"] += 1
                 area["covered_paths"] += bool(current)
                 if reason != "current" or auto != "covered":
-                    gaps.append(dict(feature=fid, path=pid, qa=reason, automation=auto,
+                    gaps.append(dict(feature=fid, path=pid, category=category, priority=prio_label,
+                                     qa=reason, automation=auto,
                                      last_session=max(current or history)[2] if history else None,
                                      legacy_session=(max(evidence[fid, None])[2] if reason == "feature_only" else None),
                                      regression=bool(feature.get("regression"))))
             area["full_qa"] += tested == len(paths) and bool(paths)
         areas[category] = dict(area)
         totals.update(area)
+    gaps.sort(key=lambda g: (
+        catalog.PRIORITY_RANK.get(g.get("priority"), 1),
+        0 if g.get("qa") != "current" else 1,
+        0 if g.get("automation") != "covered" else 1,
+        g.get("feature") or "",
+        g.get("path") or "",
+    ))
     return dict(tip=source["tip"], baseline=source["baseline"], catalog_behind=source.get("catalog_behind"),
                 catalog_delta=source.get("catalog_delta"), manifest=manifest is not None,
                 totals=dict(totals), areas=areas, gaps=gaps)

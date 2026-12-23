@@ -13,6 +13,6 @@ description: 在 Orca 中安装、更新、强制同步或卸载基于 GitHub Is
 
 时限只约束探索新问题和创建新工单。到期自动进入 `--drain`，直接用 `--drain` 则立即生效；在途任务也停止探索和建单。截止前已有的未结工单继续正常派发 Dev、Review、Verify、CI 核查和按授权合并；已有 QA 单只完成原定范围。没有可推进的工单后自动暂停，逐项报告 `deferred` 中未完成的工单及原因。已配置飞书通知（`feishu_notify.py` 支持 Webhook、自建应用及 Orca Bot 飞书通道，密钥支持 `env:` 与 Windows `dpapi:`）时，窗口到期进入收尾及收尾完成暂停时自动发飞书卡片，可用 `--event work_window=off` 关闭。
 
-项目只读巡检、日报、周报、质量审计、外部提交、发版追踪与效率分析用 `python "<技能目录>/scripts/general.py" --state-dir "<缓存目录>" --mode overview|patrol|daily|weekly|quality|commits|release|efficiency`（单工单排查加 `--issue <编号>`）。管理员解阻（`--unblock`）、补触发（`--recover`）与临时并发限额（`--limit`/`--restore`）必须在本机终端用 `general_control.py` 先预览获取 10 分钟有效的 `--confirm`，核对后再加 `--apply --confirm <token>`。
+项目只读巡检、日报、周报、质量审计、外部提交、发版追踪与效率分析用 `python "<技能目录>/scripts/general.py" --state-dir "<缓存目录>" --mode overview|patrol|daily|weekly|quality|commits|release|efficiency`（单工单排查加 `--issue <编号>`）。`general-patrol` 默认每小时以零 Token `--precheck` 运行，启用 Watchdog 时自动将规则失败与心跳巡检委派给 Watchdog 避免重复告警；Watchdog 区分核心调度告警与辅助轨道提醒（主派单正常时发橙色提醒并跳过 LLM 唤醒），恢复后自动发送恢复通知。管理员解阻（`--unblock`）、补触发（`--recover`）与临时并发限额（`--limit`/`--restore`）必须在本机终端用 `general_control.py` 先预览获取 10 分钟有效的 `--confirm`，核对后再加 `--apply --confirm <token>`。
 
 退出码 2 展示缺省选项，补全时保留已有参数。按实际 CI 验证基线。提交（`--verify-commit`）、推送（`--verify-push`）、合并（`--verify-merge`）及优化项/CI 修复单分别独立授权。本机 worktree 沿用全局 Git 个人身份，严禁披露任何凭据。

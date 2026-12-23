@@ -57,6 +57,12 @@ WORK_WINDOW_STYLE = {
     "work_window_drain_paused": ("green", "✅ [MTW] 工作窗口收尾完成，托管自动化已暂停"),
 }
 
+SYSTEM_BLOCK_STYLE = {
+    "auxiliary_stalled": ("orange", "⚠️ [MTW] 辅助自动化巡检提醒（主派单正常）"),
+}
+
+SILENT_RUN_STYLE = ("orange", "⚠️ [MTW] 执行节点长耗时提醒（流程未中断）")
+
 REASON_HINTS = {
     "intervention_recovered": "该工单已解除人工介入或进入终态，请以原单最新进度为准。",
     "intervention_pending": "该工单仍等待处理。请技术负责人核对原单处理记录、明确接手人，并在满足恢复条件后解阻。",
@@ -78,6 +84,7 @@ REASON_HINTS = {
     "intake_uncertain": "请管理员按 CONTROL 保留键及工单标记核对提单 Run 和唯一原单，避免重复创建。核对完成后复查来源与类型。",
     "dispatch_failure": "请安装管理员检查调度 Run 中的 MTW_DISPATCH_ERROR、运行环境和工作区连接。恢复前勿重放写入。",
     "dispatch_stalled": "请按下方各项现象逐一核查；恢复后等待巡检复查。不要仅凭告警重跑旧任务。",
+    "auxiliary_stalled": "主开发/派单链路未受影响；请按下方各项现象逐一核查，恢复后等待巡检复查。不要仅凭告警重跑旧任务。",
     "dispatch_recovered": "此前巡检告警的异常项已恢复正常，无需再人工介入。",
     "handoff_incomplete": "请技术负责人对照负责人、票据及最后一次 Run 核对中断的交接，勿重跑旧票。",
     "uncertain_assignment": "请管理员核对原单负责人、票据与 Run 历史。确认没有重复执行后恢复原阶段。",
@@ -564,7 +571,7 @@ def _reason_hint(reason):
             return "该节点触发了模型额度限制，已自动冷却至次日 00:05（上海时间），期间将由其他可用节点接替。"
         return "该节点因执行失败/超时进入冷却，请检查对应机器的运行环境与日志。"
     if prefix == "silent_run":
-        return "执行节点的 Run 长时间无响应或状态异常，请人工核查。"
+        return "该 Run 仍在运行中，调度器未中断且会继续等待；仅当确认节点卡死或长时间无进展时再人工排查。"
     if prefix == "missing_claimed_run":
         return "工单声明的 Run 无法在平台查到，请人工核查负责人与运行记录。"
     if prefix == "pause_not_confirmed":
@@ -605,6 +612,10 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
     color, title = EVENT_STYLE.get(event_type, ("orange", "⚠️ [MTW] 需要人工干预"))
     if event_type == "work_window" and reason in WORK_WINDOW_STYLE:
         color, title = WORK_WINDOW_STYLE[reason]
+    elif event_type in ("worker_alert", "system_block") and isinstance(reason, str) and reason.startswith("silent_run:"):
+        color, title = SILENT_RUN_STYLE
+    elif event_type == "system_block" and reason in SYSTEM_BLOCK_STYLE:
+        color, title = SYSTEM_BLOCK_STYLE[reason]
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(SHANGHAI_TZ)
     time_str = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
     if event_type in ("general_daily", "general_weekly") and isinstance(details, dict):
@@ -643,13 +654,17 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
     if agent_name:
         lines.append(f"**关联节点**：`{_escape_md(agent_name)}`")
     if reason:
-        display_reason = {
-            "dispatch_stalled": "健康检查发现待核实的问题",
-            "dispatch_recovered": "健康检查告警项已恢复正常",
-            "work_window_expired_draining": "工作时间窗口已到期，已停止探索新问题与创建新工单，正在收尾已有工单",
-            "work_window_expired_paused": "工作时间窗口已到期且无可推进工单，托管自动化已自动暂停",
-            "work_window_drain_paused": "工作窗口收尾已完成，托管自动化已自动暂停",
-        }.get(reason, f"`{_escape_md(reason)}`")
+        if isinstance(reason, str) and reason.startswith("silent_run:"):
+            display_reason = "执行节点单次 Run 持续运行时间较长（调度正常等待中）"
+        else:
+            display_reason = {
+                "dispatch_stalled": "健康检查发现待核实的问题",
+                "auxiliary_stalled": "辅助自动化健康检查发现待核实的问题（主派单正常）",
+                "dispatch_recovered": "健康检查告警项已恢复正常",
+                "work_window_expired_draining": "工作时间窗口已到期，已停止探索新问题与创建新工单，正在收尾已有工单",
+                "work_window_expired_paused": "工作时间窗口已到期且无可推进工单，托管自动化已自动暂停",
+                "work_window_drain_paused": "工作窗口收尾已完成，托管自动化已自动暂停",
+            }.get(reason, f"`{_escape_md(reason)}`")
         lines.append(f"**触发原因**：{display_reason}")
     hint = action_hint or _reason_hint(reason)
     if hint:

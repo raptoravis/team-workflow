@@ -41,6 +41,7 @@ def safe_home(home, repo):
                "team.json", "native.json", "set.json", "dispatch-config.json",
                "dispatcher-service.json", "dispatcher.log", "install-dispatcher.ps1", "skills",
                "backlog-pause.json", "watchdog.json", "watchdog-binding.json", "watchdog-run.json",
+               "general-patrol-binding.json",
                "feishu-notify.json", "feishu-notify-state.json", "general-feishu-notify.json",
                "general-notify-state.json", "general-history.json", "general-records",
                "general-operations.json", "general-receipts.json", "runtime-source-change.json",
@@ -65,7 +66,7 @@ def safe_home(home, repo):
             validate_cache_entry(home / folder)
     records = home / "general-records"
     if records.exists() and (not records.is_dir() or any(
-            p.name not in ("general-history.json", "general-notify-state.json") or not p.is_file()
+            p.name not in ("general-history.json", "general-notify-state.json", "general-patrol-run.json") or not p.is_file()
             for p in records.iterdir())):
         raise ValueError("Unknown Generalbot records; preserve installation")
     observations = home / "trial-results"
@@ -281,6 +282,37 @@ def _plan_watchdog(home, config, remote):
     return wd if any(wd.values()) else None
 
 
+def _plan_general_patrol(home, config, remote):
+    path = home / "general-patrol-binding.json"
+    if not path.is_file():
+        return None
+    binding = load(path)
+    if not isinstance(binding, dict) or not any(binding.get(k) for k in ("agent", "runtime_profile")):
+        return None
+    if (binding.get("owner") != config["owner"] or binding.get("workspace") != config["workspace"]
+            or binding.get("project") != config["project"] or binding.get("scope") != scope_digest(config)):
+        raise ValueError("General patrol binding belongs to another installation")
+    gp = {"agent": None, "runtime_profile": None}
+    ag_id = binding.get("agent")
+    if ag_id:
+        ag = next((a for a in remote if a["id"] == ag_id), None)
+        if ag:
+            if ag.get("owner_id") != config["owner"] or ag.get("workspace_id") != config["workspace"]:
+                raise ValueError("General patrol agent ownership changed")
+            if not ag.get("archived_at") and ag.get("status") != "idle":
+                raise ValueError("General patrol agent is busy with a patrol pass (retryable): wait for it to finish, "
+                                 "then run cleanup again; the hourly schedule is paused when cleanup applies")
+            if not ag.get("archived_at") or (ag.get("permission_mode") or ag.get("visibility")) != "private":
+                gp["agent"] = dict(id=ag_id, name=ag.get("name", binding.get("agent_name", "General Patrol")),
+                                   archived=bool(ag.get("archived_at")))
+    rp_id = binding.get("runtime_profile")
+    if rp_id:
+        rp = next((p for p in cli("runtime", "profile", "list") if p["id"] == rp_id), None)
+        if rp and rp.get("enabled") and rp.get("daemon_id") == binding.get("daemon"):
+            gp["runtime_profile"] = rp_id
+    return gp if any(gp.values()) else None
+
+
 def _check_labels_unreferenced(config, remote, labels, label_ids):
     if not label_ids:
         return
@@ -306,6 +338,7 @@ def build_plan(home, config, nodes, ledger):
     remote = cli("agent", "list", "--include-archived")
     validate_nodes(config, nodes, remote)
     wd_plan = _plan_watchdog(home, config, remote)
+    gp_plan = _plan_general_patrol(home, config, remote)
     if config.get("remote_uninstalled"):
         if any(not a.get("archived_at") and a["id"] in {n["agent_id"] for n in nodes} for a in remote):
             raise ValueError("远端仍有活动节点，禁止清理本机缓存")
@@ -341,7 +374,7 @@ def build_plan(home, config, nodes, ledger):
                     except ValueError:
                         # Another project shares these workspace labels; preserve them and still clean local state.
                         actions = []
-        return dict(service=service_control(home), resources=actions, worktrees=paths, branches=branches, agents=[], watchdog=wd_plan)
+        return dict(service=service_control(home), resources=actions, worktrees=paths, branches=branches, agents=[], watchdog=wd_plan, general_patrol=gp_plan)
     if (home/"native.json").exists():
         controller=load(home/"native.json")
         served={n["agent_id"] for n in nodes}
@@ -443,7 +476,7 @@ def build_plan(home, config, nodes, ledger):
         current = next((a for a in remote if a["id"] == node["agent_id"]), None)
         if current and (not current.get("archived_at") or current.get("permission_mode", current.get("visibility")) != "private"):
             agents.append(dict(node, archived=bool(current.get("archived_at"))))
-    return dict(service=service, resources=actions, worktrees=paths, branches=branches, agents=agents, watchdog=wd_plan)
+    return dict(service=service, resources=actions, worktrees=paths, branches=branches, agents=agents, watchdog=wd_plan, general_patrol=gp_plan)
 
 
 def check_cleanup_owner(home, config, ledger):
@@ -530,6 +563,12 @@ def _run_cleanup(args, home):
             print("Archive watchdog agent", wd["agent"]["name"], wd["agent"]["id"])
         if wd["runtime_profile"]:
             print("Disable watchdog runtime profile", wd["runtime_profile"])
+    gp = plan.get("general_patrol")
+    if gp:
+        if gp["agent"]:
+            print("Archive general patrol agent", gp["agent"]["name"], gp["agent"]["id"])
+        if gp["runtime_profile"]:
+            print("Disable general patrol runtime profile", gp["runtime_profile"])
     for path in plan["worktrees"]:
         print("Remove worktree", path)
     for branch in plan["branches"]:
@@ -631,6 +670,26 @@ def _run_cleanup(args, home):
         if not node["archived"]:
             cli("agent", "archive", node["agent_id"])
         finish("agent:" + node["agent_id"])
+    if gp:
+        if gp["agent"]:
+            fresh_gp = next(
+                (a for a in cli("agent", "list", "--include-archived") if a.get("id") == gp["agent"]["id"]),
+                None,
+            )
+            if (not fresh_gp or fresh_gp.get("owner_id") != config["owner"]
+                    or (fresh_gp.get("workspace_id") and fresh_gp["workspace_id"] != config["workspace"])):
+                raise ValueError("General patrol agent ownership changed")
+            if not fresh_gp.get("archived_at") and fresh_gp.get("status") != "idle":
+                # Its schedule rule was paused above, so at most the pass already in flight remains.
+                raise ValueError("General patrol agent is still finishing a patrol pass (retryable): "
+                                 "its schedule is paused; wait a moment and run cleanup again to resume from the checkpoint")
+            cli("agent", "update", gp["agent"]["id"], "--permission-mode", "private")
+            if not fresh_gp.get("archived_at"):
+                cli("agent", "archive", gp["agent"]["id"])
+            finish("general_patrol_agent:" + gp["agent"]["id"])
+        if gp["runtime_profile"]:
+            cli("runtime", "profile", "update", gp["runtime_profile"], "--disabled")
+            finish("general_patrol_profile:" + gp["runtime_profile"])
     # Remove owned view filters before deleting the labels they reference.
     for entry in sorted(plan["resources"], key=lambda e: e["kind"] != "issue_view"):
         if entry["kind"] == "issue_view":
@@ -661,7 +720,8 @@ def _run_cleanup(args, home):
         git(repo, "branch", "-d", "--", branch)
         finish("branch:" + branch)
     remaining = build_plan(home, config, nodes, ledger)
-    if remaining["agents"] or remaining["resources"] or remaining["worktrees"] or remaining["branches"] or remaining.get("watchdog"):
+    if (remaining["agents"] or remaining["resources"] or remaining["worktrees"] or remaining["branches"]
+            or remaining.get("watchdog") or remaining.get("general_patrol")):
         raise ValueError("Cleanup is incomplete; preserve cache and retry")
     if remaining["service"] and (remaining["service"]["task_exists"] or remaining["service"]["worker_count"]):
         raise ValueError("Dispatcher still exists; preserve cache")

@@ -190,13 +190,16 @@ def _environment(root, *, require_npm=True):
                 if set(scripts).intersection({"preinstall", "install", "postinstall", "prepare", "prepublish",
                                               "preprepare", "postprepare"}):
                     raise ValueError("Install lifecycle requires npm ci")
-    # Exclude run-local transport, session, and ephemeral temp identifiers so CheckCache npm reuse survives across runs.
+    # Exclude run-local transport, shell prompt, session, and ephemeral temp identifiers
+    # so CheckCache npm reuse survives across runs and new PowerShell/Starship sessions.
     _EPHEMERAL_ENV_EXACT = {
         "PWD", "OLDPWD", "SHLVL", "_", "TEMP", "TMP", "TMPDIR",
         "WT_SESSION", "WT_PROFILE_ID", "TERM_SESSION_ID",
+        "TERM", "COLORTERM", "SESSIONNAME", "TRACEPARENT", "TRACESTATE",
     }
     _EPHEMERAL_ENV_PREFIXES = (
         "MULTICA_", "CODEX_", "CLAUDE_", "ORCA_", "ANTIGRAVITY_", "VSCODE_",
+        "STARSHIP_", "AGY_", "GEMINI_", "OTEL_", "WT_",
     )
     env = {
         k: v for k, v in os.environ.items()
@@ -223,6 +226,7 @@ class CheckCache:
         # Different candidates in one issue may reuse the installed dependencies,
         # never the previous candidate's acceptance results.
         self.path = Path(home) / "verify-cache" / digest(identity[:3])
+        self.npm_path = None
         self.commands = commands
         self.ticket = ticket
         self.resume = resume_from
@@ -237,32 +241,61 @@ class CheckCache:
                 return
             self.path.mkdir(parents=True, exist_ok=True)
             npm_cmd = next((cmd for cmd in commands if cmd == NPM_CI), None)
+            npm_scope = identity[0].removeprefix("dev-") if identity and isinstance(identity[0], str) else ""
             if mode == "stage1":
                 if npm_cmd is None:
-                    npm_idx = 2 if commands[:1] == [DIFF_CHECK] else 1
-                    if npm_idx >= len(commands):
+                    if not self.root.is_dir():
                         return
-                    npm_cmd = commands[npm_idx]
-                env_digest = _environment(self.root)
-                self.npm_key = digest([identity[:3], str(root), npm_cmd, env_digest])
-                self.key = digest([identity, commands, self.npm_key])
+                    env_digest = _environment(self.root, require_npm=False)
+                    self.key = digest([identity, commands, env_digest])
+                else:
+                    env_digest = _environment(self.root)
+                    self.npm_path = Path(home) / "verify-cache" / digest(["npm", npm_scope, str(root), npm_cmd])
+                    if self.npm_path.resolve() != self.npm_path or self.npm_path.is_relative_to(self.root.resolve()):
+                        return
+                    self.npm_path.mkdir(parents=True, exist_ok=True)
+                    self.npm_key = digest(["npm", npm_scope, str(root), npm_cmd, env_digest])
+                    self.key = digest([identity, commands, self.npm_key])
+            elif mode == "dev":
+                env_base = _environment(self.root, require_npm=False)
+                if npm_cmd is not None:
+                    try:
+                        env_npm = _environment(self.root, require_npm=True)
+                        self.npm_path = Path(home) / "verify-cache" / digest(["npm", npm_scope, str(root), npm_cmd])
+                        if self.npm_path.resolve() == self.npm_path and not self.npm_path.is_relative_to(self.root.resolve()):
+                            self.npm_path.mkdir(parents=True, exist_ok=True)
+                            self.npm_key = digest(["npm", npm_scope, str(root), npm_cmd, env_npm])
+                        else:
+                            self.npm_path = None
+                    except (OSError, ValueError, AttributeError, TypeError):
+                        self.npm_path = None
+                        self.npm_key = None
+                self.key = digest(["dev", identity, str(root), env_base])
             else:
                 env_digest = _environment(self.root) if npm_cmd is not None else _environment(self.root, require_npm=False)
                 if npm_cmd is not None:
-                    self.npm_key = digest([identity[:3], str(root), npm_cmd, env_digest])
+                    self.npm_path = Path(home) / "verify-cache" / digest(["npm", npm_scope, str(root), npm_cmd])
+                    if self.npm_path.resolve() != self.npm_path or self.npm_path.is_relative_to(self.root.resolve()):
+                        return
+                    self.npm_path.mkdir(parents=True, exist_ok=True)
+                    self.npm_key = digest(["npm", npm_scope, str(root), npm_cmd, env_digest])
                 self.key = digest([mode, identity, commands, env_digest])
             self.ready = True
         except (OSError, ValueError, AttributeError, TypeError, IndexError):
             pass
 
+    def _dir(self, name):
+        return self.npm_path if name == "npm.json" else self.path
+
     def _key(self, name):
         return self.npm_key if name == "npm.json" else self.key
 
     def _read(self, name):
-        if not self.ready or not self._key(name):
+        folder = self._dir(name)
+        if not self.ready or not folder or not self._key(name):
             return {}
         try:
-            path = self.path / name
+            path = folder / name
             _plain(path)
             obj = json.loads(path.read_text(encoding="utf8"))
             if (isinstance(obj, dict) and obj.get("key") == self._key(name)
@@ -273,20 +306,32 @@ class CheckCache:
         return {}
 
     def _write(self, name, **fields):
-        if self.ready and self._key(name):
+        folder = self._dir(name)
+        if self.ready and folder and self._key(name):
             try:
-                _atomic(self.path / name, dict(key=self._key(name), time=time.time(), **fields))
+                _atomic(folder / name, dict(key=self._key(name), time=time.time(), **fields))
             except OSError:
                 self.ready = False
 
     def invalidate(self, name):
         if self.mode == "stage2_tip" and name == "checks.json":
             return
-        if self.ready and self._key(name):
+        folder = self._dir(name)
+        if self.ready and folder and self._key(name):
             try:
-                (self.path / name).unlink(missing_ok=True)
+                (folder / name).unlink(missing_ok=True)
             except OSError:
                 self.ready = False
+
+    def record_dev_full(self, tree, spec_digest):
+        if self.mode == "dev" and self.ready and tree and spec_digest:
+            self._write("checks.json", mode="dev_full", tree=tree, spec=spec_digest)
+
+    def has_dev_full(self, tree, spec_digest):
+        if self.mode != "dev" or not self.ready or not tree or not spec_digest:
+            return False
+        obj = self._read("checks.json")
+        return obj.get("mode") == "dev_full" and obj.get("tree") == tree and obj.get("spec") == spec_digest
 
     def npm_ready(self):
         rec = self._read("npm.json")
@@ -319,7 +364,7 @@ class CheckCache:
             if self.mode == "stage2_merged":
                 self._write("checks.json", mode="stage2_merged", ticket=self.ticket, logs=logs)
                 return
-            if not self.npm:
+            if self.npm_key is not None and not self.npm:
                 return
             backend = _dependencies(self.root / "backend/.venv") if self._uses_backend_venv() else None
             self._write("checks.json", ticket=self.ticket, npm=self.npm, backend=backend, logs=logs)
@@ -352,9 +397,12 @@ class CheckCache:
         obj = self._read("checks.json")
         try:
             backend = _dependencies(self.root / "backend/.venv") if self._uses_backend_venv() else None
+            npm_ok = (self.npm_key is None and obj.get("npm") is None) or (
+                self.npm_key is not None and self.npm_ready() and obj.get("npm") == self.npm
+            )
             if (not obj or obj.get("mode") == "stage2_merged" or obj["ticket"] != self.resume
                     or len(obj["logs"]) != len(self.commands)
-                    or not self.npm_ready() or obj["npm"] != self.npm
+                    or not npm_ok
                     or obj.get("backend") != backend):
                 return None
             rows = []

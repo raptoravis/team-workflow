@@ -8,11 +8,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from contracts import LABEL_NEED_HUMAN, STAGE_IN_PROGRESS, STAGE_TODO, TYPE_BUG
+from feishu_notify import default_config, save_feishu_config
 from fixture_env import FakeGitHubClient, FakeOrcaClient, create_test_repo, seed_installation
 from general import run_general
 from general_control import execute_control
 from health import check_health
-from state_store import load_ledger, load_runtime_state, save_ledger
+from state_store import load_ledger, load_runtime_state, save_ledger, save_runtime_state
 
 
 class GeneralAndControlTests(unittest.TestCase):
@@ -45,6 +46,96 @@ class GeneralAndControlTests(unittest.TestCase):
 
             eff = run_general(state, mode="efficiency", gh=gh, orca=orca, now=now)
             self.assertIn("configured_concurrency", eff)
+
+    def test_patrol_delegates_rules_to_active_watchdog_and_falls_back_when_paused(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, repo, state = create_test_repo(Path(td))
+            seed_installation(state, repo)
+            gh = FakeGitHubClient()
+            orca = FakeOrcaClient(repo_path=str(repo))
+            a_disp = orca.automations_create(name="otw:demo:default:dispatch", prompt="d")
+            a_wd = orca.automations_create(name="otw:demo:default:watchdog", prompt="wd")
+            ledger = load_ledger(state)
+            ledger["automations"] = {"dispatch": a_disp["id"], "watchdog": a_wd["id"]}
+            save_ledger(state, ledger)
+
+            fcfg = default_config()
+            fcfg["enabled"] = True
+            fcfg["mode"] = "orca_bot"
+            fcfg["orca_bot"]["bot_name"] = "空明"
+            save_feishu_config(state, fcfg)
+
+            now = datetime(2026, 12, 23, 3, 50, 0, tzinfo=timezone.utc)
+            # Break dispatch heartbeat and inject consecutive failed runs.
+            rt = load_runtime_state(state)
+            rt["heartbeats"]["dispatch"] = "2026-12-22T00:00:00Z"
+            rt["heartbeats"]["watchdog"] = "2026-12-23T03:45:00Z"  # recent: delegation allowed
+            save_runtime_state(state, rt)
+            orca.automation_run_history = {
+                a_disp["id"]: [
+                    {"id": "r1", "status": "failed", "created_at": "2026-12-23T03:00:00Z", "error": "timeout"},
+                    {"id": "r2", "status": "failed", "created_at": "2026-12-23T03:10:00Z", "error": "timeout"},
+                ]
+            }
+
+            runs_called = []
+            orig_runs = orca.automations_runs
+
+            def spy_runs(aid, *, limit=20):
+                runs_called.append(aid)
+                return orig_runs(aid, limit=limit)
+
+            orca.automations_runs = spy_runs
+
+            # 1. With active Watchdog, patrol delegates rule/heartbeat checks, skips automations_runs, and stays quiet!
+            patrol_active = run_general(state, mode="patrol", notify=True, gh=gh, orca=orca, now=now)
+            self.assertEqual(patrol_active["rules_delegated_to"], "watchdog")
+            self.assertEqual(patrol_active["health"]["rules_delegated_to"], "watchdog")
+            self.assertEqual(patrol_active["health"]["blockers"], [])
+            self.assertEqual(patrol_active["risks"], [])
+            self.assertEqual(patrol_active["notification"]["reason"], "quiet")
+            self.assertEqual(runs_called, [])
+            self.assertEqual(len(orca.bot_posts), 0)
+
+            # Still reports business issue risks (need_human) while delegated.
+            gh.create_issue(
+                title="otw:[bug] stuck human",
+                body="b",
+                labels=[TYPE_BUG, STAGE_TODO, LABEL_NEED_HUMAN],
+                created_at="2026-12-23T02:00:00Z",
+            )
+            patrol_risk = run_general(state, mode="patrol", notify=True, gh=gh, orca=orca, now=now)
+            self.assertIn("need_human:1", patrol_risk["risks"])
+            self.assertTrue(patrol_risk["notification"]["sent"])
+            self.assertIn("Watchdog", orca.bot_posts[-1]["message"])
+
+            # 2. Direct check_health always checks rules/heartbeats even when Watchdog is active.
+            full_h = check_health(state, orca=orca, gh=gh, now=now)
+            self.assertNotIn("rules_delegated_to", full_h)
+            self.assertIn("missing_or_stale_heartbeat:dispatch", full_h["blockers"])
+            self.assertIn("latest_run_failed:dispatch", full_h["blockers"])
+
+            # 2b. An enabled Watchdog with a stale/missing heartbeat must NOT receive delegated rule checks.
+            rt = load_runtime_state(state)
+            rt["heartbeats"]["watchdog"] = "2026-12-23T02:00:00Z"
+            save_runtime_state(state, rt)
+            runs_called.clear()
+            patrol_silent = run_general(state, mode="patrol", notify=False, gh=gh, orca=orca, now=now)
+            self.assertIsNone(patrol_silent["rules_delegated_to"])
+            self.assertIn("missing_or_stale_heartbeat:dispatch", patrol_silent["health"]["blockers"])
+            self.assertEqual(runs_called, [a_disp["id"]])
+            rt["heartbeats"].pop("watchdog")
+            save_runtime_state(state, rt)
+            self.assertIsNone(run_general(state, mode="patrol", gh=gh, orca=orca, now=now)["rules_delegated_to"])
+
+            # 3. When Watchdog is paused, patrol falls back to full rule/heartbeat checks.
+            runs_called.clear()
+            orca.automations_edit(a_wd["id"], enabled=False)
+            patrol_fallback = run_general(state, mode="patrol", notify=False, gh=gh, orca=orca, now=now)
+            self.assertIsNone(patrol_fallback["rules_delegated_to"])
+            self.assertIn("missing_or_stale_heartbeat:dispatch", patrol_fallback["health"]["blockers"])
+            self.assertIn("latest_run_failed:dispatch", patrol_fallback["health"]["blockers"])
+            self.assertEqual(runs_called, [a_disp["id"]])
 
     def test_general_control_requires_matching_non_expired_confirm(self):
         with tempfile.TemporaryDirectory() as td:

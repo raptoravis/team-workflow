@@ -76,6 +76,43 @@ def priority(item):
     return 6
 
 
+def _parse_iso(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _schedule_due(rule_res, now, seconds):
+    """Decide whether a scheduled pass is genuinely imminent (<= 75s).
+
+    When the platform returns schedule triggers, prefer each enabled trigger's
+    real firing cadence (`last_fired_at + seconds`) over nominal wall-clock
+    cron boundaries, because platforms with fixed cron phase jitter (e.g. firing
+    at :03:33/:08:33 instead of :00/:05) still report nominal `next_run_at`.
+    """
+    if isinstance(rule_res, dict) and isinstance(rule_res.get("triggers"), list):
+        for trig in rule_res["triggers"]:
+            if not isinstance(trig, dict) or not trig.get("enabled", True) or trig.get("kind") != "schedule":
+                continue
+            last_fired = _parse_iso(trig.get("last_fired_at"))
+            next_run = _parse_iso(trig.get("next_run_at"))
+            if last_fired is not None:
+                elapsed = (now - last_fired).total_seconds()
+                if 0 <= elapsed < seconds:
+                    if seconds - elapsed <= 75:
+                        return True
+                    continue
+            if next_run is not None and 0 <= (next_run - now).total_seconds() <= 75:
+                return True
+        return False
+    # Fallback when the CLI response omits trigger metadata.
+    return seconds - int(now.timestamp()) % seconds <= 75
+
+
 def wake_dispatch(cli, issue, claim, now):
     """Only nudge the already-bound rule. Failure never retries a result write."""
     meta = issue.get("metadata") or {}
@@ -90,9 +127,6 @@ def wake_dispatch(cli, issue, claim, now):
         return "not_eligible"
     qa = claim.get("role") == "qa"
     seconds = DEV_INTERVAL_MINUTES * 60
-    # Dev and QA handoff both run on five-minute boundaries.
-    if seconds - int(now.timestamp()) % seconds <= 75:
-        return "schedule_due"
     try:
         project, scope = issue["project_id"], meta["mtw_native_scope"]
         ctrl = cli("issue", "get", wake["control"])
@@ -106,12 +140,15 @@ def wake_dispatch(cli, issue, claim, now):
                 or (schedule and schedule.get("state") == "invalid")
                 or any(cm.get(k) for k in CONTROL_HOLDS)):
             return "held"
-        rule = cli("autopilot", "get", wake["rule"])["autopilot"]
+        rule_res = cli("autopilot", "get", wake["rule"])
+        rule = rule_res["autopilot"]
         if (rule["id"] != wake["rule"] or rule.get("project_id") != project
                 or rule.get("workspace_id") != issue["workspace_id"] or rule["status"] != "active"
                 or rule.get("execution_mode") != "run_only" or rule["assignee_id"] != wake["agent"]
                 or rule.get("description") != (qa_handoff_prompt(scope) if qa else dev_prompt(scope))):
             return "rule_changed"
+        if _schedule_due(rule_res, now, seconds):
+            return "schedule_due"
         recent = cli("autopilot", "runs", rule["id"], "--limit", "10")["runs"]
         for row in recent:
             raw_ts = row.get("triggered_at") or row.get("created_at")
@@ -134,7 +171,7 @@ def worker_done(cli, iid, ticket, *, now=None):
     if (item.get("id") != iid or not ticket or claim.get("ticket") != ticket
             or meta.get("mtw_ticket") != ticket or ticket == meta.get("mtw_consumed")
             or not str(meta.get("mtw_result", "")).startswith(ticket + ":")
-            or item.get("assignee_id") != claim.get("agent") or claim.get("role") not in ("dev", "review", "qa")
+            or item.get("assignee_id") != claim.get("agent") or claim.get("role") not in ("dev", "review", "verify", "qa")
             or (claim.get("role") == "qa" and (meta["mtw_result"] == ticket + ":done"
                 or not any(label["name"] == "mtw:type:qa-session" for label in item.get("labels", []))))
             or item.get("blocked_count") or any(label["name"] in ("ai-fix", "mtw:need-human")

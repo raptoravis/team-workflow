@@ -234,15 +234,25 @@ class SharedCleanup(unittest.TestCase):
 
     def test_pre_rename_qa_rule_is_recognized_in_edit_and_whole_uninstall(self):
         scope = self.ctrl["metadata"]["mtw_native_scope"]
+        for legacy_title in ("mtw:Dispatchbot派发QA", "mtw:Dispatchbot派发QA提单"):
+            with self.subTest(title=legacy_title):
+                self.rules["qa-legacy"] = dict(
+                    self.rule,
+                    id="qa-legacy",
+                    title=legacy_title,
+                    status="active",
+                    description=f"MTW_NATIVE_QA_DISPATCH {scope} legacy",
+                )
+                self.apply("edit", lane="qa", status="paused")
+                self.assertEqual(self.rules["qa-legacy"]["status"], "paused")
+                self.rules.pop("qa-legacy")
         self.rules["qa-legacy"] = dict(
             self.rule,
             id="qa-legacy",
-            title="mtw:Dispatchbot派发QA",
+            title="mtw:Dispatchbot派发QA提单",
             status="active",
             description=f"MTW_NATIVE_QA_DISPATCH {scope} legacy",
         )
-        self.apply("edit", lane="qa", status="paused")
-        self.assertEqual(self.rules["qa-legacy"]["status"], "paused")
         self.apply("cleanup", whole_workflow=True)
         self.assertFalse(self.rules)
 

@@ -1,10 +1,10 @@
 # Multica 团队工作流
 
-MTW 在 Multica 创建的 Bot、标签、自动化、工作流和共享视图统一以 `mtw:` 开头。只有 Issue 标题用 `mtw:[kind] 标题`，例如 `mtw:[bug] 保存失败`。缺陷、新功能、优化、重构分别用 `bug`、`feature`、`opt`、`refactor`，后两者共用 `mtw:type:optimization` 标签。QA 会话、CI 修复和调度控制单分别用 `qa`、`ci`、`control`。
+MTW 在 Multica 创建的 Bot、标签、自动化、工作流和共享视图统一以 `mtw:` 开头。只有 Issue 标题用 `mtw:[kind] 标题`，例如 `mtw:[bug] 保存失败`。业务单分为 `bug`（缺陷）、`feature`（新功能）、`opt`（优化，涵盖性能、内存/资源以及行为等价下更直接、更简单、更少代码量的代码质量/重构优化，对应 `mtw:type:optimization` 标签）。QA 会话、CI 修复和调度控制单分别用 `qa`、`ci`、`control`。
 
-QA 会话标题直接显示功能和路径（如 `mtw:[qa] login / mobile`）或重构目标（如 `mtw:[qa] refactor:auth`）。创建日期可在工单详情中查看。
+QA 会话标题直接显示功能和路径（如 `mtw:[qa] login / mobile`）或只读代码审计目标（如 `mtw:[qa] refactor:auth`）。创建日期可在工单详情中查看。
 
-更新时会为能核实来源的历史工单补齐前缀，并移除 QA 会话标题开头的日期，包括已关闭的工单。旧优化单缺少重构标记时默认用 `opt`。正在运行的业务单和 QA 会话留到下次更新处理，人工创建的工单保持原题。
+更新时会为能核实来源的历史工单补齐前缀，将历史 `mtw:[refactor]` 统一收敛为 `mtw:[opt]`，并移除 QA 会话标题开头的日期，包括已关闭的工单。正在运行的业务单和 QA 会话留到下次更新处理，人工创建的工单保持原题。
 
 [安装技能](.agents/skills/multica-team-workflow/SKILL.md) · [向导](.agents/skills/multica-team-workflow/scripts/wizard.py) · [自动化检查](.github/workflows/contracts.yml)
 
@@ -46,7 +46,7 @@ QA 会话标题直接显示功能和路径（如 `mtw:[qa] login / mobile`）或
 
 ### 设置授权密码与接管共享工作流
 
-原管理员应在需要兜底前设置密码。未设置时，其他账号无权代改或接管，远程清理也不可用。授权仅适用于当前项目独占、原安装管理员创建的 MTW 工作流。`edit` 可修改流程说明、重排已有状态列，或逐条暂停、恢复同项目托管自动化。不能通过 `edit` 删除资源、增删状态、覆盖交接处理器、修改 Git 授权或重装私有节点。暂停和恢复不取消在途任务，也不能越过工作窗口或维护保护。
+原管理员应在需要兜底前设置密码。首次管理员交互安装完成时，向导会直接在终端隐藏提示输入两次密码完成首次设密（若当前 Python 缺少 `cryptography`，自动通过 `uv run --with-requirements` 隔离执行，缺失 `uv` 时输出手工命令）；`--non-interactive` 首次安装不会通过命令参数或聊天接收密码，而是在完成后输出交互设密命令。未设置时，其他账号无权代改或接管，远程清理也不可用。授权仅适用于当前项目独占、原安装管理员创建的 MTW 工作流。`edit` 可修改流程说明、重排已有状态列，或逐条暂停、恢复同项目托管自动化。不能通过 `edit` 删除资源、增删状态、覆盖交接处理器、修改 Git 授权或重装私有节点。暂停和恢复不取消在途任务，也不能越过工作窗口或维护保护。
 
 在仓库根目录的交互终端运行。以下 PowerShell 示例用 `uv` 隔离密码功能依赖，也可在独立 Python 环境中先安装 `requirements-workflow-access.txt`。每次写入先预览，核对目标账号、工作流和变更，再给同一命令追加 `--apply --confirm <本次预览的 confirm>`。`confirm` 有效期为 10 分钟，只用于核对计划，不能代替密码。
 
@@ -167,7 +167,8 @@ flowchart TB
 ```powershell
 $scripts = ".agents/skills/multica-team-workflow/scripts"
 $state = ".multica/cache/dokiworlds"
-$general = @("--non-interactive", "--repo-dir", "D:/dev/dokiworlds.git", "--state-dir", $state, "--set", "default", "--reuse", "--generalbot")
+# 新版首次管理员安装套件代号默认为 admin；旧版存量管理员缓存请改为 default，单套件目录也可省略 --set
+$general = @("--non-interactive", "--repo-dir", "D:/dev/dokiworlds.git", "--state-dir", $state, "--set", "admin", "--reuse", "--generalbot")
 python "$scripts/wizard.py" @general
 ```
 
@@ -186,7 +187,7 @@ python "$scripts/wizard.py" @general
 
 | 自动化 | 触发方式（北京时间） | 输出 |
 | --- | --- | --- |
-| `mtw:General项目巡检` | 每半小时 | 检查本套节点、Runtime、自动化最近运行和暂停状态，列出需人工介入、阻塞、超过截止日及 48 小时无活动的未结单。无异常不推送，同一组风险 24 小时内去重 |
+| `mtw:General项目巡检` | 每小时 | 聚焦工单业务风险（需人工介入、阻塞、超截止日、48 小时无进展）、工单级流程诊断、人工介入后重启追踪与节点/Runtime 状态；已启用 `mtw:Watchdog 健康巡检` 时自动跳过已由 Watchdog 覆盖的规则失败、定时逾期与心跳重复告警。无异常不推送，同一组风险 24 小时内去重 |
 | `mtw:General项目日报` | 每天 10:00 | 按功能点总结线上项目昨天给用户带来的变化，可展开缺陷、优化、功能等分类明细 |
 | `mtw:General项目周报` | 每周一 10:10 | 按相同方式总结上周一至周日的产品进展、质量和未完事项 |
 | `mtw:General质量审计` | 每天 09:15 | 按模块和路径核查 QA 证据、自动化测试清单、历史相似缺陷和共同修改的文件 |
@@ -194,6 +195,17 @@ python "$scripts/wizard.py" @general
 | `mtw:General发版追踪` | GitHub `workflow_run.completed` | 分别核对 PR、检查结果、合并版本、部署流程、实际版本与复验回执 |
 
 **独立排期**　工作窗口收尾、立即暂停和流水线保护会保留日报、周报各自的开关。暂停流水线后，两份报告仍按北京时间运行。单独手动暂停的报告保持暂停。报告仍需 Generalbot 的 Runtime 在线、模型可用、飞书专用应用已配置并开启推送。
+
+**巡检零 Token 脚本运行（降本优化）**　`mtw:General项目巡检` 的全部逻辑均为确定性只读统计。在具有本机 Daemon 的环境下，通过 `wizard.py` 安装（`--generalbot`）或更新（`--reuse --apply` / `--force`）管理员套件时，会自动创建专用无模型 Python `stream-json` Runtime Profile 与私有 Patrol Agent，并将 `mtw:General项目巡检` 切换至该无模型 Runtime 运行（无需再单独执行迁移命令），避免每小时唤醒一次 LLM，同时保持严格只读且与 Watchdog 的受控写权限完全隔离。Generalbot 仍保留在 LLM Runtime 上负责聊天问答及日报/周报的产品总结。
+
+```powershell
+# 核实自动安装的零 Token 巡检绑定与最近一次定时巡检回执
+python "$scripts/general_patrol_setup.py" --state-dir "$state" --verify
+# 若需显式指定 daemon 或自定义 Python 路径单独迁移，仍可使用：
+python "$scripts/general_patrol_setup.py" --state-dir "$state" --apply
+```
+
+绑定信息保存在 `general-patrol-binding.json`，后续 `wizard.py --reuse` / `--force`、`node_refresh.py` 与 `cleanup.py` 会自动同步发布版本或在卸载时归档对应节点并禁用 Runtime Profile。
 
 **产品总结**　Generalbot 先以 `--brief` 只读提取期内完成的事项，再按用户场景合并同类改动，用 `--product-stdin` 输入带工单依据的总结。脚本重新检查引用是否属于本期完成单。卡片首屏只展示产品变化与关键数字，展开分类才显示短标题、工单号和对应 PR。没有可靠总结时仍发出可核实的进展，未完成和取消事项单列。仅预览时不传 `--notify` 和 `--record`。
 
@@ -318,12 +330,12 @@ python "$scripts/cleanup_worktrees.py" --state-dir $state --issue BMTX-79 --appl
 
 ## 更新已有管理员套件
 
-在仓库根目录运行以下 PowerShell 命令。把目标仓库、缓存目录和套件代号换成实际值。预览只读，确认范围并获准后才使用同一组参数加 `--apply`。本机 worktree 沿用全局 Git 个人身份。
+在仓库根目录运行以下 PowerShell 命令。把目标仓库、缓存目录和套件代号换成实际值（新版首次管理员安装默认为 `admin`，旧版存量管理员缓存仍为 `default`，单套件目录也可省略 `--set`）。预览只读，确认范围并获准后才使用同一组参数加 `--apply`。本机 worktree 沿用全局 Git 个人身份。
 
 ```powershell
 $scripts = ".agents/skills/multica-team-workflow/scripts"
 $state = ".multica/cache/dokiworlds"
-$update = @("--non-interactive", "--repo-dir", "D:/dev/dokiworlds.git", "--state-dir", $state, "--set", "default", "--reuse")
+$update = @("--non-interactive", "--repo-dir", "D:/dev/dokiworlds.git", "--state-dir", $state, "--set", "admin", "--reuse")
 # 仅更新 QA、Testbot 和 Dispatch 的运行脚本和指令
 python "$scripts/wizard.py" @update --refresh-nodes qa,test,dispatch
 ```
@@ -443,7 +455,7 @@ Dispatch 的远端指令只嵌入调度节点、CONTROL 和合并策略，完整
 
 ### 自动推进与飞书人工介入
 
-`mtw:Dispatchbot派发QA` 派发 QAbot 主动探索 bug、opt 和 refactor，暂停该规则可停止新的探索派发。`mtw:Dispatchbot推进QA会话` 单独推进已有 QA 会话，包括交接、重试和部署等待恢复，不创建新的探索会话。两条规则共用互斥锁，避免并发认领；已运行的 QAbot 任务不会自动取消，仍可能提单。Testbot 和 Issuebot 的提单不受探索规则控制。已有业务工单由 Dev 派发通道推进开发、审查和验证，仍受各自授权、节点状态及全局保护约束。
+`mtw:Dispatchbot派发QA探索提单` 派发 QAbot 主动探索 bug 和 opt（含性能、内存/资源及更直接简洁的代码质量/重构优化），暂停该规则可停止新的探索派发。`mtw:Dispatchbot推进QA会话` 单独推进已有 QA 会话，包括交接、重试和部署等待恢复，不创建新的探索会话。两条规则共用互斥锁，避免并发认领；已运行的 QAbot 任务不会自动取消，仍可能提单。Testbot 和 Issuebot 的提单不受探索规则控制。已有业务工单由 Dev 派发通道推进开发、审查和验证，仍受各自授权、节点状态及全局保护约束。
 
 已有套件首次启用此拆分需执行完整更新，以创建并核实新自动化；旧 QA 派发仍有排队或运行中的任务时，更新会等待其结束。仅刷新节点不会创建新规则。
 

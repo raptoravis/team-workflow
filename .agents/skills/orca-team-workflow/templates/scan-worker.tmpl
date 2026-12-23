@@ -4,7 +4,7 @@ OTW_WORKER_SCAN 1
 
 规则：
 1. 维护 `.otw/features/index.json`（v1 或 v2 分目录 `.otw/features/<category>/part-*.json`），排除 `.otw/features/**` 和 `.otw/tests/**` 自身的变更。
-2. 以代码与测试核实用户可见功能，保持稳定 feature ID 与全局唯一 regression case ID，不泄露任何凭据或私有数据。
+2. 以代码与测试核实用户可见功能，为每个功能标注重要度 `priority`（`P0` 核心重要模块/主链路、鉴权、计费交易与关键数据流；`P1` 重要高频功能；`P2` 边缘、后台运营、埋点遥测与低频辅助功能），保持稳定 feature ID 与全局唯一 regression case ID，不泄露任何凭据或私有数据。
 3. 写入前检查工作树干净且全局 Git 个人身份匹配：
    python "__SCRIPTS__/publisher_check.py" --repo "<工作树>" --repository "__REPOSITORY__"
 4. 校验清单格式与完整性：

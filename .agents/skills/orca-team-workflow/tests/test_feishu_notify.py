@@ -82,6 +82,49 @@ class FeishuNotifyTests(unittest.TestCase):
             self.assertEqual(len(orca.bot_posts), 1)
             self.assertEqual(orca.bot_posts[0]["bot"], "空明")
 
+    def test_system_block_auxiliary_stalled_uses_orange_card_and_hint(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            cfg = default_config()
+            cfg["enabled"] = True
+            cfg["mode"] = "webhook"
+            cfg["webhook"]["url"] = "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-9999"
+            save_feishu_config(home, cfg)
+
+            posted = []
+            def fake_post(url, payload, headers=None, timeout=15):
+                posted.append(payload)
+                return {"code": 0}
+
+            res_aux = send_notification(
+                home,
+                event="system_block",
+                reason="auxiliary_stalled",
+                lines=["- `missing_or_stale_heartbeat:test`：详情"],
+                dedupe_key="aux:1",
+                http_post=fake_post,
+                now_ts=1000.0,
+            )
+            self.assertTrue(res_aux["sent"])
+            card_aux = posted[0]["card"]
+            self.assertEqual(card_aux["header"]["template"], "orange")
+            self.assertIn("主派单正常", card_aux["header"]["title"]["content"])
+            self.assertIn("主开发/派单链路未受影响", card_aux["elements"][0]["content"])
+
+            res_core = send_notification(
+                home,
+                event="system_block",
+                reason="dispatch_stalled",
+                lines=["- `missing_or_stale_heartbeat:dispatch`：详情"],
+                dedupe_key="core:1",
+                http_post=fake_post,
+                now_ts=1000.0,
+            )
+            self.assertTrue(res_core["sent"])
+            card_core = posted[1]["card"]
+            self.assertEqual(card_core["header"]["template"], "red")
+            self.assertNotIn("主派单正常", card_core["header"]["title"]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

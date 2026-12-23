@@ -15,6 +15,89 @@ from setup_workflow import git, repository_id
 
 PART_KEY = re.compile(r"(?:(?P<area>[a-z][a-z0-9-]{0,47})/)?(?P<part>part-[a-z0-9][a-z0-9-]{0,47})")
 RESERVED_AREA = re.compile(r"con|prn|aux|nul|com[1-9]|lpt[1-9]")
+FEATURE_PRIORITIES = ("P0", "P1", "P2")
+PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
+PRIORITY_LABELS = {0: "P0", 1: "P1", 2: "P2"}
+
+_SECONDARY_FEATURE_RE = re.compile(
+    r"(?:^|[\s/._·\-:])(?:"
+    r"telemetry|analytics|posthog|metrics|tracking|promo|campaign|ad-landing|landing|banner|"
+    r"marketing|seo|admin|ops|rbac|moderation|appeals?|audit|docs?|documentation|"
+    r"theme|styles?|i18n|locales?|localization|settings?|preferences?|misc|other|"
+    r"scripts?|tools?|utils?|helpers?|examples?|demos?|sandbox|fixtures?|mocks?|benchmarks?"
+    r")(?:$|[\s/._·\-:])|"
+    r"(?:埋点|统计|遥测|运营|后台|(?:后台|运营|内容|系统|站点)管理|审核|申诉|推广|活动|落地页|营销|主题|样式|多语言|本地化|设置|文案|杂项|辅助|脚本|工具|示例)",
+    re.I,
+)
+_CORE_FEATURE_RE = re.compile(
+    r"(?:^|[\s/._·\-:])(?:"
+    r"core|engine|kernel|runtime|domain|auth|login|oauth|session|account|"
+    r"billing|payment|checkout|order|ledger|subscription|wallet|credit|quota|"
+    r"gameplay|dialogue|story|play|playtest|chat|combat|quest|quests|character|"
+    r"creator|editor|draft|publish|workflow|dispatch|scheduler|save|transfer"
+    r")(?:$|[\s/._·\-:])|"
+    r"(?:核心|主链路|主流程|玩法|对话|剧情|剧本|创作|编辑|发布|鉴权|登录|账号|"
+    r"支付|计费|结账|账本|订单|会员|存档|引擎|调度|工作流)",
+    re.I,
+)
+_CORE_MODULE_EXTRA_RE = re.compile(
+    r"(?:^|[/._\-])(?:game|api|gateway|server|backend|service|services|database|db|store|storage|sync)(?:$|[/._\-])",
+    re.I,
+)
+
+
+def feature_priority_rank(category, feature, part_path=None):
+    """Return (rank, label) with P0 (0) core > P1 (1) important > P2 (2) secondary."""
+    if isinstance(feature, dict):
+        explicit = feature.get("priority")
+        if isinstance(explicit, str) and explicit.strip().upper() in PRIORITY_RANK:
+            label = explicit.strip().upper()
+            return PRIORITY_RANK[label], label
+        reg = feature.get("regression")
+        if isinstance(reg, dict):
+            reg_prio = reg.get("priority")
+            if isinstance(reg_prio, str) and reg_prio.strip().upper() in PRIORITY_RANK:
+                label = reg_prio.strip().upper()
+                return PRIORITY_RANK[label], label
+        elif isinstance(reg, list):
+            best_rank = None
+            best_label = "P1"
+            for case in reg:
+                if isinstance(case, dict):
+                    reg_prio = case.get("priority")
+                    if isinstance(reg_prio, str) and reg_prio.strip().upper() in PRIORITY_RANK:
+                        lbl = reg_prio.strip().upper()
+                        rk = PRIORITY_RANK[lbl]
+                        if best_rank is None or rk < best_rank:
+                            best_rank, best_label = rk, lbl
+            if best_rank is not None:
+                return best_rank, best_label
+        text = " ".join(
+            str(x) for x in (category or "", part_path or "", feature.get("id") or "", feature.get("name") or "") if x
+        )
+    else:
+        text = " ".join(str(x) for x in (category or "", part_path or "", feature or "") if x)
+    # Core signals win ties (e.g. `admin login`, `audit ledger`, 账号管理, 订单管理); secondary keywords only demote
+    # features that carry no core signal.
+    if _CORE_FEATURE_RE.search(text):
+        return 0, "P0"
+    if _SECONDARY_FEATURE_RE.search(text):
+        return 2, "P2"
+    return 1, "P1"
+
+
+def module_priority_rank(module_path):
+    """Return (rank) for code modules during refactor audits: 0 core > 1 standard > 2 secondary."""
+    text = (module_path or "").strip().strip("/")
+    if not text or text == ".":
+        return 1
+    if _CORE_FEATURE_RE.search(text):
+        return 0
+    if _SECONDARY_FEATURE_RE.search(text):
+        return 2
+    if _CORE_MODULE_EXTRA_RE.search(text):
+        return 0
+    return 1
 
 
 def catalog_path(config):
@@ -257,6 +340,8 @@ def validate_features(repo, rev, path, data):
                     or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("id", "name", "change", "focus"))
                     or item["id"].strip() in ids):
                 raise ValueError("Invalid or duplicate Scanbot feature")
+            if "priority" in item and item["priority"] not in FEATURE_PRIORITIES:
+                raise ValueError("Invalid Scanbot feature priority")
             ids.add(item["id"].strip())
             validate_paths(item)
             if "regression" in item:

@@ -13,6 +13,8 @@ from workflow_admin import project_issues
 def create(cli, project, scope, title, body):
     if not re.fullmatch(r"mtw:\[(bug|feature|opt|refactor)\] \S.*", title) or not body.strip():
         raise ValueError("Invalid issue title or description")
+    if title.startswith("mtw:[refactor] "):  # Deprecated alias: treated as opt.
+        title = "mtw:[opt] " + title[len("mtw:[refactor] "):]
     try:
         with reserve_intake(cli, project, scope) as nonce:
             marker = "MTW_ISSUE " + nonce

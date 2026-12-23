@@ -14,7 +14,7 @@ import provision
 from installation_lock import installation_lock
 from installation_sets import descriptor, host_name
 from naming import local_name
-from native_autopilots import plan_rules, validate_schedule
+from native_autopilots import GENERAL_RULES, general_rule_assignee, plan_rules, validate_schedule
 from native_contract import MERGE_SLOT_KEY, matches_control, scope_digest, valid_concurrency
 from runtime_bundle import runtime_scripts
 from setup_workflow import ROLES, WORKFLOW_VERSION, matches_scope, render_worker, repository_id, worktree
@@ -123,12 +123,18 @@ def rules(home, state):
             continue
         role = "Generalbot" if lane.startswith("general_") else {
             "dev": "Dispatchbot", "qa": "Dispatchbot", "qa_handoff": "Dispatchbot", "scan": "Scanbot", "test": "Testbot"}.get(lane)
+        assignee_ok = (
+            any(n["role"] == "Generalbot" for n in state["agents"])
+            and data["autopilot"]["assignee_id"] == general_rule_assignee(state, lane)
+            if (data and lane in GENERAL_RULES)
+            else bool(data and any(n["role"] == role and n["agent_id"] == data["autopilot"]["assignee_id"]
+                                   for n in state["agents"]))
+        )
         require(data and lane != "ci" and state.get(spec["state_key"]) == plan["id"]
-                and any(n["role"] == role and n["agent_id"] == data["autopilot"]["assignee_id"]
-                        for n in state["agents"])
+                and assignee_ok
                 and data["autopilot"]["title"] == spec["title"]
                 and data["autopilot"]["description"] == spec["prompt"], "Rule migration requires full update")
-        validate_schedule(data["triggers"], spec)
+        validate_schedule(data["triggers"], spec, allow_legacy=(lane == "general_patrol"))
 
 
 def grants(text):
@@ -284,20 +290,27 @@ def refresh(home, repo, set_id, requested, *, apply=False, force=False):
         scripts = runtime_scripts(home, apply=False)
         changes = inspect(home, state, workers, roles, scripts, force=force)
         wd_active = (home / "watchdog-binding.json").is_file() and ("dispatch" in roles or requested == "all")
+        gp_active = (home / "general-patrol-binding.json").is_file() and ("general" in roles or requested == "all")
         if wd_active:
             from force_reconcile import sync_watchdog
             sync_watchdog(home, state, scripts, api.cli, apply=False, force=force)
+        if gp_active:
+            from force_reconcile import sync_general_patrol
+            sync_general_patrol(home, state, scripts, api.cli, apply=False, force=force)
         for change in changes:
             print("Update", change.agent["name"], change.agent["status"])
         if changes and not force:
             provision.ensure_released(state["project"], {c.agent["id"] for c in changes})
             require(all(c.agent["status"] == "idle" for c in changes), "Selected nodes still busy")
-        if apply and (changes or wd_active):
+        if apply and (changes or wd_active or gp_active):
             require(runtime_scripts(home, apply=True) == scripts, "Runtime changed after preview")
             for change in changes:
                 publish(state, change, force=force)
             if wd_active:
                 from force_reconcile import sync_watchdog
                 sync_watchdog(home, state, scripts, api.cli, apply=True, force=force)
+            if gp_active:
+                from force_reconcile import sync_general_patrol
+                sync_general_patrol(home, state, scripts, api.cli, apply=True, force=force)
         print("Applied" if apply else "Preview", scripts.parent.name, len(changes), "nodes",
               round(time.monotonic() - start, 2), "seconds")

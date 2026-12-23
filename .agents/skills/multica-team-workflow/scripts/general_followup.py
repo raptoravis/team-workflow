@@ -51,7 +51,7 @@ def store_history(home, state, history):
     save(path, dict(history, scope=scope_digest(state), control=state["control_issue"]))
 
 
-def collect_runs(state, data, history, api, now, issue=None):
+def collect_runs(state, data, history, api, now, issue=None, *, check_rules=True):
     jobs = {}
     tracked = history.get("interventions", {})
     candidates = []
@@ -66,14 +66,15 @@ def collect_runs(state, data, history, api, now, issue=None):
     # Rotate through large queues so a long-lived wait does not starve later issues.
     ordered = sorted(candidates)
     if len(ordered) > 20 and not issue:
-        start = (int(now.timestamp()) // 1800 * 20) % len(ordered)
+        start = (int(now.timestamp()) // 3600 * 20) % len(ordered)
         ordered = ordered[start:] + ordered[:start]
     for _, _, _, iid in ordered[:20]:
         jobs[iid] = lambda key=iid: api("issue", "runs", key)
-    for rule in data["rules"]["autopilots"]:
-        if (rule.get("project_id") == state["project"] and rule.get("last_run_status") == "failed"
-                and rule["id"] in {v for k, v in state.items() if k.endswith("autopilot_id")}):
-            jobs[rule["id"]] = lambda rid=rule["id"]: api("autopilot", "runs", rid, "--limit", "3")["runs"]
+    if check_rules:
+        for rule in data["rules"]["autopilots"]:
+            if (rule.get("project_id") == state["project"] and rule.get("last_run_status") == "failed"
+                    and rule["id"] in {v for k, v in state.items() if k.endswith("autopilot_id")}):
+                jobs[rule["id"]] = lambda rid=rule["id"]: api("autopilot", "runs", rid, "--limit", "3")["runs"]
 
     def safe(read):
         try:
@@ -84,7 +85,7 @@ def collect_runs(state, data, history, api, now, issue=None):
     return parallel_reads({k: lambda fn=v: safe(fn) for k, v in jobs.items()}), max(0, len(candidates) - 20)
 
 
-def diagnose(state, data, history, now):
+def diagnose(state, data, history, now, *, check_rules=True):
     control = data["control"].get("metadata") or {}
     runs = data.get("runs", {})
     alerts, tracked, events = [], dict(history.get("interventions", {})), []
@@ -99,23 +100,24 @@ def diagnose(state, data, history, now):
         if rule.get("status") != "active":
             continue
         prefix = "mtw_native_" + ("" if lane == "dev" else lane + "_")
-        heartbeat = control.get(prefix + "heartbeat")
-        if ((heartbeat and now - time_of(heartbeat) > timedelta(minutes=minutes))
-                or (not heartbeat and rule.get("last_run_status") == "completed")):
-            warn(lane, "heartbeat_stale")
-        if lane == "dev":
-            ci_stamp = control.get("mtw_native_ci_heartbeat")
-            if ci_stamp and now - time_of(ci_stamp) > timedelta(minutes=60):
-                # Embedded CI deliberately stops accepting new work during drain.
-                # An invalid window cannot establish that exemption.
-                try:
-                    draining = intake_closed(control, now)
-                except (ValueError, TypeError, KeyError):
-                    draining = False
-                if not draining:
-                    warn("ci", "heartbeat_stale")
-        if len(runs.get(rid) or []) >= 3 and all(r["status"] == "failed" for r in runs[rid][:3]):
-            warn(lane, "repeated_failures")
+        if check_rules:
+            heartbeat = control.get(prefix + "heartbeat")
+            if ((heartbeat and now - time_of(heartbeat) > timedelta(minutes=minutes))
+                    or (not heartbeat and rule.get("last_run_status") == "completed")):
+                warn(lane, "heartbeat_stale")
+            if lane == "dev":
+                ci_stamp = control.get("mtw_native_ci_heartbeat")
+                if ci_stamp and now - time_of(ci_stamp) > timedelta(minutes=60):
+                    # Embedded CI deliberately stops accepting new work during drain.
+                    # An invalid window cannot establish that exemption.
+                    try:
+                        draining = intake_closed(control, now)
+                    except (ValueError, TypeError, KeyError):
+                        draining = False
+                    if not draining:
+                        warn("ci", "heartbeat_stale")
+            if len(runs.get(rid) or []) >= 3 and all(r["status"] == "failed" for r in runs[rid][:3]):
+                warn(lane, "repeated_failures")
         health = control.get(prefix + "health") or {}
         if isinstance(health, str):
             try:

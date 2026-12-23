@@ -1087,7 +1087,9 @@ class Installation(unittest.TestCase):
                 run_wizard(common + flags + ["--apply"])
                 manifest = api.load(self.repo / ".multica/local-node-alex.json")
                 self.assertEqual(manifest["installation_mode"], "member")
+                self.assertEqual(manifest["set_id"], "default")
                 self.assertEqual(api.load(self.repo / ".multica/set.json")["installation_mode"], "member")
+                self.assertEqual(api.load(self.repo / ".multica/set.json")["set_id"], "default")
                 self.assertFalse((self.repo / ".multica/team.json").exists())
                 self.assertFalse((self.repo / ".multica/native.json").exists())
                 team.assert_not_called()
@@ -1113,7 +1115,51 @@ class Installation(unittest.TestCase):
             run_wizard(common)
             team.assert_not_called()
         self.assertEqual(api.load(self.repo / ".multica/local-node-alex.json")["installation_mode"], "member")
+        self.assertEqual(api.load(self.repo / ".multica/local-node-alex.json")["set_id"], "default")
+        self.assertEqual(api.load(self.repo / ".multica/set.json")["set_id"], "default")
         w.provision_native.assert_not_called()
+
+    def test_dispatcher_appearing_after_preview_preserves_models_with_set_postfix_and_guards_interactive(self):
+        # 1) Non-interactive --apply with --postfix=-{set} and explicit effort preserves model settings on downgrade.
+        self.autopilots = []
+        self.agents = []
+        self.writes = []
+        def preview_create_dispatcher(*args, **_):
+            self.autopilots = [dict(id="original", title="Native dispatch p", project_id="p")]
+            return {r: [] for r in w.ROLES}
+        with patch.object(w, "preview_team", side_effect=preview_create_dispatcher), patch.object(w, "team") as team:
+            w.main([
+                "--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p",
+                "--mode", "admin", "--roles", "dev=codex",
+                "--efforts", "codex=high", "--postfix=-{set}", "--private", "--apply",
+            ])
+            team.assert_not_called()
+        manifest = api.load(self.repo / ".multica/local-node-alex.json")
+        self.assertEqual(manifest["installation_mode"], "member")
+        self.assertEqual(manifest["set_id"], "default")
+        self.assertEqual(manifest["agents"][0]["agent_name"], "mtw:Dev-alex-default")
+        self.assertEqual(manifest["agents"][0]["model"], "test-model")
+        self.assertEqual(manifest["agents"][0]["thinking_level"], "high")
+        self.assertEqual(self.agents[0]["name"], "mtw:Dev-alex-default")
+        self.assertEqual(self.agents[0]["model"], "test-model")
+        self.assertEqual(self.agents[0]["thinking_level"], "high")
+
+        # 2) Interactive preview (without --apply) refuses silent set/name mutation when project initializes mid-prompt.
+        home2 = self.repo / ".multica-interactive"
+        self.autopilots = []
+        with (
+            patch.object(w, "preview_team", side_effect=preview_create_dispatcher),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=["2", "", "y"]),
+            self.assertRaises(SystemExit) as err,
+        ):
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home2), "--workspace", "ws", "--project", "p",
+                "--member", "alex", "--machine", "home", "--tech-lead", "lead",
+                "--roles", "dev=codex", "--postfix=-{set}", "--private",
+            ])
+        self.assertEqual(err.exception.code, 1)
+        self.assertFalse((home2 / "local-node-alex.json").exists())
 
     def test_legacy_team_cache_downgrade_preserves_custom_nodes_and_retired_records(self):
         common = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p"]
@@ -2004,3 +2050,387 @@ class Installation(unittest.TestCase):
         self.assertIs(observed.get("trigger_scan"), False)
         self.assertTrue(observed.get("team_exists"))
         self.assertFalse(observed.get("provisioning"))
+        self.assertEqual(api.load(home / "set.json")["set_id"], "admin")
+        self.assertEqual(api.load(home / "local-node-alex.json")["set_id"], "admin")
+        self.assertEqual(api.load(home / "team.json")["set_id"], "admin")
+
+    def test_first_admin_setup_uses_admin_set_id_including_interactive_mode(self):
+        home = self.repo / ".multica"
+
+        def fake_provision(team, *a, **kw):
+            return dict(team)
+
+        def extended(*a, **kw):
+            if a[:3] == ("project", "workflow", "get"):
+                return {"uses_default": False, "workflow": {"id": "w", "name": "mtw:QA-Dev-Verify p"}}
+            if a[:2] == ("workflow", "list"):
+                return [{"id": "w", "name": "mtw:QA-Dev-Verify p"}]
+            if a[:2] == ("workflow", "get"):
+                return {"id": "w", "owner_id": "me", "steps": [{"status_key": k, "handler": {"type": "none"}} for k in ("todo", "in_progress", "in_review", "done")]}
+            if a[:2] == ("label", "list"):
+                return [{"name": x, "id": x, "resource_type": "issue"} for x in provision.LABELS]
+            if a[:2] == ("autopilot", "list"):
+                return {"autopilots": []}
+            return self.remote(*a)
+
+        with (
+            patch.object(w, "cli", extended),
+            patch.object(provision, "cli", extended),
+            patch.object(api, "cli", extended),
+            patch("setup_workflow.load_checks"),
+            patch.object(w, "provision_native", side_effect=fake_provision),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=["2", "", "y", "n"]),
+        ):
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--workspace", "ws", "--project", "p", "--member", "alex", "--machine", "home",
+                "--tech-lead", "lead",
+                "--roles", "qa=codex dev=codex review=codex verify=codex",
+                "--postfix=-{set}", "--verify-commit", "deny", "--verify-push", "deny",
+                "--verify-merge", "deny", "--verify-ci-branch", "deny",
+                "--issue-private", "--scan-publish", "split", "--merge-policy", "auto", "--ci-mode", "verify-only",
+            ])
+        self.assertEqual(api.load(home / "set.json")["set_id"], "admin")
+        manifest = api.load(home / "local-node-alex.json")
+        self.assertEqual(manifest["set_id"], "admin")
+        self.assertEqual(api.load(home / "team.json")["set_id"], "admin")
+        self.assertIn("mtw:Dev-alex-admin", [n["agent_name"] for n in manifest["agents"]])
+        with (
+            patch.object(w, "cli", extended),
+            patch.object(provision, "cli", extended),
+            patch.object(api, "cli", extended),
+            patch("setup_workflow.load_checks"),
+            patch.object(w, "provision_native", side_effect=fake_provision),
+        ):
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--set", "admin", "--reuse", "--non-interactive",
+                "--scan-publish", "split", "--ci-mode", "verify-only",
+            ])
+
+    def test_first_admin_setup_initial_password_interactive_non_interactive_and_uv_fallback(self):
+        home = self.repo / ".multica"
+        home.mkdir(parents=True, exist_ok=True)
+        w.write_json(home / "native.json", dict(workspace="ws", project="p", control_issue="ctrl"))
+        scope_patch = patch.object(w.multica_api, "check_scope", return_value="ws")
+        scope_check = scope_patch.start()
+        self.addCleanup(scope_patch.stop)
+
+        # 0) Missing/redirected native.json still prints manual guidance; scope is checked before local writes.
+        empty = self.repo / ".multica-empty"
+        empty.mkdir()
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            res = w.setup_initial_workflow_password(empty, interactive=True)
+        self.assertEqual(res["status"], "missing_native")
+        self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
+        self.assertIn("PowerShell" if w.os.name == "nt" else "bash/zsh", buf.getvalue())
+
+        # 1) Non-interactive mode never prompts or runs subprocess; prints set-password commands.
+        buf = io.StringIO()
+        with (
+            patch("subprocess.run", side_effect=AssertionError("must not invoke subprocess")),
+            patch("sys.stdout", buf),
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=False)
+        self.assertEqual(res["status"], "non_interactive")
+        self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
+        self.assertIn("--apply --confirm", buf.getvalue())
+
+        # 2) Interactive with cryptography installed: retries on PasswordInputError and stops on non-retryable ValueError.
+        import workflow_access
+        calls = []
+        def fake_manage(config, action, *, api=None, apply=False, confirm=None, **kw):
+            calls.append((action, apply, confirm))
+            if not apply:
+                return dict(action="set-password", enabled=False, confirm="123.tok")
+            if len(calls) == 2:
+                raise workflow_access.PasswordInputError("两次密码不一致")
+            return dict(action="set-password", enabled=True, applied=True)
+        with (
+            patch.object(w, "_has_cryptography", return_value=True),
+            patch.object(workflow_access, "manage", side_effect=fake_manage),
+            patch("builtins.input", return_value="y"),
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=True)
+        self.assertEqual(res["status"], "configured")
+        self.assertEqual(res["via"], "local")
+        self.assertEqual(calls, [
+            ("set-password", False, None),
+            ("set-password", True, "123.tok"),
+            ("set-password", True, "123.tok"),
+        ])
+
+        def non_retryable_manage(config, action, *, api=None, apply=False, confirm=None, **kw):
+            if not apply:
+                return dict(action="set-password", enabled=False, confirm="123.tok")
+            raise ValueError("两次密码不一致但非输入异常")
+        with (
+            patch.object(w, "_has_cryptography", return_value=True),
+            patch.object(workflow_access, "manage", side_effect=non_retryable_manage),
+            patch("builtins.input", side_effect=AssertionError("must not prompt retry for plain ValueError")),
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=True)
+        self.assertEqual(res["status"], "fallback")
+
+        scope_check.assert_called_with(dict(workspace="ws", project="p", control_issue="ctrl"))
+        scope_check.side_effect = ValueError("Wrong active Multica workspace")
+        buf = io.StringIO()
+        with (
+            patch.object(w, "_has_cryptography", return_value=True),
+            patch.object(workflow_access, "manage", side_effect=AssertionError("must not run after scope failure")),
+            patch("sys.stdout", buf),
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=True)
+        self.assertEqual(res["status"], "fallback")
+        self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
+        scope_check.side_effect = None
+
+        # 2b) Already configured password on CONTROL is never overwritten.
+        with (
+            patch.object(w, "_has_cryptography", return_value=True),
+            patch.object(workflow_access, "manage", return_value=dict(enabled=True, confirm="123.tok")) as mock_manage,
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=True)
+        self.assertEqual(res["status"], "already_set")
+        mock_manage.assert_called_once()
+
+        # 3) Missing cryptography + uv available: delegates preview and TTY apply to uv.
+        seen_cmds = []
+        def fake_run(cmd, **kw):
+            seen_cmds.append((cmd, kw))
+            if "--apply" not in cmd:
+                return w.subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(dict(enabled=False, confirm="456.uvtok")), stderr=""
+                )
+            self.assertFalse(kw.get("capture_output"))
+            return w.subprocess.CompletedProcess(cmd, 0)
+        with (
+            patch.object(w, "_has_cryptography", return_value=False),
+            patch.object(w.shutil, "which", return_value="/usr/bin/uv"),
+            patch.object(w.subprocess, "run", side_effect=fake_run),
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=True)
+        self.assertEqual(res["status"], "configured")
+        self.assertEqual(res["via"], "uv")
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertIn("--with-requirements", seen_cmds[0][0])
+        self.assertEqual(seen_cmds[1][0][-3:], ["--apply", "--confirm", "456.uvtok"])
+
+        # 3a) A failed uv apply is retried from a fresh preview (confirm tokens expire after 600 s).
+        seen_cmds = []
+        previews = iter(["456.first", "457.second"])
+        applies = iter([1, 0])
+        def retry_run(cmd, **kw):
+            seen_cmds.append(cmd)
+            if "--apply" not in cmd:
+                return w.subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(dict(enabled=False, confirm=next(previews))), stderr=""
+                )
+            return w.subprocess.CompletedProcess(cmd, next(applies))
+        with (
+            patch.object(w, "_has_cryptography", return_value=False),
+            patch.object(w.shutil, "which", return_value="/usr/bin/uv"),
+            patch.object(w.subprocess, "run", side_effect=retry_run),
+            patch("builtins.input", return_value="y"),
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=True)
+        self.assertEqual(res["status"], "configured")
+        self.assertEqual([c[-1] if "--apply" in c else "preview" for c in seen_cmds],
+                         ["preview", "456.first", "preview", "457.second"])
+
+        # 3b) Malformed uv preview JSON (non-dict or missing confirm) falls back cleanly and prints pip alternative.
+        for bad_stdout in ("null", json.dumps(dict(enabled=False))):
+            buf = io.StringIO()
+            with (
+                patch.object(w, "_has_cryptography", return_value=False),
+                patch.object(w.shutil, "which", return_value="/usr/bin/uv"),
+                patch.object(w.subprocess, "run", return_value=w.subprocess.CompletedProcess(["uv"], 0, stdout=bad_stdout, stderr="")),
+                patch("sys.stdout", buf),
+            ):
+                res = w.setup_initial_workflow_password(home, interactive=True)
+            self.assertEqual(res["status"], "fallback")
+            self.assertNotIn("uv run", buf.getvalue())
+            self.assertIn("pip install -r", buf.getvalue())
+
+        # 4) Missing cryptography + no uv: falls back cleanly without referencing uv, and quotes Windows/POSIX metacharacters safely.
+        buf = io.StringIO()
+        with (
+            patch.object(w, "_has_cryptography", return_value=False),
+            patch.object(w.shutil, "which", return_value=None),
+            patch.object(w.sys, "executable", r"C:\Program Files\Python312\python.exe"),
+            patch("sys.stdout", buf),
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=True)
+        self.assertEqual(res["status"], "fallback")
+        self.assertNotIn("uv run", buf.getvalue())
+        self.assertIn("pip install -r", buf.getvalue())
+        self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
+        self.assertEqual(
+            w._format_cmd([r"C:\Program Files\Python312\python.exe", "wizard.py"], windows=True),
+            r'& "C:\Program Files\Python312\python.exe" wizard.py',
+        )
+        self.assertEqual(
+            w._format_cmd(["python", r"D:\work\proj(1)\$repo"], windows=True),
+            'python "D:\\work\\proj(1)\\`$repo"',
+        )
+        self.assertEqual(
+            w._format_cmd(["python", "/tmp/proj(1)/O'Brien"], windows=False),
+            "python '/tmp/proj(1)/O'\"'\"'Brien'",
+        )
+
+        # 4b) Cryptography installed (with or without uv) in non-interactive mode: prints direct python command without pip/uv.
+        for uv_path in (None, "/usr/bin/uv"):
+            buf = io.StringIO()
+            with (
+                patch.object(w, "_has_cryptography", return_value=True),
+                patch.object(w.shutil, "which", return_value=uv_path),
+                patch("sys.stdout", buf),
+            ):
+                res = w.setup_initial_workflow_password(home, interactive=False)
+            self.assertEqual(res["status"], "non_interactive")
+            self.assertNotIn("uv run", buf.getvalue())
+            self.assertNotIn("pip install", buf.getvalue())
+            self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
+
+        # 5) Standalone local call binds profile and UUID workspace ContextVars from native.json and restores them.
+        ws_uuid = "11111111-2222-3333-4444-555555555555"
+        w.write_json(home / "native.json", dict(workspace=ws_uuid, project="p", profile="prod-prof", control_issue="ctrl"))
+        observed_ctx = []
+        def inspect_ctx(config, action, *, api=None, apply=False, **kw):
+            observed_ctx.append((w.profile.get(), w.workspace_id.get()))
+            return dict(enabled=True, confirm="123.tok")
+        prev_prof = w.profile.set("caller-prof")
+        prev_ws = w.workspace_id.set("caller-ws")
+        try:
+            with (
+                patch.object(w, "_has_cryptography", return_value=True),
+                patch.object(workflow_access, "manage", side_effect=inspect_ctx),
+            ):
+                res = w.setup_initial_workflow_password(home, interactive=True)
+            self.assertEqual(res["status"], "already_set")
+            self.assertEqual(observed_ctx, [("prod-prof", ws_uuid)])
+            self.assertEqual((w.profile.get(), w.workspace_id.get()), ("caller-prof", "caller-ws"))
+        finally:
+            w.workspace_id.reset(prev_ws)
+            w.profile.reset(prev_prof)
+
+        # 6) KeyboardInterrupt / EOFError during preview or retry prompt skips cleanly without crashing.
+        with (
+            patch.object(w, "_has_cryptography", return_value=True),
+            patch.object(workflow_access, "manage", side_effect=KeyboardInterrupt),
+        ):
+            self.assertEqual(w.setup_initial_workflow_password(home, interactive=True)["status"], "skipped")
+        def mismatch_manage(config, action, *, apply=False, **kw):
+            if not apply:
+                return dict(enabled=False, confirm="123.tok")
+            raise workflow_access.PasswordInputError("两次密码不一致")
+        with (
+            patch.object(w, "_has_cryptography", return_value=True),
+            patch.object(workflow_access, "manage", side_effect=mismatch_manage),
+            patch("builtins.input", side_effect=EOFError),
+        ):
+            self.assertEqual(w.setup_initial_workflow_password(home, interactive=True)["status"], "skipped")
+        with (
+            patch.object(w, "_has_cryptography", return_value=False),
+            patch.object(w.shutil, "which", return_value="/usr/bin/uv"),
+            patch.object(w.subprocess, "run", side_effect=KeyboardInterrupt),
+        ):
+            self.assertEqual(w.setup_initial_workflow_password(home, interactive=True)["status"], "skipped")
+
+    def test_configure_triggers_initial_password_only_on_first_admin_setup(self):
+        from native_contract import CONTROL_STATUS, control_description, scope_digest
+        home = self.repo / ".multica"
+
+        def fake_provision(team, *a, **kw):
+            if not kw.get("apply"):
+                return dict(team)
+            doc = dict(
+                workspace="ws", project="p", owner="me", control_issue="ctrl",
+                repository=team["repository"], repo_dir=str(self.repo), branch=team["branch"],
+                workflow_version=WORKFLOW_VERSION, set_id=team["set_id"], installation_mode="admin",
+                embedded=dict(dispatcher_agent="dispatch", control_issue="ctrl", merge_policy="auto"),
+                agents=[dict(role="Dispatchbot", agent_id="dispatch")],
+            )
+            w.write_json(home / "native.json", doc)
+            if not any(a_["id"] == "dispatch" for a_ in self.agents):
+                self.agents.append(dict(
+                    id="dispatch", name="mtw:Dispatch-alex", owner_id="me",
+                    workspace_id="ws", runtime_id="r", status="idle",
+                    instructions="MTW_NATIVE_DISPATCHER 1",
+                ))
+            scope = scope_digest(doc)
+            self.project_controls = [dict(
+                id="ctrl", workspace_id="ws", project_id="p",
+                creator_type="member", creator_id="me", status=CONTROL_STATUS,
+                description=control_description(scope),
+                metadata=dict(mtw_native_scope=scope, mtw_dispatcher_id="dispatch"),
+            )]
+            return dict(team, control_issue="ctrl")
+
+        def extended(*a, **kw):
+            if a[:3] == ("project", "workflow", "get"):
+                return {"uses_default": False, "workflow": {"id": "w", "name": "mtw:QA-Dev-Verify p"}}
+            if a[:2] == ("workflow", "list"):
+                return [{"id": "w", "name": "mtw:QA-Dev-Verify p"}]
+            if a[:2] == ("workflow", "get"):
+                return {"id": "w", "owner_id": "me", "steps": [{"status_key": k, "handler": {"type": "none"}} for k in ("todo", "in_progress", "in_review", "done")]}
+            if a[:2] == ("label", "list"):
+                return [{"name": x, "id": x, "resource_type": "issue"} for x in provision.LABELS]
+            if a[:2] == ("autopilot", "list"):
+                return {"autopilots": []}
+            if a[:2] == ("issue", "get") and a[2] == "ctrl":
+                return self.project_controls[0]
+            if a[:2] == ("agent", "get") and a[2] == "dispatch":
+                return next(x for x in self.agents if x["id"] == "dispatch")
+            return self.remote(*a)
+
+        first_args = [
+            "--repo-dir", str(self.repo), "--state-dir", str(home),
+            "--mode", "admin", "--non-interactive",
+            "--workspace", "ws", "--project", "p", "--member", "alex", "--machine", "home",
+            "--tech-lead", "lead",
+            "--roles", "qa=codex dev=codex review=codex verify=codex",
+            "--postfix=", "--verify-commit", "deny", "--verify-push", "deny",
+            "--verify-merge", "deny", "--verify-ci-branch", "deny",
+            "--issue-private", "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+        ]
+        with (
+            patch.object(w, "cli", extended),
+            patch.object(provision, "cli", extended),
+            patch.object(api, "cli", extended),
+            patch("setup_workflow.load_checks"),
+            patch.object(w, "provision_native", side_effect=fake_provision),
+            patch.object(w, "setup_initial_workflow_password") as pw_setup,
+        ):
+            w.main(first_args)
+            pw_setup.assert_called_once_with(home, interactive=False)
+            pw_setup.reset_mock()
+            # Subsequent reuse update already has completed native.json -> must not re-run initial password setup.
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--set", "admin", "--reuse", "--non-interactive",
+                "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+            ])
+            pw_setup.assert_not_called()
+            # Resuming an interrupted first admin setup (checkpointed control_issue without completed embedded state) still prompts.
+            interrupted = dict(api.load(home / "native.json"), pending_registration=True)
+            interrupted.pop("embedded", None)
+            w.write_json(home / "native.json", interrupted)
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--set", "admin", "--reuse", "--non-interactive",
+                "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+            ])
+            pw_setup.assert_called_once_with(home, interactive=False)
+            pw_setup.reset_mock()
+            # Resuming when native.json finished writing but set.json still marks provisioning=True also prompts.
+            set_doc = dict(api.load(home / "set.json"), provisioning=True)
+            w.write_json(home / "set.json", set_doc)
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--set", "admin", "--reuse", "--non-interactive",
+                "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+            ])
+            pw_setup.assert_called_once_with(home, interactive=False)

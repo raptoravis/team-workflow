@@ -1047,12 +1047,46 @@ class NativeVerifier:
             results=results,
         )
 
-    def report_failure(self, ticket, outcome):
+    def _load_comment_file(self, comment_file, worktree):
+        if comment_file is None:
+            return None
+        raw = Path(comment_file)
+        if raw.is_symlink():
+            raise ValueError("unsafe_comment_file")
+        source = raw.resolve(strict=True)
+        if worktree and source.is_relative_to(Path(worktree).resolve()):
+            raise ValueError("unsafe_comment_file")
+        if not source.is_file() or source.stat().st_size > 65536:
+            raise ValueError("unsafe_comment_file")
+        body = source.read_text(encoding="utf-8-sig").strip()
+        if not body:
+            raise ValueError("empty_comment_file")
+        return body
+
+    def _post_comment(self, body, baseline_meta=None):
+        if not body:
+            return False
+        if isinstance(baseline_meta, dict) and baseline_meta.get("identifier") and baseline_meta.get("issue"):
+            mention = f"[{baseline_meta['identifier']}](mention://issue/{baseline_meta['issue']})"
+            if "{{MTW_BASELINE_ISSUE}}" in body:
+                body = body.replace("{{MTW_BASELINE_ISSUE}}", mention)
+            elif baseline_meta["identifier"] not in body:
+                body = body + f"\n\n- 基线回归跟踪单：{mention}"
+        self.io.cli("issue", "comment", "add", self.issue_id, "--content-stdin", stdin=body)
+        return True
+
+    def report_failure(self, ticket, outcome, *, comment_file=None):
         """Report a classified acceptance failure, including independent manual checks."""
         ctx = self._load_context()
         allowed = {"mtw:verify:stage-1": "reject", "mtw:verify:stage-2": "regression"}
         stage, meta = ctx["stage"], ctx["meta"]
         reasons = list(ctx["reasons"])
+        comment_body = None
+        if comment_file is not None:
+            try:
+                comment_body = self._load_comment_file(comment_file, ctx.get("worktree"))
+            except (OSError, ValueError):
+                reasons.append("invalid_comment_file")
         if not ticket or ticket != ctx["ticket"]:
             reasons.append("ticket_mismatch")
         deliver_safe_retry = (
@@ -1105,8 +1139,12 @@ class NativeVerifier:
                 reasons.append("ownership_changed")
         if reasons:
             return dict(action="report-failure", ok=False, reasons=reasons)
+        comment_posted = self._post_comment(comment_body) if comment_body else False
         self._publish_result(ticket, outcome, meta)
-        return dict(action="report-failure", ok=True, ticket=ticket, outcome=outcome)
+        res = dict(action="report-failure", ok=True, ticket=ticket, outcome=outcome)
+        if comment_file is not None:
+            res["comment_posted"] = comment_posted
+        return res
 
     # ------------------------------------------------------------------
     # Action: deliver (100% deterministic mtw:verify:deliver)
@@ -1799,7 +1837,7 @@ class NativeVerifier:
     # ------------------------------------------------------------------
     # Action: finalize (stage-1 tested or stage-2 passed)
     # ------------------------------------------------------------------
-    def finalize(self, *, tested_shas=None, baseline_report=None):
+    def finalize(self, *, tested_shas=None, baseline_report=None, comment_file=None):
         ctx = self._load_context()
         if ctx["reasons"]:
             return dict(action="finalize", outcome="human", reasons=ctx["reasons"])
@@ -1808,6 +1846,12 @@ class NativeVerifier:
         ticket = ctx["ticket"]
         stage = ctx["stage"]
         worktree = ctx["worktree"]
+        comment_body = None
+        if comment_file is not None:
+            try:
+                comment_body = self._load_comment_file(comment_file, worktree)
+            except (OSError, ValueError):
+                return dict(action="finalize", outcome="human", reasons=["invalid_comment_file"], reported=False)
 
         if stage == "mtw:verify:stage-1":
             expected_branch = (ctx["ws_meta"] or {}).get("branch")
@@ -1838,8 +1882,18 @@ class NativeVerifier:
             tested_val = f"{ticket}:{reviewed}"
             if meta.get("mtw_tested") != tested_val:
                 self._set_meta(self.issue_id, "mtw_tested", tested_val, ticket=ticket)
+            baseline_meta = None
+            if baseline_report is not None:
+                refreshed = self.io.cli("issue", "get", self.issue_id)
+                baseline_meta = parse_json_str(issue_meta(refreshed).get("mtw_baseline_regression"))
+            comment_posted = self._post_comment(comment_body, baseline_meta) if comment_body else False
             self._report_result(ticket, "tested")
-            return dict(action="finalize", outcome="tested", mtw_tested=tested_val)
+            res = dict(action="finalize", outcome="tested", mtw_tested=tested_val)
+            if baseline_meta and baseline_meta.get("identifier"):
+                res["baseline_issue"] = baseline_meta["identifier"]
+            if comment_file is not None:
+                res["comment_posted"] = comment_posted
+            return res
 
         if stage == "mtw:verify:stage-2":
             pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True)
@@ -1910,8 +1964,18 @@ class NativeVerifier:
                 self._set_meta(self.issue_id, "mtw_merged", merged_val, ticket=ticket)
             if meta.get("mtw_verified") != verified_val:
                 self._set_meta(self.issue_id, "mtw_verified", verified_val, ticket=ticket)
+            baseline_meta = None
+            if baseline_report is not None:
+                refreshed = self.io.cli("issue", "get", self.issue_id)
+                baseline_meta = parse_json_str(issue_meta(refreshed).get("mtw_baseline_regression"))
+            comment_posted = self._post_comment(comment_body, baseline_meta) if comment_body else False
             self._report_result(ticket, "passed")
-            return dict(action="finalize", outcome="passed", mtw_verified=verified_val)
+            res = dict(action="finalize", outcome="passed", mtw_verified=verified_val)
+            if baseline_meta and baseline_meta.get("identifier"):
+                res["baseline_issue"] = baseline_meta["identifier"]
+            if comment_file is not None:
+                res["comment_posted"] = comment_posted
+            return res
 
         return dict(action="finalize", outcome="human", reasons=[f"unsupported_finalize_stage:{stage}"])
 
@@ -1942,10 +2006,13 @@ def main(argv=None):
     parser.add_argument("--pr-attribution", help="Attribution line supplied by Multica for this run")
     parser.add_argument("--tested-shas")
     parser.add_argument("--baseline-report", help="Supplemental baseline comparison JSON for finalize")
+    parser.add_argument("--comment-file", help="UTF-8 markdown comment file outside worktree to post before waking Dispatch")
     parser.add_argument("--auto-report", action="store_true")
     args = parser.parse_args(argv)
     if args.baseline_report is not None and args.action != "finalize":
         parser.error("--baseline-report is only valid for finalize")
+    if args.comment_file is not None and args.action not in ("finalize", "report-failure"):
+        parser.error("--comment-file is only valid for finalize and report-failure")
     if args.action == "report-failure":
         if not args.ticket or not args.outcome:
             parser.error("--ticket and --outcome are required for report-failure")
@@ -1977,7 +2044,7 @@ def main(argv=None):
             scope_by_diff=args.scope_by_diff,
         )
     elif args.action == "report-failure":
-        result = verifier.report_failure(args.ticket, args.outcome)
+        result = verifier.report_failure(args.ticket, args.outcome, comment_file=args.comment_file)
     elif args.action == "deliver":
         result = verifier.deliver(
             commit_message=args.commit_message,
@@ -1990,7 +2057,11 @@ def main(argv=None):
     elif args.action == "stage2-plan":
         result = verifier.stage2_plan()
     else:
-        result = verifier.finalize(tested_shas=args.tested_shas, baseline_report=args.baseline_report)
+        result = verifier.finalize(
+            tested_shas=args.tested_shas,
+            baseline_report=args.baseline_report,
+            comment_file=args.comment_file,
+        )
     if args.action == "run-checks" and "results" in result:
         rows = result.pop("results")
         result.pop("changed_paths", None)

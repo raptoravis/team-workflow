@@ -108,6 +108,20 @@ class StateAndPublisherTests(unittest.TestCase):
             self.assertTrue((Path(applied["scripts_dir"]) / "dispatcher.py").is_file())
             self.assertTrue((Path(applied["templates_dir"]) / "dev-worker.tmpl").is_file())
 
+            bad_src = home / "bad_src"
+            (bad_src / "scripts").mkdir(parents=True)
+            (bad_src / "scripts" / "broken.py").write_text("def run():\n    return sys.argv\n", encoding="utf-8")
+            with self.assertRaisesRegex(NameError, "run:sys"):
+                publish_release(home / "bad_home", source_root=bad_src, apply=True)
+            self.assertFalse((home / "bad_home" / "releases" / compute_release_digest(bad_src)).exists())
+
+            bad_imp = home / "bad_imp"
+            (bad_imp / "scripts").mkdir(parents=True)
+            (bad_imp / "scripts" / "broken_import.py").write_text("import nonexistent_otw_module_xyz\n", encoding="utf-8")
+            with self.assertRaises(ImportError):
+                publish_release(home / "bad_imp_home", source_root=bad_imp, apply=True)
+            self.assertFalse((home / "bad_imp_home" / "releases" / compute_release_digest(bad_imp)).exists())
+
     def test_publisher_check_detects_dirty_and_identity_override(self):
         with tempfile.TemporaryDirectory() as td:
             _, repo, _ = create_test_repo(Path(td))

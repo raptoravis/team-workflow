@@ -294,3 +294,38 @@ class FeatureCatalog(unittest.TestCase):
         needs, summary = catalog_needs_bootstrap(self.config)
         self.assertFalse(needs)
         self.assertEqual(summary["status"], "unverified")
+
+    def test_feature_priority_validation_and_core_module_ranking(self):
+        from feature_catalog import feature_priority_rank, module_priority_rank
+
+        self.feature["priority"] = "P0"
+        self.commit_catalog()
+        git(self.scan, "push", "origin", "HEAD:refs/heads/main")
+        self.assertEqual(catalog_summary(self.config)["status"], "valid")
+
+        self.feature["priority"] = "P9"
+        self.commit_catalog()
+        git(self.scan, "push", "origin", "HEAD:refs/heads/main")
+        with self.assertRaisesRegex(ValueError, "priority"):
+            catalog_summary(self.config)
+
+        self.assertEqual(feature_priority_rank("后台", {"id": "ops-console", "priority": "P0"}), (0, "P0"))
+        self.assertEqual(
+            feature_priority_rank("常规", {"id": "custom", "regression": {"priority": "P0"}}),
+            (0, "P0"),
+        )
+        self.assertEqual(feature_priority_rank("遥测", {"id": "posthog-batch-telemetry-issue-sync"}), (2, "P2"))
+        self.assertEqual(feature_priority_rank("玩法·对话", {"id": "dialogue-loop"}), (0, "P0"))
+        self.assertEqual(feature_priority_rank("个人资料", {"id": "profile-bio"}), (1, "P1"))
+        # Core keywords win ties over secondary keywords, and CJK 管理 alone is not secondary.
+        self.assertEqual(feature_priority_rank("", {"id": "账号管理", "name": "账号管理"}), (0, "P0"))
+        self.assertEqual(feature_priority_rank("", {"id": "订单管理", "name": "订单管理"}), (0, "P0"))
+        self.assertEqual(feature_priority_rank("", {"id": "audit ledger", "name": "audit ledger"}), (0, "P0"))
+        self.assertEqual(feature_priority_rank("", {"id": "admin login", "name": "admin login"}), (0, "P0"))
+        self.assertEqual(feature_priority_rank("", {"id": "好友列表管理", "name": "好友列表管理"}), (1, "P1"))
+        self.assertEqual(feature_priority_rank("", {"id": "后台管理", "name": "后台管理"}), (2, "P2"))
+        self.assertLess(module_priority_rank("packages/core"), module_priority_rank("frontend"))
+        self.assertLess(module_priority_rank("frontend"), module_priority_rank("apps/admin"))
+        self.assertLess(module_priority_rank("src/auth"), module_priority_rank("scripts"))
+        self.assertEqual(module_priority_rank("services/auth_utils"), 0)
+        self.assertEqual(module_priority_rank("backend/admin"), 2)

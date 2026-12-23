@@ -125,7 +125,7 @@ def recovery_api(binding, run, cli, plans, receipt, wanted=()):
         for field, value in (("mtw_native_activation", "awaiting_run"), ("mtw_native_activation", "paused"),
                              ("mtw_native_operator_hold", "protection")):
             allowed.add(("issue", "metadata", "set", control, "--key", field, "--type", "string", "--value", value))
-        for plan in plans.values():
+        for lane, plan in plans.items():
             rid = plan["id"]
             if rid not in targets:
                 continue
@@ -133,8 +133,12 @@ def recovery_api(binding, run, cli, plans, receipt, wanted=()):
                 allowed.add(("autopilot", "update", rid, "--status", status))
             if plan["spec"].get("cron"):
                 trigger, = plan["data"]["triggers"]
-                allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
-                             plan["spec"]["cron"], "--timezone", "Asia/Shanghai"))
+                allowed_crons = {plan["spec"]["cron"]}
+                if lane == "general_patrol":
+                    allowed_crons.update(plan["spec"].get("legacy_crons") or ())
+                for cron in allowed_crons:
+                    allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
+                                 cron, "--timezone", "Asia/Shanghai"))
 
     def scoped(*args):
         if (args == ("autopilot", "list") or args == ("issue", "get", control)
@@ -190,7 +194,7 @@ def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, n
         ("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", next_window_encoded),
         ("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", window_raw),
     }
-    for plan in plans.values():
+    for lane, plan in plans.items():
         rid = plan["id"]
         if rid not in targets:
             continue
@@ -198,8 +202,12 @@ def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, n
             allowed.add(("autopilot", "update", rid, "--status", status))
         if "cron" in plan["spec"] and plan["spec"]["cron"]:
             trigger, = plan["data"]["triggers"]
-            allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
-                         plan["spec"]["cron"], "--timezone", "Asia/Shanghai"))
+            allowed_crons = {plan["spec"]["cron"]}
+            if lane == "general_patrol":
+                allowed_crons.update(plan["spec"].get("legacy_crons") or ())
+            for cron in allowed_crons:
+                allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
+                             cron, "--timezone", "Asia/Shanghai"))
 
     def scoped(*args):
         if (args == ("autopilot", "list") or args == ("issue", "get", control)

@@ -1092,6 +1092,62 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["ci"]["deduped"], 1)
         self.assertEqual(sum(a[:2] == ("issue", "create") for a in io.calls), 1)
 
+    def test_deploy_job_code_build_and_gate_failures_create_ci_repair(self):
+        for step_name in (
+            "Protocol and update safety gate",
+            "Build frontend and publish static assets to CDN",
+            "Make slim tarball",
+            "Backend deps",
+            "前端编译与打包",
+        ):
+            with self.subTest(step=step_name):
+                cfg, io = self._failed_branch_ci()
+                io.gh_responses[("run", "view", "55")] = {
+                    "jobs": [dict(
+                        databaseId=158336431745,
+                        name="deploy",
+                        conclusion="failure",
+                        steps=[
+                            dict(name="Capture commit metadata", conclusion="success"),
+                            dict(name=step_name, conclusion="failure"),
+                            dict(name="Run deploy-branch.sh on host", conclusion="skipped"),
+                        ],
+                    )]
+                }
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+                iid = report["ci"].get("created_issue")
+                self.assertTrue(iid, report["ci"])
+                self.assertEqual(report["dispatched"], 1)
+                self.assertIn(f"`{step_name}`", io.issues[iid]["description"])
+                origin = json.loads(io.issues[iid]["metadata"]["mtw_ci_origin"])
+                self.assertEqual(origin["failures"][0]["job_id"], 158336431745)
+
+    def test_deploy_job_host_and_infra_failures_skip_ci_repair(self):
+        for steps in (
+            [],
+            [dict(name="Publish build status", conclusion="failure")],
+            [dict(name="Assign version", conclusion="failure")],
+            [dict(name="Sync deploy scripts and units to host", conclusion="failure")],
+            [dict(name="Upload tarball to host", conclusion="failure")],
+            [dict(name="Run deploy-branch.sh on host", conclusion="failure")],
+            [dict(name="Smoke test", conclusion="failure")],
+            [dict(name="Publish interrupted deployment status", conclusion="failure")],
+            [dict(name="Notify center (Feishu)", conclusion="failure")],
+            [dict(name="Install uv", conclusion="failure")],
+            [dict(name="Set up job", conclusion="failure")],
+            [dict(name="Build frontend timeout", conclusion="failure")],
+            [dict(name="部署到测试服", conclusion="failure")],
+        ):
+            with self.subTest(steps=[s["name"] for s in steps]):
+                cfg, io = self._failed_branch_ci()
+                io.gh_responses[("run", "view", "55")] = {
+                    "jobs": [dict(databaseId=42, name="deploy", conclusion="failure", steps=steps)]
+                }
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+                self.assertNotIn("created_issue", report["ci"])
+                self.assertEqual(report["ci"]["waiting_reason"], "ci_infrastructure")
+                self.assertEqual(report["dispatched"], 0)
+
     def test_ci_read_failure_does_not_block_normal_dispatch(self):
         cfg = make_config()
         io = FakeIO(cfg)
@@ -1918,6 +1974,161 @@ class NativeDispatchTests(unittest.TestCase):
         labels = nd.issue_labels(issue)
         self.assertIn("mtw:attempt:1", labels)
         self.assertNotIn("mtw:verify:ci", labels)
+
+    def test_qa_target_and_refactor_prioritize_core_modules_over_secondary(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        catalog_doc = {
+            "format": "mtw-features-v1",
+            "scope": cfg["native_scope"],
+            "repository": cfg["repository"],
+            "branch": cfg["branch"],
+            "head": SHA_BASE,
+            "categories": {
+                "遥测与后台": [
+                    {
+                        "id": "posthog-batch-telemetry-issue-sync",
+                        "name": "埋点遥测同步",
+                        "priority": "P2",
+                        "change": "feat",
+                        "commit": SHA_BASE,
+                        "focus": "检查埋点上报",
+                    }
+                ],
+                "一般设置": [
+                    {
+                        "id": "profile-bio-edit",
+                        "name": "个人简介编辑",
+                        "priority": "P1",
+                        "change": "feat",
+                        "commit": SHA_BASE,
+                        "focus": "编辑简介",
+                    }
+                ],
+                "核心计费": [
+                    {
+                        "id": "billing-membership-checkout-ledger",
+                        "name": "计费结账与账本",
+                        "priority": "P0",
+                        "change": "feat",
+                        "commit": SHA_BASE,
+                        "focus": "核验核心结账账本",
+                    }
+                ],
+            },
+        }
+        io.gh_responses = {
+            "git/ref/heads/dev": {"object": {"sha": SHA_TIP}},
+            "contents/.mtw/features/index.json": {
+                "type": "file",
+                "content": base64.b64encode(json.dumps(catalog_doc).encode()).decode(),
+            },
+            f"git/trees/{SHA_TIP}": {
+                "tree": [
+                    {"path": "apps", "type": "tree", "sha": "1" * 40},
+                    {"path": "packages", "type": "tree", "sha": "2" * 40},
+                ]
+            },
+            f"git/trees/{'1' * 40}": {
+                "tree": [
+                    {"path": "admin", "type": "tree", "sha": "3" * 40},
+                ]
+            },
+            f"git/trees/{'2' * 40}": {
+                "tree": [
+                    {"path": "core", "type": "tree", "sha": "4" * 40},
+                ]
+            },
+        }
+        disp = nd.NativeDispatcher(cfg, mode="qa", io=io)
+        disp._inspect_pools()
+
+        # 1. Uncovered QA targets must select P0 -> P1 -> P2 despite catalog order putting P2 first.
+        history = []
+        picked = []
+        for idx in range(3):
+            target = disp._select_next_qa_target(SHA_TIP, history)
+            self.assertIsNotNone(target)
+            picked.append((target["feature"]["id"], target["priority"]))
+            desc = disp._build_qa_session_description(f"n{idx}", SHA_TIP, target)
+            self.assertIn(f"**模块优先级**：{target['priority']}", desc)
+            history.append({
+                "id": f"qa-{idx}",
+                "status": "done",
+                "created_at": f"2026-12-20T10:0{idx}:00Z",
+                "title": f"mtw:[qa] {target['feature']['id']}",
+                "description": desc,
+            })
+        self.assertEqual(
+            picked,
+            [
+                ("billing-membership-checkout-ledger", "P0"),
+                ("profile-bio-edit", "P1"),
+                ("posthog-batch-telemetry-issue-sync", "P2"),
+            ],
+        )
+
+        # 2. Revisit pass also prioritizes core P0 over recently tested P2.
+        revisit = disp._select_next_qa_target(SHA_TIP, history)
+        self.assertEqual(revisit["feature"]["id"], "billing-membership-checkout-ledger")
+
+        # 3. Refactor target picks core module packages/core before alphabetically earlier apps/admin.
+        ref_target = disp._select_next_refactor_target(SHA_TIP, [])
+        self.assertEqual(ref_target["module_path"], "packages/core")
+        self.assertEqual(ref_target["priority"], "P0")
+
+    def test_qa_lane_dispatches_existing_core_todo_before_older_secondary_todo(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        # Occupy 2 of 3 QA slots so exactly 1 free slot remains.
+        io.agent_tasks["agent-qa"] = [
+            {"id": "t-busy-1", "status": "running", "issue_id": "other-1"},
+            {"id": "t-busy-2", "status": "running", "issue_id": "other-2"},
+        ]
+        secondary = io.add_issue(
+            "qa-p2",
+            status="todo",
+            labels=("mtw:type:qa-session",),
+            title="mtw:[qa] posthog-telemetry",
+            description=f"MTW_QA_SESSION {cfg['native_scope']} n1\n- **模块优先级**：P2（次要边缘模块）",
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        secondary["created_at"] = "2026-12-20T09:00:00Z"
+        core = io.add_issue(
+            "qa-p0",
+            status="todo",
+            labels=("mtw:type:qa-session",),
+            title="mtw:[qa] billing-checkout",
+            description=f"MTW_QA_SESSION {cfg['native_scope']} n2\n- **模块优先级**：P0（核心重要模块）",
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        core["created_at"] = "2026-12-20T10:00:00Z"
+
+        # Single QA worker slot: must dispatch newer P0 core session before older P2 session.
+        report = nd.NativeDispatcher(cfg, mode="qa_handoff", io=io).run()
+        self.assertEqual(report["dispatched"], 1)
+        self.assertEqual(core["status"], "in_progress")
+        self.assertEqual(secondary["status"], "todo")
+
+    def test_qa_priority_rank_reads_bracketed_title_tag(self):
+        rank = nd._qa_issue_priority_rank
+        self.assertEqual(rank(dict(title="[P0] login session", description="")), 0)
+        self.assertEqual(rank(dict(title="QA [P2] profile", description="")), 2)
+        self.assertEqual(rank(dict(title="[P1]", description="")), 1)
+        # Markdown bold priority lines generated by _build_qa_session_description / _build_refactor_qa_description
+        # must preserve explicit P0/P2 even on neutral feature names without core/secondary title keywords.
+        self.assertEqual(
+            rank(dict(title="mtw:[qa] profile-card", description="- **模块优先级**：P0（核心重要模块）\n- 功能 ID：`profile-card`")),
+            0,
+        )
+        self.assertEqual(
+            rank(dict(title="mtw:[qa] profile-card", description="- **模块优先级**：P2（次要边缘模块）\n- 功能 ID：`profile-card`")),
+            2,
+        )
+        self.assertEqual(rank(dict(title="mtw:[qa] profile-card", description="优先级P0")), 0)
+        self.assertEqual(rank(dict(title="mtw:[qa] profile-card", description="优先级: `P2`")), 2)
+        # A tag glued to a word is not an explicit priority marker.
+        self.assertNotEqual(rank(dict(title="abc[P0] x", description="")), 0)
 
 
 if __name__ == "__main__":

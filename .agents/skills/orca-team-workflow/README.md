@@ -3,7 +3,7 @@
 `orca-team-workflow`（简称 **OTW**）是专门为 **Orca** 原生架构打造的研发团队自动化工作流，参考 `multica-team-workflow` 的完整流水线和工程门禁，同时彻底消除外部平台耦合，原生基于：
 
 - **GitHub Issues & PRs (`gh` CLI)**：作为唯一工单池、标签状态机与交付基线
-- **Orca 协调 Bot + Orca Automations (`orca automations`)**：负责需求受理（先检索代码库、单测与历史工单再按需追问）、定时/即时唤醒调度（2 分钟轮询 + Worker 结束即时 `--wake` + `--precheck` 零 Token 空转跳过，含 `general-patrol` 零 Token 预检）与项目巡检/日报/周报
+- **Orca 协调 Bot + Orca Automations (`orca automations`)**：负责需求受理（先检索代码库、单测与历史工单再按需追问）、定时/即时唤醒调度（2 分钟轮询 + Worker 结束即时 `--wake` + `--precheck` 零 Token 空转跳过，含每小时 `general-patrol` 零 Token 预检与 Watchdog 巡检去重分流）与项目巡检/日报/周报
 - **Orca Orchestration Workers (`orca orchestration worker-start`)**：按需在独立 worktree 拉起 Dev / Review / Verify / QA / Scan / Test 执行节点，内置脱敏工单上下文直注、并行测试与树哈希缓存、`deliver`/`ci` 零 Token 内联快通、相同目录树免二次复验、既有基线失败自动建跟踪单解锁、三方冲突自动暂存、配额/瞬时故障自愈与交互权限弹窗自动拒绝（`worker_deny`）
 - **飞书通知 (`feishu_notify.py`)**：支持 Webhook（签名校验）、飞书自建应用（支持 `@` 成员）、以及直接复用 Orca Bot 已绑定的飞书通道（`orca bot post`），密钥支持 `env:` 和 Windows `dpapi:`
 
@@ -23,7 +23,7 @@ flowchart TB
     Dev -->|dev_checks.py 冻结 TREE| Review[Review Worker]
     Review -->|approved| Verify[Verify Worker / verify_gate.py]
     Verify -->|stage-1 -> deliver -> ci -> stage-2| Delivery[GitHub PR / CI / Merge]
-    Watchdog[Orca Automation: Watchdog] -->|工作日到点恢复| Dispatch
+    Watchdog[Orca Automation: Watchdog] -->|工作日到点恢复 / 核心与辅助分流告警| Dispatch
     Dispatch -->|人工介入 / 手动合并 / 窗口收尾| Feishu[飞书通知 / Orca Bot]
     General -.->|只读巡检 / 日报 / 周报| Feishu
     Admin[管理员本机终端] -->|preview + 10m confirm| Control[general_control.py]
@@ -32,8 +32,8 @@ flowchart TB
 
 ## 统一命名与标签体系 (`otw:`)
 
-- **工单标题**：`otw:[kind] 标题`，其中 `kind` 为 `bug`、`feature`、`opt`、`refactor`、`qa`、`ci`。
-- **类型标签**：`otw:type:bug`、`otw:type:feature`、`otw:type:optimization`（`opt` 与 `refactor` 共用）、`otw:type:qa-session`、`otw:type:ci-repair`。
+- **工单标题**：`otw:[kind] 标题`，其中 `kind` 为 `bug`、`feature`、`opt`、`qa`、`ci`。
+- **类型标签**：`otw:type:bug`、`otw:type:feature`、`otw:type:optimization`（对应 `opt`，涵盖性能、内存/资源优化及更直接、更简单、更少代码量的代码质量/重构优化）、`otw:type:qa-session`、`otw:type:ci-repair`。
 - **来源标签**：`otw:source:issuebot`、`otw:source:qabot`、`otw:source:testbot`、`otw:source:verifybot`、`otw:source:ci`。
 - **阶段标签（互斥）**：`otw:stage:todo` → `otw:stage:in-progress` → `otw:stage:review` → `otw:stage:verify-1` → `otw:stage:deliver` → `otw:stage:ci` → `otw:stage:verify-2` → 关闭（`CLOSED`）。
 - **控制标签**：`otw:need-human`、`otw:regression`、`otw:quota-retry`、`otw:attempt:0..3`。
@@ -113,7 +113,10 @@ python "$skill/scripts/feishu_notify.py" --state-dir $state --enable --mode webh
 python "$skill/scripts/feishu_notify.py" --state-dir $state --event work_window=off --apply
 ```
 
-### 5. 只读巡检与受控管理员操作 (`general.py` / `general_control.py`)
+### 5. 只读巡检、Watchdog 分流告警与受控管理员操作 (`general.py` / `watchdog.py` / `general_control.py`)
+
+- **General 巡检降频与去重**：`general-patrol` 默认按每小时（`0 * * * *`）以零 Token `--precheck` 运行；当 `watchdog` 自动化处于启用状态时，自动将规则失败与心跳巡检委派给 Watchdog（`rules_delegated_to: "watchdog"`），避免重复拉取运行记录与重复告警，聚焦运行态、缺失自动化及工单业务风险（待人工介入、48 小时无活动）。Watchdog 暂停或缺失时自动回退全量检查。
+- **Watchdog 核心/辅助分流与可操作心跳诊断**：`health.py` 与 `watchdog.py` 对心跳状态（`missing`/`invalid`/`future`/`unmatched`/`stale`/`fresh`）和 `scan`/`test` 已完成 Run 的未写心跳原因（`wait_deployment`、`tip_changed`、`env_dependency_missing`、`preflight_failed`、`test_gate_failed`、`window_stopped` 及近期根因回溯）做闭集安全归类（不泄露原始日志或凭据）。仅存在 `scan`/`test`/`general_*` 等辅助轨道阻塞时发送橙色提醒卡片（`auxiliary_stalled`，明确标注“主派单正常”），且不唤醒 LLM；核心调度阻塞发红色告警（`dispatch_stalled`），全部恢复后自动发送绿色恢复通知。
 
 ```powershell
 # 只读报告（不发送飞书，除非显式加 --notify）

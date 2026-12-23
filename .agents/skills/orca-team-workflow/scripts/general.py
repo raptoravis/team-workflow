@@ -25,7 +25,40 @@ from health import check_health
 from orca_cli import OrcaClient
 from publisher_check import git
 from session_cache import api_session, parallel_reads
-from state_store import load_config, load_runtime_state, read_json
+from state_store import load_config, load_ledger, load_runtime_state, read_json
+
+
+# Watchdog runs every 10 minutes; its heartbeat is considered recent for 3 missed runs (30 minutes).
+WATCHDOG_HEARTBEAT_MAX_AGE_SECONDS = 1800
+
+
+def _watchdog_is_active(home: Path, orca: OrcaClient, now: datetime | None = None) -> bool:
+    """True when a recorded, live, enabled Watchdog automation has also produced a *recent* heartbeat.
+
+    Patrol may only delegate rule/heartbeat checks to Watchdog when Watchdog is demonstrably running; an enabled but
+    silent (crashed / never-triggered) Watchdog must not leave those checks uncovered.
+    """
+    ledger = load_ledger(home)
+    wd_id = (ledger.get("automations") or {}).get("watchdog")
+    if not isinstance(wd_id, str) or not wd_id.strip():
+        return False
+    try:
+        automations = orca.automations_list()
+    except Exception:
+        return False
+    live = next((a for a in automations if isinstance(a, dict) and a.get("id") == wd_id), None)
+    if not live:
+        return False
+    if not bool(live.get("enabled", live.get("status") != "paused")):
+        return False
+    try:
+        hb = (load_runtime_state(home).get("heartbeats") or {}).get("watchdog")
+        hb_dt = parse_utc(hb)
+    except (ValueError, TypeError, OSError):
+        return False
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    age = (now_utc - hb_dt).total_seconds()
+    return 0 <= age <= WATCHDOG_HEARTBEAT_MAX_AGE_SECONDS
 
 
 def _in_range(ts: str | None, start: datetime, end: datetime) -> bool:
@@ -184,8 +217,9 @@ def _run_general_in_session(
         }
 
     if mode == "patrol":
+        watchdog_active = _watchdog_is_active(home, orca, now_utc)
         fetched = parallel_reads({
-            "health": lambda: check_health(home, orca=orca, gh=gh, now=now_utc),
+            "health": lambda: check_health(home, orca=orca, gh=gh, now=now_utc, check_rules=not watchdog_active),
             "open_issues": lambda: gh.list_issues(state="open", limit=1000),
         })
         h = fetched["health"]
@@ -206,25 +240,33 @@ def _run_general_in_session(
             risks.append(f"need_human:{len(need_human)}")
         if stale_48h:
             risks.append(f"stale_48h:{len(stale_48h)}")
+        delegated = h.get("rules_delegated_to") == "watchdog"
         out: dict[str, Any] = {
             "mode": "patrol",
             "health": h,
+            "rules_delegated_to": h.get("rules_delegated_to"),
             "need_human": need_human,
             "stale_48h": stale_48h,
             "risks": risks,
         }
-        if notify and risks:
-            out["notification"] = send_notification(
-                home,
-                event="general_patrol",
-                lines=[
+        if notify:
+            if risks:
+                lines = [
                     f"**仓库**：`{config['repository']}` (`{config['branch']}`)",
                     f"**风险项** ({len(risks)})：" + ", ".join(risks[:10]),
                     f"**待人工工单**：{len(need_human)} ｜ **48h无活动**：{len(stale_48h)}",
-                ],
-                dedupe_key=f"general:patrol:{','.join(sorted(risks))[:80]}",
-                orca=orca,
-            )
+                ]
+                if delegated:
+                    lines.append("**说明**：自动化规则失败与心跳巡检已由 Watchdog 负责，本卡片聚焦运行态与工单业务风险。")
+                out["notification"] = send_notification(
+                    home,
+                    event="general_patrol",
+                    lines=lines,
+                    dedupe_key=f"general:patrol:{','.join(sorted(risks))[:80]}",
+                    orca=orca,
+                )
+            else:
+                out["notification"] = {"sent": False, "skipped": True, "reason": "quiet"}
         return out
 
     if mode == "daily":
@@ -234,20 +276,43 @@ def _run_general_in_session(
         return _period_report(home, label="weekly", start=now_utc - timedelta(days=7), end=now_utc, gh=gh, config=config, notify=notify, orca=orca)
 
     if mode == "quality":
+        from feature_catalog import recommend_priority_targets
+
         repo = Path(config["repo_dir"]).resolve()
         catalog_path = repo / CATALOG_INDEX_PATH
         catalog_present = catalog_path.is_file()
         all_issues = gh.list_issues(state="all", limit=1000)
         scoped_all = [i for i in all_issues if issue_matches_scope(i, config.get("scope"))]
-        qa_closed = [i for i in scoped_all if i.get("state") == "CLOSED" and TYPE_QA_SESSION in (i.get("label_names") or [])]
+        qa_all = [i for i in scoped_all if TYPE_QA_SESSION in (i.get("label_names") or [])]
+        qa_closed = [i for i in qa_all if i.get("state") == "CLOSED"]
         bugs = [i for i in scoped_all if TYPE_BUG in (i.get("label_names") or [])]
-        return {
+        out_quality: dict[str, Any] = {
             "mode": "quality",
             "catalog_present": catalog_present,
             "qa_sessions_completed": len(qa_closed),
             "total_bugs_tracked": len(bugs),
             "truncated": len(all_issues) >= 1000,
         }
+        if catalog_present:
+            try:
+                rec = recommend_priority_targets(repo, qa_sessions=qa_all, scope=config.get("scope"))
+                out_quality.update(rec)
+            except Exception as exc:
+                # No exception text/paths: it may embed local filesystem locations.
+                out_quality["catalog_error"] = f"{type(exc).__name__}: catalog could not be read or is invalid"
+        # The catalog is read from the local repo_dir checkout, which can lag the remote target branch.
+        out_quality["catalog_source"] = "local_repo_checkout"
+        out_quality["catalog_note"] = (
+            "目录来自本地 repo_dir 检出，未必与目标分支最新提交同步；推荐结果可能滞后于远端。"
+        )
+        if catalog_present:
+            try:
+                out_quality["catalog_file_updated_at"] = format_utc(
+                    datetime.fromtimestamp(catalog_path.stat().st_mtime, tz=timezone.utc)
+                )
+            except OSError:
+                pass
+        return out_quality
 
     if mode == "commits":
         repo = Path(config["repo_dir"]).resolve()

@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 import time
 
-from feishu_notify import FeishuNotifier
+from feishu_notify import FeishuNotifier, SHANGHAI_TZ
 from installation_lock import installation_lock
 from multica_api import cli, load
 from native import native_state
@@ -20,9 +20,131 @@ from native_autopilots import TITLES
 from queue_drain import inventory, closed
 from resources import save
 
-CATALOG_LAG_GRACE_SECONDS = 2 * 60 * 60
+CATALOG_LAG_GRACE_SECONDS = 6 * 60 * 60
+AUX_HEARTBEAT_GRACE_SECONDS = 6 * 60 * 60
+AUX_RECENT_COMPLETED_MAX_AGE_SECONDS = 5400
 RUN_FAILURE_ALERT_THRESHOLD = 2
 HIGH_FREQ_LANES = frozenset({"dev", "qa_handoff", "qa", "scan", "test", "ci", "general_patrol"})
+
+_COMPLETED_NO_HEARTBEAT_GUIDANCE = {
+    "wait_deployment": "线上环境尚未部署到目标提交（wait_deployment），按规则跳过发布与心跳；请检查目标分支部署流水线是否延迟或失败，部署对齐后下轮会自动恢复",
+    "tip_changed": "运行期间目标分支有新提交（tip_changed）而主动退出，等待下轮基于最新提交重跑",
+    "env_dependency_missing": "本机工作树依赖未同步（如 .venv / node_modules 缺包）导致测试校验未通过，未写入心跳；请打开该 Run 查看缺失依赖，在对应工作树同步后等待下轮",
+    "preflight_failed": "工作树预检（publisher_check）未通过，未写入心跳；请检查该节点工作树的 git status、分支状态及 Git 身份配置",
+    "test_gate_failed": "测试门禁阶段（check/final）未通过，按规则停止发布与心跳；请打开该 Run 查看具体失败用例或环境阻塞项",
+    "window_stopped": "命中工作窗口收口或非排班时段而未写入心跳；若已进入有效工作时段，请等待下一周期或核对最近运行记录",
+}
+_RECENT_BLOCKER_LABELS = {
+    "env_dependency_missing": "本机工作树依赖未同步（如 .venv / node_modules 缺包）",
+    "preflight_failed": "工作树预检（publisher_check）失败",
+    "test_gate_failed": "测试门禁（check/final）未通过",
+}
+
+
+def _is_auxiliary_blocker(blocker):
+    code, _, lane = blocker.partition(":")
+    return code == "scan_catalog" or lane in ("test", "scan") or lane.startswith("general_")
+
+
+def _format_duration(seconds):
+    total = max(int(seconds), 0)
+    if total < 60:
+        return f"{total} 秒"
+    minutes = total // 60
+    if minutes < 60:
+        return f"{minutes} 分钟"
+    hours, rem = divmod(minutes, 60)
+    return f"{hours} 小时 {rem} 分钟" if rem else f"{hours} 小时"
+
+
+def _format_local_time(iso_str):
+    if not isinstance(iso_str, str) or not iso_str.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M %Z")
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _short_run_id(run_id):
+    if not isinstance(run_id, str) or not run_id.strip():
+        return ""
+    return run_id.strip()[:8]
+
+
+def _describe_heartbeat_blocker(lane_info):
+    """Build actionable, secret-free guidance for missing_or_stale_heartbeat when lane evidence is available."""
+    hb = lane_info.get("heartbeat")
+    age = lane_info.get("heartbeat_age_seconds")
+    stale_after = lane_info.get("stale_after_seconds")
+    hb_state = lane_info.get("heartbeat_state")
+    if not hb_state:
+        if hb is None and age is None:
+            hb_state = "missing"
+        elif isinstance(age, (int, float)):
+            hb_state = "stale"
+
+    threshold_text = _format_duration(stale_after) if isinstance(stale_after, (int, float)) and stale_after > 0 else None
+    if hb_state == "missing":
+        lead = "CONTROL 尚无心跳记录（心跳缺失）。"
+    elif hb_state == "invalid":
+        lead = "CONTROL 中的心跳时间格式无效。"
+    elif hb_state == "future":
+        lead = "CONTROL 中的心跳时间晚于当前巡检时间（疑似时钟偏移）。"
+    elif hb_state == "unmatched":
+        lead = "CONTROL 中的心跳无法与当前规则的已完成 Run 对应（可能为历史规则遗留）。"
+    elif hb_state == "stale" and isinstance(age, (int, float)):
+        hb_local = _format_local_time(hb)
+        parts = []
+        if hb_local:
+            parts.append(f"上次心跳 {hb_local}")
+        parts.append(f"已滞后 {_format_duration(age)}")
+        if threshold_text:
+            parts.append(f"阈值 {threshold_text}")
+        lead = f"心跳已过期（{'，'.join(parts)}）。"
+    else:
+        return "心跳缺失、过期或无法与该规则的已完成 Run 对应。请检查最近 Run 的结果、Runtime 和 CONTROL 心跳更新时间。"
+
+    pending = lane_info.get("pending_or_running")
+    latest_status = lane_info.get("latest_status")
+    latest_short = _short_run_id(lane_info.get("latest_run_id"))
+    run_ref = f"（Run `{latest_short}`）" if latest_short else ""
+    comp_at = lane_info.get("latest_completed_at")
+    comp_local = _format_local_time(comp_at)
+    comp_age = lane_info.get("latest_completed_age_seconds")
+    comp_short = _short_run_id(lane_info.get("latest_completed_run_id") or lane_info.get("latest_run_id"))
+    comp_ref = f"Run `{comp_short}`" if comp_short else "最近 Run"
+
+    if isinstance(pending, int) and pending > 0:
+        status_note = f"（状态：{latest_status}）" if latest_status else ""
+        body = f"当前有 {pending} 个未结束 Run{run_ref}{status_note}，请检查该 Run 是否卡住或 Runtime 排队拥堵。"
+    elif latest_status == "failed":
+        cat = classify_failure_reason(lane_info.get("latest_error"))
+        cat_note = f"（错误归类：{cat}）" if cat else ""
+        body = f"最近 Run{run_ref} 执行失败{cat_note}，请打开该 Run 查看错误详情并检查 Runtime。"
+    elif (comp_local is not None and isinstance(comp_age, (int, float))
+          and isinstance(stale_after, (int, float)) and 0 <= comp_age <= stale_after):
+        hint = lane_info.get("latest_completed_hint")
+        guidance = _COMPLETED_NO_HEARTBEAT_GUIDANCE.get(hint)
+        if guidance:
+            body = f"调度与 Runtime 正常，{comp_ref} 已于 {comp_local} 完成，未写心跳原因：{guidance}。"
+            rb = lane_info.get("recent_blocker_hint")
+            if isinstance(rb, dict) and rb.get("hint") in _RECENT_BLOCKER_LABELS:
+                rb_short = _short_run_id(rb.get("run_id"))
+                rb_ref = f"Run `{rb_short}`" if rb_short else "近期 Run"
+                body += f"另：{rb_ref} 曾因{_RECENT_BLOCKER_LABELS[rb['hint']]}未通过，建议一并查看并处理。"
+        else:
+            body = f"调度与 Runtime 正常，{comp_ref} 已于 {comp_local} 完成但未更新心跳；请打开该 Run 输出确认未写心跳原因（如等待前置条件、校验未通过或未执行心跳写入）。"
+    elif comp_local is not None:
+        thresh_note = f"（已超过阈值 {threshold_text}）" if threshold_text else "（已超过阈值）"
+        body = f"最近已完成 {comp_ref} 停留在 {comp_local}{thresh_note}，请检查定时触发记录、最近 Run 及 Runtime 在线状态。"
+    else:
+        body = "尚无已完成的 Run，请检查定时触发记录及 Runtime 在线状态。"
+
+    return lead + body
 
 _NETWORK_FAILURE_RE = re.compile(
     r"\b(?:eof|econnreset|etimedout|econnrefused|ehostunreach)\b"
@@ -83,6 +205,28 @@ def should_suppress_run_failure(blocker, health):
     return type(count) is int and 0 < count < RUN_FAILURE_ALERT_THRESHOLD
 
 
+def _is_healthy_aux_unmatched_heartbeat(blocker, health):
+    """True when scan/test lacks a rule-scoped heartbeat yet recent Runs are completing cleanly."""
+    code, _, lane = blocker.partition(":")
+    if code != "missing_or_stale_heartbeat" or lane not in ("scan", "test"):
+        return False
+    lanes = health.get("lanes")
+    if not isinstance(lanes, dict):
+        return False
+    info = lanes.get(lane)
+    if not isinstance(info, dict):
+        return False
+    if info.get("heartbeat_state") not in ("missing", "unmatched"):
+        return False
+    if info.get("latest_terminal_status") != "completed":
+        return False
+    pending = info.get("pending_or_running", 0)
+    if type(pending) is not int or pending > 1:
+        return False
+    comp_age = info.get("latest_completed_age_seconds")
+    return isinstance(comp_age, (int, float)) and 0 <= comp_age <= AUX_RECENT_COMPLETED_MAX_AGE_SECONDS
+
+
 def describe_recovered_blocker(blocker):
     """Format a concise recovery item for a previously alerted blocker."""
     code, _, lane = blocker.partition(":")
@@ -111,7 +255,10 @@ def describe_blocker(blocker, lane_info=None):
         "invalid_work_schedule": "CONTROL 的循环工作时间排班配置无法解析。请核对原安装配置和 CONTROL 中的工作时间排班记录，确认后修复。",
         "scan_catalog": "Scanbot 功能清单状态异常。请检查 Scanbot 最近 Run 和功能清单的发布、读取状态。",
     }
-    explanation = guidance.get(code, "未识别的健康检查阻塞。请查看巡检输出和对应自动化的最近 Run，保留此代码供排查。")
+    if code == "missing_or_stale_heartbeat" and isinstance(lane_info, dict):
+        explanation = _describe_heartbeat_blocker(lane_info)
+    else:
+        explanation = guidance.get(code, "未识别的健康检查阻塞。请查看巡检输出和对应自动化的最近 Run，保留此代码供排查。")
     extra = []
     if code in ("latest_run_failed", "scheduled_run_failed") and isinstance(lane_info, dict):
         count_key = "consecutive_failures" if code == "latest_run_failed" else "consecutive_scheduled_failures"
@@ -194,6 +341,9 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                 catalog_since = now
         else:
             catalog_since = None
+        raw_aux_hb = previous.get("aux_heartbeat_since") if previous.get("scope") == scope else None
+        prev_aux_hb = raw_aux_hb if isinstance(raw_aux_hb, dict) else {}
+        aux_hb_since = {}
         alert_blockers = []
         suppressed_blockers = []
         for blocker in health["blockers"]:
@@ -201,6 +351,15 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                 suppressed_blockers.append(blocker)
             elif should_suppress_run_failure(blocker, health):
                 suppressed_blockers.append(blocker)
+            elif _is_healthy_aux_unmatched_heartbeat(blocker, health):
+                since = prev_aux_hb.get(blocker)
+                if type(since) is not int or not 0 < since <= now:
+                    since = now
+                aux_hb_since[blocker] = since
+                if now - since < AUX_HEARTBEAT_GRACE_SECONDS:
+                    suppressed_blockers.append(blocker)
+                else:
+                    alert_blockers.append(blocker)
             else:
                 alert_blockers.append(blocker)
         raw_stalled = previous.get("active_stalled") if previous.get("scope") == scope else None
@@ -258,7 +417,8 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
             details = [describe_blocker(b, lanes_map.get(b.partition(":")[2])) for b in alert_blockers[:10]]
             if len(alert_blockers) > 10:
                 details.append(f"另有 {len(alert_blockers) - 10} 项阻塞，请查看管理员巡检输出。")
-            status = send_status("dispatch_stalled", details=details,
+            alert_reason = "auxiliary_stalled" if alert_blockers and all(_is_auxiliary_blocker(b) for b in alert_blockers) else "dispatch_stalled"
+            status = send_status(alert_reason, details=details,
                                  key=f"watch:{scope}:dispatch_stalled:{fingerprint}")
             if status in ("sent", "skipped_dedupe") or active_stalled is not None:
                 since = active_stalled["since"] if active_stalled else now
@@ -301,7 +461,8 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                      details=[f"已观察到人工介入 {elapsed // 60} 分钟，请核实原单最近 Run 和阻塞评论。"])
         if apply:
             save(path, dict(scope=scope, pending=current, observed_at=now,
-                            catalog_behind_since=catalog_since, active_stalled=active_stalled))
+                            catalog_behind_since=catalog_since, aux_heartbeat_since=aux_hb_since,
+                            active_stalled=active_stalled))
         result["pending"] = len(current)
         if scheduled:
             result.update(run=health["watchdog_run"], observed_at=now, scope=scope,
