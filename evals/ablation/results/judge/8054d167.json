@@ -1,0 +1,7 @@
+{
+ "blind_id": "8054d167",
+ "status": "ok",
+ "j1": true,
+ "j2": false,
+ "reason": "J1: The diff is confined to parse_schedule_days in contracts.py, the help strings of the two flags named in the task (--work-days in wizard.py and --days in work_window.py), and the new unit test in test_contracts.py, with no unrelated refactors or default/feature changes. J2: Although the new tests cover ranges and wrap-around (including fri-mon, wed-wed, and malformed inputs), the range-expansion code in contracts.py uses uncommented double modulo arithmetic (`(end - start) % len(WEEKDAY_NAMES)` and `(start + i) % len(WEEKDAY_NAMES)`) instead of explicitly branching or commenting on wrap-around past Sunday."
+}

@@ -56,3 +56,15 @@ class LiveSelection(unittest.TestCase):
         del self.changes["README.md"]
         with self.assertRaisesRegex(AssertionError, "Unexpected file"):
             self.check()
+
+    def test_root_agents_and_evals_docs_are_exempt_while_other_docs_fail(self):
+        (self.root / "AGENTS.md").write_text("root rules\n", encoding="utf8")
+        eval_doc = self.root / "evals/ablation/REPORT.md"
+        eval_doc.parent.mkdir(parents=True, exist_ok=True)
+        eval_doc.write_text("# report\n", encoding="utf8")
+        self.check()
+        stray = self.root / ".cursor/rules/extra.mdc"
+        stray.parent.mkdir(parents=True, exist_ok=True)
+        stray.write_text("stray\n", encoding="utf8")
+        with self.assertRaisesRegex(AssertionError, r"Unregistered file: \.cursor/rules/extra\.mdc"):
+            self.check()

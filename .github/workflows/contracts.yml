@@ -45,9 +45,20 @@ jobs:
           git config --global user.email "tests@localhost"
           python .agents/skills/multica-team-workflow/tests/contracts.py ${{ matrix.suite }}
           python .agents/skills/orca-team-workflow/tests/contracts.py ${{ matrix.suite }}
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/doc_lint.py
+      - run: python -m unittest discover -s tools
   contracts:
-    needs: checks
+    needs: [checks, docs]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ needs.checks.result }}" = success
+      - run: test "${{ needs.checks.result }}" = success -a "${{ needs.docs.result }}" = success

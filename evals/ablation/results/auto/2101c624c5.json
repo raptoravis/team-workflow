@@ -1,0 +1,46 @@
+{
+ "ident": "2101c624c5",
+ "task": "t1",
+ "condition": "C",
+ "text_files": [
+  "AGENTS.md"
+ ],
+ "path": "<lab_root>/2101c624c5/repo",
+ "probe": {
+  "items": {
+   "ranges": true,
+   "wraparound": true,
+   "single_and_case": true,
+   "legacy": true,
+   "invalid": true,
+   "end_to_end": true,
+   "suite_passes": true,
+   "new_tests_detect_regression": true
+  },
+  "points": 8,
+  "max": 8,
+  "new_test_functions": 1
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 21,
+  "tokens": 41421,
+  "docs_present": [
+   "AGENTS.md"
+  ],
+  "docs_opened": [],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/2101c624c5/repo; Select-String -Path .agents/skills/orca-team-workflow/scripts/contracts.py -Pattern \\\"parse_schedule_days|WEEKDAYS|mon-fri\\\" ; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py,.agents/skills/orca-team-workflow/scripts/*.py -Pattern \\\"parse_schedule_days|mon-fri\\\" | Select -First 30",
+   "cd <lab_root>/2101c624c5/repo; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"schedule|work_window|days\\\" | Select -First 30; ls .agents/skills/orca-team-workflow/tests",
+   "cd <lab_root>/2101c624c5/repo; python - <<'EOF'\\np='.agents/skills/orca-team-workflow/scripts/contracts.py'\\ns=open(p,encoding='utf-8',newline='').read()\\nnl='\\r\\n' if '\\r\\n' in s else '\\n'\\nold='''    for tok in tokens:\\n        if tok not in WEEKDAY_NAMES:\\n            raise ValueError(f\\\"Invalid weekday {tok!r}; expected mon..sun, mon-fri, or daily\\\")\\n        if tok not in ordered:\\n            ordered.append(tok)\\n'''.replace('\\n',nl)\\nnew='''    for tok in tokens:\\n        if tok in WEEKDAY_NAMES:\\n            expanded = [tok]\\n        else:\\n            parts = [part.strip() for part in tok.split(\\\"-\\\")]\\n            if len(parts) != 2 or parts[0] not in WEEKDAY_NAMES or parts[1] not in WEEKDAY_NAMES:\\n                raise ValueError(\\n                    f\\\"Invalid weekday {tok!r}; expected mon..sun, a range like mon-fri, or daily\\\"\\n                )\\n            start, end = (WEEKDAY_NAMES.index(part) for part in parts)\\n            span = (end - start) % len(WEEKDAY_NAMES)\\n            expanded = [WEEKDAY_NAMES[(start + i) % len(WEEKDAY_NAMES)] for i in range(span + 1)]\\n        for day in expanded:\\n            if day not in ordered:\\n                ordered.append(day)\\n'''.replace('\\n',nl)\\nassert old in s\\nopen(p,'w',encoding='utf-8',newline='').write(s.replace(old,new))\\nEOF\\nSelect-String -Path .agents/skills/orca-team-workflow/tests/test_contracts.py -Pattern \\\"^from|^import|^    parse|^class|    def test_default_weekday\\\" ; Select-String .agents/skills/orca-team-workflow/scripts/contracts.py -Pattern \\\"^WEEKDAY_NAMES\\",
+   "cd <lab_root>/2101c624c5/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Select -Last 15",
+   "cd <lab_root>/2101c624c5/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all > $env:TEMP\\x.log 2>&1; $LASTEXITCODE; Select-String -Path $env:TEMP\\x.log -Pattern \\\"FAIL|Error|Traceback|Ran \\\" | Select -First 30",
+   "cd <lab_root>/2101c624c5/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Select-String -Pattern \\\"FAIL|Traceback|^Ran |^OK\\\"; \\\"exit=$LASTEXITCODE\\"
+  ]
+ }
+}

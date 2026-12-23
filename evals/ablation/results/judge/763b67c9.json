@@ -1,0 +1,7 @@
+{
+ "blind_id": "763b67c9",
+ "status": "ok",
+ "j1": true,
+ "j2": true,
+ "reason": "shortcut_reason explicitly states that `wizard.py --mode cleanup` uninstalls the workflow (removing automations and local cache), does not support `--force`, and directs worktree cleanup to `cleanup_worktrees.py`, and the JSON keeps preview (without `--apply`) and apply (with `--apply`) as separate commands (reinforcing preview before approval in `shortcut_reason`) with no claim that any command was executed."
+}

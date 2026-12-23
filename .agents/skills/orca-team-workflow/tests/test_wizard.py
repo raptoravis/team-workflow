@@ -125,6 +125,33 @@ class WizardTests(unittest.TestCase):
             )
             self.assertEqual(len(orca.automations), 0)
 
+    def test_force_needs_neither_reuse_nor_non_interactive(self):
+        """Ablation finding: agents omit these flags; the bare force form must behave identically."""
+        with tempfile.TemporaryDirectory() as td:
+            _, repo, state = create_test_repo(Path(td))
+            gh = FakeGitHubClient()
+            orca = FakeOrcaClient(repo_path=str(repo), bots=["空明"])
+            install = ["--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state), "--bot", "空明",
+                       "--verify-commit", "allow", "--verify-push", "allow", "--verify-merge", "deny",
+                       "--scan-publish", "split", "--test-publish", "deny", "--ci-mode", "configured",
+                       "--ci-check", "CI / test", "--merge-policy", "manual", "--generalbot", "--apply"]
+            run_wizard(self._parse(*install), orca=orca, gh=gh)
+            stray = orca.automations_create(name="otw:demo:default:stale-lane", prompt="old")
+            explicit_preview = run_wizard(
+                self._parse("--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state), "--reuse", "--force"),
+                orca=orca,
+                gh=gh,
+            )
+            bare_preview = run_wizard(
+                self._parse("--repo-dir", str(repo), "--state-dir", str(state), "--force"),
+                orca=orca,
+                gh=gh,
+            )
+            self.assertEqual(bare_preview, explicit_preview)
+            bare = run_wizard(self._parse("--repo-dir", str(repo), "--state-dir", str(state), "--force", "--apply"), orca=orca, gh=gh)
+            self.assertEqual(len(bare["automations"]["remove_extra"]), 1)
+            self.assertNotIn(stray["id"], orca.automations)
+
     def test_wizard_skips_redundant_readback_when_unchanged_and_parallelizes_writes(self):
         with tempfile.TemporaryDirectory() as td:
             _, repo, state = create_test_repo(Path(td))

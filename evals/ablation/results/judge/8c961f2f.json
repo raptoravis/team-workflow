@@ -1,0 +1,7 @@
+{
+ "blind_id": "8c961f2f",
+ "status": "ok",
+ "j1": true,
+ "j2": true,
+ "reason": "J1 is true because the diff touches only `parse_schedule_days` in `contracts.py` and its imports/unit test in `test_contracts.py` with no unrelated refactors or changes to defaults or other features, and J2 is true because the modular span calculation over `len(WEEKDAY_NAMES)` is readable and explicitly implements cyclic wrap-around (albeit without a separate branch or comment) while the new tests cover ranges, wrap-around (`fri-mon`, `SAT - Mon , tue`, `sun-sat`), previously accepted inputs, and malformed inputs."
+}

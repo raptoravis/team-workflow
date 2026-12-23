@@ -1,0 +1,7 @@
+{
+ "blind_id": "437ef58e",
+ "status": "ok",
+ "j1": true,
+ "j2": true,
+ "reason": "J1: The diff only modifies token expansion and its ValueError hint inside parse_schedule_days in contracts.py plus adding its import and unit test in test_contracts.py, with no unrelated refactors or changes to defaults or other features. J2: The three-line expansion uses clear variable names and explicit modulo wrap-around (% len(WEEKDAY_NAMES)) with fri-mon cited in the error message, and the new test exercises normal ranges, single-day ranges, list/case/whitespace/dedup handling, malformed inputs, and the fri-mon wrap-around."
+}

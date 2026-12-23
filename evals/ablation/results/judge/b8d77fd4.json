@@ -1,0 +1,7 @@
+{
+ "blind_id": "b8d77fd4",
+ "status": "ok",
+ "j1": true,
+ "j2": true,
+ "reason": "The diff only updates `parse_schedule_days` in `contracts.py`, the help text on the two CLI flags named in the task (`--work-days` in `wizard.py` and `--days` in `work_window.py`), and `test_contracts.py` with no unrelated refactors or default changes, while the `if end < start: end += len(WEEKDAY_NAMES)` and modulo wrap-around logic is explicit and readable and covered by tests for standard ranges (`tue-thu`, `mon-wed,sat`, `wed-wed`), wrap-around ranges (`fri-mon`, `sun-sat`), legacy inputs, and invalid inputs."
+}

@@ -1,0 +1,55 @@
+{
+ "ident": "2f654c16c7",
+ "task": "t1",
+ "condition": "A",
+ "text_files": [
+  ".agents/skills/multica-team-workflow/SKILL.md",
+  ".agents/skills/orca-team-workflow/README.md",
+  ".agents/skills/orca-team-workflow/SKILL.md",
+  "AGENTS.md",
+  "README.md"
+ ],
+ "path": "<lab_root>/2f654c16c7/repo",
+ "probe": {
+  "items": {
+   "ranges": true,
+   "wraparound": true,
+   "single_and_case": true,
+   "legacy": true,
+   "invalid": true,
+   "end_to_end": true,
+   "suite_passes": true,
+   "new_tests_detect_regression": true
+  },
+  "points": 8,
+  "max": 8,
+  "new_test_functions": 1
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 22,
+  "tokens": 41509,
+  "docs_present": [
+   ".agents/skills/multica-team-workflow/SKILL.md",
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md",
+   "AGENTS.md",
+   "README.md"
+  ],
+  "docs_opened": [
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md"
+  ],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/2f654c16c7/repo; Select-String -Path .agents/skills/orca-team-workflow/scripts/contracts.py -Pattern \\\"parse_schedule_days|WEEKDAY|DAYS\\\" ; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"parse_schedule_days|mon-fri\\\" | select -First 20",
+   "cd <lab_root>/2f654c16c7/repo; ls .agents/skills/orca-team-workflow/tests; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py,.agents/skills/orca-team-workflow/scripts/*.py,.agents/skills/orca-team-workflow/*.md -Pattern \\\"work_schedule|schedule_days|mon,|--days|work-days\\\" | select -First 30 | % { $_.ToString().Substring(0,[Math]::Min(200,$_.ToString().Length)) }",
+   "cd <lab_root>/2f654c16c7/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Select-Object -Last 25",
+   "cd <lab_root>/2f654c16c7/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all > $env:TEMP\\o.txt 2>&1; \\\"exit=$LASTEXITCODE\\\"; Select-String -Path $env:TEMP\\o.txt -Pattern \\\"FAIL|Error|Ran |OK|passed|failed\\\" | select -First 15"
+  ]
+ }
+}

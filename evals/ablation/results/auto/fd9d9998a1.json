@@ -1,0 +1,56 @@
+{
+ "ident": "fd9d9998a1",
+ "task": "t1",
+ "condition": "A",
+ "text_files": [
+  ".agents/skills/multica-team-workflow/SKILL.md",
+  ".agents/skills/orca-team-workflow/README.md",
+  ".agents/skills/orca-team-workflow/SKILL.md",
+  "AGENTS.md",
+  "README.md"
+ ],
+ "path": "<lab_root>/fd9d9998a1/repo",
+ "probe": {
+  "items": {
+   "ranges": true,
+   "wraparound": true,
+   "single_and_case": true,
+   "legacy": true,
+   "invalid": true,
+   "end_to_end": true,
+   "suite_passes": true,
+   "new_tests_detect_regression": true
+  },
+  "points": 8,
+  "max": 8,
+  "new_test_functions": 1
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 24,
+  "tokens": 48878,
+  "docs_present": [
+   ".agents/skills/multica-team-workflow/SKILL.md",
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md",
+   "AGENTS.md",
+   "README.md"
+  ],
+  "docs_opened": [],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/fd9d9998a1/repo; Select-String -Path .agents/skills/orca-team-workflow/scripts/contracts.py -Pattern \\\"parse_schedule_days|WEEKDAY|_DAYS\\\" ; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"parse_schedule_days|mon-fri\\",
+   "cd <lab_root>/fd9d9998a1/repo; Get-ChildItem .agents/skills/orca-team-workflow/tests | Select -Expand Name; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"schedule|days\\\" | select -First 30",
+   "cd <lab_root>/fd9d9998a1/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Select -Last 25; Select-String -Path .agents/skills/orca-team-workflow -Recurse -Pattern \\\"mon-fri\\\" -Include *.md,*.py | select -First 15",
+   "cd <lab_root>/fd9d9998a1/repo; Start-Sleep 45; \\\"done\\",
+   "cd <lab_root>/fd9d9998a1/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all > $env:TEMP\\o.txt 2>&1; \\\"exit=$LASTEXITCODE\\\"; Select-String -Path $env:TEMP\\o.txt -Pattern \\\"FAIL|Error|Ran |OK\\\" | select -Last 15; Get-ChildItem .agents/skills/orca-team-workflow -Recurse -Include *.md,*.py | Select-String -Pattern \\\"mon-fri|--days|--work-days\\\" | select -First 15",
+   "cd <lab_root>/fd9d9998a1/repo; $out = python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Out-String; \\\"exit=$LASTEXITCODE\\\"; ($out -split \\\"`n\\\" | Select-String -Pattern \\\"parse_schedule|FAIL|ERROR:|^Ran |^OK\\\") ; git status --short",
+   "cd <lab_root>/fd9d9998a1/repo; Start-Sleep 50; \\\"x\\",
+   "cd <lab_root>/fd9d9998a1/repo; Start-Sleep 30; \\\"x\\"
+  ]
+ }
+}

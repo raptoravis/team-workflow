@@ -1,0 +1,51 @@
+{
+ "ident": "50ca743446",
+ "task": "t1",
+ "condition": "C",
+ "text_files": [
+  "AGENTS.md"
+ ],
+ "path": "<lab_root>/50ca743446/repo",
+ "probe": {
+  "items": {
+   "ranges": true,
+   "wraparound": true,
+   "single_and_case": true,
+   "legacy": true,
+   "invalid": true,
+   "end_to_end": true,
+   "suite_passes": true,
+   "new_tests_detect_regression": true
+  },
+  "points": 8,
+  "max": 8,
+  "new_test_functions": 4
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 29,
+  "tokens": 51286,
+  "docs_present": [
+   "AGENTS.md"
+  ],
+  "docs_opened": [],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/50ca743446/repo; Select-String -Path .agents/skills/orca-team-workflow/scripts/contracts.py -Pattern \\\"parse_schedule_days|WEEKDAY|DAYS\\\" ; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"parse_schedule_days\\",
+   "cd <lab_root>/50ca743446/repo; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py,.agents/skills/orca-team-workflow/scripts/*.py,.agents/skills/orca-team-workflow/*.md -Pattern \\\"mon-fri|schedule_days\\\" | % { $_.Path.Split('\\')[-1] + ':' + $_.LineNumber + ':' + $_.Line.Trim() }",
+   "cd <lab_root>/50ca743446/repo; ls .agents/skills/orca-team-workflow/tests; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"contracts|^def test|^import|^from\\\" | select -First 40 | % { $_.Path.Split('\\')[-1] + ':' + $_.LineNumber + ':' + $_.Line }",
+   "cd <lab_root>/50ca743446/repo; (Get-Content .agents/skills/orca-team-workflow/scripts/work_window.py -Raw).Contains('x') | Out-Null; (gc .agents/skills/orca-team-workflow/scripts/work_window.py) -replace 'mon-fri, daily, or comma-separated weekdays','mon-fri, daily, or comma-separated weekdays/ranges (e.g. mon-wed,sat; fri-mon wraps)' | Set-Content .agents/skills/orca-team-workflow/scripts/work_window.py -Encoding utf8NoBOM; git diff --stat; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | select -Last 15",
+   "Start-Sleep 45; \\\"waited\\",
+   "cd <lab_root>/50ca743446/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all *> $env:TEMP\\o.txt; \\\"exit=$LASTEXITCODE\\\"; Select-String -Path $env:TEMP\\o.txt -Pattern \\\"FAILED|Traceback|^Ran |^OK|passed|failed\\\" | select -First 20",
+   "cd <lab_root>/50ca743446/repo; $o = python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Out-String; \\\"exit=$LASTEXITCODE\\\"; ($o -split \\\"`n\\\" | Select-String -Pattern \\\"FAIL|Traceback|Ran |^OK|passed|failed|ERROR:\\\") | select -First 20; git status --short",
+   "Start-Sleep 50; \\\"w\\",
+   "Start-Sleep 9; \\\"w\\",
+   "Start-Sleep 25; \\\"w\\",
+   "cd <lab_root>/50ca743446/repo; python -m unittest discover -s .agents/skills/orca-team-workflow/tests -p test_work_window.py -k ParseSchedule 2>&1 | select -Last 5"
+  ]
+ }
+}

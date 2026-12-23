@@ -479,7 +479,7 @@ def entry(argv=None):
     try:
         main(argv)
     except ImportError:
-        sys.exit("加密依赖不可用，请按 README 使用独立环境安装 requirements-workflow-access.txt")
+        sys.exit("加密依赖不可用，请使用独立环境安装 requirements-workflow-access.txt")
     except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
         sys.exit(str(exc))
 

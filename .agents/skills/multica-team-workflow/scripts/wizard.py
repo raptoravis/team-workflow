@@ -1730,7 +1730,7 @@ def main(argv=None):
     parser.add_argument("--postfix", help="Choose the suffix before first bot creation; supports {machine}, {engine}, {provider}, {set}; --postfix= explicitly selects no suffix")
     parser.add_argument("--node-postfix", action="append", help="Override one node's postfix: role.provider=SUFFIX (repeatable)")
     parser.add_argument("--mode", choices=("member", "admin", "cleanup"),
-                        help="Installation mode; asked on first setup and saved for updates")
+                        help="Installation mode; asked on first setup and saved for updates. cleanup UNINSTALLS the managed workflow on this machine; to remove finished issues' worktrees use cleanup_worktrees.py")
     for retired in ("--switch-admin", "--to-admin", "--to-node", "--handoff"):
         parser.add_argument(retired, help=argparse.SUPPRESS)
     parser.add_argument("--dispatch-engine", help="Local runtime provider or UUID for the native coordinator (default: saved or Codex)")

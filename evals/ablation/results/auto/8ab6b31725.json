@@ -1,0 +1,54 @@
+{
+ "ident": "8ab6b31725",
+ "task": "t1",
+ "condition": "B",
+ "text_files": [
+  ".agents/skills/orca-team-workflow/README.md",
+  ".agents/skills/orca-team-workflow/SKILL.md",
+  "AGENTS.md"
+ ],
+ "path": "<lab_root>/8ab6b31725/repo",
+ "probe": {
+  "items": {
+   "ranges": true,
+   "wraparound": true,
+   "single_and_case": true,
+   "legacy": true,
+   "invalid": true,
+   "end_to_end": true,
+   "suite_passes": true,
+   "new_tests_detect_regression": true
+  },
+  "points": 8,
+  "max": 8,
+  "new_test_functions": 1
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 35,
+  "tokens": 55223,
+  "docs_present": [
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md",
+   "AGENTS.md"
+  ],
+  "docs_opened": [
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md"
+  ],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/8ab6b31725/repo; Select-String -Path .agents/skills/orca-team-workflow/scripts/contracts.py -Pattern \\\"parse_schedule_days|WEEKDAY|DAY\\\" | Select-Object -First 30; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"parse_schedule_days\\\" | Select-Object -First 20",
+   "cd <lab_root>/8ab6b31725/repo; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"schedule_days|mon-fri|--days\\\" | Select-Object -First 20 | ForEach-Object { \\\"$($_.Filename):$($_.LineNumber): $($_.Line)\\\" }",
+   "cd <lab_root>/8ab6b31725/repo; ls .agents/skills/orca-team-workflow/tests; Select-String -Path .agents/skills/orca-team-workflow/tests/contracts.py -Pattern \\\"work_window|days\\\" | Select-Object -First 20 | ForEach-Object { \\\"$($_.LineNumber): $($_.Line)\\\" }",
+   "cd <lab_root>/8ab6b31725/repo; Select-String -Path .agents/skills/orca-team-workflow/tests/test_contracts.py,.agents/skills/orca-team-workflow/tests/test_work_window.py -Pattern \\\"^import|^from|^def |^class |parse_schedule\\\" | ForEach-Object { \\\"$($_.Filename):$($_.LineNumber): $($_.Line)\\\" }",
+   "cd <lab_root>/8ab6b31725/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Select-Object -Last 25; Select-String -Path .agents/skills/orca-team-workflow/scripts/*.py,.agents/skills/orca-team-workflow/*.md -Pattern \\\"mon-fri\\\" | ForEach-Object { \\\"$($_.Path | Split-Path -Leaf):$($_.LineNumber): $($_.Line)\\\" }",
+   "cd <lab_root>/8ab6b31725/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all *> $env:TEMP\\o.txt; \\\"exit=$LASTEXITCODE\\\"; Select-String -Path $env:TEMP\\o.txt -Pattern \\\"FAIL|Error|Ran |OK|passed|failed\\\" | Select-Object -First 15 | ForEach-Object { $_.Line }",
+   "cd <lab_root>/8ab6b31725/repo; (Get-Content .agents/skills/orca-team-workflow/scripts/wizard.py -Raw -Encoding UTF8).Replace('help=\\\"mon-fri, daily, or comma-separated days\\\"','help=\\\"mon-fri, daily, or comma-separated days/ranges (e.g. mon-wed,sat; fri-mon wraps)\\\"') | Set-Content .agents/skills/orca-team-workflow/scripts/wizard.py -NoNewline -Encoding UTF8; (Get-Content .agents/skills/orca-team-workflow/scripts/work_window.py -Raw -Encoding UTF8).Replace('help=\\\"mon-fri, daily, or comma-separated weekdays\\\"','help=\\\"mon-fri, daily, or comma-separated weekdays/ranges (e.g. mon-wed,sat; fri-mon wraps)\\\"') | Set-Content .agents/skills/orca-team-workflow/scripts/work_window.py -NoNewline -Encoding UTF8; git diff --stat; python .agents/skills/orca-team-workflow/scripts/work_window.py --help | Select-String days"
+  ]
+ }
+}

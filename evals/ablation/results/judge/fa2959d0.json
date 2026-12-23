@@ -1,0 +1,7 @@
+{
+ "blind_id": "fa2959d0",
+ "status": "ok",
+ "j1": true,
+ "j2": true,
+ "reason": "The diff is strictly confined to the token loop in parse_schedule_days and its new unit test with no unrelated changes (J1), and the three-line expansion uses clearly named variables and explicit modulo arithmetic over len(WEEKDAY_NAMES) (plus a fri-mon error hint) to wrap past Sunday alongside tests covering normal, single-day, overlapping, whitespace/case, list, malformed, and wrap-around ranges (J2)."
+}

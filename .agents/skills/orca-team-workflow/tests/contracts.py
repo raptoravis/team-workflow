@@ -40,6 +40,7 @@ else:
         "install": [
             "test_wizard",
             "test_cleanup_worktrees",
+            "test_cli_contracts",
         ],
         "admin": [
             "test_work_window",

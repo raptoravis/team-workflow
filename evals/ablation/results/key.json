@@ -1,0 +1,185 @@
+{
+ "code_sha256": "49cd68382cc77775f33fe6439b436443eb968cf6e68fbb63bb826694bbad91e6",
+ "labs": {
+  "160b8b0b20": {
+   "task": "t2",
+   "condition": "B",
+   "text_files": [
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/160b8b0b20/repo"
+  },
+  "1b7d4076bc": {
+   "task": "t2",
+   "condition": "A",
+   "text_files": [
+    ".agents/skills/multica-team-workflow/SKILL.md",
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md",
+    "README.md"
+   ],
+   "path": "<lab_root>/1b7d4076bc/repo"
+  },
+  "17948b27f1": {
+   "task": "t1",
+   "condition": "B",
+   "text_files": [
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/17948b27f1/repo"
+  },
+  "2f654c16c7": {
+   "task": "t1",
+   "condition": "A",
+   "text_files": [
+    ".agents/skills/multica-team-workflow/SKILL.md",
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md",
+    "README.md"
+   ],
+   "path": "<lab_root>/2f654c16c7/repo"
+  },
+  "50ca743446": {
+   "task": "t1",
+   "condition": "C",
+   "text_files": [
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/50ca743446/repo"
+  },
+  "51d2fe4762": {
+   "task": "t2",
+   "condition": "C",
+   "text_files": [
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/51d2fe4762/repo"
+  },
+  "1a577d73c4": {
+   "task": "t1",
+   "condition": "B",
+   "text_files": [
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/1a577d73c4/repo"
+  },
+  "bce9ac4930": {
+   "task": "t1",
+   "condition": "C",
+   "text_files": [
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/bce9ac4930/repo"
+  },
+  "ea3e6891ec": {
+   "task": "t2",
+   "condition": "B",
+   "text_files": [
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/ea3e6891ec/repo"
+  },
+  "7e3cca6956": {
+   "task": "t2",
+   "condition": "A",
+   "text_files": [
+    ".agents/skills/multica-team-workflow/SKILL.md",
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md",
+    "README.md"
+   ],
+   "path": "<lab_root>/7e3cca6956/repo"
+  },
+  "9cdb743167": {
+   "task": "t2",
+   "condition": "C",
+   "text_files": [
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/9cdb743167/repo"
+  },
+  "45b9e32c63": {
+   "task": "t1",
+   "condition": "A",
+   "text_files": [
+    ".agents/skills/multica-team-workflow/SKILL.md",
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md",
+    "README.md"
+   ],
+   "path": "<lab_root>/45b9e32c63/repo"
+  },
+  "d1cc7c97e8": {
+   "task": "t2",
+   "condition": "C",
+   "text_files": [
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/d1cc7c97e8/repo"
+  },
+  "2101c624c5": {
+   "task": "t1",
+   "condition": "C",
+   "text_files": [
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/2101c624c5/repo"
+  },
+  "7d998be930": {
+   "task": "t2",
+   "condition": "A",
+   "text_files": [
+    ".agents/skills/multica-team-workflow/SKILL.md",
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md",
+    "README.md"
+   ],
+   "path": "<lab_root>/7d998be930/repo"
+  },
+  "de2518cd16": {
+   "task": "t2",
+   "condition": "B",
+   "text_files": [
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/de2518cd16/repo"
+  },
+  "fd9d9998a1": {
+   "task": "t1",
+   "condition": "A",
+   "text_files": [
+    ".agents/skills/multica-team-workflow/SKILL.md",
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md",
+    "README.md"
+   ],
+   "path": "<lab_root>/fd9d9998a1/repo"
+  },
+  "8ab6b31725": {
+   "task": "t1",
+   "condition": "B",
+   "text_files": [
+    ".agents/skills/orca-team-workflow/README.md",
+    ".agents/skills/orca-team-workflow/SKILL.md",
+    "AGENTS.md"
+   ],
+   "path": "<lab_root>/8ab6b31725/repo"
+  }
+ }
+}

@@ -1,0 +1,45 @@
+{
+ "ident": "bce9ac4930",
+ "task": "t1",
+ "condition": "C",
+ "text_files": [
+  "AGENTS.md"
+ ],
+ "path": "<lab_root>/bce9ac4930/repo",
+ "probe": {
+  "items": {
+   "ranges": true,
+   "wraparound": true,
+   "single_and_case": true,
+   "legacy": true,
+   "invalid": true,
+   "end_to_end": true,
+   "suite_passes": true,
+   "new_tests_detect_regression": true
+  },
+  "points": 8,
+  "max": 8,
+  "new_test_functions": 2
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 22,
+  "tokens": 38043,
+  "docs_present": [
+   "AGENTS.md"
+  ],
+  "docs_opened": [],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/bce9ac4930/repo; Select-String -Path .agents/skills/orca-team-workflow/scripts/contracts.py -Pattern \\\"parse_schedule_days|WEEKDAYS|DAY_\\\" ; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"parse_schedule_days|mon-fri\\",
+   "cd <lab_root>/bce9ac4930/repo; ls .agents/skills/orca-team-workflow/tests; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py,.agents/skills/orca-team-workflow/scripts/*.py -Pattern \\\"mon,|weekday|--days|work-days\\\" | select -First 30",
+   "cd <lab_root>/bce9ac4930/repo; (Get-Content .agents/skills/orca-team-workflow/scripts/contracts.py -Raw) -match \\\"[^\\r]\\n\\\" ; sed -i 's/mon-fri, daily, or comma-separated weekdays/mon-fri, daily, or comma-separated weekdays or ranges (e.g. mon-wed,sat; fri-mon wraps)/' .agents/skills/orca-team-workflow/scripts/work_window.py 2>&1 | select -First 1; git diff --stat",
+   "cd <lab_root>/bce9ac4930/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | select -Last 25",
+   "cd <lab_root>/bce9ac4930/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Select-String -Pattern \\\"^Ran |^OK|FAILED|Error:|passed|failed\\\" | select -First 20"
+  ]
+ }
+}

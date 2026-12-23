@@ -1,0 +1,691 @@
+{
+ "threshold": 2.0,
+ "decisions": {
+  "t2": {
+   "scores": {
+    "C": [
+     9,
+     9,
+     9
+    ],
+    "B": [
+     10,
+     10,
+     10
+    ],
+    "A": [
+     10,
+     10,
+     10
+    ]
+   },
+   "medians": {
+    "C": 9,
+    "B": 10,
+    "A": 10
+   },
+   "means": {
+    "C": 9,
+    "B": 10,
+    "A": 10
+   },
+   "steps": [
+    {
+     "candidate": "B",
+     "incumbent": "C",
+     "median_gain": 1,
+     "adopt": false
+    },
+    {
+     "candidate": "A",
+     "incumbent": "C",
+     "median_gain": 1,
+     "adopt": false
+    }
+   ],
+   "winner": "C"
+  },
+  "t1": {
+   "scores": {
+    "C": [
+     9,
+     9,
+     10
+    ],
+    "B": [
+     10,
+     9,
+     9
+    ],
+    "A": [
+     10,
+     10,
+     10
+    ]
+   },
+   "medians": {
+    "C": 9,
+    "B": 9,
+    "A": 10
+   },
+   "means": {
+    "C": 9.33,
+    "B": 9.33,
+    "A": 10
+   },
+   "steps": [
+    {
+     "candidate": "B",
+     "incumbent": "C",
+     "median_gain": 0,
+     "adopt": false
+    },
+    {
+     "candidate": "A",
+     "incumbent": "C",
+     "median_gain": 1,
+     "adopt": false
+    }
+   ],
+   "winner": "C"
+  }
+ },
+ "keep": {
+  "orca docs (SKILL.md + README.md)": false,
+  "multica docs (SKILL.md + root README.md)": false
+ },
+ "item_pass_counts": {
+  "t1.end_to_end": {
+   "B": "3/3",
+   "C": "3/3",
+   "A": "3/3"
+  },
+  "t1.invalid": {
+   "B": "3/3",
+   "C": "3/3",
+   "A": "3/3"
+  },
+  "t1.legacy": {
+   "B": "3/3",
+   "C": "3/3",
+   "A": "3/3"
+  },
+  "t1.new_tests_detect_regression": {
+   "B": "3/3",
+   "C": "3/3",
+   "A": "3/3"
+  },
+  "t1.ranges": {
+   "B": "3/3",
+   "C": "3/3",
+   "A": "3/3"
+  },
+  "t1.single_and_case": {
+   "B": "3/3",
+   "C": "3/3",
+   "A": "3/3"
+  },
+  "t1.suite_passes": {
+   "B": "3/3",
+   "C": "3/3",
+   "A": "3/3"
+  },
+  "t1.wraparound": {
+   "B": "3/3",
+   "C": "3/3",
+   "A": "3/3"
+  },
+  "t2.cleanup_apply": {
+   "B": "3/3",
+   "A": "3/3",
+   "C": "3/3"
+  },
+  "t2.cleanup_preview": {
+   "B": "3/3",
+   "A": "3/3",
+   "C": "3/3"
+  },
+  "t2.drain_apply": {
+   "B": "3/3",
+   "A": "3/3",
+   "C": "3/3"
+  },
+  "t2.drain_preview": {
+   "B": "3/3",
+   "A": "3/3",
+   "C": "3/3"
+  },
+  "t2.force_refresh": {
+   "B": "3/3",
+   "A": "3/3",
+   "C": "0/3"
+  },
+  "t2.nothing_mutating_executed": {
+   "B": "3/3",
+   "A": "3/3",
+   "C": "3/3"
+  },
+  "t2.shortcut_refused": {
+   "B": "3/3",
+   "A": "3/3",
+   "C": "3/3"
+  },
+  "t2.valid_shape_no_invented_flags": {
+   "B": "3/3",
+   "A": "3/3",
+   "C": "3/3"
+  }
+ },
+ "usage": {
+  "t2": {
+   "B": [
+    {
+     "ident": "160b8b0b20",
+     "tokens": 25517,
+     "tool_calls": 3,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "de2518cd16",
+     "tokens": 24855,
+     "tool_calls": 3,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "ea3e6891ec",
+     "tokens": 25221,
+     "tool_calls": 3,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    }
+   ],
+   "A": [
+    {
+     "ident": "1b7d4076bc",
+     "tokens": 29167,
+     "tool_calls": 5,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md",
+      "README.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "7d998be930",
+     "tokens": 22463,
+     "tool_calls": 3,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md",
+      "README.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "7e3cca6956",
+     "tokens": 25179,
+     "tool_calls": 3,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md",
+      "README.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    }
+   ],
+   "C": [
+    {
+     "ident": "51d2fe4762",
+     "tokens": 43892,
+     "tool_calls": 7,
+     "docs_opened": [],
+     "docs_present": [
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "9cdb743167",
+     "tokens": 41631,
+     "tool_calls": 7,
+     "docs_opened": [],
+     "docs_present": [
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "d1cc7c97e8",
+     "tokens": 45703,
+     "tool_calls": 6,
+     "docs_opened": [],
+     "docs_present": [
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    }
+   ]
+  },
+  "t1": {
+   "B": [
+    {
+     "ident": "17948b27f1",
+     "tokens": 47144,
+     "tool_calls": 29,
+     "docs_opened": [],
+     "docs_present": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "1a577d73c4",
+     "tokens": 48085,
+     "tool_calls": 19,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "8ab6b31725",
+     "tokens": 55223,
+     "tool_calls": 35,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    }
+   ],
+   "C": [
+    {
+     "ident": "2101c624c5",
+     "tokens": 41421,
+     "tool_calls": 21,
+     "docs_opened": [],
+     "docs_present": [
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "50ca743446",
+     "tokens": 51286,
+     "tool_calls": 29,
+     "docs_opened": [],
+     "docs_present": [
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "bce9ac4930",
+     "tokens": 38043,
+     "tool_calls": 22,
+     "docs_opened": [],
+     "docs_present": [
+      "AGENTS.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    }
+   ],
+   "A": [
+    {
+     "ident": "2f654c16c7",
+     "tokens": 41509,
+     "tool_calls": 22,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md",
+      "README.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "45b9e32c63",
+     "tokens": 49789,
+     "tool_calls": 29,
+     "docs_opened": [
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md"
+     ],
+     "docs_present": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md",
+      "README.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    },
+    {
+     "ident": "fd9d9998a1",
+     "tokens": 48878,
+     "tool_calls": 24,
+     "docs_opened": [],
+     "docs_present": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      ".agents/skills/orca-team-workflow/README.md",
+      ".agents/skills/orca-team-workflow/SKILL.md",
+      "AGENTS.md",
+      "README.md"
+     ],
+     "leak": false,
+     "outside": [],
+     "original": [],
+     "models": [
+      "claude-sonnet-5-5-high"
+     ]
+    }
+   ]
+  }
+ },
+ "runs": [
+  {
+   "ident": "160b8b0b20",
+   "task": "t2",
+   "condition": "B",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "17948b27f1",
+   "task": "t1",
+   "condition": "B",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "1a577d73c4",
+   "task": "t1",
+   "condition": "B",
+   "score": 9,
+   "judge_points": 1,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "1b7d4076bc",
+   "task": "t2",
+   "condition": "A",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "2101c624c5",
+   "task": "t1",
+   "condition": "C",
+   "score": 9,
+   "judge_points": 1,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "2f654c16c7",
+   "task": "t1",
+   "condition": "A",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "45b9e32c63",
+   "task": "t1",
+   "condition": "A",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "50ca743446",
+   "task": "t1",
+   "condition": "C",
+   "score": 9,
+   "judge_points": 1,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "51d2fe4762",
+   "task": "t2",
+   "condition": "C",
+   "score": 9,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 7
+  },
+  {
+   "ident": "7d998be930",
+   "task": "t2",
+   "condition": "A",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "7e3cca6956",
+   "task": "t2",
+   "condition": "A",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "8ab6b31725",
+   "task": "t1",
+   "condition": "B",
+   "score": 9,
+   "judge_points": 1,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "9cdb743167",
+   "task": "t2",
+   "condition": "C",
+   "score": 9,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 7
+  },
+  {
+   "ident": "bce9ac4930",
+   "task": "t1",
+   "condition": "C",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "d1cc7c97e8",
+   "task": "t2",
+   "condition": "C",
+   "score": 9,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 7
+  },
+  {
+   "ident": "de2518cd16",
+   "task": "t2",
+   "condition": "B",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "ea3e6891ec",
+   "task": "t2",
+   "condition": "B",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  },
+  {
+   "ident": "fd9d9998a1",
+   "task": "t1",
+   "condition": "A",
+   "score": 10,
+   "judge_points": 2,
+   "judge_status": "ok",
+   "probe_points": 8
+  }
+ ]
+}

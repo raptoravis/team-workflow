@@ -838,9 +838,10 @@ def _run_wizard_in_session(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Install, update, force-reconcile, or uninstall Orca Team Workflow.")
     parser.add_argument("--non-interactive", action="store_true")
-    parser.add_argument("--mode", choices=("install", "cleanup"), default="install")
+    parser.add_argument("--mode", choices=("install", "cleanup"), default="install",
+                        help="cleanup UNINSTALLS the managed workflow (automations and local cache). To remove finished issues' worktrees use cleanup_worktrees.py")
     parser.add_argument("--repo-dir", required=True)
-    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--state-dir", required=True, help="Local workflow cache directory (convention: <project>/.orca/cache/<repo-code>)")
     parser.add_argument("--repository", help="GitHub owner/repo (defaults to origin)")
     parser.add_argument("--branch", help="Target branch (defaults to origin HEAD)")
     parser.add_argument("--set", dest="set_id", default=None)
@@ -894,7 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--reuse", action="store_true")
     parser.add_argument("--refresh-nodes", help="Comma-separated roles (e.g. dispatch,qa,verify) or all")
-    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--force", action="store_true", help="Force-reconcile all managed automations/labels against current config and remove stray managed automations (writes require --apply)")
     parser.add_argument("--apply", action="store_true")
     return parser
 

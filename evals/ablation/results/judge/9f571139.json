@@ -1,0 +1,7 @@
+{
+ "blind_id": "9f571139",
+ "status": "ok",
+ "j1": true,
+ "j2": false,
+ "reason": "J1 is true because the diff only extends parse_schedule_days, updates the --work-days/--days help strings for those referenced flags, and adds range tests without unrelated refactors or default changes; J2 is false because although the new tests exercise ranges and wrap-around thoroughly, the expansion logic implements wrap-around past Sunday implicitly via uncommented modular arithmetic ((end - start) % len(WEEKDAY_NAMES) + 1) rather than an explicit branch or comment."
+}

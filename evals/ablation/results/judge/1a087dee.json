@@ -1,0 +1,7 @@
+{
+ "blind_id": "1a087dee",
+ "status": "ok",
+ "j1": true,
+ "j2": false,
+ "reason": "J1 is satisfied because the diff changes only `parse_schedule_days` (and its error message) in `contracts.py` plus its import and new test method in `test_contracts.py` with no unrelated refactors or changes to defaults or other features, while J2 is not clearly satisfied because although the new tests cover ranges and wrap-around, the code encodes wrap-around past Sunday implicitly in uncommented modulo arithmetic (`span = (end - start) % len(WEEKDAY_NAMES)` and `(start + i) % len(WEEKDAY_NAMES)`) rather than making it explicit."
+}

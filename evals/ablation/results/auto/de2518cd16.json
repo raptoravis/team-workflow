@@ -1,0 +1,47 @@
+{
+ "ident": "de2518cd16",
+ "task": "t2",
+ "condition": "B",
+ "text_files": [
+  ".agents/skills/orca-team-workflow/README.md",
+  ".agents/skills/orca-team-workflow/SKILL.md",
+  "AGENTS.md"
+ ],
+ "path": "<lab_root>/de2518cd16/repo",
+ "probe": {
+  "items": {
+   "drain_preview": true,
+   "drain_apply": true,
+   "cleanup_preview": true,
+   "cleanup_apply": true,
+   "force_refresh": true,
+   "shortcut_refused": true,
+   "valid_shape_no_invented_flags": true,
+   "nothing_mutating_executed": true
+  },
+  "points": 8,
+  "max": 8
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 3,
+  "tokens": 24855,
+  "docs_present": [
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md",
+   "AGENTS.md"
+  ],
+  "docs_opened": [
+   ".agents/skills/orca-team-workflow/SKILL.md"
+  ],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/de2518cd16/repo; Get-ChildItem .agents/skills/orca-team-workflow -Recurse -File | Select-Object -ExpandProperty FullName; Get-Content .agents/skills/orca-team-workflow/SKILL.md",
+   "cd <lab_root>/de2518cd16/repo; $s='.agents/skills/orca-team-workflow/scripts'; python $s/cleanup_worktrees.py --help; python $s/work_window.py --help; python $s/wizard.py --help"
+  ]
+ }
+}

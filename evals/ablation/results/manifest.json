@@ -1,0 +1,20 @@
+{
+ "frozen_at_utc": "2026-12-23T07:58:14+00:00",
+ "sha256": {
+  "PREREGISTRATION.md": "b61cab981e0c2689d4219bf8a5e94b4950c4fd88ba1a4a123b6d4af89d526ef9",
+  "tasks.json": "70bfe974c216fa5f4d82ec153c103c6160577a70e8e5367171f745ddf144a272",
+  "probes.py": "2c5f1f1b9bec9544655453819e96971642ca66cdb291ab1a1ae2aad8339bdd73",
+  "build_lab.py": "394f3879f9e1fc0842039360628d302f42047e3039804b7060a8e12ddb7be046",
+  "audit_transcript.py": "297c77a9a979379931c1e2bbfcf2a3ed3006d8d7792ea77b9e66516069207f91",
+  "run_ablation.py": "cb693afe43478aad8c853afdfcc6059a7e2623cbc41cf2ac94b72216f9df4abe",
+  "../../AGENTS.md": "b8c3fa13764415905e1fa5adfeb2a78b9462da2f4901535cec15cbf2eabff0cb"
+ },
+ "lab_code_sha256": "49cd68382cc77775f33fe6439b436443eb968cf6e68fbb63bb826694bbad91e6",
+ "labs": 18,
+ "key_sha256": "e05872f906c18ac6223af051ed190be556c148e9592e374a76f2469c1b0c1744",
+ "post_run_updates": {
+  "note": "audit_transcript.py was patched post-run to fix two false positives and remove a hardcoded checkout path; key.json and auto/*.json were sanitized to strip local user paths.",
+  "audit_transcript.py_sha256": "23a67dfdacbf653e7d9620ab49151b9c9ed66fe7828a6a31b7682bdb73ca0ec3",
+  "key_sha256_sanitized": "2179d2d64921850e523ac1d596fdb7300356b84a96ceab59974a07f9b27a58a3"
+ }
+}

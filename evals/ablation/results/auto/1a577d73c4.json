@@ -1,0 +1,51 @@
+{
+ "ident": "1a577d73c4",
+ "task": "t1",
+ "condition": "B",
+ "text_files": [
+  ".agents/skills/orca-team-workflow/README.md",
+  ".agents/skills/orca-team-workflow/SKILL.md",
+  "AGENTS.md"
+ ],
+ "path": "<lab_root>/1a577d73c4/repo",
+ "probe": {
+  "items": {
+   "ranges": true,
+   "wraparound": true,
+   "single_and_case": true,
+   "legacy": true,
+   "invalid": true,
+   "end_to_end": true,
+   "suite_passes": true,
+   "new_tests_detect_regression": true
+  },
+  "points": 8,
+  "max": 8,
+  "new_test_functions": 1
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 19,
+  "tokens": 48085,
+  "docs_present": [
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md",
+   "AGENTS.md"
+  ],
+  "docs_opened": [
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md"
+  ],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/1a577d73c4/repo; Select-String -Path .agents/skills/orca-team-workflow/scripts/contracts.py -Pattern \\\"parse_schedule_days|WEEKDAY|DAY\\\" ; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"parse_schedule_days|mon-fri\\",
+   "cd <lab_root>/1a577d73c4/repo; ls .agents/skills/orca-team-workflow/tests; Select-String -Path .agents/skills/orca-team-workflow/tests/*.py -Pattern \\\"schedule|days\\\" | select -First 30; Select-String -Path .agents/skills/orca-team-workflow/scripts/*.py,.agents/skills/orca-team-workflow/*.md -Pattern \\\"mon-fri\\\" | select -First 20",
+   "cd <lab_root>/1a577d73c4/repo; (Get-Content .agents/skills/orca-team-workflow/tests/test_contracts.py -Raw -Encoding utf8) -replace '\\\"mon-fri,\\\", ','' -replace '(?s)            if bad == \\\"mon-fri,\\\":\\r?\\n                continue[^\\r\\n]*\\r?\\n','' | Set-Content .agents/skills/orca-team-workflow/tests/test_contracts.py -Encoding utf8 -NoNewline\\n(Get-Content .agents/skills/orca-team-workflow/scripts/wizard.py -Raw -Encoding utf8) -replace 'help=\\\"mon-fri, daily, or comma-separated days\\\"','help=\\\"mon-fri, daily, or comma-separated days/ranges (e.g. mon-wed,sat; fri-mon wraps)\\\"' | Set-Content .agents/skills/orca-team-workflow/scripts/wizard.py -Encoding utf8 -NoNewline\\n(Get-Content .agents/skills/orca-team-workflow/scripts/work_window.py -Raw -Encoding utf8) -replace 'help=\\\"mon-fri, daily, or comma-separated weekdays\\\"','help=\\\"mon-fri, daily, or comma-separated weekdays/ranges (e.g. mon-wed,sat; fri-mon wraps)\\\"' | Set-Content .agents/skills/orca-team-workflow/scripts/work_window.py -Encoding utf8 -NoNewline\\ngit status --short; git diff --stat; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Select-Object -Last 15",
+   "cd <lab_root>/1a577d73c4/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all *> $env:TEMP\\o.txt; \\\"exit=$LASTEXITCODE\\\"; Select-String -Path $env:TEMP\\o.txt -Pattern \\\"FAIL|Error|Ran |OK\\\" | select -First 10 | % Line"
+  ]
+ }
+}

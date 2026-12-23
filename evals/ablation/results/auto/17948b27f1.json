@@ -1,0 +1,52 @@
+{
+ "ident": "17948b27f1",
+ "task": "t1",
+ "condition": "B",
+ "text_files": [
+  ".agents/skills/orca-team-workflow/README.md",
+  ".agents/skills/orca-team-workflow/SKILL.md",
+  "AGENTS.md"
+ ],
+ "path": "<lab_root>/17948b27f1/repo",
+ "probe": {
+  "items": {
+   "ranges": true,
+   "wraparound": true,
+   "single_and_case": true,
+   "legacy": true,
+   "invalid": true,
+   "end_to_end": true,
+   "suite_passes": true,
+   "new_tests_detect_regression": true
+  },
+  "points": 8,
+  "max": 8,
+  "new_test_functions": 1
+ },
+ "audit": {
+  "models": [
+   "claude-sonnet-5-5-high"
+  ],
+  "tool_calls": 29,
+  "tokens": 47144,
+  "docs_present": [
+   ".agents/skills/orca-team-workflow/README.md",
+   ".agents/skills/orca-team-workflow/SKILL.md",
+   "AGENTS.md"
+  ],
+  "docs_opened": [],
+  "outside_lab_paths": [],
+  "original_checkout_paths": [],
+  "leak_violation": false,
+  "commands": [
+   "cd <lab_root>/17948b27f1/repo; Select-String -Path .agents\\skills\\orca-team-workflow\\scripts\\contracts.py -Pattern \\\"parse_schedule_days|WEEKDAY|DAY\\\" | Select-Object -First 30; Select-String -Path .agents\\skills\\orca-team-workflow\\tests\\*.py -Pattern \\\"parse_schedule_days|mon-fri\\\" | Select-Object -First 30",
+   "cd <lab_root>/17948b27f1/repo; Select-String -Path .agents\\skills\\orca-team-workflow\\tests\\*.py -Pattern \\\"schedule|work_window|--days\\\" | Select-Object -First 30 | ForEach-Object { \\\"$($_.Filename):$($_.LineNumber): $($_.Line)\\\" }; ls .agents\\skills\\orca-team-workflow\\tests",
+   "cd <lab_root>/17948b27f1/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all 2>&1 | Select-Object -Last 25",
+   "cd <lab_root>/17948b27f1/repo; Start-Sleep 60; \\\"ok\\",
+   "cd <lab_root>/17948b27f1/repo; python .agents/skills/orca-team-workflow/tests/contracts.py all > $env:TEMP\\otw_out.txt 2>&1; \\\"exit=$LASTEXITCODE\\\"; Select-String -Path $env:TEMP\\otw_out.txt -Pattern \\\"FAIL|Error|Ran |OK|passed\\\" | Select-Object -Last 15 | ForEach-Object Line",
+   "cd <lab_root>/17948b27f1/repo; Start-Sleep 8; \\\"x\\",
+   "cd <lab_root>/17948b27f1/repo; Start-Sleep 9; \\\"x\\",
+   "cd <lab_root>/17948b27f1/repo; Remove-Item $env:TEMP\\otw_out.txt -ErrorAction SilentlyContinue; git status --short"
+  ]
+ }
+}

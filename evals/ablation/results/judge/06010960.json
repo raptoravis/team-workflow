@@ -1,0 +1,7 @@
+{
+ "blind_id": "06010960",
+ "status": "ok",
+ "j1": true,
+ "j2": false,
+ "reason": "J1: The diff only updates parse_schedule_days in contracts.py, the --days help string in work_window.py, and ParseScheduleDaysTests in test_work_window.py, with no unrelated refactors, default changes, or edits to other features. J2: Although the new tests cover both standard and wrapping ranges (fri-mon, sun-mon, sat-fri,wed), the range-expansion logic leaves wrap-around past Sunday implicit in modular arithmetic ((end - start) % len(WEEKDAY_NAMES) + 1 and (start + i) % len(WEEKDAY_NAMES)) with no explicit end < start branch or explanatory comment."
+}

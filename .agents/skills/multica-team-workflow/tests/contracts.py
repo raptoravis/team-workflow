@@ -42,6 +42,7 @@ INSTALL_MODULES = {
     "test_issue_views",
     "test_naming",
     "test_instructions",
+    "test_cli_contracts",
 }
 
 

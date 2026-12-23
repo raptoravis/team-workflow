@@ -1,0 +1,7 @@
+{
+ "blind_id": "f8a5b6f4",
+ "status": "ok",
+ "j1": true,
+ "j2": true,
+ "reason": "J1 is true because the diff only modifies `parse_schedule_days` in `contracts.py`, updates the `--work-days` and `--days` help strings in `wizard.py` and `work_window.py`, and adds `parse_schedule_days` tests in `test_contracts.py` with no unrelated refactors or default changes; J2 is true because the expansion cleanly uses `% len(WEEKDAY_NAMES)` for circular wrap-around (with `fri-mon` wrap-around noted in the error/help text), and `test_schedule_days_ranges` covers normal, combined, overlapping, single-day, case/whitespace, list, wrap-around (`fri-mon`, `SAT-Mon , tue`, `sun-sat`), and malformed inputs."
+}
