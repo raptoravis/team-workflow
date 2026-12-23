@@ -316,6 +316,114 @@ test('text checkpoint requires this run, free entitlement, exact stage, pack and
     denied.arm(key)
     await assert.rejects(denied.approve(path,'PATCH',body))
   }
+  // A failed server check rolls back the stage reservation so approval succeeds once ready.
+  let current = { ...row, status: 'pending', reviewStage: null }
+  const retrying = freeReviewGuard(42, () => waiver, () => [current])
+  retrying.arm(key)
+  await assert.rejects(retrying.approve(path, 'PATCH', body), /stage mismatch/)
+  current = row
+  await retrying.approve(path, 'PATCH', body)
+})
+
+test('free review resume allows text checkpoint continuation once per step and blocks retries or paid options', async () => {
+  const key = '12345678-1234-1234-1234-123456789abc'
+  const packId = 'creator_playtest_' + createHash('sha256').update('42:' + key).digest('hex').slice(0, 32)
+  const path = '/api/creator/packs/' + packId + '/resume/stream'
+  let entry = { packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }
+  const waiver = { packId, status: 'used' }
+  const create = (w = waiver, getEntries = () => [entry]) => freeReviewGuard(42, () => w, getEntries)
+  const guard = create()
+  await assert.rejects(guard.resume(path, 'POST', { 'X-Doki-Start-Mode': 'continue_review' }, { autoApprove: false }))
+  guard.arm(key)
+  await guard.resume(path, 'POST', { 'X-Doki-Start-Mode': 'continue_review' }, { autoApprove: false, reviewPolicy: 'milestones' })
+  // Second resume at the same checkpoint step is rejected to prevent retry loops.
+  await assert.rejects(guard.resume(path, 'POST', { 'X-Doki-Start-Mode': 'continue_review' }, { autoApprove: false }))
+  // Advancing to subsequent text checkpoints (with omitted X-Doki-Start-Mode or continue_review) is allowed.
+  entry = { ...entry, checkpointStep: 'characters' }
+  await guard.resume(path, 'POST', {}, { autoApprove: false })
+  entry = { ...entry, checkpointStep: 'story' }
+  await guard.resume(path, 'POST', { 'x-doki-start-mode': 'continue_review' }, null)
+
+  // Concurrent resume calls are serialized/rejected while a verification is in flight.
+  let releaseResume
+  const slowResume = freeReviewGuard(
+    42,
+    () => new Promise(resolve => { releaseResume = () => resolve(waiver) }),
+    () => [{ packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }],
+  )
+  slowResume.arm(key)
+  const firstResume = slowResume.resume(path, 'POST', {}, { autoApprove: false })
+  await assert.rejects(slowResume.resume(path, 'POST', {}, { autoApprove: false }), /Paid retries/)
+  releaseResume()
+  await firstResume
+
+  for (const args of [
+    [path, 'GET', {}, {}],
+    [path.replace('/resume/stream', '/resume'), 'POST', {}, {}],
+    [path.replace(packId, 'other'), 'POST', {}, {}],
+    [path, 'POST', { 'X-Doki-Start-Mode': 'restart_stage' }, { autoApprove: false }],
+    [path, 'POST', { 'X-Card-Confirmation': 'tok-1' }, { autoApprove: false }],
+    [path, 'POST', {}, { autoApprove: false, extra: 1 }],
+    [path, 'POST', {}, { qaFaults: ['speech_retry_wait'] }],
+    [path, 'POST', {}, { reviewPolicy: 'unknown' }],
+  ]) {
+    const fresh = create(waiver, () => [{ packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }])
+    fresh.arm(key)
+    await assert.rejects(fresh.resume(...args), /Paid retries/)
+  }
+
+  for (const badRow of [
+    { ...entry, status: 'failed', error: 'boom' },
+    { ...entry, status: 'review', reviewStage: 'chapters' },
+    { ...entry, resumable: false },
+    { ...entry, error: 'partial' },
+    { ...entry, checkpointStep: 'assembled' },
+    { ...entry, checkpointStep: 'images' },
+    { ...entry, checkpointStep: 'published' },
+  ]) {
+    const fresh = create(waiver, () => [badRow])
+    fresh.arm(key)
+    await assert.rejects(fresh.resume(path, 'POST', {}, { autoApprove: false }), /Paid retries/)
+  }
+})
+
+test('free review adopt binds only a server-verified paused ephemeral playtest and blocks other packs', async () => {
+  const packId = 'creator_playtest_' + 'a'.repeat(32)
+  const waiver = { packId, status: 'used' }
+  let entry = { packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }
+  const guard = freeReviewGuard(42, () => waiver, () => [entry])
+  assert.equal(await guard.adopt(), packId)
+  assert.throws(() => guard.arm('12345678-1234-1234-1234-123456789abc'))
+  await guard.resume('/api/creator/packs/' + packId + '/resume/stream', 'POST', {}, { autoApprove: false })
+  await assert.rejects(
+    guard.resume('/api/creator/packs/creator_playtest_' + 'b'.repeat(32) + '/resume/stream', 'POST', {}, { autoApprove: false }),
+    /Paid retries/,
+  )
+  entry = { packId, status: 'review', resumable: true, reviewStage: 'story', error: null, checkpointStep: 'story' }
+  await guard.approve('/api/creator/packs/' + packId + '/generation-checkpoint', 'PATCH', { stage: 'story', payload: { toolFramework: {} } })
+
+  // arm() cannot race with an in-flight adopt().
+  let releaseAdopt
+  const racing = freeReviewGuard(
+    42,
+    () => new Promise(resolve => { releaseAdopt = () => resolve(waiver) }),
+    () => [{ packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }],
+  )
+  const pendingAdopt = racing.adopt()
+  assert.throws(() => racing.arm('12345678-1234-1234-1234-123456789abc'), /Invalid free story confirmation/)
+  releaseAdopt()
+  assert.equal(await pendingAdopt, packId)
+
+  for (const [badWaiver, badEntries] of [
+    [{ status: 'available' }, [entry]],
+    [{ packId: 'proj_0123456789abcdef', status: 'used' }, [{ ...entry, packId: 'proj_0123456789abcdef' }]],
+    [waiver, [{ ...entry, status: 'failed', error: 'err' }]],
+    [waiver, [{ ...entry, status: 'review', reviewStage: 'cover', checkpointStep: 'images' }]],
+    [waiver, [{ ...entry, status: 'pending', resumable: false, checkpointStep: 'chapters', reviewStage: null }]],
+    [waiver, [{ ...entry, status: 'pending', checkpointStep: 'assembled', reviewStage: null }]],
+  ]) {
+    await assert.rejects(freeReviewGuard(42, () => badWaiver, () => badEntries).adopt())
+  }
 })
 
 test('fixed dev emails are reused after release and never shared concurrently', async t => {

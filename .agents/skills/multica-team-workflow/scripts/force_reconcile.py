@@ -213,14 +213,14 @@ def general_patrol_binding(home, state):
 
 def sync_general_patrol(home, state, scripts_dir, cli, *, apply=False, force=False):
     """Keep an installed zero-token General Patrol runner pinned to the latest release and exact settings."""
-    from native_autopilots import GENERAL_RULES
+    from native_autopilots import GENERAL_PATROL_LEGACY_CRONS, GENERAL_RULES
     binding = general_patrol_binding(home, state)
     if not binding:
         return None
     release = Path(scripts_dir).parent.name
     desired_args = ["-I", "-B", "-X", "utf8", str(Path(scripts_dir) / "general_patrol_runtime.py")]
     desired_cron = GENERAL_RULES["general_patrol"][1]
-    legacy_crons = {"0,30 * * * *"}
+    legacy_crons = set(GENERAL_PATROL_LEGACY_CRONS)
     desired_name = binding.get("agent_name") or bot_name(
         "patrol",
         state["member"],

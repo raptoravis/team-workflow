@@ -263,7 +263,7 @@ def health_summary(state, plans, histories, metadata, now=None):
         stale_after = {"dev": 3 * DEV_INTERVAL_MINUTES * 60, "qa_handoff": 3 * DEV_INTERVAL_MINUTES * 60,
                        "ci": 3600,
                        "scan": 6 * 3600, "test": 6 * 3600,
-                       "general_patrol": 3 * 3600}.get(lane, 5400)
+                       "general_patrol": 12 * 3600}.get(lane, 5400)
         heartbeat = metadata.get("mtw_native_heartbeat" if lane == "dev" else f"mtw_native_{lane}_heartbeat")
         # CONTROL survives handover. Only runs of this exact rule can establish
         # when its own heartbeats could have started.

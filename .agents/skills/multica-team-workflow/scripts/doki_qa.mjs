@@ -125,31 +125,113 @@ async function checkAccount(client, session, email, reviewPack) {
   }
 }
 
+const textReviewStages = new Set(['source', 'chapters', 'locations', 'characters', 'story'])
+const resumeBodyKeys = new Set(['autoApprove', 'reviewPolicy', 'deferValidation', 'qaFaults'])
+const reviewPolicies = new Set(['milestones', 'auto', 'all'])
+const ephemeralPackPattern = /^creator_playtest_[0-9a-f]{32}$/
+
 // Match begin_create's idempotency key for this account, never a pack ID from the page.
 export function freeReviewGuard(owner, check, api) {
   let packId
+  let adopting
+  let resuming = false
   const approved = new Set()
+  const resumed = new Set()
+  const verifyWaiver = async target => {
+    const waiver = await check(target)
+    if (waiver?.packId !== target || !['held', 'used'].includes(waiver.status)) {
+      throw Error('Free story confirmation not bound to this pack')
+    }
+    return waiver
+  }
+  const singleEntry = async target => {
+    const entries = await api('/api/creator/packs/generations')
+    const matches = entries.filter(row => row.packId === target)
+    if (matches.length !== 1) throw Error('QA review stage mismatch')
+    return matches[0]
+  }
   return {
     arm(key) {
       requireRun(key)
-      if (packId || !owner) throw Error('Invalid free story confirmation')
+      if (packId || adopting || !owner) throw Error('Invalid free story confirmation')
       packId = 'creator_playtest_' + createHash('sha256').update(owner + ':' + key).digest('hex').slice(0, 32)
+    },
+    async adopt() {
+      if (packId) return packId
+      if (!owner) throw Error('Invalid free story confirmation')
+      if (!adopting) {
+        adopting = (async () => {
+          const waiver = await check(true)
+          const target = waiver?.packId
+          if (!target || !ephemeralPackPattern.test(target) || !['held', 'used'].includes(waiver.status)) {
+            throw Error('Free story confirmation not bound to this pack')
+          }
+          const entry = await singleEntry(target)
+          const textReview = entry.status === 'review' && textReviewStages.has(entry.reviewStage)
+          const textPending = entry.status === 'pending' && entry.resumable === true && !entry.reviewStage &&
+            textReviewStages.has(entry.checkpointStep)
+          if (entry.error || (!textReview && !textPending)) {
+            throw Error('QA review stage mismatch')
+          }
+          if (packId && packId !== target) throw Error('Invalid free story confirmation')
+          packId = target
+          return packId
+        })().finally(() => { adopting = undefined })
+      }
+      return adopting
     },
     async approve(path, method, body) {
       const stage = body?.stage
       if (!packId || path !== '/api/creator/packs/' + packId + '/generation-checkpoint' ||
-          method !== 'PATCH' || !['source', 'chapters', 'locations', 'characters', 'story'].includes(stage) ||
+          method !== 'PATCH' || !textReviewStages.has(stage) ||
           !body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload) ||
           Object.keys(body).length !== 2 || approved.has(stage)) throw Error('QA review not permitted')
       approved.add(stage)
-      const waiver = await check(packId)
-      if (waiver?.packId !== packId || !['held', 'used'].includes(waiver.status)) {
-        throw Error('Free story confirmation not bound to this pack')
+      try {
+        await verifyWaiver(packId)
+        const entry = await singleEntry(packId)
+        if (entry.status !== 'review' || entry.reviewStage !== stage || entry.error) {
+          throw Error('QA review stage mismatch')
+        }
+      } catch (error) {
+        approved.delete(stage)
+        throw error
       }
-      const entries = await api('/api/creator/packs/generations')
-      const matches = entries.filter(row => row.packId === packId)
-      if (matches.length !== 1 || matches[0].status !== 'review' ||
-          matches[0].reviewStage !== stage || matches[0].error) throw Error('QA review stage mismatch')
+    },
+    async resume(path, method, headers = {}, body = null) {
+      if (!packId || resuming || path !== '/api/creator/packs/' + packId + '/resume/stream' || method !== 'POST') {
+        throw Error('Paid retries and extra media are disabled')
+      }
+      const normalized = Object.fromEntries(
+        Object.entries(headers || {}).map(([k, v]) => [k.toLowerCase(), v]),
+      )
+      const startMode = normalized['x-doki-start-mode']
+      if (normalized['x-card-confirmation'] || (startMode && startMode !== 'continue_review')) {
+        throw Error('Paid retries and extra media are disabled')
+      }
+      if (body !== null && body !== undefined) {
+        if (typeof body !== 'object' || Array.isArray(body) ||
+            Object.keys(body).some(k => !resumeBodyKeys.has(k)) ||
+            (body.autoApprove !== undefined && body.autoApprove !== null && typeof body.autoApprove !== 'boolean') ||
+            (body.reviewPolicy !== undefined && body.reviewPolicy !== null && !reviewPolicies.has(body.reviewPolicy)) ||
+            (body.deferValidation !== undefined && body.deferValidation !== null && typeof body.deferValidation !== 'boolean') ||
+            (body.qaFaults !== undefined && body.qaFaults !== null && (!Array.isArray(body.qaFaults) || body.qaFaults.length > 0))) {
+          throw Error('Paid retries and extra media are disabled')
+        }
+      }
+      resuming = true
+      try {
+        await verifyWaiver(packId)
+        const entry = await singleEntry(packId)
+        const step = entry.checkpointStep
+        if (entry.status !== 'pending' || entry.resumable !== true || entry.reviewStage || entry.error ||
+            !textReviewStages.has(step) || resumed.has(step)) {
+          throw Error('Paid retries and extra media are disabled')
+        }
+        resumed.add(step)
+      } finally {
+        resuming = false
+      }
     },
   }
 }
@@ -553,12 +635,18 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
             submitting = false
           }
         } else if (/^\/api\/creator\/packs\/[^/]+\/(resume|art|generation-checkpoint)(\/|$)/.test(path)) {
-          if (!creator || !submitted || url.search || req.headers().authorization !== 'DokiSession ' + session.session_id ||
-              !path.endsWith('/generation-checkpoint')) throw Error('Paid retries and extra media are disabled')
-          await review.approve(path, req.method(), req.postDataJSON())
-          const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('QA review failed') })
-          if (response.status() >= 300 && response.status() < 400) throw Error('QA review redirect refused')
-          return route.fulfill({ response })
+          const isCheckpoint = /^\/api\/creator\/packs\/[^/]+\/generation-checkpoint$/.test(path)
+          const isResumeStream = /^\/api\/creator\/packs\/[^/]+\/resume\/stream$/.test(path)
+          if (!creator || url.search || req.headers().authorization !== 'DokiSession ' + session.session_id ||
+              (!isCheckpoint && !isResumeStream)) throw Error('Paid retries and extra media are disabled')
+          if (!submitted) await review.adopt()
+          if (isCheckpoint) {
+            await review.approve(path, req.method(), req.postDataJSON())
+            const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('QA review failed') })
+            if (response.status() >= 300 && response.status() < 400) throw Error('QA review redirect refused')
+            return route.fulfill({ response })
+          }
+          await review.resume(path, req.method(), req.headers(), req.postData() ? req.postDataJSON() : null)
         } else if (/^\/api\/(creator|studio)(\/|$)/.test(path)) {
           // Only allow non-publishing draft playtest/framework reads or explicit helpers via accountApi;
           // block browser-initiated publish, delete, fork, or media generation mutations.

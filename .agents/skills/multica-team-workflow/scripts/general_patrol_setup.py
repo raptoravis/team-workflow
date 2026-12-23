@@ -383,7 +383,7 @@ def confirm(home, *, api=None, require_recent_run=True):
         matched = bool(
             row and row["status"] == "completed" and row["trigger_id"] == trigger["id"]
             and row["autopilot_id"] == rid and row["task_id"] == proof["task"] and row["id"] == proof["run"]
-            and 0 <= now - proof["observed_at"] <= 4200
+            and 0 <= now - proof["observed_at"] <= 15000
             and _ts(row["created_at"]) - 2 <= proof["observed_at"] <= _ts(row["completed_at"]) + 2
         )
     except (KeyError, TypeError, ValueError):

@@ -48,6 +48,14 @@ class InstructionContracts(unittest.TestCase):
             self.assertEqual(opts.repo_dir, "/work/My App")
             self.assertEqual(opts.state_dir, "/work/.multica/cache/demo")
 
+    def test_skill_checks_cache_and_asks_cache_or_fresh_install_first(self):
+        body = (ROOT / "SKILL.md").read_text(encoding="utf8")
+        self.assertIn(".multica/cache/", body)
+        self.assertIn("set.json", body)
+        self.assertIn("cache", body)
+        self.assertIn("全新安装", body)
+        self.assertLess(body.index(".multica/cache/"), body.index('python "<技能目录>/scripts/wizard.py"'))
+
     def test_package_entry_point_resumes_with_the_same_external_cache(self):
         import wizard
 

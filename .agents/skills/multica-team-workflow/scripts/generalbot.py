@@ -76,7 +76,7 @@ def project_issues(state, api):
 
 
 def _is_patrol_spec(spec):
-    """Only the General Patrol rule may still carry its legacy half-hour cron when read."""
+    """Only the General Patrol rule may still carry a legacy cron when read."""
     return spec.get("state_key") == "general_patrol_autopilot_id"
 
 
@@ -273,7 +273,7 @@ def health(state, data, now, *, check_rules=True):
                 if not last:
                     awaiting.append(spec["title"])
                     continue
-        limit = {"dev": 15, "qa_handoff": 15, "general_patrol": 120, "general_quality": 1500, "general_daily": 1500,
+        limit = {"dev": 15, "qa_handoff": 15, "general_patrol": 300, "general_quality": 1500, "general_daily": 1500,
                  "general_weekly": 10140}.get(lane, 90)
         if status in ("failed", "timed_out", "canceled", "cancelled"):
             faults.append(spec["title"] + " 最近运行异常")

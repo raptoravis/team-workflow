@@ -301,7 +301,7 @@ def _plan_general_patrol(home, config, remote):
                 raise ValueError("General patrol agent ownership changed")
             if not ag.get("archived_at") and ag.get("status") != "idle":
                 raise ValueError("General patrol agent is busy with a patrol pass (retryable): wait for it to finish, "
-                                 "then run cleanup again; the hourly schedule is paused when cleanup applies")
+                                 "then run cleanup again; the patrol schedule is paused when cleanup applies")
             if not ag.get("archived_at") or (ag.get("permission_mode") or ag.get("visibility")) != "private":
                 gp["agent"] = dict(id=ag_id, name=ag.get("name", binding.get("agent_name", "General Patrol")),
                                    archived=bool(ag.get("archived_at")))

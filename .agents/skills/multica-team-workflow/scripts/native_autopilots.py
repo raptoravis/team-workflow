@@ -225,8 +225,10 @@ def refresh_overdue_schedule(api, detail, spec, now, *, allow_legacy=False):
 PROJECT_REPORTS = frozenset({"general_daily", "general_weekly"})
 
 
+GENERAL_PATROL_LEGACY_CRONS = ("0,30 * * * *", "0 * * * *")
+
 GENERAL_RULES = {
-    "general_patrol": ("项目巡检", "0 * * * *"),
+    "general_patrol": ("项目巡检", "0 */4 * * *"),
     "general_daily": ("项目日报", "0 10 * * *"),
     "general_weekly": ("项目周报", "10 10 * * 1"),
     "general_quality": ("质量审计", "15 9 * * *"),
@@ -329,7 +331,7 @@ def rule_specs(config):
             specs[lane] = dict(title=TITLES[lane], cron=cron, state_key=lane + "_autopilot_id",
                                prompt=f"MTW_NATIVE_{lane.upper()} {scope_digest(config)} {TITLES[lane]}")
             if lane == "general_patrol":
-                specs[lane]["legacy_crons"] = ("0,30 * * * *",)
+                specs[lane]["legacy_crons"] = GENERAL_PATROL_LEGACY_CRONS
             if not cron:
                 repo = dict(path="repository.full_name", op="equals", value=config["repository"].split("/", 1)[1])
                 if lane == "general_commits":

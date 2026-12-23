@@ -102,10 +102,46 @@ class GeneralPatrolSlimmingTests(unittest.TestCase):
             return gb.scheduled_run(api, rule, spec)
 
         self.assertIsNone(read("0,30 * * * *")["status"])
-        self.assertEqual(read("0 * * * *")["next_run_at"], base["next_run_at"])
+        self.assertIsNone(read("0 * * * *")["status"])
+        self.assertEqual(read("0 */4 * * *")["next_run_at"], base["next_run_at"])
         self.assertEqual(read("*/7 * * * *"), {"status": "unknown"})
         dev = na.rule_specs(fx.state)["dev"]
         self.assertEqual(read(dev["legacy_crons"][0], dev), {"status": "unknown"})
+
+    def test_general_patrol_four_hour_staleness_thresholds(self):
+        import native_health as nh
+
+        fx = self._fixture()
+        spec = na.rule_specs(fx.state)["general_patrol"]
+        self.assertEqual(spec["cron"], "0 */4 * * *")
+        self.assertEqual(spec["legacy_crons"], ("0,30 * * * *", "0 * * * *"))
+
+        patrol_rule = next(r for r in fx.data["rules"]["autopilots"] if r["id"] == "general_patrol")
+        patrol_rule["next_run_at"] = (NOW + timedelta(minutes=30)).isoformat()
+        patrol_rule["last_run_status"] = "completed"
+
+        patrol_rule["last_run_at"] = (NOW - timedelta(minutes=245)).isoformat()
+        fresh = gb.health(fx.state, fx.data, NOW)
+        self.assertFalse(any("长时间未运行" in f for f in fresh["faults"]))
+
+        patrol_rule["last_run_at"] = (NOW - timedelta(minutes=305)).isoformat()
+        stale = gb.health(fx.state, fx.data, NOW)
+        self.assertIn(spec["title"] + " 长时间未运行", stale["faults"])
+
+        plan = dict(
+            id="general_patrol",
+            spec=spec,
+            data=dict(
+                autopilot=dict(patrol_rule, status="active"),
+                triggers=[dict(
+                    id="tr-patrol", autopilot_id="general_patrol", kind="schedule", enabled=True,
+                    cron_expression="0 */4 * * *", timezone="Asia/Shanghai",
+                    next_run_at=(NOW + timedelta(minutes=30)).isoformat(), last_fired_at=None,
+                )],
+            ),
+        )
+        summary = nh.health_summary(fx.state, {"general_patrol": plan}, {"general_patrol": []}, {}, now=NOW)
+        self.assertEqual(summary["lanes"]["general_patrol"]["stale_after_seconds"], 12 * 3600)
 
     def test_patrol_delegates_rules_and_heartbeats_when_watchdog_active(self):
         fx = self._fixture()
@@ -247,7 +283,7 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
             workspace="w", project="p", owner="o", control_issue="ctrl", tech_lead="o",
             repository="github.com/org/demo", branch="dev", scope="scope",
             agent="ag-patrol", runtime="rt-patrol", runtime_profile="rp-patrol", daemon="d-1",
-            autopilot="ap-patrol", trigger="tr-patrol", cron="0 * * * *",
+            autopilot="ap-patrol", trigger="tr-patrol", cron="0 */4 * * *",
             instructions="MTW_GENERAL_PATROL scope Zero-token",
             prompt="MTW_NATIVE_GENERAL_PATROL scope mtw:General项目巡检",
             custom_args=[], agent_name="mtw:Patrol-alice-pc-python",
@@ -265,7 +301,7 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
         )
         self.trigger = dict(
             id="tr-patrol", autopilot_id="ap-patrol", kind="schedule", enabled=True,
-            cron_expression="0 * * * *", timezone="Asia/Shanghai",
+            cron_expression="0 */4 * * *", timezone="Asia/Shanghai",
         )
         self.task = dict(
             id="t-1", agent_id="ag-patrol", workspace_id="w", runtime_id="rt-patrol",
@@ -507,6 +543,39 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
             with patch.object(gp_setup, "check_scope"):
                 verified = gp_setup.confirm(home, api=api, require_recent_run=True)
             self.assertEqual(verified["run"], "run-sched")
+            # A scheduled patrol run from ~3h50m ago (within the 4h + 10m window) still verifies;
+            # one older than 15000s is rejected.
+            within_dt = now_dt - timedelta(seconds=13800)
+            runs[-1]["created_at"] = (within_dt - timedelta(seconds=5)).isoformat()
+            runs[-1]["completed_at"] = within_dt.isoformat()
+            save(receipt_path, dict(
+                run="run-sched", task="task-sched", scope=binding["scope"],
+                release=binding["release"], observed_at=int(within_dt.timestamp()),
+                rules_delegated_to="watchdog", notification="quiet", recorded=True,
+                alerts=0, transitions=0,
+            ))
+            with patch.object(gp_setup, "check_scope"):
+                self.assertEqual(gp_setup.confirm(home, api=api, require_recent_run=True)["run"], "run-sched")
+            stale_dt = now_dt - timedelta(seconds=15100)
+            runs[-1]["created_at"] = (stale_dt - timedelta(seconds=5)).isoformat()
+            runs[-1]["completed_at"] = stale_dt.isoformat()
+            save(receipt_path, dict(
+                run="run-sched", task="task-sched", scope=binding["scope"],
+                release=binding["release"], observed_at=int(stale_dt.timestamp()),
+                rules_delegated_to="watchdog", notification="quiet", recorded=True,
+                alerts=0, transitions=0,
+            ))
+            with patch.object(gp_setup, "check_scope"):
+                with self.assertRaisesRegex(ValueError, "No matching recent completed"):
+                    gp_setup.confirm(home, api=api, require_recent_run=True)
+            runs[-1]["created_at"] = (now_dt - timedelta(seconds=5)).isoformat()
+            runs[-1]["completed_at"] = now_dt.isoformat()
+            save(receipt_path, dict(
+                run="run-sched", task="task-sched", scope=binding["scope"],
+                release=binding["release"], observed_at=int(now_dt.timestamp()),
+                rules_delegated_to="watchdog", notification="quiet", recorded=True,
+                alerts=0, transitions=0,
+            ))
             # A completed schedule Run without completed_at must not crash with TypeError.
             runs[-1]["completed_at"] = None
             with patch.object(gp_setup, "check_scope"):
@@ -898,12 +967,26 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
             )
             self.assertEqual(migrated["general_patrol_agent"], "patrol-runner")
             self.assertEqual(fx.autos[patrol_ap_id]["assignee_id"], "patrol-runner")
-            self.assertEqual(fx.triggers[patrol_ap_id][0]["cron_expression"], "0 * * * *")
+            self.assertEqual(fx.triggers[patrol_ap_id][0]["cron_expression"], "0 */4 * * *")
             self.assertTrue(binding_path.is_file())
-            self.assertEqual(json.loads(binding_path.read_text(encoding="utf-8"))["cron"], "0 * * * *")
+            self.assertEqual(json.loads(binding_path.read_text(encoding="utf-8"))["cron"], "0 */4 * * *")
             updated_ledger = json.loads((fx.home / "resources.json").read_text(encoding="utf-8"))
             updated_entry = next(e for e in updated_ledger["created"] if e["kind"] == "autopilot" and e["id"] == patrol_ap_id)
             self.assertEqual(updated_entry["details"]["assignee_id"], "patrol-runner")
+
+            # 5. Upgrading an existing zero-token installation on legacy hourly cron ("0 * * * *")
+            # migrates cleanly without --force.
+            fx.triggers[patrol_ap_id][0]["cron_expression"] = "0 * * * *"
+            saved_binding = json.loads(binding_path.read_text(encoding="utf-8"))
+            saved_binding["cron"] = "0 * * * *"
+            save(binding_path, saved_binding)
+            migrated_4h = tb.native.provision_native(
+                fx.team, fx.home, fx.user, member="alice",
+                rows=fx.rows, args=args, apply=True, trigger_scan=False,
+            )
+            self.assertEqual(migrated_4h["general_patrol_agent"], "patrol-runner")
+            self.assertEqual(fx.triggers[patrol_ap_id][0]["cron_expression"], "0 */4 * * *")
+            self.assertEqual(json.loads(binding_path.read_text(encoding="utf-8"))["cron"], "0 */4 * * *")
 
 
 if __name__ == "__main__":
