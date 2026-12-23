@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,6 +18,7 @@ from contracts import (
     valid_sha,
 )
 from publisher_check import git
+from session_cache import current_session
 from state_store import ensure_safe_path
 
 
@@ -68,6 +70,47 @@ def _safe_relative_part(repo: Path, rel_path: str) -> Path:
 
 
 def validate_catalog(
+    repo_dir: str | Path,
+    *,
+    repository: str,
+    branch: str,
+    scope: str,
+    index_path: str = CATALOG_INDEX_PATH,
+    mode: str = "split",
+    expected_base: str | None = None,
+) -> dict[str, Any]:
+    session = current_session()
+    cache_key = None
+    if session is not None:
+        cache_key = (
+            str(Path(repo_dir).expanduser().resolve()),
+            canonical_repo(repository),
+            branch,
+            scope,
+            index_path,
+            mode,
+            expected_base,
+        )
+        with session.lock:
+            cached = session.catalog_summaries.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+    result = _compute_validate_catalog(
+        repo_dir,
+        repository=repository,
+        branch=branch,
+        scope=scope,
+        index_path=index_path,
+        mode=mode,
+        expected_base=expected_base,
+    )
+    if session is not None and cache_key is not None:
+        with session.lock:
+            session.catalog_summaries[cache_key] = copy.deepcopy(result)
+    return result
+
+
+def _compute_validate_catalog(
     repo_dir: str | Path,
     *,
     repository: str,

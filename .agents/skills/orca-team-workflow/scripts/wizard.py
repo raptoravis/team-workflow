@@ -32,6 +32,7 @@ from contracts import (
 from github_api import GitHubClient
 from orca_cli import OrcaClient
 from publisher_check import check_git_identity, detect_default_branch, git, repo_origin
+from session_cache import api_session, parallel_calls, parallel_reads
 from state_store import (
     SKILL_ROOT,
     ensure_safe_path,
@@ -282,11 +283,18 @@ def _automation_specs(
     return specs
 
 
-def _resolve_orca_repo_id(orca: OrcaClient, repo_path: Path, repository: str) -> str | None:
-    try:
-        repos = orca.repo_list()
-    except Exception:
-        return None
+def _resolve_orca_repo_id(
+    orca: OrcaClient,
+    repo_path: Path,
+    repository: str,
+    *,
+    repos: list[dict[str, Any]] | None = None,
+) -> str | None:
+    if repos is None:
+        try:
+            repos = orca.repo_list()
+        except Exception:
+            return None
     norm_path = str(repo_path).casefold().replace("\\", "/").rstrip("/")
     for row in repos:
         if not isinstance(row, dict):
@@ -300,20 +308,27 @@ def _resolve_orca_repo_id(orca: OrcaClient, repo_path: Path, repository: str) ->
     return None
 
 
-def _resolve_default_agent(orca: OrcaClient, requested: str | None, previous: dict[str, Any]) -> str:
+def _resolve_default_agent(
+    orca: OrcaClient,
+    requested: str | None,
+    previous: dict[str, Any],
+    *,
+    installed: list[dict[str, Any]] | None = None,
+) -> str:
     if requested:
         return requested
     if previous.get("default_agent"):
         return previous["default_agent"]
-    try:
-        installed = orca.installed_agents()
+    if installed is None:
+        try:
+            installed = orca.installed_agents()
+        except Exception:
+            installed = None
+    if installed:
         for row in installed:
             if row.get("default"):
                 return row["id"]
-        if installed:
-            return installed[0]["id"]
-    except Exception:
-        pass
+        return installed[0]["id"]
     return "codex"
 
 
@@ -327,12 +342,14 @@ def _sync_automations(
     apply: bool,
     force: bool,
     refresh_roles: set[str] | None,
+    live_list: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     desired = _automation_specs(config, release, schedule)
     slug = _repo_slug(config["repository"])
     managed_prefix = f"otw:{slug}:{config['set_id']}:"
     recorded = dict(ledger.get("automations") or {})
-    live_list = orca.automations_list()
+    if live_list is None:
+        live_list = orca.automations_list()
     live_by_id = {a["id"]: a for a in live_list if isinstance(a, dict) and a.get("id")}
     live_by_name = {a["name"]: a for a in live_list if isinstance(a, dict) and a.get("name")}
 
@@ -341,6 +358,10 @@ def _sync_automations(
     bot_name = config.get("bot_name") or None
     repo_selector = f"id:{config['orca_repo_id']}" if config.get("orca_repo_id") else f"path:{config['repo_dir']}"
     workspace_selector = f"path:{config['repo_dir']}"
+
+    create_jobs: dict[str, Any] = {}
+    edit_jobs: dict[str, Any] = {}
+    remove_jobs: dict[str, Any] = {}
 
     for lane, spec in desired.items():
         role = spec["role"]
@@ -378,11 +399,7 @@ def _sync_automations(
                     "repo": None if (bot_name or use_existing) else repo_selector,
                     "precheck": spec.get("precheck"),
                 }
-                created = orca.automations_create(**create_kwargs)
-                aid = created.get("id") or (created.get("automation") or {}).get("id")
-                if not aid:
-                    raise RuntimeError(f"Orca did not return an automation id for lane {lane}")
-                new_recorded[lane] = aid
+                create_jobs[lane] = lambda _kw=create_kwargs: orca.automations_create(**_kw)
         else:
             aid = live["id"]
             desired_provider = None if bot_name else (role_agent or config["default_agent"])
@@ -393,27 +410,30 @@ def _sync_automations(
                 or live.get("precheck") != spec.get("precheck")
                 or live.get("trigger") != spec["trigger"]
                 or (spec.get("time_hhmm") and live.get("time", spec.get("time_hhmm")) != spec["time_hhmm"])
+                or (spec.get("day") is not None and live.get("day", spec.get("day")) != spec.get("day"))
                 or (spec.get("timezone") and live.get("timezone", spec.get("timezone")) != spec["timezone"])
+                or (bot_name and role_agent and live.get("agent", role_agent) != role_agent)
                 or (bot_name and role_model and live.get("model") != role_model)
+                or (bot_name and role_effort and live.get("effort", role_effort) != role_effort)
                 or (desired_provider and live.get("provider", desired_provider) != desired_provider)
             )
             if needs_edit:
                 plan["update"].append(lane)
                 if apply:
-                    orca.automations_edit(
-                        aid,
-                        name=spec["name"],
-                        prompt=spec["prompt"],
-                        trigger=spec["trigger"],
-                        time_hhmm=spec.get("time_hhmm"),
-                        day=spec.get("day"),
-                        timezone=spec.get("timezone"),
-                        precheck=spec.get("precheck") or "",
-                        provider=desired_provider,
-                        agent=role_agent if bot_name else None,
-                        model=role_model if bot_name else None,
-                        effort=role_effort if bot_name else None,
-                    )
+                    edit_kwargs: dict[str, Any] = {
+                        "name": spec["name"],
+                        "prompt": spec["prompt"],
+                        "trigger": spec["trigger"],
+                        "time_hhmm": spec.get("time_hhmm"),
+                        "day": spec.get("day"),
+                        "timezone": spec.get("timezone"),
+                        "precheck": spec.get("precheck") or "",
+                        "provider": desired_provider,
+                        "agent": role_agent if bot_name else None,
+                        "model": role_model if bot_name else None,
+                        "effort": role_effort if bot_name else None,
+                    }
+                    edit_jobs[lane] = lambda _aid=aid, _kw=edit_kwargs: orca.automations_edit(_aid, **_kw)
             else:
                 plan["unchanged"].append(lane)
             new_recorded[lane] = aid
@@ -427,7 +447,7 @@ def _sync_automations(
                 plan["remove_extra"].append({"id": old_id, "name": live_by_id[old_id].get("name", old_lane)})
                 removed_ids.add(old_id)
                 if apply:
-                    orca.automations_remove(old_id)
+                    remove_jobs[old_id] = lambda _id=old_id: orca.automations_remove(_id)
         if force:
             for live in live_list:
                 if not isinstance(live, dict) or not live.get("id"):
@@ -438,15 +458,39 @@ def _sync_automations(
                     plan["remove_extra"].append({"id": lid, "name": name})
                     removed_ids.add(lid)
                     if apply:
-                        orca.automations_remove(lid)
+                        remove_jobs[lid] = lambda _id=lid: orca.automations_remove(_id)
 
     if apply:
-        ledger["automations"] = new_recorded
-        # Read-back verification on force or apply.
-        post_live = {a["id"]: a for a in orca.automations_list() if isinstance(a, dict) and a.get("id")}
-        missing = [lane for lane, aid in new_recorded.items() if aid not in post_live]
-        if missing:
-            raise RuntimeError(f"Read-back verification failed; missing automations: {missing}")
+        all_write_jobs: dict[tuple[str, str], Any] = {}
+        for lane, job in create_jobs.items():
+            all_write_jobs[("create", lane)] = job
+        for lane, job in edit_jobs.items():
+            all_write_jobs[("edit", lane)] = job
+        for rid, job in remove_jobs.items():
+            all_write_jobs[("remove", rid)] = job
+        write_results = parallel_calls(all_write_jobs) if all_write_jobs else {}
+
+        for lane in plan["create"]:
+            created = write_results[("create", lane)]
+            aid = created.get("id") or (created.get("automation") or {}).get("id")
+            if not aid:
+                raise RuntimeError(f"Orca did not return an automation id for lane {lane}")
+            new_recorded[lane] = aid
+
+        # Preserve deterministic lane ordering in ledger.
+        ordered_recorded = {lane: new_recorded[lane] for lane in desired if lane in new_recorded}
+        for lane, aid in new_recorded.items():
+            if lane not in ordered_recorded:
+                ordered_recorded[lane] = aid
+        ledger["automations"] = ordered_recorded
+
+        # Read-back verification when mutations occurred or any recorded ID was absent from the initial inventory.
+        mutated = bool(all_write_jobs)
+        if mutated or any(aid not in live_by_id for aid in ordered_recorded.values()):
+            post_live = {a["id"]: a for a in orca.automations_list() if isinstance(a, dict) and a.get("id")}
+            missing = [lane for lane, aid in ordered_recorded.items() if aid not in post_live]
+            if missing:
+                raise RuntimeError(f"Read-back verification failed; missing automations: {missing}")
         plan["verified"] = True
     return plan
 
@@ -465,8 +509,11 @@ def run_cleanup_uninstall(
     to_remove = [{"lane": lane, "id": aid} for lane, aid in sorted(automations.items()) if aid in live_ids]
 
     if apply:
-        for row in to_remove:
-            orca.automations_remove(row["id"])
+        if to_remove:
+            parallel_calls({
+                row["id"]: (lambda _id=row["id"]: orca.automations_remove(_id))
+                for row in to_remove
+            })
         ledger["automations"] = {}
         ledger["uninstalled_at"] = format_utc(datetime.now(timezone.utc))
         save_ledger(home, ledger)
@@ -488,6 +535,16 @@ def run_wizard(
     orca: OrcaClient | None = None,
     gh: GitHubClient | None = None,
 ) -> dict[str, Any]:
+    with api_session():
+        return _run_wizard_in_session(args, orca=orca, gh=gh)
+
+
+def _run_wizard_in_session(
+    args: argparse.Namespace,
+    *,
+    orca: OrcaClient | None = None,
+    gh: GitHubClient | None = None,
+) -> dict[str, Any]:
     home = ensure_safe_path(Path(args.state_dir).expanduser())
     orca = orca or OrcaClient(cwd=args.repo_dir)
 
@@ -503,8 +560,15 @@ def run_wizard(
     if args.reuse and not previous:
         raise ValueError("--reuse 需要已有的安装配置")
 
-    repository = args.repository or previous.get("repository") or repo_origin(repo)
-    branch = args.branch or previous.get("branch") or detect_default_branch(repo)
+    repo_meta_jobs: dict[str, Any] = {}
+    if not (args.repository or previous.get("repository")):
+        repo_meta_jobs["repository"] = lambda: repo_origin(repo)
+    if not (args.branch or previous.get("branch")):
+        repo_meta_jobs["branch"] = lambda: detect_default_branch(repo)
+    repo_meta = parallel_reads(repo_meta_jobs) if repo_meta_jobs else {}
+
+    repository = args.repository or previous.get("repository") or repo_meta["repository"]
+    branch = args.branch or previous.get("branch") or repo_meta["branch"]
     set_id = (args.set_id or previous.get("set_id") or "default").strip().lower()
     scope = scope_digest(repository, branch, set_id)
 
@@ -569,14 +633,7 @@ def run_wizard(
                 raise ValueError(f"Invalid concurrency for {role}: {val}")
             concurrency[role] = val
 
-    # Bot & Agent & per-role models/servers.
     bot_name = args.bot if args.bot is not None else previous.get("bot_name", "")
-    if bot_name:
-        bots = orca.bot_list()
-        if bots and not any(b.get("name") == bot_name for b in bots):
-            raise ValueError(f"Orca bot {bot_name!r} not found in `orca bot list`")
-
-    default_agent = _resolve_default_agent(orca, args.agent, previous)
     role_models = dict(previous.get("role_models") or {})
     for role, model_cfg in _parse_role_models(args.role_model or []).items():
         role_models[role] = {**role_models.get(role, {}), **model_cfg}
@@ -607,8 +664,45 @@ def run_wizard(
                 raise ValueError(f"Unknown roles in --refresh-nodes: {unknown}")
             refresh_roles = set(raw_roles)
 
-    orca_repo_id = _resolve_orca_repo_id(orca, repo, repository)
-    git_identity = check_git_identity(repo)
+    sync_labels = (refresh_roles is None) or bool(args.force)
+
+    # Wave-1 parallel prefetch across Orca, GitHub, and local Git.
+    def _safe_repo_list() -> list[dict[str, Any]] | None:
+        try:
+            return orca.repo_list()
+        except Exception:
+            return None
+
+    def _safe_installed_agents() -> list[dict[str, Any]] | None:
+        try:
+            return orca.installed_agents()
+        except Exception:
+            return None
+
+    wave1_jobs: dict[str, Any] = {
+        "repos": _safe_repo_list,
+        "automations": orca.automations_list,
+        "git_identity": lambda: check_git_identity(repo),
+    }
+    if bot_name:
+        wave1_jobs["bots"] = orca.bot_list
+    if not args.agent and not previous.get("default_agent"):
+        wave1_jobs["installed_agents"] = _safe_installed_agents
+    if sync_labels and hasattr(gh, "list_labels"):
+        wave1_jobs["labels"] = gh.list_labels
+
+    prefetched = parallel_reads(wave1_jobs)
+
+    if bot_name:
+        bots = prefetched["bots"]
+        if bots and not any(b.get("name") == bot_name for b in bots):
+            raise ValueError(f"Orca bot {bot_name!r} not found in `orca bot list`")
+
+    default_agent = _resolve_default_agent(
+        orca, args.agent, previous, installed=prefetched.get("installed_agents")
+    )
+    orca_repo_id = _resolve_orca_repo_id(orca, repo, repository, repos=prefetched["repos"])
+    git_identity = prefetched["git_identity"]
     release = publish_release(home, source_root=SKILL_ROOT, apply=args.apply)
 
     enable_qa = previous.get("enable_qa", True) if args.enable_qa is None else bool(args.enable_qa)
@@ -665,29 +759,38 @@ def run_wizard(
         "updated_at": format_utc(datetime.now(timezone.utc)),
     }
 
-    # Sync GitHub labels (skipped only during narrow --refresh-nodes without --force).
-    sync_labels = (refresh_roles is None) or bool(args.force)
-    labels_plan = gh.sync_managed_labels(apply=args.apply) if sync_labels else {"skipped": True}
-
     ledger = load_ledger(home)
-    auto_plan = _sync_automations(
-        config,
-        release,
-        schedule,
-        ledger,
-        orca,
-        apply=args.apply,
-        force=bool(args.force),
-        refresh_roles=refresh_roles,
-    )
 
-    if args.apply:
-        home.mkdir(parents=True, exist_ok=True)
-        if orca_repo_id and hasattr(orca, "repo_set_external_worktree_visibility"):
+    # Reconcile GitHub labels, Orca automations, and repo worktree visibility concurrently.
+    sync_jobs: dict[str, Any] = {
+        "automations": lambda: _sync_automations(
+            config,
+            release,
+            schedule,
+            ledger,
+            orca,
+            apply=args.apply,
+            force=bool(args.force),
+            refresh_roles=refresh_roles,
+            live_list=prefetched["automations"],
+        ),
+    }
+    if sync_labels:
+        sync_jobs["labels"] = lambda: gh.sync_managed_labels(apply=args.apply)
+    if args.apply and orca_repo_id and hasattr(orca, "repo_set_external_worktree_visibility"):
+        def _set_visibility() -> None:
             try:
                 orca.repo_set_external_worktree_visibility(orca_repo_id, "show")
             except Exception:
                 pass
+        sync_jobs["visibility"] = _set_visibility
+
+    sync_results = parallel_calls(sync_jobs)
+    labels_plan = sync_results.get("labels", {"skipped": True})
+    auto_plan = sync_results["automations"]
+
+    if args.apply:
+        home.mkdir(parents=True, exist_ok=True)
         issue_prompt = _load_and_render_template(
             Path(release["templates_dir"]),
             "coordinator-issue.tmpl",

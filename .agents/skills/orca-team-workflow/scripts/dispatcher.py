@@ -61,7 +61,8 @@ from finding_intake import intake_allowed
 from github_api import GitHubClient
 from issue_workspace import ensure_issue_worktree
 from orca_cli import OrcaClient
-from publisher_check import git
+from publisher_check import fetch_branch, git
+from session_cache import api_session, parallel_reads
 from state_store import (
     SKILL_ROOT,
     load_config,
@@ -323,17 +324,20 @@ def reconcile_active_workers(
     gh: GitHubClient,
     orca: OrcaClient,
     now_utc: datetime,
+    *,
+    worker_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Inspect active Orca dispatches, apply structured worker results, and guard against unverifiable liveness."""
     events: list[dict[str, Any]] = []
-    has_remote = any(
-        isinstance(cfg, dict) and cfg.get("on_server")
-        for cfg in (config.get("role_models") or {}).values()
-    )
-    try:
-        worker_rows = orca.worker_list(run_id=state.get("orchestration_run_id"), include_remote=has_remote)
-    except TypeError:
-        worker_rows = orca.worker_list(run_id=state.get("orchestration_run_id"))
+    if worker_rows is None:
+        has_remote = any(
+            isinstance(cfg, dict) and cfg.get("on_server")
+            for cfg in (config.get("role_models") or {}).values()
+        )
+        try:
+            worker_rows = orca.worker_list(run_id=state.get("orchestration_run_id"), include_remote=has_remote)
+        except TypeError:
+            worker_rows = orca.worker_list(run_id=state.get("orchestration_run_id"))
     live_workers = {
         w.get("dispatchId") or w.get("id"): w
         for w in worker_rows
@@ -347,6 +351,52 @@ def reconcile_active_workers(
             for rk in ("tested", "published", "merged", "verified", "workspace"):
                 if rk in disk_entry:
                     state["issues"][num_str][rk] = disk_entry[rk]
+
+    # Batch missing worker_show probes concurrently before reconciling transitions.
+    missing_show_ids = [
+        active["dispatch_id"]
+        for num_str, entry in (state.get("issues") or {}).items()
+        if int(num_str) in open_by_num
+        and isinstance((active := entry.get("active_worker")), dict)
+        and active.get("dispatch_id")
+        and active["dispatch_id"] not in live_workers
+    ]
+    if missing_show_ids:
+        def _safe_show(did: str) -> dict[str, Any] | None:
+            try:
+                return orca.worker_show(did)
+            except Exception:
+                return None
+
+        shown = parallel_reads({did: (lambda _d=did: _safe_show(_d)) for did in dict.fromkeys(missing_show_ids)})
+        for did, info in shown.items():
+            if info is not None:
+                live_workers[did] = info
+
+    # Batch transcript reads for all settled/finished workers in parallel.
+    finished_read_ids: list[str] = []
+    for num_str, entry in (state.get("issues") or {}).items():
+        if int(num_str) not in open_by_num:
+            continue
+        active = entry.get("active_worker")
+        if not isinstance(active, dict) or not active.get("dispatch_id"):
+            continue
+        did = active["dispatch_id"]
+        info = live_workers.get(did)
+        raw_st = (info or {}).get("state") or (info or {}).get("status") or "unknown"
+        t_state = str(raw_st).lower()
+        s_reason = str((info or {}).get("stopReason") or "").lower()
+        if not (t_state in ("running", "working", "queued", "starting", "pending", "in_progress", "dispatched") and s_reason != "lost"):
+            finished_read_ids.append(did)
+    prefetched_outputs: dict[str, str] = {}
+    if finished_read_ids:
+        def _safe_read(did: str) -> str:
+            try:
+                return _read_worker_text(orca, did)
+            except Exception:
+                return ""
+
+        prefetched_outputs = parallel_reads({did: (lambda _d=did: _safe_read(_d)) for did in dict.fromkeys(finished_read_ids)})
 
     for num_str, entry in list((state.get("issues") or {}).items()):
         active = entry.get("active_worker")
@@ -363,11 +413,6 @@ def reconcile_active_workers(
         ticket = active.get("ticket")
         origin_stage = active.get("stage") or _issue_stage(issue)
         worker_info = live_workers.get(dispatch_id)
-        if worker_info is None and dispatch_id:
-            try:
-                worker_info = orca.worker_show(dispatch_id)
-            except Exception:
-                worker_info = None
 
         # Real `orca orchestration worker-list/worker-show --json` uses `state` ("running", "succeeded", "failed").
         raw_state = (worker_info or {}).get("state") or (worker_info or {}).get("status") or "unknown"
@@ -394,13 +439,8 @@ def reconcile_active_workers(
                         pass
             continue
 
-        # Read bounded transcript/output across pages.
-        output_text = ""
-        if dispatch_id:
-            try:
-                output_text = _read_worker_text(orca, dispatch_id)
-            except Exception:
-                output_text = ""
+        # Read bounded transcript/output across pages (using pre-fetched batch result).
+        output_text = prefetched_outputs.get(dispatch_id, "") if dispatch_id else ""
 
         parsed = parse_worker_result(output_text)
         settled_ok = task_state in ("succeeded", "settled", "completed", "done")
@@ -613,6 +653,7 @@ def reconcile_manual_merges(
 ) -> list[dict[str, Any]]:
     """Zero-token poll of PRs awaiting manual merge so post-merge stage2/closure advances automatically."""
     events: list[dict[str, Any]] = []
+    candidates: list[tuple[int, dict[str, Any], dict[str, Any], dict[str, Any], int]] = []
     for num_str, entry in list((state.get("issues") or {}).items()):
         if not isinstance(entry, dict) or entry.get("wait_reason") != "merge_manual":
             continue
@@ -624,9 +665,25 @@ def reconcile_manual_merges(
         pr_number = pub.get("pr_number")
         if not pr_number:
             continue
+        candidates.append((issue_num, entry, issue, pub, int(pr_number)))
+
+    if not candidates:
+        return events
+
+    def _safe_get_pr(pr_num: int) -> dict[str, Any] | None:
         try:
-            pr = gh.get_pr(int(pr_number))
+            return gh.get_pr(pr_num)
         except Exception:
+            return None
+
+    prs_by_num = parallel_reads({
+        pr_num: (lambda _p=pr_num: _safe_get_pr(_p))
+        for _, _, _, _, pr_num in candidates
+    })
+
+    for issue_num, entry, issue, pub, pr_number in candidates:
+        pr = prs_by_num.get(pr_number)
+        if not isinstance(pr, dict):
             continue
         pr_state = str(pr.get("state") or "").upper()
         if pr_state == "MERGED":
@@ -1111,19 +1168,27 @@ def select_dispatchable_issues(
 
 
 def _has_manual_merge_activity(state: dict[str, Any], gh: GitHubClient) -> bool:
+    pr_nums: list[int] = []
     for entry in (state.get("issues") or {}).values():
         if not isinstance(entry, dict) or entry.get("wait_reason") != "merge_manual":
             continue
         pr_num = (entry.get("published") or {}).get("pr_number")
-        if not pr_num:
-            continue
+        if pr_num:
+            pr_nums.append(int(pr_num))
+    if not pr_nums:
+        return False
+
+    def _safe_get_pr(pr_num: int) -> dict[str, Any] | None:
         try:
-            pr = gh.get_pr(int(pr_num))
+            return gh.get_pr(pr_num)
         except Exception:
-            continue
-        if str(pr.get("state") or "").upper() in ("MERGED", "CLOSED"):
-            return True
-    return False
+            return None
+
+    prs = parallel_reads({num: (lambda _p=num: _safe_get_pr(_p)) for num in dict.fromkeys(pr_nums)})
+    return any(
+        isinstance(pr, dict) and str(pr.get("state") or "").upper() in ("MERGED", "CLOSED")
+        for pr in prs.values()
+    )
 
 
 def _has_healable_issues(open_issues: list[dict[str, Any]], state: dict[str, Any], config: dict[str, Any]) -> bool:
@@ -1145,33 +1210,38 @@ def _has_healable_issues(open_issues: list[dict[str, Any]], state: dict[str, Any
 
 def run_precheck(home: Path, *, gh: GitHubClient | None = None, orca: OrcaClient | None = None, now: datetime | None = None) -> dict[str, Any]:
     """Fast zero-token check returning whether a dispatch pass has actionable work."""
-    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
-    config = load_config(home)
-    state = load_runtime_state(home, config["scope"])
-    gh = gh or GitHubClient(config["repository"], cwd=config["repo_dir"])
-    ww = load_work_window(home)
-    win = ww.get("window")
-    if isinstance(win, dict) and win.get("state") == "paused":
-        return {"should_run": False, "reason": "work_window_paused"}
+    with api_session():
+        now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+        config = load_config(home)
+        state = load_runtime_state(home, config["scope"])
+        gh = gh or GitHubClient(config["repository"], cwd=config["repo_dir"])
+        ww = load_work_window(home)
+        win = ww.get("window")
+        if isinstance(win, dict) and win.get("state") == "paused":
+            return {"should_run": False, "reason": "work_window_paused"}
 
-    open_issues = gh.list_issues(state="open", limit=1000)
-    has_active_workers = any(
-        isinstance(e.get("active_worker"), dict) for e in (state.get("issues") or {}).values()
-    )
-    drain_locked = set(win.get("locked_issues") or []) if (isinstance(win, dict) and win.get("mode") == "drain" and win.get("state") == "armed") else None
-    dispatchable = select_dispatchable_issues(open_issues, state, config, drain_locked=drain_locked, now_utc=now_utc)
-    manual_merge_ready = _has_manual_merge_activity(state, gh)
-    healable = _has_healable_issues(open_issues, state, config)
-    has_stale_slot = bool(state.get("merge_slot")) and not has_active_workers
-    if has_active_workers or dispatchable or manual_merge_ready or healable or has_stale_slot:
-        return {
-            "should_run": True,
-            "active_workers": has_active_workers,
-            "dispatchable_count": len(dispatchable),
-            "manual_merge_ready": manual_merge_ready,
-            "healable": healable,
-        }
-    return {"should_run": False, "reason": "idle_queue"}
+        pre_reads = parallel_reads({
+            "open_issues": lambda: gh.list_issues(state="open", limit=1000),
+            "manual_merge_ready": lambda: _has_manual_merge_activity(state, gh),
+        })
+        open_issues = pre_reads["open_issues"]
+        has_active_workers = any(
+            isinstance(e.get("active_worker"), dict) for e in (state.get("issues") or {}).values()
+        )
+        drain_locked = set(win.get("locked_issues") or []) if (isinstance(win, dict) and win.get("mode") == "drain" and win.get("state") == "armed") else None
+        dispatchable = select_dispatchable_issues(open_issues, state, config, drain_locked=drain_locked, now_utc=now_utc)
+        manual_merge_ready = pre_reads["manual_merge_ready"]
+        healable = _has_healable_issues(open_issues, state, config)
+        has_stale_slot = bool(state.get("merge_slot")) and not has_active_workers
+        if has_active_workers or dispatchable or manual_merge_ready or healable or has_stale_slot:
+            return {
+                "should_run": True,
+                "active_workers": has_active_workers,
+                "dispatchable_count": len(dispatchable),
+                "manual_merge_ready": manual_merge_ready,
+                "healable": healable,
+            }
+        return {"should_run": False, "reason": "idle_queue"}
 
 
 def run_pass(
@@ -1183,6 +1253,18 @@ def run_pass(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Execute one full deterministic dispatch cycle."""
+    with api_session():
+        return _run_pass_in_session(home, dry_run=dry_run, gh=gh, orca=orca, now=now)
+
+
+def _run_pass_in_session(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    gh: GitHubClient | None = None,
+    orca: OrcaClient | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     config = load_config(home)
     gh = gh or GitHubClient(config["repository"], cwd=config["repo_dir"])
@@ -1193,11 +1275,34 @@ def run_pass(
 
     with state_lock(home, name="dispatch.lock"):
         state = load_runtime_state(home, config["scope"])
-        open_issues = gh.list_issues(state="open", limit=1000)
+
+        def _load_workers() -> list[dict[str, Any]]:
+            has_remote = any(
+                isinstance(cfg, dict) and cfg.get("on_server")
+                for cfg in (config.get("role_models") or {}).values()
+            )
+            try:
+                return orca.worker_list(run_id=state.get("orchestration_run_id"), include_remote=has_remote)
+            except TypeError:
+                return orca.worker_list(run_id=state.get("orchestration_run_id"))
+
+        wave1_jobs: dict[str, Any] = {
+            "open_issues": lambda: gh.list_issues(state="open", limit=1000),
+        }
+        if not dry_run:
+            wave1_jobs["workers"] = _load_workers
+        wave1 = parallel_reads(wave1_jobs)
+        open_issues = wave1["open_issues"]
         open_by_num = {int(i["number"]): i for i in open_issues}
 
         # 1. Reconcile active Orca workers, manually-merged PRs, merge_slot, and orphaned stages first.
-        reconciled = [] if dry_run else reconcile_active_workers(home, config, state, open_by_num, gh, orca, now_utc)
+        reconciled = (
+            []
+            if dry_run
+            else reconcile_active_workers(
+                home, config, state, open_by_num, gh, orca, now_utc, worker_rows=wave1.get("workers")
+            )
+        )
         if not dry_run:
             reconciled.extend(reconcile_manual_merges(home, config, state, open_by_num, gh, orca, now_utc))
             reconciled.extend(reconcile_merge_slot(home, config, state, open_by_num, gh, now_utc))
@@ -1305,8 +1410,7 @@ def run_pass(
                     needs_new = not (isinstance(entry.get("workspace"), dict) and entry["workspace"].get("path"))
                     if (needs_new or needs_refresh) and cached_target_sha is None:
                         try:
-                            git(config["repo_dir"], "fetch", "--no-tags", "origin", f"refs/heads/{config['branch']}", timeout=60)
-                            fetched = git(config["repo_dir"], "rev-parse", "FETCH_HEAD", check=False)
+                            fetched = fetch_branch(config["repo_dir"], config["branch"], timeout=60)
                             if valid_sha(fetched):
                                 cached_target_sha = fetched
                         except Exception:

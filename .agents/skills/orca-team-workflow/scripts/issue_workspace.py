@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from contracts import scope_digest, valid_sha
-from publisher_check import check_origin, common_git_dir, git
+from publisher_check import check_origin, common_git_dir, fetch_branch, git
 from state_store import ensure_safe_path, load_config, load_runtime_state, save_runtime_state, state_lock
 
 
@@ -135,8 +135,7 @@ def ensure_issue_worktree(
                 if valid_sha(base_sha):
                     latest_base = base_sha
                 else:
-                    git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{target_branch}", timeout=60)
-                    latest_base = git(repo, "rev-parse", "FETCH_HEAD")
+                    latest_base = fetch_branch(repo, target_branch, timeout=60)
                 if valid_sha(latest_base):
                     record["latest_target_sha"] = latest_base
                     dirty = git(path, "status", "--porcelain", check=False)
@@ -163,8 +162,7 @@ def ensure_issue_worktree(
     names = workspace_names(issue_number, title)
     path = issue_worktree_path(policy, names)
     if not base_sha:
-        git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{target_branch}", timeout=60)
-        base_sha = git(repo, "rev-parse", "FETCH_HEAD")
+        base_sha = fetch_branch(repo, target_branch, timeout=60)
     if not valid_sha(base_sha):
         raise ValueError(f"Invalid base_sha for worktree creation: {base_sha!r}")
 

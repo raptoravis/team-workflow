@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -13,6 +14,7 @@ from github_api import GitHubClient
 from issue_workspace import validate_workspace_record, workspace_policy
 from orca_cli import OrcaClient
 from publisher_check import check_origin, common_git_dir, git
+from session_cache import api_session, current_session, parallel_reads
 from state_store import ensure_safe_path, load_config, load_runtime_state, save_runtime_state, state_lock
 
 TEST_CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -24,6 +26,13 @@ GIT_OPERATIONS = (
 
 
 def registered_worktrees(repo: Path) -> dict[Path, dict[str, str]]:
+    session = current_session()
+    repo_key = str(Path(repo).resolve())
+    if session is not None:
+        with session.lock:
+            cached = session.worktrees.get(repo_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
     entries: dict[Path, dict[str, str]] = {}
     raw = git(repo, "worktree", "list", "--porcelain", "-z")
     for block in raw.split("\0\0"):
@@ -37,6 +46,9 @@ def registered_worktrees(repo: Path) -> dict[Path, dict[str, str]]:
             fields[k] = v if sep else "1"
         if "worktree" in fields:
             entries[Path(fields["worktree"]).resolve()] = fields
+    if session is not None:
+        with session.lock:
+            session.worktrees[repo_key] = copy.deepcopy(entries)
     return entries
 
 
@@ -245,6 +257,21 @@ def cleanup(
     gh: GitHubClient | None = None,
     orca: OrcaClient | None = None,
 ) -> dict[str, Any]:
+    with api_session():
+        return _cleanup_in_session(
+            home, issues=issues, apply=apply, include_caches=include_caches, gh=gh, orca=orca
+        )
+
+
+def _cleanup_in_session(
+    home: Path,
+    *,
+    issues: tuple[int, ...] = (),
+    apply: bool = False,
+    include_caches: bool = False,
+    gh: GitHubClient | None = None,
+    orca: OrcaClient | None = None,
+) -> dict[str, Any]:
     safe_home = ensure_safe_path(home)
     config = load_config(safe_home)
     repo = ensure_safe_path(Path(config["repo_dir"]).expanduser())
@@ -261,17 +288,6 @@ def cleanup(
     removed: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
 
-    # Pre-fetch GitHub issue states in one bulk query when possible to avoid N serial `gh issue view` calls.
-    bulk_issues: dict[int, dict[str, Any]] = {}
-    if hasattr(gh, "list_issues"):
-        try:
-            for item in gh.list_issues(state="all", limit=1000):
-                if isinstance(item, dict) and item.get("number") is not None:
-                    bulk_issues[int(item["number"])] = item
-        except Exception:
-            bulk_issues = {}
-
-    # Pre-fetch all candidate remote branch heads in a single `git ls-remote` round-trip.
     candidate_remotes: list[str] = []
     for num_str, entry in (state.get("issues") or {}).items():
         if issue_filter and int(num_str) not in issue_filter:
@@ -279,12 +295,35 @@ def cleanup(
         ws = entry.get("workspace")
         if isinstance(ws, dict) and ws.get("remote"):
             candidate_remotes.append(str(ws["remote"]))
-    batched_origin: tuple[str, str, dict[str, str]] | None = None
-    if candidate_remotes:
+
+    # Pre-fetch GitHub issue states, remote branch heads, and local worktree registry in parallel.
+    def _load_bulk_issues() -> dict[int, dict[str, Any]]:
+        if not hasattr(gh, "list_issues"):
+            return {}
         try:
-            batched_origin = remote_heads_batch(repo, target, candidate_remotes)
+            return {
+                int(item["number"]): item
+                for item in gh.list_issues(state="all", limit=1000)
+                if isinstance(item, dict) and item.get("number") is not None
+            }
         except Exception:
-            batched_origin = None
+            return {}
+
+    def _load_batched_origin() -> tuple[str, str, dict[str, str]] | None:
+        if not candidate_remotes:
+            return None
+        try:
+            return remote_heads_batch(repo, target, candidate_remotes)
+        except Exception:
+            return None
+
+    prefetch = parallel_reads({
+        "issues": _load_bulk_issues,
+        "origin": _load_batched_origin,
+        "worktrees": lambda: registered_worktrees(repo),
+    })
+    bulk_issues: dict[int, dict[str, Any]] = prefetch["issues"]
+    batched_origin: tuple[str, str, dict[str, str]] | None = prefetch["origin"]
 
     for num_str, entry in sorted((state.get("issues") or {}).items(), key=lambda kv: int(kv[0])):
         num = int(num_str)

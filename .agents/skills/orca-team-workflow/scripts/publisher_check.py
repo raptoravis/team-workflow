@@ -10,42 +10,78 @@ from pathlib import Path
 from typing import Any
 
 from contracts import canonical_repo, is_transient_network_error
+from session_cache import current_session, parallel_reads
 
 
 def _is_readonly_network_git(args: tuple[str, ...]) -> bool:
     return bool(args and args[0] in ("fetch", "ls-remote"))
 
 
+def _invalidate_git_session(repo: str | Path, args: tuple[str, ...]) -> None:
+    session = current_session()
+    if session is None or not args:
+        return
+    cmd = args[0]
+    if cmd == "push":
+        with session.lock:
+            session.git_fetched.clear()
+    elif cmd == "worktree" and len(args) >= 2 and args[1] in ("add", "remove", "prune", "move", "lock", "unlock"):
+        repo_key = str(Path(repo).resolve())
+        with session.lock:
+            session.worktrees.pop(repo_key, None)
+
+
 def git(repo: str | Path, *args: str, timeout: int = 60, check: bool = True) -> str:
+    _invalidate_git_session(repo, args)
     max_attempts = 3 if _is_readonly_network_git(args) else 1
     proc: subprocess.CompletedProcess[str] | None = None
-    for attempt in range(max_attempts):
-        if attempt > 0:
-            time.sleep(0.5 * attempt)
-        try:
-            proc = subprocess.run(
-                ["git", "-C", str(repo), *args],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            if attempt + 1 < max_attempts:
-                continue
-            raise RuntimeError(f"git {' '.join(args[:3])} timed out after {timeout}s") from exc
-        if proc.returncode == 0:
-            break
-        detail = (proc.stderr or proc.stdout or "").strip()
-        if attempt + 1 >= max_attempts or not is_transient_network_error(detail):
-            break
+    try:
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                time.sleep(0.5 * attempt)
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise RuntimeError(f"git {' '.join(args[:3])} timed out after {timeout}s") from exc
+            if proc.returncode == 0:
+                break
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if attempt + 1 >= max_attempts or not is_transient_network_error(detail):
+                break
+    finally:
+        _invalidate_git_session(repo, args)
     assert proc is not None
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"git exited {proc.returncode}").strip()
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {detail}")
     return proc.stdout.strip()
+
+
+def fetch_branch(repo: str | Path, branch: str, *, timeout: int = 60) -> str:
+    """Fetch origin/<branch> at most once per active api_session() and return the fetched SHA."""
+    session = current_session()
+    key = (str(Path(repo).resolve()), branch)
+    if session is not None:
+        with session.lock:
+            cached = session.git_fetched.get(key)
+        if cached:
+            return cached
+    git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{branch}", timeout=timeout)
+    sha = git(repo, "rev-parse", "FETCH_HEAD")
+    if session is not None:
+        with session.lock:
+            session.git_fetched[key] = sha
+    return sha
 
 
 def git_global(*args: str, timeout: int = 15) -> str:
@@ -64,11 +100,22 @@ def git_global(*args: str, timeout: int = 15) -> str:
 
 
 def common_git_dir(repo: str | Path) -> Path:
+    session = current_session()
+    key = str(Path(repo).resolve())
+    if session is not None:
+        with session.lock:
+            cached = session.common_dir.get(key)
+        if cached is not None:
+            return cached
     raw = git(repo, "rev-parse", "--git-common-dir")
     path = Path(raw)
     if not path.is_absolute():
         path = (Path(repo) / path).resolve()
-    return path.resolve()
+    resolved = path.resolve()
+    if session is not None:
+        with session.lock:
+            session.common_dir[key] = resolved
+    return resolved
 
 
 def repo_origin(repo: str | Path) -> str:
@@ -114,10 +161,16 @@ def check_git_identity(repo: str | Path) -> dict[str, Any]:
 
     Never returns raw name or email values so credentials/PII stay out of logs.
     """
-    global_name = git_global("config", "--global", "--get", "user.name")
-    global_email = git_global("config", "--global", "--get", "user.email")
-    eff_name = git(repo, "config", "--get", "user.name", check=False)
-    eff_email = git(repo, "config", "--get", "user.email", check=False)
+    vals = parallel_reads({
+        "global_name": lambda: git_global("config", "--global", "--get", "user.name"),
+        "global_email": lambda: git_global("config", "--global", "--get", "user.email"),
+        "eff_name": lambda: git(repo, "config", "--get", "user.name", check=False),
+        "eff_email": lambda: git(repo, "config", "--get", "user.email", check=False),
+    })
+    global_name = vals["global_name"]
+    global_email = vals["global_email"]
+    eff_name = vals["eff_name"]
+    eff_email = vals["eff_email"]
 
     reasons = []
     if not global_name or not global_email:

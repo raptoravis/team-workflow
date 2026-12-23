@@ -26,6 +26,7 @@ from feishu_notify import send_work_window_alert
 from finding_intake import intake_allowed
 from github_api import GitHubClient
 from orca_cli import OrcaClient
+from session_cache import api_session, parallel_calls
 from state_store import load_config, load_ledger, load_runtime_state, read_json, save_runtime_state, state_lock, write_json
 
 WORK_WINDOW_FILE = "work-window.json"
@@ -105,7 +106,7 @@ def pause_managed_automations(
     """Pause managed pipeline automations while keeping independent report lanes & watchdog intact."""
     ledger = load_ledger(home)
     automations = ledger.get("automations") or {}
-    paused_ids: list[str] = []
+    to_pause: list[str] = []
     live_by_id = {row["id"]: row for row in orca.automations_list() if isinstance(row, dict) and row.get("id")}
     for lane, auto_id in sorted(automations.items()):
         if lane in PAUSE_EXEMPT_LANES or not auto_id:
@@ -115,8 +116,13 @@ def pause_managed_automations(
             continue
         if live.get("enabled", True) is False or live.get("status") == "paused":
             continue
-        orca.automations_edit(auto_id, enabled=False)
-        paused_ids.append(auto_id)
+        to_pause.append(auto_id)
+    if to_pause:
+        parallel_calls({
+            aid: (lambda _id=aid: orca.automations_edit(_id, enabled=False))
+            for aid in to_pause
+        })
+    paused_ids = to_pause
     with state_lock(home):
         rt = load_runtime_state(home)
         merged_paused = sorted(set(rt.get("paused_automations") or []) | set(paused_ids))
@@ -138,7 +144,7 @@ def resume_managed_automations(home: Path, orca: OrcaClient, *, resume_all: bool
     paused_by_window = set(rt.get("paused_automations") or [])
     live_by_id = {row["id"]: row for row in orca.automations_list() if isinstance(row, dict) and row.get("id")}
 
-    resumed: list[str] = []
+    to_resume: list[tuple[str, str]] = []
     still_paused_manual: list[str] = []
     for lane, auto_id in sorted(automations.items()):
         if not auto_id or auto_id not in live_by_id:
@@ -148,10 +154,16 @@ def resume_managed_automations(home: Path, orca: OrcaClient, *, resume_all: bool
         if not is_paused:
             continue
         if resume_all or auto_id in paused_by_window:
-            orca.automations_edit(auto_id, enabled=True)
-            resumed.append(lane)
+            to_resume.append((lane, auto_id))
         else:
             still_paused_manual.append(lane)
+
+    if to_resume:
+        parallel_calls({
+            lane: (lambda _id=aid: orca.automations_edit(_id, enabled=True))
+            for lane, aid in to_resume
+        })
+    resumed = [lane for lane, _ in to_resume]
 
     with state_lock(home):
         live_rt = load_runtime_state(home)
@@ -411,21 +423,22 @@ def configure_work_window(
         )
 
     if apply and action != "status":
-        orca_client = orca or OrcaClient()
-        if action == "pause_now":
-            paused_ids = pause_managed_automations(home, orca_client, reason="operator_pause_now")
-            planned_doc["window"]["paused_automations"] = paused_ids
-        save_work_window(home, planned_doc)
-        if resume:
-            resumed_info = resume_managed_automations(home, orca_client, resume_all=resume_all)
-            result["resumed"] = resumed_info["resumed"]
-            result["still_paused_manual"] = resumed_info["still_paused_manual"]
-            if action == "resume" and isinstance(planned_doc.get("window"), dict) and planned_doc["window"].get("state") == "paused":
-                planned_doc["window"] = None
-                save_work_window(home, planned_doc)
-        if action == "drain" and result.get("drain", {}).get("settled"):
-            tick = tick_work_window(home, open_issues=[], runtime_state=rt, orca=orca_client, now=now_utc, notify=True)
-            result["settled_immediately"] = tick
+        with api_session():
+            orca_client = orca or OrcaClient()
+            if action == "pause_now":
+                paused_ids = pause_managed_automations(home, orca_client, reason="operator_pause_now")
+                planned_doc["window"]["paused_automations"] = paused_ids
+            save_work_window(home, planned_doc)
+            if resume:
+                resumed_info = resume_managed_automations(home, orca_client, resume_all=resume_all)
+                result["resumed"] = resumed_info["resumed"]
+                result["still_paused_manual"] = resumed_info["still_paused_manual"]
+                if action == "resume" and isinstance(planned_doc.get("window"), dict) and planned_doc["window"].get("state") == "paused":
+                    planned_doc["window"] = None
+                    save_work_window(home, planned_doc)
+            if action == "drain" and result.get("drain", {}).get("settled"):
+                tick = tick_work_window(home, open_issues=[], runtime_state=rt, orca=orca_client, now=now_utc, notify=True)
+                result["settled_immediately"] = tick
 
     return result
 

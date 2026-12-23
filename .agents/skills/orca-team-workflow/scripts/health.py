@@ -11,6 +11,7 @@ from typing import Any
 from contracts import format_utc, parse_utc, work_schedule_state
 from github_api import GitHubClient
 from orca_cli import OrcaClient
+from session_cache import api_session, parallel_reads
 from state_store import load_config, load_ledger, load_runtime_state
 from work_window import load_work_window
 
@@ -34,27 +35,38 @@ def check_health(
     blockers: list[str] = []
     warnings: list[str] = []
 
-    orca_ok = False
-    try:
-        st = orca.status()
-        orca_ok = bool((st.get("runtime") or {}).get("reachable") or st.get("reachable", True))
-    except Exception as exc:
-        blockers.append(f"orca_unreachable:{exc}")
+    def _probe(fn):
+        try:
+            return (True, fn())
+        except Exception as exc:
+            return (False, exc)
 
-    gh_ok = False
-    try:
-        gh.auth_status()
-        gh_ok = True
-    except Exception as exc:
-        blockers.append(f"github_auth_failed:{exc}")
+    with api_session():
+        probes = parallel_reads({
+            "orca_status": lambda: _probe(orca.status),
+            "gh_auth": lambda: _probe(gh.auth_status),
+            "automations": lambda: _probe(orca.automations_list),
+        })
+
+    orca_ok = False
+    st_ok, st_val = probes["orca_status"]
+    if st_ok:
+        orca_ok = bool((st_val.get("runtime") or {}).get("reachable") or st_val.get("reachable", True))
+    else:
+        blockers.append(f"orca_unreachable:{st_val}")
+
+    gh_ok, gh_val = probes["gh_auth"]
+    if not gh_ok:
+        blockers.append(f"github_auth_failed:{gh_val}")
 
     automations_report: dict[str, Any] = {}
     if orca_ok:
-        try:
-            live_by_id = {a["id"]: a for a in orca.automations_list() if isinstance(a, dict) and a.get("id")}
-        except Exception as exc:
+        auto_ok, auto_val = probes["automations"]
+        if auto_ok:
+            live_by_id = {a["id"]: a for a in auto_val if isinstance(a, dict) and a.get("id")}
+        else:
             live_by_id = {}
-            blockers.append(f"automations_list_failed:{exc}")
+            blockers.append(f"automations_list_failed:{auto_val}")
         for lane, aid in sorted((ledger.get("automations") or {}).items()):
             live = live_by_id.get(aid)
             if not live:

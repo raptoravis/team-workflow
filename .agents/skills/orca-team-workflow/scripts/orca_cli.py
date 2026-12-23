@@ -13,6 +13,86 @@ from pathlib import Path
 from typing import Any
 
 from contracts import extract_worker_output_text
+from session_cache import api_session, current_session, parallel_calls, parallel_reads
+
+
+_ORCA_CACHEABLE_READS: dict[tuple[str, ...], str] = {
+    ("status",): "orca:status",
+    ("repo", "list"): "orca:repo",
+    ("agent", "installed"): "orca:agent",
+    ("bot", "list"): "orca:bot",
+    ("host", "list"): "orca:host",
+    ("worktree", "list"): "orca:worktree",
+    ("worktree", "ps"): "orca:worktree",
+    ("automations", "list"): "orca:automations",
+    ("automations", "show"): "orca:automations",
+    ("automations", "runs"): "orca:automations_runs",
+    ("orchestration", "run-list"): "orca:orchestration_run",
+    ("orchestration", "worker-list"): "orca:worker",
+    ("orchestration", "worker-show"): "orca:worker",
+}
+
+
+def _orca_read_namespace(args: tuple[str, ...]) -> str | None:
+    if args[:2] in _ORCA_CACHEABLE_READS:
+        return _ORCA_CACHEABLE_READS[args[:2]]
+    if args[:1] in _ORCA_CACHEABLE_READS:
+        return _ORCA_CACHEABLE_READS[args[:1]]
+    return None
+
+
+def _invalidate_orca_session(session: Any, args: tuple[str, ...]) -> None:
+    if not args:
+        session.invalidate_prefix("orca:")
+        return
+    if args[:2] == ("orchestration", "worker-read"):
+        return
+    cmd = args[0]
+    sub = args[1] if len(args) > 1 else ""
+    if cmd == "repo":
+        session.invalidate("orca:repo")
+    elif cmd in ("worktree", "reference"):
+        session.invalidate("orca:worktree")
+    elif cmd == "automations":
+        target = args[2] if sub in ("edit", "remove", "run") and len(args) >= 3 and not args[2].startswith("-") else None
+        if target is not None:
+            session.invalidate(
+                "orca:automations",
+                predicate=lambda k: (
+                    k[3][:2] == ("automations", "list")
+                    or (k[3][:2] == ("automations", "show") and k[3][2:3] == (target,))
+                ),
+            )
+        else:
+            session.invalidate("orca:automations")
+        session.invalidate("orca:automations_runs")
+    elif cmd == "orchestration":
+        if sub == "run-create":
+            session.invalidate("orca:orchestration_run")
+        elif sub in ("worker-start", "worker-stop", "worker-release", "deny"):
+            dispatch_id = None
+            if "--dispatch" in args:
+                idx = args.index("--dispatch")
+                if idx + 1 < len(args):
+                    dispatch_id = args[idx + 1]
+            if dispatch_id is not None and sub != "worker-start":
+                session.invalidate(
+                    "orca:worker",
+                    predicate=lambda k: (
+                        k[3][:2] == ("orchestration", "worker-list")
+                        or (k[3][:2] == ("orchestration", "worker-show") and dispatch_id in k[3])
+                    ),
+                )
+            else:
+                session.invalidate("orca:worker")
+            if sub == "worker-start":
+                session.invalidate("orca:worktree")
+        else:
+            session.invalidate("orca:orchestration_run", "orca:worker", "orca:worktree")
+    elif cmd == "bot":
+        session.invalidate("orca:bot")
+    else:
+        session.invalidate_prefix("orca:")
 
 
 class OrcaCliError(RuntimeError):
@@ -56,65 +136,84 @@ def run_orca(
     executable: str | None = None,
 ) -> Any:
     """Invoke the resolved Orca CLI with transient runtime_unavailable retry handling."""
-    cmd = [*_command_prefix(executable), *args]
+    prefix = _command_prefix(executable)
+    cmd = [*prefix, *args]
     if expect_json and "--json" not in cmd:
         cmd.append("--json")
-    last_error: Exception | None = None
-    for attempt in range(retries + 1):
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(cwd) if cwd else None,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise OrcaCliError(f"Orca CLI executable not found: {cmd[0]}") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise OrcaCliError(f"Orca CLI timed out after {timeout}s: {' '.join(args[:3])}") from exc
 
-        stdout = (proc.stdout or "").strip()
-        stderr = (proc.stderr or "").strip()
-        parsed: Any = None
-        if expect_json and stdout:
+    def invoke() -> Any:
+        last_error: Exception | None = None
+        for attempt in range(retries + 1):
             try:
-                parsed = json.loads(stdout)
-            except json.JSONDecodeError:
-                parsed = None
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(cwd) if cwd else None,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise OrcaCliError(f"Orca CLI executable not found: {cmd[0]}") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise OrcaCliError(f"Orca CLI timed out after {timeout}s: {' '.join(args[:3])}") from exc
 
-        if proc.returncode == 0:
-            if not expect_json:
-                return stdout
-            if isinstance(parsed, dict) and parsed.get("ok") is False:
-                err = parsed.get("error") or {}
-                code = err.get("code") if isinstance(err, dict) else None
-                msg = err.get("message") if isinstance(err, dict) else str(err)
-                if code == "runtime_unavailable" and attempt < retries:
-                    time.sleep(2)
-                    continue
-                raise OrcaCliError(msg or "Orca command returned ok=false", code=code, payload=parsed)
-            if isinstance(parsed, dict) and "result" in parsed:
-                return parsed["result"]
-            return parsed if parsed is not None else stdout
+            stdout = (proc.stdout or "").strip()
+            stderr = (proc.stderr or "").strip()
+            parsed: Any = None
+            if expect_json and stdout:
+                try:
+                    parsed = json.loads(stdout)
+                except json.JSONDecodeError:
+                    parsed = None
 
-        code = None
-        msg = stderr or stdout or f"orca exited with code {proc.returncode}"
-        if isinstance(parsed, dict):
-            err = parsed.get("error")
-            if isinstance(err, dict):
-                code = err.get("code")
-                msg = err.get("message") or msg
-        if (code == "runtime_unavailable" or "runtime_unavailable" in msg) and attempt < retries:
-            time.sleep(2)
-            last_error = OrcaCliError(msg, code=code, payload=parsed)
-            continue
-        raise OrcaCliError(msg, code=code, payload=parsed)
+            if proc.returncode == 0:
+                if not expect_json:
+                    return stdout
+                if isinstance(parsed, dict) and parsed.get("ok") is False:
+                    err = parsed.get("error") or {}
+                    code = err.get("code") if isinstance(err, dict) else None
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    if code == "runtime_unavailable" and attempt < retries:
+                        time.sleep(2)
+                        continue
+                    raise OrcaCliError(msg or "Orca command returned ok=false", code=code, payload=parsed)
+                if isinstance(parsed, dict) and "result" in parsed:
+                    return parsed["result"]
+                return parsed if parsed is not None else stdout
 
-    raise last_error or OrcaCliError("Orca CLI failed")
+            code = None
+            msg = stderr or stdout or f"orca exited with code {proc.returncode}"
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    code = err.get("code")
+                    msg = err.get("message") or msg
+            if (code == "runtime_unavailable" or "runtime_unavailable" in msg) and attempt < retries:
+                time.sleep(2)
+                last_error = OrcaCliError(msg, code=code, payload=parsed)
+                continue
+            raise OrcaCliError(msg, code=code, payload=parsed)
+
+        raise last_error or OrcaCliError("Orca CLI failed")
+
+    session = current_session()
+    if session is None:
+        return invoke()
+
+    namespace = _orca_read_namespace(args) if expect_json else None
+    if namespace is None:
+        _invalidate_orca_session(session, args)
+        try:
+            return invoke()
+        finally:
+            _invalidate_orca_session(session, args)
+
+    cwd_key = str(Path(cwd).resolve()) if cwd else ""
+    cache_key = ("orca", tuple(prefix), cwd_key, args)
+    return session.cached_call(namespace, cache_key, invoke)
 
 
 class OrcaClient:

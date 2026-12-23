@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -205,6 +206,7 @@ class FakeOrcaClient:
         self.automation_runs: list[str] = []
         self._auto_seq = 1
         self._worker_seq = 1
+        self._lock = threading.Lock()
 
     def status(self) -> dict[str, Any]:
         return {"app": {"running": True}, "runtime": {"reachable": True, "state": "ready"}}
@@ -240,60 +242,64 @@ class FakeOrcaClient:
         return {"selector": selector, "urls": list(urls)}
 
     def automations_list(self) -> list[dict[str, Any]]:
-        return list(self.automations.values())
+        with self._lock:
+            return [dict(row) for row in self.automations.values()]
 
     def automations_create(self, **kwargs) -> dict[str, Any]:
-        aid = f"auto-{self._auto_seq}"
-        self._auto_seq += 1
-        row = {
-            "id": aid,
-            "name": kwargs["name"],
-            "prompt": kwargs["prompt"],
-            "trigger": kwargs.get("trigger"),
-            "time": kwargs.get("time_hhmm"),
-            "day": kwargs.get("day"),
-            "timezone": kwargs.get("timezone"),
-            "precheck": kwargs.get("precheck"),
-            "workspace": kwargs.get("workspace"),
-            "repo": kwargs.get("repo"),
-            "reuse_session": kwargs.get("reuse_session", False),
-            "enabled": not kwargs.get("disabled", False),
-            "status": "paused" if kwargs.get("disabled") else "active",
-            "bot": kwargs.get("bot"),
-            "agent": kwargs.get("agent"),
-            "model": kwargs.get("model"),
-            "effort": kwargs.get("effort"),
-        }
-        self.automations[aid] = row
-        return dict(row)
+        with self._lock:
+            aid = f"auto-{self._auto_seq}"
+            self._auto_seq += 1
+            row = {
+                "id": aid,
+                "name": kwargs["name"],
+                "prompt": kwargs["prompt"],
+                "trigger": kwargs.get("trigger"),
+                "time": kwargs.get("time_hhmm"),
+                "day": kwargs.get("day"),
+                "timezone": kwargs.get("timezone"),
+                "precheck": kwargs.get("precheck"),
+                "workspace": kwargs.get("workspace"),
+                "repo": kwargs.get("repo"),
+                "reuse_session": kwargs.get("reuse_session", False),
+                "enabled": not kwargs.get("disabled", False),
+                "status": "paused" if kwargs.get("disabled") else "active",
+                "bot": kwargs.get("bot"),
+                "agent": kwargs.get("agent"),
+                "model": kwargs.get("model"),
+                "effort": kwargs.get("effort"),
+            }
+            self.automations[aid] = row
+            return dict(row)
 
     def automations_edit(self, automation_id: str, **kwargs) -> dict[str, Any]:
-        row = self.automations[automation_id]
-        for k, target_k in (
-            ("name", "name"),
-            ("prompt", "prompt"),
-            ("trigger", "trigger"),
-            ("time_hhmm", "time"),
-            ("day", "day"),
-            ("timezone", "timezone"),
-            ("precheck", "precheck"),
-            ("agent", "agent"),
-            ("model", "model"),
-            ("effort", "effort"),
-        ):
-            if kwargs.get(k) is not None:
-                row[target_k] = kwargs[k]
-        if kwargs.get("enabled") is True:
-            row["enabled"] = True
-            row["status"] = "active"
-        elif kwargs.get("enabled") is False:
-            row["enabled"] = False
-            row["status"] = "paused"
-        return dict(row)
+        with self._lock:
+            row = self.automations[automation_id]
+            for k, target_k in (
+                ("name", "name"),
+                ("prompt", "prompt"),
+                ("trigger", "trigger"),
+                ("time_hhmm", "time"),
+                ("day", "day"),
+                ("timezone", "timezone"),
+                ("precheck", "precheck"),
+                ("agent", "agent"),
+                ("model", "model"),
+                ("effort", "effort"),
+            ):
+                if kwargs.get(k) is not None:
+                    row[target_k] = kwargs[k]
+            if kwargs.get("enabled") is True:
+                row["enabled"] = True
+                row["status"] = "active"
+            elif kwargs.get("enabled") is False:
+                row["enabled"] = False
+                row["status"] = "paused"
+            return dict(row)
 
     def automations_remove(self, automation_id: str) -> dict[str, Any]:
-        self.automations.pop(automation_id, None)
-        return {"removed": automation_id}
+        with self._lock:
+            self.automations.pop(automation_id, None)
+            return {"removed": automation_id}
 
     def automations_run(self, automation_id: str) -> dict[str, Any]:
         self.automation_runs.append(automation_id)

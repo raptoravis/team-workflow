@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -118,6 +120,73 @@ class WizardTests(unittest.TestCase):
                 orca=orca, gh=gh,
             )
             self.assertEqual(len(orca.automations), 0)
+
+    def test_wizard_skips_redundant_readback_when_unchanged_and_parallelizes_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, repo, state = create_test_repo(Path(td))
+            gh = FakeGitHubClient()
+            orca = FakeOrcaClient(repo_path=str(repo), bots=["空明"])
+
+            list_calls = 0
+            active_creates = 0
+            max_concurrent_creates = 0
+            spy_lock = threading.Lock()
+            orig_list = orca.automations_list
+            orig_create = orca.automations_create
+
+            def counted_list():
+                nonlocal list_calls
+                with spy_lock:
+                    list_calls += 1
+                return orig_list()
+
+            def timed_create(**kwargs):
+                nonlocal active_creates, max_concurrent_creates
+                with spy_lock:
+                    active_creates += 1
+                    max_concurrent_creates = max(max_concurrent_creates, active_creates)
+                time.sleep(0.04)
+                try:
+                    return orig_create(**kwargs)
+                finally:
+                    with spy_lock:
+                        active_creates -= 1
+
+            orca.automations_list = counted_list
+            orca.automations_create = timed_create
+
+            base_args = [
+                "--non-interactive",
+                "--repo-dir", str(repo),
+                "--state-dir", str(state),
+                "--bot", "空明",
+                "--verify-commit", "allow",
+                "--verify-push", "allow",
+                "--verify-merge", "deny",
+                "--scan-publish", "split",
+                "--test-publish", "deny",
+                "--ci-mode", "configured",
+                "--ci-check", "CI / test",
+                "--merge-policy", "manual",
+                "--generalbot",
+            ]
+
+            # Initial install creates all automations in parallel and performs 1 prefetch + 1 post-write read-back.
+            app = run_wizard(self._parse(*base_args, "--apply"), orca=orca, gh=gh)
+            self.assertTrue(app["automations"]["verified"])
+            self.assertGreater(max_concurrent_creates, 1)
+            self.assertEqual(list_calls, 2)
+
+            # Re-running with zero drift skips the redundant read-back automations_list().
+            list_calls = 0
+            noop = run_wizard(
+                self._parse("--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state), "--reuse", "--apply"),
+                orca=orca, gh=gh,
+            )
+            self.assertTrue(noop["automations"]["verified"])
+            self.assertEqual(noop["automations"]["create"], [])
+            self.assertEqual(noop["automations"]["update"], [])
+            self.assertEqual(list_calls, 1)
 
 
 if __name__ == "__main__":

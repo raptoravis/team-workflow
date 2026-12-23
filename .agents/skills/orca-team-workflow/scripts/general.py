@@ -24,6 +24,7 @@ from github_api import GitHubClient
 from health import check_health
 from orca_cli import OrcaClient
 from publisher_check import git
+from session_cache import api_session, parallel_reads
 from state_store import load_config, load_runtime_state, read_json
 
 
@@ -121,6 +122,22 @@ def run_general(
     orca: OrcaClient | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    with api_session():
+        return _run_general_in_session(
+            home, mode=mode, issue_number=issue_number, notify=notify, gh=gh, orca=orca, now=now
+        )
+
+
+def _run_general_in_session(
+    home: Path,
+    *,
+    mode: str = "overview",
+    issue_number: int | None = None,
+    notify: bool = False,
+    gh: GitHubClient | None = None,
+    orca: OrcaClient | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     config = load_config(home)
     state = load_runtime_state(home, config["scope"])
@@ -167,8 +184,12 @@ def run_general(
         }
 
     if mode == "patrol":
-        h = check_health(home, orca=orca, gh=gh, now=now_utc)
-        open_issues = gh.list_issues(state="open", limit=1000)
+        fetched = parallel_reads({
+            "health": lambda: check_health(home, orca=orca, gh=gh, now=now_utc),
+            "open_issues": lambda: gh.list_issues(state="open", limit=1000),
+        })
+        h = fetched["health"]
+        open_issues = fetched["open_issues"]
         stale_48h = []
         need_human = []
         for i in open_issues:
@@ -240,8 +261,12 @@ def run_general(
         return {"mode": "commits", "recent_count": len(commits), "external_commits": external}
 
     if mode == "release":
-        prs = gh.list_prs(base=config["branch"], state="all", limit=20)
-        runs = gh.list_workflow_runs(branch=config["branch"], limit=20)
+        fetched = parallel_reads({
+            "prs": lambda: gh.list_prs(base=config["branch"], state="all", limit=20),
+            "runs": lambda: gh.list_workflow_runs(branch=config["branch"], limit=20),
+        })
+        prs = fetched["prs"]
+        runs = fetched["runs"]
         return {"mode": "release", "recent_prs": prs[:10], "recent_workflow_runs": runs[:10]}
 
     if mode == "efficiency":

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from contracts import MANAGED_LABELS, canonical_repo, encode_meta_comment, is_transient_network_error
+from session_cache import current_session, parallel_calls
 
 
 class GitHubApiError(RuntimeError):
@@ -43,50 +44,133 @@ def _is_readonly_gh(args: tuple[str, ...]) -> bool:
     )
 
 
-def run_gh(*args: str, cwd: str | Path | None = None, timeout: int = 60, expect_json: bool = False) -> Any:
-    cmd = [*_gh_prefix(), *args]
-    max_attempts = 3 if _is_readonly_gh(args) else 1
-    proc: subprocess.CompletedProcess[str] | None = None
-    for attempt in range(max_attempts):
-        if attempt > 0:
-            time.sleep(0.5 * attempt)
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(cwd) if cwd else None,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
+def _extract_gh_repo(args: tuple[str, ...]) -> str:
+    for idx, token in enumerate(args):
+        if token in ("-R", "--repo") and idx + 1 < len(args):
+            return args[idx + 1].casefold()
+        if token.startswith("--repo="):
+            return token.split("=", 1)[1].casefold()
+    return ""
+
+
+def _gh_read_namespace(args: tuple[str, ...]) -> str | None:
+    if not _is_readonly_gh(args):
+        return None
+    if args[:2] == ("auth", "status"):
+        return "gh:auth"
+    repo = _extract_gh_repo(args)
+    return f"gh:{repo}:{args[0]}"
+
+
+def _invalidate_gh_session(session: Any, args: tuple[str, ...]) -> None:
+    if not args:
+        session.invalidate_prefix("gh:")
+        return
+    res = args[0]
+    sub = args[1] if len(args) > 1 else ""
+    repo = _extract_gh_repo(args)
+    if res == "label":
+        session.invalidate(f"gh:{repo}:label")
+    elif res == "issue":
+        target = args[2] if sub in ("edit", "close", "reopen", "comment") and len(args) >= 3 and not args[2].startswith("-") else None
+        ns = f"gh:{repo}:issue"
+        if target is not None:
+            session.invalidate(
+                ns,
+                predicate=lambda k: (
+                    k[3][:2] == ("issue", "list")
+                    or (k[3][:2] == ("issue", "view") and k[3][2:3] == (target,))
+                ),
             )
-        except FileNotFoundError as exc:
-            raise GitHubApiError("gh CLI is not installed or not in PATH") from exc
-        except subprocess.TimeoutExpired as exc:
-            if attempt + 1 < max_attempts:
-                continue
-            raise GitHubApiError(f"gh command timed out after {timeout}s") from exc
+        else:
+            session.invalidate(ns)
+    elif res == "pr":
+        target = args[2] if sub in ("merge", "edit", "close", "comment") and len(args) >= 3 and not args[2].startswith("-") else None
+        ns = f"gh:{repo}:pr"
+        if target is not None:
+            session.invalidate(
+                ns,
+                predicate=lambda k: (
+                    k[3][:2] == ("pr", "list")
+                    or (k[3][:2] in (("pr", "view"), ("pr", "checks")) and k[3][2:3] == (target,))
+                ),
+            )
+        else:
+            session.invalidate(ns)
+        if sub == "merge":
+            session.invalidate(f"gh:{repo}:issue")
+            with session.lock:
+                session.git_fetched.clear()
+    elif res == "run":
+        session.invalidate(f"gh:{repo}:run")
+    else:
+        session.invalidate_prefix("gh:")
 
-        if proc.returncode == 0:
-            break
-        err_msg = (proc.stderr or proc.stdout or "").strip()
-        if attempt + 1 >= max_attempts or not is_transient_network_error(err_msg):
-            break
 
-    assert proc is not None
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
-    if proc.returncode != 0:
-        raise GitHubApiError(stderr or stdout or f"gh exited with status {proc.returncode}")
-    if expect_json:
-        if not stdout:
-            return None
+def run_gh(*args: str, cwd: str | Path | None = None, timeout: int = 60, expect_json: bool = False) -> Any:
+    prefix = _gh_prefix()
+    cmd = [*prefix, *args]
+    max_attempts = 3 if _is_readonly_gh(args) else 1
+
+    def invoke() -> Any:
+        proc: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                time.sleep(0.5 * attempt)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(cwd) if cwd else None,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise GitHubApiError("gh CLI is not installed or not in PATH") from exc
+            except subprocess.TimeoutExpired as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise GitHubApiError(f"gh command timed out after {timeout}s") from exc
+
+            if proc.returncode == 0:
+                break
+            err_msg = (proc.stderr or proc.stdout or "").strip()
+            if attempt + 1 >= max_attempts or not is_transient_network_error(err_msg):
+                break
+
+        assert proc is not None
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            raise GitHubApiError(stderr or stdout or f"gh exited with status {proc.returncode}")
+        if expect_json:
+            if not stdout:
+                return None
+            try:
+                return json.loads(stdout)
+            except json.JSONDecodeError as exc:
+                raise GitHubApiError(f"Invalid JSON from gh: {stdout[:200]}") from exc
+        return stdout
+
+    session = current_session()
+    if session is None:
+        return invoke()
+
+    namespace = _gh_read_namespace(args)
+    if namespace is None:
+        _invalidate_gh_session(session, args)
         try:
-            return json.loads(stdout)
-        except json.JSONDecodeError as exc:
-            raise GitHubApiError(f"Invalid JSON from gh: {stdout[:200]}") from exc
-    return stdout
+            return invoke()
+        finally:
+            _invalidate_gh_session(session, args)
+
+    repo_key = _extract_gh_repo(args)
+    cwd_key = "" if repo_key else (str(Path(cwd).resolve()) if cwd else "")
+    cache_key = ("gh", tuple(prefix), cwd_key, args, bool(expect_json))
+    return session.cached_call(namespace, cache_key, invoke)
 
 
 class GitHubClient:
@@ -113,31 +197,38 @@ class GitHubClient:
 
     def sync_managed_labels(self, *, apply: bool = False) -> dict[str, Any]:
         existing = {row["name"]: row for row in self.list_labels()}
-        to_create = []
-        to_update = []
-        unchanged = []
+        to_create: list[str] = []
+        to_update: list[str] = []
+        unchanged: list[str] = []
+        write_jobs: dict[str, Any] = {}
         for name, (color, description) in sorted(MANAGED_LABELS.items()):
             cur = existing.get(name)
             if cur is None:
                 to_create.append(name)
                 if apply:
-                    self._call(
-                        "label", "create", name,
-                        "-R", self.repository,
-                        "--color", color,
-                        "--description", description,
+                    write_jobs[f"create:{name}"] = (
+                        lambda _n=name, _c=color, _d=description: self._call(
+                            "label", "create", _n,
+                            "-R", self.repository,
+                            "--color", _c,
+                            "--description", _d,
+                        )
                     )
             elif (cur.get("color") or "").lower() != color.lower() or (cur.get("description") or "") != description:
                 to_update.append(name)
                 if apply:
-                    self._call(
-                        "label", "edit", name,
-                        "-R", self.repository,
-                        "--color", color,
-                        "--description", description,
+                    write_jobs[f"edit:{name}"] = (
+                        lambda _n=name, _c=color, _d=description: self._call(
+                            "label", "edit", _n,
+                            "-R", self.repository,
+                            "--color", _c,
+                            "--description", _d,
+                        )
                     )
             else:
                 unchanged.append(name)
+        if apply and write_jobs:
+            parallel_calls(write_jobs)
         return {"created": to_create, "updated": to_update, "unchanged": unchanged, "applied": apply}
 
     # --- Issues ---
