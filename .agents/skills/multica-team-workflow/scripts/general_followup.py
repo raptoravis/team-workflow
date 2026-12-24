@@ -73,7 +73,10 @@ def collect_runs(state, data, history, api, now, issue=None, *, check_rules=True
     if check_rules:
         for rule in data["rules"]["autopilots"]:
             if (rule.get("project_id") == state["project"] and rule.get("last_run_status") == "failed"
-                    and rule["id"] in {v for k, v in state.items() if k.endswith("autopilot_id")}):
+                    and rule["id"] in {
+                        v for k, v in state.items()
+                        if k.endswith("autopilot_id") and not k.startswith("retired_")
+                    }):
                 jobs[rule["id"]] = lambda rid=rule["id"]: api("autopilot", "runs", rid, "--limit", "3")["runs"]
 
     def safe(read):

@@ -25,9 +25,12 @@ ROLE_TIER_POLICY = {
         "verify": ("fast", ("low", "medium", "high")),
         "deliver": ("fast", ("low", "medium", "high")),
         "dispatch": ("fast", ("low", "medium", "high")),
+        "explore": ("fast", ("low", "medium", "high")),
         "issue": ("fast", ("low", "medium", "high")),
         "scan": ("fast", ("low", "medium", "high")),
+        "feature": ("fast", ("low", "medium", "high")),
         "test": ("fast", ("medium", "high", "low")),
+        "testcase": ("fast", ("medium", "high", "low")),
         "general": ("fast", ("medium", "high", "low")),
     },
     "fast": {
@@ -37,9 +40,12 @@ ROLE_TIER_POLICY = {
         "verify": ("fast", ("low", "medium", "high")),
         "deliver": ("fast", ("low", "medium", "high")),
         "dispatch": ("fast", ("low", "medium", "high")),
+        "explore": ("fast", ("low", "medium", "high")),
         "issue": ("fast", ("low", "medium", "high")),
         "scan": ("fast", ("low", "medium", "high")),
+        "feature": ("fast", ("low", "medium", "high")),
         "test": ("fast", ("low", "medium", "high")),
+        "testcase": ("fast", ("low", "medium", "high")),
         "general": ("fast", ("low", "medium", "high")),
     },
     "quality": {
@@ -49,9 +55,12 @@ ROLE_TIER_POLICY = {
         "verify": ("primary", ("high", "medium", "low")),
         "deliver": ("primary", ("high", "medium", "low")),
         "dispatch": ("fast", ("medium", "low", "high")),
+        "explore": ("fast", ("medium", "low", "high")),
         "issue": ("fast", ("medium", "high", "low")),
         "scan": ("fast", ("medium", "high", "low")),
+        "feature": ("fast", ("medium", "high", "low")),
         "test": ("fast", ("medium", "high", "low")),
+        "testcase": ("fast", ("medium", "high", "low")),
         "general": ("fast", ("medium", "high", "low")),
     },
 }
@@ -175,14 +184,23 @@ def select_settings(nodes, previous, models=None, efforts=None, *, codex_home=No
     active_tier = model_tier or DEFAULT_MODEL_TIER
     rebalance = model_tier is not None
 
+    role_aliases = {"feature": ("feature", "scan"), "scan": ("scan", "feature"),
+                    "testcase": ("testcase", "test"), "test": ("test", "testcase")}
     model_overrides, effort_overrides = assignments(models), assignments(efforts)
-    keys = {key for n in nodes for eng in (n["engine"].lower(), _canonical_engine(n["engine"])) for key in
-            (eng, n["role"][:-3].lower(), n["role"][:-3].lower() + "." + eng)}
+    keys = set()
+    for n in nodes:
+        r = n["role"][:-3].lower()
+        for eng in (n["engine"].lower(), _canonical_engine(n["engine"])):
+            keys.add(eng)
+            for alias in role_aliases.get(r, (r,)):
+                keys.add(alias)
+                keys.add(alias + "." + eng)
     keys.update(_normalize_target_key(k) for k in extra_targets)
     unknown = (model_overrides.keys() | effort_overrides.keys()) - keys
     if unknown:
         raise ValueError("Unknown model/effort target: " + ", ".join(sorted(unknown)))
     old = {(n["role"], _canonical_engine(n["engine"])): n for n in previous.get("agents", [])}
+    legacy_old_role = {"Featurebot": "Scanbot", "Testcasebot": "Testbot"}
     codex_models = None
     agy_models = None
     agy_checked = False
@@ -190,16 +208,21 @@ def select_settings(nodes, previous, models=None, efforts=None, *, codex_home=No
     for node in nodes:
         role = node["role"][:-3].lower()
         engine = _canonical_engine(node["engine"])
-        saved = {} if rebalance else old.get((node["role"], engine), {})
+        saved = {} if rebalance else (
+            old.get((node["role"], engine))
+            or old.get((legacy_old_role.get(node["role"]), engine))
+            or {}
+        )
+        aliases = role_aliases.get(role, (role,))
+        lookup_keys = [*(a + "." + engine for a in aliases), *aliases, engine]
 
         def pick(overrides, field):
-            return next((overrides[k] for k in (role + "." + engine, role, engine)
-                         if k in overrides), saved.get(field))
+            return next((overrides[k] for k in lookup_keys if k in overrides), saved.get(field))
 
         model = pick(model_overrides, "model")
         effort = pick(effort_overrides, "thinking_level")
-        explicit_model = any(k in model_overrides for k in (role + "." + engine, role, engine))
-        explicit_effort = any(k in effort_overrides for k in (role + "." + engine, role, engine))
+        explicit_model = any(k in model_overrides for k in lookup_keys)
+        explicit_effort = any(k in effort_overrides for k in lookup_keys)
         clear_effort = effort in ("none", "default", "")
         model_class, effort_chain = role_tier_policy(role, active_tier)
 

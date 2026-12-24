@@ -17,8 +17,11 @@ PREFIX = "otw:"
 TYPE_BUG = "otw:type:bug"
 TYPE_FEATURE = "otw:type:feature"
 TYPE_OPTIMIZATION = "otw:type:optimization"
+TYPE_TESTCASE = "otw:type:testcase"
+TYPE_CATALOG = "otw:type:catalog"
 TYPE_QA_SESSION = "otw:type:qa-session"
 TYPE_CI_REPAIR = "otw:type:ci-repair"
+TYPE_PR_MERGE = "otw:type:pr"
 
 SOURCE_ISSUEBOT = "otw:source:issuebot"
 SOURCE_QABOT = "otw:source:qabot"
@@ -28,6 +31,7 @@ SOURCE_CI = "otw:source:ci"
 
 STAGE_TODO = "otw:stage:todo"
 STAGE_IN_PROGRESS = "otw:stage:in-progress"
+STAGE_INTAKE = "otw:stage:intake"
 STAGE_REVIEW = "otw:stage:review"
 STAGE_VERIFY_1 = "otw:stage:verify-1"
 STAGE_DELIVER = "otw:stage:deliver"
@@ -42,6 +46,7 @@ ATTEMPT_LABELS = tuple(f"otw:attempt:{n}" for n in range(4))
 STAGE_LABELS = (
     STAGE_TODO,
     STAGE_IN_PROGRESS,
+    STAGE_INTAKE,
     STAGE_REVIEW,
     STAGE_VERIFY_1,
     STAGE_DELIVER,
@@ -53,8 +58,11 @@ TYPE_LABELS = (
     TYPE_BUG,
     TYPE_FEATURE,
     TYPE_OPTIMIZATION,
+    TYPE_TESTCASE,
+    TYPE_CATALOG,
     TYPE_QA_SESSION,
     TYPE_CI_REPAIR,
+    TYPE_PR_MERGE,
 )
 
 SOURCE_LABELS = (
@@ -69,8 +77,11 @@ MANAGED_LABELS: dict[str, tuple[str, str]] = {
     TYPE_BUG: ("d73a4a", "Orca Team Workflow: defect / bug"),
     TYPE_FEATURE: ("0075ca", "Orca Team Workflow: feature request"),
     TYPE_OPTIMIZATION: ("a2eeef", "Orca Team Workflow: performance, memory, or code-quality optimization"),
+    TYPE_TESTCASE: ("bfdadc", "Orca Team Workflow: automated testcase supplement"),
+    TYPE_CATALOG: ("c5def5", "Orca Team Workflow: feature catalog update"),
     TYPE_QA_SESSION: ("7057ff", "Orca Team Workflow: QA exploration session"),
     TYPE_CI_REPAIR: ("e99695", "Orca Team Workflow: target branch CI failure repair"),
+    TYPE_PR_MERGE: ("0e8a16", "Orca Team Workflow: delegated PR CI watch and merge"),
     SOURCE_ISSUEBOT: ("c5def5", "Created by OTW Issue intake"),
     SOURCE_QABOT: ("d4c5f9", "Created by OTW QA worker"),
     SOURCE_TESTBOT: ("bfdadc", "Created by OTW Test worker"),
@@ -78,6 +89,7 @@ MANAGED_LABELS: dict[str, tuple[str, str]] = {
     SOURCE_CI: ("fbca04", "Created by OTW branch CI patrol"),
     STAGE_TODO: ("ededed", "OTW stage: queued for Dev or QA"),
     STAGE_IN_PROGRESS: ("0e8a16", "OTW stage: active worker running"),
+    STAGE_INTAKE: ("d4c5f9", "OTW stage: pending unified Issuebot intake"),
     STAGE_REVIEW: ("1d76db", "OTW stage: pending independent Review"),
     STAGE_VERIFY_1: ("5319e7", "OTW stage: pending Verify stage-1 checks"),
     STAGE_DELIVER: ("006b75", "OTW stage: pending commit, push and PR"),
@@ -92,17 +104,25 @@ MANAGED_LABELS: dict[str, tuple[str, str]] = {
     "otw:attempt:3": ("e99695", "OTW retry counter 3 (budget limit)"),
 }
 
-# `refactor` is a deprecated alias of `opt`: legacy `otw:[refactor]` issues must still be accepted.
-ISSUE_TITLE_PREFIX_RE = re.compile(r"^otw:\[(bug|feature|opt|refactor|qa|ci)\]\s+.+$")
-DEPRECATED_KIND_ALIASES = {"refactor": "opt"}
+# `refactor` -> `opt` and `test` -> `testcase` are normalized aliases.
+ISSUE_TITLE_PREFIX_RE = re.compile(r"^otw:\[(bug|feature|opt|refactor|testcase|test|catalog|qa|ci|pr)\]\s+.+$")
+DEPRECATED_KIND_ALIASES = {"refactor": "opt", "test": "testcase"}
 KIND_TO_TYPE_LABEL = {
     "bug": TYPE_BUG,
     "feature": TYPE_FEATURE,
     "opt": TYPE_OPTIMIZATION,
     "refactor": TYPE_OPTIMIZATION,
+    "testcase": TYPE_TESTCASE,
+    "test": TYPE_TESTCASE,
+    "catalog": TYPE_CATALOG,
     "qa": TYPE_QA_SESSION,
     "ci": TYPE_CI_REPAIR,
+    "pr": TYPE_PR_MERGE,
 }
+
+HUMAN_ACTION_CODES = ("access", "decision", "workspace", "environment")
+QA_ACTION_CODES = ("model", "art", "identity", "billing", "decision", "access", "scope")
+QA_WAIT_OUTCOMES = ("wait_account", "wait_fixture", "wait_guard", "wait_benefit")
 
 # --- Roles & Lanes ---
 WORKER_ROLES = ("dev", "review", "verify", "qa", "scan", "test")
@@ -111,6 +131,7 @@ ALL_ROLES = ("dispatch", "issue", "general", *WORKER_ROLES)
 
 STAGE_TO_ROLE = {
     STAGE_TODO: "dev",
+    STAGE_INTAKE: "issue",
     STAGE_REVIEW: "review",
     STAGE_VERIFY_1: "verify",
     STAGE_DELIVER: "verify",
@@ -147,11 +168,14 @@ RETRY_COOLDOWN_SECONDS = 2700
 REJECTION_COOLDOWN_SECONDS = 15
 CI_POLL_COOLDOWN_SECONDS = 45
 CI_PATROL_MIN_INTERVAL_SECONDS = 180
+INTAKE_PROBE_MIN_INTERVAL_SECONDS = 1800
 DEPLOY_WAIT_COOLDOWN_SECONDS = 300
 STALE_WORKER_SECONDS = 2700
 QA_DEPLOY_WAIT_SECONDS = 5400
 QA_DEPLOY_WAIT_BUDGET = 3
 INFRA_RETRY_COOLDOWN_SECONDS = 30
+# A freshly created probe/QA carrier may carry `otw:stage:intake` before its `intake_requests` land in state.json.
+INTAKE_CARRIER_GRACE_SECONDS = 180
 INFRA_RETRY_BUDGET = 2
 QUOTA_RETRY_COOLDOWN_SECONDS = 900
 QUOTA_RETRY_BUDGET = 4
@@ -195,11 +219,36 @@ QA_BUDGETS = {
 # --- State Machine Transitions ---
 TRANSITIONS: dict[str, dict[str, Any]] = {
     "qa:done": {"close": True, "stage": None, "failure": False},
+    "qa:intake": {"stage": STAGE_INTAKE, "failure": False, "evidence": "intake_requests"},
     "qa:awaiting_deploy": {"wait": "deploy", "failure": False},
+    "qa:wait_account": {"wait": "wait_account", "failure": False},
+    "qa:wait_fixture": {"wait": "wait_fixture", "failure": False},
+    "qa:wait_guard": {"wait": "wait_guard", "failure": False},
+    "qa:wait_benefit": {"wait": "wait_benefit", "failure": False},
     "qa:human": {"human": True, "failure": False},
+    "issue:done": {"close": True, "stage": None, "failure": False, "requires": (STAGE_INTAKE,), "evidence": "intake_receipt"},
+    "issue:human": {"human": True, "failure": False},
     "dev:review": {"stage": STAGE_REVIEW, "failure": False, "evidence": "candidate"},
     "dev:fail": {"stage": STAGE_TODO, "failure": True},
     "dev:human": {"human": True, "failure": False},
+    "test:review": {"stage": STAGE_REVIEW, "failure": False, "evidence": "candidate"},
+    "test:done": {"close": True, "stage": None, "failure": False},
+    "test:awaiting_deploy": {"wait": "deploy", "failure": False},
+    "test:fail": {"stage": STAGE_TODO, "failure": True},
+    "test:human": {"human": True, "failure": False},
+    "testcase:review": {"stage": STAGE_REVIEW, "failure": False, "evidence": "candidate"},
+    "testcase:done": {"close": True, "stage": None, "failure": False},
+    "testcase:awaiting_deploy": {"wait": "deploy", "failure": False},
+    "testcase:fail": {"stage": STAGE_TODO, "failure": True},
+    "testcase:human": {"human": True, "failure": False},
+    "scan:verify": {"stage": STAGE_VERIFY_1, "failure": False, "evidence": "candidate", "skip_review": True},
+    "scan:done": {"close": True, "stage": None, "failure": False},
+    "scan:fail": {"stage": STAGE_TODO, "failure": True},
+    "scan:human": {"human": True, "failure": False},
+    "feature:verify": {"stage": STAGE_VERIFY_1, "failure": False, "evidence": "candidate", "skip_review": True},
+    "feature:done": {"close": True, "stage": None, "failure": False},
+    "feature:fail": {"stage": STAGE_TODO, "failure": True},
+    "feature:human": {"human": True, "failure": False},
     "review:approved": {"stage": STAGE_VERIFY_1, "failure": False, "evidence": "review"},
     "review:reject": {"stage": STAGE_TODO, "failure": True},
     "review:outdated": {"stage": STAGE_TODO, "failure": False},
@@ -207,6 +256,7 @@ TRANSITIONS: dict[str, dict[str, Any]] = {
     "verify:tested": {"stage": STAGE_DELIVER, "failure": False, "requires": (STAGE_VERIFY_1,), "evidence": "tested"},
     "verify:published": {"stage": STAGE_CI, "failure": False, "requires": (STAGE_DELIVER,), "evidence": "published"},
     "verify:passed": {"close": True, "stage": None, "failure": False, "requires": (STAGE_VERIFY_2, STAGE_CI)},
+    "verify:merged": {"close": True, "stage": None, "failure": False, "requires": (STAGE_CI,)},
     "verify:stage2": {"stage": STAGE_VERIFY_2, "failure": False, "requires": (STAGE_CI,), "evidence": "merged"},
     "verify:reject": {"stage": STAGE_TODO, "failure": True, "requires": (STAGE_VERIFY_1, STAGE_CI)},
     "verify:regression": {
@@ -628,6 +678,8 @@ _TRANSIENT_NETWORK_MARKERS = (
     "schannel",
     "ssl/tls",
     "tls handshake",
+    "tls handshake timed out",
+    "tls handshake timeout",
     "tls:",
     "unexpected eof",
     ": eof",
@@ -637,12 +689,21 @@ _TRANSIENT_NETWORK_MARKERS = (
     "timed out",
     "i/o timeout",
     "could not resolve host",
+    "500 internal server error",
     "502 bad gateway",
     "503 service unavailable",
     "504 gateway timeout",
+    "http 500",
     "http 502",
     "http 503",
     "http 504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "429 too many requests",
+    "too many requests",
+    "rate limit",
+    "remote end hung up",
     "remote end hung up unexpectedly",
     "unable to access",
     "could not reach",
@@ -666,11 +727,12 @@ _QUOTA_OR_RATE_LIMIT_MARKERS = (
     "overloaded_error",
 )
 
-_CREDENTIAL_LINE_RE = re.compile(
-    r"(?i)(authorization\s*:|bearer\s+[A-Za-z0-9._\-]{8,}|cookie\s*:|"
+_CREDENTIAL_SPAN_RE = re.compile(
+    r"(?i)(authorization\s*:\s*\S+|bearer\s+[A-Za-z0-9._\-]{8,}|cookie\s*:\s*[^\r\n;]+|"
     r"(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|token)\s*[:=]\s*\S+|"
     r"://[^/\s:@]+:[^/\s@]+@)"
 )
+_CREDENTIAL_LINE_RE = _CREDENTIAL_SPAN_RE
 
 SHARED_DRIFT_BASENAMES = frozenset({
     "package.json",
@@ -748,20 +810,70 @@ def is_disjoint_drift_paths(
     return True
 
 
+def base_drift_action(
+    ci_mode: str | None,
+    *,
+    same_base: bool,
+    base_is_ancestor: bool,
+    clean_merge: bool | None = None,
+    mergeable: str | None = None,
+    merge_state: str | None = None,
+    is_ci_repair: bool = False,
+    origin_is_ancestor: bool = True,
+) -> str:
+    """Decide whether a target-branch advance invalidates a candidate or PR (matching MTW 8cb5ceb policy)."""
+    if base_is_ancestor is not True or (is_ci_repair and origin_is_ancestor is not True):
+        return "human"
+    if same_base is True:
+        return "ok"
+    if ci_mode == "strict":
+        return "outdated"
+    if ci_mode not in ("configured", "verify-only"):
+        return "outdated"
+    m_val = (mergeable or "").upper()
+    ms_val = (merge_state or "").upper()
+    if m_val == "UNKNOWN" or ms_val == "UNKNOWN":
+        return "wait"
+    if m_val == "CONFLICTING" or ms_val in ("DIRTY", "BEHIND"):
+        return "outdated"
+    if m_val and m_val != "MERGEABLE":
+        return "human"
+    if clean_merge is False:
+        return "outdated"
+    return "ok"
+
+
+_PR_REQUEST_LINE_RE = re.compile(
+    r"^\s*(?:OTW_PR_REQUEST|MTW_PR_REQUEST)\s+#?(\d+)(?:\s+head=([0-9a-f]{40}))?(?:\s+base=(\S+))?\s*$",
+    re.MULTILINE,
+)
+
+
+def parse_pr_request(text: str | None) -> dict[str, Any] | None:
+    """Parse a structured `OTW_PR_REQUEST #<number> [head=<sha>] [base=<branch>]` line from an issue body."""
+    if not text:
+        return None
+    match = _PR_REQUEST_LINE_RE.search(str(text))
+    if not match:
+        return None
+    out: dict[str, Any] = {"number": int(match.group(1))}
+    if match.group(2):
+        out["head"] = match.group(2)
+    if match.group(3):
+        out["base"] = match.group(3)
+    return out
+
+
 def redact_untrusted_text(text: str | None, *, limit: int = 2400) -> str:
-    """Sanitize and bound untrusted issue/comment text before injecting into worker briefs."""
+    """Sanitize full lines BEFORE truncating so boundary slicing never leaks partial credentials."""
     if not text:
         return ""
     cleaned = META_COMMENT_RE.sub("", str(text)).strip()
-    clipped = cleaned[:limit]
-    out_lines = [
-        "[redacted]" if _CREDENTIAL_LINE_RE.search(line) else line
-        for line in clipped.splitlines()
-    ]
-    result = "\n".join(out_lines).strip()
-    if len(cleaned) > limit:
-        result += "\n...[truncated]"
-    return result
+    redacted_lines = [_CREDENTIAL_SPAN_RE.sub("[redacted]", line) for line in cleaned.splitlines()]
+    redacted = "\n".join(redacted_lines).strip()
+    if len(redacted) <= limit:
+        return redacted
+    return redacted[:limit] + "\n...[truncated]"
 
 
 def discover_project_checks(worktree: str | Path) -> list[str]:

@@ -2,13 +2,15 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   acquireAccount,
+  ensureLocalServer,
   ensureReviewDraft,
   ensureStory,
   freeDialogue,
@@ -16,6 +18,7 @@ import {
   freeRequest,
   freeReviewGuard,
   openGuestQA,
+  posixLockDir,
   qaEmail,
   rtcHandshake,
   saveSpaceGuard,
@@ -30,7 +33,7 @@ test('guest and header login helpers require a run before opening a browser', as
   }
 })
 
-test('guest entry needs only the gate, starts blank and blocks sign-in writes', async t => {
+test('guest entry uses local server origin, starts blank and blocks sign-in writes', async t => {
   const repo = mkdtempSync(join(tmpdir(), 'mtw-guest-'))
   t.after(() => rmSync(repo, { recursive: true, force: true }))
   const modules = join(repo, 'frontend', 'node_modules')
@@ -39,22 +42,27 @@ test('guest entry needs only the gate, starts blank and blocks sign-in writes', 
   const stub = createRequire(join(repo, 'frontend', 'package.json'))('playwright')
   const sha = 'b'.repeat(40)
   const run = '01234567-1234-1234-1234-0123456789ab'
-  const { E2E_GATE_PASSWORD, E2E_AUTH_CODE } = process.env
+  const localOrigin = 'http://127.0.0.1:35178'
+  const { E2E_GATE_PASSWORD, E2E_AUTH_CODE, MTW_DOKI_QA_ORIGIN } = process.env
   t.after(() => {
-    for (const [key, value] of Object.entries({ E2E_GATE_PASSWORD, E2E_AUTH_CODE })) {
+    for (const [key, value] of Object.entries({ E2E_GATE_PASSWORD, E2E_AUTH_CODE, MTW_DOKI_QA_ORIGIN })) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
   })
   process.env.E2E_GATE_PASSWORD = 'test-gate'
+  process.env.MTW_DOKI_QA_ORIGIN = localOrigin
   delete process.env.E2E_AUTH_CODE
   let guard, closed = 0
   const context = {
     addCookies(cookies) {
-      assert.deepEqual(cookies.map(c => [c.domain, c.name, c.value]), [['dev.aimeng.ai', 'dokiworlds_pass', 'test-gate']])
+      assert.deepEqual(
+        cookies.map(c => [c.domain, c.name, c.value, c.secure]),
+        [['127.0.0.1', 'dokiworlds_pass', 'test-gate', false]],
+      )
     },
     request: { async fetch(url) {
-      assert.equal(url, 'https://dev.aimeng.ai/api/deploy-info')
+      assert.equal(url, localOrigin + '/api/deploy-info')
       return { ok: () => true, json: async () => ({ branch: 'dev', commit: sha }) }
     } },
     newPage: () => ({}),
@@ -66,18 +74,152 @@ test('guest entry needs only the gate, starts blank and blocks sign-in writes', 
   stub.chromium = { launch: async () => ({
     newContext(options) {
       assert.equal(options.storageState, undefined)
-      assert.equal(options.baseURL, 'https://dev.aimeng.ai')
+      assert.equal(options.baseURL, localOrigin)
       return context
     },
     close() { closed++ },
   }) }
   const qa = await openGuestQA(repo, run, sha)
+  assert.equal(qa.origin, localOrigin)
   await qa.browser.close()
   const route = method => guard({ request: () => ({ method: () => method }), continue: () => 'ok', abort: why => why })
   assert.equal(route('GET'), 'ok')
   assert.equal(route('POST'), 'blockedbyclient')
   await assert.rejects(openGuestQA(repo, run, 'c'.repeat(40)), /deployment does not match/)
   assert.equal(closed, 2)
+})
+
+test('ensureLocalServer restricts explicit origin override to loopback or dev host', t => {
+  const prev = process.env.MTW_DOKI_QA_ORIGIN
+  t.after(() => {
+    if (prev === undefined) delete process.env.MTW_DOKI_QA_ORIGIN
+    else process.env.MTW_DOKI_QA_ORIGIN = prev
+  })
+  process.env.MTW_DOKI_QA_ORIGIN = 'http://127.0.0.1:35179'
+  assert.equal(ensureLocalServer('.', 'a'.repeat(40)).origin, 'http://127.0.0.1:35179')
+  assert.equal(
+    rtcHandshake(new URL('https://webrtc2-ap-web-1.agora.io/api/v2/transpond/webrtc?v=2'), 'POST',
+      { origin: 'http://127.0.0.1:35179' }, 'http://127.0.0.1:35179'),
+    true,
+  )
+  process.env.MTW_DOKI_QA_ORIGIN = 'https://evil.example.com'
+  assert.throws(() => ensureLocalServer('.', 'a'.repeat(40)), /Unsupported QA origin override/)
+})
+
+test('ensureLocalServer CLI bridge reuses live instance, releases on browser disconnect and surfaces server errors', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mtw-cli-srv-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const srvRoot = join(dir, 'srv-root')
+  const repo = join(dir, 'repo')
+  mkdirSync(srvRoot, { recursive: true })
+  mkdirSync(join(repo, 'frontend', 'node_modules'), { recursive: true })
+  writeFileSync(join(repo, 'frontend', 'node_modules', 'playwright.js'), 'module.exports = {}')
+  const stub = createRequire(join(repo, 'frontend', 'package.json'))('playwright')
+  const sha = 'e'.repeat(40)
+
+  // Run the HTTP stub in a child process because ensureLocalServer uses synchronous execFileSync.
+  const httpChild = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { createServer } from 'node:http';
+       const sha = ${JSON.stringify(sha)};
+       const srv = createServer((req, res) => {
+         if (req.url === '/api/health') {
+           res.writeHead(200, { 'Content-Type': 'application/json' });
+           res.end('{"ok":true}');
+           return;
+         }
+         if (req.url === '/api/deploy-info') {
+           res.writeHead(200, { 'Content-Type': 'application/json' });
+           res.end(JSON.stringify({ available: true, branch: 'dev', commit: sha }));
+           return;
+         }
+         res.writeHead(404);
+         res.end();
+       });
+       srv.listen(0, '127.0.0.1', () => console.log('PORT=' + srv.address().port));
+       setTimeout(() => {}, 30000);`,
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  )
+  t.after(() => { try { httpChild.kill('SIGKILL') } catch {} })
+  const port = await new Promise((resolve, reject) => {
+    httpChild.once('exit', code => reject(Error(`http stub exited early: ${code}`)))
+    let buf = ''
+    httpChild.stdout.on('data', chunk => {
+      buf += String(chunk)
+      const m = buf.match(/PORT=(\d+)/)
+      if (m) resolve(Number(m[1]))
+    })
+  })
+  const nowSec = Date.now() / 1000
+  writeFileSync(join(srvRoot, 'state.json'), JSON.stringify({
+    version: 1,
+    latest_sha: sha,
+    instances: {
+      [sha]: {
+        sha,
+        supervisor_pid: process.pid,
+        frontend_port: port,
+        backend_port: port,
+        snapshot_dir: join(srvRoot, 'snapshots', sha),
+        started_at: nowSec,
+        last_used_at: nowSec,
+        leases: {},
+      },
+    },
+  }))
+
+  const prevOrigin = process.env.MTW_DOKI_QA_ORIGIN
+  const prevDir = process.env.MTW_DOKI_LOCAL_SERVER_DIR
+  const prevGate = process.env.E2E_GATE_PASSWORD
+  t.after(() => {
+    if (prevOrigin === undefined) delete process.env.MTW_DOKI_QA_ORIGIN
+    else process.env.MTW_DOKI_QA_ORIGIN = prevOrigin
+    if (prevDir === undefined) delete process.env.MTW_DOKI_LOCAL_SERVER_DIR
+    else process.env.MTW_DOKI_LOCAL_SERVER_DIR = prevDir
+    if (prevGate === undefined) delete process.env.E2E_GATE_PASSWORD
+    else process.env.E2E_GATE_PASSWORD = prevGate
+  })
+  delete process.env.MTW_DOKI_QA_ORIGIN
+  process.env.MTW_DOKI_LOCAL_SERVER_DIR = srvRoot
+  delete process.env.E2E_GATE_PASSWORD
+
+  const emitter = new EventEmitter()
+  stub.chromium = {
+    launch: async () => Object.assign(emitter, {
+      newContext: ({ baseURL }) => ({
+        addCookies() {},
+        request: {
+          async fetch(url) {
+            assert.equal(url, `${baseURL}/api/deploy-info`)
+            return { ok: () => true, json: async () => ({ available: true, branch: 'dev', commit: sha }) }
+          },
+        },
+        newPage: async () => ({}),
+        route: async () => {},
+      }),
+      close: async () => {},
+    }),
+  }
+
+  const qa = await openGuestQA(repo, '01234567-1234-1234-1234-0123456789ab', sha)
+  assert.equal(qa.origin, `http://127.0.0.1:${port}`)
+  const activeState = JSON.parse(readFileSync(join(srvRoot, 'state.json'), 'utf8'))
+  assert.equal(Object.keys(activeState.instances[sha].leases).length, 1)
+
+  // Simulate abrupt Chromium crash ('disconnected' without browser.close()): lease must be released.
+  emitter.emit('disconnected')
+  const afterState = JSON.parse(readFileSync(join(srvRoot, 'state.json'), 'utf8'))
+  assert.equal(Object.keys(afterState.instances[sha].leases).length, 0)
+
+  // Cold-start on a repo missing backend/.env surfaces sanitized Local server error detail.
+  assert.throws(
+    () => ensureLocalServer(repo, 'f'.repeat(40)),
+    /Local DokiWorlds server unavailable \(ValueError: Missing backend\/\.env/,
+  )
 })
 
 function saves() {
@@ -564,4 +706,19 @@ test('OS releases slot lock immediately when a holding process is killed', async
   } finally {
     reclaimed.release()
   }
+})
+
+test('posixLockDir falls back to short /tmp directory when TMPDIR approaches Unix socket SUN_PATH limit', t => {
+  const shortBase = mkdtempSync(join(tmpdir(), 'qa-s-'))
+  const fallbackBase = mkdtempSync(join(tmpdir(), 'qa-f-'))
+  t.after(() => {
+    rmSync(shortBase, { recursive: true, force: true })
+    rmSync(fallbackBase, { recursive: true, force: true })
+  })
+  const shortDir = posixLockDir({ baseTmp: shortBase, fallbackTmp: fallbackBase, maxBytes: 512 })
+  assert.ok(shortDir.startsWith(shortBase))
+  const longBase = join(shortBase, 'very_long_macos_tmpdir_segment_'.repeat(4))
+  const fallbackDir = posixLockDir({ baseTmp: longBase, fallbackTmp: fallbackBase })
+  assert.ok(fallbackDir.startsWith(fallbackBase))
+  assert.ok(fallbackDir.includes('mtw-doki-qa-'))
 })

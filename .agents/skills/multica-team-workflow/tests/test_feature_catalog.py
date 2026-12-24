@@ -329,3 +329,51 @@ class FeatureCatalog(unittest.TestCase):
         self.assertLess(module_priority_rank("src/auth"), module_priority_rank("scripts"))
         self.assertEqual(module_priority_rank("services/auth_utils"), 0)
         self.assertEqual(module_priority_rank("backend/admin"), 2)
+
+    def test_post_commit_rework_allows_ancestor_base_and_rejects_dirty_worktree(self):
+        # Simulate an issue branch where Verifybot committed C1 on base_1, and later target advanced to base_2 (merged)
+        rework_wt = self.repo.parent / "wt-cat-rework"
+        git(self.repo, "worktree", "add", "-b", "mtw/cat-rework", str(rework_wt), self.base)
+        git(rework_wt, "config", "user.name", "Featurebot")
+        git(rework_wt, "config", "user.email", "feat@example.invalid")
+        git(rework_wt, "config", "commit.gpgsign", "false")
+
+        cat_file = rework_wt / self.path
+        cat_file.parent.mkdir(parents=True, exist_ok=True)
+        cat_file.write_text(json.dumps(self.data), encoding="utf-8")
+        git(rework_wt, "add", "--", self.path)
+        git(rework_wt, "commit", "-m", "docs(mtw): first catalog attempt")
+
+        # Same-base rework (HEAD is already a child of self.base): committed=False succeeds!
+        self.data["categories"]["账号"][0]["focus"] = "更新后的回归焦点"
+        cat_file.write_text(json.dumps(self.data), encoding="utf-8")
+        git(rework_wt, "add", "--", self.path)
+        res = check_publication(rework_wt, self.config, self.path, "allow", self.base, committed=False)
+        self.assertEqual(res["features"], 1)
+
+        # Unstaged or untracked file is rejected when committed=False
+        (rework_wt / "untracked.tmp").write_text("dirty", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Unstaged, untracked or unmerged"):
+            check_publication(rework_wt, self.config, self.path, "allow", self.base, committed=False)
+        (rework_wt / "untracked.tmp").unlink()
+
+        # Advance target branch to base_2 and merge --no-ff --no-commit base_2 into mtw/cat-rework
+        (self.repo / "login.txt").write_text("Sign in v2", encoding="utf-8")
+        git(self.repo, "add", "login.txt")
+        git(self.repo, "commit", "-m", "feat: sign in v2")
+        base_2 = git(self.repo, "rev-parse", "HEAD")
+
+        # Before merging base_2, checking against base_2 fails with Unexpected catalog parent
+        self.data["head"] = base_2
+        cat_file.write_text(json.dumps(self.data), encoding="utf-8")
+        git(rework_wt, "add", "--", self.path)
+        with self.assertRaisesRegex(ValueError, "Unexpected catalog parent"):
+            check_publication(rework_wt, self.config, self.path, "allow", base_2, committed=False)
+
+        # Reset staged work, merge base_2 (--no-commit), and stage updated catalog -> check_publication succeeds!
+        git(rework_wt, "reset", "--hard", "HEAD")
+        git(rework_wt, "merge", "--no-ff", "--no-commit", base_2)
+        cat_file.write_text(json.dumps(self.data), encoding="utf-8")
+        git(rework_wt, "add", "--", self.path)
+        res2 = check_publication(rework_wt, self.config, self.path, "allow", base_2, committed=False)
+        self.assertEqual(res2["features"], 1)

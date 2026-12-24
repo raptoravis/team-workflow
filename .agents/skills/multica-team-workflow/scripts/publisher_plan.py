@@ -11,7 +11,7 @@ from native_contract import scope_digest, valid_sha
 from publisher_check import require_local
 from qa_paths import DOKI
 from setup_workflow import git
-from testbot_deploy import require_version
+from testbot_deploy import local_mode, require_version
 
 
 def recent_green(repo, tip):
@@ -30,7 +30,7 @@ def recent_green(repo, tip):
         return True
     parents = git(repo, "rev-list", "--parents", "-1", tip).split()
     return (
-        len(parents) == 2
+        len(parents) in (2, 3)
         and row.get("base") == parents[1]
         and row.get("checks", 0) >= 2
         and bool(row.get("tree"))
@@ -42,16 +42,40 @@ def _reaches_verified_base(repo, scope, tip, base):
     if base == tip:
         return True
     cursor = tip
-    expected_subject = "test(mtw): update automated test suite " + scope
+    excludes = (":(exclude).mtw/features/**", ":(exclude).mtw/verify/**")
     for _ in range(32):
         parents = git(repo, "rev-list", "--parents", "-1", cursor).split()
-        if len(parents) != 2 or git(repo, "show", "-s", "--format=%s", cursor) != expected_subject:
+        if len(parents) not in (2, 3):
             return False
+        step_raw = subprocess.check_output(
+            ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+             parents[1], cursor, "--", ".", *excludes],
+            cwd=repo, timeout=15,
+        )
+        step_paths = set(step_raw.decode("utf8").split("\0")) - {""}
+        if not step_paths:
+            if parents[1] == base:
+                return True
+            cursor = parents[1]
+            continue
+        subject = git(repo, "show", "-s", "--format=%s", cursor)
+        allowed_bases = {parents[1], base}
+        if len(parents) == 2:
+            if not catalog.is_testcase_commit_subject(subject, scope):
+                return False
+        else:
+            pr_subject = git(repo, "show", "-s", "--format=%s", parents[2])
+            if not (catalog.is_testcase_commit_subject(pr_subject, scope)
+                    or catalog.is_testcase_commit_subject(subject, scope)):
+                return False
+            pr_parents = git(repo, "rev-list", "--parents", "-1", parents[2]).split()
+            if len(pr_parents) >= 2:
+                allowed_bases.add(pr_parents[1])
         doc = catalog.read_catalog_file(repo, cursor, ".mtw/tests/manifest.json")
         if (not isinstance(doc, dict) or doc.get("format") != "mtw-tests-manifest-v1"
-                or doc.get("scope") != scope or doc.get("last_verified_sha") not in (parents[1], base)):
+                or doc.get("scope") != scope or doc.get("last_verified_sha") not in allowed_bases):
             return False
-        if parents[1] == base:
+        if parents[1] == base or doc.get("last_verified_sha") == base:
             return True
         cursor = parents[1]
     return False
@@ -156,7 +180,7 @@ def plan(state, role, tip):
     repo = state["repo_dir"]
     if not valid_sha(tip) or git(repo, "rev-parse", "HEAD") != tip:
         raise ValueError("HEAD changed")
-    if role == "test" and (state["repository"], state["branch"]) == DOKI:
+    if role == "test" and (state["repository"], state["branch"]) == DOKI and not local_mode():
         try:
             require_version(repo, tip, git)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

@@ -68,3 +68,17 @@ class LiveSelection(unittest.TestCase):
         stray.write_text("stray\n", encoding="utf8")
         with self.assertRaisesRegex(AssertionError, r"Unregistered file: \.cursor/rules/extra\.mdc"):
             self.check()
+
+    def test_intentionally_deleted_selected_template(self):
+        self.changes["original.tmpl"] = dict(
+            selected_sha256=self.selected["original.tmpl"],
+            live_sha256=None,
+            reason="Template retired after unified intake consolidation",
+        )
+        with self.assertRaisesRegex(AssertionError, r"Unexpected file: original\.tmpl"):
+            self.check()
+        (self.root / "original.tmpl").unlink()
+        self.check()
+        self.changes[self.extra]["live_sha256"] = None
+        with self.assertRaises(AssertionError):
+            self.check()

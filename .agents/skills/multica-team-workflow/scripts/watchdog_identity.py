@@ -81,8 +81,17 @@ def verify(binding, env, cli):
 
 
 def pinned_rules(state):
-    return {key: value for key, value in state.items()
-            if (key == "autopilot_id" or key.endswith("_autopilot_id")) and value and key != "retired_ci_autopilot_id"}
+    retired_keys = {
+        "retired_ci_autopilot_id",
+        "retired_scan_autopilot_id",
+        "retired_test_autopilot_id",
+        "retired_qa_handoff_autopilot_id",
+    }
+    return {
+        key: value
+        for key, value in state.items()
+        if (key == "autopilot_id" or key.endswith("_autopilot_id")) and value and key not in retired_keys
+    }
 
 
 def authorize(home, state, cli):

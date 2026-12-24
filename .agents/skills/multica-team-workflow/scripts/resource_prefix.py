@@ -70,7 +70,15 @@ def migrate_resources(home, config, apply=False):
 
 def migrate_sessions(home, config, apply=False):
     """Backfill internal and business issues with a verified MTW origin."""
-    from native_contract import CI_REPAIR_LABEL, FEATURE_LABEL, QA_OPTIMIZATION_LABEL, scope_digest, work_item_source_valid
+    from native_contract import (
+        CATALOG_LABEL,
+        CI_REPAIR_LABEL,
+        FEATURE_LABEL,
+        QA_OPTIMIZATION_LABEL,
+        TESTCASE_LABEL,
+        scope_digest,
+        work_item_source_valid,
+    )
     path = Path(home) / "native.json"
     if not path.exists():
         return
@@ -104,17 +112,24 @@ def migrate_sessions(home, config, apply=False):
     def managed_kind(item):
         if work_item_source_valid(item, origins.get("qa_origin_agent_ids", []),
                                   origins.get("issue_origin_agent_ids", []), scope, config["project"],
-                                  origins.get("test_origin_agent_ids", [])):
-            if QA_OPTIMIZATION_LABEL in tags(item):
+                                  origins.get("test_origin_agent_ids", []),
+                                  origins.get("verify_origin_agent_ids", [])):
+            item_tags = tags(item)
+            if QA_OPTIMIZATION_LABEL in item_tags:
                 return "opt"
-            return "feature" if FEATURE_LABEL in tags(item) else "bug"
+            if TESTCASE_LABEL in item_tags:
+                return "testcase"
+            if CATALOG_LABEL in item_tags:
+                return "catalog"
+            return "feature" if FEATURE_LABEL in item_tags else "bug"
+        allowed_creators = ({dispatcher, origins.get("explore_agent")} | set(origins.get("issue_origin_agent_ids", []))) - {None}
         if (item.get("project_id") == config["project"] and item.get("creator_type") == "agent"
-                and item.get("creator_id") == dispatcher
+                and item.get("creator_id") in allowed_creators
                 and (item.get("metadata") or {}).get("mtw_native_scope") == scope):
             title = item["title"].removeprefix("mtw:")
-            if title.startswith(("[QA Session]", "[qa]")) and "mtw:type:qa-session" in tags(item):
-                return "qa"
-            if title.startswith(("[CI Repair]", "[ci]")) and CI_REPAIR_LABEL in tags(item):
+            if title.startswith(("[QA Session]", "[qa]", "[explore]")) and (tags(item) & {"mtw:type:explore", "mtw:type:qa-session"}):
+                return "explore" if "mtw:type:explore" in tags(item) else "qa"
+            if item.get("creator_id") == dispatcher and title.startswith(("[CI Repair]", "[ci]")) and CI_REPAIR_LABEL in tags(item):
                 return "ci"
 
     for item in rows:

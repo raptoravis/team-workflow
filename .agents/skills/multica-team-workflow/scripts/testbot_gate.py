@@ -28,13 +28,13 @@ def git(repo, *args):
 
 def daemon_task_id(repo):
     """Recover a missing task ID from the exact daemon workdir and two live platform records."""
-    from native_autopilots import rule_specs
+    from native_autopilots import legacy_test_spec
 
     home = installed_home(__file__)
     if not home:
         raise ValueError("Missing Multica task ID outside an installed release")
     state = multica_api.load(home / "native.json")
-    nodes = [n for n in state["agents"] if n.get("role") == "Testbot"]
+    nodes = [n for n in state["agents"] if n.get("role") in ("Testcasebot", "Testbot")]
     if (len(nodes) != 1 or Path(nodes[0]["working_directory"]).resolve() != Path(repo).resolve()
             or repository_id(repo) != state["repository"]):
         raise ValueError("Testbot worktree mismatch")
@@ -65,7 +65,7 @@ def daemon_task_id(repo):
         multica_api.workspace_id.reset(token)
     expected = dict(id=rid, workspace_id=workspace, project_id=state["project"], status="active",
                     created_by_type="member", created_by_id=state["owner"], execution_mode="run_only",
-                    assignee_type="agent", assignee_id=aid, description=rule_specs(state)["test"]["prompt"])
+                    assignee_type="agent", assignee_id=aid, description=legacy_test_spec(state)["prompt"])
     if any(live["rule"].get(k) != v for k, v in expected.items()):
         raise ValueError("Testbot automation inactive or changed")
     tasks = [row for row in live["tasks"] if row.get("status") == "running"]
@@ -240,7 +240,7 @@ def _sync_baseline_blocked(repo, base, task_id, *, clear=False):
         return False
     try:
         state = multica_api.load(home / "native.json")
-        nodes = [n for n in state.get("agents", []) if n.get("role") == "Testbot"]
+        nodes = [n for n in state.get("agents", []) if n.get("role") in ("Testcasebot", "Testbot")]
         if (len(nodes) != 1 or Path(nodes[0]["working_directory"]).resolve() != Path(repo).resolve()
                 or repository_id(repo) != state.get("repository")):
             return False

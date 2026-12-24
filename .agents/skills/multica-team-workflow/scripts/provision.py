@@ -10,7 +10,7 @@ import threading
 import multica_api
 from setup_workflow import INACTIVE, matches_scope
 from multica_api import check_command_length, check_scope, cli, cli_command, current_session, issues, labels, load, parallel_calls, parallel_reads, profile
-from native_contract import WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
+from native_contract import LEGACY_EXPLORE_LABEL, WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
 from task_environment import configure_environment, environment_matches, selected_defaults
 from codex_binding import check_account
 
@@ -213,7 +213,7 @@ def node_permissions(config, node, allow_members, owner, *, force=False):
             return WORKSPACE_ACCESS, ["--permission-mode", "public_to", "--public-to-workspace"]
     elif role == "Generalbot" and config.get("general_workspace"):
         return WORKSPACE_ACCESS, ["--permission-mode", "public_to", "--public-to-workspace"]
-    elif role in ("Scanbot", "Testbot", "Generalbot"):
+    elif role in ("Scanbot", "Featurebot", "Testbot", "Testcasebot", "Generalbot", "Explorebot"):
         members = []
     else:
         members = allow_members
@@ -282,7 +282,7 @@ def register(
         role = node.get("role", "").lower().removesuffix("bot")
         if not valid_concurrency(role, node.get("max_concurrent_tasks", 1)):
             raise ValueError("Invalid max_concurrent_tasks for " + node["agent_name"])
-        if node.get("role") in {"Dispatchbot", "Issuebot", "Scanbot", "Testbot", "Generalbot"} and (
+        if node.get("role") in {"Dispatchbot", "Explorebot", "Issuebot", "Scanbot", "Featurebot", "Testbot", "Testcasebot", "Generalbot"} and (
                 config.get("installation_mode") != "admin" or not owner or owner != config.get("owner")):
             raise ValueError(node["role"] + " requires the installation administrator")
         name = node["agent_name"]
@@ -348,7 +348,7 @@ def register(
         desired_permissions, perm_flags = node_permissions(config, node, allow_members, owner, force=force)
         general = node.get("role") == "Generalbot"
         verify_text = instructions if node.get("role") in (
-            "Issuebot", "Scanbot", "Testbot", "Generalbot", "Dispatchbot", "Devbot", "Verifybot", "QAbot", "Reviewbot"
+            "Issuebot", "Scanbot", "Featurebot", "Testbot", "Testcasebot", "Generalbot", "Dispatchbot", "Explorebot", "Devbot", "Verifybot", "QAbot", "Reviewbot"
         ) else None
         if "workflow_version" in config and not matches_scope(
             config, {"name": name, "instructions": instructions}, node["role"][:-3].lower()
@@ -676,9 +676,37 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
                 e for e in load(ledger_path).get("created", [])
                 if e.get("kind") == "label" and e.get("name") not in LABELS
             ]
+            raw_label_rows = {
+                row["id"]: row
+                for row in (cli("label", "list") or ())
+                if isinstance(row, dict) and row.get("id") and row.get("resource_type", "issue") == "issue"
+            } if created_labels else {}
+            checked_project_issues = None
             deleted = []
             for entry in created_labels:
                 if entry["id"] in set(live_labels.values()):
+                    if entry.get("name") == LEGACY_EXPLORE_LABEL:
+                        row = raw_label_rows.get(entry["id"]) or {}
+                        usage = row.get("usage_count")
+                        in_use = isinstance(usage, int) and usage > 0
+                        if not in_use and usage is None:
+                            if checked_project_issues is None:
+                                try:
+                                    from workflow_admin import project_issues
+                                    checked_project_issues = list(project_issues(config, cli, fields="id,labels"))
+                                except Exception:
+                                    checked_project_issues = None
+                            if checked_project_issues is None:
+                                in_use = True
+                            else:
+                                in_use = any(
+                                    isinstance(lbl, dict)
+                                    and (lbl.get("id") == entry["id"] or lbl.get("name") == LEGACY_EXPLORE_LABEL)
+                                    for it in checked_project_issues
+                                    for lbl in (it.get("labels") or ())
+                                )
+                        if in_use:
+                            continue
                     print("Delete extra label", entry["name"], entry["id"])
                     if apply:
                         cli("label", "delete", entry["id"])

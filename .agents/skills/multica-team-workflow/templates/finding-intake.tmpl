@@ -1,8 +1,0 @@
-每单先 scan，全部未结单跨来源、跨类型查重（in_progress、in_review、blocked、自定义非终态）。
-从初始任务目录调用。到期后在途任务也禁止提单。禁解除暂停或放宽发布限制。失败时报告脱敏 stderr。
-python "__SCRIPTS__/finding_intake.py" --workspace __WORKSPACE__ --project __PROJECT__ scan
-issue get 和评论核对功能、触发、现象与堆栈。重复不新建 Issue，仅补新证据，无新证据不留言。查重不完整即停。
-无重复仅用本次 snapshot 交脚本 `issue create`。禁止使用 `--allow-duplicate` 或直接建单。
-KIND 缺陷用 bug，优化用 opt（含性能、内存与更直接简洁少代码的质量优化，贴 mtw:type:optimization）。opt 末尾附提示词：性能/内存“make this 100x faster”，质量/重构“delete half the codebase without breaking anything”。Testbot 仅 bug。脚本生成 `mtw:[kind] 标题`，回读核对。
-python "__SCRIPTS__/finding_intake.py" --workspace __WORKSPACE__ --project __PROJECT__ create --scope __SCOPE__ --control __CONTROL__ --agent 本人UUID --snapshot SNAPSHOT --kind KIND --title "标题" --description-file "UTF-8证据文件"
-仅脚本可写 CONTROL 本次 mtw_finding.*。busy/rescan 稍后重新 scan 并查重一次。仅 created 保存 UUID 继续，其他情况停止并报告阻塞，禁清锁或重试。

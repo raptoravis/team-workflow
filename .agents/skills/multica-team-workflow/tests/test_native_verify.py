@@ -236,7 +236,8 @@ class FakeVerifyIO:
             st["remote_sha"] = args[2].split(":")[0]
             return 0, "", ""
         if args[:2] == ("diff", "--cached") and "--name-only" in args:
-            return 0, "\n".join(st["diff_names"].get("staged", [])), ""
+            sep = "\0" if "-z" in args else "\n"
+            return 0, sep.join(st["diff_names"].get("staged", [])), ""
         if args[:2] == ("diff", "--name-only"):
             return 0, "\n".join(st["diff_names"].get(args[2], [])), ""
         raise AssertionError(f"Unexpected git call: {args}")
@@ -604,17 +605,19 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertNotIn("mtw_result", meta)
 
     def test_publishers_share_personal_git_identity_rule(self):
-        for name in ("multica-verifybot-gatekeeper", "multica-scanbot-catalog", "multica-testbot-suite"):
+        source = instructions.template("multica-verifybot-gatekeeper")
+        values = {key: "example" for key in instructions.TOKEN.findall(source) if key != "GIT_IDENTITY"}
+        values.update(NODE="worker", WORKSPACE=WS, PROJECT=PROJ)
+        rendered = instructions.render(source, values)
+        self.assertEqual(rendered.count("全局 Git 个人身份"), 1)
+        self.assertIn("GIT_AUTHOR_IDENT", rendered)
+        self.assertIn("GIT_COMMITTER_IDENT", rendered)
+        self.assertIn("--pr-attribution", rendered)
+        for name in ("multica-scanbot-catalog", "multica-testbot-suite"):
             with self.subTest(name=name):
-                source = instructions.template(name)
-                values = {key: "example" for key in instructions.TOKEN.findall(source) if key != "GIT_IDENTITY"}
-                values.update(NODE="worker", WORKSPACE=WS, PROJECT=PROJ)
-                rendered = instructions.render(source, values)
-                self.assertEqual(rendered.count("全局 Git 个人身份"), 1)
-                self.assertIn("GIT_AUTHOR_IDENT", rendered)
-                self.assertIn("GIT_COMMITTER_IDENT", rendered)
-                if name == "multica-verifybot-gatekeeper":
-                    self.assertIn("--pr-attribution", rendered)
+                body = instructions.template(name)
+                self.assertIn("禁直推目标", body)
+                self.assertIn("dev_checks.py", body)
 
     def test_identity_conflict_stops_before_prepared_and_does_not_leak_identity(self):
         for field in ("user.name", "user.email", "GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):

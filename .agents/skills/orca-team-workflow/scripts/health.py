@@ -205,7 +205,7 @@ def _lane_stale_after(lane: str, default_dispatch_stale: int) -> int:
         "qa": 15300,  # every 2h: 2 x 7200 + 15 min slack
         "scan": 176400,  # daily: 2 x 86400 + 1h slack
         "test": 176400,  # daily: 2 x 86400 + 1h slack
-        "general_patrol": 7200,
+        "general_patrol": 43200,  # every 4h: 3 x 14400 (12h, aligned with MTW 85f902c)
         "general_daily": 90000,
         "general_quality": 90000,
         "general_weekly": 608400,
@@ -432,6 +432,8 @@ def check_health(
         for k, v in (state.get("issues") or {}).items()
         if isinstance(v.get("active_worker"), dict)
     ]
+    if isinstance(state.get("test_baseline_blocked"), dict):
+        warnings.append("testbot_baseline_blocked")
 
     result: dict[str, Any] = {
         "ok": not blockers,

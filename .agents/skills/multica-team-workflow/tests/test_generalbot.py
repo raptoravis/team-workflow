@@ -392,3 +392,109 @@ class GeneralbotTests(unittest.TestCase):
             gb.quality_section(self.state, data, result, NOW, 0, api=api)
         self.assertEqual(get_calls, ["10"])
         self.assertEqual(result["quality"]["totals"]["covered_paths"], 1)
+
+    def test_explorebot_rule_carrier_exclusion_testcase_catalog_titles_and_retired_followup(self):
+        # 1) Unified installation with Explorebot & Featurebot: qa rule expects Explorebot (no false alert!)
+        unified_state = dict(
+            self.state,
+            agents=[
+                dict(role="Dispatchbot", agent_id="Dispatch"),
+                dict(role="Featurebot", agent_id="Scan"),
+                dict(role="Explorebot", agent_id="Explore"),
+                dict(role="Generalbot", agent_id="General"),
+            ],
+            retired_scan_autopilot_id="ret-scan",
+            retired_qa_handoff_autopilot_id="ret-qah",
+        )
+        unified_data = json.loads(json.dumps(self.data))
+        unified_data["agents"].append(dict(
+            id="Explore", name="Explore", runtime_id="rt", status="idle",
+            instructions=scope_marker(unified_state, "Explore", "explore"),
+        ))
+        qa_rule = next(r for r in unified_data["rules"]["autopilots"] if r["id"] == "qa")
+        qa_rule["assignee_id"] = "Explore"
+        self.assertEqual(gb.health(unified_state, unified_data, NOW)["faults"], [])
+
+        # If qa rule drifts back to Dispatch while Explorebot is installed, health flags it
+        qa_rule["assignee_id"] = "Dispatch"
+        self.assertTrue(any("Explorebot" in f for f in gb.health(unified_state, unified_data, NOW)["faults"]))
+        qa_rule["assignee_id"] = "Explore"
+
+        # 2) Explorebot unified intake carrier is excluded from QA sessions, business counts, quality hydration, and project reports
+        scope = gb.scope_digest(unified_state)
+        carrier = issue(
+            20, "mtw:type:explore", status="done",
+            metadata={"mtw_native_scope": scope, "mtw_intake_origin": "explorebot", "mtw_ticket": "t-c", "mtw_result": "t-c:done"},
+        )
+        carrier["title"] = "mtw:[explore] intake:catalog,explore:aaaaaaaa"
+        carrier["description"] = f"MTW_QA_SESSION {scope} c1\n- 探索模式：`qa_mode=unified_intake`\n- 功能 ID：`feat-a`\n- 派单时 HEAD：`{'a'*40}`\n"
+        real_qa = issue(
+            21, "mtw:type:explore", status="done",
+            metadata={"mtw_native_scope": scope, "mtw_ticket": "t-q", "mtw_result": "t-q:done"},
+        )
+        real_qa["title"] = "mtw:[explore] auth-login"
+        real_qa["description"] = f"MTW_QA_SESSION {scope} q1\n- 功能 ID：`feat-a`\n- 派单时 HEAD：`{'a'*40}`\n"
+        tc_done = issue(22, "mtw:type:testcase", "mtw:source:issuebot", status="done")
+        tc_done["title"] = "mtw:[testcase] 登录回归测试套件"
+        cat_done = issue(23, "mtw:type:catalog", "mtw:source:issuebot", status="done")
+        cat_done["title"] = "mtw:[catalog] 更新功能清单"
+
+        unified_data["issues"] = [carrier, real_qa, tc_done, cat_done]
+        rep = gb.report(unified_state, unified_data, "daily", NOW)
+        self.assertEqual(rep["counts"]["新增QA会话"], 1)
+        self.assertEqual(rep["counts"]["已完成QA会话"], 1)
+        self.assertEqual(rep["qa_features"], ["auth-login"])
+        self.assertEqual(rep["counts"]["新增业务单"], 2)
+        self.assertEqual(rep["counts"]["已完成业务单"], 2)
+        self.assertEqual(gb.quality.sessions(unified_state, [carrier]), {})
+
+        # quality_section does NOT hydrate Explorebot carrier descriptions
+        carrier_no_desc = dict(carrier)
+        carrier_no_desc.pop("description", None)
+        hydrated_ids = []
+        source = dict(
+            tip="a" * 40, baseline="a" * 40,
+            groups={"core": [{"id": "feat-a", "name": "Feat A", "commit": "a" * 40}]},
+            manifest=None, includes=lambda a, b: True, catalog_behind=False, catalog_delta="current",
+        )
+        with patch.object(gb.quality, "read_quality", return_value=source):
+            gb.quality_section(
+                unified_state, {"issues": [carrier_no_desc]}, {"summary": []}, NOW, 0,
+                api=lambda *a: hydrated_ids.append(a[2]) or {"id": a[2], "description": ""},
+            )
+        self.assertEqual(hydrated_ids, [])
+
+        # 3) general_project.py excludes carriers from sessions and renders testcase & catalog titles/sections
+        project = dict(id="p", workspace_id="w", title="线上项目")
+        def proj_api(*args):
+            if args[:2] == ("issue", "list"):
+                return dict(issues=[carrier, real_qa, tc_done, cat_done], has_more=False, offset=0, total=4)
+            if args[:2] == ("project", "get"):
+                return project
+            if args[:2] == ("issue", "get"):
+                return dict(unified_data["control"], workspace_id="w", status="cancelled")
+            if args[:2] == ("issue", "timeline"):
+                return [dict(action="status_changed", created_at=YESTERDAY, details={"to": "done"})]
+            raise AssertionError(args)
+
+        daily = gb.run(None, unified_state, proj_api, "daily", NOW)
+        self.assertEqual(daily["counts"]["新增QA会话"], 1)
+        self.assertEqual(daily["counts"]["已完成业务单"], 2)
+        summary_str = "\n".join(daily["summary"])
+        self.assertIn("测试 · 完成 1", summary_str)
+        self.assertIn("登录回归测试套件", summary_str)
+        self.assertIn("清单 · 完成 1", summary_str)
+        self.assertIn("更新功能清单", summary_str)
+
+        # 4) general_followup.collect_runs skips retired_*_autopilot_id rules
+        unified_data["rules"]["autopilots"].append(
+            dict(id="ret-scan", project_id="p", last_run_status="failed", status="paused")
+        )
+        queried_rules = []
+        def followup_api(*args):
+            if args[:2] == ("autopilot", "runs"):
+                queried_rules.append(args[2])
+                return {"runs": []}
+            return []
+        gb.followup.collect_runs(unified_state, {"issues": [], "rules": unified_data["rules"]}, {}, followup_api, NOW)
+        self.assertNotIn("ret-scan", queried_rules)

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import general_control as ops
 import general_metrics as metrics
 from general_capacity import capacity, MARKER, PREFIX
-from native_autopilots import rule_specs
+from native_autopilots import legacy_specs, rule_specs
 from native_contract import CONTROL_STATUS, MERGE_SLOT_KEY, control_description, scope_digest
 from native_dispatch import NativeDispatcher
 from setup_workflow import scope_marker, WORKFLOW_VERSION
@@ -85,11 +85,12 @@ class Control(unittest.TestCase):
             lane = "dev" if a[2] == "dev-ap" else "qa_handoff" if a[2] == "handoff-ap" else "qa"
             rule = self.ap
             if lane == "qa_handoff":
-                spec = rule_specs(self.state)[lane]
+                spec = (rule_specs(self.state).get(lane) or legacy_specs(self.state)[lane])
                 rule = dict(self.ap, id="handoff-ap", title=spec["title"], description=spec["prompt"])
+            lane_spec = rule_specs(self.state).get(lane) or legacy_specs(self.state)[lane]
             return dict(autopilot=rule, triggers=[dict(id="tr", kind="schedule", enabled=True,
                         autopilot_id=a[2], next_run_at=self.next_run,
-                        timezone="Asia/Shanghai", cron_expression=rule_specs(self.state)[lane]["cron"])])
+                        timezone="Asia/Shanghai", cron_expression=lane_spec["cron"])])
         if a[:2] == ("autopilot", "runs"):
             return dict(runs=self.runs, total=len(self.runs))
         self.writes.append(a)
@@ -361,6 +362,159 @@ class Control(unittest.TestCase):
         self.assertEqual(NativeDispatcher(cfg, mode="dev", io=io).run()["dispatched"], 0)
         io.now_dt += timedelta(seconds=61)
         self.assertEqual(NativeDispatcher(cfg, mode="dev", io=io).run()["dispatched"], 1)
+
+    def test_explorebot_recovery_and_unified_unblock_for_explore_scan_and_testcase(self):
+        # Upgrade state to unified two-step architecture: Explorebot owns qa_autopilot_id, no qa_handoff_autopilot_id
+        self.state.pop("qa_handoff_autopilot_id", None)
+        self.state.update(
+            autopilot_id="dev-ap",
+            agents=[
+                dict(role="Dispatchbot", agent_id="dispatch", agent_name="Dispatch"),
+                dict(role="Explorebot", agent_id="explore", agent_name="Explore"),
+            ],
+            bindings={"Dispatch": "rt", "Explore": "rt"},
+        )
+        self.state["embedded"].update(
+            explore_agent="explore",
+            issue_origin_agent_ids=["issue"],
+            qa_origin_agent_ids=["qa"],
+            test_origin_agent_ids=["tc"],
+            pools=dict(
+                qa=[dict(id="qa", runtime_id="rt", name="QA", max_concurrent_tasks=3)],
+                scan=[dict(id="feat", runtime_id="rt", name="Feature", max_concurrent_tasks=1)],
+                testcase=[dict(id="tc", runtime_id="rt", name="Testcase", max_concurrent_tasks=1)],
+            ),
+        )
+        (self.home / "native.json").write_text(json.dumps(self.state))
+        qa_spec = rule_specs(self.state)["qa"]
+        dev_spec = rule_specs(self.state)["dev"]
+        self.ap.update(id="ap", title=qa_spec["title"], description=qa_spec["prompt"], assignee_id="explore")
+        dev_ap = dict(self.ap, id="dev-ap", title=dev_spec["title"], description=dev_spec["prompt"], assignee_id="dispatch")
+
+        def unified_api(*a):
+            if a[:2] == ("agent", "get") and a[2] == "explore":
+                return dict(
+                    id="explore", name="Explore", status="idle", runtime_id="rt", owner_id="owner",
+                    max_concurrent_tasks=1,
+                    instructions="MTW_NATIVE_EXPLOREBOT 1\n" + scope_marker(self.state, "Explore", "explore"),
+                )
+            if a[:2] == ("autopilot", "get") and a[2] == "dev-ap":
+                return dict(
+                    autopilot=dev_ap,
+                    triggers=[dict(
+                        id="tr-dev", kind="schedule", enabled=True, autopilot_id="dev-ap",
+                        next_run_at=self.next_run, timezone="Asia/Shanghai", cron_expression=dev_spec["cron"],
+                    )],
+                )
+            if a[:2] == ("issue", "runs"):
+                claim_agent = json.loads(self.item["metadata"]["mtw_native_claim"])["agent"]
+                return [dict(
+                    id="r", issue_id="bug", agent_id=claim_agent,
+                    status="completed", created_at=self.now.isoformat(), completed_at=self.now.isoformat(),
+                )]
+            return self.api(*a)
+
+        # 1) --recover qa checks Explorebot identity and triggers Explorebot's qa rule
+        self.args.recover = "qa"
+        plan = ops.manage(self.home, self.args, unified_api)
+        self.args.apply = True
+        self.args.confirm = plan["confirm"]
+        self.assertEqual(ops.manage(self.home, self.args, unified_api)["result"], "triggered")
+        self.assertEqual(self.writes[-1], ("autopilot", "trigger", "ap"))
+
+        # 2) --unblock on Issuebot-created mtw:type:explore session succeeds without qa_handoff_autopilot_id
+        self.writes.clear()
+        self.args.recover, self.args.unblock, self.args.evidence = None, "P-1", "e"
+        self.args.apply, self.args.confirm = False, None
+        self.item.update(creator_id="issue")
+        self.item["labels"] = [dict(name="mtw:type:explore"), dict(name="mtw:need-human", id="human")]
+        p_qa = ops.manage(self.home, self.args, unified_api)
+        self.args.apply, self.args.confirm = True, p_qa["confirm"]
+        self.assertEqual(ops.manage(self.home, self.args, unified_api)["result"], "awaiting_dispatch")
+
+        # 3) --unblock on unstaged scan (Featurebot) and testcase (Testcasebot) issues succeeds
+        for lane_role, worker_id, type_label in (
+            ("scan", "feat", "mtw:type:catalog"),
+            ("testcase", "tc", "mtw:type:testcase"),
+        ):
+            self.writes.clear()
+            (self.home / "general-operations.json").unlink(missing_ok=True)
+            t = f"2.nonce.{lane_role}.{worker_id}"
+            self.item.update(status="in_progress", assignee_id="lead", creator_id="issue")
+            self.item["labels"] = [
+                dict(name="mtw:source:issuebot"),
+                dict(name=type_label),
+                dict(name="mtw:need-human", id="human"),
+            ]
+            self.item["metadata"] = dict(
+                mtw_ticket=t, mtw_consumed=t, mtw_result=t + ":human", mtw_native_scope=self.scope,
+                mtw_native_claim=json.dumps(dict(ticket=t, role=lane_role, agent=worker_id, run_id="r")),
+            )
+            self.args.apply, self.args.confirm = False, None
+            p_lane = ops.manage(self.home, self.args, unified_api)
+            self.args.apply, self.args.confirm = True, p_lane["confirm"]
+            self.assertEqual(ops.manage(self.home, self.args, unified_api)["result"], "awaiting_dispatch")
+            self.assertEqual(self.item["status"], "todo")
+
+        # 4) --recover qa_handoff raises clean ValueError when qa_handoff rule is retired
+        self.args.unblock, self.args.evidence, self.args.recover = None, None, "qa_handoff"
+        self.args.apply, self.args.confirm = False, None
+        with self.assertRaisesRegex(ValueError, "qa_handoff 规则已退役"):
+            ops.manage(self.home, self.args, unified_api)
+
+        # 5) --unblock on Issuebot-created mtw:type:explore WITHOUT MTW_QA_SESSION header succeeds!
+        self.writes.clear()
+        (self.home / "general-operations.json").unlink(missing_ok=True)
+        qa_tk = "3.nonce.qa.qa"
+        self.item.update(
+            status="in_progress", assignee_id="lead", creator_id="issue",
+            description="手工通过飞书让 Issuebot 建的专项探索单（无 MTW_QA_SESSION 头）",
+        )
+        self.item["labels"] = [
+            dict(name="mtw:type:explore"),
+            dict(name="mtw:source:issuebot"),
+            dict(name="mtw:need-human", id="human"),
+        ]
+        self.item["metadata"] = dict(
+            mtw_ticket=qa_tk, mtw_consumed=qa_tk, mtw_result=qa_tk + ":human",
+            mtw_native_scope=self.scope,
+            mtw_native_claim=json.dumps(dict(ticket=qa_tk, role="qa", agent="qa", run_id="r")),
+        )
+        self.args.recover, self.args.unblock, self.args.evidence = None, "P-1", "e"
+        p_custom_qa = ops.manage(self.home, self.args, unified_api)
+        self.args.apply, self.args.confirm = True, p_custom_qa["confirm"]
+        self.assertEqual(ops.manage(self.home, self.args, unified_api)["result"], "awaiting_dispatch")
+        self.assertEqual(self.item["status"], "todo")
+
+        # 6) --unblock on Testcasebot --after human -> Issuebot done (testcase_product_bug_filed) returns cleanly to todo!
+        self.writes.clear()
+        (self.home / "general-operations.json").unlink(missing_ok=True)
+        self.state["embedded"]["issuebot_agent"] = dict(id="issue", runtime_id="rt", name="Issue", max_concurrent_tasks=3)
+        (self.home / "native.json").write_text(json.dumps(self.state))
+        iss_tk = "4.nonce.issue.issue"
+        self.item.update(status="todo", assignee_id="lead", creator_id="issue", description="testcase body")
+        self.item["labels"] = [
+            dict(name="mtw:source:issuebot"),
+            dict(name="mtw:type:testcase"),
+            dict(name="mtw:attempt:0"),
+            dict(name="mtw:need-human", id="human"),
+        ]
+        self.item["metadata"] = dict(
+            mtw_ticket=iss_tk, mtw_consumed=iss_tk, mtw_result=iss_tk + ":done",
+            mtw_native_scope=self.scope,
+            mtw_native_claim=json.dumps(dict(
+                ticket=iss_tk, role="issue", stage="mtw:intake:pending", agent="issue", run_id="r",
+            )),
+        )
+        self.args.apply, self.args.confirm = False, None
+        p_tc_post = ops.manage(self.home, self.args, unified_api)
+        self.assertEqual(p_tc_post["plan"]["resume_status"], "todo")
+        self.assertIsNone(p_tc_post["plan"]["stage"])
+        self.args.apply, self.args.confirm = True, p_tc_post["confirm"]
+        self.assertEqual(ops.manage(self.home, self.args, unified_api)["result"], "awaiting_dispatch")
+        self.assertEqual(self.item["status"], "todo")
+        self.assertIsNone(self.item["assignee_id"])
+        self.assertNotIn("mtw:need-human", ops.labels(self.item))
 
 
 class Metrics(unittest.TestCase):

@@ -135,7 +135,7 @@ class QAPathTests(unittest.TestCase):
         io = catalog([path()])
         dispatch(io)
         issue, = sessions(io)
-        self.assertEqual(issue["title"], "mtw:[qa] gameplay-dialogue / opening")
+        self.assertEqual(issue["title"], "mtw:[explore] gameplay-dialogue / opening")
         self.assertEqual(nd.FEATURE_ID_RE.search(issue["title"])[1], "gameplay-dialogue")
 
     def test_tip_outage_defers_only_deployment_handoffs(self):

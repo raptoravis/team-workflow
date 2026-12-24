@@ -15,6 +15,11 @@ from runtime_bundle import installed_home
 
 DOKI = "github.com/raptoravis/dokiworlds"
 HOST = "dev.aimeng.ai"
+LOCAL_HOST = "127.0.0.1"
+
+
+def local_mode():
+    return os.environ.get("MTW_DOKI_DEPLOY_TARGET", "local").strip().lower() != "remote"
 CASES = {
     "account.spec.ts": (
         "deploy: email login + /api/auth/me",
@@ -51,7 +56,7 @@ def is_dev(repo):
     if home is None:
         return True  # Source CLI must also require the dev proof for DokiWorlds.
     state = json.loads((home / "native.json").read_text(encoding="utf-8-sig"))
-    nodes = [n for n in state["agents"] if n.get("role") == "Testbot"]
+    nodes = [n for n in state["agents"] if n.get("role") in ("Testcasebot", "Testbot")]
     if (state.get("repository") != DOKI or not state.get("branch") or len(nodes) != 1
             or Path(nodes[0]["working_directory"]).resolve() != repo.resolve()):
         raise ValueError("Testbot installation or worktree mismatch")
@@ -125,6 +130,12 @@ def github_version(info, tip, read):
 
 
 def require_version(repo, base, git):
+    if local_mode():
+        if not isinstance(base, str) or not re.fullmatch("[0-9a-f]{40}", base):
+            raise ValueError("Invalid target base commit")
+        if git(repo, "ls-remote", "--exit-code", "origin", "refs/heads/dev").split() != [base, "refs/heads/dev"]:
+            raise ValueError("origin/dev changed during verification")
+        return base
     commit = _version(deployment(), base)
     live = git(repo, "rev-parse", "--disambiguate=" + commit)
     if not re.fullmatch("[0-9a-f]{40}", live) or not live.startswith(commit):
@@ -159,6 +170,8 @@ def qa_versions(repo):
         return sha
 
     tip = head()
+    if local_mode():
+        return dict(catalog_sha=tip, deployed_sha=tip, mode="local")
     live = github_version(deployment(), tip, lambda path: github({"repository": DOKI}, path))
     if head() != tip:
         raise ValueError("origin/dev changed during verification")
@@ -238,53 +251,81 @@ def _classify_e2e_failure(spec):
 
 def online(repo, base, git):
     before = require_version(repo, base, git)
-    with tempfile.TemporaryDirectory(prefix="mtw-online-") as tmp:
-        report = Path(tmp) / "report.json"
+    use_local = local_mode()
+    server = None
+    if use_local:
+        import doki_local_server
+        server = doki_local_server.ensure(repo, base, holder_pid=os.getpid())
+        url = server["origin"]
+        host_tag = LOCAL_HOST
+        if doki_local_server.probe_deploy_info(server["frontend_port"], base) is None:
+            doki_local_server.release(server["lease_id"])
+            raise ValueError("Local DokiWorlds server version mismatch before E2E")
+    else:
         url = "https://" + HOST
-        env = dict(os.environ, PLAYWRIGHT_BASE_URL=url, E2E_BASE_URL=url, E2E_EXPECTED_COMMIT=before,
-                   PLAYWRIGHT_JSON_OUTPUT_FILE=str(report), E2E_POSTHOG_ACCEPTANCE="0", CI="1")
-        env.pop("E2E_PACK_ID", None)
-        titles = "(?:" + "|".join(re.escape(title) for _, title in sorted(REQUIRED)) + ")$"
-        cmd = ["node", "node_modules/@playwright/test/cli.js", "test",
-               "--config=tests/playwright/playwright.config.deploy.ts", "--project=chromium",
-               "--workers=1", "--retries=0", "--reporter=json", "--output", str(Path(tmp) / "out"),
-               "--grep", titles, *[re.escape(file) + "$" for file in CASES]]
-        # Raw traces and assertion messages may contain session data. Emit only sanitized case summaries.
-        for attempt in range(2):
-            report.unlink(missing_ok=True)
-            result = subprocess.run(cmd, cwd=repo / "frontend", env=env, timeout=600,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if not report.is_file():
-                raise ValueError(f"Online E2E report missing (exit {result.returncode})")
-            data = json.loads(report.read_text(encoding="utf8"))
-            failed_specs = [spec for spec in _iter_specs(data.get("suites"))
-                            if not spec["ok"] and (spec["file"], spec["title"]) in REQUIRED]
-            if not result.returncode and not failed_specs:
-                validate_results(data)
-                break
-            details = [_classify_e2e_failure(spec) for spec in failed_specs]
-            top_errors = [
-                "tls_socket_disconnect"
-                for e in (data.get("errors") or ())
-                if isinstance(e, dict) and _TRANSIENT_E2E_RE.search(str(e.get("message") or ""))
-            ]
-            if attempt == 0 and (
-                (details and all(d["kind"] == "tls_socket_disconnect" for d in details))
-                or (not details and top_errors)
-            ):
-                time.sleep(2.0)
-                continue
-            failed = [spec["title"] for spec in failed_specs]
-            raise ValueError(f"Online E2E exit {result.returncode}, failed cases: {failed}, diagnostics: {details}")
-    after = require_version(repo, base, git)
-    if after != before:
-        raise ValueError("Deployment changed during online E2E")
-    return dict(host=HOST, base=base, version=before, suite=SUITE_ID, passed=len(REQUIRED))
+        host_tag = HOST
+    try:
+        with tempfile.TemporaryDirectory(prefix="mtw-online-") as tmp:
+            report = Path(tmp) / "report.json"
+            raw_no_proxy = os.getenv("NO_PROXY") or os.getenv("no_proxy") or ""
+            local_no_proxy = ",".join(dict.fromkeys(
+                part.strip() for part in [*raw_no_proxy.split(","), "127.0.0.1", "localhost"]
+                if part and part.strip()
+            ))
+            env = dict(os.environ, PLAYWRIGHT_BASE_URL=url, E2E_BASE_URL=url, E2E_EXPECTED_COMMIT=before,
+                       PLAYWRIGHT_JSON_OUTPUT_FILE=str(report), E2E_POSTHOG_ACCEPTANCE="0", CI="1",
+                       NO_PROXY=local_no_proxy, no_proxy=local_no_proxy)
+            env.pop("E2E_PACK_ID", None)
+            titles = "(?:" + "|".join(re.escape(title) for _, title in sorted(REQUIRED)) + ")$"
+            cmd = ["node", "node_modules/@playwright/test/cli.js", "test",
+                   "--config=tests/playwright/playwright.config.deploy.ts", "--project=chromium",
+                   "--workers=1", "--retries=0", "--reporter=json", "--output", str(Path(tmp) / "out"),
+                   "--grep", titles, *[re.escape(file) + "$" for file in CASES]]
+            # Raw traces and assertion messages may contain session data. Emit only sanitized case summaries.
+            for attempt in range(2):
+                report.unlink(missing_ok=True)
+                result = subprocess.run(cmd, cwd=repo / "frontend", env=env, timeout=600,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if not report.is_file():
+                    raise ValueError(f"Online E2E report missing (exit {result.returncode})")
+                data = json.loads(report.read_text(encoding="utf8"))
+                failed_specs = [spec for spec in _iter_specs(data.get("suites"))
+                                if not spec["ok"] and (spec["file"], spec["title"]) in REQUIRED]
+                if not result.returncode and not failed_specs:
+                    validate_results(data)
+                    break
+                details = [_classify_e2e_failure(spec) for spec in failed_specs]
+                top_errors = [
+                    "tls_socket_disconnect"
+                    for e in (data.get("errors") or ())
+                    if isinstance(e, dict) and _TRANSIENT_E2E_RE.search(str(e.get("message") or ""))
+                ]
+                if attempt == 0 and (
+                    (details and all(d["kind"] == "tls_socket_disconnect" for d in details))
+                    or (not details and top_errors)
+                ):
+                    time.sleep(2.0)
+                    continue
+                failed = [spec["title"] for spec in failed_specs]
+                raise ValueError(f"Online E2E exit {result.returncode}, failed cases: {failed}, diagnostics: {details}")
+        if use_local and server is not None:
+            import doki_local_server
+            if doki_local_server.probe_deploy_info(server["frontend_port"], base) is None:
+                raise ValueError("Local DokiWorlds server version mismatch after E2E")
+        after = require_version(repo, base, git)
+        if after != before:
+            raise ValueError("Deployment changed during online E2E")
+        return dict(host=host_tag, base=base, version=before, suite=SUITE_ID, passed=len(REQUIRED))
+    finally:
+        if server is not None:
+            import doki_local_server
+            doki_local_server.release(server["lease_id"])
 
 
 def verify_receipt(repo, base, proof, git):
+    expected_host = LOCAL_HOST if local_mode() else HOST
     if not isinstance(proof, dict) or proof != dict(
-            host=HOST, base=base, version=proof.get("version"), suite=SUITE_ID, passed=len(REQUIRED)):
+            host=expected_host, base=base, version=proof.get("version"), suite=SUITE_ID, passed=len(REQUIRED)):
         raise ValueError("Missing mandatory online E2E evidence")
     if proof["version"] != require_version(repo, base, git):
         raise ValueError("Stale online E2E evidence")

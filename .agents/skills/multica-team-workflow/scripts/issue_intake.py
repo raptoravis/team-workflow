@@ -10,13 +10,18 @@ from queue_drain import IntakeClosed, reserve_intake, marked_body
 from workflow_admin import project_issues
 
 
-def create(cli, project, scope, title, body):
-    if not re.fullmatch(r"mtw:\[(bug|feature|opt|refactor)\] \S.*", title) or not body.strip():
+def create(cli, project, scope, title, body, *, followup_issue=None):
+    if not re.fullmatch(r"mtw:\[(bug|feature|opt|refactor|testcase|catalog|explore)\] \S.*", title) or not body.strip():
         raise ValueError("Invalid issue title or description")
     if title.startswith("mtw:[refactor] "):  # Deprecated alias: treated as opt.
         title = "mtw:[opt] " + title[len("mtw:[refactor] "):]
+    reservation = (
+        reserve_intake(cli, project, scope, owner=f"followup:{scope}", followup_issue=followup_issue)
+        if followup_issue is not None
+        else reserve_intake(cli, project, scope)
+    )
     try:
-        with reserve_intake(cli, project, scope) as nonce:
+        with reservation as nonce:
             marker = "MTW_ISSUE " + nonce
             marked = marked_body(body, marker, scope, title)
             try:

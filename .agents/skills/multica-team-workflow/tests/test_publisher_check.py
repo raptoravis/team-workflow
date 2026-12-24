@@ -62,15 +62,13 @@ class PublisherChecks(unittest.TestCase):
     def test_both_roles_check_before_publication(self):
         for name in ("multica-testbot-suite", "multica-scanbot-catalog"):
             body = instructions.template(name)
-            self.assertIn('publisher_check.py" --repo "__ROOT__"', body)
-            self.assertIn('publisher_check.py" --repo "__ROOT__" --repository "__REPOSITORY__"', body)
-            self.assertIn("不另写命令解析 URL", body)
+            self.assertIn("dev_checks.py", body)
+            self.assertIn("MTW_NATIVE_ISSUE_WORKTREE 1", body)
+            self.assertIn("MTW_NATIVE_PRECOMMIT 2", body)
+            self.assertIn("禁直推目标", body)
             self.assertEqual("推进索引 head" in body, name == "multica-scanbot-catalog")
-            policy, = [line for line in body.splitlines() if line.startswith("MTW_PUBLISH_POLICY ")]
-            self.assertIn("stop_if_set", json.loads(policy.split(" ", 1)[1]))
-            self.assertLess(body.index("publisher_check.py"), body.index("git add"))
-            self.assertIn("不得套用到本机登记目录", body)
-        self.assertIn("先在干净基线上跑受影响的测试", instructions.template("multica-testbot-suite"))
+            self.assertLess(body.index("git add"), body.index("dev_checks.py"))
+        self.assertIn("mtw:type:testcase", instructions.template("multica-testbot-suite"))
 
     def test_identity_and_worktree_boundary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,3 +103,47 @@ class PublisherChecks(unittest.TestCase):
             self.assertEqual(draft.read_text(), "must keep")
             config.write_text("")
             self.assertIn("global_git_identity_unavailable", check(root).stderr)
+
+    def test_pr_merge_testcase_commit_and_validate_head_catalog(self):
+        config = dict(
+            repo_dir=".", workspace="w", project="p", repository="org/repo", branch="dev",
+            test_git_authorization={"scope": {"playwright_root": "frontend"}},
+        )
+        head, first_parent, pr_head, tip = "1" * 40, "2" * 40, "4" * 40, "3" * 40
+        manifest = dict(
+            format="mtw-tests-manifest-v1",
+            scope=scope_digest(config),
+            last_verified_sha=first_parent,
+            items={},
+        )
+        assets = b".mtw/tests/manifest.json\0frontend/tests/unit/resume.test.ts\0"
+        git_answers = [
+            f"{tip} {first_parent} {pr_head}",
+            "Merge pull request #88 from org/fix/mtw-88",
+            "fix: mtw:[testcase] [P0] auth-login 补充自动化测试用例 (#88)",
+            "",  # git diff first_parent tip excluding tests/features/verify -> empty
+            first_parent,
+        ]
+        with patch.object(feature_catalog.subprocess, "check_output", return_value=assets), \
+                patch.object(feature_catalog, "read_catalog_file", return_value=manifest), \
+                patch.object(feature_catalog, "git", side_effect=git_answers):
+            self.assertEqual(feature_catalog.catalog_delta(config, head, tip), "test_assets_only")
+
+        # validate_head_catalog validates committed catalog on merged HEAD without failing on merged parent diff
+        cat_doc = {
+            "format": "mtw-features-v1",
+            "scope": scope_digest(config),
+            "repository": "org/repo",
+            "branch": "dev",
+            "head": first_parent,
+            "categories": {"Auth": [{"id": "auth-login", "name": "Login", "commit": first_parent, "change": "init", "focus": "login"}]},
+        }
+        with patch.object(feature_catalog, "repository_id", return_value="org/repo"), \
+                patch.object(feature_catalog, "git", side_effect=[tip, ""]), \
+                patch.object(feature_catalog, "read_catalog_file", return_value=cat_doc):
+            res = feature_catalog.validate_head_catalog(".", config, ".mtw/features/index.json", "allow")
+        self.assertEqual(res, {"revision": tip, "features": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

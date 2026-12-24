@@ -448,17 +448,23 @@ class FindingTests(unittest.TestCase):
             intake.scan(stuck_empty_probe, "p")
 
     def test_both_templates_use_the_same_gate(self):
-        for role in ("multica-qabot-runner", "multica-testbot-suite"):
-            body = instructions.template(role)
-            values = {k: k.lower() for k in instructions.TOKEN.findall(body)}
-            values["NODE"] = "agent"
-            rendered = instructions.render(body, values)
-            self.assertIn('finding_intake.py" --workspace workspace --project project scan', rendered)
-            self.assertIn('finding_intake.py" --workspace workspace --project project create', rendered)
-            self.assertIn('--kind KIND --title "标题"', rendered)
-            self.assertIn("到期后在途任务也禁止提单", rendered)
-            self.assertIn("--control " + ("control" if "testbot" in role else "CLAIM_CONTROL"), rendered)
-            self.assertNotIn("multica issue create", rendered)
+        qa_body = instructions.template("multica-qabot-runner")
+        qa_values = {k: k.lower() for k in instructions.TOKEN.findall(qa_body)}
+        qa_values["NODE"] = "agent"
+        qa_rendered = instructions.render(qa_body, qa_values)
+        self.assertIn('intake_handoff.py" --workspace-id workspace --project project --scope native_scope stage', qa_rendered)
+        self.assertIn("intake_handoff.py handoff", qa_rendered)
+        self.assertIn("禁止直接创建业务工单", qa_rendered)
+
+        issue_body = instructions.template("multica-issuebot-intake")
+        issue_values = {k: k.lower() for k in instructions.TOKEN.findall(issue_body)}
+        issue_values["NODE"] = "agent"
+        issue_rendered = instructions.render(issue_body, issue_values)
+        self.assertIn("intake_handoff.py", issue_rendered)
+        self.assertIn("mtw:type:testcase", issue_rendered)
+        self.assertIn("mtw:type:catalog", issue_rendered)
+        self.assertIn("mtw:source:issuebot", issue_rendered)
+        self.assertNotIn("multica issue create", qa_rendered)
 
     def test_scan_and_submit_hydrate_descriptions_when_issue_list_omits_description(self):
         self.assertNotIn("description", intake.LIST_FIELDS.split(","))

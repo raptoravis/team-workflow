@@ -151,8 +151,8 @@ def configure(
     if not nodes or not state.get("control_issue"):
         raise ValueError("Select the original administrator's native installation cache")
     node = nodes[0]
-    scan = next((n for n in nodes if n.get("role") == "Scanbot"), None)
-    test_node = next((n for n in nodes if n.get("role") == "Testbot"), None)
+    scan = next((n for n in nodes if n.get("role") in ("Featurebot", "Scanbot")), None)
+    test_node = next((n for n in nodes if n.get("role") in ("Testcasebot", "Testbot")), None)
 
     def identity():
         return control_snapshot(state, user["id"], node, scan, test_node, cli)[0]
@@ -163,7 +163,7 @@ def configure(
         raise ValueError("Installed Dispatch does not support scheduled work windows; upgrade this native installation first")
 
     plans = plan_rules(home, state, state, cli)
-    if not scan and not plans["scan"]["id"]:
+    if "scan" in plans and not scan and not plans["scan"]["id"]:
         del plans["scan"]
     if "test" in plans and not test_node and not plans["test"]["id"]:
         del plans["test"]
@@ -217,9 +217,14 @@ def configure(
         prior_window_ids.update(backlog_rec["paused"])
     prior_window_ids.difference_update(report_ids)
     paused_here = [rid for rid in state.get("pause_protection", {}).get("paused_here", []) if rid not in report_ids]
-    retired = state.get("retired_ci_autopilot_id")
-    prior_window_ids.discard(retired)
-    paused_here = [pid for pid in paused_here if pid != retired]
+    retired = {
+        state[k]
+        for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
+                  "retired_qa_handoff_autopilot_id")
+        if state.get(k)
+    }
+    prior_window_ids.difference_update(retired)
+    paused_here = [pid for pid in paused_here if pid not in retired]
     for pid in sorted(prior_window_ids):
         if pid not in paused_here:
             paused_here.append(pid)
@@ -324,7 +329,7 @@ def configure(
         result["rolled_to_next_day"] = rolled_to_next_day
     if action in ("run_for", "pause_at", "drain") or (action == "schedule" and planned_schedule and planned_schedule.get("enabled")):
         creators = set(state["qa"]) | {n["agent_id"] for n in nodes if n.get("role", "Dispatchbot") in (
-            "Dispatchbot", "Issuebot", "Testbot")}
+            "Dispatchbot", "Explorebot", "Issuebot", "Testbot", "Testcasebot")}
         agents = {a["id"]: a for a in cli("agent", "list")}
         outdated = [agents.get(i, {}).get("name", i) for i in sorted(creators)
                     if DRAIN_MARKER not in (agents.get(i, {}).get("instructions") or "").splitlines()]

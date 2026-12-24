@@ -36,11 +36,14 @@ def _resolve_task_id(agent, env, tasks):
 def route(state, env, cli):
     agent = env.get("MULTICA_AGENT_ID")
     cfg = state["embedded"]
-    if (not agent or agent != cfg["dispatcher_agent"]
+    allowed_agents = {cfg["dispatcher_agent"]}
+    if cfg.get("explore_agent"):
+        allowed_agents.add(cfg["explore_agent"])
+    if (not agent or agent not in allowed_agents
             or env.get("MULTICA_WORKSPACE_ID") != state["workspace"]
             or scope_digest(state) != cfg["native_scope"] or cfg["workspace"] != state["workspace"]):
         raise ValueError("Wrong dispatch identity")
-    node, = [n for n in state["agents"] if n["role"] == "Dispatchbot" and n["agent_id"] == agent]
+    node, = [n for n in state["agents"] if n["role"] in ("Dispatchbot", "Explorebot") and n["agent_id"] == agent]
     lane_keys = [(mode, key) for mode, key in (
         ("dev", "autopilot_id"),
         ("qa", "qa_autopilot_id"),

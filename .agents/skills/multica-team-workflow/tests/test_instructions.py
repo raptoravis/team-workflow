@@ -89,10 +89,10 @@ class InstructionContracts(unittest.TestCase):
                     arguments(common + extra)
 
     def test_dispatch_routes_bind_the_installed_scope(self):
-        from native_autopilots import rule_specs
+        from native_autopilots import legacy_specs, rule_specs
 
         cfg = dict(workspace="w", project="p", repository="a/b", branch="main")
-        rules = rule_specs(cfg)
+        rules = dict(legacy_specs(cfg), **rule_specs(cfg))
         scope = contract.scope_digest(cfg)
         for mode, trigger in contract.DISPATCH_TRIGGERS.items():
             if mode != "audit":
@@ -122,27 +122,24 @@ class InstructionContracts(unittest.TestCase):
 
     def test_publishers_bind_one_trigger_and_one_publication_checker(self):
         scan = instructions.template("multica-scanbot-catalog")
-        for condition in ("mtw_native_protection", "mtw_native_activation=active", "Dev 心跳晚于回执 since",
-                          "逐一回读 paused", "禁止自行清除保护或恢复规则"):
-            self.assertIn(condition, scan)
+        self.assertIn("MTW_NATIVE_FEATUREBOT 1", scan)
+        self.assertIn("mtw:type:catalog", scan)
+        self.assertIn("feature_catalog.py", scan)
+        self.assertIn("--role scan --outcome verify", scan)
+        self.assertNotIn("push origin", scan)
         testbot = instructions.template("multica-testbot-suite")
-        self.assertIn("started_at 减去 Run.created_at", testbot)
-        self.assertIn("统一为 UTC", testbot)
-        for name, trigger, checker in (
-            ("multica-scanbot-catalog", "SCAN", "feature_catalog.py"),
-            ("multica-testbot-suite", "TEST", "playwright_agents.py"),
-        ):
+        self.assertIn("MTW_NATIVE_TESTCASEBOT 1", testbot)
+        self.assertIn("mtw:type:testcase", testbot)
+        self.assertIn("--role testcase --outcome review", testbot)
+        self.assertNotIn("push origin", testbot)
+        for name in ("multica-scanbot-catalog", "multica-testbot-suite"):
             with self.subTest(name=name):
                 body = instructions.template(name)
                 values = {k: k.lower() for k in instructions.TOKEN.findall(body)}
                 values.update(NODE="agent", WORKSPACE="ws", PROJECT="project")
                 rendered = instructions.render(body, values)
-                self.assertEqual(rendered.count(f"MTW_NATIVE_{trigger} scope"), 1)
-                self.assertEqual(rendered.count("MTW_NATIVE_CONTROL scope"), 1)
-                self.assertEqual(rendered.count(checker), 1)
-                self.assertIn("--committed", rendered)
-                self.assertLess(rendered.index(checker), rendered.index("git commit"))
-                self.assertLess(rendered.index("git commit"), rendered.index("push origin"))
+                self.assertIn("dev_checks.py", rendered)
+                self.assertIn("MTW_NATIVE_ISSUE_WORKTREE 1", rendered)
 
     def test_rendered_verify_grants_do_not_expand_partial_permissions(self):
         from setup_workflow import verify_git_instructions
@@ -168,7 +165,7 @@ class InstructionContracts(unittest.TestCase):
         bodies = {path.stem: instructions.template(path.stem)
                   for path in instructions.TEMPLATES.glob("multica-*.tmpl")}
         bodies["multica-generalbot-reporter"] = instructions.general_instructions(cfg, ROOT, ROOT / "scripts")
-        self.assertEqual(len(bodies), 9)
+        self.assertEqual(len(bodies), 10)
         for name, content in bodies.items():
             with self.subTest(name=name):
                 fields = {k: k.lower() for k in instructions.TOKEN.findall(content)}
@@ -267,6 +264,16 @@ class InstructionContracts(unittest.TestCase):
         self.assertIn("stage-1 preflight 已附带最近评论摘要 threads", role)
         self.assertIn("--action deliver --auto-comment", role)
         self.assertIn("--allow-upstream-baseline", role)
+        self.assertIn(".mtw/verify/SKILL.md", role)
+        self.assertIn("【Verify Skill 漂移】", role)
+        self.assertIn(".mtw/verify/SKILL.md", instructions.template("multica-devbot-fixer"))
+        self.assertIn(".mtw/verify/", instructions.template("multica-reviewbot-reviewer"))
+        self.assertIn("MTW_VERIFY_SKILL_MAINTAIN", instructions.template("multica-testbot-suite"))
+        self.assertIn("verify_skill.py", instructions.template("multica-testbot-suite"))
+        self.assertIn("MTW_VERIFY_SKILL_MAINTAIN", instructions.template("multica-issuebot-intake"))
+        skill_doc = (ROOT / "SKILL.md").read_text(encoding="utf8")
+        self.assertIn("verify_skill.py", skill_doc)
+        self.assertIn(".mtw/verify/", skill_doc)
         self.assertIn("目标文件不超过 8 个", instructions.template("multica-qabot-runner"))
         for role_name in ("dev", "review", "qa"):
             wt = instructions.worker_template("multica-" + ROLES[role_name], role_name)

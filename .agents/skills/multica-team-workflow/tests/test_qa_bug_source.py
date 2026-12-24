@@ -112,11 +112,15 @@ class QaBugSource(unittest.TestCase):
     def test_native_instructions_enforce_publication_and_execution_gates(self):
         qa=(ROOT/"templates/multica-qabot-runner.tmpl").read_text(encoding="utf-8")
         dispatch=(ROOT/"templates/multica-dispatchbot-coordinator.tmpl").read_text(encoding="utf-8")
-        self.assertIn("最后添加专用来源标签",qa)
+        explore=(ROOT/"templates/multica-explorebot-coordinator.tmpl").read_text(encoding="utf-8")
+        self.assertIn("MTW_NATIVE_UNIFIED_INTAKE 1", qa)
+        self.assertIn("intake_handoff.py", qa)
         self.assertIn("MTW_NATIVE_PY_DISPATCH 1", dispatch)
         self.assertIn("native_dispatch.py", dispatch)
+        self.assertIn("MTW_NATIVE_EXPLOREBOT 1", explore)
+        self.assertIn("native_dispatch.py", explore)
         intake=(ROOT/"templates/multica-issuebot-intake.tmpl").read_text(encoding="utf-8")
-        for marker in ("mtw:type:bug", "mtw:type:feature", "mtw:type:optimization", "mtw:attempt:0", "mtw:source:issuebot", "mtw_native_scope"):
+        for marker in ("mtw:type:bug", "mtw:type:feature", "mtw:type:optimization", "mtw:type:testcase", "mtw:type:catalog", "mtw:attempt:0", "mtw:source:issuebot", "mtw_native_scope"):
             self.assertIn(marker, intake)
         for marker in ("mtw_native_wait=deploy", "TICKET:awaiting_deploy", "工单描述中的 HEAD SHA 仅为派单时快照"):
             self.assertIn(marker, qa)
@@ -125,13 +129,10 @@ class QaBugSource(unittest.TestCase):
         qa = (ROOT / "templates/multica-qabot-runner.tmpl").read_text(encoding="utf-8")
         dispatch = (ROOT / "templates/multica-dispatchbot-coordinator.tmpl").read_text(encoding="utf-8")
         for marker in (
-            "仅限本张无阶段 `mtw:type:qa-session`",
             "不得修改 `CONTROL`、负责人或其他业务单状态",
-            "`state=assigned` 且 `run_id` 已固定",
+            "mtw_result=TICKET:intake",
             "mtw_result=TICKET:done",
-            "multica issue status ISSUE done --workspace-id __WORKSPACE__ --no-start --output json",
             "mtw_consumed=TICKET",
-            "由 Dispatch 自动兜底关单",
             "不得自关单或写 `mtw_consumed`",
         ):
             self.assertIn(marker, qa)

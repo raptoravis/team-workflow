@@ -12,11 +12,19 @@ import time
 from check_runtime import BACKEND_LANE, BATCH, CheckCache, FRONTEND, FRONTEND_LANE, digest, execute as parallel_execute, parallel_plan
 from checks import load_checks_spec, select_commands_for_paths
 from issue_workspace import workspace_names
-from native_contract import QA_OPTIMIZATION_LABEL, active_claim_run, needs_claim_history, scope_digest
+from native_contract import (
+    CATALOG_LABEL,
+    QA_OPTIMIZATION_LABEL,
+    TESTCASE_LABEL,
+    active_claim_run,
+    needs_claim_history,
+    scope_digest,
+)
 from native_contract import parse_candidate, valid_sha
 from native_verify import parse_json_str
 from runtime_bundle import installed_home
 from setup_workflow import WORKFLOW_VERSION
+from verify_skill import is_verify_skill_maintain_issue, validate_verify_skill_paths
 
 
 SAFE_PATH = re.compile(r"[A-Za-z0-9_./@()+\[\]-]+")
@@ -137,11 +145,18 @@ def authorize(cli, args):
     labels = {row["name"] for row in (issue.get("labels") or [])}
     agent = issue.get("assignee_id")
     cwd_resolved = Path.cwd().resolve()
+    claim_role = claim.get("role") if isinstance(claim, dict) else None
+    work_types = {s for s in labels if s.startswith("mtw:type:")}
+    role_type_ok = (
+        (claim_role == "scan" and work_types == {CATALOG_LABEL})
+        or (claim_role == "testcase" and work_types == {TESTCASE_LABEL})
+        or (claim_role == "dev" and not work_types.intersection({CATALOG_LABEL, TESTCASE_LABEL}))
+    )
     if (issue["id"] != args.issue or issue.get("project_id") != args.project
             or issue.get("workspace_id") != args.workspace or meta.get("mtw_native_scope") != args.scope
             or issue.get("status") != "in_progress" or issue.get("blocked_count") or not agent
             or labels.intersection({"ai-fix", "mtw:need-human"})
-            or not isinstance(claim, dict) or claim.get("role") != "dev" or claim.get("stage")
+            or not isinstance(claim, dict) or not role_type_ok or claim.get("stage")
             or claim.get("agent") != agent or claim.get("ticket") != args.ticket
             or meta.get("mtw_ticket") != args.ticket or meta.get("mtw_consumed") == args.ticket
             or not isinstance(record, dict) or record.get("state") != "ready"
@@ -157,10 +172,11 @@ def authorize(cli, args):
     if not rid or rid != getattr(args, "run_id", rid):
         raise ValueError("Dev active run changed or ambiguous")
     args.run_id = rid
+    args.role = claim_role
+    args.verify_skill_maintain = is_verify_skill_maintain_issue(issue)
     previous = parse_candidate(claim.get("input"))
     baseline = previous["base"] if previous else record.get("base_sha")
-    work_types = {s for s in labels if s.startswith("mtw:type:")}
-    ordinary = (work_types in ({"mtw:type:bug"}, {QA_OPTIMIZATION_LABEL})
+    ordinary = (work_types in ({"mtw:type:bug"}, {QA_OPTIMIZATION_LABEL}, {TESTCASE_LABEL})
                 and "mtw:regression" not in labels and not meta.get("mtw_published")
                 and baseline == args.base)
     return ordinary, previous
@@ -326,6 +342,105 @@ def main():
         if not before["paths"]:
             raise ValueError("Empty candidate")
         cwd_resolved = Path.cwd().resolve()
+        role = getattr(args, "role", "dev")
+        nstate = None
+        native_file = home / "native.json"
+        if native_file.is_file():
+            try:
+                loaded_nstate = json.loads(native_file.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded_nstate, dict):
+                    nstate = loaded_nstate
+            except (OSError, ValueError):
+                nstate = None
+        if role == "scan":
+            configured_scan = (
+                ((nstate.get("scan_git_authorization") or {}).get("publish"))
+                if isinstance(nstate, dict) else None
+            )
+            if configured_scan == "deny":
+                raise ValueError("Scanbot catalog publication denied by scan_git_authorization")
+            bad_catalog = [p for p in before["paths"] if not (p.startswith(".mtw/features/") and p.endswith(".json"))]
+            if bad_catalog:
+                raise ValueError(f"Disallowed Featurebot catalog path(s): {bad_catalog!r}")
+            cat_path = ".mtw/features/index.json"
+            if cat_path not in before["paths"]:
+                legacy_p = f".mtw/features/{args.scope}.json"
+                if legacy_p in before["paths"] or (cwd_resolved / legacy_p).is_file():
+                    cat_path = legacy_p
+            try:
+                raw_cat = json.loads((cwd_resolved / cat_path).read_text(encoding="utf-8-sig"))
+                if not isinstance(raw_cat, dict):
+                    raise ValueError("Catalog index must be a JSON object")
+            except (OSError, ValueError):
+                raise ValueError("Missing or invalid feature catalog JSON") from None
+            if configured_scan in ("allow", "split"):
+                cat_mode = configured_scan
+            else:
+                cat_mode = "split" if raw_cat.get("format") == "mtw-features-v2" else "allow"
+            selected = {
+                "mode": "catalog",
+                "steps": [
+                    (".", DIFF),
+                    (".", [
+                        sys.executable,
+                        str(Path(__file__).resolve().parent / "feature_catalog.py"),
+                        "--repo", str(cwd_resolved),
+                        "--workspace", args.workspace,
+                        "--project", args.project,
+                        "--repository", args.repository,
+                        "--branch", args.branch,
+                        "--path", cat_path,
+                        "--mode", cat_mode,
+                        "--base", args.base,
+                        "--issue-worktree",
+                    ]),
+                ],
+            }
+            def valid():
+                return (authorize(multica_api.cli, args) == (ordinary, previous)
+                        and all(before[key] == value for key, value in snapshot(args.base).items()))
+            summary = execute(selected, before, args.evidence_dir, valid, cache=None)
+            print(json.dumps(summary, ensure_ascii=False))
+            return 0 if summary["ok"] else 1
+        if role == "testcase":
+            tgrant = (nstate.get("test_git_authorization") or {}) if isinstance(nstate, dict) else {}
+            configured_test = tgrant.get("publish") if isinstance(tgrant, dict) else None
+            if configured_test == "deny":
+                raise ValueError("Testcasebot test publication denied by test_git_authorization")
+            if getattr(args, "verify_skill_maintain", False):
+                validate_verify_skill_paths(before["paths"])
+                selected = {
+                    "mode": "verify_skill",
+                    "steps": [
+                        (".", DIFF),
+                        (".", [
+                            sys.executable,
+                            str(Path(__file__).resolve().parent / "verify_skill.py"),
+                            "validate",
+                            "--repo-dir", str(cwd_resolved),
+                            "--strict",
+                        ]),
+                    ],
+                }
+                def valid():
+                    return (authorize(multica_api.cli, args) == (ordinary, previous)
+                            and all(before[key] == value for key, value in snapshot(args.base).items()))
+                summary = execute(selected, before, args.evidence_dir, valid, cache=None)
+                print(json.dumps(summary, ensure_ascii=False))
+                return 0 if summary["ok"] else 1
+            import playwright_agents as pw
+            tscope = (tgrant.get("scope") or {}) if isinstance(tgrant, dict) else {}
+            pw_root = (
+                (tscope.get("playwright_root") if isinstance(tscope, dict) else None)
+                or (tgrant.get("playwright_root") if isinstance(tgrant, dict) else None)
+                or ""
+            )
+            pw_dir = (
+                (tscope.get("playwright_test_dir") if isinstance(tscope, dict) else None)
+                or (tgrant.get("playwright_test_dir") if isinstance(tgrant, dict) else None)
+                or pw.DEFAULT_TEST_DIR
+            )
+            pw.validate_testbot_paths(before["paths"], playwright_root=pw_root, playwright_test_dir=pw_dir)
         existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
         spec = load_checks_spec(home / "checks.json")
         spec_digest = digest(spec)

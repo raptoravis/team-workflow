@@ -14,7 +14,7 @@ import native_health as health
 import work_window as ww
 import issue_intake
 import queue_drain
-from native_autopilots import rule_specs
+from native_autopilots import legacy_scan_spec, rule_specs
 from native_contract import (
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_HOLD_VALUE,
@@ -94,7 +94,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         cfg = tnd.make_config()
         io = tnd.FakeIO(cfg, now=now or datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc))
         if with_scan:
-            scan_spec = rule_specs(cfg)["scan"]
+            scan_spec = legacy_scan_spec(cfg)
             io.autopilots["ap-scan"] = {
                 "id": "ap-scan",
                 "workspace_id": cfg["workspace"],
@@ -629,12 +629,12 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Upgrade drain"):
             ww.configure(case.home, drain=True, apply=True)
         qa["instructions"] = qa["instructions"].replace("MTW_NATIVE_DRAIN 3", ww.DRAIN_MARKER)
-        case.autos["scan-ap"]["status"] = "paused"
+        case.autos["qa-ap"]["status"] = "paused"
         ww.configure(case.home, pause_now=True, apply=True)
         result = ww.configure(case.home, drain=True, resume=True, apply=True)
         self.assertEqual(result["work_window"]["mode"], "drain")
-        self.assertEqual(set(result["resumed_here"]), {"native-ap", "qa-ap", "qa-handoff-ap"})
-        self.assertEqual(case.autos["scan-ap"]["status"], "paused")
+        self.assertEqual(set(result["resumed_here"]), {"native-ap"})
+        self.assertEqual(case.autos["qa-ap"]["status"], "paused")
         case.issues["later"] = dict(case.issues["first"], id="later")
         result = ww.configure(case.home, drain=True, apply=True)
         self.assertEqual(result["drain"]["remaining"], ["first"])
@@ -777,12 +777,12 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         self.assertEqual({ap["status"] for ap in case.autos.values()}, {"paused"})
         # Idempotent retry keeps paused_autopilot_ids intact
         paused_again = ww.configure(case.home, pause_now=True, apply=True, now=now + timedelta(minutes=1))
-        self.assertEqual(set(paused_again["work_window"]["paused_autopilot_ids"]), {"native-ap", "qa-handoff-ap", "scan-ap"})
+        self.assertEqual(set(paused_again["work_window"]["paused_autopilot_ids"]), {"native-ap"})
 
         # Resume and arm a new 4h window in one command
         resumed = ww.configure(case.home, run_for="4h", resume=True, apply=True, now=now + timedelta(hours=1))
         self.assertIsNone(resumed["operator_hold"])
-        self.assertEqual(set(resumed["resumed_here"]), {"native-ap", "qa-handoff-ap", "scan-ap"})
+        self.assertEqual(set(resumed["resumed_here"]), {"native-ap"})
         self.assertEqual(case.autos["qa-ap"]["status"], "paused")
         self.assertEqual(resumed["still_paused_manual"], ["qa"])
         self.assertEqual(resumed["work_window"]["state"], "armed")
@@ -796,8 +796,7 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         case.autos["qa-ap"]["status"] = "paused"
         self.make_api(case)
         # Simulate native_dispatch.py pausing remotely (only CONTROL + autopilots updated, native.json untouched!)
-        for ap_id in ("native-ap", "scan-ap"):
-            case.autos[ap_id]["status"] = "paused"
+        case.autos["native-ap"]["status"] = "paused"
         case.issues["control"]["metadata"]["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
         case.issues["control"]["metadata"]["mtw_native_activation"] = "paused"
         case.issues["control"]["metadata"][WORK_WINDOW_KEY] = encode_work_window(
@@ -809,7 +808,7 @@ class WorkWindowManagementCLITests(unittest.TestCase):
                 paused_at="2026-12-19T04:00:08Z",
                 paused_by="dispatch",
                 timezone="Asia/Shanghai",
-                paused_autopilot_ids=["native-ap", "scan-ap", "ci-ap"],
+                paused_autopilot_ids=["native-ap", "ci-ap"],
             )
         )
 
@@ -822,12 +821,11 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         # Now resume via native_health --unhold --resume --apply
         resumed = health.inspect(case.home, unhold=True, resume=True, apply=True)
         self.assertIsNone(resumed["operator_hold"])
-        self.assertEqual(set(resumed["resumed_here"]), {"native-ap", "scan-ap"})
+        self.assertEqual(set(resumed["resumed_here"]), {"native-ap"})
         self.assertEqual(case.autos["qa-ap"]["status"], "paused")
 
         # Case B: direct native_health --unhold --resume --apply right after remote dispatch scheduled_pause
-        for ap_id in ("native-ap", "scan-ap"):
-            case.autos[ap_id]["status"] = "paused"
+        case.autos["native-ap"]["status"] = "paused"
         case.issues["control"]["metadata"]["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
         case.issues["control"]["metadata"][WORK_WINDOW_KEY] = encode_work_window(
             dict(
@@ -838,13 +836,13 @@ class WorkWindowManagementCLITests(unittest.TestCase):
                 paused_at="2026-12-19T05:00:05Z",
                 paused_by="dispatch",
                 timezone="Asia/Shanghai",
-                paused_autopilot_ids=["native-ap", "scan-ap", "ci-ap"],
+                paused_autopilot_ids=["native-ap", "ci-ap"],
             )
         )
         resumed2 = health.inspect(case.home, unhold=True, resume=True, apply=True)
         self.assertIsNone(resumed2["operator_hold"])
         self.assertNotIn(WORK_WINDOW_KEY, case.issues["control"]["metadata"])
-        self.assertEqual(set(resumed2["resumed_here"]), {"native-ap", "scan-ap"})
+        self.assertEqual(set(resumed2["resumed_here"]), {"native-ap"})
         self.assertEqual(case.autos["ci-ap"]["status"], "paused")
         self.assertEqual(case.autos["qa-ap"]["status"], "paused")
 
@@ -959,7 +957,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
     def _make_io(self, now):
         cfg = tnd.make_config()
         io = tnd.FakeIO(cfg, now=now)
-        scan_spec = rule_specs(cfg)["scan"]
+        scan_spec = legacy_scan_spec(cfg)
         io.autopilots["ap-scan"] = {
             "id": "ap-scan",
             "workspace_id": cfg["workspace"],
@@ -1113,8 +1111,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         case.install()
         case.autos["qa-ap"]["status"] = "paused"  # Manually paused beforehand
-        for ap_id in ("native-ap", "qa-handoff-ap", "scan-ap"):
-            case.autos[ap_id]["status"] = "paused"
+        case.autos["native-ap"]["status"] = "paused"
         meta = case.issues["control"]["metadata"]
         meta["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
         meta["mtw_native_activation"] = "paused"
@@ -1123,7 +1120,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
             version=1, state="paused", mode="drain", origin="schedule",
             paused_at="2026-12-25T09:05:00Z", paused_by="dispatch",
             timezone="Asia/Shanghai", issue_ids=[],
-            paused_autopilot_ids=["native-ap", "qa-handoff-ap", "scan-ap"],
+            paused_autopilot_ids=["native-ap"],
         ))
         def api(*a):
             if a[:2] == ("autopilot", "runs"):
@@ -1149,7 +1146,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
             # Monday 09:00 CST (01:00Z) -> auto-resumes paused rules (keeping manual qa-ap paused)
             mon_open = health.inspect(case.home, apply=True, recover_work_window=True,
                                       now=datetime(2026, 12, 28, 1, 0, 0, tzinfo=timezone.utc))
-            self.assertEqual(set(mon_open["work_window_resumed"]), {"native-ap", "qa-handoff-ap", "scan-ap"})
+            self.assertEqual(set(mon_open["work_window_resumed"]), {"native-ap"})
             self.assertIsNone(mon_open["operator_hold"])
             self.assertEqual(case.autos["qa-ap"]["status"], "paused")
             self.assertEqual(case.autos["native-ap"]["status"], "active")
@@ -1159,14 +1156,13 @@ class RecurringWorkScheduleTests(unittest.TestCase):
             self.assertEqual(rearmed["pause_at"], "2026-12-28T09:00:00Z")
 
             # Manual pause_now is NEVER auto-resumed
-            for ap_id in ("native-ap", "qa-handoff-ap", "scan-ap"):
-                case.autos[ap_id]["status"] = "paused"
+            case.autos["native-ap"]["status"] = "paused"
             meta["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
             meta[WORK_WINDOW_KEY] = encode_work_window(dict(
                 version=1, state="paused", mode="pause_now",
                 pause_at="2026-12-28T02:00:00Z", paused_at="2026-12-28T02:00:00Z",
                 paused_by="operator", timezone="Asia/Shanghai",
-                paused_autopilot_ids=["native-ap", "qa-handoff-ap", "scan-ap"],
+                paused_autopilot_ids=["native-ap"],
             ))
             tue_open = health.inspect(case.home, apply=True, recover_work_window=True,
                                       now=datetime(2026, 12, 29, 1, 0, 0, tzinfo=timezone.utc))
@@ -1178,7 +1174,7 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
     def _make_io(self, now):
         cfg = tnd.make_config()
         io = tnd.FakeIO(cfg, now=now)
-        scan_spec = rule_specs(cfg)["scan"]
+        scan_spec = legacy_scan_spec(cfg)
         io.autopilots["ap-scan"] = {
             "id": "ap-scan",
             "workspace_id": cfg["workspace"],

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import native
 import native_dispatch as nd
-from native_autopilots import rule_specs
+from native_autopilots import legacy_specs, rule_specs
 from native_contract import (
     BOT_PAUSE_PREFIX,
     BRANCH_CI_MARKER,
@@ -49,16 +49,20 @@ class FakeIO:
             {"id": f"lbl-{name}", "name": name, "resource_type": "issue"}
             for name in (
                 "mtw:type:dispatch-control",
+                "mtw:type:explore",
                 "mtw:type:qa-session",
                 "mtw:type:bug",
                 "mtw:type:optimization",
                 "mtw:type:feature",
+                "mtw:type:testcase",
+                "mtw:type:catalog",
                 "mtw:type:ci-repair",
                 "mtw:type:pr",
                 "mtw:source:qabot",
                 "mtw:source:issuebot",
                 "mtw:source:testbot",
                 "mtw:source:verifybot",
+                "mtw:intake:pending",
                 "mtw:review:pending",
                 "mtw:verify:stage-1",
                 "mtw:verify:deliver",
@@ -116,7 +120,7 @@ class FakeIO:
                 "instructions": "\n".join(lines),
             })
 
-        specs = rule_specs(config)
+        specs = dict(legacy_specs(config), **rule_specs(config))
         self.autopilots = {}
         self.ap_runs = {}
         for lane in ("dev", "qa", "qa_handoff"):
@@ -1770,7 +1774,7 @@ class NativeDispatchTests(unittest.TestCase):
         created = [i for iid, i in io.issues.items() if iid.startswith("issue-")]
         self.assertTrue(any("qa_mode=refactor" in i["description"] for i in created))
         refactor_session = next(i for i in created if "qa_mode=refactor" in i["description"])
-        self.assertTrue(refactor_session["title"].startswith("mtw:[qa] refactor:"))
+        self.assertTrue(refactor_session["title"].startswith("mtw:[explore] refactor:"))
         self.assertEqual(nd.REFACTOR_TARGET_RE.search(refactor_session["description"])[1],
                          nd.REFACTOR_TARGET_RE.search(refactor_session["title"])[1])
         self.assertEqual(refactor_session["description"].count(nd.budget_line("refactor")), 1)

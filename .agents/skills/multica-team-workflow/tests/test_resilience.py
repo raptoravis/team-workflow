@@ -345,13 +345,13 @@ class Resilience(unittest.TestCase):
             self.assertEqual(watch.check(self.home, apply=True)["notices"], {"sent": 1})
             self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "dispatch_stalled")
             detail, = self.alerts.notify.call_args.kwargs["details"]
-            self.assertIn("mtw:Dispatchbot派发Dev处理工单", detail)
+            self.assertIn("mtw:Dispatchbot统一派发工单", detail)
             self.assertIn("心跳缺失", detail)
             self.assertIn("missing_or_stale_heartbeat:dev", detail)
 
     def test_scheduled_run_alert_explains_evidence_and_action(self):
         detail = watch.describe_blocker("scheduled_run_unverified:dev")
-        self.assertIn("mtw:Dispatchbot派发Dev处理工单", detail)
+        self.assertIn("mtw:Dispatchbot统一派发工单", detail)
         self.assertIn("无法匹配到有状态的 Run", detail)
         self.assertIn("触发时间", detail)
         self.assertIn("手动 Run 不能证明", detail)

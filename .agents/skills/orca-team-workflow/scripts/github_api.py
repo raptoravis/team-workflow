@@ -12,7 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from contracts import MANAGED_LABELS, canonical_repo, encode_meta_comment, is_transient_network_error
-from session_cache import current_session, parallel_calls
+from session_cache import current_session, parallel_calls, parallel_reads
+
+_TRANSIENT_WRITE_BACKOFF = (0.5, 1.5)
+_ISSUE_BASE_FIELDS = "number,title,state,labels,assignees,author,createdAt,updatedAt,closedAt,url"
+_ISSUE_FULL_FIELDS = f"{_ISSUE_BASE_FIELDS},body"
 
 
 class GitHubApiError(RuntimeError):
@@ -183,6 +187,30 @@ class GitHubClient:
     def _call(self, *args: str, expect_json: bool = False, timeout: int = 60) -> Any:
         return run_gh(*args, cwd=self.cwd, timeout=timeout, expect_json=expect_json)
 
+    def _invalidate_issue_cache(self, number: int | None = None) -> None:
+        session = current_session()
+        if session is None:
+            return
+        ns = f"gh:{self.repository.casefold()}:issue"
+        if number is not None:
+            target = str(number)
+            session.invalidate(
+                ns,
+                predicate=lambda k: (
+                    k[3][:2] == ("issue", "list")
+                    or (k[3][:2] == ("issue", "view") and k[3][2:3] == (target,))
+                ),
+            )
+        else:
+            session.invalidate(ns)
+
+    def api(self, endpoint: str, *, method: str = "GET", expect_json: bool = True, timeout: int = 45) -> Any:
+        args = ["api"]
+        if method.upper() != "GET":
+            args.extend(["-X", method.upper()])
+        args.append(endpoint)
+        return self._call(*args, expect_json=expect_json, timeout=timeout)
+
     def auth_status(self) -> str:
         return self._call("auth", "status")
 
@@ -238,25 +266,69 @@ class GitHubClient:
         state: str = "open",
         labels: list[str] | None = None,
         limit: int = 200,
+        include_body: bool = True,
     ) -> list[dict[str, Any]]:
+        fields = _ISSUE_FULL_FIELDS if include_body else _ISSUE_BASE_FIELDS
         args = [
             "issue", "list", "-R", self.repository,
             "--state", state,
             "--limit", str(limit),
-            "--json", "number,title,state,labels,assignees,author,createdAt,updatedAt,closedAt,url,body",
+            "--json", fields,
         ]
         for label in labels or ():
             args.extend(["--label", label])
         data = self._call(*args, expect_json=True)
         return [self._normalize_issue(item) for item in (data or [])]
 
-    def get_issue(self, number: int) -> dict[str, Any]:
+    def get_issue(self, number: int, *, refresh: bool = False) -> dict[str, Any]:
+        if refresh:
+            self._invalidate_issue_cache(number)
         data = self._call(
             "issue", "view", str(number), "-R", self.repository,
             "--json", "number,title,state,labels,assignees,author,createdAt,updatedAt,closedAt,url,body,comments",
             expect_json=True,
         )
         return self._normalize_issue(data)
+
+    def hydrate_issue_bodies(
+        self,
+        issues: list[dict[str, Any]],
+        *,
+        predicate: Any = None,
+        ignore_errors: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Fill missing issue `body` fields on demand via concurrent `get_issue` calls."""
+        by_num: dict[int, list[dict[str, Any]]] = {}
+        for row in issues:
+            if not isinstance(row, dict) or row.get("number") is None:
+                continue
+            if isinstance(row.get("body"), str):
+                continue
+            if predicate is not None and not predicate(row):
+                continue
+            by_num.setdefault(int(row["number"]), []).append(row)
+        if not by_num:
+            return issues
+
+        def _fetch(num: int) -> dict[str, Any] | None:
+            try:
+                return self.get_issue(num)
+            except Exception:
+                if ignore_errors:
+                    return None
+                raise
+
+        fetched = parallel_reads({num: (lambda _n=num: _fetch(_n)) for num in by_num})
+        for num, group in by_num.items():
+            detail = fetched.get(num)
+            if isinstance(detail, dict):
+                body = detail.get("body") if isinstance(detail.get("body"), str) else ""
+                comments = detail.get("comments")
+                for row in group:
+                    row["body"] = body
+                    if isinstance(comments, list) and "comments" not in row:
+                        row["comments"] = comments
+        return issues
 
     def create_issue(self, *, title: str, body: str, labels: list[str] | None = None) -> dict[str, Any]:
         tmp_path: Path | None = None
@@ -269,9 +341,37 @@ class GitHubClient:
             args = ["issue", "create", "-R", self.repository, "--title", title, "--body-file", str(tmp_path)]
             for label in labels or ():
                 args.extend(["--label", label])
-            url = self._call(*args).splitlines()[-1].strip()
-            number = int(url.rstrip("/").split("/")[-1])
-            return self.get_issue(number)
+            created_number: int | None = None
+            last_exc: Exception | None = None
+            for attempt in range(len(_TRANSIENT_WRITE_BACKOFF) + 1):
+                try:
+                    url = self._call(*args).splitlines()[-1].strip()
+                    created_number = int(url.rstrip("/").split("/")[-1])
+                    break
+                except GitHubApiError as exc:
+                    last_exc = exc
+                    if attempt >= len(_TRANSIENT_WRITE_BACKOFF) or not is_transient_network_error(exc):
+                        raise
+                    time.sleep(_TRANSIENT_WRITE_BACKOFF[attempt])
+                    self._invalidate_issue_cache()
+                    try:
+                        recent = self.list_issues(state="open", limit=50, include_body=True)
+                        match = next(
+                            (
+                                r for r in recent
+                                if r.get("title") == title and (r.get("body") or "").strip() == (body or "").strip()
+                            ),
+                            None,
+                        )
+                        if match is not None:
+                            created_number = int(match["number"])
+                            break
+                    except Exception:
+                        pass
+            if created_number is None:
+                assert last_exc is not None
+                raise last_exc
+            return self.get_issue(created_number)
         finally:
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
@@ -288,20 +388,63 @@ class GitHubClient:
             args.extend(["--add-label", label])
         for label in remove:
             args.extend(["--remove-label", label])
-        if len(args) > 5:
-            self._call(*args)
+        if len(args) <= 5:
+            return
+        add_set = set(add)
+        rem_set = set(remove)
+        for attempt in range(len(_TRANSIENT_WRITE_BACKOFF) + 1):
+            try:
+                self._call(*args)
+                return
+            except GitHubApiError as exc:
+                if attempt >= len(_TRANSIENT_WRITE_BACKOFF) or not is_transient_network_error(exc):
+                    raise
+                time.sleep(_TRANSIENT_WRITE_BACKOFF[attempt])
+                try:
+                    fresh = self.get_issue(number, refresh=True)
+                    cur = set(fresh.get("label_names") or ())
+                    if add_set.issubset(cur) and cur.isdisjoint(rem_set):
+                        return
+                except Exception:
+                    pass
 
     def close_issue(self, number: int, *, comment: str | None = None, reason: str = "completed") -> None:
         args = ["issue", "close", str(number), "-R", self.repository, "--reason", reason]
         if comment:
             args.extend(["--comment", comment])
-        self._call(*args)
+        for attempt in range(len(_TRANSIENT_WRITE_BACKOFF) + 1):
+            try:
+                self._call(*args)
+                return
+            except GitHubApiError as exc:
+                if attempt >= len(_TRANSIENT_WRITE_BACKOFF) or not is_transient_network_error(exc):
+                    raise
+                time.sleep(_TRANSIENT_WRITE_BACKOFF[attempt])
+                try:
+                    fresh = self.get_issue(number, refresh=True)
+                    if fresh.get("state") == "CLOSED":
+                        return
+                except Exception:
+                    pass
 
     def reopen_issue(self, number: int, *, comment: str | None = None) -> None:
         args = ["issue", "reopen", str(number), "-R", self.repository]
         if comment:
             args.extend(["--comment", comment])
-        self._call(*args)
+        for attempt in range(len(_TRANSIENT_WRITE_BACKOFF) + 1):
+            try:
+                self._call(*args)
+                return
+            except GitHubApiError as exc:
+                if attempt >= len(_TRANSIENT_WRITE_BACKOFF) or not is_transient_network_error(exc):
+                    raise
+                time.sleep(_TRANSIENT_WRITE_BACKOFF[attempt])
+                try:
+                    fresh = self.get_issue(number, refresh=True)
+                    if fresh.get("state") == "OPEN":
+                        return
+                except Exception:
+                    pass
 
     def comment_issue(self, number: int, body: str, *, meta: dict[str, Any] | None = None) -> None:
         full_body = body.rstrip()
@@ -314,7 +457,20 @@ class GitHubClient:
             ) as handle:
                 handle.write(full_body)
                 tmp_path = Path(handle.name)
-            self._call("issue", "comment", str(number), "-R", self.repository, "--body-file", str(tmp_path))
+            for attempt in range(len(_TRANSIENT_WRITE_BACKOFF) + 1):
+                try:
+                    self._call("issue", "comment", str(number), "-R", self.repository, "--body-file", str(tmp_path))
+                    return
+                except GitHubApiError as exc:
+                    if attempt >= len(_TRANSIENT_WRITE_BACKOFF) or not is_transient_network_error(exc):
+                        raise
+                    time.sleep(_TRANSIENT_WRITE_BACKOFF[attempt])
+                    try:
+                        fresh = self.get_issue(number, refresh=True)
+                        if any((c.get("body") or "").strip() == full_body.strip() for c in (fresh.get("comments") or ())):
+                            return
+                    except Exception:
+                        pass
         finally:
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
@@ -347,13 +503,36 @@ class GitHubClient:
             ) as handle:
                 handle.write(body)
                 tmp_path = Path(handle.name)
-            url = self._call(
-                "pr", "create", "-R", self.repository,
-                "--head", head, "--base", base,
-                "--title", title, "--body-file", str(tmp_path),
-            ).splitlines()[-1].strip()
-            number = int(url.rstrip("/").split("/")[-1])
-            return self.get_pr(number)
+            created_number: int | None = None
+            last_exc: Exception | None = None
+            for attempt in range(len(_TRANSIENT_WRITE_BACKOFF) + 1):
+                try:
+                    url = self._call(
+                        "pr", "create", "-R", self.repository,
+                        "--head", head, "--base", base,
+                        "--title", title, "--body-file", str(tmp_path),
+                    ).splitlines()[-1].strip()
+                    created_number = int(url.rstrip("/").split("/")[-1])
+                    break
+                except GitHubApiError as exc:
+                    last_exc = exc
+                    if attempt >= len(_TRANSIENT_WRITE_BACKOFF) or not is_transient_network_error(exc):
+                        raise
+                    time.sleep(_TRANSIENT_WRITE_BACKOFF[attempt])
+                    session = current_session()
+                    if session is not None:
+                        session.invalidate(f"gh:{self.repository.casefold()}:pr")
+                    try:
+                        found = self.list_prs(head=head, base=base, state="open")
+                        if found:
+                            created_number = int(found[0]["number"])
+                            break
+                    except Exception:
+                        pass
+            if created_number is None:
+                assert last_exc is not None
+                raise last_exc
+            return self.get_pr(created_number)
         finally:
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)

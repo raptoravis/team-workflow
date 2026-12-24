@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -30,6 +31,17 @@ from contracts import (
     valid_concurrency,
 )
 from github_api import GitHubClient
+from installation_lock import installation_lock
+from installation_sets import resolve_installation_set, write_set_descriptor
+from local_tools import ensure_local_tools
+from model_settings import (
+    MODEL_TIERS,
+    apply_engine_switches,
+    canonical_engine,
+    parse_engine_switches,
+    resolve_tiered_role_models,
+)
+from model_trial import load_trial_policy
 from orca_cli import OrcaClient
 from publisher_check import check_git_identity, detect_default_branch, git, repo_origin
 from session_cache import api_session, parallel_calls, parallel_reads
@@ -63,7 +75,7 @@ def _parse_role_models(items: list[str]) -> dict[str, dict[str, str]]:
         parts = [p.strip() for p in spec.split(":")]
         cfg: dict[str, str] = {}
         if parts and parts[0]:
-            cfg["agent"] = parts[0]
+            cfg["agent"] = canonical_engine(parts[0])
         if len(parts) >= 2 and parts[1]:
             cfg["model"] = parts[1]
         if len(parts) >= 3 and parts[2]:
@@ -133,7 +145,17 @@ def _automation_specs(
         "__TECH_LEAD__": config.get("tech_lead") or "owner",
         "__SCAN_PUBLISH__": config.get("scan_publish", "deny"),
         "__TEST_PUBLISH__": config.get("test_publish", "skip"),
+        "__PLAYWRIGHT_ROOT__": str(config.get("playwright_root") or ""),
+        "__PLAYWRIGHT_TEST_DIR__": str(config.get("playwright_test_dir") or "tests/e2e"),
         "__TICKET__": f"scheduled.{config['scope']}",
+        "__ISSUE__": "scheduled",
+        "__TITLE__": "scheduled patrol",
+        "__ISSUE_URL__": "-",
+        "__STAGE__": "scheduled",
+        "__WORKTREE__": str(config["repo_dir"]),
+        "__LOCAL_BRANCH__": config["branch"],
+        "__BASE_SHA__": "HEAD",
+        "__ISSUE_CONTEXT__": "(独立定时巡检模式，无特定工单上下文)",
     }
 
     dispatch_prompt = _load_and_render_template(
@@ -190,10 +212,15 @@ def _automation_specs(
         }
 
     if config.get("scan_publish") in ("split", "allow"):
+        scan_wt = (
+            "."
+            if not config.get("bot_name")
+            else str((config.get("publisher_worktrees") or {}).get("scan") or config["repo_dir"])
+        )
         scan_prompt = _load_and_render_template(
             templates_dir,
             "scan-worker.tmpl",
-            base_vars,
+            {**base_vars, "__WORKTREE__": scan_wt},
             f"Run OTW Scanbot incremental catalog update for {config['repository']}@{config['branch']}.",
         )
         specs["scan"] = {
@@ -201,17 +228,22 @@ def _automation_specs(
             "trigger": "daily",
             "time_hhmm": "08:30",
             "timezone": tz_name,
-            "precheck": intake_precheck,
+            "precheck": _precheck_command(py, scripts_dir / "publisher_plan.py", "--state-dir", state_dir, "--role", "scan", "--precheck"),
             "prompt": scan_prompt,
             "role": "scan",
             "use_existing_workspace": False,
         }
 
-    if config.get("test_publish") in ("allow", "deny"):
+    if config.get("test_publish") == "allow":
+        test_wt = (
+            "."
+            if not config.get("bot_name")
+            else str((config.get("publisher_worktrees") or {}).get("test") or config["repo_dir"])
+        )
         test_prompt = _load_and_render_template(
             templates_dir,
             "test-worker.tmpl",
-            base_vars,
+            {**base_vars, "__WORKTREE__": test_wt},
             f"Run OTW Testbot suite check for {config['repository']}@{config['branch']}.",
         )
         specs["test"] = {
@@ -219,7 +251,7 @@ def _automation_specs(
             "trigger": "daily",
             "time_hhmm": "08:50",
             "timezone": tz_name,
-            "precheck": intake_precheck,
+            "precheck": _precheck_command(py, scripts_dir / "publisher_plan.py", "--state-dir", state_dir, "--role", "test", "--precheck"),
             "prompt": test_prompt,
             "role": "test",
             "use_existing_workspace": False,
@@ -232,7 +264,7 @@ def _automation_specs(
             patrol_precheck_args.append("--notify")
         specs["general_patrol"] = {
             "name": f"{prefix}:general-patrol",
-            "trigger": "0 * * * *",
+            "trigger": "0 */4 * * *",
             "timezone": tz_name,
             "precheck": _precheck_command(py, scripts_dir / "general.py", *patrol_precheck_args),
             "prompt": (
@@ -316,9 +348,9 @@ def _resolve_default_agent(
     installed: list[dict[str, Any]] | None = None,
 ) -> str:
     if requested:
-        return requested
+        return canonical_engine(requested)
     if previous.get("default_agent"):
-        return previous["default_agent"]
+        return canonical_engine(previous["default_agent"])
     if installed is None:
         try:
             installed = orca.installed_agents()
@@ -327,8 +359,8 @@ def _resolve_default_agent(
     if installed:
         for row in installed:
             if row.get("default"):
-                return row["id"]
-        return installed[0]["id"]
+                return canonical_engine(row["id"])
+        return canonical_engine(installed[0]["id"])
     return "codex"
 
 
@@ -348,6 +380,8 @@ def _sync_automations(
     slug = _repo_slug(config["repository"])
     managed_prefix = f"otw:{slug}:{config['set_id']}:"
     recorded = dict(ledger.get("automations") or {})
+    recorded_bot_overrides = dict(ledger.get("bot_overrides") or {})
+    recorded_schedules = dict(ledger.get("automation_schedules") or {})
     if live_list is None:
         live_list = orca.automations_list()
     live_by_id = {a["id"]: a for a in live_list if isinstance(a, dict) and a.get("id")}
@@ -355,7 +389,10 @@ def _sync_automations(
 
     plan: dict[str, Any] = {"create": [], "update": [], "remove_extra": [], "unchanged": [], "verified": False}
     new_recorded: dict[str, str] = {}
+    new_bot_overrides: dict[str, dict[str, Any]] = {}
+    new_schedules: dict[str, dict[str, Any]] = {}
     bot_name = config.get("bot_name") or None
+    default_agent = canonical_engine(config["default_agent"])
     repo_selector = f"id:{config['orca_repo_id']}" if config.get("orca_repo_id") else f"path:{config['repo_dir']}"
     workspace_selector = f"path:{config['repo_dir']}"
 
@@ -366,15 +403,33 @@ def _sync_automations(
     for lane, spec in desired.items():
         role = spec["role"]
         role_cfg = (config.get("role_models") or {}).get(role) or {}
-        role_agent = role_cfg.get("agent")
-        role_model = role_cfg.get("model")
+        role_agent = canonical_engine(role_cfg["agent"]) if role_cfg.get("agent") else None
+        role_model = role_cfg.get("model") or None
         role_effort = role_cfg.get("effort") if role_model else None
 
         if refresh_roles is not None and role not in refresh_roles:
             if lane in recorded:
                 new_recorded[lane] = recorded[lane]
+            if lane in recorded_bot_overrides:
+                new_bot_overrides[lane] = recorded_bot_overrides[lane]
+            if lane in recorded_schedules:
+                new_schedules[lane] = recorded_schedules[lane]
             plan["unchanged"].append(lane)
             continue
+
+        sched_record = {
+            "trigger": spec["trigger"],
+            "time_hhmm": spec.get("time_hhmm"),
+            "day": spec.get("day"),
+            "timezone": spec.get("timezone"),
+        }
+        new_schedules[lane] = sched_record
+        if bot_name and (role_agent or role_model or role_effort):
+            new_bot_overrides[lane] = {
+                "agent": role_agent,
+                "model": role_model,
+                "effort": role_effort,
+            }
 
         existing_id = recorded.get(lane)
         live = live_by_id.get(existing_id) if existing_id else live_by_name.get(spec["name"])
@@ -393,33 +448,100 @@ def _sync_automations(
                     "agent": role_agent if bot_name else None,
                     "model": role_model if bot_name else None,
                     "effort": role_effort if bot_name else None,
-                    "provider": None if bot_name else (role_agent or config["default_agent"]),
+                    "provider": None if bot_name else (role_agent or default_agent),
                     "workspace": workspace_selector if use_existing else None,
                     "reuse_session": True if use_existing else False,
                     "repo": None if (bot_name or use_existing) else repo_selector,
+                    "base_branch": None if (bot_name or use_existing) else config["branch"],
                     "precheck": spec.get("precheck"),
                 }
                 create_jobs[lane] = lambda _kw=create_kwargs: orca.automations_create(**_kw)
         else:
             aid = live["id"]
-            desired_provider = None if bot_name else (role_agent or config["default_agent"])
+            use_existing = bool(spec.get("use_existing_workspace")) and not bot_name
+            desired_base_branch = None if (bot_name or use_existing) else config["branch"]
+            desired_provider = None if bot_name else (role_agent or default_agent)
+
+            live_base_branch = (
+                live.get("baseBranch")
+                if "baseBranch" in live
+                else live.get("base_branch", desired_base_branch)
+            )
+            if "provider" in live and live.get("provider") is not None:
+                live_provider = canonical_engine(str(live.get("provider")))
+            elif "agentId" in live and live.get("agentId") is not None:
+                live_provider = canonical_engine(str(live.get("agentId")))
+            else:
+                live_provider = desired_provider
+
+            prev_ovr = recorded_bot_overrides.get(lane) or {}
+            live_bot = live.get("bot") if isinstance(live.get("bot"), dict) else {}
+            if live.get("agent"):
+                live_agent = canonical_engine(str(live["agent"]))
+            elif live_bot.get("agentOverride"):
+                live_agent = canonical_engine(str(live_bot["agentOverride"]))
+            elif "agent" not in live:
+                live_agent = canonical_engine(str(prev_ovr["agent"])) if prev_ovr.get("agent") else None
+            else:
+                live_agent = None
+
+            if live.get("model"):
+                live_model = str(live["model"])
+            elif live_bot.get("modelOverride"):
+                live_model = str(live_bot["modelOverride"])
+            elif "model" not in live:
+                live_model = str(prev_ovr["model"]) if prev_ovr.get("model") else None
+            else:
+                live_model = None
+
+            if live.get("effort"):
+                live_effort = str(live["effort"])
+            elif live_bot.get("effortOverride"):
+                live_effort = str(live_bot["effortOverride"])
+            elif "effort" not in live:
+                live_effort = str(prev_ovr["effort"]) if prev_ovr.get("effort") else None
+            else:
+                live_effort = None
+
+            prev_sched = recorded_schedules.get(lane) or {}
+            if "trigger" in live:
+                trigger_mismatch = live.get("trigger") != spec["trigger"]
+            elif "cron" in live and spec["trigger"] not in ("daily", "weekly"):
+                trigger_mismatch = live.get("cron") != spec["trigger"]
+            else:
+                trigger_mismatch = bool(prev_sched.get("trigger") and prev_sched.get("trigger") != spec["trigger"])
+
+            live_time = live["time"] if "time" in live else prev_sched.get("time_hhmm", spec.get("time_hhmm"))
+            live_day = live["day"] if "day" in live else prev_sched.get("day", spec.get("day"))
+            live_tz = live["timezone"] if "timezone" in live else prev_sched.get("timezone", spec.get("timezone"))
+
             needs_edit = (
                 force
                 or live.get("name") != spec["name"]
                 or live.get("prompt") != spec["prompt"]
-                or live.get("precheck") != spec.get("precheck")
-                or live.get("trigger") != spec["trigger"]
-                or (spec.get("time_hhmm") and live.get("time", spec.get("time_hhmm")) != spec["time_hhmm"])
-                or (spec.get("day") is not None and live.get("day", spec.get("day")) != spec.get("day"))
-                or (spec.get("timezone") and live.get("timezone", spec.get("timezone")) != spec["timezone"])
-                or (bot_name and role_agent and live.get("agent", role_agent) != role_agent)
-                or (bot_name and role_model and live.get("model") != role_model)
-                or (bot_name and role_effort and live.get("effort", role_effort) != role_effort)
-                or (desired_provider and live.get("provider", desired_provider) != desired_provider)
+                or (live.get("precheck") or None) != (spec.get("precheck") or None)
+                or trigger_mismatch
+                or (spec.get("time_hhmm") and live_time != spec["time_hhmm"])
+                or (spec.get("day") is not None and live_day != spec["day"])
+                or (spec.get("timezone") and live_tz != spec["timezone"])
+                or (desired_base_branch and live_base_branch != desired_base_branch)
+                or (bot_name and live_agent != (role_agent or None))
+                or (bot_name and live_model != (role_model or None))
+                or (bot_name and live_effort != (role_effort or None))
+                or (desired_provider and live_provider != desired_provider)
             )
             if needs_edit:
                 plan["update"].append(lane)
                 if apply:
+                    needs_bot_reset = bool(
+                        bot_name
+                        and (
+                            (live_agent and not role_agent)
+                            or (live_model and not role_model)
+                            or (live_effort and not role_effort)
+                        )
+                    )
+                    has_bot_overrides = bool(bot_name and (role_agent or role_model or role_effort))
                     edit_kwargs: dict[str, Any] = {
                         "name": spec["name"],
                         "prompt": spec["prompt"],
@@ -428,12 +550,24 @@ def _sync_automations(
                         "day": spec.get("day"),
                         "timezone": spec.get("timezone"),
                         "precheck": spec.get("precheck") or "",
+                        "base_branch": desired_base_branch,
                         "provider": desired_provider,
-                        "agent": role_agent if bot_name else None,
+                        "agent": (
+                            "bot"
+                            if (needs_bot_reset and not has_bot_overrides)
+                            else (role_agent if bot_name else None)
+                        ),
                         "model": role_model if bot_name else None,
-                        "effort": role_effort if bot_name else None,
+                        "effort": role_effort if (bot_name and role_model) else None,
                     }
-                    edit_jobs[lane] = lambda _aid=aid, _kw=edit_kwargs: orca.automations_edit(_aid, **_kw)
+                    if needs_bot_reset and has_bot_overrides:
+                        def _reset_and_edit(_aid: str = aid, _kw: dict[str, Any] = edit_kwargs) -> dict[str, Any]:
+                            orca.automations_edit(_aid, agent="bot")
+                            return orca.automations_edit(_aid, **_kw)
+
+                        edit_jobs[lane] = _reset_and_edit
+                    else:
+                        edit_jobs[lane] = lambda _aid=aid, _kw=edit_kwargs: orca.automations_edit(_aid, **_kw)
             else:
                 plan["unchanged"].append(lane)
             new_recorded[lane] = aid
@@ -483,6 +617,8 @@ def _sync_automations(
             if lane not in ordered_recorded:
                 ordered_recorded[lane] = aid
         ledger["automations"] = ordered_recorded
+        ledger["bot_overrides"] = {lane: new_bot_overrides[lane] for lane in ordered_recorded if lane in new_bot_overrides}
+        ledger["automation_schedules"] = {lane: new_schedules[lane] for lane in ordered_recorded if lane in new_schedules}
 
         # Read-back verification when mutations occurred or any recorded ID was absent from the initial inventory.
         mutated = bool(all_write_jobs)
@@ -503,6 +639,36 @@ def run_cleanup_uninstall(
 ) -> dict[str, Any]:
     """Uninstall managed OTW automations and local cache (never touches repo code or business issues)."""
     config = load_config(home)
+    state = load_runtime_state(home, config.get("scope", ""))
+    active_issues = [
+        int(num_str)
+        for num_str, rec in (state.get("issues") or {}).items()
+        if isinstance(rec, dict) and isinstance(rec.get("active_worker"), dict)
+    ]
+    def _has_uncleaned_wt(rec: dict[str, Any]) -> bool:
+        candidates: list[Any] = [rec.get("workspace")]
+        if isinstance(rec.get("previous_workspaces"), list):
+            candidates.extend(rec["previous_workspaces"])
+        return any(
+            isinstance(ws, dict)
+            and ws.get("state") != "cleaned"
+            and ws.get("path")
+            and Path(ws["path"]).exists()
+            for ws in candidates
+        )
+
+    uncleaned_worktrees = [
+        int(num_str)
+        for num_str, rec in (state.get("issues") or {}).items()
+        if isinstance(rec, dict) and _has_uncleaned_wt(rec)
+    ]
+    if active_issues:
+        raise ValueError(f"仍有活动 Worker 在途（工单 {active_issues}），请等待结算或停止后再执行 --mode cleanup")
+    if uncleaned_worktrees:
+        raise ValueError(
+            f"仍有未清理的工单工作树（工单 {uncleaned_worktrees}），请先使用 cleanup_worktrees.py 清理或确认归档后再卸载"
+        )
+
     ledger = load_ledger(home)
     automations = ledger.get("automations") or {}
     live_ids = {a["id"] for a in orca.automations_list() if isinstance(a, dict) and a.get("id")}
@@ -515,6 +681,8 @@ def run_cleanup_uninstall(
                 for row in to_remove
             })
         ledger["automations"] = {}
+        ledger.pop("bot_overrides", None)
+        ledger.pop("automation_schedules", None)
         ledger["uninstalled_at"] = format_utc(datetime.now(timezone.utc))
         save_ledger(home, ledger)
 
@@ -545,7 +713,27 @@ def _run_wizard_in_session(
     orca: OrcaClient | None = None,
     gh: GitHubClient | None = None,
 ) -> dict[str, Any]:
-    home = ensure_safe_path(Path(args.state_dir).expanduser())
+    home, resolved_set_id, set_base = resolve_installation_set(
+        Path(args.state_dir),
+        set_id=getattr(args, "set_id", None),
+        new_set=bool(getattr(args, "new_set", False)),
+        cleanup=(args.mode == "cleanup"),
+        apply=bool(args.apply),
+    )
+    lock_ctx = installation_lock(home, f"wizard:{args.mode}") if args.apply else nullcontext()
+    with lock_ctx:
+        return _run_wizard_locked(args, home=home, resolved_set_id=resolved_set_id, set_base=set_base, orca=orca, gh=gh)
+
+
+def _run_wizard_locked(
+    args: argparse.Namespace,
+    *,
+    home: Path,
+    resolved_set_id: str,
+    set_base: Path,
+    orca: OrcaClient | None = None,
+    gh: GitHubClient | None = None,
+) -> dict[str, Any]:
     orca = orca or OrcaClient(cwd=args.repo_dir)
 
     if args.mode == "cleanup":
@@ -559,6 +747,31 @@ def _run_wizard_in_session(
         raise ValueError("--force 需要已有的安装配置，请先正常安装")
     if args.reuse and not previous:
         raise ValueError("--reuse 需要已有的安装配置")
+    if getattr(args, "switch_engine", None) and not (args.reuse or args.force or previous):
+        raise ValueError("--switch-engine 需要基于已有安装配置使用（配合 --reuse）")
+    if args.refresh_nodes:
+        if not previous:
+            raise ValueError("--refresh-nodes 需要已有的安装配置")
+        disallowed_with_refresh = [
+            flag for flag, val in (
+                ("--verify-commit", args.verify_commit),
+                ("--verify-push", args.verify_push),
+                ("--verify-merge", args.verify_merge),
+                ("--verify-ci-branch", args.verify_ci_branch),
+                ("--scan-publish", args.scan_publish),
+                ("--test-publish", args.test_publish),
+                ("--ci-mode", args.ci_mode),
+                ("--ci-check", bool(args.ci_check)),
+                ("--merge-policy", args.merge_policy),
+                ("--work-window", args.work_window),
+                ("--work-days", args.work_days),
+            )
+            if val
+        ]
+        if disallowed_with_refresh:
+            raise ValueError(
+                f"--refresh-nodes 仅刷新指定节点指令与绑定，不可同时修改全局工作流策略: {', '.join(disallowed_with_refresh)}"
+            )
 
     repo_meta_jobs: dict[str, Any] = {}
     if not (args.repository or previous.get("repository")):
@@ -569,7 +782,7 @@ def _run_wizard_in_session(
 
     repository = args.repository or previous.get("repository") or repo_meta["repository"]
     branch = args.branch or previous.get("branch") or repo_meta["branch"]
-    set_id = (args.set_id or previous.get("set_id") or "default").strip().lower()
+    set_id = (args.set_id or previous.get("set_id") or resolved_set_id or "default").strip().lower()
     scope = scope_digest(repository, branch, set_id)
 
     gh = gh or GitHubClient(repository, cwd=repo)
@@ -701,6 +914,47 @@ def _run_wizard_in_session(
     default_agent = _resolve_default_agent(
         orca, args.agent, previous, installed=prefetched.get("installed_agents")
     )
+    switches = parse_engine_switches(getattr(args, "switch_engine", None))
+    if switches:
+        default_agent, role_models = apply_engine_switches(default_agent, role_models, switches)
+    effective_tier = getattr(args, "model_tier", None)
+    if effective_tier is None and switches:
+        effective_tier = previous.get("model_tier") or None
+    role_models = resolve_tiered_role_models(
+        default_agent,
+        role_models,
+        models_raw=getattr(args, "models", None),
+        efforts_raw=getattr(args, "efforts", None),
+        model_tier=effective_tier,
+    )
+
+    model_trial_policy = previous.get("model_trial")
+    raw_trial = getattr(args, "model_trial", None)
+    if raw_trial is not None:
+        if raw_trial.strip().lower() == "off":
+            model_trial_policy = None
+        else:
+            model_trial_policy = load_trial_policy(raw_trial)
+
+    playwright_root = (
+        args.playwright_root
+        if getattr(args, "playwright_root", None) is not None
+        else previous.get("playwright_root", "")
+    )
+    playwright_test_dir = (
+        args.playwright_test_dir
+        if getattr(args, "playwright_test_dir", None) is not None
+        else previous.get("playwright_test_dir", "tests/e2e")
+    )
+    if getattr(args, "check_tools", False):
+        test_eng = ((role_models.get("test") or {}).get("agent") or default_agent)
+        ensure_local_tools(
+            include_playwright=(test_publish in ("allow", "deny")),
+            repo_dir=repo,
+            playwright_root=playwright_root,
+            test_engine=test_eng,
+        )
+
     orca_repo_id = _resolve_orca_repo_id(orca, repo, repository, repos=prefetched["repos"])
     git_identity = prefetched["git_identity"]
     release = publish_release(home, source_root=SKILL_ROOT, apply=args.apply)
@@ -734,6 +988,10 @@ def _run_wizard_in_session(
         "default_agent": default_agent,
         "orca_repo_id": orca_repo_id,
         "role_models": role_models,
+        "model_tier": getattr(args, "model_tier", None) or previous.get("model_tier") or "",
+        "model_trial": model_trial_policy,
+        "playwright_root": playwright_root,
+        "playwright_test_dir": playwright_test_dir,
         "concurrency": concurrency,
         "ci_policy": ci_pol,
         "verify_commands": verify_commands,
@@ -748,6 +1006,7 @@ def _run_wizard_in_session(
         },
         "scan_publish": scan_publish,
         "test_publish": test_publish,
+        "auto_probe_intake": bool(previous.get("auto_probe_intake", True)),
         "enable_qa": enable_qa,
         "generalbot": generalbot,
         "general_notify": general_notify,
@@ -807,6 +1066,7 @@ def _run_wizard_in_session(
         issue_prompt_path.write_text(issue_prompt + "\n", encoding="utf-8")
         save_config(home, config)
         save_ledger(home, ledger)
+        write_set_descriptor(home, set_id=set_id, base_dir=set_base, config=config, provisioning=False)
         if not (home / "state.json").exists():
             save_runtime_state(home, load_runtime_state(home, scope))
         ww_doc = existing_ww or default_work_window_doc(schedule)
@@ -845,11 +1105,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repository", help="GitHub owner/repo (defaults to origin)")
     parser.add_argument("--branch", help="Target branch (defaults to origin HEAD)")
     parser.add_argument("--set", dest="set_id", default=None)
+    parser.add_argument("--new-set", action="store_true", help="Create a new isolated installation set (<cache>--<set>) without overwriting existing sets")
     parser.add_argument("--worktree-root")
     parser.add_argument("--tech-lead")
     parser.add_argument("--bot", default=None, help="Existing Orca Bot name for coordinator automations")
     parser.add_argument("--agent", help="Default Orca agent id (e.g. codex, claude, antigravity)")
     parser.add_argument("--role-model", action="append", default=[], help="role=agent[:model[:effort]]")
+    parser.add_argument("--models", action="append", default=[], help="Per-role/engine model assignments: 'dev=MODEL review.codex=MODEL'")
+    parser.add_argument("--efforts", action="append", default=[], help="Per-role/engine effort assignments: 'dev=high verify=low'")
+    parser.add_argument("--model-tier", choices=MODEL_TIERS, default=None,
+                        help="Role-tiered model & effort profile (balanced, fast, quality) across Codex/Antigravity/Claude")
+    parser.add_argument("--switch-engine", action="append", default=[],
+                        help="Switch role/provider engines in place (e.g. 'codex=antigravity dev.claude=codex'); clears stale provider model/effort")
+    parser.add_argument("--model-trial", default=None, help="Optional single-role A/B model trial JSON policy path, or 'off' to disable")
+    parser.add_argument("--playwright-root", default=None, help="Optional repo-relative Playwright package root (e.g. frontend)")
+    parser.add_argument("--playwright-test-dir", default=None, help="Repo-relative Playwright E2E spec directory (default: tests/e2e)")
+    parser.add_argument("--check-tools", action="store_true", help="Verify local ego-browser, cua-driver, and Playwright Test Agents before install")
     parser.add_argument("--role-server", action="append", default=[], help="role=paired-orca-server")
     for role in PARALLEL_ROLES:
         parser.add_argument(f"--{role}-concurrency", type=int, default=None)

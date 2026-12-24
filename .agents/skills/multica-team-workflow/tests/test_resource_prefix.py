@@ -30,7 +30,7 @@ class Prefix(unittest.TestCase):
                     patch.object(api, "cli", side_effect=[dict(issues=[], has_more=False), {"id": "i"}, None, None]) as cli:
                 api.enqueue("p", qa, title, "details", scope="scope")
                 args = cli.call_args_list[1].args
-                expected = "mtw:[qa] today" if qa else "mtw:[bug] 保存失败"
+                expected = "mtw:[explore] today" if qa else "mtw:[bug] 保存失败"
                 self.assertEqual(args[args.index("--title") + 1], expected)
 
     def test_only_verified_inactive_mtw_issues_are_backfilled_once(self):

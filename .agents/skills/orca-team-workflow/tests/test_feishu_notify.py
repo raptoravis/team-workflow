@@ -125,6 +125,100 @@ class FeishuNotifyTests(unittest.TestCase):
             self.assertEqual(card_core["header"]["template"], "red")
             self.assertNotIn("主派单正常", card_core["header"]["title"]["content"])
 
+    def test_general_channel_starts_clean_without_copying_primary_secrets_and_selects_orca_bot(self):
+        from feishu_notify import GENERAL_FEISHU_CONFIG_FILENAME, load_feishu_config
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            primary = default_config()
+            primary["enabled"] = True
+            primary["mode"] = "webhook"
+            primary["webhook"]["url"] = "https://open.feishu.cn/open-apis/bot/v2/hook/primary-secret-hook"
+            primary["webhook"]["secret"] = "primary-signing-secret"
+            save_feishu_config(home, primary)
+
+            # Before general-feishu-notify.json exists, send_notification falls back to primary feishu-notify.json
+            posted_urls: list[str] = []
+            send_notification(
+                home,
+                event="general_daily",
+                lines=["daily fallback"],
+                config_filename=GENERAL_FEISHU_CONFIG_FILENAME,
+                http_post=lambda url, payload, headers=None, timeout=15: (posted_urls.append(url) or {"code": 0}),
+            )
+            self.assertEqual(len(posted_urls), 1)
+
+            # Configuring --general with --orca-bot starts clean from default_config() without copying primary secrets!
+            feishu_main([
+                "--state-dir", str(home),
+                "--general",
+                "--enable",
+                "--orca-bot", "巡检专员",
+                "--apply",
+            ])
+            gen_cfg = load_feishu_config(home, filename=GENERAL_FEISHU_CONFIG_FILENAME, fallback_to_primary=False)
+            self.assertEqual(gen_cfg["webhook"]["url"], "")
+            self.assertEqual(gen_cfg["webhook"]["secret"], "")
+            self.assertEqual(gen_cfg["mode"], "orca_bot")
+            self.assertEqual(gen_cfg["orca_bot"]["bot_name"], "巡检专员")
+
+            orca = FakeOrcaClient()
+            res = send_notification(
+                home,
+                event="general_quality",
+                lines=["quality digest"],
+                config_filename=GENERAL_FEISHU_CONFIG_FILENAME,
+                orca=orca,
+            )
+            self.assertTrue(res["sent"])
+            self.assertEqual(res["transport"], "orca_bot")
+            self.assertEqual(orca.bot_posts[-1]["bot"], "巡检专员")
+
+    def test_cli_rejects_plaintext_secrets_and_encrypts_stdin_secrets(self):
+        import io
+        import sys
+        from unittest.mock import patch
+        from feishu_notify import load_feishu_config, resolve_secret
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+
+            # 1. Raw plaintext on --webhook-secret or --app-secret MUST be rejected
+            with self.assertRaisesRegex(ValueError, "--webhook-secret-stdin"):
+                feishu_main(["--state-dir", str(home), "--webhook-secret", "raw-secret-123", "--apply"])
+            with self.assertRaisesRegex(ValueError, "--app-secret-stdin"):
+                feishu_main(["--state-dir", str(home), "--app-secret", "raw-app-secret-456", "--apply"])
+
+            # 2. env:VAR and empty "" are allowed on CLI flags
+            with patch("sys.stdout", io.StringIO()):
+                feishu_main(["--state-dir", str(home), "--webhook-secret", "env:OTW_TEST_WH_SEC", "--apply"])
+            self.assertEqual(load_feishu_config(home)["webhook"]["secret"], "env:OTW_TEST_WH_SEC")
+            with patch("sys.stdout", io.StringIO()):
+                feishu_main(["--state-dir", str(home), "--webhook-secret", "", "--apply"])
+            self.assertEqual(load_feishu_config(home)["webhook"]["secret"], "")
+
+            # 3. --webhook-secret-stdin & --app-secret-stdin strip trailing CRLF and DPAPI-encrypt on Windows
+            with patch("sys.stdin", io.StringIO("stdin-wh-secret-val\r\n")), patch("sys.stdout", io.StringIO()):
+                feishu_main(["--state-dir", str(home), "--webhook-secret-stdin", "--apply"])
+            stored_wh = load_feishu_config(home)["webhook"]["secret"]
+            if sys.platform == "win32":
+                self.assertTrue(stored_wh.startswith("dpapi:"), stored_wh)
+            self.assertEqual(resolve_secret(stored_wh), "stdin-wh-secret-val")
+
+            with patch("sys.stdin", io.StringIO("stdin-app-secret-val\n")), patch("sys.stdout", io.StringIO()):
+                feishu_main(["--state-dir", str(home), "--app-secret-stdin", "--apply"])
+            stored_app = load_feishu_config(home)["app"]["app_secret"]
+            if sys.platform == "win32":
+                self.assertTrue(stored_app.startswith("dpapi:"), stored_app)
+            self.assertEqual(resolve_secret(stored_app), "stdin-app-secret-val")
+
+            # Combining both *-stdin flags or empty stdin raises ValueError
+            with self.assertRaises(ValueError):
+                feishu_main(["--state-dir", str(home), "--webhook-secret-stdin", "--app-secret-stdin", "--apply"])
+            with patch("sys.stdin", io.StringIO("\r\n")):
+                with self.assertRaises(ValueError):
+                    feishu_main(["--state-dir", str(home), "--webhook-secret-stdin", "--apply"])
+
 
 if __name__ == "__main__":
     unittest.main()

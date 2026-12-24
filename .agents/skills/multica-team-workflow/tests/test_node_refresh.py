@@ -74,7 +74,7 @@ class NodeRefresh(unittest.TestCase):
 
     def test_preview_apply_and_noop_keep_schedule_and_skip_unrelated_busy_node(self):
         path, agent, target = self.stage_old()
-        _, other, _ = self.stage_old("Scanbot")
+        _, other, _ = self.stage_old("Featurebot")
         other["status"] = "working"
         self.install.autos["qa-ap"]["status"] = "paused"
         before = deepcopy(self.install.autos)
@@ -119,7 +119,7 @@ class NodeRefresh(unittest.TestCase):
 
     def test_force_reconciles_only_selected_nodes_without_task_or_handoff_reads(self):
         path, agent, target = self.stage_old()
-        _, other, _ = self.stage_old("Scanbot")
+        _, other, _ = self.stage_old("Featurebot")
         other_before = deepcopy(other)
         before = deepcopy(self.install.autos)
         agent.update(status="working", model="drift", thinking_level="low", max_concurrent_tasks=7,
@@ -172,7 +172,7 @@ class NodeRefresh(unittest.TestCase):
 
     def test_force_all_covers_installed_roles_without_creating_optional_nodes(self):
         targets = {}
-        for role in ("Dispatchbot", "Issuebot", "Scanbot"):
+        for role in ("Dispatchbot", "Issuebot", "Featurebot", "Explorebot"):
             _, agent, desired = self.stage_old(role)
             agent["status"] = "running"
             targets[agent["id"]] = desired
@@ -197,10 +197,10 @@ class NodeRefresh(unittest.TestCase):
         self.assertEqual(len(self.writes()), 3)
 
     def test_force_still_checks_scope_authority_and_grants(self):
-        _, agent, _ = self.stage_old("Scanbot")
+        _, agent, _ = self.stage_old("Featurebot")
         for record, delta in [(agent, dict(owner_id="other")), (agent, dict(runtime_id="other")),
                               (agent, dict(instructions="no scope")),
-                              (agent, dict(instructions=agent["instructions"].replace("选择为 `allow`", "选择为 `deny`"))),
+                              (agent, dict(instructions=agent["instructions"].replace("清单模式=allow", "清单模式=deny"))),
                               (self.install.issues["control"]["metadata"], {fixture.MERGE_SLOT_KEY: "pending"})]:
             with self.subTest(fields=tuple(delta)), patch.dict(record, delta), self.assertRaises(SystemExit):
                 self.refresh("scan", force=True)
@@ -231,7 +231,7 @@ class NodeRefresh(unittest.TestCase):
 
     def test_failure_after_first_update_retries_only_the_unfinished_node(self):
         first, agent, target = self.stage_old()
-        second, other, _ = self.stage_old("Scanbot")
+        second, other, _ = self.stage_old("Featurebot")
         def drift():
             other["status"] = "working"
         self.after_write = drift
@@ -264,9 +264,9 @@ class NodeRefresh(unittest.TestCase):
         self.assertFalse(self.writes())
 
     def test_refresh_cannot_restore_revoked_publisher_grant(self):
-        path, agent, text = self.stage_old("Scanbot")
-        self.assertIn("提交和推送选择为 `allow`", text)
-        agent["instructions"] = text.replace("选择为 `allow`", "选择为 `deny`")
+        path, agent, text = self.stage_old("Featurebot")
+        self.assertIn("清单模式=allow", text)
+        agent["instructions"] = text.replace("清单模式=allow", "清单模式=deny")
         path.write_text(agent["instructions"], encoding="utf8")
         with self.assertRaises(SystemExit):
             self.refresh("scan")
@@ -295,7 +295,42 @@ class NodeRefresh(unittest.TestCase):
         before = deepcopy(meta)
         self.refresh("qa")
         self.assertEqual(len(self.writes()), 1)
-        self.assertIn("finding_intake.py", worker["instructions"])
+        self.assertIn("intake_handoff.py", worker["instructions"])
         self.assertEqual(path.read_text(encoding="utf8"), worker["instructions"])
         self.assertEqual(meta, before)
         self.assertEqual({rule["status"] for rule in self.install.autos.values()}, {"paused"})
+
+    def test_refresh_succeeds_with_paused_retired_rules_and_enforces_explorebot_qa_assignee(self):
+        from native_autopilots import legacy_qa_handoff_spec, legacy_scan_spec, legacy_test_spec
+
+        # Simulate upgraded installation retaining paused retired scan, test, and qa_handoff rules
+        for lane, rid, spec_fn, agent_id in (
+            ("scan", "ret-scan", legacy_scan_spec, "scanbot"),
+            ("qa_handoff", "ret-qah", legacy_qa_handoff_spec, "dispatch"),
+        ):
+            spec = spec_fn(self.state)
+            self.install.autos[rid] = dict(
+                id=rid, workspace_id="ws", project_id="project", title=spec["title"],
+                description=spec["prompt"], execution_mode="run_only", status="paused",
+                assignee_id=agent_id, assignee_type="agent", created_by_id="owner", created_by_type="member",
+            )
+            self.install.triggers[rid] = []
+            self.state[f"retired_{lane}_autopilot_id"] = rid
+        save(self.home / "native.json", self.state)
+
+        path, agent, target = self.stage_old("Dispatchbot")
+        self.refresh("dispatch")
+        self.assertEqual(agent["instructions"], target)
+        self.assertEqual(path.read_text(encoding="utf8"), target)
+
+        # If retired rule is re-activated, refresh rejects it
+        self.install.autos["ret-scan"]["status"] = "active"
+        self.stage_old("Dispatchbot")
+        with self.assertRaises(SystemExit):
+            self.refresh("dispatch")
+        self.install.autos["ret-scan"]["status"] = "paused"
+
+        # When unified_intake is True, qa rule MUST be assigned to Explorebot (not Dispatchbot)
+        self.install.autos["qa-ap"]["assignee_id"] = "dispatch"
+        with self.assertRaises(SystemExit):
+            self.refresh("dispatch")

@@ -4,45 +4,55 @@
     "live_sha256": "efb672f14d9054e2192137b44ed04ff4c996bdae792276afb1629da7747a0f9b",
     "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark. Document the drain window, reporting and resume semantics. Document immediate force refresh and managed setting reconciliation. Document Multica scheduled watchdog, pinned task identity, bounded recovery, catalog lag grace, verification and migration. Document interruption reconciliation, bounded waits, guarded stage recovery, Feishu routing, reminders and independent backlog monitoring. Describe the drain window's limits on exploration and continued processing of existing issues. Document QA environment requirements and the treatment of unavailable paths on initial dispatch and retry. Explain timed intake cutoffs, automatic drain and continued dispatch. Explain how Testbot health is checked during drain. Document read-only manual previews, scheduled-run evidence and overdue schedule recovery. Describe reviewDraft QA fixture preparation. Document quota receipt reconciliation and Scanbot recovery checks. Document independent watchdog cleanup after an interrupted quota recovery. Document readable Issue names and selective local worktree cleanup. Describe guarded deletion of merged local and remote Issue branches. Specify disposable generated files, test databases and cache directories. Keep scheduled QA retries in the drain queue. Document the independent daily and weekly report schedule during a pipeline pause. Document bounded per-rule heartbeat waiting after a confirmed work window resume. Document the five scoped DokiWorlds sandbox suites, prerequisites and evidence boundaries. Document supplemental regression evidence and resuming the reviewed tree after a final rejection. Document Feishu group notifications on work window expiry and drain pause. Update default recurring weekday work window to 09:00-17:00 and document managed baseline regression follow-up todo routing. Update admin update examples to use --set admin for first admin setups (noting legacy caches keep default) and document first-time admin workflow password setup. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename. Replace the manual with a pointer (noting the historical runbook in git history): the blinded ablation (evals/ablation/REPORT.md) found no quality gain from it, and flags, defaults and behaviour are defined by --help, code and tests."
   },
+  ".agents/skills/multica-team-workflow/templates/multica-explorebot-coordinator.tmpl": {
+    "selected_sha256": null,
+    "live_sha256": "1d1992072c6cbd2753b14eff7abb4d916c27be670d4ac5a332cc80c5d4fd2b3d",
+    "reason": "Introduce Explorebot coordinator template for step-1 zero-token catalog/testcase probing and QA explore carrier planning routed through unified Issuebot intake."
+  },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
-    "live_sha256": "b115667a77f37a6b21241bbaa0d91de4436d741cc9d8902104d18a6b603b3069",
-    "reason": "QA now uses the shared finding intake and records actionable human handoffs. Respect project-specific cleanup rules for fixed test accounts and disable fallback exploration during drain. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
+    "live_sha256": "40e7e2eb25b9f94c8964009d31275c8ca6b6859131321188d84a7a93778e6331",
+    "reason": "QA runs on mtw:type:explore carrier issues and stages findings through intake_handoff.py stage and handoff --after done with complete CLI flags and worker_context/dispatch_runtime commands. Respect project-specific cleanup rules for fixed test accounts, ego-browser preference, and drain window boundaries."
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
-    "live_sha256": "4b14fff33034b09e05b08df5b591de38cfd9f78f2afc69ae3bc8033dacd853f7",
-    "reason": "Testbot requires deployment alignment and successful online checks for dev publication."
+    "live_sha256": "622da67c1c15437e912d0b99915e4c901b48d735a2ed871b81cef2f017a3ca91",
+    "reason": "Testcasebot operates on mtw:type:testcase issue worktrees via worker_context.py --role testcase and issue_workspace.py --issue/--slug, runs dev_checks.py (with --profile when non-empty) before staging, stages implementation bugs via intake_handoff.py stage and handoff (--after review or --after human), and delivers passing Playwright regressions through the Review/Verify pipeline without direct origin pushes."
   },
-  ".agents/skills/multica-team-workflow/templates/finding-intake.tmpl": {
-    "selected_sha256": null,
-    "live_sha256": "63e596ce41914e5a675e89a019da1f340a1742ef9990f3352a8823212876b4dd",
-    "reason": "Shared instructions for deduplication and serialized issue creation. Document the mtw:[kind] issue title format. Clarify scheduled pause handling and safe error reporting. Close intake at the deadline even for runs already in progress. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
+  ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl": {
+    "selected_sha256": "36454ad7726934651cd205d1243707fc15fbc5c013d17a29ca6b48d1c5a9a2b2",
+    "live_sha256": "aae23454891937457a2c9495204164ead7916f0b1f9ac644f09cbad8612f3e6c",
+    "reason": "Featurebot operates on mtw:type:catalog issue worktrees via worker_context.py --role scan and issue_workspace.py --issue/--slug, validates staged feature catalog publications with feature_catalog.py and dev_checks.py (with --profile when non-empty), and submits through dispatch_runtime.py into Review/Verify instead of pushing directly to origin."
+  },
+  ".agents/skills/multica-team-workflow/templates/publisher.tmpl": {
+    "selected_sha256": "ccb569c11d30af58cc5cb03b03636099496c7446657179196fb5b21f2db13987",
+    "live_sha256": null,
+    "reason": "Retire direct branch publisher instructions now that Featurebot and Testcasebot stage candidates in issue worktrees and deliver through Reviewbot and Verifybot."
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
-    "live_sha256": "c6d6301da7828fe7d365dd0e33d678c20591032eb82f04fcd420cf357eef65e5",
-    "reason": "Issuebot creates and verifies mtw:[kind] issue titles. Use the scoped intake gate during queue drain. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename."
+    "live_sha256": "1d37852a92f3758f05936845f01c822337b426a95cbb703413e4a5cbc14d5f19",
+    "reason": "Issuebot processes mtw:intake:pending carrier issues across explore and testcase handoffs via intake_handoff.py inspect, submit (passing --source-issue/--source-ticket for in-batch drain follow-ups), and finalize with explicit receipt schema and root scope flags."
   },
   ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
-    "live_sha256": "1572f7e33ef994b958087c95a207dda99d6316187cb6c91a3640ce9e7ba848eb",
-    "reason": "Preserve the sanitized dispatch diagnostic on nonzero exit in the Multica Run."
+    "live_sha256": "2837db558baf65a72473f68ef93b26d8a1c3b7db1dd76eb9ba38cf18d7501a4a",
+    "reason": "Add MTW_NATIVE_UNIFIED_INTAKE 1 and clarify Dispatchbot owns step-2 unified issue dispatch and delivery across QAbot, Issuebot, Devbot, Testcasebot, Featurebot, Reviewbot, and Verifybot while preserving sanitized diagnostics."
   },
   ".agents/skills/multica-team-workflow/templates/issue-workspace.tmpl": {
     "selected_sha256": "7feaf03aa782915685c7802b23747ff852ff4119b6f27f5f4b594d6bb0e3d63d",
-    "live_sha256": "d208bda115b6c4402e54e99e5cb6ab76b38d1e88fc99b3a86953cdd05329e5b0",
-    "reason": "Remove duplicate unconditional wake from the shared Dev and Review template. The role-specific completion hook remains conditional on dispatch_wake."
+    "live_sha256": "9f417b29e2e719f67cc48c5c355ae6801e772469915edc6acc66cbc6715de0c2",
+    "reason": "Compact precommit-v2 issue-shared workspace and origin/type matrix validation rules while removing duplicate unconditional wake hooks."
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "f6dd775496d16fd0d4a814cd3d609e1dbb7ad00df96bbe7a4817c49f181e1837",
-    "reason": "Prefer scoped refresh for installed admin nodes with instruction or runtime changes only. Document immediate force refresh and managed setting reconciliation. Route requests to finish remaining issues to the drain window and explain its scope. Limit timed windows to exploration and creation, then drain existing issues. Route worktree cleanup to the dedicated preview and removal command. Include both local and origin branches in the approved cleanup scope. Explain which test and build outputs can be removed with Issue worktrees. Document Feishu group notifications on work window expiry and drain pause. Update default recurring weekday work window to 09:00-17:00. Instruct agents to hand off first-time admin workflow password setup to the interactive terminal without requesting or passing passwords in chat or CLI args. Reduce the body to the minimal install/cache convention and script-routing pointer: the blinded ablation (evals/ablation/REPORT.md) showed no quality gain from the full prose while audit/current showed the cache-path install example is still required. Instruct agents to inspect existing .multica/cache/ entries (reading repo_dir from set.json) and ask whether to reuse a cache or perform a fresh install when invoked without a target."
+    "live_sha256": "1829da4064dafeaf53bedf591a235a461c1578bb90a20512a76ad4f17ed65a7f",
+    "reason": "Prefer scoped refresh for installed admin nodes with instruction or runtime changes only. Document immediate force refresh and managed setting reconciliation. Route requests to finish remaining issues to the drain window and explain its scope. Limit timed windows to exploration and creation, then drain existing issues. Route worktree cleanup to the dedicated preview and removal command. Include both local and origin branches in the approved cleanup scope. Explain which test and build outputs can be removed with Issue worktrees. Document Feishu group notifications on work window expiry and drain pause. Update default recurring weekday work window to 09:00-17:00. Instruct agents to hand off first-time admin workflow password setup to the interactive terminal without requesting or passing passwords in chat or CLI args. Reduce the body to the minimal install/cache convention and script-routing pointer (including cleanup_worktrees.py, work_window.py, and verify_skill.py): the blinded ablation (evals/ablation/REPORT.md) showed no quality gain from the full prose while audit/current showed the cache-path install example is still required. Instruct agents to inspect existing .multica/cache/ entries (reading repo_dir from set.json) and ask whether to reuse a cache or perform a fresh install when invoked without a target."
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",
-    "live_sha256": "e26d2662b4be1783acf72f5f4ca69b1c2bab3511f9ea866b2cd56a668fa37f95",
-    "reason": "Replace rigid 800-character counting requirement with concise review summary guidance to prevent repetitive word-count rewriting turns."
+    "live_sha256": "2acb17595825db2e74a77380516d926a73fde27fdcdcfec6188b5d1da4297123",
+    "reason": "Prefer ego-browser for web checks and replace rigid character-counting rules with concise targeted review guidance."
   },
   ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl": {
     "selected_sha256": "398c7c6336d836164cefe5ff9b0200275ad42dbd81cd96f83ea3168f490c5dba",

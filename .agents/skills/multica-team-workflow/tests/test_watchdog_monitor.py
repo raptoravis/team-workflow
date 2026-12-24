@@ -43,14 +43,14 @@ class WatchdogMonitor(unittest.TestCase):
             self.assertEqual(watch.check(self.home, apply=True)["notices"], {"sent": 1})
             self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "dispatch_stalled")
             detail, = self.alerts.notify.call_args.kwargs["details"]
-            self.assertIn("mtw:Dispatchbot派发Dev处理工单", detail)
+            self.assertIn("mtw:Dispatchbot统一派发工单", detail)
             self.assertIn("心跳缺失", detail)
             self.assertIn("missing_or_stale_heartbeat:dev", detail)
 
 
     def test_scheduled_run_alert_explains_evidence_and_action(self):
         detail = watch.describe_blocker("scheduled_run_unverified:dev")
-        self.assertIn("mtw:Dispatchbot派发Dev处理工单", detail)
+        self.assertIn("mtw:Dispatchbot统一派发工单", detail)
         self.assertIn("无法匹配到有状态的 Run", detail)
         self.assertIn("触发时间", detail)
         self.assertIn("手动 Run 不能证明", detail)
@@ -230,7 +230,7 @@ class WatchdogMonitor(unittest.TestCase):
             r_kwargs = self.alerts.notify.call_args.kwargs
             self.assertEqual(r_kwargs["event_type"], "recovered")
             self.assertEqual(r_kwargs["reason"], "dispatch_recovered")
-            self.assertIn("mtw:Dispatchbot派发Dev处理工单", r_kwargs["details"][0])
+            self.assertIn("mtw:Dispatchbot统一派发工单", r_kwargs["details"][0])
             self.assertIn("latest_run_failed:dev", r_kwargs["details"][0])
             self.assertIsNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
 
@@ -294,7 +294,7 @@ class WatchdogMonitor(unittest.TestCase):
         body = card["elements"][0]["content"]
         self.assertIn("健康检查告警项已恢复正常", body)
         self.assertIn("此前巡检告警的异常项已恢复正常", body)
-        self.assertIn("mtw:Dispatchbot派发Dev处理工单", body)
+        self.assertIn("mtw:Dispatchbot统一派发工单", body)
 
     def test_testbot_stale_heartbeat_surfaces_actionable_reason_recent_blocker_and_auxiliary_card(self):
         import os

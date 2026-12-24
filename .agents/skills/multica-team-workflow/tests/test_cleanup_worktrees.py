@@ -411,6 +411,69 @@ class WorktreeCleanup(unittest.TestCase):
         self.assertTrue(ok["deleted"])
         self.assertEqual(deleted_refs, ["repos/org/repo/git/refs/heads/fix%2Fbmtx-79"])
 
+    def test_cleanup_supports_featurebot_and_testcasebot_independent_runtimes(self):
+        # Register Testcasebot on a separate local runtime ("rt-claude") in native.json alongside Devbot ("runtime")
+        native_doc = dict(
+            workspace="ws",
+            project="project",
+            repository=self.repository,
+            repo_dir=str(self.repo),
+            branch=git(self.repo, "branch", "--show-current"),
+            owner="me",
+            agents=[
+                dict(
+                    agent_id="dispatch-1",
+                    agent_name="mtw:Dispatch-me",
+                    role="Dispatchbot",
+                    engine="codex",
+                    working_directory=str(self.root / "wt-disp"),
+                ),
+                dict(
+                    agent_id="feat-1",
+                    agent_name="mtw:Feature-me",
+                    role="Featurebot",
+                    engine="codex",
+                    working_directory=str(self.root / "wt-feat"),
+                    workspace_mode="issue-shared",
+                    issue_workspace_policy=self.policy,
+                ),
+                dict(
+                    agent_id="tc-1",
+                    agent_name="mtw:Testcase-me-cc",
+                    role="Testcasebot",
+                    engine="claude",
+                    working_directory=str(self.root / "wt-tc"),
+                    workspace_mode="issue-shared",
+                    issue_workspace_policy=self.policy,
+                ),
+            ],
+            bindings={
+                "mtw:Dispatch-me": "runtime",
+                "mtw:Feature-me": "runtime",
+                "mtw:Testcase-me-cc": "rt-claude",
+            },
+        )
+        (self.home / "native.json").write_text(json.dumps(native_doc), encoding="utf-8")
+        # Mark BMTX-79 worktree as created by Testcasebot's independent runtime ("rt-claude")
+        rec = json.loads(self.item["metadata"]["mtw_issue_workspace"])
+        rec["dev_runtime_id"] = "rt-claude"
+        self.item["metadata"]["mtw_issue_workspace"] = json.dumps(rec)
+
+        def cli_with_claude(*args):
+            if args == ("runtime", "list"):
+                return [
+                    dict(id="runtime", owner_id="me", workspace_id="ws", daemon_id="machine"),
+                    dict(id="rt-claude", owner_id="me", workspace_id="ws", daemon_id="machine"),
+                ]
+            return self.cli(*args)
+
+        with patch.object(sweep.api, "cli", cli_with_claude):
+            preview = self.run_cli()
+            self.assertEqual(len(preview["eligible"]), 1)
+            removed = self.run_cli("--apply")
+            self.assertEqual(len(removed["removed"]), 1)
+            self.assertFalse(self.path.exists())
+
     def test_gh_delete_only_treats_missing_reference_as_already_deleted(self):
         head_sha = git(self.path, "rev-parse", "HEAD")
 

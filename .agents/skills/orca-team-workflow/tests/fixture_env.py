@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from contracts import MANAGED_LABELS, format_utc, scope_digest
+from contracts import MANAGED_LABELS, encode_meta_comment, format_utc, scope_digest
 from state_store import default_runtime_state, save_config, save_ledger, save_runtime_state
 from work_window import default_work_window_doc, save_work_window
 
@@ -43,6 +43,32 @@ class FakeGitHubClient:
     def auth_status(self) -> str:
         return "Logged in to github.com as test-user"
 
+    def api(self, endpoint: str, *, method: str = "GET", expect_json: bool = True, timeout: int = 45) -> Any:
+        ep = endpoint.strip("/")
+        parts = ep.split("/")
+        # repos/<owner>/<repo>
+        if len(parts) == 3 and parts[0] == "repos" and method.upper() == "GET":
+            return {"full_name": self.repository, "default_branch": "main"}
+        # repos/<owner>/<repo>/git/ref/heads/<branch> or .../git/refs/heads/<branch>
+        if len(parts) >= 6 and parts[0] == "repos" and parts[3] == "git" and parts[4] in ("ref", "refs") and parts[5] == "heads":
+            from urllib.parse import unquote
+            branch = unquote("/".join(parts[6:]))
+            if self.bare_remote:
+                proc = subprocess.run(
+                    ["git", "-C", str(self.bare_remote), "rev-parse", "--verify", f"refs/heads/{branch}"],
+                    capture_output=True, text=True, check=False,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError("HTTP 404: Reference does not exist")
+                sha = proc.stdout.strip()
+                if method.upper() == "GET":
+                    return {"ref": f"refs/heads/{branch}", "object": {"sha": sha}}
+                if method.upper() == "DELETE":
+                    run_git(self.bare_remote, "update-ref", "-d", f"refs/heads/{branch}")
+                    return ""
+            raise RuntimeError("HTTP 404: Not Found")
+        raise RuntimeError(f"Unsupported fake gh api endpoint: {method} {endpoint}")
+
     def list_labels(self) -> list[dict[str, Any]]:
         return list(self.labels.values())
 
@@ -62,20 +88,51 @@ class FakeGitHubClient:
                 unchanged.append(name)
         return {"created": created, "updated": updated, "unchanged": unchanged, "applied": apply}
 
-    def list_issues(self, *, state: str = "open", labels: list[str] | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    def list_issues(
+        self,
+        *,
+        state: str = "open",
+        labels: list[str] | None = None,
+        limit: int = 200,
+        include_body: bool = True,
+    ) -> list[dict[str, Any]]:
         rows = []
         for item in self.issues.values():
             if state != "all" and item["state"].lower() != state.lower():
                 continue
             if labels and not set(labels).issubset(set(item["label_names"])):
                 continue
-            rows.append(dict(item))
+            copied = dict(item)
+            if not include_body:
+                copied.pop("body", None)
+            rows.append(copied)
         return rows[:limit]
 
-    def get_issue(self, number: int) -> dict[str, Any]:
+    def get_issue(self, number: int, *, refresh: bool = False) -> dict[str, Any]:
         if number not in self.issues:
             raise KeyError(f"Issue #{number} not found")
         return dict(self.issues[number])
+
+    def hydrate_issue_bodies(
+        self,
+        issues: list[dict[str, Any]],
+        *,
+        predicate: Any = None,
+        ignore_errors: bool = False,
+    ) -> list[dict[str, Any]]:
+        for row in issues:
+            if not isinstance(row, dict) or row.get("number") is None:
+                continue
+            if isinstance(row.get("body"), str):
+                continue
+            if predicate is not None and not predicate(row):
+                continue
+            num = int(row["number"])
+            if num in self.issues:
+                row["body"] = self.issues[num].get("body", "")
+            elif not ignore_errors:
+                raise KeyError(f"Issue #{num} not found")
+        return issues
 
     def create_issue(self, *, title: str, body: str, labels: list[str] | None = None, created_at: str | None = None) -> dict[str, Any]:
         num = self._next_issue
@@ -113,9 +170,19 @@ class FakeGitHubClient:
         if comment:
             self.comment_issue(number, comment)
 
-    def comment_issue(self, number: int, body: str, *, meta: dict[str, Any] | None = None) -> None:
+    def reopen_issue(self, number: int, *, comment: str | None = None) -> None:
         row = self.issues[number]
-        row.setdefault("comments", []).append({"body": body, "meta": meta})
+        row["state"] = "OPEN"
+        row["closedAt"] = None
+        if comment:
+            self.comment_issue(number, comment)
+
+    def comment_issue(self, number: int, body: str, *, meta: dict[str, Any] | None = None) -> None:
+        full_body = body.rstrip()
+        if meta is not None:
+            full_body = f"{full_body}\n\n{encode_meta_comment(meta)}" if full_body else encode_meta_comment(meta)
+        row = self.issues[number]
+        row.setdefault("comments", []).append({"body": full_body, "meta": meta})
 
     def list_prs(self, *, head: str | None = None, base: str | None = None, state: str = "all", limit: int = 50) -> list[dict[str, Any]]:
         out = []
@@ -275,10 +342,14 @@ class FakeOrcaClient:
                 "precheck": kwargs.get("precheck"),
                 "workspace": kwargs.get("workspace"),
                 "repo": kwargs.get("repo"),
+                "base_branch": kwargs.get("base_branch"),
+                "baseBranch": kwargs.get("base_branch"),
                 "reuse_session": kwargs.get("reuse_session", False),
                 "enabled": not kwargs.get("disabled", False),
                 "status": "paused" if kwargs.get("disabled") else "active",
                 "bot": kwargs.get("bot"),
+                "provider": kwargs.get("provider"),
+                "agentId": kwargs.get("provider"),
                 "agent": kwargs.get("agent"),
                 "model": kwargs.get("model"),
                 "effort": kwargs.get("effort"),
@@ -289,6 +360,9 @@ class FakeOrcaClient:
     def automations_edit(self, automation_id: str, **kwargs) -> dict[str, Any]:
         with self._lock:
             row = self.automations[automation_id]
+            for bad_empty_key in ("provider", "agent", "model", "effort"):
+                if kwargs.get(bad_empty_key) == "":
+                    raise ValueError(f"FakeOrcaClient: empty string not allowed for {bad_empty_key!r}")
             for k, target_k in (
                 ("name", "name"),
                 ("prompt", "prompt"),
@@ -297,12 +371,30 @@ class FakeOrcaClient:
                 ("day", "day"),
                 ("timezone", "timezone"),
                 ("precheck", "precheck"),
-                ("agent", "agent"),
-                ("model", "model"),
-                ("effort", "effort"),
+                ("base_branch", "base_branch"),
+                ("provider", "provider"),
             ):
-                if kwargs.get(k) is not None:
-                    row[target_k] = kwargs[k]
+                val = kwargs.get(k)
+                if val is not None:
+                    row[target_k] = val
+            if kwargs.get("base_branch") is not None:
+                row["baseBranch"] = kwargs["base_branch"]
+            if kwargs.get("provider") is not None:
+                row["agentId"] = kwargs["provider"]
+            agent_val = kwargs.get("agent")
+            if agent_val == "bot":
+                row["agent"] = None
+                row["model"] = None
+                row["effort"] = None
+            elif agent_val is not None:
+                if agent_val != row.get("agent"):
+                    row["model"] = None
+                    row["effort"] = None
+                row["agent"] = agent_val
+            if kwargs.get("model") is not None:
+                row["model"] = kwargs["model"]
+            if kwargs.get("effort") is not None:
+                row["effort"] = kwargs["effort"]
             if kwargs.get("enabled") is True:
                 row["enabled"] = True
                 row["status"] = "active"
@@ -343,6 +435,9 @@ class FakeOrcaClient:
             "agent": kwargs.get("agent"),
             "worktree": worktree,
             "workspace": ws_out,
+            "name": kwargs.get("name"),
+            "repo": kwargs.get("repo"),
+            "base_branch": kwargs.get("base_branch"),
             "task_title": kwargs.get("task_title"),
             "spec": kwargs.get("spec"),
             "on_server": kwargs.get("on_server"),
@@ -432,6 +527,8 @@ def seed_installation(
     verify_commit: str = "allow",
     verify_push: str = "allow",
     verify_merge: str = "allow",
+    scan_publish: str = "split",
+    test_publish: str = "deny",
 ) -> dict[str, Any]:
     scope = scope_digest(repository, branch, "default")
     config = {
@@ -459,8 +556,8 @@ def seed_installation(
             "ci_branch": "manual",
             "optimization": {"commit": "deny", "push": "deny", "merge": "deny"},
         },
-        "scan_publish": "split",
-        "test_publish": "deny",
+        "scan_publish": scan_publish,
+        "test_publish": test_publish,
         "enable_qa": True,
         "generalbot": True,
         "general_notify": False,

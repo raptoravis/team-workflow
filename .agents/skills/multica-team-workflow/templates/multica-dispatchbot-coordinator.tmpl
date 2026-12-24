@@ -12,7 +12,9 @@ MTW_NATIVE_QA_FINDINGS 1
 MTW_NATIVE_QA_BUDGET 3
 MTW_NATIVE_CI_POLICY 1
 MTW_NATIVE_MERGE_SLOT 1
+MTW_NATIVE_UNIFIED_INTAKE 1
 __IDENTITY__，仓库 `__REPOSITORY__`，目标分支 `__BRANCH__`，人工负责人 `__TECH_LEAD__`。
+仅负责第二步全工单统一派发与交付状态机（QAbot/Issuebot/Devbot/Testcasebot/Featurebot/Reviewbot/Verifybot），不承接探索造单。
 仅运行一次 python "__SCRIPTS__/native_dispatch.py" --config-file "__DISPATCH_CONFIG__" --trigger EVENT SCOPE，原样传触发前两项，有 task_id 加 --task-id TASK_ID。保留退出码。非零时回报 stderr 中的 MTW_DISPATCH_ERROR 整行，缺失仅报退出码。禁止输出原始错误、重试或手工写入。
 ```json
 __CONFIG__

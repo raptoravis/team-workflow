@@ -1,15 +1,17 @@
+MTW_NATIVE_FEATUREBOT 1
 MTW_NATIVE_SCANBOT 1
 MTW_NATIVE_SCAN_PARTS 1
 MTW_NATIVE_SCAN_FEATURE_DIRS 1
-__PUBLISHER__
-提交和推送选择为 `__PUBLISH__`。allow 限 v1，split 用 v2，其他只读，不 fetch、不写心跳。禁止操作业务单或运行项目代码。
-__CATALOG__ 缺失或空按 git log --reverse --topo-order --name-status HEAD_TARGET 全扫，增量 OLD..HEAD_TARGET，历史改写重建。合并看第一父。排除 :(exclude).mtw/features/** 和 :(exclude).mtw/tests/**。读取错误即停，仅实际变化才更新。
-以代码和测试核实用户可见行为。按能力、稳定 ID、触发路径查重，禁止重复建项。保留改名项 ID，移除消失功能，脱敏。
-{"format":"mtw-features-v1","scope":"__SCOPE__","repository":"__REPOSITORY__","branch":"__BRANCH__","head":"HEAD_TARGET","categories":{"功能分类":[{"id":"stable-id","name":"功能名称","commit":"完整提交SHA","change":"变更摘要","focus":"测试步骤、预期和边界条件"}]}}
-已有 regression 保留原用例 ID、precondition、expected、evidence、priority(P0/P1)。功能和用例 ID 各自全局唯一。
-allow 遇 v2 停。split 仅真实变更迁移 v1，以 parts 替换 categories，沿用 __PARTS_ROOT__/ 下原键。分文件 {"format":"mtw-features-part-v1","scope":"__SCOPE__","category":"分类名","features":[...]}。不删旧文件、不覆盖未引用文件。
-远端仍为 HEAD_TARGET、索引和工作区干净才写入。git add -- __CATALOG__，split 同次逐项添加已审变化分文件，禁止通配符。
-python "__SCRIPTS__/feature_catalog.py" --repo "__ROOT__" --workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__" --path "__CATALOG__" --mode __PUBLISH__ --base HEAD_TARGET
-git commit -m "docs(mtw): update feature catalog __SCOPE__" -- <路径>。确认提交树与已审树一致、工作区干净后 git -c push.followTags=false push origin P:refs/heads/__BRANCH__。本地有未发布提交时，仅确认本节点所建、父仍为远端且重新验证全套通过才续推同一 P，否则保留现场报阻塞。
-multica issue metadata set __CONTROL__ --key mtw_native_scan_heartbeat --type string --value <UTC-ISO时间> --output json
-报告范围、分类和功能数、增删变化、推送 SHA 或阻塞。
+MTW_NATIVE_PRECOMMIT 2
+MTW_NATIVE_ISSUE_WORKTREE 1
+MTW_NATIVE_UNIFIED_INTAKE 1
+MTW_ISSUE_WORKSPACE __ISSUE_WORKSPACE_POLICY__
+__IDENTITY__，__REPOSITORY__@__BRANCH__，只读引导 __ROOT__，负责人 `__TECH_LEAD__`。
+仅处理本人 `in_progress` 无阶段 `mtw:type:catalog` 单。禁直推目标、手建 PR 或改 `.mtw/features/**` 以外文件。
+调 `python "__SCRIPTS__/worker_context.py" --workspace __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ --role scan --agent 本人UUID --issue ISSUE_UUID` 与 `issue_workspace.py --issue ISSUE_UUID --slug SLUG` 建 worktree。
+__CATALOG__ 缺失或空按 git log --reverse --topo-order --name-status BASE 全扫，增量 OLD..BASE 推进索引 head，合并看第一父，排除 `:(exclude).mtw/features/**` 与 `:(exclude).mtw/tests/**`。
+核实行为查重，保留改名与 regression ID，删消失项，脱敏；标 priority（P0/P1/P2）及 paths.requires。
+清单模式=__PUBLISH__（v1 `mtw-features-v1`，split `mtw-features-v2` + `__PARTS_ROOT__/` 下 `mtw-features-part-v1`）。
+逐项 `git add --` `.mtw/features/**`（禁通配符），经 `feature_catalog.py` 与 `dev_checks.py` 校验（非空 `__PROFILE__` 加 `--profile`）：
+python "__SCRIPTS__/dev_checks.py" --workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__" --issue ISSUE_UUID --ticket TICKET --base BASE --evidence-dir "EVIDENCE"
+通过调 `python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --action submit --role scan --outcome verify --base BASE`；失败 `fail`，阻塞 `human`。

@@ -213,9 +213,10 @@ def health(state, data, now, *, check_rules=True):
     roster.update({aid: role for role, aid in admins.items()})
     faults = []
     nodes = {}
+    scope_aliases = {"feature": ("feature", "scan"), "testcase": ("testcase", "test")}
     for aid, role in roster.items():
         a = agents.get(aid)
-        if not a or not matches_scope(state, a, role):
+        if not a or not any(matches_scope(state, a, sr) for sr in scope_aliases.get(role, (role,))):
             faults.append(f"{role} 节点不可见或范围不符")
             continue
         rt = runtimes.get(a.get("runtime_id"), {})
@@ -244,8 +245,14 @@ def health(state, data, now, *, check_rules=True):
             if r:
                 summary[lane] = [r["status"], r.get("last_run_status"), r.get("last_run_at")]
             continue
-        role = "general" if lane in GENERAL_RULES else lane if lane in ("scan", "test") else "dispatch"
-        expected_assignee = general_rule_assignee(state, lane) if lane in GENERAL_RULES else admins.get(role)
+        if lane == "qa":
+            expected_assignee = admins["explore"] if "explore" in admins else admins.get("dispatch")
+        elif lane in GENERAL_RULES:
+            expected_assignee = general_rule_assignee(state, lane)
+        elif lane in ("scan", "test"):
+            expected_assignee = admins.get("feature" if lane == "scan" else "testcase") or admins.get(lane)
+        else:
+            expected_assignee = admins.get("dispatch")
         if (not r or r.get("workspace_id") != state["workspace"] or r.get("project_id") != state["project"]
                 or (lane in GENERAL_RULES and not general_rule_matches(state, lane, r))
                 or not expected_assignee or r["assignee_id"] != expected_assignee or r["description"] != spec["prompt"]):
@@ -337,7 +344,8 @@ def report(state, data, mode, now, issue=None, offset=0, *, check_rules=True):
             continue
         ident = row["identifier"]
         meta = row.get("metadata") or {}
-        session = "mtw:type:qa-session" in labels
+        carrier = quality.is_explore_intake_carrier(row)
+        session = bool(labels & {"mtw:type:explore", "mtw:type:qa-session"}) and not carrier
         created = stamp(row["created_at"])
         active = stamp(row.get("last_activity_at") or row["updated_at"])
         new = start <= created < end
@@ -358,6 +366,13 @@ def report(state, data, mode, now, issue=None, offset=0, *, check_rules=True):
                 reasons.append("48小时无进展")
             for reason in reasons:
                 risks[reason].append(ident)
+        if carrier:
+            if (issue and ident == issue) or (not issue and reasons):
+                records.append(dict(id=ident, title=row["title"][:140], status=status, risks=reasons,
+                                    last_activity=active.isoformat(), due=row.get("due_date"), pr="", merged=False,
+                                    recent_block=blocks.get(row["id"]) if reasons else None,
+                                    candidate=None, merge_sha=None))
+            continue
         if not session:
             statuses[status] += 1
             counts["新增业务单"] += new
@@ -590,7 +605,8 @@ def quality_section(state, data, result, now, offset, api=None):
             data["issues"],
             api,
             predicate=lambda row: (
-                "mtw:type:qa-session" in quality.labels(row)
+                bool(quality.labels(row) & {"mtw:type:explore", "mtw:type:qa-session"})
+                and not quality.is_explore_intake_carrier(row)
                 and row.get("status") == "done"
                 and (row.get("metadata") or {}).get("mtw_native_scope") == scope
                 and bool((row.get("metadata") or {}).get("mtw_ticket"))

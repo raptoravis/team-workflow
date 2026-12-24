@@ -1,12 +1,15 @@
-// Only for the DokiWorlds dev deployment. Never reuse a personal browser profile.
-import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync } from 'node:fs'
+// DokiWorlds QA browser helper backed by the SHA-shared local server (or an explicit test origin).
+import { execFileSync } from 'node:child_process'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { createConnection, createServer } from 'node:net'
 import { hostname, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const origin = 'https://dev.aimeng.ai'
+const DEFAULT_REMOTE_ORIGIN = 'https://dev.aimeng.ai'
+const LOCAL_SERVER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'doki_local_server.py')
 // Agora choose-server endpoints used during PixVerse warmup, before the trial dialog.
 const rtcOrigins = new Set([
   'https://webrtc2-ap-web-1.agora.io', 'https://webrtc2-ap-web-3.agora.io',
@@ -17,10 +20,78 @@ const rtcConfig = new Set([
   'https://cds-web-2.ap.sd-rtn.com', 'https://cds-web-4.ap.sd-rtn.com',
 ])
 
-export function rtcHandshake(url, method, headers) {
-  return method === 'POST' && headers.origin === origin && !headers.authorization &&
+export function rtcHandshake(url, method, headers, targetOrigin = DEFAULT_REMOTE_ORIGIN) {
+  return method === 'POST' && headers.origin === targetOrigin && !headers.authorization &&
     ((rtcOrigins.has(url.origin) && url.href === url.origin + '/api/v2/transpond/webrtc?v=2') ||
      (rtcConfig.has(url.origin) && url.href === url.origin + '/api/v1?action=config'))
+}
+
+function runLocalServerCli(args, timeoutMs = 660000) {
+  const candidates = process.env.MTW_PYTHON
+    ? [process.env.MTW_PYTHON]
+    : (process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])
+  let lastError
+  for (const bin of candidates) {
+    try {
+      return execFileSync(bin, [LOCAL_SERVER_SCRIPT, ...args], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: timeoutMs,
+        windowsHide: true,
+      }).trim()
+    } catch (error) {
+      const stderr = String(error?.stderr ?? '')
+      const isWinStoreStub = process.platform === 'win32' &&
+        (error?.status === 9009 || error?.status === 49) &&
+        !stderr.includes('Local server error:')
+      if (error?.code === 'ENOENT' || isWinStoreStub) {
+        lastError = error
+        continue
+      }
+      const detail = stderr.match(/Local server error:\s*([^\r\n]+)/)?.[1]?.trim()
+      throw Error(detail ? `Local DokiWorlds server unavailable (${detail})` : 'Local DokiWorlds server unavailable')
+    }
+  }
+  throw lastError ?? Error('Python unavailable for local DokiWorlds server')
+}
+
+export function ensureLocalServer(repo, sha) {
+  const override = process.env.MTW_DOKI_QA_ORIGIN
+  if (override) {
+    const parsed = new URL(override)
+    const isLocal = parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1' && parsed.port
+    const isDev = parsed.origin === DEFAULT_REMOTE_ORIGIN
+    if (!isLocal && !isDev) throw Error('Unsupported QA origin override')
+    return { origin: parsed.origin, leaseId: null, release: () => {} }
+  }
+  const raw = runLocalServerCli([
+    'ensure', '--repo', resolve(repo), '--sha', sha, '--holder-pid', String(process.pid),
+  ])
+  let info
+  try {
+    info = JSON.parse(raw)
+  } catch {
+    throw Error('Invalid local DokiWorlds server response')
+  }
+  const parsed = new URL(info?.origin ?? '')
+  if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || !parsed.port || info.sha !== sha) {
+    throw Error('Unexpected local DokiWorlds server endpoint')
+  }
+  const leaseId = info.lease_id ?? null
+  let released = false
+  return {
+    origin: parsed.origin,
+    leaseId,
+    release: () => {
+      if (released || !leaseId) return
+      released = true
+      try {
+        runLocalServerCli(['release', '--lease', leaseId], 15000)
+      } catch {
+        // Best-effort release; holder PID liveness cleans up automatically.
+      }
+    },
+  }
 }
 
 export function freeReceipt(receipt) {
@@ -36,9 +107,17 @@ export function qaEmail(slot) {
   return 'qa-mtw-dev-' + machine + '-' + slot + '@e2e.dokiworlds.local'
 }
 
-function posixLockDir() {
+export function posixLockDir({ baseTmp = tmpdir(), fallbackTmp = '/tmp', maxBytes = 96 } = {}) {
   const uid = typeof process.getuid === 'function' ? process.getuid() : 'user'
-  const dir = join(tmpdir(), `mtw-doki-qa-${uid}`)
+  const dirName = `mtw-doki-qa-${uid}`
+  const sampleSock = `mtw-doki-qa-${machine}-1.sock`
+  const preferred = join(baseTmp, dirName)
+  const fallback = join(fallbackTmp, dirName)
+  const dir = Buffer.byteLength(join(preferred, sampleSock)) >= maxBytes &&
+    existsSync(fallbackTmp) &&
+    Buffer.byteLength(fallback) < Buffer.byteLength(preferred)
+    ? fallback
+    : preferred
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const info = lstatSync(dir)
   if (info.isSymbolicLink() || !info.isDirectory()) throw Error('Redirected QA slot lock directory')
@@ -173,20 +252,32 @@ function fixedCode(repo) {
   return code
 }
 
-function gateCookie(repo) {
-  const gate = process.env.E2E_GATE_PASSWORD ??
-    readFileSync(resolve(repo, 'scripts/prepare-qa-identities.mjs'), 'utf8')
-      .match(/E2E_GATE_PASSWORD \?\? '([^']+)'/)?.[1]
-  if (!gate || /[;\s]/.test(gate)) throw Error('Missing dev gate configuration')
-  return { name: 'dokiworlds_pass', value: gate, domain: 'dev.aimeng.ai', path: '/', secure: true,
-    httpOnly: false, sameSite: 'Lax', expires: -1 }
+function gateCookies(repo, targetOrigin) {
+  const parsed = new URL(targetOrigin)
+  let gate = process.env.E2E_GATE_PASSWORD
+  if (!gate) {
+    try {
+      gate = readFileSync(resolve(repo, 'scripts/prepare-qa-identities.mjs'), 'utf8')
+        .match(/E2E_GATE_PASSWORD \?\? '([^']+)'/)?.[1]
+    } catch {
+      gate = undefined
+    }
+  }
+  if (!gate || /[;\s]/.test(gate)) {
+    if (parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1') return []
+    throw Error('Missing dev gate configuration')
+  }
+  return [{
+    name: 'dokiworlds_pass', value: gate, domain: parsed.hostname, path: '/',
+    secure: parsed.protocol === 'https:', httpOnly: false, sameSite: 'Lax', expires: -1,
+  }]
 }
 
-async function json(client, path, options = {}) {
+async function json(client, path, options = {}, targetOrigin = DEFAULT_REMOTE_ORIGIN) {
   const isGet = !options.method || options.method.toUpperCase() === 'GET'
-  const fetchOnce = () => client.fetch(origin + path, {
+  const fetchOnce = () => client.fetch(targetOrigin + path, {
     ...options, maxRedirects: 0, timeout: 30000,
-    headers: { Origin: origin, 'Cache-Control': 'no-cache', ...options.headers },
+    headers: { Origin: targetOrigin, 'Cache-Control': 'no-cache', ...options.headers },
   })
   let response
   try {
@@ -211,14 +302,14 @@ export function verifyDeployment(deploy, sha) {
   }
 }
 
-async function checkAccount(client, session, email, reviewPack) {
+async function checkAccount(client, session, email, reviewPack, targetOrigin = DEFAULT_REMOTE_ORIGIN) {
   const headers = { Authorization: 'DokiSession ' + session.session_id }
-  const user = await json(client, '/api/auth/me', { headers })
+  const user = await json(client, '/api/auth/me', { headers }, targetOrigin)
   if (!user.id || user.id !== session.user.id || user.email !== email ||
       user.permissions?.some(p => ['admin', 'ops:write'].includes(p))) {
     throw Error('Unexpected dev QA identity')
   }
-  const wallet = await json(client, '/api/billing/me?includeCatalog=false', { headers })
+  const wallet = await json(client, '/api/billing/me?includeCatalog=false', { headers }, targetOrigin)
   if (reviewPack) return wallet.creatorFirstStory
   return {
     freeStory: wallet.creatorFirstStory?.status === 'available',
@@ -539,17 +630,27 @@ function requireRun(runId) {
 // Leave the page blank so the caller can hold hydration before the first navigation.
 async function guestBrowser(repo, runId, sha) {
   requireRun(runId)
-  const { chromium } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
-  const browser = await chromium.launch()
+  const server = ensureLocalServer(repo, sha)
+  const targetOrigin = server.origin
+  let browser
   try {
-    const context = await browser.newContext({ baseURL: origin, locale: 'zh-TW', serviceWorkers: 'block',
+    const { chromium } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+    browser = await chromium.launch()
+    const rawClose = browser.close.bind(browser)
+    browser.close = async (...args) => {
+      try { return await rawClose(...args) } finally { server.release() }
+    }
+    browser.once?.('disconnected', () => server.release())
+    const context = await browser.newContext({ baseURL: targetOrigin, locale: 'zh-TW', serviceWorkers: 'block',
       extraHTTPHeaders: { 'Accept-Language': 'zh-TW,en;q=0.9' } })
-    await context.addCookies([gateCookie(repo)])
-    const check = async () => verifyDeployment(await json(context.request, '/api/deploy-info'), sha)
+    const cookies = gateCookies(repo, targetOrigin)
+    if (cookies.length) await context.addCookies(cookies)
+    const check = async () => verifyDeployment(await json(context.request, '/api/deploy-info', {}, targetOrigin), sha)
     await check()
-    return { browser, context, page: await context.newPage(), check }
+    return { browser, context, page: await context.newPage(), check, origin: targetOrigin }
   } catch (error) {
-    await browser.close()
+    if (browser) await browser.close()
+    else server.release()
     throw error
   }
 }
@@ -568,7 +669,7 @@ export async function openGuestQA(repo, runId, sha) {
 
 // A pre-authenticated openQA page would skip the login dialog and its navigation callback.
 export async function verifyHeaderCreateLogin(repo, runId, sha) {
-  const { browser, context, page, check } = await guestBrowser(repo, runId, sha)
+  const { browser, context, page, check, origin: targetOrigin } = await guestBrowser(repo, runId, sha)
   let account
   try {
     const errors = []
@@ -576,7 +677,7 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
     page.on('console', message => { if (message.type() === 'error') errors.push('console') })
     page.on('response', response => {
       try {
-        if (new URL(response.url()).origin === origin && response.status() >= 400) errors.push(response.status())
+        if (new URL(response.url()).origin === targetOrigin && response.status() >= 400) errors.push(response.status())
       } catch {
         // Ignore non-URL or data responses.
       }
@@ -585,7 +686,7 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
       if (frame === page.mainFrame() && new URL(frame.url()).pathname.startsWith('/scripts/')) errors.push('play')
     })
     const home = await page.goto('/', { waitUntil: 'domcontentloaded' })
-    if (!home?.ok() || page.url() !== origin + '/') throw Error('dev guest homepage unavailable')
+    if (!home?.ok() || page.url() !== targetOrigin + '/') throw Error('dev guest homepage unavailable')
     const create = page.getByRole('button', { name: '創作', exact: true })
     await create.waitFor()
     const key = 'dokiworlds:guest-pending-play'
@@ -603,12 +704,12 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
     account = await acquireAccount({ waitMs: 30000, pollMs: 2000 })
     let session
     try {
-      if (new URL(page.url()).origin !== origin) throw Error()
+      if (new URL(page.url()).origin !== targetOrigin) throw Error()
       await dialog.locator('input[type="email"]').fill(account.email)
       await dialog.getByRole('button', { name: '傳送驗證碼', exact: true }).click()
       await dialog.locator('input[inputmode="numeric"]').fill(code)
       const [response] = await Promise.all([
-        page.waitForResponse(origin + '/api/auth/email/verify'),
+        page.waitForResponse(targetOrigin + '/api/auth/email/verify'),
         dialog.getByRole('button', { name: '驗證並登入', exact: true }).click(),
       ])
       if (!response.ok()) throw Error()
@@ -620,13 +721,13 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
     if (!/^[0-9a-f]{32}$/.test(session?.session_id) || session.user?.email !== account.email) {
       throw Error('Invalid dev browser login')
     }
-    await checkAccount(context.request, session, account.email)
-    await page.waitForURL(url => url.origin === origin && url.pathname === '/create')
+    await checkAccount(context.request, session, account.email, undefined, targetOrigin)
+    await page.waitForURL(url => url.origin === targetOrigin && url.pathname === '/create')
     const cleared = await page.evaluate(key => sessionStorage.getItem(key) === null, key)
     if (!cleared) throw Error('Pending play intent survived creation login')
     await check()
     if (errors.length) throw Error('Unexpected creation login events: ' + errors.join(', '))
-    return { slot: account.slot, destination: '/create', cleared }
+    return { slot: account.slot, destination: '/create', cleared, origin: targetOrigin }
   } finally {
     try { await browser.close() } finally { account?.release() }
   }
@@ -634,38 +735,47 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
 
 export async function openQA(repo, runId, sha, { creator = false, locale = 'en' } = {}) {
   requireRun(runId)
-  const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
-  const code = fixedCode(repo)
-  const client = await request.newContext({ storageState: { origins: [], cookies: [gateCookie(repo)] } })
-  let browser, account
+  const server = ensureLocalServer(repo, sha)
+  const targetOrigin = server.origin
+  let client, browser, account
   try {
-    verifyDeployment(await json(client, '/api/deploy-info'), sha)
+    const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+    const code = fixedCode(repo)
+    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(repo, targetOrigin) } })
+    verifyDeployment(await json(client, '/api/deploy-info', {}, targetOrigin), sha)
     account = await acquireAccount({ waitMs: 30000, pollMs: 2000 })
     const { email, slot } = account
-    await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } })
+    await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, targetOrigin)
     const session = await json(client, '/api/auth/email/verify', {
       method: 'POST', headers: { 'X-Doki-Session-Mode': 'cookie' }, data: { email, code },
-    })
+    }, targetOrigin)
     if (!/^[0-9a-f]{32}$/.test(session.session_id) || session.user?.email !== email) {
       throw Error('Invalid dev browser login')
     }
-    await checkAccount(client, session, email)
+    await checkAccount(client, session, email, undefined, targetOrigin)
     const state = await client.storageState()
-    state.origins = [{ origin, localStorage: [
+    state.origins = [{ origin: targetOrigin, localStorage: [
       { name: 'dokiworlds:session-id', value: session.session_id },
       { name: 'dokiworlds:user', value: JSON.stringify(session.user) },
     ] }]
     browser = await chromium.launch()
-    browser.once('disconnected', account.release)
+    const releaseAll = () => {
+      try { account?.release() } finally { server.release() }
+    }
+    const rawClose = browser.close.bind(browser)
+    browser.close = async (...args) => {
+      try { return await rawClose(...args) } finally { releaseAll() }
+    }
+    browser.once('disconnected', releaseAll)
     const context = await browser.newContext({ storageState: state, locale, serviceWorkers: 'block' })
     const verifyAccount = async reviewPack => {
-      verifyDeployment(await json(context.request, '/api/deploy-info'), sha)
-      return checkAccount(context.request, session, email, reviewPack)
+      verifyDeployment(await json(context.request, '/api/deploy-info', {}, targetOrigin), sha)
+      return checkAccount(context.request, session, email, reviewPack, targetOrigin)
     }
     const check = () => verifyAccount()
     const accountApi = (path, options = {}) => json(context.request, path, { ...options, headers: {
       ...options.headers, Authorization: 'DokiSession ' + session.session_id,
-    } })
+    } }, targetOrigin)
     const review = freeReviewGuard(session.user.id, verifyAccount, accountApi)
     let submitted = false
     let submitting = false
@@ -681,8 +791,8 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
       const path = url.pathname
       let isPackCreate = false
       try {
-        if (url.origin !== origin) {
-          if (!rtcHandshake(url, req.method(), req.headers())) throw Error('Outside dev QA write scope')
+        if (url.origin !== targetOrigin) {
+          if (!rtcHandshake(url, req.method(), req.headers(), targetOrigin)) throw Error('Outside dev QA write scope')
           const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('RTC handshake failed') })
           if (response.status() >= 300 && response.status() < 400) throw Error('RTC redirect refused')
           return route.fulfill({ response })
@@ -760,7 +870,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
         const reason = error instanceof SyntaxError ? 'Invalid request body' : error.message.split('\n')[0]
         const safePath = path.replace(/\/(ch_|qt_|ord_)[^/]+/g, '/:id')
           .replace(/[^/]*(?:@|%40)[^/]*/gi, ':email').replace(/[a-f0-9-]{20,}/gi, ':id')
-        const message = req.method() + ' ' + (url.origin === origin ? '' : url.origin) + safePath + ' — ' + reason
+        const message = req.method() + ' ' + (url.origin === targetOrigin ? '' : url.origin) + safePath + ' — ' + reason
         blocked.push(message)
         blockedCounts.set(message, (blockedCounts.get(message) ?? 0) + 1)
         if (isPackCreate) confirmation?.reject(Error(message))
@@ -769,14 +879,14 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
       return route.continue()
     })
     const page = await context.newPage()
-    const home = await page.goto(origin, { waitUntil: 'domcontentloaded' })
-    if (!home?.ok() || new URL(page.url()).origin !== origin || page.url().includes('/gate.html')) {
+    const home = await page.goto(targetOrigin, { waitUntil: 'domcontentloaded' })
+    if (!home?.ok() || new URL(page.url()).origin !== targetOrigin || page.url().includes('/gate.html')) {
       throw Error('dev homepage gate failed')
     }
     await check()
     // Only the visible, zero-diamond confirmation can arm the generation request.
     const confirmFree = async ({ preview = false } = {}) => {
-      if (!creator || submitted || confirmation || new URL(page.url()).origin !== origin) {
+      if (!creator || submitted || confirmation || new URL(page.url()).origin !== targetOrigin) {
         throw Error('QA generation not permitted')
       }
       const dialog = page.getByRole('dialog', { name: /^(Confirm free generation|确认免费生成|確認免費生成)$/ })
@@ -820,12 +930,14 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
       }
       return reviews.get(language)
     }
-    return { slot, browser, context, page, check, story, reviewDraft, ensureSaveSpace, confirmFree, blocked, blockedCounts }
+    return { slot, origin: targetOrigin, browser, context, page, check, story, reviewDraft, ensureSaveSpace, confirmFree, blocked, blockedCounts }
   } catch (error) {
     if (browser) await browser.close()
-    else account?.release()
+    else {
+      try { account?.release() } finally { server.release() }
+    }
     throw error
   } finally {
-    await client.dispose()
+    await client?.dispose()
   }
 }

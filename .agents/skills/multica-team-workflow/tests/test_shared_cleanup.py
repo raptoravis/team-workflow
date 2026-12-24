@@ -58,7 +58,7 @@ class SharedCleanup(unittest.TestCase):
         if cmd[:2] == ("view", "list"):
             return list(self.views.values())
         if cmd[:2] == ("label", "list"):
-            return [dict(id="ctrl", name="mtw:type:dispatch-control"), dict(id="qa", name="mtw:type:qa-session")]
+            return [dict(id="ctrl", name="mtw:type:dispatch-control"), dict(id="qa", name="mtw:type:explore")]
         if cmd[:2] == ("view","get"):
             return self.views[cmd[2]]
         if cmd[:2] == ("autopilot","list"):
@@ -255,4 +255,76 @@ class SharedCleanup(unittest.TestCase):
         )
         self.apply("cleanup", whole_workflow=True)
         self.assertFalse(self.rules)
+
+    def test_unified_explore_feature_testcase_retired_rules_and_legacy_view_label(self):
+        from native_autopilots import TITLES, legacy_qa_handoff_spec, legacy_scan_spec, legacy_test_spec, qa_prompt
+
+        scope = self.ctrl["metadata"]["mtw_native_scope"]
+        self.ctrl["metadata"]["mtw_explore_id"] = "explore"
+        for role_id, marker, scope_role in (
+            ("explore", "MTW_NATIVE_EXPLOREBOT 1", "explore"),
+            ("feature", "MTW_NATIVE_FEATUREBOT 1", "feature"),
+            ("testcase", "MTW_NATIVE_TESTCASEBOT 1", "testcase"),
+            ("issue", "MTW_NATIVE_ISSUEBOT 1", "issue"),
+        ):
+            name = f"mtw:{role_id.capitalize()}-installer"
+            self.nodes[role_id] = dict(
+                id=role_id, name=name, owner_id="installer", workspace_id="ws", runtime_id="r",
+                instructions=marker + "\n" + scope_marker(self.cfg, name, scope_role), status="idle",
+            )
+        self.rules["qa-explore"] = dict(
+            self.rule, id="qa-explore", title=TITLES["qa"], status="active",
+            assignee_id="explore", description=qa_prompt(scope),
+        )
+        self.rules["qah-retired"] = dict(
+            self.rule, id="qah-retired", title=TITLES["qa_handoff"], status="paused",
+            assignee_id="dispatch", description=legacy_qa_handoff_spec(self.cfg)["prompt"],
+        )
+        self.rules["scan-retired"] = dict(
+            self.rule, id="scan-retired", title=TITLES["scan"], status="paused",
+            assignee_id="feature", description=legacy_scan_spec(self.cfg)["prompt"],
+        )
+        self.rules["test-retired"] = dict(
+            self.rule, id="test-retired", title=TITLES["test"], status="paused",
+            assignee_id="testcase", description=legacy_test_spec(self.cfg)["prompt"],
+        )
+        # Upgraded view retaining mtw:type:qa-session alongside fresh view without it
+        self.views["business"]["query"]["labelFilters"] = ["qa", "ctrl", "legacy-qa"]
+        self.views["internal"] = dict(
+            id="internal", owner_id="installer", scope_id="p", scope_type="project",
+            workspace_id="ws", visibility="workspace", name="mtw:内部调度记录",
+            query={"labelFilters": ["qa", "ctrl"]},
+        )
+        base_api = self.api
+
+        def unified_api(*cmd, **kw):
+            if cmd[:2] == ("label", "list"):
+                return [
+                    dict(id="ctrl", name="mtw:type:dispatch-control"),
+                    dict(id="qa", name="mtw:type:explore"),
+                    dict(id="legacy-qa", name="mtw:type:qa-session"),
+                ]
+            if cmd[:2] == ("autopilot", "get"):
+                return dict(autopilot=copy.deepcopy(self.rules[cmd[2]]))
+            return base_api(*cmd, **kw)
+
+        with unittest.mock.patch.object(self, "api", side_effect=unified_api):
+            # Password-delegated --rule qa toggle works when Explorebot is assignee!
+            self.apply("edit", lane="qa", status="paused")
+            self.assertEqual(self.rules["qa-explore"]["status"], "paused")
+
+            # Rogue Explorebot with mismatched ID is rejected
+            self.nodes["rogue-exp"] = dict(
+                self.nodes["explore"], id="rogue-exp", name="mtw:Explore-rogue",
+                instructions="MTW_NATIVE_EXPLOREBOT 1\n" + scope_marker(self.cfg, "mtw:Explore-rogue", "explore"),
+            )
+            with self.assertRaisesRegex(ValueError, "Explore"):
+                self.call("cleanup", whole_workflow=True)
+            del self.nodes["rogue-exp"]
+
+            # Full password-gated uninstall succeeds cleanly across unified nodes, retired rules, and views!
+            self.apply("cleanup", whole_workflow=True)
+            self.assertFalse(self.bound or self.flow or self.ctrl or self.views or self.rules)
+            for rid in ("dispatch", "explore", "feature", "testcase", "issue", "qa", "dev"):
+                self.assertTrue(self.nodes[rid].get("archived_at"), rid)
 

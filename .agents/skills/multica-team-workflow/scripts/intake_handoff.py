@@ -1,0 +1,720 @@
+"""Unified exploration / Testcasebot -> Issuebot intake handoff bridge for Multica Team Workflow.
+
+Step 1 & worker bug-discovery intake bridge:
+  - Explorebot (zero-token probes & exploration planning) stages `explore`, `catalog`,
+    and `testcase` intake requests onto `mtw:intake:pending` for Issuebot to create.
+  - QAbot stages structured findings (`bug`, `opt`, `testcase`, `catalog`) onto its
+    `mtw:type:explore` ticket and hands off via `mtw:intake:pending`.
+  - Testcasebot stages discovered product defects (`bug`) onto its `mtw:type:testcase`
+    ticket and hands off via `mtw:intake:pending` (`--after review` when tests passed,
+    or `--after human` when blocked by the product bug).
+  - Issuebot inspects staged drafts, deduplicates against all open/closed issues,
+    creates deduplicated issues via `issue_intake.create` under its own authoritative
+    identity (`mtw:source:issuebot`), and records a ticket-bound `mtw_intake_receipt`
+    + `TICKET:done` so Dispatchbot closes or advances the source ticket.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import issue_intake
+import multica_api
+import queue_drain
+from native_contract import (
+    CATALOG_LABEL,
+    CONTROL_HOLDS,
+    EXPLORE_LABEL,
+    EXPLORE_LABELS,
+    FEATURE_LABEL,
+    INTAKE_STAGE,
+    ISSUE_BUG_SOURCE_LABEL,
+    QA_OPTIMIZATION_LABEL,
+    TESTCASE_LABEL,
+    active_claim_run,
+    matches_control,
+    needs_claim_history,
+    parse_candidate,
+)
+
+DRAFT_MARKER_PREFIX = "MTW_INTAKE_DRAFT "
+ALLOWED_STAGED_KINDS = ("bug", "opt", "testcase", "catalog", "explore")
+QA_STAGED_KINDS = frozenset({"bug", "opt", "testcase", "catalog"})
+TESTCASE_STAGED_KINDS = frozenset({"bug"})
+KIND_TO_LABEL = {
+    "bug": "mtw:type:bug",
+    "feature": FEATURE_LABEL,
+    "opt": QA_OPTIMIZATION_LABEL,
+    "refactor": QA_OPTIMIZATION_LABEL,
+    "testcase": TESTCASE_LABEL,
+    "catalog": CATALOG_LABEL,
+    "explore": EXPLORE_LABEL,
+}
+VALID_PRIORITIES = ("P0", "P1", "P2")
+VALID_TEST_LAYERS = ("unit", "integration", "e2e")
+VALID_AFTER = ("done", "review", "human")
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _issue_labels(issue: dict[str, Any]) -> set[str]:
+    return {
+        row["name"]
+        for row in (issue.get("labels") or [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+
+
+def _issue_meta(issue: dict[str, Any]) -> dict[str, str]:
+    raw = issue.get("metadata")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _parse_json(raw: Any) -> Any:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def normalize_kind(kind: str) -> str:
+    normalized = (kind or "").strip().lower()
+    if normalized == "refactor":
+        return "opt"
+    if normalized == "test":
+        return "testcase"
+    if normalized not in ALLOWED_STAGED_KINDS:
+        raise ValueError(f"Unsupported intake kind: {kind!r}")
+    return normalized
+
+
+def parse_intake_requests(raw: Any) -> dict[str, Any] | None:
+    """Validate mtw_intake_requests metadata payload."""
+    data = _parse_json(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return None
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        return None
+    is_explorebot = data.get("source") == "explorebot"
+    seen: set[str] = set()
+    for entry in items:
+        if not isinstance(entry, dict):
+            return None
+        did = entry.get("id")
+        kind = entry.get("kind")
+        title = entry.get("title")
+        if (
+            not isinstance(did, str) or not did.strip() or did in seen
+            or kind not in ALLOWED_STAGED_KINDS
+            or not isinstance(title, str) or not title.strip()
+        ):
+            return None
+        raw_body = entry.get("body")
+        if raw_body is not None and (not isinstance(raw_body, str) or not raw_body.strip()):
+            return None
+        if not is_explorebot and not entry.get("comment_id") and not raw_body:
+            return None
+        seen.add(did)
+    return data
+
+
+def parse_intake_receipt(raw: Any, *, expected_ticket: str | None = None, expected_ids: set[str] | None = None) -> dict[str, Any] | None:
+    """Validate mtw_intake_receipt metadata payload written by Issuebot."""
+    data = _parse_json(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return None
+    ticket = data.get("ticket")
+    if not isinstance(ticket, str) or not ticket.strip():
+        return None
+    if expected_ticket is not None and ticket != expected_ticket:
+        return None
+    results = data.get("results")
+    if not isinstance(results, list):
+        return None
+    seen: set[str] = set()
+    normalized_results: list[dict[str, Any]] = []
+    for row in results:
+        if not isinstance(row, dict):
+            return None
+        did = row.get("draft_id")
+        if (not isinstance(did, str) or not did.strip()) and isinstance(row.get("id"), str) and row["id"].strip():
+            did = row["id"].strip()
+            row = {**row, "draft_id": did}
+        if not isinstance(did, str) or not did.strip() or did in seen:
+            return None
+        status = row.get("status")
+        if status not in ("created", "duplicate", "draining", "skipped"):
+            return None
+        if status in ("created", "duplicate") and not (isinstance(row.get("issue_id"), str) and row["issue_id"].strip()):
+            return None
+        seen.add(did)
+        normalized_results.append(row)
+    if expected_ids is not None and not expected_ids.issubset(seen):
+        return None
+    return {**data, "results": normalized_results}
+
+
+def _check_control_open(cli, control_id: str, project: str, scope: str, *, followup_issue: str | None = None) -> None:
+    item = cli("issue", "get", control_id)
+    meta = _issue_meta(item)
+    holds = {k for k in CONTROL_HOLDS if meta.get(k)}
+    if (
+        not matches_control(item, control_id, project, scope)
+        or meta.get("mtw_native_scope") != scope
+        or not meta.get("mtw_dispatcher_id")
+    ):
+        raise ValueError("Invalid CONTROL for intake handoff")
+    if followup_issue is not None:
+        queue_drain._check_control(cli, control_id, project, scope, followup_issue=followup_issue)
+    elif queue_drain.intake_closed(meta):
+        raise queue_drain.IntakeClosed("Draining existing issues")
+    if holds:
+        raise ValueError("Held CONTROL")
+
+
+def _verify_active_claim_run(cli, issue_id: str, claim: dict[str, Any]) -> None:
+    if cli is None:
+        return
+    active = cli("issue", "runs", issue_id, "--active")
+    history = cli("issue", "runs", issue_id) if needs_claim_history(claim, active) else None
+    if not active_claim_run(claim, active, history):
+        raise ValueError("Worker run changed")
+
+
+def _verify_staging_owner(
+    issue: dict[str, Any], *, project: str, scope: str, ticket: str, agent: str, cli=None
+) -> tuple[dict[str, Any], dict[str, str], str]:
+    env_agent = os.environ.get("MULTICA_AGENT_ID")
+    if env_agent and env_agent != agent:
+        raise ValueError("Worker agent environment mismatch")
+    labels = _issue_labels(issue)
+    meta = _issue_meta(issue)
+    claim = _parse_json(meta.get("mtw_native_claim"))
+    is_explore = bool(labels & EXPLORE_LABELS)
+    is_testcase = TESTCASE_LABEL in labels
+    role = claim.get("role") if isinstance(claim, dict) else None
+    valid_pair = (is_explore and role == "qa") or (is_testcase and role == "testcase")
+    if (
+        issue.get("project_id") != project
+        or not valid_pair
+        or INTAKE_STAGE in labels
+        or issue.get("status") != "in_progress"
+        or bool(issue.get("blocked_count"))
+        or bool(labels & {"mtw:need-human", "ai-fix"})
+        or issue.get("assignee_id") != agent
+        or meta.get("mtw_native_scope") != scope
+        or meta.get("mtw_ticket") != ticket
+        or meta.get("mtw_consumed") == ticket
+        or str(meta.get("mtw_result") or "").startswith(f"{ticket}:")
+        or not isinstance(claim, dict)
+        or claim.get("agent") != agent
+        or claim.get("ticket") != ticket
+    ):
+        raise ValueError("Worker exploration/testcase ticket or ownership mismatch")
+    _verify_active_claim_run(cli, issue["id"], claim)
+    return claim, meta, role
+
+
+def _verify_issuebot_owner(
+    issue: dict[str, Any], *, project: str, scope: str, ticket: str, agent: str, cli=None
+) -> tuple[dict[str, Any], dict[str, str]]:
+    env_agent = os.environ.get("MULTICA_AGENT_ID")
+    if env_agent and env_agent != agent:
+        raise ValueError("Worker agent environment mismatch")
+    labels = _issue_labels(issue)
+    meta = _issue_meta(issue)
+    claim = _parse_json(meta.get("mtw_native_claim"))
+    if (
+        issue.get("project_id") != project
+        or not (labels & (EXPLORE_LABELS | {TESTCASE_LABEL}))
+        or INTAKE_STAGE not in labels
+        or issue.get("status") != "in_review"
+        or bool(issue.get("blocked_count"))
+        or bool(labels & {"mtw:need-human", "ai-fix"})
+        or issue.get("assignee_id") != agent
+        or meta.get("mtw_native_scope") != scope
+        or meta.get("mtw_ticket") != ticket
+        or meta.get("mtw_consumed") == ticket
+        or str(meta.get("mtw_result") or "").startswith(f"{ticket}:")
+        or not isinstance(claim, dict)
+        or claim.get("role") != "issue"
+        or claim.get("stage") != INTAKE_STAGE
+        or claim.get("agent") != agent
+        or claim.get("ticket") != ticket
+    ):
+        raise ValueError("Issuebot intake handoff ticket or ownership mismatch")
+    _verify_active_claim_run(cli, issue["id"], claim)
+    return claim, meta
+
+
+def stage_finding(
+    cli,
+    *,
+    project: str,
+    scope: str,
+    issue_id: str,
+    ticket: str,
+    agent: str,
+    kind: str,
+    title: str,
+    description: str,
+    priority: str | None = None,
+    feature_id: str | None = None,
+    test_layers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Stage one finding draft on an exploration session for Issuebot to deduplicate and create."""
+    norm_kind = normalize_kind(kind)
+    formatted_title = multica_api.issue_title(title, norm_kind)
+    body = (description or "").strip()
+    if not body:
+        raise ValueError("Finding description cannot be empty")
+    if priority is not None:
+        priority = priority.strip().upper()
+        if priority not in VALID_PRIORITIES:
+            raise ValueError(f"Invalid priority: {priority!r}")
+    layers: list[str] = []
+    if test_layers:
+        for layer in test_layers:
+            val = layer.strip().lower()
+            if val not in VALID_TEST_LAYERS:
+                raise ValueError(f"Invalid test layer: {layer!r}")
+            if val not in layers:
+                layers.append(val)
+
+    issue = cli("issue", "get", issue_id)
+    claim, meta, role = _verify_staging_owner(issue, project=project, scope=scope, ticket=ticket, agent=agent, cli=cli)
+    allowed_for_role = TESTCASE_STAGED_KINDS if role == "testcase" else QA_STAGED_KINDS
+    if norm_kind not in allowed_for_role:
+        raise ValueError(f"Role {role!r} may not stage intake kind {norm_kind!r}")
+    control_id = claim.get("control_issue")
+    if not (isinstance(control_id, str) and control_id.strip()):
+        wake_cfg = claim.get("dispatch_wake")
+        if isinstance(wake_cfg, dict):
+            control_id = wake_cfg.get("control")
+    if isinstance(control_id, str) and control_id.strip():
+        _check_control_open(
+            cli,
+            control_id.strip(),
+            project,
+            scope,
+            followup_issue=issue_id if role == "testcase" else None,
+        )
+    else:
+        raise ValueError(f"Missing control_issue on {role} claim")
+
+    draft_id = uuid.uuid4().hex[:12]
+    comment_header = f"{DRAFT_MARKER_PREFIX}{draft_id} {norm_kind} {formatted_title}"
+    comment_body = f"{comment_header}\n\n{body}"
+    comment = cli("issue", "comment", "add", issue_id, "--content-stdin", stdin=comment_body)
+    comment_id = comment.get("id") if isinstance(comment, dict) else None
+    if not isinstance(comment_id, str) or not comment_id:
+        raise RuntimeError("Failed to confirm staged draft comment")
+
+    existing = parse_intake_requests(meta.get("mtw_intake_requests"))
+    items = list(existing["items"]) if existing and existing.get("ticket") == ticket else []
+    entry: dict[str, Any] = {
+        "id": draft_id,
+        "kind": norm_kind,
+        "title": formatted_title,
+        "comment_id": comment_id,
+    }
+    if priority:
+        entry["priority"] = priority
+    if feature_id and feature_id.strip():
+        entry["feature_id"] = feature_id.strip()
+    if layers:
+        entry["test_layers"] = layers
+    items.append(entry)
+    payload = {
+        "version": 1,
+        "ticket": ticket,
+        "source": "testcasebot" if role == "testcase" else "qabot",
+        "items": items,
+    }
+    cli("issue", "metadata", "set", issue_id, "--key", "mtw_intake_requests", "--type", "string", "--value", _compact_json(payload))
+    return {"status": "staged", "draft_id": draft_id, "comment_id": comment_id, "count": len(items), "item": entry}
+
+
+def _best_effort_wake(cli, issue_id: str, ticket: str) -> str:
+    try:
+        import dispatch_runtime
+        from runtime_bundle import installed_home
+
+        done = dispatch_runtime.worker_done(cli, issue_id, ticket, home=installed_home(__file__))
+        return str(done.get("wake") or "requested")
+    except Exception:
+        return "schedule_fallback"
+
+
+def handoff_to_issuebot(
+    cli,
+    *,
+    project: str,
+    scope: str,
+    issue_id: str,
+    ticket: str,
+    agent: str,
+    after: str | None = None,
+    base: str | None = None,
+    expected_tree: str | None = None,
+    wake: bool = True,
+) -> dict[str, Any]:
+    """Finalize QAbot/Testcasebot run with staged findings and hand off to Issuebot (`TICKET:intake`)."""
+    issue = cli("issue", "get", issue_id)
+    claim, meta, role = _verify_staging_owner(issue, project=project, scope=scope, ticket=ticket, agent=agent, cli=cli)
+    reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
+    if not reqs or reqs.get("ticket") != ticket:
+        raise ValueError("No staged intake requests found for this ticket")
+    candidate_val: str | None = None
+    files_count = 0
+    if role == "qa":
+        resolved_after = after or "done"
+        if resolved_after != "done":
+            raise ValueError("QAbot explore handoff only supports --after done")
+    else:
+        resolved_after = after or "human"
+        if resolved_after not in ("review", "human"):
+            raise ValueError("Testcasebot intake handoff requires --after review or human")
+        if resolved_after == "review":
+            cand = parse_candidate(meta.get("mtw_candidate", ""))
+            if base is not None or not cand or cand["dev_ticket"] != ticket:
+                if not base:
+                    raise ValueError("Testcasebot --after review requires a valid mtw_candidate or --base for this ticket")
+                import dispatch_runtime
+
+                snap = dispatch_runtime._dev_worktree_snapshot(issue, meta, base, expected_tree=expected_tree)
+                candidate_val = f"{ticket}:{snap['base']}:{snap['head']}:{snap['merge']}:-:{snap['tree']}"
+                issue = dispatch_runtime._set_and_verify_meta(cli, issue_id, "mtw_candidate", candidate_val)
+                meta = _issue_meta(issue)
+                files_count = dispatch_runtime.record_candidate_files(cli, issue, meta, claim, ticket)
+        cli("issue", "metadata", "set", issue_id, "--key", "mtw_intake_after", "--type", "string", "--value", resolved_after)
+    result_val = f"{ticket}:intake"
+    cli("issue", "metadata", "set", issue_id, "--key", "mtw_result", "--type", "string", "--value", result_val)
+    out: dict[str, Any] = {"status": "handoff", "result": result_val, "count": len(reqs["items"]), "after": resolved_after}
+    if candidate_val is not None:
+        out["candidate"] = candidate_val
+        out["files"] = files_count
+    if wake:
+        out["wake"] = _best_effort_wake(cli, issue_id, ticket)
+    return out
+
+
+def _extract_explorebot_draft_body(description: str, item: dict[str, Any]) -> str:
+    if not description:
+        return ""
+    did = item["id"]
+    heading = f"## [{item['kind']}] {item['title']}"
+    start_tag = f"<!-- {DRAFT_MARKER_PREFIX}{did} -->"
+    end_tag = f"<!-- /{DRAFT_MARKER_PREFIX}{did} -->"
+    if start_tag in description and end_tag in description:
+        chunk = description.split(start_tag, 1)[1].split(end_tag, 1)[0].strip("\r\n")
+        lines = chunk.splitlines()
+        if lines and lines[0].strip() == heading:
+            lines = lines[1:]
+        return "\n".join(lines).strip()
+    pattern = re.compile(
+        r"^" + re.escape(heading) + r"\s*\r?\n(.*?)(?=^## \[(?:bug|opt|testcase|catalog|explore)\] |\Z)",
+        re.M | re.S,
+    )
+    match = pattern.search(description)
+    return match.group(1).strip() if match else ""
+
+
+def inspect_handoff(cli, *, project: str, scope: str, issue_id: str, ticket: str, agent: str) -> dict[str, Any]:
+    """Read staged findings and full descriptions for an Issuebot intake handoff run."""
+    issue = cli("issue", "get", issue_id)
+    _, meta = _verify_issuebot_owner(issue, project=project, scope=scope, ticket=ticket, agent=agent, cli=cli)
+    reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
+    if not reqs:
+        raise ValueError("Missing or malformed mtw_intake_requests on exploration session")
+
+    comments_by_id: dict[str, str] = {}
+    need_comments = any(item.get("comment_id") for item in reqs["items"])
+    if need_comments:
+        raw_comments = cli("issue", "comment", "list", issue_id) or []
+        if isinstance(raw_comments, dict):
+            raw_comments = raw_comments.get("comments") or []
+        for c in raw_comments:
+            if isinstance(c, dict) and isinstance(c.get("id"), str):
+                comments_by_id[c["id"]] = str(c.get("content") or "")
+
+    carrier_desc = str(issue.get("description") or "")
+    hydrated = []
+    for item in reqs["items"]:
+        body = item.get("body")
+        if not body and item.get("comment_id"):
+            raw_content = comments_by_id.get(item["comment_id"], "")
+            lines = raw_content.splitlines()
+            if lines and lines[0].startswith(DRAFT_MARKER_PREFIX + item["id"] + " "):
+                body = "\n".join(lines[1:]).strip()
+            else:
+                body = raw_content.strip()
+        if not body and reqs.get("source") == "explorebot":
+            body = _extract_explorebot_draft_body(carrier_desc, item)
+        if not body:
+            raise ValueError(f"Missing draft body for {item['id']}")
+        hydrated.append({**item, "body": body})
+    return {
+        "issue_id": issue_id,
+        "identifier": issue.get("identifier"),
+        "source": reqs.get("source") or "qabot",
+        "items": hydrated,
+    }
+
+
+def _resolve_label_ids(cli, names: list[str]) -> dict[str, str]:
+    rows = cli("label", "list") or []
+    by_name: dict[str, list[str]] = {}
+    for row in rows:
+        if isinstance(row, dict) and row.get("resource_type", "issue") == "issue" and row.get("name") in names:
+            by_name.setdefault(row["name"], []).append(row["id"])
+    resolved: dict[str, str] = {}
+    for name in names:
+        ids = by_name.get(name, [])
+        if len(ids) != 1:
+            raise ValueError(f"Label {name!r} is missing or ambiguous")
+        resolved[name] = ids[0]
+    return resolved
+
+
+def submit_as_issuebot(
+    cli,
+    *,
+    project: str,
+    scope: str,
+    kind: str,
+    title: str,
+    body: str,
+    agent: str,
+    source_issue: str | None = None,
+    source_ticket: str | None = None,
+) -> dict[str, Any]:
+    """Create one deduplicated business issue under Issuebot identity and apply full MTW labels & scope."""
+    norm_kind = normalize_kind(kind) if kind not in ("feature",) else "feature"
+    formatted_title = multica_api.issue_title(title, norm_kind)
+    followup_issue: str | None = None
+    if source_issue is not None:
+        src = cli("issue", "get", source_issue)
+        src_meta = _issue_meta(src)
+        resolved_ticket = source_ticket if source_ticket is not None else (src_meta.get("mtw_ticket") or "")
+        _verify_issuebot_owner(src, project=project, scope=scope, ticket=resolved_ticket, agent=agent, cli=cli)
+        if src_meta.get("mtw_intake_origin") != "explorebot" and norm_kind != "explore":
+            followup_issue = source_issue
+    created = (
+        issue_intake.create(cli, project, scope, formatted_title, body, followup_issue=followup_issue)
+        if followup_issue is not None
+        else issue_intake.create(cli, project, scope, formatted_title, body)
+    )
+    if isinstance(created, dict) and created.get("status") == "draining":
+        return {"status": "draining"}
+    iid = created.get("id") if isinstance(created, dict) else None
+    if not isinstance(iid, str) or not iid:
+        raise RuntimeError("Unconfirmed Issuebot creation")
+
+    type_label = KIND_TO_LABEL[norm_kind]
+    required_labels = ["mtw:attempt:0", type_label, ISSUE_BUG_SOURCE_LABEL]
+    label_ids = _resolve_label_ids(cli, required_labels)
+    cli("issue", "metadata", "set", iid, "--key", "mtw_native_scope", "--type", "string", "--value", scope)
+    for lname in required_labels:
+        cli("issue", "label", "add", iid, label_ids[lname])
+
+    fresh = cli("issue", "get", iid)
+    fresh_labels = _issue_labels(fresh)
+    fresh_meta = _issue_meta(fresh)
+    if (
+        fresh.get("id") != iid
+        or fresh.get("project_id") != project
+        or fresh.get("creator_type") != "agent"
+        or fresh.get("creator_id") != agent
+        or fresh_meta.get("mtw_native_scope") != scope
+        or not set(required_labels).issubset(fresh_labels)
+    ):
+        raise RuntimeError(f"Failed to verify Issuebot labels/scope on {iid}")
+    return {
+        "status": "created",
+        "id": iid,
+        "identifier": fresh.get("identifier"),
+        "kind": norm_kind,
+        "title": fresh.get("title") or formatted_title,
+        "labels": sorted(fresh_labels),
+    }
+
+
+def finalize_handoff(
+    cli,
+    *,
+    project: str,
+    scope: str,
+    issue_id: str,
+    ticket: str,
+    agent: str,
+    results: list[dict[str, Any]],
+    wake: bool = True,
+) -> dict[str, Any]:
+    """Validate receipt, post summary comment, record mtw_intake_receipt and TICKET:done."""
+    issue = cli("issue", "get", issue_id)
+    _, meta = _verify_issuebot_owner(issue, project=project, scope=scope, ticket=ticket, agent=agent, cli=cli)
+    reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
+    if not reqs:
+        raise ValueError("Missing or malformed mtw_intake_requests")
+    expected_ids = {item["id"] for item in reqs["items"]}
+    normalized = parse_intake_receipt(
+        {"version": 1, "ticket": ticket, "results": results},
+        expected_ticket=ticket,
+        expected_ids=expected_ids,
+    )
+    if not normalized:
+        raise ValueError("Incomplete or invalid intake receipt; every staged draft_id must be accounted for")
+    receipt = normalized
+    results = receipt["results"]
+
+    lines = ["【Issuebot 统一提单回执】"]
+    for row in results:
+        status = row["status"]
+        ident = row.get("identifier") or row.get("issue_id") or "-"
+        note = f"（{row['note']}）" if row.get("note") else ""
+        lines.append(f"- `{row['draft_id']}`: {status} → `{ident}`{note}")
+    cli("issue", "comment", "add", issue_id, "--content-stdin", stdin="\n".join(lines))
+    cli("issue", "metadata", "set", issue_id, "--key", "mtw_intake_receipt", "--type", "string", "--value", _compact_json(receipt))
+    result_val = f"{ticket}:done"
+    cli("issue", "metadata", "set", issue_id, "--key", "mtw_result", "--type", "string", "--value", result_val)
+    out: dict[str, Any] = {"status": "done", "result": result_val, "receipt": receipt}
+    if wake:
+        out["wake"] = _best_effort_wake(cli, issue_id, ticket)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace-id", "--workspace", dest="workspace_id", required=True)
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--scope", required=True)
+    parser.add_argument("--profile")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_stage = sub.add_parser("stage", help="Stage a finding draft on the active QA exploration session")
+    for flag in ("issue", "ticket", "agent", "title", "description-file"):
+        p_stage.add_argument("--" + flag, required=True)
+    p_stage.add_argument("--kind", choices=("bug", "opt", "refactor", "testcase", "test", "catalog"), required=True)
+    p_stage.add_argument("--priority", choices=VALID_PRIORITIES)
+    p_stage.add_argument("--feature-id")
+    p_stage.add_argument("--test-layers", help="Comma-separated layers: unit,integration,e2e")
+
+    p_handoff = sub.add_parser("handoff", help="Complete QAbot/Testcasebot run and hand off staged drafts to Issuebot")
+    for flag in ("issue", "ticket", "agent"):
+        p_handoff.add_argument("--" + flag, required=True)
+    p_handoff.add_argument("--after", choices=VALID_AFTER, help="Post-intake transition: done (QAbot), review or human (Testcasebot)")
+    p_handoff.add_argument("--base", help="Base commit SHA for Testcasebot --after review worktree snapshot")
+    p_handoff.add_argument("--expected-tree", help="Optional expected git write-tree SHA for Testcasebot --after review")
+
+    p_inspect = sub.add_parser("inspect", help="Inspect staged finding drafts on an mtw:intake:pending session")
+    for flag in ("issue", "ticket", "agent"):
+        p_inspect.add_argument("--" + flag, required=True)
+
+    p_submit = sub.add_parser("submit", help="Create one deduplicated business or explore issue as Issuebot with full labels")
+    for flag in ("agent", "title", "description-file"):
+        p_submit.add_argument("--" + flag, required=True)
+    p_submit.add_argument("--kind", choices=("bug", "feature", "opt", "refactor", "testcase", "test", "catalog", "explore"), required=True)
+    p_submit.add_argument("--source-issue", help="Active mtw:intake:pending source issue UUID (enables in-batch drain defect follow-up)")
+    p_submit.add_argument("--source-ticket", help="Active Issuebot ticket on --source-issue")
+
+    p_fin = sub.add_parser(
+        "finalize",
+        help=(
+            "Record Issuebot intake receipt and complete the handoff session. "
+            'Receipt JSON format: {"results":[{"draft_id":"<id>","status":"created|duplicate|draining|skipped",'
+            '"issue_id":"<uuid>","identifier":"<ABC-1>"}]} (issue_id required for created/duplicate; id accepted as alias for draft_id).'
+        ),
+    )
+    for flag in ("issue", "ticket", "agent", "receipt-file"):
+        p_fin.add_argument("--" + flag, required=True)
+
+    args = parser.parse_args(argv)
+    multica_api.workspace_id.set(args.workspace_id)
+    multica_api.profile.set(args.profile or None)
+
+    try:
+        if args.action == "stage":
+            layers = [x for x in (args.test_layers or "").split(",") if x.strip()]
+            res = stage_finding(
+                multica_api.cli,
+                project=args.project,
+                scope=args.scope,
+                issue_id=args.issue,
+                ticket=args.ticket,
+                agent=args.agent,
+                kind=args.kind,
+                title=args.title,
+                description=Path(args.description_file).read_text(encoding="utf-8-sig"),
+                priority=args.priority,
+                feature_id=args.feature_id,
+                test_layers=layers,
+            )
+        elif args.action == "handoff":
+            res = handoff_to_issuebot(
+                multica_api.cli,
+                project=args.project,
+                scope=args.scope,
+                issue_id=args.issue,
+                ticket=args.ticket,
+                agent=args.agent,
+                after=args.after,
+                base=args.base,
+                expected_tree=args.expected_tree,
+                wake=True,
+            )
+        elif args.action == "inspect":
+            res = inspect_handoff(
+                multica_api.cli,
+                project=args.project,
+                scope=args.scope,
+                issue_id=args.issue,
+                ticket=args.ticket,
+                agent=args.agent,
+            )
+        elif args.action == "submit":
+            res = submit_as_issuebot(
+                multica_api.cli,
+                project=args.project,
+                scope=args.scope,
+                kind=args.kind,
+                title=args.title,
+                body=Path(args.description_file).read_text(encoding="utf-8-sig"),
+                agent=args.agent,
+                source_issue=args.source_issue,
+                source_ticket=args.source_ticket,
+            )
+        else:
+            raw_receipt = json.loads(Path(args.receipt_file).read_text(encoding="utf-8-sig"))
+            results = raw_receipt["results"] if isinstance(raw_receipt, dict) and "results" in raw_receipt else raw_receipt
+            res = finalize_handoff(
+                multica_api.cli,
+                project=args.project,
+                scope=args.scope,
+                issue_id=args.issue,
+                ticket=args.ticket,
+                agent=args.agent,
+                results=results,
+                wake=True,
+            )
+    except queue_drain.IntakeClosed:
+        res = {"status": "draining"}
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("status") not in ("error",) else 2
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

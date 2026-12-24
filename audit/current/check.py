@@ -305,7 +305,7 @@ def check_live(selected, changes, tracked, root=ROOT):
         ), f"Unexpected live change path: {path}"
         assert change["selected_sha256"] == selected.get(path), f"Selection mismatch: {path}"
         digest = change["live_sha256"]
-        assert re.fullmatch("[0-9a-f]{64}", digest) and digest != selected.get(path), path
+        assert (digest is None or re.fullmatch("[0-9a-f]{64}", digest)) and digest != selected.get(path), path
         assert change["reason"].strip(), path
         expected[path] = digest
     errors = []

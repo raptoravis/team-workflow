@@ -465,12 +465,12 @@ def put(issue, key, value):
     )
 
 
-ISSUE_KINDS = ("bug", "opt", "feature", "qa", "ci", "control")
-LEGACY_ISSUE_KINDS = ("refactor",)
+ISSUE_KINDS = ("bug", "opt", "feature", "testcase", "catalog", "explore", "qa", "ci", "control")
+LEGACY_ISSUE_KINDS = ("refactor", "test")
 ISSUE_PREFIX = re.compile(r"^\[(" + "|".join((*ISSUE_KINDS, *LEGACY_ISSUE_KINDS)) + r"|QA Session|CI Repair)\]\s*")
 # Older sessions put the dispatch date before the feature or refactor target.
 QA_DATE_PREFIX = r"\d{4}-\d{2}-\d{2}[ \t]+(?=[^\s/])"
-QA_TITLE_PREFIX = rf"\[(?:qa|QA Session)\][ \t]+(?:{QA_DATE_PREFIX})?"
+QA_TITLE_PREFIX = rf"\[(?:explore|qa|QA Session)\][ \t]+(?:{QA_DATE_PREFIX})?"
 
 
 def issue_title(title, kind):
@@ -485,7 +485,7 @@ def issue_title(title, kind):
         body = ISSUE_PREFIX.sub("", body).lstrip()
         if body == prev:
             break
-    if kind == "qa":
+    if kind in ("qa", "explore"):
         body = re.sub("^" + QA_DATE_PREFIX, "", body)
     if not body:
         raise ValueError("Missing MTW issue title")
@@ -494,20 +494,20 @@ def issue_title(title, kind):
 
 def enqueue(project, qa, title, description, *, scope):
     from queue_drain import IntakeClosed, reserve_intake
-    kind = "mtw:type:qa-session" if qa else "mtw:type:bug"
+    kind = "mtw:type:explore" if qa else "mtw:type:bug"
     if qa:
         queue = list(issues(project, "backlog,todo,in_progress,in_review,blocked"))
-        if any(kind in tags(i) for i in queue) or sum("mtw:type:bug" in tags(i) for i in queue) >= 15:
+        if any(tags(i) & {"mtw:type:explore", "mtw:type:qa-session"} for i in queue) or sum("mtw:type:bug" in tags(i) for i in queue) >= 15:
             return
     catalog = labels()
     required = [kind] if qa else ["mtw:attempt:0", kind]
     ids = [catalog[x] for x in required]
-    title = issue_title(title, "qa" if qa else "bug")
+    title = issue_title(title, "explore" if qa else "bug")
     try:
         with reserve_intake(cli, project, scope, require_control=False):
             if qa:
                 queue = list(issues(project, "backlog,todo,in_progress,in_review,blocked"))
-                if any(kind in tags(i) for i in queue) or sum("mtw:type:bug" in tags(i) for i in queue) >= 15:
+                if any(tags(i) & {"mtw:type:explore", "mtw:type:qa-session"} for i in queue) or sum("mtw:type:bug" in tags(i) for i in queue) >= 15:
                     return
             item = cli("issue", "create", "--project", project, "--title", title, "--description-stdin",
                        "--status", "todo", "--pr-auto-complete", "off", stdin=description)

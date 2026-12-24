@@ -21,6 +21,7 @@ from contracts import (
     valid_sha,
 )
 from publisher_check import git
+from qa_paths import is_doki_target, marker as qa_path_marker, paths_for, read_marker, validate_paths
 from session_cache import current_session
 from state_store import ensure_safe_path
 
@@ -109,6 +110,11 @@ def _check_feature_item(item: Any, seen_feature_ids: set[str], seen_case_ids: se
         errors.append(f"{loc}({fid}): invalid commit sha")
     if "priority" in item and item["priority"] not in FEATURE_PRIORITIES:
         errors.append(f"{loc}({fid}): invalid priority {item['priority']!r} (expected one of {FEATURE_PRIORITIES})")
+    if "paths" in item:
+        try:
+            validate_paths(item)
+        except ValueError as exc:
+            errors.append(f"{loc}({fid}): {exc}")
     regression = item.get("regression")
     if regression is not None:
         if not isinstance(regression, list):
@@ -306,7 +312,7 @@ def load_catalog_features(
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
                     continue
                 prio_rank, prio_label = feature_priority_rank(cname, item, index_path)
-                entries.append({
+                row_v1: dict[str, Any] = {
                     "id": item["id"].strip(),
                     "name": (item.get("name") or item["id"]).strip(),
                     "category": cname,
@@ -315,7 +321,12 @@ def load_catalog_features(
                     "focus": item.get("focus") or "",
                     "priority": prio_label,
                     "priority_rank": prio_rank,
-                })
+                }
+                if "paths" in item:
+                    row_v1["paths"] = item["paths"]
+                if "regression" in item:
+                    row_v1["regression"] = item["regression"]
+                entries.append(row_v1)
     elif fmt == CATALOG_FORMAT_V2:
         parts = data.get("parts") or {}
         if not isinstance(parts, dict):
@@ -332,7 +343,7 @@ def load_catalog_features(
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
                     continue
                 prio_rank, prio_label = feature_priority_rank(cname, item, rel)
-                entries.append({
+                row_v2: dict[str, Any] = {
                     "id": item["id"].strip(),
                     "name": (item.get("name") or item["id"]).strip(),
                     "category": cname,
@@ -341,7 +352,12 @@ def load_catalog_features(
                     "focus": item.get("focus") or "",
                     "priority": prio_label,
                     "priority_rank": prio_rank,
-                })
+                }
+                if "paths" in item:
+                    row_v2["paths"] = item["paths"]
+                if "regression" in item:
+                    row_v2["regression"] = item["regression"]
+                entries.append(row_v2)
     else:
         raise ValueError(f"Unsupported catalog format {fmt!r}")
     return entries
@@ -363,11 +379,25 @@ def _qa_issue_feature_texts(issue: dict[str, Any]) -> tuple[str, str]:
     return f"{title}\n{structured}", f"{title}\n{body}"
 
 
+def read_catalog_json_at_rev(repo_dir: str | Path, rev: str, rel_path: str) -> dict[str, Any]:
+    """Read a JSON document directly from a Git revision without modifying the working tree."""
+    posix = PurePosixPath(rel_path)
+    if posix.is_absolute() or ".." in posix.parts:
+        raise ValueError(f"Catalog path escapes repository: {rel_path!r}")
+    raw = git(repo_dir, "show", f"{rev}:{posix.as_posix()}")
+    doc = json.loads(raw)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{rel_path} at {rev} is not a JSON object")
+    return doc
+
+
 def recommend_priority_targets(
     repo_dir: str | Path,
     *,
     qa_sessions: list[dict[str, Any]] | None = None,
     scope: str | None = None,
+    repository: str | None = None,
+    branch: str | None = None,
     index_path: str = CATALOG_INDEX_PATH,
     manifest_path: str = TEST_MANIFEST_PATH,
     limit: int = 5,
@@ -375,10 +405,13 @@ def recommend_priority_targets(
     """Compute core-module-first QA and Testbot priority queues from the local catalog and test manifest."""
     repo = Path(repo_dir).expanduser().resolve()
     features = load_catalog_features(repo, index_path=index_path)
+    doki = is_doki_target(repository, branch)
 
-    # Determine already-covered or currently open QA session feature IDs.
+    # Determine already-covered or currently open QA session feature IDs (and optional path IDs).
     qa_open_ids: set[str] = set()
     qa_closed_ids: set[str] = set()
+    qa_open_paths: set[tuple[str, str]] = set()
+    qa_closed_paths: set[tuple[str, str]] = set()
     # Compile each feature-id matcher once (not per feature x issue); prefilter with a cheap substring test.
     fid_patterns = {
         feat["id"]: re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(feat['id'])}(?![A-Za-z0-9._-])")
@@ -392,8 +425,17 @@ def recommend_priority_targets(
         focused, full = _qa_issue_feature_texts(issue)
         # Prefer title / structured `feature:` lines; only fall back to free body text when they name nothing.
         matched = _matched_ids(focused) or _matched_ids(full)
+        try:
+            path_meta = read_marker(issue)
+        except ValueError:
+            path_meta = None
         is_closed = str(issue.get("state") or "").upper() == "CLOSED"
-        (qa_closed_ids if is_closed else qa_open_ids).update(matched)
+        if path_meta and isinstance(path_meta.get("id"), str):
+            target_set = qa_closed_paths if is_closed else qa_open_paths
+            for m_fid in matched:
+                target_set.add((m_fid, path_meta["id"]))
+        else:
+            (qa_closed_ids if is_closed else qa_open_ids).update(matched)
 
     # Read optional Testbot manifest.
     manifest_items: dict[str, Any] = {}
@@ -417,22 +459,56 @@ def recommend_priority_targets(
         prio_rank = feat["priority_rank"]
         summary[prio]["total"] += 1
 
-        # QA recommendation: skip currently open sessions; uncovered before revisit; P0 > P1 > P2.
-        if fid not in qa_open_ids:
-            tested = fid in qa_closed_ids
-            if not tested:
+        try:
+            resolved_paths = paths_for(feat, doki=doki)
+        except ValueError:
+            resolved_paths = [None]
+
+        if resolved_paths == [None]:
+            # Single-scope feature (classic behavior).
+            if fid not in qa_open_ids:
+                tested = fid in qa_closed_ids
+                if not tested:
+                    summary[prio]["qa_uncovered"] += 1
+                qa_candidates.append((
+                    (1 if tested else 0, prio_rank, feat["category"], fid, ""),
+                    {
+                        "id": fid,
+                        "name": feat["name"],
+                        "category": feat["category"],
+                        "priority": prio,
+                        "qa_status": "revisit" if tested else "uncovered",
+                        "commit": feat["commit"],
+                    },
+                ))
+        else:
+            feature_has_uncovered_path = False
+            for path_obj in resolved_paths:
+                if not isinstance(path_obj, dict):
+                    continue
+                pid = path_obj["id"]
+                if fid in qa_open_ids or (fid, pid) in qa_open_paths:
+                    continue
+                tested = (fid in qa_closed_ids) or ((fid, pid) in qa_closed_paths)
+                if not tested:
+                    feature_has_uncovered_path = True
+                qa_candidates.append((
+                    (1 if tested else 0, prio_rank, feat["category"], fid, pid),
+                    {
+                        "id": fid,
+                        "path_id": pid,
+                        "profile": path_obj["profile"],
+                        "requires": list(path_obj["requires"]),
+                        "marker": qa_path_marker(path_obj).strip(),
+                        "name": feat["name"],
+                        "category": feat["category"],
+                        "priority": prio,
+                        "qa_status": "revisit" if tested else "uncovered",
+                        "commit": feat["commit"],
+                    },
+                ))
+            if feature_has_uncovered_path:
                 summary[prio]["qa_uncovered"] += 1
-            qa_candidates.append((
-                (1 if tested else 0, prio_rank, feat["category"], fid),
-                {
-                    "id": fid,
-                    "name": feat["name"],
-                    "category": feat["category"],
-                    "priority": prio,
-                    "qa_status": "revisit" if tested else "uncovered",
-                    "commit": feat["commit"],
-                },
-            ))
 
         # Testbot recommendation: P0 > P1 > P2; stale > missing > unverified > partial > blocked.
         entry = manifest_items.get(fid)
@@ -479,6 +555,42 @@ def recommend_priority_targets(
     }
 
 
+def _has_symlink_or_junction_component(path: Path) -> bool:
+    for candidate in (path, *path.parents):
+        if candidate.is_symlink() or getattr(candidate, "is_junction", lambda: False)():
+            return True
+    return False
+
+
+def _require_issue_worktree(repo: str, repository: str) -> None:
+    """Preflight for running the catalog check inside an Orca issue worktree (not the main checkout).
+
+    Mirrors MTW `feature_catalog._require_issue_worktree`: the path must be a real (non-symlink) git toplevel whose
+    origin matches the configured repository and whose effective git identity is the user's personal identity.
+    """
+    from publisher_check import check_git_identity, check_origin
+
+    try:
+        raw = Path(repo)
+        if _has_symlink_or_junction_component(raw):
+            raise ValueError("unregistered_worktree_root")
+        root = raw.resolve(strict=True)
+        dot_git = root / ".git"
+        if not dot_git.exists() or dot_git.is_symlink() or getattr(dot_git, "is_junction", lambda: False)():
+            raise ValueError("unregistered_worktree_root")
+        top = git(root, "rev-parse", "--show-toplevel", check=False)
+        if not top or Path(top).resolve() != root:
+            raise ValueError("unregistered_worktree_root")
+        check_origin(root, repository)
+        identity = check_git_identity(root)
+        if not identity["ok"]:
+            raise ValueError(",".join(identity["reasons"]))
+    except (OSError, RuntimeError, UnicodeError):
+        raise SystemExit("publisher_preflight_unavailable") from None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate OTW Scanbot feature catalog.")
     parser.add_argument("--repo", required=True)
@@ -488,7 +600,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--path", default=CATALOG_INDEX_PATH)
     parser.add_argument("--mode", choices=("allow", "split"), default="split")
     parser.add_argument("--base")
+    parser.add_argument("--issue-worktree", action="store_true", help="Require --repo to be an issue worktree with matching origin and personal git identity")
     args = parser.parse_args(argv)
+    if args.issue_worktree:
+        _require_issue_worktree(args.repo, args.repository)
     result = validate_catalog(
         args.repo,
         repository=args.repository,

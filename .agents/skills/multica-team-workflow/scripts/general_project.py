@@ -5,12 +5,12 @@ import re
 import subprocess
 
 import general_delivery as delivery
-from general_quality import ancestry, labels, local_tip, time_of
+from general_quality import ancestry, is_explore_intake_carrier, labels, local_tip, time_of
 from multica_api import parallel_reads
 from native_contract import CONTROL_LABEL, matches_control, scope_digest, valid_sha
 
 
-KINDS = {"bug": "缺陷", "feature": "功能", "optimization": "优化"}
+KINDS = {"bug": "缺陷", "feature": "功能", "optimization": "优化", "testcase": "测试", "catalog": "清单"}
 STATES = {"done": "完成", "cancelled": "取消", "canceled": "取消", "closed": "关闭",
           "backlog": "待排期", "todo": "待处理", "in_progress": "处理中", "in_review": "审查中", "blocked": "阻塞"}
 
@@ -139,8 +139,8 @@ def project_report(state, api, rows, start, end, mode, now, issue, offset, page,
         created = time_of(r["created_at"])
         if created >= end:
             continue
-        if "mtw:type:qa-session" in tags:
-            if created >= start:
+        if tags & {"mtw:type:explore", "mtw:type:qa-session"}:
+            if created >= start and not is_explore_intake_carrier(r):
                 sessions.append(r)
             continue
         if not re.fullmatch(r"[A-Z][A-Z0-9]*-\d+", r["identifier"]):
@@ -162,7 +162,7 @@ def project_report(state, api, rows, start, end, mode, now, issue, offset, page,
         if not new and not stage:
             continue
         kind = next((label for key, label in KINDS.items() if "mtw:type:" + key in tags), "其他")
-        title = re.fullmatch(r"mtw:\[(?:bug|feature|opt|refactor)\] (.+)", r["title"])
+        title = re.fullmatch(r"mtw:\[(?:bug|feature|opt|refactor|testcase|test|catalog)\] (.+)", r["title"])
         pr = str(meta.get("mtw_pr") or "")
         sha = str(meta.get("mtw_merged") or "").removeprefix(pr + ":")
         merged = (re.fullmatch(r"[1-9]\d*", pr) and valid_sha(sha)

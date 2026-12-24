@@ -446,6 +446,117 @@ class GeneralQualityAndIntakeTests(unittest.TestCase):
             self.assertEqual(res["title"], "otw:[opt] 拆分鉴权模块")
             self.assertIn(TYPE_OPTIMIZATION, res["labels"])
 
+    def test_feishu_channel_dedupe_finding_type_filter_unblock_state_set_identity_and_clean_3way_sync(self):
+        from contracts import LABEL_NEED_HUMAN, STAGE_TODO, TYPE_CI_REPAIR, TYPE_QA_SESSION, TYPE_TESTCASE
+        from dev_checks import execute_check_commands, run_dev_checks
+        from fixture_env import create_test_repo, run_git, seed_installation
+        from general_control import execute_control
+        from installation_sets import write_set_descriptor
+        from issue_workspace import ensure_issue_worktree, sync_worktree_to_target
+        from state_store import load_runtime_state, save_runtime_state
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            bare, repo, state = create_test_repo(root)
+            cfg = seed_installation(state, repo)
+            gh = FakeGitHubClient(bare_remote=bare)
+            orca = FakeOrcaClient(repo_path=str(repo))
+            in_win = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
+
+            # 1. Secondary `general-feishu-notify.json` dedupe does NOT suppress primary `feishu-notify.json`!
+            _enable_orca_bot(state)
+            (state / "general-feishu-notify.json").write_text(
+                (state / "feishu-notify.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            r_gen = send_notification(
+                state, event="general_patrol", lines=["g"], dedupe_key="shared-k",
+                orca=orca, config_filename="general-feishu-notify.json",
+            )
+            r_pri = send_notification(
+                state, event="system_block", reason="dispatch_stalled", lines=["p"], dedupe_key="shared-k",
+                orca=orca, config_filename="feishu-notify.json",
+            )
+            self.assertTrue(r_gen["sent"])
+            self.assertTrue(r_pri["sent"])
+
+            # 2. Open QA exploration session does NOT suppress creating a bug or testcase with the same normalized title!
+            gh.create_issue(
+                title="otw:[qa] [P0] auth-login",
+                body=f"<!-- otw:{json.dumps({'scope': cfg['scope']})} -->",
+                labels=[TYPE_QA_SESSION, STAGE_TODO],
+            )
+            bug_res = create_finding_issue(state, kind="bug", title="[P0] auth-login", body="b", source="qabot", gh=gh, now=in_win)
+            tc_res = create_finding_issue(state, kind="testcase", title="[P0] auth-login", body="t", source="issuebot", gh=gh, now=in_win)
+            self.assertTrue(bug_res["created"])
+            self.assertTrue(tc_res["created"])
+            self.assertIn(TYPE_TESTCASE, tc_res["labels"])
+
+            # 3. general_control --unblock clears `qa_retry` and flips `ci_origin_escalated` -> `ci_origin_human_resumed`
+            ci_issue = gh.create_issue(
+                title="otw:[ci] fix main",
+                body="ci",
+                labels=[TYPE_CI_REPAIR, STAGE_TODO, LABEL_NEED_HUMAN],
+            )
+            rt = load_runtime_state(state)
+            rt["issues"][str(ci_issue["number"])] = {
+                "issue_number": ci_issue["number"],
+                "stage": STAGE_TODO,
+                "qa_retry": {"wait_account": 2},
+                "ci_origin_escalated": True,
+            }
+            save_runtime_state(state, rt)
+            prev = execute_control(state, unblock=ci_issue["number"], gh=gh, orca=orca, now=in_win)
+            execute_control(state, unblock=ci_issue["number"], apply=True, confirm=prev["confirm"], gh=gh, orca=orca, now=in_win)
+            unblocked_rec = load_runtime_state(state)["issues"][str(ci_issue["number"])]
+            self.assertNotIn("qa_retry", unblocked_rec)
+            self.assertNotIn("ci_origin_escalated", unblocked_rec)
+            self.assertTrue(unblocked_rec["ci_origin_human_resumed"])
+
+            # 4. write_set_descriptor rejects repository or branch change on an existing set
+            write_set_descriptor(state, set_id="default", base_dir=state, config=cfg)
+            with self.assertRaisesRegex(ValueError, "repository identity changed"):
+                write_set_descriptor(state, set_id="default", base_dir=state, config={**cfg, "repository": "acme/other"})
+            with self.assertRaisesRegex(ValueError, "branch identity changed"):
+                write_set_descriptor(state, set_id="default", base_dir=state, config={**cfg, "branch": "develop"})
+
+            # 5. dev_checks does NOT store install commands in `<tree_sha>.json` and persists `candidate` to `state.json`
+            cache_dir = root / "tree-cache"
+            tree_dummy = "1" * 40
+            execute_check_commands(
+                repo,
+                ['python -c "import sys" # pip install noop', 'python -c "print(123)"'],
+                tree_sha=tree_dummy,
+                cache_dir=cache_dir,
+            )
+            cached_cmds = json.loads((cache_dir / f"{tree_dummy}.json").read_text(encoding="utf-8"))["commands"]
+            self.assertEqual(len(cached_cmds), 1)
+            self.assertNotIn("pip install", next(iter(cached_cmds.values()))["command"])
+
+            ws = ensure_issue_worktree(repo, cfg, ci_issue["number"], ci_issue["title"])
+            wt = Path(ws["path"])
+            rt = load_runtime_state(state)
+            rt["issues"][str(ci_issue["number"])]["workspace"] = ws
+            save_runtime_state(state, rt)
+            (wt / "patched.py").write_text("P = 1\n", encoding="utf-8")
+            run_git(wt, "add", "patched.py")
+            dc = run_dev_checks(
+                wt, repository=cfg["repository"], branch=cfg["branch"],
+                issue_number=ci_issue["number"], ticket="tk-persist", base_sha=ws["base_sha"], state_dir=state,
+            )
+            self.assertTrue(dc["ok"])
+            self.assertEqual(load_runtime_state(state)["issues"][str(ci_issue["number"])]["candidate"]["tree_sha"], dc["candidate"]["tree_sha"])
+
+            # 6. sync_worktree_to_target advances base cleanly onto latest origin/main
+            (repo / "upstream_only.txt").write_text("u\n", encoding="utf-8")
+            run_git(repo, "add", "upstream_only.txt")
+            run_git(repo, "commit", "-m", "advance main")
+            run_git(repo, "push", "origin", "main")
+            latest_main = run_git(repo, "rev-parse", "HEAD")
+            synced = sync_worktree_to_target(state, ci_issue["number"])
+            self.assertTrue(synced["ok"], synced)
+            self.assertEqual(synced["base_sha"], latest_main)
+
 
 if __name__ == "__main__":
     unittest.main()

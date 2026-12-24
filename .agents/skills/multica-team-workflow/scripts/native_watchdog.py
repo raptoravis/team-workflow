@@ -468,7 +468,7 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
             result.update(run=health["watchdog_run"], observed_at=now, scope=scope,
                           task=health["watchdog_task"], lanes=len(health["lanes"]),
                           release=Path(__file__).resolve().parents[1].name)
-            result["catalog"] = health["lanes"].get("scan", {}).get("catalog")
+            result["catalog"] = health.get("catalog") or (health.get("lanes") or {}).get("scan", {}).get("catalog")
             save(home / "watchdog-run.json", result)
         return result
 

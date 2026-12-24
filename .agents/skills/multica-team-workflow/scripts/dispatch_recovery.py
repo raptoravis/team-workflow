@@ -271,11 +271,12 @@ def reconcile_intake(d, items, *, draining=False):
         raw_owner = reservations.get(key)
         rows = candidates.get(key, [])
         row_kind = rows[0][2][2] if len(rows) == 1 else None
-        followup = issuer and (
+        issue_followup = issuer and raw_owner == f"followup:{d.scope}"
+        followup = issuer and not issue_followup and (
             (isinstance(raw_owner, str) and raw_owner.startswith("followup:"))
             or (raw_owner is None and row_kind == "FOLLOWUP")
         )
-        agent = raw_owner.removeprefix("followup:") if (followup and isinstance(raw_owner, str)) else raw_owner
+        agent = raw_owner.removeprefix("followup:") if ((followup or issue_followup) and isinstance(raw_owner, str)) else raw_owner
         nonce = key.split(".", 1)[1]
         marker = ("MTW_FOLLOWUP " if followup else "MTW_ISSUE " if issuer else "MTW_FINDING ") + nonce
         known = [r for r in all_rows if marker in (r.get("description") or "").splitlines()]
@@ -314,7 +315,7 @@ def reconcile_intake(d, items, *, draining=False):
         if not created or (key not in reservations and (d.io.now() - created).total_seconds() < 300):
             continue
         title = row.get("title") or ""
-        kind = re.match(r"mtw:\[(bug|feature|refactor|opt)\] .+", title)
+        kind = re.match(r"mtw:\[(bug|feature|refactor|opt|testcase|catalog|explore)\] .+", title)
         if not kind or body != marked_body(body[:match.start()], match[1], d.scope, title):
             unresolved()
             continue
@@ -328,7 +329,7 @@ def reconcile_intake(d, items, *, draining=False):
         if (row["status"] != expected_status or row.get("blocked_count")
                 or row.get("assignee_id") or not issue_labels(row) <= set(expected)
                 or meta not in ({}, {"mtw_native_scope": d.scope})
-                or (not (issuer and not followup) and kind[1] == "feature")
+                or (not (issuer and not followup) and kind[1] in ("feature", "explore"))
                 or (source in (TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL) and kind[1] != "bug")):
             unresolved()
             continue

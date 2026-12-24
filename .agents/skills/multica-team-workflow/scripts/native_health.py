@@ -449,10 +449,15 @@ def scheduled_work_window_resume(state, plans, summary, metadata, now):
         if paused_at.astimezone(timezone.utc) >= st["period_start"]:
             return None, None
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
-    retired = state.get("retired_ci_autopilot_id")
+    retired = {
+        state[k]
+        for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
+                  "retired_qa_handoff_autopilot_id")
+        if state.get(k)
+    }
     plan_ids = {p["id"] for p in plans.values()}
     candidates = [rid for rid in (window.get("paused_autopilot_ids") or [])
-                  if rid not in report_ids and rid != retired]
+                  if rid not in report_ids and rid not in retired]
     if not candidates or set(candidates) - plan_ids:
         return None, None
     return sorted(set(candidates)), schedule_window_record(schedule, now=now)
@@ -469,7 +474,9 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
     replacement_window = parse_work_window(replace_window_encoded) if replace_window_encoded is not None else None
     window_ids, clear_window = _paused_window_ids(metadata)
     wanted = (set(state.get("pause_protection", {}).get("paused_here", [])) | window_ids | set(extra_resume_ids)) if resume else set()
-    wanted.discard(state.get("retired_ci_autopilot_id"))
+    for rk in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
+               "retired_qa_handoff_autopilot_id"):
+        wanted.discard(state.get(rk))
     if only_ids is not None:
         selected = set(only_ids)
         if not resume or not selected or not selected <= wanted:
@@ -605,17 +612,20 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
 def control_snapshot(state, owner, dispatch, scan, test, api):
     """Read each pinned identity once per check. Never reuse a snapshot across writes."""
     nodes = {"dispatch": dispatch, "scan": scan, "test": test,
+             "explore": next((n for n in state.get("agents", []) if n.get("role") == "Explorebot"), None),
              "general": next((n for n in state.get("agents", []) if n.get("role") == "Generalbot"), None)}
     rows = parallel_reads({
         role: lambda agent=n["agent_id"]: api("agent", "get", agent)
         for role, n in nodes.items() if n
     })
+    scope_aliases = {"scan": ("feature", "scan"), "test": ("testcase", "test")}
     for role, current in rows.items():
         n = nodes[role]
+        accepted_roles = scope_aliases.get(role, (role,))
         if (current.get("id") != n["agent_id"] or current.get("name") != n["agent_name"]
                 or current.get("owner_id") != owner or current.get("runtime_id") != state["bindings"][n["agent_name"]]
-                or not matches_scope(state, current, role)):
-            label = {"dispatch": "Dispatch", "scan": "Scanbot", "test": "Testbot", "general": "Generalbot"}[role]
+                or not any(matches_scope(state, current, sr) for sr in accepted_roles)):
+            label = {"dispatch": "Dispatch", "explore": "Explorebot", "scan": "Featurebot", "test": "Testcasebot", "general": "Generalbot"}[role]
             raise ValueError(f"Native {label} identity changed")
     # CONTROL is deliberately last: a hold may arrive during the parallel agent reads.
     item = api("issue", "get", state["control_issue"])
@@ -710,8 +720,8 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
             require_admin(cli("workspace", "member", "list"), user["id"])
     nodes = native_agents(state)
     node = nodes[0]
-    scan = next((n for n in nodes if n.get("role") == "Scanbot"), None)
-    test_node = next((n for n in nodes if n.get("role") == "Testbot"), None)
+    scan = next((n for n in nodes if n.get("role") in ("Featurebot", "Scanbot")), None)
+    test_node = next((n for n in nodes if n.get("role") in ("Testcasebot", "Testbot")), None)
 
     def identity():
         return control_snapshot(state, user["id"], node, scan, test_node, cli)[0]
@@ -719,7 +729,7 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
     metadata, dispatch = control_snapshot(state, user["id"], node, scan, test_node, cli)
     runtime_guard = "MTW_NATIVE_DISPATCH_GUARDS 1" in (dispatch.get("instructions") or "").splitlines()
     plans = plan_rules(home, state, state, cli)
-    if not scan and not plans["scan"]["id"]:
+    if "scan" in plans and not scan and not plans["scan"]["id"]:
         del plans["scan"]  # Preserve read-only inspection and holds for older installations.
     if "test" in plans and not test_node and not plans["test"]["id"]:
         del plans["test"]  # Testbot is optional per installation.
@@ -807,8 +817,14 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
             raise ValueError("Installation is quota_blocked; confirm provider quota and resume via wizard --reuse --resume-native")
         if quota:
             state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
+        retired_ids = {
+            state[k]
+            for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
+                      "retired_qa_handoff_autopilot_id")
+            if state.get(k)
+        }
         extra_backlog_ids = (
-            [rid for rid in backlog_rec["paused"] if rid not in report_ids and rid != state.get("retired_ci_autopilot_id")]
+            [rid for rid in backlog_rec["paused"] if rid not in report_ids and rid not in retired_ids]
             if (resume and backlog_rec is not None and metadata.get("mtw_native_operator_hold") == "protection")
             else ()
         )
@@ -828,12 +844,15 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
                 catalog["diagnostic"] = [type(error).__name__, *[
                     f"{Path(frame.filename).stem}.{frame.name}:{frame.lineno}"
                     for frame in traceback.extract_tb(error.__traceback__) if Path(frame.filename).parent == Path(__file__).parent]]
-        lane = summary["lanes"]["scan"]
-        lane["catalog"] = catalog
-        lane["publish"] = state.get("scan_git_authorization", {}).get("publish")
-        if catalog["status"] != "valid" and lane["status"] == "active" and lane["publish"] != "deny":
-            summary["blockers"].append("scan_catalog:" + catalog["status"])
-            summary["status"] = "degraded"
+        if "scan" in summary["lanes"]:
+            lane = summary["lanes"]["scan"]
+            lane["catalog"] = catalog
+            lane["publish"] = state.get("scan_git_authorization", {}).get("publish")
+            if catalog["status"] != "valid" and lane["status"] == "active" and lane["publish"] != "deny":
+                summary["blockers"].append("scan_catalog:" + catalog["status"])
+                summary["status"] = "degraded"
+        else:
+            summary["catalog"] = catalog
     if test_node and "test" in summary["lanes"]:
         test_lane = summary["lanes"]["test"]
         test_lane["publish"] = state.get("test_git_authorization", {}).get("publish")

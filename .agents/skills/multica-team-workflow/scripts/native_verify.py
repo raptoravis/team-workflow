@@ -22,6 +22,7 @@ from verification_receipt import Receipt, _file_hash
 from native_admission import negative_checks, source_type_blocker, stage_one_blocker
 from checks import load_checks_spec, select_commands_for_paths
 from native_contract import (
+    CATALOG_LABEL,
     CI_MARKER,
     CI_REPAIR_LABEL,
     DELIVERY_MARKER,
@@ -36,6 +37,7 @@ from native_contract import (
     RUN_TERMINAL,
     SOURCE_LABELS,
     TEST_BUG_SOURCE_LABEL,
+    TESTCASE_LABEL,
     VERIFY_BUG_SOURCE_LABEL,
     SOURCE_TYPES,
     active_claim_run,
@@ -59,6 +61,7 @@ from native_contract import (
 )
 from setup_workflow import WORKFLOW_VERSION, matches_scope
 from publisher_check import personal_identity_error
+from verify_skill import discover_for_verify, is_verify_skill_maintain_issue, validate_verify_skill_paths
 
 VERIFY_STAGES = frozenset({
     "mtw:verify:stage-1",
@@ -67,7 +70,10 @@ VERIFY_STAGES = frozenset({
     "mtw:verify:stage-2",
     PR_MERGE_STAGE,
 })
-WORK_TYPES = frozenset({"mtw:type:bug", FEATURE_LABEL, QA_OPTIMIZATION_LABEL, CI_REPAIR_LABEL, PR_MERGE_LABEL})
+WORK_TYPES = frozenset({
+    "mtw:type:bug", FEATURE_LABEL, QA_OPTIMIZATION_LABEL, TESTCASE_LABEL, CATALOG_LABEL,
+    CI_REPAIR_LABEL, PR_MERGE_LABEL,
+})
 AUTOCLOSE_RE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+\b",
     re.I,
@@ -159,7 +165,7 @@ def issue_meta(item):
     return meta if isinstance(meta, dict) else {}
 
 
-def parse_tested(raw, *, allow_legacy=False):
+def parse_tested(raw, *, allow_legacy=False, allow_skip_review=False):
     """Parse mtw_tested: V_TICKET:R_TICKET:C using the stage's candidate format."""
     if not isinstance(raw, str):
         return None
@@ -167,7 +173,8 @@ def parse_tested(raw, *, allow_legacy=False):
     if len(parts) != 3:
         return None
     v_ticket, r_ticket, cand_raw = parts
-    if not parse_ticket(v_ticket) or not parse_ticket(r_ticket):
+    review_ok = bool(parse_ticket(r_ticket)) or (allow_skip_review and r_ticket == "skip-review")
+    if not parse_ticket(v_ticket) or not review_ok:
         return None
     cand = parse_candidate(cand_raw, allow_legacy=allow_legacy)
     if not cand:
@@ -175,7 +182,7 @@ def parse_tested(raw, *, allow_legacy=False):
     return dict(raw=raw, verify_ticket=v_ticket, review_ticket=r_ticket, review_chain=f"{r_ticket}:{cand_raw}", candidate=cand)
 
 
-def parse_published(raw, *, allow_legacy=False):
+def parse_published(raw, *, allow_legacy=False, allow_skip_review=False):
     """Parse mtw_published: P:PR:COMMIT:V:R:C."""
     if not isinstance(raw, str):
         return None
@@ -185,7 +192,7 @@ def parse_published(raw, *, allow_legacy=False):
     p_ticket, pr_str, commit, tested_raw = parts
     if not parse_ticket(p_ticket) or not pr_str.isdigit() or int(pr_str) < 1 or not valid_sha(commit):
         return None
-    tested = parse_tested(tested_raw, allow_legacy=allow_legacy)
+    tested = parse_tested(tested_raw, allow_legacy=allow_legacy, allow_skip_review=allow_skip_review)
     if not tested:
         return None
     return dict(
@@ -444,11 +451,37 @@ class NativeVerifier:
             is_deliver_agent=is_deliver and not is_verify,
         )
 
+    def _load_native_state(self):
+        if not self.runtime_home:
+            return None
+        native_file = Path(self.runtime_home) / "native.json"
+        if not native_file.is_file():
+            return None
+        try:
+            data = json.loads(native_file.read_text(encoding="utf-8-sig"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
     def _can_commit_push(self, work_type, grants):
         if work_type == CI_REPAIR_LABEL:
             return grants["ci_branch"] in ("manual", "auto")
         if work_type == QA_OPTIMIZATION_LABEL:
             return grants["optimization"].get("commit") == "allow" and grants["optimization"].get("push") == "allow"
+        if work_type == CATALOG_LABEL:
+            nstate = self._load_native_state()
+            if nstate is not None:
+                configured_scan = (nstate.get("scan_git_authorization") or {}).get("publish")
+                if configured_scan == "deny":
+                    return False
+            return grants["delivery"] is True
+        if work_type == TESTCASE_LABEL:
+            nstate = self._load_native_state()
+            if nstate is not None:
+                configured_test = (nstate.get("test_git_authorization") or {}).get("publish")
+                if configured_test == "deny":
+                    return False
+            return grants["delivery"] is True
         if work_type in ("mtw:type:bug", FEATURE_LABEL):
             return grants["delivery"] is True
         return False
@@ -458,9 +491,63 @@ class NativeVerifier:
             return grants["ci_branch"] == "auto"
         if work_type == QA_OPTIMIZATION_LABEL:
             return grants["optimization"].get("merge") == "allow"
+        if work_type == CATALOG_LABEL:
+            nstate = self._load_native_state()
+            if nstate is not None:
+                configured_scan = (nstate.get("scan_git_authorization") or {}).get("publish")
+                if configured_scan == "deny":
+                    return False
+            return grants["merge"] is True
+        if work_type == TESTCASE_LABEL:
+            nstate = self._load_native_state()
+            if nstate is not None:
+                configured_test = (nstate.get("test_git_authorization") or {}).get("publish")
+                if configured_test == "deny":
+                    return False
+            return grants["merge"] is True
         if work_type in ("mtw:type:bug", FEATURE_LABEL, PR_MERGE_LABEL):
             return grants["merge"] is True
         return False
+
+    def _validate_work_type_paths(self, worktree, work_type, base, *, issue=None):
+        """Enforce strict path boundaries for catalog (Featurebot) and testcase (Testcasebot) issues."""
+        if work_type not in (CATALOG_LABEL, TESTCASE_LABEL):
+            return []
+        _, raw_paths, _ = self.io.git(worktree, "diff", "--cached", "--no-renames", "--name-only", "-z", base, "--")
+        raw_split = raw_paths.split("\0") if "\0" in raw_paths else raw_paths.splitlines()
+        paths = [p.strip() if "\0" not in raw_paths else p for p in raw_split if (p.strip() if "\0" not in raw_paths else p)]
+        if not paths:
+            return ["empty_staged_diff"]
+        if work_type == CATALOG_LABEL:
+            bad = [p for p in paths if not (p.startswith(".mtw/features/") and p.endswith(".json"))]
+            return ["catalog_disallowed_paths"] if bad else []
+        if work_type == TESTCASE_LABEL and is_verify_skill_maintain_issue(issue):
+            try:
+                validate_verify_skill_paths(paths)
+            except ValueError:
+                return ["verify_skill_disallowed_paths"]
+            return []
+        import playwright_agents as pw
+        pw_root, pw_dir = "", pw.DEFAULT_TEST_DIR
+        nstate = self._load_native_state()
+        if nstate is not None:
+            tgrant = nstate.get("test_git_authorization") or {}
+            tscope = (tgrant.get("scope") or {}) if isinstance(tgrant, dict) else {}
+            pw_root = (
+                (tscope.get("playwright_root") if isinstance(tscope, dict) else None)
+                or (tgrant.get("playwright_root") if isinstance(tgrant, dict) else None)
+                or ""
+            )
+            pw_dir = (
+                (tscope.get("playwright_test_dir") if isinstance(tscope, dict) else None)
+                or (tgrant.get("playwright_test_dir") if isinstance(tgrant, dict) else None)
+                or pw.DEFAULT_TEST_DIR
+            )
+        try:
+            pw.validate_testbot_paths(paths, playwright_root=pw_root, playwright_test_dir=pw_dir)
+        except ValueError:
+            return ["testcase_disallowed_paths"]
+        return []
 
     def _validate_source(self, issue, labels_set):
         work_types = {name for name in labels_set if name.startswith("mtw:type:")}
@@ -537,7 +624,9 @@ class NativeVerifier:
             if "MTW_NATIVE_ISSUEBOT 1" not in clines or not matches_scope(self.scope_cfg, creator, "issue"):
                 return None, "issuebot_creator_scope_mismatch"
         elif has_test:
-            if "MTW_NATIVE_TESTBOT 1" not in clines or not matches_scope(self.scope_cfg, creator, "test"):
+            if ("MTW_NATIVE_TESTCASEBOT 1" not in clines and "MTW_NATIVE_TESTBOT 1" not in clines) or not (
+                matches_scope(self.scope_cfg, creator, "testcase") or matches_scope(self.scope_cfg, creator, "test")
+            ):
                 return None, "testbot_creator_scope_mismatch"
         else:
             if "MTW_NATIVE_WORKER 1" not in clines or not matches_scope(self.scope_cfg, creator, "verify"):
@@ -783,9 +872,12 @@ class NativeVerifier:
             reasons.extend(wt_errs)
             if stage == "mtw:verify:stage-1":
                 reviewed = meta.get("mtw_reviewed", "")
-                if not reviewed or reviewed != meta.get("mtw_review_input") or reviewed != claim.get("input"):
-                    reasons.append("review_chain_mismatch")
                 cand = parse_candidate(meta.get("mtw_candidate", ""))
+                allow_skip = ctx["work_type"] == CATALOG_LABEL
+                review_prefix = reviewed.split(":", 1)[0] if reviewed else ""
+                review_ticket_ok = bool(parse_ticket(review_prefix)) or (allow_skip and review_prefix == "skip-review")
+                if not reviewed or reviewed != meta.get("mtw_review_input") or reviewed != claim.get("input") or not review_ticket_ok:
+                    reasons.append("review_chain_mismatch")
                 if not cand or not reviewed.endswith(":" + cand["raw"]):
                     reasons.append("candidate_chain_mismatch")
                 elif snapshot and (
@@ -795,6 +887,8 @@ class NativeVerifier:
                 ):
                     reasons.append("worktree_snapshot_mismatch")
                 elif snapshot and not reasons:
+                    reasons.extend(self._validate_work_type_paths(ctx["worktree"], ctx["work_type"], cand["base"], issue=ctx["issue"]))
+                if snapshot and not reasons:
                     try:
                         origin_sha = (parse_json_str(meta.get("mtw_ci_origin")) or {}).get("sha") if ctx["work_type"] == CI_REPAIR_LABEL else None
                         drift = self._check_target_drift_local(
@@ -815,7 +909,7 @@ class NativeVerifier:
                         if drift["action"] != "ok":
                             outcome = drift["action"]
             else:
-                tested = parse_tested(meta.get("mtw_tested", ""))
+                tested = parse_tested(meta.get("mtw_tested", ""), allow_skip_review=(ctx["work_type"] == CATALOG_LABEL))
                 if (
                     not tested
                     or tested["raw"] != claim.get("input")
@@ -894,7 +988,9 @@ class NativeVerifier:
 
         threads = None
         older_threads = None
+        verify_skill = None
         if stage == "mtw:verify:stage-1" and pf_status == "ready" and outcome == "ready":
+            verify_skill = discover_for_verify(ctx["worktree"]) if ctx.get("worktree") else None
             try:
                 from worker_context import preview as _preview
                 rows = self.io.cli("issue", "comment", "list", self.issue_id, "--roots-only", "--summary", "--compact")
@@ -929,6 +1025,7 @@ class NativeVerifier:
             grants=ctx["grants"],
             reasons=pf_reasons,
             **(dict(threads=threads, older_threads=older_threads) if threads is not None else {}),
+            **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             **(dict(error=transient_error) if transient_error else {}),
         )
 
@@ -982,11 +1079,117 @@ class NativeVerifier:
             _, diff_out, _ = self.io.git(worktree, "diff", "--cached", "--name-only", cand["base"], "--")
             changed_paths = [path.strip() for path in diff_out.splitlines() if path.strip()]
 
-        commands = select_commands_for_paths(spec, changed_paths)
-        if spec.get("diff_whitespace_check") and ctx["stage"] == "mtw:verify:stage-1":
-            ws_cmd = ["git", "diff", "--cached", "--check"]
-            if ws_cmd not in commands:
-                commands = [ws_cmd, *commands]
+        nstate = self._load_native_state()
+        if ctx["work_type"] == CATALOG_LABEL:
+            configured_scan = ((nstate.get("scan_git_authorization") or {}).get("publish")) if nstate is not None else None
+            if configured_scan == "deny":
+                return dict(action="run-checks", ok=False, reasons=["catalog_publish_denied"])
+            cat_path = ".mtw/features/index.json"
+            if stage_one:
+                cand = parse_candidate(ctx["meta"].get("mtw_candidate", ""))
+                if not cand:
+                    return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
+                path_errs = self._validate_work_type_paths(worktree, CATALOG_LABEL, cand["base"])
+                if path_errs:
+                    return dict(action="run-checks", ok=False, reasons=path_errs)
+                _, diff_out, _ = self.io.git(worktree, "diff", "--cached", "--name-only", cand["base"], "--")
+                changed_paths = [p.strip() for p in diff_out.splitlines() if p.strip()]
+                if cat_path not in changed_paths and f".mtw/features/{self.scope}.json" in changed_paths:
+                    cat_path = f".mtw/features/{self.scope}.json"
+                cat_file = Path(worktree) / cat_path
+                try:
+                    raw_cat = json.loads(cat_file.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    return dict(action="run-checks", ok=False, reasons=["invalid_catalog_json"])
+                if configured_scan in ("allow", "split"):
+                    cat_mode = configured_scan
+                else:
+                    cat_mode = "split" if raw_cat.get("format") == "mtw-features-v2" else "allow"
+                commands = [
+                    ["git", "diff", "--cached", "--check"],
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve().parent / "feature_catalog.py"),
+                        "--repo", str(worktree),
+                        "--workspace", self.workspace,
+                        "--project", self.project,
+                        "--repository", self.repository,
+                        "--branch", self.branch,
+                        "--path", cat_path,
+                        "--mode", cat_mode,
+                        "--base", cand["base"],
+                        "--issue-worktree",
+                    ],
+                ]
+            else:
+                if not (Path(worktree) / cat_path).is_file() and (Path(worktree) / f".mtw/features/{self.scope}.json").is_file():
+                    cat_path = f".mtw/features/{self.scope}.json"
+                cat_file = Path(worktree) / cat_path
+                try:
+                    raw_cat = json.loads(cat_file.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    return dict(action="run-checks", ok=False, reasons=["invalid_catalog_json"])
+                cat_mode = "split" if raw_cat.get("format") == "mtw-features-v2" else "allow"
+                if configured_scan == "allow" and cat_mode != "allow":
+                    return dict(action="run-checks", ok=False, reasons=["invalid_catalog_json"])
+                cat_head = str(raw_cat.get("head") or "")
+                commands = [
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve().parent / "feature_catalog.py"),
+                        "--repo", str(worktree),
+                        "--workspace", self.workspace,
+                        "--project", self.project,
+                        "--repository", self.repository,
+                        "--branch", self.branch,
+                        "--path", cat_path,
+                        "--mode", cat_mode,
+                        "--base", cat_head or "0" * 40,
+                        "--validate-head",
+                    ],
+                ]
+        elif ctx["work_type"] == TESTCASE_LABEL and is_verify_skill_maintain_issue(ctx["issue"]):
+            if stage_one:
+                if nstate is not None:
+                    configured_test = (nstate.get("test_git_authorization") or {}).get("publish")
+                    if configured_test == "deny":
+                        return dict(action="run-checks", ok=False, reasons=["testcase_publish_denied"])
+                cand = parse_candidate(ctx["meta"].get("mtw_candidate", ""))
+                if not cand:
+                    return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
+                path_errs = self._validate_work_type_paths(worktree, TESTCASE_LABEL, cand["base"], issue=ctx["issue"])
+                if path_errs:
+                    return dict(action="run-checks", ok=False, reasons=path_errs)
+                commands = [
+                    ["git", "diff", "--cached", "--check"],
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve().parent / "verify_skill.py"),
+                        "validate",
+                        "--repo-dir", str(worktree),
+                        "--strict",
+                    ],
+                ]
+            else:
+                commands = [
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve().parent / "verify_skill.py"),
+                        "validate",
+                        "--repo-dir", str(worktree),
+                        "--strict",
+                    ],
+                ]
+        else:
+            if stage_one and ctx["work_type"] == TESTCASE_LABEL and nstate is not None:
+                configured_test = (nstate.get("test_git_authorization") or {}).get("publish")
+                if configured_test == "deny":
+                    return dict(action="run-checks", ok=False, reasons=["testcase_publish_denied"])
+            commands = select_commands_for_paths(spec, changed_paths)
+            if spec.get("diff_whitespace_check") and ctx["stage"] == "mtw:verify:stage-1":
+                ws_cmd = ["git", "diff", "--cached", "--check"]
+                if ws_cmd not in commands:
+                    commands = [ws_cmd, *commands]
 
         receipt = Receipt(self, ctx)
         previous = receipt.read(expected_spec=path, expected_hash=fingerprint)
@@ -1242,7 +1445,7 @@ class NativeVerifier:
             self._report_result(ticket, "human", action="access")
             return dict(action="deliver", outcome="human", reasons=["missing_delivery_authorization"])
 
-        tested = parse_tested(meta.get("mtw_tested", ""))
+        tested = parse_tested(meta.get("mtw_tested", ""), allow_skip_review=(work_type == CATALOG_LABEL))
         if (
             not tested
             or tested["raw"] != claim.get("input")
@@ -1640,7 +1843,7 @@ class NativeVerifier:
             commit_sha = req["head"]
             base_sha = claim.get("base") or ""
         else:
-            pub = parse_published(meta.get("mtw_published", ""))
+            pub = parse_published(meta.get("mtw_published", ""), allow_skip_review=(ctx["work_type"] == CATALOG_LABEL))
             if not pub or pub["raw"] != claim.get("input") or str(pub["pr"]) != str(meta.get("mtw_pr", "")):
                 self._report_result(ticket, "human")
                 return dict(action="ci", outcome="human", reasons=["published_chain_mismatch"])
@@ -1923,7 +2126,7 @@ class NativeVerifier:
             return dict(action="stage2-plan", outcome="human", reasons=ctx["reasons"] + [f"stage={ctx['stage']}"])
         meta = ctx["meta"]
         claim = ctx["claim"]
-        pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True)
+        pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True, allow_skip_review=(ctx["work_type"] == CATALOG_LABEL))
         if not pub or pub["raw"] != claim.get("input"):
             return dict(action="stage2-plan", outcome="human", reasons=["published_chain_mismatch"])
         pr_num = pub["pr"]
@@ -1981,6 +2184,7 @@ class NativeVerifier:
             pf_extra["parent"] = parent_sha
         if not self._write_preflight(ctx, "ready", [], **pf_extra):
             return dict(action="stage2-plan", outcome="human", reasons=["ownership_changed"])
+        verify_skill = discover_for_verify(worktree, rev=targets[-1]) if targets else None
         return dict(
             action="stage2-plan",
             ticket=ctx["ticket"],
@@ -1991,6 +2195,7 @@ class NativeVerifier:
             tip=tip_sha,
             merged_tree=merged_tree,
             **(dict(parent=parent_sha) if parent_sha else {}),
+            **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             metadata_only_drift=metadata_only_drift,
             disjoint_drift=disjoint_drift,
             targets=targets,
@@ -2020,9 +2225,15 @@ class NativeVerifier:
             snapshot, errs = self._inspect_worktree(worktree, expect_branch=expected_branch)
             cand = parse_candidate(meta.get("mtw_candidate", ""))
             reviewed = meta.get("mtw_reviewed", "")
+            allow_skip = ctx["work_type"] == CATALOG_LABEL
+            review_prefix = reviewed.split(":", 1)[0] if reviewed else ""
+            review_ticket_ok = bool(parse_ticket(review_prefix)) or (allow_skip and review_prefix == "skip-review")
+            path_errs = self._validate_work_type_paths(worktree, ctx["work_type"], cand["base"], issue=ctx["issue"]) if cand else []
             if (
                 errs
+                or path_errs
                 or not cand
+                or not review_ticket_ok
                 or reviewed != meta.get("mtw_review_input")
                 or reviewed != claim.get("input")
                 or snapshot["head"] != cand["head"]
@@ -2030,7 +2241,7 @@ class NativeVerifier:
                 or snapshot["tree"] != cand["tree"]
             ):
                 self._report_result(ticket, "human")
-                return dict(action="finalize", outcome="human", reasons=["stage1_finalize_mismatch", *errs])
+                return dict(action="finalize", outcome="human", reasons=["stage1_finalize_mismatch", *errs, *path_errs])
             proof = Receipt(self, ctx).read()
             pf = parse_json_str(meta.get("mtw_native_preflight")) or {}
             if (not isinstance(pf, dict) or len(proof) != 1 or proof[0]["head"] != snapshot["head"] or proof[0]["tree"] != snapshot["tree"]
@@ -2060,7 +2271,7 @@ class NativeVerifier:
             return res
 
         if stage == "mtw:verify:stage-2":
-            pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True)
+            pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True, allow_skip_review=(ctx["work_type"] == CATALOG_LABEL))
             if not pub or pub["raw"] != claim.get("input"):
                 self._report_result(ticket, "human")
                 return dict(action="finalize", outcome="human", reasons=["published_chain_mismatch"])

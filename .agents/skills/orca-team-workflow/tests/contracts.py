@@ -36,17 +36,22 @@ else:
             "test_dispatcher",
             "test_verify_gate",
             "test_finding_and_catalog",
+            "test_doki_local_server",
+            "test_synced_core",
+            "test_verify_skill",
         ],
         "install": [
             "test_wizard",
             "test_cleanup_worktrees",
             "test_cli_contracts",
+            "test_synced_install",
         ],
         "admin": [
             "test_work_window",
             "test_feishu_notify",
             "test_general_and_control",
             "test_review_fixes",
+            "test_synced_admin",
         ],
     }
 

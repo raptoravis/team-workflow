@@ -94,12 +94,15 @@ def render(home, state, workers, node, scripts):
     if role == "dispatch":
         return native.render_dispatch(state, name, state["embedded"], scripts_dir=scripts,
                                       config_file=home / "dispatch-config.json")
-    if role in ("scan", "test"):
+    if role == "explore":
+        return native.render_explore(state, name, state["embedded"], scripts_dir=scripts,
+                                     config_file=home / "dispatch-config.json")
+    if role in ("scan", "feature", "test", "testcase"):
         scan = native.scan_authorization(state, state["owner"], state, None)
-        test = native.test_authorization(state, state["owner"], state, None) if role == "test" else None
+        test = native.test_authorization(state, state["owner"], state, None) if role in ("test", "testcase") else None
         require(scan["publish"] in ("allow", "split", "deny") and
                 (not test or test["publish"] in ("allow", "deny")), "Publisher authorization changed")
-        return native.render_publisher(state, node, scripts, state["control_issue"], scan, test)
+        return native.render_publisher(state, node, scripts, state["control_issue"], scan, test, wt_root=state.get("worktree_root"))
     return native.render_admin_node(state, node, scripts_dir=scripts, HOME=home, SCOPE=scope_digest(state))
 
 
@@ -117,20 +120,28 @@ def control(state):
 
 def rules(home, state):
     plans = plan_rules(home, state, state, api.cli)
+    unified = (state.get("embedded") or {}).get("unified_intake") is True
     for lane, plan in plans.items():
         data, spec = plan["data"], plan["spec"]
-        if lane == "test" and not plan["id"] and not any(n["role"] == "Testbot" for n in state["agents"]):
+        if lane == "test" and not plan["id"] and not any(n["role"] in ("Testcasebot", "Testbot") for n in state["agents"]):
             continue
-        role = "Generalbot" if lane.startswith("general_") else {
-            "dev": "Dispatchbot", "qa": "Dispatchbot", "qa_handoff": "Dispatchbot", "scan": "Scanbot", "test": "Testbot"}.get(lane)
+        if lane in ("ci", "scan", "test", "qa_handoff") and state.get(f"retired_{lane}_autopilot_id") == plan["id"]:
+            require(data and data["autopilot"]["status"] == "paused", "Rule migration requires full update")
+            continue
+        role_set = {"Generalbot"} if lane.startswith("general_") else {
+            "dev": {"Dispatchbot"},
+            "qa": {"Explorebot"} if unified else {"Explorebot", "Dispatchbot"},
+            "qa_handoff": {"Explorebot", "Dispatchbot"},
+            "scan": {"Featurebot", "Scanbot"}, "test": {"Testcasebot", "Testbot"},
+        }.get(lane, set())
         assignee_ok = (
             any(n["role"] == "Generalbot" for n in state["agents"])
             and data["autopilot"]["assignee_id"] == general_rule_assignee(state, lane)
             if (data and lane in GENERAL_RULES)
-            else bool(data and any(n["role"] == role and n["agent_id"] == data["autopilot"]["assignee_id"]
+            else bool(data and any(n["role"] in role_set and n["agent_id"] == data["autopilot"]["assignee_id"]
                                    for n in state["agents"]))
         )
-        require(data and lane != "ci" and state.get(spec["state_key"]) == plan["id"]
+        require(data and lane not in ("ci", "scan", "test", "qa_handoff") and state.get(spec["state_key"]) == plan["id"]
                 and assignee_ok
                 and data["autopilot"]["title"] == spec["title"]
                 and data["autopilot"]["description"] == spec["prompt"], "Rule migration requires full update")
@@ -140,7 +151,7 @@ def rules(home, state):
 def grants(text):
     # Do not restore a revoked grant from an out-of-date local manifest.
     return [line for line in text.splitlines() if line.startswith(
-        ("MTW_VERIFY_", "提交和推送选择为 ", "授权 allow。", "授权 deny。"))]
+        ("MTW_VERIFY_", "提交和推送选择为 ", "清单模式=", "授权 allow。", "授权 deny。"))]
 
 
 @dataclass
@@ -159,8 +170,10 @@ class Change:
 def inspect(home, state, workers, roles, scripts, *, force=False):
     admins = native.native_agents(state)
     require(admins and admins[0]["agent_id"] == state["embedded"]["dispatcher_agent"], "Dispatch mismatch")
-    selected = [n for n in workers["agents"] + admins if n["role"][:-3].lower() in roles]
-    require(roles == {n["role"][:-3].lower() for n in selected}
+    role_aliases = {"scan": "feature", "test": "testcase"}
+    normalized_roles = {role_aliases.get(r, r) for r in roles}
+    selected = [n for n in workers["agents"] + admins if role_aliases.get(n["role"][:-3].lower(), n["role"][:-3].lower()) in normalized_roles]
+    require(normalized_roles == {role_aliases.get(n["role"][:-3].lower(), n["role"][:-3].lower()) for n in selected}
             and len(selected) == len({n["agent_id"] for n in selected}), "Unknown or duplicate node")
     project = state["project"]
     jobs = {
@@ -275,7 +288,7 @@ def refresh(home, repo, set_id, requested, *, apply=False, force=False):
     start = time.monotonic()
     names = requested.split(",")
     roles = set(names)
-    supported = set(ROLES) | {"dispatch", "issue", "scan", "test", "general"}
+    supported = set(ROLES) | {"dispatch", "explore", "issue", "scan", "feature", "test", "testcase", "general"}
     require(requested == "all" or (len(roles) == len(names) and roles <= supported),
             "Specify comma-separated node roles or all")
     with installation_lock(home, "node refresh") if apply else nullcontext():
@@ -283,8 +296,13 @@ def refresh(home, repo, set_id, requested, *, apply=False, force=False):
         if requested == "all":
             roles = {n["role"][:-3].lower() for n in workers["agents"] + native.native_agents(state)}
             require(roles <= supported, "Unknown installed role")
-        require("dispatch" not in roles or state.get("qa_handoff_autopilot_id"),
-                "QA handoff protocol requires a full workflow update before refreshing Dispatch")
+        require(
+            "dispatch" not in roles
+            or state.get("qa_handoff_autopilot_id")
+            or state.get("retired_qa_handoff_autopilot_id")
+            or (state.get("embedded") or {}).get("unified_intake"),
+            "QA handoff protocol requires a full workflow update before refreshing Dispatch",
+        )
         api.workspace_id.set(state["workspace"])
         api.profile.set(state.get("profile") or None)
         scripts = runtime_scripts(home, apply=False)

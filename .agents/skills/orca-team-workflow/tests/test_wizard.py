@@ -62,7 +62,7 @@ class WizardTests(unittest.TestCase):
             self.assertIn("dispatch", load_ledger(state)["automations"])
             self.assertIn("general_daily", load_ledger(state)["automations"])
             patrol_auto = orca.automations[load_ledger(state)["automations"]["general_patrol"]]
-            self.assertEqual(patrol_auto["trigger"], "0 * * * *")
+            self.assertEqual(patrol_auto["trigger"], "0 */4 * * *")
             qa_auto = orca.automations[load_ledger(state)["automations"]["qa"]]
             self.assertIn("code-quality/simplification", qa_auto["prompt"])
             self.assertEqual(app["work_schedule"]["start"], "09:00")
@@ -218,6 +218,171 @@ class WizardTests(unittest.TestCase):
             self.assertEqual(noop["automations"]["create"], [])
             self.assertEqual(noop["automations"]["update"], [])
             self.assertEqual(list_calls, 1)
+
+    def test_test_lane_gating_base_branch_and_safe_bot_override_reset(self):
+        from state_store import save_config
+
+        with tempfile.TemporaryDirectory() as td:
+            _, repo, state = create_test_repo(Path(td), branch="main")
+            gh = FakeGitHubClient()
+            orca = FakeOrcaClient(repo_path=str(repo), bots=["空明"])
+
+            # 1. Non-bot installation: --test-publish deny omits `test` lane; `scan` gets base_branch="main"
+            run_wizard(
+                self._parse(
+                    "--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state),
+                    "--verify-commit", "allow", "--verify-push", "allow", "--verify-merge", "deny",
+                    "--scan-publish", "split", "--test-publish", "deny",
+                    "--ci-mode", "verify-only", "--merge-policy", "manual", "--apply",
+                ),
+                orca=orca, gh=gh,
+            )
+            self.assertTrue(load_config(state)["auto_probe_intake"])
+            ledger_autos = load_ledger(state)["automations"]
+            self.assertIn("scan", ledger_autos)
+            self.assertNotIn("test", ledger_autos)
+            self.assertEqual(orca.automations[ledger_autos["scan"]]["base_branch"], "main")
+            self.assertIsNone(orca.automations[ledger_autos["dispatch"]]["base_branch"])
+
+            # Enabling --test-publish allow adds `test` lane with base_branch="main"; switching back to deny removes it
+            run_wizard(
+                self._parse(
+                    "--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state),
+                    "--reuse", "--test-publish", "allow", "--apply",
+                ),
+                orca=orca, gh=gh,
+            )
+            self.assertIn("test", load_ledger(state)["automations"])
+            test_aid = load_ledger(state)["automations"]["test"]
+            self.assertEqual(orca.automations[test_aid]["base_branch"], "main")
+
+            run_wizard(
+                self._parse(
+                    "--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state),
+                    "--reuse", "--test-publish", "deny", "--apply",
+                ),
+                orca=orca, gh=gh,
+            )
+            self.assertNotIn("test", load_ledger(state)["automations"])
+            self.assertNotIn(test_aid, orca.automations)
+
+        # 2. Bot installation: clearing effort (or model+agent) resets via --agent bot without ever passing model="" or effort=""!
+        with tempfile.TemporaryDirectory() as td:
+            _, repo, state = create_test_repo(Path(td))
+            gh = FakeGitHubClient()
+            orca = FakeOrcaClient(repo_path=str(repo), bots=["空明"])
+            edit_calls: list[dict] = []
+            orig_edit = orca.automations_edit
+
+            def spy_edit(aid, **kw):
+                edit_calls.append({"id": aid, **kw})
+                return orig_edit(aid, **kw)
+
+            orca.automations_edit = spy_edit
+
+            run_wizard(
+                self._parse(
+                    "--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state),
+                    "--bot", "空明",
+                    "--role-model", "dispatch=codex:gpt-5.4:high",
+                    "--verify-commit", "allow", "--verify-push", "allow", "--verify-merge", "deny",
+                    "--scan-publish", "deny", "--test-publish", "deny",
+                    "--ci-mode", "verify-only", "--merge-policy", "manual", "--apply",
+                ),
+                orca=orca, gh=gh,
+            )
+            disp_id = load_ledger(state)["automations"]["dispatch"]
+            self.assertEqual(orca.automations[disp_id]["model"], "gpt-5.4")
+            self.assertEqual(orca.automations[disp_id]["effort"], "high")
+
+            # 2a. Clear effort only (keep agent=codex, model=gpt-5.4, effort=None) -> resets via agent="bot" then applies agent+model
+            cfg = load_config(state)
+            cfg["role_models"]["dispatch"] = {"agent": "codex", "model": "gpt-5.4"}
+            save_config(state, cfg)
+            edit_calls.clear()
+            run_wizard(
+                self._parse("--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state), "--reuse", "--apply"),
+                orca=orca, gh=gh,
+            )
+            disp_calls = [c for c in edit_calls if c["id"] == disp_id]
+            self.assertTrue(any(c.get("agent") == "bot" for c in disp_calls))
+            self.assertFalse(any(c.get("model") == "" or c.get("effort") == "" for c in disp_calls))
+            self.assertEqual(orca.automations[disp_id]["agent"], "codex")
+            self.assertEqual(orca.automations[disp_id]["model"], "gpt-5.4")
+            self.assertIsNone(orca.automations[disp_id]["effort"])
+
+            # 2b. Clear all overrides on dispatch -> single agent="bot" reset leaves agent/model/effort all None
+            cfg = load_config(state)
+            cfg["role_models"].pop("dispatch", None)
+            save_config(state, cfg)
+            edit_calls.clear()
+            run_wizard(
+                self._parse("--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state), "--reuse", "--apply"),
+                orca=orca, gh=gh,
+            )
+            disp_calls2 = [c for c in edit_calls if c["id"] == disp_id]
+            self.assertEqual(len(disp_calls2), 1)
+            self.assertEqual(disp_calls2[0]["agent"], "bot")
+            self.assertIsNone(orca.automations[disp_id]["agent"])
+            self.assertIsNone(orca.automations[disp_id]["model"])
+            self.assertIsNone(orca.automations[disp_id]["effort"])
+
+    def test_camelcase_live_automations_agy_engine_alias_and_ephemeral_worktree_prompts(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, repo, state = create_test_repo(Path(td), branch="main")
+            gh = FakeGitHubClient()
+            orca = FakeOrcaClient(repo_path=str(repo), bots=["空明"])
+
+            # 1. Non-bot install with `--agent agy` canonicalizes to `antigravity` and renders `--repo "."` on scan/test
+            res = run_wizard(
+                self._parse(
+                    "--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state),
+                    "--agent", "agy", "--role-model", "dev=agy:gemini-4-neon-high",
+                    "--verify-commit", "allow", "--verify-push", "allow", "--verify-merge", "deny",
+                    "--scan-publish", "split", "--test-publish", "allow",
+                    "--ci-mode", "verify-only", "--merge-policy", "manual", "--apply",
+                ),
+                orca=orca, gh=gh,
+            )
+            self.assertEqual(res["default_agent"], "antigravity")
+            self.assertEqual(load_config(state)["role_models"]["dev"]["agent"], "antigravity")
+            autos = load_ledger(state)["automations"]
+            self.assertIn('--repo "."', orca.automations[autos["scan"]]["prompt"])
+            self.assertIn('--repo "."', orca.automations[autos["test"]]["prompt"])
+
+            # Simulate real `orca automations list --json` camelCase output (no snake_case base_branch/provider/trigger)!
+            orig_list = orca.automations_list
+
+            def camel_only_list():
+                out = []
+                for row in orig_list():
+                    c = {
+                        "id": row["id"],
+                        "name": row["name"],
+                        "prompt": row["prompt"],
+                        "precheck": row["precheck"] or "",
+                        "baseBranch": row.get("baseBranch"),
+                        "agentId": row.get("agentId"),
+                        "timezone": row.get("timezone"),
+                        "time": row.get("time"),
+                        "day": row.get("day"),
+                    }
+                    out.append(c)
+                return out
+
+            orca.automations_list = camel_only_list
+            noop = run_wizard(
+                self._parse("--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state), "--reuse", "--apply"),
+                orca=orca, gh=gh,
+            )
+            self.assertEqual(noop["automations"]["update"], [])
+
+            # Switching `--agent codex` detects `agentId` drift via camelCase field and updates all lanes!
+            switched = run_wizard(
+                self._parse("--non-interactive", "--repo-dir", str(repo), "--state-dir", str(state), "--reuse", "--agent", "codex", "--apply"),
+                orca=orca, gh=gh,
+            )
+            self.assertIn("dispatch", switched["automations"]["update"])
 
 
 if __name__ == "__main__":

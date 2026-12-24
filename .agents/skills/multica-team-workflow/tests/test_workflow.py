@@ -108,17 +108,12 @@ class Isolation(unittest.TestCase):
         self.args.dev_engines = self.args.review_engines = self.args.verify_engines = ""
         qa, = setup.install(self.args, preview=True)["agents"]
         instructions = qa["preview_instructions"]
-        before_create, after_create = instructions.split("`issue create`", 1)
-        self.assertIn('finding_intake.py" --workspace ws --project id scan', before_create)
-        self.assertIn('finding_intake.py" --workspace ws --project id create --scope ', after_create)
-        self.assertIn("mtw_native_claim.control_issue", before_create)
-        self.assertIn("--control CLAIM_CONTROL --agent 本人UUID --snapshot SNAPSHOT", after_create)
-        for rule in ("跨来源、跨类型查重", "in_progress", "in_review", "blocked", "自定义非终态",
-                     "issue get", "不新建 Issue", "无新证据不留言", "查重不完整"):
-            self.assertIn(rule, before_create)
-        self.assertIn("禁止使用 `--allow-duplicate`", after_create)
-        self.assertIn("重复项不计入新建数", after_create)
-        self.assertIn("最后添加专用来源标签 `mtw:source:qabot`", after_create)
+        self.assertIn("MTW_NATIVE_UNIFIED_INTAKE 1", instructions)
+        self.assertIn("所有发现统一经 Issuebot 查重并正式建单", instructions)
+        self.assertIn('intake_handoff.py" --workspace-id ws --project id --scope ', instructions)
+        self.assertIn("intake_handoff.py handoff", instructions)
+        self.assertIn("mtw_native_claim.control_issue", instructions)
+        self.assertIn("mtw_result=TICKET:intake", instructions)
 
     def test_empty_suffix_with_multiple_engines_requires_unique_node_overrides(self):
         self.args.qa_engines=self.args.review_engines=self.args.verify_engines=""

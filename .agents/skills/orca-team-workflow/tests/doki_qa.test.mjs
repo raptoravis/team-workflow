@@ -1,0 +1,738 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { EventEmitter } from 'node:events'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { Server } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  acquireAccount,
+  ensureLocalServer,
+  ensureReviewDraft,
+  ensureStory,
+  freeDialogue,
+  freeReceipt,
+  freeRequest,
+  freeReviewGuard,
+  openGuestQA,
+  posixLockDir,
+  qaEmail,
+  rtcHandshake,
+  saveSpaceGuard,
+  slotLockPath,
+  verifyDeployment,
+  verifyHeaderCreateLogin,
+} from '../scripts/doki_qa.mjs'
+
+test('guest and header login helpers require a valid run identifier before opening a browser', async () => {
+  for (const open of [openGuestQA, verifyHeaderCreateLogin]) {
+    for (const badRun of ['', 'short', '-bad-start', 'bad/run/id', 'bad space id', 'a'.repeat(81)]) {
+      await assert.rejects(open('.', badRun, 'a'.repeat(40)), /Invalid QA Run UUID/)
+    }
+  }
+  for (const validRun of [
+    '01234567-1234-1234-1234-0123456789ab',
+    '1766544000.a1b2c3d4.qa',
+    'disp-a1b2c3d4e5',
+  ]) {
+    const guard = freeReviewGuard(42, () => null, () => [])
+    assert.doesNotThrow(() => guard.arm(validRun))
+  }
+})
+
+test('guest entry uses local server origin, starts blank and blocks sign-in writes', async t => {
+  const repo = mkdtempSync(join(tmpdir(), 'otw-guest-'))
+  t.after(() => rmSync(repo, { recursive: true, force: true }))
+  const modules = join(repo, 'frontend', 'node_modules')
+  mkdirSync(modules, { recursive: true })
+  writeFileSync(join(modules, 'playwright.js'), 'module.exports = {}')
+  const stub = createRequire(join(repo, 'frontend', 'package.json'))('playwright')
+  const sha = 'b'.repeat(40)
+  const run = '01234567-1234-1234-1234-0123456789ab'
+  const localOrigin = 'http://127.0.0.1:35178'
+  const { E2E_GATE_PASSWORD, E2E_AUTH_CODE, OTW_DOKI_QA_ORIGIN, MTW_DOKI_QA_ORIGIN } = process.env
+  t.after(() => {
+    for (const [key, value] of Object.entries({ E2E_GATE_PASSWORD, E2E_AUTH_CODE, OTW_DOKI_QA_ORIGIN, MTW_DOKI_QA_ORIGIN })) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  process.env.E2E_GATE_PASSWORD = 'test-gate'
+  process.env.OTW_DOKI_QA_ORIGIN = localOrigin
+  delete process.env.MTW_DOKI_QA_ORIGIN
+  delete process.env.E2E_AUTH_CODE
+  let guard, closed = 0
+  const context = {
+    addCookies(cookies) {
+      assert.deepEqual(
+        cookies.map(c => [c.domain, c.name, c.value, c.secure]),
+        [['127.0.0.1', 'dokiworlds_pass', 'test-gate', false]],
+      )
+    },
+    request: { async fetch(url) {
+      assert.equal(url, localOrigin + '/api/deploy-info')
+      return { ok: () => true, json: async () => ({ branch: 'dev', commit: sha }) }
+    } },
+    newPage: () => ({}),
+    route(pattern, handler) {
+      assert.equal(pattern, '**/api/auth/**')
+      guard = handler
+    },
+  }
+  stub.chromium = { launch: async () => ({
+    newContext(options) {
+      assert.equal(options.storageState, undefined)
+      assert.equal(options.baseURL, localOrigin)
+      return context
+    },
+    close() { closed++ },
+  }) }
+  const qa = await openGuestQA(repo, run, sha)
+  assert.equal(qa.origin, localOrigin)
+  await qa.browser.close()
+  const route = method => guard({ request: () => ({ method: () => method }), continue: () => 'ok', abort: why => why })
+  assert.equal(route('GET'), 'ok')
+  assert.equal(route('POST'), 'blockedbyclient')
+  await assert.rejects(openGuestQA(repo, run, 'c'.repeat(40)), /deployment does not match/)
+  assert.equal(closed, 2)
+})
+
+test('ensureLocalServer restricts explicit origin override to loopback or dev host', t => {
+  const prevOtw = process.env.OTW_DOKI_QA_ORIGIN
+  const prevMtw = process.env.MTW_DOKI_QA_ORIGIN
+  t.after(() => {
+    if (prevOtw === undefined) delete process.env.OTW_DOKI_QA_ORIGIN
+    else process.env.OTW_DOKI_QA_ORIGIN = prevOtw
+    if (prevMtw === undefined) delete process.env.MTW_DOKI_QA_ORIGIN
+    else process.env.MTW_DOKI_QA_ORIGIN = prevMtw
+  })
+  delete process.env.OTW_DOKI_QA_ORIGIN
+  process.env.MTW_DOKI_QA_ORIGIN = 'http://127.0.0.1:35179'
+  assert.equal(ensureLocalServer('.', 'a'.repeat(40)).origin, 'http://127.0.0.1:35179')
+  process.env.OTW_DOKI_QA_ORIGIN = 'http://127.0.0.1:35180'
+  assert.equal(ensureLocalServer('.', 'a'.repeat(40)).origin, 'http://127.0.0.1:35180')
+  assert.equal(
+    rtcHandshake(new URL('https://webrtc2-ap-web-1.agora.io/api/v2/transpond/webrtc?v=2'), 'POST',
+      { origin: 'http://127.0.0.1:35179' }, 'http://127.0.0.1:35179'),
+    true,
+  )
+  process.env.OTW_DOKI_QA_ORIGIN = 'https://evil.example.com'
+  assert.throws(() => ensureLocalServer('.', 'a'.repeat(40)), /Unsupported QA origin override/)
+})
+
+test('ensureLocalServer CLI bridge reuses live instance, releases on browser disconnect and surfaces server errors', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'otw-cli-srv-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const srvRoot = join(dir, 'srv-root')
+  const lockRoot = join(dir, 'locks')
+  const repo = join(dir, 'repo')
+  mkdirSync(srvRoot, { recursive: true })
+  mkdirSync(lockRoot, { recursive: true })
+  mkdirSync(join(repo, 'frontend', 'node_modules'), { recursive: true })
+  writeFileSync(join(repo, 'frontend', 'node_modules', 'playwright.js'), 'module.exports = {}')
+  const stub = createRequire(join(repo, 'frontend', 'package.json'))('playwright')
+  const sha = 'e'.repeat(40)
+
+  const httpChild = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { createServer } from 'node:http';
+       const sha = ${JSON.stringify(sha)};
+       const srv = createServer((req, res) => {
+         if (req.url === '/api/health') {
+           res.writeHead(200, { 'Content-Type': 'application/json' });
+           res.end('{"ok":true}');
+           return;
+         }
+         if (req.url === '/api/deploy-info') {
+           res.writeHead(200, { 'Content-Type': 'application/json' });
+           res.end(JSON.stringify({ available: true, branch: 'dev', commit: sha }));
+           return;
+         }
+         res.writeHead(404);
+         res.end();
+       });
+       srv.listen(0, '127.0.0.1', () => console.log('PORT=' + srv.address().port));
+       setTimeout(() => {}, 30000);`,
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  )
+  t.after(() => { try { httpChild.kill('SIGKILL') } catch {} })
+  const port = await new Promise((resolve, reject) => {
+    httpChild.once('exit', code => reject(Error(`http stub exited early: ${code}`)))
+    let buf = ''
+    httpChild.stdout.on('data', chunk => {
+      buf += String(chunk)
+      const m = buf.match(/PORT=(\d+)/)
+      if (m) resolve(Number(m[1]))
+    })
+  })
+  const nowSec = Date.now() / 1000
+  writeFileSync(join(srvRoot, 'state.json'), JSON.stringify({
+    version: 1,
+    latest_sha: sha,
+    instances: {
+      [sha]: {
+        sha,
+        supervisor_pid: process.pid,
+        frontend_port: port,
+        backend_port: port,
+        snapshot_dir: join(srvRoot, 'snapshots', sha),
+        started_at: nowSec,
+        last_used_at: nowSec,
+        leases: {},
+      },
+    },
+  }))
+
+  const savedEnv = {
+    OTW_DOKI_QA_ORIGIN: process.env.OTW_DOKI_QA_ORIGIN,
+    MTW_DOKI_QA_ORIGIN: process.env.MTW_DOKI_QA_ORIGIN,
+    OTW_DOKI_LOCAL_SERVER_DIR: process.env.OTW_DOKI_LOCAL_SERVER_DIR,
+    OTW_LOCK_ROOT: process.env.OTW_LOCK_ROOT,
+    E2E_GATE_PASSWORD: process.env.E2E_GATE_PASSWORD,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+  delete process.env.OTW_DOKI_QA_ORIGIN
+  delete process.env.MTW_DOKI_QA_ORIGIN
+  process.env.OTW_DOKI_LOCAL_SERVER_DIR = srvRoot
+  process.env.OTW_LOCK_ROOT = lockRoot
+  delete process.env.E2E_GATE_PASSWORD
+
+  const emitter = new EventEmitter()
+  stub.chromium = {
+    launch: async () => Object.assign(emitter, {
+      newContext: ({ baseURL }) => ({
+        addCookies() {},
+        request: {
+          async fetch(url) {
+            assert.equal(url, `${baseURL}/api/deploy-info`)
+            return { ok: () => true, json: async () => ({ available: true, branch: 'dev', commit: sha }) }
+          },
+        },
+        newPage: async () => ({}),
+        route: async () => {},
+      }),
+      close: async () => {},
+    }),
+  }
+
+  const qa = await openGuestQA(repo, '01234567-1234-1234-1234-0123456789ab', sha)
+  assert.equal(qa.origin, `http://127.0.0.1:${port}`)
+  const activeState = JSON.parse(readFileSync(join(srvRoot, 'state.json'), 'utf8'))
+  assert.equal(Object.keys(activeState.instances[sha].leases).length, 1)
+
+  emitter.emit('disconnected')
+  const afterState = JSON.parse(readFileSync(join(srvRoot, 'state.json'), 'utf8'))
+  assert.equal(Object.keys(afterState.instances[sha].leases).length, 0)
+
+  assert.throws(
+    () => ensureLocalServer(repo, 'f'.repeat(40)),
+    /Local DokiWorlds server unavailable \(ValueError: Missing backend\/\.env/,
+  )
+})
+
+function saves() {
+  return {
+    quota: { used: 2, limit: 2 },
+    capacity: { free: 2, purchased: 0, bundle: 0, membership: 0 },
+    unresolvedSaveCount: 0,
+    slots: [{ packId: 'new', slot: 1, status: 'ready', savedAt: '2026-12-21T01:00:00Z', deletionVersion: 'a'.repeat(64) }],
+    otherLanguageSaves: [{ packId: 'old', slot: 2, savedAt: '2026-12-21T08:00:00+08:00', deletionVersion: 'b'.repeat(64) }],
+  }
+}
+
+test('full free QA account removes only the oldest save across languages, then rechecks space', async () => {
+  const data = saves()
+  let checks = 0, writes = 0
+  const ensure = saveSpaceGuard(() => checks++, (path, options) => {
+    if (!options) {
+      assert.equal(path, '/api/game/slots?allWorlds=true&includeOtherLanguageSaves=true')
+      return structuredClone(data)
+    }
+    assert.equal(checks, 2)
+    assert.equal(path, '/api/game/save?packId=old&saveSlot=2')
+    assert.deepEqual(options, {method: 'DELETE', data: {confirm: true, deletionVersion: 'b'.repeat(64)}})
+    writes++
+    data.quota.used--
+    data.otherLanguageSaves = []
+    return { deleted: true, packId: 'old', slot: 2, quota: data.quota }
+  })
+  const result = await ensure()
+  assert.equal(result.deleted, true)
+  assert.equal(result.quota.used, 1)
+  assert.equal((await ensure()).deleted, false)
+  assert.equal(writes, 1)
+})
+
+test('no deletion on identity failure, partial, mixed, ambiguous or changed inventory', async () => {
+  for (const change of [
+    d => { d.capacity.purchased = 1 }, d => { d.unresolvedSaveCount++ },
+    d => { d.otherLanguageSaves = [] }, d => { d.slots[0].savedAt = null },
+    d => { d.slots[0].savedAt = '2026-12-21T00:00:00Z' },
+    d => { d.slots[0].savedAt = '2026-12-20T00:00:00Z' },
+    d => { d.otherLanguageSaves[0].deletionVersion = 'c'.repeat(64) },
+    d => { d.quota.used = 1 }, d => { d.quota = null },
+  ]) {
+    let reads = 0, writes = 0
+    const ensure = saveSpaceGuard(() => {}, (_, options) => {
+      if (options) writes++
+      const d = saves()
+      if (++reads === 2) change(d)
+      return d
+    })
+    await assert.rejects(ensure())
+    assert.equal(writes, 0)
+  }
+  await assert.rejects(saveSpaceGuard(() => { throw Error('identity') }, assert.fail)(), /identity/)
+})
+
+test('concurrent calls, lost deletion replies and unchanged quota never cause a replay', async () => {
+  for (const lost of [true, false]) {
+    let writes = 0
+    const ensure = saveSpaceGuard(() => {}, (_, options) => {
+      if (!options) return saves()
+      writes++
+      if (lost) throw Error('lost')
+      return { deleted: true, packId: 'old', slot: 2, quota: saves().quota }
+    })
+    await Promise.all([assert.rejects(ensure(), /lost|unconfirmed/), assert.rejects(ensure(), /pending/)])
+    await assert.rejects(ensure(), /unconfirmed/)
+    assert.equal(writes, 1)
+  }
+})
+
+test('dialogue settlement requires a matching free receipt in this browser', () => {
+  const body = {packId:'p1', feeSource:'launch', amountMax:0}
+  const chargeId = 'ch_' + '1'.repeat(24)
+  const receipt = {capability:'play.chat', amount:0, paidAmount:0, bonusAmount:0, chargeId,
+    status:'reserved', feeSource:'launch', packId:'p1'}
+  assert.ok(freeDialogue(receipt, body))
+  for (const change of [{amount:1}, {paidAmount:1}, {feeSource:'paid'}, {packId:'p2'}, {capability:'other'}]) {
+    assert.ok(!freeDialogue({...receipt, ...change}, body))
+  }
+  for (const verb of ['settle','release']) {
+    const path = '/api/billing/charges/' + chargeId + '/' + verb
+    assert.ok(!freeRequest(path, null, new Set([chargeId])))
+    assert.ok(freeRequest(path, null, new Set(), new Set([chargeId])))
+  }
+})
+
+test('only the dev RTC handshake can reach the four exact provider endpoints', () => {
+  const headers = { origin: 'https://dev.aimeng.ai' }
+  const url = 'https://webrtc2-2.ap.sd-rtn.com/api/v2/transpond/webrtc?v=2'
+  for (const host of ['webrtc2-ap-web-1.agora.io', 'webrtc2-ap-web-3.agora.io',
+    'webrtc2-2.ap.sd-rtn.com', 'webrtc2-4.ap.sd-rtn.com']) {
+    assert.ok(rtcHandshake(new URL(url.replace('webrtc2-2.ap.sd-rtn.com', host)), 'POST', headers))
+  }
+  for (const other of [url + '&more=1', url.replace('https:', 'http:'), url.replace('.com', '.com.example'),
+    url.replace('webrtc?', 'other?'), url.replace('.com', '.com:444')]) {
+    assert.ok(!rtcHandshake(new URL(other), 'POST', headers))
+  }
+  assert.ok(!rtcHandshake(new URL(url), 'PUT', headers))
+  const config = new URL('https://cds-ap-web-1.agora.io/api/v1?action=config')
+  assert.ok(rtcHandshake(config, 'POST', headers))
+  config.search = '?action=other'
+  assert.ok(!rtcHandshake(config, 'POST', headers))
+  assert.ok(!rtcHandshake(new URL(url), 'POST', {}))
+  assert.ok(!rtcHandshake(new URL(url), 'POST', {...headers, authorization: 'unexpected'}))
+})
+
+test('a live trial requires a confirmed zero-cost reservation', () => {
+  const receipt = {trial:true, hold:0, held:0, perMinute:0, charged:0, status:'reserved', chargeId:'ch_fef1'}
+  assert.ok(freeReceipt(receipt))
+  for (const change of [{trial:false}, {charged:1}, {held:1}, {status:'released'}, {perMinute:1}, {chargeId:''}]) {
+    assert.ok(!freeReceipt({...receipt, ...change}))
+  }
+})
+
+test('both languages reuse one private draft even after a lost fork response', async () => {
+  const projects = []
+  let posts = 0
+  const api = async (path, opts) => {
+    if (path === '/api/studio/projects') return { projects }
+    if (path === '/api/plaza') return { market: [
+      { title: 'Escape from Manhattan', language: 'en', packId: 'escape_manhattan_en', playable: true },
+      { title: '奪回我的週末', language: 'zh-TW', packId: 'creator_6ff052c3fa29effcf2c215f7bf1cef3a', playable: true },
+    ] }
+    if (path === '/api/creator/packs/summary') {
+      return projects.map(p => ({ ...p, published: false, versionKind: 'draft' }))
+    }
+    assert.equal(path, '/api/studio/projects/fork')
+    assert.equal(opts.method, 'POST')
+    projects.push({ packId: 'target-' + ++posts, title: opts.data.title, ownerUserId: '42',
+      visibility: 'private', currentVersion: {status: 'draft'} })
+    throw Error('lost response')
+  }
+  for (const locale of ['en', 'zh']) {
+    const draft = await ensureStory(locale, 42, api)
+    assert.deepEqual(await ensureStory(locale, 42, api), draft)
+    await assert.rejects(ensureStory(locale, 99, api), /unsafe/)
+  }
+  projects[0].visibility = 'public'
+  await assert.rejects(ensureStory('en', 42, api), /unsafe/)
+  projects.push(projects[1])
+  await assert.rejects(ensureStory('zh', 42, api), /Ambiguous/)
+  await assert.rejects(ensureStory('ja', 42, api), /Unknown/)
+  assert.equal(posts, 2)
+})
+
+function reviewAccount(lang) {
+  const en = lang === 'en'
+  const source = { packId: en ? 'creator_13d69a1afb2207b2040338c460a2d401' : 'creator_c83880dffc6238ef53005de7f4bfc802',
+    title: en ? 'The Rescue Window' : '孤燈疑潮', language: en ? 'en' : 'zh-TW', playable: true }
+  const packId = 'proj_0123456789abcdef'
+  const project = { packId, title: 'QA V3 · ' + source.title, visibility: 'private', ownerUserId: '42',
+    currentVersion: { status: 'draft' } }
+  const projects = []
+  const frame = { baseline: 'token', editable: true, actionRulesVersion: 3, toolFramework: {
+    tools: [{id:'original'}], lootPools: [{roomId:'room_1', stock: { [en ? 'tea_flask' : 'hot_soup']: 2 }}],
+  } }
+  const preview = { packId, canEdit: true, published: false, visibility: 'private', versionKind: 'draft',
+    actionRulesVersion: 3, manifest: {} }
+  const writes = []
+  const api = async (path, options) => {
+    if (options?.method) writes.push(options.method)
+    if (path === '/api/studio/projects') return { projects }
+    if (path === '/api/plaza') return { market: [source] }
+    if (path === '/api/studio/projects/fork') {
+      assert.deepEqual(options.data, { templatePackId: source.packId, title: project.title })
+      projects.push(project)
+      throw Error('lost fork response')
+    }
+    if (path === '/api/creator/packs/summary') return [{...project, versionKind:'draft', published:false}]
+    if (path === '/api/creator/packs/' + packId + '/deck-preview') return preview
+    assert.equal(path, '/api/creator/packs/' + packId + '/v3-framework')
+    if (!options) return structuredClone(frame)
+    assert.equal(options.data.baseline, 'token')
+    frame.toolFramework = options.data.toolFramework
+    preview.manifest = structuredClone(frame.toolFramework)
+    throw Error('lost save response')
+  }
+  const prepare = (check = () => {}) => ensureReviewDraft(lang, 42, api, check)
+  return { projects, project, preview, frame, writes, prepare }
+}
+
+test('review drafts compile linked editable tools once per language and survive lost responses', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { prepare, frame, preview, writes } = reviewAccount(lang)
+    const result = await prepare()
+    assert.deepEqual(await prepare(), result)
+    assert.equal(result.to, 'qa_supply_take')
+    assert.equal(result.toolCount, 3)
+    assert.equal(frame.toolFramework.tools[0].id, 'original')
+    assert.equal(frame.toolFramework.tools[1].pressOnToolId, result.to)
+    preview.manifest.tools[2].revealBeat = 'stale'
+    await assert.rejects(prepare(), /partial fixture/)
+    assert.deepEqual(writes, ['POST', 'PUT'])
+  }
+})
+
+test('do not seed ambiguous, public, read-only, partial or stale drafts', async () => {
+  for (const change of [
+    d => d.projects.push(d.project), d => { d.project.ownerUserId = '7' },
+    d => { d.project.visibility = 'public' }, d => { d.preview.published = true },
+    d => { d.frame.editable = false }, d => { d.frame.baseline = '' },
+    d => { d.frame.toolFramework.tools.push({id:'qa_supply_take'}) },
+    d => { d.preview.canEdit = false }, d => { d.frame.toolFramework.lootPools = [] },
+  ]) {
+    const d = reviewAccount('en')
+    d.projects.push(d.project)
+    change(d)
+    await assert.rejects(d.prepare())
+    assert.deepEqual(d.writes, [])
+  }
+  const d = reviewAccount('zh')
+  await assert.rejects(d.prepare(() => { throw Error('changed deployment') }), /changed deployment/)
+  assert.deepEqual(d.writes, [])
+})
+
+test('text checkpoint requires this run, free entitlement, exact stage, pack and method', async () => {
+  const key = '12345678-1234-1234-1234-123456789abc'
+  const packId = 'creator_playtest_' + createHash('sha256').update('42:' + key).digest('hex').slice(0,32)
+  const path = '/api/creator/packs/' + packId + '/generation-checkpoint'
+  const row = {packId, status:'review', reviewStage:'story'}
+  const body = {stage:'story', payload:{toolFramework:{}}}
+  const waiver = {packId, status:'used'}
+  const create = (w = waiver, entries = [row]) => freeReviewGuard(42, () => w, () => entries)
+  const guard = create()
+  await assert.rejects(guard.approve(path, 'PATCH', body))
+  guard.arm(key)
+  assert.throws(() => guard.arm(key))
+  for (const args of [[path,'POST',body], [path + '/regenerate','PATCH',body],
+    [path.replace(packId, 'other'),'PATCH',body], [path,'PATCH',{...body, stage:'cover'}],
+    [path,'PATCH',{...body, regenerate:true}]]) await assert.rejects(guard.approve(...args))
+  await guard.approve(path, 'PATCH', body)
+  await assert.rejects(guard.approve(path, 'PATCH', body))
+  for (const denied of [create(null), create({...waiver, packId:'other'}), create({...waiver,status:'available'}),
+    create(waiver, []), create(waiver, [row,row]), create(waiver, [{...row,reviewStage:'source'}]),
+    create(waiver, [{...row,status:'pending'}])]) {
+    denied.arm(key)
+    await assert.rejects(denied.approve(path,'PATCH',body))
+  }
+  let current = { ...row, status: 'pending', reviewStage: null }
+  const retrying = freeReviewGuard(42, () => waiver, () => [current])
+  retrying.arm(key)
+  await assert.rejects(retrying.approve(path, 'PATCH', body), /stage mismatch/)
+  current = row
+  await retrying.approve(path, 'PATCH', body)
+})
+
+test('free review resume allows text checkpoint continuation once per step and blocks retries or paid options', async () => {
+  const key = '12345678-1234-1234-1234-123456789abc'
+  const packId = 'creator_playtest_' + createHash('sha256').update('42:' + key).digest('hex').slice(0, 32)
+  const path = '/api/creator/packs/' + packId + '/resume/stream'
+  let entry = { packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }
+  const waiver = { packId, status: 'used' }
+  const create = (w = waiver, getEntries = () => [entry]) => freeReviewGuard(42, () => w, getEntries)
+  const guard = create()
+  await assert.rejects(guard.resume(path, 'POST', { 'X-Doki-Start-Mode': 'continue_review' }, { autoApprove: false }))
+  guard.arm(key)
+  await guard.resume(path, 'POST', { 'X-Doki-Start-Mode': 'continue_review' }, { autoApprove: false, reviewPolicy: 'milestones' })
+  await assert.rejects(guard.resume(path, 'POST', { 'X-Doki-Start-Mode': 'continue_review' }, { autoApprove: false }))
+  entry = { ...entry, checkpointStep: 'characters' }
+  await guard.resume(path, 'POST', {}, { autoApprove: false })
+  entry = { ...entry, checkpointStep: 'story' }
+  await guard.resume(path, 'POST', { 'x-doki-start-mode': 'continue_review' }, null)
+
+  let releaseResume
+  const slowResume = freeReviewGuard(
+    42,
+    () => new Promise(resolve => { releaseResume = () => resolve(waiver) }),
+    () => [{ packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }],
+  )
+  slowResume.arm(key)
+  const firstResume = slowResume.resume(path, 'POST', {}, { autoApprove: false })
+  await assert.rejects(slowResume.resume(path, 'POST', {}, { autoApprove: false }), /Paid retries/)
+  releaseResume()
+  await firstResume
+
+  for (const args of [
+    [path, 'GET', {}, {}],
+    [path.replace('/resume/stream', '/resume'), 'POST', {}, {}],
+    [path.replace(packId, 'other'), 'POST', {}, {}],
+    [path, 'POST', { 'X-Doki-Start-Mode': 'restart_stage' }, { autoApprove: false }],
+    [path, 'POST', { 'X-Card-Confirmation': 'tok-1' }, { autoApprove: false }],
+    [path, 'POST', {}, { autoApprove: false, extra: 1 }],
+    [path, 'POST', {}, { qaFaults: ['speech_retry_wait'] }],
+    [path, 'POST', {}, { reviewPolicy: 'unknown' }],
+  ]) {
+    const fresh = create(waiver, () => [{ packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }])
+    fresh.arm(key)
+    await assert.rejects(fresh.resume(...args), /Paid retries/)
+  }
+
+  for (const badRow of [
+    { ...entry, status: 'failed', error: 'boom' },
+    { ...entry, status: 'review', reviewStage: 'chapters' },
+    { ...entry, resumable: false },
+    { ...entry, error: 'partial' },
+    { ...entry, checkpointStep: 'assembled' },
+    { ...entry, checkpointStep: 'images' },
+    { ...entry, checkpointStep: 'published' },
+  ]) {
+    const fresh = create(waiver, () => [badRow])
+    fresh.arm(key)
+    await assert.rejects(fresh.resume(path, 'POST', {}, { autoApprove: false }), /Paid retries/)
+  }
+})
+
+test('free review adopt binds only a server-verified paused ephemeral playtest and blocks other packs', async () => {
+  const packId = 'creator_playtest_' + 'a'.repeat(32)
+  const waiver = { packId, status: 'used' }
+  let entry = { packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }
+  const guard = freeReviewGuard(42, () => waiver, () => [entry])
+  assert.equal(await guard.adopt(), packId)
+  assert.throws(() => guard.arm('12345678-1234-1234-1234-123456789abc'))
+  await guard.resume('/api/creator/packs/' + packId + '/resume/stream', 'POST', {}, { autoApprove: false })
+  await assert.rejects(
+    guard.resume('/api/creator/packs/creator_playtest_' + 'b'.repeat(32) + '/resume/stream', 'POST', {}, { autoApprove: false }),
+    /Paid retries/,
+  )
+  entry = { packId, status: 'review', resumable: true, reviewStage: 'story', error: null, checkpointStep: 'story' }
+  await guard.approve('/api/creator/packs/' + packId + '/generation-checkpoint', 'PATCH', { stage: 'story', payload: { toolFramework: {} } })
+
+  let releaseAdopt
+  const racing = freeReviewGuard(
+    42,
+    () => new Promise(resolve => { releaseAdopt = () => resolve(waiver) }),
+    () => [{ packId, status: 'pending', resumable: true, reviewStage: null, error: null, checkpointStep: 'chapters' }],
+  )
+  const pendingAdopt = racing.adopt()
+  assert.throws(() => racing.arm('12345678-1234-1234-1234-123456789abc'), /Invalid free story confirmation/)
+  releaseAdopt()
+  assert.equal(await pendingAdopt, packId)
+
+  for (const [badWaiver, badEntries] of [
+    [{ status: 'available' }, [entry]],
+    [{ packId: 'proj_0123456789abcdef', status: 'used' }, [{ ...entry, packId: 'proj_0123456789abcdef' }]],
+    [waiver, [{ ...entry, status: 'failed', error: 'err' }]],
+    [waiver, [{ ...entry, status: 'review', reviewStage: 'cover', checkpointStep: 'images' }]],
+    [waiver, [{ ...entry, status: 'pending', resumable: false, checkpointStep: 'chapters', reviewStage: null }]],
+    [waiver, [{ ...entry, status: 'pending', checkpointStep: 'assembled', reviewStage: null }]],
+  ]) {
+    await assert.rejects(freeReviewGuard(42, () => badWaiver, () => badEntries).adopt())
+  }
+})
+
+function testSlotPathFactory(t) {
+  const tag = `otw-doki-qa-test-${process.pid}-${randomBytes(4).toString('hex')}`
+  if (process.platform === 'win32') return slot => `\\\\.\\pipe\\${tag}-${slot}`
+  const dir = mkdtempSync(join(tmpdir(), 'otw-slot-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return slot => join(dir, `s${slot}.sock`)
+}
+
+test('slotLockPath uses OS IPC endpoints instead of TCP ports', () => {
+  for (const slot of [1, 2, 3]) {
+    assert.match(slotLockPath(slot, { platform: 'win32' }), new RegExp(`^\\\\\\\\\\.\\\\pipe\\\\mtw-doki-qa-[0-9a-f]{12}-${slot}$`))
+    assert.match(slotLockPath(slot, { platform: 'linux', dir: '/tmp/mtw-test' }), new RegExp(`mtw-doki-qa-[0-9a-f]{12}-${slot}\\.sock$`))
+  }
+  for (const invalid of [0, 4, undefined, '1']) {
+    assert.throws(() => slotLockPath(invalid), /Unknown QA account/)
+  }
+})
+
+test('fixed dev emails are reused after release and never shared concurrently', async t => {
+  const listen = Server.prototype.listen
+  const redirected = testSlotPathFactory(t)
+  const expectedPattern = process.platform === 'win32'
+    ? /^\\\\\.\\pipe\\mtw-doki-qa-[0-9a-f]{12}-([123])$/
+    : /mtw-doki-qa-[0-9a-f]{12}-([123])\.sock$/
+  t.mock.method(Server.prototype, 'listen', function (options, ready) {
+    assert.equal(options.port, undefined)
+    assert.equal(options.host, undefined)
+    assert.equal(options.exclusive, true)
+    const match = options.path?.match(expectedPattern)
+    assert.ok(match, `unexpected slot lock path: ${options.path}`)
+    return listen.call(this, { ...options, path: redirected(Number(match[1])) }, ready)
+  })
+  const pool = []
+  try {
+    for (let n = 0; n < 3; n++) pool.push(await acquireAccount())
+    assert.equal(new Set(pool.map(a => a.email)).size, 3)
+    await assert.rejects(acquireAccount, /busy/)
+    const first = pool.shift()
+    first.release()
+    first.release()
+    pool.push(await acquireAccount())
+    assert.equal(pool.at(-1).email, first.email)
+    assert.match(first.email, /^qa-mtw-dev-.*@e2e\.dokiworlds\.local$/)
+    for (const invalid of [undefined, 'personal@example.org', 4]) assert.throws(() => qaEmail(invalid))
+  } finally {
+    for (const slot of pool) slot.release()
+  }
+})
+
+test('only free gameplay requests and the verified live trial can proceed', () => {
+  const trials = new Set(['ch_fef1'])
+  const allows = (path, body) => freeRequest('/api/billing/' + path, body, trials)
+  assert.ok(allows('play-chat/quote'))
+  assert.ok(allows('play-chat/reserve', {amountMax:0, feeSource:'launch'}))
+  assert.ok(allows('live-chat/reserve', {expectedFree:true}))
+  assert.ok(allows('live-chat/ch_fef1/settle'))
+  assert.ok(!allows('live-chat/ch_dead/tick'))
+  assert.ok(!allows('live-chat/reserve', {expectedFree:false}))
+  assert.ok(!allows('play-chat/reserve', {amountMax:2, feeSource:'free'}))
+  assert.ok(!allows('play-chat/reserve', {amountMax:0, feeSource:'diamond'}))
+  assert.ok(!allows('topup'))
+  assert.ok(!allows('orders'))
+  assert.ok(!freeRequest('/api/ops/config', null, trials))
+})
+
+test('refuse to sign in on the wrong branch or build', () => {
+  const sha = 'a'.repeat(40)
+  const dev = {branch: 'dev', commit: sha.slice(0, 12)}
+  verifyDeployment(dev, sha)
+  for (const change of [{branch: 'master'}, {commit: 'a'}, {commit: 'b'.repeat(12)}]) {
+    assert.throws(() => verifyDeployment({...dev, ...change}, sha))
+  }
+  assert.throws(() => verifyDeployment(dev, dev.commit))
+})
+
+test('acquireAccount waits briefly and acquires a slot released within waitMs', async t => {
+  const lockPath = testSlotPathFactory(t)
+  const held = [
+    await acquireAccount({ lockPath }),
+    await acquireAccount({ lockPath }),
+    await acquireAccount({ lockPath }),
+  ]
+  try {
+    await assert.rejects(
+      () => acquireAccount({ waitMs: 0, lockPath }),
+      /All three dedicated dev QA account slots are busy/,
+    )
+    setTimeout(() => held[1].release(), 60)
+    const acquired = await acquireAccount({ waitMs: 800, pollMs: 25, lockPath })
+    try {
+      assert.equal(acquired.slot, held[1].slot)
+    } finally {
+      acquired.release()
+    }
+  } finally {
+    for (const h of held) h.release()
+  }
+})
+
+test('OS releases slot lock immediately when a holding process is killed', async t => {
+  const lockPath = testSlotPathFactory(t)
+  const slot1Path = lockPath(1)
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { createServer } from 'node:net';
+       const s = createServer(sock => sock.destroy());
+       s.listen({ path: ${JSON.stringify(slot1Path)}, exclusive: true }, () => console.log('LOCKED'));
+       setTimeout(() => {}, 30000);`,
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  )
+  t.after(() => { try { child.kill('SIGKILL') } catch {} })
+  await new Promise((resolve, reject) => {
+    child.once('exit', code => reject(Error(`child exited early: ${code}`)))
+    child.stdout.on('data', chunk => {
+      if (String(chunk).includes('LOCKED')) resolve()
+    })
+  })
+  const other = await acquireAccount({ lockPath })
+  try {
+    assert.equal(other.slot, 2)
+  } finally {
+    other.release()
+  }
+  child.kill('SIGKILL')
+  await new Promise(resolve => child.once('exit', resolve))
+  const reclaimed = await acquireAccount({ waitMs: 500, pollMs: 25, lockPath })
+  try {
+    assert.equal(reclaimed.slot, 1)
+  } finally {
+    reclaimed.release()
+  }
+})
+
+test('posixLockDir falls back to short /tmp directory when TMPDIR approaches Unix socket SUN_PATH limit', t => {
+  const shortBase = mkdtempSync(join(tmpdir(), 'qa-s-'))
+  const fallbackBase = mkdtempSync(join(tmpdir(), 'qa-f-'))
+  t.after(() => {
+    rmSync(shortBase, { recursive: true, force: true })
+    rmSync(fallbackBase, { recursive: true, force: true })
+  })
+  const shortDir = posixLockDir({ baseTmp: shortBase, fallbackTmp: fallbackBase, maxBytes: 512 })
+  assert.ok(shortDir.startsWith(shortBase))
+  const longBase = join(shortBase, 'very_long_macos_tmpdir_segment_'.repeat(4))
+  const fallbackDir = posixLockDir({ baseTmp: longBase, fallbackTmp: fallbackBase })
+  assert.ok(fallbackDir.startsWith(fallbackBase))
+  assert.ok(fallbackDir.includes('mtw-doki-qa-'))
+})

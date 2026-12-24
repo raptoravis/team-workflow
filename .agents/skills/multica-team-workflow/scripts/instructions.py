@@ -28,16 +28,21 @@ def template(name: str) -> str:
         raise ValueError(f"Invalid template name: {name}")
     content = (TEMPLATES / (name + ".tmpl")).read_text(encoding="utf-8")
     if name in ("multica-issuebot-intake", "multica-dispatchbot-coordinator",
+                "multica-explorebot-coordinator",
                 "multica-testbot-suite", "multica-qabot-runner"):
         content += "\n" + contract.DRAIN_MARKER + "\n"
     if name == "multica-issuebot-intake":
         content += (
             "只用指定入口建单。返回 draining 时回复正在处理存量，保留草稿，禁止改用直接建单或重试。"
+            "承接 mtw:intake:pending 交接时允许读写树外临时文件（仅禁止读目标代码仓库源码）："
+            'submit 与 finalize 均须带完整全局参数 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ submit --agent 本人UUID --source-issue ISSUE_UUID --source-ticket TICKET --kind KIND --title "标题" --description-file "树外文件"` '
+            '与 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ finalize --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --receipt-file "回执JSON"`；'
+            "explore/testcase 草案须原样保留 MTW_QA_SESSION / MTW_QA_PATH / MTW_VERIFY_SKILL_MAINTAIN 正文，且 explore/testcase/catalog 仅与未结（open）同目标工单查重。"
             "在向用户追问前，先通过 issue list --include-closed 与 issue get 检索项目既有/历史工单，"
             "自行对齐模块术语与背景；若用户反馈的问题现象或目标意图已明确，直接提炼可观察验收条件建单（由 Devbot 定位具体源码路径），"
             "仅在用户未明确要求建单或存在业务策略冲突时才追问。\n"
         )
-    if name == "multica-dispatchbot-coordinator":
+    if name in ("multica-dispatchbot-coordinator", "multica-explorebot-coordinator"):
         content += ("drain 期间停止探索新问题和建单，继续正常调度已有工单直至完成。"
                     "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n")
     if name == "multica-devbot-fixer":
@@ -49,6 +54,7 @@ def template(name: str) -> str:
             "禁止混跑 pnpm 覆盖 node_modules 导致 CheckCache 失效。"
             "Windows 工作树的 git 命令在 Windows 侧执行（勿在 WSL 内对 Windows 路径 worktree 调 git）。"
             "性能优化单可将可复现 A/B 基准脚本留在树外或评论给出最小复现命令，便于 Verify 审计后直接复跑。"
+            "若本单改动了应用启动方式、端口、环境变量、迁移/seed 或核心端到端入口且仓库存在 .mtw/verify/SKILL.md，同步更新 .mtw/verify/（严禁写入凭据或弱化已有验证路径）。"
             "合并只读命令，等待后台命令时禁止输出多余“正在等待”中间回合以节省上下文 Token。\n"
         )
     if name == "multica-reviewbot-reviewer":
@@ -56,6 +62,7 @@ def template(name: str) -> str:
             "\n审查以静态读 diff 为主；如确需复现疑点，仅跑极小定向单测（单次不超 60 秒、"
             "不串行堆砌整套扩展回归或重型集成文件），扩展回归与性能对照统一留给 Verify，禁止与 Dev/Verify 重复跑慢速大套件。"
             "Windows 工作树的 git 命令在 Windows 侧执行（勿在 WSL 内对 Windows 路径 worktree 调 git）。"
+            "若候选差异修改了 .mtw/verify/，重点核查不得写入凭据、不得删除或弱化已有验证路径以绕过门禁。"
             "合并只读命令，等待后台命令时禁止输出多余“正在等待”中间回合。\n"
         )
     if name == "multica-verifybot-gatekeeper":
@@ -82,103 +89,41 @@ def template(name: str) -> str:
                     "BASE 通过而候选失败报 reject/regression，BASE 同特征失败走 --baseline-report 自动建跟踪单，勿未经对照直接报 human；"
                     "多文件独立 pytest 扩展回归可按文件并行（如 -n auto）缩短耗时，等待后台命令时禁止输出多余中间回合。"
                     "遇到异常先自行排查日志、只读状态与可安全复试项；仅临时网络或服务故障未恢复时报 retry，"
-                    "权限、身份异常、写入结果不明或重试耗尽确需人工介入时才报 human，并在原单评论原因、已尝试步骤、处理人和恢复条件。\n")
-    if "__FINDING_INTAKE__" in content:
-        intake = template("finding-intake")
-        if name == "multica-qabot-runner":
-            content = (
-                f"接单时及每轮探索、提单前回读 mtw_native_claim.control_issue 对应 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，"
-                "按带时区的 pause_at 或启用的循环排班核对当前时间。到点或处于排班时段外立即停止探索，即使本次 Run 在截止前启动。"
-                "已到期、无临时覆盖且不在排班时段内、mode=drain、mtw_native_claim.drain 为 true 或存在 mtw_native_drain_closing 时只完成原单指定的路径或审计范围，"
-                "禁止探索新问题、另选路径或新建工单。跳过下文查重、提单和贴标签步骤，"
-                "偶遇问题和证据记在原单，按实际结果正常报告和交接。\n"
-                "refactor 审计发现多类互不依赖的优化项时，须按独立主题拆单（每单严格聚焦 1 个优化主题且目标文件不超过 8 个），禁止将多类无关优化或 20+ 文件打包进同一张超大工单；"
-                "若前端由 package-lock.json 托管，工单验证命令建议写 npm --prefix frontend exec -- vitest（勿写 pnpm）。\n"
-            ) + content
-            intake = intake.replace("__SCOPE__", "__NATIVE_SCOPE__").replace("__CONTROL__", "CLAIM_CONTROL")
-        elif name == "multica-testbot-suite":
-            content = (
-                f"开始测试、每轮选例和提单前回读 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，按带时区的 pause_at 或启用的循环排班核对当前时间。"
-                "到期（含在途 Run）、无临时覆盖且不在排班时段内、mode=drain 或存在 mtw_native_drain_closing 时立即"
-                "停止探索新问题、补选新用例和建单。仅执行已有工单所需的回归验证，偶遇问题记入本轮报告。"
-                "没有对应验证任务就结束本轮，不发布、不写心跳。\n"
-            ) + content
-        content = content.replace("__FINDING_INTAKE__", intake.strip() +
-            "\n返回 draining 代表按计划停止建单，优先于上述阻塞规则。禁止另行建单、重试或转人工。"
-            "QA 将新发现和证据记在原单，Testbot 记入本轮报告，不误报通过。")
-    triggers = {"multica-scanbot-catalog": "MTW_NATIVE_SCAN", "multica-testbot-suite": "MTW_NATIVE_TEST"}
-    if name in triggers:
-        guard = template("publisher").replace("__TRIGGER__", triggers[name])
-        guard += (
-            "\n上述登记根目录是本机独立工作树。Multica 任务启动目录的托管 checkout 身份只适用于该托管目录，"
-            "不得套用到本机登记目录。只在登记根目录执行仓库操作。"
-            "\n允许发布时，在 fetch 前和开始生成文件前分别运行以下只读预检。"
-            "由脚本核对唯一 origin 及配置、拉取和推送地址，成功即完成同仓核验，不另写命令解析 URL。"
-            "以登记目录内实际生效的作者、提交者与本机全局身份的一致性为准。"
-            "只报告返回码，不输出身份。冲突、工作树不干净或预检失败立即停止，禁止覆盖配置或清理已有改动。"
-            '\npython "__SCRIPTS__/publisher_check.py" --repo "__ROOT__" --repository "__REPOSITORY__"\n'
+                    "权限、身份异常、写入结果不明或重试耗尽确需人工介入时才报 human，并在原单评论原因、已尝试步骤、处理人和恢复条件。"
+                    "仅当 mtw:verify:stage-1 或 mtw:verify:stage-2 涉及真实运行态/UI/端到端行为验证（纯 deliver、ci、merge:pending 或纯单测覆盖项禁止读取）"
+                    "且目标工作树存在 .mtw/verify/SKILL.md（preflight/stage2-plan 返回 verify_skill 时）按其 Launch → Doctor → Drive → Evidence → Cleanup 契约执行，"
+                    "证据写仓库外并确认清理后仍保留；若确认是 .mtw/verify/ 配方或文档漂移（非业务回归），在验收评论中以【Verify Skill 漂移】记录失效步骤、实际变化与建议更新范围，"
+                    "严禁私自改写目标分支或弱化验证路径（若因此无法完成必测验收再报 human）。\n")
+    if name == "multica-qabot-runner":
+        content = (
+            f"接单时及每轮探索、提单前回读 mtw_native_claim.control_issue 对应 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，"
+            "按带时区的 pause_at 或启用的循环排班核对当前时间。到点或处于排班时段外立即停止探索，即使本次 Run 在截止前启动。"
+            "已到期、无临时覆盖且不在排班时段内、mode=drain、mtw_native_claim.drain 为 true 或存在 mtw_native_drain_closing 时只完成原单指定的路径或审计范围，"
+            "禁止探索新问题、另选路径或登记新提单草案；偶遇问题和证据记在原单评论，按实际结果正常报告和交接。\n"
+            "refactor 审计发现多类互不依赖的优化项时，须按独立主题拆单（每单严格聚焦 1 个优化主题且目标文件不超过 8 个），禁止将多类无关优化或 20+ 文件打包进同一张超大工单；"
+            "若前端由 package-lock.json 托管，工单验证命令建议写 npm --prefix frontend exec -- vitest（勿写 pnpm）。\n"
+        ) + content
+    if name == "multica-scanbot-catalog":
+        content += (
+            "\n独立 worktree 就绪后须写回读 mtw_issue_workspace JSON（含 version=1、issue、scope、path、branch、common_dir、base_sha、dev_runtime_id、daemon_id、state=\"ready\"），并在该 worktree 内执行 dev_checks.py 与 dispatch_runtime.py --action submit。"
+            "完整核实增量后，更新受影响的回归步骤和证据。即使功能条目未变，已核实的新提交也要推进索引 head。"
+            "仅目录自身变更不推进，禁止未扫描就推进 head 或虚构功能变化。\n"
+            + qa_paths.catalog_policy() + "\n"
         )
-        role = "test" if name == "multica-testbot-suite" else "scan"
-        guard += (
-            "仅获准发布且已切到干净的 HEAD_TARGET 后，分析和 baseline 前执行一次只读判断。"
-            "run 继续，idle 仅复核远端、身份及 CONTROL 后按无变更写心跳并结束，"
-            "wait_deployment 或 tip_changed 停止且不写心跳。手动专项测试不得因 idle 跳过，发布仍需本轮全套检查。\n"
-            f'python "__SCRIPTS__/publisher_plan.py" --role {role} --repo "__ROOT__" --tip HEAD_TARGET '
-            '--workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__"\n'
+    if name == "multica-testbot-suite":
+        content += (
+            "\n独立 worktree 就绪后须写回读 mtw_issue_workspace JSON（含 version=1、issue、scope、path、branch、common_dir、base_sha、dev_runtime_id、daemon_id、state=\"ready\"）；"
+            '若发现真实产品缺陷并已通过 dev_checks.py，在 worktree 内执行 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ handoff --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --after review --base BASE` 自动记录候选快照并交 Issuebot 建 bug 单（若被缺陷阻塞无法通过则用 `--after human`）。'
+            "自测优先运行本次新增及直接受影响的单元测试、集成测试或 Playwright E2E；"
+            "前端若由 npm ci / package-lock.json 托管，跑 vitest 用 npm --prefix frontend exec -- vitest 或 ./node_modules/.bin/vitest，"
+            "禁止混跑 pnpm 覆盖 node_modules。Windows 工作树的 git 命令在 Windows 侧执行。"
+            '若工单正文含 MTW_VERIFY_SKILL_MAINTAIN，按创建/维护 `.mtw/verify/` 验证技能模式执行：'
+            '若 `.mtw/verify/SKILL.md` 不存在或正文标明 `MTW_VERIFY_SKILL_MAINTAIN create`，先运行 `python "__SCRIPTS__/verify_skill.py" guide --mode create --repo-dir "<工作树>"` 访谈仓库、生成 `.mtw/verify/SKILL.md` 与 `manifest.json`（写入当前已实测 `last_verified_sha`）并端到端自测一次；'
+            '若已存在，先运行 `python "__SCRIPTS__/verify_skill.py" guide --mode maintain --repo-dir "<工作树>"` 完成源码核查与 Live Pass 并推进 `last_verified_sha`（无漂移时仅推进该基线）；'
+            "全程严禁改动业务源码或单元/集成/E2E 测试代码，仅允许修改 `.mtw/verify/**`；"
+            "若实测发现真实业务回归，严禁弱化 verify skill，须通过 `intake_handoff.py` 交 Issuebot 提 `bug` 单；"
+            "逐项 `git add --` `.mtw/verify/**` 后运行 `dev_checks.py`（自动执行 `verify_skill.py validate --strict`）并送 Review → Verify 合并。\n"
         )
-        if name == "multica-testbot-suite":
-            content = content.replace(
-                "按优先级及近期变更对照 __CATALOG__（__PARTS_ROOT__）补 1–2 项回归。主观或长剧情标 qa_only。",
-                "优先处理核心重要模块：严格按 publisher_plan.py 返回的 recommended_targets 及 __CATALOG__（__PARTS_ROOT__）中的 priority"
-                "（P0 核心重要模块/主链路 > P1 重要高频功能 > P2 边缘/辅助，同级内优先近期变更 stale 与零覆盖 missing）补 1–2 项回归；"
-                "P0/P1 核心重要模块仍有未覆盖或陈旧项时，不得先补 P2 边缘模块。主观或长剧情标 qa_only。",
-            )
-            guard += (
-                "排队时间取本轮 agent tasks 中与 Run 的 task_id 匹配的 started_at 减去 Run.created_at，"
-                "按带时区的 ISO 时间统一为 UTC 计算。不要把本地时间当 UTC 或用当前时间代替启动时间。"
-                "Windows 后端测试使用 --cwd backend -- .venv/Scripts/python.exe -m pytest。"
-                "先在干净基线上跑受影响的测试，再生成用例或更新账本。基线失败时先定位并报告失败项，"
-                "禁止提前写入新用例或账本，也不以缩小测试范围换取全绿。"
-                "只有受影响回归及新增测试均通过后才进入发布检查，不对空暂存区运行发布检查。"
-                "本轮实际执行的所有层次均须通过，含本地 Playwright 抽查。既有失败、夹具失配或超时也算未通过，"
-                "不得以局部通过或部分覆盖为由发布。未全绿不发布、不写发布心跳。\n"
-                '允许发布时所有测试都必须通过以下入口串行执行。使用当前 MULTICA_TASK_ID，不得更改或手写回执。'
-                '从 Multica 初始任务目录调用测试入口和发布检查脚本，工作树通过 --repo 指定。'
-                '即使 MULTICA_TASK_ID 缺失也要调用入口，脚本会核对原任务目录与平台当前运行记录，'
-                '核实失败才停。严禁自行设置、猜测或复用任务 ID。测试命令的工作目录由 --cwd 指定。\n'
-                'python "__SCRIPTS__/testbot_gate.py" --repo "__ROOT__" --base HEAD_TARGET --phase PHASE --cwd 工作树内相对目录 -- 测试命令及参数\n'
-                '切到 HEAD_TARGET 后、任何写入前先执行一次 baseline。dokiworlds 的 baseline 省略 --cwd 及之后参数，'
-                '自动实跑 director-transport 和 conversation-notice 两组本地 Chromium 回归并报告计数。'
-                'dokiworlds/dev 的 baseline 还强制执行 Doki CLI 全套和真实 dev 线上 E2E，分别报告 cli_tests 和 online_e2e 回执。'
-                '等待入口结束，仅读取返回的汇总字段。不要为诊断展开部署测试源码、认证辅助文件、网关配置、'
-                '命令行、跟踪文件或原始日志。检索先仅列文件名，禁止输出含凭据的测试夹具或回退值。'
-                '新增回归优先选择不涉及认证的离线用例。'
-                '以脚本验证部署。仅 .mtw/features/ 变化时可测 HEAD_TARGET，线上证据记录实际部署版本。'
-                '其余未对齐时等待下轮，不得跳过或对旧版本提单。高级模式按 BMTX-18 保持关闭。'
-                '其他项目 baseline 传实际测试命令。其他所有测试均使用 check。测试通过再暂存白名单内的文件，'
-                '然后用 final 重跑完整的受影响和新增测试命令，每条命令各一次。'
-                '最后运行下方发布检查脚本，提交前及提交后 --committed 都必须成功。'
-                '失败或中断则本 Run 永久禁止发布，报告失败阶段、测试明细和待处理事项。\n'
-            )
-        policy = dict(allowed_status=sorted(contract.CONTROL_ALLOWED_STATUSES), stop_if_set=contract.CONTROL_HOLDS)
-        if name == "multica-scanbot-catalog":
-            policy.update(format=contract.CATALOG_FORMAT, browser="ego-browser skill")
-            guard += (
-                "开始及写前按 MTW_PUBLISH_POLICY 检查实时保护，任一 stop_if_set 生效立即停止。"
-                "若 mtw_native_protection 仍列出本规则，仅在本套 quota 暂停回执有 id、phase=paused、"
-                "mtw_native_activation=active、Dev 心跳晚于回执 since 且逐一回读 paused 全部规则均属本项目并已 active 时，"
-                "将其视为历史回执，继续其他授权检查。其余冲突或无法核实立即停止。禁止自行清除保护或恢复规则。\n"
-                "完整核实增量后，更新受影响的回归步骤和证据。即使功能条目未变，已核实的新提交也要推进索引 head。"
-                "仅目录自身变更不推进。上次索引以来仅有已验证的 Testbot 测试资产发布时不空转。"
-                "禁止未扫描就推进 head，禁止仅为修改版本而虚构功能变化。\n"
-            )
-            content += (
-                "\n为每个功能标注重要度 priority（P0 核心重要模块/主链路、鉴权、计费交易、核心玩法与创作、关键数据流；"
-                "P1 重要高频功能；P2 边缘、后台管理、埋点遥测、营销活动与低频辅助功能）。\n"
-                + qa_paths.catalog_policy() + "\n"
-            )
-        guard += "MTW_PUBLISH_POLICY " + json.dumps(policy, separators=(",", ":"))
-        content = content.replace("__PUBLISHER__", guard.strip())
     return content
 
 
@@ -267,13 +212,11 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "原先记录的 paid、login_flow、advanced_mode 和 remote_read_cache 缺口仅允许用本次隔离环境补验。"
         "隔离结果不得表述为线上实测。脚本通过且版本一致、原验收项均有证据时才按原流程完成。"
         "版本漂移走 awaiting_deploy，临时故障复查后 retry，其他未通过保留证据转人工，不得另建单。\n"
-        "DokiWorlds dev 网页 QA 每次核对版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
+        "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
-        "仅脚本通过时允许部署与远端仅差 .mtw/features/。清单用 catalog_sha（远端），"
-        "复测、代码和下列脚本的 sha 用 deployed_sha（实际部署）。记录两者。仅清单变化时复核当前用例，"
-        "用例及部署未变可继续。开始前脚本失败按 awaiting_deploy 处理；若开始时已核实 deployed_sha 并完成全部无缺陷验收，"
-        "仅在结束收尾时遇到 dev 滚动发布或仅合入与本功能无关文件的新提交，保留已完成实测版本并按 done 结单，勿为此丢弃已测证据反复重跑。"
-        "仅发现缺陷或新提交改动本功能相关代码时才按 awaiting_deploy 在新版本复测。\n"
+        "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"
+        "若开始时已核实版本并完成全部无缺陷验收，仅在结束收尾时遇到 origin/dev 新合入与本功能无关文件的新提交，保留已完成实测版本并按 done 结单，勿为此丢弃已测证据反复重跑。"
+        "仅发现缺陷或新提交改动本功能相关代码时才按新版本复测。\n"
         "dev 登录用 Playwright 自动邮箱验证，复用本机 3 个固定 QA 专用账号，自动锁定空闲位。"
         "不借个人登录态，不输出凭据，不换号领取权益。核实派单后用当前 Run UUID 和完整部署 SHA 执行 Node ESM。"
         f"\nconst {{openGuestQA, verifyHeaderCreateLogin, openQA}} = await import({json.dumps(helper)})\n"

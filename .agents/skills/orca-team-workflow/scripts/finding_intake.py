@@ -12,6 +12,7 @@ from typing import Any
 
 from contracts import (
     KIND_TO_TYPE_LABEL,
+    TYPE_QA_SESSION,
     normalize_issue_kind,
     SOURCE_ISSUEBOT,
     SOURCE_QABOT,
@@ -87,6 +88,8 @@ def create_finding_issue(
         if not allowed:
             return {"created": False, "blocked": True, "reason": reason}
 
+    norm_kind = normalize_issue_kind(kind)
+    target_type_label = KIND_TO_TYPE_LABEL[norm_kind]
     formatted_title = format_issue_title(kind, title)
     gh = gh or GitHubClient(config["repository"], cwd=config["repo_dir"])
 
@@ -95,6 +98,11 @@ def create_finding_issue(
     target_key = _normalize_for_dedupe(formatted_title)
     for row in existing:
         if not issue_matches_scope(row, config.get("scope")):
+            continue
+        row_labels = set(row.get("label_names") or ())
+        if norm_kind != "qa" and TYPE_QA_SESSION in row_labels:
+            continue
+        if norm_kind in ("testcase", "catalog") and target_type_label not in row_labels:
             continue
         if _normalize_for_dedupe(row.get("title", "")) == target_key:
             return {
@@ -106,7 +114,7 @@ def create_finding_issue(
             }
 
     labels = [
-        KIND_TO_TYPE_LABEL[normalize_issue_kind(kind)],
+        target_type_label,
         SOURCE_MAP[source],
         STAGE_TODO,
         "otw:attempt:0",
@@ -127,7 +135,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Create a deduplicated OTW GitHub issue.")
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--check-window", action="store_true", help="Precheck whether work window allows new intake")
-    parser.add_argument("--kind", choices=("bug", "feature", "opt", "refactor", "qa"), help="'refactor' is a deprecated alias of 'opt'")
+    parser.add_argument(
+        "--kind",
+        choices=("bug", "feature", "opt", "refactor", "testcase", "test", "catalog", "qa"),
+        help="'refactor' -> 'opt' and 'test' -> 'testcase' are normalized aliases",
+    )
     parser.add_argument("--source", choices=tuple(SOURCE_MAP.keys()))
     parser.add_argument("--title")
     parser.add_argument("--body")

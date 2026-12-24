@@ -3,12 +3,23 @@
 from pathlib import Path
 from multica_api import cli, load, parallel_reads
 from resources import Ledger, save
-from native_contract import INTERNAL_ISSUE_LABELS
+from native_contract import INTERNAL_ISSUE_LABELS, LEGACY_EXPLORE_LABEL
 
 VIEW_LABELS = {
     "mtw:业务看板": INTERNAL_ISSUE_LABELS,
     "mtw:内部调度记录": INTERNAL_ISSUE_LABELS,
 }
+
+
+def _effective_view_labels(names, labels, duplicate_labels):
+    effective = list(names)
+    if (
+        LEGACY_EXPLORE_LABEL in labels
+        and LEGACY_EXPLORE_LABEL not in duplicate_labels
+        and LEGACY_EXPLORE_LABEL not in effective
+    ):
+        effective.append(LEGACY_EXPLORE_LABEL)
+    return effective
 
 
 def rename_view(home, config, entry, name, apply, inventory):
@@ -108,66 +119,87 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
     })
     keep_ids = set()
     for name, names in VIEW_LABELS.items():
+        effective_names = _effective_view_labels(names, labels, duplicate_labels)
         tracked_entry = tracked_by_name.get(name)
         if tracked_entry:
             keep_ids.add(tracked_entry["id"])
             if tracked_entry["name"] != name:
                 rename_view(home, config, tracked_entry, name, apply, existing)
-                continue
-            view = fetched_views[tracked_entry["id"]]
-            if force:
+                if not apply:
+                    continue
+                tracked_entry = dict(tracked_entry, name=name)
+                view = cli("view", "get", tracked_entry["id"])
+            else:
+                view = fetched_views[tracked_entry["id"]]
+            if not force:
+                validate_view(view, tracked_entry, config)
+                if any(n not in labels for n in names):
+                    if not apply:
+                        print("Update view", name, tracked_entry["id"])
+                        continue
+                    raise ValueError("Create workflow labels before installing issue views")
+                if any(n in duplicate_labels for n in names):
+                    raise ValueError("Ambiguous workflow label for issue views")
+            else:
                 if (view.get("id") != tracked_entry["id"] or view.get("workspace_id") != config["workspace"]
                         or view.get("owner_id") != config["owner"] or view.get("scope_type") != "project"
                         or view.get("scope_id") != config["project"]):
                     raise ValueError("Managed issue view changed ownership or project; preserve it for review")
                 if any(n not in labels for n in names):
+                    if not apply:
+                        print("Update view", name, tracked_entry["id"])
+                        continue
                     raise ValueError("Create workflow labels before installing issue views")
                 if any(n in duplicate_labels for n in names):
                     raise ValueError("Ambiguous workflow label for issue views")
-                query = {"labelFilters": [labels[n] for n in names]}
-                if name == "mtw:业务看板":
-                    query["negatedFilters"] = ["label"]
-                target_entry = dict(tracked_entry, name=name, details=dict(query=query))
-                drifted = (
-                    view.get("name") != name
-                    or view.get("visibility") != "workspace"
-                    or view.get("query") != query
-                    or (view.get("display") or {}).get("viewMode", "board") != "board"
+            query = {"labelFilters": [labels[n] for n in effective_names]}
+            if name == "mtw:业务看板":
+                query["negatedFilters"] = ["label"]
+            target_entry = dict(tracked_entry, name=name, details=dict(query=query))
+            drifted = (
+                view.get("query") != query
+                or (
+                    force
+                    and (
+                        view.get("name") != name
+                        or view.get("visibility") != "workspace"
+                        or (view.get("display") or {}).get("viewMode", "board") != "board"
+                    )
                 )
-                if not drifted:
-                    print("Unchanged view", name)
-                    continue
-                print("Update view", name, tracked_entry["id"])
-                if not apply:
-                    continue
-                update_args = ["--clear-filters", "--name", name, "--visibility", "workspace", "--view-mode", "board"]
-                for n in names:
-                    update_args += ["--label", labels[n]]
-                if name == "mtw:业务看板":
-                    update_args += ["--negate", "label"]
-                cli("view", "update", tracked_entry["id"], *update_args)
-                validate_view(cli("view", "get", tracked_entry["id"]), target_entry, config)
-                data = load(path)
-                for row in data["created"]:
-                    if row["kind"] == "issue_view" and row["id"] == tracked_entry["id"]:
-                        row.update(name=name, details=dict(query=query))
-                save(path, data)
+            )
+            if not drifted:
+                print("Unchanged view", name)
                 continue
-            validate_view(view, tracked_entry, config)
-            print("Unchanged view", name)
+            print("Update view", name, tracked_entry["id"])
+            if not apply:
+                continue
+            update_args = ["--clear-filters", "--name", name, "--visibility", "workspace"]
+            if force:
+                update_args += ["--view-mode", "board"]
+            for n in effective_names:
+                update_args += ["--label", labels[n]]
+            if name == "mtw:业务看板":
+                update_args += ["--negate", "label"]
+            cli("view", "update", tracked_entry["id"], *update_args)
+            validate_view(cli("view", "get", tracked_entry["id"]), target_entry, config)
+            data = load(path)
+            for row in data["created"]:
+                if row["kind"] == "issue_view" and row["id"] == tracked_entry["id"]:
+                    row.update(name=name, details=dict(query=query))
+            save(path, data)
             continue
         if any(v["name"].casefold() == name.casefold() and v.get("scope_id") == config["project"] for v in existing):
             raise ValueError("Saved view name already exists without this installation's exact ID")
-        print("Create project shared view", name, "exclude" if name == "mtw:业务看板" else "include", ", ".join(names))
+        print("Create project shared view", name, "exclude" if name == "mtw:业务看板" else "include", ", ".join(effective_names))
         if not apply:
             continue
         if any(n not in labels for n in names):
             raise ValueError("Create workflow labels before installing issue views")
         if any(n in duplicate_labels for n in names):
             raise ValueError("Ambiguous workflow label for issue views")
-        query = {"labelFilters": [labels[n] for n in names]}
+        query = {"labelFilters": [labels[n] for n in effective_names]}
         args = []
-        for n in names:
+        for n in effective_names:
             args += ["--label", labels[n]]
         if name == "mtw:业务看板":
             query["negatedFilters"] = ["label"]

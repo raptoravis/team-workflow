@@ -1,0 +1,1745 @@
+"""Contract tests for the unified two-step architecture:
+Step 1: Exploration (AI QAbot + zero-token deterministic probes) -> Issuebot unified intake (`mtw:intake:pending`).
+Step 2: Ticketed routing -> Featurebot (`mtw:type:catalog`, skips Review -> Verifybot),
+        Testcasebot (`mtw:type:testcase` -> Reviewbot -> Verifybot),
+        Devbot (`bug`/`feature`/`opt`/`ci` -> Reviewbot -> Verifybot).
+"""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import dispatch_runtime
+import intake_handoff
+import issue_intake
+import multica_api
+import naming
+import native_contract as contract
+import native_dispatch
+import native_verify
+
+
+def _git(cwd, *args):
+    return subprocess.check_output(
+        ["git", *args], cwd=cwd, stderr=subprocess.STDOUT, timeout=30
+    ).decode("utf-8").strip()
+
+
+class FakeCLI:
+    """In-memory Multica CLI mock for Step 1 & Step 2 end-to-end contract tests."""
+
+    def __init__(self, *, project="proj-1", workspace="ws-1", scope="scope1234567890a"):
+        self.project = project
+        self.workspace = workspace
+        self.scope = scope
+        self.agents = {}
+        self.runtimes = {}
+        self.autopilots = {}
+        self.issues = {}
+        self.comments = {}
+        self.runs = {}
+        self.labels = {name: f"lbl-{idx}" for idx, name in enumerate(sorted(contract.WORKFLOW_LABELS), 1)}
+        self.label_by_id = {v: k for k, v in self.labels.items()}
+        self.caller_id = "issue-1"
+        self._seq = 0
+
+    def add_issue(self, iid, *, title, status="todo", labels=(), meta=None, assignee=None,
+                  creator_type="agent", creator_id="dispatch-1", desc=""):
+        self.issues[iid] = {
+            "id": iid,
+            "identifier": f"TST-{len(self.issues) + 1}",
+            "project_id": self.project,
+            "workspace_id": self.workspace,
+            "title": title,
+            "description": desc,
+            "status": status,
+            "assignee_id": assignee,
+            "creator_type": creator_type,
+            "creator_id": creator_id,
+            "blocked_count": 0,
+            "created_at": "2026-12-24T00:00:00Z",
+            "updated_at": "2026-12-24T00:00:00Z",
+            "labels": [{"id": self.labels[n], "name": n} for n in labels],
+            "metadata": dict(meta or {}),
+        }
+        self.comments.setdefault(iid, [])
+        self.runs.setdefault(iid, [])
+        return self.issues[iid]
+
+    def __call__(self, *args, stdin=None, json_output=True):
+        if args[:2] == ("label", "list"):
+            return [{"id": lid, "name": name, "resource_type": "issue"} for name, lid in self.labels.items()]
+        if args[:2] == ("agent", "list"):
+            return list(self.agents.values())
+        if args[:2] == ("agent", "get"):
+            return self.agents[args[2]]
+        if args[:2] == ("agent", "tasks"):
+            aid = args[2]
+            active_only = "--status" in args
+            out = []
+            for iid, rlist in self.runs.items():
+                for r in rlist:
+                    if r.get("agent_id") == aid:
+                        if not active_only or r.get("status") not in contract.RUN_TERMINAL:
+                            out.append(r)
+            return out
+        if args[:2] == ("runtime", "list"):
+            return list(self.runtimes.values())
+        if args[:2] == ("autopilot", "list"):
+            return {"autopilots": list(self.autopilots.values()), "total": len(self.autopilots)}
+        if args[:2] == ("autopilot", "get"):
+            ap = self.autopilots[args[2]]
+            return {"autopilot": ap, "triggers": ap.get("_triggers", [])}
+        if args[:2] == ("autopilot", "runs"):
+            return {"runs": [], "total": 0}
+        if args[:2] == ("issue", "get"):
+            return json.loads(json.dumps(self.issues[args[2]]))
+        if args[:2] == ("issue", "list"):
+            rows = list(self.issues.values())
+            if "--include-closed" not in args:
+                rows = [r for r in rows if r["status"] not in ("done", "cancelled", "canceled")]
+            return {"issues": json.loads(json.dumps(rows)), "has_more": False, "total": len(rows), "offset": 0}
+        if args[:2] == ("issue", "runs"):
+            iid = args[2]
+            rows = list(self.runs.get(iid, []))
+            if "--active" in args:
+                rows = [r for r in rows if r.get("status") not in contract.RUN_TERMINAL]
+            return rows
+        if args[:2] == ("issue", "create"):
+            self._seq += 1
+            iid = f"created-{self._seq}"
+            title = args[args.index("--title") + 1]
+            status = args[args.index("--status") + 1] if "--status" in args else "todo"
+            return json.loads(json.dumps(self.add_issue(
+                iid, title=title, status=status, desc=stdin or "",
+                creator_type="agent", creator_id=self.caller_id,
+            )))
+        if args[:2] == ("issue", "update"):
+            return json.loads(json.dumps(self.issues[args[2]]))
+        if args[:2] == ("issue", "status"):
+            iid, st = args[2], args[3]
+            self.issues[iid]["status"] = st
+            return json.loads(json.dumps(self.issues[iid]))
+        if args[:2] == ("issue", "assign"):
+            iid = args[2]
+            if "--unassign" in args:
+                self.issues[iid]["assignee_id"] = None
+            else:
+                to_id = args[args.index("--to-id") + 1]
+                self.issues[iid]["assignee_id"] = to_id
+                if "--no-start" not in args:
+                    self._seq += 1
+                    self.runs.setdefault(iid, []).append({
+                        "id": f"run-{self._seq}",
+                        "issue_id": iid,
+                        "agent_id": to_id,
+                        "status": "running",
+                    })
+            return json.loads(json.dumps(self.issues[iid]))
+        if args[:3] == ("issue", "label", "add"):
+            iid, lid = args[3], args[4]
+            name = self.label_by_id.get(lid, lid)
+            existing = {x["name"] for x in self.issues[iid]["labels"]}
+            if name not in existing:
+                self.issues[iid]["labels"].append({"id": self.labels[name], "name": name})
+            return json.loads(json.dumps(self.issues[iid]))
+        if args[:3] == ("issue", "label", "remove"):
+            iid, lid = args[3], args[4]
+            name = self.label_by_id.get(lid, lid)
+            self.issues[iid]["labels"] = [x for x in self.issues[iid]["labels"] if x["name"] != name]
+            return json.loads(json.dumps(self.issues[iid]))
+        if args[:3] == ("issue", "metadata", "set"):
+            iid = args[3]
+            key = args[args.index("--key") + 1]
+            val = args[args.index("--value") + 1]
+            self.issues[iid]["metadata"][key] = val
+            return json.loads(json.dumps(self.issues[iid]))
+        if args[:3] == ("issue", "metadata", "delete"):
+            iid = args[3]
+            key = args[args.index("--key") + 1]
+            self.issues[iid]["metadata"].pop(key, None)
+            return json.loads(json.dumps(self.issues[iid]))
+        if args[:3] == ("issue", "comment", "add"):
+            iid = args[3]
+            self._seq += 1
+            cid = f"cmt-{self._seq}"
+            row = {"id": cid, "content": stdin or ""}
+            self.comments.setdefault(iid, []).append(row)
+            return row
+        if args[:3] == ("issue", "comment", "list"):
+            return list(self.comments.get(args[3], []))
+        raise AssertionError(f"Unexpected CLI call: {args}")
+
+
+class UnifiedContractsAndNamingTest(unittest.TestCase):
+    def test_naming_uses_featurebot_and_testcasebot(self):
+        self.assertEqual(naming.bot_name("scan", "alice", "home", "codex"), "mtw:Feature-alice-home-cd")
+        self.assertEqual(naming.bot_name("feature", "alice", "home", "codex"), "mtw:Feature-alice-home-cd")
+        self.assertEqual(naming.bot_name("test", "alice", "home", "claude"), "mtw:Testcase-alice-home-cc")
+        self.assertEqual(naming.bot_name("testcase", "alice", "home", "claude"), "mtw:Testcase-alice-home-cc")
+
+    def test_issue_titles_and_priority_order(self):
+        self.assertEqual(multica_api.issue_title("核心登录测试", "testcase"), "mtw:[testcase] 核心登录测试")
+        self.assertEqual(multica_api.issue_title("mtw:[test] 旧前缀", "testcase"), "mtw:[testcase] 旧前缀")
+        self.assertEqual(multica_api.issue_title("更新功能清单", "catalog"), "mtw:[catalog] 更新功能清单")
+
+        def item_with(label):
+            return {"labels": [{"name": label}]}
+
+        ordered = [
+            "mtw:type:ci-repair",
+            "mtw:type:catalog",
+            "mtw:type:bug",
+            "mtw:type:testcase",
+            "mtw:type:optimization",
+        ]
+        ranks = [dispatch_runtime.priority(item_with(l)) for l in ordered]
+        self.assertEqual(ranks, sorted(ranks))
+        self.assertEqual(len(set(ranks)), len(ranks))
+
+    def test_state_machine_transitions_for_intake_testcase_and_scan(self):
+        self.assertEqual(
+            contract.transition("qa", "intake")["stage"],
+            contract.INTAKE_STAGE,
+        )
+        self.assertEqual(
+            contract.transition("issue", "done", stage=contract.INTAKE_STAGE)["status"],
+            "done",
+        )
+        self.assertEqual(
+            contract.transition("issue", "done", stage=None)["action"],
+            "human",
+        )
+        self.assertEqual(
+            contract.transition("testcase", "review")["stage"],
+            "mtw:review:pending",
+        )
+        self.assertEqual(
+            contract.transition("testcase", "intake")["stage"],
+            contract.INTAKE_STAGE,
+        )
+        self.assertEqual(
+            contract.transition("scan", "verify")["stage"],
+            "mtw:verify:stage-1",
+        )
+
+
+class UnifiedIntakeHandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {
+            "workspace": "ws-1",
+            "project": "proj-1",
+            "repository": "github.com/org/repo",
+            "branch": "main",
+        }
+        self.scope = contract.scope_digest(self.cfg)
+        self.cli = FakeCLI(scope=self.scope)
+        self.cli.add_issue(
+            "ctrl-1",
+            title="mtw:[control] state",
+            status="cancelled",
+            labels=[contract.CONTROL_LABEL],
+            desc=contract.control_description(self.scope),
+            meta={"mtw_native_scope": self.scope, "mtw_dispatcher_id": "dispatch-1"},
+        )
+
+    def test_step1_qa_stages_drafts_then_issuebot_submits_and_finalizes(self):
+        qa_ticket = "100.abc.qa.qa-1"
+        self.cli.add_issue(
+            "qa-sess-1",
+            title="mtw:[explore] auth-login",
+            status="in_progress",
+            assignee="qa-1",
+            labels=[contract.EXPLORE_LABEL],
+            meta={
+                "mtw_native_scope": self.scope,
+                "mtw_ticket": qa_ticket,
+                "mtw_native_claim": json.dumps({
+                    "ticket": qa_ticket,
+                    "role": "qa",
+                    "agent": "qa-1",
+                    "control_issue": "ctrl-1",
+                    "state": "assigned",
+                    "run_id": "run-qa-1",
+                }),
+            },
+        )
+        self.cli.runs["qa-sess-1"].append({"id": "run-qa-1", "issue_id": "qa-sess-1", "agent_id": "qa-1", "status": "running"})
+
+        # QAbot stages both a testcase and a bug finding (cannot directly create business issues)
+        s1 = intake_handoff.stage_finding(
+            self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
+            ticket=qa_ticket, agent="qa-1", kind="testcase",
+            title="登录态失效边界单测与E2E", description="需补充 token 过期后自动跳转登录的 unit 与 e2e 测试",
+            priority="P0", feature_id="auth-login", test_layers=["unit", "e2e"],
+        )
+        s2 = intake_handoff.stage_finding(
+            self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
+            ticket=qa_ticket, agent="qa-1", kind="catalog",
+            title="同步 auth-login 入口变更", description="登录入口路径已变更为 /signin，需更新 features 清单",
+        )
+        self.assertEqual(s1["status"], "staged")
+        self.assertEqual(s2["count"], 2)
+
+        ho = intake_handoff.handoff_to_issuebot(
+            self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
+            ticket=qa_ticket, agent="qa-1",
+        )
+        self.assertEqual(ho["result"], f"{qa_ticket}:intake")
+
+        # Simulate Dispatchbot moving qa-sess-1 to mtw:intake:pending and assigning Issuebot
+        self.cli.runs["qa-sess-1"][-1]["status"] = "completed"
+        issue_ticket = "200.def.issue.issue-1"
+        sess = self.cli.issues["qa-sess-1"]
+        sess["status"] = "in_review"
+        sess["assignee_id"] = "issue-1"
+        sess["labels"].append({"id": self.cli.labels[contract.INTAKE_STAGE], "name": contract.INTAKE_STAGE})
+        sess["metadata"]["mtw_ticket"] = issue_ticket
+        sess["metadata"]["mtw_consumed"] = qa_ticket
+        sess["metadata"]["mtw_native_claim"] = json.dumps({
+            "ticket": issue_ticket,
+            "role": "issue",
+            "stage": contract.INTAKE_STAGE,
+            "agent": "issue-1",
+            "control_issue": "ctrl-1",
+            "state": "assigned",
+            "run_id": "run-iss-1",
+        })
+        self.cli.runs["qa-sess-1"].append({"id": "run-iss-1", "issue_id": "qa-sess-1", "agent_id": "issue-1", "status": "running"})
+
+        inspected = intake_handoff.inspect_handoff(
+            self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
+            ticket=issue_ticket, agent="issue-1",
+        )
+        self.assertEqual(len(inspected["items"]), 2)
+        self.assertEqual(inspected["items"][0]["kind"], "testcase")
+        self.assertEqual(inspected["items"][1]["kind"], "catalog")
+
+        # Issuebot creates both work items under its own identity (mtw:source:issuebot)
+        self.cli.caller_id = "issue-1"
+        results = []
+        for item in inspected["items"]:
+            created = intake_handoff.submit_as_issuebot(
+                self.cli, project="proj-1", scope=self.scope,
+                kind=item["kind"], title=item["title"], body=item["body"], agent="issue-1",
+            )
+            self.assertEqual(created["status"], "created")
+            self.assertIn(contract.ISSUE_BUG_SOURCE_LABEL, created["labels"])
+            self.assertIn(f"mtw:type:{item['kind']}", created["labels"])
+            results.append({"draft_id": item["id"], "status": "created", "issue_id": created["id"], "identifier": created["identifier"]})
+
+        fin = intake_handoff.finalize_handoff(
+            self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
+            ticket=issue_ticket, agent="issue-1", results=results,
+        )
+        self.assertEqual(fin["result"], f"{issue_ticket}:done")
+        receipt = intake_handoff.parse_intake_receipt(
+            self.cli.issues["qa-sess-1"]["metadata"]["mtw_intake_receipt"],
+            expected_ticket=issue_ticket,
+            expected_ids={s1["draft_id"], s2["draft_id"]},
+        )
+        self.assertIsNotNone(receipt)
+
+
+class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
+    def _make_dispatcher(self, mode):
+        from setup_workflow import WORKFLOW_VERSION
+        cfg = {
+            "workspace": "ws-1",
+            "project": "proj-1",
+            "repository": "github.com/org/repo",
+            "branch": "main",
+            "workflow_version": WORKFLOW_VERSION,
+            "tech_lead": "lead-1",
+            "merge_policy": "auto",
+            "ci_mode": "verify-only",
+            "ci_checks": [],
+            "control_issue": "ctrl-1",
+            "dispatcher_agent": "dispatch-1",
+            "explore_agent": "explore-1",
+            "unified_intake": True,
+            "scan_publish": "split",
+            "test_publish": "allow",
+            "issue_origin_agent_ids": ["issue-1"],
+            "qa_origin_agent_ids": ["qa-1"],
+            "test_origin_agent_ids": ["tc-1"],
+            "verify_origin_agent_ids": ["ver-1"],
+            "issuebot_agent": {"id": "issue-1", "runtime_id": "rt-1", "name": "mtw:Issue-a", "max_concurrent_tasks": 3},
+            "pools": {
+                "qa": [{"id": "qa-1", "runtime_id": "rt-1", "name": "mtw:QA-a", "max_concurrent_tasks": 1}],
+                "dev": [{"id": "dev-1", "runtime_id": "rt-1", "name": "mtw:Dev-a", "max_concurrent_tasks": 1}],
+                "scan": [{"id": "feat-1", "runtime_id": "rt-1", "name": "mtw:Feature-a", "max_concurrent_tasks": 1}],
+                "testcase": [{"id": "tc-1", "runtime_id": "rt-1", "name": "mtw:Testcase-a", "max_concurrent_tasks": 1}],
+                "review": [{"id": "rev-1", "runtime_id": "rt-1", "name": "mtw:Review-a", "max_concurrent_tasks": 1}],
+                "verify": [{"id": "ver-1", "runtime_id": "rt-1", "name": "mtw:Verify-a", "max_concurrent_tasks": 1}],
+            },
+        }
+        scope = contract.scope_digest(cfg)
+        cfg["native_scope"] = scope
+        cli = FakeCLI(scope=scope)
+        cli.runtimes["rt-1"] = {"id": "rt-1", "daemon_id": "d-1", "status": "online", "provider": "codex"}
+
+        def scope_line(name, role):
+            from setup_workflow import scope_marker
+            return scope_marker(cfg, name, role)
+
+        ws_policy = 'MTW_ISSUE_WORKSPACE {"root":"/tmp/wt"}'
+        cli.agents["issue-1"] = {
+            "id": "issue-1", "name": "mtw:Issue-a", "runtime_id": "rt-1", "max_concurrent_tasks": 3,
+            "instructions": __import__("native").render_admin_node(
+                cfg,
+                {
+                    "role": "Issuebot",
+                    "skill": "multica-issuebot-intake",
+                    "agent_name": "mtw:Issue-a",
+                    "max_concurrent_tasks": 3,
+                },
+                SCOPE=scope,
+            ),
+        }
+        cli.agents["qa-1"] = {
+            "id": "qa-1", "name": "mtw:QA-a", "runtime_id": "rt-1", "max_concurrent_tasks": 1,
+            "instructions": "\n".join([
+                "MTW_NATIVE_WORKER 1", "MTW_NATIVE_LABEL_PREFIX mtw:", "MTW_NATIVE_QA_BUDGET 3",
+                "MTW_NATIVE_CONCURRENCY 1", scope_line("mtw:QA-a", "qa"),
+            ]),
+        }
+        cli.agents["dev-1"] = {
+            "id": "dev-1", "name": "mtw:Dev-a", "runtime_id": "rt-1", "max_concurrent_tasks": 1,
+            "instructions": "\n".join([
+                "MTW_NATIVE_WORKER 1", "MTW_NATIVE_LABEL_PREFIX mtw:", "MTW_NATIVE_ISSUE_WORKTREE 1",
+                contract.DELIVERY_MARKER, ws_policy, "MTW_NATIVE_CONCURRENCY 1", scope_line("mtw:Dev-a", "dev"),
+            ]),
+        }
+        cli.agents["feat-1"] = {
+            "id": "feat-1", "name": "mtw:Feature-a", "runtime_id": "rt-1", "max_concurrent_tasks": 1,
+            "instructions": "\n".join([
+                "MTW_NATIVE_FEATUREBOT 1", "MTW_NATIVE_ISSUE_WORKTREE 1", contract.DELIVERY_MARKER,
+                ws_policy, scope_line("mtw:Feature-a", "scan"),
+            ]),
+        }
+        cli.agents["tc-1"] = {
+            "id": "tc-1", "name": "mtw:Testcase-a", "runtime_id": "rt-1", "max_concurrent_tasks": 1,
+            "instructions": "\n".join([
+                "MTW_NATIVE_TESTCASEBOT 1", "MTW_NATIVE_ISSUE_WORKTREE 1", contract.DELIVERY_MARKER,
+                ws_policy, scope_line("mtw:Testcase-a", "testcase"),
+            ]),
+        }
+        cli.agents["rev-1"] = {
+            "id": "rev-1", "name": "mtw:Review-a", "runtime_id": "rt-1", "max_concurrent_tasks": 1,
+            "instructions": "\n".join([
+                "MTW_NATIVE_WORKER 1", "MTW_NATIVE_LABEL_PREFIX mtw:", "MTW_NATIVE_ISSUE_WORKTREE 1",
+                contract.DELIVERY_MARKER, ws_policy, "MTW_NATIVE_CONCURRENCY 1", scope_line("mtw:Review-a", "review"),
+            ]),
+        }
+        cli.agents["ver-1"] = {
+            "id": "ver-1", "name": "mtw:Verify-a", "runtime_id": "rt-1", "max_concurrent_tasks": 1,
+            "instructions": "\n".join([
+                "MTW_NATIVE_WORKER 1", "MTW_NATIVE_LABEL_PREFIX mtw:", "MTW_NATIVE_ISSUE_WORKTREE 1",
+                contract.DELIVERY_MARKER, contract.CI_MARKER, contract.MERGE_SLOT_MARKER,
+                "MTW_VERIFY_DELIVERY allow", "MTW_VERIFY_MERGE allow", ws_policy,
+                "MTW_NATIVE_CONCURRENCY 1", scope_line("mtw:Verify-a", "verify"),
+            ]),
+        }
+        cli.add_issue(
+            "ctrl-1", title="mtw:[control] state", status="cancelled",
+            labels=[contract.CONTROL_LABEL], desc=contract.control_description(scope),
+            meta={"mtw_native_scope": scope, "mtw_dispatcher_id": "dispatch-1"},
+        )
+        io = native_dispatch.DispatcherIO(
+            cli_fn=cli,
+            now_fn=lambda: datetime(2026, 12, 24, 6, 0, 0, tzinfo=timezone.utc),
+        )
+        d = native_dispatch.NativeDispatcher(cfg, mode=mode, io=io)
+        d._control_meta = dict(cli.issues["ctrl-1"]["metadata"])
+        d._inspect_pools()
+        return d, cli, cfg
+
+    def test_step1_explorebot_queues_unified_intake_and_step2_dispatchbot_routes_all(self):
+        # Step 1: Explorebot (mode="qa") queues ONE unassigned mtw:type:explore + mtw:intake:pending carrier
+        # containing catalog/testcase/explore drafts WITHOUT directly assigning QAbot or Issuebot.
+        exp, cli, cfg = self._make_dispatcher("qa")
+        tip = "a" * 40
+        exp._gh_branch_tip = lambda: tip
+        exp._probe_catalog_summary = lambda _tip: {"status": "behind", "head": "b" * 40, "path": ".mtw/features/index.json"}
+        exp._probe_testcase_targets = lambda _tip, _sum: []
+        exp._select_next_qa_target = lambda _tip, _all: {
+            "category": "Auth",
+            "part_path": ".mtw/features/index.json",
+            "feature": {"id": "auth-login", "name": "登录鉴权", "focus": "验证登录主链路"},
+            "path": None,
+            "priority": "P0",
+            "worker": exp._pool_status["qa"][0],
+        }
+        exp._run_qa_lane(list(cli.issues.values()))
+
+        carriers = [
+            i for i in cli.issues.values()
+            if i["metadata"].get("mtw_intake_origin") == "explorebot"
+        ]
+        self.assertEqual(len(carriers), 1)
+        carrier = carriers[0]
+        self.assertEqual(carrier["status"], "in_review")
+        self.assertIsNone(carrier["assignee_id"])
+        carrier_labels = {l["name"] for l in carrier["labels"]}
+        self.assertIn(contract.EXPLORE_LABEL, carrier_labels)
+        self.assertIn(contract.INTAKE_STAGE, carrier_labels)
+        reqs = intake_handoff.parse_intake_requests(carrier["metadata"]["mtw_intake_requests"])
+        self.assertEqual({item["kind"] for item in reqs["items"]}, {"catalog", "explore"})
+
+        # Step 2: Dispatchbot (mode="dev") picks up the carrier and assigns it to Issuebot!
+        io = native_dispatch.DispatcherIO(
+            cli_fn=cli,
+            now_fn=lambda: datetime(2026, 12, 24, 6, 1, 0, tzinfo=timezone.utc),
+        )
+        disp = native_dispatch.NativeDispatcher(cfg, mode="dev", io=io)
+        disp._control_meta = dict(cli.issues["ctrl-1"]["metadata"])
+        disp._inspect_pools()
+        disp._run_explore_dispatch_in_dev(list(cli.issues.values()))
+        self.assertEqual(cli.issues[carrier["id"]]["assignee_id"], "issue-1")
+
+        # Issuebot inspects, creates real mtw:type:catalog and mtw:type:explore tickets (mtw:source:issuebot), and finalizes
+        issue_ticket = cli.issues[carrier["id"]]["metadata"]["mtw_ticket"]
+        inspected = intake_handoff.inspect_handoff(
+            cli, project="proj-1", scope=cfg["native_scope"],
+            issue_id=carrier["id"], ticket=issue_ticket, agent="issue-1",
+        )
+        cli.caller_id = "issue-1"
+        results = []
+        created_by_kind = {}
+        for item in inspected["items"]:
+            created = intake_handoff.submit_as_issuebot(
+                cli, project="proj-1", scope=cfg["native_scope"],
+                kind=item["kind"], title=item["title"], body=item["body"], agent="issue-1",
+            )
+            created_by_kind[item["kind"]] = created["id"]
+            results.append({"draft_id": item["id"], "status": "created", "issue_id": created["id"], "identifier": created["identifier"]})
+        intake_handoff.finalize_handoff(
+            cli, project="proj-1", scope=cfg["native_scope"],
+            issue_id=carrier["id"], ticket=issue_ticket, agent="issue-1", results=results,
+        )
+        cli.runs[carrier["id"]][-1]["status"] = "completed"
+
+        # Step 2 next pass: Dispatchbot closes the carrier and dispatches:
+        #   mtw:type:catalog -> Featurebot, mtw:type:explore -> QAbot!
+        disp.writes = 0
+        disp.write_limit = 60
+        disp._inspect_pools()
+        open_rows = [i for i in cli.issues.values() if i["status"] not in ("done", "cancelled")]
+        disp._run_dev_lane(open_rows)
+        disp._run_explore_dispatch_in_dev(open_rows)
+
+        self.assertEqual(cli.issues[carrier["id"]]["status"], "done")
+        self.assertEqual(cli.issues[created_by_kind["catalog"]]["assignee_id"], "feat-1")
+        self.assertEqual(cli.issues[created_by_kind["explore"]]["assignee_id"], "qa-1")
+        self.assertEqual(cli.issues[created_by_kind["explore"]]["status"], "in_progress")
+
+    def test_testcasebot_discovers_bug_and_hands_off_to_issuebot_for_review_or_human(self):
+        d, cli, cfg = self._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+        base_sha, head_sha, tree_sha = "1" * 40, "2" * 40, "3" * 40
+
+        # Case A: Testcasebot passes tests AND finds a real product bug -> --after review
+        cli.add_issue(
+            "tc-bug-review", title="mtw:[testcase] [P0] auth-login", status="backlog",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.TESTCASE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            meta={"mtw_native_scope": scope},
+        )
+        d._run_dev_lane(list(cli.issues.values()))
+        self.assertEqual(cli.issues["tc-bug-review"]["assignee_id"], "tc-1")
+        tc_ticket = cli.issues["tc-bug-review"]["metadata"]["mtw_ticket"]
+        tc_cand = f"{tc_ticket}:{base_sha}:{head_sha}:-:-:{tree_sha}"
+        cli.issues["tc-bug-review"]["metadata"]["mtw_candidate"] = tc_cand
+
+        staged = intake_handoff.stage_finding(
+            cli, project="proj-1", scope=scope, issue_id="tc-bug-review",
+            ticket=tc_ticket, agent="tc-1", kind="bug",
+            title="空密码未拦截返回500", description="测试提交空密码时服务端返回 500 而非 400",
+        )
+        self.assertEqual(staged["status"], "staged")
+        with self.assertRaises(ValueError):
+            intake_handoff.stage_finding(
+                cli, project="proj-1", scope=scope, issue_id="tc-bug-review",
+                ticket=tc_ticket, agent="tc-1", kind="catalog",
+                title="不允许非 bug", description="testcasebot 只允许提 bug 单",
+            )
+        ho = intake_handoff.handoff_to_issuebot(
+            cli, project="proj-1", scope=scope, issue_id="tc-bug-review",
+            ticket=tc_ticket, agent="tc-1", after="review",
+        )
+        self.assertEqual(ho["after"], "review")
+        cli.runs["tc-bug-review"][-1]["status"] = "completed"
+
+        # Dispatchbot settles testcase:intake -> assigns mtw:intake:pending to Issuebot
+        d.writes = 0
+        d.write_limit = 60
+        d._inspect_pools()
+        d._run_dev_lane(list(cli.issues.values()))
+        self.assertIn(contract.INTAKE_STAGE, {l["name"] for l in cli.issues["tc-bug-review"]["labels"]})
+        self.assertEqual(cli.issues["tc-bug-review"]["assignee_id"], "issue-1")
+
+        # Issuebot creates the real bug ticket and finalizes
+        issue_ticket = cli.issues["tc-bug-review"]["metadata"]["mtw_ticket"]
+        inspected = intake_handoff.inspect_handoff(
+            cli, project="proj-1", scope=scope, issue_id="tc-bug-review",
+            ticket=issue_ticket, agent="issue-1",
+        )
+        cli.caller_id = "issue-1"
+        bug = intake_handoff.submit_as_issuebot(
+            cli, project="proj-1", scope=scope, kind="bug",
+            title=inspected["items"][0]["title"], body=inspected["items"][0]["body"], agent="issue-1",
+        )
+        intake_handoff.finalize_handoff(
+            cli, project="proj-1", scope=scope, issue_id="tc-bug-review",
+            ticket=issue_ticket, agent="issue-1",
+            results=[{"draft_id": inspected["items"][0]["id"], "status": "created", "issue_id": bug["id"], "identifier": bug["identifier"]}],
+        )
+        cli.runs["tc-bug-review"][-1]["status"] = "completed"
+
+        # Dispatchbot advances tc-bug-review -> mtw:review:pending (Reviewbot) AND routes new bug -> Devbot!
+        d.writes = 0
+        d.write_limit = 60
+        d._inspect_pools()
+        d._run_dev_lane(list(cli.issues.values()))
+        tc_labels = {l["name"] for l in cli.issues["tc-bug-review"]["labels"]}
+        self.assertIn("mtw:review:pending", tc_labels)
+        self.assertNotIn(contract.INTAKE_STAGE, tc_labels)
+        self.assertNotIn("mtw_intake_requests", cli.issues["tc-bug-review"]["metadata"])
+        self.assertNotIn("mtw_intake_receipt", cli.issues["tc-bug-review"]["metadata"])
+        self.assertNotIn("mtw_intake_after", cli.issues["tc-bug-review"]["metadata"])
+        self.assertEqual(cli.issues["tc-bug-review"]["assignee_id"], "rev-1")
+        self.assertEqual(cli.issues[bug["id"]]["assignee_id"], "dev-1")
+
+        # Case B: Testcasebot blocked by product bug -> --after human -> Issuebot creates bug -> todo + mtw:need-human
+        cli.add_issue(
+            "tc-bug-human", title="mtw:[testcase] [P0] checkout", status="backlog",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.TESTCASE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            meta={"mtw_native_scope": scope},
+        )
+        d.writes = 0
+        d.write_limit = 60
+        d._inspect_pools()
+        d._run_dev_lane(list(cli.issues.values()))
+        tc2_ticket = cli.issues["tc-bug-human"]["metadata"]["mtw_ticket"]
+        intake_handoff.stage_finding(
+            cli, project="proj-1", scope=scope, issue_id="tc-bug-human",
+            ticket=tc2_ticket, agent="tc-1", kind="bug",
+            title="结算页崩溃", description="进入结算页白屏导致 E2E 无法继续",
+        )
+        ho2 = intake_handoff.handoff_to_issuebot(
+            cli, project="proj-1", scope=scope, issue_id="tc-bug-human",
+            ticket=tc2_ticket, agent="tc-1", after="human",
+        )
+        self.assertEqual(ho2["after"], "human")
+        cli.runs["tc-bug-human"][-1]["status"] = "completed"
+
+        d.writes = 0
+        d.write_limit = 60
+        d._inspect_pools()
+        d._run_dev_lane(list(cli.issues.values()))
+        self.assertEqual(cli.issues["tc-bug-human"]["assignee_id"], "issue-1")
+
+        i2_ticket = cli.issues["tc-bug-human"]["metadata"]["mtw_ticket"]
+        insp2 = intake_handoff.inspect_handoff(
+            cli, project="proj-1", scope=scope, issue_id="tc-bug-human",
+            ticket=i2_ticket, agent="issue-1",
+        )
+        bug2 = intake_handoff.submit_as_issuebot(
+            cli, project="proj-1", scope=scope, kind="bug",
+            title=insp2["items"][0]["title"], body=insp2["items"][0]["body"], agent="issue-1",
+        )
+        intake_handoff.finalize_handoff(
+            cli, project="proj-1", scope=scope, issue_id="tc-bug-human",
+            ticket=i2_ticket, agent="issue-1",
+            results=[{"draft_id": insp2["items"][0]["id"], "status": "created", "issue_id": bug2["id"], "identifier": bug2["identifier"]}],
+        )
+        cli.runs["tc-bug-human"][-1]["status"] = "completed"
+
+        d.writes = 0
+        d.write_limit = 60
+        d._inspect_pools()
+        d._run_dev_lane(list(cli.issues.values()))
+        tc2_labels = {l["name"] for l in cli.issues["tc-bug-human"]["labels"]}
+        self.assertEqual(cli.issues["tc-bug-human"]["status"], "todo")
+        self.assertIn("mtw:need-human", tc2_labels)
+        self.assertNotIn(contract.INTAKE_STAGE, tc2_labels)
+        self.assertNotIn("mtw_intake_after", cli.issues["tc-bug-human"]["metadata"])
+        self.assertNotIn("mtw_intake_requests", cli.issues["tc-bug-human"]["metadata"])
+        self.assertNotIn("mtw_intake_receipt", cli.issues["tc-bug-human"]["metadata"])
+        self.assertEqual(cli.issues["tc-bug-human"]["assignee_id"], "lead-1")
+
+        # Once unblocked (unassigned + mtw:need-human removed), _run_dev_lane re-dispatches tc-bug-human to Testcasebot!
+        cli.issues["tc-bug-human"]["assignee_id"] = None
+        cli.issues["tc-bug-human"]["labels"] = [
+            row for row in cli.issues["tc-bug-human"]["labels"] if row["name"] != "mtw:need-human"
+        ]
+        d.writes = 0
+        d.write_limit = 60
+        d._inspect_pools()
+        d._run_dev_lane(list(cli.issues.values()))
+        self.assertEqual(cli.issues["tc-bug-human"]["status"], "in_progress")
+        self.assertEqual(cli.issues["tc-bug-human"]["assignee_id"], "tc-1")
+
+    def test_step2_routes_catalog_to_featurebot_skipping_review_and_testcase_to_testcasebot(self):
+        d, cli, cfg = self._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+        base_sha = "1" * 40
+        head_sha = "2" * 40
+        tree_sha = "3" * 40
+
+        # 1. Catalog issue -> Featurebot -> Verifybot (skipping Reviewbot!)
+        cli.add_issue(
+            "cat-1", title="mtw:[catalog] 更新功能清单", status="backlog",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.CATALOG_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            meta={"mtw_native_scope": scope},
+        )
+        # 2. Testcase issue -> Testcasebot -> Reviewbot
+        cli.add_issue(
+            "tc-issue-1", title="mtw:[testcase] [P0] auth-login 补充测试", status="backlog",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.TESTCASE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            meta={"mtw_native_scope": scope},
+        )
+
+        d._run_dev_lane(list(cli.issues.values()))
+        self.assertEqual(cli.issues["cat-1"]["assignee_id"], "feat-1")
+        self.assertEqual(cli.issues["cat-1"]["status"], "in_progress")
+        self.assertEqual(cli.issues["tc-issue-1"]["assignee_id"], "tc-1")
+        self.assertEqual(cli.issues["tc-issue-1"]["status"], "in_progress")
+
+        # Featurebot completes with TICKET:verify -> directly skips Review to mtw:verify:stage-1!
+        cat_ticket = cli.issues["cat-1"]["metadata"]["mtw_ticket"]
+        cat_cand = f"{cat_ticket}:{base_sha}:{head_sha}:-:-:{tree_sha}"
+        cli.issues["cat-1"]["metadata"]["mtw_candidate"] = cat_cand
+        cli.issues["cat-1"]["metadata"]["mtw_result"] = f"{cat_ticket}:verify"
+        cli.runs["cat-1"][-1]["status"] = "completed"
+
+        # Testcasebot completes with TICKET:review -> goes to mtw:review:pending!
+        tc_ticket = cli.issues["tc-issue-1"]["metadata"]["mtw_ticket"]
+        tc_cand = f"{tc_ticket}:{base_sha}:{head_sha}:-:-:{tree_sha}"
+        cli.issues["tc-issue-1"]["metadata"]["mtw_candidate"] = tc_cand
+        cli.issues["tc-issue-1"]["metadata"]["mtw_result"] = f"{tc_ticket}:review"
+        cli.runs["tc-issue-1"][-1]["status"] = "completed"
+
+        d.writes = 0
+        d.write_limit = 60
+        d._inspect_pools()
+        d._run_dev_lane(list(cli.issues.values()))
+
+        cat_labels = {l["name"] for l in cli.issues["cat-1"]["labels"]}
+        self.assertIn("mtw:verify:stage-1", cat_labels)
+        self.assertNotIn("mtw:review:pending", cat_labels)
+        self.assertEqual(cli.issues["cat-1"]["metadata"]["mtw_reviewed"], f"skip-review:{cat_cand}")
+        self.assertEqual(cli.issues["cat-1"]["assignee_id"], "ver-1")
+
+        tc_labels = {l["name"] for l in cli.issues["tc-issue-1"]["labels"]}
+        self.assertIn("mtw:review:pending", tc_labels)
+        self.assertEqual(cli.issues["tc-issue-1"]["assignee_id"], "rev-1")
+
+    def test_verify_skip_review_and_path_allowlist_guards(self):
+        v_ticket = "300.v1.verify.ver-1"
+        cand = f"200.s1.scan.feat-1:{'1'*40}:{'2'*40}:-:-:{'3'*40}"
+        skip_tested = f"{v_ticket}:skip-review:{cand}"
+        self.assertIsNone(native_verify.parse_tested(skip_tested, allow_skip_review=False))
+        parsed = native_verify.parse_tested(skip_tested, allow_skip_review=True)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["review_ticket"], "skip-review")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "init")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            io = native_verify.VerifyIO(workspace_id="ws-1")
+            ver = native_verify.NativeVerifier(
+                issue_id="i-1", workspace="ws-1", project="p-1",
+                repository="github.com/org/repo", branch="main",
+                agent_id="ver-1", tech_lead="lead-1", io=io,
+            )
+
+            # Catalog allows ONLY .mtw/features/*.json
+            (repo / ".mtw" / "features").mkdir(parents=True)
+            (repo / ".mtw" / "features" / "index.json").write_text("{}\n", encoding="utf-8")
+            _git(repo, "add", ".mtw/features/index.json")
+            self.assertEqual(ver._validate_work_type_paths(str(repo), contract.CATALOG_LABEL, base), [])
+
+            (repo / "src").mkdir()
+            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            _git(repo, "add", "src/app.ts")
+            self.assertEqual(ver._validate_work_type_paths(str(repo), contract.CATALOG_LABEL, base), ["catalog_disallowed_paths"])
+            self.assertEqual(ver._validate_work_type_paths(str(repo), contract.TESTCASE_LABEL, base), ["testcase_disallowed_paths"])
+
+            # Reset and stage strictly test files + manifest for testcase
+            _git(repo, "reset", "--hard", base)
+            (repo / ".mtw" / "tests").mkdir(parents=True)
+            (repo / ".mtw" / "tests" / "manifest.json").write_text("{}\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "auth.test.ts").write_text("test('ok', () => {});\n", encoding="utf-8")
+            _git(repo, "add", ".mtw/tests/manifest.json", "tests/auth.test.ts")
+            self.assertEqual(ver._validate_work_type_paths(str(repo), contract.TESTCASE_LABEL, base), [])
+
+
+class CodeReviewRegressionSuiteTest(unittest.TestCase):
+    """Comprehensive regression tests for all code-review findings across Parts 2–5."""
+
+    def test_feature_catalog_issue_worktree_allows_named_branch_and_preserves_detached_default(self):
+        import os
+        from repo_fixture import clone_fixture
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            base_repo = parent / "repo"
+            issue_wt = parent / "wt-cat-1"
+            clone_fixture(base_repo)
+            _git(base_repo, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+            gcfg = parent / "gitconfig"
+            gcfg.write_text("[user]\n name = Reviewer\n email = reviewer@example.org\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=str(gcfg), GIT_CONFIG_NOSYSTEM="1")
+            branch_name = _git(base_repo, "branch", "--show-current")
+            base_sha = _git(base_repo, "rev-parse", "HEAD")
+            subprocess.run(
+                ["git", "-C", str(base_repo), "worktree", "add", "-b", "mtw/cat-1", str(issue_wt), "HEAD"],
+                env=env, check=True, capture_output=True,
+            )
+            cfg = {"workspace": "ws-1", "project": "proj-1", "repository": "github.com/org/repo", "branch": branch_name}
+            scope = contract.scope_digest(cfg)
+            cat_doc = {
+                "format": "mtw-features-v1",
+                "scope": scope,
+                "repository": "github.com/org/repo",
+                "branch": branch_name,
+                "head": base_sha,
+                "categories": {
+                    "Auth": [{
+                        "id": "auth-login",
+                        "name": "Login",
+                        "commit": base_sha,
+                        "change": "Added login entry",
+                        "priority": "P0",
+                        "focus": "Login flow",
+                        "regression": {
+                            "id": "reg-auth-login",
+                            "priority": "P0",
+                            "precondition": "Opened /login",
+                            "expected": "Logs in cleanly",
+                            "evidence": "Screenshot of dashboard",
+                        },
+                    }],
+                },
+            }
+            cat_file = issue_wt / ".mtw" / "features" / "index.json"
+            cat_file.parent.mkdir(parents=True)
+            cat_file.write_text(json.dumps(cat_doc), encoding="utf-8")
+            _git(issue_wt, "add", ".mtw/features/index.json")
+
+            common_args = [
+                sys.executable, str(scripts_dir / "feature_catalog.py"),
+                "--repo", str(issue_wt), "--path", ".mtw/features/index.json",
+                "--workspace", "ws-1", "--project", "proj-1",
+                "--repository", "github.com/org/repo", "--branch", branch_name,
+                "--base", base_sha, "--mode", "allow",
+            ]
+            without_flag = subprocess.run(common_args, env=env, capture_output=True, text=True)
+            self.assertNotEqual(without_flag.returncode, 0)
+            self.assertIn("expected_detached_worktree", without_flag.stderr)
+
+            with_flag = subprocess.run([*common_args, "--issue-worktree"], env=env, capture_output=True, text=True)
+            self.assertEqual(with_flag.returncode, 0, with_flag.stderr)
+            self.assertEqual(json.loads(with_flag.stdout)["features"], 1)
+
+    def test_nested_playwright_root_and_scan_test_publish_authorization_boundaries(self):
+        import dev_checks
+
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        d, cli, cfg = helper._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+
+        # 1) _collect_probe_drafts suppresses testcase drafts when test_publish == "deny"
+        d.test_publish = "deny"
+        d._probe_catalog_summary = lambda _tip: {"status": "valid", "head": "a" * 40, "path": ".mtw/features/index.json"}
+        d._probe_testcase_targets = lambda _tip, _sum: [{"id": "auth-login", "priority": "P0"}]
+        self.assertEqual(d._collect_probe_drafts("a" * 40, [], []), [])
+        d.test_publish = "allow"
+        drafts = d._collect_probe_drafts("a" * 40, [], [])
+        self.assertEqual(len(drafts), 1)
+        self.assertEqual(drafts[0]["kind"], "testcase")
+
+        # 2) _run_dev_lane escalates catalog & testcase issues when publish is denied
+        d.scan_publish = "deny"
+        d.test_publish = "deny"
+        cli.add_issue(
+            "cat-denied", title="mtw:[catalog] update", status="backlog",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.CATALOG_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            meta={"mtw_native_scope": scope},
+        )
+        cli.add_issue(
+            "tc-denied", title="mtw:[testcase] [P0] login", status="backlog",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.TESTCASE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            meta={"mtw_native_scope": scope},
+        )
+        d._run_dev_lane(list(cli.issues.values()))
+        self.assertIn("mtw:need-human", {l["name"] for l in cli.issues["cat-denied"]["labels"]})
+        self.assertIn("mtw:need-human", {l["name"] for l in cli.issues["tc-denied"]["labels"]})
+        self.assertEqual(cli.issues["cat-denied"]["assignee_id"], "lead-1")
+        self.assertEqual(cli.issues["tc-denied"]["assignee_id"], "lead-1")
+
+        # 3) Nested playwright_root/playwright_test_dir and deny checks in native_verify & dev_checks
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            home.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "init")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            native_state_doc = {
+                "scan_git_authorization": {"publish": "deny"},
+                "test_git_authorization": {
+                    "publish": "deny",
+                    "scope": {"playwright_root": "frontend", "playwright_test_dir": "e2e"},
+                },
+            }
+            (home / "native.json").write_text(json.dumps(native_state_doc), encoding="utf-8")
+
+            io = native_verify.VerifyIO(workspace_id="ws-1")
+            ver = native_verify.NativeVerifier(
+                issue_id="i-1", workspace="ws-1", project="proj-1",
+                repository="github.com/org/repo", branch="main",
+                agent_id="ver-1", tech_lead="lead-1", io=io,
+            )
+            ver.runtime_home = home
+            grants = {
+                "delivery": True,
+                "merge": True,
+                "ci_branch": "auto",
+                "optimization": {"commit": "allow", "push": "allow", "merge": "allow"},
+            }
+            self.assertFalse(ver._can_commit_push(contract.CATALOG_LABEL, grants))
+            self.assertFalse(ver._can_merge(contract.CATALOG_LABEL, grants))
+            self.assertFalse(ver._can_commit_push(contract.TESTCASE_LABEL, grants))
+            self.assertFalse(ver._can_merge(contract.TESTCASE_LABEL, grants))
+
+            # Nested playwright_root="frontend", playwright_test_dir="e2e": frontend/e2e allowed, root specs disallowed
+            (repo / "frontend" / "e2e").mkdir(parents=True)
+            (repo / "frontend" / "e2e" / "login.spec.ts").write_text("test('x', () => {});\n", encoding="utf-8")
+            _git(repo, "add", "frontend/e2e/login.spec.ts")
+            self.assertEqual(ver._validate_work_type_paths(str(repo), contract.TESTCASE_LABEL, base), [])
+            (repo / "specs").mkdir()
+            (repo / "specs" / "root.md").write_text("# wrong root\n", encoding="utf-8")
+            _git(repo, "add", "specs/root.md")
+            self.assertEqual(ver._validate_work_type_paths(str(repo), contract.TESTCASE_LABEL, base), ["testcase_disallowed_paths"])
+
+            # dev_checks.main() also enforces scan/test deny from native.json
+            for check_role, staged_path, err_fragment in (
+                ("scan", ".mtw/features/index.json", "denied by scan_git_authorization"),
+                ("testcase", "frontend/e2e/login.spec.ts", "denied by test_git_authorization"),
+            ):
+                def fake_auth(_cli, parsed_args, _r=check_role):
+                    parsed_args.role = _r
+                    return True, None
+
+                argv = [
+                    "dev_checks.py", "--workspace", "ws-1", "--project", "proj-1",
+                    "--repository", "github.com/org/repo", "--branch", "main",
+                    "--issue", "cat-check", "--ticket", "100.s1.scan.feat-1",
+                    "--base", base, "--evidence-dir", str(root / "ev"),
+                ]
+                with patch.object(sys, "argv", argv), \
+                        patch.object(dev_checks, "installed_home", return_value=home), \
+                        patch.object(dev_checks, "authorize", side_effect=fake_auth), \
+                        patch.object(dev_checks, "snapshot", return_value={"paths": [staged_path], "tree": "a" * 40}), \
+                        self.assertRaisesRegex(ValueError, err_fragment):
+                    dev_checks.main()
+
+    def test_worker_context_candidate_files_wake_fallback_and_drain_handoff(self):
+        import os
+        import dispatch_recovery
+        import worker_context
+        from native_autopilots import dev_prompt, qa_handoff_prompt
+
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        d, cli, cfg = helper._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+
+        # Configure autopilots: active dev rule, retired/paused qa_handoff rule
+        cli.autopilots["ap-dev"] = {
+            "id": "ap-dev", "workspace_id": "ws-1", "project_id": "proj-1",
+            "status": "active", "execution_mode": "run_only",
+            "assignee_id": "dispatch-1", "description": dev_prompt(scope),
+            "_triggers": [{"kind": "schedule", "enabled": True, "next_run_at": "2099-01-01T00:00:00Z"}],
+        }
+        cli.autopilots["ap-qah"] = {
+            "id": "ap-qah", "workspace_id": "ws-1", "project_id": "proj-1",
+            "status": "paused", "execution_mode": "run_only",
+            "assignee_id": "explore-1", "description": qa_handoff_prompt(scope),
+        }
+        triggered = []
+        orig_call = cli.__call__
+
+        def cli_with_trigger(*args, **kw):
+            if args[:2] == ("autopilot", "trigger"):
+                triggered.append(args[2])
+                return {"run_id": "trig-1"}
+            return orig_call(*args, **kw)
+
+        # 1) worker_context supports scan, testcase (workspace_names + needs_english_slug), and issue (in_review)
+        for role_name, st, extra_labels in (
+            ("scan", "in_progress", [contract.CATALOG_LABEL]),
+            ("testcase", "in_progress", [contract.TESTCASE_LABEL]),
+            ("issue", "in_review", [contract.EXPLORE_LABEL, contract.INTAKE_STAGE]),
+        ):
+            iid = f"wc-{role_name}"
+            tk = f"100.t.{role_name}.ag-{role_name}"
+            cli.add_issue(
+                iid, title="mtw:[testcase] 中文标题测试" if role_name != "issue" else "mtw:[explore] intake",
+                status=st, assignee=f"ag-{role_name}",
+                labels=extra_labels,
+                meta={
+                    "mtw_native_scope": scope, "mtw_ticket": tk,
+                    "mtw_native_claim": json.dumps({"ticket": tk, "role": role_name, "agent": f"ag-{role_name}", "run_id": f"run-{iid}"}),
+                },
+            )
+            cli.runs[iid].append({"id": f"run-{iid}", "agent_id": f"ag-{role_name}", "status": "running"})
+            wargs = MagicMock(
+                workspace="ws-1", project="proj-1", scope=scope, agent=f"ag-{role_name}", issue=iid, role=role_name,
+            )
+            with patch.dict(os.environ, {"MULTICA_AGENT_ID": f"ag-{role_name}"}):
+                ctx = worker_context.context(cli_with_trigger, wargs)
+            if role_name in ("scan", "testcase"):
+                self.assertIn("workspace_names", ctx)
+                self.assertTrue(ctx.get("needs_english_slug"))
+            else:
+                self.assertNotIn("workspace_names", ctx)
+
+        # 2) wake_dispatch falls back from retired/paused qa_handoff rule to active dev Dispatchbot rule
+        qa_tk = "110.q1.qa.qa-1"
+        qa_issue = cli.add_issue(
+            "qa-wake-fallback", title="mtw:[explore] auth", status="in_progress", assignee="qa-1",
+            labels=[contract.EXPLORE_LABEL],
+            meta={
+                "mtw_native_scope": scope, "mtw_ticket": qa_tk, "mtw_result": f"{qa_tk}:intake",
+                "mtw_native_claim": json.dumps({
+                    "ticket": qa_tk, "role": "qa", "agent": "qa-1", "run_id": "run-qw",
+                    "dispatch_wake": {"rule": "ap-qah", "control": "ctrl-1", "agent": "dispatch-1", "lane": "qa_handoff"},
+                }),
+            },
+        )
+        wake_res = dispatch_runtime.wake_dispatch(
+            cli_with_trigger, qa_issue, json.loads(qa_issue["metadata"]["mtw_native_claim"]),
+            datetime(2026, 12, 24, 6, 1, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(wake_res, "requested")
+        self.assertEqual(triggered, ["ap-dev"])
+
+        # 3) Testcasebot worktree handoff (--after review --base) snapshots mtw_candidate & mtw_candidate_files,
+        #    receipt normalizes id -> draft_id, and drain mode allows in-batch bug follow-up while blocking explorebot carrier!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "init")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            tc_iid = "tc-in-drain"
+            tc_tk = "200.tc.testcase.tc-1"
+            cli.add_issue(
+                tc_iid, title="mtw:[testcase] [P0] login", status="in_progress", assignee="tc-1",
+                creator_type="agent", creator_id="issue-1",
+                labels=[contract.TESTCASE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+                meta={"mtw_native_scope": scope, "mtw_ticket": tc_tk},
+            )
+            from issue_workspace import workspace_names
+            names = workspace_names(cli.issues[tc_iid], None)
+            dir_name = names["directory"]
+            branch_name = names["branch"]
+            wt_dir = root / dir_name
+            _git(repo, "worktree", "add", "-b", branch_name, str(wt_dir), "HEAD")
+            common_dir = str((Path(_git(wt_dir, "rev-parse", "--git-common-dir"))).resolve())
+            ws_record = {
+                "version": 1, "state": "ready", "issue": tc_iid, "scope": scope,
+                "path": str(wt_dir), "branch": branch_name, "common_dir": common_dir,
+                "base_sha": base_sha, "dev_runtime_id": "rt-1", "daemon_id": "d-1",
+            }
+            cli.issues[tc_iid]["metadata"]["mtw_issue_workspace"] = json.dumps(ws_record)
+            cli.issues[tc_iid]["metadata"]["mtw_native_claim"] = json.dumps({
+                "ticket": tc_tk, "role": "testcase", "agent": "tc-1", "run_id": "run-tc-drain",
+                "control_issue": "ctrl-1",
+                "dispatch_wake": {"rule": "ap-dev", "control": "ctrl-1", "agent": "dispatch-1", "lane": "dev"},
+            })
+            cli.runs[tc_iid].append({"id": "run-tc-drain", "agent_id": "tc-1", "status": "running"})
+
+            # Also add an Explorebot carrier in mtw:intake:pending
+            exp_carrier = "exp-carrier-drain"
+            exp_tk = "205.iss.issue.issue-1"
+            cli.add_issue(
+                exp_carrier, title="mtw:[explore] intake:catalog", status="in_review", assignee="issue-1",
+                creator_type="agent", creator_id="explore-1",
+                labels=[contract.EXPLORE_LABEL, contract.INTAKE_STAGE],
+                meta={
+                    "mtw_native_scope": scope, "mtw_ticket": exp_tk, "mtw_intake_origin": "explorebot",
+                    "mtw_intake_requests": json.dumps({
+                        "version": 1, "ticket": "explore.n", "source": "explorebot",
+                        "items": [{"id": "cat-1", "kind": "catalog", "title": "mtw:[catalog] sync", "body": "sync"}],
+                    }),
+                    "mtw_native_claim": json.dumps({
+                        "ticket": exp_tk, "role": "issue", "stage": contract.INTAKE_STAGE,
+                        "agent": "issue-1", "run_id": "run-exp-c", "control_issue": "ctrl-1",
+                    }),
+                },
+            )
+            cli.runs[exp_carrier].append({"id": "run-exp-c", "agent_id": "issue-1", "status": "running"})
+
+            # Arm drain batch containing tc-in-drain AND exp-carrier-drain
+            cli.issues["ctrl-1"]["metadata"][contract.WORK_WINDOW_KEY] = contract.encode_work_window({
+                "version": 1, "state": "armed", "mode": "drain",
+                "issue_ids": [tc_iid, exp_carrier], "timezone": "UTC",
+            })
+
+            # Stage a test change inside wt_dir
+            (wt_dir / "tests").mkdir()
+            (wt_dir / "tests" / "login.test.ts").write_text("test('ok', () => {});\n", encoding="utf-8")
+            _git(wt_dir, "add", "tests/login.test.ts")
+
+            # In-batch Testcasebot CAN stage a bug during drain and handoff --after review --base!
+            staged = intake_handoff.stage_finding(
+                cli_with_trigger, project="proj-1", scope=scope, issue_id=tc_iid,
+                ticket=tc_tk, agent="tc-1", kind="bug",
+                title="登录接口边界500", description="密码超长触发500",
+            )
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(wt_dir)
+                ho = intake_handoff.handoff_to_issuebot(
+                    cli_with_trigger, project="proj-1", scope=scope, issue_id=tc_iid,
+                    ticket=tc_tk, agent="tc-1", after="review", base=base_sha,
+                )
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertIn("candidate", ho)
+            self.assertEqual(ho["files"], 1)
+            self.assertIn("mtw_candidate_files", cli.issues[tc_iid]["metadata"])
+
+            # Transition tc-in-drain to Issuebot mtw:intake:pending
+            cli.runs[tc_iid][-1]["status"] = "completed"
+            iss_tk = "210.iss.issue.issue-1"
+            cli.issues[tc_iid]["status"] = "in_review"
+            cli.issues[tc_iid]["assignee_id"] = "issue-1"
+            cli.issues[tc_iid]["labels"].append({"id": cli.labels[contract.INTAKE_STAGE], "name": contract.INTAKE_STAGE})
+            cli.issues[tc_iid]["metadata"]["mtw_ticket"] = iss_tk
+            cli.issues[tc_iid]["metadata"]["mtw_consumed"] = tc_tk
+            cli.issues[tc_iid]["metadata"]["mtw_native_claim"] = json.dumps({
+                "ticket": iss_tk, "role": "issue", "stage": contract.INTAKE_STAGE,
+                "agent": "issue-1", "run_id": "run-iss-tc", "control_issue": "ctrl-1",
+            })
+            cli.runs[tc_iid].append({"id": "run-iss-tc", "agent_id": "issue-1", "status": "running"})
+
+            # Issuebot submitting bug WITH --source-issue tc-in-drain succeeds during drain!
+            cli.caller_id = "issue-1"
+            created_bug = intake_handoff.submit_as_issuebot(
+                cli_with_trigger, project="proj-1", scope=scope, kind="bug",
+                title="mtw:[bug] 登录接口边界500", body="密码超长触发500", agent="issue-1",
+                source_issue=tc_iid, source_ticket=iss_tk,
+            )
+            self.assertEqual(created_bug["status"], "created")
+
+            # Meanwhile, Explorebot carrier remains blocked as "draining" even if passed as --source-issue!
+            blocked_carrier_sub = intake_handoff.submit_as_issuebot(
+                cli_with_trigger, project="proj-1", scope=scope, kind="catalog",
+                title="mtw:[catalog] sync", body="sync", agent="issue-1",
+                source_issue=exp_carrier, source_ticket=exp_tk,
+            )
+            self.assertEqual(blocked_carrier_sub, {"status": "draining"})
+
+            # finalize_handoff accepts "id" as alias for "draft_id"
+            fin = intake_handoff.finalize_handoff(
+                cli_with_trigger, project="proj-1", scope=scope, issue_id=tc_iid,
+                ticket=iss_tk, agent="issue-1",
+                results=[{"id": staged["draft_id"], "status": "created", "issue_id": created_bug["id"], "identifier": created_bug["identifier"]}],
+            )
+            self.assertEqual(fin["receipt"]["results"][0]["draft_id"], staged["draft_id"])
+
+            # dispatch_recovery.reconcile_intake cleanly reconciles followup:<scope> reservation & explore titles
+            nonce = "f" * 32
+            cli.issues["ctrl-1"]["metadata"][f"mtw_intake.{nonce}"] = f"followup:{scope}"
+            marked = intake_handoff.queue_drain.marked_body("body", f"MTW_ISSUE {nonce}", scope, "mtw:[bug] interrupted drain bug")
+            cli.add_issue(
+                "interrupted-drain-bug", title="mtw:[bug] interrupted drain bug", status="backlog",
+                creator_type="agent", creator_id="issue-1", desc=marked,
+            )
+            cli.runs[tc_iid][-1]["status"] = "completed"
+            cli.runs[exp_carrier][-1]["status"] = "completed"
+            d._control_meta = cli.issues["ctrl-1"]["metadata"]
+            dispatch_recovery.reconcile_intake(d, list(cli.issues.values()), draining=True)
+            self.assertNotIn(f"mtw_intake.{nonce}", cli.issues["ctrl-1"]["metadata"])
+            self.assertIn(contract.ISSUE_BUG_SOURCE_LABEL, {l["name"] for l in cli.issues["interrupted-drain-bug"]["labels"]})
+
+    def test_pending_qa_grace_window_carrier_dedupe_word_boundary_and_watchdog_catalog(self):
+        import native_watchdog
+        import watchdog_identity
+
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        disp, cli, cfg = helper._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+        now_ts = int(disp.io.now().timestamp())
+
+        # 1) Fresh mtw_native_qa_session (within claim_grace_seconds) waits without raising unfinished_qa_session_creation
+        nonce = "1234567890abcdef1234567890abcdef"
+        cli.add_issue(
+            "mid-create", title="mtw:[explore] intake:catalog", status="in_review",
+            creator_type="agent", creator_id="explore-1",
+            labels=[contract.EXPLORE_LABEL],
+            desc=f"MTW_QA_SESSION {scope} {nonce}\npartial",
+            meta={},
+        )
+        rec = {"nonce": nonce, "since": now_ts - 5, "state": "prepared", "issue_id": "mid-create", "misses": 0}
+        cli.issues["ctrl-1"]["metadata"]["mtw_native_qa_session"] = json.dumps(rec)
+        disp._control_meta = dict(cli.issues["ctrl-1"]["metadata"])
+        self.assertFalse(disp._recover_pending_qa_creation(list(cli.issues.values())))
+        self.assertEqual(disp.report["blocked"], [])
+        self.assertEqual(disp.report["waiting"], 1)
+
+        # Once grace window expires on an unstarted in_review carrier with NO mtw_intake_requests, it cancels cleanly
+        rec["since"] = now_ts - (contract.POLICY["claim_grace_seconds"] + 10)
+        cli.issues["ctrl-1"]["metadata"]["mtw_native_qa_session"] = json.dumps(rec)
+        disp._control_meta = dict(cli.issues["ctrl-1"]["metadata"])
+        self.assertTrue(disp._recover_pending_qa_creation(list(cli.issues.values())))
+        self.assertEqual(cli.issues["mid-create"]["status"], "cancelled")
+        self.assertNotIn("mtw_native_qa_session", cli.issues["ctrl-1"]["metadata"])
+
+        # 2) Open explorebot carrier with mtw:need-human prevents spawning duplicate carriers,
+        #    and paused/cooling QA workers give qa_capacity == 0
+        exp, cli2, _ = helper._make_dispatcher("qa")
+        exp._gh_branch_tip = lambda: "a" * 40
+        exp._probe_catalog_summary = lambda _tip: {"status": "behind", "head": "b" * 40, "path": ".mtw/features/index.json"}
+        cli2.add_issue(
+            "human-carrier", title="mtw:[explore] intake:catalog", status="in_review",
+            creator_type="agent", creator_id="explore-1",
+            labels=[contract.EXPLORE_LABEL, "mtw:need-human"],
+            meta={"mtw_native_scope": cli2.scope, "mtw_intake_origin": "explorebot"},
+        )
+        exp._run_qa_lane(list(cli2.issues.values()))
+        carriers = [i for i in cli2.issues.values() if i["metadata"].get("mtw_intake_origin") == "explorebot"]
+        self.assertEqual(len(carriers), 1)
+
+        # Remove human-carrier, pause qa-1, and make catalog valid -> 0 drafts (qa_capacity == 0)
+        cli2.issues["human-carrier"]["status"] = "done"
+        exp._pool_status["qa"][0]["paused"] = True
+        exp._probe_catalog_summary = lambda _tip: {"status": "valid", "head": "a" * 40, "path": ".mtw/features/index.json"}
+        exp._probe_testcase_targets = lambda _tip, _sum: [
+            {"id": "auth-login", "priority": "P0"},
+        ]
+        # Word-bounded regex: open testcase for auth-login-sso must NOT suppress auth-login!
+        cli2.add_issue(
+            "tc-sso", title="mtw:[testcase] [P0] auth-login-sso", status="todo",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.TESTCASE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            desc="- 功能 ID：`auth-login-sso`",
+            meta={"mtw_native_scope": cli2.scope},
+        )
+        open_now = [i for i in cli2.issues.values() if i["status"] != "done"]
+        probe_drafts = exp._collect_probe_drafts("a" * 40, open_now, [])
+        self.assertEqual(len(probe_drafts), 1)
+        self.assertEqual(probe_drafts[0]["feature_id"], "auth-login")
+
+        # Now add open testcase for exact auth-login (in description only) -> hydrated & deduplicated!
+        cli2.add_issue(
+            "tc-exact", title="mtw:[testcase] [P0] 登录补测", status="todo",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.TESTCASE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            desc="- 功能 ID：`auth-login`",
+            meta={"mtw_native_scope": cli2.scope},
+        )
+        stub_without_desc = [{k: v for k, v in i.items() if k != "description"} for i in cli2.issues.values() if i["status"] != "done"]
+        self.assertEqual(exp._collect_probe_drafts("a" * 40, stub_without_desc, []), [])
+
+        # 3) watchdog_identity.pinned_rules excludes all retired_*_autopilot_id keys,
+        #    and native_watchdog.check reads top-level health["catalog"] when scan lane is retired
+        pinned = watchdog_identity.pinned_rules({
+            "autopilot_id": "ap-dev",
+            "qa_autopilot_id": "ap-qa",
+            "retired_ci_autopilot_id": "ap-ci",
+            "retired_scan_autopilot_id": "ap-scan",
+            "retired_test_autopilot_id": "ap-test",
+            "retired_qa_handoff_autopilot_id": "ap-qah",
+        })
+        self.assertEqual(pinned, {"autopilot_id": "ap-dev", "qa_autopilot_id": "ap-qa"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            whome = Path(tmp).resolve()
+            wstate = {
+                "workspace": "ws-1", "project": "proj-1", "repository": "github.com/org/repo",
+                "branch": "main", "owner": "owner-1", "tech_lead": "lead-1", "control_issue": "ctrl-1",
+                "agents": [{"role": "Dispatchbot", "agent_id": "dispatch-1", "agent_name": "mtw:Dispatch"}],
+            }
+            (whome / "native.json").write_text(json.dumps(wstate), encoding="utf-8")
+            fake_health = {
+                "status": "active", "operator_hold": None, "blockers": [], "lanes": {"dev": {}, "qa": {}},
+                "catalog": {"status": "valid", "features": 12},
+                "watchdog_run": "wrun-1", "watchdog_task": "wtask-1",
+            }
+            with patch.object(native_watchdog, "inspect", return_value=fake_health), \
+                    patch.object(native_watchdog, "inventory", return_value={}), \
+                    patch.object(native_watchdog.FeishuNotifier, "from_cache_dir", return_value=None):
+                wres = native_watchdog.check(whome, apply=True, scheduled=True)
+            self.assertEqual(wres["catalog"], {"status": "valid", "features": 12})
+
+    def test_retired_qa_handoff_quota_failure_does_not_trigger_protection_pause(self):
+        from native_autopilots import dev_prompt, qa_handoff_prompt, qa_prompt
+
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        d, cli, cfg = helper._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+        cli.autopilots["ap-dev"] = {
+            "id": "ap-dev", "workspace_id": "ws-1", "project_id": "proj-1",
+            "status": "active", "execution_mode": "run_only",
+            "assignee_id": "dispatch-1", "description": dev_prompt(scope),
+        }
+        cli.autopilots["ap-qa"] = {
+            "id": "ap-qa", "workspace_id": "ws-1", "project_id": "proj-1",
+            "status": "active", "execution_mode": "run_only",
+            "assignee_id": "explore-1", "description": qa_prompt(scope),
+        }
+        cli.autopilots["ap-qah"] = {
+            "id": "ap-qah", "workspace_id": "ws-1", "project_id": "proj-1",
+            "status": "paused", "execution_mode": "run_only",
+            "assignee_id": "dispatch-1", "description": qa_handoff_prompt(scope),
+        }
+        orig_call = cli.__call__
+
+        def cli_with_qah_quota(*args, **kw):
+            if args[:2] == ("autopilot", "runs"):
+                rid = args[2]
+                if rid == "ap-qah":
+                    return {
+                        "runs": [{
+                            "id": "r-quota", "autopilot_id": "ap-qah", "status": "failed",
+                            "failure_reason": "usage_limit", "created_at": "2026-12-24T05:50:00Z",
+                        }],
+                        "total": 1,
+                    }
+                return {
+                    "runs": [{
+                        "id": f"r-{rid}", "autopilot_id": rid, "status": "completed",
+                        "created_at": "2026-12-24T05:55:00Z",
+                    }],
+                    "total": 1,
+                }
+            return orig_call(*args, **kw)
+
+        d.io = native_dispatch.DispatcherIO(cli_fn=cli_with_qah_quota, now_fn=d.io.now)
+        self.assertIsNone(d._check_autopilot_protection_and_staleness())
+        self.assertNotIn("qa_handoff", d._autopilots)
+        self.assertIsNotNone(d._qa_handoff_autopilot)
+        self.assertNotIn("mtw_native_protection", cli.issues["ctrl-1"]["metadata"])
+
+    def test_large_explore_carrier_stays_under_8kb_orders_meta_before_stage_and_refetches(self):
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        exp, cli, cfg = helper._make_dispatcher("qa")
+        scope = cfg["native_scope"]
+        call_order = []
+        orig_call = cli.__call__
+
+        def tracking_cli(*args, **kw):
+            if args[:3] == ("issue", "metadata", "set") and args[3].startswith("created-"):
+                call_order.append(("meta", args[args.index("--key") + 1]))
+            elif args[:3] == ("issue", "label", "add") and args[3].startswith("created-"):
+                call_order.append(("label", cli.label_by_id[args[4]]))
+            return orig_call(*args, **kw)
+
+        exp.io = native_dispatch.DispatcherIO(cli_fn=tracking_cli, now_fn=exp.io.now)
+        big_drafts = [
+            {
+                "id": f"qa-big-{idx}",
+                "kind": "explore",
+                "title": f"mtw:[explore] [P0] core-flow-{idx}",
+                "priority": "P0",
+                "body": f"MTW_QA_SESSION {scope} nonce-{idx}\n\n## 探索目标\n" + ("详细检查步骤与验收边界 " * 120),
+            }
+            for idx in range(3)
+        ]
+        self.assertTrue(exp._create_explore_intake_carrier(drafts=big_drafts, tip="a" * 40))
+        carrier = next(i for i in cli.issues.values() if i["metadata"].get("mtw_intake_origin") == "explorebot")
+        raw_reqs = carrier["metadata"]["mtw_intake_requests"]
+        self.assertLess(len(raw_reqs.encode("utf-8")), 600)
+        # Metadata MUST be written BEFORE mtw:intake:pending label!
+        self.assertLess(call_order.index(("meta", "mtw_intake_requests")), call_order.index(("label", contract.INTAKE_STAGE)))
+
+        # Issuebot inspect_handoff hydrates every multi-KB body byte-for-byte from carrier description!
+        iss_ticket = "300.iss.issue.issue-1"
+        carrier["assignee_id"] = "issue-1"
+        carrier["metadata"]["mtw_ticket"] = iss_ticket
+        carrier["metadata"]["mtw_native_claim"] = json.dumps({
+            "ticket": iss_ticket, "role": "issue", "stage": contract.INTAKE_STAGE,
+            "agent": "issue-1", "run_id": "run-big-iss",
+        })
+        cli.runs[carrier["id"]].append({"id": "run-big-iss", "agent_id": "issue-1", "status": "running"})
+        inspected = intake_handoff.inspect_handoff(
+            cli, project="proj-1", scope=scope, issue_id=carrier["id"], ticket=iss_ticket, agent="issue-1",
+        )
+        self.assertEqual([it["body"] for it in inspected["items"]], [d["body"].strip() for d in big_drafts])
+
+        # Reclaimable meta keys clean up mtw_intake_* once past INTAKE_STAGE
+        reclaim = exp._reclaimable_meta_keys(
+            {
+                "mtw_ticket": iss_ticket,
+                "mtw_consumed": iss_ticket,
+                "mtw_intake_requests": raw_reqs,
+                "mtw_intake_receipt": '{"version":1}',
+                "mtw_intake_after": "review",
+            },
+            {"mtw:type:testcase", "mtw:review:pending"},
+        )
+        for key in ("mtw_intake_requests", "mtw_intake_receipt", "mtw_intake_after"):
+            self.assertIn(key, reclaim)
+
+        # Concurrent Phase 1.5 re-fetch safety:
+        # (a) stale snapshot missing mtw_intake_requests -> live issue has it -> dispatches without escalating
+        # (b) stale snapshot missing mtw_intake_requests -> fresh mtw_native_qa_session on CONTROL -> waits without escalating
+        # (c) when Issuebot pool is full, remaining pending_intake items are all counted in eligible & waiting
+        disp, cli2, _ = helper._make_dispatcher("dev")
+        disp._pool_status["issue"][0]["limit"] = 1
+        c1 = cli2.add_issue(
+            "c-refetch", title="mtw:[explore] intake:1", status="in_review",
+            labels=[contract.EXPLORE_LABEL, contract.INTAKE_STAGE],
+            desc=f"MTW_QA_SESSION {scope} n1\n## [catalog] mtw:[catalog] sync\nbody\n",
+            meta={"mtw_native_scope": scope, "mtw_intake_origin": "explorebot"},
+        )
+        stale_c1 = json.loads(json.dumps(c1))
+        cli2.issues["c-refetch"]["metadata"]["mtw_intake_requests"] = json.dumps({
+            "version": 1, "ticket": "explore.n1", "source": "explorebot",
+            "items": [{"id": "d1", "kind": "catalog", "title": "mtw:[catalog] sync"}],
+        })
+        c2 = cli2.add_issue(
+            "c-fresh-pending", title="mtw:[explore] intake:2", status="in_review",
+            labels=[contract.EXPLORE_LABEL, contract.INTAKE_STAGE],
+            desc=f"MTW_QA_SESSION {scope} n-inflight\n",
+            meta={"mtw_native_scope": scope},
+        )
+        stale_c2 = json.loads(json.dumps(c2))
+        now_ts = int(disp.io.now().timestamp())
+        cli2.issues["ctrl-1"]["metadata"]["mtw_native_qa_session"] = json.dumps({
+            "nonce": "n-inflight", "since": now_ts - 5, "state": "prepared", "issue_id": "c-fresh-pending",
+        })
+        c3 = cli2.add_issue(
+            "c-queued-2", title="mtw:[explore] intake:3", status="in_review",
+            labels=[contract.EXPLORE_LABEL, contract.INTAKE_STAGE],
+            desc=f"MTW_QA_SESSION {scope} n3\n## [catalog] mtw:[catalog] s2\nb\n",
+            meta={
+                "mtw_native_scope": scope,
+                "mtw_intake_requests": json.dumps({
+                    "version": 1, "ticket": "explore.n3", "source": "explorebot",
+                    "items": [{"id": "d3", "kind": "catalog", "title": "mtw:[catalog] s2"}],
+                }),
+            },
+        )
+        c4 = cli2.add_issue(
+            "c-queued-3", title="mtw:[explore] intake:4", status="in_review",
+            labels=[contract.EXPLORE_LABEL, contract.INTAKE_STAGE],
+            desc=f"MTW_QA_SESSION {scope} n4\n## [catalog] mtw:[catalog] s3\nb\n",
+            meta={
+                "mtw_native_scope": scope,
+                "mtw_intake_requests": json.dumps({
+                    "version": 1, "ticket": "explore.n4", "source": "explorebot",
+                    "items": [{"id": "d4", "kind": "catalog", "title": "mtw:[catalog] s3"}],
+                }),
+            },
+        )
+        disp._settle_and_dispatch_explore_items(
+            [stale_c1, stale_c2, c3, c4],
+            [stale_c1, stale_c2, c3, c4],
+            creation_clear=True,
+            pending=None,
+        )
+        self.assertEqual(cli2.issues["c-refetch"]["assignee_id"], "issue-1")
+        self.assertNotIn("mtw:need-human", {l["name"] for l in cli2.issues["c-refetch"]["labels"]})
+        self.assertNotIn("mtw:need-human", {l["name"] for l in cli2.issues["c-fresh-pending"]["labels"]})
+        # c-refetch dispatched (eligible=1), c-fresh-pending deferred (waiting+=1), c3 & c4 both counted in eligible & waiting!
+        self.assertEqual(disp.report["eligible"], 3)
+        self.assertEqual(disp.report["waiting"], 3)
+
+    def test_intake_handoff_and_worker_submit_ownership_run_and_staged_draft_guards(self):
+        import os
+
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        _, cli, cfg = helper._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+        qa_tk = "400.q.qa.qa-1"
+        cli.add_issue(
+            "qa-guard", title="mtw:[explore] auth", status="in_progress", assignee="qa-1",
+            labels=[contract.EXPLORE_LABEL],
+            meta={
+                "mtw_native_scope": scope,
+                "mtw_ticket": qa_tk,
+                "mtw_native_claim": json.dumps({
+                    "ticket": qa_tk, "role": "qa", "agent": "qa-1",
+                    "control_issue": "ctrl-1", "state": "assigned", "run_id": "run-qg",
+                }),
+            },
+        )
+
+        # 1) Missing active run rejected
+        with self.assertRaisesRegex(ValueError, "Worker run changed"):
+            intake_handoff.stage_finding(
+                cli, project="proj-1", scope=scope, issue_id="qa-guard",
+                ticket=qa_tk, agent="qa-1", kind="bug", title="t", description="d",
+            )
+        cli.runs["qa-guard"].append({"id": "run-qg", "issue_id": "qa-guard", "agent_id": "qa-1", "status": "running"})
+
+        # 2) MULTICA_AGENT_ID mismatch rejected
+        with patch.dict(os.environ, {"MULTICA_AGENT_ID": "other-agent"}), self.assertRaisesRegex(ValueError, "environment mismatch"):
+            intake_handoff.stage_finding(
+                cli, project="proj-1", scope=scope, issue_id="qa-guard",
+                ticket=qa_tk, agent="qa-1", kind="bug", title="t", description="d",
+            )
+
+        # 3) blocked_count, mtw:need-human, wrong status rejected
+        for mutation in (
+            lambda it: it.update(blocked_count=1),
+            lambda it: it.update(status="todo"),
+            lambda it: it["labels"].append({"id": cli.labels["mtw:need-human"], "name": "mtw:need-human"}),
+        ):
+            snap = json.loads(json.dumps(cli.issues["qa-guard"]))
+            mutation(cli.issues["qa-guard"])
+            with self.assertRaises(ValueError):
+                intake_handoff.stage_finding(
+                    cli, project="proj-1", scope=scope, issue_id="qa-guard",
+                    ticket=qa_tk, agent="qa-1", kind="bug", title="t", description="d",
+                )
+            cli.issues["qa-guard"] = snap
+
+        # 4) worker_submit rejects outcome="intake" when no staged drafts exist for ticket
+        with self.assertRaisesRegex(ValueError, "requires staged findings"):
+            dispatch_runtime.worker_submit(cli, "qa-guard", qa_tk, "qa", "qa-1", "intake")
+
+        # 5) Stage one finding -> worker_submit rejects qa outcome="done" so staged drafts are never discarded!
+        intake_handoff.stage_finding(
+            cli, project="proj-1", scope=scope, issue_id="qa-guard",
+            ticket=qa_tk, agent="qa-1", kind="bug", title="真缺陷", description="复现步骤",
+        )
+        with self.assertRaisesRegex(ValueError, "Staged intake findings exist"):
+            dispatch_runtime.worker_submit(cli, "qa-guard", qa_tk, "qa", "qa-1", "done")
+
+        # 6) Once handoff reports mtw_result=TICKET:intake, further stage_finding / handoff on same ticket is rejected!
+        intake_handoff.handoff_to_issuebot(
+            cli, project="proj-1", scope=scope, issue_id="qa-guard", ticket=qa_tk, agent="qa-1", wake=False,
+        )
+        with self.assertRaises(ValueError):
+            intake_handoff.stage_finding(
+                cli, project="proj-1", scope=scope, issue_id="qa-guard",
+                ticket=qa_tk, agent="qa-1", kind="bug", title="迟到草稿", description="已结票",
+            )
+
+    def test_provision_legacy_explore_label_checks_closed_issues_and_fails_closed(self):
+        import provision
+        import workflow_admin
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = {
+                "workspace": "ws-1", "project": "proj-1", "tech_lead": "lead-1",
+                "repository": "github.com/org/repo", "branch": "main",
+                "workflow_version": 3,
+                "qa": ["qa"], "dev": ["dev"], "review": ["review"], "verify": ["verify"],
+            }
+            from setup_workflow import scope_marker
+            agents = [
+                {
+                    "id": r, "name": f"mtw:{r.upper()}-a", "owner_id": "owner", "runtime_id": "rt",
+                    "max_concurrent_tasks": 1, "permission_mode": "private",
+                    "instructions": f"MTW_NATIVE_WORKER 1\n{scope_marker(cfg, f'mtw:{r.upper()}-a', r)}",
+                }
+                for r in ("qa", "dev", "review", "verify")
+            ]
+            (home / "resources.json").write_text(json.dumps({
+                "created": [{"kind": "label", "id": "lbl-legacy", "name": contract.LEGACY_EXPLORE_LABEL}],
+            }), encoding="utf-8")
+            deleted_labels = []
+
+            def fake_cli(*args, **kw):
+                if args == ("workspace", "member", "list"):
+                    return [{"user_id": "lead-1", "role": "admin"}]
+                if args[:2] == ("label", "list"):
+                    base = [{"id": f"id-{n}", "name": n, "resource_type": "issue"} for n in sorted(provision.LABELS)]
+                    # usage_count omitted (None)
+                    base.append({"id": "lbl-legacy", "name": contract.LEGACY_EXPLORE_LABEL, "resource_type": "issue"})
+                    return base
+                if args[:2] == ("label", "delete"):
+                    deleted_labels.append(args[2])
+                    return {}
+                raise AssertionError(args)
+
+            live_labels_map = {n: f"id-{n}" for n in sorted(provision.LABELS)} | {contract.LEGACY_EXPLORE_LABEL: "lbl-legacy"}
+            # 1) Transient read failure fails closed (does NOT delete mtw:type:qa-session)
+            with patch.object(provision, "cli", side_effect=fake_cli), \
+                    patch.object(provision, "labels", return_value=live_labels_map), \
+                    patch.object(provision, "workflow"), \
+                    patch.object(workflow_admin, "check_project"), \
+                    patch.object(workflow_admin, "project_issues", side_effect=RuntimeError("transient error")):
+                provision.team(cfg, True, caller="owner", agents=agents, force=True, home=home)
+            self.assertEqual(deleted_labels, [])
+
+            # 2) Closed issue carrying mtw:type:qa-session preserves the label
+            closed_legacy = [{"id": "closed-1", "status": "done", "labels": [{"id": "lbl-legacy", "name": contract.LEGACY_EXPLORE_LABEL}]}]
+            with patch.object(provision, "cli", side_effect=fake_cli), \
+                    patch.object(provision, "labels", return_value=live_labels_map), \
+                    patch.object(provision, "workflow"), \
+                    patch.object(workflow_admin, "check_project"), \
+                    patch.object(workflow_admin, "project_issues", return_value=closed_legacy):
+                provision.team(cfg, True, caller="owner", agents=agents, force=True, home=home)
+            self.assertEqual(deleted_labels, [])
+
+            # 3) Zero issues carrying mtw:type:qa-session -> safe to delete under --force
+            with patch.object(provision, "cli", side_effect=fake_cli), \
+                    patch.object(provision, "labels", return_value=live_labels_map), \
+                    patch.object(provision, "workflow"), \
+                    patch.object(workflow_admin, "check_project"), \
+                    patch.object(workflow_admin, "project_issues", return_value=[]), \
+                    patch("force_reconcile.prune_ledger"):
+                provision.team(cfg, True, caller="owner", agents=agents, force=True, home=home)
+            self.assertEqual(deleted_labels, ["lbl-legacy"])
+
+    def test_non_ascii_test_path_validation_and_missing_catalog_json_error(self):
+        import dev_checks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "init")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            # Non-ASCII test path under tests/ must NOT be C-quoted into '"tests/..."' and rejected!
+            (repo / "tests").mkdir()
+            cjk_test = repo / "tests" / "登录鉴权.test.ts"
+            cjk_test.write_text("test('ok', () => {});\n", encoding="utf-8")
+            _git(repo, "add", "tests/登录鉴权.test.ts")
+            io = native_verify.VerifyIO(workspace_id="ws-1")
+            ver = native_verify.NativeVerifier(
+                issue_id="i-1", workspace="ws-1", project="proj-1",
+                repository="github.com/org/repo", branch="main",
+                agent_id="ver-1", tech_lead="lead-1", io=io,
+            )
+            self.assertEqual(ver._validate_work_type_paths(str(repo), contract.TESTCASE_LABEL, base), [])
+
+            # Missing/corrupt catalog JSON in dev_checks raises clean ValueError
+            home = repo / "fake-home"
+            home.mkdir()
+            def fake_scan_auth(_cli, parsed_args):
+                parsed_args.role = "scan"
+                return True, None
+            argv = [
+                "dev_checks.py", "--workspace", "ws-1", "--project", "proj-1",
+                "--repository", "github.com/org/repo", "--branch", "main",
+                "--issue", "cat-1", "--ticket", "100.s1.scan.feat-1",
+                "--base", base, "--evidence-dir", str(repo / "ev"),
+            ]
+            prev_cwd = Path.cwd()
+            try:
+                import os
+                os.chdir(repo)
+                with patch.object(sys, "argv", argv), \
+                        patch.object(dev_checks, "installed_home", return_value=home), \
+                        patch.object(dev_checks, "authorize", side_effect=fake_scan_auth), \
+                        patch.object(dev_checks, "snapshot", return_value={"paths": [".mtw/features/index.json"], "tree": "a" * 40}), \
+                        self.assertRaisesRegex(ValueError, "Missing or invalid feature catalog JSON"):
+                    dev_checks.main()
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_drain_qa_pool_counts_backlog_issuebot_explore_and_stage_finding_requires_control_issue(self):
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        d, cli, cfg = helper._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+        # Mark QA worker paused so _check_drain_qa_pool records stalled explore issues in d._drain_stalled
+        d._pool_status["qa"][0]["paused"] = True
+        d._drain_stalled = {}
+
+        # 1) Intake carrier (mtw:intake:pending) belongs to Issuebot intake, NOT QA pool drain stalled check
+        cli.add_issue(
+            "exp-carrier", title="mtw:[explore] carrier", status="in_review",
+            labels=[contract.EXPLORE_LABEL, contract.INTAKE_STAGE],
+            meta={"mtw_native_scope": scope},
+        )
+        d._check_drain_qa_pool([i for i in cli.issues.values() if i["status"] not in ("done", "cancelled")])
+        self.assertEqual(d._drain_stalled, {})
+
+        # 2) Backlog explore issue created by Issuebot (mtw:source:issuebot) MUST be checked by _check_drain_qa_pool!
+        cli.add_issue(
+            "exp-backlog", title="mtw:[explore] [P0] story-reader", status="backlog",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.EXPLORE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL],
+            desc=f"MTW_QA_SESSION {scope} 0123456789abcdef\n- 功能 ID：`story-reader`\n",
+            meta={"mtw_native_scope": scope},
+        )
+        d._check_drain_qa_pool([i for i in cli.issues.values() if i["status"] not in ("done", "cancelled")])
+        self.assertIn("exp-backlog", d._drain_stalled)
+
+        # 3) stage_finding requires control_issue (or dispatch_wake.control fallback) on mtw_native_claim
+        d._pool_status["qa"][0]["paused"] = False
+        cli.add_issue(
+            "tc-ctrl", title="mtw:[testcase] [P0] auth", status="backlog",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.TESTCASE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+            meta={"mtw_native_scope": scope},
+        )
+        d._run_dev_lane(list(cli.issues.values()))
+        tc_ticket = cli.issues["tc-ctrl"]["metadata"]["mtw_ticket"]
+        orig_claim = json.loads(cli.issues["tc-ctrl"]["metadata"]["mtw_native_claim"])
+
+        claim_no_ctrl = dict(orig_claim)
+        claim_no_ctrl.pop("control_issue", None)
+        claim_no_ctrl.pop("dispatch_wake", None)
+        cli.issues["tc-ctrl"]["metadata"]["mtw_native_claim"] = json.dumps(claim_no_ctrl)
+        with self.assertRaisesRegex(ValueError, "Missing control_issue"):
+            intake_handoff.stage_finding(
+                cli, project="proj-1", scope=scope, issue_id="tc-ctrl",
+                ticket=tc_ticket, agent="tc-1", kind="bug",
+                title="缺少 control_issue 应拒绝", description="d",
+            )
+
+        claim_wake_ctrl = dict(claim_no_ctrl, dispatch_wake={"control": "ctrl-1"})
+        cli.issues["tc-ctrl"]["metadata"]["mtw_native_claim"] = json.dumps(claim_wake_ctrl)
+        ok_stage = intake_handoff.stage_finding(
+            cli, project="proj-1", scope=scope, issue_id="tc-ctrl",
+            ticket=tc_ticket, agent="tc-1", kind="bug",
+            title="回退读取 dispatch_wake.control 成功", description="d",
+        )
+        self.assertEqual(ok_stage["status"], "staged")
+
+
+if __name__ == "__main__":
+    unittest.main()

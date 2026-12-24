@@ -22,11 +22,11 @@ class GateTests(unittest.TestCase):
         self.head = "a" * 40
         self.tree = "b" * 40
         self.cmd = [sys.executable, "-c", "pass"]
-        self.proof = dict(host=deploy.HOST, base=self.head, version=self.head[:12],
+        self.proof = dict(host=deploy.LOCAL_HOST, base=self.head, version=self.head,
                           suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED))
         for item in (patch.object(gate, "require_local"), patch.object(gate, "git", return_value=self.head),
                      patch.object(deploy, "online", return_value=self.proof),
-                     patch.object(deploy, "require_version", return_value=self.head[:12]),
+                     patch.object(deploy, "require_version", return_value=self.head),
                      patch.object(gate, "repository_id", return_value="github.com/raptoravis/dokiworlds"),
                      patch.object(gate, "checked_tree", side_effect=lambda *a, **kw: self.tree),
                      patch.object(gate, "receipt_path", return_value=self.receipt)):
@@ -228,7 +228,8 @@ class DeploymentTests(unittest.TestCase):
             return responses[cmd]
 
         proof = dict(host=deploy.HOST, base=tip, version=live[:12], suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED))
-        with patch.object(deploy, "deployment", return_value=info):
+        with patch.dict(os.environ, {"MTW_DOKI_DEPLOY_TARGET": "remote"}), \
+                patch.object(deploy, "deployment", return_value=info):
             deploy.verify_receipt(".", tip, proof, git)
             for key, value in (("diff", responses["diff"] + "M\0src/code.py\0"),
                                ("diff", "M\0.mtw/features/index.json"), ("merge-base", "c"*40),
@@ -239,7 +240,8 @@ class DeploymentTests(unittest.TestCase):
     def test_readonly_qa_rechecks_remote_and_reports_both_versions(self):
         live, tip = "a"*40, "b"*40
         ref = "\trefs/heads/dev"
-        with patch("setup_workflow.repository_id", return_value=deploy.DOKI), \
+        with patch.dict(os.environ, {"MTW_DOKI_DEPLOY_TARGET": "remote"}), \
+                patch("setup_workflow.repository_id", return_value=deploy.DOKI), \
                 patch("setup_workflow.git", side_effect=[tip+ref, tip+ref, tip+ref, live+ref]), \
                 patch.object(deploy, "deployment", return_value=dict(branch="dev", commit=live)), \
                 patch("general_delivery.github", return_value=dict(status="ahead", merge_base_commit={"sha": live},
@@ -248,6 +250,48 @@ class DeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 deploy.qa_versions(".")
 
+    def test_local_mode_skips_remote_deployment_and_uses_sha_shared_server(self):
+        tip = "a" * 40
+        ref = "\trefs/heads/dev"
+        with patch("setup_workflow.repository_id", return_value=deploy.DOKI), \
+                patch("setup_workflow.git", side_effect=[tip + ref, tip + ref]), \
+                patch.object(deploy, "deployment", side_effect=AssertionError("must not probe remote")):
+            self.assertEqual(deploy.qa_versions("."), dict(catalog_sha=tip, deployed_sha=tip, mode="local"))
+
+        def git(_repo, cmd, *_args):
+            self.assertEqual(cmd, "ls-remote")
+            return tip + ref
+
+        with patch.object(deploy, "deployment", side_effect=AssertionError("must not probe remote")):
+            self.assertEqual(deploy.require_version(".", tip, git), tip)
+            proof = dict(host=deploy.LOCAL_HOST, base=tip, version=tip, suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED))
+            deploy.verify_receipt(".", tip, proof, git)
+
+        server = dict(
+            sha=tip, origin="http://127.0.0.1:35178", host="127.0.0.1",
+            frontend_port=35178, backend_port=18875, backend_url="http://127.0.0.1:18875",
+            lease_id="lease-1", reused=True,
+        )
+        released = []
+
+        def run(cmd, **kwargs):
+            self.assertEqual(kwargs["env"]["PLAYWRIGHT_BASE_URL"], "http://127.0.0.1:35178")
+            self.assertEqual(kwargs["env"]["E2E_BASE_URL"], "http://127.0.0.1:35178")
+            self.assertEqual(kwargs["env"]["E2E_EXPECTED_COMMIT"], tip)
+            Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(self.report()))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        import doki_local_server
+        with patch.object(deploy, "require_version", return_value=tip), \
+                patch.object(doki_local_server, "ensure", return_value=server) as ensure_mock, \
+                patch.object(doki_local_server, "probe_deploy_info", return_value={"branch": "dev", "commit": tip, "available": True}), \
+                patch.object(doki_local_server, "release", side_effect=released.append), \
+                patch.object(deploy.subprocess, "run", side_effect=run):
+            result = deploy.online(Path("."), tip, git)
+        ensure_mock.assert_called_once()
+        self.assertEqual(released, ["lease-1"])
+        self.assertEqual(result, dict(host=deploy.LOCAL_HOST, base=tip, version=tip, suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED)))
+
     def test_requires_unambiguous_version_and_current_branch(self):
         sha = "a" * 40
         for branch, version, matches, remote, valid in (
@@ -255,7 +299,8 @@ class DeploymentTests(unittest.TestCase):
                 ("test", sha[:12], sha, sha, False), ("dev", "a"*11, sha, sha, False),
                 ("dev", "b"*12, sha, sha, False), ("dev", sha[:12], sha+"\n"+sha, sha, False),
                 ("dev", sha[:12], sha, "b"*40, False)):
-            with patch.object(deploy, "deployment", return_value=dict(branch=branch, commit=version)):
+            with patch.dict(os.environ, {"MTW_DOKI_DEPLOY_TARGET": "remote"}), \
+                    patch.object(deploy, "deployment", return_value=dict(branch=branch, commit=version)):
                 def git(repo, cmd, *args):
                     return matches if cmd == "rev-parse" else remote+"\trefs/heads/dev"
                 if valid:
@@ -296,7 +341,8 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(kwargs["env"]["PLAYWRIGHT_BASE_URL"], "https://dev.aimeng.ai")
             Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(self.report()))
             return subprocess.CompletedProcess(cmd, 0)
-        with patch.object(deploy, "require_version", side_effect=["a"*12, "b"*12]), \
+        with patch.dict(os.environ, {"MTW_DOKI_DEPLOY_TARGET": "remote"}), \
+                patch.object(deploy, "require_version", side_effect=["a"*12, "b"*12]), \
                 patch.object(deploy.subprocess, "run", side_effect=run), self.assertRaisesRegex(ValueError, "changed"):
             deploy.online(Path("."), "a"*40, None)
 
@@ -320,7 +366,8 @@ class DeploymentTests(unittest.TestCase):
             Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(data))
             return subprocess.CompletedProcess(cmd, 1 if calls["n"] == 1 else 0)
 
-        with patch.object(deploy, "require_version", return_value="a" * 12), \
+        with patch.dict(os.environ, {"MTW_DOKI_DEPLOY_TARGET": "remote"}), \
+                patch.object(deploy, "require_version", return_value="a" * 12), \
                 patch.object(deploy.subprocess, "run", side_effect=run_then_pass), \
                 patch.object(deploy.time, "sleep"):
             proof = deploy.online(Path("."), "a" * 40, None)
@@ -332,7 +379,8 @@ class DeploymentTests(unittest.TestCase):
             Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(fail_report))
             return subprocess.CompletedProcess(cmd, 1)
 
-        with patch.object(deploy, "require_version", return_value="a" * 12), \
+        with patch.dict(os.environ, {"MTW_DOKI_DEPLOY_TARGET": "remote"}), \
+                patch.object(deploy, "require_version", return_value="a" * 12), \
                 patch.object(deploy.subprocess, "run", side_effect=run_always_fail), \
                 patch.object(deploy.time, "sleep"), self.assertRaises(ValueError) as err:
             deploy.online(Path("."), "a" * 40, None)
@@ -359,10 +407,10 @@ class RunIdentityTests(unittest.TestCase):
                         agents=[dict(role="Testbot", agent_id="test", agent_name="mtw:Test",
                                      working_directory=str(self.repo))])
         (self.home/"native.json").write_text(json.dumps(self.cfg))
-        from native_autopilots import rule_specs
+        from native_autopilots import legacy_test_spec
         self.rule = dict(id="ap", workspace_id="ws", project_id="project", assignee_id="test", status="active",
                          assignee_type="agent", created_by_type="member", created_by_id="owner",
-                         execution_mode="run_only", description=rule_specs(self.cfg)["test"]["prompt"])
+                         execution_mode="run_only", description=legacy_test_spec(self.cfg)["prompt"])
         self.task_id = str(uuid.uuid4())
         self.task = dict(id=self.task_id, status="running", kind="autopilot", workspace_id="ws", runtime_id="rt",
                          agent_id="test", work_dir=str(self.work), autopilot_run_id="run")

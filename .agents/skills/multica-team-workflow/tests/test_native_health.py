@@ -285,7 +285,7 @@ class NativeHealth(unittest.TestCase):
                 return dict(runs=[],total=0)
             return case.remote(*a)
         with patch.object(health, "check_scope"),patch.object(health, "cli", side_effect=api):
-            self.assertEqual(set(health.inspect(case.home)["lanes"]), {"dev","qa","qa_handoff","scan"})
+            self.assertEqual(set(health.inspect(case.home)["lanes"]), {"dev", "qa"})
 
     def test_protect_without_quota_or_backlog_does_not_pause_or_change_cache(self):
         case=self.fixture()
@@ -310,9 +310,7 @@ class NativeHealth(unittest.TestCase):
         with patch.object(health,'check_scope'),patch.object(health,'cli',side_effect=api):
             result=health.inspect(case.home,protect=True,apply=True)
         self.assertEqual(result['status'],'paused')
-        self.assertEqual(native_state(case.home)['pause_protection']['paused_here'],['native-ap', 'qa-handoff-ap', 'scan-ap'])
-        self.assertEqual(native_state(case.home)['activation']['paused_qa_handoff_autopilot_id'], 'qa-handoff-ap')
-        self.assertEqual(native_state(case.home)['activation']['paused_scan_autopilot_id'], 'scan-ap')
+        self.assertEqual(native_state(case.home)['pause_protection']['paused_here'],['native-ap'])
         self.assertNotIn('paused_ci_autopilot_id', native_state(case.home)['activation'])
         self.assertEqual({x['status'] for x in case.autos.values()},{'paused'})
 
@@ -438,7 +436,7 @@ class NativeHealth(unittest.TestCase):
         def ago(minutes):
             return (now - timedelta(minutes=minutes)).isoformat()
         record = dict(scope=health.scope_digest(state), id="quota-1", kind="quota",
-                      phase="paused", paused=["native-ap", "scan-ap"], since=ago(30))
+                      phase="paused", paused=["native-ap", "qa-ap"], since=ago(30))
         receipt = json.dumps(record)
         meta.update(mtw_native_activation="active", mtw_native_protection=receipt,
                     mtw_native_heartbeat=ago(1),
@@ -467,12 +465,12 @@ class NativeHealth(unittest.TestCase):
                          (dict(kind="backlog"), dict(since=ago(1)), dict(since="invalid"), dict(since=None)))):
             with self.subTest(change=change), patch.dict(meta, change):
                 self.assertFalse(health.inspect(case.home, apply=True, retire_quota_receipts=True)["quota_receipt_retired"])
-        with patch.dict(case.autos["scan-ap"], status="paused"):
+        with patch.dict(case.autos["qa-ap"], status="paused"):
             health.inspect(case.home, apply=True, retire_quota_receipts=True)
         with patch.dict(runs["native-ap"][0], created_at=ago(45)):
             # A new heartbeat alone cannot establish a completed post-pause Run.
             health.inspect(case.home, apply=True, retire_quota_receipts=True)
-        with patch.dict(runs, {"scan-ap": [dict(id="s", autopilot_id="scan-ap", created_at=ago(3), status="failed",
+        with patch.dict(runs, {"qa-ap": [dict(id="s", autopilot_id="qa-ap", created_at=ago(3), status="failed",
                                                  failure_reason="usage limit")]}):
             health.inspect(case.home, apply=True, retire_quota_receipts=True)
         self.assertFalse(deletes)
@@ -487,7 +485,6 @@ class NativeHealth(unittest.TestCase):
         before.pop("mtw_native_protection")
         result = watchdog.check(case.home, apply=True, recover=True, retire_quota_receipts=True)
         self.assertTrue(result["quota_receipt_retired"])
-        self.assertIn("scan_catalog:behind", result["blockers"])
         self.assertEqual(meta, before)
         self.assertFalse(watchdog.check(case.home, apply=True, retire_quota_receipts=True)["quota_receipt_retired"])
         self.assertEqual(deletes, [("issue", "metadata", "delete", "control", "--key", "mtw_native_protection")])
@@ -499,7 +496,7 @@ class NativeHealth(unittest.TestCase):
         state = native_state(case.home)
         meta = case.issues["control"]["metadata"]
         record = dict(scope=health.scope_digest(state), id="old", kind="quota", phase="paused",
-                      paused=["native-ap", "scan-ap"])
+                      paused=["native-ap", "qa-ap"])
         meta.update(mtw_native_activation="active", mtw_native_protection=json.dumps(record))
         case.calls.clear()
         with patch.object(health, "cli", side_effect=self.recovery_api(case)):
@@ -520,7 +517,7 @@ class NativeHealth(unittest.TestCase):
         state = native_state(case.home)
         meta = case.issues["control"]["metadata"]
         record = dict(scope=health.scope_digest(state), id="original", kind="quota",
-                      phase="paused", paused=["scan-ap"])
+                      phase="paused", paused=["qa-ap"])
         receipt = json.dumps(record)
         meta["mtw_native_activation"] = "active"
         base = self.recovery_api(case)
@@ -530,7 +527,7 @@ class NativeHealth(unittest.TestCase):
             return base(*args)
 
         for change in (dict(scope="other"), dict(phase="prepared"), dict(kind="backlog"),
-                       dict(paused=["unknown"]), dict(paused=["scan-ap", "scan-ap"]), dict(id="")):
+                       dict(paused=["unknown"]), dict(paused=["qa-ap", "qa-ap"]), dict(id="")):
             with self.subTest(change=change):
                 raw = json.dumps(dict(record, **change))
                 meta["mtw_native_protection"] = raw
@@ -555,7 +552,7 @@ class NativeHealth(unittest.TestCase):
             health.inspect(case.home, hold=True, apply=True)
             case.install()
             result = health.inspect(case.home, unhold=True, resume=True, apply=True)
-            self.assertEqual(set(result["resumed_here"]), {"native-ap", "qa-handoff-ap", "scan-ap"})
+            self.assertEqual(set(result["resumed_here"]), {"native-ap"})
             self.assertEqual(case.autos["qa-ap"]["status"], "paused")
             self.assertEqual(result["lanes"]["qa"]["status"], "paused")
             self.assertEqual(result["status"], "degraded")
@@ -576,10 +573,9 @@ class NativeHealth(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not part"):
                 health.release_hold(case.home, state, plans, identity, True, only_ids={"unrelated"})
             _, _, resumed = health.release_hold(case.home, state, plans, identity, True,
-                                                only_ids={"qa-ap", "qa-handoff-ap"})
-            self.assertEqual(set(resumed), {"qa-ap", "qa-handoff-ap"})
+                                                only_ids={"qa-ap"})
+            self.assertEqual(set(resumed), {"qa-ap"})
             self.assertEqual(case.autos["native-ap"]["status"], "paused")
-            self.assertEqual(case.autos["scan-ap"]["status"], "paused")
             self.assertNotIn("mtw_native_operator_hold", identity())
 
     def test_resume_requires_success_after_quota_even_if_latest_failure_changed(self):
@@ -784,9 +780,8 @@ class NativeHealth(unittest.TestCase):
 
         with patch.object(health, "cli", side_effect=self.recovery_api(case)):
             result = health.inspect(case.home)
-        self.assertEqual(result["lanes"]["scan"]["catalog"]["status"], "behind")
-        self.assertEqual(result["lanes"]["scan"]["catalog"]["tip"], remote_sha)
-        self.assertIn("scan_catalog:behind", result["blockers"])
+        self.assertEqual(result["catalog"]["status"], "behind")
+        self.assertEqual(result["catalog"]["tip"], remote_sha)
         self.assertNotIn("scan_catalog:unverified", result["blockers"])
 
         import watchdog_identity
@@ -795,8 +790,7 @@ class NativeHealth(unittest.TestCase):
               patch.object(health, "catalog_summary", wraps=health.catalog_summary) as wrapped):
             scheduled = health.inspect(case.home, scheduled=True, apply=True)
         wrapped.assert_called_once_with(state, allow_local_ref=True, github_fallback=True)
-        self.assertEqual(scheduled["lanes"]["scan"]["catalog"]["status"], "behind")
-        self.assertIn("scan_catalog:behind", scheduled["blockers"])
+        self.assertEqual(scheduled["catalog"]["status"], "behind")
         self.assertNotIn("scan_catalog:unverified", scheduled["blockers"])
 
     def test_testbot_baseline_blocked_avoids_false_heartbeat_alert_and_stays_strict(self):
@@ -851,7 +845,7 @@ class NativeHealth(unittest.TestCase):
         case = self.fixture()
         state = native_state(case.home)
         scope = health.scope_digest(state)
-        paused_ids = [state["autopilot_id"], state["qa_autopilot_id"], state["qa_handoff_autopilot_id"], state["scan_autopilot_id"]]
+        paused_ids = [state["autopilot_id"], state["qa_autopilot_id"]]
         for ap_id in paused_ids:
             case.autos[ap_id]["status"] = "paused"
         receipt = json.dumps(dict(id="q1", kind="quota", phase="paused", scope=scope,
@@ -875,25 +869,22 @@ class NativeHealth(unittest.TestCase):
         self.assertIn("window_resumed_at", saved["activation"])
         self.assertEqual(
             set(saved["activation"]["window_resumed_rules"].keys()),
-            {"dev", "qa", "qa_handoff", "scan"},
+            {"dev", "qa"},
         )
         now = datetime.fromisoformat(saved["activation"]["window_resumed_at"]) + timedelta(minutes=2)
         plans = {
             lane: dict(id=saved[key], data=dict(autopilot=dict(status="active")))
-            for lane, key in (("dev", "autopilot_id"), ("qa", "qa_autopilot_id"),
-                              ("qa_handoff", "qa_handoff_autopilot_id"), ("scan", "scan_autopilot_id"))
+            for lane, key in (("dev", "autopilot_id"), ("qa", "qa_autopilot_id"))
         }
         old_ts = (now - timedelta(hours=7)).isoformat()
         histories = {lane: [dict(id=f"r-{lane}", status="completed", created_at=old_ts)] for lane in plans}
         meta = {
             "mtw_native_heartbeat": old_ts,
             "mtw_native_qa_heartbeat": old_ts,
-            "mtw_native_qa_handoff_heartbeat": old_ts,
-            "mtw_native_scan_heartbeat": old_ts,
         }
         summary = health.health_summary(saved, plans, histories, meta, now)
         self.assertEqual(summary["blockers"], [])
-        self.assertEqual(set(summary["waiting_after_resume"]), {"dev", "qa", "qa_handoff", "scan"})
+        self.assertEqual(set(summary["waiting_after_resume"]), {"dev", "qa"})
 
     def test_consecutive_failure_counts_for_terminal_and_scheduled_runs(self):
         now = datetime(2026, 12, 22, 4, 20, tzinfo=timezone.utc)

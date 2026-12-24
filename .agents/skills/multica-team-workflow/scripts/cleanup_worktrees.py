@@ -450,11 +450,9 @@ def cleanup_merged_issue(
         except (ValueError, TypeError):
             record = None
         if isinstance(record, dict) and isinstance(record.get("path"), str):
-            dev_ids = {n["runtime_id"] for n in nodes if n["role"] == "Devbot"
+            worktree_roles = ("Devbot", "Featurebot", "Scanbot", "Testcasebot", "Testbot", "Reviewbot", "Verifybot")
+            dev_ids = {n["runtime_id"] for n in nodes if n["role"] in worktree_roles
                        and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
-            if not dev_ids:
-                dev_ids = {n["runtime_id"] for n in nodes if n["role"] in ("Devbot", "Reviewbot", "Verifybot")
-                           and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
             rt_rows = None
             if isinstance(runtimes_by_id, dict):
                 rt_rows = list(runtimes_by_id.values())
@@ -544,11 +542,9 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
     root = Path(policy["root"])
     if root.resolve() != root or root.is_symlink():
         raise ValueError("工单工作树根目录发生重定向")
-    dev_ids = {n["runtime_id"] for n in nodes if n["role"] == "Devbot"
+    worktree_roles = ("Devbot", "Featurebot", "Scanbot", "Testcasebot", "Testbot", "Reviewbot", "Verifybot")
+    dev_ids = {n["runtime_id"] for n in nodes if n["role"] in worktree_roles
                and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
-    if not dev_ids:
-        dev_ids = {n["runtime_id"] for n in nodes if n["role"] in ("Devbot", "Reviewbot", "Verifybot")
-                   and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
     if not dev_ids:
         raise ValueError("未找到本套登记的 Dev 工单工作树策略")
     output = dict(mode="apply" if apply else "preview", root=str(root), target=config["branch"],

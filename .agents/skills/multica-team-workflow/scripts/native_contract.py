@@ -47,8 +47,19 @@ TEST_BUG_SOURCE_LABEL = "mtw:source:testbot"
 VERIFY_BUG_SOURCE_LABEL = "mtw:source:verifybot"
 FEATURE_LABEL = "mtw:type:feature"
 QA_OPTIMIZATION_LABEL = "mtw:type:optimization"
-QA_FINDING_TYPES = frozenset({"mtw:type:bug", QA_OPTIMIZATION_LABEL})
-ISSUEBOT_TYPES = frozenset({"mtw:type:bug", FEATURE_LABEL, QA_OPTIMIZATION_LABEL})
+TESTCASE_LABEL = "mtw:type:testcase"
+CATALOG_LABEL = "mtw:type:catalog"
+EXPLORE_LABEL = "mtw:type:explore"
+LEGACY_EXPLORE_LABEL = "mtw:type:qa-session"
+EXPLORE_LABELS = frozenset({EXPLORE_LABEL, LEGACY_EXPLORE_LABEL})
+INTAKE_STAGE = "mtw:intake:pending"
+UNIFIED_INTAKE_MARKER = "MTW_NATIVE_UNIFIED_INTAKE 1"
+
+
+def is_explore_labels(labels):
+    return bool(set(labels) & EXPLORE_LABELS)
+QA_FINDING_TYPES = frozenset({"mtw:type:bug", QA_OPTIMIZATION_LABEL, TESTCASE_LABEL, CATALOG_LABEL})
+ISSUEBOT_TYPES = frozenset({"mtw:type:bug", FEATURE_LABEL, QA_OPTIMIZATION_LABEL, TESTCASE_LABEL, CATALOG_LABEL})
 TESTBOT_FINDING_TYPES = frozenset({"mtw:type:bug"})
 VERIFY_FOLLOWUP_TYPES = frozenset({"mtw:type:bug"})
 SOURCE_LABELS = frozenset({QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL})
@@ -69,19 +80,19 @@ PR_MERGE_MARKER = "MTW_PR_REQUEST "
 PR_MERGE_STAGE = "mtw:merge:pending"
 PR_MERGE_INPUT = "mtw_pr_request"
 PR_TYPE_LABELS = frozenset({
-    "mtw:type:bug", FEATURE_LABEL, QA_OPTIMIZATION_LABEL, CI_REPAIR_LABEL,
-    PR_MERGE_LABEL, "mtw:type:qa-session", CONTROL_LABEL,
+    "mtw:type:bug", FEATURE_LABEL, QA_OPTIMIZATION_LABEL, TESTCASE_LABEL, CATALOG_LABEL, CI_REPAIR_LABEL,
+    PR_MERGE_LABEL, EXPLORE_LABEL, LEGACY_EXPLORE_LABEL, CONTROL_LABEL,
 })
 # Pure orchestration records, shared by installation views and their tests.
 # Bugs and CI repair issues carry real work and must remain on business boards.
-INTERNAL_ISSUE_LABELS = ("mtw:type:qa-session", CONTROL_LABEL)
+INTERNAL_ISSUE_LABELS = (EXPLORE_LABEL, CONTROL_LABEL)
 CONTROL_HOLDS = ("mtw_native_operator_hold", "mtw_admin_transfer", "mtw_native_maintenance")
 CATALOG_FORMAT = {"allow": "mtw-features-v1", "split": "mtw-features-v2"}
 CONTROL_STATUS = "cancelled"
 CONTROL_ALLOWED_STATUSES = frozenset({CONTROL_STATUS, "blocked"})
 WORKFLOW_LABELS = frozenset({
-    QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, FEATURE_LABEL, QA_OPTIMIZATION_LABEL, CONTROL_LABEL, CI_REPAIR_LABEL, "mtw:type:bug", "mtw:type:qa-session", PR_MERGE_LABEL,
-    "mtw:regression", "mtw:need-human", "mtw:quota-retry", "mtw:review:pending",
+    QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, FEATURE_LABEL, QA_OPTIMIZATION_LABEL, TESTCASE_LABEL, CATALOG_LABEL, CONTROL_LABEL, CI_REPAIR_LABEL, "mtw:type:bug", EXPLORE_LABEL, PR_MERGE_LABEL,
+    "mtw:regression", "mtw:need-human", "mtw:quota-retry", INTAKE_STAGE, "mtw:review:pending",
     "mtw:verify:stage-1", "mtw:verify:deliver", "mtw:verify:ci", "mtw:verify:stage-2", PR_MERGE_STAGE,
     *(f"mtw:attempt:{n}" for n in range(4)),
 })
@@ -155,11 +166,13 @@ POLICY = {
     "merge_stage": "mtw:verify:ci",
     "merge_slot": {"key": MERGE_SLOT_KEY, "limit": 1, "writer": "dispatch", "marker": MERGE_SLOT_MARKER},
     "stage_roles": {
+        INTAKE_STAGE: "issue",
         "mtw:review:pending": "review", "mtw:verify:stage-1": "verify",
         "mtw:verify:deliver": "verify", "mtw:verify:ci": "verify", "mtw:verify:stage-2": "verify",
         PR_MERGE_STAGE: "verify",
     },
     "stage_inputs": {
+        INTAKE_STAGE: "mtw_intake_requests",
         "mtw:review:pending": "mtw_candidate", "mtw:verify:stage-1": "mtw_reviewed",
         "mtw:verify:deliver": "mtw_tested", "mtw:verify:ci": "mtw_published",
         "mtw:verify:stage-2": "mtw_published", PR_MERGE_STAGE: PR_MERGE_INPUT,
@@ -187,9 +200,17 @@ POLICY = {
     },
     "transitions": {
         "qa:done": {"status": "done", "stage": None, "failure": False},
+        "qa:intake": {"status": "in_review", "stage": INTAKE_STAGE, "failure": False, "evidence": "intake_requests"},
         "qa:awaiting_deploy": {"wait": "deploy", "failure": False},
+        "issue:done": {"status": "done", "stage": None, "failure": False,
+                       "requires": [INTAKE_STAGE], "evidence": "intake_receipt"},
         "dev:review": {"status": "in_review", "stage": "mtw:review:pending", "failure": False, "evidence": "candidate"},
         "dev:fail": {"status": "todo", "stage": None, "failure": True},
+        "testcase:review": {"status": "in_review", "stage": "mtw:review:pending", "failure": False, "evidence": "candidate"},
+        "testcase:intake": {"status": "in_review", "stage": INTAKE_STAGE, "failure": False, "evidence": "intake_requests"},
+        "testcase:fail": {"status": "todo", "stage": None, "failure": True},
+        "scan:verify": {"status": "in_review", "stage": "mtw:verify:stage-1", "failure": False, "evidence": "candidate"},
+        "scan:fail": {"status": "todo", "stage": None, "failure": True},
         "review:approved": {"status": "in_review", "stage": "mtw:verify:stage-1", "failure": False, "evidence": "review"},
         "review:reject": {"status": "todo", "stage": None, "failure": True},
         "review:outdated": {"status": "todo", "stage": None, "failure": False},
@@ -779,7 +800,7 @@ def pr_merge_request_valid(issue, *, tech_lead_id, scope, project, repository, b
     names, metadata = _label_names(issue)
     if names is None or issue.get("project_id") != project:
         return False
-    if names & (SOURCE_LABELS | {CONTROL_LABEL, "mtw:type:qa-session"}):
+    if names & (SOURCE_LABELS | {CONTROL_LABEL} | EXPLORE_LABELS):
         return False
     if (names & PR_TYPE_LABELS) != {PR_MERGE_LABEL}:
         return False
@@ -806,7 +827,7 @@ def transition(role, result, attempts=0, *, stage=None, pr_state=None):
     table = MERGE_TRANSITIONS if stage == PR_MERGE_STAGE else POLICY["transitions"]
     rule = table.get(role + ":" + result)
     expected_role = POLICY["stage_roles"].get(stage) if stage is not None else role
-    if (rule is None or expected_role != role or (stage is None and role in ("review", "verify"))
+    if (rule is None or expected_role != role or (stage is None and role in ("review", "verify", "issue"))
             or ("requires" in rule and stage not in rule["requires"])
             or (pr_state is not None and "pr_states" in rule and pr_state not in rule["pr_states"])):
         return dict(action="human", attempts=attempts)

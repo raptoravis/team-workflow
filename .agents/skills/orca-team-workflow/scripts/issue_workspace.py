@@ -25,13 +25,14 @@ def ascii_slug(text: str, *, max_len: int = 28) -> str:
     return f"item-{digest}"
 
 
-def workspace_names(issue_number: int, title: str = "") -> dict[str, str]:
+def workspace_names(issue_number: int, title: str = "", *, after_pr: int | None = None) -> dict[str, str]:
     if not isinstance(issue_number, int) or issue_number <= 0:
         raise ValueError(f"Invalid GitHub issue number: {issue_number!r}")
     slug = ascii_slug(title)
-    directory = f"issue-{issue_number}-{slug}"
-    branch = f"otw/issue-{issue_number}-{slug}"
-    remote = f"fix/otw-{issue_number}-{slug}"
+    suffix = f"-after-{int(after_pr)}" if (isinstance(after_pr, int) and after_pr > 0) else ""
+    directory = f"issue-{issue_number}-{slug}{suffix}"
+    branch = f"otw/issue-{issue_number}-{slug}{suffix}"
+    remote = f"fix/otw-{issue_number}-{slug}{suffix}"
     return {
         "directory": directory,
         "branch": branch,
@@ -118,6 +119,7 @@ def ensure_issue_worktree(
     orca: Any = None,
     orca_worktrees: list[dict[str, Any]] | None = None,
     refresh_base: bool = False,
+    after_pr: int | None = None,
 ) -> dict[str, Any]:
     """Create or verify the dedicated git worktree for a GitHub issue."""
     repo = Path(repo_dir).expanduser().resolve()
@@ -126,7 +128,9 @@ def ensure_issue_worktree(
     root.mkdir(parents=True, exist_ok=True)
     target_branch = config["branch"]
 
-    if existing_record and existing_record.get("path"):
+    if existing_record and existing_record.get("path") and (
+        not after_pr or existing_record.get("rotated_after_pr") == int(after_pr)
+    ):
         path = validate_workspace_record(existing_record, policy, issue_number)
         if path.is_dir() and (path / ".git").is_file():
             record = dict(existing_record)
@@ -159,7 +163,7 @@ def ensure_issue_worktree(
             record["head_sha"] = head
             return record
 
-    names = workspace_names(issue_number, title)
+    names = workspace_names(issue_number, title, after_pr=after_pr)
     path = issue_worktree_path(policy, names)
     if not base_sha:
         base_sha = fetch_branch(repo, target_branch, timeout=60)
@@ -192,6 +196,8 @@ def ensure_issue_worktree(
     }
     if wt_id:
         out["orca_worktree_id"] = wt_id
+    if isinstance(after_pr, int) and after_pr > 0:
+        out["rotated_after_pr"] = int(after_pr)
     return out
 
 
@@ -239,18 +245,49 @@ def sync_worktree_to_target(home: Path, issue_number: int, *, stage_conflicts: b
                 check=False,
             )
             git(path, "checkout", "-B", ws["branch"], latest_base)
-            if diff_proc.stdout:
-                subprocess.run(
+            apply_rc = 1
+            apply_err = ""
+            if diff_proc.returncode == 0 and diff_proc.stdout:
+                apply_proc = subprocess.run(
                     ["git", "-C", str(path), "apply", "--3way"],
                     input=diff_proc.stdout,
                     capture_output=True,
                     check=False,
                 )
+                apply_rc = apply_proc.returncode
+                apply_err = apply_proc.stderr.decode("utf-8", errors="replace").strip()
             conflicted = [
                 f.strip()
                 for f in git(path, "diff", "--name-only", "--diff-filter=U", check=False).splitlines()
                 if f.strip()
             ]
+            if apply_rc != 0 and not conflicted:
+                git(path, "checkout", "-B", ws["branch"], cand_commit)
+                if temp_committed:
+                    git(path, "reset", "--mixed", "HEAD~1", check=False)
+                detail_msg = f"{exc}; apply --3way failed: {apply_err}".strip("; ") if apply_err else str(exc)
+                return {
+                    "ok": False,
+                    "reason": "rebase_conflict",
+                    "conflicts_staged": False,
+                    "conflicted_files": [],
+                    "backup_ref": backup_ref,
+                    "latest_base": latest_base,
+                    "detail": detail_msg,
+                }
+            if apply_rc == 0 and not conflicted:
+                git(path, "add", "-A")
+                head = git(path, "rev-parse", "HEAD")
+                with state_lock(home):
+                    live = load_runtime_state(home, config["scope"])
+                    rec = live.setdefault("issues", {}).setdefault(str(issue_number), {"issue_number": issue_number})
+                    rec_ws = dict(rec.get("workspace") or ws)
+                    rec_ws["base_sha"] = latest_base
+                    rec_ws["head_sha"] = head
+                    rec_ws["latest_target_sha"] = latest_base
+                    rec["workspace"] = rec_ws
+                    save_runtime_state(home, live)
+                return {"ok": True, "base_sha": latest_base, "head_sha": head, "path": str(path)}
             with state_lock(home):
                 live = load_runtime_state(home, config["scope"])
                 rec = live.setdefault("issues", {}).setdefault(str(issue_number), {"issue_number": issue_number})

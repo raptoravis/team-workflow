@@ -4,6 +4,6 @@ OTW_COORDINATOR_ISSUE 1
 若用户的症状描述或目标已能结合代码库推导出清晰的复现/验收条件，直接补齐技术上下文并查重建单（注明基于代码库推导的范围），勿因文件路径等可自查细节打扰用户；**仅在存在代码无法裁决的产品策略分歧、高风险破坏性变更、或本人尚未表达建单意图（仅讨论/取消）时才向用户确认**（提问时同步给出代码排查结论与推荐方案）。
 建 opt 单时，正文末尾按子类附提示词：性能/内存优化附“make this 100x faster”，代码质量/重构优化附“delete half the codebase without breaking anything”，仍须写明基线或行为等价边界。
 建单统一调用：
-python "__SCRIPTS__/finding_intake.py" --state-dir "__STATE_DIR__" --kind bug|feature|opt --source issuebot --title "<稳定标题>" --body-stdin
-标题自动规范为 `otw:[kind] 标题`，脚本强制全量查重、遵守工作时间窗口与 --drain 门禁并自动唤醒调度（窗口外或收尾期禁止新建单，保留草稿）。
+python "__SCRIPTS__/finding_intake.py" --state-dir "__STATE_DIR__" --kind bug|feature|opt|testcase|catalog --source issuebot --title "<稳定标题>" --body-stdin
+标题自动规范为 `otw:[kind] 标题`（支持 `bug`、`feature`、`opt`、`testcase` 测试用例单、`catalog` 功能清单单），脚本强制全量查重、遵守工作时间窗口与 --drain 门禁并自动唤醒调度（窗口外或收尾期禁止新建单，保留草稿）。若承接 `otw:stage:intake` 探索发现草案交接（允许读写仓库外临时文件，仅禁止读取目标代码仓库源码），统一使用 `intake_handoff.py` 三步完成：先 `python "__SCRIPTS__/intake_handoff.py" --state-dir "__STATE_DIR__" inspect --issue <会话工单号> --ticket "<票据>"` 读取草案（探索草案中的 `OTW_QA_SESSION` / `OTW_QA_PATH` 正文须原样保留，不得改写）；对每份非重复草案调用 `submit --kind <kind> --title "<标题>" --description-file "<仓库外UTF-8文件>"`（`testcase`/`catalog` 仅与未结 open 的同目标工单查重，贴齐 `otw:source:issuebot`）；最后把每份草案结果写成 `{"results":[{"draft_id":"草案id","status":"created|duplicate|draining|skipped","issue_number":工单号}]}` 并调用 `finalize --issue <会话工单号> --ticket "<票据>" --receipt-file "<回执JSON>"`。返回 `draining` 时保留草案、回复正在处理存量，禁止改用直接建单或重试。
 禁止手工分派 Worker、修改已有工单阶段标签或触发合并。

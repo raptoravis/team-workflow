@@ -65,13 +65,13 @@ def keypair(password, salt, scope):
 
 
 def authenticate(scope, root, password):
-    key = keypair(password, root["salt"], scope)
+    key = keypair(password, root["salt"], root.get("scope", scope))
     require(secrets.compare_digest(key.public_key().public_bytes_raw().hex(), root["public"]), "授权密码不正确")
     return key
 
 
 def proof(scope, root, revision, manager):
-    return canonical(dict(purpose="mtw-workflow-manager-v1", scope=scope, root=root["id"],
+    return canonical(dict(purpose="mtw-workflow-manager-v1", scope=root.get("scope", scope), root=root["id"],
                           slot=root["slot"], revision=revision, manager=manager)).encode()
 
 
@@ -119,14 +119,15 @@ def anchors(api, scope):
         if not personal(current, scope["owner"]) or current["revision"] != 1 or not current["content"].startswith(KEY):
             continue
         value = json.loads(current["content"][len(KEY):])
-        require(value["scope"] == scope and re.fullmatch("[0-9a-f]{64}", value["public"])
+        base_scope = {k: v for k, v in scope.items() if k != "explore"}
+        require(value["scope"] in (scope, base_scope) and re.fullmatch("[0-9a-f]{64}", value["public"])
                 and isinstance(value["slot"], str) and value["slot"], "授权记录与当前工作流不符")
         result.append(dict(value, id=current["id"]))
     return result
 
 
 def rotation_proof(scope, current, revision, successor):
-    return canonical(dict(purpose="mtw-workflow-rotation-v1", scope=scope, root=current["id"],
+    return canonical(dict(purpose="mtw-workflow-rotation-v1", scope=current.get("scope", scope), root=current["id"],
                           slot=current["slot"], revision=revision, successor=successor)).encode()
 
 
@@ -134,6 +135,7 @@ def active_key(api, scope, anchor):
     """Follow signed transitions from the immutable owner record. Never fall back to an old key."""
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    key_scope = anchor.get("scope", scope)
     current, seen = anchor, set()
     while True:
         require(current["slot"] not in seen, "密码轮换记录循环，请原管理员重设")
@@ -143,7 +145,7 @@ def active_key(api, scope, anchor):
         if slot["revision"] == 1 and body.startswith(SLOT):
             return current, slot, None
         if body.startswith(GRANT):
-            manager = verified_manager(scope, current, slot)
+            manager = verified_manager(key_scope, current, slot)
             return (current, slot, manager) if manager else (None, None, None)
         require(body.startswith(ROTATION), "授权记录已变化，请原管理员重设")
         try:
@@ -151,14 +153,14 @@ def active_key(api, scope, anchor):
             successor = record["successor"]
             public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(current["public"]))
             public.verify(bytes.fromhex(record["signature"]),
-                          rotation_proof(scope, current, slot["revision"], successor))
+                          rotation_proof(key_scope, current, slot["revision"], successor))
             require(set(successor) == {"actor", "public", "salt", "slot"}
                     and re.fullmatch("[0-9a-f]{64}", successor["public"])
                     and re.fullmatch("[0-9a-f]{32}", successor["salt"])
                     and isinstance(successor["slot"], str) and successor["slot"], "无效后继授权记录")
         except (InvalidSignature, ValueError, KeyError, TypeError):
             raise ValueError("密码轮换记录校验失败，请原管理员重设") from None
-        current = dict(successor, id=slot["id"], scope=scope)
+        current = dict(successor, id=slot["id"], scope=key_scope)
 
 
 def roots(api, scope):
@@ -172,11 +174,16 @@ def roots(api, scope):
 
 
 def shared_rule_titles(lane, project, *, uninstall=False):
-    # Retired CI and renamed QA rules keep their original titles until upgraded or uninstalled.
-    if uninstall or lane == "ci":
+    # Retired CI/scan/test/qa_handoff and renamed QA rules keep their original titles until upgraded or uninstalled.
+    if uninstall or lane in ("ci", "scan", "test", "qa_handoff"):
         return known_titles(lane, project)
     if lane == "qa":
-        return {TITLES["qa"], "mtw:Dispatchbot派发QA提单", "mtw:Dispatchbot派发QA"}
+        return {
+            TITLES["qa"],
+            "mtw:Dispatchbot派发QA探索提单",
+            "mtw:Dispatchbot派发QA提单",
+            "mtw:Dispatchbot派发QA",
+        }
     return {TITLES[lane]}
 
 
@@ -195,10 +202,13 @@ def shared_rule(api, scope, lane, *, uninstall=False):
     expected = dict(id=rid, workspace_id=scope["workspace"], project_id=scope["project"], title=matches[0]["title"],
                     created_by_type="member", created_by_id=scope["owner"], execution_mode="run_only",
                     assignee_type="agent")
+    allowed_assignees = {scope["dispatcher"]}
+    if lane in ("qa", "qa_handoff") and scope.get("explore"):
+        allowed_assignees.add(scope["explore"])
     require(all(rule.get(k) == v for k, v in expected.items())
             and rule.get("status") in ("active", "paused") and rule.get("assignee_id")
             and rule.get("description", "").startswith(marker + " " + scope["native"] + " ")
-            and ((lane != "ci" and lane not in DISPATCH_TRIGGERS) or rule["assignee_id"] == scope["dispatcher"]),
+            and ((lane != "ci" and lane not in DISPATCH_TRIGGERS) or rule["assignee_id"] in allowed_assignees),
             "自动化身份变化，禁止修改")
     return dict(id=rid, lane=lane, title=rule["title"], status=rule["status"], agent=rule["assignee_id"],
                 prompt=hashlib.sha256(rule["description"].encode()).hexdigest())
@@ -230,12 +240,17 @@ def inspect(api, config, *, owner_action=False, owner_reset=False, lane=None, un
     require(native and matches_control(item, cid, project, native) and item["workspace_id"] == workspace
             and item.get("creator_type") == "member" and item.get("creator_id") == owner
             and meta.get("mtw_dispatcher_id") and not meta.get("mtw_admin_transfer"), "CONTROL 与工作流归属不一致")
+    explore = meta.get("mtw_explore_id")
     if config.get("control_issue"):
+        embedded_cfg = config.get("embedded") or {}
         require(cid == config["control_issue"] and native == scope_digest(config)
-                and owner == config.get("owner") and meta["mtw_dispatcher_id"] == config["embedded"]["dispatcher_agent"],
+                and owner == config.get("owner") and meta["mtw_dispatcher_id"] == embedded_cfg.get("dispatcher_agent")
+                and (not explore or not embedded_cfg.get("explore_agent") or explore == embedded_cfg.get("explore_agent")),
                 "本地套件与项目身份不匹配")
     scope = dict(workspace=workspace, project=project, workflow=wid, owner=owner,
                  control=cid, native=native, dispatcher=meta["mtw_dispatcher_id"])
+    if explore:
+        scope["explore"] = explore
     records = anchors(api, scope)
     state = dict(actor=actor, scope=scope, workflow=workflow, keys=records, manager=None,
                  busy=bool(MERGE_SLOT_KEY in meta or any(meta.get(k) for k in CONTROL_HOLDS)))
@@ -398,7 +413,8 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
             if not secrets.compare_digest(first, read_password("再次输入：")):
                 raise PasswordInputError("两次密码不一致")
             salt = secrets.token_hex(16)
-            public = keypair(first, salt, scope).public_key().public_bytes_raw().hex()
+            key_derivation_scope = records[0].get("scope", scope) if rotate else scope
+            public = keypair(first, salt, key_derivation_scope).public_key().public_bytes_raw().hex()
     finally:
         del first, previous
     current = inspect(api, config, **checks)

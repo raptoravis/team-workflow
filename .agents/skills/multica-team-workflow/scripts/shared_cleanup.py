@@ -2,15 +2,15 @@
 import hashlib
 import json
 
-from issue_views import VIEW_LABELS, validate_view
+from issue_views import VIEW_LABELS, _effective_view_labels, validate_view
 from native_autopilots import TITLES, TERMINAL
-from native_contract import (BOT_PAUSE_PREFIX, MERGE_SLOT_KEY, matches_control, scope_digest)
+from native_contract import (BOT_PAUSE_PREFIX, LEGACY_EXPLORE_LABEL, MERGE_SLOT_KEY, matches_control, scope_digest)
 from setup_workflow import INACTIVE, matches_scope
 from workflow_admin import project_issues, project_rules, require_admin
 from workflow_access import canonical, require, roots, shared_rule, shared_rule_titles
 
 WORKERS = {"dev", "qa", "review", "verify"}
-ADMINS = {"dispatch", "scan", "test", "general", "issue"}
+ADMINS = {"dispatch", "explore", "scan", "feature", "test", "testcase", "general", "issue"}
 RECEIPT = "mtw_uninstall_v1"
 
 
@@ -33,13 +33,24 @@ def node(agent, scope):
         return None
     clean_text = text.removeprefix(INACTIVE + "\n")
     require(role in WORKERS | ADMINS and matches_scope(config, dict(agent, instructions=clean_text), role), "节点角色或版本无法核实")
-    marker = ("MTW_NATIVE_WORKER 1" if role in WORKERS else "MTW_NATIVE_DISPATCHER 1" if role == "dispatch"
-              else f"MTW_NATIVE_{role.upper()}BOT 1")
-    require(marker in text.splitlines(), "节点缺少 MTW 身份标记")
+    lines = set(text.splitlines())
+    if role in WORKERS:
+        expected_markers = {"MTW_NATIVE_WORKER 1"}
+    elif role == "dispatch":
+        expected_markers = {"MTW_NATIVE_DISPATCHER 1"}
+    elif role in ("feature", "scan"):
+        expected_markers = {"MTW_NATIVE_FEATUREBOT 1", "MTW_NATIVE_SCANBOT 1"}
+    elif role in ("testcase", "test"):
+        expected_markers = {"MTW_NATIVE_TESTCASEBOT 1", "MTW_NATIVE_TESTBOT 1"}
+    else:
+        expected_markers = {f"MTW_NATIVE_{role.upper()}BOT 1"}
+    require(bool(lines & expected_markers), "节点缺少 MTW 身份标记")
     if role in ADMINS:
         require(agent["owner_id"] == scope["owner"], "管理节点不属于原安装管理员")
     if role == "dispatch":
         require(agent["id"] == scope["dispatcher"], "出现其他 Dispatch，禁止清理")
+    if role == "explore" and scope.get("explore"):
+        require(agent["id"] == scope["explore"], "出现其他 Explore，禁止清理")
     return dict(id=agent["id"], owner=agent["owner_id"], role=role, name=name,
                 runtime=agent["runtime_id"], instructions=digest(text))
 
@@ -57,6 +68,7 @@ def control(api, scope):
     require(matches_control(item, scope["control"], scope["project"], scope["native"])
             and item["workspace_id"] == scope["workspace"] and item.get("creator_type") == "member"
             and item.get("creator_id") == scope["owner"] and meta.get("mtw_dispatcher_id") == scope["dispatcher"]
+            and (not scope.get("explore") or meta.get("mtw_explore_id") == scope["explore"])
             and meta.get("mtw_native_scope") == scope["native"], "CONTROL 身份已变化")
     require(not meta.get("mtw_admin_transfer") and not meta.get("mtw_native_maintenance")
             and not meta.get("mtw_native_ci_intake") and MERGE_SLOT_KEY not in meta, "存在维护、移交、CI 接单或合并票据")
@@ -99,19 +111,28 @@ def views(api, scope):
                   and v.get("owner_id") == scope["owner"] and v.get("visibility") == "workspace"]
     if not candidates:
         return []
-    labels = api("label", "list")
+    raw_labels = [x for x in api("label", "list") if x.get("resource_type", "issue") == "issue"]
+    label_map = {}
+    duplicate_labels = set()
+    for row in raw_labels:
+        if row["name"] in label_map:
+            duplicate_labels.add(row["name"])
+        label_map[row["name"]] = row["id"]
     result = []
     for view in candidates:
-        ids = []
-        for name in VIEW_LABELS[view["name"]]:
-            found = [x["id"] for x in labels if x["name"] == name and x.get("resource_type", "issue") == "issue"]
-            require(len(found) == 1, "共享视图的标签归属不明确")
-            ids.extend(found)
+        base_names = list(VIEW_LABELS[view["name"]])
+        require(all(n in label_map and n not in duplicate_labels for n in base_names), "共享视图的标签归属不明确")
+        live_view = api("view", "get", view["id"])
+        live_filters = (live_view.get("query") or {}).get("labelFilters") or []
+        effective_names = _effective_view_labels(base_names, label_map, duplicate_labels)
+        legacy_id = label_map.get(LEGACY_EXPLORE_LABEL)
+        use_names = effective_names if (legacy_id and legacy_id in live_filters) else base_names
+        ids = [label_map[n] for n in use_names]
         query = dict(labelFilters=ids)
         if view["name"] == "mtw:业务看板":
             query["negatedFilters"] = ["label"]
         entry = dict(id=view["id"], name=view["name"], details=dict(query=query))
-        validate_view(api("view", "get", view["id"]), entry, scope)
+        validate_view(live_view, entry, scope)
         result.append(entry)
     require(len({r["name"] for r in result}) == len(result), "同名共享视图重复")
     return sorted(result, key=lambda x: x["id"])
@@ -131,8 +152,17 @@ def rules(api, scope, targets, whole):
             lane = next((key for key in TITLES if row["title"] in shared_rule_titles(key, scope["project"], uninstall=True)), None)
             require(lane, "存在无法识别的托管规则")
             rule = shared_rule(api, scope, lane, uninstall=True)
-            role = ("general" if lane.startswith("general_") else lane if lane in ("test", "scan") else "dispatch")
-            require(rule["id"] == row["id"] and targets.get(rule["agent"]) == role, "规则执行人不属于对应管理节点")
+            if lane.startswith("general_"):
+                allowed_roles = {"general"}
+            elif lane == "scan":
+                allowed_roles = {"feature", "scan"}
+            elif lane == "test":
+                allowed_roles = {"testcase", "test"}
+            elif lane in ("qa", "qa_handoff"):
+                allowed_roles = {"explore", "dispatch"}
+            else:
+                allowed_roles = {"dispatch"}
+            require(rule["id"] == row["id"] and targets.get(rule["agent"]) in allowed_roles, "规则执行人不属于对应管理节点")
             result.append(rule)
     return sorted(result, key=lambda x: x["id"])
 

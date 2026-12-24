@@ -5,10 +5,16 @@ import re
 
 ALIASES = {"claude":"cc", "codex":"cd", "antigravity":"agy", "grok":"gk"}
 DEFAULT_POSTFIX = "-{machine}-{engine}"
+ROLE_ALIASES = {
+    "feature": ("feature", "scan"),
+    "scan": ("scan", "feature"),
+    "testcase": ("testcase", "test"),
+    "test": ("test", "testcase"),
+}
 
 
 def bot_name(role, member, machine, engine, postfix=None, set_id="default"):
-    prefix = {"qa": "QA"}.get(role, role.capitalize())
+    prefix = {"qa": "QA", "test": "Testcase", "testcase": "Testcase", "scan": "Feature", "feature": "Feature"}.get(role, role.capitalize())
     suffix = DEFAULT_POSTFIX if postfix is None else postfix
     for key, value in dict(machine=machine, engine=ALIASES.get(engine,engine), provider=engine, set=set_id).items():
         suffix = suffix.replace("{" + key + "}", value)
@@ -33,7 +39,10 @@ def naming_options(args, old):
     for value in getattr(args,"node_postfix",None) or []:
         key,sep,suffix = value.partition("=")
         key = key.lower()
-        if not sep or not re.fullmatch(r"(?:qa|dev|review|verify|dispatch|issue|scan|test|general)\.[a-z0-9_-]+",key) or key in supplied:
+        if not sep or not re.fullmatch(r"(?:qa|dev|review|verify|dispatch|explore|issue|scan|feature|test|testcase|general)\.[a-z0-9_-]+",key):
+            raise ValueError("Use --node-postfix role.provider=SUFFIX once per node; an empty suffix is allowed")
+        role_part, eng_part = key.split(".", 1)
+        if any(r + "." + eng_part in supplied for r in ROLE_ALIASES.get(role_part, (role_part,))):
             raise ValueError("Use --node-postfix role.provider=SUFFIX once per node; an empty suffix is allowed")
         supplied[key] = suffix
     overrides.update(supplied)
@@ -42,13 +51,19 @@ def naming_options(args, old):
 
 def chosen_name(role, member, machine, engine, args, old, previous, set_id="default"):
     pattern,overrides,supplied = naming_options(args,old)
-    key = role + "." + engine
-    pattern = overrides.get(key,pattern)
+    alias_keys = [r + "." + engine for r in ROLE_ALIASES.get(role, (role,))]
+    matched_override = next((overrides[k] for k in alias_keys if k in overrides), None)
+    if matched_override is not None:
+        pattern = matched_override
     machine_changed = bool(getattr(args,"machine",None) and old.get("machine") != machine and "{machine}" in pattern)
-    explicit = getattr(args,"postfix",None) is not None or key in supplied or machine_changed or old.get("_recovered")
+    explicit = getattr(args,"postfix",None) is not None or any(k in supplied for k in alias_keys) or machine_changed or old.get("_recovered")
     if previous.get("agent_name") and not explicit:
         name = previous["agent_name"] if previous["agent_name"].startswith("mtw:") else "mtw:" + previous["agent_name"]
         if role == "general" and name.startswith("mtw:Generalbot-"):
             return "mtw:General-" + name.removeprefix("mtw:Generalbot-")
+        if role in ("test", "testcase") and name.startswith("mtw:Test-"):
+            return "mtw:Testcase-" + name.removeprefix("mtw:Test-")
+        if role in ("scan", "feature") and name.startswith("mtw:Scan-"):
+            return "mtw:Feature-" + name.removeprefix("mtw:Scan-")
         return name
     return bot_name(role,member,machine,engine,pattern,set_id)

@@ -118,14 +118,24 @@ def read_quality(state):
                 catalog_behind=delta == "behind", catalog_delta=delta)
 
 
+def is_explore_intake_carrier(row):
+    meta = row.get("metadata") or {}
+    if meta.get("mtw_intake_origin") == "explorebot":
+        return True
+    desc = row.get("description") or ""
+    return "qa_mode=unified_intake" in desc
+
+
 def sessions(state, rows):
     result = defaultdict(list)
     scope = scope_digest(state)
     for row in rows:
+        if is_explore_intake_carrier(row):
+            continue
         meta = row.get("metadata") or {}
         body = row.get("description") or ""
         ticket = meta.get("mtw_ticket")
-        if ("mtw:type:qa-session" not in labels(row) or row["status"] != "done"
+        if (not (labels(row) & {"mtw:type:explore", "mtw:type:qa-session"}) or row["status"] != "done"
                 or not body.startswith(f"MTW_QA_SESSION {scope} ") or meta.get("mtw_native_scope") != scope
                 or not ticket or meta.get("mtw_result") != f"{ticket}:done" or "qa_mode=refactor" in body):
             continue

@@ -99,6 +99,9 @@ class HealthFalsePositives(unittest.TestCase):
 
         fixture = fixtures.GeneralbotTests()
         fixture.setUp()
+        fixture.state["qa_handoff_autopilot_id"] = "ap-qa_handoff"
+        if not any(r.get("id") == "ap-qa_handoff" for r in fixture.data["rules"]["autopilots"]):
+            fixture.data["rules"]["autopilots"].append(dict(id="ap-qa_handoff", status="active"))
         meta = fixture.data["control"]["metadata"]
         meta.update(
             mtw_native_heartbeat=NOW.isoformat(),

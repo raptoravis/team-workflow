@@ -59,9 +59,9 @@ def missing_issue(error, key):
 
 
 def role_of(item):
-    if {"mtw:type:qa-session", "mtw:type:bug"} <= tags(item):
+    if (tags(item) & {"mtw:type:explore", "mtw:type:qa-session"}) and "mtw:type:bug" in tags(item):
         return None
-    if "mtw:type:qa-session" in tags(item):
+    if tags(item) & {"mtw:type:explore", "mtw:type:qa-session"}:
         return "qa"
     if "mtw:type:bug" in tags(item):
         if "mtw:review:pending" in tags(item):
@@ -337,7 +337,7 @@ class Dispatcher:
                 not actual
                 or actual != plan.get("evidence")
                 or "mtw:type:bug" not in tags(item)
-                or "mtw:type:qa-session" in tags(item)
+                or bool(tags(item) & {"mtw:type:explore", "mtw:type:qa-session"})
                 or (plan["result"] == "passed" and "mtw:review:pending" in tags(item))
             ):
                 print(key, "handoff evidence changed, requesting manual review", file=sys.stderr)

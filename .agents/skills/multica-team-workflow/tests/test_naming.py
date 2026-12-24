@@ -54,3 +54,19 @@ class Naming(unittest.TestCase):
             chosen_name("general","raptoravis","pc-work","codex",args,old,{"agent_name":"Generalbot-raptoravis-pc-work"}),
             "mtw:General-raptoravis-pc-work",
         )
+
+    def test_feature_scan_and_testcase_test_aliases_work_interchangeably_in_node_postfix(self):
+        args = argparse.Namespace(postfix="", node_postfix=["feature.codex=-F", "testcase.claude=-T"], machine=None)
+        self.assertEqual(chosen_name("scan", "me", "pc", "codex", args, {}, {}), "mtw:Feature-me-F")
+        self.assertEqual(chosen_name("feature", "me", "pc", "codex", args, {}, {}), "mtw:Feature-me-F")
+        self.assertEqual(chosen_name("test", "me", "pc", "claude", args, {}, {}), "mtw:Testcase-me-T")
+        self.assertEqual(chosen_name("testcase", "me", "pc", "claude", args, {}, {}), "mtw:Testcase-me-T")
+
+        args_legacy = argparse.Namespace(postfix="", node_postfix=["scan.codex=-S", "test.claude=-L"], machine=None)
+        self.assertEqual(chosen_name("feature", "me", "pc", "codex", args_legacy, {}, {}), "mtw:Feature-me-S")
+        self.assertEqual(chosen_name("testcase", "me", "pc", "claude", args_legacy, {}, {}), "mtw:Testcase-me-L")
+
+        # Duplicate alias for the same node is rejected
+        dup = argparse.Namespace(postfix="", node_postfix=["scan.codex=-A", "feature.codex=-B"], machine=None)
+        with self.assertRaises(ValueError):
+            naming_options(dup, {})

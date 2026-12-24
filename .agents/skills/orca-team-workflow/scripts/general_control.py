@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,8 @@ from contracts import (
     STAGE_IN_PROGRESS,
     STAGE_LABELS,
     STAGE_TODO,
+    STAGE_VERIFY_1,
+    WORKER_ROLES,
     format_utc,
     parse_utc,
 )
@@ -27,6 +31,16 @@ from state_store import load_config, load_ledger, load_runtime_state, read_json,
 
 OPS_FILE = "general-operations.json"
 CONFIRM_TTL_SECONDS = 600
+REVERIFY_RE = re.compile(r"\b(?:OTW_REVERIFY|MTW_REVERIFY)\s+([0-9a-f]{40})\b")
+UNATTENDED_WORKER_ENV_VARS = ("OTW_WORKER_ACTIVE", "ORCA_DISPATCH_ID", "MULTICA_AGENT_ID", "MULTICA_TASK_ID")
+
+
+def _refuse_unattended_worker_caller() -> None:
+    for env_key in UNATTENDED_WORKER_ENV_VARS:
+        if (os.environ.get(env_key) or "").strip():
+            raise PermissionError(
+                f"general_control.py is restricted to local administrator sessions (blocked by {env_key})"
+            )
 
 
 def _make_confirm(plan: dict[str, Any], issued_at: datetime) -> str:
@@ -78,16 +92,32 @@ def execute_control(
     slots: int | None = None,
     minutes: int = 60,
     restore_role: str | None = None,
+    pause_role: str | None = None,
+    resume_role: str | None = None,
     apply: bool = False,
     confirm: str | None = None,
     gh: GitHubClient | None = None,
     orca: OrcaClient | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    _refuse_unattended_worker_caller()
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
-    chosen = [name for name, on in (("unblock", unblock is not None), ("recover", recover is not None), ("limit", limit_role is not None), ("restore", restore_role is not None)) if on]
+    chosen = [
+        name
+        for name, on in (
+            ("unblock", unblock is not None),
+            ("recover", recover is not None),
+            ("limit", limit_role is not None),
+            ("restore", restore_role is not None),
+            ("pause_role", pause_role is not None),
+            ("resume_role", resume_role is not None),
+        )
+        if on
+    ]
     if len(chosen) != 1:
-        raise ValueError("Specify exactly one of --unblock, --recover, --limit, or --restore")
+        raise ValueError(
+            "Specify exactly one of --unblock, --recover, --limit, --restore, --pause-role, or --resume-role"
+        )
 
     config = load_config(home)
     state = load_runtime_state(home, config["scope"])
@@ -114,8 +144,25 @@ def execute_control(
         if LABEL_QUOTA_RETRY in cur_labels:
             remove_labels.append(LABEL_QUOTA_RETRY)
         add_labels: list[str] = []
-        # If the issue was stranded in otw:stage:in-progress (or has no/conflicting stage), reset to otw:stage:todo.
-        if not cur_stages or len(cur_stages) > 1 or cur_stages == [STAGE_IN_PROGRESS]:
+
+        # OTW_REVERIFY <tree_sha>: jump straight to STAGE_VERIFY_1 when matching an already-reviewed candidate tree!
+        reverify_match = REVERIFY_RE.search(evidence or "")
+        reverify_tree = reverify_match.group(1) if reverify_match else None
+        cand_tree = ((entry.get("candidate") or {}).get("tree_sha")) if isinstance(entry, dict) else None
+        has_review_approval = isinstance(entry.get("review"), dict)
+
+        if reverify_tree:
+            if cand_tree != reverify_tree or not has_review_approval:
+                raise ValueError(
+                    "OTW_REVERIFY requires a matching candidate.tree_sha and recorded Review approval"
+                )
+            for st_lbl in cur_stages:
+                if st_lbl != STAGE_VERIFY_1:
+                    remove_labels.append(st_lbl)
+            if STAGE_VERIFY_1 not in cur_labels:
+                add_labels.append(STAGE_VERIFY_1)
+            target_stage = STAGE_VERIFY_1
+        elif not cur_stages or len(cur_stages) > 1 or cur_stages == [STAGE_IN_PROGRESS]:
             for st_lbl in cur_stages:
                 if st_lbl != STAGE_TODO:
                     remove_labels.append(st_lbl)
@@ -144,9 +191,12 @@ def execute_control(
             rec["deploy_wait_count"] = 0
             rec["infra_retries"] = 0
             rec["quota_retries"] = 0
+            rec.pop("qa_retry", None)
             rec.pop("blocked_reason", None)
             rec.pop("wait_reason", None)
             rec.pop("cooldown_until", None)
+            if rec.pop("ci_origin_escalated", None):
+                rec["ci_origin_human_resumed"] = True
             if (live.get("merge_slot") or {}).get("issue_number") == unblock:
                 live["merge_slot"] = None
             save_runtime_state(home, live)
@@ -190,6 +240,28 @@ def execute_control(
         _log_history(home, plan, outcome, now_utc, confirm)
         return {"mode": "apply", "plan": plan, "outcome": outcome}
 
+    if op in ("pause_role", "resume_role"):
+        target_role = pause_role if op == "pause_role" else resume_role
+        if target_role not in WORKER_ROLES:
+            raise ValueError(f"Role must be one of {WORKER_ROLES}")
+        plan = {"op": op, "role": target_role}
+        if not apply:
+            token = _record_preview(home, plan, now_utc)
+            return {"mode": "preview", "plan": plan, "confirm": token}
+        _validate_confirm(home, confirm, plan, now_utc)
+        with state_lock(home):
+            live = load_runtime_state(home, config["scope"])
+            paused = set(live.get("paused_roles") or ())
+            if op == "pause_role":
+                paused.add(target_role)
+            else:
+                paused.discard(target_role)
+            live["paused_roles"] = sorted(paused)
+            save_runtime_state(home, live)
+        outcome = {"role": target_role, "paused_roles": sorted(paused)}
+        _log_history(home, plan, outcome, now_utc, confirm)
+        return {"mode": "apply", "plan": plan, "outcome": outcome}
+
     # restore
     if restore_role not in PARALLEL_ROLES:
         raise ValueError(f"--restore role must be one of {PARALLEL_ROLES}")
@@ -217,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slots", type=int)
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--restore")
+    parser.add_argument("--pause-role")
+    parser.add_argument("--resume-role")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm")
     args = parser.parse_args(argv)
@@ -229,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
         slots=args.slots,
         minutes=args.minutes,
         restore_role=args.restore,
+        pause_role=args.pause_role,
+        resume_role=args.resume_role,
         apply=args.apply,
         confirm=args.confirm,
     )

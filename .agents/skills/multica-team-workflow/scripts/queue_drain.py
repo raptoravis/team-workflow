@@ -5,7 +5,7 @@ import hashlib
 import json
 import uuid
 
-from native_contract import (CONTROL_LABEL, ISSUE_BUG_SOURCE_LABEL, MERGE_SLOT_KEY, POLICY, PR_TYPE_LABELS,
+from native_contract import (CONTROL_LABEL, EXPLORE_LABELS, ISSUE_BUG_SOURCE_LABEL, MERGE_SLOT_KEY, POLICY, PR_TYPE_LABELS,
                              WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, format_utc, parse_work_schedule,
                              parse_work_window, work_schedule_state)
 from workflow_admin import project_issues
@@ -162,7 +162,7 @@ def snapshot(rows, scope, control, *, cutoff=None):
         if iid == control or CONTROL_LABEL in labels or closed(row):
             continue
         if ((owner == scope and labels & PR_TYPE_LABELS)
-                or (not owner and "mtw:type:qa-session" in labels)):
+                or (not owner and (labels & EXPLORE_LABELS))):
             if cutoff is None or before_cutoff(row, cutoff):
                 ids.append(iid)
     return sorted(ids)
@@ -243,7 +243,10 @@ def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=()
             remaining.append(key)
         elif not closed(row):
             why = reason(row, excluded, now)
-            lane = "qa_handoff" if any(l["name"] == "mtw:type:qa-session" for l in row.get("labels") or []) else "dev"
+            lane = "qa_handoff" if (
+                any(l["name"] in EXPLORE_LABELS for l in row.get("labels") or [])
+                and "qa_handoff" in paused_lanes
+            ) else "dev"
             if (not why and lane in paused_lanes and not row.get("assignee_id")
                     and fields.get("mtw_ticket") == fields.get("mtw_consumed")):
                 why = "lane_paused"

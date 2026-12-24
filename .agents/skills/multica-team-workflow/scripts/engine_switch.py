@@ -11,25 +11,44 @@ def parse_switches(raw):
         source, sep, target = token.partition("=")
         source = source.lower()
         if (not sep or not target or source in result
-                or not re.fullmatch(r"(?:(?:qa|dev|review|verify|dispatch|test|issue|scan|general)\.)?[a-z0-9_-]+", source)):
+                or not re.fullmatch(r"(?:(?:qa|dev|review|verify|dispatch|explore|test|testcase|issue|scan|feature|general)\.)?[a-z0-9_-]+", source)):
             raise ValueError("Use --switch-engine 'codex=antigravity dev.claude=RUNTIME_UUID' without duplicate sources")
         result[source] = target
     return result
 
 
+_ROLE_ALIASES = {"feature": ("feature", "scan"), "scan": ("scan", "feature"), "testcase": ("testcase", "test"), "test": ("test", "testcase")}
+
+
 def switch_target(node, switches):
     role = node["role"][:-3].lower()
     engine = node["engine"].lower()
-    target = switches.get(role + "." + engine, switches.get(engine))
+    roles = _ROLE_ALIASES.get(role, (role,))
+    for r in roles:
+        if r + "." + engine in switches:
+            return switches[r + "." + engine]
+    if engine in switches:
+        return switches[engine]
     source = node.get("engine_switch_source")
-    if target is None and source:
-        target = switches.get(role + "." + source, switches.get(source))
-    return target
+    if source:
+        for r in roles:
+            if r + "." + source in switches:
+                return switches[r + "." + source]
+        return switches.get(source)
+    return None
 
 
 def validate_switches(switches, nodes):
-    keys = {key for n in nodes for engine in (n["engine"].lower(), n.get("engine_switch_source"))
-            if engine for key in (engine, n["role"][:-3].lower() + "." + engine)}
+    keys = set()
+    for n in nodes:
+        role = n["role"][:-3].lower()
+        roles = _ROLE_ALIASES.get(role, (role,))
+        for engine in (n["engine"].lower(), n.get("engine_switch_source")):
+            if not engine:
+                continue
+            keys.add(engine)
+            for r in roles:
+                keys.add(r + "." + engine)
     unknown = switches.keys() - keys
     if unknown:
         raise ValueError("No cached active bot matches --switch-engine: " + ", ".join(sorted(unknown)))

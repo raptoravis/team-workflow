@@ -161,8 +161,8 @@ def runtime_scripts(home, *, apply, source=SOURCE):
                 [sys.executable, "-I", "-B", "-c",
                  "import sys; sys.path.insert(0,sys.argv[1]); "
                  "import native_dispatch,native_verify,cleanup_worktrees,feature_catalog,playwright_agents,"
-                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,testbot_gate,publisher_plan,dispatch_entry,worker_context,"
-                 "general_patrol_runtime,general_patrol_entry,general_patrol_identity,general_patrol_setup", str(stage / "scripts")],
+                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,intake_handoff,testbot_gate,publisher_plan,dispatch_entry,worker_context,"
+                 "doki_local_server,general_patrol_runtime,general_patrol_entry,general_patrol_identity,general_patrol_setup", str(stage / "scripts")],
                 check=True, timeout=30, capture_output=True,
             )
             try:

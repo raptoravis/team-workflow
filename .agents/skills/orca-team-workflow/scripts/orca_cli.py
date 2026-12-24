@@ -376,6 +376,7 @@ class OrcaClient:
         repo: str | None = None,
         workspace: str | None = None,
         workspace_mode: str | None = None,
+        base_branch: str | None = None,
         reuse_session: bool = False,
         setup: str | None = None,
         precheck: str | None = None,
@@ -420,6 +421,8 @@ class OrcaClient:
                 args.extend(["--repo", repo])
             if workspace_mode:
                 args.extend(["--workspace-mode", workspace_mode])
+            if base_branch and not workspace:
+                args.extend(["--base-branch", base_branch])
             if reuse_session and workspace:
                 args.append("--reuse-session")
             if setup and not workspace:
@@ -446,6 +449,7 @@ class OrcaClient:
         timezone: str | None = None,
         precheck: str | None = None,
         precheck_timeout: int | None = None,
+        base_branch: str | None = None,
         enabled: bool | None = None,
         provider: str | None = None,
         agent: str | None = None,
@@ -469,17 +473,27 @@ class OrcaClient:
             args.extend(["--precheck", precheck])
         if precheck_timeout is not None:
             args.extend(["--precheck-timeout", str(precheck_timeout)])
+        if base_branch is not None:
+            args.extend(["--base-branch", base_branch])
         if enabled is True:
             args.append("--enabled")
         elif enabled is False:
             args.append("--disabled")
         if provider is not None:
+            if provider == "":
+                raise ValueError("provider cannot be an empty string in automations_edit")
             args.extend(["--provider", provider])
         if agent is not None:
+            if agent == "":
+                raise ValueError("Use agent='bot' to reset bot automation agent overrides instead of empty string")
             args.extend(["--agent", agent])
         if model is not None:
+            if model == "":
+                raise ValueError("Use agent='bot' to reset bot automation model overrides instead of empty string")
             args.extend(["--model", model])
-        if effort is not None and model is not None:
+        if effort is not None:
+            if effort == "":
+                raise ValueError("Use agent='bot' to reset bot automation effort overrides instead of empty string")
             args.extend(["--effort", effort])
         return self._call(*args, retries=0)
 

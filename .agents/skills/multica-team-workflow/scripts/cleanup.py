@@ -141,9 +141,12 @@ def validate_nodes(config, nodes, remote):
             continue
         text = current.get("instructions") or ""
         active = dict(current, instructions=text.removeprefix(INACTIVE + "\n"))
+        role_key = node["role"][:-3].lower()
+        accepted_roles = {"feature": ("feature", "scan"), "scan": ("scan", "feature"),
+                          "testcase": ("testcase", "test"), "test": ("test", "testcase")}.get(role_key, (role_key,))
         if (current.get("owner_id") != config["owner"] or current["name"] != node["agent_name"]
                 or (node.get("runtime_id") and current["runtime_id"] != node["runtime_id"])
-                or not matches_scope(config, active, node["role"][:-3].lower())):
+                or not any(matches_scope(config, active, sr) for sr in accepted_roles)):
             raise ValueError(f"Agent ownership or managed scope changed: {node['agent_name']}")
         if not current.get("archived_at") and current.get("status") != "idle":
             raise ValueError(f"Agent has an unfinished run: {node['agent_name']}")
@@ -182,7 +185,7 @@ def node_paths(config, nodes):
                 raise ValueError(f"Worktree is no longer owned by the target repository: {path}")
             if git(path, "status", "--porcelain", "--untracked-files=all"):
                 raise ValueError(f"Uncommitted work; preserve it: {path}")
-            if node.get("role") in ("Scanbot", "Testbot"):
+            if node.get("role") in ("Scanbot", "Featurebot", "Testbot", "Testcasebot"):
                 try:
                     git(path, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/" + config["branch"])
                 except RuntimeError:
@@ -532,6 +535,39 @@ def cleanup(args):
         _run_cleanup(args, home)
 
 
+def _cleanup_local_server(home, config, repo):
+    """Best-effort stop and remove scoped .mtw-local-server under worktree_root on uninstall."""
+    from contextlib import suppress
+    from issue_workspace import resolve_worktree_root
+    try:
+        wt_root = resolve_worktree_root(repo, config.get("worktree_root"))
+    except ValueError:
+        return
+    server_dir = wt_root / ".mtw-local-server"
+    if not server_dir.exists():
+        return
+    if (server_dir.is_symlink() or getattr(server_dir, "is_junction", lambda: False)()
+            or server_dir.resolve() != server_dir):
+        return
+    if home.parent.name == "cache" and home.parent.is_dir():
+        for sibling in home.parent.iterdir():
+            if sibling == home or not sibling.is_dir():
+                continue
+            for manifest_path in (sibling / "native.json", *sibling.glob("local-node-*.json")):
+                if not manifest_path.is_file():
+                    continue
+                with suppress(OSError, ValueError):
+                    other = load(manifest_path)
+                    other_repo = Path(other["repo_dir"]) if other.get("repo_dir") else None
+                    if other_repo and resolve_worktree_root(other_repo, other.get("worktree_root")) == wt_root:
+                        return
+    with suppress(Exception):
+        import doki_local_server
+        doki_local_server.stop(root_override=server_dir)
+    with suppress(OSError):
+        shutil.rmtree(server_dir)
+
+
 def _run_cleanup(args, home):
     if not home.exists():
         # No ownership proof remains. Never prune a caller-supplied parent.
@@ -719,6 +755,7 @@ def _run_cleanup(args, home):
     for branch in branches:
         git(repo, "branch", "-d", "--", branch)
         finish("branch:" + branch)
+    _cleanup_local_server(home, config, repo)
     remaining = build_plan(home, config, nodes, ledger)
     if (remaining["agents"] or remaining["resources"] or remaining["worktrees"] or remaining["branches"]
             or remaining.get("watchdog") or remaining.get("general_patrol")):

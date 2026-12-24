@@ -16,7 +16,7 @@ import task_environment
 import issue_views
 import resource_prefix
 import node
-from native_autopilots import dispatch_specs, rule_specs
+from native_autopilots import dispatch_specs, legacy_scan_spec, rule_specs
 from setup_workflow import WORKFLOW_VERSION, scope_marker, repository_id
 from setup_workflow import ROOT, bot_name, git, machine_name
 
@@ -166,7 +166,7 @@ class Discovery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
             for title in ("Native dispatch p", "派发Devbot自动化", "mtw-派发Devbot自动化", "mtw:派发Devbot自动化",
-                          "mtw:Dispatchbot派发Dev", "mtw:Dispatchbot派发Dev开发", "mtw:Dispatchbot派发Dev处理工单"):
+                          "mtw:Dispatchbot派发Dev", "mtw:Dispatchbot派发Dev开发", "mtw:Dispatchbot派发Dev处理工单", "mtw:Dispatchbot统一派发工单"):
                 args = argparse.Namespace(mode="admin", team=True)
                 with patch.object(w, "cli", return_value={"autopilots": [dict(rule, title=title)]}) as remote:
                     self.assertTrue(w.select_project_mode(args, home, scope))
@@ -936,8 +936,8 @@ class Installation(unittest.TestCase):
 
     def test_member_grants_only_the_dispatch_account_and_can_revoke(self):
         args = self.project_dispatch()
-        scan = rule_specs(dict(workspace="ws", project="p", repository=repository_id(self.repo),
-                               branch=w.base_branch(self.repo)))["scan"]
+        scan = legacy_scan_spec(dict(workspace="ws", project="p", repository=repository_id(self.repo),
+                                     branch=w.base_branch(self.repo)))
         self.autopilots.append(dict(self.autopilots[0], id="scan", title=scan["title"],
                                      description=scan["prompt"], assignee_id="scanner"))
         self.autopilots.append(dict(self.autopilots[0], project_id="q", created_by_id="other"))
@@ -1019,14 +1019,14 @@ class Installation(unittest.TestCase):
 
     def test_unsafe_dispatch_identity_never_grants(self):
         args = self.project_dispatch()
-        dev, qa, handoff = self.autopilots
-        for rules in ([dev], [dev, qa], [dev, qa, handoff, dict(qa, id="copy")],
-                      [dev, dict(qa, assignee_id="other"), handoff],
-                      [dev, qa, dict(handoff, assignee_id="other")],
-                      [dev, dict(qa, created_by_id="me"), handoff],
-                      [dev, dict(qa, description="wrong scope"), handoff],
-                      [dict(dev, created_by_id="former"), dict(qa, created_by_id="former"),
-                       dict(handoff, created_by_id="former")]):
+        self.dispatch_agents.append(dict(id="other", name="mtw:Explore-rogue", owner_id="other-owner",
+                                         workspace_id="ws", instructions="unrelated"))
+        dev, qa = self.autopilots
+        for rules in ([dev], [dev, qa, dict(qa, id="copy")],
+                      [dev, dict(qa, assignee_id="other")],
+                      [dev, dict(qa, created_by_id="me")],
+                      [dev, dict(qa, description="wrong scope")],
+                      [dict(dev, created_by_id="former"), dict(qa, created_by_id="former")]):
             self.autopilots = rules
             with self.subTest(rules=rules), self.assertRaises(SystemExit):
                 run_wizard(args + ["--apply"])

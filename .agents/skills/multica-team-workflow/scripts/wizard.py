@@ -371,10 +371,15 @@ def select_roles(rows, old, saved, requested, interactive):
 
 def select_postfix(args, previous, member, machine, nodes, interactive=False):
     """Require a naming choice before the first node creation."""
+    from naming import ROLE_ALIASES as _NAMING_ROLE_ALIASES
     if args.postfix is not None or previous.get("agents") or previous.get("retired_agents"):
         return
     _, overrides, supplied = naming_options(args, previous)
-    if nodes and all(role + "." + engine in supplied for role, engine in nodes):
+    def _has_node_postfix(r, e):
+        return any(ar + "." + e in supplied for ar in _NAMING_ROLE_ALIASES.get(r, (r,)))
+    def _node_override(r, e, fallback):
+        return next((overrides[ar + "." + e] for ar in _NAMING_ROLE_ALIASES.get(r, (r,)) if ar + "." + e in overrides), fallback)
+    if nodes and all(_has_node_postfix(role, engine) for role, engine in nodes):
         return
     presets = [
         ("机器名 + 引擎缩写", "-{machine}-{engine}"),
@@ -383,7 +388,7 @@ def select_postfix(args, previous, member, machine, nodes, interactive=False):
         ("方括号中的机器名 + 引擎缩写", "[{machine}-{engine}]"),
     ]
     print("请选择 bot 名字后缀（--postfix），不会自动采用默认模板：")
-    role, engine = next((r, e) for r, e in nodes if r + "." + e not in supplied)
+    role, engine = next((r, e) for r, e in nodes if not _has_node_postfix(r, e))
     for i, (label, pattern) in enumerate(presets, 1):
         example = bot_name(role, member, machine, engine, pattern, args.set_id)
         print(f"  {i}. {label} · {example} · --postfix={pattern}")
@@ -398,7 +403,7 @@ def select_postfix(args, previous, member, machine, nodes, interactive=False):
             pattern = presets[int(answer) - 1][1]
         else:
             pattern = answer
-        names = [bot_name(r, member, machine, e, overrides.get(r + "." + e, pattern), args.set_id)
+        names = [bot_name(r, member, machine, e, _node_override(r, e, pattern), args.set_id)
                  for r, e in nodes]
         if len({name.casefold() for name in names}) != len(names):
             print("此后缀会导致 bot 重名，请选择含 {engine} 的模板，或用 --node-postfix 分别指定。")
@@ -1028,7 +1033,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                 args.playwright_root if getattr(args, "playwright_root", None) is not None else test_prev_scope.get("playwright_root", "")
             )
             test_engine_preflight = getattr(args, "test_engine", None) or next(
-                (n.get("engine") for n in saved_native_preflight.get("agents", []) if n.get("role") == "Testbot"),
+                (n.get("engine") for n in saved_native_preflight.get("agents", []) if n.get("role") in ("Testcasebot", "Testbot")),
                 getattr(args, "dispatch_engine", None),
             )
             return ensure_local_tools(
@@ -1076,7 +1081,9 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                         pass
                 for k, v in saved_native_preflight.items():
                     if ((k == "autopilot_id" or k.endswith("_autopilot_id"))
-                            and isinstance(v, str) and v and k != "retired_ci_autopilot_id"):
+                            and isinstance(v, str) and v
+                            and k not in ("retired_ci_autopilot_id", "retired_scan_autopilot_id",
+                                          "retired_test_autopilot_id", "retired_qa_handoff_autopilot_id")):
                         jobs[f"ap:{v}"] = lambda _id=v: cli("autopilot", "get", _id)
         prefetch_branch = args.branch or (last.get("branch") if args.reuse else None)
         if args.apply and not interactive and prefetch_branch:
@@ -1462,7 +1469,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
     extra_model_targets = (
         tuple(
             f"{role}{suffix}"
-            for role in ("dispatch", "issue", "scan", "test", "general")
+            for role in ("dispatch", "explore", "issue", "scan", "feature", "test", "testcase", "general")
             for suffix in ("", ".codex", ".claude", ".antigravity", ".agy")
         )
         if args.team else ()
@@ -1561,7 +1568,11 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                     from force_reconcile import general_patrol_binding, prune_extra_agents, watchdog_binding
                     keep = {a["id"] for a in simulated if any(a["id"] in planned[r] for r in ROLES)}
                     keep |= {n["agent_id"] for n in config.get("agents", []) if n.get("agent_id")}
-                    keep |= {preview_native.get(k) for k in ("dispatch", "issuebot", "scanbot", "testbot", "generalbot") if preview_native.get(k)}
+                    keep |= {
+                        preview_native.get(k)
+                        for k in ("dispatch", "explorebot", "issuebot", "featurebot", "scanbot", "testcasebot", "testbot", "generalbot")
+                        if preview_native.get(k)
+                    }
                     wd = watchdog_binding(home, dict(planned, owner=user["id"], control_issue=preview_native.get("control_issue"))) if preview_native.get("control_issue") else None
                     if wd:
                         keep.add(wd["agent"])

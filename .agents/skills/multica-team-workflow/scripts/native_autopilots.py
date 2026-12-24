@@ -238,9 +238,9 @@ GENERAL_RULES = {
 
 TITLES = {
     **{lane: "mtw:General" + title for lane, (title, _) in GENERAL_RULES.items()},
-    "dev": "mtw:Dispatchbot派发Dev处理工单",
-    "qa": "mtw:Dispatchbot派发QA探索提单",
-    "qa_handoff": "mtw:Dispatchbot推进QA会话",
+    "dev": "mtw:Dispatchbot统一派发工单",
+    "qa": "mtw:Explorebot探索与提单",
+    "qa_handoff": "mtw:Explorebot推进探索会话",
     "scan": "mtw:Scanbot功能扫描",
     "test": "mtw:Testbot生成测试用例",
     "ci": "mtw:Dispatchbot派发Dev修复CI失败",
@@ -257,15 +257,19 @@ def known_titles(lane, project):
         legacy = "mtw:Generalbot" + GENERAL_RULES[lane][0]
         names.update((legacy, "mtw-" + legacy.removeprefix("mtw:"), legacy.removeprefix("mtw:")))
     if lane == "dev":
+        names.update(("Dispatchbot派发Dev处理工单", "mtw-Dispatchbot派发Dev处理工单", "mtw:Dispatchbot派发Dev处理工单"))
         names.update(("Dispatchbot派发Dev开发", "mtw-Dispatchbot派发Dev开发", "mtw:Dispatchbot派发Dev开发"))
         names.update(("Dispatchbot派发Dev", "mtw-Dispatchbot派发Dev", "mtw:Dispatchbot派发Dev"))
         names.update(("派发Devbot自动化", "mtw-派发Devbot自动化", "mtw:派发Devbot自动化"))
         names.update(("Native dispatch " + project, "Dev dispatch " + project))
     elif lane == "qa":
+        names.update(("mtw:Dispatchbot派发QA探索提单", "mtw-Dispatchbot派发QA探索提单", "Dispatchbot派发QA探索提单"))
         names.update(("Dispatchbot派发QA提单", "mtw-Dispatchbot派发QA提单", "mtw:Dispatchbot派发QA提单"))
         names.update(("Dispatchbot派发QA", "mtw-Dispatchbot派发QA", "mtw:Dispatchbot派发QA"))
         names.update(("派发QAbot自动化", "mtw-派发QAbot自动化", "mtw:派发QAbot自动化"))
         names.update(("QA intake " + project, "QA dispatch " + project))
+    elif lane == "qa_handoff":
+        names.update(("mtw:Dispatchbot推进QA会话", "mtw-Dispatchbot推进QA会话", "Dispatchbot推进QA会话"))
     elif lane == "scan":
         names.update(("Scanbot功能扫描自动化", "mtw-Scanbot功能扫描自动化", "mtw:Scanbot功能扫描自动化"))
     elif lane == "test":
@@ -297,9 +301,14 @@ def dispatch_specs(config):
         "qa": dict(title=TITLES["qa"],
                    prompt=qa_prompt(scope),
                    cron="7,37 * * * *", legacy_crons=("0 */2 * * *", "*/30 * * * *"), state_key="qa_autopilot_id"),
-        "qa_handoff": dict(title=TITLES["qa_handoff"], prompt=qa_handoff_prompt(scope),
-                           cron="*/5 * * * *", state_key="qa_handoff_autopilot_id"),
     }
+
+
+def legacy_qa_handoff_spec(config):
+    """Only for validating and retiring legacy qa_handoff schedules (now unified in Dispatchbot)."""
+    scope = scope_digest(config)
+    return dict(title=TITLES["qa_handoff"], prompt=qa_handoff_prompt(scope),
+                cron="*/5 * * * *", state_key="qa_handoff_autopilot_id")
 
 
 def legacy_ci_spec(config):
@@ -311,17 +320,47 @@ def legacy_ci_spec(config):
               state_key="ci_autopilot_id")
 
 
-def rule_specs(config):
-    # Only the two Dispatch rules confer worker access.
-    scan = dict(title=TITLES["scan"], cron="20,50 * * * *",
+def legacy_scan_spec(config):
+    """Only for validating and retiring legacy direct-push Scanbot schedules."""
+    return dict(title=TITLES["scan"], cron="20,50 * * * *",
                 prompt="MTW_NATIVE_SCAN " + scope_digest(config) +
                        " Scan target branch commit history and refresh .mtw/features for QA.",
                 state_key="scan_autopilot_id")
-    test = dict(title=TITLES["test"], cron="13,43 * * * *",
+
+
+def legacy_test_spec(config):
+    """Only for validating and retiring legacy direct-push Testbot schedules."""
+    return dict(title=TITLES["test"], cron="13,43 * * * *",
                 prompt="MTW_NATIVE_TEST " + scope_digest(config) +
                        " Maintain unit, integration, and Playwright E2E test suites (Planner/Generator/Healer) for the target branch, update .mtw/tests/manifest.json, and file verified bugs.",
                 state_key="test_autopilot_id")
-    specs = dict(dispatch_specs(config), scan=scan, test=test)
+
+
+LEGACY_RETIRE_LANES = ("ci", "scan", "test", "qa_handoff")
+
+
+def legacy_specs(config):
+    return {
+        "ci": legacy_ci_spec(config),
+        "scan": legacy_scan_spec(config),
+        "test": legacy_test_spec(config),
+        "qa_handoff": legacy_qa_handoff_spec(config),
+    }
+
+
+def retired_autopilot_ids(state):
+    return {
+        state[k]
+        for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
+                  "retired_qa_handoff_autopilot_id")
+        if state.get(k)
+    }
+
+
+def rule_specs(config):
+    # Unified two-step workflow: all work (including catalog & testcase) flows through
+    # Exploration -> Issuebot intake -> Dispatchbot execution (Featurebot / Testcasebot / Devbot).
+    specs = dict(dispatch_specs(config))
     if config.get("general_enabled"):
         for lane, (_, cron) in GENERAL_RULES.items():
             if config.get("general_version", 1) < 2 and lane in ("general_quality", "general_commits", "general_release"):
@@ -371,6 +410,7 @@ def discover_dispatcher(config, members, agents, api):
     if listing.get("total", len(rules)) != len(rules):
         raise ValueError("派单规则列表不完整，无法自动授权")
     schedules = {}
+    schedules_agents = {}
     principals = set()
     specs = dispatch_specs(config)
     for lane, spec in specs.items():
@@ -407,31 +447,45 @@ def discover_dispatcher(config, members, agents, api):
                 or trigger.get("created_by_id", creator) != creator):
             raise ValueError("派单规则与触发器创建者不一致，无法自动授权")
         schedules[lane] = [rule["id"], trigger["id"]]
+        schedules_agents[lane] = (rule["assignee_id"], creator)
         principals.add((rule["assignee_id"], creator))
     if not schedules:
         return None
-    if set(schedules) != set(specs) or len(principals) != 1:
+    accounts = {acct for _, acct in principals}
+    if set(schedules) != set(specs) or len(accounts) != 1:
         raise ValueError("QA 和 Dev 派单入口不完整或身份不一致，无法自动授权")
-    agent_id, account = principals.pop()
+    account = accounts.pop()
+    dev_agent_id = next((aid for lane_key, (aid, _) in schedules_agents.items() if lane_key == "dev"), None)
+    qa_agents = {aid for lane_key, (aid, _) in schedules_agents.items() if lane_key in ("qa", "qa_handoff")}
+    if len(qa_agents) != 1 or not dev_agent_id:
+        raise ValueError("QA 和 Dev 派单入口不完整或身份不一致，无法自动授权")
+    explore_agent_id = qa_agents.pop()
     member = next((m for m in members if m["id"] == account), None)
     if not member or member.get("role") == "guest":
         raise ValueError("派发账号不是有效的工作区成员，无法自动授权")
-    visible = next((a for a in agents if a["id"] == agent_id), None)
+    visible = next((a for a in agents if a["id"] == dev_agent_id), None)
     if not visible:
         print("无法核实私有 Dispatch 的归属和范围。核实账号后可用 --allow-dispatcher 明确授权。")
         return None
     if visible.get("owner_id") != account or not matches_scope(config, visible, "dispatch"):
         raise ValueError("Dispatch 归属或项目范围不匹配，无法自动授权")
+    if explore_agent_id != dev_agent_id:
+        exp_visible = next((a for a in agents if a["id"] == explore_agent_id), None)
+        if not exp_visible:
+            print("无法核实私有 Explore 的归属和范围。核实账号后可用 --allow-dispatcher 明确授权。")
+            return None
+        if exp_visible.get("owner_id") != account or not matches_scope(config, exp_visible, "explore"):
+            raise ValueError("Explore 归属或项目范围不匹配，无法自动授权")
     if member.get("role") not in {"admin", "owner"}:
         print("派单账号不是工作区管理员或所有者，不自动授权。")
         return None
-    return dict(account=account, agent_id=agent_id, schedules=schedules)
+    return dict(account=account, agent_id=dev_agent_id, explore_agent_id=explore_agent_id, schedules=schedules)
 
 
 def known_prompts(lane, config):
     """Recognize exact prompts plus legacy Generalbot titles in General prompts."""
-    if lane == "ci":
-        return {legacy_ci_spec(config)["prompt"]}
+    if lane in LEGACY_RETIRE_LANES:
+        return {legacy_specs(config)[lane]["prompt"]}
     spec = rule_specs(config).get(lane)
     if not spec:
         return set()
@@ -490,8 +544,10 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
     path = Path(home) / "resources.json"
     ledger = load(path) if path.is_file() else {}
     recorded_ids = {e["id"] for e in ledger.get("created", []) if e.get("kind") == "autopilot" and e.get("id")}
-    if old.get("retired_ci_autopilot_id"):
-        recorded_ids.add(old["retired_ci_autopilot_id"])
+    for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
+              "retired_qa_handoff_autopilot_id"):
+        if old.get(k):
+            recorded_ids.add(old[k])
     keep_ids = {plan["id"] for plan in plans.values() if plan.get("id")}
     if watchdog_id:
         keep_ids.add(watchdog_id)
@@ -532,19 +588,21 @@ def plan_rules(home, config, old, api, *, force=False):
     if listing.get("total", len(listed)) != len(listed):
         raise ValueError("Incomplete Autopilot inventory")
     dispatcher = next((a.get("agent_id") for a in old.get("agents", [])), None)
-    scanner = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Scanbot"), None)
-    test_agent = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Testbot"), None)
+    explorer = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Explorebot"), None)
+    scanner = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") in ("Featurebot", "Scanbot")), None)
+    test_agent = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") in ("Testcasebot", "Testbot")), None)
     general_agent = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Generalbot"), None)
     patrol_agent = old.get("general_patrol_agent_id") or config.get("general_patrol_agent_id")
     plans = {}
-    for lane, spec in dict(rule_specs(config), ci=legacy_ci_spec(config)).items():
+    for lane, spec in dict(rule_specs(config), **legacy_specs(config)).items():
         names = known_titles(lane, config["project"])
         records = [e for e in ledger.get("created", [])
                    if e["kind"] == "autopilot" and e["name"] in names]
         ids = {e["id"] for e in records}
         if old.get(spec["state_key"]):
             ids.add(old[spec["state_key"]])
-        retired = old.get("retired_ci_autopilot_id") if lane == "ci" else None
+        retired_key = f"retired_{lane}_autopilot_id"
+        retired = old.get(retired_key) if lane in LEGACY_RETIRE_LANES else None
         if retired:
             ids.add(retired)
         if len(ids) > 1:
@@ -556,7 +614,7 @@ def plan_rules(home, config, old, api, *, force=False):
                and not (force and pinned and a.get("created_by_type") == "member" and a.get("created_by_id") == config["owner"])
                for a in listed):
             raise ValueError("A native dispatcher already owns this project; reuse its recorded identity")
-        if lane == "ci" and not pinned:
+        if lane in LEGACY_RETIRE_LANES and not pinned:
             continue
         record = next((e for e in records if e["id"] == pinned), None)
         plans[lane] = dict(spec=spec, id=pinned, record=record, data=None)
@@ -569,9 +627,17 @@ def plan_rules(home, config, old, api, *, force=False):
         plan = plans[lane]
         spec, pinned, record = plan["spec"], plan["id"], plan["record"]
         names = known_titles(lane, config["project"])
-        assignee = (general_agent if lane in GENERAL_RULES else scanner if lane == "scan"
+        assignee = (general_agent if lane in GENERAL_RULES
+                    else (explorer or dispatcher) if lane in ("qa", "qa_handoff")
+                    else scanner if lane == "scan"
                     else test_agent if lane == "test" else dispatcher)
-        accepted_assignees = {a for a in ((patrol_agent, general_agent) if lane == "general_patrol" else (assignee,)) if a}
+        accepted_assignees = {
+            a for a in (
+                (patrol_agent, general_agent) if lane == "general_patrol"
+                else (explorer, dispatcher) if lane in ("qa", "qa_handoff")
+                else (assignee,)
+            ) if a
+        }
         if not data:
             raise ValueError("Missing recorded native Autopilot: " + lane)
         ap = data["autopilot"]
@@ -599,16 +665,23 @@ def plan_rules(home, config, old, api, *, force=False):
                     and all(ap.get(k) == v for k, v in record["details"].items()))
         # Exact referenced IDs can retain known older display names; they
         # must still match this lane's scope prompt and Dispatcher identity.
-        pinned_identity = (old.get(spec["state_key"]) == pinned or (lane == "ci" and old.get("retired_ci_autopilot_id") == pinned)) and (force or (ap.get("title") in names and same_target))
+        retired_key = f"retired_{lane}_autopilot_id"
+        pinned_identity = (
+            (old.get(spec["state_key"]) == pinned or (lane in LEGACY_RETIRE_LANES and old.get(retired_key) == pinned))
+            and (force or (ap.get("title") in names and same_target))
+        )
         if not (desired or recorded or pinned_identity):
             raise ValueError("Native Autopilot identity changed; do not adopt a repurposed rule")
         plan["data"] = data
-    if old.get("retired_ci_autopilot_id") and not force:
-        if plans["ci"]["data"]["autopilot"]["status"] != "paused":
-            raise ValueError("Retired CI automation is active; pause it before continuing")
-        del plans["ci"]
-    elif old.get("retired_ci_autopilot_id") and force:
-        plans.pop("ci", None)
+    for retired_lane in LEGACY_RETIRE_LANES:
+        rkey = f"retired_{retired_lane}_autopilot_id"
+        if old.get(rkey) and retired_lane in plans:
+            if not force:
+                if plans[retired_lane]["data"]["autopilot"]["status"] != "paused":
+                    raise ValueError(f"Retired {retired_lane} automation is active; pause it before continuing")
+                del plans[retired_lane]
+            else:
+                plans.pop(retired_lane, None)
     return plans
 
 
@@ -648,7 +721,7 @@ def retire_ci_rule(plan, api):
 
 
 def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, quota_blocked=False, resume=False,
-                  transfer=None, test_agent=None, general_agent=None, force=False, extras=(),
+                  transfer=None, explore_agent=None, test_agent=None, general_agent=None, force=False, extras=(),
                   protection_receipt=None, resumed_rules=None):
     """Migrate in place, preserve each pause, and enable only after all rules validate."""
     if transfer is not None:
@@ -662,8 +735,10 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
     resume_ids = set(activation.get("paused_qa_autopilot_ids", [])) if activation.get("status") == "quota_blocked" else set()
     if resume and quota_receipt:
         known_plan_ids = {p["id"] for p in plans.values() if p.get("id")}
-        retired_ci = old.get("retired_ci_autopilot_id") or (plans.get("ci") or {}).get("id")
-        receipt_ids = {rid for rid in quota_receipt["paused"] if rid != retired_ci}
+        retired_ids = retired_autopilot_ids(old) | {
+            plans[lane]["id"] for lane in LEGACY_RETIRE_LANES if lane in plans and plans[lane].get("id")
+        }
+        receipt_ids = {rid for rid in quota_receipt["paused"] if rid not in retired_ids}
         if receipt_ids - known_plan_ids:
             raise ValueError("Quota-paused rule identity changed; do not resume it")
         report_plan_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS and p.get("id")}
@@ -678,6 +753,8 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         for lane in ("qa_handoff", "scan", "test", *GENERAL_RULES):
             paused_id = activation.get(f"paused_{lane}_autopilot_id")
             if paused_id:
+                if lane in LEGACY_RETIRE_LANES:
+                    continue
                 if lane not in plans or paused_id != plans[lane]["id"]:
                     raise ValueError(f"Quota-paused {lane} rule identity changed")
                 resume_ids.add(paused_id)
@@ -685,11 +762,12 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         None if (resume and quota_receipt is not None and old.get("operator_hold") == "protection")
         else old.get("operator_hold")
     )
-    if "ci" in plans:
-        state["retired_ci_autopilot_id"] = retire_ci_rule(plans["ci"], api)
-        state.pop("ci_autopilot_id", None)
-        plans = {lane: plan for lane, plan in plans.items() if lane != "ci"}
-        save(Path(home) / "native.json", state)
+    for retired_lane in LEGACY_RETIRE_LANES:
+        if retired_lane in plans:
+            state[f"retired_{retired_lane}_autopilot_id"] = retire_ci_rule(plans[retired_lane], api)
+            state.pop(plans[retired_lane]["spec"]["state_key"], None)
+            plans = {lane: plan for lane, plan in plans.items() if lane != retired_lane}
+            save(Path(home) / "native.json", state)
     state_lock = threading.Lock()
     refreshed_existing = parallel_reads({
         lane: lambda rid=plan["id"]: api("autopilot", "get", rid)
@@ -711,7 +789,9 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
     def _prepare_one(lane, plan, data):
         spec = plan["spec"]
         initial = data["autopilot"]["status"] if data else None
-        assignee = (general_rule_assignee(state, lane) if lane in GENERAL_RULES else scanner if lane == "scan"
+        assignee = (general_rule_assignee(state, lane) if lane in GENERAL_RULES
+                    else (explore_agent or dispatcher) if lane in ("qa", "qa_handoff")
+                    else scanner if lane == "scan"
                     else test_agent if lane == "test" else dispatcher)
         if not assignee:
             raise ValueError("Missing Autopilot agent for " + lane)
@@ -861,8 +941,10 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         if any(eid in remaining for eid in deleted):
             raise ValueError("Extra autopilot deletion not confirmed")
         prune_ledger(home, "autopilot", deleted)
-        if state.get("retired_ci_autopilot_id") in deleted:
-            state.pop("retired_ci_autopilot_id", None)
+        for rk in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
+                   "retired_qa_handoff_autopilot_id"):
+            if state.get(rk) in deleted:
+                state.pop(rk, None)
         save(Path(home) / "native.json", state)
     reports = {plan["spec"]["title"] for lane, plan in plans.items() if lane in PROJECT_REPORTS}
     running = any(on and expected["title"] not in reports for _, _, on, _, expected in prepared_list)

@@ -105,11 +105,16 @@ def known_changes(rows):
 def correlate(rows, window, files):
     known = known_changes(rows)
     tasks = [(row, _paths(row)) for row in rows if not closed(row)
-             and CONTROL_LABEL not in labels(row) and "mtw:type:qa-session" not in labels(row)]
+             and CONTROL_LABEL not in labels(row) and not (labels(row) & {"mtw:type:explore", "mtw:type:qa-session"})]
     changes = []
     for item in window["commits"]:
         sha, title = item["sha"], item["title"]
-        if sha in known or title.startswith(("docs(mtw): update feature catalog ", "test(mtw): update automated test suite ")):
+        if sha in known or title.startswith((
+            "docs(mtw): update feature catalog ",
+            "test(mtw): update automated test suite ",
+            "fix: mtw:[catalog] ",
+            "fix: mtw:[testcase] ",
+        )):
             continue
         hits = []
         for row, paths in tasks:

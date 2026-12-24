@@ -1,0 +1,7 @@
+{
+  "name": "dev-effort-v1",
+  "role": "dev",
+  "percent": 50,
+  "control": {"model": "gpt-6.3-astra", "thinking_level": "xhigh"},
+  "variant": {"model": "gpt-6.3-astra", "thinking_level": "high"}
+}

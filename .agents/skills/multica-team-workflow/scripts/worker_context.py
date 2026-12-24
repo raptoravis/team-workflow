@@ -51,7 +51,7 @@ def context(cli, args):
             or not claim.get("ticket") or claim["ticket"] != meta["mtw_ticket"]
             or meta.get("mtw_consumed") == claim["ticket"] or item.get("blocked_count")
             or labels & {"mtw:need-human", "ai-fix"}
-            or item.get("status") != ("in_progress" if args.role in ("dev", "qa") else "in_review")):
+            or item.get("status") != ("in_progress" if args.role in ("dev", "testcase", "scan", "qa") else "in_review")):
         raise ValueError("Worker identity changed")
     history = cli("issue", "runs", iid) if needs_claim_history(claim, pair["active"]) else None
     run = active_claim_run(claim, pair["active"], history)
@@ -60,7 +60,7 @@ def context(cli, args):
     raw_title = item.get("title") or ""
     result = {k: item.get(k) for k in ("identifier", "title", "status", "creator_type", "creator_id")}
     result["title"] = preview(raw_title, 240)
-    if args.role == "dev":
+    if args.role in ("dev", "testcase", "scan"):
         record = None
         if meta.get("mtw_issue_workspace"):
             record = json.loads(meta["mtw_issue_workspace"])
@@ -126,7 +126,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for key in ("workspace", "project", "scope", "agent", "issue"):
         parser.add_argument("--" + key, required=True)
-    parser.add_argument("--role", choices=("dev", "review", "qa"), required=True)
+    parser.add_argument("--role", choices=("dev", "testcase", "scan", "review", "qa", "issue"), required=True)
     parser.add_argument("--profile")
     args = parser.parse_args()
     api.workspace_id.set(args.workspace)

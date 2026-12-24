@@ -44,6 +44,20 @@ _CORE_MODULE_EXTRA_RE = re.compile(
     r"(?:^|[/._\-])(?:game|api|gateway|server|backend|service|services|database|db|store|storage|sync)(?:$|[/._\-])",
     re.I,
 )
+_TESTCASE_COMMIT_SUBJECT_RE = re.compile(
+    r"^fix(?:\([a-z0-9_-]+\))?:\s+(?:resolve\s+#\d+\s+)?(?:mtw|otw):\[testcase\](?:\s|$)",
+    re.I,
+)
+
+
+def is_testcase_commit_subject(subject, scope):
+    text = (subject or "").strip()
+    if text in (
+        "test(mtw): update automated test suite " + scope,
+        "test(otw): update automated test suite " + scope,
+    ):
+        return True
+    return bool(_TESTCASE_COMMIT_SUBJECT_RE.match(text))
 
 
 def feature_priority_rank(category, feature, part_path=None):
@@ -165,48 +179,69 @@ def catalog_delta(config, head, rev):
     from playwright_agents import TEST_MANIFEST_PATH, is_testbot_allowed_path
 
     repo = config["repo_dir"]
+    excludes = (":(exclude).mtw/features/**", ":(exclude).mtw/verify/**")
+
     def changed_since(base):
         raw = subprocess.check_output(
             ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
-             base, rev, "--", ".", ":(exclude).mtw/features/**"], cwd=repo, timeout=15)
+             base, rev, "--", ".", *excludes], cwd=repo, timeout=15)
         return set(raw.decode("utf8").split("\0")) - {""}
 
     paths = changed_since(head)
     if not paths:
         return "none"
     grant = (config.get("test_git_authorization") or {}).get("scope") or {}
+    pw_root = grant.get("playwright_root", "")
+    pw_dir = grant.get("playwright_test_dir", "tests/e2e")
     if TEST_MANIFEST_PATH not in paths or not all(
-            is_testbot_allowed_path(path, playwright_root=grant.get("playwright_root", ""),
-                                    playwright_test_dir=grant.get("playwright_test_dir", "tests/e2e"))
+            is_testbot_allowed_path(path, playwright_root=pw_root, playwright_test_dir=pw_dir)
             for path in paths):
         return "behind"
     try:
         scope = scope_digest(config)
-        expected_subject = "test(mtw): update automated test suite " + scope
         cursor = rev
-        walked = 0
         for _ in range(32):
-            manifest = read_catalog_file(repo, cursor, TEST_MANIFEST_PATH)
             parent = git(repo, "rev-list", "--parents", "-1", cursor).split()
-            if (not isinstance(manifest, dict) or manifest.get("format") != "mtw-tests-manifest-v1"
-                    or manifest.get("scope") != scope or not isinstance(manifest.get("items"), dict)
-                    or len(parent) != 2 or parent[1] != manifest.get("last_verified_sha")
-                    or git(repo, "show", "-s", "--format=%s", cursor) != expected_subject):
+            if len(parent) not in (2, 3):
                 break
-            walked += 1
+            subject = git(repo, "show", "-s", "--format=%s", cursor)
+            if len(parent) == 2:
+                subject_ok = is_testcase_commit_subject(subject, scope)
+                allowed_verified_bases = {parent[1]}
+            else:
+                pr_subject = git(repo, "show", "-s", "--format=%s", parent[2])
+                subject_ok = is_testcase_commit_subject(pr_subject, scope) or is_testcase_commit_subject(subject, scope)
+                pr_parents = git(repo, "rev-list", "--parents", "-1", parent[2]).split()
+                allowed_verified_bases = {parent[1]}
+                if len(pr_parents) >= 2:
+                    allowed_verified_bases.add(pr_parents[1])
+
             step_raw = subprocess.check_output(
                 ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
-                 parent[1], cursor, "--", ".", ":(exclude).mtw/features/**"], cwd=repo, timeout=15)
+                 parent[1], cursor, "--", ".", *excludes], cwd=repo, timeout=15)
             step_paths = set(step_raw.decode("utf8").split("\0")) - {""}
-            if not step_paths or not all(
-                is_testbot_allowed_path(p, playwright_root=grant.get("playwright_root", ""),
-                                        playwright_test_dir=grant.get("playwright_test_dir", "tests/e2e"))
+            if not step_paths:
+                # Pure .mtw/features/** or .mtw/verify/** commit along first-parent.
+                cursor = parent[1]
+                if cursor == head or not changed_since(cursor):
+                    return "test_assets_only"
+                continue
+
+            manifest = read_catalog_file(repo, cursor, TEST_MANIFEST_PATH)
+            if (not subject_ok
+                    or not isinstance(manifest, dict)
+                    or manifest.get("format") != "mtw-tests-manifest-v1"
+                    or manifest.get("scope") != scope
+                    or not isinstance(manifest.get("items"), dict)
+                    or manifest.get("last_verified_sha") not in allowed_verified_bases):
+                break
+            if not all(
+                is_testbot_allowed_path(p, playwright_root=pw_root, playwright_test_dir=pw_dir)
                 for p in step_paths
             ):
-                walked = 0
                 break
             cursor = parent[1]
-            if paths == changed_since(cursor):
+            if cursor == head or paths == changed_since(cursor):
                 return "test_assets_only"
     except (ValueError, RuntimeError, subprocess.SubprocessError):
         pass
@@ -362,8 +397,26 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
     if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base) or repository_id(repo) != config["repository"]:
         raise ValueError("Invalid catalog base or repository")
     head = git(repo, "rev-list", "--parents", "-1", "HEAD").split()
-    if (head[1:] if committed else head[:1]) != [base]:
-        raise ValueError("Unexpected catalog parent")
+    if committed:
+        if head[1:] != [base]:
+            raise ValueError("Unexpected catalog parent")
+    else:
+        if not head:
+            raise ValueError("Unexpected catalog parent")
+        ancestor_ok = False
+        try:
+            git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", base, head[0])
+            ancestor_ok = True
+        except (subprocess.CalledProcessError, RuntimeError):
+            try:
+                ancestor_ok = git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD") == base
+            except (subprocess.CalledProcessError, RuntimeError):
+                ancestor_ok = False
+        if not ancestor_ok:
+            raise ValueError("Unexpected catalog parent")
+        if (git(repo, "diff", "--name-only", "-z") or git(repo, "ls-files", "-u")
+                or git(repo, "ls-files", "--others", "--exclude-standard", "-z")):
+            raise ValueError("Unstaged, untracked or unmerged paths in catalog worktree")
     revision = head[0] if committed else git(repo, "write-tree")
     data = read_catalog_file(repo, revision, path)
     version = CATALOG_FORMAT[mode]
@@ -395,6 +448,63 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
     return {"revision": revision, "features": count}
 
 
+def validate_head_catalog(repo, config, path, mode):
+    """Validate the committed catalog tree at HEAD (used in post-merge stage-2 verification)."""
+    if mode not in CATALOG_FORMAT or path not in (catalog_path(config), legacy_catalog_path(config)):
+        raise ValueError("Invalid catalog publication grant")
+    if repository_id(repo) != config["repository"]:
+        raise ValueError("Invalid catalog base or repository")
+    revision = git(repo, "rev-parse", "HEAD")
+    data = read_catalog_file(repo, revision, path)
+    version = CATALOG_FORMAT[mode]
+    cat_head = data.get("head") if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or data.get("format") != version
+            or data.get("scope") != scope_digest(config)
+            or not isinstance(cat_head, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", cat_head)
+            or any(data.get(k) != config[k] for k in ("repository", "branch"))):
+        raise ValueError("Catalog identity does not match the selected grant and base")
+    try:
+        git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", cat_head, revision)
+    except (subprocess.CalledProcessError, RuntimeError) as exc:
+        raise ValueError("Catalog head is not an ancestor of merged HEAD") from exc
+    _, count = validate_features(repo, revision, path, data)
+    if not count:
+        raise ValueError("Empty or incomplete catalog publication")
+    return {"revision": revision, "features": count}
+
+
+def _has_symlink_or_junction_component(path: Path) -> bool:
+    for candidate in (path, *path.parents):
+        if candidate.is_symlink() or getattr(candidate, "is_junction", lambda: False)():
+            return True
+    return False
+
+
+def _require_issue_worktree(repo, repository=None):
+    from publisher_check import _git as pub_git, check_origin, personal_identity_error
+
+    try:
+        raw = Path(repo)
+        if _has_symlink_or_junction_component(raw):
+            raise ValueError("unregistered_worktree_root")
+        root = raw.resolve(strict=True)
+        dot_git = root / ".git"
+        if not dot_git.exists() or dot_git.is_symlink() or getattr(dot_git, "is_junction", lambda: False)():
+            raise ValueError("unregistered_worktree_root")
+        rc, top, _ = pub_git(root, "rev-parse", "--show-toplevel")
+        if rc or Path(top).resolve() != root:
+            raise ValueError("unregistered_worktree_root")
+        if repository is not None:
+            check_origin(root, repository)
+        error = personal_identity_error(root)
+        if error:
+            raise ValueError(error)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise SystemExit("publisher_preflight_unavailable") from None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+
 if __name__ == "__main__":
     from publisher_check import require_local
     parser = argparse.ArgumentParser(description=check_publication.__doc__)
@@ -402,7 +512,15 @@ if __name__ == "__main__":
         parser.add_argument("--" + option, required=True)
     parser.add_argument("--mode", choices=("allow", "split"), required=True)
     parser.add_argument("--committed", action="store_true")
+    parser.add_argument("--validate-head", action="store_true")
+    parser.add_argument("--issue-worktree", action="store_true")
     args = parser.parse_args()
-    require_local(args.repo)
-    print(json.dumps(check_publication(args.repo, vars(args), args.path, args.mode, args.base,
-                                       committed=args.committed)))
+    if args.issue_worktree:
+        _require_issue_worktree(args.repo, repository=args.repository)
+    elif not args.validate_head:
+        require_local(args.repo)
+    if args.validate_head:
+        print(json.dumps(validate_head_catalog(args.repo, vars(args), args.path, args.mode)))
+    else:
+        print(json.dumps(check_publication(args.repo, vars(args), args.path, args.mode, args.base,
+                                           committed=args.committed)))

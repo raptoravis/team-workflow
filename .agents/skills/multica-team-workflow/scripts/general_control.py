@@ -12,7 +12,7 @@ from general_quality import labels, time_of
 from installation_lock import installation_lock
 from multica_api import check_scope, cli, load
 from native import native_agents, native_state
-from native_autopilots import TERMINAL, rule_specs, validate_schedule
+from native_autopilots import TERMINAL, legacy_specs, rule_specs, validate_schedule
 from native_contract import (valid_sha, parse_candidate, POLICY, PR_MERGE_STAGE, pr_merge_request_valid, BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY,
                              matches_control, parse_ticket, scope_digest, work_schedule_summary, work_window_summary, work_item_source_valid)
 from native_health import quota_failure
@@ -90,13 +90,25 @@ def worker_plan(state, api, meta, dispatch, args):
 
 
 def bound_rule(state, api, lane, dispatcher):
-    spec = rule_specs(state)[lane]
+    spec = rule_specs(state).get(lane) or legacy_specs(state).get(lane)
+    require(spec is not None, "未知调度规则")
+    if lane == "qa_handoff" and not state.get(spec["state_key"]):
+        raise ValueError("qa_handoff 规则已退役，统一模式请用 --recover dev 或 --recover qa")
     rid = state[spec["state_key"]]
     detail = api("autopilot", "get", rid)
     rule = detail["autopilot"]
+    expected_assignee = dispatcher
+    if lane == "qa":
+        explore_node = next(
+            (n for n in native_agents(state) if n.get("role") == "Explorebot" and n.get("agent_id")),
+            None,
+        )
+        explore_id = (explore_node or {}).get("agent_id") or (state.get("embedded") or {}).get("explore_agent")
+        if explore_id:
+            expected_assignee = explore_id
     expected = dict(id=rid, workspace_id=state["workspace"], project_id=state["project"],
                     created_by_type="member", created_by_id=state["owner"], assignee_type="agent",
-                    assignee_id=dispatcher, status="active", execution_mode="run_only", title=spec["title"],
+                    assignee_id=expected_assignee, status="active", execution_mode="run_only", title=spec["title"],
                     description=spec["prompt"])
     require(all(rule.get(k) == v for k, v in expected.items()), "规则身份变化或已暂停")
     validate_schedule(detail["triggers"], spec, allow_legacy=(lane == "general_patrol"))
@@ -106,10 +118,30 @@ def bound_rule(state, api, lane, dispatcher):
 
 
 def recovery_plan(state, api, dispatch, lane, now):
-    require(lane in {"dev", "qa", "qa_handoff"} and dispatch["status"] == "idle", "调度节点忙或恢复范围不符")
-    require(any(rt["id"] == dispatch["runtime_id"] and rt["status"] == "online"
+    require(lane in {"dev", "qa", "qa_handoff"}, "调度节点忙或恢复范围不符")
+    if lane == "qa_handoff" and not state.get("qa_handoff_autopilot_id"):
+        raise ValueError("qa_handoff 规则已退役，统一模式请用 --recover dev 或 --recover qa")
+    target_agent = dispatch
+    if lane == "qa":
+        explore_node = next(
+            (n for n in native_agents(state) if n.get("role") == "Explorebot" and n.get("agent_id")),
+            None,
+        )
+        if explore_node and explore_node["agent_id"] != dispatch["id"]:
+            target_agent = api("agent", "get", explore_node["agent_id"])
+            require(
+                target_agent["id"] == explore_node["agent_id"]
+                and target_agent["name"] == explore_node["agent_name"]
+                and target_agent["owner_id"] == state["owner"]
+                and target_agent["runtime_id"] == state["bindings"][explore_node["agent_name"]]
+                and matches_scope(state, target_agent, "explore")
+                and not target_agent.get("archived_at"),
+                "Explore 身份变化",
+            )
+    require(target_agent["status"] == "idle", "调度节点忙或恢复范围不符")
+    require(any(rt["id"] == target_agent["runtime_id"] and rt["status"] == "online"
                 for rt in api("runtime", "list")), "调度 Runtime 离线")
-    rule, schedule = bound_rule(state, api, lane, dispatch["id"])
+    rule, schedule = bound_rule(state, api, lane, target_agent["id"])
     trigger = schedule["id"]
     next_run = schedule.get("next_run_at")
     remaining = (time_of(next_run) - now).total_seconds() if next_run else 0
@@ -150,8 +182,18 @@ def unblock_plan(state, api, item, dispatcher, evidence):
     lane = claim["role"]
     deploy = (lane == "qa" and meta.get("mtw_result") == ticket + ":awaiting_deploy"
               and meta.get("mtw_native_wait") == "deploy")
-    stage = claim.get("stage")
+    raw_stage = claim.get("stage")
     stages = names.intersection(POLICY["stage_roles"])
+    testcase_post_intake = (
+        lane == "issue"
+        and raw_stage == "mtw:intake:pending"
+        and "mtw:type:testcase" in names
+        and not stages
+        and meta.get("mtw_result") == ticket + ":done"
+        and "mtw_intake_requests" not in meta
+        and "mtw_intake_after" not in meta
+    )
+    stage = None if testcase_post_intake else raw_stage
     require(stages == ({stage} if stage else set()) and
             (not stage or POLICY["stage_roles"].get(stage) == lane), "交接阶段不匹配")
     exhausted = (meta.get("mtw_native_retry_run") == claim["run_id"] and
@@ -169,7 +211,7 @@ def unblock_plan(state, api, item, dispatcher, evidence):
                 and str(claim.get("input")).endswith(":" + candidate["raw"])
                 and not meta.get("mtw_published") and not meta.get("mtw_delivery"),
                 "复验需要未交付且审查通过的同一候选")
-    require(deploy or wait or exhausted or reverify or meta.get("mtw_result") == ticket + ":human",
+    require(deploy or wait or exhausted or reverify or testcase_post_intake or meta.get("mtw_result") == ticket + ":human",
             "需要人工交接、重试耗尽或已转人工的 QA 等待")
     if stage == "mtw:verify:stage-2":
         pr, _, merged = str(meta.get("mtw_merged", "")).partition(":")
@@ -183,12 +225,21 @@ def unblock_plan(state, api, item, dispatcher, evidence):
     if stage:
         require(stage == PR_MERGE_STAGE or (claim.get("input") and
                 claim["input"] == meta.get(POLICY["stage_inputs"][stage])), "阶段输入已变化")
+    origin = state["embedded"]
+    issue_origin_ids = set(origin.get("issue_origin_agent_ids", []))
+    allowed_qa_creators = ({dispatcher, origin.get("explore_agent")} | issue_origin_ids) - {None}
     if lane == "qa":
-        require(item["creator_type"] == "agent" and item["creator_id"] == dispatcher
-                and "mtw:type:qa-session" in names and (item.get("description") or "").startswith(f"MTW_QA_SESSION {scope} "),
+        has_qa_header = (item.get("description") or "").startswith(f"MTW_QA_SESSION {scope} ")
+        is_issuebot_explore = (
+            "mtw:type:explore" in names
+            and "mtw:source:issuebot" in names
+            and item.get("creator_id") in issue_origin_ids
+        )
+        require(item["creator_type"] == "agent" and item["creator_id"] in allowed_qa_creators
+                and bool(names & {"mtw:type:explore", "mtw:type:qa-session"})
+                and (has_qa_header or is_issuebot_explore),
                 "QA 会话来源不符")
     else:
-        origin = state["embedded"]
         verify_origins = (
             set(origin.get("verify_origin_agent_ids", []))
             | {w["id"] for w in origin.get("pools", {}).get("verify", []) if isinstance(w, dict) and w.get("id")}
@@ -198,16 +249,31 @@ def unblock_plan(state, api, item, dispatcher, evidence):
                                         verify_origins)
         ci = ("mtw:type:ci-repair" in names and item.get("creator_type") == "agent"
               and item.get("creator_id") == dispatcher and bool(meta.get("mtw_ci_origin")))
+        explore_intake = (
+            stage == "mtw:intake:pending"
+            and bool(names & {"mtw:type:explore", "mtw:type:qa-session"})
+            and item.get("creator_type") == "agent"
+            and item.get("creator_id") in allowed_qa_creators
+        )
         if stage == PR_MERGE_STAGE:
             released = dict(item, labels=[lab for lab in item["labels"] if lab["name"] != "mtw:need-human"])
             require(claim.get("input") in (item.get("description") or "").splitlines()
                     and pr_merge_request_valid(released, tech_lead_id=tech, scope=scope, project=state["project"],
                                            repository=state["repository"], branch=state["branch"]), "PR 来源不符")
         else:
-            require((normal or ci) and (stage or lane == "dev"), "工单来源或阶段不符")
-    require(claim["agent"] in state.get(lane, []) or any(
-        w["id"] == claim["agent"] for w in state["embedded"]["pools"].get(lane, [])), "执行节点已移出本套")
-    bound_rule(state, api, "qa_handoff" if lane == "qa" else "dev", dispatcher)
+            require((normal or ci or explore_intake) and (stage or lane in ("dev", "scan", "testcase") or testcase_post_intake),
+                    "工单来源或阶段不符")
+    in_pool = (
+        claim["agent"] in state.get(lane, [])
+        or any(w["id"] == claim["agent"] for w in origin.get("pools", {}).get(lane, []))
+        or (lane == "issue" and (
+            claim["agent"] == (origin.get("issuebot_agent") or {}).get("id")
+            or claim["agent"] in issue_origin_ids
+        ))
+    )
+    require(in_pool, "执行节点已移出本套")
+    rule_lane = ("qa_handoff" if state.get("qa_handoff_autopilot_id") else "dev") if lane == "qa" else "dev"
+    bound_rule(state, api, rule_lane, dispatcher)
     runs = api("issue", "runs", item["id"])
     require(isinstance(runs, list) and runs and all(r["issue_id"] == item["id"] and r["status"] in RUN_TERMINAL for r in runs),
             "原单仍有活动或未知 Run")

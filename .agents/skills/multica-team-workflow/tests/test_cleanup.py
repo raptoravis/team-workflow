@@ -486,6 +486,24 @@ class Cleanup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unpublished Testbot commit"):
             c.node_paths(self.config, [node])
 
+    def test_apply_stops_and_removes_scoped_local_server_dir(self):
+        import doki_local_server
+        wt_root = self.repo.parent
+        server_dir = wt_root / ".mtw-local-server"
+        (server_dir / "logs").mkdir(parents=True)
+        (server_dir / "state.json").write_text('{"version":1,"instances":{}}', encoding="utf-8")
+        stopped_roots = []
+        with patch.object(doki_local_server, "stop", side_effect=lambda *a, **kw: stopped_roots.append(kw.get("root_override"))):
+            # Preview does NOT stop or remove .mtw-local-server
+            c.cleanup(self.args)
+            self.assertEqual(stopped_roots, [])
+            self.assertTrue(server_dir.exists())
+            # Apply stops and removes .mtw-local-server
+            self.args.apply = True
+            c.cleanup(self.args)
+        self.assertEqual(stopped_roots, [server_dir])
+        self.assertFalse(server_dir.exists())
+
 
 class ResourceLedger(unittest.TestCase):
     def test_creation_intent_survives_lost_response_until_exact_id_is_recorded(self):
