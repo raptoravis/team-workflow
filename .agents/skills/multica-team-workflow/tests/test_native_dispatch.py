@@ -2226,8 +2226,15 @@ class NativeDispatchTests(unittest.TestCase):
         )
         report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(report["exit_reason"], "completed")
-        self.assertEqual(item["status"], "todo")
-        self.assertNotIn("mtw_native_claim", item["metadata"])
+        # Recovered from list row lacking description and immediately re-dispatched in the same pass.
+        superseded = json.loads(item["metadata"]["mtw_native_superseded"])
+        self.assertEqual([r["ticket"] for r in superseded], [ticket])
+        self.assertEqual(report["dispatched"], 1)
+        self.assertEqual(item["status"], "in_progress")
+        self.assertEqual(item["assignee_id"], "agent-dev")
+        new_claim = json.loads(item["metadata"]["mtw_native_claim"])
+        self.assertNotEqual(new_claim["ticket"], ticket)
+        self.assertEqual(new_claim["state"], "assigned")
 
     def test_post_merge_automatically_cleans_local_and_remote_worktree_and_branch(self):
         import argparse
@@ -2436,6 +2443,247 @@ class NativeDispatchTests(unittest.TestCase):
             self.assertEqual(item2["status"], "done")
             self.assertFalse(wt_path2.exists())
             self.assertEqual(run_git(repo, "branch", "--list", local_branch2), "")
+
+    def test_set_meta_retries_transient_error_and_confirms_lost_response(self):
+        # Case A: transient server_unreachable on mtw_ticket recovers within the same dispatch pass.
+        cfg = make_config()
+        io = FakeIO(cfg)
+        item = io.add_issue(
+            "bug-meta-retry",
+            status="todo",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot"),
+            creator_type="agent",
+            creator_id="agent-qa",
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        orig_cli = io.cli
+        ticket_failures = {"n": 0}
+
+        def flaky_cli(*args, **kwargs):
+            if args[:5] == ("issue", "metadata", "set", "bug-meta-retry", "--key") and args[5] == "mtw_ticket":
+                if ticket_failures["n"] < 2:
+                    ticket_failures["n"] += 1
+                    raise RuntimeError("('issue', 'metadata'): Could not reach the Multica server. Check your network connection.")
+            return orig_cli(*args, **kwargs)
+
+        io.cli = flaky_cli
+        with patch.object(nd.time, "sleep"):
+            report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["exit_reason"], "completed")
+        self.assertEqual(report["dispatched"], 1)
+        self.assertEqual(ticket_failures["n"], 2)
+        self.assertEqual(item["assignee_id"], "agent-dev")
+        claim = json.loads(item["metadata"]["mtw_native_claim"])
+        self.assertEqual(claim["state"], "assigned")
+        self.assertEqual(item["metadata"]["mtw_ticket"], claim["ticket"])
+
+        # Case B: lost response after server commit confirms via read-back without replaying the write.
+        cfg2 = make_config()
+        io2 = FakeIO(cfg2)
+        item2 = io2.add_issue(
+            "bug-lost-ack",
+            status="todo",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot"),
+            creator_type="agent",
+            creator_id="agent-qa",
+            metadata={"mtw_native_scope": cfg2["native_scope"]},
+        )
+        orig_cli2 = io2.cli
+        set_calls = {"n": 0}
+
+        def lost_ack_cli(*args, **kwargs):
+            if args[:5] == ("issue", "metadata", "set", "bug-lost-ack", "--key") and args[5] == "mtw_ticket":
+                set_calls["n"] += 1
+                orig_cli2(*args, **kwargs)
+                raise RuntimeError("('issue', 'metadata'): unexpected EOF")
+            return orig_cli2(*args, **kwargs)
+
+        io2.cli = lost_ack_cli
+        with patch.object(nd.time, "sleep"):
+            report2 = nd.NativeDispatcher(cfg2, mode="dev", io=io2).run()
+        self.assertEqual(report2["dispatched"], 1)
+        self.assertEqual(set_calls["n"], 1)
+        self.assertEqual(item2["assignee_id"], "agent-dev")
+
+        # Case C: abort retry if CONTROL becomes held before retry.
+        cfg3 = make_config()
+        io3 = FakeIO(cfg3)
+        io3.add_issue(
+            "bug-hold-abort",
+            status="todo",
+            labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot"),
+            creator_type="agent",
+            creator_id="agent-qa",
+            metadata={"mtw_native_scope": cfg3["native_scope"]},
+        )
+        orig_cli3 = io3.cli
+        hold_calls = {"n": 0}
+
+        def hold_cli(*args, **kwargs):
+            if args[:5] == ("issue", "metadata", "set", "bug-hold-abort", "--key") and args[5] == "mtw_ticket":
+                hold_calls["n"] += 1
+                io3.issues["ctrl-1"]["metadata"]["mtw_native_operator_hold"] = "manual"
+                raise RuntimeError("('issue', 'metadata'): Could not reach the Multica server.")
+            return orig_cli3(*args, **kwargs)
+
+        io3.cli = hold_cli
+        with patch.object(nd.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Could not reach"):
+                nd.NativeDispatcher(cfg3, mode="dev", io=io3).run()
+        self.assertEqual(hold_calls["n"], 1)
+
+    def test_recover_unassigned_pre_ticket_crash_recovers_and_redispatches_immediately(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            # 1) Pre-ticket crash under runtime_home: mtw_ticket still equals previous_ticket -> immediate recovery + same-pass dispatch.
+            cfg = make_config()
+            io = FakeIO(cfg)
+            now_ts = int(io.now().timestamp())
+            old_ticket = f"{now_ts - 60}.{'b' * 32}.verify.agent-verify"
+            prepared_ticket = f"{now_ts}.{'c' * 32}.verify.agent-verify"
+            tested_input = f"{old_ticket}:200.{'r' * 32}.review.agent-review:100.{'d' * 32}.dev.agent-dev:{SHA_BASE}:{SHA_BASE}:-:-:{SHA_TREE}"
+            item = io.add_issue(
+                "deliver-pre-ticket",
+                status="in_review",
+                labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot", "mtw:verify:deliver"),
+                creator_type="agent",
+                creator_id="agent-qa",
+                metadata={
+                    "mtw_native_scope": cfg["native_scope"],
+                    "mtw_ticket": old_ticket,
+                    "mtw_consumed": old_ticket,
+                    "mtw_tested": tested_input,
+                    "mtw_native_claim": json.dumps({
+                        "ticket": prepared_ticket,
+                        "agent": "agent-verify",
+                        "role": "verify",
+                        "stage": "mtw:verify:deliver",
+                        "input": tested_input,
+                        "since": now_ts,
+                        "prior_run_ids": ["run-stage-1"],
+                        "original_status": "in_review",
+                        "previous_ticket": old_ticket,
+                        "run_id": None,
+                        "state": "prepared",
+                        "misses": 0,
+                    }),
+                },
+            )
+            io.runs["deliver-pre-ticket"] = [{"id": "run-stage-1", "agent_id": "agent-verify", "status": "completed"}]
+            d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+            d.runtime_home = home
+            report = d.run()
+            self.assertEqual(report["exit_reason"], "completed")
+            self.assertEqual(report["dispatched"], 1)
+            self.assertEqual(item["assignee_id"], "agent-verify")
+            superseded = json.loads(item["metadata"]["mtw_native_superseded"])
+            self.assertEqual([r["ticket"] for r in superseded], [prepared_ticket])
+            new_claim = json.loads(item["metadata"]["mtw_native_claim"])
+            self.assertNotIn(new_claim["ticket"], (old_ticket, prepared_ticket))
+            self.assertEqual(new_claim["stage"], "mtw:verify:deliver")
+            self.assertEqual(new_claim["state"], "assigned")
+
+            # 2) Post-ticket crash (mtw_ticket == prepared_ticket): assign might have been sent -> keep full grace + absence reads.
+            cfg2 = make_config()
+            io2 = FakeIO(cfg2)
+            item2 = io2.add_issue(
+                "deliver-post-ticket",
+                status="in_review",
+                labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot", "mtw:verify:deliver"),
+                creator_type="agent",
+                creator_id="agent-qa",
+                metadata={
+                    "mtw_native_scope": cfg2["native_scope"],
+                    "mtw_ticket": prepared_ticket,
+                    "mtw_consumed": old_ticket,
+                    "mtw_tested": tested_input,
+                    "mtw_native_claim": json.dumps({
+                        "ticket": prepared_ticket,
+                        "agent": "agent-verify",
+                        "role": "verify",
+                        "stage": "mtw:verify:deliver",
+                        "input": tested_input,
+                        "since": now_ts,
+                        "prior_run_ids": ["run-stage-1"],
+                        "original_status": "in_review",
+                        "previous_ticket": old_ticket,
+                        "run_id": None,
+                        "state": "prepared",
+                        "misses": 0,
+                    }),
+                },
+            )
+            io2.runs["deliver-post-ticket"] = [{"id": "run-stage-1", "agent_id": "agent-verify", "status": "completed"}]
+            d2 = nd.NativeDispatcher(cfg2, mode="dev", io=io2)
+            d2.runtime_home = home
+            report2 = d2.run()
+            self.assertEqual(report2["dispatched"], 0)
+            self.assertEqual(report2["waiting"], 1)
+            self.assertIsNone(item2["assignee_id"])
+            self.assertEqual(json.loads(item2["metadata"]["mtw_native_claim"])["misses"], 1)
+
+    def test_recover_unassigned_qa_redispatches_in_same_pass(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            cfg = make_config()
+            io = FakeIO(cfg)
+            now_ts = int(io.now().timestamp())
+            prepared_ticket = f"{now_ts}.{'q' * 32}.qa.agent-qa"
+            item = io.add_issue(
+                "qa-pre-ticket",
+                status="todo",
+                labels=("mtw:type:qa-session",),
+                title="mtw:[qa] smoke",
+                description=f"MTW_QA_SESSION {cfg['native_scope']} n1",
+                metadata={
+                    "mtw_native_scope": cfg["native_scope"],
+                    "mtw_native_claim": json.dumps({
+                        "ticket": prepared_ticket,
+                        "agent": "agent-qa",
+                        "role": "qa",
+                        "since": now_ts,
+                        "prior_run_ids": [],
+                        "original_status": "todo",
+                        "previous_ticket": None,
+                        "run_id": None,
+                        "state": "prepared",
+                        "misses": 0,
+                    }),
+                },
+            )
+            d = nd.NativeDispatcher(cfg, mode="qa_handoff", io=io)
+            d.runtime_home = home
+            report = d.run()
+            self.assertEqual(report["exit_reason"], "completed")
+            self.assertEqual(report["dispatched"], 1)
+            self.assertEqual(item["status"], "in_progress")
+            self.assertEqual(item["assignee_id"], "agent-qa")
+            superseded = json.loads(item["metadata"]["mtw_native_superseded"])
+            self.assertEqual([r["ticket"] for r in superseded], [prepared_ticket])
+
+    def test_recover_unassigned_qa_skips_recovered_item_that_is_assigned_or_blocked(self):
+        for override in ({"assignee_id": "agent-qa"}, {"blocked_count": 1}):
+            with self.subTest(override=override):
+                cfg = make_config()
+                io = FakeIO(cfg)
+                item = io.add_issue(
+                    "qa-recovered-busy",
+                    status="todo",
+                    labels=("mtw:type:qa-session",),
+                    title="mtw:[qa] smoke",
+                    description=f"MTW_QA_SESSION {cfg['native_scope']} n1",
+                    metadata={"mtw_native_scope": cfg["native_scope"]},
+                )
+                recovered = dict(item, **override)
+                with patch.object(nd.NativeDispatcher, "_recover_unassigned", return_value=(True, recovered)):
+                    report = nd.NativeDispatcher(cfg, mode="qa_handoff", io=io).run()
+                self.assertEqual(report["exit_reason"], "completed")
+                self.assertEqual(report["dispatched"], 0)
+                self.assertIsNone(item["assignee_id"])
 
 
 if __name__ == "__main__":

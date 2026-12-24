@@ -85,10 +85,17 @@ class DispatchRegression(unittest.TestCase):
                 self.interrupt(mode)
                 item = self.io.issues["bug"] if mode == "dev" else qa.sessions(self.io)[0]
                 ticket = item["metadata"]["mtw_ticket"]
-                for _ in range(3):
-                    self.assertEqual(self.dispatch(mode)["dispatched"], 0)
-                self.assertEqual(item["status"], "todo")
-                self.assertEqual(self.dispatch(mode)["dispatched"], 1)
+                if mode == "dev":
+                    for _ in range(2):
+                        self.assertEqual(self.dispatch(mode)["dispatched"], 0)
+                    # Third absence read recovers the orphaned claim and immediately re-dispatches in the same pass.
+                    self.assertEqual(self.dispatch(mode)["dispatched"], 1)
+                    self.assertIn(ticket, item["metadata"]["mtw_native_superseded"])
+                else:
+                    for _ in range(3):
+                        self.assertEqual(self.dispatch(mode)["dispatched"], 0)
+                    self.assertEqual(item["status"], "todo")
+                    self.assertEqual(self.dispatch(mode)["dispatched"], 1)
                 self.assertNotEqual(item["metadata"]["mtw_ticket"], ticket)
                 self.assertEqual(len(self.io.runs[item["id"]]), 1)
                 if mode == "qa":
