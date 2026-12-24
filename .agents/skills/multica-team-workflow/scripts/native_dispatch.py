@@ -2032,6 +2032,13 @@ class NativeDispatcher:
         else:
             agents = self.io.cli("agent", "list")
             runtimes = self.io.cli("runtime", "list")
+        pool_ids = {w["id"] for members in self.pools.values() for w in members}
+        multica_api.hydrate_instructions(
+            agents,
+            self.io.cli,
+            predicate=lambda a: a.get("id") in pool_ids,
+            parallel=multica_api.is_real_cli(getattr(self.io, "_cli", self.io.cli)),
+        )
         self._agents_by_id = {a["id"]: a for a in agents}
         self._runtimes_by_id = {r["id"]: r for r in runtimes}
         now_ts = int(self.io.now().timestamp())

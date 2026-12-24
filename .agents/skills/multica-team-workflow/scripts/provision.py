@@ -9,7 +9,7 @@ import threading
 
 import multica_api
 from setup_workflow import INACTIVE, matches_scope
-from multica_api import check_command_length, check_scope, cli, cli_command, current_session, issues, labels, load, parallel_calls, parallel_reads, profile
+from multica_api import check_command_length, check_scope, cli, cli_command, current_session, hydrate_instructions, issues, labels, load, parallel_calls, parallel_reads, profile
 from native_contract import LEGACY_EXPLORE_LABEL, WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
 from task_environment import configure_environment, environment_matches, selected_defaults
 from codex_binding import check_account
@@ -275,6 +275,8 @@ def register(
         "runtimes": lambda: cli("runtime", "list"),
     })
     existing, runtimes = inventory["agents"], inventory["runtimes"]
+    target_names = {node["agent_name"] for node in config["agents"]} | set((renames or {}).values())
+    hydrate_instructions(existing, cli, predicate=lambda a: a.get("name") in target_names)
     # Check the whole batch before the first write, including direct CLI
     # registrations and Dispatch. An unrelated edit needs no model quota.
     checked = set()
@@ -455,6 +457,8 @@ def register(
             elif owner:
                 # Some CLI versions acknowledge creation without returning its ID.
                 confirmed = unique(cli("agent", "list"), "name", name)
+                if confirmed:
+                    hydrate_instructions([confirmed], cli)
                 if (
                     not confirmed
                     or not confirmed.get("id")
@@ -483,6 +487,7 @@ def retire(names, config, owner, apply, *, local_ids=None, force=False):
     if not names:
         return
     agents = cli("agent", "list")
+    hydrate_instructions(agents, cli, predicate=lambda a: a.get("name") in names)
     known = {n["agent_name"]: n.get("agent_id") for n in config.get("retired_agents", [])}
     if not force:
         ensure_released(config["project"], {a["id"] for a in agents if a["name"] in names})
@@ -638,6 +643,8 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
     if not unique(cli("workspace", "member", "list"), "user_id", config["tech_lead"]):
         raise ValueError("Use the human lead's user_id")
     agents = cli("agent", "list") if agents is None else agents
+    selected_ids = {id_ for role in ("qa", "dev", "review", "verify") for id_ in config.get(role, ())}
+    hydrate_instructions(agents, cli, predicate=lambda a: a.get("id") in selected_ids)
     selected = []
     for role in ("qa", "dev", "review", "verify"):
         if not config[role]:

@@ -3,6 +3,7 @@ import hashlib
 import json
 
 from issue_views import VIEW_LABELS, _effective_view_labels, validate_view
+from multica_api import hydrate_instructions
 from native_autopilots import TITLES, TERMINAL
 from native_contract import (BOT_PAUSE_PREFIX, LEGACY_EXPLORE_LABEL, MERGE_SLOT_KEY, matches_control, scope_digest)
 from setup_workflow import INACTIVE, matches_scope
@@ -183,6 +184,7 @@ def plan(api, state, target_user):
                 "请指定 self 或当前工作区的唯一成员 UUID")
     control(api, scope)
     active = api("agent", "list")
+    hydrate_instructions(active, api, predicate=lambda a: not a.get("archived_at") and (whole or a.get("owner_id") == target))
     selected = []
     for agent in active:
         if agent.get("archived_at") or (not whole and agent.get("owner_id") != target):

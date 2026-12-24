@@ -10,7 +10,7 @@ from native_contract import scope_digest
 from dispatcher import role_of
 from evidence import reviewed_revision, valid_ticket, verification_stage
 from gate import clean, prepare, review_revision, verify, view
-from multica_api import check_scope, cli, enqueue, load, meta, put, tags
+from multica_api import check_scope, cli, enqueue, hydrate_instructions, load, meta, put, tags
 from setup_workflow import git, worktree, repository_id, matches_scope
 
 
@@ -44,14 +44,19 @@ def resolve_agent(config, node, name):
     agent_id = node.get("agent_id")
     owner = config.get("owner")
     runtime = config.get("bindings", {}).get(name)
-    matches = [
-        a["id"]
+    candidates = [
+        a
         for a in cli("agent", "list")
         if a["name"] == name
         and (not agent_id or a["id"] == agent_id)
         and (not owner or a.get("owner_id") == owner)
         and (not runtime or a.get("runtime_id") == runtime)
-        and matches_scope(config, a, node["role"][:-3].lower())
+    ]
+    hydrate_instructions(candidates, cli)
+    matches = [
+        a["id"]
+        for a in candidates
+        if matches_scope(config, a, node["role"][:-3].lower())
     ]
     if len(matches) != 1:
         raise ValueError(f"Unable to uniquely resolve active registered agent {name!r}")

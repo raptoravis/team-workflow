@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from multica_api import check_scope, cli, load, profile
+from multica_api import check_scope, cli, hydrate_instructions, load, profile
 from native_contract import MERGE_SLOT_KEY, canonical_text, scope_digest
 from provision import ensure_released
 from resources import SCOPE, save
@@ -132,6 +132,8 @@ def workspace_issues():
 
 
 def validate_nodes(config, nodes, remote):
+    node_ids = {node["agent_id"] for node in nodes if node.get("agent_id")}
+    hydrate_instructions(remote, cli, predicate=lambda a: a.get("id") in node_ids)
     by_id = {a["id"]: a for a in remote}
     for node in nodes:
         current = by_id.get(node["agent_id"])
@@ -340,6 +342,7 @@ def build_plan(home, config, nodes, ledger):
         raise ValueError("Target origin no longer matches this installation")
     remote = cli("agent", "list", "--include-archived")
     validate_nodes(config, nodes, remote)
+    hydrate_instructions(remote, cli, predicate=lambda a: not a.get("archived_at"))
     wd_plan = _plan_watchdog(home, config, remote)
     gp_plan = _plan_general_patrol(home, config, remote)
     if config.get("remote_uninstalled"):
@@ -499,6 +502,7 @@ def check_cleanup_owner(home, config, ledger):
     matches = [a for a in cli("agent", "list", "--include-archived") if a["id"] == dispatcher]
     if len(matches) != 1:
         raise ValueError("Dispatch ID changed or unavailable; refusing cleanup")
+    hydrate_instructions(matches, cli)
     agent = matches[0]
     if (agent.get("owner_id") != owner or agent.get("workspace_id") != state["workspace"]
             or agent.get("name") != node["agent_name"]

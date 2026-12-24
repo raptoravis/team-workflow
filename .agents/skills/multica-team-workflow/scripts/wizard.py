@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import multica_api
-from multica_api import api_session, cli, load, parallel_reads, profile, workspace_id
+from multica_api import api_session, cli, hydrate_instructions, load, parallel_reads, profile, workspace_id
 from model_settings import select_settings
 from engine_switch import parse_switches, switch_workers, validate_switches
 from naming import naming_options
@@ -1348,6 +1348,10 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
     if old and not saved:
         saved = {n["agent_name"]: mine.get(n["agent_name"]) for n in old["agents"]}
     if not old and not args.new_set:
+        hydrate_instructions(
+            remote, cli,
+            predicate=lambda a: a.get("owner_id") == user["id"] and a.get("runtime_id") in local_ids,
+        )
         recovered = []
         machines = set()
         providers = {r["id"]: r["provider"].lower() for r in rows}
@@ -1509,6 +1513,14 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
     if args.private:
         # Older installations retired nodes without revoking their invocation grants.
         providers = {r["id"]: r["provider"].lower() for r in rows}
+        hydrate_instructions(
+            remote, cli,
+            predicate=lambda a: (
+                a.get("owner_id") == user["id"]
+                and a.get("name") not in bindings
+                and a.get("name") not in renames.values()
+            ),
+        )
         for agent in remote:
             name = agent["name"]
             text = agent.get("instructions") or ""
@@ -1549,6 +1561,13 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         register(config, bindings, False, **registration)
     if args.team:
         print("将同步团队队列、Workflow、标签、Dispatch、Issuebot、Scanbot、QA/Dev 派单、CI 失败修复和功能扫描自动化。")
+        hydrate_instructions(
+            remote, cli,
+            predicate=lambda a: (
+                a.get("owner_id") == user["id"]
+                or any((a.get("name") or "").removeprefix("mtw:").lower().startswith(r + "-") for r in ROLES)
+            ),
+        )
         simulated = projected_agents(remote, config, user["id"], renames, removed, bindings)
         renaming = migrate_labels(home, dict(config, owner=user["id"]), cli)
         planned_labels = {new for _, new in renaming.values()}
@@ -1679,6 +1698,13 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                 agents = [updated_workers.get(a["id"], a) for a in remote]
             else:
                 agents = cli("agent", "list")
+            hydrate_instructions(
+                agents, cli,
+                predicate=lambda a: (
+                    a.get("owner_id") == user["id"]
+                    or any((a.get("name") or "").removeprefix("mtw:").lower().startswith(r + "-") for r in ROLES)
+                ),
+            )
             data = roster(config, agents, previous)
             if not all(data[r] for r in ROLES):
                 raise ValueError("节点安装已完成，团队仍缺少角色。待其他成员完成注册后重试 --team。")

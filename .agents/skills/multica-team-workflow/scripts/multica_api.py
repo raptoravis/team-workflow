@@ -282,7 +282,8 @@ def cli(*args, stdin=None, json_output=True):
                         if args == ("agent", "list"):
                             for item in data:
                                 if (isinstance(item, dict) and item.get("id")
-                                        and "custom_args" in item and "invocation_targets" in item):
+                                        and "custom_args" in item and "invocation_targets" in item
+                                        and isinstance(item.get("instructions"), str)):
                                     session.cache[(key[0], key[1], ("agent", "get", item["id"]))] = copy.deepcopy(item)
                         elif args == ("view", "list"):
                             for item in data:
@@ -312,6 +313,35 @@ def is_real_cli(fn):
     return fn is _REAL_CLI
 
 
+def _hydrate_text_field(rows, api, *, field, resource, predicate=None, fetcher=None, parallel=None):
+    by_id = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rid = row.get("id")
+        if not rid or isinstance(row.get(field), str):
+            continue
+        if predicate is not None and not predicate(row):
+            continue
+        by_id.setdefault(rid, []).append(row)
+    if not by_id:
+        return rows
+    read = fetcher or (lambda rid: api(resource, "get", rid))
+    use_parallel = is_real_cli(api) if parallel is None else bool(parallel)
+    if use_parallel and len(by_id) > 1:
+        fetched = parallel_reads({rid: (lambda i=rid: read(i)) for rid in by_id})
+    else:
+        fetched = {rid: read(rid) for rid in by_id}
+    for rid, group in by_id.items():
+        detail = fetched.get(rid)
+        if isinstance(detail, dict):
+            value = detail.get(field)
+            text = value if isinstance(value, str) else ""
+            for row in group:
+                row[field] = text
+    return rows
+
+
 def hydrate_descriptions(rows, api, *, predicate=None, fetcher=None, parallel=None):
     """Fill missing issue descriptions via `issue get <id>`.
 
@@ -320,32 +350,23 @@ def hydrate_descriptions(rows, api, *, predicate=None, fetcher=None, parallel=No
     `description` (for example from a prior `issue get` or unit-test fakes)
     are left untouched.
     """
-    by_id = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        iid = row.get("id")
-        if not iid or isinstance(row.get("description"), str):
-            continue
-        if predicate is not None and not predicate(row):
-            continue
-        by_id.setdefault(iid, []).append(row)
-    if not by_id:
-        return rows
-    read = fetcher or (lambda iid: api("issue", "get", iid))
-    use_parallel = is_real_cli(api) if parallel is None else bool(parallel)
-    if use_parallel and len(by_id) > 1:
-        fetched = parallel_reads({iid: (lambda i=iid: read(i)) for iid in by_id})
-    else:
-        fetched = {iid: read(iid) for iid in by_id}
-    for iid, group in by_id.items():
-        detail = fetched.get(iid)
-        if isinstance(detail, dict):
-            desc = detail.get("description")
-            text = desc if isinstance(desc, str) else ""
-            for row in group:
-                row["description"] = text
-    return rows
+    return _hydrate_text_field(
+        rows, api, field="description", resource="issue",
+        predicate=predicate, fetcher=fetcher, parallel=parallel,
+    )
+
+
+def hydrate_instructions(rows, api, *, predicate=None, fetcher=None, parallel=None):
+    """Fill missing agent instructions via `agent get <id>`.
+
+    Multica's `agent list` endpoint omits each agent's `instructions`. Rows that
+    already carry a string `instructions` (from `agent get` or unit-test fakes)
+    are left untouched.
+    """
+    return _hydrate_text_field(
+        rows, api, field="instructions", resource="agent",
+        predicate=predicate, fetcher=fetcher, parallel=parallel,
+    )
 
 
 def check_scope(config):

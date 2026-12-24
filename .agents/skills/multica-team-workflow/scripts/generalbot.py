@@ -18,7 +18,7 @@ import general_quality as quality
 import general_metrics
 from general_project import project_report
 from installation_lock import installation_lock
-from multica_api import QA_TITLE_PREFIX, check_scope, cli, hydrate_descriptions, load, parallel_reads
+from multica_api import QA_TITLE_PREFIX, check_scope, cli, hydrate_descriptions, hydrate_instructions, load, parallel_reads
 from native_autopilots import (GENERAL_RULES, execution_history, general_rule_assignee, general_rule_matches,
                                rule_specs, schedule_overdue, scheduled_status, validate_schedule)
 from native_contract import CONTROL_LABEL, matches_control, parse_candidate, scope_digest
@@ -182,6 +182,10 @@ def snapshot(state, api, *, skip_schedules_for_watchdog=None, now=None):
         "rules": lambda: api("autopilot", "list"),
     }
     data = parallel_reads(jobs)
+    roster_ids = {
+        aid for r in ("dev", "review", "verify", "qa") for aid in state.get(r, ())
+    } | {n["agent_id"] for n in state.get("agents", ()) if n.get("agent_id")}
+    hydrate_instructions(data["agents"], api, predicate=lambda a: a.get("id") in roster_ids)
     control = data["control"]
     if not matches_control(control, state["control_issue"], state["project"], scope_digest(state)):
         raise ValueError("CONTROL 与当前套件不符")

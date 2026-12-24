@@ -17,6 +17,7 @@ from multica_api import (
     InvalidMetadata,
     check_scope,
     cli,
+    hydrate_instructions,
     issues,
     labels,
     load,
@@ -292,6 +293,8 @@ class Dispatcher:
         if agents is None:
             agents = {a["id"]: a for a in cli("agent", "list")}
         agent = agents.get(owner)
+        if agent:
+            hydrate_instructions([agent], cli)
         return bool(
             agent
             and agent.get("max_concurrent_tasks") == 1
@@ -819,6 +822,8 @@ class Dispatcher:
         self.now = time.time()
         self.catalog = labels()
         agents = {x["id"]: x for x in cli("agent", "list")}
+        configured_ids = {aid for role in ("qa", "dev", "review", "verify") for aid in self.cfg.get(role, ())}
+        hydrate_instructions(agents.values(), cli, predicate=lambda a: a.get("id") in configured_ids)
         online = {r["id"] for r in cli("runtime", "list") if r["status"] == "online"}
         queue = {i["id"]: i for i in issues(self.cfg["project"], ",".join(OPEN_STATUSES))}
         self.refresh_claims(queue)

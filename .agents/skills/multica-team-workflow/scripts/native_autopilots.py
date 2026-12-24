@@ -7,7 +7,7 @@ import tempfile
 import threading
 
 import multica_api
-from multica_api import current_session, load, parallel_calls, parallel_reads
+from multica_api import current_session, hydrate_instructions, load, parallel_calls, parallel_reads
 from native_contract import LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, scope_digest
 from resources import SCOPE, save
 from setup_workflow import matches_scope
@@ -467,6 +467,7 @@ def discover_dispatcher(config, members, agents, api):
     if not visible:
         print("无法核实私有 Dispatch 的归属和范围。核实账号后可用 --allow-dispatcher 明确授权。")
         return None
+    hydrate_instructions([visible], api)
     if visible.get("owner_id") != account or not matches_scope(config, visible, "dispatch"):
         raise ValueError("Dispatch 归属或项目范围不匹配，无法自动授权")
     if explore_agent_id != dev_agent_id:

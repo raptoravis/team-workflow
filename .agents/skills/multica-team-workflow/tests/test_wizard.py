@@ -2469,3 +2469,82 @@ class Installation(unittest.TestCase):
                 "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
             ])
             pw_setup.assert_called_once_with(home, interactive=False)
+
+    def test_force_reuse_update_succeeds_when_agent_list_omits_instructions(self):
+        from native_contract import CONTROL_STATUS, control_description, scope_digest
+        home = self.repo / ".multica"
+
+        def fake_provision(team, *a, **kw):
+            if not kw.get("apply"):
+                return dict(team)
+            doc = dict(
+                workspace="ws", project="p", owner="me", control_issue="ctrl",
+                repository=team["repository"], repo_dir=str(self.repo), branch=team["branch"],
+                workflow_version=WORKFLOW_VERSION, set_id=team["set_id"], installation_mode="admin",
+                embedded=dict(dispatcher_agent="dispatch", control_issue="ctrl", merge_policy="auto"),
+                agents=[dict(role="Dispatchbot", agent_id="dispatch")],
+            )
+            w.write_json(home / "native.json", doc)
+            if not any(a_["id"] == "dispatch" for a_ in self.agents):
+                self.agents.append(dict(
+                    id="dispatch", name="mtw:Dispatch-alex", owner_id="me",
+                    workspace_id="ws", runtime_id="r", status="idle",
+                    instructions="MTW_NATIVE_DISPATCHER 1",
+                ))
+            scope = scope_digest(doc)
+            self.project_controls = [dict(
+                id="ctrl", workspace_id="ws", project_id="p",
+                creator_type="member", creator_id="me", status=CONTROL_STATUS,
+                description=control_description(scope),
+                metadata=dict(mtw_native_scope=scope, mtw_dispatcher_id="dispatch"),
+            )]
+            return dict(team, control_issue="ctrl")
+
+        def list_omits_instructions(*a, **kw):
+            if a[:3] == ("project", "workflow", "get"):
+                return {"uses_default": False, "workflow": {"id": "w", "name": "mtw:QA-Dev-Verify p"}}
+            if a[:2] == ("workflow", "list"):
+                return [{"id": "w", "name": "mtw:QA-Dev-Verify p"}]
+            if a[:2] == ("workflow", "get"):
+                return {"id": "w", "owner_id": "me", "description": "",
+                        "steps": [{"status_key": k, "handler": {"type": "none"}} for k in provision.WORKFLOW_STATUS_KEYS]}
+            if a[:2] == ("label", "list"):
+                return [{"name": x, "id": x, "resource_type": "issue"} for x in provision.LABELS]
+            if a[:2] == ("autopilot", "list"):
+                return {"autopilots": []}
+            if a[:2] == ("issue", "get") and a[2] == "ctrl":
+                return self.project_controls[0]
+            if a[:2] == ("agent", "list"):
+                return [{k: v for k, v in row.items() if k != "instructions"} for row in self.remote(*a)]
+            return self.remote(*a)
+
+        first_args = [
+            "--repo-dir", str(self.repo), "--state-dir", str(home),
+            "--mode", "admin", "--non-interactive",
+            "--workspace", "ws", "--project", "p", "--member", "alex", "--machine", "home",
+            "--tech-lead", "lead",
+            "--roles", "qa=codex dev=codex review=codex verify=codex",
+            "--postfix=", "--verify-commit", "deny", "--verify-push", "deny",
+            "--verify-merge", "deny", "--verify-ci-branch", "deny",
+            "--issue-private", "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+        ]
+        with (
+            patch.object(w, "cli", list_omits_instructions),
+            patch.object(provision, "cli", list_omits_instructions),
+            patch.object(api, "cli", list_omits_instructions),
+            patch("setup_workflow.load_checks"),
+            patch.object(w, "provision_native", side_effect=fake_provision),
+            patch.object(w, "setup_initial_workflow_password"),
+        ):
+            w.main(first_args)
+            # Preview (--reuse --force without --apply) and apply (--reuse --force --apply) must both succeed.
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--set", "admin", "--reuse", "--force", "--non-interactive",
+                "--scan-publish", "split", "--ci-mode", "verify-only",
+            ])
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--set", "admin", "--reuse", "--force", "--non-interactive",
+                "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+            ])

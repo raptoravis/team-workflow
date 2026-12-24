@@ -16,7 +16,7 @@ from verify_skill import verify_skill_needs_bootstrap
 from issue_workspace import installation_root, workspace_policy
 from runtime_auth import auth_context_message, saved_auth_context, quota_block_message
 import multica_api
-from multica_api import cli, current_session, issue_title, load, parallel_calls, parallel_reads
+from multica_api import cli, current_session, hydrate_instructions, issue_title, load, parallel_calls, parallel_reads
 from native_contract import CONTROL_LABEL, CONTROL_STATUS, DELIVERY_MARKER, ISSUE_BUG_SOURCE_LABEL, PROTOCOL, QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, scope_digest
 from playwright_agents import (
     DEFAULT_TEST_DIR,
@@ -564,6 +564,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if not all(team.get(role) for role in ROLES):
         raise ValueError("Native dispatcher requires all four worker pools")
     remote = cli("agent", "list") if agents is None else agents
+    hydrate_instructions(remote, cli)
     workers = {a["id"]:a for a in remote}
     merge_agents = []
     ci_workers = {}

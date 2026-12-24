@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from multica_api import check_scope, cli
+from multica_api import check_scope, cli, hydrate_instructions
 import queue_drain
 from native import native_agents, native_state
 from native_autopilots import PROJECT_REPORTS, parse_protection_receipt, plan_rules, validate_schedule
@@ -331,6 +331,7 @@ def configure(
         creators = set(state["qa"]) | {n["agent_id"] for n in nodes if n.get("role", "Dispatchbot") in (
             "Dispatchbot", "Explorebot", "Issuebot", "Testbot", "Testcasebot")}
         agents = {a["id"]: a for a in cli("agent", "list")}
+        hydrate_instructions(agents.values(), cli, predicate=lambda a: a.get("id") in creators)
         outdated = [agents.get(i, {}).get("name", i) for i in sorted(creators)
                     if DRAIN_MARKER not in (agents.get(i, {}).get("instructions") or "").splitlines()]
         result["upgrade_required"] = outdated

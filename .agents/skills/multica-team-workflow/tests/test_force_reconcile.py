@@ -356,6 +356,82 @@ class ForceReconcileTests(unittest.TestCase):
         self.assertEqual(res, triggers)
         self.assertEqual(called, [])
 
+    def test_api_session_does_not_cache_agent_get_from_list_missing_instructions(self):
+        import json as _json
+        import subprocess
+        import multica_api as api
+
+        calls = []
+        full_agents = {
+            "a1": {
+                "id": "a1", "name": "mtw:QA-alice", "model": "old",
+                "custom_args": [], "invocation_targets": ["u1"],
+                "instructions": "full qa instructions",
+            },
+            "a2": {
+                "id": "a2", "name": "mtw:Dev-alice", "model": "old",
+                "custom_args": [], "invocation_targets": ["u1"],
+                "instructions": "full dev instructions",
+            },
+        }
+
+        def fake_run(cmd, *args, **kwargs):
+            idx = 1
+            while idx < len(cmd) and cmd[idx] in ("--profile", "--workspace-id"):
+                idx += 2
+            cli_args = tuple(cmd[idx:-2] if cmd[-2:] == ["--output", "json"] else cmd[idx:])
+            calls.append(cli_args)
+            if cli_args == ("agent", "list"):
+                payload = [
+                    {k: v for k, v in item.items() if k != "instructions"}
+                    for item in full_agents.values()
+                ]
+            elif cli_args[:2] == ("agent", "get"):
+                payload = dict(full_agents[cli_args[2]])
+            else:
+                raise AssertionError(cli_args)
+            return subprocess.CompletedProcess(cmd, 0, stdout=_json.dumps(payload), stderr="")
+
+        with patch.object(api.subprocess, "run", side_effect=fake_run), api.api_session():
+            rows = api.cli("agent", "list")
+            self.assertNotIn("instructions", rows[0])
+            # agent get must still hit the CLI when agent list omitted instructions.
+            detail = api.cli("agent", "get", "a1")
+            self.assertEqual(detail["instructions"], "full qa instructions")
+            self.assertEqual(calls.count(("agent", "get", "a1")), 1)
+            # hydrate_instructions fetches only matching rows that still lack string instructions.
+            api.hydrate_instructions(rows, api.cli, predicate=lambda r: r["id"] == "a1")
+            self.assertEqual(rows[0]["instructions"], "full qa instructions")
+            self.assertNotIn("instructions", rows[1])
+            self.assertEqual(calls.count(("agent", "get", "a2")), 0)
+
+    def test_prune_extra_agents_hydrates_instructions_when_list_omits_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = {"workspace": "ws", "project": "p", "owner": "me", "repository": "r", "branch": "main"}
+            agents = {
+                "a-keep": {"id": "a-keep", "name": "mtw:QA-alice", "owner_id": "me", "workspace_id": "ws",
+                           "status": "idle", "archived_at": None, "instructions": "Project `p`"},
+                "a-extra": {"id": "a-extra", "name": "mtw:Dev-old", "owner_id": "me", "workspace_id": "ws",
+                            "status": "idle", "archived_at": None, "instructions": "Project `p`"},
+            }
+
+            def api(*args):
+                if args == ("agent", "list"):
+                    return [{k: v for k, v in a.items() if k != "instructions"} for a in agents.values()]
+                if args[:2] == ("agent", "get"):
+                    return dict(agents[args[2]])
+                if args[:2] == ("agent", "update"):
+                    return dict(agents[args[2]])
+                if args[:2] == ("agent", "archive"):
+                    agents[args[2]]["archived_at"] = "2026-01-01T00:00:00Z"
+                    return dict(agents[args[2]])
+                raise AssertionError(args)
+
+            archived = fr.prune_extra_agents(home, cfg, {"a-keep"}, api, apply=True)
+            self.assertEqual(archived, ["a-extra"])
+            self.assertIsNotNone(agents["a-extra"]["archived_at"])
+
 
 if __name__ == "__main__":
     unittest.main()

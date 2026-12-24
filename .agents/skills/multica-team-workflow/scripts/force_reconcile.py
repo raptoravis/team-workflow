@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from multica_api import load, parallel_calls, parallel_reads
+from multica_api import hydrate_instructions, load, parallel_calls, parallel_reads
 from naming import bot_name
 from native_contract import scope_digest
 from resources import save
@@ -414,6 +414,17 @@ def extra_agents(home, config, keep_ids, agents):
 def prune_extra_agents(home, config, keep_ids, cli, *, apply=False, agents=None):
     """Archive extra online managed agents belonging to this installation under --force."""
     inventory = cli("agent", "list") if agents is None else agents
+    hydrate_instructions(
+        inventory,
+        cli,
+        predicate=lambda a: (
+            a.get("id") not in keep_ids
+            and a.get("owner_id") == config["owner"]
+            and a.get("workspace_id") == config["workspace"]
+            and not a.get("archived_at")
+            and a.get("status") != "archived"
+        ),
+    )
     extras = extra_agents(home, config, set(keep_ids), inventory)
     archived = []
     for agent in extras:
