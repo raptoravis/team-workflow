@@ -681,15 +681,20 @@ class NativeVerifier:
             untracked_empty=(not untracked),
         ), errs
 
-    def _check_target_drift_local(self, worktree, *, ci_mode, base, tree_or_commit, is_commit=False, is_ci_repair=False):
+    def _check_target_drift_local(self, worktree, *, ci_mode, base, tree_or_commit, is_commit=False,
+                                  is_ci_repair=False, origin_sha=None):
         """Read-only fetch + ancestor + merge-tree preflight."""
         self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
         _, fetch_head, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
         rc_anc, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", base, fetch_head, check=False)
         base_is_anc = (rc_anc == 0)
+        if base_is_anc and is_ci_repair and origin_sha and origin_sha != base:
+            rc_orig, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", origin_sha, base, check=False)
+            if rc_orig != 0:
+                base_is_anc = False
         same_base = (fetch_head == base)
         clean_merge = None
-        if base_is_anc and not same_base and ci_mode in ("configured", "verify-only") and not is_ci_repair:
+        if base_is_anc and not same_base and ci_mode in ("configured", "verify-only"):
             if is_commit:
                 rc_mt, _, _ = self.io.git(worktree, "merge-tree", "--write-tree", fetch_head, tree_or_commit, check=False)
             else:
@@ -791,6 +796,7 @@ class NativeVerifier:
                     reasons.append("worktree_snapshot_mismatch")
                 elif snapshot and not reasons:
                     try:
+                        origin_sha = (parse_json_str(meta.get("mtw_ci_origin")) or {}).get("sha") if ctx["work_type"] == CI_REPAIR_LABEL else None
                         drift = self._check_target_drift_local(
                             ctx["worktree"],
                             ci_mode=claim.get("ci_mode"),
@@ -798,6 +804,7 @@ class NativeVerifier:
                             tree_or_commit=cand["tree"],
                             is_commit=False,
                             is_ci_repair=(ctx["work_type"] == CI_REPAIR_LABEL),
+                            origin_sha=origin_sha,
                         )
                     except RuntimeError as exc:
                         if not _is_transient_network_error(exc):
@@ -838,6 +845,7 @@ class NativeVerifier:
                         reasons.append("worktree_snapshot_mismatch")
                     else:
                         try:
+                            origin_sha = (parse_json_str(meta.get("mtw_ci_origin")) or {}).get("sha") if ctx["work_type"] == CI_REPAIR_LABEL else None
                             drift = self._check_target_drift_local(
                                 ctx["worktree"],
                                 ci_mode=claim.get("ci_mode"),
@@ -845,6 +853,7 @@ class NativeVerifier:
                                 tree_or_commit=dparts[2] if reusable_deliv else cand["tree"],
                                 is_commit=reusable_deliv,
                                 is_ci_repair=(ctx["work_type"] == CI_REPAIR_LABEL),
+                                origin_sha=origin_sha,
                             )
                         except RuntimeError as exc:
                             if not _is_transient_network_error(exc):
@@ -1305,6 +1314,7 @@ class NativeVerifier:
                     return dict(action="deliver", outcome="human", reasons=["ambiguous_prepared_delivery"])
 
         # Pre-commit target drift check
+        ci_origin_sha = (parse_json_str(meta.get("mtw_ci_origin")) or {}).get("sha") if work_type == CI_REPAIR_LABEL else None
         try:
             drift = self._check_target_drift_local(
                 worktree,
@@ -1313,6 +1323,7 @@ class NativeVerifier:
                 tree_or_commit=reused_commit or cand["tree"],
                 is_commit=bool(reused_commit),
                 is_ci_repair=(work_type == CI_REPAIR_LABEL),
+                origin_sha=ci_origin_sha,
             )
         except RuntimeError as exc:
             if not _is_transient_network_error(exc):
@@ -1377,6 +1388,7 @@ class NativeVerifier:
                 tree_or_commit=commit_sha,
                 is_commit=True,
                 is_ci_repair=(work_type == CI_REPAIR_LABEL),
+                origin_sha=ci_origin_sha,
             )
             if post_drift["action"] != "ok":
                 self._report_result(ticket, post_drift["action"])

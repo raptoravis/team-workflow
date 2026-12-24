@@ -6,6 +6,8 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import time
+from urllib.parse import quote
 
 import multica_api as api
 from cleanup import inventory
@@ -33,7 +35,7 @@ def registered(repo):
     for block in git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0"):
         if block:
             fields = dict(line.partition(" ")[::2] for line in block.split("\0") if line)
-            entries[Path(fields["worktree"])] = fields
+            entries[Path(fields["worktree"]).resolve()] = fields
     return entries
 
 
@@ -176,7 +178,22 @@ def local_check(repo, path, row, include_caches, *, doki, snapshot=False):
     return check_files(path, row, include_caches, doki=doki, snapshot=snapshot)
 
 
-def _is_merged_sha(repo, sha, target_sha, item):
+def _ensure_target_object(repo, target, target_sha):
+    """Fetch origin/<target> only when target_sha is not yet in the local object store."""
+    if not valid_sha(target_sha):
+        return
+    try:
+        if git(repo, "cat-file", "-t", target_sha) == "commit":
+            return
+    except RuntimeError:
+        pass
+    try:
+        git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{target}", timeout=60)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        pass
+
+
+def _is_merged_sha(repo, sha, target_sha, item, *, allow_open_merged=False):
     try:
         git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", sha, target_sha)
         return True
@@ -185,7 +202,7 @@ def _is_merged_sha(repo, sha, target_sha, item):
     meta = item.get("metadata") or {}
     merged = meta.get("mtw_merged") or ""
     pr_num, sep, merge_sha = merged.partition(":")
-    if item.get("status") == "done" and sep and pr_num.isdigit() and valid_sha(merge_sha):
+    if (allow_open_merged or item.get("status") == "done") and sep and pr_num.isdigit() and valid_sha(merge_sha):
         pub_parts = (meta.get("mtw_published") or "").split(":", 3)
         if len(pub_parts) == 4 and pub_parts[1] == pr_num and valid_sha(pub_parts[2]) and sha == pub_parts[2]:
             try:
@@ -196,13 +213,30 @@ def _is_merged_sha(repo, sha, target_sha, item):
     return False
 
 
+def _check_branch_only(repo, row, *, snapshot=False):
+    """Validate state when the worktree directory was already removed in a prior partial cleanup."""
+    entries = registered(repo)
+    ref = "refs/heads/" + row["branch"]
+    if any(other.get("branch") == ref for other in entries.values()):
+        return "另一工作树正在使用本地分支"
+    tip = local_tip(repo, row["branch"])
+    if snapshot:
+        row.update(head=None, local_sha=tip, generated=[], outputs=[])
+    elif tip != row["local_sha"]:
+        return "本地分支已变化"
+    return None
+
+
 def plan_branches(repo, config, item, record, path, row, include_caches, *, cached_refs=None):
     target = config["branch"]
     remote = workspace_names(item, record)["remote"]
     row["remote"] = remote
     if target in (row["branch"], remote):
         return "禁止删除目标分支"
-    reason = local_check(repo, path, row, include_caches, doki=config["repository"] == DOKI_REPO, snapshot=True)
+    if path.exists():
+        reason = local_check(repo, path, row, include_caches, doki=config["repository"] == DOKI_REPO, snapshot=True)
+    else:
+        reason = _check_branch_only(repo, row, snapshot=True)
     if reason:
         return reason
     if cached_refs is not None:
@@ -215,7 +249,10 @@ def plan_branches(repo, config, item, record, path, row, include_caches, *, cach
         return "禁止删除默认分支"
     if row["remote_sha"] and item["metadata"].get("mtw_remote") != remote:
         return "远端分支缺少匹配的工单交付登记"
-    for sha in {row["head"], row["local_sha"], row["remote_sha"]} - {None}:
+    shas = {row["head"], row["local_sha"], row["remote_sha"]} - {None}
+    if shas:
+        _ensure_target_object(repo, target, row["target_sha"])
+    for sha in shas:
         if not _is_merged_sha(repo, sha, row["target_sha"], item):
             return "无法确认工作树和分支均已合入 origin 目标分支，请核对本地历史"
     return None
@@ -226,10 +263,11 @@ def remove_group(repo, config, path, row, include_caches):
     target, remote = config["branch"], row["remote"]
     doki = config["repository"] == DOKI_REPO
     check_origin(repo, config["repository"])
+    state_check = (lambda: local_check(repo, path, row, include_caches, doki=doki)) if path.exists() else (lambda: _check_branch_only(repo, row))
     if row["remote_sha"]:
         default, target_sha, remote_sha = remote_heads(repo, target, remote)
         if (target_sha != row["target_sha"] or remote_sha != row["remote_sha"]
-                or default in (remote, row["branch"]) or local_check(repo, path, row, include_caches, doki=doki)):
+                or default in (remote, row["branch"]) or state_check()):
             raise ValueError("清理前分支或工作树已变化")
         ref = "refs/heads/" + remote
         git(repo, "-c", "remote.origin.mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no",
@@ -238,14 +276,23 @@ def remove_group(repo, config, path, row, include_caches):
     default, target_sha, remote_sha = remote_heads(repo, target, remote)
     if remote_sha or target_sha != row["target_sha"] or default in (row["branch"], remote):
         raise ValueError("远端分支状态变化")
-    if local_check(repo, path, row, include_caches, doki=doki):
+    if state_check():
         raise ValueError("本地工作树状态变化")
-    if row["generated"]:
-        # Keep Git's normal worktree removal protections for every other path.
-        git(path, "restore", "--worktree", "--", *row["generated"])
-        row["completed"].append("generated")
-    git(repo, "worktree", "remove", "--", str(path))
-    row["completed"].append("worktree")
+    if path.exists():
+        if row["generated"]:
+            # Keep Git's normal worktree removal protections for every other path.
+            git(path, "restore", "--worktree", "--", *row["generated"])
+            row["completed"].append("generated")
+        for attempt in range(2):
+            try:
+                git(repo, "worktree", "remove", "--", str(path))
+                break
+            except (RuntimeError, OSError):
+                if attempt == 0 and path.exists():
+                    time.sleep(0.5)
+                    continue
+                raise
+        row["completed"].append("worktree")
     if row["local_sha"]:
         ref = "refs/heads/" + row["branch"]
         if any(e.get("branch") == ref for e in registered(repo).values()):
@@ -254,6 +301,213 @@ def remove_group(repo, config, path, row, include_caches):
         row["completed"].append("local")
     if local_tip(repo, row["branch"]) or path.exists():
         raise ValueError("本地清理结果不符")
+
+
+def delete_merged_remote_branch_local(repo, config, item, remote_branch, *, expected_sha=None):
+    """Safely delete an already-merged origin delivery branch using local git with exact-SHA lease."""
+    target = config["branch"]
+    if not remote_branch or remote_branch == target:
+        return dict(deleted=False, skipped="invalid_or_target_branch")
+    check_origin(repo, config["repository"])
+    default, target_sha, remote_sha = remote_heads(repo, target, remote_branch)
+    if not remote_sha:
+        return dict(deleted=False, already_deleted=True, remote=remote_branch)
+    if default == remote_branch:
+        return dict(deleted=False, skipped="default_branch", remote=remote_branch)
+    if valid_sha(expected_sha) and remote_sha != expected_sha:
+        return dict(deleted=False, skipped="remote_branch_moved", remote=remote_branch)
+    _ensure_target_object(repo, target, target_sha)
+    if not _is_merged_sha(repo, remote_sha, target_sha, item, allow_open_merged=True):
+        return dict(deleted=False, skipped="not_merged", remote=remote_branch)
+    ref = "refs/heads/" + remote_branch
+    git(repo, "-c", "remote.origin.mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no",
+        f"--force-with-lease={ref}:{remote_sha}", "origin", ":" + ref, timeout=90)
+    return dict(deleted=True, remote=remote_branch, sha=remote_sha, via="git")
+
+
+def delete_merged_remote_branch_gh(gh_fn, repo_slug_str, target_branch, remote_branch, *, expected_sha=None):
+    """Safely delete an already-merged remote branch via GitHub API after verifying exact SHA and default branch."""
+    if not gh_fn or not repo_slug_str or not remote_branch or remote_branch == target_branch:
+        return dict(deleted=False, skipped="invalid_or_target_branch")
+    if not valid_sha(expected_sha):
+        return dict(deleted=False, skipped="missing_expected_sha", remote=remote_branch)
+    repo_info = gh_fn("api", f"repos/{repo_slug_str}")
+    default_branch = repo_info.get("default_branch") if isinstance(repo_info, dict) else None
+    if not default_branch or remote_branch == default_branch:
+        return dict(deleted=False, skipped="default_branch", remote=remote_branch)
+    try:
+        ref_info = gh_fn("api", f"repos/{repo_slug_str}/git/ref/heads/{quote(remote_branch, safe='')}")
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "404" in msg or "not found" in msg:
+            return dict(deleted=False, already_deleted=True, remote=remote_branch)
+        raise
+    ref_sha = (ref_info.get("object") or {}).get("sha") if isinstance(ref_info, dict) else None
+    if ref_sha != expected_sha:
+        return dict(deleted=False, skipped="remote_branch_moved", remote=remote_branch)
+    try:
+        gh_fn("api", "-X", "DELETE", f"repos/{repo_slug_str}/git/refs/heads/{quote(remote_branch, safe='')}", parse_json=False)
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        # A bare 422 can also mean a protected branch or other rejection; only treat the explicit
+        # "reference does not exist" as already deleted.
+        if "404" in msg or "reference does not exist" in msg:
+            return dict(deleted=False, already_deleted=True, remote=remote_branch)
+        raise
+    return dict(deleted=True, remote=remote_branch, sha=expected_sha, via="gh")
+
+
+def _extract_published_commit(meta):
+    pub_parts = str((meta or {}).get("mtw_published") or "").split(":", 3)
+    if len(pub_parts) == 4 and valid_sha(pub_parts[2]):
+        return pub_parts[2]
+    return None
+
+
+def cleanup_merged_issue(
+    home,
+    item,
+    *,
+    runtimes_by_id=None,
+    cli_fn=None,
+    gh_fn=None,
+    include_caches=True,
+    repo_slug_str=None,
+    target_branch=None,
+    pr_head_branch=None,
+    pr_head_sha=None,
+    remote_only=False,
+):
+    """Best-effort post-merge cleanup for a merged issue's local worktree, local branch, and remote branch.
+
+    Safe to invoke from Dispatchbot without requiring human `user profile get` or nested installation locks.
+    When the Dev worktree belongs to another machine (or does not exist locally), still cleans the remote branch.
+    """
+    meta = item.get("metadata") or {}
+    remote_branch = meta.get("mtw_remote") or pr_head_branch
+    expected_sha = pr_head_sha if valid_sha(pr_head_sha) else _extract_published_commit(meta)
+    iid = item.get("id", "")
+    ident = item.get("identifier") or iid
+
+    config = None
+    nodes = []
+    repo = None
+    policy = None
+    home_error = None
+    if home is not None:
+        try:
+            home_path = Path(home).absolute()
+            if home_path.resolve() != home_path or any(home_path.glob("local-node-*.json.new")):
+                raise ValueError("安装目录无效或存在未结束节点更新")
+            if any(p.is_symlink() or p.resolve() != p for p in home_path.glob("*.json")):
+                raise ValueError("安装记录发生重定向")
+            config, nodes, _ = inventory(home_path)
+            repo_cand = Path(config["repo_dir"])
+            if repo_cand.is_absolute() and repo_cand.resolve() == repo_cand:
+                check_origin(repo_cand, config["repository"])
+                repo = repo_cand
+                policy = workspace_policy(repo, config, common(repo))
+        except Exception as exc:
+            home_error = str(exc)
+
+    def _cleanup_remote():
+        if not remote_branch:
+            return dict(deleted=False, skipped="no_remote_branch")
+        if repo is not None and config is not None:
+            try:
+                return delete_merged_remote_branch_local(repo, config, item, remote_branch, expected_sha=expected_sha)
+            except Exception as exc:
+                if not gh_fn:
+                    return dict(deleted=False, error=str(exc))
+        if gh_fn and repo_slug_str and (target_branch or (config or {}).get("branch")):
+            try:
+                return delete_merged_remote_branch_gh(
+                    gh_fn,
+                    repo_slug_str,
+                    target_branch or config["branch"],
+                    remote_branch,
+                    expected_sha=expected_sha,
+                )
+            except Exception as exc:
+                return dict(deleted=False, error=str(exc))
+        return dict(deleted=False, skipped="no_remote_cleaner")
+
+    if remote_only:
+        rem_res = _cleanup_remote()
+        return dict(
+            ok=bool(rem_res.get("deleted") or rem_res.get("already_deleted")),
+            mode="remote_only",
+            issue=ident,
+            completed=["remote"] if rem_res.get("deleted") else [],
+            remote=rem_res,
+        )
+
+    kept_reason = None
+    raw_ws = meta.get("mtw_issue_workspace")
+    if repo is not None and config is not None and policy is not None and raw_ws:
+        try:
+            record = json.loads(raw_ws)
+        except (ValueError, TypeError):
+            record = None
+        if isinstance(record, dict) and isinstance(record.get("path"), str):
+            dev_ids = {n["runtime_id"] for n in nodes if n["role"] == "Devbot"
+                       and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
+            if not dev_ids:
+                dev_ids = {n["runtime_id"] for n in nodes if n["role"] in ("Devbot", "Reviewbot", "Verifybot")
+                           and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
+            rt_rows = None
+            if isinstance(runtimes_by_id, dict):
+                rt_rows = list(runtimes_by_id.values())
+            elif cli_fn is not None:
+                try:
+                    rt_rows = cli_fn("runtime", "list")
+                except Exception:
+                    rt_rows = []
+            daemons = {
+                r["id"]: r["daemon_id"]
+                for r in (rt_rows or ())
+                if isinstance(r, dict)
+                and r.get("id") in dev_ids
+                and r.get("owner_id") == config["owner"]
+                and r.get("workspace_id") == config["workspace"]
+                and r.get("daemon_id")
+            }
+            path = Path(record["path"])
+            row = dict(path=str(path), issue=ident, branch=record.get("branch"), completed=[])
+            reason = check_issue(item, record, path, config, policy, daemons)
+            if not reason and cli_fn is not None:
+                try:
+                    active_runs = cli_fn("issue", "runs", iid, "--active")
+                except Exception:
+                    active_runs = None
+                if active_runs != []:
+                    reason = "仍有活动 Run 或无法确认"
+            if not reason:
+                has_local = path.exists() or bool(record.get("branch") and local_tip(repo, record["branch"]))
+                reason = plan_branches(repo, config, item, record, path, row, include_caches)
+                if not reason and (has_local or row.get("remote_sha")):
+                    remove_group(repo, config, path, row, include_caches)
+                    return dict(
+                        ok=True,
+                        mode="local_and_remote",
+                        issue=ident,
+                        completed=row["completed"],
+                    )
+                if not reason:
+                    return dict(ok=True, mode="already_clean", issue=ident, completed=[])
+            kept_reason = reason
+
+    rem_res = _cleanup_remote()
+    completed = ["remote"] if rem_res.get("deleted") else []
+    return dict(
+        ok=bool(rem_res.get("deleted") or rem_res.get("already_deleted")),
+        mode="remote_fallback",
+        issue=ident,
+        completed=completed,
+        remote=rem_res,
+        **(dict(kept_reason=kept_reason) if kept_reason else {}),
+        **(dict(home_error=home_error) if home_error else {}),
+    )
 
 
 def check_issue(item, record, path, config, policy, daemons):

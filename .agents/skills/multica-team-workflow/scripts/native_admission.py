@@ -74,9 +74,7 @@ def branch_push_runs(gh, repo, branch, tip):
     return runs, False
 
 
-def stage_one_blocker(config, labels, workspace, origin, gh):
-    if isinstance(workspace, dict) and workspace.get("state", "ready") != "ready":
-        return "issue_workspace_not_ready"
+def ci_origin_blocker(config, labels, origin, gh, *, allow_tip_green=None):
     if CI_REPAIR_LABEL not in labels:
         return None
     if (
@@ -120,19 +118,27 @@ def stage_one_blocker(config, labels, workspace, origin, gh):
             or run["run_attempt"] != record["attempt"]
         ):
             return "ci_origin_superseded"
-    try:
-        ref = gh("api", f"repos/{repo}/git/ref/heads/{quote(config['branch'], safe='')}")
-        tip = (ref.get("object") or {}).get("sha") if isinstance(ref, dict) else None
-        if isinstance(tip, str) and re.fullmatch("[0-9a-f]{40}", tip) and tip != sha:
-            tip_runs, tip_complete = branch_push_runs(gh, repo, config["branch"], tip)
-            tip_latest = latest_branch_runs(config, tip, tip_runs, complete=tip_complete)
-            if all(
-                (r := tip_latest.get(record["workflow_id"]))
-                and r.get("status") == "completed"
-                and r.get("conclusion") == "success"
-                for record in failures
-            ):
-                return "ci_origin_now_green"
-    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
-        pass
+    skip_tip_green = bool(origin.get("human_resumed")) if allow_tip_green is None else bool(allow_tip_green)
+    if not skip_tip_green:
+        try:
+            ref = gh("api", f"repos/{repo}/git/ref/heads/{quote(config['branch'], safe='')}")
+            tip = (ref.get("object") or {}).get("sha") if isinstance(ref, dict) else None
+            if isinstance(tip, str) and re.fullmatch("[0-9a-f]{40}", tip) and tip != sha:
+                tip_runs, tip_complete = branch_push_runs(gh, repo, config["branch"], tip)
+                tip_latest = latest_branch_runs(config, tip, tip_runs, complete=tip_complete)
+                if all(
+                    (r := tip_latest.get(record["workflow_id"]))
+                    and r.get("status") == "completed"
+                    and r.get("conclusion") == "success"
+                    for record in failures
+                ):
+                    return "ci_origin_now_green"
+        except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
+            pass
     return None
+
+
+def stage_one_blocker(config, labels, workspace, origin, gh):
+    if isinstance(workspace, dict) and workspace.get("state", "ready") != "ready":
+        return "issue_workspace_not_ready"
+    return ci_origin_blocker(config, labels, origin, gh)

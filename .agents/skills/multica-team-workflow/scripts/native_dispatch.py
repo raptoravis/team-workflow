@@ -28,7 +28,7 @@ from issue_workspace import workspace_names
 from general_capacity import capacity
 import qa_paths
 import queue_drain
-from native_admission import branch_push_runs, negative_checks, source_type_blocker, stage_one_blocker
+from native_admission import branch_push_runs, ci_origin_blocker, negative_checks, source_type_blocker, stage_one_blocker
 from feature_catalog import (
     PART_KEY,
     PRIORITY_LABELS,
@@ -2195,8 +2195,10 @@ class NativeDispatcher:
         observe_merge = (consume and ticket and self._has_inflight_merge_request(meta, ticket)
                          and (reason.startswith("merge_request_outcome_unknown:")
                               or reason == "worker_reported_human:verify"))
+        ci_origin = parse_json_str(meta.get("mtw_ci_origin")) if CI_REPAIR_LABEL in labels_set else None
+        mark_ci_escalated = isinstance(ci_origin, dict) and not ci_origin.get("escalated")
         required = (2 + int(NEED_HUMAN_LABEL not in labels_set) + int(bool(consume and ticket))
-                    + int(bool(deploy)) + int(bool(observe_merge)))
+                    + int(bool(deploy)) + int(bool(observe_merge)) + int(mark_ci_escalated))
         if not self.dry_run and self.writes + required > self.write_limit:
             raise WriteBudgetExhausted("Insufficient write budget for human handoff")
         # Save the delivery intent before the label hides this issue from dispatch.
@@ -2212,6 +2214,8 @@ class NativeDispatcher:
             self._set_meta(iid, "mtw_auto_deploy_ticket", deploy)
         if observe_merge:
             self._set_meta(iid, "mtw_auto_merge_ticket", ticket)
+        if mark_ci_escalated:
+            self._set_meta(iid, "mtw_ci_origin", compact_json(dict(ci_origin, escalated=True)))
         self._set_meta(iid, NOTICE_KEY, compact_json(notice))
         self._note("escalate_human", issue=item.get("identifier", iid), reason=reason)
         if NEED_HUMAN_LABEL not in labels_set:
@@ -2580,6 +2584,10 @@ class NativeDispatcher:
             self.report["closed"] += 1
         self._note("handoff", issue=item.get("identifier", iid), next_status=next_status,
                    add=plan["add_labels"], remove=plan["remove_labels"])
+        if next_status == "done":
+            closed_item = fresh if isinstance(fresh, dict) else item
+            if issue_meta(closed_item).get("mtw_merged"):
+                self._cleanup_after_merge(closed_item)
 
         # Reuse the final read-back, never the pre-handoff list snapshot. A wait,
         # retry, quota cooldown or closed issue must not start another run here.
@@ -2593,6 +2601,55 @@ class NativeDispatcher:
         ):
             return None
         return fresh
+
+    def _cleanup_after_merge(self, item, *, pr_head_branch=None, pr_head_sha=None, remote_only=False):
+        """Best-effort post-merge cleanup of local worktree, local branch, and remote branch."""
+        if not self.runtime_home or self.dry_run or self.mode == "audit":
+            return None
+        meta = issue_meta(item)
+        if not pr_head_branch and not meta.get("mtw_remote"):
+            pr_num = None
+            merged_raw = str(meta.get("mtw_merged") or "")
+            if ":" in merged_raw and merged_raw.split(":", 1)[0].isdigit():
+                pr_num = int(merged_raw.split(":", 1)[0])
+            elif str(meta.get("mtw_pr") or "").isdigit():
+                pr_num = int(meta["mtw_pr"])
+            if pr_num is not None:
+                cached_pr = self._gh_cache.get(("pr_view", pr_num))
+                if isinstance(cached_pr, dict) and not cached_pr.get("isCrossRepository"):
+                    pr_head_branch = cached_pr.get("headRefName")
+                    if not pr_head_sha:
+                        pr_head_sha = cached_pr.get("headRefOid")
+        try:
+            from cleanup_worktrees import cleanup_merged_issue
+            res = cleanup_merged_issue(
+                self.runtime_home,
+                item,
+                runtimes_by_id=self._runtimes_by_id or None,
+                cli_fn=self.io.cli,
+                gh_fn=self.io.gh,
+                include_caches=True,
+                repo_slug_str=self.repo,
+                target_branch=self.branch,
+                pr_head_branch=pr_head_branch,
+                pr_head_sha=pr_head_sha,
+                remote_only=remote_only,
+            )
+            self._note(
+                "post_merge_cleanup",
+                issue=item.get("identifier", item.get("id")),
+                mode=res.get("mode"),
+                completed=res.get("completed", []),
+                ok=bool(res.get("ok")),
+            )
+            return res
+        except Exception as exc:
+            self._note(
+                "post_merge_cleanup_failed",
+                issue=item.get("identifier", item.get("id")),
+                error=type(exc).__name__,
+            )
+            return None
 
     @staticmethod
     def _matches_next(item, ticket, next_key):
@@ -3917,6 +3974,13 @@ class NativeDispatcher:
                     clear_meta=("mtw_native_wait",),
                 )
             else:
+                merged_item = dict(item, metadata={**meta, "mtw_merged": f"{pr_num}:{merged_sha}"})
+                self._cleanup_after_merge(
+                    merged_item,
+                    pr_head_branch=pr.get("headRefName"),
+                    pr_head_sha=commit,
+                    remote_only=True,
+                )
                 return self._complete_handoff(
                     item,
                     ticket=meta.get("mtw_ticket", ""),
@@ -4193,14 +4257,59 @@ class NativeDispatcher:
             if reason:
                 self._record_blocker(item, reason)
 
-    def _verification_blocker(self, item):
+    def _maybe_mark_ci_human_resumed(self, item):
+        labels_set = issue_labels(item)
+        if CI_REPAIR_LABEL not in labels_set or NEED_HUMAN_LABEL in labels_set or item.get("assignee_id"):
+            return item
+        meta = issue_meta(item)
+        origin = parse_json_str(meta.get("mtw_ci_origin"))
+        if not isinstance(origin, dict) or origin.get("human_resumed"):
+            return item
+        consumed = meta.get("mtw_consumed") or ""
+        prior_human = bool(origin.get("escalated")) or (
+            bool(consumed) and meta.get("mtw_result") == f"{consumed}:human"
+        )
+        if not prior_human:
+            return item
+        updated = {k: v for k, v in origin.items() if k != "escalated"}
+        updated["human_resumed"] = True
+        encoded = compact_json(updated)
+        if not self.dry_run and self.mode != "audit":
+            self._set_meta(item["id"], "mtw_ci_origin", encoded)
+            item = dict(item, metadata={**meta, "mtw_ci_origin": encoded})
+        self._note("ci_repair_human_resumed", issue=item.get("identifier", item["id"]))
+        return item
+
+    def _ci_origin_precheck(self, item):
+        labels_set = issue_labels(item)
+        if CI_REPAIR_LABEL not in labels_set:
+            return None
+        meta = issue_meta(item)
+        reason = ci_origin_blocker(
+            self.config, labels_set, parse_json_str(meta.get("mtw_ci_origin")), self.io.gh,
+        )
+        if not reason:
+            return None
+        if reason in ("ci_origin_now_green", "ci_origin_superseded") and not item.get("assignee_id"):
+            self.report["preflight_blocked"] += 1
+            self._escalate_human(item, reason)
+            return reason
+        self._record_blocker(item, reason)
+        return reason
+
+    def _verification_blocker(self, item, *, escalate_ci_stale=False):
         meta = issue_meta(item)
         reason = stage_one_blocker(
             self.config, issue_labels(item), parse_json_str(meta.get("mtw_issue_workspace")),
             parse_json_str(meta.get("mtw_ci_origin")), self.io.gh,
         )
-        if reason:
-            self._record_blocker(item, reason)
+        if not reason:
+            return None
+        if escalate_ci_stale and reason in ("ci_origin_now_green", "ci_origin_superseded") and not item.get("assignee_id"):
+            self.report["preflight_blocked"] += 1
+            self._escalate_human(item, reason)
+            return reason
+        self._record_blocker(item, reason)
         return reason
 
     @contextmanager
@@ -4273,6 +4382,7 @@ class NativeDispatcher:
             unassigned.sort(key=priority)
         for item in unassigned:
             with self._isolate_issue(item):
+                item = self._maybe_mark_ci_human_resumed(item)
                 labels_set = issue_labels(item)
                 meta = issue_meta(item)
                 status = item.get("status")
@@ -4282,8 +4392,11 @@ class NativeDispatcher:
                     continue
                 stage = next(iter(stages), None)
 
-                if stage == "mtw:verify:stage-1" and self._verification_blocker(item):
+                if stage == "mtw:verify:stage-1" and self._verification_blocker(item, escalate_ci_stale=True):
                     continue
+                if stage in (None, "mtw:review:pending") and CI_REPAIR_LABEL in labels_set:
+                    if (stage == "mtw:review:pending" or status == "todo") and self._ci_origin_precheck(item):
+                        continue
                 if stage in ("mtw:review:pending", "mtw:verify:stage-1") and item["id"] in overlaps:
                     earlier, count = overlaps[item["id"]]
                     self._note("wait_overlap", issue=item["id"], earlier=earlier, files=count)

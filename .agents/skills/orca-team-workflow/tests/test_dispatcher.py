@@ -264,6 +264,100 @@ class DispatcherTests(unittest.TestCase):
             actions = [e["action"] for e in r2["reconciled"]]
             self.assertIn("fast_deliver", actions)
             self.assertIn("fast_ci_merged_closed", actions)
+            self.assertIn("post_merge_cleanup", actions)
+            # Local worktree, local branch, and remote delivery branch must all be automatically deleted!
+            from cleanup_worktrees import local_tip
+            self.assertFalse(wt.exists())
+            self.assertIsNone(local_tip(repo, ws["branch"]))
+            self.assertEqual(run_git(bare, "for-each-ref", f"refs/heads/{ws['remote']}"), "")
+            self.assertEqual(load_runtime_state(state)["issues"][str(issue["number"])]["workspace"]["state"], "cleaned")
+
+    def test_post_merge_cleanup_stage2_keeps_worktree_until_passed_and_cleans_remote_workspaces(self):
+        from cleanup_worktrees import local_tip
+        from fixture_env import run_git
+        from issue_workspace import ensure_issue_worktree
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            bare, repo, state = create_test_repo(root)
+            cfg = seed_installation(state, repo, merge_policy="manual")
+            gh = FakeGitHubClient(bare_remote=bare)
+            orca = FakeOrcaClient(repo_path=str(repo))
+            t = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
+
+            issue = gh.create_issue(title="otw:[bug] stage2 cleanup flow", body="d", labels=[TYPE_BUG, STAGE_CI])
+            ws = ensure_issue_worktree(repo, cfg, issue["number"], issue["title"])
+            wt = Path(ws["path"])
+            (wt / "s2.txt").write_text("fix\n", encoding="utf-8")
+            run_git(wt, "add", "s2.txt")
+            run_git(wt, "commit", "-m", "fix s2")
+            head_sha = run_git(wt, "rev-parse", "HEAD")
+            run_git(wt, "push", "origin", f"HEAD:refs/heads/{ws['remote']}")
+
+            # Advance origin/main with an unrelated parallel change so merge creates a distinct non-FF merge commit.
+            (repo / "parallel.txt").write_text("parallel\n", encoding="utf-8")
+            run_git(repo, "add", "parallel.txt")
+            run_git(repo, "commit", "-m", "parallel upstream")
+            run_git(repo, "push", "origin", "main")
+            parallel_main = run_git(repo, "rev-parse", "HEAD")
+
+            # Simulate GitHub merge commit combining parallel_main and head_sha.
+            pr = gh.create_pr(head=ws["remote"], base="main", title="fix s2", body="Refs #1")
+            gh.prs[pr["number"]]["headRefOid"] = head_sha
+            gh.prs[pr["number"]]["state"] = "MERGED"
+            merge_tree = run_git(bare, "rev-parse", f"{parallel_main}^{{tree}}")
+            merge_sha = run_git(
+                bare,
+                "-c", "user.name=GitHub", "-c", "user.email=noreply@github.com",
+                "commit-tree", merge_tree, "-p", parallel_main, "-p", head_sha, "-m", "Merge s2",
+            )
+            run_git(bare, "update-ref", "refs/heads/main", merge_sha)
+            gh.prs[pr["number"]]["mergeCommit"] = {"oid": merge_sha}
+
+            rt = load_runtime_state(state)
+            rt["issues"][str(issue["number"])] = {
+                "issue_number": issue["number"],
+                "stage": STAGE_CI,
+                "wait_reason": "merge_manual",
+                "workspace": ws,
+                "remote_workspaces": {"pair-host": "id:remote-s2-1"},
+                "tested": {"tree_sha": "0" * 39 + "1"},
+                "published": {"pr_number": pr["number"], "head_sha": head_sha, "remote_branch": ws["remote"]},
+            }
+            save_runtime_state(state, rt)
+
+            # Pass 1: manual merge detected -> enters STAGE_VERIFY_2; remote branch deleted immediately,
+            # while local worktree & local branch stay intact for stage-2 worker!
+            r1 = run_pass(state, gh=gh, orca=orca, now=t)
+            self.assertIn(STAGE_VERIFY_2, gh.get_issue(issue["number"])["label_names"])
+            self.assertEqual(run_git(bare, "for-each-ref", f"refs/heads/{ws['remote']}"), "")
+            self.assertTrue(wt.exists())
+            self.assertIsNotNone(local_tip(repo, ws["branch"]))
+
+            # Stage-2 worker completes with outcome="passed"
+            aw = load_runtime_state(state)["issues"][str(issue["number"])]["active_worker"]
+            orca.workers[aw["dispatch_id"]]["state"] = "succeeded"
+            orca.worker_outputs[aw["dispatch_id"]] = "OTW_WORKER_RESULT " + json.dumps(
+                {"ticket": aw["ticket"], "outcome": "passed", "summary": "stage2 green"}
+            )
+
+            # Pass 2: closes issue and automatically deletes local worktree, local branch, and remote Orca worktree!
+            r2 = run_pass(state, gh=gh, orca=orca, now=t + timedelta(minutes=2))
+            self.assertEqual(gh.get_issue(issue["number"])["state"], "CLOSED")
+            self.assertFalse(wt.exists())
+            self.assertIsNone(local_tip(repo, ws["branch"]))
+            self.assertTrue(
+                any(
+                    r["removed"] == "id:remote-s2-1"
+                    and r["delete_branch"] is True
+                    and r["environment"] == "pair-host"
+                    for r in orca.removed_worktrees
+                )
+            )
+            rt_done = load_runtime_state(state)["issues"][str(issue["number"])]
+            self.assertEqual(rt_done["workspace"]["state"], "cleaned")
+            self.assertNotIn("remote_workspaces", rt_done)
+            self.assertTrue(any(e["action"] == "post_merge_cleanup" for e in r2["reconciled"]))
 
     def test_quota_and_transient_crash_self_heal_prompt_deny_and_orphaned_stage_recovery(self):
         from contracts import LABEL_QUOTA_RETRY
@@ -340,6 +434,69 @@ class DispatcherTests(unittest.TestCase):
         ]
         ordered = select_dispatchable_issues(open_issues, state, cfg)
         self.assertEqual([row[2]["number"] for row in ordered], [12, 11, 10])
+
+    def test_remote_cleanup_event_reports_deleted_and_failed(self):
+        from dispatcher import _remote_cleanup_event
+
+        self.assertIsNone(_remote_cleanup_event(1, None))
+        self.assertIsNone(_remote_cleanup_event(1, {"deleted": False, "skipped": "not_merged"}))
+        self.assertEqual(
+            _remote_cleanup_event(1, {"deleted": True, "remote": "fix/x"}),
+            {"issue": 1, "action": "post_merge_remote_branch_deleted", "remote": "fix/x"},
+        )
+        failed = _remote_cleanup_event(2, {"deleted": False, "remote": "fix/y", "error": "RuntimeError: nope"})
+        self.assertEqual(failed["action"], "post_merge_remote_branch_delete_failed")
+        self.assertEqual(failed["error"], "RuntimeError: nope")
+
+    def test_best_effort_remote_cleanup_returns_error_instead_of_swallowing(self):
+        from unittest import mock
+
+        import dispatcher
+
+        entry = {"published": {"remote_branch": "fix/z", "head_sha": "a" * 40}}
+        config = {"repo_dir": str(Path(".").resolve())}
+        with mock.patch.object(dispatcher, "delete_merged_remote_branch", side_effect=RuntimeError("git down")):
+            res = dispatcher._cleanup_merged_remote_branch_best_effort(config, entry)
+        self.assertFalse(res["deleted"])
+        self.assertIn("git down", res["error"])
+        self.assertEqual(res["remote"], "fix/z")
+
+    def test_transient_kept_cleanup_reasons_are_retried_then_given_up(self):
+        from unittest import mock
+
+        import dispatcher
+
+        now = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
+        transient = "无法确认工作树、本地分支和远端分支均已合入 origin 目标分支"
+        permanent = "禁止删除目标分支"
+        state = {
+            "issues": {
+                "1": {"cleanup_pending": True},
+                "2": {"cleanup_pending": True},
+            }
+        }
+        fake = lambda *a, **k: {
+            "removed": [],
+            "failed": [],
+            "kept": [{"issue": 1, "reason": transient}, {"issue": 2, "reason": permanent}],
+        }
+        with mock.patch.object(dispatcher, "_persist_runtime_state"), mock.patch.object(
+            dispatcher, "cleanup_worktrees_run", side_effect=fake
+        ):
+            dispatcher.reconcile_merged_worktree_cleanups(Path("."), {"scope": "s"}, state, None, None, now)
+            # Transient: still pending with a cooldown; permanent: stops immediately.
+            self.assertTrue(state["issues"]["1"]["cleanup_pending"])
+            self.assertEqual(state["issues"]["1"]["cleanup_attempts"], 1)
+            self.assertIn("cleanup_cooldown_until", state["issues"]["1"])
+            self.assertNotIn("cleanup_pending", state["issues"]["2"])
+            self.assertEqual(state["issues"]["2"]["cleanup_skipped_reason"], permanent)
+
+            later = now
+            for _ in range(2):
+                later = later + timedelta(seconds=dispatcher._POST_MERGE_CLEANUP_COOLDOWN_SECONDS + 1)
+                dispatcher.reconcile_merged_worktree_cleanups(Path("."), {"scope": "s"}, state, None, None, later)
+            self.assertNotIn("cleanup_pending", state["issues"]["1"])
+            self.assertEqual(state["issues"]["1"]["cleanup_skipped_reason"], transient)
 
 
 if __name__ == "__main__":

@@ -2229,6 +2229,214 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(item["status"], "todo")
         self.assertNotIn("mtw_native_claim", item["metadata"])
 
+    def test_post_merge_automatically_cleans_local_and_remote_worktree_and_branch(self):
+        import argparse
+        import tempfile
+        from repo_fixture import clone_fixture
+        from setup_workflow import git as run_git, install as install_local
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / "repo"
+            clone_fixture(repo)
+            origin = root / "origin.git"
+            run_git(root, "clone", "--bare", str(repo), str(origin))
+            run_git(repo, "remote", "set-url", "origin", str(origin))
+            branch = run_git(repo, "branch", "--show-current")
+            home = root / ".multica" / "cache" / "demo"
+            home.mkdir(parents=True)
+
+            local_cfg = install_local(argparse.Namespace(
+                repo_dir=repo, state_dir=home, workspace="ws-1", project="proj-1",
+                branch=branch, member="me", tech_lead="lead-1",
+                dev_engines="codex", qa_engines="", review_engines="", verify_engines="",
+            ), preview=True)
+            node, = local_cfg["agents"]
+            node.update(agent_id="agent-dev")
+            local_cfg.update(owner="me", bindings={node["agent_name"]: "rt-1"})
+            (home / "local-node-me.json").write_text(json.dumps(local_cfg), encoding="utf8")
+            policy = node["issue_workspace_policy"]
+            wt_root = Path(policy["root"])
+            wt_root.mkdir()
+
+            cfg = make_config()
+            cfg["repository"] = local_cfg["repository"]
+            cfg["branch"] = branch
+            cfg["owner"] = "me"
+            cfg["native_scope"] = policy["scope"]
+            io = FakeIO(cfg)
+            io.runtimes = [{"id": "rt-1", "status": "online", "owner_id": "me", "workspace_id": "ws-1", "daemon_id": "machine-1"}]
+
+            # Create issue worktree, commit fix, push to remote delivery branch, and fast-forward origin target.
+            iid = "11111111-1111-4111-8111-000000000088"
+            slug = "bmtx-88-fix"
+            local_branch = "mtw/" + slug
+            remote_branch = "fix/" + slug
+            wt_path = wt_root / slug
+            base_sha = run_git(repo, "rev-parse", "HEAD")
+            run_git(repo, "worktree", "add", "-b", local_branch, str(wt_path), "HEAD")
+            (wt_path / "merged.txt").write_text("ok\n", encoding="utf-8")
+            run_git(wt_path, "add", "merged.txt")
+            run_git(wt_path, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-m", "fix 88")
+            commit_sha = run_git(wt_path, "rev-parse", "HEAD")
+            tree_sha = run_git(wt_path, "rev-parse", "HEAD^{tree}")
+            run_git(wt_path, "push", "origin", f"HEAD:refs/heads/{remote_branch}")
+            run_git(origin, "update-ref", f"refs/heads/{branch}", commit_sha)
+
+            ws_rec = dict(
+                version=1, scope=policy["scope"], issue=iid, path=str(wt_path),
+                common_dir=policy["common_dir"], daemon_id="machine-1", dev_runtime_id="rt-1",
+                branch=local_branch, base_sha=base_sha, state="ready",
+            )
+            t_dev = "100.d1.dev.agent-dev"
+            t_rev = "101.r1.review.agent-review"
+            t_v1 = "102.v1.verify.agent-verify"
+            t_pub = "103.p1.verify.agent-verify"
+            cand = f"{t_dev}:{base_sha}:{commit_sha}:-:-:{tree_sha}"
+            pub = f"{t_pub}:88:{commit_sha}:{t_v1}:{t_rev}:{cand}"
+            item = io.add_issue(
+                iid,
+                status="in_review",
+                labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot", "mtw:verify:ci"),
+                creator_type="agent",
+                creator_id="agent-qa",
+                metadata={
+                    "mtw_native_scope": policy["scope"],
+                    "mtw_ticket": t_pub,
+                    "mtw_consumed": t_pub,
+                    "mtw_pr": "88",
+                    "mtw_remote": remote_branch,
+                    "mtw_candidate": cand,
+                    "mtw_published": pub,
+                    "mtw_native_wait": "merge",
+                    "mtw_issue_workspace": json.dumps(ws_rec),
+                },
+            )
+            item["identifier"] = "BMTX-88"
+            repo_slug_str = cfg["repository"].removeprefix("github.com/")
+            io.gh_responses[("pr", "view", "88")] = {
+                "number": 88, "state": "MERGED", "isDraft": False, "isCrossRepository": False,
+                "baseRefName": branch, "headRefName": remote_branch, "headRefOid": commit_sha,
+                "mergeCommit": {"oid": commit_sha}, "url": f"https://github.com/{repo_slug_str}/pull/88",
+            }
+            io.gh_responses[("pr", "checks", "88")] = [{"name": "Skill validation", "state": "SUCCESS"}]
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{branch}")] = {"object": {"sha": commit_sha}}
+            io.gh_responses[f"compare/{base_sha}...{commit_sha}"] = {"status": "ahead"}
+
+            dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io)
+            dispatcher.runtime_home = home
+            dispatcher._runtimes_by_id = {r["id"]: r for r in io.runtimes}
+            dispatcher._poll_ci_or_merge_wait(item)
+
+            self.assertEqual(item["status"], "done")
+            self.assertFalse(wt_path.exists())
+            self.assertEqual(run_git(repo, "branch", "--list", local_branch), "")
+            self.assertEqual(run_git(origin, "branch", "--list", remote_branch), "")
+            self.assertTrue(any(a.get("kind") == "post_merge_cleanup" and a.get("ok") for a in dispatcher.report["actions"]))
+
+            # Also verify non-FF merge entering stage-2: remote branch deleted immediately while
+            # worktree & local branch stay intact for stage-2, then cleaned up once verify:passed closes it.
+            iid2 = "11111111-1111-4111-8111-000000000089"
+            slug2 = "bmtx-89-stage2"
+            local_branch2 = "mtw/" + slug2
+            remote_branch2 = "fix/" + slug2
+            wt_path2 = wt_root / slug2
+            run_git(repo, "fetch", "origin", branch)
+            base_sha2 = run_git(repo, "rev-parse", "FETCH_HEAD")
+            run_git(repo, "worktree", "add", "-b", local_branch2, str(wt_path2), base_sha2)
+            (wt_path2 / "s2.txt").write_text("s2\n", encoding="utf-8")
+            run_git(wt_path2, "add", "s2.txt")
+            run_git(wt_path2, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-m", "fix 89")
+            commit_sha2 = run_git(wt_path2, "rev-parse", "HEAD")
+            tree_sha2 = run_git(wt_path2, "rev-parse", "HEAD^{tree}")
+            run_git(wt_path2, "push", "origin", f"HEAD:refs/heads/{remote_branch2}")
+            # Create a distinct merge commit in origin (non-FF) whose tree differs so post_merge_plan requests stage-2.
+            merge_sha2 = run_git(
+                origin, "-c", "user.name=GitHub", "-c", "user.email=noreply@github.com",
+                "commit-tree", run_git(origin, "rev-parse", f"{base_sha2}^{{tree}}"),
+                "-p", base_sha2, "-p", commit_sha2, "-m", "Merge PR #89",
+            )
+            run_git(origin, "update-ref", f"refs/heads/{branch}", merge_sha2)
+            ws_rec2 = dict(
+                version=1, scope=policy["scope"], issue=iid2, path=str(wt_path2),
+                common_dir=policy["common_dir"], daemon_id="machine-1", dev_runtime_id="rt-1",
+                branch=local_branch2, base_sha=base_sha2, state="ready",
+            )
+            t_pub2 = "203.p2.verify.agent-verify"
+            cand2 = f"200.d2.dev.agent-dev:{base_sha2}:{commit_sha2}:-:-:{tree_sha2}"
+            pub2 = f"{t_pub2}:89:{commit_sha2}:202.v2.verify.agent-verify:201.r2.review.agent-review:{cand2}"
+            item2 = io.add_issue(
+                iid2,
+                status="in_review",
+                labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:qabot", "mtw:verify:ci"),
+                creator_type="agent",
+                creator_id="agent-qa",
+                metadata={
+                    "mtw_native_scope": policy["scope"],
+                    "mtw_ticket": t_pub2,
+                    "mtw_consumed": t_pub2,
+                    "mtw_pr": "89",
+                    "mtw_remote": remote_branch2,
+                    "mtw_candidate": cand2,
+                    "mtw_published": pub2,
+                    "mtw_native_wait": "merge",
+                    "mtw_issue_workspace": json.dumps(ws_rec2),
+                },
+            )
+            item2["identifier"] = "BMTX-89"
+            io.gh_responses[("pr", "view", "89")] = {
+                "number": 89, "state": "MERGED", "isDraft": False, "isCrossRepository": False,
+                "baseRefName": branch, "headRefName": remote_branch2, "headRefOid": commit_sha2,
+                "mergeCommit": {"oid": merge_sha2}, "url": f"https://github.com/{repo_slug_str}/pull/89",
+            }
+            io.gh_responses[("pr", "checks", "89")] = [{"name": "Skill validation", "state": "SUCCESS"}]
+            base_tree2 = run_git(origin, "rev-parse", f"{base_sha2}^{{tree}}")
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{branch}")] = {"object": {"sha": merge_sha2}}
+            io.gh_responses[f"compare/{base_sha2}...{merge_sha2}"] = {"status": "ahead"}
+            io.gh_responses[f"compare/{base_sha2}...{commit_sha2}"] = {"status": "ahead"}
+            io.gh_responses[f"compare/{base_sha2}...{base_sha2}"] = {"status": "identical"}
+            io.gh_responses[f"compare/{merge_sha2}...{merge_sha2}"] = {"status": "identical"}
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/commits/{base_sha2}")] = {
+                "sha": base_sha2, "tree": {"sha": base_tree2}, "parents": [],
+            }
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/commits/{commit_sha2}")] = {
+                "sha": commit_sha2, "tree": {"sha": tree_sha2}, "parents": [{"sha": base_sha2}],
+            }
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/commits/{merge_sha2}")] = {
+                "sha": merge_sha2,
+                "tree": {"sha": "d" * 40},
+                "parents": [{"sha": base_sha2}, {"sha": commit_sha2}],
+            }
+            # Simulate overlapping trees so post_merge_plan enters stage-2.
+            io.gh_responses[f"git/trees/{base_tree2}"] = {"sha": base_tree2, "truncated": False, "tree": [{"path": "s2.txt", "type": "blob", "mode": "100644", "sha": "e" * 40}]}
+            io.gh_responses[f"git/trees/{tree_sha2}"] = {"sha": tree_sha2, "truncated": False, "tree": [{"path": "s2.txt", "type": "blob", "mode": "100644", "sha": "a" * 40}]}
+            io.gh_responses[f"git/trees/{'d' * 40}"] = {"sha": "d" * 40, "truncated": False, "tree": [{"path": "s2.txt", "type": "blob", "mode": "100644", "sha": "c" * 40}]}
+
+            d2 = nd.NativeDispatcher(cfg, mode="dev", io=io)
+            d2.runtime_home = home
+            d2._runtimes_by_id = {r["id"]: r for r in io.runtimes}
+            d2._poll_ci_or_merge_wait(item2)
+
+            # Entered stage-2: remote branch already deleted, local worktree & branch preserved!
+            self.assertEqual(item2["status"], "in_review")
+            self.assertIn("mtw:verify:stage-2", {l["name"] for l in item2["labels"]})
+            self.assertEqual(run_git(origin, "branch", "--list", remote_branch2), "")
+            self.assertTrue(wt_path2.exists())
+            self.assertTrue(run_git(repo, "branch", "--list", local_branch2))
+
+            # Now stage-2 finishes with verify:passed -> closes issue and cleans local worktree + local branch!
+            t_s2 = "210.v3.verify.agent-verify"
+            item2["assignee_id"] = "agent-verify"
+            item2["metadata"]["mtw_ticket"] = t_s2
+            item2["metadata"]["mtw_result"] = f"{t_s2}:passed"
+            item2["metadata"]["mtw_verified"] = f"{t_s2}:89:{merge_sha2}:{merge_sha2}:{tree_sha2}:2:{merge_sha2}"
+            claim2 = dict(ticket=t_s2, agent="agent-verify", role="verify", stage="mtw:verify:stage-2", run_id="r-s2")
+            d2._process_dev_handoff(item2, claim2, {"id": "r-s2", "agent_id": "agent-verify", "status": "completed"})
+
+            self.assertEqual(item2["status"], "done")
+            self.assertFalse(wt_path2.exists())
+            self.assertEqual(run_git(repo, "branch", "--list", local_branch2), "")
+
 
 if __name__ == "__main__":
     unittest.main()

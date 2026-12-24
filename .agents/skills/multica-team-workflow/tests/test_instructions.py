@@ -259,6 +259,8 @@ class InstructionContracts(unittest.TestCase):
         for text in ("--comment-file", "{{MTW_BASELINE_ISSUE}}", "git archive"):
             self.assertIn(text, role)
         self.assertIn("单次不超 60 秒", instructions.template("multica-reviewbot-reviewer"))
+        self.assertNotIn("首次 CI 修复报 human", instructions.template("multica-reviewbot-reviewer"))
+        self.assertIn("H 须为目标分支祖先", instructions.template("issue-workspace"))
         self.assertIn("dev_checks.py", instructions.template("multica-devbot-fixer"))
         self.assertIn("npm --prefix frontend exec -- vitest", instructions.template("multica-devbot-fixer"))
         self.assertIn("独立主题拆单", instructions.template("multica-qabot-runner"))

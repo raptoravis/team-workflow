@@ -324,3 +324,112 @@ class WorktreeCleanup(unittest.TestCase):
         self.item["metadata"]["mtw_published"] = f"t2:10:{unmerged_sha}:v1"
         preview_ok = self.run_cli()
         self.assertEqual(len(preview_ok["eligible"]), 1)
+
+    def test_cleanup_merged_issue_autofetches_target_and_cleans_local_and_remote(self):
+        # Commit fix in worktree, push to origin delivery branch, and create merge commit directly
+        # in bare origin WITHOUT fetching origin target into local repo first.
+        (self.path / "fix.txt").write_text("merged fix\n", encoding="utf-8")
+        git(self.path, "add", "fix.txt")
+        git(self.path, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-m", "fix 79")
+        head_sha = git(self.path, "rev-parse", "HEAD")
+        remote = self.item["metadata"]["mtw_remote"]
+        git(self.path, "push", "origin", f"HEAD:refs/heads/{remote}")
+        target = git(self.repo, "branch", "--show-current")
+        base_main = git(self.origin, "rev-parse", f"refs/heads/{target}")
+        tree = git(self.origin, "rev-parse", f"{head_sha}^{{tree}}")
+        merge_sha = git(
+            self.origin, "-c", "user.name=GitHub", "-c", "user.email=noreply@github.com",
+            "commit-tree", tree, "-p", base_main, "-p", head_sha, "-m", "Merge PR #79",
+        )
+        git(self.origin, "update-ref", f"refs/heads/{target}", merge_sha)
+        self.item["metadata"]["mtw_merged"] = f"79:{merge_sha}"
+        self.item["metadata"]["mtw_published"] = f"p1:79:{head_sha}:v1"
+
+        runtimes = {"runtime": dict(id="runtime", owner_id="me", workspace_id="ws", daemon_id="machine")}
+        res = sweep.cleanup_merged_issue(
+            self.home,
+            self.item,
+            runtimes_by_id=runtimes,
+            cli_fn=self.cli,
+            include_caches=True,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["mode"], "local_and_remote")
+        self.assertEqual(res["completed"], ["remote", "worktree", "local"])
+        self.assertFalse(self.path.exists())
+        self.assertFalse(git(self.repo, "branch", "--list", "mtw/bmtx-79-登录"))
+        self.assertFalse(git(self.origin, "branch", "--list", remote))
+
+    def test_cleanup_merged_issue_remote_only_and_gh_fallback(self):
+        remote = self.item["metadata"]["mtw_remote"]
+        head_sha = git(self.path, "rev-parse", "HEAD")
+
+        # remote_only=True deletes only the merged remote branch while keeping local worktree & branch (for stage-2).
+        res_rem = sweep.cleanup_merged_issue(
+            self.home,
+            self.item,
+            pr_head_branch=remote,
+            pr_head_sha=head_sha,
+            remote_only=True,
+        )
+        self.assertTrue(res_rem["ok"], res_rem)
+        self.assertEqual(res_rem["completed"], ["remote"])
+        self.assertFalse(git(self.origin, "branch", "--list", remote))
+        self.assertTrue(self.path.exists())
+        self.assertTrue(git(self.repo, "branch", "--list", "mtw/bmtx-79-登录"))
+
+        # GitHub API fallback safely deletes remote branch when exact SHA matches and refuses when moved/default.
+        deleted_refs = []
+        ref_sha = {"sha": head_sha}
+
+        def fake_gh(*args, parse_json=True):
+            if args == ("api", "repos/org/repo"):
+                return {"default_branch": "main"}
+            if args[:2] == ("api", f"repos/org/repo/git/ref/heads/fix%2Fbmtx-79"):
+                return {"object": {"sha": ref_sha["sha"]}}
+            if args[:3] == ("api", "-X", "DELETE"):
+                deleted_refs.append(args[3])
+                return ""
+            raise AssertionError(args)
+
+        moved = sweep.delete_merged_remote_branch_gh(
+            fake_gh, "org/repo", "dev", "fix/bmtx-79", expected_sha="f" * 40
+        )
+        self.assertFalse(moved["deleted"])
+        self.assertEqual(moved["skipped"], "remote_branch_moved")
+        self.assertEqual(deleted_refs, [])
+
+        default_skip = sweep.delete_merged_remote_branch_gh(
+            fake_gh, "org/repo", "dev", "main", expected_sha=head_sha
+        )
+        self.assertFalse(default_skip["deleted"])
+        self.assertEqual(default_skip["skipped"], "default_branch")
+
+        ok = sweep.delete_merged_remote_branch_gh(
+            fake_gh, "org/repo", "dev", "fix/bmtx-79", expected_sha=head_sha
+        )
+        self.assertTrue(ok["deleted"])
+        self.assertEqual(deleted_refs, ["repos/org/repo/git/refs/heads/fix%2Fbmtx-79"])
+
+    def test_gh_delete_only_treats_missing_reference_as_already_deleted(self):
+        head_sha = git(self.path, "rev-parse", "HEAD")
+
+        def make_gh(message):
+            def fake_gh(*args, parse_json=True):
+                if args == ("api", "repos/org/repo"):
+                    return {"default_branch": "main"}
+                if args[:2] == ("api", "repos/org/repo/git/ref/heads/fix%2Fbmtx-79"):
+                    return {"object": {"sha": head_sha}}
+                if args[:3] == ("api", "-X", "DELETE"):
+                    raise RuntimeError(message)
+                raise AssertionError(args)
+            return fake_gh
+
+        gone = sweep.delete_merged_remote_branch_gh(
+            make_gh("HTTP 422: Reference does not exist"), "org/repo", "dev", "fix/bmtx-79", expected_sha=head_sha
+        )
+        self.assertTrue(gone["already_deleted"])
+        with self.assertRaises(RuntimeError):
+            sweep.delete_merged_remote_branch_gh(
+                make_gh("HTTP 422: Cannot delete protected branch"), "org/repo", "dev", "fix/bmtx-79", expected_sha=head_sha
+            )

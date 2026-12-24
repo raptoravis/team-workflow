@@ -329,10 +329,21 @@ class OrcaClient:
             args.append("--unread")
         return self._call(*args)
 
-    def worktree_rm(self, selector: str, *, force: bool = False) -> Any:
+    def worktree_rm(
+        self,
+        selector: str,
+        *,
+        force: bool = False,
+        delete_branch: bool = False,
+        environment: str | None = None,
+    ) -> Any:
         args = ["worktree", "rm", "--worktree", selector]
         if force:
             args.append("--force")
+        if delete_branch:
+            args.append("--delete-branch")
+        if environment:
+            args.extend(["--environment", environment])
         return self._call(*args, retries=0)
 
     def reference_add(self, selector: str, *urls: str) -> Any:

@@ -1,10 +1,10 @@
 // Only for the DokiWorlds dev deployment. Never reuse a personal browser profile.
-import { readFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { createServer } from 'node:net'
-import { hostname } from 'node:os'
-import { resolve } from 'node:path'
+import { createConnection, createServer } from 'node:net'
+import { hostname, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 const origin = 'https://dev.aimeng.ai'
 // Agora choose-server endpoints used during PixVerse warmup, before the trial dialog.
@@ -36,19 +36,115 @@ export function qaEmail(slot) {
   return 'qa-mtw-dev-' + machine + '-' + slot + '@e2e.dokiworlds.local'
 }
 
-// Only one local browser can use a slot. OS releases the lock even on process exit.
-export async function acquireAccount({ waitMs = 0, pollMs = 2000 } = {}) {
+function posixLockDir() {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user'
+  const dir = join(tmpdir(), `mtw-doki-qa-${uid}`)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const info = lstatSync(dir)
+  if (info.isSymbolicLink() || !info.isDirectory()) throw Error('Redirected QA slot lock directory')
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw Error('Untrusted QA slot lock directory owner')
+  }
+  if ((info.mode & 0o077) !== 0) chmodSync(dir, 0o700)
+  return dir
+}
+
+export function slotLockPath(slot, { platform = process.platform, dir } = {}) {
+  if (![1, 2, 3].includes(slot)) throw Error('Unknown QA account')
+  if (platform === 'win32') return `\\\\.\\pipe\\mtw-doki-qa-${machine}-${slot}`
+  return join(dir ?? posixLockDir(), `mtw-doki-qa-${machine}-${slot}.sock`)
+}
+
+function isLiveUnixSocket(path, timeoutMs = 500) {
+  return new Promise(resolve => {
+    let settled = false
+    const done = live => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        client.destroy()
+        resolve(live)
+      }
+    }
+    const client = createConnection({ path })
+    const timer = setTimeout(() => done(true), timeoutMs)
+    timer.unref?.()
+    client.once('connect', () => done(true))
+    client.once('error', error => {
+      if (error.code === 'ECONNREFUSED' || error.code === 'ENOENT') done(false)
+      else done(true)
+    })
+  })
+}
+
+async function listenExclusive(path) {
+  const lock = createServer(socket => socket.destroy())
+  await new Promise((ready, reject) => {
+    lock.once('error', reject)
+    lock.listen({ path, exclusive: true }, ready)
+  })
+  lock.on('error', () => {})
+  lock.unref()
+  return lock
+}
+
+async function tryAcquireUnixStale(path) {
+  const guard = `${path}.reclaim`
+  try {
+    mkdirSync(guard, { mode: 0o700 })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+    try {
+      const info = lstatSync(guard)
+      if (!info.isSymbolicLink() && info.isDirectory() && Date.now() - info.mtimeMs > 5000) {
+        rmdirSync(guard)
+        mkdirSync(guard, { mode: 0o700 })
+      } else {
+        return null
+      }
+    } catch {
+      return null
+    }
+  }
+  try {
+    if (await isLiveUnixSocket(path)) return null
+    try {
+      if (lstatSync(path).isSocket()) rmSync(path, { force: true })
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    try {
+      return await listenExclusive(path)
+    } catch (error) {
+      if (error.code === 'EADDRINUSE') return null
+      throw error
+    }
+  } finally {
+    try { rmdirSync(guard) } catch {}
+  }
+}
+
+// Only one local browser can use a slot. Uses OS IPC endpoints (Windows named pipe / POSIX Unix
+// socket) instead of TCP ports so WSL2/Hyper-V/HNS ephemeral port reservations cannot trigger
+// false EADDRINUSE, while the OS still releases the lock on process exit.
+// Scope: Windows pipes are machine-wide; POSIX sockets live in a per-uid 0700 directory, so slots are
+// exclusive per OS user (not across users). QA accounts are per machine, so run QA under one OS user.
+export async function acquireAccount({ waitMs = 0, pollMs = 2000, lockPath } = {}) {
   const deadline = Date.now() + Math.max(0, Number(waitMs) || 0)
   const stepMs = Math.max(50, Number(pollMs) || 2000)
   while (true) {
     for (const slot of [1, 2, 3]) {
-      const lock = createServer(socket => socket.destroy())
+      const path = lockPath ? lockPath(slot) : slotLockPath(slot)
+      let lock = null
       try {
-        await new Promise((ready, reject) => {
-          lock.once('error', reject)
-          lock.listen({ host: '127.0.0.1', port: 48660 + slot, exclusive: true }, ready)
-        })
-        lock.unref()
+        lock = await listenExclusive(path)
+      } catch (error) {
+        if (error.code !== 'EADDRINUSE') throw error
+        if (process.platform !== 'win32' && !path.startsWith('\\\\.\\pipe\\')) {
+          lock = await tryAcquireUnixStale(path)
+        }
+      }
+      if (lock) {
         let released = false
         return {
           slot,
@@ -60,8 +156,6 @@ export async function acquireAccount({ waitMs = 0, pollMs = 2000 } = {}) {
             }
           },
         }
-      } catch (error) {
-        if (error.code !== 'EADDRINUSE') throw error
       }
     }
     const remaining = deadline - Date.now()

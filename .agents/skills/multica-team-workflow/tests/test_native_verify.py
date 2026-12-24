@@ -1316,6 +1316,52 @@ class NativeVerifyTests(unittest.TestCase):
                 fin_risky = self._make_verifier(io).finalize(tested_shas=SHA_MERGED)
                 self.assertEqual(fin_risky["outcome"], "reverify", risky)
 
+    def test_ci_repair_local_drift_allows_clean_advance_and_checks_origin_ancestor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            worker = self._make_verifier(io)
+            origin_sha = "0" * 40
+            io.git_state["fetch_head"] = SHA_TIP
+            io.git_state["ancestors"].add((origin_sha, SHA_BASE))
+            io.git_state["ancestors"].add((SHA_BASE, SHA_TIP))
+            io.git_state["merge_tree_rc"] = 0
+
+            clean = worker._check_target_drift_local(
+                io.worktree,
+                ci_mode="configured",
+                base=SHA_BASE,
+                tree_or_commit=SHA_TREE,
+                is_ci_repair=True,
+                origin_sha=origin_sha,
+            )
+            self.assertEqual(clean["action"], "ok")
+            self.assertTrue(clean["clean_merge"])
+
+            # Merge conflict on advanced target returns outdated so Dev can merge latest target
+            io.git_state["merge_tree_rc"] = 1
+            conflict = worker._check_target_drift_local(
+                io.worktree,
+                ci_mode="configured",
+                base=SHA_BASE,
+                tree_or_commit=SHA_TREE,
+                is_ci_repair=True,
+                origin_sha=origin_sha,
+            )
+            self.assertEqual(conflict["action"], "outdated")
+
+            # Missing origin_sha -> base ancestry (e.g., rewritten history) still returns human
+            io.git_state["ancestors"].discard((origin_sha, SHA_BASE))
+            io.git_state["merge_tree_rc"] = 0
+            rewritten = worker._check_target_drift_local(
+                io.worktree,
+                ci_mode="configured",
+                base=SHA_BASE,
+                tree_or_commit=SHA_TREE,
+                is_ci_repair=True,
+                origin_sha=origin_sha,
+            )
+            self.assertEqual(rewritten["action"], "human")
+
 
 if __name__ == "__main__":
     unittest.main()

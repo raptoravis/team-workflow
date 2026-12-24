@@ -545,17 +545,15 @@ def base_drift_action(ci_mode, *, same_base, base_is_ancestor, clean_merge=None,
     """Spec for deciding whether a target-branch advance invalidates a candidate or PR.
 
     - Any non-ancestor base means history rewrite -> human.
-    - ci-repair before first publish pins exact failing SHA -> human on advance.
     - strict mode requires target TIP == BASE -> outdated on advance.
-    - configured / verify-only allow clean fast-forward advance when no merge conflict
-      or GitHub BEHIND/DIRTY block exists; post-merge stage-2 verifies MERGED and TIP.
+    - configured / verify-only allow clean fast-forward advance (including ci-repair,
+      whose origin validity is gated independently by native_admission) when no merge
+      conflict or GitHub BEHIND/DIRTY block exists; post-merge stage-2 verifies MERGED and TIP.
     """
     if base_is_ancestor is not True:
         return "human"
     if same_base is True:
         return "ok"
-    if is_ci_repair is True:
-        return "human"
     if ci_mode == "strict":
         return "outdated"
     if ci_mode not in ("configured", "verify-only"):

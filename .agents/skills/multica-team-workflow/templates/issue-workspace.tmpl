@@ -1,3 +1,3 @@
 限同机登记的 precommit-v2 issue-shared 目录，串行隔离。Review 仅用 ready，拒绝重建、强制检出、reset、clean、stash、未知、未暂存或冲突文件。
 mtw_candidate=D:BASE:HEAD:MERGE:REMOTE:TREE，D 为 Dev 票据，缺失 MERGE/远端用 -，其余完整 SHA，TREE=git write-tree。核对快照、前序终态、claim.input、mtw_next 和批准链。
-CI 修复核对 mtw_ci_origin、MTW_BRANCH_CI __NATIVE_SCOPE__ H nonce、claim.ci_origin_key 与同仓目标分支 push 最新失败 run/attempt/job，首次发布前 H 仍为最新。业务单核实 agent 创建者、角色和 MTW_SCOPE，按下表选唯一来源及类型，禁止补标。
+CI 修复核对 mtw_ci_origin、MTW_BRANCH_CI __NATIVE_SCOPE__ H nonce、claim.ci_origin_key 与同仓目标分支 push 失败 run/attempt/job，H 须为目标分支祖先。业务单核实 agent 创建者、角色和 MTW_SCOPE，按下表选唯一来源及类型，禁止补标。

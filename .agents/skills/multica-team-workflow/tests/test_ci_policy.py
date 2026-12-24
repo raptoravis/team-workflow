@@ -122,9 +122,29 @@ class CiPolicy(unittest.TestCase):
         # Exact BASE match is always ok when ancestor is valid.
         for mode in ("strict", "configured", "verify-only"):
             self.assertEqual(base_drift_action(mode, same_base=True, base_is_ancestor=True), "ok")
-        # CI repair pins exact failing SHA before first publish.
+        # CI repair follows ci_mode drift rules (clean advance ok in non-strict, outdated on conflict/strict, human on rewrite).
+        for mode in ("configured", "verify-only"):
+            self.assertEqual(
+                base_drift_action(mode, same_base=False, base_is_ancestor=True, clean_merge=True, is_ci_repair=True),
+                "ok",
+            )
+            self.assertEqual(
+                base_drift_action(mode, same_base=False, base_is_ancestor=True, clean_merge=False, is_ci_repair=True),
+                "outdated",
+            )
+            self.assertEqual(
+                base_drift_action(
+                    mode, same_base=False, base_is_ancestor=True, mergeable="MERGEABLE", merge_state="CLEAN",
+                    is_ci_repair=True,
+                ),
+                "ok",
+            )
         self.assertEqual(
-            base_drift_action("configured", same_base=False, base_is_ancestor=True, clean_merge=True, is_ci_repair=True),
+            base_drift_action("strict", same_base=False, base_is_ancestor=True, clean_merge=True, is_ci_repair=True),
+            "outdated",
+        )
+        self.assertEqual(
+            base_drift_action("configured", same_base=False, base_is_ancestor=False, clean_merge=True, is_ci_repair=True),
             "human",
         )
         # strict always requires TIP == BASE.

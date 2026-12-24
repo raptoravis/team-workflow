@@ -58,6 +58,7 @@ from contracts import (
     valid_sha,
     work_schedule_state,
 )
+from cleanup_worktrees import cleanup as cleanup_worktrees_run, delete_merged_remote_branch
 from feishu_notify import send_notification
 from finding_intake import intake_allowed
 from github_api import GitHubClient
@@ -291,6 +292,205 @@ def _mark_need_human(
         dedupe_key=f"need_human:{issue['number']}:{reason}",
         orca=orca,
     )
+
+
+def _mark_cleanup_pending(entry: dict[str, Any]) -> None:
+    """Schedule automatic post-merge cleanup for an issue's worktree(s) and local/remote branches."""
+    ws = entry.get("workspace")
+    pub = entry.get("published")
+    remote_ws = entry.get("remote_workspaces")
+    has_targets = bool(
+        (isinstance(ws, dict) and (ws.get("path") or ws.get("branch") or ws.get("remote")))
+        or (isinstance(remote_ws, dict) and remote_ws)
+        or (isinstance(pub, dict) and pub.get("remote_branch"))
+    )
+    if has_targets:
+        entry["cleanup_pending"] = True
+        entry["cleanup_attempts"] = 0
+        entry.pop("cleanup_cooldown_until", None)
+        entry.pop("cleanup_skipped_reason", None)
+
+
+def _cleanup_merged_remote_branch_best_effort(
+    config: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    remote_branch: str | None = None,
+    expected_sha: str | None = None,
+) -> dict[str, Any] | None:
+    """Immediately delete an already-merged origin delivery branch while stage-2 keeps the local worktree."""
+    ws = entry.get("workspace") if isinstance(entry.get("workspace"), dict) else {}
+    pub = entry.get("published") if isinstance(entry.get("published"), dict) else {}
+    branch = remote_branch or pub.get("remote_branch") or ws.get("remote")
+    if not branch:
+        return None
+    sha = expected_sha or pub.get("head_sha")
+    try:
+        return delete_merged_remote_branch(
+            Path(config["repo_dir"]).expanduser().resolve(),
+            config,
+            entry,
+            branch,
+            expected_sha=sha,
+        )
+    except Exception as exc:
+        return {"deleted": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}", "remote": branch}
+
+
+def _remote_cleanup_event(issue_num: int, res: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Turn a best-effort remote cleanup result into a visible event (deleted or failed)."""
+    if not res:
+        return None
+    if res.get("deleted"):
+        return {"issue": issue_num, "action": "post_merge_remote_branch_deleted", "remote": res.get("remote")}
+    if res.get("error"):
+        return {
+            "issue": issue_num,
+            "action": "post_merge_remote_branch_delete_failed",
+            "remote": res.get("remote"),
+            "error": str(res["error"])[:240],
+        }
+    return None
+
+
+_POST_MERGE_CLEANUP_MAX_ATTEMPTS = 3
+_POST_MERGE_CLEANUP_COOLDOWN_SECONDS = 60
+
+
+# "Kept" reasons that can clear on their own; retried like failures instead of being given up on.
+_TRANSIENT_KEPT_PREFIXES = (
+    "无法读取 GitHub 工单状态",
+    "无法确认工作树、本地分支和远端分支均已合入",
+    "工单尚未关闭",
+)
+
+
+def _is_transient_kept_reason(reason: str) -> bool:
+    return reason.startswith(_TRANSIENT_KEPT_PREFIXES)
+
+
+def _record_cleanup_retry(entry: dict[str, Any], err_text: str, now_utc: datetime) -> None:
+    attempts = int(entry.get("cleanup_attempts") or 0) + 1
+    entry["cleanup_attempts"] = attempts
+    if attempts >= _POST_MERGE_CLEANUP_MAX_ATTEMPTS:
+        entry.pop("cleanup_pending", None)
+        entry["cleanup_skipped_reason"] = err_text
+    else:
+        entry["cleanup_cooldown_until"] = format_utc(now_utc + timedelta(seconds=_POST_MERGE_CLEANUP_COOLDOWN_SECONDS))
+
+
+def _pending_cleanup_issues(state: dict[str, Any], now_utc: datetime) -> list[int]:
+    due: list[int] = []
+    for num_str, entry in sorted((state.get("issues") or {}).items(), key=lambda kv: int(kv[0])):
+        if not isinstance(entry, dict) or not entry.get("cleanup_pending"):
+            continue
+        if entry.get("active_worker"):
+            continue
+        if int(entry.get("cleanup_attempts") or 0) >= _POST_MERGE_CLEANUP_MAX_ATTEMPTS:
+            continue
+        cd = entry.get("cleanup_cooldown_until")
+        if cd:
+            try:
+                if now_utc < parse_utc(cd):
+                    continue
+            except ValueError:
+                pass
+        due.append(int(num_str))
+    return due
+
+
+def reconcile_merged_worktree_cleanups(
+    home: Path,
+    config: dict[str, Any],
+    state: dict[str, Any],
+    gh: GitHubClient,
+    orca: OrcaClient,
+    now_utc: datetime,
+) -> list[dict[str, Any]]:
+    """Automatically remove local/remote worktrees and branches for closed merged issues."""
+    due = _pending_cleanup_issues(state, now_utc)
+    if not due:
+        return []
+    # Persist latest in-memory close/merged receipts so cleanup_worktrees reads authoritative state.
+    _persist_runtime_state(home, config["scope"], state)
+    events: list[dict[str, Any]] = []
+    try:
+        res = cleanup_worktrees_run(
+            home,
+            issues=tuple(due),
+            apply=True,
+            include_caches=True,
+            gh=gh,
+            orca=orca,
+        )
+    except Exception as exc:
+        err_text = str(exc)[:240]
+        for num in due:
+            entry = (state.get("issues") or {}).get(str(num))
+            if not isinstance(entry, dict):
+                continue
+            _record_cleanup_retry(entry, err_text, now_utc)
+            events.append({"issue": num, "action": "post_merge_cleanup_failed", "error": err_text})
+        return events
+
+    handled: set[int] = set()
+    for row in res.get("removed") or ():
+        num = int(row["issue"])
+        handled.add(num)
+        entry = (state.get("issues") or {}).get(str(num))
+        if isinstance(entry, dict):
+            if isinstance(entry.get("workspace"), dict):
+                entry["workspace"]["state"] = "cleaned"
+            for srv in row.get("cleaned_remote_servers") or ():
+                if isinstance(entry.get("remote_workspaces"), dict):
+                    entry["remote_workspaces"].pop(srv, None)
+            if isinstance(entry.get("remote_workspaces"), dict) and not entry["remote_workspaces"]:
+                entry.pop("remote_workspaces", None)
+            entry.pop("cleanup_pending", None)
+            entry.pop("cleanup_attempts", None)
+            entry.pop("cleanup_cooldown_until", None)
+            entry.pop("cleanup_skipped_reason", None)
+            entry["cleanup_completed_at"] = format_utc(now_utc)
+        events.append({"issue": num, "action": "post_merge_cleanup", "completed": list(row.get("completed") or ())})
+
+    for row in res.get("kept") or ():
+        num = int(row["issue"])
+        handled.add(num)
+        reason = str(row.get("reason") or "kept")
+        entry = (state.get("issues") or {}).get(str(num))
+        if isinstance(entry, dict):
+            if _is_transient_kept_reason(reason):
+                _record_cleanup_retry(entry, reason[:240], now_utc)
+            else:
+                entry.pop("cleanup_pending", None)
+                entry.pop("cleanup_cooldown_until", None)
+                entry["cleanup_skipped_reason"] = reason
+        events.append({"issue": num, "action": "post_merge_cleanup_kept", "reason": reason})
+
+    for row in res.get("failed") or ():
+        num = int(row["issue"])
+        handled.add(num)
+        err_text = str(row.get("error") or "cleanup_failed")[:240]
+        entry = (state.get("issues") or {}).get(str(num))
+        if isinstance(entry, dict):
+            _record_cleanup_retry(entry, err_text, now_utc)
+        events.append({"issue": num, "action": "post_merge_cleanup_failed", "error": err_text})
+
+    # Any requested issue absent from removed/kept/failed had nothing left to clean.
+    for num in due:
+        if num in handled:
+            continue
+        entry = (state.get("issues") or {}).get(str(num))
+        if isinstance(entry, dict):
+            if isinstance(entry.get("workspace"), dict):
+                entry["workspace"]["state"] = "cleaned"
+            entry.pop("cleanup_pending", None)
+            entry.pop("cleanup_attempts", None)
+            entry.pop("cleanup_cooldown_until", None)
+            entry.pop("cleanup_skipped_reason", None)
+            entry["cleanup_completed_at"] = format_utc(now_utc)
+
+    return events
 
 
 def _persist_runtime_state(home: Path, scope: str, state: dict[str, Any]) -> None:
@@ -601,6 +801,8 @@ def reconcile_active_workers(
             entry.pop("wait_reason", None)
             entry.pop("cooldown_until", None)
             entry["closed_at"] = format_utc(now_utc)
+            if role == "verify" or entry.get("merged"):
+                _mark_cleanup_pending(entry)
             events.append({"issue": issue_num, "action": "closed", "role": role})
             continue
 
@@ -628,6 +830,11 @@ def reconcile_active_workers(
             attempts=attempts if transition.get("failure") else None,
         )
         entry["stage"] = next_stage
+        if next_stage == STAGE_VERIFY_2 and (entry.get("merged") or outcome == "stage2"):
+            rem_res = _cleanup_merged_remote_branch_best_effort(config, entry)
+            rem_event = _remote_cleanup_event(issue_num, rem_res)
+            if rem_event:
+                events.append(rem_event)
         entry.pop("wait_reason", None)
         if transition.get("failure") and REJECTION_COOLDOWN_SECONDS > 0:
             entry.pop("cooldown_until", None)
@@ -711,10 +918,17 @@ def reconcile_manual_merges(
                 )
                 entry["stage"] = "done"
                 entry["closed_at"] = format_utc(now_utc)
+                _mark_cleanup_pending(entry)
                 events.append({"issue": issue_num, "action": "manual_merge_closed", "pr": pr_number})
             else:
                 _apply_stage_labels(gh, issue, STAGE_VERIFY_2)
                 entry["stage"] = STAGE_VERIFY_2
+                rem_res = _cleanup_merged_remote_branch_best_effort(
+                    config, entry, remote_branch=pr.get("headRefName"), expected_sha=head_sha
+                )
+                rem_event = _remote_cleanup_event(issue_num, rem_res)
+                if rem_event:
+                    events.append(rem_event)
                 gh.comment_issue(
                     issue_num,
                     f"**[OTW manual-merge -> {STAGE_VERIFY_2}]** 检测到 PR #{pr_number} 已人工合并 (`{merge_sha}`)，进入合并后目标分支复验。",
@@ -795,9 +1009,16 @@ def reconcile_merge_slot(
                         )
                         entry["stage"] = "done"
                         entry["closed_at"] = format_utc(now_utc)
+                        _mark_cleanup_pending(entry)
                     else:
                         _apply_stage_labels(gh, holder_issue, STAGE_VERIFY_2, remove_extra=rem_human)
                         entry["stage"] = STAGE_VERIFY_2
+                        rem_res = _cleanup_merged_remote_branch_best_effort(
+                            config, entry, remote_branch=pr.get("headRefName"), expected_sha=head_sha
+                        )
+                        rem_event = _remote_cleanup_event(holder_num, rem_res)
+                        if rem_event:
+                            events.append(rem_event)
                 return events
             if pr_state in ("OPEN", "CLOSED") and (
                 holder_issue is None
@@ -1003,12 +1224,19 @@ def reconcile_deterministic_verify_stages(
                 entry.pop("wait_reason", None)
                 entry.pop("cooldown_until", None)
                 entry["closed_at"] = format_utc(now_utc)
+                _mark_cleanup_pending(entry)
                 events.append({"issue": num, "action": "fast_ci_merged_closed", "pr": pub["pr_number"]})
             elif ci_outcome == "stage2":
                 _apply_stage_labels(gh, issue, STAGE_VERIFY_2)
                 entry["stage"] = STAGE_VERIFY_2
                 entry.pop("wait_reason", None)
                 entry.pop("cooldown_until", None)
+                rem_res = _cleanup_merged_remote_branch_best_effort(
+                    config, entry, remote_branch=pub.get("remote_branch"), expected_sha=pub.get("head_sha")
+                )
+                rem_event = _remote_cleanup_event(num, rem_res)
+                if rem_event:
+                    events.append(rem_event)
                 gh.comment_issue(
                     num,
                     f"**[OTW ci -> {STAGE_VERIFY_2}]** PR #{pub['pr_number']} 已合并 (`{ci_res.get('merge_sha', '')}`)，目标分支含并行改动，进入合并后复验。",
@@ -1264,13 +1492,15 @@ def run_precheck(home: Path, *, gh: GitHubClient | None = None, orca: OrcaClient
         manual_merge_ready = pre_reads["manual_merge_ready"]
         healable = _has_healable_issues(open_issues, state, config)
         has_stale_slot = bool(state.get("merge_slot")) and not has_active_workers
-        if has_active_workers or dispatchable or manual_merge_ready or healable or has_stale_slot:
+        has_pending_cleanups = bool(_pending_cleanup_issues(state, now_utc))
+        if has_active_workers or dispatchable or manual_merge_ready or healable or has_stale_slot or has_pending_cleanups:
             return {
                 "should_run": True,
                 "active_workers": has_active_workers,
                 "dispatchable_count": len(dispatchable),
                 "manual_merge_ready": manual_merge_ready,
                 "healable": healable,
+                "pending_cleanups": has_pending_cleanups,
             }
 
         sched_state = work_schedule_state(ww.get("schedule"), now=now_utc)
@@ -1370,6 +1600,7 @@ def _run_pass_in_session(
             reconciled.extend(reconcile_manual_merges(home, config, state, open_by_num, gh, orca, now_utc))
             reconciled.extend(reconcile_merge_slot(home, config, state, open_by_num, gh, now_utc))
             reconciled.extend(reconcile_orphaned_and_unstaged_issues(config, state, open_by_num, gh))
+            reconciled.extend(reconcile_merged_worktree_cleanups(home, config, state, gh, orca, now_utc))
         open_issues = list(open_by_num.values())
         if reconciled and not dry_run:
             _persist_runtime_state(home, config["scope"], state)
@@ -1393,6 +1624,9 @@ def _run_pass_in_session(
             )
             if fast_events:
                 reconciled.extend(fast_events)
+                cleanup_events = reconcile_merged_worktree_cleanups(home, config, state, gh, orca, now_utc)
+                if cleanup_events:
+                    reconciled.extend(cleanup_events)
                 open_issues = list(open_by_num.values())
                 _persist_runtime_state(home, config["scope"], state)
                 # Re-evaluate drain settlement immediately if deterministic fast-track closed the last locked issue!

@@ -199,6 +199,7 @@ class FakeOrcaClient:
         self.worker_outputs: dict[str, Any] = {}
         self.released_workers: list[str] = []
         self.denied_prompts: list[dict[str, Any]] = []
+        self.removed_worktrees: list[dict[str, Any]] = []
         self.worktrees: list[dict[str, Any]] = []
         self.external_visibility: dict[str, str] = {}
         self.bot_posts: list[dict[str, Any]] = []
@@ -235,8 +236,22 @@ class FakeOrcaClient:
     def worktree_set(self, selector: str, **kwargs) -> dict[str, Any]:
         return {"selector": selector, **kwargs}
 
-    def worktree_rm(self, selector: str, *, force: bool = False) -> dict[str, Any]:
-        return {"removed": selector, "force": force}
+    def worktree_rm(
+        self,
+        selector: str,
+        *,
+        force: bool = False,
+        delete_branch: bool = False,
+        environment: str | None = None,
+    ) -> dict[str, Any]:
+        rec = {
+            "removed": selector,
+            "force": force,
+            "delete_branch": delete_branch,
+            "environment": environment,
+        }
+        self.removed_worktrees.append(rec)
+        return rec
 
     def reference_add(self, selector: str, *urls: str) -> dict[str, Any]:
         return {"selector": selector, "urls": list(urls)}

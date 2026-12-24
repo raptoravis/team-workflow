@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { Server } from 'node:net'
@@ -18,6 +19,7 @@ import {
   qaEmail,
   rtcHandshake,
   saveSpaceGuard,
+  slotLockPath,
   verifyDeployment,
   verifyHeaderCreateLogin,
 } from '../scripts/doki_qa.mjs'
@@ -426,19 +428,38 @@ test('free review adopt binds only a server-verified paused ephemeral playtest a
   }
 })
 
+function testSlotPathFactory(t) {
+  const tag = `mtw-doki-qa-test-${process.pid}-${randomBytes(4).toString('hex')}`
+  if (process.platform === 'win32') return slot => `\\\\.\\pipe\\${tag}-${slot}`
+  const dir = mkdtempSync(join(tmpdir(), 'mtw-slot-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return slot => join(dir, `s${slot}.sock`)
+}
+
+test('slotLockPath uses OS IPC endpoints instead of TCP ports', () => {
+  for (const slot of [1, 2, 3]) {
+    assert.match(slotLockPath(slot, { platform: 'win32' }), new RegExp(`^\\\\\\\\\\.\\\\pipe\\\\mtw-doki-qa-[0-9a-f]{12}-${slot}$`))
+    assert.match(slotLockPath(slot, { platform: 'linux', dir: '/tmp/mtw-test' }), new RegExp(`mtw-doki-qa-[0-9a-f]{12}-${slot}\\.sock$`))
+  }
+  for (const invalid of [0, 4, undefined, '1']) {
+    assert.throws(() => slotLockPath(invalid), /Unknown QA account/)
+  }
+})
+
 test('fixed dev emails are reused after release and never shared concurrently', async t => {
-  // Retain real exclusive sockets without competing with QA browsers on this machine.
+  // Retain real exclusive OS IPC locks without competing with live QA browsers on this machine.
   const listen = Server.prototype.listen
-  const ports = new Map()
+  const redirected = testSlotPathFactory(t)
+  const expectedPattern = process.platform === 'win32'
+    ? /^\\\\\.\\pipe\\mtw-doki-qa-[0-9a-f]{12}-([123])$/
+    : /mtw-doki-qa-[0-9a-f]{12}-([123])\.sock$/
   t.mock.method(Server.prototype, 'listen', function (options, ready) {
-    const slot = options.port
-    assert.ok([48661, 48662, 48663].includes(slot))
-    assert.equal(options.host, '127.0.0.1')
+    assert.equal(options.port, undefined)
+    assert.equal(options.host, undefined)
     assert.equal(options.exclusive, true)
-    return listen.call(this, { ...options, port: ports.get(slot) ?? 0 }, () => {
-      ports.set(slot, this.address().port)
-      ready()
-    })
+    const match = options.path?.match(expectedPattern)
+    assert.ok(match, `unexpected slot lock path: ${options.path}`)
+    return listen.call(this, { ...options, path: redirected(Number(match[1])) }, ready)
   })
   const pool = []
   try {
@@ -484,20 +505,19 @@ test('refuse to sign in on the wrong branch or build', () => {
 })
 
 test('acquireAccount waits briefly and acquires a slot released within waitMs', async t => {
-  const listen = Server.prototype.listen
-  const ports = new Map()
-  t.mock.method(Server.prototype, 'listen', function (options, ready) {
-    const slot = options.port
-    return listen.call(this, { ...options, port: ports.get(slot) ?? 0 }, () => {
-      ports.set(slot, this.address().port)
-      ready()
-    })
-  })
-  const held = [await acquireAccount(), await acquireAccount(), await acquireAccount()]
+  const lockPath = testSlotPathFactory(t)
+  const held = [
+    await acquireAccount({ lockPath }),
+    await acquireAccount({ lockPath }),
+    await acquireAccount({ lockPath }),
+  ]
   try {
-    await assert.rejects(() => acquireAccount({ waitMs: 0 }), /All three dedicated dev QA account slots are busy/)
+    await assert.rejects(
+      () => acquireAccount({ waitMs: 0, lockPath }),
+      /All three dedicated dev QA account slots are busy/,
+    )
     setTimeout(() => held[1].release(), 60)
-    const acquired = await acquireAccount({ waitMs: 800, pollMs: 25 })
+    const acquired = await acquireAccount({ waitMs: 800, pollMs: 25, lockPath })
     try {
       assert.equal(acquired.slot, held[1].slot)
     } finally {
@@ -505,5 +525,43 @@ test('acquireAccount waits briefly and acquires a slot released within waitMs', 
     }
   } finally {
     for (const h of held) h.release()
+  }
+})
+
+test('OS releases slot lock immediately when a holding process is killed', async t => {
+  const lockPath = testSlotPathFactory(t)
+  const slot1Path = lockPath(1)
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { createServer } from 'node:net';
+       const s = createServer(sock => sock.destroy());
+       s.listen({ path: ${JSON.stringify(slot1Path)}, exclusive: true }, () => console.log('LOCKED'));
+       setTimeout(() => {}, 30000);`,
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  )
+  t.after(() => { try { child.kill('SIGKILL') } catch {} })
+  await new Promise((resolve, reject) => {
+    child.once('exit', code => reject(Error(`child exited early: ${code}`)))
+    child.stdout.on('data', chunk => {
+      if (String(chunk).includes('LOCKED')) resolve()
+    })
+  })
+  const other = await acquireAccount({ lockPath })
+  try {
+    assert.equal(other.slot, 2)
+  } finally {
+    other.release()
+  }
+  child.kill('SIGKILL')
+  await new Promise(resolve => child.once('exit', resolve))
+  const reclaimed = await acquireAccount({ waitMs: 500, pollMs: 25, lockPath })
+  try {
+    assert.equal(reclaimed.slot, 1)
+  } finally {
+    reclaimed.release()
   }
 })

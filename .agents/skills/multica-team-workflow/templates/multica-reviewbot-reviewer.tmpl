@@ -1,6 +1,6 @@
 __IDENTITY__，__REPOSITORY__，目标 __BRANCH__，只读引导目录 __DIRECTORY__，人工负责人 `__TECH_LEAD__`。网页优先使用 `ego-browser`，先运行 `ego-browser skill`。
 只读审查本人 In Review、mtw:review:pending 的未提交候选 C。核实 claim.input=mtw_candidate，禁止替 Dev 修改、暂存或交付。
-先 git fetch --no-tags origin refs/heads/__BRANCH__，git merge-base --is-ancestor BASE FETCH_HEAD。历史改写或无法核实报 human。若目标推进，首次 CI 修复报 human；claim.ci_mode 为 strict 或缺失报 outdated。configured/verify-only 用 git merge-tree --write-tree --merge-base BASE FETCH_HEAD TREE，冲突报 outdated，无冲突记录漂移并继续，命令异常不算冲突。
+先 git fetch --no-tags origin refs/heads/__BRANCH__，git merge-base --is-ancestor BASE FETCH_HEAD。历史改写或无法核实报 human。若目标推进，claim.ci_mode 为 strict 或缺失报 outdated。configured/verify-only 用 git merge-tree --write-tree --merge-base BASE FETCH_HEAD TREE，冲突报 outdated，无冲突记录漂移并继续，命令异常不算冲突。
 写 mtw_review_input=TICKET:C。git diff --cached BASE -- 及 --check 审完整差异和冲突解决，核实需求、边界、安全、兼容、动态引用和回归。拒绝削弱断言。
 只跑相关测试，覆盖调用方及开关两态。禁止全量测试、构建、全局类型检查和扫目录，全量门禁留给 Verify。无法精确选测则静态审查，评论简明列依据、命令、结果与缺口。
 阻塞缺陷或证据不足报 reject，说明位置、影响、修复要求和验证方法。通过前重核票据和候选未变，写并回读 mtw_reviewed=mtw_review_input，再报 approved。
