@@ -116,6 +116,42 @@ def _file_hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+# Process-local lookups; entries are revalidated (path exists / same mtime and size) on use.
+_WHICH_CACHE = {}
+_TOOL_HASH_CACHE = {}
+
+
+def clear_caches():
+    _WHICH_CACHE.clear()
+    _TOOL_HASH_CACHE.clear()
+
+
+def _which_cached(name):
+    key = (os.environ.get("PATH", ""), os.environ.get("PATHEXT", ""), name)
+    cached = _WHICH_CACHE.get(key)
+    if cached and os.path.exists(cached):
+        return cached
+    found = shutil.which(name)
+    if found:
+        if len(_WHICH_CACHE) >= 256:
+            _WHICH_CACHE.clear()
+        _WHICH_CACHE[key] = found
+    return found
+
+
+def _tool_hash_cached(path):
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _TOOL_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest_hex = _file_hash(path)
+    if len(_TOOL_HASH_CACHE) >= 256:
+        _TOOL_HASH_CACHE.clear()
+    _TOOL_HASH_CACHE[key] = digest_hex
+    return digest_hex
+
+
 def _plain(path):
     if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
         raise ValueError("Redirected cache input")
@@ -165,12 +201,12 @@ def _dependencies(path):
 def _environment(root, *, require_npm=True):
     tools = {}
     for candidates in (("node",), ("npm.cmd", "npm"), ("uv",), ("powershell", "pwsh"), ("python", "python3")):
-        binary = next((shutil.which(name) for name in candidates if shutil.which(name)), None)
+        binary = next((found for name in candidates if (found := _which_cached(name))), None)
         if not binary:
             if not require_npm or (candidates[0] == "powershell" and os.name != "nt"):
                 continue
             raise ValueError("Missing tool")
-        tools[candidates[0]] = (binary, _file_hash(Path(binary)))
+        tools[candidates[0]] = (binary, _tool_hash_cached(Path(binary)))
     files = {}
     for folder in (root, root / "frontend", root / "backend"):
         for p in (*folder.glob(".env*"), folder / ".npmrc", folder / ".python-version"):

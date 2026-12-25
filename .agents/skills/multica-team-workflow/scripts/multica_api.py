@@ -60,7 +60,11 @@ class ApiSession:
         self.git_fetched = set()
         self.common_dir = {}
         self.worktrees = {}
+        self.worktrees_verified = {}
         self.catalog_summaries = {}
+        self.repo_ids = {}
+        self.toplevels = {}
+        self.checked_branches = set()
 
     def invalidate_for(self, args):
         res = args[0] if args else ""

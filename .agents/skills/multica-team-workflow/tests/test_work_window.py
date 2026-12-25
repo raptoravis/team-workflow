@@ -1105,6 +1105,13 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         case.install()
         self.assertFalse(parse_work_schedule(meta[WORK_SCHEDULE_KEY])["enabled"])
 
+        # Another machine updating CONTROL's schedule is preserved when this machine later runs an update
+        remote_sched = build_work_schedule("09:30-18:30")
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(remote_sched)
+        case.install()
+        self.assertEqual(parse_work_schedule(meta[WORK_SCHEDULE_KEY]), remote_sched)
+        self.assertEqual(health.native_state(case.home)["work_schedule"], remote_sched)
+
     def test_watchdog_auto_resumes_on_next_workday_09_00_and_never_resumes_weekend_or_manual_pause(self):
         case = test_native.NativeInstallation()
         case.setUp()

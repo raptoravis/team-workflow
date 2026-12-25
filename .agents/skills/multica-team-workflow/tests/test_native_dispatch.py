@@ -1275,7 +1275,8 @@ class NativeDispatchTests(unittest.TestCase):
         def fail(*args):
             raise RuntimeError("unavailable")
         io.gh = fail
-        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        with patch.object(nd.time, "sleep"):
+            report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(report["ci"]["waiting_reason"], "github_read_unavailable")
         self.assertEqual(io.issues["bug"]["assignee_id"], "agent-dev")
         self.assertFalse(any(a[:2] == ("issue", "create") for a in io.calls))

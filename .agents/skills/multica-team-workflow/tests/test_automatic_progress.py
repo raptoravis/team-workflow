@@ -288,7 +288,7 @@ class AutomaticProgress(unittest.TestCase):
 
         notifier = Mock()
         notifier.notify.return_value = {"status": "sent"}
-        with patch.object(io, "gh", side_effect=unavailable):
+        with patch.object(io, "gh", side_effect=unavailable), patch("native_dispatch.time.sleep"):
             first = self.runner(io, notifier=notifier).run()
             self.assertEqual((first["dispatched"], first["waiting"]), (1, 1))
             notifier.notify.assert_not_called()

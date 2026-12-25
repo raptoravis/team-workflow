@@ -423,8 +423,12 @@ class InputAndKey(unittest.TestCase):
                 side_effect=lambda prompt: warnings.warn("no terminal", getpass.GetPassWarning)), self.assertRaises(ValueError):
             access.read_password("test")
         with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass",
-                return_value="short"), self.assertRaises(ValueError):
+                return_value="x" * (access.MIN_PASSWORD_LENGTH - 1)), self.assertRaises(access.PasswordInputError):
             access.read_password("test")
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass",
+                return_value="x" * access.MIN_PASSWORD_LENGTH):
+            self.assertEqual(access.read_password("test"), b"x" * access.MIN_PASSWORD_LENGTH)
+        self.assertGreaterEqual(access.MIN_PASSWORD_LENGTH, 12)
 
     def test_production_scrypt_and_signing(self):
         seed = access.keypair(SECRET, "01"*16, {"workflow":"test"})

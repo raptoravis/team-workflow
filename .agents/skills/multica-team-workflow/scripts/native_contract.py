@@ -100,6 +100,10 @@ BOT_PAUSE_MARKER = "MTW_NATIVE_BOT_PAUSE 1"
 BOT_PAUSE_PREFIX = "mtw_dispatch_pause."
 WORK_WINDOW_KEY = "mtw_native_work_window"
 WORK_SCHEDULE_KEY = "mtw_native_work_schedule"
+# Local native.json key: the encoded CONTROL schedule this machine last wrote or confirmed.
+WORK_SCHEDULE_SYNCED = "work_schedule_synced"
+# Local native.json key: the Generalbot workspace-access flag this machine last wrote or confirmed.
+GENERAL_WORKSPACE_SYNCED = "general_workspace_synced"
 TEST_BASELINE_BLOCKED_KEY = "mtw_native_test_baseline_blocked"
 WORK_WINDOW_MARKER = "MTW_NATIVE_WORK_WINDOW 1"
 DRAIN_MARKER = "MTW_NATIVE_DRAIN 4"

@@ -617,6 +617,68 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
         self.assertEqual(legacy_card["header"]["template"], "orange")
         self.assertIn("长耗时提醒", legacy_card["header"]["title"]["content"])
 
+    def test_patrol_card_formatting_truncation_and_legacy_list_fallback(self):
+        # Structured sections: bold title, indented list, 4-space nested list, escapes angle brackets & newlines
+        card = fn.build_card(
+            event_type="general_patrol",
+            repository="github.com/org/repo",
+            branch="dev",
+            reason="项目汇总",
+            mentions=[],
+            unmapped_names=[],
+            agent_name="Generalbot",
+            action_hint="请在 Multica 核对原单和运行记录",
+            details={
+                "sections": [
+                    {
+                        "title": "工单风险",
+                        "items": [
+                            {
+                                "text": "人工介入：1 项\n（DOKI-1）",
+                                "children": ["<at id=\"all\"> 不可注入"],
+                            },
+                        ],
+                    },
+                ],
+            },
+        )
+        self.assertEqual(card["elements"][1], {"tag": "hr"})
+        sec_md = card["elements"][2]["content"]
+        self.assertEqual(
+            sec_md,
+            "**工单风险**\n- 人工介入：1 项 （DOKI-1）\n    - ＜at id=\"all\"＞ 不可注入",
+        )
+
+        # Oversized structured patrol card truncates cleanly within Feishu budget
+        huge_sections = [
+            {"title": f"段落 {i}", "items": ["x" * 700 for _ in range(5)]}
+            for i in range(10)
+        ]
+        trunc_card = fn.build_card(
+            event_type="general_patrol",
+            repository="github.com/org/repo",
+            branch="dev",
+            reason="项目汇总",
+            mentions=[],
+            unmapped_names=[],
+            details={"sections": huge_sections},
+        )
+        total_len = sum(len(e.get("content", "")) for e in trunc_card["elements"])
+        self.assertLessEqual(total_len, 18500)
+        self.assertIn("内容过长已截断", str(trunc_card["elements"]))
+
+        # Legacy flat list details still render without error
+        legacy_patrol = fn.build_card(
+            event_type="general_patrol",
+            repository="github.com/org/repo",
+            branch="dev",
+            reason="项目汇总",
+            mentions=[],
+            unmapped_names=[],
+            details=["当前巡检 1 个节点"],
+        )
+        self.assertIn("- 当前巡检 1 个节点", legacy_patrol["elements"][0]["content"])
+
     def test_simultaneous_silent_runs_are_merged_into_one_digest_card(self):
         cfg = make_config()
         io = FakeIO(cfg)

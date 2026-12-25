@@ -153,7 +153,7 @@ class QAPathTests(unittest.TestCase):
                     io.add_issue(iid, status="in_progress", assignee="agent-qa",
                                  labels=("mtw:type:qa-session",), metadata=meta)
                     io.runs[iid].append(dict(id=iid, agent_id="agent-qa", status="completed"))
-                with patch.object(io, "gh", side_effect=RuntimeError("offline")):
+                with patch.object(io, "gh", side_effect=RuntimeError("offline")), patch.object(nd.time, "sleep"):
                     report = dispatch(io)
                 self.assertIn(dict(id="a", reason="github_read_unavailable"), report["blocked"])
                 waiting = io.issues["a"]["metadata"]
@@ -177,7 +177,7 @@ class QAPathTests(unittest.TestCase):
                 raise RuntimeError("offline")
             return original(*args, **kwargs)
 
-        with patch.object(io, "gh", side_effect=offline):
+        with patch.object(io, "gh", side_effect=offline), patch.object(nd.time, "sleep"):
             report = dispatch(io)
         self.assertIn(dict(id="waiting", reason="github_read_unavailable"), report["blocked"])
         self.assertEqual(waiting["metadata"]["mtw_native_wait"], "deploy")

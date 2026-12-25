@@ -611,6 +611,78 @@ def _project_card(title, color, report, reason, time_str):
             "elements": elements}
 
 
+def _patrol_item_text(value):
+    text = re.sub(r"\s*\n\s*", " ", _escape_md(value))
+    if len(text) > 800:
+        text = text[:797] + "..."
+    return text
+
+
+def _render_patrol_items(items, level=0):
+    indent = "    " * level
+    lines = []
+    for item in items or ():
+        if isinstance(item, dict):
+            text = _patrol_item_text(item.get("text"))
+            children = item.get("children") or ()
+        else:
+            text = _patrol_item_text(item)
+            children = ()
+        if not text:
+            continue
+        lines.append(f"{indent}- {text}")
+        if children:
+            lines.extend(_render_patrol_items(children, level=level + 1))
+    return lines
+
+
+def _patrol_card(title, color, *, repository, branch, agent_name, reason, action_hint, report, time_str):
+    header_lines = [
+        f"**仓库 / 分支**：{_escape_md(repository)}（{_escape_md(branch)}）",
+    ]
+    if agent_name:
+        header_lines.append(f"**关联节点**：{_escape_md(agent_name)}")
+    if reason:
+        header_lines.append(f"**触发原因**：{_escape_md(reason)}")
+    if action_hint:
+        header_lines.append(f"**下一步**：{_escape_md(action_hint)}")
+
+    elements = [{"tag": "markdown", "content": "\n".join(header_lines)}]
+    truncation_note = "…（内容过长已截断，请查看原单或巡检输出）"
+    budget = 18000 - len(elements[0]["content"])
+    section_blocks = []
+    for section in report.get("sections") or ():
+        if not isinstance(section, dict):
+            continue
+        sec_title = _patrol_item_text(section.get("title"))
+        item_lines = _render_patrol_items(section.get("items"))
+        if not sec_title and not item_lines:
+            continue
+        block_lines = ([f"**{sec_title}**"] if sec_title else []) + item_lines
+        content = "\n".join(block_lines)
+        if len(content) > budget:
+            if budget > len(truncation_note) + 40:
+                content = content[:budget - len(truncation_note) - 1].rstrip() + "\n" + truncation_note
+                section_blocks.append({"tag": "markdown", "content": content})
+            else:
+                section_blocks.append({"tag": "markdown", "content": truncation_note})
+            break
+        section_blocks.append({"tag": "markdown", "content": content})
+        budget -= len(content) + 1
+    if section_blocks:
+        elements.append({"tag": "hr"})
+        elements.extend(section_blocks)
+    elements.append({"tag": "markdown", "content": f"_触发时间：{time_str}_"})
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": color,
+        },
+        "elements": elements,
+    }
+
+
 def build_card(*, event_type, repository, branch, reason, mentions, unmapped_names,
                issue=None, pr_number=None, pr_url=None, commit_sha=None,
                agent_name=None, details=None, action_hint=None,
@@ -626,6 +698,18 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
     time_str = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
     if event_type in ("general_daily", "general_weekly") and isinstance(details, dict):
         return _project_card(title, color, details, reason, time_str)
+    if event_type == "general_patrol" and isinstance(details, dict) and isinstance(details.get("sections"), list):
+        return _patrol_card(
+            title,
+            color,
+            repository=repository,
+            branch=branch,
+            agent_name=agent_name,
+            reason=reason,
+            action_hint=action_hint or _reason_hint(reason),
+            report=details,
+            time_str=time_str,
+        )
 
     mention_tokens = []
     for m in mentions:

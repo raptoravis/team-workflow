@@ -16,6 +16,7 @@ from native_autopilots import PROJECT_REPORTS, parse_protection_receipt, plan_ru
 from native_contract import (
     DRAIN_MARKER,
     WORK_SCHEDULE_KEY,
+    WORK_SCHEDULE_SYNCED,
     WORK_WINDOW_DEFAULT_TIMEZONE,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
@@ -504,6 +505,7 @@ def configure(
         if metadata.get(WORK_SCHEDULE_KEY) != encoded_schedule:
             raise ValueError("Work schedule write was not confirmed on CONTROL")
         state["work_schedule"] = planned_schedule
+        state[WORK_SCHEDULE_SYNCED] = encoded_schedule
         # Keep an existing schedule-generated armed window aligned with the updated schedule.
         live_window = parse_work_window(metadata.get(WORK_WINDOW_KEY)) if metadata.get(WORK_WINDOW_KEY) else None
         is_sched_window = bool(

@@ -2,6 +2,7 @@
 import atexit
 from functools import lru_cache
 from pathlib import Path
+import shutil
 import tempfile
 
 from setup_workflow import ROOT, git
@@ -14,6 +15,7 @@ def seed():
     branch = git(ROOT, "branch", "--show-current") or "main"
     bare = Path(tmp.name) / "seed.git"
     work = Path(tmp.name) / "work"
+    template = Path(tmp.name) / "template"
     git(ROOT, "init", "--bare", f"--initial-branch={branch}", str(bare))
     git(ROOT, "init", f"--initial-branch={branch}", str(work))
     git(work, "config", "user.name", "Workflow Fixture")
@@ -26,9 +28,9 @@ def seed():
     git(work, "add", "README.md")
     git(work, "commit", "-m", "second")
     git(work, "push", str(bare), f"HEAD:refs/heads/{branch}")
-    return bare
+    git(ROOT, "clone", str(bare), str(template))
+    return template
 
 
 def clone_fixture(target):
-    bare = seed()
-    git(ROOT, "clone", str(bare), str(target))
+    shutil.copytree(seed(), target)

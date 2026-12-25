@@ -1619,7 +1619,7 @@ def main(argv=None):
     parser.add_argument("--scan-publish", choices=("allow", "split", "deny"),
                         help="Scanbot commit and push: allow (one catalog), split (index and scoped parts with optional feature directories), deny (read only)")
     parser.add_argument("--generalbot", action="store_true", help="管理员增装 Generalbot 和巡检、日报、周报")
-    parser.add_argument("--general-workspace", action=argparse.BooleanOptionalAction, help="允许工作区成员调用 Generalbot，默认仅本人")
+    parser.add_argument("--general-workspace", action=argparse.BooleanOptionalAction, help="允许工作区成员调用 Generalbot，默认对工作区开放（传 --no-general-workspace 限制为仅本人）")
     parser.add_argument("--general-notify", action=argparse.BooleanOptionalAction, help="允许 Generalbot 向已配置飞书群推送摘要，默认关闭")
     parser.add_argument("--test-publish", choices=("allow", "deny", "skip"),
                         help="Testbot 和自动化。allow 授权白名单提交和普通推送，deny 只读验证与提 Bug，skip 保持未安装")

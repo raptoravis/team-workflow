@@ -14,6 +14,15 @@ import tempfile
 
 SOURCE = Path(__file__).resolve().parents[1]
 _SOURCE_CACHE = {}
+# Release versions whose compile/undefined-name/import checks already passed in this
+# process. Only filled explicitly by mark_verified(); publishing never adds to it.
+_VERIFIED_SOURCES = set()
+
+
+def mark_verified(version):
+    """Record that ``version`` passed the full pre-publish checks with this interpreter."""
+    _VERIFIED_SOURCES.add((version, sys.executable))
+
 _IMPLICIT_NAMES = frozenset(dir(builtins)) | frozenset({
     "__name__", "__file__", "__doc__", "__package__", "__loader__",
     "__spec__", "__annotations__", "__builtins__", "__cached__", "__path__",
@@ -143,29 +152,31 @@ def runtime_scripts(home, *, apply, source=SOURCE):
     if not ignore.exists():
         ignore.write_text("*\n", encoding="ascii")
     if not target.exists():
+        already_verified = (version, sys.executable) in _VERIFIED_SOURCES
         with tempfile.TemporaryDirectory(dir=releases) as tmp:
             stage = Path(tmp) / version
             for name, body in files.items():
                 path = stage / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(body)
-                if name.endswith(".py"):
+                if not already_verified and name.endswith(".py"):
                     compile(body, name, "exec")
                     undefined = check_undefined_names(body.decode("utf8"), name)
                     if undefined:
                         detail = ", ".join(f"{scope}:{ident}" for scope, ident in undefined)
                         raise NameError(f"Undefined names in {name}: {detail}")
             (stage / ".mtw-release").write_text(version, encoding="ascii")
-            # Catch inconsistent imports before any agent gets this path.
-            subprocess.run(
-                [sys.executable, "-I", "-B", "-c",
-                 "import sys; sys.path.insert(0,sys.argv[1]); "
-                 "import native_dispatch,native_verify,cleanup_worktrees,feature_catalog,playwright_agents,"
-                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,intake_handoff,testbot_gate,publisher_plan,dispatch_entry,worker_context,"
-                 "doki_local_server,general_patrol_runtime,general_patrol_entry,general_patrol_identity,general_patrol_setup,"
-                 "watchdog_runtime,watchdog_entry,watchdog_identity,watchdog_verify,watchdog_setup", str(stage / "scripts")],
-                check=True, timeout=30, capture_output=True,
-            )
+            if not already_verified:
+                # Catch inconsistent imports before any agent gets this path.
+                subprocess.run(
+                    [sys.executable, "-I", "-B", "-c",
+                     "import sys; sys.path.insert(0,sys.argv[1]); "
+                     "import native_dispatch,native_verify,cleanup_worktrees,feature_catalog,playwright_agents,"
+                     "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,intake_handoff,testbot_gate,publisher_plan,dispatch_entry,worker_context,"
+                     "doki_local_server,general_patrol_runtime,general_patrol_entry,general_patrol_identity,general_patrol_setup,"
+                     "watchdog_runtime,watchdog_entry,watchdog_identity,watchdog_verify,watchdog_setup", str(stage / "scripts")],
+                    check=True, timeout=30, capture_output=True,
+                )
             try:
                 stage.rename(target)
             except OSError:

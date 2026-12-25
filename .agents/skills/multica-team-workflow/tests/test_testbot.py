@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -335,6 +336,11 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             (provision, "issues", lambda *a: []),
             (
                 model_settings,
+                "antigravity_catalog",
+                lambda: (_ for _ in ()).throw(ValueError("Antigravity executable not found")),
+            ),
+            (
+                model_settings,
                 "codex_catalog",
                 lambda: [
                     dict(slug="gpt-6.2-sol", priority=1, visibility="list", supported_reasoning_levels=[{"effort": "medium"}, {"effort": "high"}]),
@@ -385,7 +391,9 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
                 owner_id="owner",
                 runtime_id=a[a.index("--runtime-id") + 1],
                 status="idle",
-                permission_mode="private",
+                permission_mode=a[a.index("--permission-mode") + 1] if "--permission-mode" in a else "private",
+                public_to_workspace="--public-to-workspace" in a,
+                public_to_member_ids=[a[i + 1] for i, v in enumerate(a) if v == "--public-to-member"],
                 max_concurrent_tasks=int(a[a.index("--max-concurrent-tasks") + 1]),
                 instructions=a[a.index("--instructions") + 1],
                 model=a[a.index("--model") + 1] if "--model" in a else "",
@@ -406,6 +414,9 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             ):
                 if flag in a:
                     agent[key] = a[a.index(flag) + 1]
+            if "--permission-mode" in a:
+                agent["public_to_workspace"] = "--public-to-workspace" in a
+                agent["public_to_member_ids"] = [a[i + 1] for i, v in enumerate(a) if v == "--public-to-member"]
             if "--custom-args" in a:
                 agent["custom_args"] = json.loads(a[a.index("--custom-args") + 1])
             if "--max-concurrent-tasks" in a:
@@ -543,7 +554,10 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         dispatcher = next(a for a in self.agents if a["id"] == result["dispatch"])
         self.assertIn("MTW_NATIVE_GENERAL_CAPACITY 1", dispatcher["instructions"])
         self.assertNotIn("--notify", general["instructions"])
-        self.assertEqual(general["permission_mode"], "private")
+        self.assertEqual(general["permission_mode"], "public_to")
+        self.assertTrue(general["public_to_workspace"])
+        self.assertTrue(state["general_workspace"])
+        self.assertTrue(state["general_workspace_synced"])
         self.assertNotEqual(general["custom_args"], provision.CODEX_ARGS)
         self.assertEqual(len(result["general_autopilots"]), 4)
         for rid in result["general_autopilots"].values():
@@ -566,6 +580,61 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         self.autos[daily]["assignee_id"] = updated["dispatch"]
         with self.assertRaisesRegex(ValueError, "Generalbot Autopilot"):
             install(False)
+
+    def test_generalbot_workspace_access_default_local_edit_and_manual_narrowing(self):
+        args = argparse.Namespace(machine="home", scan_publish="deny", ci_mode="configured",
+                                  ci_checks=["Skill validation"], generalbot=True, general_workspace=False,
+                                  test_publish=None, force=False)
+
+        def install(apply=True):
+            return native.provision_native(self.team, self.home, self.user, member="alice",
+                                           rows=self.rows, args=args, apply=apply, trigger_scan=False)
+
+        # Explicit --no-general-workspace keeps Generalbot private.
+        gid = install()["generalbot"]
+        general = next(a for a in self.agents if a["id"] == gid)
+        self.assertEqual(general["permission_mode"], "private")
+        state = native.native_state(self.home)
+        self.assertFalse(state["general_workspace"])
+        self.assertFalse(state["general_workspace_synced"])
+
+        # A local edit to native.json reaches online even without --force or --general-workspace.
+        state["general_workspace"] = True
+        (self.home / "native.json").write_text(json.dumps(state), encoding="utf8")
+        args.generalbot = False
+        args.general_workspace = None
+        install()
+        self.assertEqual(general["permission_mode"], "public_to")
+        self.assertTrue(general["public_to_workspace"])
+        state = native.native_state(self.home)
+        self.assertTrue(state["general_workspace"])
+        self.assertTrue(state["general_workspace_synced"])
+
+        # Manual online narrowing after sync is preserved on a non-force update.
+        general.update(permission_mode="private", public_to_workspace=False)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            install()
+        self.assertIn("Generalbot 调用权限已在线上被修改", buf.getvalue())
+        self.assertEqual(general["permission_mode"], "private")
+        state = native.native_state(self.home)
+        self.assertFalse(state["general_workspace"])
+        self.assertFalse(state["general_workspace_synced"])
+
+        # Legacy cache without sync tracking never broadens a narrowed online ACL unless forced.
+        state["general_workspace"] = True
+        state.pop("general_workspace_synced", None)
+        (self.home / "native.json").write_text(json.dumps(state), encoding="utf8")
+        install()
+        self.assertEqual(general["permission_mode"], "private")
+        state["general_workspace"] = True
+        state.pop("general_workspace_synced", None)
+        (self.home / "native.json").write_text(json.dumps(state), encoding="utf8")
+        args.force = True
+        install()
+        self.assertEqual(general["permission_mode"], "public_to")
+        self.assertTrue(general["public_to_workspace"])
+        self.assertTrue(native.native_state(self.home)["general_workspace_synced"])
 
     def test_generalbot_renames_in_place_to_mtw_general_and_migrates_autopilot_titles(self):
         self.team["repository"] = "github.com/org/demo"

@@ -54,6 +54,7 @@ class NativeInstallation(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
         for target,name,value in ((provision,"issues",lambda *a:[]),
+                                  (model_settings,"antigravity_catalog",lambda: (_ for _ in ()).throw(ValueError("Antigravity executable not found"))),
                                   (model_settings,"codex_catalog",lambda:[dict(slug="native-model",priority=1,visibility="list",supported_reasoning_levels=[{"effort":"high"}]),
                                       dict(slug="gpt-6.2-sol",priority=3,visibility="list",supported_reasoning_levels=[{"effort":"medium"},{"effort":"high"}])])):
             mock=patch.object(target,name,side_effect=value)
@@ -1167,6 +1168,35 @@ class NativeInstallation(unittest.TestCase):
             self.install()
             state_f = native.native_state(self.home)
             self.assertEqual(state_f["agents"][0]["thinking_level"], "low")
+
+    def test_saved_work_schedule_overrides_stale_online_value_on_update(self):
+        saved = dict(version=1, enabled=True, start="09:00", end="19:00",
+                     days=["mon", "tue"], timezone="Asia/Shanghai")
+        online = native.encode_work_schedule(dict(saved, end="22:00"))
+        meta = {native.WORK_SCHEDULE_KEY: online}
+        none = argparse.Namespace(work_window=None, work_days=None, work_timezone=None)
+        self.assertEqual(native.work_schedule_setting(dict(work_schedule=saved), meta, none), saved)
+        # No saved value: fall back to the online one, then to the default.
+        self.assertEqual(native.work_schedule_setting({}, meta, none)["end"], "22:00")
+        self.assertEqual(native.work_schedule_setting({}, {}, none), native.default_work_schedule())
+        # An explicit option still wins and keeps the saved days.
+        explicit = argparse.Namespace(work_window="08:00-18:00", work_days=None, work_timezone=None)
+        result = native.work_schedule_setting(dict(work_schedule=saved), meta, explicit)
+        self.assertEqual((result["start"], result["end"], result["days"]), ("08:00", "18:00", ["mon", "tue"]))
+        # Local edit after the last sync (online still equals what this machine wrote): local wins.
+        synced_old = native.encode_work_schedule(dict(saved, end="22:00"))
+        local_edit = dict(work_schedule=saved, **{native.WORK_SCHEDULE_SYNCED: synced_old})
+        self.assertEqual(native.work_schedule_setting(local_edit, meta, none), saved)
+        # Online changed elsewhere since this machine's last sync: keep the online value.
+        stale_local = dict(work_schedule=saved, **{native.WORK_SCHEDULE_SYNCED: native.encode_work_schedule(saved)})
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(native.work_schedule_setting(stale_local, meta, none)["end"], "22:00")
+        self.assertIn("线上被修改", out.getvalue())
+        # An explicit option still overrides the adopted online value without printing a fallback notice.
+        with redirect_stdout(io.StringIO()) as explicit_out:
+            result = native.work_schedule_setting(stale_local, meta, explicit)
+        self.assertEqual((result["start"], result["end"]), ("08:00", "18:00"))
+        self.assertEqual(explicit_out.getvalue(), "")
 
     def test_explicit_resume_only_restarts_recorded_quota_paused_rules(self):
         self.install()

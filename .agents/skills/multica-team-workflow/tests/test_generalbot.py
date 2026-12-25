@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -516,3 +518,179 @@ class GeneralbotTests(unittest.TestCase):
             return []
         gb.followup.collect_runs(unified_state, {"issues": [], "rules": unified_data["rules"]}, {}, followup_api, NOW)
         self.assertNotIn("ret-scan", queried_rules)
+
+    def test_patrol_card_sections_bold_headings_and_indentation(self):
+        # Watchdog-delegated patrol with risks, workflow alerts, and handoff transitions
+        delegated_result = dict(
+            mode="patrol",
+            health=dict(
+                nodes={f"n{i}": ["idle", "online"] for i in range(11)},
+                rules={},
+                faults=[],
+                awaiting_schedule=[],
+                rules_delegated_to="watchdog",
+            ),
+            risks={
+                "人工介入": ["DOKI-52", "DOKI-31"],
+                "阻塞": [],
+                "已过截止日": [],
+                "48小时无进展": [],
+            },
+            diagnostics=dict(
+                alerts=[dict(target="dev", code="no_dispatch", action="核对标签、来源、前置依赖与节点授权")],
+                unchecked=0,
+                interventions={
+                    "i1": dict(id="DOKI-31", stage="waiting_human", since=NOW.isoformat()),
+                    "i2": dict(id="DOKI-52", stage="waiting_human", since=NOW.isoformat()),
+                },
+                transitions=[
+                    dict(id="DOKI-31", stage="waiting_human", since=NOW.isoformat()),
+                    dict(id="DOKI-52", stage="waiting_human", since=NOW.isoformat()),
+                ],
+            ),
+        )
+        card_data = gb.patrol_card(delegated_result)
+        self.assertEqual([s["title"] for s in card_data["sections"]], ["节点巡检", "工单风险", "流程异常线索", "人工交接"])
+        card = feishu_notify.build_card(
+            event_type="general_patrol",
+            repository="github.com/raptoravis/dokiworlds",
+            branch="dev",
+            reason="项目汇总",
+            mentions=[],
+            unmapped_names=[],
+            agent_name="Generalbot",
+            action_hint="请在 Multica 核对原单和运行记录",
+            details=card_data,
+            now_utc=NOW,
+        )
+        self.assertEqual(card["header"]["template"], "orange")
+        self.assertEqual(card["header"]["title"]["content"], "[MTW] 项目巡检")
+        self.assertEqual(card["elements"][1], {"tag": "hr"})
+        header_md = card["elements"][0]["content"]
+        self.assertIn("**仓库 / 分支**：github.com/raptoravis/dokiworlds（dev）", header_md)
+        self.assertIn("**关联节点**：Generalbot", header_md)
+        self.assertNotIn("`", header_md)
+
+        section_mds = [e["content"] for e in card["elements"][2:-1]]
+        self.assertEqual(len(section_mds), 4)
+        self.assertEqual(
+            section_mds[0],
+            "**节点巡检**\n- 当前巡检 11 个节点（规则与心跳由 Watchdog 巡检），节点异常 0 项",
+        )
+        self.assertEqual(
+            section_mds[1],
+            "**工单风险**\n"
+            "- 人工介入：2 项（DOKI-31、DOKI-52）\n"
+            "    - 请先核对原单交接记录与最近 Run，确认缺口后由负责人处理\n"
+            "- 阻塞：0 项 ｜ 已过截止日：0 项 ｜ 48小时无进展：0 项",
+        )
+        self.assertEqual(
+            section_mds[2],
+            "**流程异常线索**\n"
+            "- 异常线索 1 项，未核查运行记录 0 项\n"
+            "    - dev · 核对标签、来源、前置依赖与节点授权",
+        )
+        self.assertEqual(
+            section_mds[3],
+            "**人工交接**\n"
+            "- 当前跟踪：待人工 2\n"
+            "- 本轮变化（2 项）\n"
+            "    - DOKI-31 · 待人工\n"
+            "    - DOKI-52 · 待人工",
+        )
+        self.assertTrue(card["elements"][-1]["content"].startswith("_触发时间："))
+
+        # Full (non-delegated) patrol with overflow faults, awaiting schedules, ongoing without transitions, and >4 alerts
+        full_result = dict(
+            mode="patrol",
+            health=dict(
+                nodes={"n1": ["idle", "online"]},
+                rules={"dev": ["active", "failed", None]},
+                faults=[f"fault-{i}" for i in range(10)],
+                awaiting_schedule=["mtw:General项目日报"],
+            ),
+            risks={
+                "人工介入": [f"DOKI-{i}" for i in range(1, 10)],
+                "阻塞": ["DOKI-10"],
+                "已过截止日": ["DOKI-11"],
+                "48小时无进展": ["DOKI-12"],
+            },
+            diagnostics=dict(
+                alerts=[dict(target=f"t{i}", code="rework", action=f"act-{i}") for i in range(6)],
+                unchecked=2,
+                interventions={"i1": dict(id="DOKI-1", stage="waiting_human", since=NOW.isoformat())},
+                transitions=[],
+            ),
+        )
+        full_card = feishu_notify.build_card(
+            event_type="general_patrol",
+            repository="github.com/org/repo",
+            branch="main",
+            reason="手动运行",
+            mentions=[],
+            unmapped_names=[],
+            agent_name="Generalbot",
+            details=gb.patrol_card(full_result),
+            now_utc=NOW,
+        )
+        full_mds = [e["content"] for e in full_card["elements"][2:-1]]
+        self.assertTrue(full_mds[0].startswith("**节点与规则巡检**\n- 当前巡检 1 个节点、1 条规则，异常 10 项\n    - fault-0"))
+        self.assertIn("    - 另有 2 项异常，请查看完整巡检输出", full_mds[0])
+        self.assertIn("\n- 已排期，尚无定时执行记录：mtw:General项目日报", full_mds[0])
+        self.assertIn("- 人工介入：9 项（DOKI-1、DOKI-2、DOKI-3、DOKI-4、DOKI-5、DOKI-6、DOKI-7、DOKI-8 等）", full_mds[1])
+        self.assertNotIn("0 项", full_mds[1])
+        self.assertIn("    - 另有 2 项线索，请查看完整巡检输出", full_mds[2])
+        self.assertEqual(full_mds[3], "**人工交接**\n- 当前跟踪：待人工 1（本轮无新变化）")
+
+        # Transitions-only handoff (e.g. last tracked ticket just closed) omits ongoing line and still renders transitions
+        closed_only = gb.patrol_card(dict(
+            mode="patrol",
+            health=dict(nodes={}, rules={}, faults=[], awaiting_schedule=[]),
+            risks={"人工介入": [], "阻塞": [], "已过截止日": [], "48小时无进展": []},
+            diagnostics=dict(
+                alerts=[], unchecked=0, interventions={},
+                transitions=[dict(id="DOKI-31", stage="done", since=NOW.isoformat())],
+            ),
+        ))
+        handoff_sec = next(s for s in closed_only["sections"] if s["title"] == "人工交接")
+        self.assertEqual(handoff_sec["items"], [dict(text="本轮变化（1 项）", children=["DOKI-31 · 已完成"])])
+
+        # gb.run(..., mode="patrol") attaches structured card automatically
+        def patrol_api(*args):
+            if args[:2] == ("issue", "list"):
+                return dict(issues=[issue(1, "mtw:need-human", status="in_review")], has_more=False, offset=0, total=1)
+            if args[:2] == ("issue", "get"):
+                return dict(self.data["control"], status="blocked")
+            if args[:2] == ("agent", "list"):
+                return self.data["agents"]
+            if args[:2] == ("runtime", "list"):
+                return self.data["runtimes"]
+            if args[:2] == ("autopilot", "list"):
+                return self.data["rules"]
+            if args[:2] == ("autopilot", "get"):
+                rule = next(r for r in self.data["rules"]["autopilots"] if r["id"] == args[2])
+                return dict(autopilot=rule, triggers=[])
+            if args[:2] == ("issue", "runs"):
+                return []
+            raise AssertionError(args)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            patrol_res = gb.run(tmp_path, self.state, patrol_api, "patrol", NOW)
+            (tmp_path / "native.json").write_text(json.dumps(self.state), encoding="utf-8")
+            stdout_buf = io.StringIO()
+            with (
+                patch.object(gb, "cli", side_effect=patrol_api),
+                patch.object(gb, "check_scope"),
+                patch.object(sys, "argv", ["generalbot.py", "--mode", "patrol", "--state-dir", str(tmp_path)]),
+                redirect_stdout(stdout_buf),
+            ):
+                gb.main()
+        self.assertIn("card", patrol_res)
+        self.assertEqual(
+            [s["title"] for s in patrol_res["card"]["sections"]],
+            ["节点与规则巡检", "工单风险", "流程异常线索", "人工交接"],
+        )
+        cli_out = json.loads(stdout_buf.getvalue())
+        self.assertNotIn("card", cli_out)
+        self.assertEqual(cli_out["mode"], "patrol")

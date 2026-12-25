@@ -109,6 +109,14 @@ INACTIVE = "MTW_INACTIVE 本节点已从本机配置移除，停止执行任务�
 
 
 def repository_id(repo):
+    from multica_api import current_session
+    session = current_session()
+    key = str(Path(repo))
+    if session is not None:
+        with session.lock:
+            cached = session.repo_ids.get(key)
+        if cached is not None:
+            return cached
     url = git(repo, "remote", "get-url", "origin")
     if url.startswith("file://"):
         parsed = urlparse(url)
@@ -123,13 +131,18 @@ def repository_id(repo):
         else:
             local_url = raw_path
         path = str(Path(local_url).resolve())
-        return "local-" + hashlib.sha256(path.encode()).hexdigest()
-    if Path(url).is_absolute() or url.startswith(("./", "../", ".\\", "..\\")):
+        rid = "local-" + hashlib.sha256(path.encode()).hexdigest()
+    elif Path(url).is_absolute() or url.startswith(("./", "../", ".\\", "..\\")):
         # Local test clones must not publish host paths.
         path = str((Path(repo) / url).resolve())
-        return "local-" + hashlib.sha256(path.encode()).hexdigest()
-    host, path = parse_repo_url(url)
-    return host + "/" + path
+        rid = "local-" + hashlib.sha256(path.encode()).hexdigest()
+    else:
+        host, path = parse_repo_url(url)
+        rid = host + "/" + path
+    if session is not None:
+        with session.lock:
+            session.repo_ids[key] = rid
+    return rid
 
 
 def scope_marker(config, name, role):
@@ -185,19 +198,30 @@ def worktree(repo, path, base):
         raise ValueError(f"Unexpected redirected path {path}")
     session = current_session()
     repo_key = str(Path(repo))
+    use_cache = session is not None
     if not path.exists():
         if path.parent.is_symlink() or path.parent.resolve() != path.parent:
             raise ValueError(f"Unexpected redirected parent path {path.parent}")
         path.parent.mkdir(parents=True, exist_ok=True)
         if session is not None:
             with session.lock:
-                session.worktrees.pop(repo_key, None)
+                session.worktrees_verified.pop(str(path), None)
         git(repo, "worktree", "add", "--detach", str(path), base)
-        if session is not None:
+        if use_cache:
             with session.lock:
-                session.worktrees.pop(repo_key, None)
+                if repo_key in session.worktrees:
+                    session.worktrees[repo_key].add(path.resolve())
+    git_file = path / ".git"
+    if not git_file.is_file():
+        raise ValueError(f"Not a registered worktree of {repo}: {path}")
+    git_sig = None
+    if use_cache:
+        git_sig = (git_file.read_bytes(), repo_key)
+        with session.lock:
+            if session.worktrees_verified.get(str(path)) == git_sig:
+                return
     registered = None
-    if session is not None:
+    if use_cache:
         with session.lock:
             registered = session.worktrees.get(repo_key)
     if registered is None:
@@ -208,16 +232,26 @@ def worktree(repo, path, base):
             ).splitlines()
             if line.startswith("worktree ")
         }
-        if session is not None:
+        if use_cache:
             with session.lock:
                 session.worktrees[repo_key] = registered
+    info = git(path, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir").splitlines()
+    if len(info) != 2:
+        raise ValueError(f"Not a registered worktree of {repo}: {path}")
+    toplevel = Path(info[0]).resolve()
+    path_common = Path(info[1]).resolve()
+    if use_cache:
+        with session.lock:
+            session.common_dir[str(path)] = path_common
     if (
-        not (path / ".git").is_file()
-        or Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path
-        or common(path) != common(repo)
+        toplevel != path
+        or path_common != common(repo)
         or path.resolve() not in registered
     ):
         raise ValueError(f"Not a registered worktree of {repo}: {path}")
+    if use_cache:
+        with session.lock:
+            session.worktrees_verified[str(path)] = git_sig
 
 
 def common(repo):
@@ -299,14 +333,35 @@ def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_ro
 
 
 def install(args, *, preview=False, write_manifest=True):
-    repo = Path(git(args.repo_dir, "rev-parse", "--show-toplevel")).resolve()
+    from multica_api import current_session
+    session = current_session()
+    use_cache = session is not None
+    raw_repo_key = str(Path(args.repo_dir).resolve())
+    repo = None
+    if use_cache:
+        with session.lock:
+            repo = session.toplevels.get(raw_repo_key)
+    if repo is None:
+        repo = Path(git(args.repo_dir, "rev-parse", "--show-toplevel")).resolve()
+        if use_cache:
+            with session.lock:
+                session.toplevels[raw_repo_key] = repo
     home = Path(getattr(args, "state_dir", None) or repo / ".multica").absolute()
     if (home / "cleanup-state.json").exists():
         raise ValueError("Cleanup is incomplete; resume cleanup before reinstalling")
     if write_manifest and not preview and any((home / key).exists() for key in ("native.json", "team.json", "admin-switch.json")):
         raise ValueError("已有管理员配置，禁止直接覆盖；请使用向导核对管理员身份")
     member = valid(args.member.strip()).lower()
-    git(repo, "check-ref-format", "--branch", args.branch)
+    branch_key = (str(repo), args.branch)
+    already_checked = False
+    if use_cache:
+        with session.lock:
+            already_checked = branch_key in session.checked_branches
+    if not already_checked:
+        git(repo, "check-ref-format", "--branch", args.branch)
+        if use_cache:
+            with session.lock:
+                session.checked_branches.add(branch_key)
     if args.branch.startswith("-") or not re.fullmatch(r"[\w./-]+", args.branch):
         raise ValueError("Invalid base branch")
     base = f"refs/remotes/origin/{args.branch}"

@@ -29,6 +29,94 @@ FIELDS = ("id,identifier,project_id,workspace_id,title,status,status_category,la
           "created_at,updated_at,last_activity_at,due_date,blocked_count")
 PAGE = 30
 GENERAL_FEISHU_CONFIG = "general-feishu-notify.json"
+PATROL_INTERVENTION_STAGES = {
+    "waiting_human": "待人工",
+    "awaiting_run": "待重启",
+    "resumed": "已恢复执行",
+    "run_completed": "Run 完成待结单",
+    "run_failed": "恢复后异常",
+    "done": "已完成",
+    "closed": "已关闭",
+}
+
+
+def patrol_card(result):
+    """Build structured sections with bold headings and indented items for Feishu patrol cards."""
+    sections = []
+    checks = result.get("health") or {}
+    nodes = checks.get("nodes") or {}
+    rules = checks.get("rules") or {}
+    faults = list(checks.get("faults") or [])
+    awaiting = list(checks.get("awaiting_schedule") or [])
+
+    if checks.get("rules_delegated_to") == "watchdog":
+        node_title = "节点巡检"
+        node_overview = f"当前巡检 {len(nodes)} 个节点（规则与心跳由 Watchdog 巡检），节点异常 {len(faults)} 项"
+    else:
+        node_title = "节点与规则巡检"
+        node_overview = f"当前巡检 {len(nodes)} 个节点、{len(rules)} 条规则，异常 {len(faults)} 项"
+    fault_children = list(faults[:8])
+    if len(faults) > 8:
+        fault_children.append(f"另有 {len(faults) - 8} 项异常，请查看完整巡检输出")
+    node_items = [dict(text=node_overview, children=fault_children)]
+    if awaiting:
+        node_items.append(dict(text="已排期，尚无定时执行记录：" + "、".join(awaiting), children=[]))
+    sections.append(dict(title=node_title, items=node_items))
+
+    risks = result.get("risks") or {}
+    risk_items = []
+    zero_risks = []
+    for reason, raw_keys in risks.items():
+        keys = sorted(raw_keys)
+        if keys:
+            listed = "、".join(keys[:8]) + (" 等" if len(keys) > 8 else "")
+            children = (
+                ["请先核对原单交接记录与最近 Run，确认缺口后由负责人处理"]
+                if reason == "人工介入" else []
+            )
+            risk_items.append(dict(text=f"{reason}：{len(keys)} 项（{listed}）", children=children))
+        else:
+            zero_risks.append(f"{reason}：0 项")
+    if zero_risks:
+        risk_items.append(dict(text=" ｜ ".join(zero_risks), children=[]))
+    if risk_items:
+        sections.append(dict(title="工单风险", items=risk_items))
+
+    diag = result.get("diagnostics")
+    if isinstance(diag, dict):
+        alerts = list(diag.get("alerts") or [])
+        unchecked = diag.get("unchecked", 0)
+        alert_children = [f"{a['target']} · {a['action']}" for a in alerts[:4]]
+        if len(alerts) > 4:
+            alert_children.append(f"另有 {len(alerts) - 4} 项线索，请查看完整巡检输出")
+        sections.append(dict(
+            title="流程异常线索",
+            items=[dict(text=f"异常线索 {len(alerts)} 项，未核查运行记录 {unchecked} 项", children=alert_children)],
+        ))
+
+        ongoing = Counter(r["stage"] for r in (diag.get("interventions") or {}).values())
+        transitions = list(diag.get("transitions") or [])
+        handoff_items = []
+        if ongoing:
+            ongoing_text = "、".join(
+                f"{PATROL_INTERVENTION_STAGES.get(k, k)} {v}" for k, v in sorted(ongoing.items())
+            )
+            if transitions:
+                handoff_items.append(dict(text=f"当前跟踪：{ongoing_text}", children=[]))
+            else:
+                handoff_items.append(dict(text=f"当前跟踪：{ongoing_text}（本轮无新变化）", children=[]))
+        if transitions:
+            trans_children = [
+                f"{e['id']} · {PATROL_INTERVENTION_STAGES.get(e['stage'], e['stage'])}"
+                for e in transitions[:6]
+            ]
+            if len(transitions) > 6:
+                trans_children.append(f"另有 {len(transitions) - 6} 项变化，请查看完整巡检输出")
+            handoff_items.append(dict(text=f"本轮变化（{len(transitions)} 项）", children=trans_children))
+        if handoff_items:
+            sections.append(dict(title="人工交接", items=handoff_items))
+
+    return dict(sections=sections)
 
 
 def period(mode, now):
@@ -437,9 +525,12 @@ def report(state, data, mode, now, issue=None, offset=0, *, check_rules=True):
         lines.append(" ".join([reason, str(len(keys)), *keys[:8]]))
     if risks["人工介入"]:
         lines.append("人工介入请先核对原单交接记录与最近 Run，确认缺口后由负责人处理")
-    return dict(mode=mode, as_of=now.isoformat(), summary=lines, counts=dict(counts), status_now=dict(statuses),
-                health=checks, risks=risks, qa_features=sorted(features), qa_snapshot={k: qa.get(k) for k in ("utc", "qa_gap_count", "qa_gaps", "qa_waits")} if qa else None,
-                matched=len(records), offset=offset, records=records[offset:offset+PAGE])
+    out = dict(mode=mode, as_of=now.isoformat(), summary=lines, counts=dict(counts), status_now=dict(statuses),
+               health=checks, risks=risks, qa_features=sorted(features), qa_snapshot={k: qa.get(k) for k in ("utc", "qa_gap_count", "qa_gaps", "qa_waits")} if qa else None,
+               matched=len(records), offset=offset, records=records[offset:offset+PAGE])
+    if mode == "patrol":
+        out["card"] = patrol_card(out)
+    return out
 
 
 def _scheduled_task(state, agent, run, api):
@@ -741,13 +832,15 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         result["summary"].append(f"流程异常线索 {len(diag['alerts'])} 项，未核查运行记录 {diag['unchecked']} 项")
         for alert in diag["alerts"][:4]:
             result["summary"].append(f"{alert['target']} · {alert['action']}")
-        stages = {"waiting_human": "待人工", "awaiting_run": "待重启", "resumed": "已恢复执行",
-                  "run_completed": "Run 完成待结单", "run_failed": "恢复后异常", "done": "已完成", "closed": "已关闭"}
         ongoing = Counter(r["stage"] for r in diag["interventions"].values())
         if ongoing:
-            result["summary"].append("人工交接 " + "、".join(f"{stages[k]} {v}" for k, v in sorted(ongoing.items())))
+            result["summary"].append("人工交接 " + "、".join(
+                f"{PATROL_INTERVENTION_STAGES[k]} {v}" for k, v in sorted(ongoing.items())
+            ))
         for event in diag["transitions"][:6]:
-            result["summary"].append(f"{event['id']} · {stages[event['stage']]}")
+            result["summary"].append(f"{event['id']} · {PATROL_INTERVENTION_STAGES[event['stage']]}")
+        if mode == "patrol":
+            result["card"] = patrol_card(result)
     if mode == "efficiency":
         start, end = period(mode, now)
         stats = general_metrics.metrics(home, state, data, api, start, end, now)
@@ -849,6 +942,8 @@ def main():
     elif args.product_stdin:
         result = dict(summary=result["summary"], notification=result.get("notification"),
                       product=result["card"]["product"])
+    elif args.mode == "patrol":
+        result.pop("card", None)  # Feishu-only rendering of the summary; keep stdout lean.
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

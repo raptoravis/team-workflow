@@ -42,6 +42,17 @@ class RuntimeTests(unittest.TestCase):
             bundle.runtime_scripts(self.root, apply=True)
         self.assertEqual((scripts / "native_dispatch.py").read_text(), "broken")
 
+    def test_publishing_never_marks_a_release_verified(self):
+        src = self.root / "src-ok"
+        (src / "scripts").mkdir(parents=True)
+        for name in ("native_dispatch.py", "dev_checks.py"):
+            (src / "scripts" / name).write_text("X = 1\n", encoding="utf8")
+        before = set(bundle._VERIFIED_SOURCES)
+        with patch.object(bundle.subprocess, "run") as run:
+            bundle.runtime_scripts(self.root, apply=True, source=src)
+        run.assert_called_once()
+        self.assertEqual(bundle._VERIFIED_SOURCES, before)
+
     def test_failed_import_cannot_publish_a_partial_release(self):
         src = self.root / "src"
         (src / "scripts").mkdir(parents=True)

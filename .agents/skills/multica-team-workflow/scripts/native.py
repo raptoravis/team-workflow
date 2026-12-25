@@ -28,7 +28,9 @@ from playwright_agents import (
 )
 from native_contract import (
     CONTROL_HOLDS,
+    GENERAL_WORKSPACE_SYNCED,
     WORK_SCHEDULE_KEY,
+    WORK_SCHEDULE_SYNCED,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     build_work_schedule,
@@ -245,16 +247,55 @@ def work_schedule_setting(old, metadata, args):
     spec = getattr(args, "work_window", None)
     days = getattr(args, "work_days", None)
     tz = getattr(args, "work_timezone", None)
+    explicit = spec is not None or days is not None or tz is not None
     prior = None
-    if metadata and metadata.get(WORK_SCHEDULE_KEY):
-        prior = parse_work_schedule(metadata[WORK_SCHEDULE_KEY])
-    elif old and old.get("work_schedule"):
-        prior = parse_work_schedule(old["work_schedule"])
-    if spec is not None or days is not None or tz is not None:
+    local = parse_work_schedule((old or {}).get("work_schedule"))
+    online_raw = (metadata or {}).get(WORK_SCHEDULE_KEY)
+    synced_raw = (old or {}).get(WORK_SCHEDULE_SYNCED)
+    # A local edit must reach CONTROL instead of being overwritten by a stale online value,
+    # but a change made online from another machine (work_window.py, another admin) since
+    # this machine last synced must not be reverted by this machine's old copy.
+    if local and online_raw and synced_raw:
+        try:
+            online = parse_work_schedule(online_raw)
+            synced = parse_work_schedule(synced_raw)
+        except ValueError:
+            online = synced = None
+        if online and synced and online != synced:
+            prior = online
+            if not explicit and local != online:
+                print("工作时间窗口已在线上被修改，沿用线上设置；如需改回请使用 --work-window/--work-days/--work-timezone")
+        else:
+            prior = local
+    elif local:
+        prior = local
+    elif online_raw:
+        prior = parse_work_schedule(online_raw)
+    if explicit:
         return build_work_schedule(spec, days=days, timezone_name=tz, previous=prior)
     if prior is not None:
         return prior
     return default_work_schedule()
+
+
+def general_workspace_setting(old, agent, args, *, force=False):
+    """Default Generalbot to workspace-accessible; honor local pending edits and manual online changes."""
+    explicit = getattr(args, "general_workspace", None)
+    if explicit is not None:
+        return bool(explicit)
+    local = (old or {}).get("general_workspace")
+    if agent is None or force:
+        return True if local is None else bool(local)
+    online = not permissions_need_update(agent, WORKSPACE_ACCESS)
+    synced = (old or {}).get(GENERAL_WORKSPACE_SYNCED)
+    if isinstance(synced, bool) and local is not None:
+        if online != synced:
+            if bool(local) != online:
+                print("Generalbot 调用权限已在线上被修改，沿用线上设置；如需改回请使用 --general-workspace / --no-general-workspace")
+            return online
+        return bool(local)
+    # Never broaden an ACL manually narrowed since a previous install without sync tracking.
+    return online
 
 
 def saved_ci(old, transfer=None):
@@ -529,6 +570,15 @@ def scan_authorization(team, owner, old, decision):
 
 def provision_native(team, home, user, *, member, rows=None, runtime_loader=None, args=None, agents=None,
                      apply=False, transfer=None, trigger_scan=True):
+    with multica_api.api_session():
+        return _provision_native(
+            team, home, user, member=member, rows=rows, runtime_loader=runtime_loader,
+            args=args, agents=agents, apply=apply, transfer=transfer, trigger_scan=trigger_scan,
+        )
+
+
+def _provision_native(team, home, user, *, member, rows=None, runtime_loader=None, args=None, agents=None,
+                      apply=False, transfer=None, trigger_scan=True):
     if transfer is not None:
         raise ValueError("禁止接管现有工作流")
     check_admin(team, user["id"])
@@ -586,12 +636,12 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     scope["worker_limits"] = {id_: workers[id_]["max_concurrent_tasks"] for role in ROLES for id_ in team[role]}
     created = load(home / "resources.json").get("created", []) if (home / "resources.json").exists() else []
     general_enabled = bool(getattr(args, "generalbot", False) or old.get("general_enabled"))
-    for key in ("general_workspace", "general_notify"):
+    for key, default in (("general_workspace", True), ("general_notify", False)):
         option = getattr(args, key, None)
         if option is not None and not general_enabled:
             raise ValueError("请先用 --generalbot 启用 Generalbot")
         if general_enabled:
-            scope[key] = old.get(key, False) if option is None else option
+            scope[key] = old.get(key, default) if option is None else option
     if general_enabled:
         scope["general_enabled"] = True
         scope["general_version"] = 2
@@ -802,9 +852,12 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         node_runtimes[test_node["agent_name"]] = test_runtime["id"]
     if general:
         general_rt_id = general.pop("_runtime_id")
-        if not force and general.get("agent_id") and getattr(args, "general_workspace", None) is None:
-            # Never broaden an ACL manually narrowed since the previous install.
-            scope["general_workspace"] = not permissions_need_update(workers[general["agent_id"]], WORKSPACE_ACCESS)
+        scope["general_workspace"] = general_workspace_setting(
+            old,
+            workers.get(general["agent_id"]) if general.get("agent_id") else None,
+            args,
+            force=force,
+        )
         node_runtimes[general["agent_name"]] = general_rt_id
         print("Generalbot", general["agent_name"], "只读", "工作区可调用" if scope["general_workspace"] else "仅本人",
               "飞书推送" if scope["general_notify"] else "不推送")
@@ -1278,7 +1331,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                 "retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
                 "retired_qa_handoff_autopilot_id",
                 "general_patrol_agent_id", "paused_for_update",
-                "paused_for_update_ids", "operator_hold", "pause_protection", "work_window"):
+                "paused_for_update_ids", "operator_hold", "pause_protection", "work_window",
+                WORK_SCHEDULE_SYNCED, GENERAL_WORKSPACE_SYNCED):
         if key in old:
             state[key] = old[key]
     state["work_schedule"] = work_schedule
@@ -1313,8 +1367,12 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         n["agent_id"] = id_
         confirmed[nodes.index(n)] = n
         runtime_updates.pop(id_, None)
+        if n.get("role") == "Generalbot":
+            state[GENERAL_WORKSPACE_SYNCED] = bool(scope["general_workspace"])
         save_progress()
     ids = register(registration, registration["bindings"], True, checkpoint=checkpoint, **kwargs)
+    if general:
+        state[GENERAL_WORKSPACE_SYNCED] = bool(scope["general_workspace"])
     dispatcher = ids[name]
     explorer_id = ids[explore_name]
     embedded["dispatcher_agent"] = dispatcher
@@ -1377,6 +1435,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
             or metadata.get("mtw_native_scope") != scope_digest(scope)
             or metadata.get(WORK_SCHEDULE_KEY) != encoded_schedule):
         raise ValueError("Verify merge policy read-back failed")
+    state[WORK_SCHEDULE_SYNCED] = encoded_schedule
     retire_legacy(home)
     resume = getattr(args, "resume_native", False)
     quota_receipt = parse_protection_receipt(prior_protection, scope_digest(scope), kind="quota")
