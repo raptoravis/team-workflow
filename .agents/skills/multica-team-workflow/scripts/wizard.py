@@ -295,6 +295,9 @@ def local_runtimes(user, workspace, start=False, device=None, interactive=False,
                 subprocess.run(multica_cmd("daemon", "start"), check=True, timeout=120)
         for _ in range(10):
             time.sleep(2)
+            session = multica_api.current_session()
+            if session is not None:
+                session.invalidate_for(("runtime",))
             rows = read(allow_device=bool(device))
             if ready(rows):
                 break
@@ -1689,15 +1692,22 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         write_json(manifest, config)
         pending_file.unlink()
         if args.team:
+            merged_agents = None
             if (
                 multica_api.is_real_cli(cli)
                 and not renames
                 and not removed
                 and all(n.get("agent_id") for n in config.get("agents", []))
             ):
-                agents = [updated_workers.get(a["id"], a) for a in remote]
-            else:
-                agents = cli("agent", "list")
+                merged = [updated_workers.get(a["id"], a) for a in remote]
+                seen_ids = {a.get("id") for a in merged if isinstance(a, dict) and a.get("id")}
+                for aid, saved in updated_workers.items():
+                    if aid not in seen_ids and isinstance(saved, dict):
+                        merged.append(saved)
+                        seen_ids.add(aid)
+                if all(n.get("agent_id") in seen_ids for n in config.get("agents", [])):
+                    merged_agents = merged
+            agents = merged_agents if merged_agents is not None else cli("agent", "list")
             hydrate_instructions(
                 agents, cli,
                 predicate=lambda a: (

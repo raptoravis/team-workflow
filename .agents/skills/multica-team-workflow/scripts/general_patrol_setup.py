@@ -3,7 +3,9 @@ import argparse
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -11,7 +13,16 @@ from force_reconcile import general_patrol_binding, sync_general_patrol
 import general_followup as followup
 from general_patrol_entry import RECEIPT_NAME
 from installation_lock import installation_lock
-from multica_api import check_scope, cli, load, profile as cli_profile, restore_api_context, workspace_id
+from multica_api import (
+    check_scope,
+    cli,
+    current_session,
+    is_real_cli,
+    load,
+    profile as cli_profile,
+    restore_api_context,
+    workspace_id,
+)
 from naming import bot_name
 from native import native_state
 from native_autopilots import TERMINAL, revise_record, rule_specs
@@ -45,22 +56,90 @@ def _resolve_daemon(home, state, runtimes, requested_daemon=None):
     raise ValueError("Unable to determine local daemon ID; pass --daemon-id explicitly")
 
 
-def _wait_for_runtime(profile_id, daemon_id, owner_id, api, *, timeout=15.0, interval=0.5):
+def _find_online_runtime(profile_id, daemon_id, owner_id, api):
+    session = current_session()
+    if session is not None:
+        session.invalidate_for(("runtime",))
+    runtimes = api("runtime", "list")
+    matches = [
+        r for r in runtimes
+        if r.get("profile_id") == profile_id and r.get("daemon_id") == daemon_id
+        and r.get("owner_id") == owner_id and r.get("status") == "online"
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _poll_for_runtime(profile_id, daemon_id, owner_id, api, *, timeout=15.0, interval=0.5):
     deadline = time.monotonic() + timeout
     while True:
-        runtimes = api("runtime", "list")
-        matches = [
-            r for r in runtimes
-            if r.get("profile_id") == profile_id and r.get("daemon_id") == daemon_id
-            and r.get("owner_id") == owner_id and r.get("status") == "online"
-        ]
-        if len(matches) == 1:
-            return matches[0]
+        match = _find_online_runtime(profile_id, daemon_id, owner_id, api)
+        if match is not None:
+            return match
         if time.monotonic() >= deadline:
-            raise ValueError(
-                f"Timed out waiting for online runtime for profile {profile_id} on daemon {daemon_id}"
-            )
+            return None
         time.sleep(interval)
+
+
+def _restart_command_hint():
+    prof = cli_profile.get()
+    return f"multica --profile {prof} daemon restart" if prof else "multica daemon restart"
+
+
+def _try_restart_idle_local_daemon(daemon_id, api, *, state=None, restart_runner=None):
+    if restart_runner is None and not is_real_cli(api):
+        return False
+    try:
+        status = api("daemon", "status")
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if not isinstance(status, dict):
+        return False
+    prof = cli_profile.get() or ""
+    if (status.get("status") != "running"
+            or status.get("daemon_id") != daemon_id
+            or (status.get("profile") or "") != prof):
+        return False
+    if (status.get("active_task_count") != 0
+            or status.get("running_task_count") != 0
+            or status.get("resource_wait_task_count") != 0
+            or status.get("pending_terminal_report_count") != 0
+            or status.get("has_active_environments") is not False):
+        return False
+    cmd = ["multica", *(["--profile", prof] if prof else []), "daemon", "restart"]
+    env = None
+    expected = ((state or {}).get("auth_context") or {}).get("expected_runtime") or {}
+    if expected.get("codex_home"):
+        codex_home = Path(expected["codex_home"])
+        if ((expected.get("daemon_profile") or "") != prof
+                or expected.get("daemon_id") != daemon_id
+                or not codex_home.is_absolute()
+                or not codex_home.is_dir()):
+            return False
+        cmd.extend(["--daemon-id", daemon_id])
+        env = dict(os.environ, CODEX_HOME=str(codex_home))
+    runner = restart_runner or (lambda c, e: subprocess.run(c, check=True, env=e, timeout=120))
+    try:
+        runner(cmd, env)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
+    session = current_session()
+    if session is not None:
+        session.invalidate_for(("runtime",))
+    return True
+
+
+def _wait_for_runtime(profile_id, daemon_id, owner_id, api, *, timeout=15.0, interval=0.5, state=None, restart_runner=None):
+    match = _poll_for_runtime(profile_id, daemon_id, owner_id, api, timeout=timeout, interval=interval)
+    if match is not None:
+        return match
+    if _try_restart_idle_local_daemon(daemon_id, api, state=state, restart_runner=restart_runner):
+        match = _poll_for_runtime(profile_id, daemon_id, owner_id, api, timeout=timeout, interval=interval)
+        if match is not None:
+            return match
+    raise ValueError(
+        f"Timed out waiting for online runtime for profile {profile_id} on daemon {daemon_id}"
+        f"（若服务端 WebSocket 不可用，请在空闲时执行 {_restart_command_hint()} 后重试）"
+    )
 
 
 def patrol_agent_name(state):
@@ -109,7 +188,7 @@ def provision_patrol_runner(home, state, scripts_dir, api, *, daemon_id, python_
             "--fixed-args", json.dumps(desired_args),
             "--enabled",
         )
-    rt = _wait_for_runtime(rp["id"], daemon_id, state["owner"], api, timeout=wait_timeout)
+    rt = _wait_for_runtime(rp["id"], daemon_id, state["owner"], api, timeout=wait_timeout, state=state)
 
     existing_id = state.get("general_patrol_agent_id")
     agent_id = None

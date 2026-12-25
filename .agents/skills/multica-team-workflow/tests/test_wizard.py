@@ -2548,3 +2548,137 @@ class Installation(unittest.TestCase):
                 "--set", "admin", "--reuse", "--force", "--non-interactive",
                 "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
             ])
+
+    def test_fresh_admin_apply_with_real_cli_merges_newly_created_workers_for_team_sync(self):
+        home = self.repo / ".multica"
+        calls = []
+        views = []
+
+        def tracked_remote(*a, **kw):
+            calls.append(a)
+            if a[:2] == ("agent", "create"):
+                self.remote(*a)
+                return {"id": self.agents[-1]["id"]}
+            if a[:3] == ("project", "workflow", "get"):
+                return {"uses_default": False, "workflow": {"id": "w", "name": "mtw:QA-Dev-Verify p"}}
+            if a[:2] == ("workflow", "list"):
+                return [{"id": "w", "name": "mtw:QA-Dev-Verify p"}]
+            if a[:2] == ("workflow", "get"):
+                return {"id": "w", "owner_id": "me", "description": "",
+                        "steps": [{"status_key": k, "handler": {"type": "none"}} for k in provision.WORKFLOW_STATUS_KEYS]}
+            if a[:2] == ("label", "list"):
+                return [{"name": x, "id": x, "resource_type": "issue"} for x in provision.LABELS]
+            if a[:2] == ("autopilot", "list"):
+                return {"autopilots": []}
+            if a[:2] == ("view", "list"):
+                return list(views)
+            if a[:2] == ("view", "create"):
+                name = a[a.index("--name") + 1]
+                v = {"id": f"v-{len(views) + 1}", "name": name, "scope": "project", "scope_id": "p",
+                     "query": json.loads(a[a.index("--query") + 1])}
+                views.append(v)
+                return v
+            if a[:3] == ("runtime", "profile", "list"):
+                return []
+            return self.remote(*a)
+
+        first_args = [
+            "--repo-dir", str(self.repo), "--state-dir", str(home),
+            "--mode", "admin", "--non-interactive",
+            "--workspace", "ws", "--project", "p", "--member", "alex", "--machine", "home",
+            "--tech-lead", "lead",
+            "--roles", "qa=codex dev=codex review=codex verify=codex",
+            "--postfix=", "--verify-commit", "deny", "--verify-push", "deny",
+            "--verify-merge", "deny", "--verify-ci-branch", "deny",
+            "--issue-private", "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+        ]
+        # Fresh workspace: zero existing agents before register().
+        self.assertEqual(self.agents, [])
+        with (
+            patch.object(w, "cli", tracked_remote),
+            patch.object(provision, "cli", tracked_remote),
+            patch.object(api, "cli", tracked_remote),
+            patch.object(api, "is_real_cli", return_value=True),
+            patch("setup_workflow.load_checks"),
+            patch.object(w, "provision_native", side_effect=lambda team, *a, **kw: dict(team)),
+            patch.object(w, "setup_initial_workflow_password"),
+        ):
+            w.main(first_args)
+
+        team_doc = json.loads((home / "team.json").read_text(encoding="utf-8"))
+        for role in ("qa", "dev", "review", "verify"):
+            self.assertEqual(len(team_doc[role]), 1, f"missing role {role} in synced team.json")
+        # Ensure we didn't need an extra agent list after agent create when out_agents populated all new workers.
+        last_create_idx = max(i for i, c in enumerate(calls) if c[:2] == ("agent", "create"))
+        post_create_lists = [c for c in calls[last_create_idx + 1:] if c[:2] == ("agent", "list")]
+        self.assertEqual(post_create_lists, [])
+
+    def test_fresh_admin_apply_falls_back_to_agent_list_when_out_agents_incomplete(self):
+        home = self.repo / ".multica"
+        calls = []
+        views = []
+        orig_register = w.register
+
+        def tracked_remote(*a, **kw):
+            calls.append(a)
+            if a[:2] == ("agent", "create"):
+                self.remote(*a)
+                return {"id": self.agents[-1]["id"]}
+            if a[:3] == ("project", "workflow", "get"):
+                return {"uses_default": False, "workflow": {"id": "w", "name": "mtw:QA-Dev-Verify p"}}
+            if a[:2] == ("workflow", "list"):
+                return [{"id": "w", "name": "mtw:QA-Dev-Verify p"}]
+            if a[:2] == ("workflow", "get"):
+                return {"id": "w", "owner_id": "me", "description": "",
+                        "steps": [{"status_key": k, "handler": {"type": "none"}} for k in provision.WORKFLOW_STATUS_KEYS]}
+            if a[:2] == ("label", "list"):
+                return [{"name": x, "id": x, "resource_type": "issue"} for x in provision.LABELS]
+            if a[:2] == ("autopilot", "list"):
+                return {"autopilots": []}
+            if a[:2] == ("view", "list"):
+                return list(views)
+            if a[:2] == ("view", "create"):
+                name = a[a.index("--name") + 1]
+                v = {"id": f"v-{len(views) + 1}", "name": name, "scope": "project", "scope_id": "p",
+                     "query": json.loads(a[a.index("--query") + 1])}
+                views.append(v)
+                return v
+            if a[:3] == ("runtime", "profile", "list"):
+                return []
+            return self.remote(*a)
+
+        def register_without_out_agents(*a, **kw):
+            out = kw.get("out_agents")
+            res = orig_register(*a, **kw)
+            if isinstance(out, dict):
+                out.clear()
+            return res
+
+        first_args = [
+            "--repo-dir", str(self.repo), "--state-dir", str(home),
+            "--mode", "admin", "--non-interactive",
+            "--workspace", "ws", "--project", "p", "--member", "alex", "--machine", "home",
+            "--tech-lead", "lead",
+            "--roles", "qa=codex dev=codex review=codex verify=codex",
+            "--postfix=", "--verify-commit", "deny", "--verify-push", "deny",
+            "--verify-merge", "deny", "--verify-ci-branch", "deny",
+            "--issue-private", "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+        ]
+        with (
+            patch.object(w, "cli", tracked_remote),
+            patch.object(provision, "cli", tracked_remote),
+            patch.object(api, "cli", tracked_remote),
+            patch.object(api, "is_real_cli", return_value=True),
+            patch.object(w, "register", side_effect=register_without_out_agents),
+            patch("setup_workflow.load_checks"),
+            patch.object(w, "provision_native", side_effect=lambda team, *a, **kw: dict(team)),
+            patch.object(w, "setup_initial_workflow_password"),
+        ):
+            w.main(first_args)
+
+        team_doc = json.loads((home / "team.json").read_text(encoding="utf-8"))
+        for role in ("qa", "dev", "review", "verify"):
+            self.assertEqual(len(team_doc[role]), 1)
+        last_create_idx = max(i for i, c in enumerate(calls) if c[:2] == ("agent", "create"))
+        post_create_lists = [c for c in calls[last_create_idx + 1:] if c[:2] == ("agent", "list")]
+        self.assertGreaterEqual(len(post_create_lists), 1)

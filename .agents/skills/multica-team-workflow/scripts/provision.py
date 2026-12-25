@@ -472,9 +472,12 @@ def register(
                 with ckpt_lock:
                     checkpoint(node, ids[name])
             if name in ids:
-                verify_arguments(ids[name], name, runtime["id"],
-                                 desired_args if force or "--custom-args" in settings else None, owner, desired_permissions,
-                                 instructions=verify_text, concurrency=concurrency, exact_node=node if force else None)
+                saved = verify_arguments(ids[name], name, runtime["id"],
+                                         desired_args if force or "--custom-args" in settings else None, owner, desired_permissions,
+                                         instructions=verify_text, concurrency=concurrency, exact_node=node if force else None)
+                if out_agents is not None and isinstance(saved, dict) and saved.get("id"):
+                    with ckpt_lock:
+                        out_agents[ids[name]] = saved
                 configure_environment(config, node, ids[name], runtime["id"], owner, True, cli, force=force)
     if existing_jobs:
         parallel_calls(existing_jobs)

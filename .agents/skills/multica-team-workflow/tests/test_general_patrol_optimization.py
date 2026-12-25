@@ -988,6 +988,126 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
             self.assertEqual(fx.triggers[patrol_ap_id][0]["cron_expression"], "0 */4 * * *")
             self.assertEqual(json.loads(binding_path.read_text(encoding="utf-8"))["cron"], "0 */4 * * *")
 
+    def test_wait_for_runtime_invalidates_api_session_cache_across_polls(self):
+        import multica_api
+
+        responses = [
+            [],
+            [dict(id="rt-patrol", profile_id="rp-1", daemon_id="d-1", owner_id="me", status="online")],
+        ]
+        seen_calls = []
+
+        def fake_run(cmd, **kwargs):
+            seen_calls.append(cmd)
+            payload = responses[min(len(seen_calls) - 1, len(responses) - 1)]
+            return type("Completed", (), {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""})()
+
+        with (
+            patch.object(multica_api.subprocess, "run", side_effect=fake_run),
+            patch.object(gp_setup.time, "sleep"),
+            multica_api.api_session(),
+        ):
+            ws_tok = multica_api.workspace_id.set("ws")
+            prof_tok = multica_api.profile.set("yunxing")
+            try:
+                rt = gp_setup._wait_for_runtime(
+                    "rp-1", "d-1", "me", multica_api.cli, timeout=5.0, interval=0.0,
+                )
+            finally:
+                multica_api.profile.reset(prof_tok)
+                multica_api.workspace_id.reset(ws_tok)
+
+        self.assertEqual(rt["id"], "rt-patrol")
+        self.assertEqual(len(seen_calls), 2)
+
+    def test_wait_for_runtime_restarts_idle_matching_local_daemon_on_timeout(self):
+        import multica_api
+
+        restarted = []
+        runtimes = []
+
+        def fake_api(*args):
+            if args == ("runtime", "list"):
+                return list(runtimes)
+            if args == ("daemon", "status"):
+                return {
+                    "status": "running",
+                    "daemon_id": "d-1",
+                    "profile": "yunxing",
+                    "active_task_count": 0,
+                    "running_task_count": 0,
+                    "resource_wait_task_count": 0,
+                    "pending_terminal_report_count": 0,
+                    "has_active_environments": False,
+                }
+            raise AssertionError(f"Unexpected api call: {args}")
+
+        def fake_restart(cmd, env):
+            restarted.append((cmd, env))
+            runtimes.append(dict(id="rt-patrol", profile_id="rp-1", daemon_id="d-1", owner_id="me", status="online"))
+
+        prof_tok = multica_api.profile.set("yunxing")
+        try:
+            with patch.object(gp_setup.time, "sleep"):
+                rt = gp_setup._wait_for_runtime(
+                    "rp-1", "d-1", "me", fake_api,
+                    timeout=0.0, interval=0.0, restart_runner=fake_restart,
+                )
+        finally:
+            multica_api.profile.reset(prof_tok)
+
+        self.assertEqual(rt["id"], "rt-patrol")
+        self.assertEqual(restarted, [(["multica", "--profile", "yunxing", "daemon", "restart"], None)])
+
+    def test_wait_for_runtime_refuses_restart_when_daemon_busy_or_mismatched(self):
+        import multica_api
+
+        for label, status in [
+            ("busy_active_task", {
+                "status": "running", "daemon_id": "d-1", "profile": "yunxing",
+                "active_task_count": 1, "running_task_count": 0,
+                "resource_wait_task_count": 0, "pending_terminal_report_count": 0,
+                "has_active_environments": False,
+            }),
+            ("active_env", {
+                "status": "running", "daemon_id": "d-1", "profile": "yunxing",
+                "active_task_count": 0, "running_task_count": 0,
+                "resource_wait_task_count": 0, "pending_terminal_report_count": 0,
+                "has_active_environments": True,
+            }),
+            ("other_daemon", {
+                "status": "running", "daemon_id": "d-other", "profile": "yunxing",
+                "active_task_count": 0, "running_task_count": 0,
+                "resource_wait_task_count": 0, "pending_terminal_report_count": 0,
+                "has_active_environments": False,
+            }),
+        ]:
+            with self.subTest(label):
+                restarted = []
+
+                def fake_api(*args, _status=status):
+                    if args == ("runtime", "list"):
+                        return []
+                    if args == ("daemon", "status"):
+                        return _status
+                    raise AssertionError(f"Unexpected api call: {args}")
+
+                prof_tok = multica_api.profile.set("yunxing")
+                try:
+                    with patch.object(gp_setup.time, "sleep"):
+                        with self.assertRaises(ValueError) as ctx:
+                            gp_setup._wait_for_runtime(
+                                "rp-1", "d-1", "me", fake_api,
+                                timeout=0.0, interval=0.0,
+                                restart_runner=lambda c, e: restarted.append((c, e)),
+                            )
+                finally:
+                    multica_api.profile.reset(prof_tok)
+
+                self.assertEqual(restarted, [])
+                self.assertIn("Timed out waiting for online runtime for profile rp-1 on daemon d-1", str(ctx.exception))
+                self.assertIn("multica --profile yunxing daemon restart", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
