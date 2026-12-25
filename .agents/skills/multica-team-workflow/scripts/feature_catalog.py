@@ -273,7 +273,7 @@ def remote_tip(config, *, github_fallback=False):
     return remote[0]
 
 
-def catalog_summary(config, *, allow_local_ref=False, github_fallback=False):
+def catalog_summary(config, *, allow_local_ref=False, github_fallback=False, allow_scope_migration=False):
     session = current_session() if allow_local_ref and not github_fallback else None
     cache_key = None
     if session is not None:
@@ -282,19 +282,25 @@ def catalog_summary(config, *, allow_local_ref=False, github_fallback=False):
             config["repository"],
             config["branch"],
             scope_digest(config),
+            bool(allow_scope_migration),
         )
         with session.lock:
             cached = session.catalog_summaries.get(cache_key)
         if cached is not None:
             return copy.deepcopy(cached)
-    summary = _compute_catalog_summary(config, allow_local_ref=allow_local_ref, github_fallback=github_fallback)
+    summary = _compute_catalog_summary(
+        config,
+        allow_local_ref=allow_local_ref,
+        github_fallback=github_fallback,
+        allow_scope_migration=allow_scope_migration,
+    )
     if session is not None and cache_key is not None:
         with session.lock:
             session.catalog_summaries[cache_key] = copy.deepcopy(summary)
     return summary
 
 
-def _compute_catalog_summary(config, *, allow_local_ref=False, github_fallback=False):
+def _compute_catalog_summary(config, *, allow_local_ref=False, github_fallback=False, allow_scope_migration=False):
     repo = config["repo_dir"]
     if repository_id(repo) != config["repository"]:
         raise ValueError("Scanbot repository identity changed")
@@ -328,8 +334,17 @@ def _compute_catalog_summary(config, *, allow_local_ref=False, github_fallback=F
         if rev != tip:
             raise ValueError("Cannot verify empty Scanbot catalog at stale local ref")
         return dict(status="empty", path=path, tip=tip, categories=0, features=0)
+    expected_scope = scope_digest(config)
+    data_scope = data.get("scope") if isinstance(data, dict) else None
+    scope_migrating = (
+        allow_scope_migration
+        and path == catalog_path(config)
+        and isinstance(data_scope, str)
+        and bool(data_scope.strip())
+        and data_scope != expected_scope
+    )
     if (not isinstance(data, dict) or data.get("format") not in ("mtw-features-v1", "mtw-features-v2")
-            or data.get("scope") != scope_digest(config)
+            or (data_scope != expected_scope and not scope_migrating)
             or any(data.get(k) != config[k] for k in ("repository", "branch"))):
         raise ValueError("Scanbot catalog identity mismatch")
 
@@ -343,6 +358,17 @@ def _compute_catalog_summary(config, *, allow_local_ref=False, github_fallback=F
         return dict(status="empty", path=path, tip=tip, categories=0, features=0)
     categories, features = validate_features(repo, rev, path, data)
     git(repo, "merge-base", "--is-ancestor", data["head"], rev)
+    if scope_migrating:
+        return dict(
+            status="scope_mismatch",
+            delta="scope_mismatch",
+            path=path,
+            tip=tip,
+            head=data["head"],
+            previous_scope=data_scope,
+            categories=categories,
+            features=features,
+        )
     delta = catalog_delta(config, data["head"], rev)
     return dict(status="behind" if delta == "behind" or rev != tip else "valid", delta=delta, path=path, tip=tip,
                 head=data["head"], categories=categories, features=features)

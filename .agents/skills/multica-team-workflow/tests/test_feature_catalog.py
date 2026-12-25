@@ -377,3 +377,27 @@ class FeatureCatalog(unittest.TestCase):
         git(rework_wt, "add", "--", self.path)
         res2 = check_publication(rework_wt, self.config, self.path, "allow", base_2, committed=False)
         self.assertEqual(res2["features"], 1)
+
+    def test_scope_migration_mode_reports_migrated_catalog_while_default_stays_strict(self):
+        self.data["scope"] = "old-scope-1234"
+        self.commit_catalog()
+        git(self.scan, "push", "origin", "HEAD:refs/heads/main")
+
+        # Default strict mode still rejects a mismatched scope.
+        with self.assertRaisesRegex(ValueError, "identity"):
+            catalog_summary(self.config)
+
+        # Scope migration mode reports scope_mismatch for the same repository + branch.
+        migrated = catalog_summary(self.config, allow_scope_migration=True)
+        self.assertEqual(migrated["status"], "scope_mismatch")
+        self.assertEqual(migrated["delta"], "scope_mismatch")
+        self.assertEqual(migrated["previous_scope"], "old-scope-1234")
+        self.assertEqual(migrated["features"], 1)
+        self.assertEqual(migrated["head"], self.base)
+
+        # Wrong branch or repository is STILL rejected even with allow_scope_migration=True.
+        self.data["branch"] = "other-branch"
+        self.commit_catalog()
+        git(self.scan, "push", "origin", "HEAD:refs/heads/main")
+        with self.assertRaisesRegex(ValueError, "identity"):
+            catalog_summary(self.config, allow_scope_migration=True)

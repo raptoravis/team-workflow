@@ -1740,6 +1740,121 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
         )
         self.assertEqual(ok_stage["status"], "staged")
 
+    def test_explorebot_reads_migrated_scope_catalog_and_fills_concurrent_qa_slots(self):
+        import copy
+
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        exp, cli, cfg = helper._make_dispatcher("qa")
+        tip = "a" * 40
+        exp._gh_branch_tip = lambda: tip
+        # Configure QA pool concurrency = 3.
+        exp.pools["qa"][0]["max_concurrent_tasks"] = 3
+        exp._pool_status["qa"][0]["limit"] = 3
+        exp._should_dispatch_refactor = lambda _all: False
+
+        old_scope = "6c5693515fe3e261"
+        remote_files = {
+            ".mtw/features/index.json": {
+                "format": "mtw-features-v2",
+                "scope": old_scope,
+                "repository": exp.repository,
+                "branch": exp.branch,
+                "head": tip,
+                "parts": {
+                    "part-auth": "认证",
+                    "part-shop": "商城",
+                },
+            },
+            ".mtw/features/part-auth.json": {
+                "format": "mtw-features-part-v1",
+                "scope": old_scope,
+                "category": "认证",
+                "features": [
+                    {"id": "auth-login", "name": "登录", "priority": "P0", "focus": "密码登录"},
+                    {"id": "auth-logout", "name": "登出", "priority": "P1", "focus": "会话清理"},
+                ],
+            },
+            ".mtw/features/part-shop.json": {
+                "format": "mtw-features-part-v1",
+                "scope": old_scope,
+                "category": "商城",
+                "features": [
+                    {"id": "shop-cart", "name": "购物车", "priority": "P0", "focus": "加购结算"},
+                    {"id": "shop-coupon", "name": "优惠券", "priority": "P1", "focus": "折扣核销"},
+                ],
+            },
+        }
+        exp._gh_read_file_at_sha = lambda _sha, path: copy.deepcopy(remote_files[path])
+
+        # Verify _load_remote_features rejects wrong repository or mismatched part scope.
+        bad_repo = copy.deepcopy(remote_files)
+        bad_repo[".mtw/features/index.json"]["repository"] = "github.com/other/repo"
+        exp._gh_read_file_at_sha = lambda _sha, path: copy.deepcopy(bad_repo[path])
+        with self.assertRaisesRegex(ValueError, "Invalid feature catalog identity"):
+            exp._load_remote_features(tip)
+
+        bad_part = copy.deepcopy(remote_files)
+        bad_part[".mtw/features/part-auth.json"]["scope"] = "other-part-scope"
+        exp._gh_read_file_at_sha = lambda _sha, path: copy.deepcopy(bad_part[path])
+        with self.assertRaisesRegex(ValueError, "Part identity mismatch"):
+            exp._load_remote_features(tip)
+
+        # Restore valid migrated catalog (same repository + branch, old_scope).
+        exp._gh_read_file_at_sha = lambda _sha, path: copy.deepcopy(remote_files[path])
+        exp._probe_catalog_summary = lambda _tip: {
+            "status": "scope_mismatch",
+            "delta": "scope_mismatch",
+            "path": ".mtw/features/index.json",
+            "tip": tip,
+            "head": "b" * 40,
+            "previous_scope": old_scope,
+            "categories": 2,
+            "features": 4,
+        }
+        exp._probe_verify_skill_drift = lambda _tip: None
+
+        # Pass 1: 0 open explore items, qa_capacity=3 -> queues 1 catalog migration + 3 distinct explore drafts!
+        exp._run_qa_lane(list(cli.issues.values()))
+        carriers = [
+            i for i in cli.issues.values()
+            if i["metadata"].get("mtw_intake_origin") == "explorebot"
+        ]
+        self.assertEqual(len(carriers), 1)
+        carrier = carriers[0]
+        reqs = intake_handoff.parse_intake_requests(carrier["metadata"]["mtw_intake_requests"])
+        cat_items = [x for x in reqs["items"] if x["kind"] == "catalog"]
+        exp_items = [x for x in reqs["items"] if x["kind"] == "explore"]
+        self.assertEqual(len(cat_items), 1)
+        self.assertIn(old_scope, carrier["description"])
+        self.assertEqual(len(exp_items), 3)
+        fids = [x["feature_id"] for x in exp_items]
+        self.assertEqual(len(set(fids)), 3)
+
+        # Pass 2: Close carrier, add 1 open explore item -> next pass fills only remaining 2 slots!
+        carrier["status"] = "done"
+        cli.add_issue(
+            "exp-open-1", title="mtw:[explore] auth-login", status="in_progress",
+            creator_type="agent", creator_id="issue-1",
+            labels=[contract.EXPLORE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL],
+            desc=f"MTW_QA_SESSION {cfg['native_scope']} 0123456789abcdef\n- 功能 ID：`auth-login`\n",
+            meta={"mtw_native_scope": cfg["native_scope"]},
+        )
+        exp._probe_catalog_summary = lambda _tip: {"status": "valid", "head": tip, "path": ".mtw/features/index.json"}
+        exp._probe_testcase_targets = lambda _tip, _sum: []
+        exp.writes = 0
+        exp._run_qa_lane([i for i in cli.issues.values() if i["status"] != "done"])
+        new_carriers = [
+            i for i in cli.issues.values()
+            if i["metadata"].get("mtw_intake_origin") == "explorebot" and i["status"] != "done"
+        ]
+        self.assertEqual(len(new_carriers), 1)
+        reqs2 = intake_handoff.parse_intake_requests(new_carriers[0]["metadata"]["mtw_intake_requests"])
+        exp_items2 = [x for x in reqs2["items"] if x["kind"] == "explore"]
+        self.assertEqual(len(exp_items2), 2)
+        fids2 = [x["feature_id"] for x in exp_items2]
+        self.assertEqual(len(set(fids2)), 2)
+        self.assertNotIn("auth-login", fids2)
+
 
 if __name__ == "__main__":
     unittest.main()

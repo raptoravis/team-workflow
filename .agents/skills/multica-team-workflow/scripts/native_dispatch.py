@@ -5038,8 +5038,21 @@ class NativeDispatcher:
             index_path = f".mtw/features/{self.scope}.json"
             data = self._gh_read_file_at_sha(sha, index_path)
         fmt = data.get("format")
-        if fmt not in ("mtw-features-v1", "mtw-features-v2") or data.get("scope") != self.scope:
+        if fmt not in ("mtw-features-v1", "mtw-features-v2"):
             raise ValueError("Invalid feature catalog identity")
+        catalog_scope = data.get("scope")
+        if catalog_scope != self.scope:
+            same_repo_branch = (
+                data.get("repository") == self.repository
+                and data.get("branch") == self.branch
+            )
+            if not (
+                index_path == ".mtw/features/index.json"
+                and isinstance(catalog_scope, str)
+                and catalog_scope.strip()
+                and same_repo_branch
+            ):
+                raise ValueError("Invalid feature catalog identity")
         if fmt == "mtw-features-v1":
             groups = data.get("categories") or {}
             return [(cat, None, items) for cat, items in groups.items()]
@@ -5050,7 +5063,7 @@ class NativeDispatcher:
                 raise ValueError("Invalid part key")
             p_path = part_path(index_path, key)
             part = self._gh_read_file_at_sha(sha, p_path)
-            if part.get("format") != "mtw-features-part-v1" or part.get("scope") != self.scope or part.get("category") != cat:
+            if part.get("format") != "mtw-features-part-v1" or part.get("scope") != catalog_scope or part.get("category") != cat:
                 raise ValueError("Part identity mismatch")
             result.append((cat, p_path, part.get("features") or []))
         return result
@@ -5628,7 +5641,12 @@ class NativeDispatcher:
             test_auth = self._probe_test_git_authorization()
             if test_auth:
                 cfg["test_git_authorization"] = test_auth
-            return fc.catalog_summary(cfg, allow_local_ref=True, github_fallback=True)
+            return fc.catalog_summary(
+                cfg,
+                allow_local_ref=True,
+                github_fallback=True,
+                allow_scope_migration=True,
+            )
         except Exception:
             return None
 
@@ -5735,7 +5753,7 @@ class NativeDispatcher:
         summary = self._probe_catalog_summary(tip)
         if isinstance(summary, dict):
             # 1. Incremental Feature Catalog update (at most 1 open catalog issue)
-            if self.scan_publish in ("split", "allow") and summary.get("status") in ("missing", "empty", "behind"):
+            if self.scan_publish in ("split", "allow") and summary.get("status") in ("missing", "empty", "behind", "scope_mismatch"):
                 has_open_catalog = any(
                     CATALOG_LABEL in issue_labels(i) and CONTROL_LABEL not in issue_labels(i)
                     for i in open_issues
@@ -5745,12 +5763,18 @@ class NativeDispatcher:
                     old_head = summary.get("head") or "none"
                     draft_id = f"cat-{short_tip}"
                     draft_title = multica_api.issue_title(f"更新功能清单 ({short_tip})", "catalog")
+                    extra_scope_line = (
+                        [f"- Scope 迁移：旧 scope `{summary.get('previous_scope')}` → 当前 scope `{self.scope}`（同步更新 `index.json` 与全部 `part-*.json` 的 `scope` 字段）"]
+                        if summary.get("status") == "scope_mismatch"
+                        else []
+                    )
                     body = "\n".join([
                         "### 目标与范围",
                         f"- 目标分支：`{self.branch}`",
                         f"- 目标提交：`{tip}`（上一清单基线：`{old_head}`，当前状态：`{summary.get('status')}`）",
                         f"- 清单路径：`{summary.get('path') or '.mtw/features/index.json'}`",
                         f"- 发布模式：`{self.scan_publish}`",
+                        *extra_scope_line,
                         "",
                         "### 验收标准",
                         "- 仅修改 `.mtw/features/**`（严禁改动业务源码或测试代码），排除 `.mtw/features/**` 与 `.mtw/tests/**` 自身提交。",
@@ -5907,7 +5931,8 @@ class NativeDispatcher:
             if not w["reasons"] and not w.get("paused") and not (w.get("cooldown_until") or 0) > 0
         ]
         qa_capacity = sum(max(0, int(w.get("limit", 1))) for w in qa_pool)
-        if open_findings < 15 and qa_capacity > 0 and len(open_explore_work) < qa_capacity:
+        explore_slots = min(max(0, qa_capacity - len(open_explore_work)), 6)
+        if open_findings < 15 and explore_slots > 0:
             all_issues = [
                 i for i in self._list_issues(include_closed=True)
                 if is_explore_labels(issue_labels(i))
@@ -5915,40 +5940,66 @@ class NativeDispatcher:
                 and issue_meta(i).get("mtw_intake_origin") != "explorebot"
             ]
             self._ensure_descriptions(all_issues)
-            want_refactor = self._should_dispatch_refactor(all_issues)
-            refactor_w = (
-                self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
-                if want_refactor
-                else None
-            )
-            nonce = uuid.uuid4().hex
-            refactor_target = self._select_next_refactor_target(tip, all_issues) if refactor_w else None
-            if refactor_w and refactor_target:
-                etitle = multica_api.issue_title(f"refactor:{refactor_target['target_id']}", "explore")
-                edesc = self._build_refactor_session_description(nonce, tip, refactor_target)
-                drafts.append({
-                    "id": f"exp-{nonce[:10]}",
-                    "kind": "explore",
-                    "title": etitle,
-                    "priority": "P1",
-                    "body": edesc,
-                })
-            else:
-                target = self._select_next_qa_target(tip, all_issues)
-                if target:
+            virtual_issues = list(all_issues)
+            now_iso = self.io.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+            planned_keys = set()
+            for _ in range(explore_slots):
+                want_refactor = self._should_dispatch_refactor(virtual_issues)
+                refactor_w = (
+                    self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
+                    if want_refactor
+                    else None
+                )
+                nonce = uuid.uuid4().hex
+                refactor_target = self._select_next_refactor_target(tip, virtual_issues) if refactor_w else None
+                if refactor_w and refactor_target:
+                    key = ("refactor", refactor_target["target_id"])
+                    if key in planned_keys:
+                        break
+                    planned_keys.add(key)
+                    draft_id = f"exp-{nonce[:10]}"
+                    etitle = multica_api.issue_title(f"refactor:{refactor_target['target_id']}", "explore")
+                    edesc = self._build_refactor_session_description(nonce, tip, refactor_target)
+                    drafts.append({
+                        "id": draft_id,
+                        "kind": "explore",
+                        "title": etitle,
+                        "priority": "P1",
+                        "body": edesc,
+                    })
+                else:
+                    target = self._select_next_qa_target(tip, virtual_issues)
+                    if not target:
+                        break
                     fid = target["feature"]["id"].strip()
+                    path_id = target["path"]["id"] if target.get("path") else None
+                    key = ("feature", fid, path_id)
+                    if key in planned_keys:
+                        break
+                    planned_keys.add(key)
+                    draft_id = f"exp-{nonce[:10]}"
                     etitle = multica_api.issue_title(fid, "explore")
                     if target["path"]:
                         etitle += " / " + target["path"]["id"]
                     edesc = self._build_qa_session_description(nonce, tip, target)
                     drafts.append({
-                        "id": f"exp-{nonce[:10]}",
+                        "id": draft_id,
                         "kind": "explore",
                         "title": etitle,
                         "priority": target.get("priority") or "P1",
                         "feature_id": fid,
                         "body": edesc,
                     })
+                virtual_issues.append({
+                    "id": f"virtual-{draft_id}",
+                    "status": "todo",
+                    "title": etitle,
+                    "description": edesc,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                    "labels": [{"name": EXPLORE_LABEL}],
+                    "metadata": {"mtw_native_scope": self.scope},
+                })
         elif open_findings >= 15:
             self._note("qa_paused_findings_cap", open_findings=open_findings)
 
