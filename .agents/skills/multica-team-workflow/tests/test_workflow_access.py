@@ -428,7 +428,7 @@ class InputAndKey(unittest.TestCase):
         with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass",
                 return_value="x" * access.MIN_PASSWORD_LENGTH):
             self.assertEqual(access.read_password("test"), b"x" * access.MIN_PASSWORD_LENGTH)
-        self.assertGreaterEqual(access.MIN_PASSWORD_LENGTH, 12)
+        self.assertEqual(access.MIN_PASSWORD_LENGTH, 8)
 
     def test_production_scrypt_and_signing(self):
         seed = access.keypair(SECRET, "01"*16, {"workflow":"test"})

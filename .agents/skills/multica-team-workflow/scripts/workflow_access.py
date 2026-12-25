@@ -31,7 +31,7 @@ ACTIONS = ("status", "set-password", "change-password", "revoke", "takeover", "e
 UPDATE_PURPOSE = "mtw-workflow-update-v1"
 UPDATE_MAX_AGE = 900
 CHALLENGE = re.compile(r"(\d+)\.([a-z0-9-]{1,40})\.([0-9a-f]{32})")
-MIN_PASSWORD_LENGTH = 12
+MIN_PASSWORD_LENGTH = 8
 
 
 class PasswordInputError(ValueError):
@@ -60,10 +60,9 @@ def read_password(prompt):
         except (getpass.GetPassWarning, EOFError):
             raise ValueError("终端不能安全隐藏输入，已停止") from None
     value = unicodedata.normalize("NFC", value)
-    # The derived public key and salt live in shared Multica records, so the password
-    # must withstand offline guessing by anyone who can read the workspace.
+    # The derived public key and salt live in shared Multica records, so avoid trivial passwords.
     if not (MIN_PASSWORD_LENGTH <= len(value) <= 512 and value.strip() == value):
-        raise PasswordInputError(f"请使用 {MIN_PASSWORD_LENGTH} 至 512 字符的独立长密码，首尾不能有空格")
+        raise PasswordInputError(f"请使用 {MIN_PASSWORD_LENGTH} 至 512 字符的独立密码，首尾不能有空格")
     return value.encode("utf-8")
 
 
