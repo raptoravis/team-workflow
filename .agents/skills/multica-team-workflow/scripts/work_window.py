@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 import uuid
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
@@ -595,6 +596,9 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true", help="Apply changes (default is read-only preview)")
     args = parser.parse_args(argv)
     try:
+        if args.apply:
+            from password_gate import require_update_authorization
+            require_update_authorization(args.state_dir, interactive=sys.stdin.isatty(), purpose="work-window")
         from installation_lock import installation_lock
         with installation_lock(args.state_dir, "work window apply") if args.apply else nullcontext():
             output = configure(

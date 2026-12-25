@@ -36,6 +36,7 @@ class NodeRefresh(unittest.TestCase):
         self.install.issues["control"]["workspace_id"] = "ws"
         self.install.calls.clear()
         self.enterContext(patch.dict(os.environ, MULTICA_DAEMON_ID="local"))
+        self.gate = self.enterContext(patch("password_gate.require_update_authorization", return_value=True))
         self.enterContext(patch.object(api, "cli", self.remote))
         self.enterContext(patch.object(fixture.provision, "cli", self.remote))
         self.enterContext(patch.object(fixture.provision, "issues", api.issues))
@@ -227,6 +228,18 @@ class NodeRefresh(unittest.TestCase):
                 wizard.main(["--reuse", "--refresh-nodes", "scan", "--state-dir", str(self.home), *args])
         with self.assertRaises(SystemExit):
             self.refresh("unknown")
+        self.assertFalse(self.writes())
+
+    def test_refresh_nodes_requires_verified_password_on_apply(self):
+        self.stage_old()
+        self.gate.reset_mock()
+        self.refresh("dispatch", apply=False)
+        self.gate.assert_not_called()
+        self.assertFalse(self.writes())
+        self.gate.side_effect = ValueError("尚未设置有效的共享工作流授权密码，已拒绝更新线上设置")
+        with self.assertRaises(SystemExit):
+            self.refresh("dispatch", apply=True)
+        self.gate.assert_called_once_with(self.home, interactive=False, purpose="refresh-nodes")
         self.assertFalse(self.writes())
 
     def test_failure_after_first_update_retries_only_the_unfinished_node(self):

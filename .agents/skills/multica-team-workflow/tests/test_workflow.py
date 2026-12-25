@@ -90,9 +90,11 @@ class Isolation(unittest.TestCase):
             "- `qa_mode=standard` 常规探索最多 60 分钟、80 次工具调用、8 张截图读取。到 55 分钟或 68 次调用即停止探索。",
             "- `qa_mode=story` 剧本试玩最多 120 分钟、160 次工具调用、10 张截图读取。到 110 分钟或 140 次调用即停止探索。",
             "- `qa_mode=refactor` 重构机会只读审计最多 60 分钟、80 次工具调用、4 张截图读取。到 55 分钟或 68 次调用即停止审计。",
+            "- `qa_mode=sweep` 大模块定期维护重构只读审计最多 120 分钟、160 次工具调用、6 张截图读取。到 110 分钟或 140 次调用即停止审计。",
         ]
         self.assertEqual(qa.splitlines().count("MTW_NATIVE_QA_BUDGET 3"), 1)
         self.assertEqual(qa.splitlines().count("MTW_NATIVE_QA_REFACTOR 1"), 1)
+        self.assertEqual(qa.splitlines().count("MTW_NATIVE_QA_SWEEP 1"), 1)
         self.assertEqual(dispatch.splitlines().count("MTW_NATIVE_QA_BUDGET 3"), 1)
         self.assertEqual(dispatch.splitlines().count("MTW_NATIVE_PY_DISPATCH 1"), 1)
         self.assertEqual([s for s in qa.splitlines() if s.startswith("- `qa_mode=")], budgets)

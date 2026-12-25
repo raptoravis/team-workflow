@@ -504,6 +504,12 @@ def main():
     if args.verify:
         result = verify_watchdog(args.state_dir.expanduser().resolve())
     else:
+        if args.apply:
+            from password_gate import require_update_authorization
+            try:
+                require_update_authorization(args.state_dir, interactive=sys.stdin.isatty(), purpose="watchdog-setup")
+            except (ValueError, RuntimeError, OSError) as error:
+                parser.exit(1, f"{error}\n")
         result = setup(args.state_dir, apply=args.apply, daemon_id=args.daemon_id, python_cmd=args.python_cmd)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

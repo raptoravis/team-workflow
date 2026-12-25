@@ -95,6 +95,7 @@ class FakeIO:
             if role == "qa":
                 lines.append("MTW_NATIVE_QA_BUDGET 3")
                 lines.append("MTW_NATIVE_QA_REFACTOR 1")
+                lines.append("MTW_NATIVE_QA_SWEEP 1")
             else:
                 lines.extend([
                     "MTW_NATIVE_ISSUE_WORKTREE 1",
@@ -1147,10 +1148,123 @@ class NativeDispatchTests(unittest.TestCase):
                 io.gh_responses[("run", "view", "55")] = {
                     "jobs": [dict(databaseId=42, name="deploy", conclusion="failure", steps=steps)]
                 }
+                io.gh_responses[("run", "view", "--job")] = (
+                    "deploy\tstep\t2026-12-25T10:27:33.7198533Z [ERR] ssh: connect to host failed\n"
+                    # Workflow scripts echoed by the runner carry ANSI prefixes and never count.
+                    "deploy\tUNKNOWN STEP\t2026-12-25T10:27:30.1Z ^[[36;1mTraceback (most recent call last):^[[0m\n"
+                    "deploy\tUNKNOWN STEP\t2026-12-25T10:27:30.2Z \x1b[36;1mTraceback (most recent call last):\x1b[0m\n"
+                )
                 report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
                 self.assertNotIn("created_issue", report["ci"])
                 self.assertEqual(report["ci"]["waiting_reason"], "ci_infrastructure")
                 self.assertEqual(report["dispatched"], 0)
+                read_log = any(c[:3] == ("run", "view", "--job") for c in io.gh_calls)
+                infra = any(nd.NON_CODE_INFRA_CI_FAIL_RE.search(s["name"]) for s in steps)
+                self.assertEqual(read_log, bool(steps) and not infra)
+
+    def test_deploy_host_step_python_traceback_files_ci_repair_issue(self):
+        log = (
+            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.70Z [*]  checking rolling-release schema\n"
+            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.7198533Z Traceback (most recent call last):\r\n"
+            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.72Z   File \"backend/scripts/check.py\", line 39, in <module>\r\n"
+            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.73Z ModuleNotFoundError: No module named 'x'\r\n"
+            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:34.00Z ##[error]Process completed with exit code 1.\n"
+        )
+        for step_name in ("Run deploy-branch.sh on host", "Smoke test"):
+            with self.subTest(step=step_name):
+                cfg, io = self._failed_branch_ci()
+                io.gh_responses[("run", "view", "55")] = {"jobs": [dict(
+                    databaseId=160041900753, name="deploy", conclusion="failure",
+                    steps=[dict(name="Make slim tarball", conclusion="success"),
+                           dict(name=step_name, conclusion="failure")],
+                )]}
+                io.gh_responses[("run", "view", "--job")] = log
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+                iid = report["ci"].get("created_issue")
+                self.assertTrue(iid, report["ci"])
+                self.assertIn(("run", "view", "--job", "160041900753", "--repo", "org/repo", "--log-failed"),
+                              io.gh_calls)
+                issue = io.issues[iid]
+                self.assertIn(nd.CI_REPAIR_LABEL, nd.issue_labels(issue))
+                desc = issue["description"]
+                self.assertTrue(desc.startswith(f"MTW_BRANCH_CI {cfg['native_scope']} {SHA_TIP} "))
+                self.assertIn(f"`{step_name}`", desc)
+                self.assertIn("Python Traceback", desc)
+                self.assertIn("\nTraceback (most recent call last):\n", desc)
+                self.assertIn("ModuleNotFoundError: No module named 'x'", desc)
+                self.assertNotIn("2026-12-25T10:27:33.72Z", desc)
+                self.assertNotIn("checking rolling-release schema", desc)
+                origin = json.loads(issue["metadata"]["mtw_ci_origin"])
+                self.assertEqual(origin["failures"][0]["job_id"], 160041900753)
+
+    def test_deploy_rolling_migration_gate_traceback_skips_ci_repair(self):
+        long_frames = "".join(
+            f'deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.72Z   File "frame_{i}.py", line {i}, in step\n'
+            for i in range(80)
+        )
+        for label, log in (
+            ("short", (
+                "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.7198533Z Traceback (most recent call last):\n"
+                "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.72Z   File \"/opt/dokiworlds/releases/dev-green/backend/scripts/check_rolling_schema.py\", line 19, in require_current_schema\n"
+                "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.72Z     raise RuntimeError('Rolling release requires the database at the candidate migration heads. ')\n"
+                "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.72Z RuntimeError: Rolling release requires the database at the candidate migration heads. Apply a separately reviewed, backwards-compatible migration before retrying; the live API has not been restarted.\n"
+                "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:34.00Z Traceback (most recent call last):\n"
+                "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:34.01Z subprocess.CalledProcessError: Command ... returned non-zero exit status 1.\n"
+            )),
+            ("beyond-60-lines", (
+                "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.7198533Z Traceback (most recent call last):\n"
+                + long_frames +
+                "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:34.00Z RuntimeError: Rolling release requires the database at the candidate migration heads.\n"
+            )),
+            ("transient-network-traceback", (
+                "deploy\tSmoke test\t2026-12-25T10:27:33.7198533Z Traceback (most recent call last):\n"
+                "deploy\tSmoke test\t2026-12-25T10:27:33.72Z   File \"smoke.py\", line 12, in <module>\n"
+                "deploy\tSmoke test\t2026-12-25T10:27:33.73Z httpx.ConnectTimeout: timed out\n"
+            )),
+        ):
+            with self.subTest(case=label):
+                cfg, io = self._failed_branch_ci()
+                io.gh_responses[("run", "view", "55")] = {"jobs": [dict(
+                    databaseId=160041900753, name="deploy", conclusion="failure",
+                    steps=[dict(name="Make slim tarball", conclusion="success"),
+                           dict(name="Run deploy-branch.sh on host", conclusion="failure")],
+                )]}
+                io.gh_responses[("run", "view", "--job")] = log
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+                self.assertNotIn("created_issue", report["ci"])
+                self.assertEqual(report["ci"]["waiting_reason"], "ci_infrastructure")
+                self.assertEqual(report["dispatched"], 0)
+                self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_deploy_traceback_log_read_failure_waits_without_issue(self):
+        cfg, io = self._failed_branch_ci()
+        io.gh_responses[("run", "view", "55")] = {"jobs": [dict(
+            databaseId=7, name="deploy", conclusion="failure",
+            steps=[dict(name="Run deploy-branch.sh on host", conclusion="failure")])]}
+        original = io.gh
+
+        def flaky(*args, parse_json=True):
+            if args[:3] == ("run", "view", "--job"):
+                raise RuntimeError("log unavailable")
+            return original(*args, parse_json=parse_json)
+
+        io.gh = flaky
+        with patch.object(nd.time, "sleep"):
+            report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+        self.assertEqual(report["ci"]["waiting_reason"], "github_read_unavailable")
+        self.assertNotIn("created_issue", report["ci"])
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_traceback_excerpt_bounds_and_strips_log_prefixes(self):
+        self.assertIsNone(nd.traceback_excerpt(None))
+        self.assertIsNone(nd.traceback_excerpt("2026-12-25T10:00:00Z all good\n"))
+        raw = "2026-12-25T10:00:00.1Z Traceback (most recent call last):\n" + "".join(
+            f"2026-12-25T10:00:01Z   frame ```{i}\n" for i in range(200))
+        text = nd.traceback_excerpt(raw)
+        self.assertTrue(text.startswith("Traceback (most recent call last):\n  frame '''0"))
+        self.assertNotIn("```", text)
+        self.assertTrue(text.endswith("（已截断）"))
+        self.assertLessEqual(len(text), nd.TRACEBACK_EXCERPT_CHARS + 20)
 
     def test_ci_read_failure_does_not_block_normal_dispatch(self):
         cfg = make_config()
@@ -1861,6 +1975,109 @@ class NativeDispatchTests(unittest.TestCase):
                 "description": disp._build_refactor_session_description(f"n{idx}", SHA_TIP, target),
             })
         self.assertEqual(len(set(seen_ids)), len(nd.REFACTOR_LENSES) * 2)
+
+    def _sweep_tree(self):
+        return {
+            "git/ref/heads/dev": {"object": {"sha": SHA_TIP}},
+            f"git/trees/{SHA_TIP}": {
+                "tree": [
+                    {"path": "backend", "type": "tree", "sha": "1" * 40},
+                    {"path": "frontend", "type": "tree", "sha": "2" * 40},
+                ]
+            },
+            f"git/trees/{'1' * 40}": {"tree": []},
+            f"git/trees/{'2' * 40}": {"tree": []},
+        }
+
+    def test_sweep_is_due_every_48_hours_and_rotates_least_recent_module(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.gh_responses = self._sweep_tree()
+        disp = nd.NativeDispatcher(cfg, mode="qa", io=io)
+        now = io.now()
+
+        def stamp(hours):
+            return (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        std = dict(id="std", status="done", created_at=stamp(47), title="mtw:[explore] feat", description="")
+        self.assertFalse(disp._should_dispatch_sweep([]))
+        self.assertFalse(disp._should_dispatch_sweep([std]))
+        self.assertTrue(disp._should_dispatch_sweep([dict(std, created_at=stamp(49))]))
+
+        target = disp._select_next_sweep_target(SHA_TIP, [])
+        desc = disp._build_sweep_session_description("n1", SHA_TIP, target)
+        title = nd.multica_api.issue_title(f"sweep:{target['target_id']}", "explore")
+        self.assertTrue(title.startswith("mtw:[explore] sweep:"))
+        self.assertEqual(nd.SWEEP_TARGET_RE.search(title)[1], nd.SWEEP_TARGET_RE.search(desc)[1])
+        self.assertEqual(desc.count(nd.budget_line("sweep")), 1)
+        for cid, name, _, _ in nd.SWEEP_CHECKLIST:
+            self.assertIn(f"`{cid}` {name}", desc)
+        self.assertIn(SHA_TIP, desc)
+        sweep = dict(id="sw1", status="done", created_at=stamp(10), title=title, description=desc)
+        session = dict(sweep)
+        self.assertTrue(nd._is_sweep_qa_session(session) and nd._is_refactor_qa_session(session))
+        # A recent or still-open sweep holds the next one back.
+        self.assertFalse(disp._should_dispatch_sweep([dict(std, created_at=stamp(100)), sweep]))
+        self.assertFalse(disp._should_dispatch_sweep([dict(sweep, status="in_progress", created_at=stamp(60))]))
+        self.assertTrue(disp._should_dispatch_sweep([dict(sweep, created_at=stamp(49))]))
+        # The next sweep picks the module that has not been swept yet.
+        nxt = disp._select_next_sweep_target(SHA_TIP, [sweep])
+        self.assertNotEqual(nxt["module_path"], target["module_path"])
+        self.assertEqual(nxt["mode"], "sweep")
+
+    def test_sweep_does_not_change_refactor_cadence_or_rotation(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.gh_responses = self._sweep_tree()
+        disp = nd.NativeDispatcher(cfg, mode="qa", io=io)
+        target = disp._select_next_sweep_target(SHA_TIP, [])
+        sweep = dict(id="sw", status="done", created_at="2026-12-18T11:30:00Z",
+                     title=f"mtw:[explore] sweep:{target['target_id']}",
+                     description=disp._build_sweep_session_description("n", SHA_TIP, target))
+        standard = [dict(id=f"s{i}", status="done", created_at=f"2026-12-18T11:0{i}:00Z",
+                         title=f"mtw:[explore] feat-{i}", description="- `qa_mode=standard`") for i in range(3)]
+        self.assertTrue(disp._should_dispatch_refactor(standard + [sweep]))
+        self.assertEqual(disp._select_next_refactor_target(SHA_TIP, [sweep]),
+                         disp._select_next_refactor_target(SHA_TIP, []))
+
+    def test_qa_lane_dispatches_sweep_session_once_48_hours_have_passed(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.gh_responses = self._sweep_tree()
+        old = io.add_issue(
+            "qa-old", status="done", labels=("mtw:type:qa-session",),
+            title="mtw:[QA Session] 2026-12-15 feat-old",
+            description=f"MTW_QA_SESSION {cfg['native_scope']} n0\n- `qa_mode=standard`",
+            metadata={"mtw_native_scope": cfg["native_scope"]},
+        )
+        old["created_at"] = "2026-12-15T10:00:00Z"
+        report = nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        self.assertGreaterEqual(report["dispatched"], 1)
+        created = [i for iid, i in io.issues.items() if iid.startswith("issue-")]
+        sweeps = [i for i in created if "qa_mode=sweep" in i["description"]]
+        self.assertEqual(len(sweeps), 1)
+        self.assertTrue(sweeps[0]["title"].startswith("mtw:[explore] sweep:"))
+        self.assertIn("dead-code", sweeps[0]["description"])
+
+        # An older QAbot lacking MTW_NATIVE_QA_SWEEP 1 (only MTW_NATIVE_QA_REFACTOR 1) must NOT receive sweep sessions.
+        cfg_old = make_config()
+        io_old = FakeIO(cfg_old)
+        io_old.gh_responses = self._sweep_tree()
+        for agent in io_old.agents:
+            if agent["id"] == "agent-qa":
+                agent["instructions"] = "\n".join(
+                    line for line in agent["instructions"].splitlines() if line != "MTW_NATIVE_QA_SWEEP 1"
+                )
+        old2 = io_old.add_issue(
+            "qa-old", status="done", labels=("mtw:type:qa-session",),
+            title="mtw:[QA Session] 2026-12-15 feat-old",
+            description=f"MTW_QA_SESSION {cfg_old['native_scope']} n0\n- `qa_mode=standard`",
+            metadata={"mtw_native_scope": cfg_old["native_scope"]},
+        )
+        old2["created_at"] = "2026-12-15T10:00:00Z"
+        nd.NativeDispatcher(cfg_old, mode="qa", io=io_old).run()
+        created_old = [i for iid, i in io_old.issues.items() if iid.startswith("issue-")]
+        self.assertFalse(any("qa_mode=sweep" in i["description"] for i in created_old))
 
     def test_quota_failure_on_old_runtime_skips_cooldown_after_engine_switch(self):
         cfg = make_config()

@@ -121,6 +121,7 @@ def template(name: str) -> str:
             "已到期、无临时覆盖且不在排班时段内、mode=drain、mtw_native_claim.drain 为 true 或存在 mtw_native_drain_closing 时只完成原单指定的路径或审计范围，"
             "禁止探索新问题、另选路径或登记新提单草案；偶遇问题和证据记在原单评论，按实际结果正常报告和交接。\n"
             "refactor 审计发现多类互不依赖的优化项时，须按独立主题拆单（每单严格聚焦 1 个优化主题且目标文件不超过 8 个），禁止将多类无关优化或 20+ 文件打包进同一张超大工单；"
+            "sweep 大模块定期维护单须按正文清单逐项检查并逐项写结论，每项发现各自登记草案，不得合并成一张单；"
             "若前端由 package-lock.json 托管，工单验证命令建议写 npm --prefix frontend exec -- vitest（勿写 pnpm）。\n"
         ) + content
     if name == "multica-scanbot-catalog":

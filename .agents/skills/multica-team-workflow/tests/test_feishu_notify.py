@@ -585,14 +585,14 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
                 report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
                 return report, server.requests
 
-        # 45 minutes and 119 minutes must NOT fire silent_run alert (threshold is 7200s / 2h)
-        for quiet_age in (2701, 7140):
+        # 45 minutes, 2 hours and 239 minutes must NOT fire silent_run alert (threshold is 14400s / 4h)
+        for quiet_age in (2701, 7320, 14340):
             report, reqs = run_with_age(quiet_age)
             self.assertEqual(report["blocked"], [])
             self.assertEqual(reqs, [])
 
-        # Past 2 hours fires soft orange worker_alert card (not red system_block)
-        report, reqs = run_with_age(7320)
+        # Past 4 hours fires soft orange worker_alert card (not red system_block)
+        report, reqs = run_with_age(14520)
         self.assertEqual(report["blocked"], [{"id": "iss-long", "reason": "silent_run:run-long-1"}])
         self.assertEqual(len(reqs), 1)
         self.assertEqual(report["notifications"]["events"][0]["event_type"], "worker_alert")
@@ -602,7 +602,7 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
         self.assertIn("流程未中断", card["header"]["title"]["content"])
         md = card["elements"][0]["content"]
         self.assertIn("调度正常等待中", md)
-        self.assertIn("提醒阈值 120 分钟", md)
+        self.assertIn("提醒阈值 240 分钟", md)
         self.assertIn("调度器未中断且会继续等待", md)
 
         # Fallback: even legacy event_type="system_block" with silent_run reason renders soft orange card
@@ -616,6 +616,55 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(legacy_card["header"]["template"], "orange")
         self.assertIn("长耗时提醒", legacy_card["header"]["title"]["content"])
+
+    def test_simultaneous_silent_runs_are_merged_into_one_digest_card(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        self._wire_agent_owners(io)
+        started_iso = (io.now() - timedelta(seconds=14520)).isoformat().replace("+00:00", "Z")
+        for n in (1, 2):
+            ticket = f"170000000{n}.abcdef.dev.agent-dev"
+            io.add_issue(
+                f"iss-long-{n}",
+                status="in_progress",
+                assignee="agent-dev",
+                labels=["mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"],
+                metadata={
+                    "mtw_native_scope": cfg["native_scope"],
+                    "mtw_ticket": ticket,
+                    "mtw_native_claim": json.dumps({
+                        "ticket": ticket, "agent": "agent-dev", "role": "dev",
+                        "run_id": f"run-long-{n}", "state": "assigned",
+                    }),
+                },
+            )
+            io.runs[f"iss-long-{n}"] = [{
+                "id": f"run-long-{n}", "agent_id": "agent-dev", "status": "running", "started_at": started_iso,
+            }]
+        with tempfile.TemporaryDirectory() as tmp:
+            server = FakeFeishuServer()
+            notifier = self._make_notifier(tmp, server)
+            report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+            self.assertEqual({b["reason"] for b in report["blocked"]}, {"silent_run:run-long-1", "silent_run:run-long-2"})
+            self.assertEqual(len(server.requests), 1)
+            # Health snapshot on CONTROL must include the silent-run notification sent before _write_health().
+            health = json.loads(io.issues[cfg["control_issue"]]["metadata"]["mtw_native_health"])
+            self.assertEqual(health["notifications"]["sent"], 1)
+            card = server.requests[0]["payload"]["card"]
+            self.assertEqual(card["header"]["template"], "orange")
+            self.assertIn("长耗时提醒", card["header"]["title"]["content"])
+            md = card["elements"][0]["content"]
+            self.assertIn("多个执行节点 Run", md)
+            self.assertIn("这些 Run 仍在运行中", md)
+            self.assertIn("共 2 个 Run", md)
+            self.assertIn("run-long-1", md)
+            self.assertIn("run-long-2", md)
+
+            # When run-long-1 finishes and only run-long-2 remains stalled, run-long-2 must NOT re-alert.
+            io.issues["iss-long-1"]["status"] = "done"
+            report2 = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(report2["notifications"]["skipped_dedupe"], 1)
 
 
 class FeishuCliHealthAndCleanupTests(unittest.TestCase):

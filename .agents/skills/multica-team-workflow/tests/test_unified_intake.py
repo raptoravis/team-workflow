@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1854,6 +1854,37 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
         fids2 = [x["feature_id"] for x in exp_items2]
         self.assertEqual(len(set(fids2)), 2)
         self.assertNotIn("auth-login", fids2)
+
+    def test_explorebot_plans_single_sweep_draft_when_48_hours_have_passed(self):
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        exp, cli, cfg = helper._make_dispatcher("qa")
+        tip = "a" * 40
+        exp._gh_branch_tip = lambda: tip
+        exp.pools["qa"][0]["max_concurrent_tasks"] = 3
+        exp._pool_status["qa"][0]["limit"] = 3
+        cli.agents["qa-1"]["instructions"] += "\nMTW_NATIVE_QA_REFACTOR 1\nMTW_NATIVE_QA_SWEEP 1"
+        exp._pool_status["qa"][0]["has_qa_refactor"] = True
+        exp._pool_status["qa"][0]["has_qa_sweep"] = True
+        exp._should_dispatch_refactor = lambda _all: False
+        exp._gh_list_code_modules = lambda _sha: ["backend", "frontend"]
+        exp._select_next_qa_target = lambda _sha, _all: None
+        exp._probe_catalog_summary = lambda _tip: {"status": "valid", "head": tip, "path": ".mtw/features/index.json"}
+        exp._probe_testcase_targets = lambda _tip, _sum: []
+        exp._probe_verify_skill_drift = lambda _tip: None
+        old = cli.add_issue(
+            "exp-old", title="mtw:[explore] auth-login", status="done",
+            creator_type="agent", creator_id="issue-1", labels=[contract.EXPLORE_LABEL],
+            desc=f"MTW_QA_SESSION {cfg['native_scope']} 0123456789abcdef\n- 功能 ID：`auth-login`\n",
+            meta={"mtw_native_scope": cfg["native_scope"]},
+        )
+        old["created_at"] = (exp.io.now() - timedelta(hours=49)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        exp._run_qa_lane([i for i in cli.issues.values() if i["status"] != "done"])
+        carriers = [i for i in cli.issues.values() if i["metadata"].get("mtw_intake_origin") == "explorebot"]
+        self.assertEqual(len(carriers), 1)
+        reqs = intake_handoff.parse_intake_requests(carriers[0]["metadata"]["mtw_intake_requests"])
+        sweeps = [x for x in reqs["items"] if x["kind"] == "explore" and " sweep:" in x["title"]]
+        self.assertEqual(len(sweeps), 1)
+        self.assertEqual(sweeps[0]["title"], "mtw:[explore] sweep:backend")
 
 
 if __name__ == "__main__":

@@ -799,6 +799,37 @@ class Resilience(unittest.TestCase):
         self.runner(io).run()
         self.assertLessEqual(int(item["metadata"]["mtw_native_retry_until"]) - int(io.now().timestamp()), 300)
 
+    def test_mergeability_alert_only_when_unknown_on_unchanged_refs(self):
+        _, io = self.fixture._merge_ready()
+        item = io.issues["bug-ci"]
+        io.gh_responses[("pr", "view")].update(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
+
+        def alerts():
+            return [c for c in self.alerts.notify.call_args_list if c.kwargs.get("reason") == "mergeability_pending"]
+
+        def run():
+            self.runner(io).run()
+            return json.loads(item["metadata"]["mtw_observation_wait"])
+
+        mark = run()
+        self.assertEqual((mark["reason"], mark["scope"]), ("mergeability_pending", f"{fixtures.SHA_TIP}:{fixtures.SHA_COMMIT}"))
+        # Other tickets keep merging into the target branch; every advance restarts GitHub's
+        # mergeability computation, so a cumulative wait is not a stuck PR.
+        for tip in ("ad" * 20, "be" * 20):
+            self.advance(io, minutes=20)
+            io.gh_responses["git/ref/heads/dev"] = {"object": {"sha": tip}}
+            io.gh_responses[f"compare/{fixtures.SHA_BASE}...{tip}"] = {"status": "ahead"}
+            self.assertEqual(run()["scope"], f"{tip}:{fixtures.SHA_COMMIT}")
+        self.assertEqual(alerts(), [])
+        # Unchanged refs: alert only once GitHub stays undecided past the threshold.
+        self.advance(io, minutes=nd.MERGEABILITY_ALERT_AFTER // 60 - 1)
+        run()
+        self.assertEqual(alerts(), [])
+        self.advance(io, minutes=2)
+        run()
+        self.assertEqual(len(alerts()), 1)
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+
     def test_fresh_pr_empty_checks_waits_gracefully_and_wake_does_not_coalesce_completed_run(self):
         import check_runtime
         import dispatch_runtime

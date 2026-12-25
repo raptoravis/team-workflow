@@ -5,8 +5,6 @@ import copy
 import json
 import os
 import re
-import shlex
-import shutil
 import socket
 import subprocess
 import sys
@@ -756,6 +754,7 @@ def configure(args):
         select_set(args,Path(args.repo_dir).resolve(),choose,sys.stdin.isatty() and not args.non_interactive)
         return cleanup(args)
     interactive = sys.stdin.isatty() and not args.non_interactive
+    password_interactive = getattr(args, "_password_interactive", interactive)
     args.postfix_selector = lambda old, member, machine, nodes: select_postfix(
         args, old, member, machine, nodes, interactive)
     repo = Path(git(args.repo_dir, "rev-parse", "--show-toplevel")).resolve()
@@ -791,7 +790,7 @@ def configure(args):
     with api_session():
         outcome = _configure_in_session(args, repo, home, team_file, previous, manifests, last, interactive, concurrency, general_options)
     if outcome and outcome.get("first_admin_setup"):
-        setup_initial_workflow_password(home, interactive=interactive)
+        setup_initial_workflow_password(home, interactive=password_interactive)
     if outcome and outcome.get("admin_applied") and interactive:
         from feishu_notify import run_setup_guide, setup_guidance
         feishu_guide = setup_guidance(home)
@@ -805,232 +804,26 @@ def configure(args):
                 run_setup_guide(home)
 
 
-def _has_cryptography():
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: F401
-        return True
-    except ImportError:
-        return False
-
-
-def _workflow_password_commands(home):
-    wizard_script = Path(__file__).resolve()
-    req_file = wizard_script.parents[1] / "requirements-workflow-access.txt"
-    uv = shutil.which("uv")
-    uv_prefix = None
-    uv_display_prefix = None
-    if req_file.is_file() and uv:
-        tail = [
-            "run", "--no-project", "--python", "3.12",
-            "--with-requirements", str(req_file),
-            "python", str(wizard_script), "--workflow-access",
-            "set-password", "--state-dir", str(home),
-        ]
-        uv_prefix = [uv, *tail]
-        uv_display_prefix = ["uv", *tail]
-    py_prefix = [
-        sys.executable or "python", str(wizard_script), "--workflow-access",
-        "set-password", "--state-dir", str(home),
-    ]
-    return uv, req_file, uv_prefix, uv_display_prefix, py_prefix
-
-
-_WIN_CMD_META = frozenset(' \t"&()|<>^;,\'$`')
-_POSIX_CMD_META = frozenset(' \t"\'&()|<>;$`\\!*?[]{}~#')
-
-
-def _quote_cmd_arg(value, *, windows=None):
-    if windows is None:
-        windows = os.name == "nt"
-    text = str(value)
-    if windows:
-        if not text or any(c in _WIN_CMD_META for c in text):
-            escaped = text.replace("`", "``").replace('"', '`"').replace("$", "`$")
-            return f'"{escaped}"'
-        return text
-    if not text or any(c in _POSIX_CMD_META for c in text):
-        return shlex.quote(text)
-    return text
-
-
-def _format_cmd(parts, *, windows=None):
-    if windows is None:
-        windows = os.name == "nt"
-    formatted = [_quote_cmd_arg(p, windows=windows) for p in parts]
-    if windows and formatted and formatted[0].startswith('"'):
-        return "& " + " ".join(formatted)
-    return " ".join(formatted)
-
-
-def _print_manual_password_steps(
-    uv_display_prefix, py_prefix, *, req_file=None, needs_deps=False, uv_failed=False
-):
-    use_uv = bool(uv_display_prefix and needs_deps and not uv_failed)
-    cmd = uv_display_prefix if use_uv else py_prefix
-    print("请原管理员在交互终端运行预览并确认设置共享工作流授权密码：")
-    print("（以下命令按 PowerShell 语法输出；bash/zsh 请去掉行首的 &，并按需调整引号。）" if os.name == "nt"
-          else "（以下命令按 bash/zsh 语法输出；PowerShell 请改用双引号并在带空格的可执行文件前加 &。）")
-    if not use_uv and needs_deps and req_file is not None and req_file.is_file():
-        print(" ", _format_cmd([sys.executable or "python", "-m", "pip", "install", "-r", str(req_file)]))
-    print(" ", _format_cmd(cmd))
-    print(" ", _format_cmd([*cmd, "--apply", "--confirm", "<本次预览的 confirm>"]))
+from password_gate import format_cmd as _format_cmd, quote_cmd_arg as _quote_cmd_arg  # noqa: E402,F401
 
 
 def setup_initial_workflow_password(home, *, interactive=False):
-    uv, req_file, uv_prefix, uv_display_prefix, py_prefix = _workflow_password_commands(home)
-    has_crypto = _has_cryptography()
-
-    def _print_steps(*, uv_failed=False):
-        _print_manual_password_steps(
-            uv_display_prefix, py_prefix, req_file=req_file, needs_deps=not has_crypto, uv_failed=uv_failed
-        )
-
+    """Mandatory after the first administrator bootstrap; the password is only typed in a real terminal."""
+    from password_gate import ensure_configured, print_required
     native_file = home / "native.json"
     if not native_file.is_file() or native_file.is_symlink() or native_file.resolve() != native_file:
         print("未找到可信的 native.json（缺失或位于重定向路径），无法自动设置共享工作流授权密码。")
-        _print_steps()
+        print_required(home, "安装已完成，但尚未设置共享工作流授权密码；设置之前，所有线上设置更新都会被拒绝。")
         return dict(status="missing_native")
+    return ensure_configured(home, interactive=interactive)
 
-    def _skip_on_interrupt():
-        print("\n已跳过密码设置，管理员安装已完成。")
-        _print_steps()
-        return dict(status="skipped")
 
-    if not interactive:
-        print("首次管理员安装尚未设置共享工作流授权密码（非交互模式不通过命令参数或聊天接收密码）。")
-        _print_steps()
-        return dict(status="non_interactive")
-    print("首次管理员安装：设置共享工作流授权密码（20–512 字符，用于其他管理员应急代改、接管或远程清理；仅在终端隐藏输入，不落盘不上传）。")
-    if has_crypto:
-        import uuid as _uuid
-        import workflow_access
-        config = load(native_file)
-        prof_token = profile.set(config.get("profile") or None)
-        ws_val = None
-        if config.get("workspace"):
-            try:
-                ws_val = str(_uuid.UUID(str(config["workspace"])))
-            except (ValueError, TypeError):
-                ws_val = None
-        ws_token = workspace_id.set(ws_val)
-        try:
-            try:
-                # Same guard as the standalone `--workflow-access` entry point: never write to another workspace.
-                multica_api.check_scope(config)
-                preview = workflow_access.manage(config, "set-password", api=cli, apply=False)
-            except KeyboardInterrupt:
-                return _skip_on_interrupt()
-            except (ValueError, RuntimeError, OSError, KeyError) as exc:
-                print(f"共享工作流授权密码预检未完成：{exc}")
-                _print_steps()
-                return dict(status="fallback", error=str(exc))
-            if not isinstance(preview, dict):
-                print("共享工作流授权密码预检输出格式异常。")
-                _print_steps()
-                return dict(status="fallback", error="invalid preview payload")
-            if preview.get("enabled"):
-                print("共享工作流授权密码已配置。")
-                return dict(status="already_set")
-            confirm = preview.get("confirm")
-            if not isinstance(confirm, str) or not confirm:
-                print("共享工作流授权密码预检缺少确认令牌。")
-                _print_steps()
-                return dict(status="fallback", error="missing confirm token")
-            for attempt in range(3):
-                try:
-                    result = workflow_access.manage(
-                        config, "set-password", api=cli, apply=True, confirm=confirm
-                    )
-                except KeyboardInterrupt:
-                    return _skip_on_interrupt()
-                except workflow_access.PasswordInputError as exc:
-                    msg = str(exc)
-                    print(msg)
-                    if attempt < 2:
-                        try:
-                            answer = input("是否重新输入密码？[Y/n] ").strip().lower()
-                        except (KeyboardInterrupt, EOFError):
-                            return _skip_on_interrupt()
-                        if answer not in ("", "y", "yes"):
-                            _print_steps()
-                            return dict(status="skipped")
-                        continue
-                    _print_steps()
-                    return dict(status="fallback", error=msg)
-                except (ValueError, RuntimeError, OSError) as exc:
-                    print(f"共享工作流授权密码设置失败：{exc}")
-                    _print_steps()
-                    return dict(status="fallback", error=str(exc))
-                print("共享工作流授权密码已设置（验签记录已写入 CONTROL，密码不落盘）。")
-                return dict(status="configured", via="local", result=result)
-            _print_steps()
-            return dict(status="fallback")
-        finally:
-            workspace_id.reset(ws_token)
-            profile.reset(prof_token)
-    if uv and uv_prefix:
-        print("当前 Python 环境未安装 cryptography，将通过 uv 隔离环境设置共享工作流授权密码。")
-        for attempt in range(3):
-            # The confirm token expires after 600 s and a password prompt can outlive it,
-            # so every attempt starts from a fresh preview.
-            try:
-                preview_proc = subprocess.run(
-                    uv_prefix, capture_output=True, text=True, encoding="utf-8", check=False
-                )
-            except KeyboardInterrupt:
-                return _skip_on_interrupt()
-            except OSError as exc:
-                print(f"无法启动 uv：{exc}")
-                _print_steps(uv_failed=True)
-                return dict(status="fallback", error=str(exc))
-            if preview_proc.returncode != 0:
-                err = (preview_proc.stderr or preview_proc.stdout or "").strip()
-                print(f"共享工作流授权密码预检未完成：{err}")
-                _print_steps(uv_failed=True)
-                return dict(status="fallback", error=err)
-            try:
-                preview = json.loads(preview_proc.stdout)
-            except ValueError as exc:
-                print(f"无法解析密码预检输出：{exc}")
-                _print_steps(uv_failed=True)
-                return dict(status="fallback", error=str(exc))
-            if not isinstance(preview, dict):
-                print("共享工作流授权密码预检输出格式异常。")
-                _print_steps(uv_failed=True)
-                return dict(status="fallback", error="invalid preview payload")
-            if preview.get("enabled"):
-                print("共享工作流授权密码已配置。")
-                return dict(status="already_set")
-            confirm = preview.get("confirm")
-            if not isinstance(confirm, str) or not confirm:
-                print("共享工作流授权密码预检缺少确认令牌。")
-                _print_steps(uv_failed=True)
-                return dict(status="fallback", error="missing confirm token")
-            try:
-                apply_proc = subprocess.run([*uv_prefix, "--apply", "--confirm", confirm], check=False)
-            except KeyboardInterrupt:
-                return _skip_on_interrupt()
-            except OSError as exc:
-                print(f"无法启动 uv：{exc}")
-                _print_steps(uv_failed=True)
-                return dict(status="fallback", error=str(exc))
-            if apply_proc.returncode == 0:
-                print("共享工作流授权密码已设置（验签记录已写入 CONTROL，密码不落盘）。")
-                return dict(status="configured", via="uv")
-            if attempt < 2:
-                try:
-                    answer = input("密码未完成设置，是否重试？[Y/n] ").strip().lower()
-                except (KeyboardInterrupt, EOFError):
-                    return _skip_on_interrupt()
-                if answer not in ("", "y", "yes"):
-                    _print_steps()
-                    return dict(status="skipped")
-                continue
-        _print_steps(uv_failed=True)
-        return dict(status="fallback")
-    print("当前 Python 环境未安装 cryptography，且未检测到 uv，未能自动设置共享工作流授权密码。")
-    _print_steps()
-    return dict(status="fallback")
+def _completed_admin(native_doc, set_doc):
+    return bool(
+        native_doc.get("control_issue")
+        and (native_doc.get("embedded") or {}).get("dispatcher_agent")
+        and not set_doc.get("provisioning")
+    )
 
 
 def _configure_in_session(args, repo, home, team_file, previous, manifests, last, interactive, concurrency, general_options):
@@ -1633,8 +1426,15 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                         keep.add(gp["agent"])
                     prune_extra_agents(home, dict(planned, owner=user["id"]), keep, cli, apply=False, agents=remote)
     if not args.apply and (not interactive or input("应用以上变更？[y/N] ").strip().lower() != "y"):
+        if args.team and _completed_admin(saved_native_preflight, saved_set_preflight):
+            print("提示：应用本次更新时须验证共享工作流授权密码（非交互运行会弹出密码窗口），没有有效密码将拒绝更新。")
         print("仅预览，未修改项目或节点。")
         return
+    if args.team and _completed_admin(saved_native_preflight, saved_set_preflight):
+        # Online settings of a finished administrator installation change only with the valid password.
+        from password_gate import require_update_authorization
+        password_interactive = getattr(args, "_password_interactive", interactive)
+        require_update_authorization(home, interactive=password_interactive, purpose="wizard-update")
     from installation_lock import installation_lock
     with installation_lock(home, "wizard apply"):
         stored_host = descriptor(home).get("hostname")
@@ -1782,12 +1582,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
             write_json(team_file, data)
             print_scan_bootstrap(scan_bootstrap)
         print("本机配置已同步", member)
-    had_completed_admin = bool(
-        saved_native_preflight.get("control_issue")
-        and (saved_native_preflight.get("embedded") or {}).get("dispatcher_agent")
-        and not saved_native_preflight.get("pending_registration")
-        and not saved_set_preflight.get("provisioning")
-    )
+    had_completed_admin = _completed_admin(saved_native_preflight, saved_set_preflight)
     return dict(
         admin_applied=bool(args.team),
         first_admin_setup=bool(args.team and not had_completed_admin),
@@ -1906,20 +1701,26 @@ def main(argv=None):
     )
     try:
         args = parser.parse_args(argv)
+        explicit_non_interactive = args.non_interactive
+        args._password_interactive = sys.stdin.isatty() and not explicit_non_interactive
         if args.force:
             if not args.reuse or not args.state_dir or args.new_set or args.mode == "cleanup":
                 parser.error("--force requires --reuse --state-dir and cannot create or clean up a set")
             args.non_interactive = True
             print("Force：立即同步受管节点设置，不等待任务或交接，不中止在途 Run。")
         if args.refresh_nodes is not None:
-            from node_refresh import refresh
-            allowed = {"refresh_nodes", "repo_dir", "state_dir", "set_id", "reuse", "non_interactive", "apply", "force"}
+            from node_refresh import refresh, validate_requested_roles
+            allowed = {"refresh_nodes", "repo_dir", "state_dir", "set_id", "reuse", "non_interactive", "apply", "force", "_password_interactive"}
             defaults = vars(parser.parse_args([]))
             if not args.reuse or not args.state_dir or any(
                     v != defaults[k] for k, v in vars(args).items() if k not in allowed):
                 parser.error("--refresh-nodes requires --reuse --state-dir and cannot change configuration")
+            validate_requested_roles(args.refresh_nodes)
             repo = Path(git(args.repo_dir, "rev-parse", "--show-toplevel")).resolve()
             home = select_set(args, repo, choose, False)
+            if args.apply and (home / "native.json").is_file():
+                from password_gate import require_update_authorization
+                require_update_authorization(home, interactive=args._password_interactive, purpose="refresh-nodes")
             refresh(home, repo, args.set_id, args.refresh_nodes, apply=args.apply, force=args.force)
             return
         configure(args)

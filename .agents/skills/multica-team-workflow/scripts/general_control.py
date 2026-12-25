@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 
 from general_capacity import MARKER, PREFIX
@@ -425,6 +426,9 @@ def main():
     if (args.evidence and not args.unblock) or (args.slots is not None and not args.limit):
         parser.error("参数与动作不匹配")
     try:
+        if args.apply:
+            from password_gate import require_update_authorization
+            require_update_authorization(args.state_dir, interactive=sys.stdin.isatty(), purpose="general-control")
         print(json.dumps(manage(args.state_dir, args), ensure_ascii=False, indent=2))
     except (ValueError, RuntimeError, IndexError, KeyError, TypeError, OSError) as error:
         parser.exit(1, str(error) + "\n")

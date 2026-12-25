@@ -538,9 +538,6 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     home = Path(home)
     member=valid(member.strip()).lower()
     old = native_state(home)
-    # Read before this run: the descriptor is always "provisioning" while this very run executes.
-    from installation_sets import descriptor as _set_descriptor
-    set_was_provisioning = bool(_set_descriptor(home).get("provisioning"))
     scope = dict(team, owner=user["id"], member=member, machine=machine_name(getattr(args, "machine", None) or old.get("machine") or team.get("machine")))
     from model_trial import load_policy, validate
     trial_file = getattr(args, "model_trial", None)
@@ -1548,14 +1545,6 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     ledger.require_resolved()
     scan_bootstrap = post_results.get("scan", dict(action="deferred"))
     print("Native dispatch configured", dispatcher, ap_id, "control", control, "runtime",runtime_status)
-    had_completed_admin = bool(
-        old.get("control_issue")
-        and (old.get("embedded") or {}).get("dispatcher_agent")
-        and not old.get("pending_registration")
-        and not set_was_provisioning
-    )
-    if had_completed_admin:
-        print("如需授权其他管理员，请原管理员在交互终端使用 wizard.py --workflow-access set-password --state-dir", home)
     print("Explorebot", explore_name, explorer_id, "Autopilot", state["qa_autopilot_id"])
     print("Issuebot", issue_name, ids[issue_name], "飞书接入请核对该 Agent 的 Messaging → Feishu 绑定")
     print("Featurebot", scan_name, ids[scan_name], "工单化执行(mtw:type:catalog)", catalog)

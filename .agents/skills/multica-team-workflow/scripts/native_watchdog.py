@@ -24,6 +24,9 @@ CATALOG_LAG_GRACE_SECONDS = 6 * 60 * 60
 AUX_HEARTBEAT_GRACE_SECONDS = 6 * 60 * 60
 AUX_RECENT_COMPLETED_MAX_AGE_SECONDS = 5400
 RUN_FAILURE_ALERT_THRESHOLD = 2
+# Network-class failures (EOF/timeout/5xx) on high-frequency lanes usually self-heal; only alert when they persist.
+TRANSIENT_NETWORK_GRACE_SECONDS = 30 * 60
+_TRANSIENT_NETWORK_CODES = frozenset({"latest_run_failed", "missing_or_stale_heartbeat"})
 HIGH_FREQ_LANES = frozenset({"dev", "qa_handoff", "qa", "scan", "test", "ci", "general_patrol"})
 
 _COMPLETED_NO_HEARTBEAT_GUIDANCE = {
@@ -205,6 +208,17 @@ def should_suppress_run_failure(blocker, health):
     return type(count) is int and 0 < count < RUN_FAILURE_ALERT_THRESHOLD
 
 
+def is_transient_network_blocker(blocker, health):
+    """True when the lane's latest failure is network-class (EOF/timeout/5xx), not auth/quota/runtime/script."""
+    code, _, lane = blocker.partition(":")
+    if code not in _TRANSIENT_NETWORK_CODES or lane not in HIGH_FREQ_LANES:
+        return False
+    lanes = health.get("lanes")
+    info = lanes.get(lane) if isinstance(lanes, dict) else None
+    error = info.get("latest_error") if isinstance(info, dict) else None
+    return isinstance(error, str) and bool(_NETWORK_FAILURE_RE.search(error.lower()))
+
+
 def _is_healthy_aux_unmatched_heartbeat(blocker, health):
     """True when scan/test lacks a rule-scoped heartbeat yet recent Runs are completing cleanly."""
     code, _, lane = blocker.partition(":")
@@ -344,13 +358,52 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
         raw_aux_hb = previous.get("aux_heartbeat_since") if previous.get("scope") == scope else None
         prev_aux_hb = raw_aux_hb if isinstance(raw_aux_hb, dict) else {}
         aux_hb_since = {}
+        raw_net = previous.get("transient_network_since") if previous.get("scope") == scope else None
+        prev_net = raw_net if isinstance(raw_net, dict) else {}
+        net_since = {}
+        raw_stalled = previous.get("active_stalled") if previous.get("scope") == scope else None
+        if (isinstance(raw_stalled, dict)
+                and type(raw_stalled.get("since")) is int and 0 < raw_stalled["since"] <= now
+                and isinstance(raw_stalled.get("blockers"), list) and raw_stalled["blockers"]
+                and all(isinstance(x, str) and x for x in raw_stalled["blockers"])):
+            active_stalled = dict(since=raw_stalled["since"], blockers=list(raw_stalled["blockers"]))
+        else:
+            active_stalled = None
+        stalled_lanes = {
+            b.partition(":")[2] for b in (active_stalled["blockers"] if active_stalled else ()) if ":" in b
+        }
+
+        def _lane_net_since(lane):
+            if lane in net_since:
+                return net_since[lane]
+            candidates = []
+            direct = prev_net.get(lane)
+            if type(direct) is int and 0 < direct <= now:
+                candidates.append(direct)
+            # Backwards compatibility with older blocker-keyed watchdog.json entries.
+            for k, v in prev_net.items():
+                if isinstance(k, str) and k.endswith(f":{lane}") and type(v) is int and 0 < v <= now:
+                    candidates.append(v)
+            since = min(candidates) if candidates else now
+            net_since[lane] = since
+            return since
+
         alert_blockers = []
         suppressed_blockers = []
         for blocker in health["blockers"]:
+            lane = blocker.partition(":")[2]
             if blocker == "scan_catalog:behind" and now - catalog_since < CATALOG_LAG_GRACE_SECONDS:
                 suppressed_blockers.append(blocker)
             elif should_suppress_run_failure(blocker, health):
+                if is_transient_network_blocker(blocker, health) and lane not in stalled_lanes:
+                    _lane_net_since(lane)
                 suppressed_blockers.append(blocker)
+            elif is_transient_network_blocker(blocker, health) and lane not in stalled_lanes:
+                since = _lane_net_since(lane)
+                if now - since < TRANSIENT_NETWORK_GRACE_SECONDS:
+                    suppressed_blockers.append(blocker)
+                else:
+                    alert_blockers.append(blocker)
             elif _is_healthy_aux_unmatched_heartbeat(blocker, health):
                 since = prev_aux_hb.get(blocker)
                 if type(since) is not int or not 0 < since <= now:
@@ -362,14 +415,6 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                     alert_blockers.append(blocker)
             else:
                 alert_blockers.append(blocker)
-        raw_stalled = previous.get("active_stalled") if previous.get("scope") == scope else None
-        if (isinstance(raw_stalled, dict)
-                and type(raw_stalled.get("since")) is int and 0 < raw_stalled["since"] <= now
-                and isinstance(raw_stalled.get("blockers"), list) and raw_stalled["blockers"]
-                and all(isinstance(x, str) and x for x in raw_stalled["blockers"])):
-            active_stalled = dict(since=raw_stalled["since"], blockers=list(raw_stalled["blockers"]))
-        else:
-            active_stalled = None
         result = dict(status=health["status"], hold=health.get("operator_hold"),
                       resumed=health.get("resumed_here", []), notices={}, pending=0, acknowledged=0)
         if health.get("work_window_resumed"):
@@ -425,12 +470,17 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                 seen = set(active_stalled["blockers"]) if active_stalled else set()
                 active_stalled = dict(since=since, blockers=sorted(seen | set(alert_blockers))[:20])
         elif not health.get("operator_hold") and not alert_blockers and active_stalled:
-            recovered_details = [describe_recovered_blocker(b) for b in active_stalled["blockers"][:10]]
-            if len(active_stalled["blockers"]) > 10:
-                recovered_details.append(f"另有 {len(active_stalled['blockers']) - 10} 项阻塞已解除。")
-            if send("dispatch_recovered", recovered=True, details=recovered_details,
-                    key=f"watch:{scope}:dispatch_recovered:{active_stalled['since']}"):
-                active_stalled = None
+            still_failing = any(
+                b in active_stalled["blockers"] or (":" in b and b.partition(":")[2] in stalled_lanes)
+                for b in suppressed_blockers
+            )
+            if not still_failing:
+                recovered_details = [describe_recovered_blocker(b) for b in active_stalled["blockers"][:10]]
+                if len(active_stalled["blockers"]) > 10:
+                    recovered_details.append(f"另有 {len(active_stalled['blockers']) - 10} 项阻塞已解除。")
+                if send("dispatch_recovered", recovered=True, details=recovered_details,
+                        key=f"watch:{scope}:dispatch_recovered:{active_stalled['since']}"):
+                    active_stalled = None
 
         rows = inventory(state["project"], cli)
         current = {}
@@ -462,6 +512,7 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
         if apply:
             save(path, dict(scope=scope, pending=current, observed_at=now,
                             catalog_behind_since=catalog_since, aux_heartbeat_since=aux_hb_since,
+                            transient_network_since=net_since,
                             active_stalled=active_stalled))
         result["pending"] = len(current)
         if scheduled:

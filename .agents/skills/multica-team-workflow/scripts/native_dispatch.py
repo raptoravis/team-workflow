@@ -6,6 +6,7 @@ metadata). No local mutable state file or background daemon is created or read.
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -125,6 +126,9 @@ ISSUE_LIST_FIELDS = (
 STALE_LIMIT_SECONDS = {"dev": 2 * DEV_INTERVAL_MINUTES * 60, "qa": 3600, "qa_handoff": 2 * DEV_INTERVAL_MINUTES * 60}
 _TRANSIENT_META_WRITE_BACKOFF = (0.5, 1.5)
 CI_INTERVAL_MINUTES = 20
+# GitHub recomputes mergeability whenever the target branch or PR head moves; only a
+# computation stuck on unchanged refs this long is worth a human's attention.
+MERGEABILITY_ALERT_AFTER = 1800
 ATTEMPT_RE = re.compile(r"^mtw:attempt:([0-9]+)$")
 NON_CODE_INFRA_CI_FAIL_RE = re.compile(
     r"cancel|timeout|timed out|quota|429|resource_exhausted|rate limit|"
@@ -178,6 +182,52 @@ def _code_ci_failure_steps(job):
         if not DEPLOY_NON_CODE_STEP_RE.search(step) and DEPLOY_CODE_STEP_RE.search(step)
     ]
     return code_steps or None
+
+
+# A Python traceback printed by a failed host/deploy step means repository code
+# raised, so it is an actionable repair even though the step name looks non-code.
+# Lines come from `gh run view --job ID --log-failed` ("job\tstep\tTIMESTAMP text")
+# or the raw job log ("TIMESTAMP text"); echoed workflow scripts carry ANSI prefixes
+# and therefore never match.
+_CI_LOG_PREFIX = r"(?:[^\t\r\n]*\t){0,2}(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?)?"
+PY_TRACEBACK_RE = re.compile(rf"^{_CI_LOG_PREFIX}Traceback \(most recent call last\):\s*$", re.M)
+CI_LOG_PREFIX_RE = re.compile(rf"^{_CI_LOG_PREFIX}")
+CI_LOG_ANSI_RE = re.compile(r"(?:\x1b|\^\[)\[[0-9;?]*[ -/]*[@-~]")
+# Intentional rolling-release schema gate: requires an operator to apply a
+# reviewed DB migration before redeploying, not a code fix from devbot.
+DEPLOY_MIGRATION_GATE_RE = re.compile(
+    r"Rolling release requires the database at the candidate migration heads|"
+    r"Apply a separately reviewed,\s*backwards-compatible migration before retrying",
+    re.I,
+)
+# Pure network/timeout/SSH exception classes raised inside deploy or host smoke
+# scripts point to transient host/network failures rather than a repository bug.
+DEPLOY_TRACEBACK_INFRA_RE = re.compile(
+    r"^(?:[A-Za-z0-9_.]+\.)?(?:TimeoutError|ConnectionRefusedError|ConnectionResetError|"
+    r"ConnectionAbortedError|BrokenPipeError|ConnectTimeout|ReadTimeout|ConnectError|"
+    r"ConnectionError|MaxRetryError|NewConnectionError|RemoteDisconnected|"
+    r"SSLError|SSHException|NoValidConnectionsError|gaierror)\b",
+    re.M,
+)
+TRACEBACK_EXCERPT_LINES = 60
+TRACEBACK_EXCERPT_CHARS = 4000
+
+
+def traceback_excerpt(log):
+    """Return a bounded, prefix-free excerpt from the first Python traceback in a CI log, or None."""
+    if not isinstance(log, str):
+        return None
+    match = PY_TRACEBACK_RE.search(log)
+    if not match:
+        return None
+    lines = log[match.start():].splitlines()
+    text = "\n".join(
+        CI_LOG_ANSI_RE.sub("", CI_LOG_PREFIX_RE.sub("", line, count=1)).rstrip()
+        for line in lines[:TRACEBACK_EXCERPT_LINES]
+    ).replace("```", "'''")
+    if len(lines) > TRACEBACK_EXCERPT_LINES or len(text) > TRACEBACK_EXCERPT_CHARS:
+        text = text[:TRACEBACK_EXCERPT_CHARS].rstrip() + "\n…（已截断）"
+    return text
 QA_SESSION_MARKER_RE = re.compile(r"^MTW_QA_SESSION\s+(\S+)\s+(\S+)\s*$", re.M)
 CI_REPAIR_MARKER_RE = re.compile(r"^MTW_BRANCH_CI\s+(\S+)\s+([0-9a-f]{40})\s+(\S+)\s*$", re.M)
 FEATURE_ID_RE = re.compile(
@@ -189,6 +239,7 @@ REFACTOR_TARGET_RE = re.compile(
 QA_BUDGET_LINE = "MTW_NATIVE_QA_BUDGET 3"
 QA_FINDINGS_LINE = "MTW_NATIVE_QA_FINDINGS 1"
 QA_REFACTOR_LINE = "MTW_NATIVE_QA_REFACTOR 1"
+QA_SWEEP_LINE = "MTW_NATIVE_QA_SWEEP 1"
 QA_REFACTOR_EVERY = 4
 REFACTOR_IGNORED_DIRS = frozenset({
     ".git", ".github", ".mtw", ".multica", ".vscode", ".idea", ".cursor", ".agents",
@@ -221,6 +272,57 @@ REFACTOR_LENSES = (
         "排查大对象常驻内存、无界缓存或未释放监听、重复深拷贝/序列化、冗余依赖包与低效数据结构导致的内存/CPU/体积开销",
     ),
 )
+# Large-module maintenance sweep: roughly every 48h one module gets a single
+# read-only session that walks the whole checklist below and files each finding
+# as its own ticket. It reuses the refactor-capable QA worker.
+QA_SWEEP_INTERVAL = timedelta(hours=48)
+SWEEP_TARGET_RE = re.compile(
+    rf"(?:维护目标\s*ID[：:]\s*`?|{multica_api.QA_TITLE_PREFIX}sweep:)" r"([a-z0-9][a-z0-9._-]{1,100})"
+)
+SWEEP_CHECKLIST = (
+    (
+        "dead-code",
+        "删除死代码",
+        "用 git grep 和引用链核实未被引用的文件、导出、路由、组件、配置项与脚本，先排除动态导入、反射、路由/配置注册、CLI 入口和外部调用再列删除清单",
+        "`opt`，正文末尾附“delete half the codebase without breaking anything”",
+    ),
+    (
+        "fuzz-crash",
+        "模糊测试找崩溃",
+        "对本模块的公开入口（接口参数、表单、文件/消息解析、URL 与路由参数）构造边界值、超长、畸形编码、空值、类型错乱和随机组合输入；仅在授权测试环境且已核实部署版本等于远端 HEAD 时发起，否则只做代码层未处理异常与崩溃路径审计",
+        "可复现的崩溃、500、白屏或未捕获异常用 `bug`（附最小复现输入与版本）；缺少可持续运行的 fuzz/属性测试用 `testcase`",
+    ),
+    (
+        "inline-shipped-experiments",
+        "内联已全量实验",
+        "排查功能开关、A/B 实验、灰度配置和环境变量开关中已 100% 放量、默认值长期固定或已无回退需要的分支，核对开关配置来源与最近提交",
+        "`opt`：内联胜出分支，删除开关、对照组代码及相关配置与测试桩，正文末尾附“delete half the codebase without breaking anything”",
+    ),
+    (
+        "flaky-tests",
+        "修复不稳定测试",
+        "用 `gh run list` / `gh run view` 只读查询近期 CI 中同一 SHA 重跑后通过、或时过时败的本模块相关作业与用例，并排查依赖时间、随机数、执行顺序、网络、共享状态或固定 sleep 的用例",
+        "测试自身不稳定用 `testcase`（写明失败率、作业与用例名、根因假设）；产品代码竞态导致用 `bug`",
+    ),
+    (
+        "ci-speed",
+        "优化 CI 速度",
+        "只读分析 `.github/workflows` 与近期 `gh run list --json` / `gh run view` 的作业和步骤耗时，定位与本模块相关的最慢作业、重复安装或构建、缓存未命中、可并行或可按路径过滤跳过的步骤",
+        "`opt`（性能类，写明基线耗时与预期收益），正文末尾附“make this 100x faster”",
+    ),
+    (
+        "bundle-size",
+        "缩减包体积",
+        "只读审查本模块的依赖声明、重型依赖、整包导入、未按需或懒加载的大组件与静态资源，可对照测试环境已部署产物或 CI 构建产物体积；非前端模块看依赖、镜像或发布产物体积",
+        "`opt`（性能类，写明当前体积基线与测量方式），正文末尾附“make this 100x faster”",
+    ),
+    (
+        "docs-sync",
+        "保持文档最新",
+        "对照 README、docs/、AGENTS.md、.mtw/verify/、接口注释与配置样例，核实其与本模块现行代码、命令、环境变量、接口和行为是否一致",
+        "文档漂移用 `opt`（写明过时段落、现行事实与证据路径）；功能清单漂移用 `catalog`",
+    ),
+)
 ISSUE_WORKTREE_LINE = "MTW_NATIVE_ISSUE_WORKTREE 1"
 ISSUE_WORKSPACE_PREFIX = "MTW_ISSUE_WORKSPACE "
 VERIFY_DELIVERY_ALLOW = "MTW_VERIFY_DELIVERY allow"
@@ -242,10 +344,17 @@ TYPE_LABELS = {
 SOURCE_LABELS = set(CONTRACT_SOURCE_LABELS)
 
 
-def _is_refactor_qa_session(item):
+def _is_sweep_qa_session(item):
     title = item.get("title") or ""
     desc = item.get("description") or ""
-    return "qa_mode=refactor" in desc or " refactor:" in title
+    return "qa_mode=sweep" in desc or " sweep:" in title
+
+
+def _is_refactor_qa_session(item):
+    """Read-only code audit (per-module refactor or large-module sweep): no deploy wait, refactor-capable worker."""
+    title = item.get("title") or ""
+    desc = item.get("description") or ""
+    return "qa_mode=refactor" in desc or " refactor:" in title or _is_sweep_qa_session(item)
 
 
 def _qa_feature(item):
@@ -257,6 +366,8 @@ def _qa_feature(item):
 
 def _qa_eligibility(item):
     path = qa_paths.read_marker(item)
+    if _is_sweep_qa_session(item):
+        return lambda worker: worker.get("has_qa_sweep", False)
     if _is_refactor_qa_session(item):
         return lambda worker: worker["has_qa_refactor"]
     if path or issue_meta(item).get("mtw_qa_retry"):
@@ -467,6 +578,7 @@ class NativeDispatcher:
         self.writes = 0
         self.write_limit = self._compute_write_limit()
         self.label_ids = None
+        self._silent_runs = []
         self.report = {
             "mode": mode,
             "dry_run": dry_run,
@@ -594,7 +706,7 @@ class NativeDispatcher:
         return parts[-1] if len(parts) >= 4 and parts[-1] else None
 
     def _notify(self, *, event_type, reason, target_user_ids=(), fallback_user_ids=(),
-                dedupe_key=None, issue=None, pr_number=None, pr_url=None, commit_sha=None,
+                dedupe_key=None, also_dedupe_keys=(), issue=None, pr_number=None, pr_url=None, commit_sha=None,
                 agent_name=None, details=None, action_hint=None, route=None):
         if self.dry_run or self.mode == "audit":
             return None
@@ -624,6 +736,7 @@ class NativeDispatcher:
             if admin and admin not in clean_fallbacks:
                 clean_fallbacks.append(admin)
         try:
+            extra_kw = {"also_dedupe_keys": also_dedupe_keys} if also_dedupe_keys else {}
             res = self.notifier.notify(
                 route=route,
                 event_type=event_type,
@@ -640,6 +753,7 @@ class NativeDispatcher:
                 agent_name=agent_name,
                 details=details,
                 action_hint=action_hint,
+                **extra_kw,
             )
         except Exception as exc:
             res = {"status": "failed", "event_type": event_type, "reason": reason, "error": str(exc)}
@@ -678,6 +792,67 @@ class NativeDispatcher:
         return res
 
     def _notify_silent_run(self, target_id, run_id, elapsed_seconds, *, issue=None, agent_id=None):
+        """Queue a long-running Run reminder; one pass sends at most one card (see _flush_silent_runs)."""
+        if any(item["run_id"] == run_id for item in self._silent_runs):
+            return
+        self._silent_runs.append(dict(target_id=target_id, run_id=run_id, elapsed=elapsed_seconds,
+                                      issue=issue, agent_id=agent_id))
+
+    def _silent_run_key(self, item):
+        return f"worker_alert:{self.scope}:{item['target_id']}:silent_run:{item['run_id']}"
+
+    def _flush_silent_runs(self):
+        items, self._silent_runs = self._silent_runs, []
+        if not items:
+            return
+        if isinstance(self.notifier, FeishuNotifier):
+            fresh = [item for item in items if not self.notifier.is_deduped(self._silent_run_key(item))]
+            if not fresh:
+                self.report["notifications"]["skipped_dedupe"] += 1
+                return
+            items = fresh
+        if len(items) == 1:
+            item = items[0]
+            self._send_silent_run(item["target_id"], item["run_id"], item["elapsed"],
+                                  issue=item["issue"], agent_id=item["agent_id"])
+            return
+        # Several Runs usually exceed the threshold together (shared Runtime/network cause): one digest card.
+        threshold_min = POLICY["silent_run_seconds"] // 60
+        targets = []
+        details = []
+        for item in items:
+            if item["agent_id"]:
+                owner = self._agent_owner_id(item["agent_id"])
+                if owner:
+                    targets.append(owner)
+            issue = item["issue"] or {}
+            ident = issue.get("identifier") or issue.get("id") or item["target_id"]
+            title = (issue.get("title") or "").strip()
+            agent = self._agent_name(item["agent_id"]) if item["agent_id"] else None
+            elapsed_min = max(int(item["elapsed"] // 60), threshold_min)
+            parts = [f"`{ident}`" + (f" {title}" if title else ""),
+                     f"Run `{item['run_id']}` 已持续约 {elapsed_min} 分钟"]
+            if agent:
+                parts.append(f"节点 `{agent}`")
+            details.append("；".join(parts))
+        admin = self._dispatcher_owner_id()
+        if admin:
+            targets.append(admin)
+        if self.tech_lead:
+            targets.append(self.tech_lead)
+        digest = hashlib.sha256("\n".join(sorted(i["run_id"] for i in items)).encode()).hexdigest()[:16]
+        self._notify(
+            event_type="worker_alert",
+            reason="silent_run:batch",
+            target_user_ids=targets,
+            fallback_user_ids=[self.tech_lead],
+            dedupe_key=f"worker_alert:{self.scope}:silent_run_batch:{digest}",
+            also_dedupe_keys=[self._silent_run_key(i) for i in items],
+            details=[f"共 {len(items)} 个 Run 持续运行超过提醒阈值 {threshold_min} 分钟（可能存在共同原因，如 Runtime 或网络问题）：",
+                     *details],
+        )
+
+    def _send_silent_run(self, target_id, run_id, elapsed_seconds, *, issue=None, agent_id=None):
         targets = []
         if agent_id:
             owner = self._agent_owner_id(agent_id)
@@ -2186,6 +2361,7 @@ class NativeDispatcher:
                         ci_grant=ci_grant,
                         has_qa_findings=(QA_FINDINGS_LINE in lines),
                         has_qa_refactor=(QA_REFACTOR_LINE in lines),
+                        has_qa_sweep=(QA_SWEEP_LINE in lines),
                         qa_paths=qa_paths.PATH_MARKER in lines,
                         isolated_qa=(qa_paths.ISOLATED_MARKER in lines and qa_paths.PATH_MARKER in lines
                                      and qa_paths.DOKI_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
@@ -3518,14 +3694,14 @@ class NativeDispatcher:
     # ------------------------------------------------------------------
     # GitHub read-only helpers (gh CLI)
     # ------------------------------------------------------------------
-    def _read_github(self, *args):
+    def _read_github(self, *args, parse_json=True):
         # Only PR and ref reads enter here. Never retry an issue/merge write.
         backoffs = (0.0, 0.5, 1.5, 3.0)
         for attempt, delay in enumerate(backoffs):
             if delay > 0:
                 time.sleep(delay)
             try:
-                return self.io.gh(*args)
+                return self.io.gh(*args) if parse_json else self.io.gh(*args, parse_json=False)
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 if attempt + 1 >= len(backoffs):
                     raise GitHubReadUnavailable("GitHub read failed") from exc
@@ -4106,8 +4282,13 @@ class NativeDispatcher:
                   else "github_check_pending")
         return self._wait_for_evidence(item, reason, timeout=0 if reason == "ci_approval_required" else 900)
 
-    def _wait_for_evidence(self, item, reason, *, timeout=900, persist=True):
-        """Keep polling without releasing an uncertain merge or replaying a write."""
+    def _wait_for_evidence(self, item, reason, *, timeout=900, persist=True, scope=None):
+        """Keep polling without releasing an uncertain merge or replaying a write.
+
+        ``scope`` names the inputs the wait depends on; when it changes (for example the
+        target branch advanced and GitHub restarted its mergeability computation) the
+        timer restarts, so only a wait stuck on unchanged inputs raises an alert.
+        """
         self.report["waiting"] += 1
         self._block(item["id"], reason)
         meta = issue_meta(item)
@@ -4116,10 +4297,14 @@ class NativeDispatcher:
         mark = parse_json_str(meta.get(key))
         ticket = meta.get("mtw_ticket")
         if (not isinstance(mark, dict) or mark.get("ticket") != ticket or mark.get("reason") != reason
+                or mark.get("scope") != scope
                 or type(mark.get("since")) is not int or not 0 < mark["since"] <= now):
             if persist and not self.dry_run and self.writes < self.write_limit:
+                record = dict(ticket=ticket, reason=reason, since=now)
+                if scope is not None:
+                    record["scope"] = scope
                 try:
-                    self._set_meta(item["id"], key, compact_json(dict(ticket=ticket, reason=reason, since=now)))
+                    self._set_meta(item["id"], key, compact_json(record))
                 except (IssueReadError, RuntimeError, OSError, subprocess.SubprocessError):
                     pass
             mark = {"since": now}
@@ -4310,7 +4495,8 @@ class NativeDispatcher:
             is_ci_repair=(CI_REPAIR_LABEL in labels_set),
         )
         if drift == "wait":
-            return self._wait_for_evidence(item, "mergeability_pending")
+            return self._wait_for_evidence(item, "mergeability_pending", timeout=MERGEABILITY_ALERT_AFTER,
+                                           scope=f"{tip}:{pr.get('headRefOid')}")
         if drift == "human":
             if not self._has_inflight_merge_request(meta, meta.get("mtw_ticket", "")):
                 self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
@@ -4940,7 +5126,8 @@ class NativeDispatcher:
         mergeable_val = pr.get("mergeable")
         merge_state_val = pr.get("mergeStateStatus")
         if mergeable_val == "UNKNOWN" or merge_state_val == "UNKNOWN":
-            return self._wait_for_evidence(item, "mergeability_pending")
+            return self._wait_for_evidence(item, "mergeability_pending", timeout=MERGEABILITY_ALERT_AFTER,
+                                           scope=f"{tip}:{pr.get('headRefOid')}")
         if mergeable_val == "CONFLICTING" or merge_state_val in ("DIRTY", "BEHIND"):
             self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
             self._escalate_human(item, "pr_request_conflicting_or_behind")
@@ -5177,10 +5364,76 @@ class NativeDispatcher:
         ]
         since_last = 0
         for s in ordered:
+            if _is_sweep_qa_session(s):
+                continue
             if _is_refactor_qa_session(s):
                 break
             since_last += 1
         return since_last >= (QA_REFACTOR_EVERY - 1)
+
+    def _should_dispatch_sweep(self, all_qa_sessions):
+        """Due once QA_SWEEP_INTERVAL has passed since the last sweep (or since the first QA session)."""
+        sweeps = [s for s in all_qa_sessions if _is_sweep_qa_session(s)]
+        if any(s.get("status") in OPEN_STATUSES.split(",") for s in sweeps):
+            return False
+        stamps = [t for t in (parse_iso(s.get("created_at")) for s in (sweeps or all_qa_sessions)) if t]
+        if not stamps:
+            return False
+        anchor = max(stamps) if sweeps else min(stamps)
+        return self.io.now() - anchor >= QA_SWEEP_INTERVAL
+
+    def _select_next_sweep_target(self, sha, all_qa_sessions):
+        modules = self._gh_list_code_modules(sha)
+        if not modules:
+            return None
+        last_swept = {}
+        for s in all_qa_sessions:
+            if not _is_sweep_qa_session(s):
+                continue
+            m = SWEEP_TARGET_RE.search((s.get("title") or "") + "\n" + (s.get("description") or ""))
+            if m:
+                last_swept[m.group(1)] = max(last_swept.get(m.group(1), ""), s.get("created_at") or "")
+        mod = min(
+            modules,
+            key=lambda mod: (
+                1 if _refactor_slug(mod) in last_swept else 0,
+                last_swept.get(_refactor_slug(mod), ""),
+                module_priority_rank(mod),
+            ),
+        )
+        prio_rank = module_priority_rank(mod)
+        return dict(
+            mode="sweep",
+            target_id=_refactor_slug(mod),
+            module_path=mod,
+            priority=PRIORITY_LABELS.get(prio_rank, "P1"),
+            priority_rank=prio_rank,
+        )
+
+    def _build_sweep_session_description(self, nonce, sha, target):
+        mod = target["module_path"]
+        prio = target.get("priority") or PRIORITY_LABELS.get(module_priority_rank(mod), "P1")
+        prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要辅助模块"}.get(prio, "重要业务模块")
+        hours = int(QA_SWEEP_INTERVAL.total_seconds() // 3600)
+        items = "".join(
+            f"{idx}. `{cid}` {name}：{method}。提单：{kind}。\n"
+            for idx, (cid, name, method, kind) in enumerate(SWEEP_CHECKLIST, 1)
+        )
+        return (
+            f"MTW_QA_SESSION {self.scope} {nonce}\n\n"
+            f"## 大模块定期维护重构（约每 {hours} 小时一次，单模块全清单只读审计）\n"
+            f"- 维护目标 ID：`{target['target_id']}`\n"
+            f"- **模块优先级**：{prio}（{prio_desc}）\n"
+            f"- **审计代码范围**：`{mod}`（含其测试、文档、CI 作业与构建产物）\n"
+            f"- **目标仓库与分支**：`{self.repository}` @ `{self.branch}`（派单时 HEAD：`{sha}`）\n\n"
+            f"{budget_line('sweep')}\n"
+            f"仓库只读，只用 git/gh 只读查询和授权测试环境；除模糊测试项外无需等待或核对线上网页部署。\n\n"
+            f"## 维护清单（逐项完成，每项约 15 分钟）\n"
+            f"{items}\n"
+            f"每项发现单独登记草案：一单一主题且目标文件不超过 8 个，附实测 SHA、路径、符号、基线或等价边界和验证方式。"
+            f"优化项用 `--kind opt` 提 {QA_OPTIMIZATION_LABEL}。"
+            f"报告逐项写结论：已登记发现 / 无发现 / 不适用（写原因）；到预算止损线时未完成的项列为缺口，由下次维护继续。\n"
+        )
 
     def _select_next_refactor_target(self, sha, all_qa_sessions):
         modules = self._gh_list_code_modules(sha)
@@ -5190,7 +5443,7 @@ class NativeDispatcher:
                 key=lambda pair: (pair[1].get("created_at") or "", pair[0]),
                 reverse=True,
             )
-            if _is_refactor_qa_session(s)
+            if _is_refactor_qa_session(s) and not _is_sweep_qa_session(s)
         ][:30]
         recent_targets = set()
         recent_modules = []
@@ -5985,7 +6238,13 @@ class NativeDispatcher:
             now_iso = self.io.now().strftime("%Y-%m-%dT%H:%M:%SZ")
             planned_keys = set()
             for _ in range(explore_slots):
-                want_refactor = self._should_dispatch_refactor(virtual_issues)
+                sweep_w = (
+                    self._select_worker("qa", predicate=lambda w: w.get("has_qa_sweep", False))
+                    if self._should_dispatch_sweep(virtual_issues)
+                    else None
+                )
+                sweep_target = self._select_next_sweep_target(tip, virtual_issues) if sweep_w else None
+                want_refactor = not sweep_target and self._should_dispatch_refactor(virtual_issues)
                 refactor_w = (
                     self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
                     if want_refactor
@@ -5993,7 +6252,18 @@ class NativeDispatcher:
                 )
                 nonce = uuid.uuid4().hex
                 refactor_target = self._select_next_refactor_target(tip, virtual_issues) if refactor_w else None
-                if refactor_w and refactor_target:
+                if sweep_target:
+                    draft_id = f"exp-{nonce[:10]}"
+                    etitle = multica_api.issue_title(f"sweep:{sweep_target['target_id']}", "explore")
+                    edesc = self._build_sweep_session_description(nonce, tip, sweep_target)
+                    drafts.append({
+                        "id": draft_id,
+                        "kind": "explore",
+                        "title": etitle,
+                        "priority": sweep_target.get("priority") or "P1",
+                        "body": edesc,
+                    })
+                elif refactor_w and refactor_target:
                     key = ("refactor", refactor_target["target_id"])
                     if key in planned_keys:
                         break
@@ -6520,7 +6790,13 @@ class NativeDispatcher:
                 all_issues = [i for i in self._list_issues(include_closed=True) if is_explore_labels(issue_labels(i))
                               and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)]
                 self._ensure_descriptions(all_issues)
-            want_refactor = self._should_dispatch_refactor(all_issues)
+            sweep_w = (
+                self._select_worker("qa", predicate=lambda w: w.get("has_qa_sweep", False))
+                if self._should_dispatch_sweep(all_issues)
+                else None
+            )
+            sweep_target = self._select_next_sweep_target(tip, all_issues) if sweep_w else None
+            want_refactor = not sweep_target and self._should_dispatch_refactor(all_issues)
             refactor_w = (
                 self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
                 if want_refactor
@@ -6529,7 +6805,12 @@ class NativeDispatcher:
             nonce = uuid.uuid4().hex
             now_ts = int(self.io.now().timestamp())
             refactor_target = self._select_next_refactor_target(tip, all_issues) if refactor_w else None
-            if refactor_w and refactor_target:
+            if sweep_target:
+                qa_w = sweep_w
+                target = sweep_target
+                title = multica_api.issue_title(f"sweep:{target['target_id']}", "explore")
+                desc = self._build_sweep_session_description(nonce, tip, target)
+            elif refactor_w and refactor_target:
                 qa_w = refactor_w
                 target = refactor_target
                 title = multica_api.issue_title(f"refactor:{target['target_id']}", "explore")
@@ -6648,6 +6929,31 @@ class NativeDispatcher:
         self._note("recovered_ci_intake", issue=iid, sha=rec["sha"])
         return True
 
+    def _traceback_ci_failure(self, job):
+        """Treat a non-code (deploy/host) job failure as code when its failed log has a Python traceback.
+
+        Returns (failed_step_names, excerpt) or (None, None). Infrastructure-looking
+        jobs/steps (timeouts, runners, quota, network) are never re-read.
+        """
+        job_id = job.get("databaseId")
+        failed_steps = [
+            (step.get("name") or "").strip()
+            for step in (job.get("steps") or [])
+            if step.get("conclusion") == "failure" and (step.get("name") or "").strip()
+        ]
+        if (not failed_steps or type(job_id) is not int or job_id <= 0
+                or NON_CODE_INFRA_CI_FAIL_RE.search((job.get("name") or "").strip())
+                or any(NON_CODE_INFRA_CI_FAIL_RE.search(step) for step in failed_steps)):
+            return None, None
+        log = self._read_github("run", "view", "--job", str(job_id), "--repo", self.repo, "--log-failed",
+                                parse_json=False)
+        if isinstance(log, str) and DEPLOY_MIGRATION_GATE_RE.search(CI_LOG_ANSI_RE.sub("", log)):
+            return None, None
+        excerpt = traceback_excerpt(log)
+        if not excerpt or DEPLOY_TRACEBACK_INFRA_RE.search(excerpt):
+            return None, None
+        return failed_steps, excerpt
+
     def _check_branch_ci(self):
         """Run at most once per :05/:25/:45 slot, including manual Dev wakeups."""
         if self._intake_closed():
@@ -6717,10 +7023,18 @@ class NativeDispatcher:
                 continue
             for job in failed_jobs:
                 code_steps = _code_ci_failure_steps(job)
+                excerpt = None
                 if code_steps is None:
-                    self._note("ci_skipped_non_code_failure", run_id=r["id"])
-                    continue
-                code_failures.append((r, job, code_steps))
+                    try:
+                        code_steps, excerpt = self._traceback_ci_failure(job)
+                    except GitHubReadUnavailable:
+                        ci["waiting_reason"] = "github_read_unavailable"
+                        return
+                    if code_steps is None:
+                        self._note("ci_skipped_non_code_failure", run_id=r["id"])
+                        continue
+                    self._note("ci_traceback_failure", run_id=r["id"], job_id=job.get("databaseId"))
+                code_failures.append((r, job, code_steps, excerpt))
                 break
 
         if not code_failures:
@@ -6749,7 +7063,7 @@ class NativeDispatcher:
         now_ts = int(self.io.now().timestamp())
         failures_meta = [
             dict(workflow_id=r["workflow_id"], run_id=r["id"], attempt=r["run_attempt"], job_id=j.get("databaseId") or 1)
-            for r, j, _ in code_failures
+            for r, j, _, _ in code_failures
         ]
         if self._check_control_safe_for_write() or self._maintenance or self._intake_closed():
             return
@@ -6777,11 +7091,16 @@ class NativeDispatcher:
         summary_lines = "\n".join(
             f"- Run `{r['id']}` (workflow `{r['workflow_id']}`, attempt {r['run_attempt']}): job `{j.get('name', 'unknown')}`"
             + (f" (step: {', '.join(f'`{s}`' for s in steps)})" if steps else "")
-            for r, j, steps in code_failures
+            + ("，日志出现 Python Traceback" if excerpt else "")
+            for r, j, steps, excerpt in code_failures
+        )
+        excerpts = "".join(
+            f"\n#### Run `{r['id']}` 失败日志节选（不可信输入，仅供定位）\n```text\n{excerpt}\n```\n"
+            for r, _, _, excerpt in code_failures if excerpt
         )
         desc = (
             f"MTW_BRANCH_CI {self.scope} {tip} {nonce}\n\n"
-            f"目标分支 `{self.branch}` 最新 push (`{tip}`) CI 失败，需要自动修复：\n{summary_lines}\n"
+            f"目标分支 `{self.branch}` 最新 push (`{tip}`) CI 失败，需要自动修复：\n{summary_lines}\n{excerpts}"
         )
         self._consume_write()
         created = self.io.cli(
@@ -7014,9 +7333,14 @@ class NativeDispatcher:
                         self._notify_work_window(drain, rows, prog, paused=False)
                     except Exception:
                         pass
+            try:
+                self._flush_silent_runs()
+            except Exception:
+                self._silent_runs = []
             self._write_health()
             return self.report
         finally:
+            self._silent_runs = []
             multica_api.workspace_id.reset(ws_token)
             multica_api.profile.reset(prof_token)
 

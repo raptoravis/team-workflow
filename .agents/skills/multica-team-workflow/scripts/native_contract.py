@@ -135,12 +135,13 @@ QA_BUDGETS = {
     "standard": ExplorationBudget("常规探索", 60, 80, 8, 55, 68),
     "story": ExplorationBudget("剧本试玩", 120, 160, 10, 110, 140),
     "refactor": ExplorationBudget("重构机会只读审计", 60, 80, 4, 55, 68),
+    "sweep": ExplorationBudget("大模块定期维护重构只读审计", 120, 160, 6, 110, 140),
 }
 
 
 def budget_line(mode: str) -> str:
     b = QA_BUDGETS[mode]
-    activity = "审计" if mode == "refactor" else "探索"
+    activity = "审计" if mode in ("refactor", "sweep") else "探索"
     return (f"- `qa_mode={mode}` {b.title}最多 {b.minutes} 分钟、{b.calls} 次工具调用、"
             f"{b.screenshots} 张截图读取。到 {b.stop_minutes} 分钟或 {b.stop_calls} 次调用即停止{activity}。")
 
@@ -185,7 +186,7 @@ POLICY = {
     "failure_budget": 3, "infrastructure_retry_budget": 3,
     "claim_grace_seconds": 120, "claim_absence_reads": 3,
     "uncertain_claim_budget": 3,
-    "silent_run_seconds": 7200, "missing_report_grace_seconds": 60,
+    "silent_run_seconds": 14400, "missing_report_grace_seconds": 60,
     "retry_cooldown_seconds": 2700, "rejection_cooldown_seconds": 60,
     "qa_deploy_wait_seconds": 5400, "qa_deploy_wait_budget": 3,
     "quota_reset_timezone": "Asia/Shanghai", "quota_reset_time": "00:05",

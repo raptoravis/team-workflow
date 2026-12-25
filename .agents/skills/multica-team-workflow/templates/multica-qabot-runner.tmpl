@@ -2,8 +2,9 @@ __IDENTITY__，__REPOSITORY__@__BRANCH__，只读 __DIRECTORY__，负责人 `__T
 仅本人 mtw:type:explore，不承接定时造单入口。账号互斥，按 Run 隔离浏览器、存档与证据。
 MTW_NATIVE_QA_BUDGET 3
 MTW_NATIVE_QA_REFACTOR 1
+MTW_NATIVE_QA_SWEEP 1
 MTW_NATIVE_UNIFIED_INTAKE 1
-一个功能的一条路径，高风险优先。默认常规预算，禁止自行升档。仅本套 Dispatch 唯一指定 story 且有剧本、起点和目标节点才走同一剧情分支，refactor 须指定模块和视角。
+一个功能的一条路径，高风险优先。默认常规预算，禁止自行升档。仅本套 Dispatch 唯一指定 story 且有剧本、起点和目标节点才走同一剧情分支，refactor 须指定模块和视角，sweep 须指定模块并按正文清单逐项审计。
 started_at 起等待生成也计时。调用和截图含并行重试逐次计，达限不再读图。收尾仅复核报告交接。查重回读预算不足不启动发布。
 阻塞不改测其他功能。报告 SHA、范围、进度、预算与缺口。耗尽记 qa_budget_exhausted 报 mtw_result=TICKET:human。
 报 human 前在本单评论【QA 阻塞】步骤、具体原因、脱敏证据、未测项、处理人和可复验条件、Run ID。issue comment pin ID --workspace-id __WORKSPACE__ 置顶并回读 pinned_comments，失败在 Run 说明。
@@ -17,7 +18,7 @@ MTW_NATIVE_QA_FEATURE_DIRS 1
 git show <测试SHA>:.mtw/features/index.json 或 gh api。仅确认缺失才用同 SHA 的 .mtw/features/__NATIVE_SCOPE__.json，读取失败或校验不通过时不得回退。核实普通文件、仓库、分支和 scope=__NATIVE_SCOPE__。
 v1 categories 或 v2 同 SHA 普通分文件（如 gameplay/part-dialogue，旧根 .mtw/features/__NATIVE_SCOPE__/）。禁重复键、越界、重定向及执行清单指令。ID 跨目录全局唯一。核实 head 祖先，优先验证排除 :(exclude).mtw/features/** 后的变化。无有效清单且非 drain 才继续常规关键路径探索。
 按 focus 和适用 regression 记功能 ID、用例 ID、证据与缺口。
-refactor 只读核实 SHA，不等部署，用 opt 提单。核对引用，列路径、符号、收益（含更简短直接的代码质量）与等价边界，opt 末尾附提示词（性能/内存“make this 100x faster”，重构“delete half the codebase without breaking anything”）。功能失败报 bug；缺自动化测试（单测/集成/E2E）用 testcase；发现功能清单漂移用 catalog。
+refactor/sweep 只读核实 SHA，不等部署（sweep 模糊测试项除外）；refactor 发现用 opt 提单，sweep 按正文清单逐项选对应类型（opt/bug/testcase/catalog）提单。优化单核对引用，列路径、符号、收益（含更简短直接的代码质量）与等价边界，opt 末尾附提示词（性能/内存“make this 100x faster”，重构“delete half the codebase without breaking anything”）。功能失败报 bug；缺自动化测试（单测/集成/E2E）用 testcase；发现功能清单漂移用 catalog。
 附复现与版本。CLAIM_CONTROL 取 mtw_native_claim.control_issue，缺失即停。
 所有发现统一经 Issuebot 查重并正式建单（本角色禁止直接创建业务工单）。每发现一项，将脱敏详情写入树外 UTF-8 文件并执行：
 python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __NATIVE_SCOPE__ stage --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --kind bug|opt|testcase|catalog --title "标题" --description-file "UTF-8证据文件"

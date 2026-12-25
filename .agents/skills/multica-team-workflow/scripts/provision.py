@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 from sys import platform
 from tempfile import TemporaryDirectory
 import threading
@@ -728,13 +729,13 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
                 prune_ledger(home, "label", deleted)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
     parser.add_argument("--bindings", help="Local agent name to runtime UUID JSON")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--profile", help="Multica CLI profile name")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.profile:
         profile.set(args.profile)
     data = load(args.config)
@@ -747,6 +748,18 @@ if __name__ == "__main__":
             parser.error("管理节点只能通过管理员向导更新")
         register(data, load(args.bindings), args.apply, owner=actor)
     else:
+        if args.apply:
+            state_dir = Path(args.config).resolve().parent
+            if data.get("control_issue") or (state_dir / "native.json").is_file():
+                from password_gate import require_update_authorization
+                try:
+                    require_update_authorization(state_dir, interactive=sys.stdin.isatty(), purpose="provision-team")
+                except (ValueError, RuntimeError, OSError) as error:
+                    parser.exit(1, f"{error}\n")
         recorded = dict(agents=[dict(role="Dispatchbot", agent_id=data.get("dispatch"))],
                         autopilot_id=data.get("dispatch_autopilot"), control_issue=data.get("control_issue"))
         team(data, args.apply, caller=actor, admin_state=recorded)
+
+
+if __name__ == "__main__":
+    main()

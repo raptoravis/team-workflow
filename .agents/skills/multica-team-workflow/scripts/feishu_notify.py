@@ -71,7 +71,7 @@ REASON_HINTS = {
     "ci_infrastructure": "请 CI 管理员检查 Runner、额度和任务取消原因，在原提交上恢复失败检查。巡检会重新读取结果。",
     "incomplete_ci_snapshot": "请管理员核对目标分支 Actions 历史读取权限与分页结果，恢复完整记录后巡检会继续。",
     "no_available_ci_workers": "请管理员核对同机 Dev、Review、Verify 节点和 CI 授权，恢复后自动建修复单。",
-    "mergeability_pending": "请仓库管理员检查 PR 的合并条件和分支保护，状态明确后自动复查。",
+    "mergeability_pending": "目标分支与 PR 均未变化，GitHub 却长时间无法给出可合并状态；请仓库管理员检查 PR 的合并条件和分支保护，状态明确后自动复查。",
     "workspace_not_ready": "请节点负责人检查工作树初始化、磁盘和权限，保留未提交改动，恢复 ready 后自动重查。",
     "qa_precheck_timeout": "请部署负责人对照目标提交检查测试站部署和版本接口，恢复后会自动派测。",
     "qa_exhausted_wait_fixture": "请测试负责人按原单【QA 暂缓】补齐测试数据，记录复验入口后解阻。",
@@ -575,6 +575,8 @@ def _reason_hint(reason):
             return "该节点触发了模型额度限制，已自动冷却至次日 00:05（上海时间），期间将由其他可用节点接替。"
         return "该节点因执行失败/超时进入冷却，请检查对应机器的运行环境与日志。"
     if prefix == "silent_run":
+        if reason == "silent_run:batch":
+            return "这些 Run 仍在运行中，调度器未中断且会继续等待；仅当确认节点卡死或长时间无进展时再人工排查。"
         return "该 Run 仍在运行中，调度器未中断且会继续等待；仅当确认节点卡死或长时间无进展时再人工排查。"
     if prefix == "missing_claimed_run":
         return "工单声明的 Run 无法在平台查到，请人工核查负责人与运行记录。"
@@ -658,7 +660,9 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
     if agent_name:
         lines.append(f"**关联节点**：`{_escape_md(agent_name)}`")
     if reason:
-        if isinstance(reason, str) and reason.startswith("silent_run:"):
+        if reason == "silent_run:batch":
+            display_reason = "多个执行节点 Run 持续运行时间较长（调度正常等待中）"
+        elif isinstance(reason, str) and reason.startswith("silent_run:"):
             display_reason = "执行节点单次 Run 持续运行时间较长（调度正常等待中）"
         else:
             display_reason = {
@@ -1110,8 +1114,14 @@ class FeishuNotifier:
             raise RuntimeError(f"Feishu app send rejected: code={data.get('code')} msg={data.get('msg')}")
         return data
 
+    def is_deduped(self, dedupe_key):
+        if not dedupe_key or not self.config or not self.config.get("enabled"):
+            return False
+        now_ts = int(self._now().astimezone(timezone.utc).timestamp())
+        return self._is_deduped(dedupe_key, now_ts)
+
     def notify(self, *, event_type, repository, branch, reason, target_user_ids=(),
-               fallback_user_ids=(), dedupe_key=None, issue=None, pr_number=None,
+               fallback_user_ids=(), dedupe_key=None, also_dedupe_keys=(), issue=None, pr_number=None,
                pr_url=None, commit_sha=None, agent_name=None, details=None,
                action_hint=None, force=False, route=None):
         if not self.config or not self.config.get("enabled"):
@@ -1216,6 +1226,10 @@ class FeishuNotifier:
 
         try:
             self._record_sent(key, now_dt, event_type, reason)
+            for extra_key in (also_dedupe_keys or ()):
+                if extra_key:
+                    ek = (extra_key + ":unmapped") if incomplete else extra_key
+                    self._record_sent(ek, now_dt, event_type, reason)
         except Exception:
             pass
         if incomplete:

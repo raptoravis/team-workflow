@@ -23,10 +23,22 @@ POLICY = (
     "JSON 包含 ticket、base（完整 BASE）、command、environment、baseline 和 targets。"
     "baseline 为 {用例ID:脱敏失败特征}，targets 为 {完整TREE:{用例ID:脱敏失败特征}}，"
     "包含每个已验目标树。pytest 用 tests/文件.py::函数[参数]，特征保留断言、期望和实际值，"
-    "仅消除行号、临时路径等无关差异。失败特征须逐项完全相同。"
+    "仅消除行号、临时路径等无关差异。用例ID和特征均须单行且不超过 500 字符，"
+    "超长特征保留异常类型、断言、期望和实际值并按同一规则截短。失败特征须逐项完全相同。"
     "成功后回读 mtw_baseline_regression.identifier 并在原单注明跟踪单号。"
     "reported=false 按 outcome 调用 report-failure，禁止去掉报告重试或跳过失败项。"
 )
+
+
+MAX_FIELD = 500
+
+
+class BaselineReportError(ValueError):
+    """A rejected report; ``reason`` is the specific code surfaced to the handoff."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
 
 
 def unique_fields(pairs):
@@ -118,22 +130,22 @@ def compare(report, ticket, candidate, trees, *, allowed_bases=None):
             or report.get("base") not in valid_bases or not trees
             or not isinstance(report.get("targets"), dict) or set(report["targets"]) != set(trees)
             or not all(isinstance(report.get(k), str) and report[k].strip() for k in ("command", "environment"))):
-        raise ValueError("missing or stale baseline evidence")
+        raise BaselineReportError("stale_baseline_report", "missing or stale baseline evidence")
     baseline = report.get("baseline")
     failures = {}
     for cases in [baseline, *report["targets"].values()]:
         if not isinstance(cases, dict) or not all(
-                isinstance(s, str) and s.strip() and len(s) <= 500
+                isinstance(s, str) and s.strip() and len(s) <= MAX_FIELD
                 and s.splitlines() == [s] and not s.lstrip().startswith("MTW_")
                 for pair in cases.items() for s in pair):
-            raise ValueError("invalid failure map")
+            raise BaselineReportError("invalid_baseline_failure_map", "invalid failure map")
     for cases in report["targets"].values():
         for name, signature in cases.items():
             if baseline.get(name) != signature:
                 return None
             failures[name] = signature
     if not failures:
-        raise ValueError("no supplemental failures")
+        raise BaselineReportError("empty_baseline_failures", "no supplemental failures")
     return failures
 
 
@@ -282,10 +294,16 @@ def record(worker, ctx, proof, path):
     if path is None:
         return None
     try:
-        source = Path(path).resolve(strict=True)
+        try:
+            source = Path(path).resolve(strict=True)
+        except OSError as err:
+            raise BaselineReportError("missing_baseline_report", "missing report") from err
         if source.is_relative_to(Path(ctx["worktree"]).resolve()) or source.stat().st_size > 131072:
-            raise ValueError("unsafe report")
-        report = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+            raise BaselineReportError("unsafe_baseline_report", "unsafe report")
+        try:
+            report = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+        except ValueError as err:
+            raise BaselineReportError("invalid_baseline_report_json", "invalid report json") from err
         is_stage2 = (ctx["stage"] == "mtw:verify:stage-2")
         candidate = parse_candidate(ctx["meta"].get("mtw_candidate"), allow_legacy=is_stage2)
         if not candidate and is_stage2:
@@ -328,6 +346,8 @@ def record(worker, ctx, proof, path):
             return dict(action="finalize", outcome="retry", reasons=["intake_closing_retry"], reported=False)
         if isinstance(exc, RuntimeError) and is_transient_transport_error(str(exc)):
             return dict(action="finalize", outcome="retry", reasons=["transient_transport_retry"], reported=False)
+        if isinstance(exc, BaselineReportError):
+            return dict(action="finalize", outcome="human", reasons=[exc.reason], reported=False)
         if isinstance(exc, (ValueError, KeyError, TypeError, OSError, RuntimeError)):
             return dict(action="finalize", outcome="human", reasons=["invalid_baseline_or_unconfirmed_followup"], reported=False)
         raise

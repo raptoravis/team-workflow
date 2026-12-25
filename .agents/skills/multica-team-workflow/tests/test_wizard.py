@@ -700,6 +700,10 @@ class Discovery(unittest.TestCase):
 
 class Installation(unittest.TestCase):
     def setUp(self):
+        # The password gate itself is covered by test_password_gate; never open a real window here.
+        gate = patch("password_gate.require_update_authorization", return_value=True)
+        gate.start()
+        self.addCleanup(gate.stop)
         # View API behavior is covered by test_issue_views; never call a live
         # workspace from these isolated installation fixtures.
         namespace = patch.object(resource_prefix, "migrate_resources")
@@ -2165,164 +2169,111 @@ class Installation(unittest.TestCase):
                 "--scan-publish", "split", "--ci-mode", "verify-only",
             ])
 
-    def test_first_admin_setup_initial_password_interactive_non_interactive_and_uv_fallback(self):
+    def test_first_admin_setup_password_is_mandatory_in_a_real_terminal(self):
+        import password_gate as gate
         home = self.repo / ".multica"
         home.mkdir(parents=True, exist_ok=True)
         w.write_json(home / "native.json", dict(workspace="ws", project="p", control_issue="ctrl"))
-        scope_patch = patch.object(w.multica_api, "check_scope", return_value="ws")
-        scope_check = scope_patch.start()
-        self.addCleanup(scope_patch.stop)
 
-        # 0) Missing/redirected native.json still prints manual guidance; scope is checked before local writes.
+        # 0) Missing native.json: no setup attempt, but the agent-facing marker and terminal command are printed.
         empty = self.repo / ".multica-empty"
         empty.mkdir()
         buf = io.StringIO()
-        with patch("sys.stdout", buf):
+        with patch("sys.stdout", buf), patch.object(gate, "password_enabled", side_effect=AssertionError):
             res = w.setup_initial_workflow_password(empty, interactive=True)
         self.assertEqual(res["status"], "missing_native")
-        self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
-        self.assertIn("PowerShell" if w.os.name == "nt" else "bash/zsh", buf.getvalue())
+        self.assertIn(gate.ACTION_MARKER, buf.getvalue())
+        self.assertIn("--workflow-access authorize --state-dir", buf.getvalue())
 
-        # 1) Non-interactive mode never prompts or runs subprocess; prints set-password commands.
+        # 1) Already configured on CONTROL: nothing is launched and nothing is reset.
+        with (
+            patch.object(gate, "password_enabled", return_value=True),
+            patch.object(gate.subprocess, "run", side_effect=AssertionError("must not run")),
+            patch.object(gate, "launch_window", side_effect=AssertionError("must not open")),
+        ):
+            self.assertEqual(w.setup_initial_workflow_password(home, interactive=True)["status"], "already_set")
+
+        # 2) Interactive: the prompt runs in this very terminal; it is not skippable, only aborted with Ctrl+C.
+        state = dict(enabled=False)
+        seen = []
+        def terminal_run(cmd, **kw):
+            seen.append((cmd, kw))
+            self.assertNotIn("capture_output", kw)
+            state["enabled"] = True
+            return w.subprocess.CompletedProcess(cmd, 0)
+        with (
+            patch.object(gate, "crypto_prefix", return_value=["py"]),
+            patch.object(gate, "password_enabled", side_effect=lambda h: state["enabled"]),
+            patch.object(gate.subprocess, "run", side_effect=terminal_run),
+            patch.object(gate, "launch_window", side_effect=AssertionError("interactive never opens a window")),
+        ):
+            self.assertEqual(w.setup_initial_workflow_password(home, interactive=True)["status"], "configured")
+        self.assertEqual(seen[0][0], ["py", str(gate.WIZARD), "--workflow-access", "authorize", "--state-dir", str(home)])
+
         buf = io.StringIO()
         with (
-            patch("subprocess.run", side_effect=AssertionError("must not invoke subprocess")),
+            patch.object(gate, "crypto_prefix", return_value=["py"]),
+            patch.object(gate, "password_enabled", return_value=False),
+            patch.object(gate.subprocess, "run", side_effect=KeyboardInterrupt),
+            patch("sys.stdout", buf),
+        ):
+            res = w.setup_initial_workflow_password(home, interactive=True)
+        self.assertEqual(res, dict(status="pending", reason="not_set"))
+        self.assertIn(gate.ACTION_MARKER, buf.getvalue())
+
+        # 3) Non-interactive (agent): opens a terminal window for the human and waits for the live record.
+        state = dict(enabled=False)
+        opened = []
+        class Window:
+            def poll(self):
+                return None
+        def open_window(cmd):
+            opened.append(cmd)
+            state["enabled"] = True
+            return Window()
+        with (
+            patch.object(gate, "crypto_prefix", return_value=["py"]),
+            patch.object(gate, "password_enabled", side_effect=lambda h: state["enabled"]),
+            patch.object(gate, "launch_window", side_effect=open_window),
+            patch.object(gate.subprocess, "run", side_effect=AssertionError("agent terminal never prompts")),
+            patch.object(gate.time, "sleep"),
+        ):
+            self.assertEqual(w.setup_initial_workflow_password(home, interactive=False)["status"], "configured")
+        self.assertEqual(opened[0][-1], "--pause")
+        self.assertIn("authorize", opened[0])
+
+        # 4) No window possible: installation stays usable but marked pending, with the command for the human.
+        buf = io.StringIO()
+        with (
+            patch.object(gate, "crypto_prefix", return_value=["py"]),
+            patch.object(gate, "password_enabled", return_value=False),
+            patch.object(gate, "launch_window", return_value=None),
+            patch.object(gate.subprocess, "run", side_effect=AssertionError("must not run")),
             patch("sys.stdout", buf),
         ):
             res = w.setup_initial_workflow_password(home, interactive=False)
-        self.assertEqual(res["status"], "non_interactive")
-        self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
-        self.assertIn("--apply --confirm", buf.getvalue())
+        self.assertEqual(res, dict(status="pending", reason="no_terminal"))
+        self.assertIn(gate.ACTION_MARKER, buf.getvalue())
+        self.assertIn("--workflow-access authorize --state-dir", buf.getvalue())
 
-        # 2) Interactive with cryptography installed: retries on PasswordInputError and stops on non-retryable ValueError.
-        import workflow_access
-        calls = []
-        def fake_manage(config, action, *, api=None, apply=False, confirm=None, **kw):
-            calls.append((action, apply, confirm))
-            if not apply:
-                return dict(action="set-password", enabled=False, confirm="123.tok")
-            if len(calls) == 2:
-                raise workflow_access.PasswordInputError("两次密码不一致")
-            return dict(action="set-password", enabled=True, applied=True)
-        with (
-            patch.object(w, "_has_cryptography", return_value=True),
-            patch.object(workflow_access, "manage", side_effect=fake_manage),
-            patch("builtins.input", return_value="y"),
-        ):
-            res = w.setup_initial_workflow_password(home, interactive=True)
-        self.assertEqual(res["status"], "configured")
-        self.assertEqual(res["via"], "local")
-        self.assertEqual(calls, [
-            ("set-password", False, None),
-            ("set-password", True, "123.tok"),
-            ("set-password", True, "123.tok"),
-        ])
-
-        def non_retryable_manage(config, action, *, api=None, apply=False, confirm=None, **kw):
-            if not apply:
-                return dict(action="set-password", enabled=False, confirm="123.tok")
-            raise ValueError("两次密码不一致但非输入异常")
-        with (
-            patch.object(w, "_has_cryptography", return_value=True),
-            patch.object(workflow_access, "manage", side_effect=non_retryable_manage),
-            patch("builtins.input", side_effect=AssertionError("must not prompt retry for plain ValueError")),
-        ):
-            res = w.setup_initial_workflow_password(home, interactive=True)
-        self.assertEqual(res["status"], "fallback")
-
-        scope_check.assert_called_with(dict(workspace="ws", project="p", control_issue="ctrl"))
-        scope_check.side_effect = ValueError("Wrong active Multica workspace")
+        # 5) Missing cryptography and uv: pending, with the pip command.
         buf = io.StringIO()
         with (
-            patch.object(w, "_has_cryptography", return_value=True),
-            patch.object(workflow_access, "manage", side_effect=AssertionError("must not run after scope failure")),
+            patch.object(gate, "has_crypto", return_value=False),
+            patch.object(gate.shutil, "which", return_value=None),
+            patch.object(gate, "password_enabled", return_value=False),
             patch("sys.stdout", buf),
         ):
             res = w.setup_initial_workflow_password(home, interactive=True)
-        self.assertEqual(res["status"], "fallback")
-        self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
-        scope_check.side_effect = None
-
-        # 2b) Already configured password on CONTROL is never overwritten.
-        with (
-            patch.object(w, "_has_cryptography", return_value=True),
-            patch.object(workflow_access, "manage", return_value=dict(enabled=True, confirm="123.tok")) as mock_manage,
-        ):
-            res = w.setup_initial_workflow_password(home, interactive=True)
-        self.assertEqual(res["status"], "already_set")
-        mock_manage.assert_called_once()
-
-        # 3) Missing cryptography + uv available: delegates preview and TTY apply to uv.
-        seen_cmds = []
-        def fake_run(cmd, **kw):
-            seen_cmds.append((cmd, kw))
-            if "--apply" not in cmd:
-                return w.subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps(dict(enabled=False, confirm="456.uvtok")), stderr=""
-                )
-            self.assertFalse(kw.get("capture_output"))
-            return w.subprocess.CompletedProcess(cmd, 0)
-        with (
-            patch.object(w, "_has_cryptography", return_value=False),
-            patch.object(w.shutil, "which", return_value="/usr/bin/uv"),
-            patch.object(w.subprocess, "run", side_effect=fake_run),
-        ):
-            res = w.setup_initial_workflow_password(home, interactive=True)
-        self.assertEqual(res["status"], "configured")
-        self.assertEqual(res["via"], "uv")
-        self.assertEqual(len(seen_cmds), 2)
-        self.assertIn("--with-requirements", seen_cmds[0][0])
-        self.assertEqual(seen_cmds[1][0][-3:], ["--apply", "--confirm", "456.uvtok"])
-
-        # 3a) A failed uv apply is retried from a fresh preview (confirm tokens expire after 600 s).
-        seen_cmds = []
-        previews = iter(["456.first", "457.second"])
-        applies = iter([1, 0])
-        def retry_run(cmd, **kw):
-            seen_cmds.append(cmd)
-            if "--apply" not in cmd:
-                return w.subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps(dict(enabled=False, confirm=next(previews))), stderr=""
-                )
-            return w.subprocess.CompletedProcess(cmd, next(applies))
-        with (
-            patch.object(w, "_has_cryptography", return_value=False),
-            patch.object(w.shutil, "which", return_value="/usr/bin/uv"),
-            patch.object(w.subprocess, "run", side_effect=retry_run),
-            patch("builtins.input", return_value="y"),
-        ):
-            res = w.setup_initial_workflow_password(home, interactive=True)
-        self.assertEqual(res["status"], "configured")
-        self.assertEqual([c[-1] if "--apply" in c else "preview" for c in seen_cmds],
-                         ["preview", "456.first", "preview", "457.second"])
-
-        # 3b) Malformed uv preview JSON (non-dict or missing confirm) falls back cleanly and prints pip alternative.
-        for bad_stdout in ("null", json.dumps(dict(enabled=False))):
-            buf = io.StringIO()
-            with (
-                patch.object(w, "_has_cryptography", return_value=False),
-                patch.object(w.shutil, "which", return_value="/usr/bin/uv"),
-                patch.object(w.subprocess, "run", return_value=w.subprocess.CompletedProcess(["uv"], 0, stdout=bad_stdout, stderr="")),
-                patch("sys.stdout", buf),
-            ):
-                res = w.setup_initial_workflow_password(home, interactive=True)
-            self.assertEqual(res["status"], "fallback")
-            self.assertNotIn("uv run", buf.getvalue())
-            self.assertIn("pip install -r", buf.getvalue())
-
-        # 4) Missing cryptography + no uv: falls back cleanly without referencing uv, and quotes Windows/POSIX metacharacters safely.
-        buf = io.StringIO()
-        with (
-            patch.object(w, "_has_cryptography", return_value=False),
-            patch.object(w.shutil, "which", return_value=None),
-            patch.object(w.sys, "executable", r"C:\Program Files\Python312\python.exe"),
-            patch("sys.stdout", buf),
-        ):
-            res = w.setup_initial_workflow_password(home, interactive=True)
-        self.assertEqual(res["status"], "fallback")
-        self.assertNotIn("uv run", buf.getvalue())
+        self.assertEqual(res, dict(status="pending", reason="missing_crypto"))
         self.assertIn("pip install -r", buf.getvalue())
-        self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
+
+        # 6) Without cryptography the prompt runs through an isolated uv environment.
+        with patch.object(gate, "has_crypto", return_value=False), patch.object(gate.shutil, "which", return_value="/usr/bin/uv"):
+            prefix = gate.crypto_prefix()
+        self.assertEqual(prefix[:2], ["/usr/bin/uv", "run"])
+        self.assertIn("--with-requirements", prefix)
+
         self.assertEqual(
             w._format_cmd([r"C:\Program Files\Python312\python.exe", "wizard.py"], windows=True),
             r'& "C:\Program Files\Python312\python.exe" wizard.py',
@@ -2335,65 +2286,6 @@ class Installation(unittest.TestCase):
             w._format_cmd(["python", "/tmp/proj(1)/O'Brien"], windows=False),
             "python '/tmp/proj(1)/O'\"'\"'Brien'",
         )
-
-        # 4b) Cryptography installed (with or without uv) in non-interactive mode: prints direct python command without pip/uv.
-        for uv_path in (None, "/usr/bin/uv"):
-            buf = io.StringIO()
-            with (
-                patch.object(w, "_has_cryptography", return_value=True),
-                patch.object(w.shutil, "which", return_value=uv_path),
-                patch("sys.stdout", buf),
-            ):
-                res = w.setup_initial_workflow_password(home, interactive=False)
-            self.assertEqual(res["status"], "non_interactive")
-            self.assertNotIn("uv run", buf.getvalue())
-            self.assertNotIn("pip install", buf.getvalue())
-            self.assertIn("--workflow-access set-password --state-dir", buf.getvalue())
-
-        # 5) Standalone local call binds profile and UUID workspace ContextVars from native.json and restores them.
-        ws_uuid = "11111111-2222-3333-4444-555555555555"
-        w.write_json(home / "native.json", dict(workspace=ws_uuid, project="p", profile="prod-prof", control_issue="ctrl"))
-        observed_ctx = []
-        def inspect_ctx(config, action, *, api=None, apply=False, **kw):
-            observed_ctx.append((w.profile.get(), w.workspace_id.get()))
-            return dict(enabled=True, confirm="123.tok")
-        prev_prof = w.profile.set("caller-prof")
-        prev_ws = w.workspace_id.set("caller-ws")
-        try:
-            with (
-                patch.object(w, "_has_cryptography", return_value=True),
-                patch.object(workflow_access, "manage", side_effect=inspect_ctx),
-            ):
-                res = w.setup_initial_workflow_password(home, interactive=True)
-            self.assertEqual(res["status"], "already_set")
-            self.assertEqual(observed_ctx, [("prod-prof", ws_uuid)])
-            self.assertEqual((w.profile.get(), w.workspace_id.get()), ("caller-prof", "caller-ws"))
-        finally:
-            w.workspace_id.reset(prev_ws)
-            w.profile.reset(prev_prof)
-
-        # 6) KeyboardInterrupt / EOFError during preview or retry prompt skips cleanly without crashing.
-        with (
-            patch.object(w, "_has_cryptography", return_value=True),
-            patch.object(workflow_access, "manage", side_effect=KeyboardInterrupt),
-        ):
-            self.assertEqual(w.setup_initial_workflow_password(home, interactive=True)["status"], "skipped")
-        def mismatch_manage(config, action, *, apply=False, **kw):
-            if not apply:
-                return dict(enabled=False, confirm="123.tok")
-            raise workflow_access.PasswordInputError("两次密码不一致")
-        with (
-            patch.object(w, "_has_cryptography", return_value=True),
-            patch.object(workflow_access, "manage", side_effect=mismatch_manage),
-            patch("builtins.input", side_effect=EOFError),
-        ):
-            self.assertEqual(w.setup_initial_workflow_password(home, interactive=True)["status"], "skipped")
-        with (
-            patch.object(w, "_has_cryptography", return_value=False),
-            patch.object(w.shutil, "which", return_value="/usr/bin/uv"),
-            patch.object(w.subprocess, "run", side_effect=KeyboardInterrupt),
-        ):
-            self.assertEqual(w.setup_initial_workflow_password(home, interactive=True)["status"], "skipped")
 
     def test_configure_triggers_initial_password_only_on_first_admin_setup(self):
         from native_contract import CONTROL_STATUS, control_description, scope_digest
@@ -2459,9 +2351,11 @@ class Installation(unittest.TestCase):
             patch("setup_workflow.load_checks"),
             patch.object(w, "provision_native", side_effect=fake_provision),
             patch.object(w, "setup_initial_workflow_password") as pw_setup,
+            patch("password_gate.require_update_authorization") as gate_check,
         ):
             w.main(first_args)
             pw_setup.assert_called_once_with(home, interactive=False)
+            gate_check.assert_not_called()
             pw_setup.reset_mock()
             # Subsequent reuse update already has completed native.json -> must not re-run initial password setup.
             w.main([
@@ -2470,6 +2364,56 @@ class Installation(unittest.TestCase):
                 "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
             ])
             pw_setup.assert_not_called()
+            # ...but the online update itself requires the verified password.
+            gate_check.assert_called_once_with(home, interactive=False, purpose="wizard-update")
+            gate_check.reset_mock()
+            # Preview never asks for the password; a refused password stops before any online change.
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--set", "admin", "--reuse", "--non-interactive",
+                "--scan-publish", "split", "--ci-mode", "verify-only",
+            ])
+            gate_check.assert_not_called()
+            gate_check.side_effect = ValueError("未通过共享工作流授权密码验证，已拒绝更新线上设置")
+            with (
+                patch.object(w, "pause_native", side_effect=AssertionError("must not reach online changes")),
+                patch.object(w, "begin_set", side_effect=AssertionError("must not reach online changes")),
+            ):
+                with self.assertRaises(SystemExit):
+                    w.main([
+                        "--repo-dir", str(self.repo), "--state-dir", str(home),
+                        "--set", "admin", "--reuse", "--non-interactive",
+                        "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+                    ])
+            gate_check.side_effect = None
+            gate_check.reset_mock()
+            # --force in an interactive terminal still prompts in the current terminal instead of treating it as headless.
+            gate_check.side_effect = ValueError("stop after verifying interactive flag")
+            with patch.object(w.sys, "stdin") as fake_stdin:
+                fake_stdin.isatty.return_value = True
+                with self.assertRaises(SystemExit):
+                    w.main([
+                        "--repo-dir", str(self.repo), "--state-dir", str(home),
+                        "--set", "admin", "--reuse", "--force",
+                        "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+                    ])
+            gate_check.assert_called_once_with(home, interactive=True, purpose="wizard-update")
+            gate_check.side_effect = None
+            gate_check.reset_mock()
+            # Resuming an interrupted subsequent update (pending_registration=True while control_issue + embedded
+            # already exist and provisioning=False) MUST STILL enforce the password gate and never bypass it.
+            interrupted_update = dict(api.load(home / "native.json"), pending_registration=True)
+            w.write_json(home / "native.json", interrupted_update)
+            gate_check.reset_mock()
+            pw_setup.reset_mock()
+            w.main([
+                "--repo-dir", str(self.repo), "--state-dir", str(home),
+                "--set", "admin", "--reuse", "--non-interactive",
+                "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
+            ])
+            gate_check.assert_called_once_with(home, interactive=False, purpose="wizard-update")
+            pw_setup.assert_not_called()
+            gate_check.reset_mock()
             # Resuming an interrupted first admin setup (checkpointed control_issue without completed embedded state) still prompts.
             interrupted = dict(api.load(home / "native.json"), pending_registration=True)
             interrupted.pop("embedded", None)

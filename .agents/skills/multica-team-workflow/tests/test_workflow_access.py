@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import warnings
@@ -126,7 +128,7 @@ class SharedAccess(unittest.TestCase):
         self.mock.reset_mock()
         self.apply("edit", lane="dev", status="paused")
         self.assertEqual(self.rule["status"], "paused")
-        self.mock.assert_not_called()
+        self.mock.assert_called_once()
         self.actor = "carol"
         self.apply("takeover")
         self.actor = "bob"
@@ -320,6 +322,97 @@ class SharedAccess(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不一致"):
             self.apply("set-password")
         self.assertFalse(self.writes)
+
+    def test_owner_edit_requires_valid_password(self):
+        with self.assertRaisesRegex(ValueError, "尚未设置"):
+            self.call("edit", description="x")
+        self.apply("set-password")
+        self.mock.return_value = OTHER
+        with self.assertRaisesRegex(ValueError, "密码不正确"):
+            self.apply("edit", description="rejected")
+        self.assertNotEqual(self.flow.get("description"), "rejected")
+        self.mock.return_value = SECRET
+        self.apply("edit", description="approved")
+        self.assertEqual(self.flow["description"], "approved")
+
+    def test_online_update_needs_fresh_signature_from_the_valid_password(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with self.assertRaisesRegex(ValueError, "尚未设置有效"):
+            access.sign_update(self.config, access.update_challenge("wizard-update"), tmp / "none.json", api=self.api)
+        self.apply("set-password")
+        challenge = access.update_challenge("wizard-update")
+        out = tmp / "proof.json"
+        access.sign_update(self.config, challenge, out, api=self.api)
+        self.assertNotIn(SECRET.decode(), out.read_text())
+        proof = json.loads(out.read_text())
+        self.assertEqual(access.verify_update(self.config, challenge, proof, api=self.api),
+                         dict(valid=True, purpose="wizard-update", actor="installer"))
+        with self.assertRaisesRegex(ValueError, "不符"):
+            access.verify_update(self.config, access.update_challenge("wizard-update"), proof, api=self.api)
+        with self.assertRaisesRegex(ValueError, "签名无效"):
+            access.verify_update(self.config, challenge, dict(proof, signature="00" * 64), api=self.api)
+        with patch.object(access.time, "time", return_value=time.time() + access.UPDATE_MAX_AGE + 1):
+            with self.assertRaisesRegex(ValueError, "过期"):
+                access.verify_update(self.config, challenge, proof, api=self.api)
+        self.actor = "bob"
+        with self.assertRaisesRegex(ValueError, "只有原安装管理员"):
+            access.verify_update(self.config, challenge, proof, api=self.api)
+        self.actor = "installer"
+        self.mock.return_value = OTHER
+        with self.assertRaisesRegex(ValueError, "次数过多"):
+            access.sign_update(self.config, access.update_challenge("x"), tmp / "wrong.json", api=self.api, attempts=2)
+        self.assertFalse((tmp / "wrong.json").exists())
+        # A rotated password invalidates proofs signed with the previous key.
+        self.mock.return_value = None
+        self.mock.side_effect = [SECRET, OTHER, OTHER]
+        self.apply("change-password")
+        with self.assertRaisesRegex(ValueError, "不符"):
+            access.verify_update(self.config, challenge, proof, api=self.api)
+
+    def test_mandatory_first_password_retries_and_never_resets(self):
+        self.mock.side_effect = [SECRET, OTHER, SECRET, SECRET]
+        self.assertTrue(access.ensure_password(self.config, api=self.api))
+        before = copy.deepcopy(self.comments)
+        self.mock.side_effect = AssertionError("must not prompt again")
+        self.assertFalse(access.ensure_password(self.config, api=self.api))
+        self.assertEqual(self.comments, before)
+        self.actor = "bob"
+        self.comments.clear()
+        with self.assertRaisesRegex(ValueError, "尚未设置"):
+            access.ensure_password(self.config, api=self.api)
+
+    def test_authorize_sets_then_signs_only_in_a_terminal(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out = tmp / "proof.json"
+        challenge = access.update_challenge("wizard-update")
+        with patch.object(access.sys, "stdin") as stdin:
+            stdin.isatty.return_value = False
+            with self.assertRaisesRegex(ValueError, "交互终端"):
+                access.authorize(self.config, challenge=challenge, out=out, api=self.api)
+            self.assertFalse(self.writes)
+            stdin.isatty.return_value = True
+            # Updating without an existing valid password MUST be refused; never create one on the fly.
+            with self.assertRaises(access.MissingPasswordError):
+                access.authorize(self.config, challenge=challenge, out=out, api=self.api)
+            self.assertFalse(self.writes)
+            self.assertFalse(out.exists())
+            # Bootstrap authorize (no challenge) sets the mandatory initial password.
+            setup_res = access.authorize(self.config, api=self.api)
+            self.assertEqual(setup_res, dict(action="authorize", created=True))
+            # Now an online update can sign with the valid password.
+            result = access.authorize(self.config, challenge=challenge, out=out, api=self.api)
+        self.assertEqual(result, dict(action="authorize", signed=True))
+        self.assertTrue(access.verify_update(self.config, challenge, json.loads(out.read_text()), api=self.api)["valid"])
+
+        # entry() records completion to --status-file on both success and failure before pausing.
+        status_ok = tmp / "ok.json"
+        with patch.object(access, "main", return_value=None):
+            access.entry(["status", "--status-file", str(status_ok)])
+        self.assertEqual(json.loads(status_ok.read_text()), dict(ok=True))
+        status_err = tmp / "err.json"
+        with patch.object(access, "main", side_effect=ValueError("bad")), self.assertRaises(SystemExit):
+            access.entry(["status", "--status-file", str(status_err)])
+        self.assertEqual(json.loads(status_err.read_text()), dict(ok=False, error="bad"))
 
 
 class InputAndKey(unittest.TestCase):

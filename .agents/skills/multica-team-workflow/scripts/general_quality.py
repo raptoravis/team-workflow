@@ -137,7 +137,7 @@ def sessions(state, rows):
         ticket = meta.get("mtw_ticket")
         if (not (labels(row) & {"mtw:type:explore", "mtw:type:qa-session"}) or row["status"] != "done"
                 or not body.startswith(f"MTW_QA_SESSION {scope} ") or meta.get("mtw_native_scope") != scope
-                or not ticket or meta.get("mtw_result") != f"{ticket}:done" or "qa_mode=refactor" in body):
+                or not ticket or meta.get("mtw_result") != f"{ticket}:done" or "qa_mode=refactor" in body or "qa_mode=sweep" in body):
             continue
         fid = re.search(r"功能\s*ID[：:]\s*\x60([^\x60]+)\x60", body)
         head = re.search(r"派单时 HEAD[：:]\s*\x60([a-f0-9]{40})\x60", body)

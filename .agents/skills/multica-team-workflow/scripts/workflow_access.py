@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import getpass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -26,10 +27,18 @@ ROTATION = "MTW_WORKFLOW_ROTATION_V1 "
 REVOKED = "MTW_WORKFLOW_KEY_REVOKED"
 REQUIRED = {"backlog", "todo", "in_progress", "in_review", "done", "cancelled"}
 ACTIONS = ("status", "set-password", "change-password", "revoke", "takeover", "edit", "cleanup")
+# Password proof for one online update, signed in the human's terminal and verified by the updating script.
+UPDATE_PURPOSE = "mtw-workflow-update-v1"
+UPDATE_MAX_AGE = 900
+CHALLENGE = re.compile(r"(\d+)\.([a-z0-9-]{1,40})\.([0-9a-f]{32})")
 
 
 class PasswordInputError(ValueError):
     """Retryable interactive password validation error."""
+
+
+class MissingPasswordError(ValueError):
+    """No valid shared workflow password is active on CONTROL."""
 
 
 def require(ok, message):
@@ -66,7 +75,8 @@ def keypair(password, salt, scope):
 
 def authenticate(scope, root, password):
     key = keypair(password, root["salt"], root.get("scope", scope))
-    require(secrets.compare_digest(key.public_key().public_bytes_raw().hex(), root["public"]), "授权密码不正确")
+    if not secrets.compare_digest(key.public_key().public_bytes_raw().hex(), root["public"]):
+        raise PasswordInputError("授权密码不正确")
     return key
 
 
@@ -133,8 +143,6 @@ def rotation_proof(scope, current, revision, successor):
 
 def active_key(api, scope, anchor):
     """Follow signed transitions from the immutable owner record. Never fall back to an old key."""
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     key_scope = anchor.get("scope", scope)
     current, seen = anchor, set()
     while True:
@@ -148,6 +156,8 @@ def active_key(api, scope, anchor):
             manager = verified_manager(key_scope, current, slot)
             return (current, slot, manager) if manager else (None, None, None)
         require(body.startswith(ROTATION), "授权记录已变化，请原管理员重设")
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
         try:
             record = json.loads(body[len(ROTATION):])
             successor = record["successor"]
@@ -368,8 +378,8 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
         require(not is_owner, "当前账号已经是原安装管理员")
     rotate = action == "change-password" or (action == "set-password" and not is_owner)
     owner_action = action == "revoke" or (action == "set-password" and is_owner)
-    requires_password = (rotate or action in ("takeover", "cleanup")
-                         or (action == "edit" and not is_owner and actor != state["manager"]))
+    # Every online edit needs the valid password, including the installer's own.
+    requires_password = rotate or action in ("takeover", "cleanup", "edit")
     if requires_password:
         require(len(records) == 1, "尚未设置有效授权密码，请联系原安装管理员")
     if action == "cleanup":
@@ -458,9 +468,115 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
     return dict(result, applied=True)
 
 
+def update_challenge(purpose):
+    challenge = f"{int(time.time())}.{purpose}.{secrets.token_hex(16)}"
+    require(CHALLENGE.fullmatch(challenge), "授权用途异常")
+    return challenge
+
+
+def check_challenge(challenge):
+    match = CHALLENGE.fullmatch(challenge or "")
+    require(match and 0 <= time.time() - int(match[1]) < UPDATE_MAX_AGE, "授权请求无效或已过期，请重新运行本次更新")
+    return match[2]
+
+
+def effective_key(api, config):
+    """The single valid key and an actor allowed to manage this workflow."""
+    state = inspect(api, config)
+    if len(state["keys"]) != 1:
+        raise MissingPasswordError("尚未设置有效的共享工作流授权密码，已拒绝更新线上设置")
+    require(state["actor"] in (state["scope"]["owner"], state["manager"]),
+            "只有原安装管理员或经密码授权的接管管理员可以更新线上设置")
+    return state, state["keys"][0]
+
+
+def update_message(key, challenge, actor):
+    return canonical(dict(purpose=UPDATE_PURPOSE, scope=key.get("scope"), root=key["id"], slot=key["slot"],
+                          public=key["public"], challenge=challenge, actor=actor)).encode()
+
+
+def write_proof(out, proof):
+    out = Path(out)
+    require(out.parent.is_dir() and not out.is_symlink(), "授权凭据路径异常")
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(canonical(proof), encoding="utf-8")
+    os.replace(tmp, out)
+
+
+def sign_update(config, challenge, out, *, api=cli, attempts=5):
+    """Prompt for the valid password in this terminal and sign this one update request."""
+    check_challenge(challenge)
+    state, key = effective_key(api, config)
+    signer = None
+    for attempt in range(attempts):
+        password = None
+        try:
+            password = read_password("输入共享工作流授权密码以确认本次线上更新：")
+            signer = authenticate(state["scope"], key, password)
+            break
+        except PasswordInputError as exc:
+            print(exc)
+            if attempt == attempts - 1:
+                raise ValueError("授权密码验证失败次数过多，已拒绝更新线上设置") from None
+        finally:
+            del password
+    check_challenge(challenge)
+    signature = signer.sign(update_message(key, challenge, state["actor"])).hex()
+    write_proof(out, dict(challenge=challenge, root=key["id"], actor=state["actor"], signature=signature))
+    return dict(action="authorize", signed=True)
+
+
+def verify_update(config, challenge, proof, *, api=cli):
+    """Accept an update only with a fresh signature from the currently valid password."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    purpose = check_challenge(challenge)
+    state, key = effective_key(api, config)
+    require(isinstance(proof, dict) and proof.get("challenge") == challenge and proof.get("root") == key["id"]
+            and proof.get("actor") == state["actor"], "授权凭据与本次更新不符，已拒绝更新线上设置")
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(key["public"])).verify(
+            bytes.fromhex(proof["signature"]), update_message(key, challenge, state["actor"]))
+    except (InvalidSignature, KeyError, ValueError, TypeError):
+        raise ValueError("授权凭据签名无效，已拒绝更新线上设置") from None
+    return dict(valid=True, purpose=purpose, actor=state["actor"])
+
+
+def ensure_password(config, *, api=cli):
+    """Installer-only mandatory first password. Never resets an existing one."""
+    preview = manage(config, "set-password", api=api)
+    if preview.get("enabled"):
+        print("共享工作流授权密码已设置。")
+        return False
+    print("必须设置共享工作流授权密码（20–512 字符）。之后每次更新线上设置都要输入它；"
+          "其他管理员应急代改、接管或远程清理也需要它。密码仅在终端隐藏输入，不落盘不上传。")
+    while True:
+        try:
+            manage(config, "set-password", api=api, apply=True, confirm=preview["confirm"])
+            print("共享工作流授权密码已设置（验签记录已写入 CONTROL，密码不落盘）。")
+            return True
+        except PasswordInputError as exc:
+            print(exc)
+        # Confirm tokens expire after 600 s; every retry starts from a fresh preview.
+        preview = manage(config, "set-password", api=api)
+        if preview.get("enabled"):
+            return False
+
+
+def authorize(config, *, challenge=None, out=None, api=cli):
+    require(sys.stdin.isatty(), "密码只能在交互终端输入")
+    require(bool(challenge) == bool(out), "--challenge 与 --out 须同时指定")
+    if challenge:
+        # Online updates must verify an already-configured valid password; never create one on the fly.
+        return sign_update(config, challenge, out, api=api)
+    created = ensure_password(config, api=api)
+    return dict(action="authorize", created=created)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=ACTIONS)
+    parser.add_argument("action", choices=(*ACTIONS, "authorize", "verify-update"),
+                        help="authorize：在本终端设置（首次）并验证密码，为一次线上更新签发凭据；verify-update：核验该凭据")
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--workspace")
     parser.add_argument("--project")
@@ -474,6 +590,11 @@ def main(argv=None):
     parser.add_argument("--order", help="现有状态键的完整顺序，以英文逗号分隔")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm")
+    parser.add_argument("--challenge", help="authorize/verify-update：本次更新的授权请求")
+    parser.add_argument("--out", type=Path, help="authorize：授权凭据写入路径")
+    parser.add_argument("--proof-file", type=Path, help="verify-update：授权凭据路径")
+    parser.add_argument("--status-file", type=Path, help="弹出密码窗口完成时写入结束信号路径")
+    parser.add_argument("--pause", action="store_true", help="结束后等待回车再退出（用于弹出的密码窗口）")
     args = parser.parse_args(argv)
     if args.state_dir:
         if args.workspace or args.project or args.profile:
@@ -484,6 +605,14 @@ def main(argv=None):
             parser.error("指定 --state-dir 或 --workspace 和 --project")
         config = dict(workspace=args.workspace, project=args.project, profile=args.profile)
     check_scope(config)
+    if args.action == "authorize":
+        print(json.dumps(authorize(config, challenge=args.challenge, out=args.out), ensure_ascii=False))
+        return
+    if args.action == "verify-update":
+        require(args.challenge and args.proof_file, "verify-update 需要 --challenge 和 --proof-file")
+        proof = json.loads(args.proof_file.read_text(encoding="utf-8"))
+        print(json.dumps(verify_update(config, args.challenge, proof), ensure_ascii=False))
+        return
     print(json.dumps(manage(config, args.action, apply=args.apply, confirm=args.confirm,
                             description=args.description, order=args.order.split(",") if args.order else None,
                             lane=args.rule, status=args.rule_status, target_user=args.target_user,
@@ -491,13 +620,53 @@ def main(argv=None):
                      ensure_ascii=False, indent=2))
 
 
+def _status_file_from_argv(argv):
+    for i, item in enumerate(argv):
+        if item == "--status-file" and i + 1 < len(argv):
+            return Path(argv[i + 1])
+        if item.startswith("--status-file="):
+            return Path(item.split("=", 1)[1])
+    return None
+
+
+def _write_status(path, ok, error=None):
+    if path is None:
+        return
+    try:
+        if path.parent.is_dir() and not path.is_symlink():
+            payload = dict(ok=ok) if ok else dict(ok=False, error=error or "")
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(canonical(payload), encoding="utf-8")
+            os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def entry(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    status_file = _status_file_from_argv(argv)
+    error = None
     try:
         main(argv)
     except ImportError:
-        sys.exit("加密依赖不可用，请使用独立环境安装 requirements-workflow-access.txt")
+        error = "加密依赖不可用，请使用独立环境安装 requirements-workflow-access.txt"
+    except KeyboardInterrupt:
+        error = "已取消"
     except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
-        sys.exit(str(exc))
+        error = str(exc)
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            error = str(exc.code)
+    _write_status(status_file, ok=error is None, error=error)
+    if "--pause" in argv:
+        if error:
+            print(error)
+        try:
+            input("按回车关闭此窗口…")
+        except (KeyboardInterrupt, EOFError):
+            pass
+    if error:
+        sys.exit(error)
 
 
 if __name__ == "__main__":

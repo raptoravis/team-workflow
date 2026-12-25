@@ -104,17 +104,39 @@ class BaselineRegression(unittest.TestCase):
 
     def test_unknown_and_new_failures_do_not_finalize(self):
         self.assertTrue(self.checks()["ok"])
-        for fields, outcome in [
-            (dict(base=fx.SHA_TIP), "human"), (dict(ticket="stale"), "human"),
-            (dict(targets={}), "human"), (dict(environment=""), "human"),
-            (dict(baseline={}), "reject"), (dict(targets={fx.SHA_TREE: {"new": "error"}}), "reject"),
-            (dict(baseline=dict.fromkeys(self.cases, "different failure")), "reject"),
+        long_sig = "Error: " + "x" * 500
+        for fields, outcome, reason in [
+            (dict(base=fx.SHA_TIP), "human", "stale_baseline_report"),
+            (dict(ticket="stale"), "human", "stale_baseline_report"),
+            (dict(targets={}), "human", "stale_baseline_report"),
+            (dict(environment=""), "human", "stale_baseline_report"),
+            (dict(baseline=dict.fromkeys(self.cases, long_sig),
+                  targets={fx.SHA_TREE: dict.fromkeys(self.cases, long_sig)}), "human", "invalid_baseline_failure_map"),
+            (dict(targets={fx.SHA_TREE: {}}), "human", "empty_baseline_failures"),
+            (dict(baseline={}), "reject", "new_or_changed_failure"),
+            (dict(targets={fx.SHA_TREE: {"new": "error"}}), "reject", "new_or_changed_failure"),
+            (dict(baseline=dict.fromkeys(self.cases, "different failure")), "reject", "new_or_changed_failure"),
         ]:
             self.report.write_text(json.dumps(dict(self.data, **fields)))
             res = self.worker.finalize(baseline_report=self.report)
             self.assertEqual(res["outcome"], outcome)
+            self.assertEqual(res["reasons"], [reason])
             self.assertFalse(res["reported"])
             self.assertNotIn("mtw_result", self.meta)
+
+    def test_unreadable_or_unsafe_report_has_specific_reason(self):
+        self.assertTrue(self.checks()["ok"])
+        missing = self.report.with_name("absent.json")
+        self.assertEqual(self.worker.finalize(baseline_report=missing)["reasons"], ["missing_baseline_report"])
+        self.report.write_text('{"ticket": 1, "ticket": 2}')
+        self.assertEqual(self.worker.finalize(baseline_report=self.report)["reasons"], ["invalid_baseline_report_json"])
+        inside = Path(self.worker._load_context()["worktree"]) / "report.json"
+        inside.write_text(json.dumps(self.data))
+        self.assertEqual(self.worker.finalize(baseline_report=inside)["reasons"], ["unsafe_baseline_report"])
+        self.assertNotIn("mtw_result", self.meta)
+
+    def test_policy_states_field_limit(self):
+        self.assertIn(f"不超过 {baseline.MAX_FIELD} 字符", baseline.POLICY)
 
     def test_required_mtw_test_case_on_current_issue_cannot_be_excused(self):
         self.assertTrue(self.checks()["ok"])

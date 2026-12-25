@@ -284,13 +284,21 @@ def publish(state, change, *, force=False):
     print("Verified", agent["name"])
 
 
-def refresh(home, repo, set_id, requested, *, apply=False, force=False):
-    start = time.monotonic()
+SUPPORTED_ROLES = set(ROLES) | {"dispatch", "explore", "issue", "scan", "feature", "test", "testcase", "general"}
+
+
+def validate_requested_roles(requested):
     names = requested.split(",")
     roles = set(names)
-    supported = set(ROLES) | {"dispatch", "explore", "issue", "scan", "feature", "test", "testcase", "general"}
-    require(requested == "all" or (len(roles) == len(names) and roles <= supported),
+    require(requested == "all" or (len(roles) == len(names) and roles <= SUPPORTED_ROLES),
             "Specify comma-separated node roles or all")
+    return roles
+
+
+def refresh(home, repo, set_id, requested, *, apply=False, force=False):
+    start = time.monotonic()
+    roles = validate_requested_roles(requested)
+    supported = SUPPORTED_ROLES
     with installation_lock(home, "node refresh") if apply else nullcontext():
         state, workers = installation(home, repo, set_id)
         if requested == "all":

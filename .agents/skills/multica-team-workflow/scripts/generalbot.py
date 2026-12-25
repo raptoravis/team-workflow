@@ -389,7 +389,7 @@ def report(state, data, mode, now, issue=None, offset=0, *, check_rules=True):
             counts["已完成QA会话"] += touched and done
             if touched and done:
                 match = re.search(QA_TITLE_PREFIX + r"([a-z0-9][a-z0-9._-]{1,80})", row["title"])
-                if match and " refactor:" not in row["title"]:
+                if match and " refactor:" not in row["title"] and " sweep:" not in row["title"]:
                     features.add(match[1])
         pr = str(meta.get("mtw_pr") or "")
         pr = pr if re.fullmatch(r"[1-9]\d*", pr) else ""

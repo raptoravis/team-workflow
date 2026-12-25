@@ -1,7 +1,11 @@
 """Run disjoint, balanced contract shards, including newly discovered tests in core."""
 import argparse
+import os
 import unittest
 from pathlib import Path
+
+# Contract tests must never open a real password window on the developer's desktop.
+os.environ.setdefault("MTW_PASSWORD_POPUP", "0")
 
 ADMIN_MODULES = {
     "test_native",
@@ -23,6 +27,7 @@ ADMIN_MODULES = {
 
 INSTALL_MODULES = {
     "test_wizard",
+    "test_password_gate",
     "test_cleanup",
     "test_cleanup_worktrees",
     "test_shared_cleanup",

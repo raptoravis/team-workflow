@@ -174,7 +174,7 @@ class WatchdogMonitor(unittest.TestCase):
     def test_high_freq_single_run_failure_is_debounced_until_second_failure_and_recovers(self):
         import os
         state = dict(fixtures.make_config(), owner="admin-1")
-        raw_err = 'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo?k=secret": EOF'
+        raw_err = "agent offline: process exited with token=secret"
         health = dict(
             status="degraded",
             operator_hold=None,
@@ -212,7 +212,7 @@ class WatchdogMonitor(unittest.TestCase):
             self.assertEqual(kwargs["reason"], "dispatch_stalled")
             detail, = kwargs["details"]
             self.assertIn("已连续失败 2 次", detail)
-            self.assertIn("Runtime 资格校验时网络中断（EOF/超时）", detail)
+            self.assertIn("Runtime 不可用或进程异常退出", detail)
             self.assertNotIn("secret", detail)
             self.assertIsNotNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
 
@@ -238,6 +238,72 @@ class WatchdogMonitor(unittest.TestCase):
             self.alerts.notify.reset_mock()
             watch.check(self.home, apply=True)
             self.alerts.notify.assert_not_called()
+
+    def test_transient_network_failure_gets_grace_then_alerts_and_self_heal_is_silent(self):
+        import os
+        import time
+        state = dict(fixtures.make_config(), owner="admin-1")
+        eof_err = 'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF'
+        health = dict(
+            status="degraded", operator_hold=None,
+            blockers=["latest_run_failed:dev", "missing_or_stale_heartbeat:dev"],
+            lanes={"dev": dict(consecutive_failures=5, latest_error=eof_err, heartbeat_state="stale",
+                               heartbeat_age_seconds=960, stale_after_seconds=900)},
+        )
+        path = self.home / "watchdog.json"
+        self.assertTrue(watch.is_transient_network_blocker("latest_run_failed:dev", health))
+        self.assertFalse(watch.is_transient_network_blocker("latest_run_failed:general_daily", health))
+        self.assertFalse(watch.is_transient_network_blocker("provider_quota:dev", health))
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
+            # Network-class failure: held back during the grace window, even with 5 consecutive failures.
+            # All network-class blockers on the same lane share one per-lane grace start.
+            first = watch.check(self.home, apply=True)
+            self.assertEqual(sorted(first["suppressed_blockers"]),
+                             ["latest_run_failed:dev", "missing_or_stale_heartbeat:dev"])
+            self.alerts.notify.assert_not_called()
+            self.assertEqual(set(json.loads(path.read_text(encoding="utf8"))["transient_network_since"]), {"dev"})
+
+            # Self-heals within the grace window: nothing was alerted, so no recovery notice either.
+            health["blockers"] = []
+            health["status"] = "active"
+            watch.check(self.home, apply=True)
+            self.alerts.notify.assert_not_called()
+            self.assertEqual(json.loads(path.read_text(encoding="utf8"))["transient_network_since"], {})
+
+            # Persisting past the grace window escalates both blockers together in ONE alert (no second alert 10m later).
+            health["blockers"] = ["latest_run_failed:dev"]
+            health["status"] = "degraded"
+            watch.check(self.home, apply=True)
+            self.alerts.notify.assert_not_called()
+            record = json.loads(path.read_text(encoding="utf8"))
+            record["transient_network_since"]["dev"] = (
+                int(time.time()) - watch.TRANSIENT_NETWORK_GRACE_SECONDS)
+            path.write_text(json.dumps(record), encoding="utf8")
+            health["blockers"] = ["latest_run_failed:dev", "missing_or_stale_heartbeat:dev"]
+            result = watch.check(self.home, apply=True)
+            self.assertEqual(result["notices"], {"sent": 1})
+            self.assertNotIn("suppressed_blockers", result)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "dispatch_stalled")
+            self.assertEqual(len(self.alerts.notify.call_args.kwargs["details"]), 2)
+
+            # A non-network failure on the same lane is never held back, AND if a subsequent run hits a network
+            # EOF error while the lane is still stalled, watchdog must NOT emit a false dispatch_recovered notice.
+            self.alerts.notify.reset_mock()
+            health["blockers"] = ["latest_run_failed:dev"]
+            health["lanes"]["dev"]["latest_error"] = "agent offline"
+            path.unlink()
+            self.assertEqual(watch.check(self.home, apply=True)["notices"], {"sent": 1})
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "dispatch_stalled")
+            self.alerts.notify.reset_mock()
+            health["lanes"]["dev"]["latest_error"] = eof_err
+            still_stalled = watch.check(self.home, apply=True)
+            self.assertNotIn("suppressed_blockers", still_stalled)
+            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "dispatch_stalled")
+            self.assertIsNotNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
 
     def test_low_freq_and_quota_and_scheduled_run_failure_policies(self):
         import os
