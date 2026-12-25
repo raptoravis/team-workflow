@@ -286,10 +286,28 @@ class GeneralbotTests(unittest.TestCase):
             identity = self.configure_general_sender(home)
             sender = feishu_notify.FeishuNotifier(gb.general_feishu_config(home))
             self.assertEqual(sender.config["app"]["app_id"], "general")
-            for wrong in ("mtw:Issue-example", "mtw:Generalbot-example"):
+            for wrong in ("mtw:Issue-example", "mtw:Generalbot-example", "mtw:General-example -", "mtw:General-example-2"):
                 identity.return_value = (200, {"code": 0, "bot": {"app_name": wrong}})
                 with self.assertRaisesRegex(ValueError, "身份不符"):
                     gb.verify_general_sender(sender, self.state)
+
+            node = next(n for n in self.state["agents"] if n["role"] == "Generalbot")
+            # Feishu truncates "<agent_name> - Multica" to 32 chars, which may cut inside " - ".
+            for agent_name, valid_names, invalid_names in (
+                ("mtw:General-raptoravis-pc-wk", ("mtw:General-raptoravis-pc-wk", "mtw:General-raptoravis-pc-wk - M"), ("mtw:General-raptoravis-pc-wk -", "mtw:General-raptoravis-pc-wk-2")),
+                ("mtw:General-raptoravis-pc-wrk", ("mtw:General-raptoravis-pc-wrk", "mtw:General-raptoravis-pc-wrk - ", "mtw:General-raptoravis-pc-wrk -"), ("mtw:General-raptoravis-pc-wrk-2", "mtw:General-raptoravis-pc-wrk2")),
+                ("mtw:General-raptoravis-pc-work", ("mtw:General-raptoravis-pc-work", "mtw:General-raptoravis-pc-work -", "mtw:General-raptoravis-pc-work - Multica"), ("mtw:General-raptoravis-pc-work-2", "mtw:General-raptoravis-pc-work -x", "mtw:Issue-raptoravis-pc-work - M")),
+                ("mtw:General-raptoravis-pc-work1", ("mtw:General-raptoravis-pc-work1", "mtw:General-raptoravis-pc-work1 "), ("mtw:General-raptoravis-pc-work12", "mtw:General-raptoravis-pc-work1-")),
+                ("mtw:General-raptoravis-pc-work-long", ("mtw:General-raptoravis-pc-work-l",), ("mtw:General-raptoravis-pc-work -",)),
+            ):
+                node["agent_name"] = agent_name
+                for ok_name in valid_names:
+                    identity.return_value = (200, {"code": 0, "bot": {"app_name": ok_name}})
+                    gb.verify_general_sender(sender, self.state)
+                for bad_name in invalid_names:
+                    identity.return_value = (200, {"code": 0, "bot": {"app_name": bad_name}})
+                    with self.assertRaisesRegex(ValueError, "身份不符"):
+                        gb.verify_general_sender(sender, self.state)
 
     def test_manual_runs_send_once_per_run_even_when_quiet_and_preserve_history(self):
         lane = "general_patrol"

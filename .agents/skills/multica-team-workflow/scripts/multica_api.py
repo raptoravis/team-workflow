@@ -196,7 +196,7 @@ _TRANSIENT_READ_ERRORS = (
     "rate limit",
     "remote end hung up",
 )
-_TRANSIENT_READ_BACKOFF = (0.2, 0.6)
+_TRANSIENT_READ_BACKOFF = (0.3, 1.0, 2.5)
 
 
 def is_transient_transport_error(text):

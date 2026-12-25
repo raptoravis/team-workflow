@@ -869,9 +869,13 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
                         if "--enabled" in args:
                             p["enabled"] = True
                         return copy.deepcopy(p)
-            if args[:2] == ("agent", "create") and "MTW_GENERAL_PATROL " in args[args.index("--instructions") + 1]:
+            if args[:2] == ("agent", "create") and (
+                "MTW_GENERAL_PATROL " in args[args.index("--instructions") + 1]
+                or "MTW_WATCHDOG " in args[args.index("--instructions") + 1]
+            ):
+                is_wd = "MTW_WATCHDOG " in args[args.index("--instructions") + 1]
                 agent = dict(
-                    id="patrol-runner",
+                    id="watchdog-runner" if is_wd else "patrol-runner",
                     name=args[args.index("--name") + 1],
                     owner_id="owner",
                     workspace_id="ws",
@@ -921,8 +925,12 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
                 rows=fx.rows, args=args, apply=True, trigger_scan=False,
             )
             self.assertEqual(applied["general_patrol_agent"], "patrol-runner")
-            self.assertEqual(len(profiles), 1)
-            self.assertTrue(profiles[0]["fixed_args"][-1].endswith("general_patrol_runtime.py"))
+            self.assertEqual(applied["watchdog_agent"], "watchdog-runner")
+            self.assertEqual(len(profiles), 2)
+            patrol_profiles = [p for p in profiles if p["fixed_args"][-1].endswith("general_patrol_runtime.py")]
+            wd_profiles = [p for p in profiles if p["fixed_args"][-1].endswith("watchdog_runtime.py")]
+            self.assertEqual(len(patrol_profiles), 1)
+            self.assertEqual(len(wd_profiles), 1)
             patrol_ap_id = applied["general_autopilots"]["general_patrol"]
             self.assertEqual(fx.autos[patrol_ap_id]["assignee_id"], "patrol-runner")
             # Other General rules remain assigned to the LLM Generalbot.
@@ -948,8 +956,10 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
                 rows=fx.rows, args=args, apply=True, trigger_scan=False,
             )
             self.assertEqual(reused["general_patrol_agent"], "patrol-runner")
-            self.assertEqual(len(profiles), 1)
+            self.assertEqual(reused["watchdog_agent"], "watchdog-runner")
+            self.assertEqual(len(profiles), 2)
             self.assertEqual(sum(1 for a in fx.agents if a["id"] == "patrol-runner"), 1)
+            self.assertEqual(sum(1 for a in fx.agents if a["id"] == "watchdog-runner"), 1)
 
             # 4. Simulate upgrading a legacy LLM-assigned installation (no binding file, autopilot on Generalbot, old 30-min cron).
             binding_path.unlink()
@@ -1057,7 +1067,11 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
             multica_api.profile.reset(prof_tok)
 
         self.assertEqual(rt["id"], "rt-patrol")
-        self.assertEqual(restarted, [(["multica", "--profile", "yunxing", "daemon", "restart"], None)])
+        self.assertEqual(len(restarted), 1)
+        self.assertEqual(restarted[0][0], ["multica", "--profile", "yunxing", "daemon", "restart"])
+        if restarted[0][1] is not None:
+            self.assertNotIn("acp-temp", restarted[0][1].get("TEMP", "").lower())
+            self.assertNotIn("acp-temp", restarted[0][1].get("TMP", "").lower())
 
     def test_wait_for_runtime_refuses_restart_when_daemon_busy_or_mismatched(self):
         import multica_api

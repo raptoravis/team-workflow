@@ -3,7 +3,86 @@
 import json
 import os
 from pathlib import Path
+import sys
 from multica_api import profile
+
+
+def _is_ephemeral_temp_path(value):
+    text = (value or "").strip()
+    if not text:
+        return True
+    normalized = text.replace("\\", "/").lower().rstrip("/")
+    if "/acp-temp/" in normalized or normalized.endswith("/acp-temp"):
+        return True
+    try:
+        return not Path(text).is_dir()
+    except OSError:
+        return True
+
+
+def persistent_temp_dir(environ=None, *, platform=None):
+    """Resolve a persistent host temp directory suitable for long-lived daemons."""
+    env = os.environ if environ is None else environ
+    plat = sys.platform if platform is None else platform
+    candidates = []
+    if plat == "win32":
+        if sys.platform == "win32":
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+                    for name in ("TEMP", "TMP"):
+                        try:
+                            raw, _ = winreg.QueryValueEx(key, name)
+                        except OSError:
+                            continue
+                        if isinstance(raw, str) and raw.strip():
+                            candidates.append(os.path.expandvars(raw.strip()))
+            except OSError:
+                pass
+        local_app_data = env.get("LOCALAPPDATA") or env.get("LocalAppData")
+        if local_app_data:
+            candidates.append(str(Path(local_app_data) / "Temp"))
+        user_profile = env.get("USERPROFILE") or env.get("UserProfile")
+        if user_profile:
+            candidates.append(str(Path(user_profile) / "AppData" / "Local" / "Temp"))
+        candidates.append(str(Path.home() / "AppData" / "Local" / "Temp"))
+    else:
+        candidates.append("/tmp")
+    for cand in candidates:
+        if cand and not _is_ephemeral_temp_path(cand):
+            return cand
+    return None
+
+
+def daemon_process_env(environ=None, *, extra=None, platform=None, persistent_temp=None):
+    """Return a sanitized env dict for spawning/restarting multica daemon, or None if unchanged."""
+    base = dict(os.environ if environ is None else environ)
+    plat = sys.platform if platform is None else platform
+    changed = False
+    if plat == "win32":
+        temp_keys = [k for k in base if k.upper() in ("TEMP", "TMP")]
+        temp_vals = [base[k] for k in temp_keys]
+        if not temp_vals or any(_is_ephemeral_temp_path(v) for v in temp_vals):
+            target = persistent_temp if persistent_temp is not None else persistent_temp_dir(base, platform=plat)
+            if target:
+                for k in temp_keys:
+                    del base[k]
+                base["TEMP"] = target
+                base["TMP"] = target
+                changed = True
+    else:
+        tmpdir = base.get("TMPDIR")
+        if tmpdir and _is_ephemeral_temp_path(tmpdir):
+            target = persistent_temp if persistent_temp is not None else persistent_temp_dir(base, platform=plat)
+            if target:
+                base["TMPDIR"] = target
+            else:
+                base.pop("TMPDIR", None)
+            changed = True
+    if extra:
+        base.update(extra)
+        changed = True
+    return base if changed else None
 
 
 def host_defaults(environ=None, config_path=None, *, user_home=None):

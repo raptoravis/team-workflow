@@ -316,7 +316,28 @@ class Discovery(unittest.TestCase):
             patch.object(w.subprocess, "run") as run,
         ):
             self.assertEqual(w.login(allow_cloud_setup=True), [{"id": "ws"}])
-            run.assert_called_once_with(["multica", "setup"], check=True)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args, (["multica", "setup"],))
+            self.assertTrue(run.call_args.kwargs.get("check"))
+            if "env" in run.call_args.kwargs:
+                self.assertNotIn("acp-temp", run.call_args.kwargs["env"].get("TEMP", "").lower())
+                self.assertNotIn("acp-temp", run.call_args.kwargs["env"].get("TMP", "").lower())
+        with (
+            patch.dict(w.os.environ, {"TEMP": "/tmp/orca/acp-temp/run-1", "TMP": "/tmp/orca/acp-temp/run-1", "TMPDIR": "/tmp/orca/acp-temp/run-1"}),
+            patch.object(
+                w,
+                "cli",
+                side_effect=[
+                    RuntimeError("No server configured. Run 'multica setup' first."),
+                    [{"id": "ws"}],
+                ],
+            ),
+            patch.object(w.subprocess, "run") as run,
+        ):
+            self.assertEqual(w.login(allow_cloud_setup=True), [{"id": "ws"}])
+            env_passed = run.call_args.kwargs.get("env")
+            self.assertIsNotNone(env_passed)
+            self.assertNotIn("acp-temp", (env_passed.get("TEMP") or env_passed.get("TMPDIR") or "").lower())
 
     def test_scoped_cli(self):
         api.workspace_id.set("second")
@@ -2682,3 +2703,63 @@ class Installation(unittest.TestCase):
         last_create_idx = max(i for i, c in enumerate(calls) if c[:2] == ("agent", "create"))
         post_create_lists = [c for c in calls[last_create_idx + 1:] if c[:2] == ("agent", "list")]
         self.assertGreaterEqual(len(post_create_lists), 1)
+
+    def test_reuse_fast_wave_reports_clear_hint_when_profile_switched_away(self):
+        home = (self.repo.parent / "cache-mismatch").resolve()
+        home.mkdir()
+        old_ws = "12ac36d9-97ac-484c-b00c-e763bf8221a1"
+        old_proj = "434e4200-d2df-4f25-bac5-2c86f10c35e0"
+        w.write_json(
+            home / "set.json",
+            dict(
+                set_id="default",
+                base_dir=str(home),
+                base_name=home.name,
+                hostname=w.socket.gethostname(),
+                owner="me",
+                workspace=old_ws,
+                project=old_proj,
+                repo_dir=str(self.repo),
+                provisioning=False,
+                branch="main",
+                member="alex",
+                machine="home",
+                installation_mode="admin",
+            ),
+        )
+
+        def mismatched_remote(*a, **kw):
+            if a[:2] == ("workspace", "list"):
+                return [{"id": "ebaf94d3-77e2-4fee-9014-d24a80d08493", "name": "OtherServer"}]
+            if a[:2] == ("project", "list"):
+                raise RuntimeError("('project', 'list'): The requested resource was not found.")
+            return self.remote(*a)
+
+        for err_msg in (
+            "('project', 'list'): The requested resource was not found.",
+            "('workspace', 'member', 'list'): 403 Forbidden: access denied",
+        ):
+            def _remote(*a, _msg=err_msg, **kw):
+                if a[:2] == ("workspace", "list"):
+                    self.assertIsNone(api.workspace_id.get())
+                    return [{"id": "ebaf94d3-77e2-4fee-9014-d24a80d08493", "name": "OtherServer"}]
+                if a[:2] == ("project", "list"):
+                    raise RuntimeError(_msg)
+                return mismatched_remote(*a, **kw)
+
+            stderr = io.StringIO()
+            with (
+                patch.object(w, "cli", side_effect=_remote),
+                patch.object(api, "cli", side_effect=_remote),
+                patch.object(api, "is_real_cli", return_value=True),
+                patch("sys.stderr", stderr),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                w.main([
+                    "--repo-dir", str(self.repo),
+                    "--state-dir", str(home),
+                    "--non-interactive", "--reuse",
+                ])
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("--profile", stderr.getvalue())
+            self.assertIn(old_ws, stderr.getvalue())

@@ -541,8 +541,14 @@ def verify_general_sender(sender, state):
                                headers={"Authorization": f"Bearer {token}"})
     name = (info.get("bot") or {}).get("app_name", "")
     expected = next(n["agent_name"] for n in state["agents"] if n["role"] == "Generalbot")
-    # Feishu truncates long application names to 32 characters.
-    if info.get("code") != 0 or not name or not (name == expected[:32] or name.startswith(expected + " - ")):
+    # Feishu truncates long application names to 32 characters (which may cut inside " - <suffix>").
+    sep_prefix = (expected + " - ")[:32]
+    matched = bool(expected) and (
+        name == expected[:32]
+        or name.startswith(expected + " - ")
+        or (len(expected) + 3 >= 32 and name in (sep_prefix, sep_prefix.rstrip()))
+    )
+    if info.get("code") != 0 or not name or not matched:
         raise ValueError("飞书应用与本套 Generalbot 身份不符，已停止推送")
 
 

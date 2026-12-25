@@ -608,7 +608,6 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         wd = watchdog_binding(home, dict(scope, control_issue=old["control_issue"]))
         if general_enabled:
             gp = general_patrol_binding(home, dict(scope, control_issue=old["control_issue"]))
-    extras = extra_autopilots(home, scope, old, plans, cli, watchdog_id=wd["autopilot"] if wd else None) if force else []
     test_enabled = testbot_enabled_for_install(old, args, transfer)
     if not test_enabled and plans.get("test", {}).get("id"):
         raise ValueError("Testbot 自动化已存在，但本套缺少 Testbot 节点，拒绝覆盖")
@@ -946,6 +945,34 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         )
     from runtime_bundle import runtime_scripts
     scripts_dir = runtime_scripts(home, apply=apply)
+    watchdog_daemon = (wd.get("daemon") if wd else None) or (gp.get("daemon") if gp else None) or runtime.get("daemon_id")
+    watchdog_preview_name = None
+    adoptable_wd_agent = None
+    adoptable_wd_ap = None
+    if watchdog_daemon:
+        from watchdog_setup import (
+            find_adoptable_watchdog_agent,
+            find_adoptable_watchdog_autopilot,
+            watchdog_agent_name,
+        )
+        watchdog_preview_name = (wd.get("agent_name") if wd else None) or watchdog_agent_name(dict(scope, member=member))
+        if not wd:
+            adoptable_wd_agent = find_adoptable_watchdog_agent(
+                dict(scope, agents=old.get("agents") or [], general_patrol_agent_id=old.get("general_patrol_agent_id")),
+                remote,
+            )
+            if force or adoptable_wd_agent is not None:
+                ap_listing = cli("autopilot", "list") or {}
+                ap_rows = ap_listing.get("autopilots") or []
+                if ap_listing.get("total", len(ap_rows)) != len(ap_rows):
+                    raise ValueError("Incomplete Autopilot inventory")
+                adoptable_wd_ap = find_adoptable_watchdog_autopilot(
+                    scope,
+                    ap_rows,
+                    rules_in_state={p["id"] for p in plans.values() if p.get("id")},
+                )
+    effective_wd_ap_id = wd["autopilot"] if wd else (adoptable_wd_ap["id"] if adoptable_wd_ap else None)
+    extras = extra_autopilots(home, scope, old, plans, cli, watchdog_id=effective_wd_ap_id) if force else []
     patrol_daemon = None
     patrol_preview_name = None
     if general:
@@ -1185,6 +1212,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                 preview_state[plan["spec"]["state_key"]] = plan["id"]
         if wd:
             sync_watchdog(home, preview_state, scripts_dir, cli, apply=False, force=force)
+        elif watchdog_daemon:
+            print("Setup zero-token watchdog", watchdog_preview_name, scripts_dir.parent.name, f"daemon={watchdog_daemon}")
         if gp:
             sync_general_patrol(home, preview_state, scripts_dir, cli, apply=False, force=force)
         elif general and patrol_daemon:
@@ -1213,6 +1242,13 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
             preview_result["generalbot"] = general.get("agent_id", "PREVIEW_GENERALBOT")
             if patrol_daemon:
                 preview_result["general_patrol_agent"] = gp["agent"] if gp else "PREVIEW_GENERAL_PATROL"
+        if wd or watchdog_daemon:
+            preview_result["watchdog_agent"] = (
+                wd["agent"] if wd else (adoptable_wd_agent["id"] if adoptable_wd_agent else "PREVIEW_WATCHDOG")
+            )
+            preview_result["watchdog_autopilot"] = (
+                wd["autopilot"] if wd else (adoptable_wd_ap["id"] if adoptable_wd_ap else "PREVIEW_WATCHDOG_AUTOPILOT")
+            )
         return preview_result
     # Only install-time setup runs locally. All future dispatch state and work run in Multica.
     fetch_branch(repo, scope["branch"])
@@ -1361,6 +1397,16 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         if lane not in ("ci", "scan", "test", "qa_handoff") and lane not in PROJECT_REPORTS and plan.get("data") is None
     ]
     state["embedded"] = embedded
+    precreated_wd_profile = None
+    new_watchdog_runner = None
+    if not wd and watchdog_daemon:
+        from watchdog_setup import ensure_watchdog_profile
+        precreated_wd_profile = ensure_watchdog_profile(
+            dict(state, member=member),
+            scripts_dir,
+            cli,
+            daemon_id=watchdog_daemon,
+        )
     new_patrol_runner = None
     if general and not gp and patrol_daemon:
         from general_patrol_setup import provision_patrol_runner
@@ -1373,6 +1419,15 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         )
         state["general_patrol_agent_id"] = new_patrol_runner["agent"]
         save(home / "native.json", state)
+    if precreated_wd_profile is not None:
+        from watchdog_setup import provision_watchdog_runner
+        new_watchdog_runner = provision_watchdog_runner(
+            dict(state, member=member),
+            scripts_dir,
+            cli,
+            daemon_id=watchdog_daemon,
+            profile_pair=precreated_wd_profile,
+        )
     resumed_rules = {}
     runtime_status = install_rules(home, state, old, plans, dispatcher, ids[scan_name], ledger, cli,
                                    quota_blocked=blocked, resume=resume, transfer=transfer,
@@ -1468,6 +1523,13 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     if wd:
         from force_reconcile import sync_watchdog
         post_jobs["watchdog"] = lambda: sync_watchdog(home, state, scripts_dir, cli, apply=True, force=force)
+    elif new_watchdog_runner is not None:
+        from watchdog_setup import finalize_watchdog_binding
+        def _provision_wd():
+            created_wd = finalize_watchdog_binding(home, dict(state, member=member), new_watchdog_runner, cli)
+            print("Configured zero-token watchdog", created_wd["agent_name"], created_wd["release"])
+            return created_wd
+        post_jobs["watchdog"] = _provision_wd
     if gp and new_patrol_runner is None:
         from force_reconcile import sync_general_patrol
         post_jobs["general_patrol"] = lambda: sync_general_patrol(home, state, scripts_dir, cli, apply=True, force=force)
@@ -1481,6 +1543,8 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     elif trigger_scan:
         post_jobs["scan"] = lambda: bootstrap_scan_if_needed(state, cli, control_metadata=metadata, apply=True, transfer=transfer)
     post_results = parallel_calls(post_jobs) if post_jobs else {}
+    if post_results.get("watchdog"):
+        wd = post_results["watchdog"]
     ledger.require_resolved()
     scan_bootstrap = post_results.get("scan", dict(action="deferred"))
     print("Native dispatch configured", dispatcher, ap_id, "control", control, "runtime",runtime_status)
@@ -1527,6 +1591,9 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         result["testbot"] = ids[test_name]
         result["test_publish"] = test_grant["publish"]
         result["test_playwright_setup"] = test_setup
+    if wd:
+        result["watchdog_agent"] = wd["agent"]
+        result["watchdog_autopilot"] = wd["autopilot"]
     return result
 
 

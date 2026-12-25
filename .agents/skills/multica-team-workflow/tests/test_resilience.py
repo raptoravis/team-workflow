@@ -855,3 +855,91 @@ class Resilience(unittest.TestCase):
         title_line = worker_context.preview("mtw:[bug] Fix auth refresh token=ghp_abc123", 120)
         self.assertIn("Fix auth refresh", title_line)
         self.assertNotIn("ghp_abc123", title_line)
+
+    def test_fast_retry_avoids_cron_phase_slip_and_pre_start_failure_uses_short_backoff(self):
+        # 1. Standard fast infrastructure retry uses 180s (retry 1) and 480s (retry 2) so */5 cron never slips a full tick.
+        cfg, io, item = self.fixture._finished_dev()
+        meta = item["metadata"]
+        meta["mtw_result"] = meta["mtw_ticket"] + ":retry"
+        io.runs["feature"][-1]["status"] = "completed"
+        self.runner(io).run()
+        cd1 = json.loads(io.issues["ctrl-1"]["metadata"]["mtw_cooldown.agent-dev"])
+        self.assertEqual(cd1["until"] - int(io.now().timestamp()), 180)
+
+        io.now_dt += timedelta(seconds=181)
+        self.assertEqual(self.runner(io).run()["dispatched"], 1)
+        meta["mtw_result"] = meta["mtw_ticket"] + ":retry"
+        io.runs["feature"][-1]["status"] = "completed"
+        self.runner(io).run()
+        cd2 = json.loads(io.issues["ctrl-1"]["metadata"]["mtw_cooldown.agent-dev"])
+        self.assertEqual(cd2["until"] - int(io.now().timestamp()), 480)
+
+        # 2. Pre-start failure (started_at=None, environment_prepare_failed) uses 60s on retry 1 and 180s on retry 2.
+        cfg2, io2, item2 = self.fixture._finished_dev()
+        meta2 = item2["metadata"]
+        meta2.pop("mtw_result", None)
+        io2.runs["feature"][-1].update(
+            status="failed",
+            started_at=None,
+            failure_reason="environment_prepare_failed",
+            error="prepare task temp dir: file not found",
+        )
+        self.runner(io2).run()
+        p1 = json.loads(io2.issues["ctrl-1"]["metadata"]["mtw_cooldown.agent-dev"])
+        self.assertEqual(p1["until"] - int(io2.now().timestamp()), 60)
+
+        io2.now_dt += timedelta(seconds=61)
+        self.assertEqual(self.runner(io2).run()["dispatched"], 1)
+        io2.runs["feature"][-1].update(
+            status="failed",
+            started_at=None,
+            failure_reason="environment_prepare_failed",
+        )
+        self.runner(io2).run()
+        p2 = json.loads(io2.issues["ctrl-1"]["metadata"]["mtw_cooldown.agent-dev"])
+        self.assertEqual(p2["until"] - int(io2.now().timestamp()), 180)
+
+    def test_dispatch_trigger_resolves_schedule_autopilot_id_and_allows_matching_run_id(self):
+        cfg = fixtures.make_config()
+        cfg_file = self.home / "dispatch-config.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        native_file = self.home / "native.json"
+        native_file.write_text(json.dumps(dict(
+            workspace=cfg["workspace"],
+            project=cfg["project"],
+            autopilot_id="ap-dev",
+            qa_autopilot_id="ap-qa",
+            embedded=cfg,
+        )), encoding="utf-8")
+
+        self.assertEqual(
+            nd._resolve_trigger_mode(["schedule", "ap-dev"], cfg, config_file=str(cfg_file)),
+            "dev",
+        )
+        self.assertEqual(
+            nd._resolve_trigger_mode(["manual", "ap-qa"], cfg, config_file=str(cfg_file)),
+            "qa",
+        )
+        with self.assertRaises(ValueError):
+            nd._resolve_trigger_mode(["schedule", "ap-foreign"], cfg, config_file=str(cfg_file))
+        with self.assertRaises(ValueError):
+            nd._resolve_trigger_mode(["MTW_NATIVE_DISPATCH", "ap-dev"], cfg, config_file=str(cfg_file))
+
+        # Matching autopilot_run_id passed via --task-id alongside MULTICA_TASK_ID is accepted; foreign ID is rejected.
+        io = fixtures.FakeIO(cfg)
+        io.ap_runs["ap-dev"][0].update(
+            id="ap-run-1",
+            task_id="task-1",
+            status="running",
+            created_at=io.now().isoformat(),
+            triggered_at=io.now().isoformat(),
+        )
+        ok_runner = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="task-1", claimed_run_id="ap-run-1")
+        ok_runner.require_live_trigger = True
+        self.assertIsNone(ok_runner._check_autopilot_protection_and_staleness())
+
+        bad_runner = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="task-1", claimed_run_id="other-run")
+        bad_runner.require_live_trigger = True
+        with self.assertRaises(ValueError) as ctx:
+            bad_runner._check_autopilot_protection_and_staleness()
+        self.assertEqual(nd._failure_reason(ctx.exception), "task_identity_mismatch")

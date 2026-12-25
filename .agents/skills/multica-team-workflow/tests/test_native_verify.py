@@ -1365,6 +1365,156 @@ class NativeVerifyTests(unittest.TestCase):
             )
             self.assertEqual(rewritten["action"], "human")
 
+    def test_deliver_retries_transient_push_and_pr_create_with_readback_and_skips_duplicate_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"940.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:deliver", ticket=ticket)
+            counts = {"fetch": 0, "push": 0, "pr_create": 0}
+            orig_git = io.git
+            orig_gh = io.gh
+
+            def flaky_git(cwd, *args, check=True, timeout=120):
+                if args and args[0] == "fetch":
+                    counts["fetch"] += 1
+                if args and args[0] == "push":
+                    counts["push"] += 1
+                    if counts["push"] == 1:
+                        raise RuntimeError("git push (exit 128): TLS connect error: unexpected eof while reading")
+                return orig_git(cwd, *args, check=check, timeout=timeout)
+
+            def flaky_gh(*args, parse_json=True):
+                if args[:2] == ("pr", "create"):
+                    counts["pr_create"] += 1
+                    if counts["pr_create"] == 1:
+                        raise RuntimeError('gh pr create: Post "https://api.github.com/graphql": EOF')
+                return orig_gh(*args, parse_json=parse_json)
+
+            io.git = flaky_git
+            io.gh = flaky_gh
+            with patch("native_verify.time.sleep"):
+                res = self._make_verifier(io).deliver()
+            self.assertEqual(res["outcome"], "published")
+            self.assertEqual(counts["fetch"], 1)
+            self.assertEqual(counts["push"], 2)
+            self.assertEqual(counts["pr_create"], 2)
+
+            # If push lost its response AFTER landing on remote, ls-remote readback skips a second push.
+            io2 = FakeVerifyIO(tmp)
+            ticket2 = f"941.n2.verify.{VER_ID}"
+            self._seed_issue(io2, stage="mtw:verify:deliver", ticket=ticket2)
+            push2 = {"n": 0}
+            orig_git2 = io2.git
+
+            def landed_git(cwd, *args, check=True, timeout=120):
+                if args and args[0] == "push":
+                    push2["n"] += 1
+                    orig_git2(cwd, *args, check=check, timeout=timeout)
+                    io2.git_state["ls_remote"] = f"{SHA_COMMIT}\trefs/heads/fix/issue-{ISSUE_ID}"
+                    raise RuntimeError("git push (exit 128): TLS connect error: unexpected eof while reading")
+                return orig_git2(cwd, *args, check=check, timeout=timeout)
+
+            io2.git = landed_git
+            with patch("native_verify.time.sleep"):
+                res2 = self._make_verifier(io2).deliver()
+            self.assertEqual(res2["outcome"], "published")
+            self.assertEqual(push2["n"], 1)
+
+            # Exhausted transient error on pr view reports clean retry instead of crashing.
+            io3 = FakeVerifyIO(tmp)
+            ticket3 = f"942.n3.verify.{VER_ID}"
+            self._seed_issue(io3, stage="mtw:verify:deliver", ticket=ticket3)
+            orig_gh3 = io3.gh
+
+            def eof_view(*args, parse_json=True):
+                if args[:2] == ("pr", "view"):
+                    raise RuntimeError('gh pr view: TLS connect error: unexpected eof while reading')
+                return orig_gh3(*args, parse_json=parse_json)
+
+            io3.gh = eof_view
+            with patch("native_verify.time.sleep"):
+                res3 = self._make_verifier(io3).deliver()
+            self.assertEqual(res3["outcome"], "retry")
+            self.assertEqual(io3.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket3}:retry")
+
+            # If pr create landed remotely before EOF, probe_list is reused without a second pr list or pr create.
+            io4 = FakeVerifyIO(tmp)
+            ticket4 = f"943.n4.verify.{VER_ID}"
+            self._seed_issue(io4, stage="mtw:verify:deliver", ticket=ticket4)
+            counts4 = {"pr_create": 0, "pr_list": 0}
+            orig_gh4 = io4.gh
+
+            def landed_pr_create(*args, parse_json=True):
+                if args[:2] == ("pr", "list"):
+                    counts4["pr_list"] += 1
+                if args[:2] == ("pr", "create"):
+                    counts4["pr_create"] += 1
+                    orig_gh4(*args, parse_json=parse_json)
+                    raise RuntimeError('gh pr create: Post "https://api.github.com/graphql": EOF')
+                return orig_gh4(*args, parse_json=parse_json)
+
+            io4.gh = landed_pr_create
+            with patch("native_verify.time.sleep"):
+                res4 = self._make_verifier(io4).deliver()
+            self.assertEqual(res4["outcome"], "published")
+            self.assertEqual(counts4["pr_create"], 1)
+            self.assertEqual(counts4["pr_list"], 2)  # initial check + single recovery probe (no redundant third list)
+
+    def test_ci_and_stage2_plan_transient_network_errors_report_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"945.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:ci", ticket=ticket)
+            orig_gh = io.gh
+
+            def eof_gh(*args, parse_json=True):
+                if args[:2] == ("pr", "view"):
+                    raise RuntimeError('gh pr view: Post "https://api.github.com/graphql": EOF')
+                return orig_gh(*args, parse_json=parse_json)
+
+            io.gh = eof_gh
+            res_ci = self._make_verifier(io).ci()
+            self.assertEqual(res_ci["outcome"], "retry")
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket}:retry")
+
+            io2 = FakeVerifyIO(tmp)
+            ticket2 = f"946.n2.verify.{VER_ID}"
+            self._seed_issue(io2, stage="mtw:verify:stage-2", ticket=ticket2)
+            io2.gh = eof_gh
+            res_s2 = self._make_verifier(io2).stage2_plan()
+            self.assertEqual(res_s2["outcome"], "retry")
+            self.assertEqual(io2.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket2}:retry")
+
+    def test_stale_manual_rerun_reports_stop_immediately_and_stale_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"950.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:deliver", ticket=ticket)
+            meta = io.issues[ISSUE_ID]["metadata"]
+            claim = json.loads(meta["mtw_native_claim"])
+            claim.update(run_id="run-failed-prep", state="assigned")
+            meta["mtw_native_claim"] = json.dumps(claim)
+            meta["mtw_consumed"] = ticket
+            io.issues[ISSUE_ID]["assignee_id"] = None
+            io.runs[ISSUE_ID] = [
+                {"id": "run-failed-prep", "agent_id": VER_ID, "status": "failed", "attempt": 1},
+                {
+                    "id": "run-manual-rerun",
+                    "agent_id": VER_ID,
+                    "status": "running",
+                    "attempt": 1,
+                    "attribution": {"rerun_of_task_id": "run-failed-prep", "source": "direct_human"},
+                },
+            ]
+            res = self._make_verifier(io).deliver()
+            self.assertEqual(res["outcome"], "human")
+            self.assertTrue(res["stale_ownership"])
+            self.assertTrue(res["stop_immediately"])
+            self.assertIn("hint", res)
+            self.assertIn("stale_manual_rerun", res["reasons"])
+            self.assertNotIn("other_agent_run_active", res["reasons"])
+            self.assertNotIn("mtw_result", meta)
+
 
 if __name__ == "__main__":
     unittest.main()

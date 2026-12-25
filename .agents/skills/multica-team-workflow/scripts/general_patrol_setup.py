@@ -29,6 +29,7 @@ from native_autopilots import TERMINAL, revise_record, rule_specs
 from native_contract import scope_digest
 from resources import Ledger, save
 from runtime_bundle import _release_files, _version, runtime_scripts
+from task_environment import daemon_process_env
 
 
 def _resolve_daemon(home, state, runtimes, requested_daemon=None):
@@ -106,7 +107,7 @@ def _try_restart_idle_local_daemon(daemon_id, api, *, state=None, restart_runner
             or status.get("has_active_environments") is not False):
         return False
     cmd = ["multica", *(["--profile", prof] if prof else []), "daemon", "restart"]
-    env = None
+    extra_env = None
     expected = ((state or {}).get("auth_context") or {}).get("expected_runtime") or {}
     if expected.get("codex_home"):
         codex_home = Path(expected["codex_home"])
@@ -116,7 +117,8 @@ def _try_restart_idle_local_daemon(daemon_id, api, *, state=None, restart_runner
                 or not codex_home.is_dir()):
             return False
         cmd.extend(["--daemon-id", daemon_id])
-        env = dict(os.environ, CODEX_HOME=str(codex_home))
+        extra_env = {"CODEX_HOME": str(codex_home)}
+    env = daemon_process_env(extra=extra_env)
     runner = restart_runner or (lambda c, e: subprocess.run(c, check=True, env=e, timeout=120))
     try:
         runner(cmd, env)

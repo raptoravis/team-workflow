@@ -273,11 +273,104 @@ function gateCookies(repo, targetOrigin) {
   }]
 }
 
+function isLoopbackHttp(targetOrigin) {
+  try {
+    const parsed = new URL(targetOrigin)
+    return parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1'
+  } catch {
+    return false
+  }
+}
+
+function cookieMatchesRequest(cookie, host, pathname, nowSec) {
+  if (!cookie || typeof cookie.name !== 'string' || !cookie.name) return false
+  const domain = typeof cookie.domain === 'string' ? cookie.domain.toLowerCase() : ''
+  if (domain !== host) return false
+  if (typeof cookie.expires === 'number' && cookie.expires !== -1 && cookie.expires <= nowSec) return false
+  const cookiePath = typeof cookie.path === 'string' && cookie.path ? cookie.path : '/'
+  return pathname === cookiePath ||
+    (pathname.startsWith(cookiePath) && (cookiePath.endsWith('/') || pathname[cookiePath.length] === '/'))
+}
+
+// Chromium treats http://127.0.0.1 as a trustworthy origin for __Secure- cookies,
+// but Playwright's Node APIRequestContext omits secure:true cookies on http:// URLs.
+export async function loopbackCookieHeader(client, targetOrigin, path, existingHeaders = {}, nowSec = Date.now() / 1000) {
+  if (!isLoopbackHttp(targetOrigin) || typeof client?.storageState !== 'function') return null
+  const url = new URL(path, targetOrigin)
+  if (url.origin !== targetOrigin) return null
+  const state = await client.storageState()
+  const host = url.hostname.toLowerCase()
+  const matched = (state?.cookies ?? []).filter(cookie => cookieMatchesRequest(cookie, host, url.pathname, nowSec))
+  if (!matched.some(cookie => cookie.secure)) return null
+  matched.sort((a, b) => (b.path || '/').length - (a.path || '/').length)
+  const existingKey = Object.keys(existingHeaders ?? {}).find(k => k.toLowerCase() === 'cookie')
+  const existingVal = existingKey ? String(existingHeaders[existingKey]).trim() : ''
+  const existingNames = new Set(
+    existingVal ? existingVal.split(';').map(part => part.split('=')[0].trim()).filter(Boolean) : [],
+  )
+  const jarPairs = matched
+    .filter(cookie => !existingNames.has(cookie.name))
+    .map(cookie => `${cookie.name}=${cookie.value}`)
+  if (!jarPairs.length) return existingVal || null
+  return existingVal ? `${existingVal}; ${jarPairs.join('; ')}` : jarPairs.join('; ')
+}
+
+// Playwright route.fetch() executes via Node APIRequestContext before Chromium adds
+// Sec-Fetch-Site or __Secure- loopback cookies; restore both for verified same-origin API
+// routes so dual-port local Next.js -> FastAPI proxies pass backend require_same_origin().
+export async function fetchSameOriginRoute(route, targetOrigin, client = null) {
+  const req = route.request()
+  const rawHeaders = typeof req.allHeaders === 'function' ? await req.allHeaders() : req.headers()
+  const headers = Object.fromEntries(
+    Object.entries(rawHeaders ?? {}).filter(([k]) => !k.startsWith(':')),
+  )
+  const fetchSiteKey = Object.keys(headers).find(k => k.toLowerCase() === 'sec-fetch-site')
+  const fetchSiteVal = fetchSiteKey ? String(headers[fetchSiteKey]).trim().toLowerCase() : ''
+  const originKey = Object.keys(headers).find(k => k.toLowerCase() === 'origin')
+  const reqOrigin = originKey ? headers[originKey] : null
+  let reqUrl = null
+  try {
+    reqUrl = new URL(req.url())
+  } catch {
+    reqUrl = null
+  }
+  const sameTarget = reqUrl?.origin === targetOrigin
+  const sameOrigin = sameTarget && (!reqOrigin || reqOrigin === targetOrigin) &&
+    (!fetchSiteKey || fetchSiteVal === 'same-origin')
+  if (sameOrigin && !fetchSiteKey) {
+    headers['sec-fetch-site'] = 'same-origin'
+  }
+  if (sameOrigin && client) {
+    const cookie = await loopbackCookieHeader(client, targetOrigin, reqUrl.pathname + reqUrl.search, headers)
+    if (cookie) {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'cookie') delete headers[key]
+      }
+      headers.cookie = cookie
+    }
+  }
+  return route.fetch({ maxRedirects: 0, headers })
+}
+
 async function json(client, path, options = {}, targetOrigin = DEFAULT_REMOTE_ORIGIN) {
   const isGet = !options.method || options.method.toUpperCase() === 'GET'
-  const fetchOnce = () => client.fetch(targetOrigin + path, {
+  const buildHeaders = async () => {
+    const base = { Origin: targetOrigin, 'Cache-Control': 'no-cache', ...options.headers }
+    if (!Object.keys(base).some(k => k.toLowerCase() === 'sec-fetch-site')) {
+      base['Sec-Fetch-Site'] = 'same-origin'
+    }
+    const cookie = await loopbackCookieHeader(client, targetOrigin, path, options.headers)
+    if (cookie) {
+      for (const key of Object.keys(base)) {
+        if (key.toLowerCase() === 'cookie') delete base[key]
+      }
+      base.Cookie = cookie
+    }
+    return base
+  }
+  const fetchOnce = async () => client.fetch(targetOrigin + path, {
     ...options, maxRedirects: 0, timeout: 30000,
-    headers: { Origin: targetOrigin, 'Cache-Control': 'no-cache', ...options.headers },
+    headers: await buildHeaders(),
   })
   let response
   try {
@@ -807,7 +900,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
             if (!path.endsWith('/reserve')) return route.continue()
             const live = path === '/api/billing/live-chat/reserve'
             if (live && !(await check()).freeCall) throw Error('Free live trial unavailable')
-            const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('Reservation failed') })
+            const response = await fetchSameOriginRoute(route, targetOrigin, context.request).catch(() => { throw Error('Reservation failed') })
             if (response.status() >= 300 && response.status() < 400) throw Error('Reservation redirect refused')
             if (response.ok()) {
               const receipt = await response.json().catch(() => { throw Error('Invalid reservation receipt') })
@@ -853,7 +946,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
           if (!submitted) await review.adopt()
           if (isCheckpoint) {
             await review.approve(path, req.method(), req.postDataJSON())
-            const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('QA review failed') })
+            const response = await fetchSameOriginRoute(route, targetOrigin, context.request).catch(() => { throw Error('QA review failed') })
             if (response.status() >= 300 && response.status() < 400) throw Error('QA review redirect refused')
             return route.fulfill({ response })
           }

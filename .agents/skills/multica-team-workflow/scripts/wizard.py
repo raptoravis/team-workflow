@@ -85,7 +85,13 @@ def login(interactive=False, allow_cloud_setup=False):
         ):
             raise
     print("请在浏览器中完成 Multica 登录。无需复制 Token。", flush=True)
-    subprocess.run(multica_cmd(command), check=True)
+    run_kwargs = {"check": True}
+    if command == "setup":
+        from task_environment import daemon_process_env
+        env = daemon_process_env()
+        if env is not None:
+            run_kwargs["env"] = env
+    subprocess.run(multica_cmd(command), **run_kwargs)
     return cli("workspace", "list")
 
 
@@ -287,12 +293,14 @@ def local_runtimes(user, workspace, start=False, device=None, interactive=False,
             return any(r["status"] == "online" and (not binding or
                        (r["id"] == binding["runtime_id"] and r["daemon_id"] == binding["daemon_id"])) for r in candidates)
         if cli("daemon", "status")["status"] == "stopped":
+            from task_environment import daemon_process_env
             if binding:
-                environment = dict(os.environ, CODEX_HOME=binding["codex_home"])
+                environment = daemon_process_env(extra={"CODEX_HOME": binding["codex_home"]})
                 print("Start saved daemon with expected CODEX_HOME", binding["codex_home"])
                 subprocess.run(multica_cmd("daemon", "start", "--daemon-id", binding["daemon_id"]), check=True, env=environment, timeout=120)
             else:
-                subprocess.run(multica_cmd("daemon", "start"), check=True, timeout=120)
+                environment = daemon_process_env()
+                subprocess.run(multica_cmd("daemon", "start"), check=True, env=environment, timeout=120)
         for _ in range(10):
             time.sleep(2)
             session = multica_api.current_session()
@@ -1141,7 +1149,29 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
             "projects": lambda: cli("project", "list"),
             **_build_prefetch_jobs(args.workspace, args.project),
         }
-        people = parallel_reads(wave1_jobs)
+        try:
+            people = parallel_reads(wave1_jobs)
+        except (RuntimeError, ValueError) as exc:
+            err_lower = str(exc).lower()
+            if any(marker in err_lower for marker in (
+                "not found", "forbidden", "access denied", "permission denied", "not a member",
+            )):
+                active_prof = profile.get() or "默认"
+                ws_tok = workspace_id.set(None)
+                try:
+                    live_spaces = cli("workspace", "list")
+                except (RuntimeError, ValueError, OSError):
+                    live_spaces = None
+                finally:
+                    workspace_id.reset(ws_tok)
+                if isinstance(live_spaces, list) and not any(
+                    isinstance(s, dict) and s.get("id") == args.workspace for s in live_spaces
+                ):
+                    raise ValueError(
+                        f"当前 profile（{active_prof}）下找不到已缓存的 Workspace {args.workspace}；"
+                        "可能默认 multica 配置已切换到其他服务器。请先运行 `multica config show` 核对，或显式传入 `--profile <名称>` 后重试。"
+                    ) from exc
+            raise
         tools_report = people["tools"]
         spaces = people["spaces"]
         space = choose(
@@ -1592,8 +1622,8 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                     keep |= {n["agent_id"] for n in config.get("agents", []) if n.get("agent_id")}
                     keep |= {
                         preview_native.get(k)
-                        for k in ("dispatch", "explorebot", "issuebot", "featurebot", "scanbot", "testcasebot", "testbot", "generalbot")
-                        if preview_native.get(k)
+                        for k in ("dispatch", "explorebot", "issuebot", "featurebot", "scanbot", "testcasebot", "testbot", "generalbot", "watchdog_agent")
+                        if preview_native.get(k) and not str(preview_native.get(k)).startswith("PREVIEW_")
                     }
                     wd = watchdog_binding(home, dict(planned, owner=user["id"], control_issue=preview_native.get("control_issue"))) if preview_native.get("control_issue") else None
                     if wd:

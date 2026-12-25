@@ -94,6 +94,10 @@ multica --profile yunxing daemon stop
 ```
 
 > 停掉该 daemon 后，`multica --profile yunxing ...` 与 `mtw` 的 API 调用依然完全正常。
+>
+> **管理员套件特别注意**：
+> - `mtw` 管理员套件会自动装配零 Token 的 `mtw:Patrol-*` 与 `mtw:Watchdog-*` 自定义 Runtime Profile，它们绑定在安装时对应的 `daemon_id` 下。本机请只保留**一个**连接目标 `yunxing.ccwu.cc` 的 daemon（不要同时运行默认 profile、CLI `--profile yunxing` 与 Desktop 多个重复 daemon 争抢同一个 Runtime）。
+> - 在 Windows 上若需手动启动/重启常驻 daemon，请确保进程使用持久化用户临时目录（`%LOCALAPPDATA%\Temp`），不要在会随会话销毁的临时目录环境（如 Agent harness 的 `acp-temp`）中直接拉起常驻 daemon（通过 `wizard.py` 或 `general_patrol_setup.py` / `watchdog_setup.py` 启动/重启时会自动清洗为持久临时目录）。
 
 ### 4. 接入 `mtw` 成员模式（如项目使用）
 
@@ -131,3 +135,10 @@ Multica Desktop 同一时刻只能连接一个服务端。推荐组合：
 
 ### 5. Desktop 启动报 `Invalid desktop.json`？
 检查 `~/.multica/desktop.json` 是否为合法 JSON 且保存为 **UTF-8（无 BOM）**，或者重新执行本文“第 2 步”的命令覆盖生成。
+
+### 6. `wizard.py --reuse` 报找不到已缓存的 Workspace / Project？
+通常是因为默认 `multica` 配置切换到了另一个服务端，而旧缓存未显式保存 `profile`。先运行 `multica config show` 核对当前服务端，再显式传入 `--profile <名称>`（如 `--profile desktop-api.multica.ai` 或 `--profile yunxing`）重试。
+
+### 7. 管理员如何配置飞书群聊提醒与 General 专用飞书推送？
+- **人工干预群聊提醒**：运行 `python .agents/skills/multica-team-workflow/scripts/feishu_notify.py --state-dir "<缓存目录>" --setup-guide`（或传入 `--app-secret-stdin` 避免凭据出现在命令行）。
+- **General 专用飞书推送**：先用 `wizard.py --reuse --general-notify --apply` 开启开关，再运行 `python .agents/skills/multica-team-workflow/scripts/feishu_notify.py --state-dir "<缓存目录>" --general --enable --app-id <cli_...> --app-secret-stdin --chat-id <oc_...> --apply`（Windows 下自动使用 DPAPI 加密凭据并校验机器人应用名与 `mtw:General-*` 一致）。

@@ -40,7 +40,7 @@ def watchdog_binding(home, state):
     return binding
 
 
-def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
+def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False, python_cmd=None):
     """Keep an installed Watchdog pinned to the latest release and exact settings."""
     binding = watchdog_binding(home, state)
     if not binding:
@@ -77,10 +77,15 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
 
     cmd_name = str(profile.get("command_name") or "")
     cmd_path = Path(cmd_name)
-    valid_cmd = (
-        cmd_name.lower() in ("python", "python3", "python.exe", "python3.exe")
-        or (cmd_path.is_absolute() and cmd_path.name.lower() in ("python", "python3", "python.exe", "python3.exe"))
-    )
+    pinned_cmd = python_cmd or binding.get("command_name") or None
+    if pinned_cmd:
+        valid_cmd = cmd_name == pinned_cmd
+    else:
+        valid_cmd = (
+            cmd_name.lower() in ("python", "python3", "python.exe", "python3.exe")
+            or (cmd_path.is_absolute() and cmd_path.name.lower() in ("python", "python3", "python.exe", "python3.exe"))
+        )
+    target_cmd = pinned_cmd or (cmd_name if valid_cmd else "python")
     profile_changed = (
         not valid_cmd
         or not profile.get("enabled")
@@ -112,6 +117,7 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
         binding.get("release") != release
         or binding.get("rules") != desired_rules
         or binding.get("agent_name") != desired_name
+        or (python_cmd is not None and binding.get("command_name") != target_cmd)
     )
     if not any((profile_changed, agent_changed, rule_changed, trigger_changed, binding_changed)):
         print("Unchanged watchdog", desired_name, release)
@@ -121,16 +127,19 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
 
     print("Update watchdog", desired_name, f"{binding.get('release')} -> {release}")
     if not apply:
-        return dict(binding, release=release, rules=desired_rules, agent_name=desired_name)
+        preview_binding = dict(binding, release=release, rules=desired_rules, agent_name=desired_name)
+        if pinned_cmd or "command_name" in binding:
+            preview_binding["command_name"] = target_cmd
+        return preview_binding
 
     write_jobs = {}
     if profile_changed:
         def _sync_profile():
-            target_cmd = cmd_name if valid_cmd else "python"
             cli("runtime", "profile", "update", binding["runtime_profile"],
                 "--command-name", target_cmd, "--fixed-args", json.dumps(desired_args), "--enabled")
             refreshed = next((p for p in cli("runtime", "profile", "list") if p["id"] == binding["runtime_profile"]), None)
-            if not refreshed or refreshed.get("fixed_args") != desired_args or not refreshed.get("enabled"):
+            if (not refreshed or refreshed.get("fixed_args") != desired_args or not refreshed.get("enabled")
+                    or (pinned_cmd and refreshed.get("command_name") != target_cmd)):
                 raise ValueError("Watchdog runtime profile read-back failed")
         write_jobs["profile"] = _sync_profile
     if agent_changed:
@@ -191,7 +200,8 @@ def sync_watchdog(home, state, scripts_dir, cli, *, apply=False, force=False):
         if "autopilot" in write_results:
             new_trigger_id = write_results["autopilot"]
 
-    updated = dict(binding, release=release, rules=desired_rules, agent_name=desired_name, trigger=new_trigger_id)
+    updated = dict(binding, release=release, rules=desired_rules, agent_name=desired_name, trigger=new_trigger_id,
+                   command_name=target_cmd)
     save(Path(home) / "watchdog-binding.json", updated)
     print("Verified watchdog", desired_name, release)
     return updated
@@ -462,7 +472,12 @@ def print_general_feishu_status(home, state, general_node, *, renamed_from=None)
         print("General 专用飞书推送 未开启（--general-notify 可开启）")
         return
     if not cfg:
-        print("General 专用飞书推送 已开启，但尚未配置 general-feishu-notify.json")
+        feishu_script = Path(__file__).resolve().with_name("feishu_notify.py")
+        print(
+            "General 专用飞书推送 已开启，但尚未配置 general-feishu-notify.json；可运行 "
+            f'python "{feishu_script}" --state-dir "{Path(home)}" --general --enable '
+            '--app-id <cli_...> --app-secret-stdin --chat-id <oc_...> --apply'
+        )
         return
     app = cfg.get("app") or {}
     chat_id = app.get("chat_id") or ""

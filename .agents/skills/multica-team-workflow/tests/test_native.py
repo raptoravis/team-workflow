@@ -44,6 +44,7 @@ class NativeInstallation(unittest.TestCase):
                         for r in setup.ROLES]
         self.agents = copy.deepcopy(self.workers)
         self.rows = [dict(id="runtime",provider="codex",owner_id="owner",status="online")]
+        self.profiles = []
         self.issues, self.autos, self.triggers, self.runs = {}, {}, {}, {}
         self.calls=[]
         self.args=argparse.Namespace(machine="home",dispatch_engine=None,dispatch_model=None,dispatch_effort=None,
@@ -69,10 +70,44 @@ class NativeInstallation(unittest.TestCase):
             return copy.deepcopy(self.agents)
         if a[:2]==("runtime","list"):
             return self.rows
+        if a == ("runtime", "profile", "list"):
+            return copy.deepcopy(self.profiles)
+        if a[:3] == ("runtime", "profile", "create"):
+            rp = dict(
+                id=f"rp-{len(self.profiles) + 1}",
+                daemon_id=a[a.index("--daemon-id") + 1],
+                display_name=a[a.index("--display-name") + 1],
+                command_name=a[a.index("--command-name") + 1],
+                protocol_family=a[a.index("--protocol-family") + 1],
+                fixed_args=json.loads(a[a.index("--fixed-args") + 1]),
+                enabled=True,
+            )
+            self.profiles.append(rp)
+            self.rows.append(dict(
+                id=f"rt-profile-{len(self.profiles)}",
+                provider="claude",
+                profile_id=rp["id"],
+                daemon_id=rp["daemon_id"],
+                owner_id="owner",
+                status="online",
+            ))
+            return copy.deepcopy(rp)
+        if a[:3] == ("runtime", "profile", "update"):
+            rp = next(p for p in self.profiles if p["id"] == a[3])
+            if "--command-name" in a:
+                rp["command_name"] = a[a.index("--command-name") + 1]
+            if "--fixed-args" in a:
+                rp["fixed_args"] = json.loads(a[a.index("--fixed-args") + 1])
+            if "--enabled" in a:
+                rp["enabled"] = True
+            if "--disabled" in a:
+                rp["enabled"] = False
+            return copy.deepcopy(rp)
         if a[:2]==("agent","get"):
             return copy.deepcopy(next(x for x in self.agents if x["id"]==a[2]))
         if a[:2]==("agent","create"):
-            lines = a[a.index("--instructions")+1].splitlines()
+            raw_inst = a[a.index("--instructions")+1]
+            lines = raw_inst.splitlines()
             role = "issuebot" if "MTW_NATIVE_ISSUEBOT 1" in lines else "dispatch"
             if "MTW_NATIVE_EXPLOREBOT 1" in lines:
                 role = "explorebot"
@@ -82,8 +117,12 @@ class NativeInstallation(unittest.TestCase):
                 role = "testbot"
             if "MTW_NATIVE_GENERALBOT 1" in lines:
                 role = "generalbot"
+            if raw_inst.startswith("MTW_WATCHDOG "):
+                role = "watchdog"
+            if raw_inst.startswith("MTW_GENERAL_PATROL "):
+                role = "patrol"
             agent=dict(id=role,workspace_id="ws",name=a[a.index("--name")+1],owner_id="owner",runtime_id=a[a.index("--runtime-id")+1],status="idle",permission_mode="private",max_concurrent_tasks=int(a[a.index("--max-concurrent-tasks")+1]),
-                       instructions=a[a.index("--instructions")+1],model=a[a.index("--model")+1],thinking_level=a[a.index("--thinking-level")+1])
+                       instructions=raw_inst,model=a[a.index("--model")+1] if "--model" in a else "",thinking_level=a[a.index("--thinking-level")+1] if "--thinking-level" in a else "")
             if "--permission-mode" in a:
                 agent["permission_mode"] = a[a.index("--permission-mode")+1]
                 agent["public_to_workspace"] = "--public-to-workspace" in a
@@ -154,6 +193,7 @@ class NativeInstallation(unittest.TestCase):
                 "mtw:Dispatchbot派发Dev处理工单": "native-ap",
                 "mtw:Dispatchbot统一派发工单": "native-ap",
                 "mtw:Scanbot功能扫描": "scan-ap",
+                "mtw:Watchdog 健康巡检": "watchdog-ap",
             }[title]
             ap=dict(id=ap_id,workspace_id="ws",title=title,project_id=a[a.index("--project")+1],assignee_id=a[a.index("--agent")+1],description=a[a.index("--description")+1],execution_mode="run_only",status="active",created_by_id=self.user["id"],created_by_type="member")
             self.autos[ap["id"]] = ap
@@ -178,6 +218,7 @@ class NativeInstallation(unittest.TestCase):
                 dict(
                     id="trigger",
                     autopilot_id=a[2],
+                    kind="schedule",
                     next_run_at="2099-01-01T00:00:00Z",
                     enabled=True,
                     cron_expression=a[a.index("--cron") + 1],

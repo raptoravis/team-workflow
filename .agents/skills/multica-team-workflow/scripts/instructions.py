@@ -43,6 +43,12 @@ def template(name: str) -> str:
             "仅在用户未明确要求建单或存在业务策略冲突时才追问。\n"
         )
     if name in ("multica-dispatchbot-coordinator", "multica-explorebot-coordinator"):
+        event_hint = "MTW_NATIVE_DISPATCH" if name == "multica-dispatchbot-coordinator" else "MTW_NATIVE_QA_DISPATCH"
+        content = content.replace(
+            "原样传触发前两项，有 task_id 加 --task-id TASK_ID。",
+            f"原样传触发正文前两项（即 `{event_hint} __SCOPE__`，切勿填 `schedule` 或 Autopilot UUID）；"
+            "有 `MULTICA_TASK_ID` 环境变量时可省略或仅原样传 `--task-id TASK_ID`（勿传 Autopilot Run ID）。",
+        )
         content += ("drain 期间停止探索新问题和建单，继续正常调度已有工单直至完成。"
                     "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n")
     if name == "multica-devbot-fixer":
@@ -70,12 +76,26 @@ def template(name: str) -> str:
             "网页优先使用 `ego-browser`，先运行 `ego-browser skill`。",
             "网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯命令行/单测/确定性阶段禁止调用）。",
         )
+        content = content.replace(
+            "核实 AGENTS.md 和授权。仅用以下入口，非默认加 --profile PROFILE，禁止绕过、轮询或重报。",
+            "仅用以下入口，非默认加 --profile PROFILE，禁止绕过、轮询或重报（`deliver`/`ci`/`merge:pending` 首步直接调脚本并立即结束，不先读 AGENTS.md、`issue get`、评论或源码；`stage-1`/`stage-2` 再核实 AGENTS.md 和授权）。",
+        )
+        content = content.replace(
+            "- mtw:verify:deliver 仅 --action deliver。平台提供 PR 署名时附 --pr-attribution 原始单行。",
+            "- mtw:verify:deliver 首步直接 --action deliver --auto-comment 后立即结束（平台提供 PR 署名时附 --pr-attribution 原始单行）。",
+        )
+        content = content.replace(
+            "- mtw:verify:ci 或 mtw:merge:pending 仅 --action ci。",
+            "- mtw:verify:ci 或 mtw:merge:pending 首步直接 --action ci --auto-comment 后立即结束。",
+        )
         content += ("\n每个目标单独保留日志。finalize 缺少有效回执须停止，核实原票据后按 report-failure 报 human。"
                     "mtw:verify:stage-1 与 mtw:verify:stage-2 首步直接运行 preflight --auto-report / stage2-plan，非 ready 立即结束；"
                     "stage-1 preflight 已附带最近评论摘要 threads，非截断或缺失勿重复串行拉取 comment list。"
                     "mtw:verify:deliver、mtw:verify:ci 与 mtw:merge:pending 为纯确定性阶段，直接首步单次调用 "
                     "native_verify.py --action deliver --auto-comment 或 --action ci --auto-comment 并立即结束，"
                     "不先读 AGENTS.md、checks.json、issue get、评论列表、脚本源码或 --help，也不另写评论文件或重复唤醒。"
+                    "若任意阶段调用 native_verify.py 返回 stop_immediately=true 或 stale_ownership=true（如 assignee_mismatch、ticket_already_consumed、stale_manual_rerun），"
+                    "属于旧票或冷却期人工重跑已失效，立即静默结束本次运行，严禁读取脚本源码、二次拉取工单或发长篇诊断评论。"
                     "mtw:verify:stage-2 如遇 run-checks 失败且疑似上游合入（非本 PR）引入，对 run-checks 加 --allow-upstream-baseline "
                     "自动在隔离 merged^1 核对；若确认上游已有同特征失败，用 --action finalize --baseline-report（base 填 stage2-plan 返回的 parent）自动建跟踪单并通过，勿误报 human。"
                     "调用 native_verify.py 严禁丢弃 stderr（禁止 2>$null），确保失败时可见脱敏错误。"

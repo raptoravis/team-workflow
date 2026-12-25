@@ -13,11 +13,14 @@ import {
   ensureLocalServer,
   ensureReviewDraft,
   ensureStory,
+  fetchSameOriginRoute,
   freeDialogue,
   freeReceipt,
   freeRequest,
   freeReviewGuard,
+  loopbackCookieHeader,
   openGuestQA,
+  openQA,
   posixLockDir,
   qaEmail,
   rtcHandshake,
@@ -721,4 +724,286 @@ test('posixLockDir falls back to short /tmp directory when TMPDIR approaches Uni
   const fallbackDir = posixLockDir({ baseTmp: longBase, fallbackTmp: fallbackBase })
   assert.ok(fallbackDir.startsWith(fallbackBase))
   assert.ok(fallbackDir.includes('mtw-doki-qa-'))
+})
+
+test('loopbackCookieHeader merges matching __Secure- and gate cookies only on loopback HTTP paths', async () => {
+  const origin = 'http://127.0.0.1:35178'
+  const cookies = [
+    { name: 'dokiworlds_pass', value: 'gate', domain: '127.0.0.1', path: '/', secure: false, expires: -1 },
+    { name: '__Secure-doki_session_abc', value: 'tok-live', domain: '127.0.0.1', path: '/api', secure: true, expires: -1 },
+    { name: '__Secure-expired', value: 'tok-old', domain: '127.0.0.1', path: '/api', secure: true, expires: 100 },
+    { name: '__Secure-other-host', value: 'tok-bad', domain: 'dev.aimeng.ai', path: '/api', secure: true, expires: -1 },
+  ]
+  const client = { async storageState() { return { cookies } } }
+
+  // Remote HTTPS lets Playwright send secure cookies natively.
+  assert.equal(await loopbackCookieHeader(client, 'https://dev.aimeng.ai', '/api/auth/me', {}, 500), null)
+  // Non-/api path has no matching secure cookie; avoid leaking /api session cookie.
+  assert.equal(await loopbackCookieHeader(client, origin, '/create/works', {}, 500), null)
+  assert.equal(await loopbackCookieHeader(client, origin, '/apiv2/other', {}, 500), null)
+  // Cross-origin path smuggling is refused.
+  assert.equal(await loopbackCookieHeader(client, origin, 'https://evil.example/api/auth/me', {}, 500), null)
+  // Matching /api path (including query string) orders longer path first and skips expired/other-host cookies.
+  assert.equal(
+    await loopbackCookieHeader(client, origin, '/api/billing/me?includeCatalog=false', {}, 500),
+    '__Secure-doki_session_abc=tok-live; dokiworlds_pass=gate',
+  )
+  // Caller-supplied Cookie entries take precedence without duplicate names.
+  assert.equal(
+    await loopbackCookieHeader(client, origin, '/api/auth/me', { cookie: 'dokiworlds_pass=override; extra=1' }, 500),
+    'dokiworlds_pass=override; extra=1; __Secure-doki_session_abc=tok-live',
+  )
+})
+
+test('fetchSameOriginRoute restores Sec-Fetch-Site only for same-origin requests and drops HTTP/2 pseudo-headers', async () => {
+  const origin = 'http://127.0.0.1:35178'
+  const seen = []
+  const mkRoute = (url, allHeaders) => ({
+    request: () => ({ url: () => url, allHeaders: async () => allHeaders, headers: () => allHeaders }),
+    fetch: async opts => { seen.push(opts); return { status: () => 200 } },
+  })
+
+  await fetchSameOriginRoute(
+    mkRoute(origin + '/api/billing/play-chat/reserve', {
+      ':method': 'POST',
+      ':path': '/api/billing/play-chat/reserve',
+      origin,
+      authorization: 'DokiSession abc',
+      cookie: '__Secure-doki_session_abc=tok',
+    }),
+    origin,
+  )
+  assert.deepEqual(seen.at(-1), {
+    maxRedirects: 0,
+    headers: {
+      origin,
+      authorization: 'DokiSession abc',
+      cookie: '__Secure-doki_session_abc=tok',
+      'sec-fetch-site': 'same-origin',
+    },
+  })
+
+  // Existing Sec-Fetch-Site is never overwritten.
+  await fetchSameOriginRoute(
+    mkRoute(origin + '/api/billing/play-chat/reserve', { origin, 'Sec-Fetch-Site': 'cross-site' }),
+    origin,
+  )
+  assert.equal(seen.at(-1).headers['Sec-Fetch-Site'], 'cross-site')
+  assert.equal(seen.at(-1).headers['sec-fetch-site'], undefined)
+
+  // Mismatched Origin header or cross-origin URL never gets forged same-origin Fetch Metadata or loopback cookies.
+  const jarClient = {
+    async storageState() {
+      return {
+        cookies: [
+          { name: 'dokiworlds_pass', value: 'gate', domain: '127.0.0.1', path: '/', secure: false, expires: -1 },
+          { name: '__Secure-doki_session_abc', value: 'tok-live', domain: '127.0.0.1', path: '/api', secure: true, expires: -1 },
+        ],
+      }
+    },
+  }
+  await fetchSameOriginRoute(
+    mkRoute(origin + '/api/billing/play-chat/reserve', { origin, authorization: 'DokiSession abc' }),
+    origin,
+    jarClient,
+  )
+  assert.equal(seen.at(-1).headers['sec-fetch-site'], 'same-origin')
+  assert.equal(seen.at(-1).headers.cookie, '__Secure-doki_session_abc=tok-live; dokiworlds_pass=gate')
+
+  await fetchSameOriginRoute(
+    mkRoute(origin + '/api/billing/play-chat/reserve', { origin: 'https://evil.example' }),
+    origin,
+    jarClient,
+  )
+  assert.equal(seen.at(-1).headers['sec-fetch-site'], undefined)
+  assert.equal(seen.at(-1).headers.cookie, undefined)
+  await fetchSameOriginRoute(
+    mkRoute(origin + '/api/billing/play-chat/reserve', { origin, 'Sec-Fetch-Site': 'cross-site' }),
+    origin,
+    jarClient,
+  )
+  assert.equal(seen.at(-1).headers['Sec-Fetch-Site'], 'cross-site')
+  assert.equal(seen.at(-1).headers['sec-fetch-site'], undefined)
+  assert.equal(seen.at(-1).headers.cookie, undefined)
+  await fetchSameOriginRoute(
+    mkRoute('https://other.example/api/billing/play-chat/reserve', { origin }),
+    origin,
+    jarClient,
+  )
+  assert.equal(seen.at(-1).headers['sec-fetch-site'], undefined)
+  assert.equal(seen.at(-1).headers.cookie, undefined)
+})
+
+test('openQA sends Sec-Fetch-Site and loopback __Secure- session cookies across pre-login, story, and route.fetch', async t => {
+  const repo = mkdtempSync(join(tmpdir(), 'mtw-openqa-local-'))
+  t.after(() => rmSync(repo, { recursive: true, force: true }))
+  const modules = join(repo, 'frontend', 'node_modules')
+  mkdirSync(modules, { recursive: true })
+  writeFileSync(join(modules, 'playwright.js'), 'module.exports = {}')
+  const stub = createRequire(join(repo, 'frontend', 'package.json'))('playwright')
+
+  const listen = Server.prototype.listen
+  const redirected = testSlotPathFactory(t)
+  t.mock.method(Server.prototype, 'listen', function (options, ready) {
+    const match = options.path?.match(/mtw-doki-qa-[0-9a-f]{12}-([123])(?:\.sock)?$/)
+    assert.ok(match, `unexpected slot lock path: ${options.path}`)
+    return listen.call(this, { ...options, path: redirected(Number(match[1])) }, ready)
+  })
+
+  const sha = 'a'.repeat(40)
+  const run = '01234567-1234-1234-1234-0123456789ab'
+  const localOrigin = 'http://127.0.0.1:35178'
+  const sessionId = 'f'.repeat(32)
+  const sessionToken = 'dws_test_token'
+  const expectedCookieName = `__Secure-doki_session_${sessionId}`
+  const prevEnv = {
+    E2E_GATE_PASSWORD: process.env.E2E_GATE_PASSWORD,
+    E2E_AUTH_CODE: process.env.E2E_AUTH_CODE,
+    MTW_DOKI_QA_ORIGIN: process.env.MTW_DOKI_QA_ORIGIN,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+  process.env.E2E_GATE_PASSWORD = 'gate-local'
+  process.env.E2E_AUTH_CODE = '042042'
+  process.env.MTW_DOKI_QA_ORIGIN = localOrigin
+
+  // Simulates backend behind dual-port Next.js proxy: requires Sec-Fetch-Site: same-origin
+  // on cookie-mode verify & every DokiSession request, and requires __Secure- cookie on DokiSession.
+  const makeApiClient = jar => ({
+    async storageState() {
+      return { cookies: structuredClone(jar), origins: [] }
+    },
+    async fetch(url, opts = {}) {
+      const parsed = new URL(url)
+      const h = Object.fromEntries(Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]))
+      const requireSameOrigin = () => {
+        if (h['sec-fetch-site'] !== 'same-origin') return { ok: () => false, status: () => 403, json: async () => ({ code: 'auth_origin_forbidden' }) }
+        return null
+      }
+      const requireSession = () => {
+        const deny = requireSameOrigin()
+        if (deny) return deny
+        if (h.authorization !== `DokiSession ${sessionId}`) return { ok: () => false, status: () => 401, json: async () => ({}) }
+        const rawCookie = h.cookie ?? ''
+        if (!rawCookie.includes(`${expectedCookieName}=${sessionToken}`) || !rawCookie.includes('dokiworlds_pass=gate-local')) {
+          return { ok: () => false, status: () => 401, json: async () => ({ code: 'auth_session_expired' }) }
+        }
+        return null
+      }
+      if (parsed.pathname === '/api/deploy-info') {
+        return { ok: () => true, status: () => 200, json: async () => ({ available: true, branch: 'dev', commit: sha }) }
+      }
+      if (parsed.pathname === '/api/auth/email/send-code') {
+        return { ok: () => true, status: () => 200, json: async () => ({ ok: true }) }
+      }
+      if (parsed.pathname === '/api/auth/email/verify') {
+        assert.equal(h['x-doki-session-mode'], 'cookie')
+        const deny = requireSameOrigin()
+        if (deny) return deny
+        jar.push({
+          name: expectedCookieName, value: sessionToken, domain: '127.0.0.1', path: '/api',
+          httpOnly: true, secure: true, sameSite: 'Strict', expires: -1,
+        })
+        return {
+          ok: () => true, status: () => 200,
+          json: async () => ({ session_id: sessionId, user: { id: '42', email: opts.data.email, permissions: [] } }),
+        }
+      }
+      const deny = requireSession()
+      if (deny) return deny
+      if (parsed.pathname === '/api/auth/me') {
+        return { ok: () => true, status: () => 200, json: async () => ({ id: '42', email: qaEmail(1), permissions: [] }) }
+      }
+      if (parsed.pathname === '/api/billing/me') {
+        return { ok: () => true, status: () => 200, json: async () => ({ creatorFirstStory: { status: 'available' }, liveChat: { trial: { remaining: 1 } } }) }
+      }
+      if (parsed.pathname === '/api/studio/projects') {
+        return {
+          ok: () => true, status: () => 200,
+          json: async () => ({ projects: [{ packId: 'proj_zh', title: 'QA · 奪回我的週末', visibility: 'private', ownerUserId: '42', currentVersion: { status: 'draft' } }] }),
+        }
+      }
+      if (parsed.pathname === '/api/creator/packs/summary') {
+        return { ok: () => true, status: () => 200, json: async () => [{ packId: 'proj_zh', title: 'QA · 奪回我的週末', versionKind: 'draft', published: false }] }
+      }
+      return { ok: () => false, status: () => 404, json: async () => ({}) }
+    },
+    async dispose() {},
+  })
+
+  let routeHandler
+  let contextJar = []
+  stub.request = {
+    newContext: async ({ storageState }) => makeApiClient(structuredClone(storageState?.cookies ?? [])),
+  }
+  stub.chromium = {
+    launch: async () => {
+      const emitter = new EventEmitter()
+      return Object.assign(emitter, {
+        newContext: async ({ storageState }) => {
+          contextJar = structuredClone(storageState?.cookies ?? [])
+          return {
+            request: makeApiClient(contextJar),
+            route: async (_pattern, handler) => { routeHandler = handler },
+            newPage: async () => ({
+              url: () => localOrigin + '/',
+              goto: async () => ({ ok: () => true }),
+            }),
+          }
+        },
+        close: async () => {},
+      })
+    },
+  }
+
+  const qa = await openQA(repo, run, sha, { creator: false, locale: 'zh-TW' })
+  try {
+    assert.equal(qa.origin, localOrigin)
+    assert.equal(qa.slot, 1)
+    assert.equal(contextJar.some(c => c.name === expectedCookieName && c.secure === true), true)
+    const draft = await qa.story('zh')
+    assert.deepEqual(draft, { packId: 'proj_zh', title: 'QA · 奪回我的週末' })
+
+    // Verify intercepted billing reserve route.fetch restores BOTH Sec-Fetch-Site: same-origin
+    // and __Secure- loopback session cookies when CDP Fetch.requestPaused omits Cookie.
+    let forwardedHeaders
+    let fulfilled = false
+    const chargeId = 'ch_' + '1'.repeat(24)
+    await routeHandler({
+      request: () => ({
+        method: () => 'POST',
+        url: () => localOrigin + '/api/billing/play-chat/reserve',
+        headers: () => ({ authorization: `DokiSession ${sessionId}`, origin: localOrigin }),
+        allHeaders: async () => ({
+          authorization: `DokiSession ${sessionId}`,
+          origin: localOrigin,
+        }),
+        postDataJSON: () => ({ packId: 'proj_zh', feeSource: 'free', amountMax: 0 }),
+      }),
+      fetch: async opts => {
+        forwardedHeaders = opts.headers
+        return {
+          ok: () => true,
+          status: () => 200,
+          json: async () => ({
+            capability: 'play.chat', amount: 0, paidAmount: 0, bonusAmount: 0,
+            packId: 'proj_zh', feeSource: 'free', status: 'reserved', chargeId,
+          }),
+        }
+      },
+      fulfill: async () => { fulfilled = true },
+      abort: why => { throw Error(`unexpected abort: ${why}`) },
+      continue: () => { throw Error('expected route.fetch for reserve') },
+    })
+    assert.equal(fulfilled, true)
+    assert.equal(forwardedHeaders['sec-fetch-site'], 'same-origin')
+    assert.match(forwardedHeaders.cookie, new RegExp(`${expectedCookieName}=${sessionToken}`))
+    assert.match(forwardedHeaders.cookie, /dokiworlds_pass=gate-local/)
+  } finally {
+    await qa.browser.close()
+  }
 })

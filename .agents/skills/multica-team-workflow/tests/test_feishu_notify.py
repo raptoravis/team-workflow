@@ -995,6 +995,137 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
         self.assertTrue(enc.startswith("dpapi:"))
         self.assertEqual(fn.dpapi_decrypt(enc), "super-secret-app-token")
 
+    def test_configure_general_validates_sender_rejects_env_and_redacts_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / "native.json").write_text(json.dumps({
+                "workspace": "ws-1",
+                "project": "proj-1",
+                "agents": [{"role": "Generalbot", "agent_name": "mtw:General-alice-pc"}],
+            }), encoding="utf-8")
+
+            def fake_post(url, payload, headers=None, timeout=15):
+                return 200, {"code": 0, "tenant_access_token": "tok-gen", "expire": 7200}
+
+            def fake_get_ok(url, headers=None, timeout=15):
+                return 200, {"code": 0, "bot": {"app_name": "mtw:General-alice-pc"}}
+
+            def fake_get_wrong(url, headers=None, timeout=15):
+                return 200, {"code": 0, "bot": {"app_name": "mtw:Issue-alice-pc"}}
+
+            with self.assertRaises(ValueError):
+                fn.configure_general(home, enable=True, app_id="cli_gen", app_secret="env:SECRET", chat_id="oc_1", apply=True)
+
+            with self.assertRaises(ValueError):
+                fn.configure_general(
+                    home, enable=True, app_id="cli_gen", app_secret="raw-secret", chat_id="oc_1",
+                    apply=True, http_post=fake_post, http_get=fake_get_wrong,
+                )
+            self.assertFalse((home / "general-feishu-notify.json").exists())
+
+            preview = fn.configure_general(
+                home, enable=True, app_id="cli_gen1234", app_secret="raw-secret", chat_id="oc_1",
+                apply=False, http_post=fake_post, http_get=fake_get_ok,
+            )
+            self.assertTrue(preview["verified_general_sender"])
+            self.assertFalse((home / "general-feishu-notify.json").exists())
+            self.assertNotIn("raw-secret", json.dumps(preview))
+
+            applied = fn.configure_general(
+                home, enable=True, app_id="cli_gen1234", app_secret="raw-secret", chat_id="oc_1",
+                apply=True, http_post=fake_post, http_get=fake_get_ok,
+            )
+            self.assertTrue(applied["configured"])
+            self.assertTrue(applied["verified_general_sender"])
+            saved = json.loads((home / "general-feishu-notify.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["app"]["chat_id"], "oc_1")
+            if sys.platform == "win32":
+                self.assertTrue(saved["app"]["app_secret"].startswith("dpapi:"))
+                self.assertEqual(fn.dpapi_decrypt(saved["app"]["app_secret"]), "raw-secret")
+
+            # Also accept Feishu's 32-char truncation inside " - <suffix>" (e.g. 30-char agent_name + " -").
+            (home / "native.json").write_text(json.dumps({
+                "workspace": "ws-1",
+                "project": "proj-1",
+                "agents": [{"role": "Generalbot", "agent_name": "mtw:General-raptoravis-pc-work"}],
+            }), encoding="utf-8")
+
+            def fake_get_truncated(url, headers=None, timeout=15):
+                return 200, {"code": 0, "bot": {"app_name": "mtw:General-raptoravis-pc-work -"}}
+
+            truncated_preview = fn.configure_general(
+                home, enable=True, app_id="cli_gen1234", app_secret="raw-secret", chat_id="oc_1",
+                apply=False, http_post=fake_post, http_get=fake_get_truncated,
+            )
+            self.assertTrue(truncated_preview["verified_general_sender"])
+
+            # --general --discover-chats never inherits MTW_FEISHU_APP_ID / MTW_FEISHU_APP_SECRET from os.environ.
+            import io
+            empty_home = Path(tmp) / "empty-general"
+            empty_home.mkdir()
+            with mock.patch.dict(os.environ, {"MTW_FEISHU_APP_ID": "cli_issue", "MTW_FEISHU_APP_SECRET": "issue-sec"}):
+                with self.assertRaises(ValueError):
+                    fn.configure_general(empty_home, discover_chats=True, http_post=fake_post, http_get=fake_get_ok)
+
+            # Existing file tampered with env: is rejected even without --enable.
+            (empty_home / "general-feishu-notify.json").write_text(json.dumps({
+                "enabled": False,
+                "mode": "app",
+                "app": {"app_id": "env:MTW_FEISHU_APP_ID", "app_secret": "x", "chat_id": "oc_1"},
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                fn.configure_general(empty_home, discover_chats=True)
+
+            # Existing file tampered with a non-Feishu base_url is rejected before any HTTP call.
+            http_calls = []
+            def fail_http(*a, **kw):
+                http_calls.append(a)
+                return 200, {}
+
+            (empty_home / "general-feishu-notify.json").write_text(json.dumps({
+                "enabled": False,
+                "mode": "app",
+                "app": {
+                    "app_id": "cli_gen",
+                    "app_secret": "raw-secret",
+                    "chat_id": "oc_1",
+                    "base_url": "https://evil.example",
+                },
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "open\\.feishu\\.cn"):
+                fn.configure_general(empty_home, discover_chats=True, http_post=fail_http, http_get=fail_http)
+            with self.assertRaisesRegex(ValueError, "open\\.feishu\\.cn"):
+                fn.configure_general(empty_home, enable=True, http_post=fail_http, http_get=fail_http)
+            self.assertEqual(http_calls, [])
+
+            # Read-only --general --apply without mutation flags does not create general-feishu-notify.json.
+            readonly_home = Path(tmp) / "readonly-general"
+            readonly_home.mkdir()
+            ro_res = fn.configure_general(readonly_home, apply=True)
+            self.assertFalse(ro_res["configured"])
+            self.assertFalse((readonly_home / "general-feishu-notify.json").exists())
+
+            # CLI rejects unsupported flags with --general, --setup-guide + --app-secret-stdin without reading stdin, and empty --app-secret-stdin.
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                with self.assertRaises(SystemExit) as ctx1:
+                    fn.main(["--state-dir", str(home), "--general", "--test"])
+                self.assertEqual(ctx1.exception.code, 1)
+                with self.assertRaises(SystemExit) as ctx2:
+                    fn.main(["--state-dir", str(home), "--general", "--mode", "webhook"])
+                self.assertEqual(ctx2.exception.code, 1)
+            class _BoomStdin:
+                def read(self):
+                    raise AssertionError("stdin must not be read when --setup-guide is rejected")
+            with mock.patch("sys.stderr", err_buf), mock.patch("sys.stdin", _BoomStdin()):
+                with self.assertRaises(SystemExit) as ctx_guide:
+                    fn.main(["--state-dir", str(home), "--setup-guide", "--app-secret-stdin"])
+                self.assertEqual(ctx_guide.exception.code, 1)
+            with mock.patch("sys.stderr", err_buf), mock.patch("sys.stdin", io.StringIO("   \n")):
+                with self.assertRaises(SystemExit) as ctx3:
+                    fn.main(["--state-dir", str(home), "--general", "--app-secret-stdin"])
+                self.assertEqual(ctx3.exception.code, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

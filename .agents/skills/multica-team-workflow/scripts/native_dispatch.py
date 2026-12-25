@@ -420,7 +420,7 @@ class DispatcherIO:
 class NativeDispatcher:
     """Deterministic, stateless single-pass coordinator backed solely by Multica Issues."""
 
-    def __init__(self, config, *, mode, io=None, task_id=None, dry_run=False, notifier=None):
+    def __init__(self, config, *, mode, io=None, task_id=None, claimed_run_id=None, dry_run=False, notifier=None):
         self.config = dict(config)
         self.config.setdefault("workflow_version", WORKFLOW_VERSION)
         self.mode = mode
@@ -428,6 +428,7 @@ class NativeDispatcher:
         self._trial_assignments = {}
         self.io = io or DispatcherIO()
         self.task_id = task_id
+        self.claimed_run_id = claimed_run_id
         self.require_live_trigger = False
         self._description_cache = {}
         self.dry_run = dry_run
@@ -1952,6 +1953,8 @@ class NativeDispatcher:
                        if self.task_id in (r.get("task_id"), r.get("id"))]
             if len(matches) != 1 or matches[0].get("status") != "running":
                 return "invalid_trigger"
+            if self.claimed_run_id and self.claimed_run_id not in (matches[0].get("id"), matches[0].get("task_id")):
+                raise ValueError("Dispatch task identity changed")
 
         if quota_breach or total_pending > DISPATCH_BACKLOG_LIMIT:
             reason = f"quota:{quota_breach}" if quota_breach else f"backlog:{total_pending}"
@@ -3472,9 +3475,23 @@ class NativeDispatcher:
             and self._has_inflight_merge_request(meta, ticket)
         )
         fast = self.runtime_home and not deliver_started and not merge_started
+        pre_start_failed = (
+            run.get("status") == "failed"
+            and not run.get("started_at")
+            and str(run.get("failure_reason") or "").strip().lower() in (
+                "environment_prepare_failed",
+                "agent_error.provider_network",
+            )
+        )
         delay = POLICY["retry_cooldown_seconds"]
         if fast and retries < POLICY["infrastructure_retry_budget"]:
-            delay = min(delay, DEV_INTERVAL_MINUTES * 60 * max(1, retries))
+            if pre_start_failed:
+                delay = min(delay, 60 if retries <= 1 else 180)
+            else:
+                # Leave a 2-minute cron-phase margin so a 5m/10m backoff does not
+                # land right after the next */5 scheduled pass and slip by another 5 minutes.
+                target = max(60, DEV_INTERVAL_MINUTES * 60 * max(1, retries) - 120)
+                delay = min(delay, target)
         until_dt = now + timedelta(seconds=delay)
         until_ts = int(until_dt.timestamp())
         until_utc = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -3503,13 +3520,14 @@ class NativeDispatcher:
     # ------------------------------------------------------------------
     def _read_github(self, *args):
         # Only PR and ref reads enter here. Never retry an issue/merge write.
-        for attempt in range(3):
-            if attempt > 0:
-                time.sleep(0.5 * attempt)
+        backoffs = (0.0, 0.5, 1.5, 3.0)
+        for attempt, delay in enumerate(backoffs):
+            if delay > 0:
+                time.sleep(delay)
             try:
                 return self.io.gh(*args)
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                if attempt >= 2:
+                if attempt + 1 >= len(backoffs):
                     raise GitHubReadUnavailable("GitHub read failed") from exc
 
     def _with_github_evidence(self, item, action, *args):
@@ -4149,14 +4167,37 @@ class NativeDispatcher:
             self._escalate_human(item, "pr_identity_mismatch")
             return
         pr_state = pr.get("state")
-        tip = self._gh_branch_tip()
-        base_is_anc = self._gh_is_ancestor(base, tip)
         is_protected = self._gh_strict_branch_protected()
+        prefetched_checks = None
+        if self.runtime_home and pr_state == "MERGED":
+            fetched = multica_api.parallel_reads({
+                "tip": self._gh_branch_tip,
+                "checks": lambda: self._gh_pr_checks(pr_num),
+            })
+            tip = fetched["tip"]
+            prefetched_checks = fetched["checks"]
+        else:
+            tip = self._gh_branch_tip()
+        merged_oid_pre = (pr.get("mergeCommit") or {}).get("oid") or "" if pr_state == "MERGED" else ""
+        if self.runtime_home and pr_state == "MERGED" and valid_sha(merged_oid_pre):
+            anc = multica_api.parallel_reads({
+                "base": lambda: self._gh_is_ancestor(base, tip),
+                "merged": lambda: self._gh_is_ancestor(merged_oid_pre, tip),
+            })
+            base_is_anc = anc["base"]
+            prefetched_in_target = anc["merged"]
+        else:
+            base_is_anc = self._gh_is_ancestor(base, tip)
+            prefetched_in_target = None
 
         if pr_state == "MERGED":
             merged_sha = (pr.get("mergeCommit") or {}).get("oid") or ""
-            in_target = valid_sha(merged_sha) and self._gh_is_ancestor(merged_sha, tip)
-            rows = self._gh_pr_checks(pr_num)
+            in_target = (
+                prefetched_in_target
+                if prefetched_in_target is not None
+                else (valid_sha(merged_sha) and self._gh_is_ancestor(merged_sha, tip))
+            )
+            rows = prefetched_checks if prefetched_checks is not None else self._gh_pr_checks(pr_num)
             ci_res = ci_decision(self.ci_policy, rows, current=(pr.get("headRefOid") == commit), protected=is_protected)
             if ci_res in ("retry", "awaiting_ci"):
                 return self._wait_for_evidence(item, "github_check_pending")
@@ -7012,6 +7053,7 @@ def _failure_reason(exc):
         ("native execution history", "invalid_run_history"),
         ("incomplete autopilot list", "incomplete_autopilot_list"),
         ("identity mismatch", "identity_mismatch"),
+        ("dispatch task identity changed", "task_identity_mismatch"),
         ("ownership metadata mismatch", "ownership_mismatch"),
         ("read-back mismatch", "write_not_confirmed"),
         ("mismatched dispatch scope", "invalid_trigger_or_scope"),
@@ -7115,13 +7157,55 @@ def main(argv=None):
         return 1
 
 
+def _resolve_trigger_mode(trigger, config, *, config_file=None):
+    try:
+        return dispatch_mode(*trigger, config["native_scope"])
+    except ValueError:
+        event, target = trigger
+        if event not in ("schedule", "manual") or not isinstance(target, str) or not target:
+            raise
+        lane_ids = {}
+        for mode, key in (("dev", "autopilot_id"), ("qa", "qa_autopilot_id"), ("qa_handoff", "qa_handoff_autopilot_id")):
+            val = config.get(key)
+            if isinstance(val, str) and val:
+                lane_ids[val] = mode
+        if config_file:
+            cfg_path = Path(config_file).expanduser().resolve()
+            native_path = cfg_path.parent / "native.json"
+            try:
+                if native_path.is_file() and not native_path.is_symlink() and native_path.resolve() == native_path:
+                    state = multica_api.load(native_path)
+                    embedded = state.get("embedded") if isinstance(state, dict) else None
+                    if (isinstance(state, dict)
+                            and isinstance(embedded, dict)
+                            and embedded.get("native_scope") == config["native_scope"]
+                            and state.get("workspace") == config["workspace"]
+                            and state.get("project") == config["project"]):
+                        for mode, key in (
+                            ("dev", "autopilot_id"),
+                            ("qa", "qa_autopilot_id"),
+                            ("qa_handoff", "qa_handoff_autopilot_id"),
+                        ):
+                            val = state.get(key)
+                            if isinstance(val, str) and val:
+                                lane_ids[val] = mode
+            except (OSError, ValueError, TypeError):
+                pass
+        if target in lane_ids:
+            return lane_ids[target]
+        raise
+
+
 def _run_dispatch(args):
     config = load_dispatch_config(args)
+    claimed_run_id = None
     if args.trigger:
-        args.mode = dispatch_mode(*args.trigger, config["native_scope"])
+        args.mode = _resolve_trigger_mode(args.trigger, config, config_file=args.config_file)
         task = os.environ.get("MULTICA_TASK_ID")
         if task and args.task_id and args.task_id != task:
-            raise ValueError("Dispatch task identity changed")
+            if args.mode == "audit":
+                raise ValueError("Dispatch task identity changed")
+            claimed_run_id = args.task_id
         args.task_id = task or args.task_id
     io = DispatcherIO()
     notifier = None
@@ -7139,7 +7223,15 @@ def _run_dispatch(args):
     except Exception as exc:
         notifier = None
         notifier_error = _failure_reason(exc)
-    dispatcher = NativeDispatcher(config, mode=args.mode, io=io, task_id=args.task_id, dry_run=args.dry_run, notifier=notifier)
+    dispatcher = NativeDispatcher(
+        config,
+        mode=args.mode,
+        io=io,
+        task_id=args.task_id,
+        claimed_run_id=claimed_run_id,
+        dry_run=args.dry_run,
+        notifier=notifier,
+    )
     dispatcher.require_live_trigger = bool(args.trigger)
     if Path(__file__).resolve().parents[2].name == "releases":
         from runtime_bundle import installed_home

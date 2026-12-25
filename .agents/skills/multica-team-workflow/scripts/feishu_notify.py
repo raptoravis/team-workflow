@@ -1868,9 +1868,163 @@ def run_setup_guide(
     raise ValueError(f"无效选择：{choice!r}")
 
 
+def configure_general(
+    home,
+    *,
+    enable=False,
+    disable=False,
+    app_id=None,
+    app_secret=None,
+    chat_id=None,
+    chat_name=None,
+    base_url=None,
+    discover_chats=False,
+    apply=False,
+    cli_fn=None,
+    http_post=None,
+    http_get=None,
+    now_fn=None,
+):
+    """Configure dedicated Generalbot Feishu push (general-feishu-notify.json)."""
+    if enable and disable:
+        raise ValueError("Cannot pass both --enable and --disable")
+    home = Path(home).expanduser().resolve()
+    cfg_path = home / "general-feishu-notify.json"
+    loaded = load_config(cfg_path)
+    cfg = {
+        "enabled": bool(loaded.get("enabled")) if loaded else False,
+        "mode": "app",
+        "app": {
+            "app_id": str(((loaded or {}).get("app") or {}).get("app_id") or "").strip(),
+            "app_secret": str(((loaded or {}).get("app") or {}).get("app_secret") or "").strip(),
+            "receive_id_type": "chat_id",
+            "base_url": str(((loaded or {}).get("app") or {}).get("base_url") or DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL,
+            "chat_id": str(((loaded or {}).get("app") or {}).get("chat_id") or "").strip(),
+        },
+    }
+    if enable:
+        cfg["enabled"] = True
+    if disable:
+        cfg["enabled"] = False
+    if app_id is not None:
+        val = app_id.strip()
+        if val.lower().startswith("env:"):
+            raise ValueError("General 专用飞书推送不支持 env: 凭据引用")
+        cfg["app"]["app_id"] = val
+    if app_secret is not None:
+        val = app_secret.strip()
+        if val.lower().startswith("env:"):
+            raise ValueError("General 专用飞书推送不支持 env: 凭据引用")
+        if val and not val.startswith("dpapi:") and sys.platform == "win32":
+            val = dpapi_encrypt(val)
+        cfg["app"]["app_secret"] = val
+    if base_url is not None:
+        val = base_url.strip().rstrip("/") or DEFAULT_BASE_URL
+        if val not in ("https://open.feishu.cn", "https://open.larksuite.com"):
+            raise ValueError("General 专用飞书推送仅支持 https://open.feishu.cn 或 https://open.larksuite.com")
+        cfg["app"]["base_url"] = val
+    if chat_id is not None:
+        val = chat_id.strip()
+        if val.lower().startswith("env:"):
+            raise ValueError("General 专用飞书推送不支持 env: 凭据引用")
+        cfg["app"]["chat_id"] = val
+
+    if any(str(cfg["app"].get(k) or "").strip().lower().startswith("env:") for k in ("app_id", "app_secret", "chat_id")):
+        raise ValueError("General 专用飞书推送不支持 env: 凭据引用")
+    if cfg["app"]["base_url"] not in ("https://open.feishu.cn", "https://open.larksuite.com"):
+        raise ValueError("General 专用飞书推送仅支持 https://open.feishu.cn 或 https://open.larksuite.com")
+
+    has_mutations = any((
+        enable,
+        disable,
+        app_id is not None,
+        app_secret is not None,
+        chat_id is not None,
+        chat_name is not None,
+        base_url is not None,
+    ))
+
+    probe_cfg = default_config()
+    probe_cfg["enabled"] = cfg["enabled"]
+    probe_cfg["mode"] = "app"
+    probe_cfg["app"].update(cfg["app"])
+
+    discovered_chats = None
+    selected_chat = None
+    if discover_chats or chat_name is not None:
+        if not (cfg["app"].get("app_id") and cfg["app"].get("app_secret")):
+            raise ValueError("--discover-chats / --chat-name 需要先提供 --app-id 与 --app-secret（或已保存的专用应用凭据）")
+        creds = resolve_app_credentials(probe_cfg)
+        if not creds:
+            raise ValueError("--discover-chats / --chat-name 需要先提供 --app-id 与 --app-secret（或已保存的专用应用凭据）")
+        probe = FeishuNotifier(probe_cfg, cli_fn=cli_fn, http_post=http_post, http_get=http_get, now_fn=now_fn, dry_run=True)
+        chats = probe.list_chats(creds)
+        if chat_name is not None:
+            matched = _select_chat_by_name(chats, chat_name)
+            cfg["app"]["chat_id"] = matched["chat_id"]
+            probe_cfg["app"]["chat_id"] = matched["chat_id"]
+            selected_chat = {"chat_id": matched["chat_id"], "name": matched["name"]}
+        if discover_chats:
+            discovered_chats = []
+            for c in chats:
+                entry = dict(c)
+                try:
+                    entry["members"] = probe.list_chat_members(creds, c["chat_id"])
+                except Exception as exc:
+                    entry["members"] = []
+                    entry["members_error"] = str(exc)
+                discovered_chats.append(entry)
+
+    verified_bot = None
+    native_ctx = _load_native_context(home)
+    if cfg["enabled"]:
+        if not all(cfg["app"].get(k) for k in ("app_id", "app_secret", "chat_id")):
+            raise ValueError("启用 General 专用飞书推送需要提供 --app-id、--app-secret（或 --app-secret-stdin）与 --chat-id / --chat-name")
+        if any(str(cfg["app"].get(k) or "").strip().lower().startswith("env:") for k in ("app_id", "app_secret", "chat_id")):
+            raise ValueError("General 专用飞书推送不支持 env: 凭据引用")
+        if any(a.get("role") == "Generalbot" for a in (native_ctx.get("agents") or [])):
+            from generalbot import verify_general_sender
+            resolved = resolve_app_credentials(probe_cfg)
+            if not resolved:
+                raise ValueError("General 专用飞书应用凭据解析失败")
+            verify_cfg = copy.deepcopy(probe_cfg)
+            verify_cfg["app"] = resolved
+            sender = FeishuNotifier(verify_cfg, cli_fn=cli_fn, http_post=http_post, http_get=http_get, now_fn=now_fn, dry_run=True)
+            verify_general_sender(sender, native_ctx)
+            verified_bot = True
+
+    if apply and has_mutations:
+        save(cfg_path, cfg)
+        ignore = home / ".gitignore"
+        if ignore.exists() and not ignore.is_symlink() and ignore.resolve() == ignore:
+            raw_ignore = ignore.read_text(encoding="utf-8-sig")
+            existing_lines = raw_ignore.splitlines()
+            if "general-feishu-notify.json" not in existing_lines:
+                suffix = ("\n" if raw_ignore and not raw_ignore.endswith("\n") else "") + "general-feishu-notify.json\n"
+                with ignore.open("a", encoding="utf-8") as stream:
+                    stream.write(suffix)
+
+    redacted = redact_config(probe_cfg)
+    return {
+        "apply": bool(apply),
+        "general": True,
+        "configured": bool(cfg["enabled"] and all(cfg["app"].get(k) for k in ("app_id", "app_secret", "chat_id"))),
+        "config_path": str(cfg_path),
+        "verified_general_sender": verified_bot,
+        "selected_chat": selected_chat,
+        "discovered_chats": discovered_chats,
+        "config": {
+            "enabled": cfg["enabled"],
+            "mode": "app",
+            "app": redacted["app"],
+        },
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, help="Local MTW cache directory containing native.json / dispatch-config.json")
+    parser.add_argument("--general", action="store_true", help="Configure dedicated Generalbot Feishu push (general-feishu-notify.json)")
     parser.add_argument("--setup-guide", action="store_true", help="Run interactive guided setup to bind Feishu group chat alerts")
     parser.add_argument("--discover-chats", action="store_true", help="List Feishu groups and members visible to the configured app (read-only)")
     parser.add_argument("--enable", action="store_true", help="Enable Feishu notifications")
@@ -1880,6 +2034,7 @@ def main(argv=None):
     parser.add_argument("--webhook-secret", help="Optional Feishu webhook signing secret or env:VAR_NAME (pass '' to clear)")
     parser.add_argument("--app-id", help="Feishu self-built app_id or env:VAR_NAME")
     parser.add_argument("--app-secret", help="Feishu self-built app_secret or env:VAR_NAME")
+    parser.add_argument("--app-secret-stdin", action="store_true", help="Read Feishu app_secret from stdin so it never appears on the command line")
     parser.add_argument("--chat-id", help="Target Feishu chat_id (or open_id/user_id) for app mode")
     parser.add_argument("--chat-name", help="Resolve target Feishu chat_id automatically by group name in app mode")
     parser.add_argument("--receive-id-type", choices=RECEIVE_ID_TYPES, help="Target ID type for app mode (default: chat_id)")
@@ -1902,9 +2057,65 @@ def main(argv=None):
         from contextlib import nullcontext
         from installation_lock import installation_lock
 
+        if args.app_secret is not None and args.app_secret_stdin:
+            raise ValueError("Cannot pass both --app-secret and --app-secret-stdin")
+
         if args.setup_guide:
+            if args.general:
+                raise ValueError("--setup-guide cannot be combined with --general")
+            if args.app_secret_stdin:
+                raise ValueError("--setup-guide cannot be combined with --app-secret-stdin")
             with installation_lock(args.state_dir, "feishu notify setup guide"):
                 run_setup_guide(args.state_dir)
+            return 0
+
+        if args.app_secret_stdin:
+            app_secret = sys.stdin.read().strip()
+            if not app_secret:
+                raise ValueError("--app-secret-stdin received empty input")
+        else:
+            app_secret = args.app_secret
+
+        if args.general:
+            if args.mode not in (None, "app"):
+                raise ValueError("--general only supports --mode app")
+            if args.receive_id_type not in (None, "chat_id"):
+                raise ValueError("--general only supports --receive-id-type chat_id")
+            unsupported = [
+                flag for flag, active in (
+                    ("--webhook-url", args.webhook_url is not None),
+                    ("--webhook-secret", args.webhook_secret is not None),
+                    ("--bind-member", bool(args.bind_member)),
+                    ("--unbind-member", bool(args.unbind_member)),
+                    ("--sync-members", bool(args.sync_members)),
+                    ("--default-mention", bool(args.default_mention)),
+                    ("--clear-default-mentions", bool(args.clear_default_mentions)),
+                    ("--fallback-mention-all", args.fallback_mention_all is not None),
+                    ("--event", bool(args.event)),
+                    ("--dedupe-seconds", args.dedupe_seconds is not None),
+                    ("--multica-app-url", args.multica_app_url is not None),
+                    ("--clear-state", bool(args.clear_state)),
+                    ("--test", bool(args.test)),
+                    ("--test-member", args.test_member is not None),
+                )
+                if active
+            ]
+            if unsupported:
+                raise ValueError(f"--general does not support: {', '.join(unsupported)}")
+            with installation_lock(args.state_dir, "general feishu notify apply") if args.apply else nullcontext():
+                result = configure_general(
+                    args.state_dir,
+                    enable=args.enable,
+                    disable=args.disable,
+                    app_id=args.app_id,
+                    app_secret=app_secret,
+                    chat_id=args.chat_id,
+                    chat_name=args.chat_name,
+                    base_url=args.base_url,
+                    discover_chats=args.discover_chats,
+                    apply=args.apply,
+                )
+                print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 
         with installation_lock(args.state_dir, "feishu notify apply") if args.apply else nullcontext():
@@ -1916,7 +2127,7 @@ def main(argv=None):
                 webhook_url=args.webhook_url,
                 webhook_secret=args.webhook_secret,
                 app_id=args.app_id,
-                app_secret=args.app_secret,
+                app_secret=app_secret,
                 chat_id=args.chat_id,
                 chat_name=args.chat_name,
                 receive_id_type=args.receive_id_type,

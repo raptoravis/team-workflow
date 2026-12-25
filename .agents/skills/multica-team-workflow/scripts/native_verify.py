@@ -135,6 +135,32 @@ def _is_readonly_gh(args):
     return True
 
 
+_STALE_OWNERSHIP_REASONS = frozenset({
+    "assignee_mismatch",
+    "ticket_already_consumed",
+    "ticket_already_reported",
+    "claim_mismatch",
+    "stage_mismatch",
+    "other_agent_run_active",
+    "stale_manual_rerun",
+})
+
+_READONLY_NET_BACKOFFS = (0.0, 1.0, 2.0, 4.0)
+
+
+def _stale_ownership_extra(reasons):
+    if any(
+        r in _STALE_OWNERSHIP_REASONS or str(r).startswith("unexpected_status:")
+        for r in (reasons or ())
+    ):
+        return dict(
+            stale_ownership=True,
+            stop_immediately=True,
+            hint="工单所有权或票据已变更/失效（常见于过期重跑或冷却期人工 rerun），脚本未做任何写入；请立即结束，禁止读取脚本源码、复查工单或重复发评论。",
+        )
+    return {}
+
+
 def _is_readonly_network_git(args):
     return bool(args and args[0] in ("fetch", "ls-remote"))
 
@@ -232,11 +258,11 @@ class VerifyIO:
             multica_api.profile.reset(prof_tok)
 
     def _default_gh(self, *args, parse_json=True):
-        max_attempts = 3 if _is_readonly_gh(args) else 1
+        backoffs = _READONLY_NET_BACKOFFS if _is_readonly_gh(args) else (0.0,)
         result = None
-        for attempt in range(max_attempts):
-            if attempt > 0:
-                time.sleep(float(attempt))
+        for attempt, delay in enumerate(backoffs):
+            if delay > 0:
+                time.sleep(delay)
             result = subprocess.run(
                 ["gh", *args],
                 capture_output=True,
@@ -248,7 +274,7 @@ class VerifyIO:
             if not result.returncode:
                 break
             err_text = result.stderr.strip() or result.stdout.strip()
-            if attempt + 1 >= max_attempts or not _is_transient_network_error(err_text):
+            if attempt + 1 >= len(backoffs) or not _is_transient_network_error(err_text):
                 break
         if result.returncode:
             checks = negative_checks(args, result) if parse_json else None
@@ -263,11 +289,11 @@ class VerifyIO:
         return self._gh(*args, parse_json=parse_json)
 
     def _default_git(self, cwd, *args, check=True, timeout=120):
-        max_attempts = 3 if _is_readonly_network_git(args) else 1
+        backoffs = _READONLY_NET_BACKOFFS if _is_readonly_network_git(args) else (0.0,)
         result = None
-        for attempt in range(max_attempts):
-            if attempt > 0:
-                time.sleep(float(attempt))
+        for attempt, delay in enumerate(backoffs):
+            if delay > 0:
+                time.sleep(delay)
             result = subprocess.run(
                 ["git", *args],
                 cwd=cwd,
@@ -280,7 +306,7 @@ class VerifyIO:
             if not result.returncode:
                 break
             err_text = result.stderr.strip() or result.stdout.strip()
-            if attempt + 1 >= max_attempts or not _is_transient_network_error(err_text):
+            if attempt + 1 >= len(backoffs) or not _is_transient_network_error(err_text):
                 break
         if check and result.returncode:
             raise RuntimeError(f"git {' '.join(args[:3])} (exit {result.returncode}): {result.stderr.strip() or result.stdout.strip()}")
@@ -636,18 +662,21 @@ class NativeVerifier:
     def _contended(self, claim):
         runs = self.io.cli("issue", "runs", self.issue_id, "--active") or []
         if not runs:
-            return False
+            return None
         if len(runs) > 1:
-            return True
+            return "other_agent_run_active"
         run = runs[0]
         if run.get("agent_id") != self.agent_id:
-            return True
+            return "other_agent_run_active"
         if claim.get("run_id") and run.get("id") != claim["run_id"]:
+            attr = run.get("attribution")
+            if isinstance(attr, dict) and attr.get("rerun_of_task_id"):
+                return "stale_manual_rerun"
             if not run_retry_parent(run):
-                return True
+                return "other_agent_run_active"
             history = self.io.cli("issue", "runs", self.issue_id) or []
-            return not active_claim_run(claim, runs, history)
-        return False
+            return None if active_claim_run(claim, runs, history) else "other_agent_run_active"
+        return None
 
     def _load_context(self):
         issue = self.io.cli("issue", "get", self.issue_id)
@@ -691,8 +720,9 @@ class NativeVerifier:
             reasons.append("stage_mismatch")
 
         # Active runs and prior run termination check
-        if self._contended(claim):
-            reasons.append("other_agent_run_active")
+        contend_reason = self._contended(claim)
+        if contend_reason:
+            reasons.append(contend_reason)
         prior_ids = list(claim.get("prior_run_ids") or [])[:5]
         if prior_ids:
             all_runs = self.io.cli("issue", "runs", self.issue_id) or []
@@ -771,9 +801,10 @@ class NativeVerifier:
         ), errs
 
     def _check_target_drift_local(self, worktree, *, ci_mode, base, tree_or_commit, is_commit=False,
-                                  is_ci_repair=False, origin_sha=None):
+                                  is_ci_repair=False, origin_sha=None, skip_fetch=False):
         """Read-only fetch + ancestor + merge-tree preflight."""
-        self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
+        if not skip_fetch:
+            self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
         _, fetch_head, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
         rc_anc, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", base, fetch_head, check=False)
         base_is_anc = (rc_anc == 0)
@@ -968,6 +999,7 @@ class NativeVerifier:
             "ticket_already_reported",
             "scope_mismatch",
             "other_agent_run_active",
+            "stale_manual_rerun",
             "blocked_or_excluded",
             "claim_mismatch",
             "stage_mismatch",
@@ -1027,6 +1059,7 @@ class NativeVerifier:
             **(dict(threads=threads, older_threads=older_threads) if threads is not None else {}),
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             **(dict(error=transient_error) if transient_error else {}),
+            **(_stale_ownership_extra(pf_reasons) if not can_mutate else {}),
         )
 
     # ------------------------------------------------------------------
@@ -1431,7 +1464,7 @@ class NativeVerifier:
             reasons = list(ctx["reasons"])
             if ctx["stage"] != "mtw:verify:deliver":
                 reasons.append(f"wrong_stage:{ctx['stage']}")
-            return dict(action="deliver", outcome="human", reasons=reasons)
+            return dict(action="deliver", outcome="human", reasons=reasons, **_stale_ownership_extra(reasons))
 
         meta = ctx["meta"]
         claim = ctx["claim"]
@@ -1528,6 +1561,7 @@ class NativeVerifier:
                 is_ci_repair=(work_type == CI_REPAIR_LABEL),
                 origin_sha=ci_origin_sha,
             )
+            pre_drift_at = time.monotonic()
         except RuntimeError as exc:
             if not _is_transient_network_error(exc):
                 raise
@@ -1592,6 +1626,7 @@ class NativeVerifier:
                 is_commit=True,
                 is_ci_repair=(work_type == CI_REPAIR_LABEL),
                 origin_sha=ci_origin_sha,
+                skip_fetch=(time.monotonic() - pre_drift_at < 5.0),
             )
             if post_drift["action"] != "ok":
                 self._report_result(ticket, post_drift["action"])
@@ -1625,7 +1660,22 @@ class NativeVerifier:
                     if rc_rem != 0:
                         self._report_result(ticket, "outdated")
                         return dict(action="deliver", outcome="outdated", reasons=["remote_branch_diverged"], commit=commit_sha)
-                self.io.git(worktree, "push", "origin", f"{commit_sha}:refs/heads/{remote_branch}")
+                prev_remote_sha = remote_sha
+                for push_attempt in range(2):
+                    try:
+                        self.io.git(worktree, "push", "origin", f"{commit_sha}:refs/heads/{remote_branch}")
+                        break
+                    except RuntimeError as push_exc:
+                        if push_attempt > 0 or not _is_transient_network_error(push_exc):
+                            raise
+                        time.sleep(2.0)
+                        _, ls_after, _ = self.io.git(worktree, "ls-remote", "--heads", "origin", f"refs/heads/{remote_branch}")
+                        after_sha = ls_after.split()[0] if ls_after.strip() else "-"
+                        if after_sha == commit_sha:
+                            break
+                        if after_sha != prev_remote_sha:
+                            self._report_result(ticket, "outdated")
+                            return dict(action="deliver", outcome="outdated", reasons=["remote_branch_changed"], commit=commit_sha)
 
             existing_prs = self.io.gh(
                 "pr", "list", "--repo", self.repo, "--base", self.branch, "--head", remote_branch, "--state", "all",
@@ -1660,51 +1710,80 @@ class NativeVerifier:
         if AUTOCLOSE_RE.search(body):
             body = AUTOCLOSE_RE.sub("[ref]", body)
 
-        if not open_or_merged:
-            self.io.gh(
-                "pr", "create", "--repo", self.repo, "--base", self.branch, "--head", remote_branch,
-                "--title", title, "--body", body, parse_json=False,
+        try:
+            if not open_or_merged:
+                created_list = None
+                for create_attempt in range(2):
+                    try:
+                        self.io.gh(
+                            "pr", "create", "--repo", self.repo, "--base", self.branch, "--head", remote_branch,
+                            "--title", title, "--body", body, parse_json=False,
+                        )
+                        break
+                    except RuntimeError as create_exc:
+                        if create_attempt > 0 or not _is_transient_network_error(create_exc):
+                            raise
+                        time.sleep(2.0)
+                        probe_list = self.io.gh(
+                            "pr", "list", "--repo", self.repo, "--base", self.branch, "--head", remote_branch, "--state", "all",
+                            "--json", "number,state",
+                        ) or []
+                        if any(p.get("state", "OPEN") in ("OPEN", "MERGED") for p in probe_list):
+                            created_list = probe_list
+                            break
+                if created_list is None:
+                    created_list = self.io.gh(
+                        "pr", "list", "--repo", self.repo, "--base", self.branch, "--head", remote_branch, "--state", "all",
+                        "--json", "number,state",
+                    ) or []
+                active_created = [p for p in created_list if p.get("state", "OPEN") in ("OPEN", "MERGED")]
+                if len(active_created) != 1:
+                    self._report_result(ticket, "human", action="pr")
+                    return dict(action="deliver", outcome="human", reasons=["pr_create_readback_ambiguous"])
+                pr_num = active_created[0]["number"]
+            else:
+                pr_num = open_or_merged[0]["number"]
+                if open_or_merged[0].get("state") == "OPEN":
+                    for edit_attempt in range(2):
+                        try:
+                            self.io.gh(
+                                "pr", "edit", str(pr_num), "--repo", self.repo, "--title", title, "--body", body, parse_json=False
+                            )
+                            break
+                        except RuntimeError as edit_exc:
+                            if edit_attempt > 0 or not _is_transient_network_error(edit_exc):
+                                raise
+                            time.sleep(2.0)
+
+            pr = self.io.gh(
+                "pr", "view", str(pr_num), "--repo", self.repo,
+                "--json", "number,baseRefName,headRefName,headRefOid,isCrossRepository,state,isDraft,mergeCommit,url",
             )
-            created_list = self.io.gh(
-                "pr", "list", "--repo", self.repo, "--base", self.branch, "--head", remote_branch, "--state", "all",
-                "--json", "number,state",
-            ) or []
-            active_created = [p for p in created_list if p.get("state", "OPEN") in ("OPEN", "MERGED")]
-            if len(active_created) != 1:
-                self._report_result(ticket, "human", action="pr")
-                return dict(action="deliver", outcome="human", reasons=["pr_create_readback_ambiguous"])
-            pr_num = active_created[0]["number"]
-        else:
-            pr_num = open_or_merged[0]["number"]
-            if open_or_merged[0].get("state") == "OPEN":
-                self.io.gh(
-                    "pr", "edit", str(pr_num), "--repo", self.repo, "--title", title, "--body", body, parse_json=False
-                )
-
-        pr = self.io.gh(
-            "pr", "view", str(pr_num), "--repo", self.repo,
-            "--json", "number,baseRefName,headRefName,headRefOid,isCrossRepository,state,isDraft,mergeCommit,url",
-        )
-        if (
-            not isinstance(pr, dict)
-            or pr.get("isCrossRepository")
-            or pr.get("isDraft")
-            or pr.get("baseRefName") != self.branch
-            or pr.get("headRefName") != remote_branch
-            or pr.get("headRefOid") != commit_sha
-            or pr.get("state") not in ("OPEN", "MERGED")
-        ):
-            self._report_result(ticket, "human")
-            return dict(action="deliver", outcome="human", reasons=["pr_readback_mismatch"], pr=pr)
-
-        if pr.get("state") == "MERGED":
-            merged_oid = (pr.get("mergeCommit") or {}).get("oid")
-            self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
-            _, tip_sha, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
-            rc_in, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", merged_oid or "", tip_sha, check=False)
-            if not valid_sha(merged_oid) or rc_in != 0:
+            if (
+                not isinstance(pr, dict)
+                or pr.get("isCrossRepository")
+                or pr.get("isDraft")
+                or pr.get("baseRefName") != self.branch
+                or pr.get("headRefName") != remote_branch
+                or pr.get("headRefOid") != commit_sha
+                or pr.get("state") not in ("OPEN", "MERGED")
+            ):
                 self._report_result(ticket, "human")
-                return dict(action="deliver", outcome="human", reasons=["early_merge_commit_not_in_target"])
+                return dict(action="deliver", outcome="human", reasons=["pr_readback_mismatch"], pr=pr)
+
+            if pr.get("state") == "MERGED":
+                merged_oid = (pr.get("mergeCommit") or {}).get("oid")
+                self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
+                _, tip_sha, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
+                rc_in, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", merged_oid or "", tip_sha, check=False)
+                if not valid_sha(merged_oid) or rc_in != 0:
+                    self._report_result(ticket, "human")
+                    return dict(action="deliver", outcome="human", reasons=["early_merge_commit_not_in_target"])
+        except RuntimeError as exc:
+            if not _is_transient_network_error(exc):
+                raise
+            self._report_result(ticket, "retry")
+            return dict(action="deliver", outcome="retry", commit=commit_sha, reasons=["transient_network_error", str(exc)[:240]])
 
         published_val = f"{ticket}:{pr_num}:{commit_sha}:{tested['raw']}"
         self._set_meta(self.issue_id, "mtw_pr", str(pr_num), ticket=ticket)
@@ -1826,7 +1905,7 @@ class NativeVerifier:
             reasons = list(ctx["reasons"])
             if stage not in ("mtw:verify:ci", PR_MERGE_STAGE):
                 reasons.append(f"wrong_stage:{stage}")
-            return dict(action="ci", outcome="human", reasons=reasons)
+            return dict(action="ci", outcome="human", reasons=reasons, **_stale_ownership_extra(reasons))
 
         meta = ctx["meta"]
         claim = ctx["claim"]
@@ -1852,34 +1931,12 @@ class NativeVerifier:
             base_sha = pub["tested"]["candidate"]["base"]
 
         ci_policy = ci_settings(claim.get("ci_mode"), claim.get("ci_checks") or [])
-        pr = self.io.gh(
-            "pr", "view", str(pr_num), "--repo", self.repo,
-            "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,mergeStateStatus,mergedAt,mergeCommit,url",
-        )
-        if not isinstance(pr, dict) or pr.get("isCrossRepository") or pr.get("isDraft") or pr.get("baseRefName") != self.branch:
-            self._report_result(ticket, "human")
-            return dict(action="ci", outcome="human", reasons=["pr_identity_invalid"])
-        if not is_pr_ticket and meta.get("mtw_remote") and pr.get("headRefName") != meta.get("mtw_remote"):
-            self._report_result(ticket, "human")
-            return dict(action="ci", outcome="human", reasons=["pr_head_branch_mismatch"])
-
-        if pr.get("headRefOid") != commit_sha:
-            self._report_result(ticket, "outdated")
-            return dict(action="ci", outcome="outdated", reasons=["pr_head_changed"])
-
-        ref = self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}")
-        tip_sha = (ref.get("object") or {}).get("sha") if isinstance(ref, dict) else ""
-        if not valid_sha(tip_sha):
-            self._report_result(ticket, "human")
-            return dict(action="ci", outcome="human", reasons=["invalid_target_tip"])
 
         def gh_is_ancestor(anc, desc):
             if anc == desc:
                 return True
             cmp_data = self.io.gh("api", f"repos/{self.repo}/compare/{anc}...{desc}")
             return isinstance(cmp_data, dict) and cmp_data.get("status") in ("ahead", "identical")
-
-        base_is_anc = gh_is_ancestor(base_sha, tip_sha) if valid_sha(base_sha) else True
 
         def fetch_checks():
             args = ["pr", "checks", str(pr_num), "--repo", self.repo, "--json", "name,state,workflow,event,link"]
@@ -1890,8 +1947,50 @@ class NativeVerifier:
             except RuntimeError:
                 return None
 
-        rows = fetch_checks()
-        is_protected = self._gh_strict_branch_protected() if ci_policy["ci_mode"] == "strict" else False
+        try:
+            pr = self.io.gh(
+                "pr", "view", str(pr_num), "--repo", self.repo,
+                "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,mergeStateStatus,mergedAt,mergeCommit,url",
+            )
+            if not isinstance(pr, dict) or pr.get("isCrossRepository") or pr.get("isDraft") or pr.get("baseRefName") != self.branch:
+                self._report_result(ticket, "human")
+                return dict(action="ci", outcome="human", reasons=["pr_identity_invalid"])
+            if not is_pr_ticket and meta.get("mtw_remote") and pr.get("headRefName") != meta.get("mtw_remote"):
+                self._report_result(ticket, "human")
+                return dict(action="ci", outcome="human", reasons=["pr_head_branch_mismatch"])
+
+            if pr.get("headRefOid") != commit_sha:
+                self._report_result(ticket, "outdated")
+                return dict(action="ci", outcome="outdated", reasons=["pr_head_changed"])
+
+            if self.runtime_home:
+                jobs = {
+                    "ref": lambda: self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}"),
+                    "checks": fetch_checks,
+                }
+                if ci_policy["ci_mode"] == "strict":
+                    jobs["protected"] = self._gh_strict_branch_protected
+                fetched = multica_api.parallel_reads(jobs)
+                ref = fetched["ref"]
+                rows = fetched["checks"]
+                is_protected = fetched.get("protected", False)
+            else:
+                ref = self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}")
+                rows = fetch_checks()
+                is_protected = self._gh_strict_branch_protected() if ci_policy["ci_mode"] == "strict" else False
+
+            tip_sha = (ref.get("object") or {}).get("sha") if isinstance(ref, dict) else ""
+            if not valid_sha(tip_sha):
+                self._report_result(ticket, "human")
+                return dict(action="ci", outcome="human", reasons=["invalid_target_tip"])
+
+            base_is_anc = gh_is_ancestor(base_sha, tip_sha) if valid_sha(base_sha) else True
+        except RuntimeError as exc:
+            if not _is_transient_network_error(exc):
+                raise
+            self._report_result(ticket, "retry")
+            return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error", str(exc)[:240]])
+
         ci_res = ci_decision(ci_policy, rows, current=True, protected=is_protected)
         if not self._write_preflight(ctx, "ready", []):
             return dict(action="ci", outcome="human", reasons=["ownership_changed"])
@@ -1908,7 +2007,14 @@ class NativeVerifier:
                 self._report_result(ticket, "awaiting_merge")
                 return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED",
                             **(dict(comment_posted=posted) if auto_comment else {}))
-            if not valid_sha(merged_oid) or not gh_is_ancestor(merged_oid, tip_sha) or ci_res not in ("pass", "not_requested"):
+            try:
+                merged_in_tip = valid_sha(merged_oid) and gh_is_ancestor(merged_oid, tip_sha)
+            except RuntimeError as exc:
+                if not _is_transient_network_error(exc):
+                    raise
+                self._report_result(ticket, "retry")
+                return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error", str(exc)[:240]])
+            if not merged_in_tip or ci_res not in ("pass", "not_requested"):
                 self._report_result(ticket, "human")
                 return dict(action="ci", outcome="human", reasons=["merged_pr_verification_failed", f"ci={ci_res}"])
             if is_pr_ticket:
@@ -1957,10 +2063,16 @@ class NativeVerifier:
         if drift_action == "wait":
             for delay in self.MERGEABILITY_POLL_DELAYS:
                 time.sleep(delay)
-                refreshed_pr = self.io.gh(
-                    "pr", "view", str(pr_num), "--repo", self.repo,
-                    "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,mergeStateStatus,mergedAt,mergeCommit,url",
-                )
+                try:
+                    refreshed_pr = self.io.gh(
+                        "pr", "view", str(pr_num), "--repo", self.repo,
+                        "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,mergeStateStatus,mergedAt,mergeCommit,url",
+                    )
+                except RuntimeError as exc:
+                    if not _is_transient_network_error(exc):
+                        raise
+                    self._report_result(ticket, "retry")
+                    return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error", str(exc)[:240]])
                 if not isinstance(refreshed_pr, dict) or refreshed_pr.get("headRefOid") != commit_sha:
                     break
                 pr = refreshed_pr
@@ -2123,7 +2235,8 @@ class NativeVerifier:
     def stage2_plan(self):
         ctx = self._load_context()
         if ctx["reasons"] or ctx["stage"] != "mtw:verify:stage-2":
-            return dict(action="stage2-plan", outcome="human", reasons=ctx["reasons"] + [f"stage={ctx['stage']}"])
+            reasons = ctx["reasons"] + [f"stage={ctx['stage']}"]
+            return dict(action="stage2-plan", outcome="human", reasons=reasons, **_stale_ownership_extra(reasons))
         meta = ctx["meta"]
         claim = ctx["claim"]
         pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True, allow_skip_review=(ctx["work_type"] == CATALOG_LABEL))
@@ -2131,10 +2244,16 @@ class NativeVerifier:
             return dict(action="stage2-plan", outcome="human", reasons=["published_chain_mismatch"])
         pr_num = pub["pr"]
         commit_sha = pub["commit"]
-        pr = self.io.gh(
-            "pr", "view", str(pr_num), "--repo", self.repo,
-            "--json", "number,state,headRefOid,mergeCommit,baseRefName,isCrossRepository",
-        )
+        try:
+            pr = self.io.gh(
+                "pr", "view", str(pr_num), "--repo", self.repo,
+                "--json", "number,state,headRefOid,mergeCommit,baseRefName,isCrossRepository",
+            )
+        except RuntimeError as exc:
+            if not _is_transient_network_error(exc):
+                raise
+            self._report_result(ctx["ticket"], "retry")
+            return dict(action="stage2-plan", outcome="retry", reasons=["transient_network_error", str(exc)[:240]])
         merged_oid = (pr.get("mergeCommit") or {}).get("oid") or ""
         if (
             not isinstance(pr, dict)
@@ -2149,7 +2268,13 @@ class NativeVerifier:
             return dict(action="stage2-plan", outcome="human", reasons=["stage2_unexpected_fast_forward"])
 
         worktree = ctx["worktree"]
-        self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
+        try:
+            self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
+        except RuntimeError as exc:
+            if not _is_transient_network_error(exc):
+                raise
+            self._report_result(ctx["ticket"], "retry")
+            return dict(action="stage2-plan", outcome="retry", reasons=["transient_network_error", str(exc)[:240]])
         _, tip_sha, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
         _, merged_tree, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^{{tree}}")
         rc_parent, parent_raw, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^1", check=False)

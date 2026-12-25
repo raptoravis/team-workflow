@@ -110,3 +110,58 @@ class TaskEnvironment(unittest.TestCase):
             self.assertEqual(len(writes), 1 if mode=="ignored-write" else 0)
         env.configure_environment(config, dict(node, engine="claude"), "agent", "r", "me", True,
                                   lambda *a: self.fail("other providers must not be modified"))
+
+    def test_daemon_process_env_sanitizes_ephemeral_temp_dirs(self):
+        # Use an existing repo directory as the clean persistent temp fixture so the test
+        # stays deterministic even when the test runner itself uses an acp-temp directory.
+        persistent = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            ephemeral = Path(tmp) / "orca" / "acp-temp" / "antigravity" / "run-abc"
+            ephemeral.mkdir(parents=True)
+
+            # Ephemeral acp-temp path is replaced with persistent temp on Windows.
+            sanitized = env.daemon_process_env(
+                {"PATH": "x", "Temp": str(ephemeral), "TMP": str(ephemeral)},
+                platform="win32",
+                persistent_temp=str(persistent),
+            )
+            self.assertIsNotNone(sanitized)
+            self.assertEqual(sanitized["TEMP"], str(persistent))
+            self.assertEqual(sanitized["TMP"], str(persistent))
+            self.assertNotIn("Temp", sanitized)
+
+            # Missing temp dir is also replaced.
+            sanitized_missing = env.daemon_process_env(
+                {"PATH": "x", "TEMP": str(Path(tmp) / "deleted-dir")},
+                platform="win32",
+                persistent_temp=str(persistent),
+            )
+            self.assertEqual(sanitized_missing["TEMP"], str(persistent))
+            self.assertEqual(sanitized_missing["TMP"], str(persistent))
+
+            # Clean persistent temp with no extra overrides returns None.
+            self.assertIsNone(
+                env.daemon_process_env(
+                    {"PATH": "x", "TEMP": str(persistent), "TMP": str(persistent)},
+                    platform="win32",
+                    persistent_temp=str(persistent),
+                )
+            )
+
+            # Extra overrides (e.g. CODEX_HOME) still return a dict while preserving clean TEMP.
+            with_extra = env.daemon_process_env(
+                {"PATH": "x", "TEMP": str(persistent), "TMP": str(persistent)},
+                extra={"CODEX_HOME": "C:\\codex"},
+                platform="win32",
+                persistent_temp=str(persistent),
+            )
+            self.assertEqual(with_extra["CODEX_HOME"], "C:\\codex")
+            self.assertEqual(with_extra["TEMP"], str(persistent))
+
+            # POSIX TMPDIR pointing at acp-temp is replaced too.
+            posix_sanitized = env.daemon_process_env(
+                {"PATH": "/usr/bin", "TMPDIR": str(ephemeral)},
+                platform="linux",
+                persistent_temp=str(persistent),
+            )
+            self.assertEqual(posix_sanitized["TMPDIR"], str(persistent))

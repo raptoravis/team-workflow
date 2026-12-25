@@ -17,6 +17,7 @@ ADMIN_MODULES = {
     "test_feishu_notify",
     "test_watchdog_identity",
     "test_watchdog_monitor",
+    "test_watchdog_setup",
     "test_health_false_positives",
 }
 
