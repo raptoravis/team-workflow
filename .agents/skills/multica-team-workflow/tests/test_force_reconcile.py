@@ -432,6 +432,69 @@ class ForceReconcileTests(unittest.TestCase):
             self.assertEqual(archived, ["a-extra"])
             self.assertIsNotNone(agents["a-extra"]["archived_at"])
 
+    def test_api_session_invalidates_issue_get_on_nested_issue_mutations(self):
+        import json as _json
+        import subprocess
+        import multica_api as api
+
+        calls = []
+        issues = {
+            "iss-1": {"id": "iss-1", "metadata": {"k": "v1"}, "labels": []},
+            "iss-2": {"id": "iss-2", "metadata": {"k": "other"}, "labels": []},
+        }
+
+        def fake_run(cmd, *args, **kwargs):
+            idx = 1
+            while idx < len(cmd) and cmd[idx] in ("--profile", "--workspace-id"):
+                idx += 2
+            cli_args = tuple(cmd[idx:-2] if cmd[-2:] == ["--output", "json"] else cmd[idx:])
+            calls.append(cli_args)
+            if cli_args[:2] == ("issue", "get"):
+                payload = dict(issues[cli_args[2]], metadata=dict(issues[cli_args[2]]["metadata"]), labels=list(issues[cli_args[2]]["labels"]))
+            elif cli_args[:3] == ("issue", "metadata", "set"):
+                key_idx = cli_args.index("--key") + 1
+                val_idx = cli_args.index("--value") + 1
+                issues[cli_args[3]]["metadata"][cli_args[key_idx]] = cli_args[val_idx]
+                payload = {"ok": True}
+            elif cli_args[:3] == ("issue", "metadata", "delete"):
+                key_idx = cli_args.index("--key") + 1
+                issues[cli_args[3]]["metadata"].pop(cli_args[key_idx], None)
+                payload = {"ok": True}
+            elif cli_args[:3] == ("issue", "label", "add"):
+                issues[cli_args[3]]["labels"].append(cli_args[4])
+                payload = {"ok": True}
+            elif cli_args[:3] == ("issue", "label", "remove"):
+                issues[cli_args[3]]["labels"].remove(cli_args[4])
+                payload = {"ok": True}
+            elif cli_args[:3] == ("issue", "comment", "add"):
+                payload = {"id": "c1"}
+            else:
+                raise AssertionError(cli_args)
+            return subprocess.CompletedProcess(cmd, 0, stdout=_json.dumps(payload), stderr="")
+
+        with patch.object(api.subprocess, "run", side_effect=fake_run), api.api_session():
+            self.assertEqual(api.cli("issue", "get", "iss-1")["metadata"]["k"], "v1")
+            self.assertEqual(api.cli("issue", "get", "iss-2")["metadata"]["k"], "other")
+
+            api.cli("issue", "metadata", "set", "iss-1", "--key", "k", "--type", "string", "--value", "v2")
+            self.assertEqual(api.cli("issue", "get", "iss-1")["metadata"]["k"], "v2")
+            self.assertEqual(api.cli("issue", "get", "iss-2")["metadata"]["k"], "other")
+
+            api.cli("issue", "label", "add", "iss-1", "lbl-1")
+            self.assertEqual(api.cli("issue", "get", "iss-1")["labels"], ["lbl-1"])
+
+            api.cli("issue", "label", "remove", "iss-1", "lbl-1")
+            self.assertEqual(api.cli("issue", "get", "iss-1")["labels"], [])
+
+            api.cli("issue", "metadata", "delete", "iss-1", "--key", "k")
+            self.assertNotIn("k", api.cli("issue", "get", "iss-1")["metadata"])
+
+            api.cli("issue", "comment", "add", "iss-1", "--content-stdin", stdin="hello")
+            api.cli("issue", "get", "iss-1")
+
+            self.assertEqual(calls.count(("issue", "get", "iss-1")), 6)
+            self.assertEqual(calls.count(("issue", "get", "iss-2")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

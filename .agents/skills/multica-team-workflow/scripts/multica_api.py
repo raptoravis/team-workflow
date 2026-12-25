@@ -48,6 +48,13 @@ _SESSION_CACHEABLE_READS = {
 }
 
 
+def _mutation_target(args, *, nested=()):
+    """Extract the target resource ID from flat or nested CLI mutation args."""
+    idx = 3 if len(args) >= 2 and args[1] in nested else 2
+    target = args[idx] if len(args) > idx else None
+    return None if not target or target.startswith("-") else target
+
+
 class ApiSession:
     """Thread-safe per-run read cache with single-flight deduplication and write invalidation."""
 
@@ -71,20 +78,20 @@ class ApiSession:
         with self.lock:
             self.versions[res] += 1
             if res == "agent":
-                target = args[2] if len(args) >= 3 else None
+                target = _mutation_target(args, nested=("env",))
                 for k in [k for k in self.cache if k[2][:2] == ("agent", "list") or (
                     k[2][:2] == ("agent", "get") and (target is None or k[2][2:3] == (target,))
                 )]:
                     self.cache.pop(k, None)
             elif res == "autopilot":
-                target = args[2] if len(args) >= 3 else None
+                target = _mutation_target(args)
                 for k in [k for k in self.cache if k[2][:2] == ("autopilot", "list") or (
                     k[2][:2] == ("autopilot", "get") and (target is None or k[2][2:3] == (target,))
                 )]:
                     self.cache.pop(k, None)
             elif res == "issue":
                 self.project_issues.clear()
-                target = args[2] if len(args) >= 3 else None
+                target = _mutation_target(args, nested=("comment", "label", "metadata"))
                 for k in [k for k in self.cache if k[2][:2] == ("issue", "get") and (
                     target is None or k[2][2:3] == (target,)
                 )]:
