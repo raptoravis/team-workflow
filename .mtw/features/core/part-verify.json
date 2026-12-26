@@ -1,0 +1,93 @@
+{
+  "format": "mtw-features-part-v1",
+  "scope": "21e10c08028f106b",
+  "category": "验收门禁与合并交付",
+  "features": [
+    {
+      "id": "staged-dev-checks-and-verify-receipts",
+      "name": "暂存区候选预检与独立验收加密回执",
+      "priority": "P0",
+      "commit": "7b0035c8fb557fa00db70495b5151a5b4d715741",
+      "change": "dev_checks.py 对暂存区候选树执行空白字符检查、按路径聚焦或并行全量检查及 catalog/verify_skill/testcase 专用范围门禁；native_verify.py 产出独立验收回执，隔离缓存命名空间防止开发自测冒充正式验收。",
+      "focus": "验证 dev_checks.py 树外取证目录强校验、角色文件范围白名单、返工增量聚焦及 verification_receipt 签名绑定。",
+      "regression": {
+        "id": "reg-dev-checks-and-verify-isolation",
+        "priority": "P0",
+        "precondition": "在临时工单工作树中分别构造合法暂存改动、越界路径改动、树内取证路径与未暂存脏文件。",
+        "expected": "树内取证目录、未暂存/未跟踪文件与越界路径均被立即拦截；Dev 缓存永远无法伪造 Verify 验收回执；合法候选在树未变时生成 summary.json 且 ok=true。",
+        "evidence": "test_dev_trial.py、test_native_verify.py 与 test_publication.py 断言结果。"
+      },
+      "paths": [
+        {
+          "id": "role-scope-and-clean-tree",
+          "profile": "creator",
+          "requires": [],
+          "focus": "校验 scan 仅允许 .mtw/features/*.json、testcase 仅允许测试目录或 .mtw/verify/**，并测试树内 evidence-dir 拦截。",
+          "expected": "越权路径与树内取证目录均触发明确异常，工作树在检查前后发生变动时 unchanged=false 且整体判定失败。"
+        },
+        {
+          "id": "verify-receipt-binding",
+          "profile": "creator",
+          "requires": [],
+          "focus": "验证 Stage-1 与 Stage-2 验收回执对精确 base/tree/head SHA 与检查规范摘要的绑定及并行分片执行。",
+          "expected": "任一 SHA 或 checks.json 摘要不匹配时回执失效重跑，Stage-2 回执妥善保留且已验合并目标可安全复用。"
+        }
+      ]
+    },
+    {
+      "id": "serial-merge-slot-and-stage2-regression",
+      "name": "串行合并槽位、PR 交付门禁与合并后基线回归建单",
+      "priority": "P0",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "通过单一合并槽位串行控制 PR 合并，区分普通工单与优化工单的 commit/push/merge 细粒度授权，支持技术负责人委派的 PR 合并请求，并在非快进合并后执行 Stage-2 复验及自动拆建 high 级基线回归 Bug 单。",
+      "focus": "验证合并槽位互斥、提交/推送/合并独立授权拦截、结果不明写入零盲目重放及 Stage-2 失败后的回归流转。",
+      "regression": {
+        "id": "reg-serial-merge-and-regression",
+        "priority": "P0",
+        "precondition": "构造多张并发待合并候选单及模拟 GitHub PR/CI 状态（含快进合并、非快进合并与合并超时未知状态）。",
+        "expected": "同一时刻仅一张工单持有合并槽位；未授权动作只验不推/不合；超时状态先核实远端实际结果绝不盲目重发；Stage-2 复验发现回归时自动路由 mtw:[bug] 基线回归单。",
+        "evidence": "test_pr_merge.py、test_baseline_regression.py 与 test_gate.py 验证记录。"
+      },
+      "paths": [
+        {
+          "id": "merge-slot-and-grants",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试普通单、优化单与委派 PR 合并单在不同 commit/push/merge 授权组合及并发竞争合并槽位下的状态转换。",
+          "expected": "授权缺失时严格停在对应安全边界，槽位占用期间其余候选排队等待不并发撞车。"
+        },
+        {
+          "id": "post-merge-stage2-followup",
+          "profile": "creator",
+          "requires": [],
+          "focus": "模拟非快进合并触发 Stage-2 复验失败及 baseline_regression.py 后续建单。",
+          "expected": "准确携带合并 PR 上下文与 mtw:source:verifybot 标签进入托管 Todo 队列，默认赋予 high 优先级。"
+        }
+      ]
+    },
+    {
+      "id": "target-repo-verify-skill-contract",
+      "name": "目标仓库 .mtw/verify 验证技能规范与漂移探针",
+      "priority": "P1",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "verify_skill.py 定义并严格校验目标仓库 `.mtw/verify/SKILL.md` 与 `manifest.json`（必填章节、无占位符/凭据泄漏、无逃逸软链、辅助脚本登记一致性）及源码演进后的零 Token 漂移检测。",
+      "focus": "验证 `verify_skill.py validate --strict` 对合法/违规 `.mtw/verify/` 目录的静态门禁及 `probe_verify_skill_drift` 漂移判定。",
+      "paths": [
+        {
+          "id": "strict-skill-validation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在沙盒副本中分别验证当前仓库 `.mtw/verify/` 以及注入缺失章节、未登记脚本、占位符或越界 helper 路径的负向样本。",
+          "expected": "当前仓库通过 `--strict` 零错误校验；任一违规样本均返回非零退出码并精确报告错误码。"
+        },
+        {
+          "id": "verify-drift-probe",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在测试 Git 仓库推进源码提交与仅推进 `.mtw/features/**` 提交，观察 `probe_verify_skill_drift` 输出。",
+          "expected": "仅功能清单或测试账本变更不误报验证技能漂移，高信号业务代码变更准确触发维护提示。"
+        }
+      ]
+    }
+  ]
+}

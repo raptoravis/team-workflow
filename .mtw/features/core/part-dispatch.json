@@ -1,0 +1,172 @@
+{
+  "format": "mtw-features-part-v1",
+  "scope": "21e10c08028f106b",
+  "category": "核心调度与派单",
+  "features": [
+    {
+      "id": "priority-dispatch-stage-ordering",
+      "name": "优先级派单与在途阶段收敛排序",
+      "priority": "P0",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "支持 Multica 原生 urgent/high/medium/low 与 P0-P3 优先级归一化，优先排空在途收尾阶段，同阶段内按优先级与工单类型权重确定性派单。",
+      "focus": "在树外沙盒验证不同工单类型的默认优先级映射、P0-P3 简写转换及在途阶段优先于新建 Todo 工单的排序契约。",
+      "regression": {
+        "id": "reg-priority-dispatch-ordering",
+        "priority": "P0",
+        "precondition": "构造含不同阶段标签（verify:ci、review:pending、intake:pending 与无阶段 Todo）及不同优先级的工单集合。",
+        "expected": "在途收尾阶段始终排在新建 Todo 之前；同一阶段与待办队列严格按 urgent > high > medium > low 及类型权重（ci-repair > catalog > feature > bug > testcase > optimization）排序，非法优先级立即拒绝。",
+        "evidence": "test_priority.py 与 dispatch_runtime.priority 排序断言通过记录。"
+      },
+      "paths": [
+        {
+          "id": "priority-mapping",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在隔离环境中校核 feature/bug/opt/ci/catalog/testcase/explore 默认优先级及 P0-P3 归一化规则，并对非法优先级做负向断言。",
+          "expected": "各类型默认优先级与 P0-P3 映射完全符合 native_contract 契约，非法输入在写入平台元数据前抛出 ValueError。"
+        },
+        {
+          "id": "stage-drain-order",
+          "profile": "creator",
+          "requires": [],
+          "focus": "构造跨阶段与同阶段混合优先级候选集，验证 dispatch_runtime.priority 与调度队列排序。",
+          "expected": "收尾阶段工单优先推进，同阶段内高优先级与核心类型稳定排前，无优先级饥饿或顺序抖动。"
+        }
+      ]
+    },
+    {
+      "id": "unified-intake-dedup-handoff",
+      "name": "Issuebot 统一收单查重与草案交接",
+      "priority": "P0",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "Explorebot、QAbot 与 Testcasebot 统一通过 intake_handoff.py 暂存脱敏草案并交接 Issuebot 查重后建单，透传优先级并杜绝多节点重复建单。",
+      "focus": "验证 intake_handoff.py stage/handoff 与 issue_intake.py、finding_intake.py 的草案暂存、查重合并、draining 拦截及优先级透传。",
+      "regression": {
+        "id": "reg-unified-intake-handoff",
+        "priority": "P0",
+        "precondition": "准备模拟工单上下文与树外 UTF-8 草案描述文件，分别模拟正常窗口与 draining 收尾状态。",
+        "expected": "正常状态下草案写入 mtw_intake_requests 并切换 mtw_intake:pending 交由 Issuebot 查重落单；draining 状态下返回按计划停建信号且不产生越权业务新单。",
+        "evidence": "test_unified_intake.py 与 test_finding_intake.py 执行结果及元数据快照。"
+      },
+      "paths": [
+        {
+          "id": "stage-and-handoff",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在模拟平台桩下执行 intake_handoff.py stage 与 handoff，验证 bug/opt/testcase/catalog 四类草案编码、长度边界与票据绑定。",
+          "expected": "草案准确绑定当前有效 ticket 并附带归一化优先级，handoff 原子更新 mtw_result=TICKET:intake。"
+        },
+        {
+          "id": "draining-and-dedup",
+          "profile": "creator",
+          "requires": [],
+          "focus": "验证工作窗口进入 draining 时停止登记新草案，以及 Issuebot 对开放和已关闭历史工单的查重跳过。",
+          "expected": "draining 时立即返回停建状态不污染工单池；重复主题命中已有工单时不重复创建。"
+        }
+      ]
+    },
+    {
+      "id": "stateless-dispatch-claim-recovery",
+      "name": "无状态调度签票、自愈恢复与 API 读缓存",
+      "priority": "P0",
+      "commit": "a150cf7acc26c0109385bec0676ed910a4a4d857",
+      "change": "native_dispatch 完全基于 Multica Issue 元数据驱动签票与状态流转，支持瞬态元数据写重试、中断预签票快速恢复、自动重试 Run 链识别及嵌套写操作后 ApiSession 缓存失效。",
+      "focus": "验证签票恢复、平台自动重试 Run 链归属判定、8KB 元数据限额回收与 ApiSession 嵌套写缓存一致性。",
+      "regression": {
+        "id": "reg-stateless-dispatch-recovery",
+        "priority": "P0",
+        "precondition": "在离线桩环境模拟预签票中断、平台自动重试新 Run、超大候选文件列表及嵌套 CLI 写调用。",
+        "expected": "中断签票与自动重试 Run 被安全识别与恢复，不重放已消费票据；嵌套写操作立即失效会话读缓存；元数据严格控制在 8KB 限制内。",
+        "evidence": "test_native_dispatch.py 与 test_dispatch_efficiency.py 通过回执。"
+      },
+      "paths": [
+        {
+          "id": "claim-and-retry-chain",
+          "profile": "creator",
+          "requires": [],
+          "focus": "模拟 prepared 态中断签票与平台派生的 retry Run 链，检查 active_claim_run 与 dispatch_recovery 恢复行为。",
+          "expected": "有效活动 Run 保持归属不误判失联，僵死预签票按宽限期安全回收重派。"
+        },
+        {
+          "id": "session-cache-and-meta-budget",
+          "profile": "creator",
+          "requires": [],
+          "focus": "验证 multica_api 会话读缓存在嵌套变更命令后的自动失效及 mtw_candidate_files 容量裁剪保护。",
+          "expected": "写后回读拿到最新远端状态无脏缓存，元数据体积不触发 8KB 超限异常。"
+        }
+      ]
+    },
+    {
+      "id": "worker-context-unified-submit",
+      "name": "执行节点有界上下文预取与单命令交接",
+      "priority": "P0",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "提供 worker_context.py 合并读取并脱敏工单上下文，配合 dispatch_runtime.py preflight/submit 原子完成归属校验、树快照登记、幂等评论、结果写回读与调度即时唤醒。",
+      "focus": "验证 worker_context.py 凭据脱敏截断及 dispatch_runtime.py preflight/submit 对 dev/testcase/scan/review/qa/issue 各角色的原子交接契约。",
+      "paths": [
+        {
+          "id": "redacted-worker-context",
+          "profile": "creator",
+          "requires": [],
+          "focus": "向工单标题、描述与评论注入模拟 Bearer/Cookie/URL 凭据与长文本，运行 worker_context.py 核验输出。",
+          "expected": "整行敏感片段在截断前被替换为 [redacted]，无半截密钥泄漏，且批量返回运行态与工作树命名信息。"
+        },
+        {
+          "id": "atomic-submit-wakeup",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试 dispatch_runtime.py --action submit 在候选树校验、树外评论幂等防重发与本地 recheck 唤醒标记上的表现。",
+          "expected": "工作树含未暂存或未跟踪文件时拒绝提交，重试提交不重复发评，完成后准确写入 mtw_result 并触发或合并调度唤醒。"
+        }
+      ]
+    },
+    {
+      "id": "branch-ci-failure-auto-repair",
+      "name": "目标分支 CI 代码故障识别与修复单派发",
+      "priority": "P0",
+      "commit": "b566a45f40d87aae31787c3d228250c394825323",
+      "change": "定期巡检目标分支最新提交的 CI 状态，区分代码编译/单测/部署脚本内真实 Python Traceback 与网络/超时/数据库迁移门禁等非代码故障，按授权自动创建 urgent 级 mtw:[ci] 修复单并处理基线漂移。",
+      "focus": "验证代码步骤失败、部署日志 Python Traceback 提取及基础设施/滚更迁移门禁过滤规则，确认同一失败幂等建单。",
+      "paths": [
+        {
+          "id": "code-and-traceback-detection",
+          "profile": "creator",
+          "requires": [],
+          "focus": "输入普通检查失败、单体部署作业构建步骤失败及含业务 Python Traceback 的失败日志，核验故障分类与摘要截取。",
+          "expected": "准确识别可修复代码故障并提取脱敏无 ANSI 前缀的 Traceback 摘要，自动生成唯一 MTW_BRANCH_CI 修复工单。"
+        },
+        {
+          "id": "infra-and-migration-filter",
+          "profile": "creator",
+          "requires": [],
+          "focus": "输入 runner 网络超时、429 限流及滚更数据库迁移门禁报错日志，核验过滤行为。",
+          "expected": "非代码与运维迁移门禁故障均被排除，不误建 Dev 代码修复工单。"
+        }
+      ]
+    },
+    {
+      "id": "per-issue-worktree-lifecycle",
+      "name": "工单专属 ASCII 工作树命名与合并后清理",
+      "priority": "P1",
+      "commit": "8cb5ceb1a7c7fccf91b8c3a2f37b3fd4396f2f0f",
+      "change": "issue_workspace.py 为每张工单生成冻结的英文 ASCII 目录与 mtw/<stem>、fix/<stem> 分支（保留 -after-N 回归后缀并拦截软链重定向），cleanup_worktrees.py 支持合并后自动或手动安全回收。",
+      "focus": "验证中文标题强制英文 slug、分支长度裁剪、身份记录强校验及 cleanup_worktrees.py 对未合并/脏工作树的保护。",
+      "paths": [
+        {
+          "id": "ascii-slug-and-validation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试含中文标题、超长 slug、回归 PR 后缀及软链接路径下的 issue_workspace 命名与 validate_record 校验。",
+          "expected": "生成合法 80 字符内分支名且不占用保留 -after-N 后缀，跨工单、跨机器或重定向目录一律拒绝。"
+        },
+        {
+          "id": "safe-worktree-cleanup",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在临时仓库模拟已结单已合并工作树与在途脏工作树，运行 cleanup_worktrees.py 预览与清理。",
+          "expected": "仅安全移除已完结无残留风险的工作树与交付分支，活跃或含未提交改动的工作树保持完好。"
+        }
+      ]
+    }
+  ]
+}

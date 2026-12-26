@@ -1,0 +1,15 @@
+{
+  "format": "mtw-features-v2",
+  "scope": "21e10c08028f106b",
+  "head": "ac37a5e12259006b725aa98c8e4934af02f1b9a4",
+  "repository": "github.com/raptoravis/team-workflow",
+  "branch": "rsi",
+  "parts": {
+    "core/part-dispatch": "核心调度与派单",
+    "core/part-verify": "验收门禁与合并交付",
+    "setup/part-install": "安装装配与权限门禁",
+    "qa/part-explore": "探索测试与质量审计",
+    "ops/part-supervision": "巡检守护与飞书通知",
+    "tools/part-rsi": "独立工作流与契约工具"
+  }
+}

@@ -1,0 +1,117 @@
+{
+  "format": "mtw-features-part-v1",
+  "scope": "21e10c08028f106b",
+  "category": "探索测试与质量审计",
+  "features": [
+    {
+      "id": "split-feature-catalog-and-priority-ranking",
+      "name": "分片功能清单确定性校验、P0-P2 优先级与作用域迁移",
+      "priority": "P0",
+      "commit": "7328b273caa7640e5a2b0f54c8801bdb08d49381",
+      "change": "feature_catalog.py 支持 v1 单文件与 v2 分片目录清单（`mtw-features-v2` + `mtw-features-part-v1`）、重复 JSON 键/越界路径/Windows 保留名拦截、P0-P2 显式与关键词优先级推断、Testcase 纯资产提交识别及同仓同分支跨 scope 迁移检测。",
+      "focus": "验证分片清单完整性、跨分片重复 feature/regression ID 拦截、核心信号词优先于次要词的 P0-P2 推断及返工暂存树校验。",
+      "regression": {
+        "id": "reg-split-feature-catalog-gate",
+        "priority": "P0",
+        "precondition": "在临时裸仓与克隆工作树中构造 `mtw-features-v2` 索引与多目录 `part-*.json` 分片。",
+        "expected": "仅索引声明的合法分片通过校验；重复键、重复 ID、越界 part key、脏工作树或改非 `.mtw/features/**` 文件均被 `check_publication` 拒绝。",
+        "evidence": "test_feature_catalog.py 全量用例通过。"
+      },
+      "paths": [
+        {
+          "id": "split-publication-validation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试 `check_publication` 与 `catalog_summary` 在分片新增/删除、跨分片 ID 冲突、scope 迁移模式与空清单引导探测下的行为。",
+          "expected": "缺失/空清单准确请求 bootstrap，跨分片冲突与非法路径零漏网，同仓同分支 scope 迁移模式精确返回 `scope_mismatch`。"
+        },
+        {
+          "id": "priority-inference-and-delta",
+          "profile": "creator",
+          "requires": [],
+          "focus": "验证 `feature_priority_rank`、`module_priority_rank` 及 Testcasebot 提交后的 `catalog_delta` 分类。",
+          "expected": "显式 priority 优先，关键词推断中核心词赢平局；纯 `.mtw/tests/` 合法提交被识别为 `test_assets_only` 而不误报清单落后。"
+        }
+      ]
+    },
+    {
+      "id": "explore-zero-token-probes-and-qa-rotation",
+      "name": "Explorebot 零 Token 体检探针、QA 路径轮转与预算审计",
+      "priority": "P1",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "Explorebot 先执行零 Token 本地/远端探针（功能清单新鲜度、按 P0>P1>P2 排序的缺测功能推荐、验证技能漂移），再按空闲 QA 槽位轮转派发单功能单路径探索、每 4 轮一次的单模块单视角重构审计及每 48 小时一次的大模块全清单维护（sweep），并支持 `audit_modules` 白名单与 CLI 提示词净化第 5 视角。",
+      "focus": "验证 QA 功能路径优先级轮转、暂缓状态冷却、`audit_modules` 白名单模块发现与重构/维护会话生成。",
+      "regression": {
+        "id": "reg-explore-audit-whitelist",
+        "priority": "P1",
+        "precondition": "配置 `qa_surface=cli` 与 `audit_modules` 白名单（含 `.agents/skills/multica-team-workflow/*` 与 `tools`），在离线树桩下运行模块发现与重构选点。",
+        "expected": "仅白名单内实际存在的模块被纳入审计，排除非目标技能目录，首轮点前缀目录生成的重构目标 slug 合法且核心模块标为 P0，常规未配置项目仍自动忽略 `.agents`。",
+        "evidence": "sandbox_harness.py journey-explore-audit.json 与 test_rsi_surface.py 断言记录。"
+      },
+      "paths": [
+        {
+          "id": "feature-path-rotation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "验证 `_select_next_qa_target` 与 `qa_paths.py` 对未测优先、P0>P1>P2 权重、能力匹配及 `wait_*` 暂缓冷却的处理。",
+          "expected": "未覆盖的 P0 核心路径最先获派，开放会话占用的路径不重复派单，缺少前置能力的路径记入 `qa_gaps` 不盲派。"
+        },
+        {
+          "id": "refactor-and-sweep-scheduling",
+          "profile": "creator",
+          "requires": [],
+          "focus": "验证每 4 轮穿插 refactor 会话（CLI 形态含 `workflow-prompt-efficiency` 视角）及 48 小时周期 sweep 维护清单派发。",
+          "expected": "重构与维护目标按模块优先级和最近未审计顺序无饥饿轮转，点开头路径转写为合法无前导点 slug。"
+        }
+      ]
+    },
+    {
+      "id": "testcasebot-manifest-and-test-gate",
+      "name": "Testcasebot 自动化测试账本与只改测试门禁",
+      "priority": "P1",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "publisher_plan.py 与 testbot_gate.py 按清单优先级筛选缺测或过期功能，严格校验 Testcasebot 仅改动授权测试目录与 `.mtw/tests/manifest.json`（或初始化/维护 `.mtw/verify/`），在 Windows/POSIX 下正确解析虚拟环境 Python 并阻止业务源码改动。",
+      "focus": "验证 `recommended_targets` 缺测排序、测试白名单路径校验及 `.mtw/tests/manifest.json` 覆盖率闭环判定。",
+      "paths": [
+        {
+          "id": "recommended-target-ranking",
+          "profile": "creator",
+          "requires": [],
+          "focus": "构造含 missing、stale、covered 与 qa_only 状态的测试账本和不同优先级功能清单，运行 `recommended_targets`。",
+          "expected": "已覆盖和带理由的 `qa_only` 项被跳过，其余严格按 P0 > P1 > P2 及 `stale > missing > unverified` 顺序输出。"
+        },
+        {
+          "id": "test-only-path-enforcement",
+          "profile": "creator",
+          "requires": [],
+          "focus": "校验 `validate_testbot_paths` 与 `testbot_gate.py` 对测试文件、`.mtw/tests/manifest.json` 及混入业务源码改动的判定。",
+          "expected": "纯授权测试路径与验证技能维护路径放行，混入任何业务源码改动时立即拒绝交付。"
+        }
+      ]
+    },
+    {
+      "id": "doki-local-qa-and-isolated-suites",
+      "name": "Doki 专用本地复用服务、QA 账号锁与隔离夹具套件",
+      "priority": "P2",
+      "commit": "c2311ad87dab49bf10409f48560475cf5f15d5ef",
+      "change": "针对 `dokiworlds@dev` 项目提供按 SHA 复用的 `doki_local_server.py` 生命周期管理、跨 Windows/POSIX 的 `doki_qa.mjs` 固定测试号文件锁与免费复核保护，以及 `isolated_qa.py` 本地隔离支付/过户/DSH 验证入口。",
+      "focus": "验证本地服务生命周期回收、POSIX/Windows 账号位互斥锁、创作检查点重试门禁及非 Doki 仓库完全不激活该分支的隔离性。",
+      "paths": [
+        {
+          "id": "doki-helper-contracts",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 `doki_qa.test.mjs`、`test_doki_local_server.py` 与 `test_isolated_qa.py` 验证账号位加锁释放、免费检查点守卫及进程清理。",
+          "expected": "并发会话不争抢同一测试号，异常退出后过期锁与子进程安全回收，不触发付费写操作。"
+        },
+        {
+          "id": "non-doki-dormancy",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在 `team-workflow@rsi` 等非 Doki 作用域调用 `doki_qa_instructions` 与 `qa_paths.paths_for`。",
+          "expected": "`doki_qa_instructions` 返回空串，Doki 专属隐式 requires 规则对其他仓库完全休眠。"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,117 @@
+{
+  "format": "mtw-features-part-v1",
+  "scope": "21e10c08028f106b",
+  "category": "安装装配与权限门禁",
+  "features": [
+    {
+      "id": "wizard-admin-member-provisioning",
+      "name": "管理员与成员套件非交互预览装配及部分节点刷新",
+      "priority": "P0",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "wizard.py 与 native.py 支持单工作区 `mtw:` 前缀管理员套件和成员执行节点的幂等预览/应用、模型档位切换（fast/balanced/quality）、指定节点免停机或强制刷新、引擎切换及卸载清理。",
+      "focus": "在离线假平台桩下验证管理员套件预览零写入、--reuse 配置保持、--refresh-nodes 局部刷新与模型分层绑定。",
+      "regression": {
+        "id": "reg-wizard-offline-preview",
+        "priority": "P0",
+        "precondition": "初始化树外离线沙盒与 MockMulticaBackend（writes 计数初始为 0）。",
+        "expected": "不带 --apply 的 wizard.py 完整输出角色、工作树与 Autopilot 变更计划，且平台写入次数严格为 0；--reuse 未显式覆盖的线上授权与排班设置完整保留。",
+        "evidence": "sandbox_harness.py journey-wizard-preview.json 与 test_wizard.py 通过记录。"
+      },
+      "paths": [
+        {
+          "id": "dry-run-zero-mutation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "通过离线沙盒运行 wizard.py --non-interactive --mode admin 预览，检查输出摘要与平台写计数器。",
+          "expected": "预览成功生成全部节点与自动化计划，无未登记外部子进程且 mock_platform writes == 0。"
+        },
+        {
+          "id": "reuse-refresh-and-tiers",
+          "profile": "creator",
+          "requires": [],
+          "focus": "验证 --reuse 下的 --model-tier、--refresh-nodes 局部节点同步及新增 worker 合并逻辑。",
+          "expected": "仅目标节点指令与模型配置按档位更新，其余节点排期、线上授权及既有成员 worker 不被意外重置。"
+        }
+      ]
+    },
+    {
+      "id": "shared-workflow-password-access-gate",
+      "name": "共享工作流密码门禁与多管理员授权接管",
+      "priority": "P0",
+      "commit": "6327e88d7ed225098872f353271bad7b2116d097",
+      "change": "首次管理员安装后强制设置至少 8 位共享授权密码，后续所有线上 `--apply` 变更（含原安装管理员本人、work_window、general_control、watchdog/patrol 装配）均须验密；无交互终端无法弹窗时返回 `MTW_ACTION_REQUIRED workflow-password`，严禁命令行传密。",
+      "focus": "验证密码最小长度（8 位）、线上变更强制验密、普通成员越权拦截、管理员授权接管及无命令行密码参数契约。",
+      "regression": {
+        "id": "reg-workflow-password-gate",
+        "priority": "P0",
+        "precondition": "设置 `MTW_PASSWORD_POPUP=0` 并在模拟工作区分别构造未设密、原安装管理员、其他工作区管理员与普通成员身份。",
+        "expected": "未设密或密码错误时拒绝一切线上 `--apply` 写入；非交互无弹窗环境输出 `MTW_ACTION_REQUIRED workflow-password`；普通成员即使持密也无管理写权限。",
+        "evidence": "test_password_gate.py、test_workflow_access.py 与 doc_lint 密钥参数扫描通过。"
+      },
+      "paths": [
+        {
+          "id": "online-apply-enforcement",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在测试桩下验证 wizard/work_window/general_control/watchdog_setup 执行 `--apply` 时的密码校验与非交互退避提示。",
+          "expected": "只读预览免密放行，任何线上写操作均触发密码门禁核验，最小密码长度为 8 位。"
+        },
+        {
+          "id": "admin-handover-and-revocation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "验证原管理员设密/重置/撤销授权与获知密码的其他工作区管理员代管或接管流程。",
+          "expected": "权限分级严格生效，交接后控制权与审计状态一致，全程无明文密码落盘或入参。"
+        }
+      ]
+    },
+    {
+      "id": "immutable-runtime-bundle-release",
+      "name": "不可变运行时快照发布与静态符号导入自检",
+      "priority": "P0",
+      "commit": "7af4cb2cafa821a59101563ff67ca8d7b361d4b3",
+      "change": "runtime_bundle.py 按源码内容哈希生成 24 位不可变 `releases/<hash>/scripts` 快照，发布前执行全量 AST 语法编译、未定义全局符号检查与核心模块隔离进程导入验证，使运行态节点与源码工作树解耦。",
+      "focus": "验证快照哈希确定性、注入未定义符号或语法错误时的发布阻断，以及隔离进程全模块导入自检。",
+      "paths": [
+        {
+          "id": "snapshot-ast-and-import-gate",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在树外临时目录运行 sandbox_harness.py doctor 或 runtime_bundle.runtime_scripts(apply=True) 验证快照生成。",
+          "expected": "生成 24 位十六进制版本目录，全部脚本通过 AST 未定义符号扫描与子进程清洁导入。"
+        },
+        {
+          "id": "broken-bundle-rejection",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在临时技能副本中注入未定义全局变量引用，测试快照构建门禁。",
+          "expected": "构建立即失败且不落盘残缺快照目录，不影响已安装旧版快照运行。"
+        }
+      ]
+    },
+    {
+      "id": "cli-qa-surface-and-zero-pollution",
+      "name": "CLI 技能仓形态适配与 Web/Doki 项目零污染隔离",
+      "priority": "P1",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "`--qa-surface cli` 将 QAbot 与 Testcasebot 切换为免浏览器、免 `/api/deploy-info` 阻塞的树外沙盒命令行实测模式，并在默认 Web/Doki 安装清单中省略 `qa_surface` 字段实现零提示词膨胀与零行为漂移。",
+      "focus": "对比 `qa_surface=cli` 与默认 `web` / `dokiworlds` 渲染出的节点指令、Playwright 引导和 manifest 字段差异。",
+      "paths": [
+        {
+          "id": "cli-surface-adaptation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "渲染 `qa_surface=cli` 的 QAbot/Testcasebot 指令与安装清单，并在 `--reuse` 下测试保持与显式切回 web。",
+          "expected": "指令包含 `MTW_NATIVE_QA_SURFACE cli` 与 `.mtw/verify/SKILL.md` 沙盒指引，不含 `ego-browser skill` 或 `/api/deploy-info`，跳过 Playwright 浏览器预检。"
+        },
+        {
+          "id": "web-doki-zero-pollution",
+          "profile": "creator",
+          "requires": [],
+          "focus": "渲染普通 Web 仓库与 `dokiworlds@dev` 节点指令及安装清单。",
+          "expected": "Web/Doki 指令字节级保留原有浏览器与部署校验契约，manifest 不写入多余 `qa_surface` 键。"
+        }
+      ]
+    }
+  ]
+}
