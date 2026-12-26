@@ -1,9 +1,7 @@
 """Provision or verify the zero-token script runtime for mtw:General项目巡检."""
 import argparse
 from contextlib import nullcontext
-from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,8 +26,9 @@ from native import native_state
 from native_autopilots import TERMINAL, revise_record, rule_specs
 from native_contract import scope_digest
 from resources import Ledger, save
-from runtime_bundle import _release_files, _version, runtime_scripts
+from runtime_bundle import runtime_scripts
 from task_environment import daemon_process_env
+from zero_token_runner import confirm_runner_installation, runner_fixed_args
 
 
 def _resolve_daemon(home, state, runtimes, requested_daemon=None):
@@ -161,7 +160,7 @@ def provision_patrol_runner(home, state, scripts_dir, api, *, daemon_id, python_
     spec = rule_specs(state)["general_patrol"]
     release = Path(scripts_dir).parent.name
     target_cmd = python_cmd or sys.executable or "python"
-    desired_args = ["-I", "-B", "-X", "utf8", str(Path(scripts_dir) / "general_patrol_runtime.py")]
+    desired_args = runner_fixed_args(scripts_dir, "general_patrol_runtime.py")
     set_id = state.get("set_id", "default")
     display_name = f"mtw-general-patrol-{set_id}-{scope[:8]}"
     agent_name = patrol_agent_name(state)
@@ -327,7 +326,7 @@ def setup(home, *, apply=False, daemon_id=None, python_cmd=None, api=None, wait_
         runtimes = api("runtime", "list")
         target_daemon = _resolve_daemon(home, state, runtimes, daemon_id)
         target_cmd = python_cmd or sys.executable or "python"
-        desired_args = ["-I", "-B", "-X", "utf8", str(scripts_dir / "general_patrol_runtime.py")]
+        desired_args = runner_fixed_args(scripts_dir, "general_patrol_runtime.py")
         set_id = state.get("set_id", "default")
         display_name = f"mtw-general-patrol-{set_id}-{scope[:8]}"
         agent_name = patrol_agent_name(state)
@@ -397,81 +396,19 @@ def setup(home, *, apply=False, daemon_id=None, python_cmd=None, api=None, wait_
 @restore_api_context
 def confirm(home, *, api=None, require_recent_run=True):
     """Verify an installed zero-token General Patrol using Multica history and local evidence."""
-    api = api or cli
-    home = Path(home).expanduser().resolve()
-    state = native_state(home)
-    check_scope(state)
-    workspace_id.set(state["workspace"])
-    cli_profile.set(state.get("profile") or None)
-    binding = load(home / "general-patrol-binding.json")
-    release = binding["release"]
-    tree = home / "releases" / release
-    if (not release.isalnum() or len(release) != 24 or tree.resolve() != tree
-            or _version(_release_files(tree)) != release
-            or binding.get("scope") != scope_digest(state)
-            or binding.get("autopilot") != state.get("general_patrol_autopilot_id")
-            or binding.get("agent") != state.get("general_patrol_agent_id")):
-        raise ValueError("General patrol release or scope mismatch")
-    rid = binding["autopilot"]
-    detail = api("autopilot", "get", rid)
-    rule = detail["autopilot"]
-    trigger, = detail["triggers"]
-    agent = api("agent", "get", binding["agent"])
-    runtime, = [r for r in api("runtime", "list") if r["id"] == binding["runtime"]]
-    profile, = [p for p in api("runtime", "profile", "list") if p["id"] == binding["runtime_profile"]]
-    cmd_str = str(profile.get("command_name") or "")
-    cmd_path = Path(cmd_str)
-    if binding.get("command_name"):
-        valid_python = cmd_str == binding["command_name"]
-    else:  # Bindings written before the interpreter was recorded.
-        valid_python = (
-            cmd_str.lower() in ("python", "python3", "python.exe", "python3.exe")
-            or (cmd_path.is_absolute() and cmd_path.name.lower() in ("python", "python3", "python.exe", "python3.exe"))
-        )
-    if (runtime["status"] != "online" or runtime["owner_id"] != state["owner"]
-            or runtime["profile_id"] != profile["id"] or runtime["daemon_id"] != binding["daemon"]
-            or profile["daemon_id"] != binding["daemon"] or not profile["enabled"]
-            or not valid_python
-            or profile["protocol_family"] != "claude"
-            or profile["fixed_args"] != ["-I", "-B", "-X", "utf8", str(tree / "scripts" / "general_patrol_runtime.py")]):
-        raise ValueError("General patrol runtime changed or offline")
-    if (agent["id"] != binding["agent"] or agent.get("archived_at")
-            or agent["owner_id"] != state["owner"] or agent["runtime_id"] != binding["runtime"]
-            or agent["permission_mode"] != "private" or agent["max_concurrent_tasks"] != 1
-            or agent["instructions"] != binding["instructions"]
-            or (agent.get("custom_args") or []) != binding.get("custom_args", [])
-            or rule["id"] != rid or rule["project_id"] != state["project"]
-            or rule["workspace_id"] != state["workspace"] or rule["created_by_id"] != state["owner"]
-            or rule["assignee_id"] != agent["id"] or rule["execution_mode"] != "run_only"
-            or rule["description"] != binding["prompt"] or trigger["id"] != binding["trigger"]
-            or not trigger["enabled"] or trigger["cron_expression"] != binding["cron"]
-            or trigger["kind"] != "schedule" or trigger["timezone"] != "Asia/Shanghai"):
-        raise ValueError("General patrol binding changed")
-    if not require_recent_run:
-        return dict(binding=binding, status=rule["status"], next_run_at=trigger.get("next_run_at"))
-    proof = load(followup.history_file(home).with_name(RECEIPT_NAME))
-    if proof.get("release") != release or proof.get("scope") != binding["scope"]:
-        raise ValueError("General patrol receipt mismatch")
-    now = datetime.now(timezone.utc).timestamp()
-
-    def _ts(iso_str):
-        return datetime.fromisoformat(str(iso_str).replace("Z", "+00:00")).timestamp()
-
-    runs = api("autopilot", "runs", rid, "--limit", "20")["runs"]
-    row = next((r for r in runs if r.get("source") == "schedule"), None)
-    try:
-        # A completed Run with a missing/invalid completed_at proves nothing.
-        matched = bool(
-            row and row["status"] == "completed" and row["trigger_id"] == trigger["id"]
-            and row["autopilot_id"] == rid and row["task_id"] == proof["task"] and row["id"] == proof["run"]
-            and 0 <= now - proof["observed_at"] <= 15000
-            and _ts(row["created_at"]) - 2 <= proof["observed_at"] <= _ts(row["completed_at"]) + 2
-        )
-    except (KeyError, TypeError, ValueError):
-        matched = False
-    if not matched:
-        raise ValueError("No matching recent completed scheduled general patrol pass")
-    return dict(proof, next_run_at=trigger.get("next_run_at"))
+    return confirm_runner_installation(
+        home, api=api or cli, check_scope_fn=check_scope,
+        binding_filename="general-patrol-binding.json", runtime_script="general_patrol_runtime.py",
+        title="General patrol", label="general patrol",
+        validate_binding=lambda binding, state: (
+            binding.get("autopilot") == state.get("general_patrol_autopilot_id")
+            and binding.get("agent") == state.get("general_patrol_agent_id")
+        ),
+        require_active_rule=False, require_recent_run=require_recent_run,
+        receipt_path=lambda resolved_home: followup.history_file(resolved_home).with_name(RECEIPT_NAME),
+        receipt_error="General patrol receipt mismatch",
+        runs_limit=20, pick_first_schedule_run=True, max_receipt_age=15000, require_future_next_run=False,
+    )
 
 
 def main():
