@@ -1887,6 +1887,105 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
         self.assertEqual(len(sweeps), 1)
         self.assertEqual(sweeps[0]["title"], "mtw:[explore] sweep:backend")
 
+    def test_consolidated_parallel_reads_and_single_control_get_on_followup_intake(self):
+        import threading
+        import multica_api
+        import queue_drain
+
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        _, cli, cfg = helper._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+
+        # 1) Testcasebot followup_issue path calls `issue get CONTROL` ONLY ONCE (no double read),
+        #    and still enforces drain batch membership, pause, and CONTROL_HOLDS.
+        tc_tk = "500.t1.testcase.test-1"
+        cli.add_issue(
+            "tc-1", title="mtw:[testcase] checkout", status="in_progress", assignee="test-1",
+            labels=[contract.TESTCASE_LABEL],
+            meta={
+                "mtw_native_scope": scope, "mtw_ticket": tc_tk,
+                "mtw_native_claim": json.dumps({
+                    "ticket": tc_tk, "role": "testcase", "agent": "test-1",
+                    "control_issue": "ctrl-1", "state": "assigned", "run_id": "run-tc-1",
+                }),
+            },
+        )
+        cli.runs["tc-1"].append({"id": "run-tc-1", "issue_id": "tc-1", "agent_id": "test-1", "status": "running"})
+
+        recorded = []
+        orig_cli = cli
+        def tracking_cli(*args, **kw):
+            recorded.append(args)
+            return orig_cli(*args, **kw)
+
+        with patch.object(dispatch_runtime, "parallel_reads", wraps=dispatch_runtime.parallel_reads) as spy_pr:
+            res = intake_handoff.stage_finding(
+                tracking_cli, project="proj-1", scope=scope, issue_id="tc-1",
+                ticket=tc_tk, agent="test-1", kind="bug", title="结账失败", description="复现步骤",
+            )
+        self.assertEqual(res["status"], "staged")
+        self.assertEqual(spy_pr.call_count, 0)  # fake cli stays deterministic/sequential
+        ctrl_gets = [c for c in recorded if c[:3] == ("issue", "get", "ctrl-1")]
+        self.assertEqual(len(ctrl_gets), 1)
+
+        # Hold and drain checks still work via unified queue_drain.check_intake_control (including item reuse)
+        ctrl_item = cli.issues["ctrl-1"]
+        ctrl_item["metadata"]["mtw_native_operator_hold"] = "manual"
+        with self.assertRaisesRegex(ValueError, "Held CONTROL"):
+            queue_drain.check_intake_control(
+                tracking_cli, "ctrl-1", "proj-1", scope, followup_issue="tc-1", check_holds=True, item=ctrl_item,
+            )
+        self.assertEqual(len([c for c in recorded if c[:3] == ("issue", "get", "ctrl-1")]), 1)
+        ctrl_item["metadata"].pop("mtw_native_operator_hold")
+
+        # 2) When invoked with real multica_api.cli, intake_handoff and worker_done fetch
+        #    `issue get` + `issue runs --active` concurrently via parallel_reads.
+        barrier = threading.Barrier(2, timeout=5)
+        def concurrent_cli(*args, **kw):
+            if args in (("issue", "get", "tc-1"), ("issue", "runs", "tc-1", "--active")):
+                barrier.wait()
+            return orig_cli(*args, **kw)
+
+        with patch.object(multica_api, "cli", side_effect=concurrent_cli):
+            handoff_res = intake_handoff.handoff_to_issuebot(
+                multica_api.cli, project="proj-1", scope=scope, issue_id="tc-1",
+                ticket=tc_tk, agent="test-1", after="human", wake=False,
+            )
+        self.assertEqual(handoff_res["status"], "handoff")
+
+        barrier.reset()
+        with patch.object(multica_api, "cli", side_effect=concurrent_cli):
+            done_res = dispatch_runtime.worker_done(multica_api.cli, "tc-1", tc_tk)
+        self.assertIn("wake", done_res)
+
+        # Issuebot inspect/finalize also use parallel_reads with real multica_api.cli
+        ib_tk = "510.i1.issue.issue-1"
+        cli.issues["tc-1"]["status"] = "in_review"
+        cli.issues["tc-1"]["assignee_id"] = "issue-1"
+        cli.issues["tc-1"]["labels"].append({"id": cli.labels[contract.INTAKE_STAGE], "name": contract.INTAKE_STAGE})
+        cli.issues["tc-1"]["metadata"]["mtw_ticket"] = ib_tk
+        cli.issues["tc-1"]["metadata"]["mtw_native_claim"] = json.dumps({
+            "ticket": ib_tk, "role": "issue", "stage": contract.INTAKE_STAGE,
+            "agent": "issue-1", "state": "assigned", "run_id": "run-ib-1",
+        })
+        cli.runs["tc-1"] = [{"id": "run-ib-1", "issue_id": "tc-1", "agent_id": "issue-1", "status": "running"}]
+
+        barrier.reset()
+        with patch.object(multica_api, "cli", side_effect=concurrent_cli):
+            inspected = intake_handoff.inspect_handoff(
+                multica_api.cli, project="proj-1", scope=scope, issue_id="tc-1", ticket=ib_tk, agent="issue-1",
+            )
+        self.assertEqual(len(inspected["items"]), 1)
+
+        barrier.reset()
+        with patch.object(multica_api, "cli", side_effect=concurrent_cli):
+            fin = intake_handoff.finalize_handoff(
+                multica_api.cli, project="proj-1", scope=scope, issue_id="tc-1", ticket=ib_tk, agent="issue-1",
+                results=[{"draft_id": inspected["items"][0]["id"], "status": "skipped", "note": "dup"}],
+                wake=False,
+            )
+        self.assertEqual(fin["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

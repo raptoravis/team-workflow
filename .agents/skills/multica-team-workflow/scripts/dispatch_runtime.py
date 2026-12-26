@@ -13,6 +13,7 @@ from pathlib import Path
 from issue_workspace import workspace_names
 from multica_api import parallel_reads as parallel_reads
 from native_contract import (
+    CATALOG_LABEL,
     CONTROL_HOLDS,
     EXPLORE_LABELS,
     INTAKE_STAGE,
@@ -22,10 +23,13 @@ from native_contract import (
     WORK_WINDOW_KEY,
     active_claim_run,
     effective_issue_priority_rank,
+    issue_labels,
+    issue_meta,
     matches_control,
     needs_claim_history,
     normalize_issue_priority,
     parse_candidate,
+    parse_json_str,
     valid_sha,
     work_schedule_summary,
     work_window_summary,
@@ -170,11 +174,8 @@ def run_exclusive(dispatcher, *, rerun_factory=None):
 
 
 def _paths(item):
-    meta = item.get("metadata") or {}
-    try:
-        payload = json.loads(meta.get("mtw_candidate_files", ""))
-    except (ValueError, TypeError):
-        return set()
+    meta = issue_meta(item)
+    payload = parse_json_str(meta.get("mtw_candidate_files"))
     if (not isinstance(payload, dict) or not payload.get("candidate")
             or payload["candidate"] != meta.get("mtw_candidate")):
         return set()
@@ -193,7 +194,7 @@ def overlap_map(items, now):
     ):
         if item.get("status") != "in_review" or item.get("blocked_count"):
             continue
-        labels = {label.get("name") for label in item.get("labels", [])}
+        labels = issue_labels(item)
         if not labels.intersection({"mtw:review:pending", "mtw:verify:stage-1",
                                     "mtw:verify:deliver", "mtw:verify:ci"}):
             continue
@@ -237,27 +238,21 @@ def _intake_priority_rank(item):
     raw_prio = item.get("priority") if isinstance(item, dict) else None
     if isinstance(raw_prio, str) and raw_prio.strip().lower() in ISSUE_PRIORITY_RANK:
         ranks.append(ISSUE_PRIORITY_RANK[raw_prio.strip().lower()])
-    meta = item.get("metadata") if isinstance(item, dict) else None
-    raw_reqs = meta.get("mtw_intake_requests") if isinstance(meta, dict) else None
-    if isinstance(raw_reqs, str) and raw_reqs.strip():
-        try:
-            data = json.loads(raw_reqs)
-        except ValueError:
-            data = None
-        if isinstance(data, dict) and isinstance(data.get("items"), list):
-            for entry in data["items"]:
-                if isinstance(entry, dict) and isinstance(entry.get("priority"), str) and entry["priority"].strip():
-                    try:
-                        resolved = normalize_issue_priority(entry["priority"], kind=entry.get("kind"))
-                    except ValueError:
-                        continue
-                    if resolved in ISSUE_PRIORITY_RANK:
-                        ranks.append(ISSUE_PRIORITY_RANK[resolved])
+    data = parse_json_str(issue_meta(item).get("mtw_intake_requests"))
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        for entry in data["items"]:
+            if isinstance(entry, dict) and isinstance(entry.get("priority"), str) and entry["priority"].strip():
+                try:
+                    resolved = normalize_issue_priority(entry["priority"], kind=entry.get("kind"))
+                except ValueError:
+                    continue
+                if resolved in ISSUE_PRIORITY_RANK:
+                    ranks.append(ISSUE_PRIORITY_RANK[resolved])
     return min(ranks) if ranks else effective_issue_priority_rank(item)
 
 
 def priority(item):
-    labels = {label.get("name") for label in item.get("labels", []) if isinstance(label, dict)}
+    labels = issue_labels(item)
     stage_rank = len(_STAGE_ORDER)
     for index, name in enumerate(_STAGE_ORDER):
         if name in labels:
@@ -422,37 +417,90 @@ def _set_and_verify_meta(cli, iid, key, value):
     return fresh
 
 
-def _verify_worker_assignment(cli, iid, ticket, role, agent):
-    if role not in ("dev", "testcase", "scan", "review", "qa", "issue"):
-        raise ValueError(f"Unsupported worker role: {role}")
+_ALL_WORKER_ROLES = frozenset({"dev", "testcase", "scan", "review", "verify", "qa", "issue"})
+_ACTIVE_WORKER_ROLES = frozenset({"dev", "testcase", "scan", "review", "qa", "issue"})
+_IN_PROGRESS_ROLES = frozenset({"dev", "testcase", "scan", "qa"})
+_UNSET = object()
+
+
+def verify_worker_claim(
+    cli, iid, *, ticket=_UNSET, roles=None, agent=None, workspace=None, project=None, scope=None,
+    check_status=True, stage=_UNSET, require_result=False, forbid_result=False,
+    check_role_labels=True, check_work_types=False, require_testcase_label=False,
+    forbid_intake_stage=False, expected_run_id=None, issue=None,
+    error_message="Worker ticket, status or ownership mismatch", run_error_message="Worker run changed",
+):
+    """Unified worker ticket, ownership, role/stage label, env, and active-run verification."""
+    allowed_roles = frozenset(roles) if roles is not None else _ALL_WORKER_ROLES
+    if not allowed_roles or not allowed_roles.issubset(_ALL_WORKER_ROLES):
+        raise ValueError(f"Unsupported worker role: {roles}")
     env_agent = os.environ.get("MULTICA_AGENT_ID")
-    if env_agent and env_agent != agent:
+    if agent is not None and env_agent and env_agent != agent:
         raise ValueError("Worker agent environment mismatch")
-    pair = parallel_reads({
-        "issue": lambda: cli("issue", "get", iid),
-        "active": lambda: cli("issue", "runs", iid, "--active"),
-    })
-    item = pair["issue"]
-    meta = item.get("metadata") or {}
-    claim = json.loads(meta["mtw_native_claim"])
-    labels = {label["name"] for label in (item.get("labels") or []) if isinstance(label, dict) and label.get("name")}
-    expected_status = "in_progress" if role in ("dev", "testcase", "scan", "qa") else "in_review"
-    if (item.get("id") != iid or not ticket or claim.get("ticket") != ticket
-            or meta.get("mtw_ticket") != ticket or ticket == meta.get("mtw_consumed")
-            or item.get("assignee_id") != agent or claim.get("agent") != agent
-            or claim.get("role") != role or item.get("status") != expected_status
-            or item.get("blocked_count") or labels.intersection({"ai-fix", "mtw:need-human"})):
-        raise ValueError("Worker ticket, status or ownership mismatch")
-    if role == "review" and "mtw:review:pending" not in labels:
-        raise ValueError("Review stage label missing")
-    if role == "qa" and not (labels & EXPLORE_LABELS):
-        raise ValueError("Explore session label missing")
-    if role == "issue" and (not (labels & (EXPLORE_LABELS | {TESTCASE_LABEL})) or INTAKE_STAGE not in labels):
-        raise ValueError("Issuebot intake handoff stage label missing")
-    history = cli("issue", "runs", iid) if needs_claim_history(claim, pair["active"]) else None
-    run = active_claim_run(claim, pair["active"], history)
-    if not run:
-        raise ValueError("Worker run changed")
+    if ticket is not _UNSET and not ticket:
+        raise ValueError(error_message)
+    if issue is not None:
+        item, prefetched_active = issue, None
+    elif cli is getattr(sys.modules.get("multica_api"), "cli", None) and cli is not None:
+        pair = parallel_reads({"issue": lambda: cli("issue", "get", iid),
+                               "active": lambda: cli("issue", "runs", iid, "--active")})
+        item, prefetched_active = pair["issue"], pair["active"]
+    else:
+        item, prefetched_active = cli("issue", "get", iid), None
+    meta, labels = issue_meta(item), issue_labels(item)
+    claim = parse_json_str(meta.get("mtw_native_claim"))
+    role = claim.get("role") if isinstance(claim, dict) else None
+    resolved_agent = agent if agent is not None else (item.get("assignee_id") if isinstance(item, dict) else None)
+    if env_agent and resolved_agent and env_agent != resolved_agent:
+        raise ValueError("Worker agent environment mismatch")
+    resolved_ticket = meta.get("mtw_ticket") if ticket is _UNSET else ticket
+    expected_status = "in_progress" if role in _IN_PROGRESS_ROLES else "in_review"
+    if (not isinstance(item, dict) or item.get("id") != iid
+            or (workspace is not None and item.get("workspace_id") != workspace)
+            or (project is not None and item.get("project_id") != project)
+            or (scope is not None and meta.get("mtw_native_scope") != scope)
+            or not resolved_agent or item.get("assignee_id") != resolved_agent
+            or not isinstance(claim, dict) or claim.get("agent") != resolved_agent or role not in allowed_roles
+            or not resolved_ticket or claim.get("ticket") != resolved_ticket
+            or meta.get("mtw_ticket") != resolved_ticket or meta.get("mtw_consumed") == resolved_ticket
+            or (check_status and item.get("status") != expected_status)
+            or (stage is None and claim.get("stage"))
+            or (stage not in (_UNSET, None) and claim.get("stage") != stage)
+            or bool(item.get("blocked_count")) or bool(labels & {"ai-fix", "mtw:need-human"})
+            or (forbid_intake_stage and INTAKE_STAGE in labels)):
+        raise ValueError(error_message)
+    has_result = str(meta.get("mtw_result") or "").startswith(f"{resolved_ticket}:")
+    if (require_result and not has_result) or (forbid_result and has_result):
+        raise ValueError(error_message)
+    if check_role_labels:
+        if role == "review" and "mtw:review:pending" not in labels:
+            raise ValueError("Review stage label missing")
+        if role == "qa" and not (labels & EXPLORE_LABELS):
+            raise ValueError("Explore session label missing")
+        if role == "issue" and (not (labels & (EXPLORE_LABELS | {TESTCASE_LABEL})) or INTAKE_STAGE not in labels):
+            raise ValueError("Issuebot intake handoff stage label missing")
+        if require_testcase_label and role == "testcase" and TESTCASE_LABEL not in labels:
+            raise ValueError(error_message)
+    if check_work_types:
+        work_types = {name for name in labels if name.startswith("mtw:type:")}
+        if not ((role == "scan" and work_types == {CATALOG_LABEL})
+                or (role == "testcase" and work_types == {TESTCASE_LABEL})
+                or (role == "dev" and not (work_types & {CATALOG_LABEL, TESTCASE_LABEL}))):
+            raise ValueError(error_message)
+    run = None
+    if cli is not None:
+        active = prefetched_active if prefetched_active is not None else cli("issue", "runs", iid, "--active")
+        history = cli("issue", "runs", iid) if needs_claim_history(claim, active) else None
+        run = active_claim_run(claim, active, history)
+        if not run or (expected_run_id is not None and run != expected_run_id):
+            raise ValueError(run_error_message)
+    return item, meta, claim, labels, run
+
+
+def _verify_worker_assignment(cli, iid, ticket, role, agent):
+    if role not in _ACTIVE_WORKER_ROLES:
+        raise ValueError(f"Unsupported worker role: {role}")
+    item, meta, claim, _, run = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent)
     return item, meta, claim, run
 
 
@@ -460,31 +508,70 @@ def _git_output(*args):
     return subprocess.check_output(["git", *args], timeout=45, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE).decode("utf-8")
 
 
+def verify_registered_worktree(
+    item, meta, *, scope=None, check_git=True, git_fn=None,
+    error_message="Invalid Dev worktree for candidate submission",
+):
+    """Verify cwd matches the ready mtw_issue_workspace record (and optionally branch/common_dir)."""
+    ws = parse_json_str(meta.get("mtw_issue_workspace"))
+    cwd_resolved = Path.cwd().resolve()
+    expected_scope = meta.get("mtw_native_scope") if scope is None else scope
+    if (not isinstance(ws, dict) or ws.get("state") != "ready" or ws.get("issue") != item.get("id")
+            or ws.get("scope") != expected_scope or not ws.get("path")
+            or Path(ws["path"]).resolve() != cwd_resolved
+            or cwd_resolved.name != workspace_names(item, ws)["directory"]):
+        raise ValueError(error_message)
+    if check_git:
+        git_out = git_fn or _git_output
+        if (not ws.get("branch") or not ws.get("common_dir")
+                or git_out("branch", "--show-current").strip() != ws.get("branch")
+                or Path(git_out("rev-parse", "--git-common-dir").strip()).resolve() != Path(ws["common_dir"]).resolve()):
+            raise ValueError(error_message)
+    return ws, cwd_resolved
+
+
+def git_changed_paths(left, right, *, git_fn=None, timeout=30, stderr=None):
+    """Return NUL-delimited changed file paths between two Git tree-ish objects."""
+    args = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", left, right, "--")
+    if git_fn is not None:
+        raw = git_fn(*args)
+    else:
+        kwargs = dict(timeout=timeout, stdin=subprocess.DEVNULL)
+        if stderr is not None:
+            kwargs["stderr"] = stderr
+        raw = subprocess.check_output(["git", *args], **kwargs).decode("utf-8")
+    return raw.rstrip("\0").split("\0") if raw else []
+
+
+def snapshot_staged_tree(base, *, expected_tree=None, include_merge=False, include_paths=False, git_fn=None):
+    """Verify clean worktree and capture HEAD, staged write-tree, and optional MERGE_HEAD / diff paths."""
+    if not valid_sha(base):
+        raise ValueError("BASE must be a full commit ID")
+    git_out = git_fn or _git_output
+    if (git_out("diff", "--name-only", "-z") or git_out("ls-files", "-u")
+            or git_out("ls-files", "--others", "--exclude-standard", "-z")):
+        raise ValueError("Unstaged, untracked or unmerged paths in worktree")
+    head, tree = git_out("rev-parse", "HEAD").strip(), git_out("write-tree").strip()
+    if expected_tree and tree != expected_tree:
+        raise ValueError("Worktree TREE does not match expected TREE")
+    snap = dict(base=base, head=head, tree=tree)
+    if include_merge:
+        merge_proc = subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                                    capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        merge_sha = merge_proc.stdout.strip()
+        snap["merge"] = merge_sha if merge_proc.returncode == 0 and valid_sha(merge_sha) else "-"
+    if include_paths:
+        snap["paths"] = git_changed_paths(base, tree, git_fn=git_out)
+    return snap
+
+
 def _dev_worktree_snapshot(item, meta, base, expected_tree=None):
     if not valid_sha(base):
         raise ValueError("BASE must be a full commit ID")
-    ws = json.loads(meta["mtw_issue_workspace"])
-    cwd_resolved = Path.cwd().resolve()
-    if (not isinstance(ws, dict) or ws.get("state") != "ready"
-            or ws.get("issue") != item["id"] or ws.get("scope") != meta.get("mtw_native_scope")
-            or Path(ws["path"]).resolve() != cwd_resolved
-            or cwd_resolved.name != workspace_names(item, ws)["directory"]
-            or _git_output("branch", "--show-current").strip() != ws.get("branch")
-            or Path(_git_output("rev-parse", "--git-common-dir").strip()).resolve() != Path(ws["common_dir"]).resolve()):
-        raise ValueError("Invalid Dev worktree for candidate submission")
-    if (_git_output("diff", "--name-only", "-z") or _git_output("ls-files", "-u")
-            or _git_output("ls-files", "--others", "--exclude-standard", "-z")):
-        raise ValueError("Unstaged, untracked or unmerged paths in worktree")
-    head = _git_output("rev-parse", "HEAD").strip()
-    merge_proc = subprocess.run(
-        ["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"],
-        capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
-    )
-    merge = merge_proc.stdout.strip() if merge_proc.returncode == 0 and valid_sha(merge_proc.stdout.strip()) else "-"
-    tree = _git_output("write-tree").strip()
-    if expected_tree and tree != expected_tree:
-        raise ValueError("Worktree TREE does not match expected TREE")
-    return dict(base=base, head=head, merge=merge, tree=tree, worktree=cwd_resolved)
+    _, cwd_resolved = verify_registered_worktree(item, meta, check_git=True, git_fn=_git_output)
+    snap = snapshot_staged_tree(base, expected_tree=expected_tree, include_merge=True, git_fn=_git_output)
+    snap["worktree"] = cwd_resolved
+    return snap
 
 
 def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=None, review_input=None, now=None):
@@ -565,13 +652,12 @@ def worker_submit(
             )
     now = now or datetime.now(timezone.utc)
 
+    ws_doc = parse_json_str(meta.get("mtw_issue_workspace"))
     ws_path = None
-    if meta.get("mtw_issue_workspace"):
+    if isinstance(ws_doc, dict) and ws_doc.get("path"):
         try:
-            ws_doc = json.loads(meta["mtw_issue_workspace"])
-            if isinstance(ws_doc, dict) and ws_doc.get("path"):
-                ws_path = Path(ws_doc["path"]).resolve()
-        except (ValueError, TypeError, OSError):
+            ws_path = Path(ws_doc["path"]).resolve()
+        except (TypeError, OSError):
             ws_path = None
 
     comment_body = None
@@ -665,17 +751,10 @@ def record_candidate_files(cli, item, meta, claim, ticket):
     iid = item["id"]
     candidate = meta["mtw_candidate"]
     parsed = parse_candidate(candidate)
-    ws = json.loads(meta["mtw_issue_workspace"])
-    cwd_resolved = Path.cwd().resolve()
-    if (not parsed or parsed["dev_ticket"] != ticket or not parsed["tree"]
-            or ws["issue"] != iid or ws["state"] != "ready" or ws["scope"] != meta["mtw_native_scope"]
-            or Path(ws["path"]).resolve() != cwd_resolved
-            or cwd_resolved.name != workspace_names(item, ws)["directory"]):
+    if not parsed or parsed["dev_ticket"] != ticket or not parsed["tree"]:
         raise ValueError("Invalid candidate workspace")
-    raw = subprocess.check_output(["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                                   "--name-only", "-z", parsed["base"], parsed["tree"], "--"],
-                                  timeout=30, stdin=subprocess.DEVNULL)
-    paths = sorted(set(raw.decode("utf-8").rstrip("\0").split("\0"))) if raw else []
+    verify_registered_worktree(item, meta, check_git=False, error_message="Invalid candidate workspace")
+    paths = sorted(set(git_changed_paths(parsed["base"], parsed["tree"])))
     other_meta = {k: v for k, v in meta.items() if k != "mtw_candidate_files"}
     other_bytes = len(json.dumps(other_meta, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     max_bytes = min(2000, max(0, 5200 - other_bytes))
@@ -684,10 +763,7 @@ def record_candidate_files(cli, item, meta, claim, ticket):
     previous = parse_candidate(claim.get("input"))
     if previous and previous["tree"] and previous["tree"] != parsed["tree"]:
         try:
-            diff = subprocess.check_output(
-                ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
-                 previous["tree"], parsed["tree"], "--"], timeout=15, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            delta = diff.decode("utf8").rstrip("\0").split("\0") if diff else []
+            delta = git_changed_paths(previous["tree"], parsed["tree"], timeout=15, stderr=subprocess.DEVNULL)
             extended = json.dumps(dict(payload, rework=delta), separators=(",", ":"), ensure_ascii=False)
             if len(extended.encode()) <= max_bytes:
                 value = extended
@@ -707,24 +783,13 @@ def record_candidate_files(cli, item, meta, claim, ticket):
 
 def worker_done(cli, iid, ticket, *, now=None, home=None):
     """Wake Dispatch after a worker's ordinary result read-back."""
-    item = cli("issue", "get", iid)
-    meta = item.get("metadata") or {}
-    claim = json.loads(meta["mtw_native_claim"])
-    item_labels = {label["name"] for label in item.get("labels", []) if isinstance(label, dict) and label.get("name")}
-    if (item.get("id") != iid or not ticket or claim.get("ticket") != ticket
-            or meta.get("mtw_ticket") != ticket or ticket == meta.get("mtw_consumed")
-            or not str(meta.get("mtw_result", "")).startswith(ticket + ":")
-            or item.get("assignee_id") != claim.get("agent")
-            or claim.get("role") not in ("dev", "testcase", "scan", "review", "verify", "qa", "issue")
-            or (claim.get("role") == "qa" and (meta["mtw_result"] == ticket + ":done"
-                or not (item_labels & EXPLORE_LABELS)))
-            or (claim.get("role") == "issue" and INTAKE_STAGE not in item_labels)
-            or item.get("blocked_count") or bool(item_labels & {"ai-fix", "mtw:need-human"})):
+    item, meta, claim, item_labels, _ = verify_worker_claim(
+        cli, iid, ticket=ticket, roles=_ALL_WORKER_ROLES, check_status=False,
+        require_result=True, check_role_labels=False, error_message="No active handoff for this ticket",
+    )
+    if ((claim["role"] == "qa" and (meta["mtw_result"] == ticket + ":done" or not (item_labels & EXPLORE_LABELS)))
+            or (claim["role"] == "issue" and INTAKE_STAGE not in item_labels)):
         raise ValueError("No active handoff for this ticket")
-    runs = cli("issue", "runs", iid, "--active")
-    history = cli("issue", "runs", iid) if needs_claim_history(claim, runs) else None
-    if not active_claim_run(claim, runs, history):
-        raise ValueError("Worker run changed")
     count = 0
     if claim["role"] in ("dev", "testcase") and meta["mtw_result"] == ticket + ":review":
         count = record_candidate_files(cli, item, meta, claim, ticket)

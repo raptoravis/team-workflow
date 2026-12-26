@@ -18,33 +18,31 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
+import dispatch_runtime
 import issue_intake
 import multica_api
 import queue_drain
 from native_contract import (
     CATALOG_LABEL,
-    CONTROL_HOLDS,
     EXPLICIT_ISSUE_PRIORITIES,
     EXPLORE_LABEL,
-    EXPLORE_LABELS,
     FEATURE_LABEL,
     INTAKE_STAGE,
     ISSUE_BUG_SOURCE_LABEL,
     ISSUE_PRIORITY_CLI_CHOICES,
     QA_OPTIMIZATION_LABEL,
     TESTCASE_LABEL,
-    active_claim_run,
-    matches_control,
-    needs_claim_history,
+    issue_labels,
+    issue_meta,
     normalize_issue_priority,
     parse_candidate,
+    parse_json_str,
     resolve_issue_priority,
 )
 
@@ -71,28 +69,6 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
-def _issue_labels(issue: dict[str, Any]) -> set[str]:
-    return {
-        row["name"]
-        for row in (issue.get("labels") or [])
-        if isinstance(row, dict) and isinstance(row.get("name"), str)
-    }
-
-
-def _issue_meta(issue: dict[str, Any]) -> dict[str, str]:
-    raw = issue.get("metadata")
-    return raw if isinstance(raw, dict) else {}
-
-
-def _parse_json(raw: Any) -> Any:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return None
-
-
 def normalize_kind(kind: str) -> str:
     normalized = (kind or "").strip().lower()
     if normalized == "refactor":
@@ -106,7 +82,7 @@ def normalize_kind(kind: str) -> str:
 
 def parse_intake_requests(raw: Any) -> dict[str, Any] | None:
     """Validate mtw_intake_requests metadata payload."""
-    data = _parse_json(raw) if isinstance(raw, str) else raw
+    data = parse_json_str(raw) if isinstance(raw, str) else raw
     if not isinstance(data, dict) or data.get("version") != 1:
         return None
     items = data.get("items")
@@ -137,7 +113,7 @@ def parse_intake_requests(raw: Any) -> dict[str, Any] | None:
 
 def parse_intake_receipt(raw: Any, *, expected_ticket: str | None = None, expected_ids: set[str] | None = None) -> dict[str, Any] | None:
     """Validate mtw_intake_receipt metadata payload written by Issuebot."""
-    data = _parse_json(raw) if isinstance(raw, str) else raw
+    data = parse_json_str(raw) if isinstance(raw, str) else raw
     if not isinstance(data, dict) or data.get("version") != 1:
         return None
     ticket = data.get("ticket")
@@ -172,96 +148,30 @@ def parse_intake_receipt(raw: Any, *, expected_ticket: str | None = None, expect
 
 
 def _check_control_open(cli, control_id: str, project: str, scope: str, *, followup_issue: str | None = None) -> None:
-    item = cli("issue", "get", control_id)
-    meta = _issue_meta(item)
-    holds = {k for k in CONTROL_HOLDS if meta.get(k)}
-    if (
-        not matches_control(item, control_id, project, scope)
-        or meta.get("mtw_native_scope") != scope
-        or not meta.get("mtw_dispatcher_id")
-    ):
-        raise ValueError("Invalid CONTROL for intake handoff")
-    if followup_issue is not None:
-        queue_drain._check_control(cli, control_id, project, scope, followup_issue=followup_issue)
-    elif queue_drain.intake_closed(meta):
-        raise queue_drain.IntakeClosed("Draining existing issues")
-    if holds:
-        raise ValueError("Held CONTROL")
-
-
-def _verify_active_claim_run(cli, issue_id: str, claim: dict[str, Any]) -> None:
-    if cli is None:
-        return
-    active = cli("issue", "runs", issue_id, "--active")
-    history = cli("issue", "runs", issue_id) if needs_claim_history(claim, active) else None
-    if not active_claim_run(claim, active, history):
-        raise ValueError("Worker run changed")
+    queue_drain.check_intake_control(cli, control_id, project, scope, followup_issue=followup_issue, check_holds=True)
 
 
 def _verify_staging_owner(
-    issue: dict[str, Any], *, project: str, scope: str, ticket: str, agent: str, cli=None
-) -> tuple[dict[str, Any], dict[str, str], str]:
-    env_agent = os.environ.get("MULTICA_AGENT_ID")
-    if env_agent and env_agent != agent:
-        raise ValueError("Worker agent environment mismatch")
-    labels = _issue_labels(issue)
-    meta = _issue_meta(issue)
-    claim = _parse_json(meta.get("mtw_native_claim"))
-    is_explore = bool(labels & EXPLORE_LABELS)
-    is_testcase = TESTCASE_LABEL in labels
-    role = claim.get("role") if isinstance(claim, dict) else None
-    valid_pair = (is_explore and role == "qa") or (is_testcase and role == "testcase")
-    if (
-        issue.get("project_id") != project
-        or not valid_pair
-        or INTAKE_STAGE in labels
-        or issue.get("status") != "in_progress"
-        or bool(issue.get("blocked_count"))
-        or bool(labels & {"mtw:need-human", "ai-fix"})
-        or issue.get("assignee_id") != agent
-        or meta.get("mtw_native_scope") != scope
-        or meta.get("mtw_ticket") != ticket
-        or meta.get("mtw_consumed") == ticket
-        or str(meta.get("mtw_result") or "").startswith(f"{ticket}:")
-        or not isinstance(claim, dict)
-        or claim.get("agent") != agent
-        or claim.get("ticket") != ticket
-    ):
-        raise ValueError("Worker exploration/testcase ticket or ownership mismatch")
-    _verify_active_claim_run(cli, issue["id"], claim)
-    return claim, meta, role
+    cli, issue_id: str, *, project: str, scope: str, ticket: str, agent: str, issue: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, str], str]:
+    item, meta, claim, _, _ = dispatch_runtime.verify_worker_claim(
+        cli, issue_id, ticket=ticket, roles=("qa", "testcase"), agent=agent, project=project, scope=scope,
+        forbid_result=True, forbid_intake_stage=True, require_testcase_label=True, issue=issue,
+        error_message="Worker exploration/testcase ticket or ownership mismatch",
+    )
+    return item, claim, meta, claim["role"]
 
 
 def _verify_issuebot_owner(
-    issue: dict[str, Any], *, project: str, scope: str, ticket: str, agent: str, cli=None
-) -> tuple[dict[str, Any], dict[str, str]]:
-    env_agent = os.environ.get("MULTICA_AGENT_ID")
-    if env_agent and env_agent != agent:
-        raise ValueError("Worker agent environment mismatch")
-    labels = _issue_labels(issue)
-    meta = _issue_meta(issue)
-    claim = _parse_json(meta.get("mtw_native_claim"))
-    if (
-        issue.get("project_id") != project
-        or not (labels & (EXPLORE_LABELS | {TESTCASE_LABEL}))
-        or INTAKE_STAGE not in labels
-        or issue.get("status") != "in_review"
-        or bool(issue.get("blocked_count"))
-        or bool(labels & {"mtw:need-human", "ai-fix"})
-        or issue.get("assignee_id") != agent
-        or meta.get("mtw_native_scope") != scope
-        or meta.get("mtw_ticket") != ticket
-        or meta.get("mtw_consumed") == ticket
-        or str(meta.get("mtw_result") or "").startswith(f"{ticket}:")
-        or not isinstance(claim, dict)
-        or claim.get("role") != "issue"
-        or claim.get("stage") != INTAKE_STAGE
-        or claim.get("agent") != agent
-        or claim.get("ticket") != ticket
-    ):
-        raise ValueError("Issuebot intake handoff ticket or ownership mismatch")
-    _verify_active_claim_run(cli, issue["id"], claim)
-    return claim, meta
+    cli, issue_id: str, *, project: str, scope: str, ticket: Any = dispatch_runtime._UNSET, agent: str,
+    issue: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+    item, meta, claim, _, _ = dispatch_runtime.verify_worker_claim(
+        cli, issue_id, ticket=ticket, roles=("issue",), agent=agent, project=project, scope=scope,
+        stage=INTAKE_STAGE, forbid_result=True, issue=issue,
+        error_message="Issuebot intake handoff ticket or ownership mismatch",
+    )
+    return item, claim, meta
 
 
 def stage_finding(
@@ -298,24 +208,17 @@ def stage_finding(
             if val not in layers:
                 layers.append(val)
 
-    issue = cli("issue", "get", issue_id)
-    claim, meta, role = _verify_staging_owner(issue, project=project, scope=scope, ticket=ticket, agent=agent, cli=cli)
+    _, claim, meta, role = _verify_staging_owner(
+        cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent,
+    )
     allowed_for_role = TESTCASE_STAGED_KINDS if role == "testcase" else QA_STAGED_KINDS
     if norm_kind not in allowed_for_role:
         raise ValueError(f"Role {role!r} may not stage intake kind {norm_kind!r}")
-    control_id = claim.get("control_issue")
-    if not (isinstance(control_id, str) and control_id.strip()):
-        wake_cfg = claim.get("dispatch_wake")
-        if isinstance(wake_cfg, dict):
-            control_id = wake_cfg.get("control")
+    control_id = claim.get("control_issue") or (
+        claim["dispatch_wake"].get("control") if isinstance(claim.get("dispatch_wake"), dict) else None
+    )
     if isinstance(control_id, str) and control_id.strip():
-        _check_control_open(
-            cli,
-            control_id.strip(),
-            project,
-            scope,
-            followup_issue=issue_id if role == "testcase" else None,
-        )
+        _check_control_open(cli, control_id.strip(), project, scope, followup_issue=issue_id if role == "testcase" else None)
     else:
         raise ValueError(f"Missing control_issue on {role} claim")
 
@@ -354,7 +257,6 @@ def stage_finding(
 
 def _best_effort_wake(cli, issue_id: str, ticket: str) -> str:
     try:
-        import dispatch_runtime
         from runtime_bundle import installed_home
 
         done = dispatch_runtime.worker_done(cli, issue_id, ticket, home=installed_home(__file__))
@@ -377,8 +279,9 @@ def handoff_to_issuebot(
     wake: bool = True,
 ) -> dict[str, Any]:
     """Finalize QAbot/Testcasebot run with staged findings and hand off to Issuebot (`TICKET:intake`)."""
-    issue = cli("issue", "get", issue_id)
-    claim, meta, role = _verify_staging_owner(issue, project=project, scope=scope, ticket=ticket, agent=agent, cli=cli)
+    issue, claim, meta, role = _verify_staging_owner(
+        cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent,
+    )
     reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
     if not reqs or reqs.get("ticket") != ticket:
         raise ValueError("No staged intake requests found for this ticket")
@@ -397,12 +300,10 @@ def handoff_to_issuebot(
             if base is not None or not cand or cand["dev_ticket"] != ticket:
                 if not base:
                     raise ValueError("Testcasebot --after review requires a valid mtw_candidate or --base for this ticket")
-                import dispatch_runtime
-
                 snap = dispatch_runtime._dev_worktree_snapshot(issue, meta, base, expected_tree=expected_tree)
                 candidate_val = f"{ticket}:{snap['base']}:{snap['head']}:{snap['merge']}:-:{snap['tree']}"
                 issue = dispatch_runtime._set_and_verify_meta(cli, issue_id, "mtw_candidate", candidate_val)
-                meta = _issue_meta(issue)
+                meta = issue_meta(issue)
                 files_count = dispatch_runtime.record_candidate_files(cli, issue, meta, claim, ticket)
         cli("issue", "metadata", "set", issue_id, "--key", "mtw_intake_after", "--type", "string", "--value", resolved_after)
     result_val = f"{ticket}:intake"
@@ -439,8 +340,9 @@ def _extract_explorebot_draft_body(description: str, item: dict[str, Any]) -> st
 
 def inspect_handoff(cli, *, project: str, scope: str, issue_id: str, ticket: str, agent: str) -> dict[str, Any]:
     """Read staged findings and full descriptions for an Issuebot intake handoff run."""
-    issue = cli("issue", "get", issue_id)
-    _, meta = _verify_issuebot_owner(issue, project=project, scope=scope, ticket=ticket, agent=agent, cli=cli)
+    issue, _, meta = _verify_issuebot_owner(
+        cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent,
+    )
     reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
     if not reqs:
         raise ValueError("Missing or malformed mtw_intake_requests on exploration session")
@@ -542,10 +444,10 @@ def submit_as_issuebot(
     followup_issue: str | None = None
     inherited_priority: str | None = None
     if source_issue is not None:
-        src = cli("issue", "get", source_issue)
-        src_meta = _issue_meta(src)
-        resolved_ticket = source_ticket if source_ticket is not None else (src_meta.get("mtw_ticket") or "")
-        _verify_issuebot_owner(src, project=project, scope=scope, ticket=resolved_ticket, agent=agent, cli=cli)
+        _, _, src_meta = _verify_issuebot_owner(
+            cli, source_issue, project=project, scope=scope, agent=agent,
+            ticket=dispatch_runtime._UNSET if source_ticket is None else source_ticket,
+        )
         if src_meta.get("mtw_intake_origin") != "explorebot" and norm_kind != "explore":
             followup_issue = source_issue
         if explicit_priority is None:
@@ -575,8 +477,8 @@ def submit_as_issuebot(
         cli("issue", "label", "add", iid, label_ids[lname])
 
     fresh = cli("issue", "get", iid)
-    fresh_labels = _issue_labels(fresh)
-    fresh_meta = _issue_meta(fresh)
+    fresh_labels = issue_labels(fresh)
+    fresh_meta = issue_meta(fresh)
     if (
         fresh.get("id") != iid
         or fresh.get("project_id") != project
@@ -609,8 +511,9 @@ def finalize_handoff(
     wake: bool = True,
 ) -> dict[str, Any]:
     """Validate receipt, post summary comment, record mtw_intake_receipt and TICKET:done."""
-    issue = cli("issue", "get", issue_id)
-    _, meta = _verify_issuebot_owner(issue, project=project, scope=scope, ticket=ticket, agent=agent, cli=cli)
+    _, _, meta = _verify_issuebot_owner(
+        cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent,
+    )
     reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
     if not reqs:
         raise ValueError("Missing or malformed mtw_intake_requests")

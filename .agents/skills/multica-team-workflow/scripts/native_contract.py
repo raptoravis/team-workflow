@@ -163,6 +163,33 @@ def resolve_issue_priority(value=None, *, kind: str | None = None) -> str:
     return normalized
 
 
+def parse_json_str(value):
+    """Parse a non-empty JSON string, returning None on non-string or invalid JSON."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return json.loads(value)
+    except ValueError:
+        return None
+
+
+def issue_labels(issue) -> set[str]:
+    """Return normalized label name set from an issue payload."""
+    if not isinstance(issue, dict):
+        return set()
+    return {
+        row["name"]
+        for row in (issue.get("labels") or [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
+    }
+
+
+def issue_meta(issue) -> dict:
+    """Return issue metadata dictionary, defaulting to an empty dict."""
+    raw = issue.get("metadata") if isinstance(issue, dict) else None
+    return raw if isinstance(raw, dict) else {}
+
+
 def effective_issue_priority_rank(item) -> int:
     """Return numeric dispatch priority rank (0=urgent, 1=high, 2=medium, 3=low) for an issue."""
     raw = item.get("priority") if isinstance(item, dict) else None
@@ -170,11 +197,7 @@ def effective_issue_priority_rank(item) -> int:
         key = raw.strip().lower()
         if key in ISSUE_PRIORITY_RANK:
             return ISSUE_PRIORITY_RANK[key]
-    labels = {
-        label.get("name")
-        for label in (item.get("labels") or [])
-        if isinstance(label, dict) and isinstance(label.get("name"), str)
-    } if isinstance(item, dict) else set()
+    labels = issue_labels(item)
     if CI_REPAIR_LABEL in labels:
         return ISSUE_PRIORITY_RANK["urgent"]
     if CATALOG_LABEL in labels or FEATURE_LABEL in labels:
