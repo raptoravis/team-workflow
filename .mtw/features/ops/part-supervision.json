@@ -38,9 +38,9 @@
       "id": "zero-token-watchdog-and-patrol",
       "name": "零 Token Watchdog 健康巡检与 4 小时项目风险巡检",
       "priority": "P1",
-      "commit": "7af4cb2cafa821a59101563ff67ca8d7b361d4b3",
-      "change": "自动装配独立受限 Python Runtime Profile 承载每 5 分钟运行的 Watchdog（监测连续失败、心跳超时、积压、额度耗尽并负责开窗恢复）与每 4 小时运行的 General Patrol（统计阻塞、超期与停滞风险并与 Watchdog 告警去重），全程不消耗大模型 Token。",
-      "focus": "验证 `native_health.py`、`native_watchdog.py` 与 `general_patrol_*` 的身份隔离、时钟后采样防误报、Windows 持久化临时目录清洗及跨巡检告警去重。",
+      "commit": "c2311ad87dab49bf10409f48560475cf5f15d5ef",
+      "change": "自动装配独立受限 Python Runtime Profile 承载每 5 分钟运行的 Watchdog（监测连续失败、心跳超时、积压、额度耗尽并负责开窗恢复）与每 4 小时运行的 General Patrol（统计阻塞、超期与停滞风险并与 Watchdog 告警去重），在 Windows/POSIX 下统一将临时环境变量（TMPDIR/TEMP/TMP）清洗至持久化目录，全程不消耗大模型 Token。",
+      "focus": "验证 `native_health.py`、`native_watchdog.py` 与 `general_patrol_*` 的身份隔离、时钟后采样防误报、跨平台持久化临时目录清洗及跨巡检告警去重。",
       "paths": [
         {
           "id": "health-clock-and-anomaly-detection",

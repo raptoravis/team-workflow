@@ -69,9 +69,9 @@
       "id": "doc-lint-and-parallel-contract-suite",
       "name": "文档机械校验（doc_lint）与并行分片契约测试套件",
       "priority": "P2",
-      "commit": "a53f17f9c6dc1760e5181d07f9f73d042e9298c3",
-      "change": "`tools/doc_lint.py` 机械核验 `AGENTS.md`、`SKILL.md` 与 `README.md` 的字节预算、命令行 `--flag` 与脚本存在性以及零命令行密码参数；`contracts.py` 将契约单测划分为互不重叠的 `core`、`install`、`admin` 三大分片，预验一次快照后按多核并行执行；`audit/` 与 `evals/ablation/` 保存离线审计和文档精简消融评估基线。",
-      "focus": "验证 `python tools/doc_lint.py` 预算/参数/密钥门禁、`contracts.py` 分片不重叠契约及离线审计校验脚本。",
+      "commit": "ac37a5e12259006b725aa98c8e4934af02f1b9a4",
+      "change": "`tools/doc_lint.py` 机械核验 `AGENTS.md`、`SKILL.md` 与 `README.md` 的字节预算、命令行 `--flag` 与脚本存在性以及零命令行密码参数；`contracts.py` 自动剥离宿主 `MULTICA_*` 任务环境变量并将契约单测划分为互不重叠的 `core`、`install`、`admin` 三大分片多核并行执行（CI push 仅限 `main`/`rsi` 避免 PR 重复跑）；`audit/` 与 `evals/ablation/` 保存离线审计和文档精简消融评估基线。",
+      "focus": "验证 `python tools/doc_lint.py` 预算/参数/密钥门禁、`contracts.py` 宿主环境隔离与分片不重叠契约及离线审计校验脚本。",
       "paths": [
         {
           "id": "doc-lint-mechanical-checks",

@@ -93,7 +93,7 @@
       "id": "doki-local-qa-and-isolated-suites",
       "name": "Doki 专用本地复用服务、QA 账号锁与隔离夹具套件",
       "priority": "P2",
-      "commit": "5f676fb55e1899b9c91c708d7f95a21b910b54eb",
+      "commit": "c2311ad87dab49bf10409f48560475cf5f15d5ef",
       "change": "针对 `dokiworlds@dev` 项目提供按 SHA 复用的 `doki_local_server.py` 生命周期管理、跨 Windows/POSIX 的 `doki_qa.mjs` 固定测试号文件锁与免费复核保护，以及 `isolated_qa.py` 本地隔离支付/过户/DSH 验证入口。",
       "focus": "验证本地服务生命周期回收、POSIX/Windows 账号位互斥锁、创作检查点重试门禁及非 Doki 仓库完全不激活该分支的隔离性。",
       "paths": [

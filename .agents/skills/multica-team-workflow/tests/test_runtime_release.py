@@ -580,6 +580,13 @@ class RuntimeTests(unittest.TestCase):
         work.mkdir()
         home = self.root / "shared-home"
         home.mkdir()
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        stub_tools = {}
+        for tool_name in ("node", "npm", "uv", "pwsh", "python"):
+            tool_file = fake_bin / tool_name
+            tool_file.write_text(f"stub-{tool_name}\n", encoding="utf8")
+            stub_tools[tool_name] = str(tool_file)
         for folder in ("frontend/node_modules", "backend/.venv"):
             (work / folder).mkdir(parents=True)
             (work / folder / "file").write_text("pkg-v1")
@@ -587,30 +594,32 @@ class RuntimeTests(unittest.TestCase):
         (work / "frontend/package-lock.json").write_text(json.dumps({"packages": {}}))
         (work / "packages/dokiworlds-ext-sdk").mkdir(parents=True)
         (work / "packages/dokiworlds-ext-sdk/package.json").write_text(json.dumps({"name": "ext-sdk"}))
+        self.addCleanup(checks.clear_caches)
 
-        with patch.dict(os.environ, {"STARSHIP_SESSION_KEY": "sess-1", "AGY_TEST_VAR": "a", "TERM": "xterm-256color"}):
-            env1 = checks._environment(work, require_npm=True)
-        with patch.dict(os.environ, {"STARSHIP_SESSION_KEY": "sess-2", "AGY_TEST_VAR": "b", "TERM": "dumb"}):
-            env2 = checks._environment(work, require_npm=True)
-        self.assertEqual(env1, env2)
+        with patch.object(checks, "_which_cached", side_effect=stub_tools.get):
+            with patch.dict(os.environ, {"STARSHIP_SESSION_KEY": "sess-1", "AGY_TEST_VAR": "a", "TERM": "xterm-256color"}):
+                env1 = checks._environment(work, require_npm=True)
+            with patch.dict(os.environ, {"STARSHIP_SESSION_KEY": "sess-2", "AGY_TEST_VAR": "b", "TERM": "dumb"}):
+                env2 = checks._environment(work, require_npm=True)
+            self.assertEqual(env1, env2)
 
-        dev_cache = checks.CheckCache(
-            home, work, ["dev-scope1", "issue-1", "rel-1"], checks.BATCH, "t-dev", None, mode="dev",
-        )
-        self.assertTrue(dev_cache.ready)
-        dev_cache.remember_npm()
-        dev_cache.record_dev_full("a" * 40, "spec-1")
-        self.assertTrue(dev_cache.has_dev_full("a" * 40, "spec-1"))
+            dev_cache = checks.CheckCache(
+                home, work, ["dev-scope1", "issue-1", "rel-1"], checks.BATCH, "t-dev", None, mode="dev",
+            )
+            self.assertTrue(dev_cache.ready)
+            dev_cache.remember_npm()
+            dev_cache.record_dev_full("a" * 40, "spec-1")
+            self.assertTrue(dev_cache.has_dev_full("a" * 40, "spec-1"))
 
-        # Verify in the same worktree reuses Dev's verified npm.json, but NEVER Dev's checks.json.
-        verify_cache = checks.CheckCache(
-            home, work, ["scope1", "issue-1", "rel-1", "b", "h", "t", "in", "spec"],
-            checks.BATCH, "t-ver", "t-dev", mode="stage1",
-        )
-        self.assertTrue(verify_cache.ready)
-        self.assertTrue(verify_cache.npm_ready())
-        self.assertIsNone(verify_cache.restore())
-        bundle.validate_cache_entry(home / "verify-cache")
+            # Verify in the same worktree reuses Dev's verified npm.json, but NEVER Dev's checks.json.
+            verify_cache = checks.CheckCache(
+                home, work, ["scope1", "issue-1", "rel-1", "b", "h", "t", "in", "spec"],
+                checks.BATCH, "t-ver", "t-dev", mode="stage1",
+            )
+            self.assertTrue(verify_cache.ready)
+            self.assertTrue(verify_cache.npm_ready())
+            self.assertIsNone(verify_cache.restore())
+            bundle.validate_cache_entry(home / "verify-cache")
 
     @patch("check_runtime._environment", return_value="same")
     def test_stage1_cache_without_npm_lane_still_resumes_after_quota(self, env):

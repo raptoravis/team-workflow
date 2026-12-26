@@ -9,6 +9,7 @@ from unittest.mock import patch
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -2551,7 +2552,7 @@ class NativeDispatchTests(unittest.TestCase):
                 "mergeCommit": {"oid": commit_sha}, "url": f"https://github.com/{repo_slug_str}/pull/88",
             }
             io.gh_responses[("pr", "checks", "88")] = [{"name": "Skill validation", "state": "SUCCESS"}]
-            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{branch}")] = {"object": {"sha": commit_sha}}
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{quote(branch, safe='')}")] = {"object": {"sha": commit_sha}}
             io.gh_responses[f"compare/{base_sha}...{commit_sha}"] = {"status": "ahead"}
 
             dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io)
@@ -2622,7 +2623,7 @@ class NativeDispatchTests(unittest.TestCase):
             }
             io.gh_responses[("pr", "checks", "89")] = [{"name": "Skill validation", "state": "SUCCESS"}]
             base_tree2 = run_git(origin, "rev-parse", f"{base_sha2}^{{tree}}")
-            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{branch}")] = {"object": {"sha": merge_sha2}}
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{quote(branch, safe='')}")] = {"object": {"sha": merge_sha2}}
             io.gh_responses[f"compare/{base_sha2}...{merge_sha2}"] = {"status": "ahead"}
             io.gh_responses[f"compare/{base_sha2}...{commit_sha2}"] = {"status": "ahead"}
             io.gh_responses[f"compare/{base_sha2}...{base_sha2}"] = {"status": "identical"}
