@@ -133,14 +133,14 @@
           "profile": "creator",
           "requires": [],
           "focus": "输入普通检查失败、单体部署作业构建步骤失败及含业务 Python Traceback 的失败日志，核验故障分类与摘要截取。",
-          "expected": "准确识别可修复代码故障并提取脱敏无 ANSI 前缀的 Traceback 摘要，自动生成唯一 MTW_BRANCH_CI 修复工单。"
+          "expected": "准确识别可修复代码故障并提取脱敏无 ANSI 前缀的 Traceback 摘要，自动生成唯一 urgent 级 MTW_BRANCH_CI 修复工单并分配给授权 Dev。回归证据见 test_native_dispatch.py 的构建步骤与部署 Traceback 用例。"
         },
         {
           "id": "infra-and-migration-filter",
           "profile": "creator",
           "requires": [],
-          "focus": "输入 runner 网络超时、429 限流及滚更数据库迁移门禁报错日志，核验过滤行为。",
-          "expected": "非代码与运维迁移门禁故障均被排除，不误建 Dev 代码修复工单。"
+          "focus": "用 test_native_dispatch.py 验证上传步骤失败、runner 网络超时、步骤名含 HTTP 429 的失败，以及 Verify 授权关闭时的派单限制。另用滚更迁移门禁日志核验过滤。",
+          "expected": "这些非代码与运维迁移门禁故障不创建修复单。Verify 授权关闭时记录 no_available_ci_workers，修复单派发数为零。"
         }
       ]
     },

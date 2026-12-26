@@ -91,7 +91,7 @@
           "id": "verify-drift-probe",
           "profile": "creator",
           "requires": [],
-          "focus": "以 manifest 的 last_verified_sha 为基准，分别检查源码推进与目录清单或测试账本推进。",
+          "focus": "以 .mtw/verify/manifest.json 在 ERMT-32 更新的 last_verified_sha（6e051be0）为基准，分别检查源码推进与目录清单或测试账本推进。",
           "expected": "高信号源码改动触发维护提示，只有功能清单或测试账本变化时不触发。"
         }
       ]
