@@ -59,7 +59,7 @@ def verify_workflow(api, config, ledger, *, resuming=False):
         raise ValueError("工作流归属或绑定项目变化，禁止覆盖或删除")
 
 
-def project_issues(config, api, *, fields="id,project_id,metadata,assignee_id,status"):
+def project_issues(config, api, *, fields="id,project_id,metadata,assignee_id,status", verify_project=True):
     req_fields = {f.strip() for f in fields.split(",") if f.strip()}
     session = multica_api.current_session() if multica_api.is_real_cli(api) else None
     issue_ver = None
@@ -68,84 +68,19 @@ def project_issues(config, api, *, fields="id,project_id,metadata,assignee_id,st
             issue_ver = session.versions["issue"]
             cached = session.project_issues.get(config["project"])
             if cached is not None and req_fields <= cached[0]:
-                rows = copy.deepcopy(cached[1])
-                yield from rows
+                yield from copy.deepcopy(cached[1])
                 return
 
-    def _finish(rows):
-        if session is not None:
-            with session.lock:
-                if session.versions["issue"] == issue_ver:
-                    session.project_issues[config["project"]] = (set(req_fields), copy.deepcopy(rows))
-
-    for attempt in range(3):
-        seen = set()
-        rows = []
-        total = None
-        retry = False
-        first_page = api("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100", "--offset", "0",
-                         "--fields", fields)
-        total = first_page.get("total")
-        first_batch = first_page.get("issues")
-        if (not isinstance(first_batch, list) or type(first_page.get("has_more")) is not bool
-                or first_page.get("offset", 0) != 0):
-            raise ValueError("Incomplete project issue inventory")
-        pages = [first_page]
-        if first_page["has_more"]:
-            if not first_batch:
-                raise ValueError("Incomplete project issue inventory")
-            step = len(first_batch)
-            if multica_api.is_real_cli(api) and isinstance(total, int) and total > step:
-                offsets = list(range(step, total, step))
-                fetched = multica_api.parallel_reads({
-                    off: lambda o=off: api("issue", "list", "--project", config["project"], "--include-closed",
-                                           "--limit", "100", "--offset", str(o), "--fields", fields)
-                    for off in offsets
-                })
-                pages.extend(fetched[off] for off in offsets)
-            else:
-                offset = step
-                while True:
-                    page = api("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100",
-                               "--offset", str(offset), "--fields", fields)
-                    pages.append(page)
-                    if (not isinstance(page.get("issues"), list) or type(page.get("has_more")) is not bool
-                            or page.get("offset", offset) != offset):
-                        raise ValueError("Incomplete project issue inventory")
-                    if not page["has_more"]:
-                        break
-                    if not page["issues"]:
-                        raise ValueError("Incomplete project issue inventory")
-                    offset += len(page["issues"])
-        for page in pages:
-            if (not isinstance(page.get("issues"), list) or type(page.get("has_more")) is not bool):
-                raise ValueError("Incomplete project issue inventory")
-            if page.get("total") != total:
-                if attempt < 2:
-                    retry = True
-                    break
-                raise ValueError("Incomplete project issue inventory")
-            for issue in page["issues"]:
-                if issue["project_id"] != config["project"]:
-                    raise ValueError("Invalid project issue inventory")
-                if issue["id"] in seen:
-                    if attempt < 2:
-                        retry = True
-                        break
-                    raise ValueError("Invalid project issue inventory")
-                seen.add(issue["id"])
-                rows.append(issue)
-            if retry:
-                break
-        if retry:
-            continue
-        if pages[-1].get("has_more") or (total is not None and len(seen) != total):
-            if attempt < 2:
-                continue
-            raise ValueError("Incomplete project issue inventory")
-        _finish(rows)
-        yield from rows
-        return
+    rows = multica_api.paginate_issues(
+        api, project=config["project"], include_closed=True, fields=fields,
+        retries=3, parallel_pages=True, verify_project=verify_project,
+        strict_page=True, error_cls=ValueError,
+    )
+    if session is not None and (verify_project or all(r.get("project_id") == config["project"] for r in rows)):
+        with session.lock:
+            if session.versions["issue"] == issue_ver:
+                session.project_issues[config["project"]] = (set(req_fields), copy.deepcopy(rows))
+    yield from rows
 
 
 def check_project(api, config, state, actor):

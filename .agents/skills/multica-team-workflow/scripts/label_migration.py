@@ -3,7 +3,7 @@
 from collections import Counter
 from pathlib import Path
 
-from multica_api import load
+from multica_api import load, paginate_issues
 from native_contract import LABEL_PREFIX, WORKFLOW_LABELS, scope_digest
 from resources import SCOPE, save
 
@@ -22,35 +22,25 @@ def _catalog(api, plan):
 
 
 def _check_usage(api, config, plan, catalog):
-    seen, counts = set(), Counter()
+    counts = Counter()
     attachments = {}
     scope = scope_digest(config)
-    while True:
-        page = api("issue", "list", "--include-closed", "--limit", "100", "--offset", str(len(seen)),
-                   "--fields", "id,project_id,labels,metadata")
-        for issue in page["issues"]:
-            if issue["id"] in seen:
-                raise ValueError("标签迁移检查返回重复工单")
-            seen.add(issue["id"])
-            metadata = issue.get("metadata") or {}
-            labels = issue.get("labels") or []
-            used = {label["id"] for label in labels} & plan.keys()
-            owned = issue.get("project_id") == config["project"] and metadata.get("mtw_native_scope") == scope
-            if used and not owned:
-                raise ValueError(f"其他项目或范围仍使用旧标签，停止迁移 {issue['id']}")
-            if owned and any(label["id"] not in plan and LABEL_PREFIX + label.get("name", "") in WORKFLOW_LABELS
-                             for label in labels):
-                raise ValueError(f"旧标签未记录在本套账本，需先核实归属 {issue['id']}")
-            if owned and (metadata.get("mtw_native_handoff") or
-                          metadata.get("mtw_ticket") and metadata["mtw_ticket"] != metadata.get("mtw_consumed")):
-                raise ValueError(f"等待在途执行和交接完成后再迁移标签 {issue['id']}")
-            counts.update(used)
-            if used:
-                attachments[issue["id"]] = used
-        if not page["has_more"]:
-            break
-        if not page["issues"]:
-            raise ValueError("无法完整读取标签使用范围")
+    for issue in paginate_issues(api, include_closed=True, fields="id,project_id,labels,metadata", parallel_pages=True, error_cls=ValueError):
+        metadata = issue.get("metadata") or {}
+        labels = issue.get("labels") or []
+        used = {label["id"] for label in labels} & plan.keys()
+        owned = issue.get("project_id") == config["project"] and metadata.get("mtw_native_scope") == scope
+        if used and not owned:
+            raise ValueError(f"其他项目或范围仍使用旧标签，停止迁移 {issue['id']}")
+        if owned and any(label["id"] not in plan and LABEL_PREFIX + label.get("name", "") in WORKFLOW_LABELS
+                         for label in labels):
+            raise ValueError(f"旧标签未记录在本套账本，需先核实归属 {issue['id']}")
+        if owned and (metadata.get("mtw_native_handoff") or
+                      metadata.get("mtw_ticket") and metadata["mtw_ticket"] != metadata.get("mtw_consumed")):
+            raise ValueError(f"等待在途执行和交接完成后再迁移标签 {issue['id']}")
+        counts.update(used)
+        if used:
+            attachments[issue["id"]] = used
     for key, (old, _) in plan.items():
         if catalog[key].get("usage_count") != counts[key]:
             raise ValueError(f"无法确认旧标签的全部使用范围 {old}")

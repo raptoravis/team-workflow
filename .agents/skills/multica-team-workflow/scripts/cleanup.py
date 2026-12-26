@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from multica_api import check_scope, cli, hydrate_instructions, load, profile
+from multica_api import check_scope, cli, hydrate_instructions, load, paginate_issues, profile
 from native_contract import MERGE_SLOT_KEY, canonical_text, scope_digest
 from provision import ensure_released
 from resources import SCOPE, save
@@ -119,16 +119,7 @@ def inventory(home):
 
 
 def workspace_issues():
-    offset = 0
-    while True:
-        page = cli("issue", "list", "--include-closed", "--limit", "100", "--offset", str(offset),
-                   "--fields", "id,project_id,labels")
-        yield from page["issues"]
-        if not page["has_more"]:
-            return
-        if not page["issues"]:
-            raise ValueError("Incomplete workspace issue pagination")
-        offset += len(page["issues"])
+    yield from paginate_issues(cli, include_closed=True, fields="id,project_id,labels", parallel_pages=True, error_cls=ValueError)
 
 
 def validate_nodes(config, nodes, remote):

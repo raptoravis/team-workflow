@@ -403,58 +403,108 @@ def check_scope(config):
     return workspace["id"]
 
 
-def issues(project, statuses="todo,in_progress,in_review"):
-    for attempt in range(4):
-        offset = 0
-        total = None
-        seen = set()
-        rows = []
-        shifted = False
-        while True:
-            page = cli(
-                "issue",
-                "list",
-                "--status",
-                statuses,
-                "--project",
-                project,
-                "--limit",
-                "100",
-                "--offset",
-                str(offset),
-            )
-            batch = page.get("issues") or []
-            if not batch and page.get("has_more"):
-                raise RuntimeError("Empty page")
+def paginate_issues(
+    api_fn, *, project=None, include_closed=False, statuses=None,
+    fields=None, sort=None, direction=None, retries=4, parallel_pages=False,
+    verify_project=True, strict_page=False, error_cls=RuntimeError, project_error_cls=None,
+):
+    """Fetch all pages from `multica issue list` with drift/duplicate retry and optional parallel paging."""
+    if retries < 1:
+        raise ValueError("retries must be >= 1")
+    project_err = error_cls if project_error_cls is None else project_error_cls
+    base_args = ["issue", "list"]
+    if project is not None:
+        base_args.extend(["--project", project])
+    if include_closed:
+        base_args.append("--include-closed")
+    elif statuses is not None:
+        base_args.extend(["--status", statuses])
+    for flag, val in (("--fields", fields), ("--sort", sort), ("--direction", direction)):
+        if val is not None:
+            base_args.extend([flag, val])
+    base_args.extend(["--limit", "100", "--offset"])
+
+    use_parallel = bool(parallel_pages) and is_real_cli(api_fn)
+    last_attempt = retries - 1
+    for attempt in range(retries):
+        seen, rows, total, shifted = set(), [], None, False
+
+        def _retry_or_raise(msg):
+            nonlocal shifted
+            if attempt < last_attempt:
+                shifted = True
+                return
+            raise error_cls(msg)
+
+        def _consume(expected_offset, page):
+            nonlocal total
+            if not isinstance(page, dict) or not isinstance(page.get("issues"), list):
+                raise error_cls("Incomplete issue list response")
+            raw_has_more = page.get("has_more")
+            if (strict_page and type(raw_has_more) is not bool) or page.get("offset", expected_offset) != expected_offset:
+                raise error_cls("Incomplete project issue inventory")
+            batch, has_more = page["issues"], bool(raw_has_more)
+            if has_more and not batch:
+                raise error_cls("Empty paginated issue page")
+            page_total = page.get("total")
             if total is None:
-                total = page.get("total")
-            elif page.get("total") is not None and page.get("total") != total:
-                if attempt < 3:
-                    shifted = True
-                    break
-                raise RuntimeError("Issue inventory changed during pagination")
+                if expected_offset == 0 or (page_total is not None and not strict_page):
+                    total = page_total
+                elif page_total is not None:
+                    _retry_or_raise("Issue inventory changed during pagination")
+                    return batch, has_more
+            elif page_total != total and (strict_page or page_total is not None):
+                _retry_or_raise("Issue inventory changed during pagination")
+                return batch, has_more
             for item in batch:
-                if item.get("project_id") != project:
-                    raise ValueError("Project mismatch")
+                if not isinstance(item, dict):
+                    raise error_cls("Invalid issue row")
+                if project is not None and verify_project and item.get("project_id") != project:
+                    raise project_err("Project mismatch")
                 iid = item.get("id")
+                if not iid:
+                    raise error_cls("Invalid issue row")
                 if iid in seen:
-                    if attempt < 3:
-                        shifted = True
-                        break
-                    raise RuntimeError("Duplicate issue page")
+                    _retry_or_raise("Duplicate issue page detected")
+                    return batch, has_more
                 seen.add(iid)
                 rows.append(item)
-            if shifted:
-                break
-            if not page.get("has_more"):
-                if total is not None and len(seen) != total:
-                    if attempt < 3:
-                        shifted = True
+            return batch, has_more
+
+        first_batch, last_has_more = _consume(0, api_fn(*base_args, "0"))
+        if shifted:
+            continue
+        if last_has_more:
+            step = len(first_batch)
+            if use_parallel and isinstance(total, int) and total > step:
+                offsets = list(range(step, total, step))
+                fetched = parallel_reads({off: (lambda o=off: api_fn(*base_args, str(o))) for off in offsets})
+                for off in offsets:
+                    _, last_has_more = _consume(off, fetched[off])
+                    if shifted:
                         break
-                    raise RuntimeError("Incomplete issue inventory")
-                yield from rows
-                return
-            offset += len(batch)
+            else:
+                offset = step
+                while True:
+                    batch, last_has_more = _consume(offset, api_fn(*base_args, str(offset)))
+                    if shifted or not last_has_more:
+                        break
+                    offset += len(batch)
+        if shifted:
+            continue
+        if last_has_more or (total is not None and len(seen) != total):
+            if attempt < last_attempt:
+                continue
+            raise error_cls("Incomplete issue inventory")
+        return rows
+    raise error_cls("Incomplete issue inventory")
+
+
+def issues(project, statuses="todo,in_progress,in_review"):
+    yield from paginate_issues(
+        cli, project=project, statuses=statuses,
+        error_cls=RuntimeError, project_error_cls=ValueError,
+    )
 
 
 def tags(item):
