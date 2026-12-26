@@ -5,11 +5,14 @@ Step 2: Ticketed routing -> Featurebot (`mtw:type:catalog`, skips Review -> Veri
         Devbot (`bug`/`feature`/`opt`/`ci` -> Reviewbot -> Verifybot).
 """
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -255,7 +258,7 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
             meta={"mtw_native_scope": self.scope, "mtw_dispatcher_id": "dispatch-1"},
         )
 
-    def test_step1_qa_stages_drafts_then_issuebot_submits_and_finalizes(self):
+    def _start_qa_session(self):
         qa_ticket = "100.abc.qa.qa-1"
         self.cli.add_issue(
             "qa-sess-1",
@@ -277,6 +280,78 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
             },
         )
         self.cli.runs["qa-sess-1"].append({"id": "run-qa-1", "issue_id": "qa-sess-1", "agent_id": "qa-1", "status": "running"})
+        return qa_ticket
+
+    @patch.object(sys, "platform", "win32")
+    def test_windows_stage_checks_metadata_before_comment_and_hands_off_only_registered_drafts(self):
+        ticket = self._start_qa_session()
+        iid = "qa-sess-1"
+        writes = []
+
+        def checked_cli(*args, **kwargs):
+            command = multica_api.cli_command(*args)
+            multica_api.check_command_length(command)
+            if args[:3] == ("issue", "metadata", "set"):
+                writes.append(command)
+            result = self.cli(*args, **kwargs)
+            if args[:3] == ("issue", "comment", "add"):
+                result["id"] = str(uuid.uuid4())
+            return result
+
+        def units(command):
+            return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 + 1
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(multica_api, "cli", checked_cli):
+            body = Path(tmp) / "draft.md"
+            body.write_text("复现步骤", encoding="utf-8")
+            argv = [
+                "--workspace-id", "ws-1", "--project", "proj-1", "--scope", self.scope, "--profile", "qa profile",
+                "stage", "--issue", iid, "--ticket", ticket, "--agent", "qa-1", "--kind", "bug",
+                "--priority", "medium", "--feature-id", "login", "--test-layers", "unit,e2e",
+                "--description-file", str(body), "--title",
+            ]
+
+            def stage(title, expected_code):
+                with patch.object(sys, "stdout", io.StringIO()) as output:
+                    self.assertEqual(copy_context().run(intake_handoff.main, argv + [title]), expected_code)
+                    return json.loads(output.getvalue())
+
+            title = '登录 "边界" 🚀'
+            oversized = stage("x" * 32767, 2)
+            self.assertEqual(oversized["count"], 0)
+            self.assertIn("缩短", oversized["error"])
+            self.assertFalse(self.cli.comments[iid])
+            self.assertNotIn("mtw_intake_requests", self.cli.issues[iid]["metadata"])
+            self.assertEqual(stage(title, 0)["count"], 1)
+            meta = self.cli.issues[iid]["metadata"]
+            first = meta["mtw_intake_requests"]
+            # A second entry has the same encoded size before padding (fixed-width IDs).
+            probe = writes[0].copy()
+            payload = json.loads(first)
+            payload["items"] *= 2
+            probe[probe.index("--value") + 1] = intake_handoff._compact_json(payload)
+            boundary = title + "x" * (32767 - units(probe))
+            for _ in range(2):
+                error = stage(boundary + "x", 2)
+                self.assertEqual(error["status"], "error")
+                self.assertEqual(error["count"], 1)
+                self.assertIn("handoff", error["error"])
+                self.assertEqual(len(self.cli.comments[iid]), 1)
+                self.assertEqual(meta["mtw_intake_requests"], first)
+
+            self.assertEqual(stage(boundary, 0)["count"], 2)
+            self.assertEqual(units(writes[-1]), 32767)
+            items = json.loads(meta["mtw_intake_requests"])["items"]
+            self.assertEqual([i["comment_id"] for i in items], [c["id"] for c in self.cli.comments[iid]])
+
+        result = intake_handoff.handoff_to_issuebot(
+            checked_cli, project="proj-1", scope=self.scope, issue_id=iid, ticket=ticket, agent="qa-1", wake=False,
+        )
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(meta["mtw_result"], f"{ticket}:intake")
+
+    def test_step1_qa_stages_drafts_then_issuebot_submits_and_finalizes(self):
+        qa_ticket = self._start_qa_session()
 
         # QAbot stages both a testcase and a bug finding (cannot directly create business issues)
         s1 = intake_handoff.stage_finding(
