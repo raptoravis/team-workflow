@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
@@ -338,6 +339,7 @@ VERIFY_DELIVERY_ALLOW = "MTW_VERIFY_DELIVERY allow"
 QA_SESSION_LABEL = EXPLORE_LABEL
 NEED_HUMAN_LABEL = "mtw:need-human"
 NOTICE_KEY = "mtw_pending_human_notice"
+DEV_BYPASS_LIMIT = 8
 STAGE_LABELS = set(POLICY["stage_roles"].keys())
 TYPE_LABELS = {
     "mtw:type:bug",
@@ -351,6 +353,16 @@ TYPE_LABELS = {
     CONTROL_LABEL,
 }
 SOURCE_LABELS = set(CONTRACT_SOURCE_LABELS)
+
+
+def _todo_role(status, labels):
+    if status != "todo" and not (status == "backlog" and ISSUE_BUG_SOURCE_LABEL in labels):
+        return None
+    if CATALOG_LABEL in labels:
+        return "scan"
+    if TESTCASE_LABEL in labels:
+        return "testcase"
+    return "dev"
 
 
 def _is_sweep_qa_session(item):
@@ -619,6 +631,7 @@ class NativeDispatcher:
         self._runtimes_by_id = {}
         self._pool_status = {}
         self._control_meta = {}
+        self._dev_bypasses = 0
         self._maintenance = ""
         self._drain_stalled = {}
         self._system_blocked = {}
@@ -4854,8 +4867,104 @@ class NativeDispatcher:
         if qa:
             self._dispatch_qa_sessions(**qa)
 
-    def _dispatch_dev_items(self, unassigned, overlaps, *, pending_intake=None):
+    def _todo_worker_filter(self, item, exec_role):
+        """Share workspace affinity and companion grants between queue ordering and assignment."""
+        meta = issue_meta(item)
+        labels_set = issue_labels(item)
+        ws_meta = parse_json_str(meta.get("mtw_issue_workspace"))
+        daemon_id = None
+        ws_root = ws_meta.get("root") if isinstance(ws_meta, dict) else None
+        if isinstance(ws_meta, dict) and ws_meta.get("dev_runtime_id"):
+            rt = self._runtimes_by_id.get(ws_meta["dev_runtime_id"])
+            daemon_id = rt.get("daemon_id") if rt else None
+        is_opt = QA_OPTIMIZATION_LABEL in labels_set
+        is_ci_fix = CI_REPAIR_LABEL in labels_set
+        is_catalog = exec_role == "scan"
+        is_testcase = exec_role == "testcase"
+
+        def matches(w):
+            if daemon_id and w["daemon_id"] != daemon_id:
+                return False
+            if ws_root and (w["ws_policy"] or {}).get("root") != ws_root:
+                return False
+            if is_opt and not w["has_qa_findings"]:
+                return False
+            if is_ci_fix and (not w["has_branch_ci"] or self.ci_workers.get(w["id"]) != "dev"):
+                return False
+            d = w["daemon_id"]
+            r = (w["ws_policy"] or {}).get("root")
+            vers = self._same_daemon_workers("verify", d, r)
+            if is_catalog:
+                # Featurebot -> Verifybot (deterministic catalog validation, skips code Review).
+                vers = [x for x in vers if x["delivery_allow"]]
+                return bool(vers)
+            revs = self._same_daemon_workers("review", d, r)
+            if is_opt:
+                revs = [x for x in revs if x["has_qa_findings"]]
+                vers = [x for x in vers if x["has_qa_findings"] and x["opt_grant"].get("commit") == "allow" and x["opt_grant"].get("push") == "allow"]
+            elif is_ci_fix:
+                revs = [x for x in revs if x["has_branch_ci"] and self.ci_workers.get(x["id"]) == "review"]
+                vers = [x for x in vers if x["has_branch_ci"] and x["ci_grant"] in ("manual", "auto")]
+            elif is_testcase:
+                vers = [x for x in vers if x["delivery_allow"]]
+            return bool(revs and vers)
+
+        return matches
+
+    def _dev_can_compete(self, item):
+        # Probe the current pool before reserving the slot. Never start a model trial here.
+        try:
+            if self._in_retry_backoff(item):
+                return False
+            matches = self._todo_worker_filter(item, "dev")
+        except (TypeError, ValueError, OverflowError):
+            # The regular dispatch pass isolates malformed metadata on the affected issue.
+            return False
+        return self._select_worker("dev", predicate=matches) is not None
+
+    def _in_retry_backoff(self, item):
+        retry_until = int(issue_meta(item).get("mtw_native_retry_until") or "0")
+        return retry_until > int(self.io.now().timestamp())
+
+    def _dev_dispatch_order(self, unassigned, *, stages_only):
+        """Yield (item, bypass). Only Dev claims count, so other slots carry None."""
+        if stages_only:
+            for item in unassigned:
+                yield item, None
+            return
+        dev = {}
         for item in unassigned:
+            labels = issue_labels(item)
+            if labels & STAGE_LABELS or PR_MERGE_LABEL in labels:
+                continue
+            if _todo_role(item.get("status"), labels) == "dev":
+                dev[item["id"]] = item
+
+        if not dev:
+            self._dev_bypasses = 0
+
+        # Both orders refer to the same snapshots. Consume each once, even on a failed claim.
+        def age_key(item):
+            return item.get("created_at") or "", item["id"]
+
+        by_age = deque(sorted(dev.values(), key=age_key))
+        remaining = set(dev)
+        by_priority = (item for iid, item in dev.items() if iid in remaining)
+        for slot in unassigned:
+            if slot["id"] not in dev:
+                yield slot, None
+                continue
+            # Check capacity again after each reservation. Ineligible items still get
+            # their normal pass for reporting, but cannot earn a turn for the queue.
+            while by_age and (by_age[0]["id"] not in remaining or not self._dev_can_compete(by_age[0])):
+                by_age.popleft()
+            oldest = by_age[0] if by_age else None
+            item = oldest if oldest is not None and self._dev_bypasses >= DEV_BYPASS_LIMIT else next(by_priority)
+            remaining.remove(item["id"])
+            yield item, oldest is not None and age_key(oldest) < age_key(item)
+
+    def _dispatch_dev_items(self, unassigned, overlaps, *, pending_intake=None):
+        for item, bypass in self._dev_dispatch_order(unassigned, stages_only=pending_intake is not None):
             with self._isolate_issue(item):
                 item = self._maybe_mark_ci_human_resumed(item)
                 labels_set = issue_labels(item)
@@ -4879,8 +4988,7 @@ class NativeDispatcher:
                     continue
 
                 # Respect infrastructure retry backoff
-                retry_until = int(meta.get("mtw_native_retry_until") or "0")
-                if retry_until > int(self.io.now().timestamp()):
+                if self._in_retry_backoff(item):
                     self.report["waiting"] += 1
                     continue
 
@@ -4986,58 +5094,22 @@ class NativeDispatcher:
                     continue
 
                 # No stage: Backlog (Issuebot only) or Todo -> Dev / Testcasebot / Featurebot
-                is_issuebot = ISSUE_BUG_SOURCE_LABEL in labels_set
-                if status == "todo" or (status == "backlog" and is_issuebot):
+                exec_role = _todo_role(status, labels_set)
+                if exec_role:
                     self.report["eligible"] += 1
-                    ws_meta = parse_json_str(meta.get("mtw_issue_workspace"))
-                    daemon_id = None
-                    ws_root = ws_meta.get("root") if isinstance(ws_meta, dict) else None
-                    if isinstance(ws_meta, dict) and ws_meta.get("dev_runtime_id"):
-                        rt = self._runtimes_by_id.get(ws_meta["dev_runtime_id"])
-                        daemon_id = rt.get("daemon_id") if rt else None
-                    is_opt = QA_OPTIMIZATION_LABEL in labels_set
                     is_ci_fix = CI_REPAIR_LABEL in labels_set
-                    is_catalog = CATALOG_LABEL in labels_set
-                    is_testcase = TESTCASE_LABEL in labels_set
-                    if (is_catalog and self.scan_publish not in ("allow", "split")) or (
-                        is_testcase and self.test_publish != "allow"
+                    if (exec_role == "scan" and self.scan_publish not in ("allow", "split")) or (
+                        exec_role == "testcase" and self.test_publish != "allow"
                     ):
-                        self._escalate_human(item, "catalog_publish_denied" if is_catalog else "testcase_publish_denied")
+                        self._escalate_human(item, "catalog_publish_denied" if exec_role == "scan" else "testcase_publish_denied")
                         continue
-                    exec_role = "scan" if is_catalog else ("testcase" if is_testcase else "dev")
 
-                    def worker_has_shared_companions(w):
-                        if is_opt and not w["has_qa_findings"]:
-                            return False
-                        if is_ci_fix and (not w["has_branch_ci"] or self.ci_workers.get(w["id"]) != "dev"):
-                            return False
-                        d = w["daemon_id"]
-                        r = (w["ws_policy"] or {}).get("root")
-                        vers = self._same_daemon_workers("verify", d, r)
-                        if is_catalog:
-                            # Featurebot -> Verifybot (deterministic catalog validation, skips code Review).
-                            vers = [x for x in vers if x["delivery_allow"]]
-                            return bool(vers)
-                        revs = self._same_daemon_workers("review", d, r)
-                        if is_opt:
-                            revs = [x for x in revs if x["has_qa_findings"]]
-                            vers = [x for x in vers if x["has_qa_findings"] and x["opt_grant"].get("commit") == "allow" and x["opt_grant"].get("push") == "allow"]
-                        elif is_ci_fix:
-                            revs = [x for x in revs if x["has_branch_ci"] and self.ci_workers.get(x["id"]) == "review"]
-                            vers = [x for x in vers if x["has_branch_ci"] and x["ci_grant"] in ("manual", "auto")]
-                        elif is_testcase:
-                            vers = [x for x in vers if x["delivery_allow"]]
-                        return bool(revs and vers)
-
-                    exec_w = self._select_worker(exec_role, daemon_id=daemon_id, ws_root=ws_root,
-                                                 predicate=worker_has_shared_companions, trial_item=item)
+                    matches = self._todo_worker_filter(item, exec_role)
+                    exec_w = self._select_worker(exec_role, predicate=matches, trial_item=item)
                     if not exec_w:
                         if self.runtime_home:
                             self._note("wait_worker", issue=item["id"], role=exec_role)
-                        self._check_role_pool_alert(exec_role, item=item, eligible=lambda candidate: (
-                            (not daemon_id or candidate["daemon_id"] == daemon_id)
-                            and (not ws_root or (candidate["ws_policy"] or {}).get("root") == ws_root)
-                            and worker_has_shared_companions(candidate)))
+                        self._check_role_pool_alert(exec_role, item=item, eligible=matches)
                         self.report["waiting"] += 1
                         continue
                     extra_claim = None
@@ -5049,10 +5121,12 @@ class NativeDispatcher:
                             dispatcher_agent=self.dispatcher_id,
                             ci_autopilot_id=origin.get("ci_autopilot_id") or self._autopilots["dev"]["id"],
                         )
-                    self._claim_and_assign(
+                    assigned = self._claim_and_assign(
                         item, exec_role, exec_w, target_status="in_progress", stage=None,
                         stage_input=meta.get("mtw_candidate", ""), extra_claim=extra_claim,
                     )
+                    if assigned and bypass is not None:
+                        self._dev_bypasses = self._dev_bypasses + 1 if bypass else 0
 
     def _poll_pr_merge_request(self, item):
         """Evaluate an unassigned mtw:type:pr merge-request ticket and reserve merge slot before dispatch."""
@@ -7231,6 +7305,7 @@ class NativeDispatcher:
             health.update(qa_gap_count=len(gaps), qa_gaps=dict(list(gaps.items())[:10]))
         else:
             h_key, hb_key = "mtw_native_health", "mtw_native_heartbeat"
+            health["dev_bypasses"] = self._dev_bypasses
         health["recoveries"] = {}
         for action in self.report["actions"]:
             kind = action["kind"]
@@ -7273,6 +7348,11 @@ class NativeDispatcher:
             if stop:
                 self.report["exit_reason"] = stop
                 return self.report
+
+            if self.mode == "dev":
+                previous = parse_json_str(self._control_meta.get("mtw_native_health"))
+                count = previous.get("dev_bypasses") if isinstance(previous, dict) else None
+                self._dev_bypasses = count if type(count) is int and 0 <= count <= DEV_BYPASS_LIMIT else 0
 
             if self.mode == "audit":
                 self._inspect_pools()
