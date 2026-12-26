@@ -121,7 +121,13 @@ class DevChecks(unittest.TestCase):
                     dev.authorize(io.cli, args)
                 del meta["mtw_consumed"]
                 args.base = "a" * 40
+                import os
                 import multica_api
+                with patch.dict(os.environ, {"MULTICA_AGENT_ID": "agent-dev"}):
+                    self.assertTrue(dev.authorize(io.cli, args)[0])
+                with patch.dict(os.environ, {"MULTICA_AGENT_ID": "other-agent"}), \
+                        self.assertRaisesRegex(ValueError, "environment mismatch"):
+                    dev.authorize(io.cli, args)
                 with patch.object(multica_api, "cli", side_effect=io.cli):
                     self.assertTrue(dev.authorize(multica_api.cli, args)[0])
 
