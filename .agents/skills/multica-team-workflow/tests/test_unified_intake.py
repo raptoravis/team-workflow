@@ -1087,6 +1087,8 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
             dir_name = names["directory"]
             branch_name = names["branch"]
             wt_dir = root / dir_name
+            _git(repo, "remote", "add", "origin", str(repo))
+            _git(repo, "branch", names["remote"], base_sha)
             _git(repo, "worktree", "add", "-b", branch_name, str(wt_dir), "HEAD")
             common_dir = str((Path(_git(wt_dir, "rev-parse", "--git-common-dir"))).resolve())
             ws_record = {
@@ -1151,6 +1153,7 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
                 os.chdir(prev_cwd)
 
             self.assertIn("candidate", ho)
+            self.assertEqual(contract.parse_candidate(ho["candidate"])["remote"], base_sha)
             self.assertEqual(ho["files"], 1)
             self.assertIn("mtw_candidate_files", cli.issues[tc_iid]["metadata"])
 

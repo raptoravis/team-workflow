@@ -565,13 +565,30 @@ def snapshot_staged_tree(base, *, expected_tree=None, include_merge=False, inclu
     return snap
 
 
-def _dev_worktree_snapshot(item, meta, base, expected_tree=None):
+def _delivery_remote(item, ws, head):
+    ref = "refs/heads/" + workspace_names(item, ws)["remote"]
+    output = _git_output("ls-remote", "--heads", "origin", ref)
+    if not output:
+        return "-"
+    remote, _, name = output.rstrip("\r\n").partition("\t")
+    if name != ref or not valid_sha(remote):
+        raise ValueError("Invalid delivery branch response from origin")
+    try:
+        _git_output("merge-base", "--is-ancestor", remote, head)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("Cannot confirm delivery branch is contained in candidate HEAD") from exc
+    return remote
+
+
+def _record_dev_candidate(cli, item, meta, ticket, base, expected_tree=None):
     if not valid_sha(base):
         raise ValueError("BASE must be a full commit ID")
-    _, cwd_resolved = verify_registered_worktree(item, meta, check_git=True, git_fn=_git_output)
+    ws, _ = verify_registered_worktree(item, meta, check_git=True, git_fn=_git_output)
     snap = snapshot_staged_tree(base, expected_tree=expected_tree, include_merge=True, git_fn=_git_output)
-    snap["worktree"] = cwd_resolved
-    return snap
+    remote = _delivery_remote(item, ws, snap["head"])
+    candidate = f"{ticket}:{base}:{snap['head']}:{snap['merge']}:{remote}:{snap['tree']}"
+    fresh = _set_and_verify_meta(cli, item["id"], "mtw_candidate", candidate)
+    return candidate, fresh
 
 
 def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=None, review_input=None, now=None):
@@ -679,9 +696,7 @@ def worker_submit(
         if needs_base and not base:
             raise ValueError(f"--base is required when submitting {role} outcome={outcome}")
         if base:
-            snap = _dev_worktree_snapshot(item, meta, base, expected_tree=expected_tree)
-            candidate_val = f"{ticket}:{snap['base']}:{snap['head']}:{snap['merge']}:-:{snap['tree']}"
-            _set_and_verify_meta(cli, iid, "mtw_candidate", candidate_val)
+            candidate_val, _ = _record_dev_candidate(cli, item, meta, ticket, base, expected_tree)
     elif role == "review" and outcome == "approved":
         expected_input = f"{ticket}:{claim.get('input')}"
         if (not claim.get("input") or meta.get("mtw_candidate") != claim.get("input")

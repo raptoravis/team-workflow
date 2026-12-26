@@ -16,6 +16,7 @@ import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import checks as checks_mod
+import dispatch_runtime
 import instructions
 import native_verify as nv
 from native_contract import (
@@ -94,6 +95,7 @@ class FakeVerifyIO:
             "unmerged": "",
             "untracked": "",
             "fetch_head": SHA_BASE,
+            "fetched_refs": [],
             "ancestors": {(SHA_BASE, SHA_BASE), (SHA_BASE, SHA_TIP), (SHA_BASE, SHA_COMMIT), (SHA_MERGED, SHA_MERGED), (SHA_MERGED, SHA_TIP)},
             "merge_tree_rc": 0,
             "remote_sha": "",
@@ -220,6 +222,7 @@ class FakeVerifyIO:
         if args == ("ls-files", "--others", "--exclude-standard"):
             return 0, st["untracked"], ""
         if args[0] == "fetch":
+            st["fetched_refs"].append(args[-1])
             return 0, "", ""
         if args[:2] == ("merge-base", "--is-ancestor"):
             ok = (args[2], args[3]) in st["ancestors"] or args[2] == args[3]
@@ -228,9 +231,10 @@ class FakeVerifyIO:
             return st["merge_tree_rc"], SHA_TREE if st["merge_tree_rc"] == 0 else "", ""
         if args[:2] == ("commit", "-m"):
             st["committed"].append(args[2])
+            parents = [st["head"]] + ([st["merge"]] if st["merge"] != "-" else [])
             st["head"] = SHA_COMMIT
             st["head_tree"] = st["tree"]
-            st["commits"][SHA_COMMIT] = {"tree": st["tree"], "parents": [SHA_BASE] if st["merge"] == "-" else [SHA_BASE, st["merge"]]}
+            st["commits"][SHA_COMMIT] = {"tree": st["tree"], "parents": parents}
             return 0, "[branch commit]", ""
         if args[:3] == ("show", "-s", "--format=%P"):
             return 0, " ".join(st["commits"][args[3]]["parents"]), ""
@@ -240,6 +244,9 @@ class FakeVerifyIO:
         if args[0] == "push":
             st["pushed"].append(args)
             st["remote_sha"] = args[2].split(":")[0]
+            for pr in self.gh_state["prs"]:
+                if pr["state"] == "OPEN" and args[2].endswith("/" + pr["headRefName"]):
+                    pr["headRefOid"] = st["remote_sha"]
             return 0, "", ""
         if args[:2] == ("diff", "--cached") and "--raw" in args:
             raw_spec = (st.get("diff_raw") or {}).get("staged")
@@ -703,6 +710,72 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertNotIn("Closes #42", body_val)
             self.assertNotIn("fixes #99", body_val)
 
+    def test_rework_submission_pins_open_pr_head_until_delivery(self):
+        for drift, outcome, reason in (
+            ("unchanged", "published", None),
+            ("deleted", "outdated", "remote_branch_changed"),
+            ("advance", "outdated", "remote_branch_changed"),
+            ("rewrite", "human", "remote_branch_rewritten"),
+        ):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as tmp:
+                io = FakeVerifyIO(tmp)
+                claim, meta = self._seed_issue(io, stage="mtw:verify:deliver", ticket=f"600.n6.verify.{VER_ID}")
+                st = io.git_state
+                st.update(head=SHA_TIP, remote_sha=SHA_TIP)
+                st["commits"][SHA_TIP] = {"tree": SHA_BASE, "parents": [SHA_BASE]}
+                st["ancestors"].add((SHA_TIP, SHA_COMMIT))
+                meta["mtw_published"] = meta["mtw_published"].replace(SHA_COMMIT, SHA_TIP)
+                pr = dict(number=910, state="OPEN", headRefName=meta["mtw_remote"], headRefOid=SHA_TIP,
+                          baseRefName=BRANCH, isDraft=False, isCrossRepository=False,
+                          url="https://github.com/acme/demo/pull/910")
+                io.gh_state["prs"] = [pr]
+                io.gh_state["pr_view"]["910"] = pr
+
+                def git_output(*args):
+                    rc, out, _ = io.git(tmp, *args)
+                    if rc:
+                        raise subprocess.CalledProcessError(rc, args)
+                    return out
+
+                item = io.issues[ISSUE_ID]
+                ws = json.loads(meta["mtw_issue_workspace"])
+                staged = dict(base=SHA_BASE, head=SHA_TIP, merge="-", tree=SHA_TREE)
+                with patch.object(dispatch_runtime, "_verify_worker_assignment", return_value=(item, meta, {}, "run")), \
+                        patch.object(dispatch_runtime, "verify_registered_worktree", return_value=(ws, Path(io.worktree))), \
+                        patch.object(dispatch_runtime, "_git_output", side_effect=git_output), \
+                        patch.object(dispatch_runtime, "snapshot_staged_tree", return_value=staged), \
+                        patch.object(dispatch_runtime, "worker_done", return_value=dict(files=1, wake="requested")):
+                    dispatch_runtime.worker_submit(io.cli, ISSUE_ID, f"500.n5.dev.{DEV_ID}", "dev", DEV_ID,
+                                                   "review", base=SHA_BASE)
+                cand = meta["mtw_candidate"]
+                rev = f"510.n5.review.{REV_ID}:{cand}"
+                claim["input"] = f"520.n5.verify.{VER_ID}:{rev}"
+                meta.update(mtw_review_input=rev, mtw_reviewed=rev, mtw_tested=claim["input"],
+                            mtw_native_claim=json.dumps(claim))
+                if drift == "deleted":
+                    st["remote_sha"] = ""
+                elif drift in ("advance", "rewrite"):
+                    st["remote_sha"] = pr["headRefOid"] = SHA_TIP2
+                    if drift == "advance":
+                        st["ancestors"].add((SHA_TIP, SHA_TIP2))
+                res = self._make_verifier(io).deliver()
+                self.assertEqual(res["outcome"], outcome, res.get("reasons"))
+                self.assertEqual(meta["mtw_result"], f"{claim['ticket']}:{outcome}")
+                remote_ref = f"refs/heads/{meta['mtw_remote']}"
+                if drift == "deleted":
+                    self.assertNotIn(remote_ref, st["fetched_refs"])
+                elif drift in ("advance", "rewrite"):
+                    self.assertIn(remote_ref, st["fetched_refs"])
+                if reason:
+                    self.assertEqual(res["reasons"], [reason])
+                    self.assertFalse(st["pushed"])
+                else:
+                    self.assertEqual(res["pr"], 910)
+                    self.assertEqual(st["pushed"], [("push", "origin", f"{SHA_COMMIT}:refs/heads/{meta['mtw_remote']}")])
+                    self.assertEqual(st["commits"][SHA_COMMIT]["parents"], [SHA_TIP])
+                self.assertFalse(io.gh_state["created_prs"])
+                self.assertEqual(nv.parse_candidate(cand)["remote"], SHA_TIP)
+
     def test_ci_auto_merge_enforces_slot_and_merges_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             io = FakeVerifyIO(tmp)
@@ -905,6 +978,7 @@ class NativeVerifyTests(unittest.TestCase):
             res2 = self._make_verifier(io).deliver()
             self.assertEqual(res2["outcome"], "published")
             self.assertEqual(res2["commit"], SHA_COMMIT)
+            self.assertEqual(len(io.git_state["pushed"]), 1)
 
     def test_ci_strict_requires_real_branch_protection_and_pr_ticket_checks_mergeability(self):
         with tempfile.TemporaryDirectory() as tmp:

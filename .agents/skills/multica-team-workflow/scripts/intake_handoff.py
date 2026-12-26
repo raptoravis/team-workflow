@@ -300,9 +300,9 @@ def handoff_to_issuebot(
             if base is not None or not cand or cand["dev_ticket"] != ticket:
                 if not base:
                     raise ValueError("Testcasebot --after review requires a valid mtw_candidate or --base for this ticket")
-                snap = dispatch_runtime._dev_worktree_snapshot(issue, meta, base, expected_tree=expected_tree)
-                candidate_val = f"{ticket}:{snap['base']}:{snap['head']}:{snap['merge']}:-:{snap['tree']}"
-                issue = dispatch_runtime._set_and_verify_meta(cli, issue_id, "mtw_candidate", candidate_val)
+                candidate_val, issue = dispatch_runtime._record_dev_candidate(
+                    cli, issue, meta, ticket, base, expected_tree,
+                )
                 meta = issue_meta(issue)
                 files_count = dispatch_runtime.record_candidate_files(cli, issue, meta, claim, ticket)
         cli("issue", "metadata", "set", issue_id, "--key", "mtw_intake_after", "--type", "string", "--value", resolved_after)
