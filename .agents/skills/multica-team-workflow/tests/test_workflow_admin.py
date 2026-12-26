@@ -138,3 +138,128 @@ class WorkflowAuthorization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "禁止覆盖"):
             auth.check_project(self.api, self.config, {}, "me")
 
+
+class UnifiedIssuePaginationTests(unittest.TestCase):
+    def test_paginate_issues_parallel_reads_drift_retry_and_error_types(self):
+        import json
+        import subprocess
+        import threading
+        import multica_api as api
+
+        calls = []
+        lock = threading.Lock()
+        attempt_state = {"drifted": False}
+
+        def fake_run(cmd, *args, **kwargs):
+            idx = 1
+            while idx < len(cmd) and cmd[idx] in ("--profile", "--workspace-id"):
+                idx += 2
+            cli_args = tuple(cmd[idx:-2] if cmd[-2:] == ["--output", "json"] else cmd[idx:])
+            off = int(cli_args[cli_args.index("--offset") + 1])
+            with lock:
+                calls.append(cli_args)
+                if off == 1 and not attempt_state["drifted"]:
+                    attempt_state["drifted"] = True
+                    payload = dict(issues=[dict(id="2", project_id="p")], has_more=True, offset=1, total=4)
+                else:
+                    row = dict(id=str(off + 1), project_id="p")
+                    payload = dict(issues=[row], has_more=off < 2, offset=off, total=3)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        with patch.object(api.subprocess, "run", side_effect=fake_run), api.api_session():
+            rows = api.paginate_issues(api.cli, project="p", include_closed=True, parallel_pages=True)
+        self.assertEqual([r["id"] for r in rows], ["1", "2", "3"])
+        self.assertEqual(calls[0][-2:], ("--offset", "0"))
+        self.assertGreaterEqual(len(calls), 6)
+
+        with patch.object(api, "cli", return_value=dict(issues=[dict(id="1", project_id="other")], has_more=False)):
+            with self.assertRaises(ValueError):
+                list(api.issues("p"))
+        with patch.object(api, "cli", return_value=dict(issues=[], has_more=True)):
+            with self.assertRaises(RuntimeError):
+                list(api.issues("p"))
+
+    def test_generalbot_project_issues_retries_drift_sorts_and_reuses_session_cache(self):
+        import json
+        import subprocess
+        import generalbot as gb
+        import multica_api as api
+
+        state = dict(project="p", workspace="w")
+        # Transient total drift on first pass succeeds on retry, and output is stably sorted by created_at.
+        responses = iter([
+            dict(issues=[dict(id="b", project_id="p", workspace_id="w", created_at="2026-12-20T10:00:00Z")],
+                 has_more=True, offset=0, total=2),
+            dict(issues=[dict(id="a", project_id="p", workspace_id="w", created_at="2026-12-19T10:00:00Z")],
+                 has_more=False, offset=1, total=3),
+            dict(issues=[dict(id="b", project_id="p", workspace_id="w", created_at="2026-12-20T10:00:00Z")],
+                 has_more=True, offset=0, total=2),
+            dict(issues=[dict(id="a", project_id="p", workspace_id="w", created_at="2026-12-19T10:00:00Z")],
+                 has_more=False, offset=1, total=2),
+        ])
+        got = gb.project_issues(state, lambda *args: next(responses))
+        self.assertEqual([r["id"] for r in got], ["a", "b"])
+
+        # Wrong workspace_id is still rejected.
+        bad_ws = lambda *args: dict(
+            issues=[dict(id="a", project_id="p", workspace_id="other", created_at="2026-12-19T10:00:00Z")],
+            has_more=False, offset=0, total=1,
+        )
+        with self.assertRaises(ValueError):
+            gb.project_issues(state, bad_ws)
+
+        # Within api_session() with real cli, second read reuses session.project_issues cache.
+        calls = []
+        payload = dict(
+            issues=[dict(id="1", project_id="p", workspace_id="w", created_at="2026-12-19T10:00:00Z")],
+            has_more=False, offset=0, total=1,
+        )
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        with patch.object(api.subprocess, "run", side_effect=fake_run), api.api_session():
+            first = gb.project_issues(state, api.cli)
+            second = gb.project_issues(state, api.cli)
+            subset = list(auth.project_issues(state, api.cli, fields="id,project_id,status"))
+        self.assertEqual([r["id"] for r in first], ["1"])
+        self.assertEqual([r["id"] for r in second], ["1"])
+        self.assertEqual([r["id"] for r in subset], ["1"])
+        self.assertEqual(len(calls), 1)
+
+    def test_cleanup_and_label_migration_retry_drift_and_reject_persistent_duplicates(self):
+        import cleanup
+        import label_migration
+        from native_contract import scope_digest
+
+        pages = iter([
+            dict(issues=[dict(id="1", project_id="p", labels=[])], has_more=True, total=2),
+            dict(issues=[dict(id="1", project_id="p", labels=[])], has_more=False, total=2),
+            dict(issues=[dict(id="1", project_id="p", labels=[])], has_more=True, total=2),
+            dict(issues=[dict(id="2", project_id="p", labels=[])], has_more=False, total=2),
+        ])
+        with patch.object(cleanup, "cli", side_effect=lambda *args: next(pages)):
+            self.assertEqual([r["id"] for r in cleanup.workspace_issues()], ["1", "2"])
+
+        dup = lambda *args: dict(
+            issues=[dict(id="1", project_id="p", labels=[]), dict(id="1", project_id="p", labels=[])],
+            has_more=False, total=2,
+        )
+        with patch.object(cleanup, "cli", side_effect=dup), self.assertRaises(ValueError):
+            list(cleanup.workspace_issues())
+
+        cfg = dict(workspace="ws", project="p", repository="r", branch="dev")
+        plan = {"a": ("type:bug", "mtw:type:bug")}
+        catalog = {"a": dict(id="a", name="type:bug", usage_count=1)}
+        owned = dict(id="1", project_id="p", metadata=dict(mtw_native_scope=scope_digest(cfg)), labels=[dict(id="a")])
+        lm_pages = iter([
+            dict(issues=[owned], has_more=True, total=2),
+            dict(issues=[], has_more=False, total=1),
+            dict(issues=[owned], has_more=False, total=1),
+        ])
+        attachments = label_migration._check_usage(lambda *args: next(lm_pages), cfg, plan, catalog)
+        self.assertEqual(attachments, {"1": {"a"}})
+        with self.assertRaises(ValueError):
+            label_migration._check_usage(dup, cfg, plan, catalog)
+

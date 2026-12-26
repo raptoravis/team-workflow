@@ -1201,54 +1201,10 @@ class NativeDispatcher:
         return self.io.cli(*args)
 
     def _list_issues(self, *, include_closed=False):
-        for attempt in range(4):
-            rows = []
-            seen = set()
-            offset = 0
-            total = None
-            shifted = False
-            while True:
-                args = [
-                    "issue", "list",
-                    "--project", self.project,
-                    "--limit", "100",
-                    "--offset", str(offset),
-                    "--fields", ISSUE_LIST_FIELDS,
-                ]
-                if include_closed:
-                    args.append("--include-closed")
-                else:
-                    args.extend(["--status", OPEN_STATUSES])
-                page = self.io.cli(*args)
-                if not isinstance(page, dict) or not isinstance(page.get("issues"), list):
-                    raise RuntimeError("Incomplete issue list response")
-                batch = page["issues"]
-                has_more = bool(page.get("has_more"))
-                if has_more and not batch:
-                    raise RuntimeError("Empty paginated issue page")
-                if total is None:
-                    total = page.get("total")
-                elif page.get("total") is not None and page.get("total") != total:
-                    if attempt < 3:
-                        shifted = True
-                        break
-                    raise RuntimeError("Issue list changed during pagination")
-                for item in batch:
-                    if item.get("project_id") != self.project or not item.get("id"):
-                        raise RuntimeError("Project mismatch or invalid issue row")
-                    if item["id"] in seen:
-                        if attempt < 3:
-                            shifted = True
-                            break
-                        raise RuntimeError("Duplicate issue page detected")
-                    seen.add(item["id"])
-                    rows.append(item)
-                if shifted:
-                    break
-                if not has_more:
-                    return rows
-                offset += len(batch)
-        raise RuntimeError("Incomplete issue list after 3 retries")
+        return multica_api.paginate_issues(
+            self.io.cli, project=self.project, include_closed=include_closed,
+            statuses=None if include_closed else OPEN_STATUSES, fields=ISSUE_LIST_FIELDS,
+        )
 
     def _issue_runs(self, issue_id, *, active=False):
         args = ["issue", "runs", issue_id]
