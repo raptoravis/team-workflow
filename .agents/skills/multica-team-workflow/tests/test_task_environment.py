@@ -165,3 +165,13 @@ class TaskEnvironment(unittest.TestCase):
                 persistent_temp=str(persistent),
             )
             self.assertEqual(posix_sanitized["TMPDIR"], str(persistent))
+
+            # POSIX TEMP/TMP/TMPDIR pointing at acp-temp are all sanitized too.
+            posix_all = env.daemon_process_env(
+                {"PATH": "/usr/bin", "TEMP": str(ephemeral), "TMP": str(ephemeral), "TMPDIR": str(ephemeral)},
+                platform="linux",
+                persistent_temp=str(persistent),
+            )
+            self.assertEqual(posix_all["TMPDIR"], str(persistent))
+            self.assertEqual(posix_all["TEMP"], str(persistent))
+            self.assertEqual(posix_all["TMP"], str(persistent))
