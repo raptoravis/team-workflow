@@ -223,20 +223,14 @@ def stage_finding(
         raise ValueError(f"Missing control_issue on {role} claim")
 
     draft_id = uuid.uuid4().hex[:12]
-    comment_header = f"{DRAFT_MARKER_PREFIX}{draft_id} {norm_kind} {formatted_title}"
-    comment_body = f"{comment_header}\n\n{body}"
-    comment = cli("issue", "comment", "add", issue_id, "--content-stdin", stdin=comment_body)
-    comment_id = comment.get("id") if isinstance(comment, dict) else None
-    if not isinstance(comment_id, str) or not comment_id:
-        raise RuntimeError("Failed to confirm staged draft comment")
-
     existing = parse_intake_requests(meta.get("mtw_intake_requests"))
     items = list(existing["items"]) if existing and existing.get("ticket") == ticket else []
     entry: dict[str, Any] = {
         "id": draft_id,
         "kind": norm_kind,
         "title": formatted_title,
-        "comment_id": comment_id,
+        # Reserve the exact serialized width of a Multica comment UUID before posting.
+        "comment_id": str(uuid.UUID(int=0)),
     }
     if priority:
         entry["priority"] = priority
@@ -251,7 +245,29 @@ def stage_finding(
         "source": "testcasebot" if role == "testcase" else "qabot",
         "items": items,
     }
-    cli("issue", "metadata", "set", issue_id, "--key", "mtw_intake_requests", "--type", "string", "--value", _compact_json(payload))
+    set_requests = ("issue", "metadata", "set", issue_id, "--key", "mtw_intake_requests", "--type", "string", "--value")
+    if sys.platform == "win32":
+        command = multica_api.cli_command(*set_requests, _compact_json(payload))
+        try:
+            multica_api.check_command_length(command)
+        except ValueError:
+            message = "mtw_intake_requests 超过 Windows 命令行长度上限，未发布本条评论。请缩短标题或功能 ID 后重试。"
+            if len(items) > 1:
+                message += "也可用 handoff 交接已登记的草案。"
+            return {
+                "status": "error",
+                "error": message,
+                "count": len(items) - 1,
+            }
+
+    comment_header = f"{DRAFT_MARKER_PREFIX}{draft_id} {norm_kind} {formatted_title}"
+    comment_body = f"{comment_header}\n\n{body}"
+    comment = cli("issue", "comment", "add", issue_id, "--content-stdin", stdin=comment_body)
+    comment_id = comment.get("id") if isinstance(comment, dict) else None
+    if not isinstance(comment_id, str) or not comment_id:
+        raise RuntimeError("Failed to confirm staged draft comment")
+    entry["comment_id"] = comment_id
+    cli(*set_requests, _compact_json(payload))
     return {"status": "staged", "draft_id": draft_id, "comment_id": comment_id, "count": len(items), "item": entry}
 
 
