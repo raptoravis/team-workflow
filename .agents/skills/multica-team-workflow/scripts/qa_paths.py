@@ -193,6 +193,8 @@ _REQUIRED = {
     (_DSH, "session-read-coalescing"): ("advanced_mode", "remote_read_cache"),
     (_DSH, "session-skill-read-isolation"): ("advanced_mode", "remote_read_cache"),
     ("creator-deck-editor-draft-recovery", "embedded-playtest"): ("advanced_mode",),
+    ("creator-chapter-room-npc-placement", "chapter-confirm-room-conflict-i18n"): ("paid",),
+    ("creator-english-copy-punctuation-closure", "tool-copy-checkpoint"): ("paid",),
     (_TRIAL, "save-transfer"): ("login_flow",),
     ("ops-model-defaults-console", None): ("admin", "ops_write"),
     ("billing-membership-checkout-ledger", None): ("paid",),
@@ -206,7 +208,7 @@ _PREREQUISITES = {
     "login_flow": r"从创作入口完成邮箱登录|对话后登录|登录过户",
     "admin": r"以管理员访问|有审核权限的账号|有权限账号访问 /studio",
     "ops_write": r"在 /ops 关闭|切换手动与自动策略|禁用当前默认创作模型|清除阶段完成标记",
-    "paid": r"结账取消与回调成功|库存扣减|补图/重跑循环片",
+    "paid": r"结账取消与回调成功|库存扣减|补图/重跑循环片|generation-checkpoint/rewind|回退.{0,12}检查点",
 }
 
 
@@ -217,6 +219,11 @@ def requirements(fid, path, focus, doki):
         req.extend(key for key, pattern in _PREREQUISITES.items() if re.search(pattern, focus))
         if path and path["profile"] == "guest" and re.search(r"完成(?:邮箱)?登录|提交验证码|登录成功后", focus):
             req.append("login_flow")
+        if path and path["profile"] == "creator" and re.search(r"待确认的.{0,24}检查点", focus):
+            if re.search(r"(?:另验证|另用).{0,20}剧本", focus):
+                req.append("paid")
+            elif "free_story" not in req and "paid" not in req:
+                req.append("free_story")
     return list(dict.fromkeys(req))
 
 

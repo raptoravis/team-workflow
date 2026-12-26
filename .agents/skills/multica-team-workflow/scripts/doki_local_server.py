@@ -186,18 +186,26 @@ def _state_lock(root, timeout_seconds=30.0):
     )
 
 
+_WIN_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
 def _no_window_flags():
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
-def _detached_flags():
+def _detached_flags(*, breakaway=True):
     if os.name != "nt":
         return 0
-    return (
+    # Avoid combining DETACHED_PROCESS with CREATE_NO_WINDOW; explicitly request
+    # CREATE_BREAKAWAY_FROM_JOB so the shared local server survives when an agent
+    # command's Windows Job Object (KILL_ON_JOB_CLOSE | BREAKAWAY_OK) closes.
+    flags = (
         getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     )
+    if breakaway:
+        flags |= getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", _WIN_CREATE_BREAKAWAY_FROM_JOB)
+    return flags
 
 
 def _get_kernel32():
@@ -461,21 +469,36 @@ def server_root(root_override=None):
     return raw_base.resolve()
 
 
-def _load_state(root):
+def _read_state_checked(root):
+    """Return parsed state, empty default if missing, or None on transient read/parse errors."""
     path = root / "state.json"
     if not path.is_file():
         return {"version": 1, "latest_sha": None, "instances": {}}
     try:
         data = json.loads(path.read_text(encoding="utf8"))
     except (OSError, ValueError):
-        return {"version": 1, "latest_sha": None, "instances": {}}
+        return None
     if not isinstance(data, dict) or not isinstance(data.get("instances"), dict):
+        return None
+    return data
+
+
+def _load_state(root):
+    data = _read_state_checked(root)
+    if data is None:
         return {"version": 1, "latest_sha": None, "instances": {}}
     return data
 
 
 def _save_state(root, state):
-    save(root / "state.json", state)
+    for attempt in range(4):
+        try:
+            save(root / "state.json", state)
+            return
+        except PermissionError as exc:
+            if os.name != "nt" or attempt >= 3 or getattr(exc, "winerror", None) not in (5, 32, None):
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def _active_leases(inst, now):
@@ -583,6 +606,7 @@ def _remove_snapshot(path_str, root=None):
         return
     nm = snap / "frontend" / "node_modules"
     stamp = snap / "frontend" / ".mtw-node-modules.sha256"
+    deps_stamp = snap / "frontend" / ".mtw-node-modules-deps.sha256"
     # Salvage clean node_modules into deps/frontend-spare so the next SHA avoids npm ci.
     if (root and nm.is_dir() and not nm.is_symlink()
             and not (hasattr(nm, "is_junction") and nm.is_junction())
@@ -590,13 +614,18 @@ def _remove_snapshot(path_str, root=None):
             and stamp.is_file()):
         with suppress(OSError):
             stamp_hash = stamp.read_text(encoding="ascii").strip()
+            deps_hash = deps_stamp.read_text(encoding="ascii").strip() if deps_stamp.is_file() else ""
+            if not deps_hash and (snap / "frontend" / "package-lock.json").is_file():
+                deps_hash = _sha256_files(_frontend_deps_files(snap))
             spare_dir = Path(root) / "deps" / "frontend-spare"
             spare_nm = spare_dir / "node_modules"
             spare_lock = spare_dir / "lock.sha256"
+            spare_deps = spare_dir / "deps.sha256"
             spare_valid = (
                 (spare_nm / "next" / "dist" / "bin" / "next").is_file()
                 and spare_lock.is_file()
                 and spare_lock.read_text(encoding="ascii").strip() == stamp_hash
+                and (not deps_hash or (spare_deps.is_file() and spare_deps.read_text(encoding="ascii").strip() == deps_hash))
             )
             if not spare_valid:
                 if spare_nm.exists() or spare_nm.is_symlink():
@@ -606,6 +635,10 @@ def _remove_snapshot(path_str, root=None):
                 spare_dir.mkdir(parents=True, exist_ok=True)
                 nm.rename(spare_nm)
                 spare_lock.write_text(stamp_hash, encoding="ascii")
+                if deps_hash:
+                    spare_deps.write_text(deps_hash, encoding="ascii")
+                elif spare_deps.exists():
+                    spare_deps.unlink()
     with suppress(OSError):
         _unlink_junction_or_symlink(nm)
     with suppress(OSError):
@@ -913,6 +946,21 @@ def _page_ok(port, path="/", *, timeout=30):
     return status is not None and 200 <= status < 300
 
 
+def _frontend_deps_files(root_dir):
+    """Manifests that determine third-party npm packages (workspace packages are rebound separately)."""
+    fe = root_dir / "frontend"
+    files = [fe / "package.json", fe / "package-lock.json"]
+    pkgs_root = root_dir / "packages"
+    if pkgs_root.is_dir():
+        for pkg_dir in sorted(pkgs_root.iterdir()):
+            if not pkg_dir.is_dir() or pkg_dir.is_symlink() or getattr(pkg_dir, "is_junction", lambda: False)():
+                continue
+            manifest = pkg_dir / "package.json"
+            if manifest.is_file() and not manifest.is_symlink():
+                files.append(manifest)
+    return files
+
+
 def _frontend_lock_files(root_dir):
     fe = root_dir / "frontend"
     files = [fe / "package.json", fe / "package-lock.json"]
@@ -963,10 +1011,44 @@ def _rebind_workspace_packages(snapshot, nm):
 
 
 def _copy_checkout_node_modules(cand_nm, nm):
+    def _clean_dest():
+        if nm.exists() or nm.is_symlink():
+            _unlink_junction_or_symlink(nm)
+            if nm.exists():
+                shutil.rmtree(nm, ignore_errors=True)
+
+    if os.name == "nt":
+        robocopy = shutil.which("robocopy")
+        if robocopy:
+            _clean_dest()
+            nm.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                [
+                    robocopy, str(cand_nm), str(nm),
+                    "/E", "/XJ", "/MT:16", "/R:1", "/W:1",
+                    "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
+                    "/XD", ".cache",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=300,
+                creationflags=_no_window_flags(),
+            )
+            src_next = cand_nm / "next" / "dist" / "bin" / "next"
+            dst_next = nm / "next" / "dist" / "bin" / "next"
+            # robocopy returns 0..7 on success; >=8 indicates copy failure.
+            if 0 <= res.returncode < 8 and (not src_next.is_file() or dst_next.is_file()):
+                return
+            _clean_dest()
+
     def _ignore(dirpath, names):
         ignored = []
         base = Path(dirpath)
         for name in names:
+            if name == ".cache":
+                ignored.append(name)
+                continue
             entry = base / name
             if getattr(entry, "is_junction", lambda: False)():
                 ignored.append(name)
@@ -975,41 +1057,106 @@ def _copy_checkout_node_modules(cand_nm, nm):
     try:
         shutil.copytree(cand_nm, nm, symlinks=True, ignore=_ignore)
     except OSError:
-        if nm.exists() or nm.is_symlink():
-            _unlink_junction_or_symlink(nm)
-            if nm.exists():
-                shutil.rmtree(nm, ignore_errors=True)
+        _clean_dest()
         shutil.copytree(cand_nm, nm, symlinks=False, ignore=_ignore)
+
+
+def _read_stamp(path):
+    if not path.is_file():
+        return ""
+    with suppress(OSError):
+        return path.read_text(encoding="ascii").strip()
+    return ""
+
+
+def _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash):
+    snaps = Path(root) / "snapshots"
+    if not snaps.is_dir():
+        return []
+    snap_resolved = Path(snapshot).resolve()
+    candidates = []
+    for child in sorted(snaps.iterdir()):
+        if not child.is_dir() or child.is_symlink() or getattr(child, "is_junction", lambda: False)():
+            continue
+        if ".tmp-" in child.name or child.resolve() == snap_resolved:
+            continue
+        cand_nm = child / "frontend" / "node_modules"
+        if (cand_nm.is_symlink() or getattr(cand_nm, "is_junction", lambda: False)()
+                or not (cand_nm / "next" / "dist" / "bin" / "next").is_file()):
+            continue
+        cand_lock = _read_stamp(child / "frontend" / ".mtw-node-modules.sha256")
+        cand_deps = _read_stamp(child / "frontend" / ".mtw-node-modules-deps.sha256")
+        if cand_lock == lock_hash or (deps_hash and cand_deps == deps_hash):
+            candidates.append(cand_nm)
+    return candidates
 
 
 def _ensure_frontend_modules(root, snapshot, repo):
     fe = snapshot / "frontend"
     nm = fe / "node_modules"
     stamp = fe / ".mtw-node-modules.sha256"
+    deps_stamp = fe / ".mtw-node-modules-deps.sha256"
     lock_hash = _sha256_files(_frontend_lock_files(snapshot))
+    deps_hash = _sha256_files(_frontend_deps_files(snapshot))
     next_bin = nm / "next" / "dist" / "bin" / "next"
+
+    def _finalize():
+        _rebind_workspace_packages(snapshot, nm)
+        stamp.write_text(lock_hash, encoding="ascii")
+        deps_stamp.write_text(deps_hash, encoding="ascii")
+        return nm
+
     if (next_bin.is_file() and not nm.is_symlink()
             and not (hasattr(nm, "is_junction") and nm.is_junction())
-            and stamp.is_file() and stamp.read_text(encoding="ascii").strip() == lock_hash):
-        _rebind_workspace_packages(snapshot, nm)
-        return nm
+            and (_read_stamp(stamp) == lock_hash or _read_stamp(deps_stamp) == deps_hash)):
+        return _finalize()
     # Next.js 16 Turbopack enforces hermetic root resolution inside <snapshot>;
     # keep node_modules physically inside <snapshot>/frontend (no out-of-root junction).
     _unlink_junction_or_symlink(nm)
     if nm.exists():
         shutil.rmtree(nm, ignore_errors=True)
-    # Fast path: adopt a matching idle cached node_modules from deps/frontend-spare via same-volume rename.
+    # Tier 1: O(1) adopt a matching idle cached node_modules from deps/frontend-spare via same-volume rename.
     spare_dir = root / "deps" / "frontend-spare"
     spare_nm = spare_dir / "node_modules"
-    spare_stamp = spare_dir / "lock.sha256"
+    spare_lock = spare_dir / "lock.sha256"
+    spare_deps = spare_dir / "deps.sha256"
     if ((spare_nm / "next" / "dist" / "bin" / "next").is_file()
-            and spare_stamp.is_file() and spare_stamp.read_text(encoding="ascii").strip() == lock_hash):
+            and (_read_stamp(spare_lock) == lock_hash or _read_stamp(spare_deps) == deps_hash)):
         with suppress(OSError):
             spare_nm.rename(nm)
             if next_bin.is_file():
-                _rebind_workspace_packages(snapshot, nm)
-                stamp.write_text(lock_hash, encoding="ascii")
-                return nm
+                return _finalize()
+    # Tier 2: fast local copy from an active sibling snapshot or matching checkout BEFORE slow npm ci.
+    def _try_copy(cand_nm):
+        try:
+            _unlink_junction_or_symlink(nm)
+            if nm.exists():
+                shutil.rmtree(nm, ignore_errors=True)
+            _copy_checkout_node_modules(cand_nm, nm)
+            if next_bin.is_file():
+                return _finalize()
+        except (OSError, subprocess.SubprocessError):
+            with suppress(OSError):
+                _unlink_junction_or_symlink(nm)
+                if nm.exists():
+                    shutil.rmtree(nm, ignore_errors=True)
+        return None
+
+    for cand_nm in _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash):
+        copied = _try_copy(cand_nm)
+        if copied is not None:
+            return copied
+    for checkout in _candidate_checkouts(repo):
+        cand_nm = checkout / "frontend" / "node_modules"
+        if (cand_nm.is_symlink() or getattr(cand_nm, "is_junction", lambda: False)()
+                or not (cand_nm / "next" / "dist" / "bin" / "next").is_file()):
+            continue
+        if (_sha256_files(_frontend_lock_files(checkout)) == lock_hash
+                or _sha256_files(_frontend_deps_files(checkout)) == deps_hash):
+            copied = _try_copy(cand_nm)
+            if copied is not None:
+                return copied
+    # Tier 3: fallback to clean npm ci when no matching local node_modules is available.
     env = _clean_tool_env()
     res = subprocess.run(
         _npm_command(["ci", "--prefer-offline", "--no-audit", "--no-fund"]),
@@ -1022,25 +1169,7 @@ def _ensure_frontend_modules(root, snapshot, repo):
         creationflags=_no_window_flags(),
     )
     if res.returncode == 0 and next_bin.is_file():
-        _rebind_workspace_packages(snapshot, nm)
-        stamp.write_text(lock_hash, encoding="ascii")
-        return nm
-    for checkout in _candidate_checkouts(repo):
-        cand_fe = checkout / "frontend"
-        cand_nm = cand_fe / "node_modules"
-        if not (cand_nm / "next" / "dist" / "bin" / "next").is_file():
-            continue
-        cand_hash = _sha256_files(_frontend_lock_files(checkout))
-        if cand_hash == lock_hash:
-            if nm.exists() or nm.is_symlink():
-                _unlink_junction_or_symlink(nm)
-                if nm.exists():
-                    shutil.rmtree(nm, ignore_errors=True)
-            _copy_checkout_node_modules(cand_nm, nm)
-            if next_bin.is_file():
-                _rebind_workspace_packages(snapshot, nm)
-                stamp.write_text(lock_hash, encoding="ascii")
-                return nm
+        return _finalize()
     raise ValueError("Unable to prepare frontend node_modules for local server")
 
 
@@ -1132,16 +1261,23 @@ def _start_supervisor(root, sha, snapshot, python_exe, frontend_port, backend_po
         "--backend-port", str(backend_port),
     ]
     with sup_log.open("ab") as log_file:
-        proc = subprocess.Popen(
-            cmd,
+        kwargs = dict(
             cwd=str(root),
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=log_file,
-            creationflags=_detached_flags(),
+            creationflags=_detached_flags(breakaway=True),
             start_new_session=(os.name != "nt"),
             close_fds=True,
         )
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except PermissionError as exc:
+            # Nested Windows Job Objects without BREAKAWAY_OK reject CREATE_BREAKAWAY_FROM_JOB (ERROR_ACCESS_DENIED=5).
+            if os.name != "nt" or getattr(exc, "winerror", None) not in (5, None):
+                raise
+            kwargs["creationflags"] = _detached_flags(breakaway=False)
+            proc = subprocess.Popen(cmd, **kwargs)
     return proc.pid
 
 
@@ -1469,14 +1605,26 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
         with suppress(OSError):
             save(_pid_file(root, sha), pid_payload)
 
+        seen_registered = False
+        loop_started = time.monotonic()
         while not stop_event.is_set():
             if backend.poll() is not None or frontend.poll() is not None:
                 return 1
             now = time.time()
-            state = _load_state(root)
+            state = None
+            with suppress(TimeoutError):
+                with _state_lock(root, timeout_seconds=5.0):
+                    state = _read_state_checked(root)
+            if state is None:
+                stop_event.wait(10)
+                continue
             inst = state.get("instances", {}).get(sha)
             if not isinstance(inst, dict) or inst.get("supervisor_pid") != os.getpid():
+                if not seen_registered and (time.monotonic() - loop_started) < 30:
+                    stop_event.wait(1)
+                    continue
                 return 0
+            seen_registered = True
             active = _active_leases(inst, now)
             ttl = IDLE_TTL_SECONDS if state.get("latest_sha") == sha else STALE_IDLE_TTL_SECONDS
             if not active and (now - float(inst.get("last_used_at") or 0)) > ttl:

@@ -1007,3 +1007,151 @@ test('openQA sends Sec-Fetch-Site and loopback __Secure- session cookies across 
     await qa.browser.close()
   }
 })
+
+test('freeReviewGuard releaseApproval allows bounded 4xx validation retries without loosening other stages', async () => {
+  const key = '12345678-1234-1234-1234-123456789abc'
+  const packId = 'creator_playtest_' + createHash('sha256').update('42:' + key).digest('hex').slice(0, 32)
+  const path = '/api/creator/packs/' + packId + '/generation-checkpoint'
+  const row = { packId, status: 'review', reviewStage: 'chapters', error: null }
+  const body = { stage: 'chapters', payload: { chapters: [] } }
+  const guard = freeReviewGuard(42, () => ({ packId, status: 'used' }), () => [row])
+  guard.arm(key)
+
+  await guard.approve(path, 'PATCH', body)
+  assert.equal(guard.releaseApproval('source'), false)
+  assert.equal(guard.releaseApproval('cover'), false)
+  await assert.rejects(guard.approve(path, 'PATCH', body), /QA review not permitted/)
+
+  for (let attempt = 1; attempt <= 10; attempt++) {
+    assert.equal(guard.releaseApproval('chapters'), true, `expected release on attempt ${attempt}`)
+    await guard.approve(path, 'PATCH', body)
+  }
+  assert.equal(guard.releaseApproval('chapters'), false)
+  await assert.rejects(guard.approve(path, 'PATCH', body), /QA review not permitted/)
+})
+
+test('openQA checkpoint route releases approval on 4xx validation errors but keeps lock on 2xx and 5xx', async t => {
+  const repo = mkdtempSync(join(tmpdir(), 'mtw-openqa-checkpoint-'))
+  t.after(() => rmSync(repo, { recursive: true, force: true }))
+  const modules = join(repo, 'frontend', 'node_modules')
+  mkdirSync(modules, { recursive: true })
+  writeFileSync(join(modules, 'playwright.js'), 'module.exports = {}')
+  const stub = createRequire(join(repo, 'frontend', 'package.json'))('playwright')
+
+  const listen = Server.prototype.listen
+  const redirected = testSlotPathFactory(t)
+  t.mock.method(Server.prototype, 'listen', function (options, ready) {
+    const match = options.path?.match(/mtw-doki-qa-[0-9a-f]{12}-([123])(?:\.sock)?$/)
+    assert.ok(match, `unexpected slot lock path: ${options.path}`)
+    return listen.call(this, { ...options, path: redirected(Number(match[1])) }, ready)
+  })
+
+  const sha = 'a'.repeat(40)
+  const run = '01234567-1234-1234-1234-0123456789ab'
+  const localOrigin = 'http://127.0.0.1:35178'
+  const sessionId = 'e'.repeat(32)
+  const packId = 'creator_playtest_' + '9'.repeat(32)
+  const prevEnv = {
+    E2E_GATE_PASSWORD: process.env.E2E_GATE_PASSWORD,
+    E2E_AUTH_CODE: process.env.E2E_AUTH_CODE,
+    MTW_DOKI_QA_ORIGIN: process.env.MTW_DOKI_QA_ORIGIN,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+  process.env.E2E_GATE_PASSWORD = 'gate-local'
+  process.env.E2E_AUTH_CODE = '042042'
+  process.env.MTW_DOKI_QA_ORIGIN = localOrigin
+
+  let activeStage = 'chapters'
+  const makeApiClient = jar => ({
+    async storageState() { return { cookies: structuredClone(jar), origins: [] } },
+    async fetch(url, opts = {}) {
+      const parsed = new URL(url)
+      if (parsed.pathname === '/api/deploy-info') {
+        return { ok: () => true, status: () => 200, json: async () => ({ available: true, branch: 'dev', commit: sha }) }
+      }
+      if (parsed.pathname === '/api/auth/email/send-code') {
+        return { ok: () => true, status: () => 200, json: async () => ({ ok: true }) }
+      }
+      if (parsed.pathname === '/api/auth/email/verify') {
+        return {
+          ok: () => true, status: () => 200,
+          json: async () => ({ session_id: sessionId, user: { id: '42', email: opts.data.email, permissions: [] } }),
+        }
+      }
+      if (parsed.pathname === '/api/auth/me') {
+        return { ok: () => true, status: () => 200, json: async () => ({ id: '42', email: qaEmail(1), permissions: [] }) }
+      }
+      if (parsed.pathname === '/api/billing/me') {
+        return { ok: () => true, status: () => 200, json: async () => ({ creatorFirstStory: { packId, status: 'used' }, liveChat: { trial: { remaining: 0 } } }) }
+      }
+      if (parsed.pathname === '/api/creator/packs/generations') {
+        return {
+          ok: () => true, status: () => 200,
+          json: async () => [{ packId, status: 'review', reviewStage: activeStage, error: null }],
+        }
+      }
+      return { ok: () => false, status: () => 404, json: async () => ({}) }
+    },
+    async dispose() {},
+  })
+
+  let routeHandler
+  stub.request = {
+    newContext: async ({ storageState }) => makeApiClient(structuredClone(storageState?.cookies ?? [])),
+  }
+  stub.chromium = {
+    launch: async () => {
+      const emitter = new EventEmitter()
+      return Object.assign(emitter, {
+        newContext: async ({ storageState }) => ({
+          request: makeApiClient(structuredClone(storageState?.cookies ?? [])),
+          route: async (_pattern, handler) => { routeHandler = handler },
+          newPage: async () => ({
+            url: () => localOrigin + '/',
+            goto: async () => ({ ok: () => true }),
+          }),
+        }),
+        close: async () => {},
+      })
+    },
+  }
+
+  const qa = await openQA(repo, run, sha, { creator: true, locale: 'en' })
+  try {
+    const sendPatch = async (stage, statusCode) => {
+      let outcome = null
+      await routeHandler({
+        request: () => ({
+          method: () => 'PATCH',
+          url: () => `${localOrigin}/api/creator/packs/${packId}/generation-checkpoint`,
+          headers: () => ({ authorization: `DokiSession ${sessionId}`, origin: localOrigin }),
+          allHeaders: async () => ({ authorization: `DokiSession ${sessionId}`, origin: localOrigin }),
+          postDataJSON: () => ({ stage, payload: { items: [] } }),
+        }),
+        fetch: async () => ({ ok: () => statusCode >= 200 && statusCode < 300, status: () => statusCode }),
+        fulfill: async ({ response }) => { outcome = { kind: 'fulfilled', status: response.status() } },
+        abort: async why => { outcome = { kind: 'aborted', why } },
+        continue: () => { throw Error('expected route.fetch for checkpoint PATCH') },
+      })
+      return outcome
+    }
+
+    assert.deepEqual(await sendPatch('chapters', 422), { kind: 'fulfilled', status: 422 })
+    assert.deepEqual(await sendPatch('chapters', 422), { kind: 'fulfilled', status: 422 })
+    assert.deepEqual(await sendPatch('chapters', 200), { kind: 'fulfilled', status: 200 })
+    assert.deepEqual(await sendPatch('chapters', 200), { kind: 'aborted', why: 'blockedbyclient' })
+    assert.match(qa.blocked.at(-1), /QA review not permitted/)
+
+    activeStage = 'locations'
+    assert.deepEqual(await sendPatch('locations', 500), { kind: 'fulfilled', status: 500 })
+    assert.deepEqual(await sendPatch('locations', 200), { kind: 'aborted', why: 'blockedbyclient' })
+    assert.match(qa.blocked.at(-1), /QA review not permitted/)
+  } finally {
+    await qa.browser.close()
+  }
+})

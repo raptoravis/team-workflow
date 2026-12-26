@@ -513,6 +513,145 @@ class DokiLocalServerTests(unittest.TestCase):
             proc = subprocess.run([node_bin, "--test", str(test_mjs)], capture_output=True, text=True, timeout=60, check=False)
             self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
+    def test_windows_detached_flags_breakaway_and_fallback(self):
+        cng = 0x00000200
+        cnw = 0x08000000
+        det = 0x00000008
+        brk = 0x01000000
+        with patch.object(srv.os, "name", "nt"), \
+                patch.object(srv.subprocess, "CREATE_NEW_PROCESS_GROUP", cng, create=True), \
+                patch.object(srv.subprocess, "CREATE_NO_WINDOW", cnw, create=True), \
+                patch.object(srv.subprocess, "DETACHED_PROCESS", det, create=True), \
+                patch.object(srv.subprocess, "CREATE_BREAKAWAY_FROM_JOB", brk, create=True):
+            flags = srv._detached_flags()
+            self.assertTrue(flags & brk)
+            self.assertTrue(flags & cng)
+            self.assertTrue(flags & cnw)
+            self.assertFalse(flags & det)
+            fb_flags = srv._detached_flags(breakaway=False)
+            self.assertFalse(fb_flags & brk)
+            self.assertTrue(fb_flags & cng)
+            self.assertTrue(fb_flags & cnw)
+
+            seen_flags = []
+
+            def fake_popen(cmd, **kw):
+                seen_flags.append(kw["creationflags"])
+                if len(seen_flags) == 1:
+                    err = PermissionError("access denied")
+                    err.winerror = 5
+                    raise err
+                return SimpleNamespace(pid=65432)
+
+            with patch.object(srv.subprocess, "Popen", side_effect=fake_popen):
+                pid = srv._start_supervisor(self.root, self.sha1, self.root / "snapshots" / self.sha1, self.root / "py", 35178, 18875)
+            self.assertEqual(pid, 65432)
+            self.assertEqual(seen_flags, [flags, fb_flags])
+
+    def test_frontend_modules_fast_copy_from_peer_snapshot_and_sdk_rebind_skips_npm_ci(self):
+        snap1 = self.root / "snapshots" / self.sha1
+        snap2 = self.root / "snapshots" / self.sha2
+        for snap, sdk_ver in ((snap1, "1"), (snap2, "2")):
+            (snap / "frontend").mkdir(parents=True, exist_ok=True)
+            (snap / "frontend" / "package.json").write_text('{"name":"fe"}\n', encoding="utf-8")
+            (snap / "frontend" / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
+            sdk = snap / "packages" / "dokiworlds-ext-sdk"
+            (sdk / "src").mkdir(parents=True, exist_ok=True)
+            (sdk / "package.json").write_text('{"name":"dokiworlds-ext-sdk"}\n', encoding="utf-8")
+            (sdk / "src" / "index.js").write_text(f"export const V = {sdk_ver};\n", encoding="utf-8")
+
+        nm1 = snap1 / "frontend" / "node_modules"
+        next1 = nm1 / "next" / "dist" / "bin" / "next"
+        next1.parent.mkdir(parents=True, exist_ok=True)
+        next1.write_text("next-bin", encoding="utf-8")
+        (nm1 / ".cache").mkdir(parents=True, exist_ok=True)
+        (nm1 / ".cache" / "volatile.tmp").write_text("ignore-me", encoding="utf-8")
+        (snap1 / "frontend" / ".mtw-node-modules.sha256").write_text(
+            srv._sha256_files(srv._frontend_lock_files(snap1)), encoding="ascii"
+        )
+        (snap1 / "frontend" / ".mtw-node-modules-deps.sha256").write_text(
+            srv._sha256_files(srv._frontend_deps_files(snap1)), encoding="ascii"
+        )
+
+        # Even though deps/frontend-spare is absent and sdk src changed between sha1 and sha2,
+        # deps_hash matches so snap2 copies from peer snap1 and rebinds sdk without running npm ci.
+        orig_run = subprocess.run
+
+        def guard_run(cmd, *a, **kw):
+            if any("npm" in str(part).lower() for part in cmd):
+                raise AssertionError("npm ci must not run when matching peer snapshot exists")
+            return orig_run(cmd, *a, **kw)
+
+        with patch.object(srv.subprocess, "run", side_effect=guard_run):
+            nm2 = srv._ensure_frontend_modules(self.root, snap2, self.repo)
+
+        self.assertTrue((nm2 / "next" / "dist" / "bin" / "next").is_file())
+        self.assertFalse((nm2 / ".cache").exists())
+        self.assertIn("V = 2", (nm2 / "dokiworlds-ext-sdk" / "src" / "index.js").read_text(encoding="utf-8"))
+
+        # When package-lock.json actually changes, both lock_hash and deps_hash differ -> must fall back to npm ci.
+        sha3 = "c" * 40
+        snap3 = self.root / "snapshots" / sha3
+        (snap3 / "frontend").mkdir(parents=True, exist_ok=True)
+        (snap3 / "frontend" / "package.json").write_text('{"name":"fe"}\n', encoding="utf-8")
+        (snap3 / "frontend" / "package-lock.json").write_text('{"lockfileVersion":3,"changed":true}\n', encoding="utf-8")
+        npm_calls = []
+
+        def fake_npm(cmd, *a, **kw):
+            npm_calls.append(cmd)
+            nb = snap3 / "frontend" / "node_modules" / "next" / "dist" / "bin" / "next"
+            nb.parent.mkdir(parents=True, exist_ok=True)
+            nb.write_text("next-new", encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(srv.subprocess, "run", side_effect=fake_npm), \
+                patch.object(srv, "_candidate_checkouts", return_value=[]):
+            nm3 = srv._ensure_frontend_modules(self.root, snap3, self.repo)
+        self.assertEqual(len(npm_calls), 1)
+        self.assertTrue((nm3 / "next" / "dist" / "bin" / "next").is_file())
+
+    def test_supervise_survives_transient_state_read_error_and_exits_when_evicted(self):
+        snap = self.root / "snapshots" / self.sha1
+        (snap / "backend").mkdir(parents=True, exist_ok=True)
+        (snap / "frontend").mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+        class AliveProc:
+            def __init__(self, pid):
+                self.pid = pid
+
+            def poll(self):
+                return None
+
+        procs = [AliveProc(72001), AliveProc(72002)]
+        my_pid = os.getpid()
+        # Tick 1: not yet written (startup grace); Tick 2: registered; Tick 3: transient read error (None); Tick 4: evicted.
+        states = iter([
+            {"version": 1, "latest_sha": None, "instances": {}},
+            {"version": 1, "latest_sha": self.sha1, "instances": {
+                self.sha1: {"supervisor_pid": my_pid, "last_used_at": 1000.0, "leases": {}}
+            }},
+            None,
+            {"version": 1, "latest_sha": None, "instances": {}},
+        ])
+        read_count = 0
+
+        def fake_read_state(root):
+            nonlocal read_count
+            read_count += 1
+            return next(states)
+
+        with patch.object(srv.subprocess, "Popen", side_effect=lambda *a, **kw: procs.pop(0)), \
+                patch.object(srv, "_health_ok", return_value=True), \
+                patch.object(srv, "_read_state_checked", side_effect=fake_read_state), \
+                patch.object(srv.time, "time", return_value=1005.0), \
+                patch.object(srv.threading.Event, "wait", return_value=False), \
+                patch.object(srv, "_terminate_pid_tree"):
+            rc = srv._supervise(self.root, self.sha1, snap, self.root / "py", 35178, 18875)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(read_count, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -450,3 +450,74 @@ class QAPathTests(unittest.TestCase):
         self.assertNotEqual(ticket, meta["mtw_ticket"])
         self.assertEqual(issue["assignee_id"], "agent-qa")
         self.assertEqual(len(sessions(io)), 1)
+
+    def test_doki_unconfirmed_checkpoint_and_rewind_paths_require_creator_or_paid(self):
+        conflict = dict(
+            id="chapter-confirm-room-conflict-i18n",
+            profile="creator",
+            requires=[],
+            focus="进入待确认的章节检查点并验证冲突校验，另验证一个新剧本。",
+            expected="422 文案在三语下正确且保留草稿。",
+        )
+        io = catalog([conflict], version=2, fid="creator-chapter-room-npc-placement")
+        report = dispatch(io)
+        self.assertEqual(sessions(io), [])
+        self.assertEqual(
+            report["qa_gaps"],
+            {"creator-chapter-room-npc-placement/chapter-confirm-room-conflict-i18n": ["paid"]},
+        )
+        self.assertFalse(report["blocked"])
+        self.assertEqual(
+            qa_paths.paths_for(dict(id="creator-chapter-room-npc-placement", paths=[conflict]), False),
+            [conflict],
+        )
+
+        tool_paths = [
+            dict(
+                id="tool-copy-checkpoint",
+                profile="creator",
+                requires=[],
+                focus="在待确认的英文检查点核对工具文案，另用中文剧本对照。",
+                expected="英文标点与中文文案无乱码。",
+            ),
+            dict(
+                id="tool-copy-readonly",
+                profile="creator",
+                requires=[],
+                focus="打开已完成且仅供查看的 V3 故事检查点。",
+                expected="只读检查点展示完整。",
+            ),
+        ]
+        io_copy = catalog(tool_paths, version=2, fid="creator-english-copy-punctuation-closure")
+        report_copy = dispatch(io_copy)
+        self.assertEqual(
+            report_copy["qa_gaps"],
+            {"creator-english-copy-punctuation-closure/tool-copy-checkpoint": ["paid"]},
+        )
+        issue, = sessions(io_copy)
+        self.assertEqual(qa_paths.read_marker(issue)["id"], "tool-copy-readonly")
+        self.assertEqual(qa_paths.read_marker(issue)["requires"], [])
+
+        generic = dict(
+            id="creator-checkpoint-generic",
+            paths=[
+                dict(id="single-pending", profile="creator", requires=[],
+                     focus="打开待确认的章节检查点确认顺序。", expected="顺序正常"),
+                dict(id="multi-story", profile="creator", requires=[],
+                     focus="打开待确认的章节检查点，另用中文剧本核对文案。", expected="双语正常"),
+                dict(id="rewind-text", profile="creator", requires=[],
+                     focus="在章节页执行回退上一检查点操作。", expected="回退正常"),
+                dict(id="rewind-api", profile="creator", requires=[],
+                     focus="验证 generation-checkpoint/rewind 行为。", expected="回退正常"),
+                dict(id="pending-and-rewind", profile="creator", requires=[],
+                     focus="在待确认的章节检查点执行回退当前检查点。", expected="回退正常"),
+            ],
+        )
+        derived = {p["id"]: p["requires"] for p in qa_paths.paths_for(generic, True)}
+        self.assertEqual(derived, {
+            "single-pending": ["free_story"],
+            "multi-story": ["paid"],
+            "rewind-text": ["paid"],
+            "rewind-api": ["paid"],
+            "pending-and-rewind": ["paid"],
+        })

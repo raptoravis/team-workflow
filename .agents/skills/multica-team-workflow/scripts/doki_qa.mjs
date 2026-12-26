@@ -421,6 +421,8 @@ export function freeReviewGuard(owner, check, api) {
   let adopting
   let resuming = false
   const approved = new Set()
+  const rejectedValidationCounts = new Map()
+  const maxValidationRetries = 10
   const resumed = new Set()
   const verifyWaiver = async target => {
     const waiver = await check(target)
@@ -482,6 +484,14 @@ export function freeReviewGuard(owner, check, api) {
         approved.delete(stage)
         throw error
       }
+    },
+    releaseApproval(stage) {
+      if (!textReviewStages.has(stage) || !approved.has(stage)) return false
+      const next = (rejectedValidationCounts.get(stage) ?? 0) + 1
+      if (next > maxValidationRetries) return false
+      rejectedValidationCounts.set(stage, next)
+      approved.delete(stage)
+      return true
     },
     async resume(path, method, headers = {}, body = null) {
       if (!packId || resuming || path !== '/api/creator/packs/' + packId + '/resume/stream' || method !== 'POST') {
@@ -945,9 +955,11 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
               (!isCheckpoint && !isResumeStream)) throw Error('Paid retries and extra media are disabled')
           if (!submitted) await review.adopt()
           if (isCheckpoint) {
-            await review.approve(path, req.method(), req.postDataJSON())
+            const payload = req.postDataJSON()
+            await review.approve(path, req.method(), payload)
             const response = await fetchSameOriginRoute(route, targetOrigin, context.request).catch(() => { throw Error('QA review failed') })
             if (response.status() >= 300 && response.status() < 400) throw Error('QA review redirect refused')
+            if (response.status() >= 400 && response.status() < 500) review.releaseApproval(payload?.stage)
             return route.fulfill({ response })
           }
           await review.resume(path, req.method(), req.headers(), req.postData() ? req.postDataJSON() : null)
