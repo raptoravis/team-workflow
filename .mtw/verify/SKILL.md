@@ -46,7 +46,7 @@ python .mtw/verify/scripts/sandbox_harness.py drive --repo-dir . --sandbox-dir "
 
 取证文件统一保存在树外独立的 `$EVIDENCE_DIR`（不得放在代码仓库内或 `$SANDBOX_DIR` 内部）：
 - `$EVIDENCE_DIR/verify-summary.json`：汇总所有旅程的通过状态、耗时、测试基线 SHA 与快照版本哈希。
-- `$EVIDENCE_DIR/journey-*.json`：每条旅程的脱敏命令轨迹、断言明细与退出码。
+- `$EVIDENCE_DIR/journey-*.json`：每条旅程的通过状态、耗时和观测结果，包括预览平台写入数、模块发现结果或工作窗口状态。
 
 ## Cleanup
 
@@ -62,6 +62,9 @@ python .mtw/verify/scripts/sandbox_harness.py cleanup --repo-dir . --sandbox-dir
 
 ## Features
 
-- `wizard-cli-bootstrap`：管理员套件在 `qa_surface=cli` 形态下的免 Playwright 预检与预览装配。
-- `rsi-explore-audit`：`audit_modules` 白名单模块发现（锁定 `multica-team-workflow`）与提示词效率净化审计视角。
-- `runtime-snapshot-release`：`runtime_bundle.py` 不可变快照静态符号检查与隔离进程导入验证。
+功能 ID 以 [功能目录索引](../features/index.json) 及其分片为准。
+
+- [安装装配与权限门禁](../features/setup/part-install.json) 中的 `wizard-admin-member-provisioning`、`cli-qa-surface-and-zero-pollution` 和 `immutable-runtime-bundle-release` 对应管理员安装预览、CLI 形态适配和运行时快照自检。
+- [探索测试与质量审计](../features/qa/part-explore.json) 中的 `explore-zero-token-probes-and-qa-rotation` 对应探索审计。
+- [巡检守护与飞书通知](../features/ops/part-supervision.json) 中的 `work-window-drain-and-auto-resume` 对应工作窗口契约。
+- [独立工作流与契约工具](../features/tools/part-rsi.json) 中的 `hermetic-offline-verify-sandbox` 对应沙盒生命周期和证据保留。
