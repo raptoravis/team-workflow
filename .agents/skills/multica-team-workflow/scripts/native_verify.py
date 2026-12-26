@@ -343,7 +343,8 @@ class VerifyIO:
                 break
         if check and result.returncode:
             raise RuntimeError(f"git {' '.join(args[:3])} (exit {result.returncode}): {result.stderr.strip() or result.stdout.strip()}")
-        return result.returncode, result.stdout.strip(), result.stderr.strip()
+        stdout = result.stdout if "-z" in args else result.stdout.strip()
+        return result.returncode, stdout, result.stderr.strip()
 
     def git(self, cwd, *args, check=True, timeout=120):
         return self._git(cwd, *args, check=check, timeout=timeout)
@@ -569,24 +570,41 @@ class NativeVerifier:
         return False
 
     def _validate_work_type_paths(self, worktree, work_type, base, *, issue=None):
-        """Enforce strict path boundaries for catalog (Featurebot) and testcase (Testcasebot) issues."""
+        """Enforce strict path and Git index mode/status boundaries for catalog and testcase issues."""
         if work_type not in (CATALOG_LABEL, TESTCASE_LABEL):
             return []
-        _, raw_paths, _ = self.io.git(worktree, "diff", "--cached", "--no-renames", "--name-only", "-z", base, "--")
-        raw_split = raw_paths.split("\0") if "\0" in raw_paths else raw_paths.splitlines()
-        paths = [p.strip() if "\0" not in raw_paths else p for p in raw_split if (p.strip() if "\0" not in raw_paths else p)]
-        if not paths:
+        import playwright_agents as pw
+        _, raw_diff, _ = self.io.git(
+            worktree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "--no-renames", "-z", base, "--"
+        )
+        try:
+            entries = pw.parse_raw_diff(raw_diff)
+        except ValueError:
+            if work_type == CATALOG_LABEL:
+                return ["catalog_disallowed_paths"]
+            if is_verify_skill_maintain_issue(issue):
+                return ["verify_skill_disallowed_paths"]
+            return ["testcase_disallowed_paths"]
+        if not entries:
             return ["empty_staged_diff"]
         if work_type == CATALOG_LABEL:
+            try:
+                paths = pw.validate_raw_diff_entries(
+                    entries, allow_delete=True, allow_mode_change=False, label="Featurebot catalog"
+                )
+            except ValueError:
+                return ["catalog_disallowed_paths"]
             bad = [p for p in paths if not (p.startswith(".mtw/features/") and p.endswith(".json"))]
             return ["catalog_disallowed_paths"] if bad else []
         if work_type == TESTCASE_LABEL and is_verify_skill_maintain_issue(issue):
             try:
+                paths = pw.validate_raw_diff_entries(
+                    entries, allow_delete=True, allow_mode_change=True, label="Verify skill"
+                )
                 validate_verify_skill_paths(paths)
             except ValueError:
                 return ["verify_skill_disallowed_paths"]
             return []
-        import playwright_agents as pw
         pw_root, pw_dir = "", pw.DEFAULT_TEST_DIR
         nstate = self._load_native_state()
         if nstate is not None:
@@ -603,6 +621,9 @@ class NativeVerifier:
                 or pw.DEFAULT_TEST_DIR
             )
         try:
+            paths = pw.validate_raw_diff_entries(
+                entries, allow_delete=False, allow_mode_change=False, label="Testbot"
+            )
             pw.validate_testbot_paths(paths, playwright_root=pw_root, playwright_test_dir=pw_dir)
         except ValueError:
             return ["testcase_disallowed_paths"]
@@ -1144,9 +1165,10 @@ class NativeVerifier:
         if spec["executor"] != "host":
             return dict(action="run-checks", ok=False, reasons=["non_host_executor_unsupported"])
 
+        stage_one_cand = parse_candidate(ctx["meta"].get("mtw_candidate", "")) if stage_one else None
         changed_paths = None
         if scope_by_diff and spec.get("scoped_commands"):
-            cand = parse_candidate(ctx["meta"].get("mtw_candidate", ""))
+            cand = stage_one_cand
             if not cand or (base_sha is not None and base_sha != cand["base"]):
                 return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
             _, diff_out, _ = self.io.git(worktree, "diff", "--cached", "--name-only", cand["base"], "--")
@@ -1159,7 +1181,7 @@ class NativeVerifier:
                 return dict(action="run-checks", ok=False, reasons=["catalog_publish_denied"])
             cat_path = ".mtw/features/index.json"
             if stage_one:
-                cand = parse_candidate(ctx["meta"].get("mtw_candidate", ""))
+                cand = stage_one_cand
                 if not cand:
                     return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
                 path_errs = self._validate_work_type_paths(worktree, CATALOG_LABEL, cand["base"])
@@ -1254,10 +1276,17 @@ class NativeVerifier:
                     ],
                 ]
         else:
-            if stage_one and ctx["work_type"] == TESTCASE_LABEL and nstate is not None:
-                configured_test = (nstate.get("test_git_authorization") or {}).get("publish")
-                if configured_test == "deny":
-                    return dict(action="run-checks", ok=False, reasons=["testcase_publish_denied"])
+            if stage_one and ctx["work_type"] == TESTCASE_LABEL:
+                if nstate is not None:
+                    configured_test = (nstate.get("test_git_authorization") or {}).get("publish")
+                    if configured_test == "deny":
+                        return dict(action="run-checks", ok=False, reasons=["testcase_publish_denied"])
+                cand = stage_one_cand
+                if not cand:
+                    return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
+                path_errs = self._validate_work_type_paths(worktree, TESTCASE_LABEL, cand["base"], issue=ctx["issue"])
+                if path_errs:
+                    return dict(action="run-checks", ok=False, reasons=path_errs)
             commands = select_commands_for_paths(spec, changed_paths)
             if spec.get("diff_whitespace_check") and ctx["stage"] == "mtw:verify:stage-1":
                 ws_cmd = ["git", "diff", "--cached", "--check"]
@@ -1273,6 +1302,14 @@ class NativeVerifier:
             previous = []
             if before_errors:
                 return dict(action="run-checks", ok=False, reasons=before_errors)
+            if (
+                not stage_one_cand
+                or not before
+                or before["head"] != stage_one_cand["head"]
+                or before["merge"] != stage_one_cand["merge"]
+                or before["tree"] != stage_one_cand["tree"]
+            ):
+                return dict(action="run-checks", ok=False, reasons=["worktree_snapshot_mismatch"])
             targets = []
         else:
             preflight = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}

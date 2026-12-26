@@ -1678,7 +1678,20 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
                 with patch.object(sys, "argv", argv), \
                         patch.object(dev_checks, "installed_home", return_value=home), \
                         patch.object(dev_checks, "authorize", side_effect=fake_scan_auth), \
-                        patch.object(dev_checks, "snapshot", return_value={"paths": [".mtw/features/index.json"], "tree": "a" * 40}), \
+                        patch.object(
+                            dev_checks,
+                            "snapshot",
+                            return_value={
+                                "paths": [".mtw/features/index.json"],
+                                "entries": [{
+                                    "old_mode": "000000",
+                                    "new_mode": "100644",
+                                    "status": "A",
+                                    "path": ".mtw/features/index.json",
+                                }],
+                                "tree": "a" * 40,
+                            },
+                        ), \
                         self.assertRaisesRegex(ValueError, "Missing or invalid feature catalog JSON"):
                     dev_checks.main()
             finally:

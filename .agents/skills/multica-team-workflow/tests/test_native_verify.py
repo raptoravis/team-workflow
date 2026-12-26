@@ -241,6 +241,21 @@ class FakeVerifyIO:
             st["pushed"].append(args)
             st["remote_sha"] = args[2].split(":")[0]
             return 0, "", ""
+        if args[:2] == ("diff", "--cached") and "--raw" in args:
+            raw_spec = (st.get("diff_raw") or {}).get("staged")
+            if isinstance(raw_spec, str):
+                return 0, raw_spec, ""
+            if isinstance(raw_spec, list):
+                out = "".join(
+                    f":{old_m} {new_m} {'0' * 40} {'1' * 40} {status}\0{path}\0"
+                    for old_m, new_m, status, path in raw_spec
+                )
+                return 0, out, ""
+            out = "".join(
+                f":000000 100644 {'0' * 40} {'1' * 40} A\0{path}\0"
+                for path in st["diff_names"].get("staged", [])
+            )
+            return 0, out, ""
         if args[:2] == ("diff", "--cached") and "--name-only" in args:
             sep = "\0" if "-z" in args else "\n"
             return 0, sep.join(st["diff_names"].get("staged", [])), ""
@@ -1660,6 +1675,192 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(s2_res["reasons"], ["evidence_inside_worktree"])
             self.assertEqual(s2_executed, [])
             self.assertEqual(nv.Receipt(v2, v2._load_context()).read(), [])
+
+    def test_stage1_run_checks_blocks_regular_testcase_disallowed_paths_modes_and_tree_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+                    cwd=repo,
+                ).decode("utf-8").strip()
+
+            git("init", "-q", "-b", "main")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_existing.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+            git("add", "tests/test_existing.py")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("checkout", "-qb", f"mtw/issue-{ISSUE_ID}")
+            blob = git("rev-parse", ":tests/test_existing.py")
+
+            checks_file = root / "checks.json"
+            checks_file.write_text(
+                json.dumps({"executor": "host", "commands": [[sys.executable, "-c", "print('ok')"]]}),
+                encoding="utf-8",
+            )
+
+            def make_case(tree_sha, *, ticket_suffix):
+                io = FakeVerifyIO(repo)
+                io.git = nv.VerifyIO(workspace_id=WS).git
+                seen = []
+
+                def fake_run_cmd(cwd, command, log_file, timeout=3600):
+                    seen.append(list(command))
+                    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+                    Path(log_file).write_text("ok\n", encoding="utf-8")
+                    return 0, 0.01, "ok"
+
+                io.run_cmd = fake_run_cmd
+                ticket = f"965.{ticket_suffix}.verify.{VER_ID}"
+                self._seed_issue(
+                    io,
+                    stage="mtw:verify:stage-1",
+                    ticket=ticket,
+                    labels=["mtw:type:testcase", "mtw:source:issuebot", "mtw:verify:stage-1"],
+                    creator_id="agent-issue",
+                )
+                marker = scope_marker(make_scope_cfg(), "mtw:Issue-a", "issue")
+                io.agents["agent-issue"] = {
+                    "id": "agent-issue",
+                    "name": "mtw:Issue-a",
+                    "instructions": f"MTW_NATIVE_ISSUEBOT 1\n{marker}\n",
+                }
+                cand = f"100.n1.dev.{DEV_ID}:{base}:{base}:-:-:{tree_sha}"
+                rev = f"200.n2.review.{REV_ID}:{cand}"
+                meta = io.issues[ISSUE_ID]["metadata"]
+                meta.update(mtw_candidate=cand, mtw_reviewed=rev, mtw_review_input=rev)
+                claim = json.loads(meta["mtw_native_claim"])
+                claim["input"] = rev
+                meta["mtw_native_claim"] = json.dumps(claim)
+                return self._make_verifier(io), seen
+
+            # 1) Disallowed production source path on regular testcase
+            (repo / "src").mkdir()
+            (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            git("add", "src/app.py")
+            ver, seen = make_case(git("write-tree"), ticket_suffix="n1")
+            ev1 = root / "ev1"
+            res = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(ev1))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reasons"], ["testcase_disallowed_paths"])
+            self.assertEqual(seen, [])
+            self.assertFalse(ev1.exists())
+
+            # 2) Deleting existing test file (status D)
+            git("reset", "--hard", "-q", base)
+            git("rm", "-q", "tests/test_existing.py")
+            ver, seen = make_case(git("write-tree"), ticket_suffix="n2")
+            self.assertEqual(ver.preflight()["reasons"], ["testcase_disallowed_paths"])
+            ev2 = root / "ev2"
+            res = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(ev2))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reasons"], ["testcase_disallowed_paths"])
+            self.assertEqual(seen, [])
+            self.assertFalse(ev2.exists())
+
+            # 3) Staging 120000 symlink in index (with clean working tree)
+            git("reset", "--hard", "-q", base)
+            git("config", "core.symlinks", "false")
+            git("update-index", "--add", "--cacheinfo", f"120000,{blob},tests/test_symlink.py")
+            git("checkout", "--", "tests/test_symlink.py")
+            ver, seen = make_case(git("write-tree"), ticket_suffix="n3")
+            self.assertEqual(ver.preflight()["reasons"], ["testcase_disallowed_paths"])
+            ev3 = root / "ev3"
+            res = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(ev3))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reasons"], ["testcase_disallowed_paths"])
+            self.assertEqual(seen, [])
+            self.assertFalse(ev3.exists())
+
+            # 4) Staging 160000 gitlink in index (with clean working tree)
+            git("reset", "--hard", "-q", base)
+            git("update-index", "--add", "--cacheinfo", f"160000,{base},tests/submod")
+            (repo / "tests" / "submod").mkdir(parents=True, exist_ok=True)
+            ver, seen = make_case(git("write-tree"), ticket_suffix="n4")
+            self.assertEqual(ver.preflight()["reasons"], ["testcase_disallowed_paths"])
+            ev4 = root / "ev4"
+            res = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(ev4))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reasons"], ["testcase_disallowed_paths"])
+            self.assertEqual(seen, [])
+            self.assertFalse(ev4.exists())
+
+            # 5) Valid new test file passes; mutating staged tree after candidate registration fails closed
+            git("reset", "--hard", "-q", base)
+            if (repo / "tests" / "submod").exists():
+                (repo / "tests" / "submod").rmdir()
+            (repo / "tests" / "test_added.py").write_text("def test_new(): assert True\n", encoding="utf-8")
+            git("add", "tests/test_added.py")
+            valid_tree = git("write-tree")
+            ver, seen = make_case(valid_tree, ticket_suffix="n5")
+            res_ok = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(root / "ev5"))
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertTrue(seen)
+
+            (repo / "tests" / "test_added.py").write_text("def test_new(): assert 1 == 1\n", encoding="utf-8")
+            git("add", "tests/test_added.py")
+            ver_drift, seen_drift = make_case(valid_tree, ticket_suffix="n6")
+            ev6 = root / "ev6"
+            res_drift = ver_drift.run_checks(checks_file=str(checks_file), evidence_dir=str(ev6))
+            self.assertFalse(res_drift["ok"])
+            self.assertEqual(res_drift["reasons"], ["worktree_snapshot_mismatch"])
+            self.assertEqual(seen_drift, [])
+            self.assertFalse(ev6.exists())
+
+    def test_work_type_paths_blocks_symlinks_and_gitlinks_for_verify_skill_and_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+                    cwd=repo,
+                ).decode("utf-8").strip()
+
+            git("init", "-q", "-b", "main")
+            (repo / ".mtw" / "verify").mkdir(parents=True)
+            (repo / ".mtw" / "verify" / "SKILL.md").write_text("base\n", encoding="utf-8")
+            (repo / ".mtw" / "features").mkdir(parents=True)
+            (repo / ".mtw" / "features" / "index.json").write_text("{}\n", encoding="utf-8")
+            (repo / ".mtw" / "features" / "part-old.json").write_text("{}\n", encoding="utf-8")
+            git("add", ".mtw")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            blob = git("rev-parse", ":.mtw/verify/SKILL.md")
+
+            ver = nv.NativeVerifier(
+                workspace=WS, project=PROJ, repository=REPO, branch=BRANCH,
+                agent_id=VER_ID, tech_lead=TECH_LEAD, issue_id=ISSUE_ID,
+                io=nv.VerifyIO(workspace_id=WS),
+            )
+            vs_issue = {"description": "MTW_VERIFY_SKILL_MAINTAIN\n\n维护 .mtw/verify/", "metadata": {}}
+
+            # Verify-skill maintain: 120000 symlink & 160000 gitlink rejected
+            for mode, obj, path in (("120000", blob, ".mtw/verify/link.md"), ("160000", base, ".mtw/verify/sub")):
+                git("reset", "--hard", "-q", base)
+                git("update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}")
+                self.assertEqual(
+                    ver._validate_work_type_paths(str(repo), "mtw:type:testcase", base, issue=vs_issue),
+                    ["verify_skill_disallowed_paths"],
+                )
+
+            # Catalog: 120000 symlink & 160000 gitlink rejected; deleting obsolete part JSON stays allowed
+            for mode, obj, path in (("120000", blob, ".mtw/features/link.json"), ("160000", base, ".mtw/features/sub.json")):
+                git("reset", "--hard", "-q", base)
+                git("update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}")
+                self.assertEqual(
+                    ver._validate_work_type_paths(str(repo), "mtw:type:catalog", base),
+                    ["catalog_disallowed_paths"],
+                )
+            git("reset", "--hard", "-q", base)
+            git("rm", "-q", ".mtw/features/part-old.json")
+            self.assertEqual(ver._validate_work_type_paths(str(repo), "mtw:type:catalog", base), [])
 
 
 if __name__ == "__main__":

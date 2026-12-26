@@ -117,7 +117,22 @@ def git(*args):
 
 
 def snapshot(base):
-    return snapshot_staged_tree(base, include_paths=True, git_fn=git)
+    snap = snapshot_staged_tree(base, include_paths=False, git_fn=git)
+    raw = git("diff", "--no-ext-diff", "--no-textconv", "--raw", "--no-renames", "-z", base, snap["tree"], "--")
+    import playwright_agents as pw
+    entries = pw.parse_raw_diff(raw)
+    snap["paths"] = [entry["path"] for entry in entries]
+    snap["entries"] = entries
+    return snap
+
+
+def _raw_diff_entries(before, base):
+    entries = before.get("entries")
+    if isinstance(entries, list):
+        return entries
+    import playwright_agents as pw
+    raw = git("diff", "--no-ext-diff", "--no-textconv", "--raw", "--no-renames", "-z", base, before["tree"], "--")
+    return pw.parse_raw_diff(raw)
 
 
 def authorize(cli, args):
@@ -318,13 +333,20 @@ def main():
             except (OSError, ValueError):
                 nstate = None
         if role == "scan":
+            import playwright_agents as pw
             configured_scan = (
                 ((nstate.get("scan_git_authorization") or {}).get("publish"))
                 if isinstance(nstate, dict) else None
             )
             if configured_scan == "deny":
                 raise ValueError("Scanbot catalog publication denied by scan_git_authorization")
-            bad_catalog = [p for p in before["paths"] if not (p.startswith(".mtw/features/") and p.endswith(".json"))]
+            scan_paths = pw.validate_raw_diff_entries(
+                _raw_diff_entries(before, args.base),
+                allow_delete=True,
+                allow_mode_change=False,
+                label="Featurebot catalog",
+            )
+            bad_catalog = [p for p in scan_paths if not (p.startswith(".mtw/features/") and p.endswith(".json"))]
             if bad_catalog:
                 raise ValueError(f"Disallowed Featurebot catalog path(s): {bad_catalog!r}")
             cat_path = ".mtw/features/index.json"
@@ -365,12 +387,19 @@ def main():
             print(json.dumps(summary, ensure_ascii=False))
             return 0 if summary["ok"] else 1
         if role == "testcase":
+            import playwright_agents as pw
             tgrant = (nstate.get("test_git_authorization") or {}) if isinstance(nstate, dict) else {}
             configured_test = tgrant.get("publish") if isinstance(tgrant, dict) else None
             if configured_test == "deny":
                 raise ValueError("Testcasebot test publication denied by test_git_authorization")
             if getattr(args, "verify_skill_maintain", False):
-                validate_verify_skill_paths(before["paths"])
+                vs_paths = pw.validate_raw_diff_entries(
+                    _raw_diff_entries(before, args.base),
+                    allow_delete=True,
+                    allow_mode_change=True,
+                    label="Verify skill",
+                )
+                validate_verify_skill_paths(vs_paths)
                 selected = {
                     "mode": "verify_skill",
                     "steps": [
@@ -387,7 +416,6 @@ def main():
                 summary = execute(selected, before, args.evidence_dir, valid, cache=None)
                 print(json.dumps(summary, ensure_ascii=False))
                 return 0 if summary["ok"] else 1
-            import playwright_agents as pw
             tscope = (tgrant.get("scope") or {}) if isinstance(tgrant, dict) else {}
             pw_root = (
                 (tscope.get("playwright_root") if isinstance(tscope, dict) else None)
@@ -399,7 +427,13 @@ def main():
                 or (tgrant.get("playwright_test_dir") if isinstance(tgrant, dict) else None)
                 or pw.DEFAULT_TEST_DIR
             )
-            pw.validate_testbot_paths(before["paths"], playwright_root=pw_root, playwright_test_dir=pw_dir)
+            tc_paths = pw.validate_raw_diff_entries(
+                _raw_diff_entries(before, args.base),
+                allow_delete=False,
+                allow_mode_change=False,
+                label="Testbot",
+            )
+            pw.validate_testbot_paths(tc_paths, playwright_root=pw_root, playwright_test_dir=pw_dir)
         existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
         spec = load_checks_spec(home / "checks.json")
         spec_digest = digest(spec)

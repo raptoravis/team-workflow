@@ -69,3 +69,44 @@ class Publication(unittest.TestCase):
             git("commit", "-qm", "protected")
             with self.assertRaises(ValueError):
                 pw.publication_paths(repo, head, committed=True)
+
+    def test_raw_diff_parser_and_validator_enforce_modes_and_statuses(self):
+        z = "\0"
+        sha0, sha1 = "0" * 40, "a" * 40
+        raw_ok = f":000000 100644 {sha0} {sha1} A{z}tests/a.py{z}:100644 100644 {sha1} {sha1} M{z}tests/b.py{z}"
+        entries = pw.parse_raw_diff(raw_ok)
+        self.assertEqual(pw.validate_raw_diff_entries(entries), ["tests/a.py", "tests/b.py"])
+
+        # Delete rejected by default, allowed when allow_delete=True
+        raw_del = f":100644 000000 {sha1} {sha0} D{z}tests/a.py{z}"
+        del_entries = pw.parse_raw_diff(raw_del)
+        with self.assertRaises(ValueError):
+            pw.validate_raw_diff_entries(del_entries, allow_delete=False)
+        self.assertEqual(pw.validate_raw_diff_entries(del_entries, allow_delete=True), ["tests/a.py"])
+
+        # Mode flip rejected by default, allowed only when allow_mode_change=True
+        raw_chmod = f":100644 100755 {sha1} {sha1} M{z}.mtw/verify/scripts/run.sh{z}"
+        chmod_entries = pw.parse_raw_diff(raw_chmod)
+        with self.assertRaises(ValueError):
+            pw.validate_raw_diff_entries(chmod_entries, allow_mode_change=False)
+        self.assertEqual(
+            pw.validate_raw_diff_entries(chmod_entries, allow_mode_change=True),
+            [".mtw/verify/scripts/run.sh"],
+        )
+
+        # Symlink (120000), gitlink (160000), typechange (T) always rejected
+        for bad_raw in (
+            f":000000 120000 {sha0} {sha1} A{z}tests/link.py{z}",
+            f":000000 160000 {sha0} {sha1} A{z}tests/submod{z}",
+            f":100644 120000 {sha1} {sha1} T{z}tests/a.py{z}",
+        ):
+            with self.subTest(bad_raw=bad_raw):
+                with self.assertRaises(ValueError):
+                    pw.validate_raw_diff_entries(
+                        pw.parse_raw_diff(bad_raw), allow_delete=True, allow_mode_change=True
+                    )
+
+        # Truncated / malformed raw diff rejected
+        for malformed in ("not-a-header\0a.py\0", f":000000 100644 {sha0} {sha1} A\0tests/a.py"):
+            with self.assertRaises(ValueError):
+                pw.parse_raw_diff(malformed)
