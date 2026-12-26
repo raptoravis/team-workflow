@@ -1,0 +1,25 @@
+{
+  "format": "mtw-tests-manifest-v1",
+  "scope": "21e10c08028f106b",
+  "last_verified_sha": "a41987b8d69d942c9905d6e2095fee7f0f3078d0",
+  "items": {
+    "shared-workflow-password-access-gate": {
+      "status": "covered",
+      "feature_commit": "6327e88d7ed225098872f353271bad7b2116d097",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_workflow_access.py",
+        ".agents/skills/multica-team-workflow/tests/test_workflow_admin.py",
+        ".agents/skills/multica-team-workflow/tests/test_admin_switch.py",
+        "tools/test_doc_lint.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_password_gate.py",
+        ".agents/skills/multica-team-workflow/tests/test_shared_cleanup.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "a41987b8d69d942c9905d6e2095fee7f0f3078d0",
+      "reason": ""
+    }
+  }
+}
