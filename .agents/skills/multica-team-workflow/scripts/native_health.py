@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from multica_api import check_scope, cli, parallel_reads
-from feishu_notify import FeishuNotifier
 from native import native_agents, native_state, retire_resumed_protection
 from feature_catalog import catalog_summary
 from native_autopilots import (DEV_INTERVAL_MINUTES, PROJECT_REPORTS, TERMINAL, execution_history,
@@ -38,6 +37,16 @@ from setup_workflow import matches_scope
 
 
 DISPATCH_BACKLOG_LIMIT = 6
+PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
+
+
+def dispatch_instruction_support(instructions, primary_marker, primary_label):
+    lines = (instructions or "").splitlines()
+    if primary_marker in lines:
+        return primary_label
+    if PY_DISPATCH_MARKER in lines:
+        return "py_dispatch"
+    return "unsupported"
 
 _WAIT_DEPLOYMENT_RE = re.compile(r"\bwait_deployment\b", re.IGNORECASE)
 _TIP_CHANGED_RE = re.compile(r"\btip_changed\b", re.IGNORECASE)
@@ -449,12 +458,7 @@ def scheduled_work_window_resume(state, plans, summary, metadata, now):
         if paused_at.astimezone(timezone.utc) >= st["period_start"]:
             return None, None
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
-    retired = {
-        state[k]
-        for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-                  "retired_qa_handoff_autopilot_id")
-        if state.get(k)
-    }
+    retired = retired_autopilot_ids(state)
     plan_ids = {p["id"] for p in plans.values()}
     candidates = [rid for rid in (window.get("paused_autopilot_ids") or [])
                   if rid not in report_ids and rid not in retired]
@@ -474,9 +478,7 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
     replacement_window = parse_work_window(replace_window_encoded) if replace_window_encoded is not None else None
     window_ids, clear_window = _paused_window_ids(metadata)
     wanted = (set(state.get("pause_protection", {}).get("paused_here", [])) | window_ids | set(extra_resume_ids)) if resume else set()
-    for rk in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-               "retired_qa_handoff_autopilot_id"):
-        wanted.discard(state.get(rk))
+    wanted.difference_update(retired_autopilot_ids(state))
     if only_ids is not None:
         selected = set(only_ids)
         if not resume or not selected or not selected <= wanted:
@@ -609,32 +611,164 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
     return updated, metadata, [rule_id for _, rule_id in attempted]
 
 
-def control_snapshot(state, owner, dispatch, scan, test, api):
+def retired_autopilot_ids(state):
+    return {state[k] for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id",
+                               "retired_test_autopilot_id", "retired_qa_handoff_autopilot_id") if state.get(k)}
+
+
+def protection_state(state, summary, metadata):
+    scope = scope_digest(state)
+    quota_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope, kind="quota")
+    backlog_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope, kind="backlog")
+    active_quota_hold = quota_rec is not None and (
+        metadata.get("mtw_native_operator_hold") == "protection"
+        or metadata.get("mtw_native_activation") in ("paused", "quota_blocked"))
+    quota = (state.get("activation", {}).get("status") == "quota_blocked"
+             or active_quota_hold
+             or any(b.startswith("provider_quota:") for b in summary["blockers"]))
+    return quota, quota_rec, backlog_rec
+
+
+def pause_managed_rules(home, state, plans, identity, summary, metadata, *, hold_value, reasons, paused_here, quota,
+                        api=None, before_activation=None):
+    """Hold CONTROL first, pause active non-report rules with read-back, then mark activation paused."""
+    api = cli if api is None else api
+    control_id = state["control_issue"]
+    identity()
+    state["operator_hold"] = hold_value
+    state["pause_protection"] = dict(observed_at=summary["observed_at"], reasons=reasons, paused_here=paused_here)
+    state.pop("paused_for_update_ids", None)
+    state.pop("paused_for_update", None)
+    if quota:
+        state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
+    save(home / "native.json", state)  # Persist intent before a request can lose its response.
+    api("issue", "metadata", "set", control_id, "--key", "mtw_native_operator_hold", "--type", "string", "--value", hold_value)
+    if identity().get("mtw_native_operator_hold") != hold_value:
+        raise ValueError("Operator hold was not confirmed; pause intent remains in the cache")
+    for lane, plan in plans.items():
+        if lane in PROJECT_REPORTS:
+            continue
+        fresh = _verify_live_rule(api, plan, state)["autopilot"]
+        identity()
+        if fresh["status"] == "active":
+            if fresh["id"] not in paused_here:
+                paused_here.append(fresh["id"])
+                if quota:
+                    state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
+                save(home / "native.json", state)
+            api("autopilot", "update", fresh["id"], "--status", "paused")
+        if api("autopilot", "get", fresh["id"])["autopilot"]["status"] != "paused":
+            raise ValueError("Autopilot pause not confirmed; re-inspect before proceeding")
+    if before_activation is not None:
+        before_activation()
+    api("issue", "metadata", "set", control_id, "--key", "mtw_native_activation", "--type", "string", "--value", "paused")
+    if not quota:
+        state["activation"] = dict(state.get("activation", {}), status="paused")
+    save(home / "native.json", state)
+
+
+def control_snapshot(state, owner, dispatch, scan, test, api, *, verify_aux_publishers=True, check_archived=False,
+                     check_workspace=False, dispatch_check=None, dispatch_error=None, control_error=None):
     """Read each pinned identity once per check. Never reuse a snapshot across writes."""
-    nodes = {"dispatch": dispatch, "scan": scan, "test": test,
-             "explore": next((n for n in state.get("agents", []) if n.get("role") == "Explorebot"), None),
-             "general": next((n for n in state.get("agents", []) if n.get("role") == "Generalbot"), None)}
-    rows = parallel_reads({
-        role: lambda agent=n["agent_id"]: api("agent", "get", agent)
-        for role, n in nodes.items() if n
-    })
+    nodes = {"dispatch": dispatch}
+    if verify_aux_publishers:
+        nodes.update(scan=scan, test=test,
+                     explore=next((n for n in state.get("agents", []) if n.get("role") == "Explorebot"), None),
+                     general=next((n for n in state.get("agents", []) if n.get("role") == "Generalbot"), None))
+    rows = ({"dispatch": api("agent", "get", dispatch["agent_id"])} if not verify_aux_publishers else
+            parallel_reads({role: lambda agent=n["agent_id"]: api("agent", "get", agent)
+                            for role, n in nodes.items() if n}))
     scope_aliases = {"scan": ("feature", "scan"), "test": ("testcase", "test")}
     for role, current in rows.items():
         n = nodes[role]
         accepted_roles = scope_aliases.get(role, (role,))
         if (current.get("id") != n["agent_id"] or current.get("name") != n["agent_name"]
                 or current.get("owner_id") != owner or current.get("runtime_id") != state["bindings"][n["agent_name"]]
+                or (check_archived and current.get("archived_at"))
                 or not any(matches_scope(state, current, sr) for sr in accepted_roles)):
+            if role == "dispatch" and dispatch_error:
+                raise ValueError(dispatch_error)
             label = {"dispatch": "Dispatch", "explore": "Explorebot", "scan": "Featurebot", "test": "Testcasebot", "general": "Generalbot"}[role]
             raise ValueError(f"Native {label} identity changed")
+    if dispatch_check is not None:
+        dispatch_check(rows["dispatch"])
     # CONTROL is deliberately last: a hold may arrive during the parallel agent reads.
     item = api("issue", "get", state["control_issue"])
-    meta = item.get("metadata") or {}
-    scope = scope_digest(state)
-    if (not matches_control(item, state["control_issue"], state["project"], scope)
+    meta, scope = item.get("metadata"), scope_digest(state)
+    if (not isinstance(meta, dict) or not matches_control(item, state["control_issue"], state["project"], scope)
+            or (check_workspace and item.get("workspace_id") != state["workspace"])
             or meta.get("mtw_native_scope") != scope or meta.get("mtw_dispatcher_id") != dispatch["agent_id"]):
-        raise ValueError("Native control identity changed")
+        raise ValueError(control_error or "Native control identity changed")
     return meta, rows["dispatch"]
+
+
+def check_admin_cache_locks(home, *, block_admin_switch=False,
+                            admin_switch_error="管理员切换中，不能修改自动化",
+                            cleanup_error="Cleanup is in progress"):
+    home = Path(home).expanduser().resolve()
+    if block_admin_switch and (home / "admin-switch.json").exists():
+        raise ValueError(admin_switch_error)
+    if (home / "cleanup-state.json").exists():
+        raise ValueError(cleanup_error)
+    return home
+
+
+def load_admin_control_context(
+    home_or_state, *, api=None, apply=False, require_member_admin=False, verify_aux_publishers=True,
+    owner_id=None, initial_snapshot=True, require_control_issue=False, require_dispatcher_binding=False,
+    check_archived=False, check_workspace=False, dispatch_check=None,
+    admin_switch_error="管理员切换中，不能修改自动化", cleanup_error="Cleanup is in progress",
+    owner_error="Use the original administrator's native cache and account",
+    dispatch_error=None, control_error=None, hooks=None,
+):
+    """Load and verify local administrator suite state, operator identity, and CONTROL snapshot."""
+    h = hooks or {}
+    api = cli if api is None else api
+    home = None if isinstance(home_or_state, dict) else check_admin_cache_locks(
+        home_or_state, block_admin_switch=apply, admin_switch_error=admin_switch_error, cleanup_error=cleanup_error)
+    state = home_or_state if home is None else h.get("native_state", native_state)(home)
+    nodes = h.get("native_agents", native_agents)(state)
+    if require_control_issue and (not nodes or not state.get("control_issue")):
+        raise ValueError("Select the original administrator's native installation cache")
+    if home is not None:
+        h.get("check_scope", check_scope)(state)
+    if owner_id is None:
+        user = api("user", "profile", "get")
+        if not state.get("owner") or user.get("id") != state.get("owner"):
+            raise ValueError(owner_error)
+        owner_id = user["id"]
+        if apply or require_member_admin:
+            from workflow_admin import require_admin
+            require_admin(api("workspace", "member", "list"), owner_id)
+    node = nodes[0]
+    if require_dispatcher_binding and (
+        not isinstance(node, dict) or not node.get("agent_id") or not node.get("agent_name")
+        or not isinstance(state.get("bindings"), dict) or not state["bindings"].get(node["agent_name"])
+    ):
+        raise ValueError("Incomplete native dispatcher identity record")
+    scan = next((n for n in nodes if n.get("role") in ("Featurebot", "Scanbot")), None) if verify_aux_publishers else None
+    test_node = next((n for n in nodes if n.get("role") in ("Testcasebot", "Testbot")), None) if verify_aux_publishers else None
+    snap_kw = {k: v for k, v in (
+        ("verify_aux_publishers", verify_aux_publishers), ("check_archived", check_archived),
+        ("check_workspace", check_workspace), ("dispatch_check", dispatch_check),
+        ("dispatch_error", dispatch_error), ("control_error", control_error),
+    ) if (k == "verify_aux_publishers" and not v) or (k != "verify_aux_publishers" and v)}
+    snap_fn = h.get("control_snapshot", control_snapshot)
+    snapshot = lambda: snap_fn(state, owner_id, node, scan, test_node, api, **snap_kw)
+    identity = lambda: snapshot()[0]
+    metadata, dispatch = snapshot() if initial_snapshot else (None, None)
+    return dict(home=home, state=state, owner=owner_id, nodes=nodes, node=node, scan=scan, test_node=test_node,
+                snapshot=snapshot, identity=identity, metadata=metadata, dispatch=dispatch)
+
+
+def active_rule_plans(home, state, scan, test_node, *, api=None, plan_rules_fn=None):
+    """Build managed Autopilot plans and omit optional unconfigured scan/test lanes."""
+    plans = (plan_rules if plan_rules_fn is None else plan_rules_fn)(home, state, state, cli if api is None else api)
+    if "scan" in plans and not scan and not plans["scan"]["id"]:
+        del plans["scan"]  # Preserve read-only inspection and holds for older installations.
+    if "test" in plans and not test_node and not plans["test"]["id"]:
+        del plans["test"]  # Testbot is optional per installation.
+    return plans
 
 
 def read_histories(plans, api):
@@ -697,57 +831,28 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
     def observe_now():
         return now or datetime.now(timezone.utc)
 
-    home = Path(home).expanduser().resolve()
-    if apply and (home / "admin-switch.json").exists():
-        raise ValueError("管理员切换中，不能修改自动化")
-    if (home / "cleanup-state.json").exists():
-        raise ValueError("Cleanup is in progress")
-    state = native_state(home)
     if scheduled:
+        home = check_admin_cache_locks(home, block_admin_switch=apply, admin_switch_error="管理员切换中，不能修改自动化")
+        state = native_state(home)
         from watchdog_identity import authorize, recovery_api, work_window_resume_api
         if hold or protect or unhold or resume or not apply:
             raise ValueError("Unsupported watchdog operation")
         binding, run, task = authorize(home, state, cli)
         check_scope(dict(state, profile=None))
-        user = {"id": binding["owner"]}
+        ctx = load_admin_control_context(state, api=cli, owner_id=binding["owner"])
     else:
-        check_scope(state)
-        user = cli("user", "profile", "get")
-        if user["id"] != state.get("owner"):
-            raise ValueError("Use the original administrator's native cache and account")
-        if apply:
-            from workflow_admin import require_admin
-            require_admin(cli("workspace", "member", "list"), user["id"])
-    nodes = native_agents(state)
-    node = nodes[0]
-    scan = next((n for n in nodes if n.get("role") in ("Featurebot", "Scanbot")), None)
-    test_node = next((n for n in nodes if n.get("role") in ("Testcasebot", "Testbot")), None)
-
-    def identity():
-        return control_snapshot(state, user["id"], node, scan, test_node, cli)[0]
-
-    metadata, dispatch = control_snapshot(state, user["id"], node, scan, test_node, cli)
+        ctx = load_admin_control_context(home, api=cli, apply=apply, admin_switch_error="管理员切换中，不能修改自动化")
+        home, state = ctx["home"], ctx["state"]
+    scan, test_node = ctx["scan"], ctx["test_node"]
+    identity, metadata, dispatch = ctx["identity"], ctx["metadata"], ctx["dispatch"]
     runtime_guard = "MTW_NATIVE_DISPATCH_GUARDS 1" in (dispatch.get("instructions") or "").splitlines()
-    plans = plan_rules(home, state, state, cli)
-    if "scan" in plans and not scan and not plans["scan"]["id"]:
-        del plans["scan"]  # Preserve read-only inspection and holds for older installations.
-    if "test" in plans and not test_node and not plans["test"]["id"]:
-        del plans["test"]  # Testbot is optional per installation.
+    plans = active_rule_plans(home, state, scan, test_node, api=cli)
     histories = read_histories(plans, cli)
     current_now = observe_now()
     summary = health_summary(state, plans, histories, metadata, now=current_now)
     reasons = [b for b in summary["blockers"] if b.startswith("provider_quota:") or b == "dispatch_backlog"]
     should_pause = hold or bool(protect and reasons)
-    quota_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="quota")
-    backlog_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="backlog")
-    active_quota_hold = (
-        quota_rec is not None
-        and (metadata.get("mtw_native_operator_hold") == "protection"
-             or metadata.get("mtw_native_activation") in ("paused", "quota_blocked"))
-    )
-    quota = (state.get("activation", {}).get("status") == "quota_blocked"
-             or active_quota_hold
-             or any(reason.startswith("provider_quota:") for reason in reasons))
+    quota, quota_rec, backlog_rec = protection_state(state, summary, metadata)
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
     paused_here = [rid for rid in state.get("pause_protection", {}).get("paused_here", []) if rid not in report_ids]
     if retire_quota_receipts:
@@ -817,12 +922,7 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
             raise ValueError("Installation is quota_blocked; confirm provider quota and resume via wizard --reuse --resume-native")
         if quota:
             state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
-        retired_ids = {
-            state[k]
-            for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-                      "retired_qa_handoff_autopilot_id")
-            if state.get(k)
-        }
+        retired_ids = retired_autopilot_ids(state)
         extra_backlog_ids = (
             [rid for rid in backlog_rec["paused"] if rid not in report_ids and rid not in retired_ids]
             if (resume and backlog_rec is not None and metadata.get("mtw_native_operator_hold") == "protection")
@@ -865,37 +965,10 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
                    queue_protection="read_on_next_guarded_run" if runtime_guard else "requires_dispatch_instruction_upgrade")
     summary.update(pause_requested=should_pause, unhold_requested=unhold, resume_requested=resume, apply=apply)
     if should_pause and apply:
-        identity()
         hold_value = "optimization" if hold else state.get("operator_hold") or metadata.get("mtw_native_operator_hold") or "protection"
-        state["operator_hold"] = hold_value
-        state["pause_protection"] = dict(observed_at=summary["observed_at"], reasons=reasons, paused_here=paused_here)
-        state.pop("paused_for_update_ids", None)
-        state.pop("paused_for_update", None)
-        if quota:
-            state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
-        save(home / "native.json", state)  # Persist intent before a request can lose its response.
-        cli("issue", "metadata", "set", state["control_issue"], "--key", "mtw_native_operator_hold", "--type", "string", "--value", hold_value)
-        if identity().get("mtw_native_operator_hold") != hold_value:
-            raise ValueError("Operator hold was not confirmed; pause intent remains in the cache")
-        for lane, plan in plans.items():
-            if lane in PROJECT_REPORTS:
-                continue
-            fresh = _verify_live_rule(cli, plan, state)["autopilot"]
-            identity()
-            if fresh["status"] == "active":
-                if fresh["id"] not in paused_here:
-                    paused_here.append(fresh["id"])
-                    if quota:
-                        state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
-                    save(home / "native.json", state)
-                cli("autopilot", "update", fresh["id"], "--status", "paused")
-            if cli("autopilot", "get", fresh["id"])["autopilot"]["status"] != "paused":
-                raise ValueError("Autopilot pause not confirmed; re-inspect before proceeding")
-        cli("issue", "metadata", "set", state["control_issue"], "--key", "mtw_native_activation", "--type", "string", "--value", "paused")
         # Keep historical Run evidence; observed pause is not a new execution heartbeat.
-        if not quota:
-            state["activation"] = dict(state.get("activation", {}), status="paused")
-        save(home / "native.json", state)
+        pause_managed_rules(home, state, plans, identity, summary, metadata,
+                            hold_value=hold_value, reasons=reasons, paused_here=paused_here, quota=quota, api=cli)
         summary["status"] = "paused"
         summary["operator_hold"] = state.get("operator_hold")
         for lane, data in summary["lanes"].items():
@@ -905,6 +978,7 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
             feishu = notifier
             if feishu is None:
                 try:
+                    from feishu_notify import FeishuNotifier
                     feishu = FeishuNotifier.from_cache_dir(home, cli_fn=cli, dry_run=False)
                 except Exception as exc:
                     summary["feishu_notification"] = {"status": "failed", "error": str(exc)}

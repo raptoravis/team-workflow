@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import bot_dispatch as bots
-from native_contract import BOT_PAUSE_MARKER, BOT_PAUSE_PREFIX, scope_digest
+from native_contract import BOT_PAUSE_MARKER, BOT_PAUSE_PREFIX, CONTROL_STATUS, scope_digest
 from resources import save
 from setup_workflow import ROOT, WORKFLOW_VERSION, scope_marker
 
@@ -32,7 +32,8 @@ class BotDispatch(unittest.TestCase):
                 instructions="MTW_NATIVE_WORKER 1\n" + scope_marker(self.state, name, role))
         self.agents["dispatch"] = dict(id="dispatch", name="Dispatch-alice", owner_id="owner", runtime_id="runtime",
             instructions=BOT_PAUSE_MARKER + "\n" + scope_marker(self.state, "Dispatch-alice", "dispatch"))
-        self.control = dict(id="control", project_id="p", description="MTW_NATIVE_CONTROL " + scope_digest(self.state)
+        self.control = dict(id="control", project_id="p", status=CONTROL_STATUS,
+            description="MTW_NATIVE_CONTROL " + scope_digest(self.state)
             + "\nMultica native dispatch state; not a business Bug. Managed by this installation.",
             metadata=dict(mtw_native_scope=scope_digest(self.state), mtw_dispatcher_id="dispatch", unrelated="keep"))
         self.writes = []
@@ -120,6 +121,14 @@ class BotDispatch(unittest.TestCase):
             self.manage(pause=["qa"], apply=True)
         self.agents["dispatch"]["instructions"] = BOT_PAUSE_MARKER+"\n"+self.agents["dispatch"]["instructions"]
         self.control["metadata"]["mtw_dispatcher_id"] = "other"
+        with self.assertRaisesRegex(ValueError, "control Issue identity"):
+            self.manage(pause=["qa"], apply=True)
+        self.control["metadata"]["mtw_dispatcher_id"] = "dispatch"
+        self.control["status"] = "todo"
+        with self.assertRaisesRegex(ValueError, "control Issue identity"):
+            self.manage(pause=["qa"], apply=True)
+        self.control["status"] = CONTROL_STATUS
+        self.control["assignee_id"] = "someone"
         with self.assertRaisesRegex(ValueError, "control Issue identity"):
             self.manage(pause=["qa"], apply=True)
         self.assertEqual(self.writes, [])

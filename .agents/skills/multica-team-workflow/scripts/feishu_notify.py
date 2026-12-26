@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 import multica_api
 from native_contract import FEISHU_NOTIFY_MARKER
+from native_health import PY_DISPATCH_MARKER, check_admin_cache_locks, dispatch_instruction_support
 from resources import save
 
 
@@ -34,7 +35,6 @@ DEFAULT_RECEIVE_ID_TYPE = "chat_id"
 DEFAULT_BASE_URL = "https://open.feishu.cn"
 DEFAULT_DEDUPE_SECONDS = 21600  # 6 hours
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
 
 EVENT_STYLE = {
     "recovered": ("green", "[MTW] 阻塞已解除"),
@@ -1690,12 +1690,7 @@ def _dispatch_support_status(native_ctx, cli_fn):
         agent = cli_fn("agent", "get", dispatch_id)
     except Exception:
         return "unknown"
-    lines = (agent.get("instructions") or "").splitlines()
-    if FEISHU_NOTIFY_MARKER in lines:
-        return "feishu_notify_marker"
-    if PY_DISPATCH_MARKER in lines:
-        return "py_dispatch"
-    return "unsupported"
+    return dispatch_instruction_support(agent.get("instructions"), FEISHU_NOTIFY_MARKER, "feishu_notify_marker")
 
 
 def _native_issuebot_name(native_ctx):
@@ -1885,8 +1880,7 @@ def configure(
     home = Path(home).expanduser().resolve()
     if not home.exists():
         raise ValueError(f"State directory does not exist: {home}")
-    if (home / "cleanup-state.json").exists():
-        raise ValueError("Cleanup is in progress")
+    check_admin_cache_locks(home)
 
     cfg_path = _check_safe_file(home / FEISHU_CONFIG_FILENAME)
     state_path = _check_safe_file(home / FEISHU_STATE_FILENAME)
@@ -2557,8 +2551,7 @@ def configure_general(
 
     native_ctx = _operational_context(home)
     if apply and has_mutations:
-        if (home / "cleanup-state.json").exists():
-            raise ValueError("Cleanup is in progress")
+        check_admin_cache_locks(home)
         from workflow_admin import require_operator
         if native_ctx.get("workspace"):
             multica_api.workspace_id.set(native_ctx["workspace"])

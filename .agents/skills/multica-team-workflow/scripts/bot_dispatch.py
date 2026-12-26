@@ -4,8 +4,8 @@ import argparse
 from pathlib import Path
 
 from multica_api import check_scope, cli
-from native import native_agents, native_state
-from native_contract import BOT_PAUSE_MARKER, BOT_PAUSE_PREFIX, canonical_text, scope_digest
+from native_contract import BOT_PAUSE_MARKER, BOT_PAUSE_PREFIX
+from native_health import load_admin_control_context
 from setup_workflow import ROLES, matches_scope
 
 
@@ -18,26 +18,19 @@ def manage(home, *, pause=(), resume=(), apply=False):
 
 
 def _manage(home, *, pause=(), resume=(), apply=False):
-    if apply and (home / "admin-switch.json").exists():
-        raise ValueError("管理员切换中，不能修改派发权限")
-    if (home / "cleanup-state.json").exists():
-        raise ValueError("Cleanup is in progress")
-    state = native_state(home)
-    agents = native_agents(state)
-    if not state.get("control_issue") or not agents:
-        raise ValueError("Select the original administrator's native installation cache")
-    check_scope(state)
-    user = cli("user", "profile", "get")
-    if user["id"] != state.get("owner"):
-        raise ValueError("Only the recorded installation administrator may change bot admission")
-    if apply:
-        from workflow_admin import require_admin
-        require_admin(cli("workspace", "member", "list"), user["id"])
-    dispatcher = agents[0]
-    if (not isinstance(dispatcher, dict) or not dispatcher.get("agent_id") or not dispatcher.get("agent_name")
-            or not isinstance(state.get("bindings"), dict) or not state["bindings"].get(dispatcher["agent_name"])):
-        raise ValueError("Incomplete native dispatcher identity record")
-    dispatcher_id = dispatcher["agent_id"]
+    def _require_pause_support(agent):
+        if BOT_PAUSE_MARKER not in (agent.get("instructions") or "").splitlines():
+            raise ValueError("Installed Dispatch does not support per-bot pauses; upgrade this native installation first")
+
+    ctx = load_admin_control_context(
+        home, api=cli, apply=apply, verify_aux_publishers=False, initial_snapshot=False,
+        require_control_issue=True, require_dispatcher_binding=True,
+        dispatch_check=_require_pause_support, admin_switch_error="管理员切换中，不能修改派发权限",
+        owner_error="Only the recorded installation administrator may change bot admission",
+        dispatch_error="Native dispatcher identity changed", control_error="Native control Issue identity changed",
+        hooks=dict(check_scope=check_scope),
+    )
+    state = ctx["state"]
     embedded = state.get("embedded") or {}
     if not isinstance(embedded, dict) or not isinstance(embedded.get("pools"), dict):
         raise ValueError("Missing native worker pool record")
@@ -51,25 +44,7 @@ def _manage(home, *, pause=(), resume=(), apply=False):
         raise ValueError("Incomplete native worker identity record")
     if len({node["id"] for _, node in entries}) != len(entries):
         raise ValueError("Ambiguous native worker pools")
-
-    def control():
-        agent = cli("agent", "get", dispatcher_id)
-        if (agent.get("id") != dispatcher_id or agent.get("owner_id") != user["id"]
-                or agent.get("name") != dispatcher["agent_name"]
-                or agent.get("runtime_id") != state["bindings"][dispatcher["agent_name"]]
-                or not matches_scope(state, agent, "dispatch")):
-            raise ValueError("Native dispatcher identity changed")
-        if BOT_PAUSE_MARKER not in (agent.get("instructions") or "").splitlines():
-            raise ValueError("Installed Dispatch does not support per-bot pauses; upgrade this native installation first")
-        item = cli("issue", "get", state["control_issue"])
-        description = "MTW_NATIVE_CONTROL " + scope_digest(state) + "\nMultica native dispatch state; not a business Bug. Managed by this installation."
-        metadata = item.get("metadata")
-        if (item.get("id") != state["control_issue"] or item.get("project_id") != state["project"]
-                or canonical_text(item.get("description")) != description or not isinstance(metadata, dict)
-                or metadata.get("mtw_native_scope") != scope_digest(state)
-                or metadata.get("mtw_dispatcher_id") != dispatcher_id):
-            raise ValueError("Native control Issue identity changed")
-        return metadata
+    control = ctx["identity"]
 
     def resolve(target):
         matches = [(role, node) for role, node in entries if target in (node["id"], node["name"])]
