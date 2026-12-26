@@ -25,7 +25,7 @@ from native_contract import CONTROL_LABEL, matches_control, parse_candidate, sco
 from setup_workflow import matches_scope
 
 CST = timezone(timedelta(hours=8))
-FIELDS = ("id,identifier,project_id,workspace_id,title,status,status_category,labels,metadata,"
+FIELDS = ("id,identifier,project_id,workspace_id,title,status,status_category,priority,labels,metadata,"
           "created_at,updated_at,last_activity_at,due_date,blocked_count")
 PAGE = 30
 GENERAL_FEISHU_CONFIG = "general-feishu-notify.json"
@@ -460,7 +460,8 @@ def report(state, data, mode, now, issue=None, offset=0, *, check_rules=True):
                 risks[reason].append(ident)
         if carrier:
             if (issue and ident == issue) or (not issue and reasons):
-                records.append(dict(id=ident, title=row["title"][:140], status=status, risks=reasons,
+                records.append(dict(id=ident, title=row["title"][:140], status=status,
+                                    priority=row.get("priority") or "none", risks=reasons,
                                     last_activity=active.isoformat(), due=row.get("due_date"), pr="", merged=False,
                                     recent_block=blocks.get(row["id"]) if reasons else None,
                                     candidate=None, merge_sha=None))
@@ -490,7 +491,8 @@ def report(state, data, mode, now, issue=None, offset=0, *, check_rules=True):
             counts["有合并记录"] += merged
         if (issue and ident == issue) or (not issue and (reasons or (mode != "patrol" and (
                 touched or new or (mode == "overview" and opened))))):
-            records.append(dict(id=ident, title=row["title"][:140], status=status, risks=reasons,
+            records.append(dict(id=ident, title=row["title"][:140], status=status,
+                                priority=row.get("priority") or "none", risks=reasons,
                                 last_activity=active.isoformat(), due=row.get("due_date"), pr=pr, merged=merged,
                                 recent_block=blocks.get(row["id"]) if reasons else None,
                                 candidate=candidate["head"] if candidate else None,

@@ -17,7 +17,7 @@ from issue_workspace import installation_root, workspace_policy
 from runtime_auth import auth_context_message, saved_auth_context, quota_block_message
 import multica_api
 from multica_api import cli, current_session, hydrate_instructions, issue_title, load, parallel_calls, parallel_reads
-from native_contract import CONTROL_LABEL, CONTROL_STATUS, DELIVERY_MARKER, ISSUE_BUG_SOURCE_LABEL, PROTOCOL, QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, scope_digest
+from native_contract import CONTROL_LABEL, CONTROL_STATUS, DELIVERY_MARKER, ISSUE_BUG_SOURCE_LABEL, PROTOCOL, QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, normalize_audit_modules, normalize_qa_surface, scope_digest
 from playwright_agents import (
     DEFAULT_TEST_DIR,
     allowlist_patterns,
@@ -220,7 +220,10 @@ def render_publisher(scope, node, scripts_dir, control, grant, test_grant, *, wt
             TEST_ALLOWLIST=test_allowlist,
             TEST_ORIGIN_LABEL=TEST_BUG_SOURCE_LABEL,
             PLAYWRIGHT_LOOP_GUIDE=playwright_loop_guide(
-                node["engine"], playwright_root=pw_root_rel, playwright_test_dir=pw_test_dir
+                node["engine"],
+                playwright_root=pw_root_rel,
+                playwright_test_dir=pw_test_dir,
+                qa_surface=scope.get("qa_surface", "web"),
             ),
             CATALOG=catalog,
             PARTS_ROOT=parts_root(catalog),
@@ -589,6 +592,25 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
     member=valid(member.strip()).lower()
     old = native_state(home)
     scope = dict(team, owner=user["id"], member=member, machine=machine_name(getattr(args, "machine", None) or old.get("machine") or team.get("machine")))
+    qa_surface = normalize_qa_surface(getattr(args, "qa_surface", None) or old.get("qa_surface") or team.get("qa_surface"))
+    if qa_surface == "cli":
+        scope["qa_surface"] = "cli"
+    else:
+        scope.pop("qa_surface", None)
+    raw_audit_modules = getattr(args, "audit_modules", None)
+    if raw_audit_modules is not None:
+        if [str(x).strip().lower() for x in raw_audit_modules if str(x).strip()] == ["off"]:
+            audit_modules = []
+        else:
+            audit_modules = normalize_audit_modules(raw_audit_modules)
+    else:
+        audit_modules = normalize_audit_modules(
+            old.get("audit_modules") or (old.get("embedded") or {}).get("audit_modules") or []
+        )
+    if audit_modules:
+        scope["audit_modules"] = audit_modules
+    else:
+        scope.pop("audit_modules", None)
     from model_trial import load_policy, validate
     trial_file = getattr(args, "model_trial", None)
     trial = (old.get("embedded") or {}).get("model_trial")
@@ -1184,6 +1206,10 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         }]
     if scope.get("profile"):
         embedded["profile"] = scope["profile"]
+    if scope.get("qa_surface") == "cli":
+        embedded["qa_surface"] = "cli"
+    if scope.get("audit_modules"):
+        embedded["audit_modules"] = list(scope["audit_modules"])
     if trial:
         embedded["model_trial"] = trial
     dispatch_config_path = home / "dispatch-config.json"
@@ -1311,13 +1337,16 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         target.write_text(entry.pop("preview_instructions"), encoding="utf-8")
     test_setup = None
     if test_node:
-        test_setup = init_playwright_agents(
-            test_node["working_directory"],
-            repo_dir=repo,
-            engine=test_node["engine"],
-            playwright_root=test_grant["scope"]["playwright_root"],
-            apply=True,
-        )
+        if scope.get("qa_surface") == "cli":
+            test_setup = dict(mode="cli_only", loop=None, target=str(repo), status="skipped_cli_surface")
+        else:
+            test_setup = init_playwright_agents(
+                test_node["working_directory"],
+                repo_dir=repo,
+                engine=test_node["engine"],
+                playwright_root=test_grant["scope"]["playwright_root"],
+                apply=True,
+            )
     state = dict(registration, control_issue=control, dispatch_backend="multica-native",
                  issue_public_to_workspace=workspace_access)
     if not test_node and (getattr(args, "skip_testbot", False) or old.get("testbot_skipped")):

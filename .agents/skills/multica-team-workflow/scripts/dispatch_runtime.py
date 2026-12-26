@@ -16,12 +16,15 @@ from native_contract import (
     CONTROL_HOLDS,
     EXPLORE_LABELS,
     INTAKE_STAGE,
+    ISSUE_PRIORITY_RANK,
     TESTCASE_LABEL,
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_KEY,
     active_claim_run,
+    effective_issue_priority_rank,
     matches_control,
     needs_claim_history,
+    normalize_issue_priority,
     parse_candidate,
     valid_sha,
     work_schedule_summary,
@@ -182,9 +185,12 @@ def _paths(item):
 
 
 def overlap_map(items, now):
-    """Only earlier, live candidates can delay a later one. A stale hint cannot lock a queue."""
+    """Only earlier/active/higher-priority live candidates can delay a later one. A stale hint cannot lock a queue."""
     owners, blocked = {}, {}
-    for item in sorted(items, key=lambda i: (i.get("created_at") or "", i["id"])):
+    for item in sorted(
+        items,
+        key=lambda i: (0 if i.get("assignee_id") else 1, priority(i), i.get("created_at") or "", i["id"]),
+    ):
         if item.get("status") != "in_review" or item.get("blocked_count"):
             continue
         labels = {label.get("name") for label in item.get("labels", [])}
@@ -207,23 +213,63 @@ def overlap_map(items, now):
     return blocked
 
 
+_STAGE_ORDER = (
+    "mtw:verify:ci",
+    "mtw:merge:pending",
+    "mtw:verify:deliver",
+    "mtw:verify:stage-2",
+    "mtw:verify:stage-1",
+    "mtw:review:pending",
+    INTAKE_STAGE,
+)
+_TYPE_TIEBREAK = (
+    ("mtw:type:ci-repair", 0),
+    ("mtw:type:catalog", 1),
+    ("mtw:type:feature", 2),
+    ("mtw:type:bug", 3),
+    ("mtw:type:testcase", 4),
+    ("mtw:type:optimization", 5),
+)
+
+
+def _intake_priority_rank(item):
+    ranks = []
+    raw_prio = item.get("priority") if isinstance(item, dict) else None
+    if isinstance(raw_prio, str) and raw_prio.strip().lower() in ISSUE_PRIORITY_RANK:
+        ranks.append(ISSUE_PRIORITY_RANK[raw_prio.strip().lower()])
+    meta = item.get("metadata") if isinstance(item, dict) else None
+    raw_reqs = meta.get("mtw_intake_requests") if isinstance(meta, dict) else None
+    if isinstance(raw_reqs, str) and raw_reqs.strip():
+        try:
+            data = json.loads(raw_reqs)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            for entry in data["items"]:
+                if isinstance(entry, dict) and isinstance(entry.get("priority"), str) and entry["priority"].strip():
+                    try:
+                        resolved = normalize_issue_priority(entry["priority"], kind=entry.get("kind"))
+                    except ValueError:
+                        continue
+                    if resolved in ISSUE_PRIORITY_RANK:
+                        ranks.append(ISSUE_PRIORITY_RANK[resolved])
+    return min(ranks) if ranks else effective_issue_priority_rank(item)
+
+
 def priority(item):
-    labels = {label.get("name") for label in item.get("labels", [])}
-    for index, name in enumerate(("mtw:verify:ci", "mtw:merge:pending", "mtw:verify:deliver",
-                                  "mtw:verify:stage-2", "mtw:verify:stage-1", "mtw:review:pending")):
+    labels = {label.get("name") for label in item.get("labels", []) if isinstance(label, dict)}
+    stage_rank = len(_STAGE_ORDER)
+    for index, name in enumerate(_STAGE_ORDER):
         if name in labels:
-            return index
-    if "mtw:type:ci-repair" in labels:
-        return 6
-    if "mtw:type:catalog" in labels:
-        return 7
-    if "mtw:type:bug" in labels or "mtw:type:feature" in labels:
-        return 8
-    if "mtw:type:testcase" in labels:
-        return 9
-    if "mtw:type:optimization" in labels:
-        return 10
-    return 11
+            stage_rank = index
+            break
+    prio_rank = _intake_priority_rank(item) if stage_rank == _STAGE_ORDER.index(INTAKE_STAGE) else effective_issue_priority_rank(item)
+    type_rank = len(_TYPE_TIEBREAK)
+    for name, rank in _TYPE_TIEBREAK:
+        if name in labels:
+            type_rank = rank
+            break
+    return (stage_rank, prio_rank, type_rank)
 
 
 def _parse_iso(value):

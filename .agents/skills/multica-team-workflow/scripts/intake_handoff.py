@@ -31,17 +31,21 @@ import queue_drain
 from native_contract import (
     CATALOG_LABEL,
     CONTROL_HOLDS,
+    EXPLICIT_ISSUE_PRIORITIES,
     EXPLORE_LABEL,
     EXPLORE_LABELS,
     FEATURE_LABEL,
     INTAKE_STAGE,
     ISSUE_BUG_SOURCE_LABEL,
+    ISSUE_PRIORITY_CLI_CHOICES,
     QA_OPTIMIZATION_LABEL,
     TESTCASE_LABEL,
     active_claim_run,
     matches_control,
     needs_claim_history,
+    normalize_issue_priority,
     parse_candidate,
+    resolve_issue_priority,
 )
 
 DRAFT_MARKER_PREFIX = "MTW_INTAKE_DRAFT "
@@ -57,7 +61,8 @@ KIND_TO_LABEL = {
     "catalog": CATALOG_LABEL,
     "explore": EXPLORE_LABEL,
 }
-VALID_PRIORITIES = ("P0", "P1", "P2")
+VALID_PRIORITIES = (*EXPLICIT_ISSUE_PRIORITIES, "P0", "P1", "P2", "P3")
+STAGE_PRIORITY_CLI_CHOICES = (*EXPLICIT_ISSUE_PRIORITIES, "P0", "P1", "P2", "P3", "p0", "p1", "p2", "p3")
 VALID_TEST_LAYERS = ("unit", "integration", "e2e")
 VALID_AFTER = ("done", "review", "human")
 
@@ -281,9 +286,9 @@ def stage_finding(
     if not body:
         raise ValueError("Finding description cannot be empty")
     if priority is not None:
-        priority = priority.strip().upper()
-        if priority not in VALID_PRIORITIES:
-            raise ValueError(f"Invalid priority: {priority!r}")
+        priority = normalize_issue_priority(priority, kind=norm_kind, allow_none=False)
+        if not priority:
+            priority = None
     layers: list[str] = []
     if test_layers:
         for layer in test_layers:
@@ -465,7 +470,11 @@ def inspect_handoff(cli, *, project: str, scope: str, issue_id: str, ticket: str
             body = _extract_explorebot_draft_body(carrier_desc, item)
         if not body:
             raise ValueError(f"Missing draft body for {item['id']}")
-        hydrated.append({**item, "body": body})
+        hydrated.append({
+            **item,
+            "issue_priority": resolve_issue_priority(item.get("priority"), kind=item["kind"]),
+            "body": body,
+        })
     return {
         "issue_id": issue_id,
         "identifier": issue.get("identifier"),
@@ -489,6 +498,29 @@ def _resolve_label_ids(cli, names: list[str]) -> dict[str, str]:
     return resolved
 
 
+def _staged_draft_priority(
+    src_meta: dict[str, str], *, kind: str, formatted_title: str, draft_id: str | None = None
+) -> str | None:
+    reqs = parse_intake_requests(src_meta.get("mtw_intake_requests"))
+    if not reqs:
+        return None
+    if draft_id:
+        for entry in reqs["items"]:
+            if entry.get("id") == draft_id:
+                raw = entry.get("priority")
+                return raw if isinstance(raw, str) and raw.strip() else None
+        return None
+    matched = [
+        entry for entry in reqs["items"]
+        if entry.get("kind") == kind
+        and multica_api.issue_title(entry.get("title") or "", kind) == formatted_title
+    ]
+    if len(matched) == 1:
+        raw = matched[0].get("priority")
+        return raw if isinstance(raw, str) and raw.strip() else None
+    return None
+
+
 def submit_as_issuebot(
     cli,
     *,
@@ -500,11 +532,15 @@ def submit_as_issuebot(
     agent: str,
     source_issue: str | None = None,
     source_ticket: str | None = None,
+    priority: str | None = None,
+    draft_id: str | None = None,
 ) -> dict[str, Any]:
     """Create one deduplicated business issue under Issuebot identity and apply full MTW labels & scope."""
     norm_kind = normalize_kind(kind) if kind not in ("feature",) else "feature"
     formatted_title = multica_api.issue_title(title, norm_kind)
+    explicit_priority = normalize_issue_priority(priority, kind=norm_kind, allow_none=True) if priority is not None else None
     followup_issue: str | None = None
+    inherited_priority: str | None = None
     if source_issue is not None:
         src = cli("issue", "get", source_issue)
         src_meta = _issue_meta(src)
@@ -512,10 +548,18 @@ def submit_as_issuebot(
         _verify_issuebot_owner(src, project=project, scope=scope, ticket=resolved_ticket, agent=agent, cli=cli)
         if src_meta.get("mtw_intake_origin") != "explorebot" and norm_kind != "explore":
             followup_issue = source_issue
+        if explicit_priority is None:
+            inherited_priority = _staged_draft_priority(
+                src_meta, kind=norm_kind, formatted_title=formatted_title, draft_id=draft_id,
+            )
+    resolved_priority = resolve_issue_priority(
+        explicit_priority if explicit_priority is not None else inherited_priority,
+        kind=norm_kind,
+    )
     created = (
-        issue_intake.create(cli, project, scope, formatted_title, body, followup_issue=followup_issue)
+        issue_intake.create(cli, project, scope, formatted_title, body, followup_issue=followup_issue, priority=resolved_priority)
         if followup_issue is not None
-        else issue_intake.create(cli, project, scope, formatted_title, body)
+        else issue_intake.create(cli, project, scope, formatted_title, body, priority=resolved_priority)
     )
     if isinstance(created, dict) and created.get("status") == "draining":
         return {"status": "draining"}
@@ -547,6 +591,7 @@ def submit_as_issuebot(
         "id": iid,
         "identifier": fresh.get("identifier"),
         "kind": norm_kind,
+        "priority": fresh.get("priority") or resolved_priority,
         "title": fresh.get("title") or formatted_title,
         "labels": sorted(fresh_labels),
     }
@@ -608,7 +653,11 @@ def main(argv: list[str] | None = None) -> int:
     for flag in ("issue", "ticket", "agent", "title", "description-file"):
         p_stage.add_argument("--" + flag, required=True)
     p_stage.add_argument("--kind", choices=("bug", "opt", "refactor", "testcase", "test", "catalog"), required=True)
-    p_stage.add_argument("--priority", choices=VALID_PRIORITIES)
+    p_stage.add_argument(
+        "--priority",
+        choices=STAGE_PRIORITY_CLI_CHOICES,
+        help="Finding priority: urgent, high, medium, low (or P0-P3 shorthand).",
+    )
     p_stage.add_argument("--feature-id")
     p_stage.add_argument("--test-layers", help="Comma-separated layers: unit,integration,e2e")
 
@@ -627,6 +676,12 @@ def main(argv: list[str] | None = None) -> int:
     for flag in ("agent", "title", "description-file"):
         p_submit.add_argument("--" + flag, required=True)
     p_submit.add_argument("--kind", choices=("bug", "feature", "opt", "refactor", "testcase", "test", "catalog", "explore"), required=True)
+    p_submit.add_argument(
+        "--priority",
+        choices=ISSUE_PRIORITY_CLI_CHOICES,
+        help="Issue priority: urgent, high, medium, low, none (or P0-P3). Inherits staged draft priority when omitted, else kind default.",
+    )
+    p_submit.add_argument("--draft-id", help="Optional staged draft ID on --source-issue to inherit priority from")
     p_submit.add_argument("--source-issue", help="Active mtw:intake:pending source issue UUID (enables in-batch drain defect follow-up)")
     p_submit.add_argument("--source-ticket", help="Active Issuebot ticket on --source-issue")
 
@@ -695,6 +750,8 @@ def main(argv: list[str] | None = None) -> int:
                 agent=args.agent,
                 source_issue=args.source_issue,
                 source_ticket=args.source_ticket,
+                priority=args.priority,
+                draft_id=args.draft_id,
             )
         else:
             raw_receipt = json.loads(Path(args.receipt_file).read_text(encoding="utf-8-sig"))

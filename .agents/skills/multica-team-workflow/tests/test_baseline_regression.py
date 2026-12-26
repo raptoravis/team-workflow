@@ -60,9 +60,11 @@ class BaselineRegression(unittest.TestCase):
             if args[:2] == ("issue", "create"):
                 status = args[args.index("--status") + 1]
                 title = args[args.index("--title") + 1]
+                prio = args[args.index("--priority") + 1] if "--priority" in args else "none"
                 item = dict(
                     id=f"track-{len(tracking) + 1}",
                     status=status,
+                    priority=prio,
                     title=title,
                     project_id=fx.PROJ,
                     workspace_id=fx.WS,

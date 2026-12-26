@@ -10,8 +10,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from checks import load_checks
-from instructions import doki_qa_instructions, render, worker_template
-from native_contract import scope_digest, QA_BUG_SOURCE_LABEL, VERIFY_MERGE
+from instructions import cli_qa_instructions, doki_qa_instructions, render, worker_template
+from native_contract import normalize_qa_surface, scope_digest, QA_BUG_SOURCE_LABEL, VERIFY_MERGE
 from native_contract import BRANCH_CI_GRANT, CI_DELIVERY
 from native_contract import DEV_FOLLOWERS, PARALLEL_ROLES, DEFAULT_CONCURRENCY, MAX_CONCURRENCY, CONCURRENCY_MARKER, valid_concurrency
 from naming import ALIASES as ALIASES, bot_name as bot_name, chosen_name, local_name, naming_options
@@ -327,7 +327,10 @@ def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_ro
         VERIFY_GIT_AUTHORIZATION=verify_git_instructions(decision) if role == "verify" else "",
     ))
     if role == "qa":
-        content += doki_qa_instructions(scope, repo, scripts_dir)
+        if scope.get("qa_surface") == "cli":
+            content = cli_qa_instructions(content, scope)
+        else:
+            content += doki_qa_instructions(scope, repo, scripts_dir)
     content += "\n" + scope_marker(scope, name, role) + "\n"
     return content, policy
 
@@ -402,6 +405,7 @@ def install(args, *, preview=False, write_manifest=True):
     previous_paths = [Path(n["working_directory"]) for n in history if n.get("working_directory")]
     requested_root = getattr(args, "worktree_root", None)
     wt_root = installation_root(repo, old, requested_root)
+    qa_surface = normalize_qa_surface(getattr(args, "qa_surface", None) or old.get("qa_surface"))
     scope = dict(
         workspace=args.workspace,
         project=args.project,
@@ -410,6 +414,8 @@ def install(args, *, preview=False, write_manifest=True):
         tech_lead=args.tech_lead,
         workflow_version=WORKFLOW_VERSION,
     )
+    if qa_surface == "cli":
+        scope["qa_surface"] = "cli"
     decision = getattr(args, "verify_git_authorization", None)
     if decision:
         expected = dict(workspace=args.workspace, project=args.project, repository=scope["repository"],

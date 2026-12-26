@@ -171,13 +171,14 @@ class FakeIO:
     def now(self):
         return self.now_dt
 
-    def add_issue(self, iid, *, status="todo", assignee=None, creator_type="agent", creator_id="agent-qa",
+    def add_issue(self, iid, *, status="todo", priority="none", assignee=None, creator_type="agent", creator_id="agent-qa",
                   labels=(), metadata=None, title="Issue", description=""):
         self.issues[iid] = {
             "id": iid,
             "identifier": iid.upper(),
             "project_id": self.config["project"],
             "status": status,
+            "priority": priority,
             "assignee_id": assignee,
             "assignee_type": "agent" if assignee else None,
             "creator_type": creator_type,
@@ -283,7 +284,8 @@ class FakeIO:
             iid = f"issue-{self._seq}"
             title = args[args.index("--title") + 1]
             status = args[args.index("--status") + 1]
-            self.add_issue(iid, status=status, creator_id=self.config["dispatcher_agent"], title=title, description=stdin or "")
+            prio = args[args.index("--priority") + 1] if "--priority" in args else "none"
+            self.add_issue(iid, status=status, priority=prio, creator_id=self.config["dispatcher_agent"], title=title, description=stdin or "")
             self.issues[iid]["created_at"] = self.now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             self.issues[iid]["updated_at"] = self.now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             return copy.deepcopy(self.issues[iid])

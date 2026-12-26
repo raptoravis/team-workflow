@@ -1400,6 +1400,21 @@ class Installation(unittest.TestCase):
         self.assertNotIn("mtw/"+dev["local_name"]+"/",text)
         self.assertNotIn("mtw/"+dev["agent_name"]+"/",text)
 
+    def test_reuse_qa_surface_preserves_cli_until_explicit_web_switch(self):
+        common = ["--repo-dir", str(self.repo), "--non-interactive", "--apply"]
+        run_wizard(common + ["--workspace", "ws", "--project", "p", "--roles", "qa=codex",
+                             "--qa-surface", "cli"])
+        manifest = self.repo / ".multica/local-node-alex.json"
+        for flags, expected in (([], "cli"), (["--qa-surface", "web"], "web"), ([], "web")):
+            with self.subTest(flags=flags, expected=expected):
+                run_wizard(common + ["--reuse", *flags])
+                saved = api.load(manifest)
+                self.assertEqual(saved.get("qa_surface", "web"), expected)
+                self.assertEqual("qa_surface" in saved, expected == "cli")
+                text = Path(saved["agents"][0]["instructions"]).read_text(encoding="utf-8")
+                self.assertEqual("MTW_NATIVE_QA_SURFACE cli" in text, expected == "cli")
+                self.assertEqual("/api/deploy-info" in text, expected == "web")
+
     def test_foreign_machine_set_cannot_be_rebound_in_place(self):
         common=["--repo-dir",str(self.repo),"--non-interactive","--mode","member","--apply"]
         run_wizard(common+["--workspace","ws","--project","p","--roles","qa=codex"])

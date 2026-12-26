@@ -250,7 +250,7 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
         created_id = None
         try:
             created = api("issue", "create", "--project", worker.project, "--status", "todo",
-                          "--title", title,
+                          "--title", title, "--priority", "high",
                           "--description-stdin", "--pr-auto-complete", "off", stdin=body)
             if isinstance(created, dict):
                 created_id = created.get("id")

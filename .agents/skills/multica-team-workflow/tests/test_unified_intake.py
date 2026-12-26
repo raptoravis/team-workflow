@@ -50,7 +50,7 @@ class FakeCLI:
         self.caller_id = "issue-1"
         self._seq = 0
 
-    def add_issue(self, iid, *, title, status="todo", labels=(), meta=None, assignee=None,
+    def add_issue(self, iid, *, title, status="todo", priority="none", labels=(), meta=None, assignee=None,
                   creator_type="agent", creator_id="dispatch-1", desc=""):
         self.issues[iid] = {
             "id": iid,
@@ -60,6 +60,7 @@ class FakeCLI:
             "title": title,
             "description": desc,
             "status": status,
+            "priority": priority,
             "assignee_id": assignee,
             "creator_type": creator_type,
             "creator_id": creator_id,
@@ -117,8 +118,9 @@ class FakeCLI:
             iid = f"created-{self._seq}"
             title = args[args.index("--title") + 1]
             status = args[args.index("--status") + 1] if "--status" in args else "todo"
+            prio = args[args.index("--priority") + 1] if "--priority" in args else "none"
             return json.loads(json.dumps(self.add_issue(
-                iid, title=title, status=status, desc=stdin or "",
+                iid, title=title, status=status, priority=prio, desc=stdin or "",
                 creator_type="agent", creator_id=self.caller_id,
             )))
         if args[:2] == ("issue", "update"):
@@ -502,7 +504,7 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         disp = native_dispatch.NativeDispatcher(cfg, mode="dev", io=io)
         disp._control_meta = dict(cli.issues["ctrl-1"]["metadata"])
         disp._inspect_pools()
-        disp._run_explore_dispatch_in_dev(list(cli.issues.values()))
+        disp._run_dev_lane(list(cli.issues.values()))
         self.assertEqual(cli.issues[carrier["id"]]["assignee_id"], "issue-1")
 
         # Issuebot inspects, creates real mtw:type:catalog and mtw:type:explore tickets (mtw:source:issuebot), and finalizes
@@ -534,7 +536,6 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         disp._inspect_pools()
         open_rows = [i for i in cli.issues.values() if i["status"] not in ("done", "cancelled")]
         disp._run_dev_lane(open_rows)
-        disp._run_explore_dispatch_in_dev(open_rows)
 
         self.assertEqual(cli.issues[carrier["id"]]["status"], "done")
         self.assertEqual(cli.issues[created_by_kind["catalog"]]["assignee_id"], "feat-1")

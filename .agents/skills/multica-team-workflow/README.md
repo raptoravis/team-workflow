@@ -135,6 +135,17 @@ stateDiagram-v2
 | 探索测试 | `mtw:[explore] 登录 / 移动端` | QAbot | 测完了没问题就直接关单；有发现就交给 Issuebot 建单 |
 | PR 合并请求 | 技术负责人手动建 | Verifybot | 只负责按策略检查 CI 并合并指定 PR |
 
+### 工单优先级与派单顺序
+
+工单直接使用 Multica 原生优先级（`urgent` 紧急 > `high` 高 > `medium` 中 > `low` 低）。建单时通过 `--priority` 设定，人工在 Multica 看板里直接调整的优先级同样即时生效：
+
+- **需求（`feature`）**：优先级相对较高，默认 `high`（紧急/阻断发版设 `urgent`，明确低优/不急设 `medium` 或 `low`）。
+- **缺陷（`bug`）**：按影响分级——`urgent`（主流程阻断、崩溃/白屏/500、数据损坏、安全/鉴权/计费故障、严重回归）、`high`（核心功能受损无顺畅绕行、Verify 基线回归单）、`medium`（默认，一般缺陷）、`low`（轻微文案/样式或极边缘瑕疵）。
+- **优化（`opt`）**：按收益与紧迫度分级——`high`（严重卡顿/OOM/内存泄漏、核心主链路高收益优化或严重拖慢 CI）、`medium`（中等收益性能/体积优化或核心模块重复实现精简）、`low`（默认，次要清理、死代码或文档同步）。
+- **CI 修复（`ci`）**：默认 `urgent`；**功能清单（`catalog`）/ 测试用例（`testcase`）/ 探索测试（`explore`）**：按模块重要度映射（`P0 → high`、`P1 → medium`、`P2 → low`）。
+
+**派单顺序**：Dispatchbot 优先推进已在途的收尾阶段（`verify:ci` → `merge:pending` → `verify:deliver` → `verify:stage-2` → `verify:stage-1` → `review:pending` → `intake:pending`），再派发新的待办工单；**在同一阶段内以及全部待办队列中，均严格按优先级从高到低（`urgent` > `high` > `medium` > `low`）处理**，同优先级时按类型权重（`ci-repair` > `catalog` > `feature` > `bug` > `testcase` > `opt`）与创建时间先后排序。未显式标优先级的历史工单会按类型默认级别参与排序。
+
 ---
 
 ## 四、每个 Bot 是干什么的

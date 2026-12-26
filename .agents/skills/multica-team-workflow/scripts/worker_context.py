@@ -58,7 +58,7 @@ def context(cli, args):
     if not run:
         raise ValueError("Worker run changed")
     raw_title = item.get("title") or ""
-    result = {k: item.get(k) for k in ("identifier", "title", "status", "creator_type", "creator_id")}
+    result = {k: item.get(k) for k in ("identifier", "title", "status", "priority", "creator_type", "creator_id")}
     result["title"] = preview(raw_title, 240)
     if args.role in ("dev", "testcase", "scan"):
         record = None

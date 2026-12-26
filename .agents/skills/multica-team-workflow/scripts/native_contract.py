@@ -40,7 +40,162 @@ VERIFY_PY_MARKER = "MTW_NATIVE_PY_VERIFY 1"
 MTW_METADATA_PREFIX = ".mtw/"
 VERIFY_MERGE = "MTW_VERIFY_MERGE "
 CI_MODES = ("configured", "strict", "verify-only")
+QA_SURFACES = ("web", "cli")
+QA_SURFACE_CLI_MARKER = "MTW_NATIVE_QA_SURFACE cli"
+_AUDIT_MODULE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$")
+_AUDIT_MODULE_FORBIDDEN_ROOTS = frozenset({".git", ".multica", ".mtw", "node_modules", "__pycache__", ".venv", "venv"})
+
+
+def normalize_qa_surface(value, *, default: str = "web") -> str:
+    if value is None or value == "":
+        return default
+    if not isinstance(value, str) or value.strip().lower() not in QA_SURFACES:
+        raise ValueError(f"Invalid QA surface: {value!r}; expected one of {', '.join(QA_SURFACES)}")
+    return value.strip().lower()
+
+
+def normalize_audit_modules(modules) -> list[str]:
+    if modules is None:
+        return []
+    if not isinstance(modules, (list, tuple)):
+        raise ValueError("audit_modules must be a sequence of relative module paths")
+    cleaned: list[str] = []
+    for raw in modules:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"Invalid audit module path: {raw!r}")
+        norm = raw.strip()
+        if norm == ".":
+            if "." not in cleaned:
+                cleaned.append(".")
+            continue
+        if "\\" in norm or norm.startswith("/") or "\0" in norm or (len(norm) >= 2 and norm[1] == ":"):
+            raise ValueError(f"Audit module must be a relative POSIX directory path: {raw!r}")
+        parts = [p for p in norm.strip("/").split("/") if p]
+        if not parts or any(p in (".", "..") or not _AUDIT_MODULE_SEGMENT_RE.fullmatch(p) for p in parts):
+            raise ValueError(f"Invalid audit module segment in {raw!r}")
+        if parts[0].lower() in _AUDIT_MODULE_FORBIDDEN_ROOTS or any(p.lower() in ("__pycache__", "node_modules") for p in parts):
+            raise ValueError(f"Disallowed audit module path: {raw!r}")
+        rel = "/".join(parts)
+        if rel not in cleaned:
+            cleaned.append(rel)
+    if len(cleaned) > 32:
+        raise ValueError("Too many audit modules (maximum 32)")
+    return cleaned
 LABEL_PREFIX = "mtw:"
+ISSUE_PRIORITIES = ("urgent", "high", "medium", "low", "none")
+EXPLICIT_ISSUE_PRIORITIES = ("urgent", "high", "medium", "low")
+ISSUE_PRIORITY_RANK = {"urgent": 0, "high": 1, "medium": 2, "low": 3}
+ISSUE_PRIORITY_CLI_CHOICES = (
+    "urgent", "high", "medium", "low", "none",
+    "P0", "P1", "P2", "P3", "p0", "p1", "p2", "p3",
+)
+DEFAULT_KIND_PRIORITY = {
+    "ci": "urgent",
+    "ci-repair": "urgent",
+    "feature": "high",
+    "catalog": "high",
+    "bug": "medium",
+    "testcase": "medium",
+    "explore": "medium",
+    "qa": "medium",
+    "opt": "low",
+    "optimization": "low",
+    "refactor": "low",
+}
+_MODULE_PRIORITY_KINDS = frozenset({
+    "catalog", "testcase", "test", "explore", "qa", "qa-session", "opt", "optimization", "refactor",
+})
+_TITLE_P_LEVEL_RE = re.compile(r"(?<![A-Za-z0-9])\[(P[0123])\](?![A-Za-z0-9])", re.I)
+
+
+def _canonical_priority_kind(kind) -> str | None:
+    if not isinstance(kind, str) or not kind.strip():
+        return None
+    norm = kind.strip().lower()
+    if norm.startswith("mtw:type:"):
+        norm = norm[len("mtw:type:"):]
+    return {
+        "refactor": "opt",
+        "optimization": "opt",
+        "test": "testcase",
+        "qa-session": "explore",
+        "qa": "explore",
+        "ci-repair": "ci",
+    }.get(norm, norm)
+
+
+def normalize_issue_priority(value, *, kind: str | None = None, allow_none: bool = True) -> str | None:
+    """Normalize Multica issue priority (`urgent`/`high`/`medium`/`low`/`none`) or P0-P3 shorthand."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid priority: {value!r}")
+    raw = value.strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    if lower in ISSUE_PRIORITY_RANK:
+        return lower
+    if lower == "none":
+        if allow_none:
+            return "none"
+        raise ValueError(f"Invalid priority: {value!r}")
+    upper = raw.upper()
+    if upper in ("P0", "P1", "P2", "P3"):
+        norm_kind = _canonical_priority_kind(kind)
+        if norm_kind in _MODULE_PRIORITY_KINDS:
+            return {"P0": "high", "P1": "medium", "P2": "low", "P3": "low"}[upper]
+        return {"P0": "urgent", "P1": "high", "P2": "medium", "P3": "low"}[upper]
+    raise ValueError(f"Invalid priority: {value!r}; expected urgent, high, medium, low, none (or P0-P3)")
+
+
+def default_issue_priority(kind: str | None = None) -> str:
+    """Default Multica priority for a work kind when no explicit priority is provided."""
+    norm = _canonical_priority_kind(kind)
+    return DEFAULT_KIND_PRIORITY.get(norm or "", "medium")
+
+
+def resolve_issue_priority(value=None, *, kind: str | None = None) -> str:
+    """Resolve explicit priority (or P0-P3 shorthand), falling back to kind default when omitted."""
+    normalized = normalize_issue_priority(value, kind=kind, allow_none=True)
+    if normalized is None:
+        return default_issue_priority(kind)
+    return normalized
+
+
+def effective_issue_priority_rank(item) -> int:
+    """Return numeric dispatch priority rank (0=urgent, 1=high, 2=medium, 3=low) for an issue."""
+    raw = item.get("priority") if isinstance(item, dict) else None
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        if key in ISSUE_PRIORITY_RANK:
+            return ISSUE_PRIORITY_RANK[key]
+    labels = {
+        label.get("name")
+        for label in (item.get("labels") or [])
+        if isinstance(label, dict) and isinstance(label.get("name"), str)
+    } if isinstance(item, dict) else set()
+    if CI_REPAIR_LABEL in labels:
+        return ISSUE_PRIORITY_RANK["urgent"]
+    if CATALOG_LABEL in labels or FEATURE_LABEL in labels:
+        return ISSUE_PRIORITY_RANK["high"]
+    if "mtw:type:bug" in labels:
+        return ISSUE_PRIORITY_RANK["high"] if "mtw:regression" in labels else ISSUE_PRIORITY_RANK["medium"]
+    if TESTCASE_LABEL in labels:
+        title = item.get("title") if isinstance(item, dict) else ""
+        match = _TITLE_P_LEVEL_RE.search(title or "")
+        if match:
+            mapped = normalize_issue_priority(match.group(1), kind="testcase")
+            if mapped in ISSUE_PRIORITY_RANK:
+                return ISSUE_PRIORITY_RANK[mapped]
+        return ISSUE_PRIORITY_RANK["medium"]
+    if labels & EXPLORE_LABELS:
+        return ISSUE_PRIORITY_RANK["medium"]
+    if QA_OPTIMIZATION_LABEL in labels:
+        return ISSUE_PRIORITY_RANK["low"]
+    return ISSUE_PRIORITY_RANK["low"]
+
+
 QA_BUG_SOURCE_LABEL = "mtw:source:qabot"
 ISSUE_BUG_SOURCE_LABEL = "mtw:source:issuebot"
 TEST_BUG_SOURCE_LABEL = "mtw:source:testbot"

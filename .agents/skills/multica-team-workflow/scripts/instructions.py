@@ -34,8 +34,17 @@ def template(name: str) -> str:
     if name == "multica-issuebot-intake":
         content += (
             "只用指定入口建单。返回 draining 时回复正在处理存量，保留草稿，禁止改用直接建单或重试。"
+            "所有提单入口均支持 `--priority urgent|high|medium|low`（Dispatchbot 严格按高优先级优先派单）："
+            "用户明确指定优先级时以用户为准；未指定时按规则评定——"
+            "① `feature`（需求实现）优先级相对较高，默认 `high`（紧急/阻断发版设 `urgent`，明确低优/不急设 `medium` 或 `low`）；"
+            "② `bug`（缺陷）按严重度分级：`urgent`（主流程阻断、崩溃/白屏/500、数据丢失或损坏、安全/鉴权/计费故障、严重线上回归）>"
+            "`high`（核心功能异常或主路径受损且无顺畅绕行）>`medium`（默认，一般缺陷或有绕行）>`low`（轻微文案/样式或极边缘瑕疵）；"
+            "③ `opt`（性能/内存/重构优化）按收益与紧迫度分级：`high`（严重卡顿/OOM/内存泄漏、核心主链路高收益优化或严重拖慢 CI/构建）>"
+            "`medium`（中等收益的性能/体积/CI 提速或核心模块重复实现收敛与精简）>`low`（默认，次要/边缘模块清理、死代码或文档同步）；"
+            "④ `catalog`/`testcase`/`explore` 沿用草案 `issue_priority`（对应模块重要度 `P0→high`、`P1→medium`、`P2→low`）。"
+            "直接建单用 `issue_intake.py ... --priority PRIORITY`；"
             "承接 mtw:intake:pending 交接时允许读写树外临时文件（仅禁止读目标代码仓库源码）："
-            'submit 与 finalize 均须带完整全局参数 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ submit --agent 本人UUID --source-issue ISSUE_UUID --source-ticket TICKET --kind KIND --title "标题" --description-file "树外文件"` '
+            'submit 与 finalize 均须带完整全局参数 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ submit --agent 本人UUID --source-issue ISSUE_UUID --source-ticket TICKET --kind KIND --priority PRIORITY --title "标题" --description-file "树外文件"` '
             '与 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ finalize --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --receipt-file "回执JSON"`；'
             "explore/testcase 草案须原样保留 MTW_QA_SESSION / MTW_QA_PATH / MTW_VERIFY_SKILL_MAINTAIN 正文，且 explore/testcase/catalog 仅与未结（open）同目标工单查重。"
             "在向用户追问前，先通过 issue list --include-closed 与 issue get 检索项目既有/历史工单，"
@@ -122,6 +131,10 @@ def template(name: str) -> str:
             "禁止探索新问题、另选路径或登记新提单草案；偶遇问题和证据记在原单评论，按实际结果正常报告和交接。\n"
             "refactor 审计发现多类互不依赖的优化项时，须按独立主题拆单（每单严格聚焦 1 个优化主题且目标文件不超过 8 个），禁止将多类无关优化或 20+ 文件打包进同一张超大工单；"
             "sweep 大模块定期维护单须按正文清单逐项检查并逐项写结论，每项发现各自登记草案，不得合并成一张单；"
+            "登记每条草案调 `intake_handoff.py stage` 时须附 `--priority urgent|high|medium|low`："
+            "`bug` 按严重度分级（`urgent` 主流程阻断/崩溃/白屏/500/数据损坏/安全鉴权计费故障，`high` 核心功能异常或主路径受损，`medium` 一般缺陷，`low` 轻微文案或样式瑕疵）；"
+            "`opt` 按收益与紧迫度分级（`high` 严重卡顿/OOM/内存泄漏/核心主链路高收益优化或严重拖慢 CI，`medium` 中等收益性能体积优化或核心模块重复实现精简，`low` 边缘模块清理/死代码/文档同步）；"
+            "`testcase`/`catalog` 按所属模块重要度标 `high`/`medium`/`low`（或 `P0`/`P1`/`P2`）。"
             "若前端由 package-lock.json 托管，工单验证命令建议写 npm --prefix frontend exec -- vitest（勿写 pnpm）。\n"
         ) + content
     if name == "multica-scanbot-catalog":
@@ -134,7 +147,7 @@ def template(name: str) -> str:
     if name == "multica-testbot-suite":
         content += (
             "\n独立 worktree 就绪后须写回读 mtw_issue_workspace JSON（含 version=1、issue、scope、path、branch、common_dir、base_sha、dev_runtime_id、daemon_id、state=\"ready\"）；"
-            '若发现真实产品缺陷并已通过 dev_checks.py，在 worktree 内执行 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ handoff --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --after review --base BASE` 自动记录候选快照并交 Issuebot 建 bug 单（若被缺陷阻塞无法通过则用 `--after human`）。'
+            '若发现真实产品缺陷并已通过 dev_checks.py，在 worktree 内执行 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ handoff --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --after review --base BASE` 自动记录候选快照并交 Issuebot 建 bug 单（若被缺陷阻塞无法通过则用 `--after human`）；登记 bug 草案调 `stage` 时附 `--priority urgent|high|medium|low`（阻断/崩溃/数据/安全标 `urgent`，核心功能受损标 `high`，一般缺陷标 `medium`，轻微瑕疵标 `low`）。'
             "自测优先运行本次新增及直接受影响的单元测试、集成测试或 Playwright E2E；"
             "前端若由 npm ci / package-lock.json 托管，跑 vitest 用 npm --prefix frontend exec -- vitest 或 ./node_modules/.bin/vitest，"
             "禁止混跑 pnpm 覆盖 node_modules。Windows 工作树的 git 命令在 Windows 侧执行。"
@@ -214,6 +227,32 @@ def general_instructions(config, home, scripts_dir):
         "聊天只回原会话，群聊须明确 @。聊天禁止记录或推送。MODE 仅 overview（当前和今日）、patrol（风险）、daily（昨天）、weekly（上周）、quality（覆盖和复发）、commits（外部提交）、release（交付）、efficiency（近七天的模型、并发利用率和调度建议）。只给建议，解阻、恢复和限额由管理员在本机执行 general_control.py，禁止代为调用。可追加 --issue 项目编号（如 ABC-1）或 --offset 非负整数翻页。",
         command + "MODE",
     ])
+
+
+def cli_qa_instructions(content: str, scope: dict) -> str:
+    """Adapt QAbot instructions for pure CLI / skill repositories without modifying default web output."""
+    if (scope or {}).get("qa_surface") != "cli":
+        return content
+    updated = content.replace(
+        "网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯代码、单测、静态审查或 doki_qa.mjs 阶段禁止调用）。",
+        "纯 CLI/技能仓形态无需启动浏览器，全程通过命令行与树外隔离沙盒实测取证。",
+    ).replace(
+        "网页优先使用 `ego-browser`，先跑 `ego-browser skill`。",
+        "纯 CLI/技能仓形态无需启动浏览器，全程通过命令行与树外隔离沙盒实测取证。",
+    ).replace(
+        "无缓存核对 /api/deploy-info 分支和唯一版本，再核远端。变更重新复现和取证。发布中落后写回读 mtw_native_wait=deploy 报 TICKET:awaiting_deploy，其他不明报 human。",
+        "纯 CLI/技能仓形态无线上网页站点（禁止请求网页部署接口或报 awaiting_deploy）：核实远端与只读引导目录对应目标 SHA；若仓库存在 .mtw/verify/SKILL.md，按其在树外隔离临时沙盒中驱动命令行旅程、故障注入与边界实测并留存结构化证据，严禁触碰真实线上工作区或凭据。",
+    ).replace(
+        "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。",
+        "在树外临时沙盒复现边界输入、并发锁、状态机恢复与跨平台路径问题，严禁直连真实线上服务或改动只读引导目录。",
+    )
+    if "MTW_NATIVE_QA_READ_ONLY 1\n" in updated and contract.QA_SURFACE_CLI_MARKER not in updated.splitlines():
+        updated = updated.replace(
+            "MTW_NATIVE_QA_READ_ONLY 1\n",
+            f"MTW_NATIVE_QA_READ_ONLY 1\n{contract.QA_SURFACE_CLI_MARKER}\n",
+            1,
+        )
+    return updated
 
 
 def doki_qa_instructions(scope, repo, scripts_dir):

@@ -524,9 +524,11 @@ def issue_title(title, kind):
     return f"mtw:[{kind}] {body}"
 
 
-def enqueue(project, qa, title, description, *, scope):
+def enqueue(project, qa, title, description, *, scope, priority=None):
+    from native_contract import resolve_issue_priority
     from queue_drain import IntakeClosed, reserve_intake
     kind = "mtw:type:explore" if qa else "mtw:type:bug"
+    resolved_priority = resolve_issue_priority(priority, kind="explore" if qa else "bug")
     if qa:
         queue = list(issues(project, "backlog,todo,in_progress,in_review,blocked"))
         if any(tags(i) & {"mtw:type:explore", "mtw:type:qa-session"} for i in queue) or sum("mtw:type:bug" in tags(i) for i in queue) >= 15:
@@ -541,8 +543,8 @@ def enqueue(project, qa, title, description, *, scope):
                 queue = list(issues(project, "backlog,todo,in_progress,in_review,blocked"))
                 if any(tags(i) & {"mtw:type:explore", "mtw:type:qa-session"} for i in queue) or sum("mtw:type:bug" in tags(i) for i in queue) >= 15:
                     return
-            item = cli("issue", "create", "--project", project, "--title", title, "--description-stdin",
-                       "--status", "todo", "--pr-auto-complete", "off", stdin=description)
+            item = cli("issue", "create", "--project", project, "--title", title, "--priority", resolved_priority,
+                       "--description-stdin", "--status", "todo", "--pr-auto-complete", "off", stdin=description)
             print(item["id"], flush=True)
             for label in ids:  # Apply the dispatchable type last.
                 cli("issue", "label", "add", item["id"], label)

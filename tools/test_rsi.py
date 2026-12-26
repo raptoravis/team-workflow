@@ -1,0 +1,327 @@
+"""Unit tests for tools/rsi.py isolation, MTW-only scope, canary promotion, and rollback ledger."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import rsi
+
+SKILL = TOOLS_DIR.parent / rsi.MTW_REL
+sys.path[:0] = [str(SKILL / "scripts"), str(SKILL / "tests")]
+import repo_fixture
+
+
+class RsiToolTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.fake_checkout = self.base / "working-checkout"
+        self.fake_checkout.mkdir()
+        self.rsi_root = self.base / "mtw-rsi"
+        self.paths = rsi.layout(self.rsi_root)
+
+    def args(self, command, *extra):
+        return rsi.build_parser().parse_args([
+            command, "--root", str(self.rsi_root), "--source-repo", str(self.fake_checkout), *extra,
+        ])
+
+    def install_node(self, name, release):
+        skill = self.paths["state"] / "skills" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text(f"python releases/{release}/scripts/worker.py", encoding="utf-8")
+
+    def test_rejects_rsi_root_inside_working_checkout(self):
+        inside = self.fake_checkout / "nested-rsi"
+        buf_err = io.StringIO()
+        with contextlib.redirect_stderr(buf_err):
+            rc = rsi.main([
+                "bootstrap",
+                "--source-repo", str(self.fake_checkout),
+                "--root", str(inside),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertIn("outside your working checkout", buf_err.getvalue())
+
+    def test_checks_and_wizard_args_target_only_mtw_never_orca(self):
+        spec = rsi.build_mtw_checks_spec()
+        self.assertEqual(spec["executor"], "host")
+        flat = json.dumps(spec)
+        self.assertIn("multica-team-workflow/tests/contracts.py", flat)
+        self.assertIn("tools/doc_lint.py", flat)
+        self.assertIn("verify_skill.py", flat)
+        self.assertNotIn("orca-team-workflow", flat)
+
+        paths = rsi.layout(self.rsi_root)
+        argv = rsi.build_wizard_bootstrap_args(
+            paths,
+            workspace_id="ws-1",
+            project_id="proj-1",
+            branch="rsi",
+            profile="yunxing",
+            ci_mode="configured",
+            ci_checks=["contracts"],
+            merge_policy="auto",
+            work_window="09:00-17:00",
+            roles="qa=codex dev=codex review=codex verify=codex",
+            dispatch_engine="codex",
+            model_tier="balanced",
+            reuse=False,
+            apply=False,
+        )
+        joined = " ".join(argv)
+        self.assertIn("--qa-surface cli", joined)
+        for key in rsi.GIT_CHOICES:
+            flag = "--" + key.replace("_", "-")
+            self.assertEqual(argv[argv.index(flag) + 1], "deny")
+        self.assertIn("--audit-module .agents/skills/multica-team-workflow/scripts", joined)
+        self.assertNotIn("orca-team-workflow", joined)
+        self.assertIn("--non-interactive", joined)
+        self.assertNotIn("--apply", joined)
+
+    def test_bootstrap_checks_actual_clone_target_before_creating_resources(self):
+        url = "https://github.com/example/other.git"
+        args = self.args("bootstrap", "--apply", "--repo-url", url, "--create-workspace-slug", "new")
+        for rc, output in ((0, ""), (1, ""), (0, "a" * 40 + "\trefs/heads/other")):
+            with self.subTest(rc=rc, output=output), contextlib.redirect_stderr(io.StringIO()):
+                calls = []
+
+                def runner(cmd, **kwargs):
+                    self.assertEqual(cmd[:2], ["git", "ls-remote"])
+                    self.assertEqual(cmd[-2:], [url, "refs/heads/rsi"])
+                    calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, rc, output, "")
+
+                if output or rc:
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        rsi.cmd_bootstrap(args, runner=runner)
+                else:
+                    self.assertEqual(rsi.cmd_bootstrap(args, runner=runner), 2)
+                self.assertEqual(len(calls), 1)
+                self.assertFalse(self.rsi_root.exists())
+
+    def test_reuse_keeps_authorizations_and_replaces_checks_only_after_wizard_success(self):
+        paths = self.paths
+        (paths["repo"] / ".git").mkdir(parents=True)
+        paths["state"].mkdir()
+        (paths["state"] / "native.json").write_text("{}", encoding="utf-8")
+        paths["checks"].write_bytes(b'{"custom":true}')
+        self.install_node("qa", "a" * 24)
+        args = self.args("bootstrap", "--apply", "--workspace", "ws", "--overwrite-checks",
+                         "--verify-push", "deny", "--verify-optimization-commit", "allow")
+
+        def runner(cmd, **kw):
+            if cmd[0] == "git":
+                output = {"remote": rsi.DEFAULT_REPO_URL, "ls-remote": "1" * 40 + "\trefs/heads/rsi",
+                          "rev-parse": "1" * 40}.get(cmd[1], "")
+            elif cmd[0] == "multica":
+                self.assertIn("list", cmd)
+                output = ('[{"id":"ws"}]' if "workspace" in cmd
+                          else json.dumps([dict(id="project", title=rsi.DEFAULT_PROJECT_TITLE)]))
+            else:
+                self.assertIn("--reuse", cmd)
+                self.assertNotIn("--merge-policy", cmd)
+                for key in rsi.GIT_CHOICES:
+                    flag = "--" + key.replace("_", "-")
+                    if getattr(args, key) is not None:
+                        self.assertEqual(cmd[cmd.index(flag) + 1], getattr(args, key))
+                    else:
+                        self.assertNotIn(flag, cmd)
+                self.assertEqual(paths["checks"].read_bytes(), b'{"custom":true}')
+                return subprocess.CompletedProcess(cmd, wizard_rc)
+            return subprocess.CompletedProcess(cmd, 0, output, "")
+
+        with patch.object(rsi, "compute_mtw_release_hash", return_value="a" * 24), contextlib.redirect_stdout(io.StringIO()):
+            wizard_rc = 1
+            self.assertEqual(rsi.cmd_bootstrap(args, runner=runner), 1)
+            self.assertEqual(paths["checks"].read_bytes(), b'{"custom":true}')
+            self.assertFalse(paths["ledger"].exists())
+            wizard_rc = 0
+            self.assertEqual(rsi.cmd_bootstrap(args, runner=runner), 0)
+            self.assertEqual(json.loads(paths["checks"].read_text(encoding="utf-8")), rsi.build_mtw_checks_spec())
+
+    def test_failed_atomic_write_preserves_previous_file(self):
+        self.paths["state"].mkdir(parents=True)
+        checks = self.paths["checks"]
+        checks.write_bytes(b"original")
+        with patch.object(rsi.os, "replace", side_effect=OSError("unavailable")), self.assertRaises(OSError):
+            rsi._atomic_json(checks, rsi.build_mtw_checks_spec())
+        self.assertEqual(checks.read_bytes(), b"original")
+        self.assertEqual(list(checks.parent.iterdir()), [checks])
+
+    def test_preview_apply_rollback_uses_published_pair_and_isolated_candidate(self):
+        paths = self.paths
+        paths["root"].mkdir()
+        repo_fixture.clone_fixture(paths["repo"])
+
+        def git(repo, *args):
+            return rsi._run(["git", *args], cwd=repo).stdout.strip()
+
+        repo = paths["repo"]
+        branch = git(repo, "branch", "--show-current")
+        updated = git(repo, "rev-parse", "HEAD")
+        original = git(repo, "rev-parse", "HEAD^")
+        git(repo, "checkout", "--detach", original)
+        releases = {original: "a" * 24, updated: "b" * 24}
+        self.install_node("dispatch", releases[original])
+        (paths["state"] / "native.json").write_text("{}", encoding="utf-8")
+        rsi._record_ledger_promotion(paths["ledger"], previous_release=None, previous_sha=None,
+                                     current_release=releases[original], current_sha=original, branch=branch, note="bootstrap")
+        before = paths["ledger"].read_bytes()
+
+        def release(directory):
+            return releases[git(directory, "rev-parse", "HEAD")]
+
+        def canary(directory, state, *, live_repo, runner):
+            self.assertNotEqual(directory, repo)
+            self.assertEqual(live_repo, repo)
+            self.assertEqual(state, paths["state"])
+            self.assertEqual(git(directory, "rev-parse", "HEAD"), updated)
+            return {"ok": allow, "refresh_strategy": "refresh-nodes", "results": []}
+
+        def runner(cmd, **kw):
+            if cmd[0] == "git":
+                return rsi._run(cmd, **kw)
+            self.assertIn("--apply", cmd)
+            self.install_node("dispatch", release(repo))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (patch.object(rsi, "compute_mtw_release_hash", side_effect=release),
+              patch.object(rsi, "run_canary_checks", side_effect=canary),
+              contextlib.redirect_stdout(io.StringIO())):
+            promote = self.args("promote", "--branch", branch)
+            for allow in (False, True):
+                self.assertEqual(rsi.cmd_promote(promote, runner=runner), 0 if allow else 1)
+                self.assertEqual(git(repo, "rev-parse", "HEAD"), original)
+                self.assertEqual(paths["ledger"].read_bytes(), before)
+                self.assertEqual(git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+            # Even an independently advanced checkout must not change the rollback pair.
+            git(repo, "checkout", branch)
+            promote.apply = True
+            self.assertEqual(rsi.cmd_promote(promote, runner=runner), 0)
+            ledger = json.loads(paths["ledger"].read_text(encoding="utf-8"))
+            self.assertEqual(ledger["last_known_good"], {"sha": original, "release": releases[original]})
+            self.assertEqual(rsi.cmd_rollback(self.args("rollback", "--apply", "--branch", branch), runner=runner), 0)
+            self.assertEqual(release(repo), releases[original])
+            self.assertEqual(rsi.detect_active_release(paths["state"]), releases[original])
+
+    def test_mixed_versions_require_refresh_and_post_apply_verification(self):
+        paths = self.paths
+        (paths["repo"] / ".git").mkdir(parents=True)
+        self.install_node("qa", "a" * 24)
+        self.install_node("dev", "f" * 24)
+        (paths["state"] / "native.json").write_text("{}", encoding="utf-8")
+        self.assertIsNone(rsi.detect_active_release(paths["state"]))
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append(cmd)
+            out = "1" * 40 if cmd[:2] == ["git", "rev-parse"] else ""
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        with (patch.object(rsi, "compute_mtw_release_hash", return_value="f" * 24),
+              patch.object(rsi, "run_canary_checks", return_value=dict(ok=True, refresh_strategy="refresh-nodes", results=[])),
+              contextlib.redirect_stdout(io.StringIO()) as buf):
+            rsi.cmd_status(self.args("status"), runner=runner)
+            status = json.loads(buf.getvalue())
+            self.assertTrue(status["mixed_releases"])
+            self.assertTrue(status["needs_promotion"])
+            self.assertEqual(set(status["node_releases"]), {"qa", "dev"})
+            with self.assertRaisesRegex(ValueError, "节点版本未统一"):
+                rsi.cmd_promote(self.args("promote", "--no-fetch", "--apply"), runner=runner)
+            self.assertTrue(any("--refresh-nodes" in c and "--apply" in c for c in calls))
+            self.assertFalse(paths["ledger"].exists())
+
+    def test_inventory_checks_active_workers_and_bindings_but_ignores_retired_nodes(self):
+        state = self.paths["state"]
+        self.install_node("dev", "a" * 24)
+        self.install_node("retired", "b" * 24)
+        skill = state / "skills/dev/SKILL.md"
+        (state / "local-node-test.json").write_text(
+            json.dumps({"agents": [{"instructions": str(skill)}]}), encoding="utf-8")
+        self.assertEqual(rsi.detect_active_release(state), "a" * 24)
+        (state / "watchdog-binding.json").write_text(json.dumps({"release": "b" * 24}), encoding="utf-8")
+        self.assertIsNone(rsi.detect_active_release(state))
+        skill.write_text("no version", encoding="utf-8")
+        self.assertIsNone(rsi.detect_active_release(state))
+        with self.assertRaises(ValueError):
+            rsi._verify_installed(state, "b" * 24)
+
+    def test_bootstrap_preview_plans_workspace_and_project_without_mutations(self):
+        calls = []
+
+        def fake_runner(cmd, *, cwd=None, check=True, capture=True, timeout=300):
+            calls.append(cmd)
+            if cmd[:3] == ["git", "ls-remote", "--heads"]:
+                return subprocess.CompletedProcess(cmd, 0, "a" * 40 + "\trefs/heads/rsi\n", "")
+            if "workspace" in cmd and "list" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            raise AssertionError(f"Unexpected mutation or call during preview: {cmd}")
+
+        args = rsi.build_parser().parse_args([
+            "bootstrap",
+            "--source-repo", str(self.fake_checkout),
+            "--root", str(self.rsi_root),
+            "--create-workspace-slug", "mtw-rsi",
+            "--create-workspace-name", "MTW RSI",
+        ])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = rsi.cmd_bootstrap(args, runner=fake_runner)
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.rsi_root.exists())
+        text = out.getvalue()
+        self.assertIn('"workspace_action": "planned_create"', text)
+        self.assertIn('"project_action": "planned_create"', text)
+        self.assertIn('"orca_excluded": true', text)
+
+    def test_detect_active_release_and_ledger_rollback_tracking(self):
+        paths = rsi.layout(self.rsi_root)
+        skill_dir = paths["state"] / "skills" / "mtw-dispatch"
+        skill_dir.mkdir(parents=True)
+        rel_v1 = "11223344556677889900aabb"
+        rel_v2 = "ffeeddccbbaa009988776655"
+        (skill_dir / "SKILL.md").write_text(
+            f'python "{paths["state"] / "releases" / rel_v1 / "scripts" / "native_dispatch.py"}"\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(rsi.detect_active_release(paths["state"]), rel_v1)
+
+        doc1 = rsi._record_ledger_promotion(
+            paths["ledger"],
+            previous_release=None,
+            previous_sha=None,
+            current_release=rel_v1,
+            current_sha="1" * 40,
+            branch="rsi",
+            note="bootstrap",
+        )
+        self.assertIsNone(doc1["last_known_good"])
+
+        doc2 = rsi._record_ledger_promotion(
+            paths["ledger"],
+            previous_release=rel_v1,
+            previous_sha="1" * 40,
+            current_release=rel_v2,
+            current_sha="2" * 40,
+            branch="rsi",
+            note="promote",
+        )
+        self.assertEqual(doc2["current"]["release"], rel_v2)
+        self.assertEqual(doc2["last_known_good"], {"release": rel_v1, "sha": "1" * 40})
+
+
+if __name__ == "__main__":
+    unittest.main()

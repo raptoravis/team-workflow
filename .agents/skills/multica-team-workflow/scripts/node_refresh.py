@@ -62,6 +62,8 @@ def installation(home, repo, set_id):
     for doc in (team, workers):
         for key in ("branch", "repository", "tech_lead", "profile", "workflow_version"):
             require(doc.get(key) == state.get(key), "Cached project mismatch: " + key)
+        require((doc.get("qa_surface") or "web") == (state.get("qa_surface") or "web"),
+                "Cached project mismatch: qa_surface")
     require(not read(home, "resources.json").get("pending"), "Unresolved resource creation")
     require(team.get("control_issue") == state["control_issue"]
             and team.get("merge_policy") == state["merge_policy"] == state["embedded"]["merge_policy"],

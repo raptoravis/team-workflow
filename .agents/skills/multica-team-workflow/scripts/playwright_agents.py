@@ -282,8 +282,10 @@ def has_existing_loop_agents(target_dir, loop):
     return False
 
 
-def playwright_loop_guide(engine, *, playwright_root="", playwright_test_dir=DEFAULT_TEST_DIR):
+def playwright_loop_guide(engine, *, playwright_root="", playwright_test_dir=DEFAULT_TEST_DIR, qa_surface="web"):
     """Render engine-specific instructions for operating Playwright Test Agents."""
+    if qa_surface == "cli":
+        return "纯 CLI/库形态：仅编写与运行仓库原生单元测试与集成测试（勿初始化或调用 Playwright 浏览器代理）。"
     loop = playwright_loop_for_engine(engine)
     root = normalize_rel_dir(playwright_root, allow_empty=True, field="playwright_root") or "."
     tdir = normalize_rel_dir(playwright_test_dir or DEFAULT_TEST_DIR, allow_empty=False, field="playwright_test_dir")

@@ -1,0 +1,12 @@
+{
+  "format": "mtw-verify-skill-v1",
+  "name": "verify-team-workflow",
+  "surface": [
+    "cli"
+  ],
+  "last_verified_sha": "a53f17f9c6dc1760e5181d07f9f73d042e9298c3",
+  "feature_catalog_ref": ".mtw/features/index.json",
+  "helpers": [
+    ".mtw/verify/scripts/sandbox_harness.py"
+  ]
+}

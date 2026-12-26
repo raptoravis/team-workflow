@@ -58,6 +58,7 @@ from native_contract import (
     is_explore_labels,
     dispatch_mode,
     ISSUE_BUG_SOURCE_LABEL,
+    ISSUE_PRIORITY_RANK,
     MERGE_SLOT_KEY,
     MERGE_SLOT_MARKER,
     POLICY,
@@ -96,6 +97,7 @@ from native_contract import (
     parse_candidate,
     parse_ticket,
     resolve_claim_run_chain,
+    resolve_issue_priority,
     resolve_prepared_run_chain,
     run_retry_parent,
     valid_sha,
@@ -120,7 +122,7 @@ from setup_workflow import WORKFLOW_VERSION, matches_scope
 
 OPEN_STATUSES = "backlog,todo,in_progress,in_review,blocked"
 ISSUE_LIST_FIELDS = (
-    "id,project_id,identifier,title,status,assignee_id,assignee_type,"
+    "id,project_id,identifier,title,status,priority,assignee_id,assignee_type,"
     "creator_id,creator_type,blocked_count,created_at,updated_at,labels,metadata"
 )
 STALE_LIMIT_SECONDS = {"dev": 2 * DEV_INTERVAL_MINUTES * 60, "qa": 3600, "qa_handoff": 2 * DEV_INTERVAL_MINUTES * 60}
@@ -272,6 +274,13 @@ REFACTOR_LENSES = (
         "排查大对象常驻内存、无界缓存或未释放监听、重复深拷贝/序列化、冗余依赖包与低效数据结构导致的内存/CPU/体积开销",
     ),
 )
+CLI_WORKFLOW_REFACTOR_LENSES = (
+    (
+        "workflow-prompt-efficiency",
+        "工作流提示词与调度回合净化",
+        "排查指令模板与脚本入口中的冗余提示词、串行多步 CLI 往返、可前置的确定性校验及易引发打回或误报 need-human 的歧义规则，在严守契约测试与安全边界的前提下压缩交互轮次与 Token 开销",
+    ),
+)
 # Large-module maintenance sweep: roughly every 48h one module gets a single
 # read-only session that walks the whole checklist below and files each finding
 # as its own ticket. It reuses the refactor-capable QA worker.
@@ -382,7 +391,10 @@ _QA_PRIORITY_RE = re.compile(
 
 
 def _qa_issue_priority_rank(item):
-    """Extract explicit or inferred core-module priority rank (0=P0, 1=P1, 2=P2) from a QA session issue."""
+    """Extract explicit native priority or core-module priority rank (-1=urgent, 0=high/P0, 1=medium/P1, 2=low/P2)."""
+    native_prio = str(item.get("priority") or "").strip().lower()
+    if native_prio in ISSUE_PRIORITY_RANK:
+        return ISSUE_PRIORITY_RANK[native_prio] - 1
     title = item.get("title") or ""
     desc = item.get("description") or ""
     text = title + "\n" + desc
@@ -419,7 +431,7 @@ def _refactor_slug(value):
     raw = (value or "").strip().strip("/")
     if not raw or raw == ".":
         return "repo-root"
-    slug = re.sub(r"[^a-z0-9._-]+", "-", raw.lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9._-]+", "-", raw.lower()).strip(".-_")
     return (slug[:60] or "repo-root")
 
 
@@ -1203,8 +1215,6 @@ class NativeDispatcher:
                     "--offset", str(offset),
                     "--fields", ISSUE_LIST_FIELDS,
                 ]
-                if self.runtime_home and self.config.get("model_trial"):
-                    args[-1] += ",priority"
                 if include_closed:
                     args.append("--include-closed")
                 else:
@@ -4860,16 +4870,35 @@ class NativeDispatcher:
                     unassigned.append(item)
 
         if self._maintenance == "handoff-only":
+            if self.unified_intake:
+                self._settle_explore_in_dev(open_issues)
             return
 
-        # Phase 2: prioritize waiting CI/merge items, then stage items, then todo/backlog
+        # Phase 2: prioritize waiting CI/merge items, then stage items, then todo/backlog (higher priority first)
         overlaps = {}
+        from dispatch_runtime import overlap_map, priority
         if self.runtime_home:
-            from dispatch_runtime import overlap_map, priority
             current = {i["id"]: i for i in dev_items}
             current.update({i["id"]: i for i in unassigned})
             overlaps = overlap_map(current.values(), self.io.now())
-            unassigned.sort(key=priority)
+        unassigned.sort(key=lambda i: (priority(i), i.get("created_at") or "", i["id"]))
+        if not self.unified_intake:
+            self._dispatch_dev_items(unassigned, overlaps)
+            return
+
+        # Both lanes share Issuebot capacity. Settle both sources before reserving any slot.
+        staged, todo = [], []
+        for item in unassigned:
+            (staged if issue_labels(item) & STAGE_LABELS else todo).append(item)
+        pending_intake = []
+        self._dispatch_dev_items(staged, overlaps, pending_intake=pending_intake)
+        qa = self._settle_explore_in_dev(open_issues, pending_intake=pending_intake)
+        # Keep the existing write-budget order for new work: development before QA.
+        self._dispatch_dev_items(todo, overlaps)
+        if qa:
+            self._dispatch_qa_sessions(**qa)
+
+    def _dispatch_dev_items(self, unassigned, overlaps, *, pending_intake=None):
         for item in unassigned:
             with self._isolate_issue(item):
                 item = self._maybe_mark_ci_human_resumed(item)
@@ -4929,6 +4958,9 @@ class NativeDispatcher:
                     stage_input = meta.get(expected_input_key, "")
                     if not stage_input:
                         self._escalate_human(item, f"missing_stage_input:{expected_input_key}")
+                        continue
+                    if stage == INTAKE_STAGE and pending_intake is not None:
+                        pending_intake.append(item)
                         continue
                     self.report["eligible"] += 1
                     ws_meta = parse_json_str(meta.get("mtw_issue_workspace"))
@@ -5297,6 +5329,30 @@ class NativeDispatcher:
         return result
 
     def _gh_list_code_modules(self, sha):
+        from native_contract import normalize_audit_modules
+        configured = self.config.get("audit_modules")
+        if configured:
+            try:
+                allowed = normalize_audit_modules(configured)
+            except ValueError:
+                allowed = []
+            if allowed:
+                try:
+                    tree = self.io.gh("api", f"repos/{self.repo}/git/trees/{sha}?recursive=1")
+                    entries = tree.get("tree") if isinstance(tree, dict) else None
+                    if isinstance(entries, list) and entries:
+                        present_dirs = {
+                            (e.get("path") or "").strip("/")
+                            for e in entries
+                            if isinstance(e, dict) and e.get("type") == "tree" and (e.get("path") or "").strip("/")
+                        }
+                        present_dirs.add(".")
+                        filtered = [m for m in allowed if m in present_dirs]
+                        if filtered:
+                            return filtered
+                except Exception:
+                    pass
+                return allowed
         modules = []
         try:
             tree = self.io.gh("api", f"repos/{self.repo}/git/trees/{sha}")
@@ -5437,6 +5493,11 @@ class NativeDispatcher:
 
     def _select_next_refactor_target(self, sha, all_qa_sessions):
         modules = self._gh_list_code_modules(sha)
+        active_lenses = (
+            REFACTOR_LENSES + CLI_WORKFLOW_REFACTOR_LENSES
+            if self.config.get("qa_surface") == "cli"
+            else REFACTOR_LENSES
+        )
         ordered_refactor = [
             s for _, s in sorted(
                 enumerate(all_qa_sessions),
@@ -5457,12 +5518,12 @@ class NativeDispatcher:
                 if f"`{mod}`" in text or _refactor_slug(mod) in text:
                     if mod not in recent_modules:
                         recent_modules.append(mod)
-            for lid, _, _ in REFACTOR_LENSES:
+            for lid, _, _ in active_lenses:
                 if lid in text and lid not in recent_lenses:
                     recent_lenses.append(lid)
 
         ordered_lenses = sorted(
-            REFACTOR_LENSES,
+            active_lenses,
             key=lambda lens: (1 if lens[0] in recent_lenses else 0, recent_lenses.index(lens[0]) if lens[0] in recent_lenses else -1),
         )
         ordered_modules = sorted(
@@ -5626,12 +5687,23 @@ class NativeDispatcher:
         prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要边缘模块"}.get(prio, "重要业务模块")
         reg = feat.get("regression")
         reg_line = f"- **回归用例 ID**：`{reg['id']}`（优先级 {reg['priority']}）\n" if isinstance(reg, dict) else ""
-        expected = reg["expected"] if isinstance(reg, dict) else "实测路径核心功能正常完成，无控制台未捕获报错或 4xx/5xx 失败。"
+        is_cli_surface = self.config.get("qa_surface") == "cli"
+        default_expected = (
+            "实测命令行路径核心契约正常完成，退出码、标准输出/错误流与状态回执准确，无未捕获异常或状态污染。"
+            if is_cli_surface
+            else "实测路径核心功能正常完成，无控制台未捕获报错或 4xx/5xx 失败。"
+        )
+        expected = reg["expected"] if isinstance(reg, dict) else default_expected
         path = target.get("path")
         if path:
             focus, expected = path["focus"], path["expected"]
         if isinstance(reg, dict):
             reg_line += f"- 前置条件：{reg.get('precondition', '')}，证据：{reg.get('evidence', '')}\n"
+        second_criterion = (
+            "2. 在树外隔离临时沙盒中实测（若仓库存在 `.mtw/verify/SKILL.md` 优先遵循其配方），无未捕获异常、凭据泄露或真实线上状态改动；故障注入须单列证据与恢复结果。"
+            if is_cli_surface
+            else "2. 页面与接口无未捕获控制台错误或非预期 4xx/5xx 异常。故障注入须单列证据与恢复结果。"
+        )
         return (
             f"MTW_QA_SESSION {self.scope} {nonce}\n{qa_paths.marker(path)}\n"
             f"## 探索目标（单功能单路径）\n"
@@ -5643,7 +5715,7 @@ class NativeDispatcher:
             f"- **实测路径**：{focus}\n\n"
             f"## 通过条件\n"
             f"1. {expected}\n"
-            f"2. 页面与接口无未捕获控制台错误或非预期 4xx/5xx 异常。故障注入须单列证据与恢复结果。\n\n"
+            f"{second_criterion}\n\n"
             f"{budget_line('standard')}\n"
         )
 
@@ -6016,11 +6088,17 @@ class NativeDispatcher:
             self._note("dry_create_unified_intake", kinds=kinds_summary, count=len(drafts), title=title)
             return True
         self._consume_write()
+        carrier_priority = min(
+            (resolve_issue_priority(d.get("priority"), kind=d.get("kind")) for d in drafts),
+            key=lambda p: ISSUE_PRIORITY_RANK.get(p, 99),
+            default="medium",
+        )
         created = self.io.cli(
             "issue", "create",
             "--project", self.project,
             "--status", "in_review",
             "--title", title,
+            "--priority", carrier_priority,
             "--description-stdin",
             "--pr-auto-complete", "off",
             stdin=desc,
@@ -6275,7 +6353,7 @@ class NativeDispatcher:
                         "id": draft_id,
                         "kind": "explore",
                         "title": etitle,
-                        "priority": "P1",
+                        "priority": refactor_target.get("priority") or "P1",
                         "body": edesc,
                     })
                 else:
@@ -6318,14 +6396,17 @@ class NativeDispatcher:
             self._create_explore_intake_carrier(drafts=drafts, tip=tip)
 
     def _settle_and_dispatch_explore_items(self, open_issues, qa_items, creation_clear, pending):
-        """Settle and dispatch existing mtw:type:explore / mtw:intake:pending items (QAbot & Issuebot)."""
+        """Standalone QA lane, without a shared development queue."""
+        qa = self._settle_explore_and_intake(qa_items, creation_clear, pending)
+        return self._dispatch_qa_sessions(**qa)
+
+    def _settle_explore_and_intake(self, qa_items, creation_clear, pending, *, pending_intake=()):
         # Phase 1: handle in-flight / terminal QA & Issuebot-intake sessions
         unassigned_todo = []
-        pending_intake = []
+        pending_intake = list(pending_intake)
         deploy_waiting = []
         deploy_tip = None
         deploy_unavailable = False
-        active_qa_count = 0
         for item in qa_items:
             with self._isolate_issue(item):
                 self._ensure_description(item)
@@ -6349,8 +6430,6 @@ class NativeDispatcher:
                                 and preflight.get("ticket") == claim.get("ticket") == meta.get("mtw_ticket")
                                 and preflight.get("status") == "ok"):
                             self._delete_meta(item["id"], "mtw_native_deploy_wait")
-                        if claim.get("role") == "qa":
-                            active_qa_count += 1
                         continue
                     if state != "terminal" or not run:
                         continue
@@ -6546,12 +6625,15 @@ class NativeDispatcher:
                     else:
                         unassigned_todo.append(item)
 
-        if self._maintenance == "handoff-only":
-            return dict(deploy_tip=deploy_tip, deploy_unavailable=deploy_unavailable, deploy_running=False, check_live=False, live=None)
-        if not (deploy_waiting or unassigned_todo or pending_intake) and self._intake_closed():
-            return dict(deploy_tip=deploy_tip, deploy_unavailable=deploy_unavailable, deploy_running=False, check_live=False, live=None)
+        qa = dict(deploy_tip=deploy_tip, deploy_unavailable=deploy_unavailable,
+                  deploy_waiting=deploy_waiting, unassigned_todo=unassigned_todo)
+        if self._maintenance == "handoff-only" or (
+                not (deploy_waiting or unassigned_todo or pending_intake) and self._intake_closed()):
+            return dict(qa, skip=True)
 
-        # Phase 1.5: dispatch pending exploration / intake carriers to Issuebot
+        # Phase 1.5: one queue for testcase, QA and Explorebot handoffs.
+        from dispatch_runtime import priority
+        pending_intake.sort(key=lambda i: (priority(i), i.get("created_at") or ""))
         alerted_issue_pool = False
         for item in pending_intake:
             with self._isolate_issue(item):
@@ -6599,7 +6681,11 @@ class NativeDispatcher:
                     item, "issue", issue_w, target_status="in_review",
                     stage=INTAKE_STAGE, stage_input=meta.get("mtw_intake_requests", ""),
                 )
+        return qa
 
+    def _dispatch_qa_sessions(self, *, deploy_tip, deploy_unavailable, deploy_waiting, unassigned_todo, skip=False):
+        if skip:
+            return dict(deploy_tip=deploy_tip, deploy_unavailable=deploy_unavailable, deploy_running=False, check_live=False, live=None)
         # Phase 2: resume awaiting_deploy QA sessions if deploy workflow settled
         deploy_running = False
         check_live = (self.config.get("qa_deploy_precheck") is True
@@ -6690,7 +6776,6 @@ class NativeDispatcher:
                 if not issue_meta(item).get("mtw_native_scope"):
                     self._set_meta(item["id"], "mtw_native_scope", self.scope)
                 self._claim_and_assign(item, "qa", qa_w, target_status="in_progress")
-                active_qa_count += 1
         return dict(
             deploy_tip=deploy_tip,
             deploy_unavailable=deploy_unavailable,
@@ -6699,8 +6784,8 @@ class NativeDispatcher:
             live=live,
         )
 
-    def _run_explore_dispatch_in_dev(self, open_issues):
-        """Step 2 (Dispatchbot): unified dispatch for mtw:type:explore (QAbot) and mtw:intake:pending (Issuebot)."""
+    def _settle_explore_in_dev(self, open_issues, *, pending_intake=()):
+        """Settle QA runs, dispatch the joint Issuebot queue and return remaining QA work."""
         for item in open_issues:
             if issue_meta(item).get("mtw_auto_deploy_ticket") and NEED_HUMAN_LABEL in issue_labels(item):
                 with self._isolate_issue(item):
@@ -6719,11 +6804,11 @@ class NativeDispatcher:
             ],
             key=lambda x: (x.get("created_at") or "", x["id"]),
         )
-        if not qa_items:
+        if not qa_items and not pending_intake:
             return
         self.report["scanned"] += len(qa_items)
         self._ensure_descriptions(qa_items, ignore_errors=True)
-        self._settle_and_dispatch_explore_items(open_issues, qa_items, creation_clear, pending)
+        return self._settle_explore_and_intake(qa_items, creation_clear, pending, pending_intake=pending_intake)
 
     def _run_qa_lane(self, open_issues):
         for item in open_issues:
@@ -6839,11 +6924,13 @@ class NativeDispatcher:
                 qa_w["reserved"] += 1
                 break
             self._consume_write()
+            qa_priority = resolve_issue_priority(target.get("priority"), kind="explore")
             created = self.io.cli(
                 "issue", "create",
                 "--project", self.project,
                 "--status", "todo",
                 "--title", title,
+                "--priority", qa_priority,
                 "--description-stdin",
                 "--pr-auto-complete", "off",
                 stdin=desc,
@@ -7108,6 +7195,7 @@ class NativeDispatcher:
             "--project", self.project,
             "--status", "todo",
             "--title", multica_api.issue_title(f"{self.branch} {tip[:12]}", "ci"),
+            "--priority", "urgent",
             "--description-stdin",
             "--pr-auto-complete", "off",
             stdin=desc,
@@ -7311,8 +7399,6 @@ class NativeDispatcher:
                     if drain:
                         self._check_drain_qa_pool(open_issues)
                     self._run_dev_lane(open_issues)
-                    if self.unified_intake:
-                        self._run_explore_dispatch_in_dev(open_issues)
                 elif self.mode in ("qa", "qa_handoff"):
                     self._run_qa_lane(open_issues)
                 if drain:

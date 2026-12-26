@@ -10,7 +10,7 @@ import uuid
 
 import multica_api
 import queue_drain
-from native_contract import CONTROL_HOLDS, matches_control
+from native_contract import CONTROL_HOLDS, ISSUE_PRIORITY_CLI_CHOICES, matches_control, resolve_issue_priority
 
 PREFIX = "mtw_finding."
 LIST_FIELDS = "id,project_id,identifier,status,status_category,title,creator_type,creator_id"
@@ -112,13 +112,14 @@ def reservations(cli, project, scope, control):
     return {k: v for k, v in meta.items() if k.startswith(PREFIX)}
 
 
-def submit(cli, project, scope, control, agent, snapshot, title, description, kind="bug"):
+def submit(cli, project, scope, control, agent, snapshot, title, description, kind="bug", *, priority=None):
     if not all(s.strip() for s in (project, scope, control, agent, snapshot, title, description)):
         raise ValueError("Missing finding input")
     if kind == "refactor":  # Deprecated alias: refactor findings are filed as opt.
         kind = "opt"
     if kind not in ("bug", "opt", "testcase", "catalog"):
         raise ValueError("Invalid finding kind")
+    resolved_priority = resolve_issue_priority(priority, kind=kind)
     title = multica_api.issue_title(title, kind)
 
     def pending():
@@ -163,7 +164,7 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
         created_id = None
         try:
             result = cli("issue", "create", "--project", project, "--status", "todo", "--title", title,
-                         "--description-stdin", "--pr-auto-complete", "off",
+                         "--priority", resolved_priority, "--description-stdin", "--pr-auto-complete", "off",
                          stdin=queue_drain.marked_body(description, marker, scope, title))
             if isinstance(result, dict):
                 created_id = result.get("id")
@@ -208,6 +209,8 @@ def main(argv=None):
     create.add_argument("--profile", dest="sub_profile", default=None)
     create.add_argument("--kind", choices=("bug", "opt", "refactor", "testcase", "catalog"), required=True,
                         help="refactor is a deprecated alias of opt")
+    create.add_argument("--priority", choices=ISSUE_PRIORITY_CLI_CHOICES,
+                        help="Finding priority: urgent, high, medium, low, none (or P0-P3)")
     for flag in ("scope", "control", "agent", "snapshot", "title", "description-file"):
         create.add_argument("--" + flag, required=True)
     args = parser.parse_args(argv)
@@ -232,7 +235,8 @@ def main(argv=None):
     else:
         try:
             result = submit(multica_api.cli, args.project, args.scope, args.control, args.agent, args.snapshot,
-                            args.title, Path(args.description_file).read_text(encoding="utf-8-sig"), args.kind)
+                            args.title, Path(args.description_file).read_text(encoding="utf-8-sig"), args.kind,
+                            priority=args.priority)
         except queue_drain.IntakeClosed:
             result = dict(status="draining")
     print(json.dumps(result, ensure_ascii=False))

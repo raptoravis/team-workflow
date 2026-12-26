@@ -29,7 +29,7 @@ from native import (bootstrap_scan_if_needed, merge_policy, native_state, pause_
                     provision_native, saved_ci, scan_authorization, test_authorization, testbot_enabled_for_install,
                     testbot_options_requested)
 from playwright_agents import allowlist_patterns, find_playwright_package_dir
-from native_contract import CI_MODES, CI_DELIVERY, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, PARALLEL_ROLES, ci_settings, worker_concurrency_matches
+from native_contract import CI_MODES, CI_DELIVERY, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, PARALLEL_ROLES, QA_SURFACES, ci_settings, normalize_audit_modules, normalize_qa_surface, worker_concurrency_matches
 from native_autopilots import discover_dispatcher, known_titles
 from installation_sets import begin_set, complete_set, descriptor, host_name, select_set, sync_first_set_id
 from workflow_admin import check_project, project_rules, require_creator, verify_workflow
@@ -658,6 +658,8 @@ def roster(config, agents, previous):
     data["excluded_labels"] = previous.get("excluded_labels", ["ai-fix"])
     if config.get("profile"):
         data["profile"] = config["profile"]
+    if config.get("qa_surface") == "cli":
+        data["qa_surface"] = "cli"
     for role in ROLES:
         candidates = [
             a
@@ -829,9 +831,19 @@ def _completed_admin(native_doc, set_doc):
 def _configure_in_session(args, repo, home, team_file, previous, manifests, last, interactive, concurrency, general_options):
     saved_native_preflight = native_state(home) if home.exists() else {}
     saved_set_preflight = descriptor(home) if home.exists() else {}
+    if getattr(args, "audit_modules", None) is not None:
+        if not args.team:
+            raise ValueError("仅管理员套件可配置 --audit-module")
+        if [str(x).strip().lower() for x in args.audit_modules if str(x).strip()] != ["off"]:
+            normalize_audit_modules(args.audit_modules)
+    effective_qa_surface = normalize_qa_surface(
+        getattr(args, "qa_surface", None)
+        or last.get("qa_surface")
+        or saved_native_preflight.get("qa_surface")
+    )
     test_preflight = args.team and plan_testbot_upgrade(args, saved_native_preflight, interactive, repo)
     def _run_tools_check():
-        if test_preflight:
+        if test_preflight and effective_qa_surface != "cli":
             test_prev_scope = (saved_native_preflight.get("test_git_authorization") or {}).get("scope") or {}
             pw_root_preflight = (
                 args.playwright_root if getattr(args, "playwright_root", None) is not None else test_prev_scope.get("playwright_root", "")
@@ -1246,6 +1258,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         postfix=args.postfix,
         node_postfix=args.node_postfix,
         set_id=args.set_id,
+        qa_surface=effective_qa_surface,
         **concurrency,
         **{role + "_engines": ",".join(roles.get(role, {})) for role in ROLES},
     )
@@ -1628,6 +1641,10 @@ def main(argv=None):
     parser.add_argument("--test-effort", help="Testbot 推理强度（如 high、xhigh、none）")
     parser.add_argument("--playwright-root", help="可选：目标仓库中 Playwright 所在的相对子目录（如 frontend；默认仓库根目录）")
     parser.add_argument("--playwright-test-dir", help="可选：Playwright E2E 测试目录相对 playwright-root 的路径（默认 tests/e2e）")
+    parser.add_argument("--qa-surface", choices=QA_SURFACES,
+                        help="目标项目 QA 与测试探索形态：web（默认，沿用网页与 Playwright 流程）或 cli（无网页部署的命令行/技能库仓库，按 .mtw/verify/ 树外沙盒实测并跳过 Playwright 强制检查）")
+    parser.add_argument("--audit-module", dest="audit_modules", action="append", metavar="PATH",
+                        help="管理员可选：显式指定 Explorebot refactor/sweep 只读审计的代码模块相对路径（可重复传入；传 off 恢复自动目录发现）")
     parser.add_argument("--issue-concurrency", type=parse_concurrency, metavar="N",
                         help="管理员设置 Issuebot 独立并行上限（1–50，默认 3，更新沿用）")
     intake = parser.add_mutually_exclusive_group()
