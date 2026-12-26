@@ -6225,6 +6225,52 @@ class NativeDispatcher:
                 })
         return drafts
 
+    def _next_qa_session(self, tip, history, *, allow_feature=True, planned_keys=None):
+        """Select one session. Only intake supplies a set of keys for the current batch."""
+        sweep_worker = None
+        if self._should_dispatch_sweep(history):
+            sweep_worker = self._select_worker("qa", predicate=lambda w: w.get("has_qa_sweep", False))
+        sweep = self._select_next_sweep_target(tip, history) if sweep_worker else None
+        refactor_worker = None
+        if not sweep and self._should_dispatch_refactor(history):
+            refactor_worker = self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
+
+        nonce = uuid.uuid4().hex
+        since = int(self.io.now().timestamp()) if planned_keys is None else None
+        refactor = self._select_next_refactor_target(tip, history) if refactor_worker else None
+        feature_id = path_id = key = None
+        if sweep:
+            worker, target = sweep_worker, sweep
+            subject = f"sweep:{target['target_id']}"
+            build = self._build_sweep_session_description
+        elif refactor:
+            worker, target = refactor_worker, refactor
+            key = ("refactor", target["target_id"])
+            subject = f"refactor:{target['target_id']}"
+            build = self._build_refactor_session_description
+        else:
+            if not allow_feature:
+                return None
+            target = self._select_next_qa_target(tip, history)
+            if not target:
+                return None
+            worker = target["worker"]
+            feature_id = target["feature"]["id"].strip()
+            path_id = target["path"]["id"] if target["path"] else None
+            key = ("feature", feature_id, path_id)
+            subject = feature_id
+            build = self._build_qa_session_description
+
+        if planned_keys is not None and key is not None:
+            if key in planned_keys:
+                return None
+            planned_keys.add(key)
+        title = multica_api.issue_title(subject, "explore")
+        if path_id is not None:
+            title += " / " + path_id
+        return dict(nonce=nonce, since=since, worker=worker, priority=target.get("priority"),
+                    feature_id=feature_id, title=title, body=build(nonce, tip, target))
+
     def _plan_unified_explore_intake(self, open_issues, qa_items):
         """Step 1 (Explorebot): plan catalog, testcase, and AI explore drafts -> single Issuebot intake carrier."""
         if self._intake_closed() or self._maintenance == "handoff-only":
@@ -6272,74 +6318,25 @@ class NativeDispatcher:
             now_iso = self.io.now().strftime("%Y-%m-%dT%H:%M:%SZ")
             planned_keys = set()
             for _ in range(explore_slots):
-                sweep_w = (
-                    self._select_worker("qa", predicate=lambda w: w.get("has_qa_sweep", False))
-                    if self._should_dispatch_sweep(virtual_issues)
-                    else None
-                )
-                sweep_target = self._select_next_sweep_target(tip, virtual_issues) if sweep_w else None
-                want_refactor = not sweep_target and self._should_dispatch_refactor(virtual_issues)
-                refactor_w = (
-                    self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
-                    if want_refactor
-                    else None
-                )
-                nonce = uuid.uuid4().hex
-                refactor_target = self._select_next_refactor_target(tip, virtual_issues) if refactor_w else None
-                if sweep_target:
-                    draft_id = f"exp-{nonce[:10]}"
-                    etitle = multica_api.issue_title(f"sweep:{sweep_target['target_id']}", "explore")
-                    edesc = self._build_sweep_session_description(nonce, tip, sweep_target)
-                    drafts.append({
-                        "id": draft_id,
-                        "kind": "explore",
-                        "title": etitle,
-                        "priority": sweep_target.get("priority") or "P1",
-                        "body": edesc,
-                    })
-                elif refactor_w and refactor_target:
-                    key = ("refactor", refactor_target["target_id"])
-                    if key in planned_keys:
-                        break
-                    planned_keys.add(key)
-                    draft_id = f"exp-{nonce[:10]}"
-                    etitle = multica_api.issue_title(f"refactor:{refactor_target['target_id']}", "explore")
-                    edesc = self._build_refactor_session_description(nonce, tip, refactor_target)
-                    drafts.append({
-                        "id": draft_id,
-                        "kind": "explore",
-                        "title": etitle,
-                        "priority": refactor_target.get("priority") or "P1",
-                        "body": edesc,
-                    })
-                else:
-                    target = self._select_next_qa_target(tip, virtual_issues)
-                    if not target:
-                        break
-                    fid = target["feature"]["id"].strip()
-                    path_id = target["path"]["id"] if target.get("path") else None
-                    key = ("feature", fid, path_id)
-                    if key in planned_keys:
-                        break
-                    planned_keys.add(key)
-                    draft_id = f"exp-{nonce[:10]}"
-                    etitle = multica_api.issue_title(fid, "explore")
-                    if target["path"]:
-                        etitle += " / " + target["path"]["id"]
-                    edesc = self._build_qa_session_description(nonce, tip, target)
-                    drafts.append({
-                        "id": draft_id,
-                        "kind": "explore",
-                        "title": etitle,
-                        "priority": target.get("priority") or "P1",
-                        "feature_id": fid,
-                        "body": edesc,
-                    })
+                session = self._next_qa_session(tip, virtual_issues, planned_keys=planned_keys)
+                if not session:
+                    break
+                draft_id = f"exp-{session['nonce'][:10]}"
+                draft = {
+                    "id": draft_id,
+                    "kind": "explore",
+                    "title": session["title"],
+                    "priority": session["priority"] or "P1",
+                }
+                if session["feature_id"] is not None:
+                    draft["feature_id"] = session["feature_id"]
+                draft["body"] = session["body"]
+                drafts.append(draft)
                 virtual_issues.append({
                     "id": f"virtual-{draft_id}",
                     "status": "todo",
-                    "title": etitle,
-                    "description": edesc,
+                    "title": session["title"],
+                    "description": session["body"],
                     "created_at": now_iso,
                     "updated_at": now_iso,
                     "labels": [{"name": EXPLORE_LABEL}],
@@ -6831,65 +6828,34 @@ class NativeDispatcher:
                 all_issues = [i for i in self._list_issues(include_closed=True) if is_explore_labels(issue_labels(i))
                               and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)]
                 self._ensure_descriptions(all_issues)
-            sweep_w = (
-                self._select_worker("qa", predicate=lambda w: w.get("has_qa_sweep", False))
-                if self._should_dispatch_sweep(all_issues)
-                else None
+            session = self._next_qa_session(
+                tip, all_issues, allow_feature=not (check_live and (not live or deploy_running)),
             )
-            sweep_target = self._select_next_sweep_target(tip, all_issues) if sweep_w else None
-            want_refactor = not sweep_target and self._should_dispatch_refactor(all_issues)
-            refactor_w = (
-                self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
-                if want_refactor
-                else None
-            )
-            nonce = uuid.uuid4().hex
-            now_ts = int(self.io.now().timestamp())
-            refactor_target = self._select_next_refactor_target(tip, all_issues) if refactor_w else None
-            if sweep_target:
-                qa_w = sweep_w
-                target = sweep_target
-                title = multica_api.issue_title(f"sweep:{target['target_id']}", "explore")
-                desc = self._build_sweep_session_description(nonce, tip, target)
-            elif refactor_w and refactor_target:
-                qa_w = refactor_w
-                target = refactor_target
-                title = multica_api.issue_title(f"refactor:{target['target_id']}", "explore")
-                desc = self._build_refactor_session_description(nonce, tip, target)
-            else:
-                if check_live and (not live or deploy_running):
-                    break
-                target = self._select_next_qa_target(tip, all_issues)
-                if not target:
-                    break
-                qa_w = target["worker"]
-                fid = target["feature"]["id"].strip()
-                title = multica_api.issue_title(fid, "explore")
-                if target["path"]:
-                    title += " / " + target["path"]["id"]
-                desc = self._build_qa_session_description(nonce, tip, target)
+            if not session:
+                break
+            qa_w = session["worker"]
             if self._check_control_safe_for_write() or self._maintenance or self._intake_closed():
                 return
-            rec = dict(nonce=nonce, since=now_ts, state="prepared", issue_id=None, misses=0)
+            rec = dict(nonce=session["nonce"], since=session["since"], state="prepared", issue_id=None, misses=0)
             self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
             if self._intake_closed():
                 self._delete_meta(self.control_id, "mtw_native_qa_session")
                 return
             if self.dry_run:
-                self._note("dry_create_qa_session", title=title, agent=qa_w["name"])
+                self._note("dry_create_qa_session", title=session["title"], agent=qa_w["name"])
                 qa_w["reserved"] += 1
                 break
             self._consume_write()
-            qa_priority = resolve_issue_priority(target.get("priority"), kind="explore")
+            qa_priority = resolve_issue_priority(session["priority"], kind="explore")
             created = self.io.cli(
                 "issue", "create",
                 "--project", self.project,
                 "--status", "todo",
-                "--title", title,
+                "--title", session["title"],
                 "--priority", qa_priority,
                 "--description-stdin",
                 "--pr-auto-complete", "off",
-                stdin=desc,
+                stdin=session["body"],
             )
             iid = created["id"]
             rec["issue_id"] = iid
