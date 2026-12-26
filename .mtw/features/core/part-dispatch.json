@@ -39,14 +39,14 @@
       "name": "Issuebot 统一收单查重与草案交接",
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
-      "change": "Explorebot、QAbot 与 Testcasebot 统一通过 intake_handoff.py 暂存脱敏草案并交接 Issuebot 查重后建单，透传优先级并杜绝多节点重复建单。",
-      "focus": "验证 intake_handoff.py stage/handoff 与 issue_intake.py、finding_intake.py 的草案暂存、查重合并、draining 拦截及优先级透传。",
+      "change": "Explorebot、QAbot 与 Testcasebot 统一通过 intake_handoff.py 暂存脱敏草案并交接 Issuebot 查重后建单，透传优先级并杜绝多节点重复建单。Windows 先核算序列化登记参数长度，超限草案在发评论前拦截。",
+      "focus": "验证 intake_handoff.py stage/handoff 与 issue_intake.py、finding_intake.py 的草案暂存、查重合并、draining 拦截及优先级透传。在 Windows 模拟接近命令行上限的草案队列，先登记合规草案，再添加使序列化参数超限的草案，最后执行 handoff。",
       "regression": {
         "id": "reg-unified-intake-handoff",
         "priority": "P0",
         "precondition": "准备模拟工单上下文与树外 UTF-8 草案描述文件，分别模拟正常窗口与 draining 收尾状态。",
-        "expected": "正常状态下草案写入 mtw_intake_requests 并切换 mtw_intake:pending 交由 Issuebot 查重落单；draining 状态下返回按计划停建信号且不产生越权业务新单。",
-        "evidence": "test_unified_intake.py 与 test_finding_intake.py 执行结果及元数据快照。"
+        "expected": "正常状态下草案写入 mtw_intake_requests 并切换 mtw_intake:pending 交由 Issuebot 查重落单；draining 状态下返回按计划停建信号且不产生越权业务新单。超限时在发布评论前返回错误和已登记数量，保留原队列，handoff 仅交接已登记草案。",
+        "evidence": "test_unified_intake.py 与 test_finding_intake.py 执行结果及元数据快照。 新增路径见 test_unified_intake.py 对应回归用例。"
       },
       "paths": [
         {
@@ -62,6 +62,13 @@
           "requires": [],
           "focus": "验证工作窗口进入 draining 时停止登记新草案，以及 Issuebot 对开放和已关闭历史工单的查重跳过。",
           "expected": "draining 时立即返回停建状态不污染工单池；重复主题命中已有工单时不重复创建。"
+        },
+        {
+          "id": "windows-draft-length",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在 Windows 模拟接近命令行上限的草案队列，先登记合规草案，再添加使序列化参数超限的草案，最后执行 handoff。",
+          "expected": "超限时在发布评论前返回错误和已登记数量，保留原队列，handoff 仅交接已登记草案。"
         }
       ]
     },
@@ -125,8 +132,8 @@
       "name": "目标分支 CI 代码故障识别与修复单派发",
       "priority": "P0",
       "commit": "b566a45f40d87aae31787c3d228250c394825323",
-      "change": "定期巡检目标分支最新提交的 CI 状态，区分代码编译/单测/部署脚本内真实 Python Traceback 与网络/超时/数据库迁移门禁等非代码故障，按授权自动创建 urgent 级 mtw:[ci] 修复单并处理基线漂移。",
-      "focus": "验证代码步骤失败、部署日志 Python Traceback 提取及基础设施/滚更迁移门禁过滤规则，确认同一失败幂等建单。",
+      "change": "定期巡检目标分支最新提交的 CI 状态，区分代码编译/单测/部署脚本内真实 Python Traceback 与网络/超时/数据库迁移门禁等非代码故障，按授权自动创建 urgent 级 mtw:[ci] 修复单并处理基线漂移。部署日志按最后一段 traceback 的异常行识别 HTTP 限流。",
+      "focus": "验证代码步骤失败、部署日志 Python Traceback 提取及基础设施/滚更迁移门禁过滤规则，确认同一失败幂等建单。模拟 requests 与 urllib 的 HTTPError 429（含长堆栈）、仅 URL 含 429 的 HTTPError 404，以及早期限流恢复后出现的最终代码异常。",
       "paths": [
         {
           "id": "code-and-traceback-detection",
@@ -141,6 +148,13 @@
           "requires": [],
           "focus": "用 test_native_dispatch.py 验证上传步骤失败、runner 网络超时、步骤名含 HTTP 429 的失败，以及 Verify 授权关闭时的派单限制。另用滚更迁移门禁日志核验过滤。",
           "expected": "这些非代码与运维迁移门禁故障不创建修复单。Verify 授权关闭时记录 no_available_ci_workers，修复单派发数为零。"
+        },
+        {
+          "id": "deploy-http-rate-limit",
+          "profile": "creator",
+          "requires": [],
+          "focus": "模拟 requests 与 urllib 的 HTTPError 429（含长堆栈）、仅 URL 含 429 的 HTTPError 404，以及早期限流恢复后出现的最终代码异常。 证据见 test_native_dispatch.py 对应回归用例。",
+          "expected": "最终异常为 HTTPError 429 时归为 ci_infrastructure 且不派修复单。404 与最终代码异常保留派单资格，摘要取最终 traceback。"
         }
       ]
     },
