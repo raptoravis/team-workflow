@@ -592,37 +592,8 @@ def authorize(state, mode, api, *, allow_manual=False):
 
 def general_feishu_config(home, *, raise_on_decrypt_error=False):
     """Require a dedicated app and group. Never inherit Issuebot's environment or webhook."""
-    from feishu_notify import dpapi_decrypt, load_config, resolve_app_credentials
-    config = load_config(home / GENERAL_FEISHU_CONFIG)
-    if not config or not config["enabled"]:
-        return None
-    app = config["app"]
-    if (config["mode"] != "app" or app["receive_id_type"] != "chat_id"
-            or app["base_url"] not in ("https://open.feishu.cn", "https://open.larksuite.com")
-            or not all(app[k] for k in ("app_id", "app_secret", "chat_id"))
-            or any(str(app[k]).strip().lower().startswith("env:") for k in ("app_id", "app_secret", "chat_id"))):
-        return None
-    if app["app_secret"].startswith("dpapi:"):
-        try:
-            app["app_secret"] = dpapi_decrypt(app["app_secret"][6:]).strip()
-        except ValueError:
-            if raise_on_decrypt_error:
-                raise
-            return None
-        if not app["app_secret"]:
-            if raise_on_decrypt_error:
-                raise ValueError("Empty decrypted DPAPI app_secret")
-            return None
-    try:
-        credentials = resolve_app_credentials(config)
-    except ValueError:
-        if raise_on_decrypt_error:
-            raise
-        return None
-    if not credentials or not credentials["chat_id"]:
-        return None
-    config["app"] = credentials
-    return config
+    from feishu_notify import load_general_config
+    return load_general_config(home, raise_on_decrypt_error=raise_on_decrypt_error)
 
 
 def verify_general_sender(sender, state):

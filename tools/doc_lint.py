@@ -137,6 +137,9 @@ def lint_root(root: Path) -> list[str]:
         exact, patterns = defined_flags(pkg)
         all_exact |= exact
         all_patterns.extend(patterns)
+        contracts = pkg / "tests" / "contracts.py"
+        if contracts.is_file():
+            _collect_flags(ast.parse(contracts.read_text(encoding="utf8"), str(contracts)), {}, all_exact, all_patterns)
         all_files |= package_files(pkg)
     for flag in sorted(set(FLAG.findall(text))):
         if flag not in all_exact and not any(p.fullmatch(flag) for p in all_patterns):

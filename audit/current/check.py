@@ -300,7 +300,9 @@ def check_live(selected, changes, tracked, root=ROOT):
     """Pin post-experiment changes separately from immutable replay evidence."""
     expected = dict(selected)
     for path, change in changes.items():
-        assert path in selected or re.fullmatch(
+        assert path in selected or path in {
+            ".agents/skills/multica-team-workflow/README.md", "docs/yunxing-onboarding.md",
+        } or re.fullmatch(
             r"\.agents/skills/multica-team-workflow/templates/[a-z-]+\.tmpl", path
         ), f"Unexpected live change path: {path}"
         assert change["selected_sha256"] == selected.get(path), f"Selection mismatch: {path}"

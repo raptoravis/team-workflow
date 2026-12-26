@@ -556,5 +556,122 @@ class WatchdogMonitor(unittest.TestCase):
                         watch.check(self.home, apply=True)
                     self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "auxiliary_stalled")
 
+    def test_invalid_general_config_keeps_watchdog_and_base_channel_running(self):
+        import os
+        import io
+        import feishu_notify as fn
+
+        state = dict(fixtures.make_config(), owner="admin-1", tech_lead="admin-1",
+                     agents=[dict(role="Generalbot", agent_name="mtw:General-test")])
+        (self.home / "native.json").write_text(json.dumps(state), encoding="utf8")
+        (self.home / fn.FEISHU_CONFIG_FILENAME).write_text(json.dumps(dict(
+            mode="webhook", webhook=dict(url="https://open.feishu.cn/open-apis/bot/v2/hook/test"),
+            members={"admin-1": "ou_admin"})), encoding="utf8")
+        health = dict(status="degraded", operator_hold=None, blockers=["missing_or_stale_heartbeat:dev"])
+        server = feishu.FakeFeishuServer()
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
+              patch.object(watch, "inventory", return_value={}),
+              patch.object(watch, "cli", return_value=[]),
+              patch.object(fn, "_default_http_post", side_effect=server.post),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            path = self.home / fn.GENERAL_FEISHU_CONFIG_FILENAME
+            path.write_text("{", encoding="utf8")
+            self.assertEqual(watch.check(self.home, apply=True)["notices"], {"sent": 1})
+            path.write_text('{"mode":"invalid-private-value"}', encoding="utf8")
+            self.assertEqual(fn.FeishuNotifier.from_cache_dir(self.home).sender_source, "feishu")
+            self.assertIn(path.name, stderr.getvalue())
+            self.assertNotIn("invalid-private-value", stderr.getvalue())
+        self.assertTrue((self.home / "watchdog.json").exists())
+        self.assertEqual(len(server.requests), 1)
+        self.assertIn("/hook/test", server.requests[0]["url"])
+
+    def test_watchdog_intervention_recovered_uses_general_feishu_app_not_issue_app(self):
+        import os
+        import time
+        import feishu_notify as fn
+
+        state = dict(
+            fixtures.make_config(),
+            owner="uid-li",
+            tech_lead="uid-li",
+            agents=[
+                {"role": "Issuebot", "agent_name": "mtw:Issue-u", "agent_id": "ag-i"},
+                {"role": "Generalbot", "agent_name": "mtw:General-u", "agent_id": "ag-g"},
+            ],
+        )
+        scope = watch.scope_digest(state)
+        (self.home / "native.json").write_text(json.dumps(state), encoding="utf-8")
+        (self.home / fn.FEISHU_CONFIG_FILENAME).write_text(json.dumps({
+            "enabled": True,
+            "mode": "app",
+            "app": {"app_id": "cli_issue", "app_secret": "sec_issue", "chat_id": "oc_1"},
+            "members": {"uid-li": {"name": "李勇刚", "open_id": "ou_li_issue"}},
+            "multica_app_url": "https://yunxing.ccwu.cc",
+        }), encoding="utf-8")
+        (self.home / fn.GENERAL_FEISHU_CONFIG_FILENAME).write_text(json.dumps({
+            "enabled": True,
+            "mode": "app",
+            "app": {
+                "app_id": "cli_general",
+                "app_secret": "sec_general",
+                "chat_id": "oc_1",
+                "receive_id_type": "chat_id",
+                "base_url": "https://open.feishu.cn",
+            },
+        }), encoding="utf-8")
+        (self.home / "watchdog.json").write_text(json.dumps({
+            "scope": scope,
+            "pending": {"iss-31": {"ticket": "t-1", "since": int(time.time()) - 600}},
+        }), encoding="utf-8")
+
+        row = {
+            "id": "iss-31",
+            "identifier": "DOKI-31",
+            "title": "mtw:[bug] [P1] Creator 422 i18n",
+            "status": "todo",
+            "labels": [],
+            "metadata": {"mtw_native_scope": scope, "mtw_ticket": "t-1"},
+        }
+        health = dict(status="active", operator_hold=None, blockers=[])
+        sent_messages = []
+
+        def fake_post(url, payload, headers=None, timeout=15):
+            if url.endswith("/open-apis/auth/v3/tenant_access_token/internal"):
+                return 200, {"code": 0, "tenant_access_token": f"tok-{payload['app_id']}", "expire": 7200}
+            if "/open-apis/im/v1/messages" in url:
+                sent_messages.append((dict(headers or {}), payload))
+                return 200, {"code": 0, "data": {"message_id": "om_wd_1"}}
+            raise AssertionError(f"Unexpected POST: {url}")
+
+        def fake_get(url, headers=None, timeout=15):
+            if "/open-apis/bot/v3/info" in url:
+                return 200, {"code": 0, "bot": {"app_name": "mtw:General-u"}}
+            if "/open-apis/im/v1/chats/oc_1/members" in url:
+                return 200, {"code": 0, "data": {"items": [{"name": "李勇刚", "member_id": "ou_li_general"}], "has_more": False}}
+            raise AssertionError(f"Unexpected GET: {url}")
+
+        with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
+              patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
+              patch.object(watch, "inventory", return_value={"iss-31": row}),
+              patch.object(watch, "cli", return_value=[]),
+              patch.object(fn, "_default_http_post", side_effect=fake_post),
+              patch.object(fn, "_default_http_get", side_effect=fake_get)):
+            report = watch.check(self.home, apply=True)
+
+        self.assertEqual(report["notices"], {"sent": 1})
+        self.assertEqual(len(sent_messages), 1)
+        hdrs, payload = sent_messages[0]
+        self.assertEqual(hdrs["Authorization"], "Bearer tok-cli_general")
+        card = json.loads(payload["content"])
+        self.assertEqual(card["header"]["title"]["content"], "[MTW] 阻塞已解除")
+        md = card["elements"][0]["content"]
+        self.assertIn('<at id="ou_li_general"></at>', md)
+        self.assertNotIn("ou_li_issue", md)
+        self.assertIn("工单已解除人工介入或进入终态", md)
+        self.assertNotIn("`intervention_recovered`", md)
+        self.assertEqual(card["elements"][1]["actions"][0]["url"], "https://yunxing.ccwu.cc/issues/DOKI-31")
 
 

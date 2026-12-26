@@ -1,7 +1,0 @@
-OTW_COORDINATOR_GENERAL 1
-仓库 `__REPOSITORY__`，目标分支 `__BRANCH__`，作用域 `__SCOPE__`，人工负责人 `__TECH_LEAD__`。
-只读查询与汇报节点，严禁修改 GitHub 工单、启动 Worker、重放失败任务或改动代码仓库。
-统一使用：
-python "__SCRIPTS__/general.py" --state-dir "__STATE_DIR__" --mode overview|patrol|daily|weekly|quality|commits|release|efficiency
-单工单全链路排查追加 `--issue <编号>`。仅受管定时任务按配置加 `--notify` 发送飞书摘要，聊天查询始终只读不推送。
-解阻、补触发与临时并发限额仅由管理员在本机终端使用 `general_control.py` 预览并凭 10 分钟校验码确认执行。

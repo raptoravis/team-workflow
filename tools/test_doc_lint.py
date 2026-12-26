@@ -72,6 +72,11 @@ class DocLint(unittest.TestCase):
             errors = doc_lint.lint(root)
             self.assertTrue(any("--bogus" in e for e in errors))
             self.assertTrue(any("ghost.py" in e for e in errors))
+            contracts = root / ".agents/skills/demo-team-workflow/tests/contracts.py"
+            contracts.parent.mkdir(parents=True, exist_ok=True)
+            contracts.write_text('import argparse\np = argparse.ArgumentParser()\np.add_argument("--timings")\n', encoding="utf8")
+            (root / "AGENTS.md").write_text("Run `contracts.py --timings`\n", encoding="utf8")
+            self.assertEqual(doc_lint.lint(root), [])
 
     def test_this_repository_is_clean(self):
         self.assertEqual(doc_lint.lint(REPO), [])

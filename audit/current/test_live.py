@@ -34,6 +34,23 @@ class LiveSelection(unittest.TestCase):
         (self.root / "original.tmpl").write_bytes(b"original\r\n")
         self.check()
 
+    def test_post_experiment_guides_require_explicit_digests(self):
+        for name in (".agents/skills/multica-team-workflow/README.md", "docs/yunxing-onboarding.md"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"guide\n")
+            with self.assertRaisesRegex(AssertionError, "Unregistered file"):
+                self.check()
+            self.changes[name] = dict(selected_sha256=None, live_sha256=sha(b"guide\n"), reason="New guide")
+            self.check()
+            path.write_bytes(b"changed\n")
+            with self.assertRaisesRegex(AssertionError, "Live content mismatch"):
+                self.check()
+            path.write_bytes(b"guide\n")
+        self.changes["docs/unrelated.md"] = dict(self.changes[name])
+        with self.assertRaisesRegex(AssertionError, "Unexpected live change path"):
+            self.check()
+
     def test_stale_baseline(self):
         self.selected["original.tmpl"] = sha(b"other")
         with self.assertRaisesRegex(AssertionError, "Selection mismatch"):

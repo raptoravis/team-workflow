@@ -140,5 +140,7 @@ Multica Desktop 同一时刻只能连接一个服务端。推荐组合：
 通常是因为默认 `multica` 配置切换到了另一个服务端，而旧缓存未显式保存 `profile`。先运行 `multica config show` 核对当前服务端，再显式传入 `--profile <名称>`（如 `--profile desktop-api.multica.ai` 或 `--profile yunxing`）重试。
 
 ### 7. 管理员如何配置飞书群聊提醒与 General 专用飞书推送？
-- **人工干预群聊提醒**：运行 `python .agents/skills/multica-team-workflow/scripts/feishu_notify.py --state-dir "<缓存目录>" --setup-guide`（或传入 `--app-secret-stdin` 避免凭据出现在命令行）。
-- **General 专用飞书推送**：先用 `wizard.py --reuse --general-notify --apply` 开启开关，再运行 `python .agents/skills/multica-team-workflow/scripts/feishu_notify.py --state-dir "<缓存目录>" --general --enable --app-id <cli_...> --app-secret-stdin --chat-id <oc_...> --apply`（Windows 下自动使用 DPAPI 加密凭据并校验机器人应用名与 `mtw:General-*` 一致）。
+请由原安装管理员在对应工作区执行配置。切换应用后，运行 `feishu_notify.py --state-dir "<缓存目录>" --sync-members --apply` 可同步当前应用的成员映射，原应用的绑定会保留。若提示机器人身份校验失败，请核对本套 Generalbot 的名称与飞书应用名。
+
+- **General 专用飞书推送（推荐优先配置）**：先用 `wizard.py --reuse --general-notify --apply` 开启开关，再运行 `python .agents/skills/multica-team-workflow/scripts/feishu_notify.py --state-dir "<缓存目录>" --general --enable --app-id <cli_...> --app-secret-stdin --chat-id <oc_...> --apply`（Windows 下自动使用 DPAPI 加密凭据并校验机器人应用名与 `mtw:General-*` 一致）。配置启用后，Dispatchbot 与 Watchdog 的人工介入、阻塞告警与阻塞解除通知也会自动优先由 `mtw:General-*` 机器人身份发出（并自动解析该应用的成员 `open_id` 映射），让 `mtw:Issue-*` 专注收单对话。
+- **人工干预群聊提醒（成员映射、事件开关或无 Generalbot 时的回退通道）**：运行 `python .agents/skills/multica-team-workflow/scripts/feishu_notify.py --state-dir "<缓存目录>" --setup-guide`（或传入 `--app-secret-stdin` 避免凭据出现在命令行）。

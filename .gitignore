@@ -3,7 +3,6 @@ __pycache__/
 *.log
 .multica
 .orca
-.otw-worktrees
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

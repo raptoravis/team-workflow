@@ -1274,7 +1274,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         verify_skill_bootstrap = bootstrap_verify_skill_if_needed(preview_state, control_metadata=metadata)
         print_verify_skill_bootstrap(verify_skill_bootstrap)
         from feishu_notify import setup_guidance
-        feishu_guide = setup_guidance(home, issuebot_name=issue_name)
+        feishu_guide = setup_guidance(home, issuebot_name=issue_name, generalbot_name=general["agent_name"] if general else None)
         print(feishu_guide["summary_line"])
         print_general_feishu_status(home, scope, general, renamed_from=renames.get(general["agent_name"]) if general else None)
         preview_result = dict(team, **ci, worker_limits=scope["worker_limits"], merge_policy=scope["merge_policy"], dispatch_backend="multica-native", dispatch=node.get("agent_id", "PREVIEW_DISPATCH"),
@@ -1612,7 +1612,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
               f"publish={test_grant['publish']}", f"setup={test_setup['status'] if test_setup else 'none'}")
     from feishu_notify import setup_guidance
     from force_reconcile import print_general_feishu_status
-    feishu_guide = setup_guidance(home, issuebot_name=issue_name)
+    feishu_guide = setup_guidance(home, issuebot_name=issue_name, generalbot_name=general["agent_name"] if general else None)
     print(feishu_guide["summary_line"])
     print_general_feishu_status(home, scope, general, renamed_from=renames.get(general["agent_name"]) if general else None)
     if trigger_scan:

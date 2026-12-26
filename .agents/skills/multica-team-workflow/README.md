@@ -289,7 +289,9 @@ python "$scripts/general_control.py" --state-dir $state --unblock <工单号> --
 | 节点告警 | 某个执行节点异常，或 Run 跑太久没动静 |
 | 工作窗口 | 进入收尾、收尾完成并暂停 |
 
-同一件事一段时间内只发一次。发送失败的通知会在下一轮补发。Generalbot 的日报、周报使用**另一个独立的飞书应用**，和上面的通知互不影响。
+同一件事一段时间内只发一次。发送失败的通知会在下一轮补发。安装并配置好 Generalbot 的专用飞书推送（`general-feishu-notify.json`）后，调度、巡检、人工介入与阻塞解除通知会优先由 `mtw:General-*` 发出。普通配置 `feishu-notify.json` 中的事件开关、成员映射和工单链接仍生效。两个应用的成员 `open_id` 分别保存，建议用工作区成员 ID 设置跨应用的提醒对象。
+
+未安装 Generalbot、专用配置缺失或无法读取时，告警会回退到普通通道。如果发送时无法核实机器人身份，本次发送会停止，请原安装管理员检查应用名及绑定。Generalbot 的日报、周报与巡检汇总始终只使用专用配置。
 
 配置入口是 `feishu_notify.py`，可以用 `--setup-guide` 走交互式引导。密钥请用 `--app-secret-stdin` 输入或用 `env:变量名` 引用，**不要写在命令行或聊天里**。
 

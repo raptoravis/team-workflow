@@ -67,6 +67,131 @@ class FakeFeishuServer:
         raise AssertionError(f"Unexpected Feishu URL: {url}")
 
 
+class OperationalFeishuTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.native = self.home / "native.json"
+        self.general = self.home / fn.GENERAL_FEISHU_CONFIG_FILENAME
+        self.base = self.home / fn.FEISHU_CONFIG_FILENAME
+        self.state = self.home / fn.FEISHU_STATE_FILENAME
+        self.bot_name = "mtw:General-team"
+        self.context = dict(owner="owner", workspace="ws", profile="test-profile",
+                            agents=[dict(role="Generalbot", agent_name=self.bot_name)])
+        self.native.write_text(json.dumps(self.context), encoding="utf8")
+        self.app = dict(app_id="general-app", chat_id="oc_team", app_secret="fixture")
+        self.general.write_text(json.dumps(dict(enabled=True, mode="app", app=self.app)), encoding="utf8")
+        self.server = FakeFeishuServer(chats=[dict(name="Team", chat_id="oc_team")],
+                                       email_to_open_id={"old@example.org": "ou_old", "new@example.org": "ou_new"},
+                                       mobile_to_open_id={"12345": "ou_mobile"})
+        self.identity_calls = 0
+        self.account = "owner"
+        self.io = dict(cli_fn=self.cli, http_get=self.get, http_post=self.server.post)
+
+    def cli(self, *args):
+        if args == ("user", "profile", "get"):
+            self.assertEqual(fn.multica_api.workspace_id.get(), "ws")
+            self.assertEqual(fn.multica_api.profile.get(), "test-profile")
+            return {"id": self.account}
+        self.assertEqual(args, ("workspace", "member", "list"))
+        return [dict(user_id="owner", role="admin"),
+                dict(user_id="alice", name="Alice", email="old@example.org")]
+
+    def get(self, url, **kwargs):
+        if url.endswith("/bot/v3/info"):
+            self.identity_calls += 1
+            return 200, dict(code=0, bot=dict(app_name=self.bot_name))
+        return self.server.get(url, **kwargs)
+
+    def sender(self, **kwargs):
+        return fn.FeishuNotifier.from_cache_dir(self.home, **self.io, **kwargs)
+
+    def notify(self, sender, **kwargs):
+        return sender.notify(event_type="need_human", reason="review", repository="r", branch="dev", **kwargs)
+
+    def test_unauthorized_guide_and_direct_mutations_leave_files_unchanged(self):
+        self.account = "someone-else"
+        original = self.general.read_bytes()
+        before = (fn.multica_api.workspace_id.get(), fn.multica_api.profile.get())
+        answers = iter(["1", "another-app", "1", "y"])
+        with self.assertRaisesRegex(ValueError, "原安装管理员"):
+            fn.run_setup_guide(self.home, input_fn=lambda _: next(answers), secret_fn=lambda _: "fixture",
+                               output_fn=lambda _: None, **self.io)
+        for changes in (dict(disable=True), dict(chat_id="oc_other")):
+            with self.assertRaisesRegex(ValueError, "原安装管理员"):
+                fn.configure_general(self.home, apply=True, **changes, **self.io)
+        self.assertEqual(before, (fn.multica_api.workspace_id.get(), fn.multica_api.profile.get()))
+        self.assertEqual(self.general.read_bytes(), original)
+        self.assertFalse(self.base.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_untrusted_native_context_cannot_select_general(self):
+        (self.home / "team.json").write_text(json.dumps(self.context), encoding="utf8")
+        self.native.unlink()
+        self.assertIsNone(self.sender())
+        for data in ("{", "{}", '{"agents":[]}', '{"agents":[{"role":"Generalbot"}]}'):
+            self.native.write_text(data, encoding="utf8")
+            self.assertIsNone(self.sender())
+        self.assertFalse(self.server.requests)
+
+    def test_identity_checked_before_contact_lookup_or_message_and_retried(self):
+        sender = self.sender()
+        self.bot_name = "mtw:General-other"
+        self.assertEqual(self.notify(self.sender(dry_run=True))["status"], "dry_run")
+        self.assertFalse(self.server.requests)
+        self.assertEqual(self.identity_calls, 0)
+        kwargs = dict(target_user_ids=["alice"], dedupe_key="a")
+        self.assertEqual(self.notify(sender, **kwargs)["status"], "failed")
+        with self.assertRaisesRegex(ValueError, "身份不符"):
+            fn.configure(self.home, sync_members=True, apply=True, **self.io)
+        self.assertTrue(all(r["url"].endswith("/internal") for r in self.server.requests))
+        self.assertFalse(self.base.exists())
+        self.assertFalse(self.state.exists())
+        self.bot_name = "mtw:General-team"
+        self.assertEqual(self.notify(sender, **kwargs)["status"], "sent")
+        self.assertEqual(self.notify(sender, **kwargs)["status"], "skipped_dedupe")
+        self.assertEqual(self.identity_calls, 3)
+
+    def test_general_defaults_are_scoped_and_legacy_dict_ids_never_cross_apps(self):
+        result = fn.configure(self.home, default_mentions=["ou_direct"], test=True, apply=True, **self.io)
+        self.assertEqual(result["test"]["mentions"], ["ou_direct"])
+        self.assertNotIn(self.app["app_id"], json.dumps(result))
+        cfg = json.loads(self.base.read_text(encoding="utf8"))
+        cfg["app"] = dict(self.app, app_id="issue-app")
+        cfg["members"] = {"alice": {"open_id": "ou_issue", "open_ids": {"general-app": "ou_general"}}}
+        cfg["default_mentions"].extend([{"open_id": "ou_issue"}, {"feishu_id": "ou_foreign"}])
+        self.base.write_text(json.dumps(cfg), encoding="utf8")
+        self.assertEqual(self.notify(self.sender())["mentions"], ["ou_direct", "ou_general"])
+        self.general.unlink()
+        self.assertEqual(self.notify(self.sender())["mentions"], ["ou_issue", "ou_foreign"])
+
+    def test_unbind_invalidates_aliases_without_erasing_other_members_or_dedupe(self):
+        self.notify(self.sender(), target_user_ids=["alice"], dedupe_key="keep")
+        state = fn.load_state(self.state)
+        state["open_id_cache"].update({"app:general-app:chat:oc_team:name:alice": "ou_old",
+                                      "app:other:uid:alice": "ou_other", "app:general-app:uid:bob": "ou_bob"})
+        self.state.write_text(json.dumps(state), encoding="utf8")
+        previous = self.sender()
+        fn.configure(self.home, unbind_members=["alice"], apply=True, **self.io)
+        after = fn.load_state(self.state)
+        self.assertEqual(after["sent"], state["sent"])
+        self.assertEqual(after["open_id_cache"], {"app:general-app:uid:bob": "ou_bob"})
+        self.notify(previous, target_user_ids=["bob"], dedupe_key="unrelated")
+        self.assertEqual(fn.load_state(self.state)["open_id_cache"], after["open_id_cache"])
+        self.assertEqual(self.notify(self.sender(dry_run=True), target_user_ids=["alice"])["mentions"], [])
+
+    def test_rebind_uses_updated_contact_even_after_auto_resolution(self):
+        self.assertEqual(self.notify(self.sender(), target_user_ids=["alice"])["mentions"], ["ou_old"])
+        for spec, expected in (("email:new@example.org", "ou_new"), ("mobile:12345", "ou_mobile")):
+            result = fn.configure(self.home, bind_members=["alice=" + spec], test_member="alice",
+                                  test=True, apply=True, **self.io)
+            self.assertEqual(result["test"]["mentions"], [expected])
+        self.server.chat_members["oc_team"] = [dict(name="Alice", open_id="ou_old")]
+        synced = fn.configure(self.home, sync_members=True, test=True, test_member="alice", apply=True, **self.io)
+        self.assertEqual(synced["test"]["mentions"], ["ou_mobile"])
+
+
 class FeishuNotifyUnitTests(unittest.TestCase):
     def test_webhook_signature_and_card_mentions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1112,8 +1237,15 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             (home / "native.json").write_text(json.dumps({
                 "workspace": "ws-1",
                 "project": "proj-1",
+                "owner": "operator",
                 "agents": [{"role": "Generalbot", "agent_name": "mtw:General-alice-pc"}],
             }), encoding="utf-8")
+
+            def operator(*args):
+                if args == ("user", "profile", "get"):
+                    return {"id": "operator"}
+                self.assertEqual(args, ("workspace", "member", "list"))
+                return [{"user_id": "operator", "role": "admin"}]
 
             def fake_post(url, payload, headers=None, timeout=15):
                 return 200, {"code": 0, "tenant_access_token": "tok-gen", "expire": 7200}
@@ -1130,7 +1262,7 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fn.configure_general(
                     home, enable=True, app_id="cli_gen", app_secret="raw-secret", chat_id="oc_1",
-                    apply=True, http_post=fake_post, http_get=fake_get_wrong,
+                    apply=True, cli_fn=operator, http_post=fake_post, http_get=fake_get_wrong,
                 )
             self.assertFalse((home / "general-feishu-notify.json").exists())
 
@@ -1144,7 +1276,7 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
 
             applied = fn.configure_general(
                 home, enable=True, app_id="cli_gen1234", app_secret="raw-secret", chat_id="oc_1",
-                apply=True, http_post=fake_post, http_get=fake_get_ok,
+                apply=True, cli_fn=operator, http_post=fake_post, http_get=fake_get_ok,
             )
             self.assertTrue(applied["configured"])
             self.assertTrue(applied["verified_general_sender"])
@@ -1236,6 +1368,324 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx3:
                     fn.main(["--state-dir", str(home), "--general", "--app-secret-stdin"])
                 self.assertEqual(ctx3.exception.code, 1)
+
+    def test_from_cache_dir_prefers_general_app_re_resolves_app_scoped_open_ids_and_respects_fallbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / "native.json").write_text(json.dumps({
+                "workspace": "ws-1",
+                "project": "proj-1",
+                "tech_lead": "uid-li",
+                "owner": "uid-li",
+                "repository": "github.com/org/repo",
+                "branch": "dev",
+                "agents": [
+                    {"role": "Dispatchbot", "agent_name": "mtw:Dispatch-u", "agent_id": "ag-d"},
+                    {"role": "Issuebot", "agent_name": "mtw:Issue-u", "agent_id": "ag-i"},
+                    {"role": "Generalbot", "agent_name": "mtw:General-u", "agent_id": "ag-g"},
+                ],
+            }), encoding="utf-8")
+            (home / fn.FEISHU_CONFIG_FILENAME).write_text(json.dumps({
+                "enabled": True,
+                "mode": "app",
+                "app": {"app_id": "cli_issue", "app_secret": "sec_issue", "chat_id": "oc_group_1"},
+                "members": {
+                    "uid-li": {"name": "李勇刚", "open_id": "ou_li_issue", "email": "personal@gmail.com"},
+                    "uid-bob": {"name": "Bob", "open_id": "ou_bob_issue", "email": "bob@corp.com"},
+                },
+                "default_mentions": ["ou_li_issue"],
+                "routes": {"admin": ["ou_li_issue"]},
+                "multica_app_url": "https://yunxing.ccwu.cc",
+            }), encoding="utf-8")
+            (home / fn.GENERAL_FEISHU_CONFIG_FILENAME).write_text(json.dumps({
+                "enabled": True,
+                "mode": "app",
+                "app": {
+                    "app_id": "cli_general",
+                    "app_secret": "sec_general",
+                    "chat_id": "oc_group_1",
+                    "receive_id_type": "chat_id",
+                    "base_url": "https://open.feishu.cn",
+                },
+            }), encoding="utf-8")
+            # Pre-seed a stale unscoped open_id_cache entry from Issue app; General must NEVER use it.
+            (home / fn.FEISHU_STATE_FILENAME).write_text(json.dumps({
+                "version": 1,
+                "sent": {},
+                "open_id_cache": {"email:bob@corp.com": "ou_bob_issue_stale"},
+            }), encoding="utf-8")
+
+            calls = []
+
+            def fake_post(url, payload, headers=None, timeout=15):
+                calls.append(("POST", url, copy.deepcopy(payload), dict(headers or {})))
+                if url.endswith("/open-apis/auth/v3/tenant_access_token/internal"):
+                    return 200, {"code": 0, "tenant_access_token": f"tok-{payload['app_id']}", "expire": 7200}
+                if "/open-apis/contact/v3/users/batch_get_id" in url:
+                    auth = (headers or {}).get("Authorization", "")
+                    user_list = []
+                    if auth == "Bearer tok-cli_general":
+                        for em in payload.get("emails") or []:
+                            if em == "bob@corp.com":
+                                user_list.append({"email": em, "user_id": "ou_bob_general"})
+                    return 200, {"code": 0, "data": {"user_list": user_list}}
+                if "/open-apis/im/v1/messages" in url:
+                    return 200, {"code": 0, "data": {"message_id": "om_gen_1"}}
+                raise AssertionError(f"Unexpected POST: {url}")
+
+            def fake_get(url, headers=None, timeout=15):
+                calls.append(("GET", url, None, dict(headers or {})))
+                if "/open-apis/bot/v3/info" in url:
+                    self.assertEqual(headers["Authorization"], "Bearer tok-cli_general")
+                    return 200, {"code": 0, "bot": {"app_name": "mtw:General-u"}}
+                if "/open-apis/im/v1/chats/oc_group_1/members" in url:
+                    self.assertEqual((headers or {}).get("Authorization"), "Bearer tok-cli_general")
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"name": "李勇刚", "member_id": "ou_li_general"},
+                                {"name": "Bob", "member_id": "ou_bob_general"},
+                            ],
+                            "has_more": False,
+                        },
+                    }
+                raise AssertionError(f"Unexpected GET: {url}")
+
+            ws_members = [
+                {"user_id": "uid-li", "name": "李勇刚", "email": "personal@gmail.com", "role": "admin"},
+                {"user_id": "uid-bob", "name": "Bob", "email": "bob@corp.com"},
+            ]
+
+            def fake_cli(*args, **kwargs):
+                if args[:3] == ("user", "profile", "get"):
+                    return {"id": "uid-li"}
+                if args[:3] == ("workspace", "member", "list"):
+                    return ws_members
+                if args[:2] == ("agent", "get"):
+                    return {"id": "ag-d", "instructions": f"MTW_NATIVE_DISPATCHER 1\n{FEISHU_NOTIFY_MARKER}"}
+                raise AssertionError(f"Unexpected cli: {args}")
+
+            notifier = fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get)
+            self.assertIsNotNone(notifier)
+            self.assertEqual(notifier.sender_source, "general")
+            self.assertEqual(notifier.config["app"]["app_id"], "cli_general")
+            self.assertEqual(notifier.config["multica_app_url"], "https://yunxing.ccwu.cc")
+
+            res = notifier.notify(
+                event_type="recovered",
+                repository="github.com/org/repo",
+                branch="dev",
+                reason="intervention_recovered",
+                target_user_ids=["uid-li", "uid-bob"],
+                route="admin",
+                issue={"id": "iss-31", "identifier": "DOKI-31", "title": "Fix 422 i18n"},
+                dedupe_key="resolved:scope:iss-31:1",
+            )
+            self.assertEqual(res["status"], "sent")
+            self.assertEqual(res["mentions"], ["ou_li_general", "ou_bob_general"])
+            msg_calls = [c for c in calls if "/open-apis/im/v1/messages" in c[1]]
+            self.assertEqual(len(msg_calls), 1)
+            self.assertEqual(msg_calls[0][3]["Authorization"], "Bearer tok-cli_general")
+            card = json.loads(msg_calls[0][2]["content"])
+            md = card["elements"][0]["content"]
+            self.assertIn('<at id="ou_li_general"></at>', md)
+            self.assertIn('<at id="ou_bob_general"></at>', md)
+            self.assertNotIn("ou_li_issue", md)
+            self.assertNotIn("ou_bob_issue", md)
+            self.assertIn("工单已解除人工介入或进入终态", md)
+            self.assertNotIn("`intervention_recovered`", md)
+            self.assertEqual(card["elements"][1]["actions"][0]["url"], "https://yunxing.ccwu.cc/issues/DOKI-31")
+
+            # Second notifier instance reuses app-scoped cache for cli_general without re-calling batch_get_id or list_chat_members
+            calls.clear()
+            notifier2 = fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get)
+            res2 = notifier2.notify(
+                event_type="recovered",
+                repository="github.com/org/repo",
+                branch="dev",
+                reason="intervention_recovered",
+                target_user_ids=["uid-li", "uid-bob"],
+                issue={"id": "iss-52", "identifier": "DOKI-52", "title": "Explore retry"},
+                dedupe_key="resolved:scope:iss-52:1",
+            )
+            self.assertEqual(res2["status"], "sent")
+            self.assertEqual(res2["mentions"], ["ou_li_general", "ou_bob_general"])
+            self.assertFalse(any("batch_get_id" in c[1] or "/members" in c[1] for c in calls))
+
+            # Explicit config_path override honors that config instead of switching to general-feishu-notify.json
+            explicit = fn.FeishuNotifier.from_cache_dir(
+                home, config_path=home / fn.FEISHU_CONFIG_FILENAME, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get
+            )
+            self.assertEqual(explicit.sender_source, "feishu")
+            self.assertEqual(explicit.config["app"]["app_id"], "cli_issue")
+
+            # configure --sync-members --apply and --test --apply use General app and tag/redact open_id_app_id
+            calls.clear()
+            synced = fn.configure(
+                home, sync_members=True, test=True, apply=True, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get
+            )
+            self.assertEqual(synced["sender_source"], "general")
+            self.assertEqual(synced["sync"]["resolved_open_ids"], 2)
+            self.assertEqual(synced["config"]["members"]["uid-li"]["open_id"], "ou_li_general")
+            self.assertNotIn("cli_general", json.dumps(synced["config"]))
+            self.assertEqual(synced["test"]["status"], "sent")
+            self.assertEqual(synced["test"]["mentions"], ["ou_li_general"])
+            reloaded = fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get)
+            self.assertEqual(reloaded.config["routes"]["admin"], ["uid-li"])
+            self.assertEqual(reloaded.config["default_mentions"], ["uid-li"])
+            self.assertEqual(reloaded.notify(
+                event_type="system_block", repository="r", branch="dev", reason="test", route="admin",
+            )["mentions"], ["ou_li_general"])
+            test_msg_calls = [c for c in calls if "/open-apis/im/v1/messages" in c[1]]
+            self.assertEqual(test_msg_calls[-1][3]["Authorization"], "Bearer tok-cli_general")
+
+            # setup_guidance reports General bot sender
+            guide = fn.setup_guidance(home)
+            self.assertTrue(guide["configured"])
+            self.assertEqual(guide["sender_source"], "general")
+            self.assertIn("mtw:General-u", guide["summary_line"])
+
+            # Explicit feishu-notify.json enabled=False disables operational notifications even when General is enabled
+            disabled_cfg = json.loads((home / fn.FEISHU_CONFIG_FILENAME).read_text(encoding="utf-8"))
+            disabled_cfg["enabled"] = False
+            (home / fn.FEISHU_CONFIG_FILENAME).write_text(json.dumps(disabled_cfg), encoding="utf-8")
+            disabled_notifier = fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get)
+            self.assertEqual(disabled_notifier.notify(
+                event_type="need_human", repository="r", branch="dev", reason="test",
+            )["status"], "disabled")
+
+            # Works out of the box when ONLY general-feishu-notify.json exists (no feishu-notify.json)
+            (home / fn.FEISHU_CONFIG_FILENAME).unlink()
+            (home / fn.FEISHU_STATE_FILENAME).unlink(missing_ok=True)
+            calls.clear()
+            general_only = fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get)
+            self.assertIsNotNone(general_only)
+            self.assertEqual(general_only.sender_source, "general")
+            res_only = general_only.notify(
+                event_type="need_human",
+                repository="github.com/org/repo",
+                branch="dev",
+                reason="qa_reported_human",
+                target_user_ids=["uid-li"],
+            )
+            self.assertEqual(res_only["status"], "sent")
+            self.assertEqual(res_only["mentions"], ["ou_li_general"])
+            self.assertTrue(fn.setup_guidance(home)["configured"])
+            self.assertEqual(fn.setup_guidance(home)["sender_source"], "general")
+
+            # Disabling general-feishu-notify.json falls back cleanly to feishu-notify.json (or None if absent)
+            gen_raw = json.loads((home / fn.GENERAL_FEISHU_CONFIG_FILENAME).read_text(encoding="utf-8"))
+            gen_raw["enabled"] = False
+            (home / fn.GENERAL_FEISHU_CONFIG_FILENAME).write_text(json.dumps(gen_raw), encoding="utf-8")
+            self.assertIsNone(fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get))
+            disabled_cfg["enabled"] = True
+            (home / fn.FEISHU_CONFIG_FILENAME).write_text(json.dumps(disabled_cfg), encoding="utf-8")
+            fallback = fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get)
+            self.assertEqual(fallback.sender_source, "feishu")
+            self.assertEqual(fallback.config["app"]["app_id"], "cli_issue")
+            # Sync must preserve the original Issue binding without reusing General's ID.
+            mapped_fb, unmapped_fb = fallback.resolve_mentions(
+                ["uid-li"], mode="app", creds={"app_id": "cli_issue", "chat_id": "oc_group_1"},
+                allow_remote_lookup=False, include_defaults=False,
+            )
+            self.assertEqual([row["feishu_id"] for row in mapped_fb], ["ou_li_issue"])
+            self.assertEqual(unmapped_fb, [])
+
+            # If native.json removes Generalbot, stale enabled general-feishu-notify.json is ignored
+            gen_raw["enabled"] = True
+            (home / fn.GENERAL_FEISHU_CONFIG_FILENAME).write_text(json.dumps(gen_raw), encoding="utf-8")
+            (home / "native.json").write_text(json.dumps({
+                "workspace": "ws-1",
+                "project": "proj-1",
+                "agents": [{"role": "Issuebot", "agent_name": "mtw:Issue-u", "agent_id": "ag-i"}],
+            }), encoding="utf-8")
+            no_gen = fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get)
+            self.assertEqual(no_gen.sender_source, "feishu")
+            self.assertEqual(no_gen.config["app"]["app_id"], "cli_issue")
+
+    def test_setup_guide_prefers_generalbot_when_installed_and_card_reasons_are_localized(self):
+        for reason, expected_zh in (
+            ("intervention_recovered", "工单已解除人工介入或进入终态"),
+            ("protection_recovered", "调度积压已消退，受管自动化已恢复"),
+            ("intervention_pending", "工单仍待人工处理，提醒跟进"),
+        ):
+            card = fn.build_card(
+                event_type="recovered" if "recovered" in reason else "system_block",
+                repository="github.com/org/repo",
+                branch="dev",
+                reason=reason,
+                mentions=[],
+                unmapped_names=[],
+            )
+            md = card["elements"][0]["content"]
+            self.assertIn(expected_zh, md)
+            self.assertNotIn(f"`{reason}`", md)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / ".multica" / "cache" / "proj"
+            home.mkdir(parents=True)
+            (home / ".gitignore").write_text("native.json\n", encoding="utf-8")
+            (home / "native.json").write_text(json.dumps({
+                "workspace": "ws-1",
+                "project": "proj-1",
+                "tech_lead": "uid-li",
+                "owner": "uid-li",
+                "repository": "github.com/org/repo",
+                "branch": "dev",
+                "agents": [
+                    {"role": "Dispatchbot", "agent_name": "mtw:Dispatch-u", "agent_id": "ag-d"},
+                    {"role": "Issuebot", "agent_name": "mtw:Issue-u", "agent_id": "ag-i"},
+                    {"role": "Generalbot", "agent_name": "mtw:General-u", "agent_id": "ag-g"},
+                ],
+            }), encoding="utf-8")
+
+            g0 = fn.setup_guidance(home)
+            self.assertFalse(g0["configured"])
+            self.assertEqual(g0["preferred_bot_name"], "mtw:General-u")
+            self.assertIn("mtw:General-u", g0["summary_line"])
+
+            ws_members = [{"user_id": "uid-li", "name": "李勇刚", "email": "personal@gmail.com", "role": "admin"}]
+
+            def fake_cli(*args, **kwargs):
+                if args[:3] == ("user", "profile", "get"):
+                    return {"id": "uid-li"}
+                if args[:3] == ("workspace", "member", "list"):
+                    return ws_members
+                if args[:2] == ("agent", "get"):
+                    return {"id": "ag-d", "instructions": f"MTW_NATIVE_DISPATCHER 1\n{FEISHU_NOTIFY_MARKER}"}
+                raise AssertionError(f"Unexpected cli: {args}")
+
+            def fake_post(url, payload, headers=None, timeout=15):
+                return 200, {"code": 0, "tenant_access_token": "tok-gen", "expire": 7200}
+
+            def fake_get(url, headers=None, timeout=15):
+                if "/open-apis/bot/v3/info" in url:
+                    return 200, {"code": 0, "bot": {"app_name": "mtw:General-u"}}
+                if "/open-apis/im/v1/chats/oc_gen_1/members" in url:
+                    return 200, {"code": 0, "data": {"items": [{"name": "李勇刚", "member_id": "ou_li_gen"}], "has_more": False}}
+                if "/open-apis/im/v1/chats" in url:
+                    return 200, {"code": 0, "data": {"items": [{"chat_id": "oc_gen_1", "name": "mtw", "description": ""}], "has_more": False}}
+                raise AssertionError(f"Unexpected GET: {url}")
+
+            answers = iter(["1", "cli_gen_app", "1", "y"])
+            secrets = iter(["sec_gen_app"])
+            out_lines = []
+            guided = fn.run_setup_guide(
+                home,
+                input_fn=lambda prompt="": next(answers),
+                secret_fn=lambda prompt="": next(secrets),
+                cli_fn=fake_cli,
+                http_post=fake_post,
+                http_get=fake_get,
+                output_fn=out_lines.append,
+            )
+            self.assertTrue(guided["configured"])
+            self.assertTrue(guided["verified_general_sender"])
+            self.assertEqual(guided["sender_source"], "general")
+            self.assertTrue((home / fn.GENERAL_FEISHU_CONFIG_FILENAME).exists())
+            self.assertEqual(guided["config"]["members"]["uid-li"]["open_id"], "ou_li_gen")
+            self.assertTrue(any("mtw:General-u" in line for line in out_lines))
 
 
 if __name__ == "__main__":
