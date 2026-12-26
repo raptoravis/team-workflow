@@ -5,6 +5,10 @@ import unittest
 from unittest.mock import patch
 from contextlib import nullcontext
 
+import sys
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 import test_native_verify as fx
 import baseline_regression as baseline
 

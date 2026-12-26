@@ -11,6 +11,9 @@ import unittest
 from unittest.mock import patch
 import warnings
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import workflow_access as access
 from native_contract import control_description, CONTROL_STATUS
