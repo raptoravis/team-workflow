@@ -1,4 +1,5 @@
 import json
+import subprocess
 from datetime import timedelta
 from pathlib import Path
 import tempfile
@@ -573,6 +574,30 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
         self.assertEqual(merged["writes"], 3)
         self.assertEqual(merged["notifications"]["sent"], 1)
         self.assertEqual(first.report["notifications"]["sent"], 1)
+
+    def test_candidate_remote_requires_exact_ref_and_verified_ancestor(self):
+        import dispatch_runtime
+
+        item = {"id": "feature"}
+        ws = {"issue": "feature", "path": str(self.home / "feature"), "branch": "mtw/issue-feature-after-12"}
+        ref = "refs/heads/fix/issue-feature-after-12"
+        remote, head = "a" * 40, "b" * 40
+        row = f"{remote}\t{ref}\n"
+        with patch.object(dispatch_runtime, "_git_output", side_effect=[row, ""]) as git:
+            self.assertEqual(dispatch_runtime._delivery_remote(item, ws, head), remote)
+            self.assertEqual([call.args for call in git.call_args_list], [
+                ("ls-remote", "--heads", "origin", ref),
+                ("merge-base", "--is-ancestor", remote, head),
+            ])
+        for response in (row + row, row.replace(ref, ref + "-other"), f"bad\t{ref}\n"):
+            with patch.object(dispatch_runtime, "_git_output", return_value=response), self.assertRaises(ValueError):
+                dispatch_runtime._delivery_remote(item, ws, head)
+        with patch.object(dispatch_runtime, "_git_output", side_effect=[row, subprocess.CalledProcessError(1, "git")]):
+            with self.assertRaisesRegex(ValueError, "candidate HEAD"):
+                dispatch_runtime._delivery_remote(item, ws, head)
+        with patch.object(dispatch_runtime, "_git_output", side_effect=subprocess.CalledProcessError(128, "git")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                dispatch_runtime._delivery_remote(item, ws, head)
 
     def test_worker_preflight_and_submit_for_dev_and_review(self):
         import dispatch_runtime

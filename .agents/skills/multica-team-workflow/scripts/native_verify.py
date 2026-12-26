@@ -1727,9 +1727,9 @@ class NativeVerifier:
                 return dict(action="deliver", outcome="human", reasons=["invalid_remote_sha"])
 
             if remote_sha != commit_sha:
-                if remote_sha != "-" and remote_sha != cand["remote"]:
-                    self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
-                    if cand["remote"] != "-":
+                if remote_sha != cand["remote"]:
+                    if remote_sha != "-" and cand["remote"] != "-":
+                        self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
                         rc_hist, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", cand["remote"], remote_sha, check=False)
                         if rc_hist != 0:
                             self._report_result(ticket, "human")
