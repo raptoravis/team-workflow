@@ -126,6 +126,27 @@ class PriorityContractTests(unittest.TestCase):
         self.assertLess(dispatch_runtime.priority(rev_urgent), dispatch_runtime.priority(rev_low))
         self.assertLess(dispatch_runtime.priority(rev_low), dispatch_runtime.priority(todo_urgent))
 
+    def test_aging_boundaries_and_stage_wait(self):
+        now = datetime(2026, 12, 26, 12, tzinfo=timezone.utc)
+        low = dict(id="low", priority="low", updated_at=now.isoformat(), labels=[{"name": "mtw:type:optimization"}])
+        for seconds, rank in ((3599, 3), (3600, 2), (7200, 1), (10800, 0), (86400, 0)):
+            with self.subTest(seconds=seconds):
+                stamp = (now - timedelta(seconds=seconds)).astimezone(timezone(timedelta(hours=8)))
+                low["created_at"] = stamp.isoformat()
+                self.assertEqual(dispatch_runtime.dispatch_key(low, now)[1], rank)
+        for stamp in (None, "", "invalid", (now + timedelta(days=1)).isoformat()):
+            self.assertEqual(dispatch_runtime.dispatch_key(dict(low, created_at=stamp), now)[1], 3)
+        self.assertEqual(dispatch_runtime.dispatch_key(dict(low, metadata="invalid"), now),
+                         dispatch_runtime.dispatch_key(low, now))
+
+        # Fresh handoffs start a new wait. Even an aged todo cannot bypass a review.
+        review = dict(low, labels=[{"name": "mtw:review:pending"}])
+        self.assertEqual(dispatch_runtime.dispatch_key(review, now)[1], 3)
+        self.assertLess(dispatch_runtime.dispatch_key(review, now), dispatch_runtime.dispatch_key(low, now))
+        self.assertEqual(dispatch_runtime.dispatch_key(review, now + timedelta(hours=1))[1], 2)
+        retry = dict(low, metadata={"mtw_ticket": "previous"})
+        self.assertEqual(dispatch_runtime.dispatch_key(retry, now)[1], 3)
+
 
 class IntakePriorityTests(unittest.TestCase):
     def test_issue_intake_defaults_explicit_and_cli_priority(self):
@@ -348,46 +369,114 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
                     "MTW_NATIVE_CONCURRENCY 3", f"MTW_NATIVE_CONCURRENCY {limit}"
                 )
 
-    def test_dev_queue_strictly_dispatches_highest_priority_first(self):
+    def _backlog(self, io, iid, priority, minutes, kind="bug"):
+        row = io.add_issue(
+            iid, status="backlog", priority=priority, creator_id="agent-issue",
+            labels=(f"mtw:type:{kind}", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"),
+            metadata={"mtw_native_scope": io.scope}, title=f"mtw:[{kind}] {iid}",
+        )
+        row["created_at"] = row["updated_at"] = (io.now() - timedelta(minutes=minutes)).isoformat()
+        return row
+
+    def _finish_dev(self, io, iid):
+        self.assertEqual(io.issues[iid]["assignee_id"], "agent-dev")
+        io.issues[iid].update(status="done", assignee_id=None)
+        io.runs[iid][-1]["status"] = "completed"
+
+    def test_single_dev_slot_serves_aged_low_despite_continuous_urgent_arrivals(self):
+        cfg = nd_fx.make_config()
+        io = nd_fx.FakeIO(cfg)
+        self._limit_role(cfg, io, "dev")
+        old = self._backlog(io, "old", "low", 120, kind="optimization")
+        for n in range(13):
+            fresh = self._backlog(io, f"urgent-{n}", "urgent", 0)
+            io.issues[cfg["control_issue"]]["metadata"]["mtw_native_ci_heartbeat"] = io.now().isoformat()
+            self.assertEqual(self._run_dev(io)["dispatched"], 1)
+            self.assertEqual(old["priority"], "low")
+            if n < 12:
+                self.assertIsNone(old["assignee_id"])
+                self._finish_dev(io, fresh["id"])
+                io.now_dt += timedelta(minutes=5)
+            else:
+                self.assertIsNone(fresh["assignee_id"])
+                self._finish_dev(io, "old")
+        self.assertEqual(self._run_dev(io)["dispatched"], 1)
+        self.assertEqual(fresh["assignee_id"], "agent-dev")
+
+    def test_timed_drain_processes_low_backlog_in_turn_before_pausing(self):
+        cfg = nd_fx.make_config()
+        io = nd_fx.FakeIO(cfg)
+        self._limit_role(cfg, io, "dev")
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[contract.WORK_WINDOW_KEY] = contract.encode_work_window(dict(
+            version=1, state="armed", mode="pause_at", pause_at=io.now().isoformat(), timezone="UTC",
+        ))
+        self._backlog(io, "first", "low", 30, kind="optimization")
+        self._backlog(io, "second", "low", 20)
+        self._backlog(io, "high", "high", 10)
+        self._backlog(io, "urgent", "urgent", 5)
+        self._backlog(io, "blocked", "low", 40)["blocked_count"] = 1
+        self._backlog(io, "late", "urgent", 0)
+        for iid in ("urgent", "first", "second", "high"):
+            report = self._run_dev(io)
+            self.assertFalse(report["drain"]["ready"])
+            self.assertEqual(report["dispatched"], 1)
+            self._finish_dev(io, iid)
+        report = self._run_dev(io)
+        self.assertEqual(report["exit_reason"], "work_window_paused")
+        self.assertEqual(report["drain"]["deferred"], {"BLOCKED": "blocked"})
+        self.assertEqual(report["drain"]["total"], 5)
+        for iid in ("blocked", "late"):
+            self.assertEqual(io.issues[iid]["status"], "backlog")
+            self.assertIsNone(io.issues[iid]["assignee_id"])
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_testcase_and_qa_p2_age_into_available_slots(self):
+        for minutes, winner in ((40, "P0"), (120, "P2")):
+            with self.subTest(minutes=minutes):
+                disp, cli, cfg = ui_fx.UnifiedTwoStepDispatchAndVerifyTest()._make_dispatcher("dev")
+                for kind in ("testcase", "explore"):
+                    for level, age in (("P2", minutes), ("P0", 1)):
+                        # Real testcase priorities and legacy QA title tags use the same aging rules.
+                        priority = contract.normalize_issue_priority(level, kind=kind) if kind == "testcase" else "none"
+                        row = cli.add_issue(
+                            f"{kind}-{level}", title=f"mtw:[{kind}] [{level}] path", status="backlog",
+                            creator_id="issue-1", priority=priority,
+                            labels=[f"mtw:type:{kind}", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+                            meta={"mtw_native_scope": cfg["native_scope"]},
+                        )
+                        row["created_at"] = (disp.io.now() - timedelta(minutes=age)).isoformat()
+                disp._run_dev_lane(list(cli.issues.values()))
+                self.assertEqual(disp.report["dispatched"], 2)
+                self.assertEqual(cli.issues[f"testcase-{winner}"]["assignee_id"], "tc-1")
+                self.assertEqual(cli.issues[f"explore-{winner}"]["assignee_id"], "qa-1")
+
+    def test_fresh_dev_queue_strictly_dispatches_highest_priority_first(self):
         cfg = nd_fx.make_config()
         io = nd_fx.FakeIO(cfg)
         self._limit_role(cfg, io, "dev", 1)
-        scope = io.scope
 
         # Add in REVERSE priority order (oldest = lowest priority, newest = highest priority)
         specs = [
-            ("opt-low", "low", "mtw:type:optimization", "2026-12-18T01:00:00Z"),
-            ("bug-low", "low", "mtw:type:bug", "2026-12-18T02:00:00Z"),
-            ("opt-med", "medium", "mtw:type:optimization", "2026-12-18T03:00:00Z"),
-            ("bug-med", "medium", "mtw:type:bug", "2026-12-18T04:00:00Z"),
-            ("opt-high", "high", "mtw:type:optimization", "2026-12-18T05:00:00Z"),
-            ("bug-high", "high", "mtw:type:bug", "2026-12-18T06:00:00Z"),
-            ("feat-high", "high", "mtw:type:feature", "2026-12-18T07:00:00Z"),
-            ("bug-urgent", "urgent", "mtw:type:bug", "2026-12-18T08:00:00Z"),
+            ("opt-low", "low", "optimization"),
+            ("bug-low", "low", "bug"),
+            ("opt-med", "medium", "optimization"),
+            ("bug-med", "medium", "bug"),
+            ("opt-high", "high", "optimization"),
+            ("bug-high", "high", "bug"),
+            ("feat-high", "high", "feature"),
+            ("bug-urgent", "urgent", "bug"),
         ]
-        for iid, prio, tlabel, ts in specs:
-            row = io.add_issue(
-                iid, status="backlog", priority=prio, creator_id="agent-issue",
-                labels=(tlabel, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"),
-                metadata={"mtw_native_scope": scope},
-                title=f"mtw:[{tlabel.split(':')[-1]}] {iid}",
-            )
-            row["created_at"] = ts
+        for index, (iid, prio, kind) in enumerate(specs):
+            self._backlog(io, iid, prio, len(specs) - index, kind)
 
         dispatched_order = []
         for _ in specs:
             report = self._run_dev(io)
             self.assertEqual(report["dispatched"], 1)
-            picked = next(
-                iid for iid, _, _, _ in specs
-                if io.issues[iid]["assignee_id"] == "agent-dev"
-            )
+            picked = next(iid for iid, _, _ in specs if io.issues[iid]["assignee_id"] == "agent-dev")
             dispatched_order.append(picked)
-            # Mark done so the next pass picks the next highest-priority ticket
-            io.issues[picked]["status"] = "done"
-            io.issues[picked]["assignee_id"] = None
-            for run in io.runs[picked]:
-                run["status"] = "completed"
+            self._finish_dev(io, picked)
 
         self.assertEqual(
             dispatched_order,
@@ -398,19 +487,10 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
         cfg = nd_fx.make_config()
         io = nd_fx.FakeIO(cfg)
         self._limit_role(cfg, io, "dev", 1)
-        scope = io.scope
         # All have priority="none" (legacy / unspecified); opt is oldest, feature is newest
-        for iid, tlabel, ts in (
-            ("opt-1", "mtw:type:optimization", "2026-12-18T01:00:00Z"),
-            ("bug-1", "mtw:type:bug", "2026-12-18T02:00:00Z"),
-            ("feat-1", "mtw:type:feature", "2026-12-18T03:00:00Z"),
-        ):
-            row = io.add_issue(
-                iid, status="backlog", priority="none", creator_id="agent-issue",
-                labels=(tlabel, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"),
-                metadata={"mtw_native_scope": scope},
-            )
-            row["created_at"] = ts
+        self._backlog(io, "opt-1", "none", 3, "optimization")
+        self._backlog(io, "bug-1", "none", 2)
+        self._backlog(io, "feat-1", "none", 1, "feature")
 
         self._run_dev(io)
         self.assertEqual(io.issues["feat-1"]["assignee_id"], "agent-dev")
@@ -456,6 +536,12 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
         self.assertIn("rev-low", blocked)
         self.assertNotIn("rev-urgent", blocked)
 
+        # In drain, the earlier waiting review owns the file ahead of a later non-urgent review.
+        waiting = dict(low_item, updated_at=(io.now() - timedelta(minutes=10)).isoformat())
+        high = dict(urgent_item, id="rev-high", priority="high")
+        self.assertEqual(set(dispatch_runtime.overlap_map([high, waiting], io.now())), {"rev-low"})
+        self.assertEqual(set(dispatch_runtime.overlap_map([high, waiting], io.now(), draining=True)), {"rev-high"})
+
         # If low item is ALREADY actively assigned, urgent item still waits rather than racing it
         low_item["assignee_id"] = "agent-review"
         blocked_active = dispatch_runtime.overlap_map([low_item, urgent_item], io.now())
@@ -469,11 +555,40 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
         self.assertEqual(io.issues["rev-urgent"]["assignee_id"], "agent-review")
         self.assertIsNone(io.issues["rev-low"]["assignee_id"])
 
+    def test_aged_review_reserves_files_only_when_dispatched(self):
+        for age, retry, winner in ((179, False, "fresh"), (180, False, "aged"), (180, True, "fresh")):
+            with self.subTest(minutes=age, retry=retry):
+                cfg, io, template = nd_fx.NativeDispatchTests()._finished_dev()
+                candidate = template["metadata"]["mtw_candidate"]
+                del io.issues["feature"]
+                for iid, priority, minutes, path in (
+                    ("aged", "low", age, "shared.py"),
+                    ("fresh", "urgent", 1, "shared.py"),
+                    ("independent", "medium", 1, "other.py"),
+                ):
+                    row = io.add_issue(
+                        iid, status="in_review", priority=priority, creator_id="agent-issue",
+                        labels=("mtw:type:bug", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:review:pending"),
+                        metadata=dict(mtw_native_scope=cfg["native_scope"], mtw_candidate=candidate,
+                                      mtw_candidate_files=json.dumps(dict(candidate=candidate, files=[path]))),
+                    )
+                    row["created_at"] = row["updated_at"] = (io.now() - timedelta(minutes=minutes)).isoformat()
+                if retry:
+                    io.issues["aged"]["metadata"]["mtw_native_retry_until"] = str(int(io.now().timestamp()) + 60)
+                report = self._run_dev(io)
+                self.assertEqual(report["dispatched"], 2)
+                self.assertEqual({iid for iid in ("aged", "fresh", "independent") if io.issues[iid]["assignee_id"]},
+                                 {winner, "independent"})
+                if age == 180 and not retry:
+                    self.assertTrue(any(a["kind"] == "wait_overlap" and a["issue"] == "fresh"
+                                        and a["earlier"] == ["AGED"] for a in report["actions"]))
+
     def test_issuebot_last_slot_compares_testcase_and_qa_drafts(self):
-        for tc_priority, qa_priority, winner in (
-            ("low", "urgent", "qa"), ("urgent", "low", "tc"), ("medium", "medium", "tc"),
+        for tc_priority, qa_priority, qa_wait_minutes, winner in (
+            ("low", "urgent", 0, "qa"), ("urgent", "low", 0, "tc"), ("medium", "medium", 0, "tc"),
+            ("urgent", "low", 180, "qa"),
         ):
-            with self.subTest(tc=tc_priority, qa=qa_priority):
+            with self.subTest(tc=tc_priority, qa=qa_priority, wait=qa_wait_minutes):
                 disp, cli, cfg = ui_fx.UnifiedTwoStepDispatchAndVerifyTest()._make_dispatcher("dev")
                 disp._pool_status["issue"][0]["limit"] = 1
                 for source, prio, labels in (
@@ -483,10 +598,12 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
                     reqs = {"version": 1, "ticket": "t1", "source": "testcasebot" if source == "tc" else "qabot",
                             "items": [{"id": "d1", "kind": "bug", "title": "mtw:[bug] crash",
                                        "priority": prio, "body": "details"}]}
-                    cli.add_issue(source, title="mtw:[testcase] suite" if source == "tc" else "mtw:[explore] session",
-                                  status="in_review", priority="low", creator_id="issue-1",
-                                  labels=[*labels, contract.INTAKE_STAGE],
-                                  meta={"mtw_native_scope": cfg["native_scope"], "mtw_intake_requests": json.dumps(reqs)})
+                    row = cli.add_issue(source, title="mtw:[testcase] suite" if source == "tc" else "mtw:[explore] session",
+                                        status="in_review", priority="low", creator_id="issue-1",
+                                        labels=[*labels, contract.INTAKE_STAGE],
+                                        meta={"mtw_native_scope": cfg["native_scope"], "mtw_intake_requests": json.dumps(reqs)})
+                    wait = timedelta(minutes=qa_wait_minutes if source == "qa" else 0)
+                    row["created_at"] = row["updated_at"] = (disp.io.now() - wait).isoformat()
                 disp._run_dev_lane(list(cli.issues.values()))
                 self.assertEqual([i for i in ("qa", "tc") if cli.issues[i]["assignee_id"] == "issue-1"], [winner])
                 self.assertEqual(disp.report["dispatched"], 1)
@@ -510,7 +627,7 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
                 }),
             },
         )
-        c_low["created_at"] = "2026-12-24T01:00:00Z"
+        c_low["created_at"] = c_low["updated_at"] = (disp.io.now() - timedelta(minutes=5)).isoformat()
         c_urgent = cli.add_issue(
             "intake-urgent", title="mtw:[explore] auth", status="in_review", priority="medium",
             labels=[contract.EXPLORE_LABEL, contract.INTAKE_STAGE],
@@ -522,7 +639,7 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
                 }),
             },
         )
-        c_urgent["created_at"] = "2026-12-24T09:00:00Z"
+        c_urgent["created_at"] = c_urgent["updated_at"] = disp.io.now().isoformat()
 
         # 2) QA unassigned_todo: older P0 high session vs newer native urgent session
         q_high = cli.add_issue(
@@ -531,14 +648,14 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
             desc=f"MTW_QA_SESSION {scope} n1\n- **模块优先级**：P0（核心重要模块）",
             meta={"mtw_native_scope": scope},
         )
-        q_high["created_at"] = "2026-12-24T01:00:00Z"
+        q_high["created_at"] = c_low["created_at"]
         q_urgent = cli.add_issue(
             "qa-urgent", title="mtw:[explore] hotfix-verify", status="todo", priority="urgent",
             labels=[contract.EXPLORE_LABEL],
             desc=f"MTW_QA_SESSION {scope} n2\n- **模块优先级**：P2（次要边缘模块）",
             meta={"mtw_native_scope": scope},
         )
-        q_urgent["created_at"] = "2026-12-24T09:00:00Z"
+        q_urgent["created_at"] = c_urgent["created_at"]
 
         items = [c_low, c_urgent, q_high, q_urgent]
         disp._settle_and_dispatch_explore_items(items, items, creation_clear=True, pending=None)

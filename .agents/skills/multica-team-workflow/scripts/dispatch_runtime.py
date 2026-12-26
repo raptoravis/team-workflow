@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from issue_workspace import workspace_names
@@ -184,35 +184,46 @@ def _paths(item):
     return set(paths)
 
 
-def overlap_map(items, now):
+OVERLAP_STAGES = {"mtw:review:pending", "mtw:verify:stage-1", "mtw:verify:deliver", "mtw:verify:ci"}
+
+
+def path_overlap(paths, owners):
+    common = paths.intersection(owners)
+    if common:
+        return sorted({owners[path] for path in common}), len(common)
+    return None
+
+
+def overlap_map(items, now, *, draining=False):
     """Only earlier/active/higher-priority live candidates can delay a later one. A stale hint cannot lock a queue."""
     owners, blocked = {}, {}
     for item in sorted(
         items,
-        key=lambda i: (0 if i.get("assignee_id") else 1, priority(i), i.get("created_at") or "", i["id"]),
+        key=lambda i: (not i.get("assignee_id"), dispatch_key(i, now, draining=draining), i["id"]),
     ):
         if item.get("status") != "in_review" or item.get("blocked_count"):
             continue
         labels = {label.get("name") for label in item.get("labels", [])}
-        if not labels.intersection({"mtw:review:pending", "mtw:verify:stage-1",
-                                    "mtw:verify:deliver", "mtw:verify:ci"}):
+        if not labels.intersection(OVERLAP_STAGES):
             continue
         paths = _paths(item)
         if not paths:
             continue
-        prior = {owners[p] for p in paths if p in owners}
+        prior = path_overlap(paths, owners)
         if prior:
-            blocked[item["id"]] = (sorted(prior), len(paths.intersection(owners)))
+            blocked[item["id"]] = prior
+            continue
         try:
             age = (now - datetime.fromisoformat(item["updated_at"].replace("Z", "+00:00"))).total_seconds()
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
-        if -300 <= age < 1800 and not prior:
+        if -300 <= age < 1800:
             for path in paths:
                 owners[path] = item.get("identifier") or item["id"]
     return blocked
 
 
+PRIORITY_AGING_INTERVAL = timedelta(hours=1)
 _STAGE_ORDER = (
     "mtw:verify:ci",
     "mtw:merge:pending",
@@ -270,6 +281,32 @@ def priority(item):
             type_rank = rank
             break
     return (stage_rank, prio_rank, type_rank)
+
+
+def dispatch_key(item, now, *, draining=False, qa_rank=None):
+    """Order a queue at one clock instant without changing the issue's native priority."""
+    stage, rank, kind = priority(item)
+    if qa_rank is not None:
+        rank = qa_rank
+
+    # Edits must not reset an unstarted ticket. After a handoff, don't count
+    # the previous worker's execution time as time waiting for the next slot.
+    created = _parse_iso(item.get("created_at"))
+    queued = created
+    meta = item.get("metadata")
+    if stage < len(_STAGE_ORDER) or (isinstance(meta, dict) and meta.get("mtw_ticket")):
+        updated = _parse_iso(item.get("updated_at"))
+        if updated and (not created or updated > created):
+            queued = updated
+    steps = max(0, (now - queued) // PRIORITY_AGING_INTERVAL) if queued else 0
+    rank = max(ISSUE_PRIORITY_RANK["urgent"], rank - steps)
+    if draining:
+        rank = min(rank, ISSUE_PRIORITY_RANK["high"])
+
+    # At the ceiling even a stream of higher-weight types must yield to older work.
+    fifo = draining or steps > 0
+    stamp = (queued if fifo else created) or datetime.max.replace(tzinfo=timezone.utc)
+    return stage, rank, -1 if fifo else kind, stamp
 
 
 def _parse_iso(value):

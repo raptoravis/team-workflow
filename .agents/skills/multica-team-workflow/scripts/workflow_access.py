@@ -14,6 +14,7 @@ import time
 import unicodedata
 import warnings
 
+import workflow_credentials
 from multica_api import check_scope, cli, load
 from native_autopilots import PROJECT_REPORTS, TITLES, known_titles
 from native_contract import (CONTROL_HOLDS, LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, matches_control,
@@ -27,7 +28,7 @@ ROTATION = "MTW_WORKFLOW_ROTATION_V1 "
 REVOKED = "MTW_WORKFLOW_KEY_REVOKED"
 REQUIRED = {"backlog", "todo", "in_progress", "in_review", "done", "cancelled"}
 ACTIONS = ("status", "set-password", "change-password", "revoke", "takeover", "edit", "cleanup")
-# Password proof for one online update, signed in the human's terminal and verified by the updating script.
+# Each online update needs a fresh proof, including when reusing a saved password.
 UPDATE_PURPOSE = "mtw-workflow-update-v1"
 UPDATE_MAX_AGE = 900
 CHALLENGE = re.compile(r"(\d+)\.([a-z0-9-]{1,40})\.([0-9a-f]{32})")
@@ -80,6 +81,29 @@ def authenticate(scope, root, password):
     if not secrets.compare_digest(key.public_key().public_bytes_raw().hex(), root["public"]):
         raise PasswordInputError("授权密码不正确")
     return key
+
+
+def credential_target(config, state):
+    scope = state["scope"]
+    identity = canonical([config.get("profile") or "", scope, state["actor"]])
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    project = re.sub(r"[^a-zA-Z0-9_-]", "_", scope["project"])[:64]
+    return f"Multica/MTW/{project}/{digest}"
+
+
+def saved_signer(config, state, key):
+    """Only reuse credentials after checking the live actor and active CONTROL record."""
+    target = credential_target(config, state)
+    password = workflow_credentials.read(target)
+    if not password:
+        return None
+    try:
+        return authenticate(state["scope"], key, password)
+    except PasswordInputError:
+        workflow_credentials.forget(target)
+        return None
+    finally:
+        del password
 
 
 def proof(scope, root, revision, manager):
@@ -413,11 +437,15 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
     issued, _, token = (confirm or "").partition(".")
     require(issued.isdecimal() and 0 <= time.time() - int(issued) < 600
             and token == hashlib.sha256((issued + expected).encode()).hexdigest(), "请重新预览并核对目标和账号")
+    # A one-off edit by another admin, takeover, cleanup and rotation always need manual input.
+    remember_edit = action == "edit" and (is_owner or actor == state["manager"])
     previous = first = None
     try:
         if requires_password:
-            previous = read_password("输入当前授权密码：")
-            signer = authenticate(scope, records[0], previous)
+            signer = saved_signer(config, state, records[0]) if remember_edit else None
+            if signer is None:
+                previous = read_password("输入当前授权密码：")
+                signer = authenticate(scope, records[0], previous)
         if action == "set-password" or rotate:
             first = read_password("设置新授权密码：")
             if rotate and secrets.compare_digest(previous, first):
@@ -427,11 +455,13 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
             salt = secrets.token_hex(16)
             key_derivation_scope = records[0].get("scope", scope) if rotate else scope
             public = keypair(first, salt, key_derivation_scope).public_key().public_bytes_raw().hex()
+        current = inspect(api, config, **checks)
+        require(fingerprint(current, action, changes) == expected and (action != "edit" or not current["busy"]),
+                "操作期间角色、授权、工作流或运行状态发生变化")
+        if remember_edit and previous is not None:
+            workflow_credentials.save(credential_target(config, state), previous)
     finally:
-        del first, previous
-    current = inspect(api, config, **checks)
-    require(fingerprint(current, action, changes) == expected and (action != "edit" or not current["busy"]),
-            "操作期间角色、授权、工作流或运行状态发生变化")
+        del previous
     if action == "cleanup":
         require(plan(api, current, target_user) == changes, "清理目标发生变化，请重新预览")
         return dict(result, applied=True, cleanup=execute(api, current, changes, signer))
@@ -467,6 +497,14 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
         result["manager"] = actor
     else:
         update_workflow(api, state, changes)
+    if is_owner and action in ("set-password", "change-password"):
+        # Persist a new password only after CONTROL confirms the write for this account.
+        require(updated["actor"] == actor and updated["scope"] == scope and updated["keys"][0]["public"] == public
+                and updated["keys"][0]["salt"] == salt,
+                "新授权记录与当前账号或工作流不符")
+        workflow_credentials.save(credential_target(config, state), first)
+    elif action == "revoke" or rotate:
+        workflow_credentials.forget(credential_target(config, state))
     return dict(result, applied=True)
 
 
@@ -482,9 +520,10 @@ def check_challenge(challenge):
     return match[2]
 
 
-def effective_key(api, config):
+def effective_key(api, config, *, expected_actor=None):
     """The single valid key and an actor allowed to manage this workflow."""
     state = inspect(api, config)
+    require(expected_actor is None or state["actor"] == expected_actor, "当前账号与预览账号不一致，请重新预览")
     if len(state["keys"]) != 1:
         raise MissingPasswordError("尚未设置有效的共享工作流授权密码，已拒绝更新线上设置")
     require(state["actor"] in (state["scope"]["owner"], state["manager"]),
@@ -505,23 +544,34 @@ def write_proof(out, proof):
     os.replace(tmp, out)
 
 
-def sign_update(config, challenge, out, *, api=cli, attempts=5):
-    """Prompt for the valid password in this terminal and sign this one update request."""
+def sign_update(config, challenge, out, *, api=cli, attempts=5, saved_only=False, expected_actor=None):
+    """Sign this request with a verified password. A cache miss never prompts in saved-only mode."""
     check_challenge(challenge)
-    state, key = effective_key(api, config)
-    signer = None
-    for attempt in range(attempts):
-        password = None
-        try:
-            password = read_password("输入共享工作流授权密码以确认本次线上更新：")
-            signer = authenticate(state["scope"], key, password)
-            break
-        except PasswordInputError as exc:
-            print(exc)
-            if attempt == attempts - 1:
-                raise ValueError("授权密码验证失败次数过多，已拒绝更新线上设置") from None
-        finally:
-            del password
+    state, key = effective_key(api, config, expected_actor=expected_actor)
+    signer = saved_signer(config, state, key)
+    if signer is None:
+        if saved_only:
+            return dict(action="authorize", signed=False)
+        if workflow_credentials.enabled():
+            print("验证成功后将尝试把密码保存到系统凭据库，后续线上更新自动验密。")
+        for attempt in range(attempts):
+            password = None
+            try:
+                password = read_password("输入共享工作流授权密码以确认本次线上更新：")
+                signer = authenticate(state["scope"], key, password)
+                if workflow_credentials.enabled():
+                    # The CLI account or CONTROL may have changed while the terminal was open.
+                    current, active = effective_key(api, config, expected_actor=state["actor"])
+                    require(current["scope"] == state["scope"] and active == key, "输入期间工作流或授权记录发生变化")
+                    check_challenge(challenge)
+                    workflow_credentials.save(credential_target(config, state), password)
+                break
+            except PasswordInputError as exc:
+                print(exc)
+                if attempt == attempts - 1:
+                    raise ValueError("授权密码验证失败次数过多，已拒绝更新线上设置") from None
+            finally:
+                del password
     check_challenge(challenge)
     signature = signer.sign(update_message(key, challenge, state["actor"])).hex()
     write_proof(out, dict(challenge=challenge, root=key["id"], actor=state["actor"], signature=signature))
@@ -550,12 +600,14 @@ def ensure_password(config, *, api=cli):
     if preview.get("enabled"):
         print("共享工作流授权密码已设置。")
         return False
-    print(f"必须设置共享工作流授权密码（{MIN_PASSWORD_LENGTH}–512 字符）。之后每次更新线上设置都要输入它；"
-          "其他管理员应急代改、接管或远程清理也需要它。密码仅在终端隐藏输入，不落盘不上传。")
+    print(f"必须设置共享工作流授权密码（{MIN_PASSWORD_LENGTH}–512 字符）。每次更新线上设置都要验密。"
+          "密码仅在终端隐藏输入，不上传。")
+    if workflow_credentials.enabled():
+        print("设置成功后将尝试把密码保存到系统凭据库，后续线上更新自动验密。")
     while True:
         try:
             manage(config, "set-password", api=api, apply=True, confirm=preview["confirm"])
-            print("共享工作流授权密码已设置（验签记录已写入 CONTROL，密码不落盘）。")
+            print("共享工作流授权密码已设置，验签记录已写入 CONTROL。")
             return True
         except PasswordInputError as exc:
             print(exc)
@@ -565,12 +617,18 @@ def ensure_password(config, *, api=cli):
             return False
 
 
-def authorize(config, *, challenge=None, out=None, api=cli):
+def authorize(config, *, challenge=None, out=None, api=cli, saved_only=False, expected_actor=None):
+    if saved_only:
+        require(challenge and out, "--saved-only 需要 --challenge 和 --out")
+        try:
+            return sign_update(config, challenge, out, api=api, saved_only=True, expected_actor=expected_actor)
+        except MissingPasswordError:
+            return dict(action="authorize", enabled=False, signed=False)
     require(sys.stdin.isatty(), "密码只能在交互终端输入")
     require(bool(challenge) == bool(out), "--challenge 与 --out 须同时指定")
     if challenge:
         # Online updates must verify an already-configured valid password; never create one on the fly.
-        return sign_update(config, challenge, out, api=api)
+        return sign_update(config, challenge, out, api=api, expected_actor=expected_actor)
     created = ensure_password(config, api=api)
     return dict(action="authorize", created=created)
 
@@ -582,7 +640,7 @@ def main(argv=None):
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--workspace")
     parser.add_argument("--project")
-    parser.add_argument("--profile")
+    parser.add_argument("--profile", help="Multica CLI 配置名，authorize 和 verify-update 可覆盖原套件的配置名")
     parser.add_argument("--description")
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument("--target-user", help="仅归档 self 或指定工作区成员 UUID 名下的本项目执行节点")
@@ -593,22 +651,32 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm")
     parser.add_argument("--challenge", help="authorize/verify-update：本次更新的授权请求")
+    parser.add_argument("--expected-actor", help="authorize 签发更新凭据前核对的预览账号 ID")
     parser.add_argument("--out", type=Path, help="authorize：授权凭据写入路径")
+    parser.add_argument("--saved-only", action="store_true", help="authorize 仅尝试本机保存的密码，未命中时不弹窗、不读取输入")
     parser.add_argument("--proof-file", type=Path, help="verify-update：授权凭据路径")
     parser.add_argument("--status-file", type=Path, help="弹出密码窗口完成时写入结束信号路径")
     parser.add_argument("--pause", action="store_true", help="结束后等待回车再退出（用于弹出的密码窗口）")
     args = parser.parse_args(argv)
+    if args.saved_only and args.action != "authorize":
+        parser.error("--saved-only 仅用于 authorize")
+    if args.expected_actor is not None and (args.action != "authorize" or not args.challenge):
+        parser.error("--expected-actor 仅用于 authorize --challenge")
     if args.state_dir:
-        if args.workspace or args.project or args.profile:
+        if args.workspace or args.project or (args.profile is not None and args.action not in ("authorize", "verify-update")):
             parser.error("原套件和显式工作区参数不能混用")
         config = load(args.state_dir / "native.json")
+        if args.profile is not None:
+            config["profile"] = args.profile or None
     else:
         if not args.workspace or not args.project:
             parser.error("指定 --state-dir 或 --workspace 和 --project")
         config = dict(workspace=args.workspace, project=args.project, profile=args.profile)
     check_scope(config)
     if args.action == "authorize":
-        print(json.dumps(authorize(config, challenge=args.challenge, out=args.out), ensure_ascii=False))
+        print(json.dumps(authorize(config, challenge=args.challenge, out=args.out, saved_only=args.saved_only,
+                                   expected_actor=args.expected_actor),
+                         ensure_ascii=False))
         return
     if args.action == "verify-update":
         require(args.challenge and args.proof_file, "verify-update 需要 --challenge 和 --proof-file")

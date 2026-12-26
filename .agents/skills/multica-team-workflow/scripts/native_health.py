@@ -152,6 +152,16 @@ def run_time(row):
     raise ValueError("Missing or ambiguous native Run timestamp")
 
 
+def unresolved_quota_failures(rows):
+    """Only a strictly later success or a verified previous binding clears a quota failure."""
+    failures = [row for row in rows if row.get("status") == "failed"
+                and not row.get("_mtw_other_runtime") and quota_failure(row.get("failure_reason"))]
+    if not failures:
+        return []
+    last_completed = max((run_time(row) for row in rows if row.get("status") == "completed"), default=None)
+    return [row for row in failures if last_completed is None or run_time(row) >= last_completed]
+
+
 def _waiting_after_resume(state, lane, rule_id, now, timeout):
     # Only a confirmed paused -> active transition starts this clock. A new
     # window, an awaiting_run flag or a completed Run under hold proves nothing.
@@ -268,7 +278,6 @@ def health_summary(state, plans, histories, metadata, now=None):
         # CONTROL survives handover. Only runs of this exact rule can establish
         # when its own heartbeats could have started.
         completed = [row for row in terminal if row["status"] == "completed"]
-        last_completed = run_time(completed[-1]) if completed else None
         age, heartbeat_state = _classify_heartbeat(heartbeat, completed, now, stale_after)
         latest_completed_at = latest_completed_run_id = latest_completed_age = None
         if completed:
@@ -277,8 +286,7 @@ def health_summary(state, plans, histories, metadata, now=None):
             latest_completed_age = (now - completed_dt).total_seconds()
         error = settled.get("failure_reason") if settled and settled["status"] == "failed" else None
         # A different failure is useful diagnostic information, not proof of quota recovery.
-        if any(row["status"] == "failed" and quota_failure(row.get("failure_reason"))
-               and (not last_completed or run_time(row) >= last_completed) for row in terminal):
+        if unresolved_quota_failures(terminal):
             blockers.append("provider_quota:" + lane)
         if error and not quota_failure(error):
             blockers.append("latest_run_failed:" + lane)
@@ -637,13 +645,90 @@ def control_snapshot(state, owner, dispatch, scan, test, api):
     return meta, rows["dispatch"]
 
 
-def read_histories(plans, api):
+def read_histories(plans, api, *, state=None):
     for lane, plan in plans.items():
         if not plan["data"]:
             raise ValueError(f"Missing native automation: {lane}")
-    return parallel_reads({
+    histories = parallel_reads({
         lane: lambda rid=plan["id"]: execution_history(api, rid) for lane, plan in plans.items()
     })
+    autopilots = {lane: plan["data"]["autopilot"] for lane, plan in plans.items()}
+    identify_previous_runtime_failures(state, autopilots, histories, api)
+    return histories
+
+
+def _quota_tasks(api, aid, wanted):
+    """Read newest-first until the failed runs' tasks are found or history ends."""
+    by_id = {}
+    seen_cursors = set()
+    before = ()
+    limit = 200
+    while True:
+        page = api("agent", "tasks", aid, "--limit", str(limit), *before)
+        tasks = page.get("tasks") if isinstance(page, dict) else page
+        if not isinstance(tasks, list):
+            raise ValueError("Invalid agent task history")
+        for task in tasks:
+            if isinstance(task, dict) and task.get("id") in wanted:
+                tid = task["id"]
+                # A duplicate, even across pages, cannot prove the runtime.
+                by_id[tid] = task if tid not in by_id else {}
+        if not tasks or len(by_id) == len(wanted):
+            return by_id
+        cursor = page.get("next_cursor") if isinstance(page, dict) else None
+        more = page.get("has_more") if isinstance(page, dict) else None
+        if more is False or (more is None and not cursor and len(tasks) < limit):
+            return by_id
+        if not cursor:
+            # The CLI's bare list uses the same composite cursor as general_metrics.history.
+            tail = tasks[-1]
+            cursor = tail["created_at"] + "|" + tail["id"]
+        if not isinstance(cursor, str) or not cursor.strip() or cursor in seen_cursors:
+            raise ValueError("Invalid agent task cursor")
+        seen_cursors.add(cursor)
+        before = ("--before", cursor)
+
+
+def identify_previous_runtime_failures(state, autopilots, histories, api):
+    """Exclude old quota failures only when the run and current binding are verified."""
+    for lane, rows in histories.items():
+        for row in rows:
+            row.pop("_mtw_other_runtime", None)  # Never trust a marker from a previous check or the API.
+        failures = [r for r in unresolved_quota_failures(rows) if r.get("task_id")]
+        if not failures or not state:
+            continue
+        ap = autopilots[lane]
+        aid = ap.get("assignee_id") if ap.get("assignee_type", "agent") == "agent" else None
+        if not aid:
+            continue
+        nodes = state.get("agents")
+        bindings = state.get("bindings")
+        if not isinstance(nodes, list) or not isinstance(bindings, dict):
+            continue
+        matches = [n for n in nodes if isinstance(n, dict) and n.get("agent_id") == aid]
+        if len(matches) != 1 or not isinstance(matches[0].get("agent_name"), str):
+            continue
+        current = bindings.get(matches[0]["agent_name"])
+        if not isinstance(current, str) or not current or not state.get("owner") or not state.get("workspace"):
+            continue
+        try:
+            agent = api("agent", "get", aid)
+            if (not isinstance(agent, dict) or agent.get("id") != aid or agent.get("runtime_id") != current
+                    or agent.get("owner_id") != state.get("owner")
+                    or agent.get("workspace_id") != state.get("workspace")):
+                continue
+            by_id = _quota_tasks(api, aid, {row["task_id"] for row in failures})
+            for row in failures:
+                task = by_id.get(row["task_id"], {})
+                old_runtime = task.get("runtime_id")
+                if (task.get("status") == "failed" and task.get("kind", "autopilot") == "autopilot"
+                        and isinstance(old_runtime, str) and old_runtime.strip()
+                        and old_runtime != current and task.get("agent_id", aid) == aid
+                        and task.get("workspace_id", state["workspace"]) == state["workspace"]
+                        and task.get("autopilot_run_id", row["id"]) == row["id"]):
+                    row["_mtw_other_runtime"] = True
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired):
+            continue
 
 
 def reconcile_quota_receipt(home, state, metadata, histories, summary, *, api=None):
@@ -733,7 +818,7 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         del plans["scan"]  # Preserve read-only inspection and holds for older installations.
     if "test" in plans and not test_node and not plans["test"]["id"]:
         del plans["test"]  # Testbot is optional per installation.
-    histories = read_histories(plans, cli)
+    histories = read_histories(plans, cli, state=state)
     current_now = observe_now()
     summary = health_summary(state, plans, histories, metadata, now=current_now)
     reasons = [b for b in summary["blockers"] if b.startswith("provider_quota:") or b == "dispatch_backlog"]

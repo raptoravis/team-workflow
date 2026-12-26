@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from threading import Timer
 
 from multica_api import cli, profile
@@ -19,7 +20,12 @@ def device_binding(runtime):
     if (runtime.get("provider", "").lower() != "codex" or runtime.get("profile_id")
             or not re.fullmatch(r"[a-zA-Z0-9_-]+", device)):
         return None
-    file = Path.home() / ".multica" / "codex-accounts" / (device + ".json")
+    owner = runtime.get("owner_id") or ""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", owner):
+        raise ValueError("Codex Runtime 缺少有效的归属")
+    root = Path.home() / ".multica" / "codex-accounts"
+    scoped = root / (device + "." + owner + ".json")
+    file = scoped if scoped.exists() or scoped.is_symlink() else root / (device + ".json")
     if file.is_symlink() or file.resolve() != file:
         raise ValueError("Codex 账户绑定文件被重定向")
     if not file.exists():
@@ -56,7 +62,14 @@ def daemon_home(runtime, binding):
         process = psutil.Process(state["pid"])
         if process.name().lower() not in ("multica.exe", "multica"):
             raise ValueError("Multica daemon 进程身份不符")
-        return process.environ().get("CODEX_HOME")
+        env = process.environ()
+        if env.get("CODEX_HOME"):
+            return env["CODEX_HOME"]
+        # The installer and the daemon may run under different OS accounts.
+        home = env.get("USERPROFILE" if sys.platform == "win32" else "HOME")
+        if not home or not Path(home).is_absolute():
+            raise ValueError("无法从 Multica daemon 进程环境确认默认 CODEX_HOME")
+        return str(Path(home) / ".codex")
     except psutil.Error:
         raise ValueError("无法核对 Multica daemon 进程环境") from None
 

@@ -1440,14 +1440,15 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                     prune_extra_agents(home, dict(planned, owner=user["id"]), keep, cli, apply=False, agents=remote)
     if not args.apply and (not interactive or input("应用以上变更？[y/N] ").strip().lower() != "y"):
         if args.team and _completed_admin(saved_native_preflight, saved_set_preflight):
-            print("提示：应用本次更新时须验证共享工作流授权密码（非交互运行会弹出密码窗口），没有有效密码将拒绝更新。")
+            print("提示：应用更新时须验证共享工作流授权密码。优先使用本机保存的密码，无法自动验证时再提示输入。")
         print("仅预览，未修改项目或节点。")
         return
     if args.team and _completed_admin(saved_native_preflight, saved_set_preflight):
         # Online settings of a finished administrator installation change only with the valid password.
         from password_gate import require_update_authorization
         password_interactive = getattr(args, "_password_interactive", interactive)
-        require_update_authorization(home, interactive=password_interactive, purpose="wizard-update")
+        require_update_authorization(home, interactive=password_interactive, purpose="wizard-update",
+                                     profile=profile.get() or "", expected_actor=user["id"])
     from installation_lock import installation_lock
     with installation_lock(home, "wizard apply"):
         stored_host = descriptor(home).get("hostname")

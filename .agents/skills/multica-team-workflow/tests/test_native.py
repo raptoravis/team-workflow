@@ -30,13 +30,15 @@ class NativeInstallation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
-        from repo_fixture import clone_fixture
+        from repo_fixture import clone_fixture, seed_identity, use_seed_probes
         clone_fixture(self.repo)
+        use_seed_probes(self, self.repo)
+        repository, branch = seed_identity()
         self.home = self.root / "controller" / ".multica" / "cache" / "native"
         setup.initialize_home(self.home)
         self.user = {"id":"owner"}
-        self.team = dict(workspace="ws",project="project",repository=setup.repository_id(self.repo),repo_dir=str(self.repo),
-                         branch=setup.git(self.repo,"branch","--show-current"),tech_lead="lead",workflow_version=setup.WORKFLOW_VERSION,
+        self.team = dict(workspace="ws",project="project",repository=repository,repo_dir=str(self.repo),
+                         branch=branch,tech_lead="lead",workflow_version=setup.WORKFLOW_VERSION,
                          installation_mode="admin",excluded_labels=["ai-fix"],**{r:[r] for r in setup.ROLES})
         self.workers = [dict(id=r,name=setup.bot_name(r,"alice","home","codex"),owner_id="owner",runtime_id="runtime",
                              max_concurrent_tasks=1,status="idle",permission_mode="private",

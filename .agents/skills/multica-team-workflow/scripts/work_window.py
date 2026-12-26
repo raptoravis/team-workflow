@@ -169,7 +169,7 @@ def configure(
         del plans["scan"]
     if "test" in plans and not test_node and not plans["test"]["id"]:
         del plans["test"]
-    histories = read_histories(plans, cli)
+    histories = read_histories(plans, cli, state=state)
     summary = health_summary(state, plans, histories, metadata, now=now_utc if now is not None else None)
     quota_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="quota")
     backlog_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="backlog")

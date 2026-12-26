@@ -171,12 +171,14 @@ class WatchdogAutoProvisionTests(unittest.TestCase):
             state["profile"] = "yunxing"
             save(fx.home / "native.json", state)
             seen_ctx = []
+            # The receipt and the remote row describe one completed pass, even
+            # if local release checks take several seconds under parallel load.
+            completed = datetime.now(timezone.utc).replace(microsecond=0)
 
             def remote_ctx(*cargs, **ckwargs):
                 seen_ctx.append((multica_api.workspace_id.get(), multica_api.profile.get()))
                 if cargs[:3] == ("autopilot", "runs", wd_ap_id):
-                    now = datetime.now(timezone.utc)
-                    ts = now.isoformat().replace("+00:00", "Z")
+                    ts = completed.isoformat().replace("+00:00", "Z")
                     return dict(runs=[dict(
                         id="run-1", task_id="task-1", autopilot_id=wd_ap_id,
                         trigger_id=binding["trigger"], source="schedule", status="completed",
@@ -196,7 +198,7 @@ class WatchdogAutoProvisionTests(unittest.TestCase):
             save(fx.home / "watchdog-run.json", dict(
                 release=binding["release"], scope=binding["scope"],
                 lanes=len(binding["rules"]), run="run-1", task="task-1",
-                observed_at=int(datetime.now(timezone.utc).timestamp()),
+                observed_at=int(completed.timestamp()),
                 status="active", notices={},
             ))
             with patch.object(wd_verify, "check_scope"):

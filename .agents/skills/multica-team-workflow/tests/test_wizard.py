@@ -2380,7 +2380,8 @@ class Installation(unittest.TestCase):
             ])
             pw_setup.assert_not_called()
             # ...but the online update itself requires the verified password.
-            gate_check.assert_called_once_with(home, interactive=False, purpose="wizard-update")
+            gate_check.assert_called_once_with(home, interactive=False, purpose="wizard-update",
+                                               profile="", expected_actor="me")
             gate_check.reset_mock()
             # Preview never asks for the password; a refused password stops before any online change.
             w.main([
@@ -2409,10 +2410,13 @@ class Installation(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     w.main([
                         "--repo-dir", str(self.repo), "--state-dir", str(home),
-                        "--set", "admin", "--reuse", "--force",
+                        "--set", "admin", "--reuse", "--force", "--profile", "selected",
+                        "--verify-commit", "deny", "--verify-push", "deny",
+                        "--verify-merge", "deny", "--verify-ci-branch", "deny",
                         "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
                     ])
-            gate_check.assert_called_once_with(home, interactive=True, purpose="wizard-update")
+            gate_check.assert_called_once_with(home, interactive=True, purpose="wizard-update",
+                                               profile="selected", expected_actor="me")
             gate_check.side_effect = None
             gate_check.reset_mock()
             # Resuming an interrupted subsequent update (pending_registration=True while control_issue + embedded
@@ -2426,7 +2430,8 @@ class Installation(unittest.TestCase):
                 "--set", "admin", "--reuse", "--non-interactive",
                 "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
             ])
-            gate_check.assert_called_once_with(home, interactive=False, purpose="wizard-update")
+            gate_check.assert_called_once_with(home, interactive=False, purpose="wizard-update",
+                                               profile="", expected_actor="me")
             pw_setup.assert_not_called()
             gate_check.reset_mock()
             # Resuming an interrupted first admin setup (checkpointed control_issue without completed embedded state) still prompts.

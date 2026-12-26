@@ -25,6 +25,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import multica_api
+from dispatch_runtime import OVERLAP_STAGES, _paths, path_overlap
 from issue_workspace import workspace_names
 from general_capacity import capacity
 import qa_paths
@@ -41,6 +42,7 @@ from feature_catalog import (
     unique_keys,
 )
 from feishu_notify import FeishuNotifier, intervention_hint
+from native import native_state
 from native_autopilots import DEV_INTERVAL_MINUTES, GENERAL_RULES, PROJECT_REPORTS, TERMINAL, execution_history, general_rule_matches, legacy_specs, rule_specs
 from intake_handoff import parse_intake_receipt, parse_intake_requests
 from native_contract import (
@@ -108,6 +110,7 @@ from native_contract import (
     pr_merge_request_valid,
     qa_deploy_action,
     schedule_window_record,
+    scope_digest,
     transition,
     verify_merge_grant,
     work_item_source_valid,
@@ -116,7 +119,8 @@ from native_contract import (
     work_window_summary,
     worker_concurrency_matches,
 )
-from native_health import DISPATCH_BACKLOG_LIMIT, quota_failure, run_time
+from native_health import (DISPATCH_BACKLOG_LIMIT, identify_previous_runtime_failures, quota_failure,
+                           run_time, unresolved_quota_failures)
 from setup_workflow import WORKFLOW_VERSION, matches_scope
 
 
@@ -548,6 +552,7 @@ class NativeDispatcher:
         self.config.setdefault("workflow_version", WORKFLOW_VERSION)
         self.mode = mode
         self.runtime_home = None
+        self.config_home = None
         self._trial_assignments = {}
         self.io = io or DispatcherIO()
         self.task_id = task_id
@@ -618,6 +623,7 @@ class NativeDispatcher:
         self._agents_by_id = {}
         self._runtimes_by_id = {}
         self._pool_status = {}
+        self._assigned_files = {}
         self._control_meta = {}
         self._maintenance = ""
         self._drain_stalled = {}
@@ -2087,6 +2093,24 @@ class NativeDispatcher:
                     paused_count=len(paused_ids) if isinstance(paused_ids, list) else None,
                 )
 
+    def _quota_binding_state(self):
+        """Use only the native installation that owns this dispatcher and CONTROL."""
+        home = self.runtime_home or self.config_home
+        if not home:
+            return None
+        try:
+            state = native_state(home)
+            embedded = state.get("embedded") if isinstance(state, dict) else None
+            if (isinstance(embedded, dict) and state.get("workspace") == self.workspace
+                    and state.get("project") == self.project and state.get("control_issue") == self.control_id
+                    and scope_digest(state) == self.scope and embedded.get("native_scope") == self.scope
+                    and embedded.get("dispatcher_agent") == self.dispatcher_id
+                    and embedded.get("explore_agent", self.dispatcher_id) == self.explore_agent_id):
+                return state
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
     def _check_autopilot_protection_and_staleness(self):
         found = self._discover_autopilots()
         if self.mode in found:
@@ -2099,7 +2123,6 @@ class NativeDispatcher:
             self.report["work_schedule"] = work_schedule_summary(self._control_meta.get(WORK_SCHEDULE_KEY), now=now)
         total_pending = 0
         quota_breach = None
-        lane_runs = {}
         if self.runtime_home:
             from dispatch_runtime import parallel_reads
             from native_autopilots import dispatch_history
@@ -2108,17 +2131,14 @@ class NativeDispatcher:
                                      else dispatch_history(self.io.cli, ap["id"], self.runtime_home, now))
                 for lane, ap in found.items()
             })
-        for lane, ap in found.items():
-            rows = lane_runs[lane] if self.runtime_home else execution_history(self.io.cli, ap["id"])
-            lane_runs[lane] = rows
+        else:
+            lane_runs = {lane: execution_history(self.io.cli, ap["id"]) for lane, ap in found.items()}
+        if self.mode != "audit":
+            identify_previous_runtime_failures(self._quota_binding_state(), found, lane_runs, self.io.cli)
+        for lane, rows in lane_runs.items():
             ordered = sorted(rows, key=lambda r: (run_time(r), r["id"]))
-            terminal = [r for r in ordered if r.get("status") in {"completed", "failed"}]
-            completed = [r for r in terminal if r.get("status") == "completed"]
-            last_completed = run_time(completed[-1]) if completed else None
-            for row in terminal:
-                if row.get("status") == "failed" and quota_failure(row.get("failure_reason")):
-                    if not last_completed or run_time(row) >= last_completed:
-                        quota_breach = (lane, row["id"], row.get("failure_reason"))
+            for row in unresolved_quota_failures(ordered):
+                quota_breach = (lane, row["id"], row.get("failure_reason"))
             outstanding = [r for r in ordered if r.get("status") not in TERMINAL]
             total_pending += len(outstanding)
             if lane == self.mode and ordered:
@@ -3261,6 +3281,10 @@ class NativeDispatcher:
         self._assign(item["id"], worker["id"])
         worker["reserved"] += 1
         self.report["dispatched"] += 1
+        if self.runtime_home and stage in OVERLAP_STAGES:
+            # A confirmed assignment is fresh even if its pre-dispatch hint had expired.
+            for path in _paths(fresh):
+                self._assigned_files[path] = fresh.get("identifier") or fresh["id"]
 
         if not self.dry_run:
             runs = self._issue_runs(item["id"], active=False)
@@ -3886,7 +3910,16 @@ class NativeDispatcher:
         return is_disjoint_drift_paths(pr_paths, drift_paths)
 
     def _gh_read_file_at_sha(self, sha, path):
-        data = self.io.gh("api", f"repos/{self.repo}/contents/{quote(path, safe='/')}?ref={sha}")
+        endpoint = f"repos/{self.repo}/contents/{quote(path, safe='/')}?ref={sha}"
+        for attempt in range(4):
+            try:
+                data = self.io.gh("api", endpoint)
+                break
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                if attempt == 3 or (not isinstance(exc, subprocess.TimeoutExpired)
+                                    and not multica_api.is_transient_transport_error(str(exc))):
+                    raise
+                time.sleep((0.3, 1.0, 2.5)[attempt])
         if not isinstance(data, dict) or data.get("type") != "file" or not isinstance(data.get("content"), str):
             raise ValueError(f"Not a regular file at {sha}:{path}")
         raw = base64.b64decode(data["content"].encode("ascii")).decode("utf-8")
@@ -4834,6 +4867,7 @@ class NativeDispatcher:
                                               ["数据解析失败 " + type(exc).__name__])
 
     def _run_dev_lane(self, open_issues):
+        self._assigned_files.clear()
         dev_items = []
         for item in open_issues:
             if self._is_dev_lane_issue(item):
@@ -4874,14 +4908,16 @@ class NativeDispatcher:
                 self._settle_explore_in_dev(open_issues)
             return
 
-        # Phase 2: prioritize waiting CI/merge items, then stage items, then todo/backlog (higher priority first)
+        # Phase 2: file ownership and dispatch must agree even at an aging boundary.
         overlaps = {}
-        from dispatch_runtime import overlap_map, priority
+        from dispatch_runtime import dispatch_key, overlap_map
+        now = self.io.now()
+        draining = queue_drain.current(self._control_meta) is not None
         if self.runtime_home:
             current = {i["id"]: i for i in dev_items}
             current.update({i["id"]: i for i in unassigned})
-            overlaps = overlap_map(current.values(), self.io.now())
-        unassigned.sort(key=lambda i: (priority(i), i.get("created_at") or "", i["id"]))
+            overlaps = overlap_map(current.values(), now, draining=draining)
+        unassigned.sort(key=lambda i: (dispatch_key(i, now, draining=draining), i["id"]))
         if not self.unified_intake:
             self._dispatch_dev_items(unassigned, overlaps)
             return
@@ -4916,11 +4952,15 @@ class NativeDispatcher:
                 if stage in (None, "mtw:review:pending") and CI_REPAIR_LABEL in labels_set:
                     if (stage == "mtw:review:pending" or status == "todo") and self._ci_origin_precheck(item):
                         continue
-                if stage in ("mtw:review:pending", "mtw:verify:stage-1") and item["id"] in overlaps:
-                    earlier, count = overlaps[item["id"]]
-                    self._note("wait_overlap", issue=item["id"], earlier=earlier, files=count)
-                    self.report["waiting"] += 1
-                    continue
+                if stage in ("mtw:review:pending", "mtw:verify:stage-1"):
+                    conflict = overlaps.get(item["id"])
+                    if not conflict and self._assigned_files:
+                        conflict = path_overlap(_paths(item), self._assigned_files)
+                    if conflict:
+                        earlier, count = conflict
+                        self._note("wait_overlap", issue=item["id"], earlier=earlier, files=count)
+                        self.report["waiting"] += 1
+                        continue
 
                 # Respect infrastructure retry backoff
                 retry_until = int(meta.get("mtw_native_retry_until") or "0")
@@ -6632,8 +6672,11 @@ class NativeDispatcher:
             return dict(qa, skip=True)
 
         # Phase 1.5: one queue for testcase, QA and Explorebot handoffs.
-        from dispatch_runtime import priority
-        pending_intake.sort(key=lambda i: (priority(i), i.get("created_at") or ""))
+        # Preserve the source queues' order on exact ties.
+        from dispatch_runtime import dispatch_key
+        now = self.io.now()
+        draining = queue_drain.current(self._control_meta) is not None
+        pending_intake.sort(key=lambda i: dispatch_key(i, now, draining=draining))
         alerted_issue_pool = False
         for item in pending_intake:
             with self._isolate_issue(item):
@@ -6687,6 +6730,7 @@ class NativeDispatcher:
         if skip:
             return dict(deploy_tip=deploy_tip, deploy_unavailable=deploy_unavailable, deploy_running=False, check_live=False, live=None)
         # Phase 2: resume awaiting_deploy QA sessions if deploy workflow settled
+        resumed_ids = set()
         deploy_running = False
         check_live = (self.config.get("qa_deploy_precheck") is True
                       and (self.repository, self.branch) == qa_paths.DOKI)
@@ -6730,25 +6774,20 @@ class NativeDispatcher:
                 for item in deploy_waiting:
                     self._escalate_human(item, "deploy_workflow_failed")
             else:
-                resumed_ids = set()
                 for item in deploy_waiting:
                     self._delete_meta(item["id"], "mtw_native_wait")
                     resumed_ids.add(item["id"])
-                    unassigned_todo.insert(0, item)
-                unassigned_todo.sort(
-                    key=lambda x: (
-                        0 if x["id"] in resumed_ids else 1,
-                        _qa_issue_priority_rank(x),
-                        x.get("created_at") or "",
-                        x["id"],
-                    )
-                )
+                    unassigned_todo.append(item)
 
-        # Phase 3: dispatch existing unassigned mtw:type:explore tickets to QAbot (core modules first)
-        if not deploy_waiting:
-            unassigned_todo.sort(
-                key=lambda x: (_qa_issue_priority_rank(x), x.get("created_at") or "", x["id"])
-            )
+        # Phase 3: resume deployed sessions first. QA module ranks start at -1 for urgent.
+        from dispatch_runtime import dispatch_key
+        now = self.io.now()
+        draining = queue_drain.current(self._control_meta) is not None
+        unassigned_todo.sort(key=lambda i: (
+            i["id"] not in resumed_ids,
+            dispatch_key(i, now, draining=draining, qa_rank=_qa_issue_priority_rank(i) + 1),
+            i["id"],
+        ))
         for item in unassigned_todo:
             with self._isolate_issue(item):
                 self.report["eligible"] += 1
@@ -7643,6 +7682,7 @@ def _run_dispatch(args):
         notifier=notifier,
     )
     dispatcher.require_live_trigger = bool(args.trigger)
+    dispatcher.config_home = cache_dir
     if Path(__file__).resolve().parents[2].name == "releases":
         from runtime_bundle import installed_home
         dispatcher.runtime_home = installed_home(__file__)

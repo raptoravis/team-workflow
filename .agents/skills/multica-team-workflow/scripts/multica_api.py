@@ -135,6 +135,16 @@ def current_session():
 
 
 @contextmanager
+def uncached_reads():
+    """Keep live authorization checks separate from the caller's preview cache."""
+    token = _api_session.set(None)
+    try:
+        yield
+    finally:
+        _api_session.reset(token)
+
+
+@contextmanager
 def api_session():
     existing = _api_session.get()
     if existing is not None:

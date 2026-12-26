@@ -1436,6 +1436,9 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
             desc=f"MTW_QA_SESSION {scope} n1\n## [catalog] mtw:[catalog] sync\nbody\n",
             meta={"mtw_native_scope": scope, "mtw_intake_origin": "explorebot"},
         )
+        # This re-fetch must get the one available slot before the queued items,
+        # independent of how equal timestamps are ordered.
+        c1["created_at"] = c1["updated_at"] = "2026-12-23T23:59:00Z"
         stale_c1 = json.loads(json.dumps(c1))
         cli2.issues["c-refetch"]["metadata"]["mtw_intake_requests"] = json.dumps({
             "version": 1, "ticket": "explore.n1", "source": "explorebot",

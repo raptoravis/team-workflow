@@ -1,8 +1,7 @@
 """Shared workflow password gate for administrator bootstrap and online updates.
 
-The password is only ever typed by the human in a real terminal: this terminal
-when interactive, otherwise a terminal window opened for them (Windows/macOS).
-It is never accepted from arguments, environment variables or chat.
+Try the current user's system credential store before prompting in a real terminal.
+Passwords are never accepted from arguments, environment variables or chat.
 """
 from contextlib import contextmanager
 import json
@@ -72,18 +71,21 @@ def crypto_prefix():
     return None
 
 
-def access_cmd(prefix, action, home, *extra):
-    return [*prefix, str(WIZARD), "--workflow-access", action, "--state-dir", str(home), *extra]
+def access_cmd(prefix, action, home, *extra, profile=None, expected_actor=None):
+    selected = [f"--profile={profile}"] if profile is not None else []
+    if expected_actor is not None:
+        selected.append(f"--expected-actor={expected_actor}")
+    return [*prefix, str(WIZARD), "--workflow-access", action, "--state-dir", str(home), *selected, *extra]
 
 
-def manual_command(home):
+def manual_command(home, *, profile=None):
     prefix = crypto_prefix() or [sys.executable or "python"]
     if len(prefix) > 1 and prefix[0] == shutil.which("uv"):
         prefix = ["uv", *prefix[1:]]
-    return access_cmd(prefix, "authorize", home)
+    return access_cmd(prefix, "authorize", home, profile=profile)
 
 
-def print_required(home, reason, *, show_setup_cmd=True):
+def print_required(home, reason, *, show_setup_cmd=True, profile=None):
     """Stable marker for agents: stop and ask the human; never type or collect the password."""
     print(ACTION_MARKER)
     print(f"【必须操作】{reason}")
@@ -91,7 +93,7 @@ def print_required(home, reason, *, show_setup_cmd=True):
         print("请安装管理员本人在自己的终端运行以下命令（密码只在终端隐藏输入，切勿发到聊天或命令参数里）：")
         if crypto_prefix() is None and REQUIREMENTS.is_file():
             print(" ", format_cmd([sys.executable or "python", "-m", "pip", "install", "-r", str(REQUIREMENTS)]))
-        print(" ", format_cmd(manual_command(home)))
+        print(" ", format_cmd(manual_command(home, profile=profile)))
     else:
         print("请安装管理员本人在自己的交互终端重新运行本次更新命令（不要加 --non-interactive），按提示输入密码（切勿发到聊天或命令参数里）。")
 
@@ -102,14 +104,17 @@ def _utf8_env():
     return env
 
 
-def native_config(home):
+def native_config(home, *, profile=None):
     raw = Path(home).expanduser()
     if raw.is_symlink() or getattr(raw, "is_junction", lambda: False)():
         raise ValueError("未找到可信的 native.json，无法核验共享工作流授权密码")
     path = raw.resolve() / "native.json"
     if not path.is_file() or path.is_symlink() or path.resolve() != path:
         raise ValueError("未找到可信的 native.json，无法核验共享工作流授权密码")
-    return load(path)
+    config = load(path)
+    if profile is not None:
+        config["profile"] = profile or None
+    return config
 
 
 @contextmanager
@@ -122,8 +127,9 @@ def native_context(config):
     prof_token = multica_api.profile.set(config.get("profile") or None)
     ws_token = multica_api.workspace_id.set(ws_val)
     try:
-        multica_api.check_scope(config)
-        yield
+        with multica_api.uncached_reads():
+            multica_api.check_scope(config)
+            yield
     finally:
         multica_api.workspace_id.reset(ws_token)
         multica_api.profile.reset(prof_token)
@@ -156,16 +162,17 @@ def password_enabled(home):
         return None
 
 
-def check_valid_password(home, prefix):
-    """Refuse before opening any prompt if CONTROL has no active valid password or caller is unauthorized."""
+def check_valid_password(home, prefix, challenge, proof_file, *, profile=None, expected_actor=None):
+    """Check live permissions before prompting and try to sign without opening a terminal."""
     import workflow_access
     if has_crypto():
-        config = native_config(home)
+        config = native_config(home, profile=profile)
         with native_context(config):
-            workflow_access.effective_key(multica_api.cli, config)
-        return
+            return workflow_access.sign_update(config, challenge, proof_file, api=multica_api.cli,
+                                               saved_only=True, expected_actor=expected_actor)["signed"]
     proc = subprocess.run(
-        access_cmd(prefix, "status", home),
+        access_cmd(prefix, "authorize", home, "--saved-only", "--challenge", challenge, "--out", str(proof_file),
+                   profile=profile, expected_actor=expected_actor),
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         env=_utf8_env(), check=False,
     )
@@ -176,10 +183,11 @@ def check_valid_password(home, prefix):
         data = json.loads(proc.stdout)
     except ValueError as exc:
         raise ValueError(f"{REFUSED}：{exc}") from None
-    if not isinstance(data, dict) or not data.get("enabled"):
+    if not isinstance(data, dict) or type(data.get("signed")) is not bool:
+        raise ValueError(REFUSED)
+    if data.get("enabled") is False:
         raise workflow_access.MissingPasswordError(MISSING_MSG)
-    if data.get("actor") not in (data.get("owner"), data.get("manager")):
-        raise ValueError("只有原安装管理员或经密码授权的接管管理员可以更新线上设置")
+    return data["signed"]
 
 
 def popup_disabled():
@@ -191,9 +199,22 @@ def launch_window(cmd):
     if popup_disabled():
         return None
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             return subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10))
-        if sys.platform == "darwin" and not (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY")):
+        if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+            return None
+        if sys.platform == "linux" and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            # Keep the launcher alive until the prompt exits so wait_for can detect cancellation.
+            for terminal, flags in (("gnome-terminal", ("--wait", "--")), ("konsole", ("--separate", "-e")),
+                                    ("xterm", ("-e",))):
+                path = shutil.which(terminal)
+                if path and (terminal != "xterm" or os.environ.get("DISPLAY")):
+                    return subprocess.Popen([path, *flags, *cmd])
+        if sys.platform == "darwin":
+            # Terminal.app starts its own login shell and may not inherit the caller's opt-out.
+            import workflow_credentials
+            if not workflow_credentials.enabled():
+                cmd = ["env", "MTW_REMEMBER_PASSWORD=0", *cmd]
             line = " ".join(shlex.quote(str(c)) for c in cmd)
             script = line.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.run(["osascript", "-e", f'tell application "Terminal" to do script "{script}"',
@@ -272,52 +293,60 @@ def ensure_configured(home, *, interactive):
     return dict(status="pending", reason="not_set" if reached else "no_terminal")
 
 
-def _verify(home, prefix, challenge, proof_file):
+def _verify(home, prefix, challenge, proof_file, *, profile=None):
     if has_crypto():
         import workflow_access
-        config = native_config(home)
+        config = native_config(home, profile=profile)
         with native_context(config):
-            workflow_access.verify_update(config, challenge, json.loads(proof_file.read_text(encoding="utf-8")),
-                                          api=multica_api.cli)
-        return
+            result = workflow_access.verify_update(config, challenge, json.loads(proof_file.read_text(encoding="utf-8")),
+                                                   api=multica_api.cli)
+            return result["actor"]
     proc = subprocess.run(access_cmd(prefix, "verify-update", home, "--challenge", challenge,
-                                     "--proof-file", str(proof_file)),
+                                     "--proof-file", str(proof_file), profile=profile),
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
                           env=_utf8_env(), check=False)
     try:
-        valid = proc.returncode == 0 and json.loads(proc.stdout).get("valid") is True
-    except (ValueError, AttributeError):
-        valid = False
-    if not valid:
+        result = json.loads(proc.stdout)
+    except ValueError:
+        result = None
+    if proc.returncode or not isinstance(result, dict) or result.get("valid") is not True:
         raise ValueError(f"{REFUSED}：{(proc.stderr or proc.stdout or '').strip()}")
+    return result.get("actor")
 
 
-def require_update_authorization(home, *, interactive, purpose):
-    """Refuse an online update unless a valid password exists and the human verifies it for this request."""
-    native_config(home)
+def require_update_authorization(home, *, interactive, purpose, profile=None, expected_actor=None):
+    """Require a freshly verified signature for this update, even when the password is saved."""
+    # None follows native.json. An explicit empty string selects the CLI default.
+    config = native_config(home, profile=profile)
+    profile = config.get("profile") or ""
     home = Path(home).expanduser().resolve()
     prefix = crypto_prefix()
     if prefix is None:
         raise ValueError(f"{REFUSED}：当前环境缺少 cryptography 且未安装 uv，请先运行 "
                          + format_cmd([sys.executable or "python", "-m", "pip", "install", "-r", str(REQUIREMENTS)]))
     import workflow_access
-    try:
-        check_valid_password(home, prefix)
-    except workflow_access.MissingPasswordError:
-        print_required(home, f"{MISSING_MSG}。请先设置共享工作流授权密码，再重新执行更新。")
-        raise
     challenge = workflow_access.update_challenge(purpose)
     with tempfile.TemporaryDirectory(prefix="mtw-auth-") as tmp:
         proof_file = Path(tmp) / "proof.json"
-        status_file = Path(tmp) / "status.json"
-        print("更新线上设置前，必须验证共享工作流授权密码。", flush=True)
-        cmd = access_cmd(prefix, "authorize", home, "--challenge", challenge, "--out", str(proof_file))
-        if not run_in_terminal(cmd, interactive=interactive, done=proof_file.is_file, status_file=status_file):
-            print_required(home, "本次线上更新需要输入共享工作流授权密码，但当前无法打开终端窗口。", show_setup_cmd=False)
-            raise ValueError(f"{REFUSED}：当前无法打开密码窗口，请在自己的交互终端重新运行本次命令（不要加 --non-interactive）")
+        try:
+            signed = check_valid_password(home, prefix, challenge, proof_file, profile=profile,
+                                          expected_actor=expected_actor)
+        except workflow_access.MissingPasswordError:
+            print_required(home, f"{MISSING_MSG}。请先设置共享工作流授权密码，再重新执行更新。", profile=profile)
+            raise
+        if not signed:
+            print("更新线上设置前，请验证共享工作流授权密码。", flush=True)
+            cmd = access_cmd(prefix, "authorize", home, "--challenge", challenge, "--out", str(proof_file),
+                             profile=profile, expected_actor=expected_actor)
+            if not run_in_terminal(cmd, interactive=interactive, done=proof_file.is_file,
+                                   status_file=Path(tmp) / "status.json"):
+                print_required(home, "本次线上更新需要输入共享工作流授权密码，但当前无法打开终端窗口。", show_setup_cmd=False)
+                raise ValueError(f"{REFUSED}：当前无法打开密码窗口，请在自己的交互终端重新运行本次命令（不要加 --non-interactive）")
         if not proof_file.is_file():
             detail = "未完成密码验证" if interactive else "未在密码窗口完成验证"
             raise ValueError(f"{REFUSED}：{detail}")
-        _verify(home, prefix, challenge, proof_file)
-    print("共享工作流授权密码验证通过。")
+        actor = _verify(home, prefix, challenge, proof_file, profile=profile)
+        if expected_actor is not None and actor != expected_actor:
+            raise ValueError(f"{REFUSED}：当前账号与预览账号不一致，请重新预览")
+    print("已使用本机保存的共享工作流授权密码验证通过。" if signed else "共享工作流授权密码验证通过。")
     return True

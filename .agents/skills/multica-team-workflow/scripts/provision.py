@@ -729,16 +729,17 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
                 prune_ledger(home, "label", deleted)
 
 
+@multica_api.restore_api_context
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
     parser.add_argument("--bindings", help="Local agent name to runtime UUID JSON")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--profile", help="Multica CLI profile name")
+    parser.add_argument("--profile", help="覆盖配置文件中的 Multica CLI 配置名，留空使用 CLI 默认配置")
     args = parser.parse_args(argv)
-    if args.profile:
-        profile.set(args.profile)
     data = load(args.config)
+    # check_scope selects the CLI profile from this in-memory configuration.
+    data["profile"] = (args.profile if args.profile is not None else data.get("profile")) or None
     check_scope(data)
     actor = cli("user", "profile", "get")["id"]
     if data.get("owner", actor) != actor:
@@ -753,7 +754,8 @@ def main(argv=None):
             if data.get("control_issue") or (state_dir / "native.json").is_file():
                 from password_gate import require_update_authorization
                 try:
-                    require_update_authorization(state_dir, interactive=sys.stdin.isatty(), purpose="provision-team")
+                    require_update_authorization(state_dir, interactive=sys.stdin.isatty(), purpose="provision-team",
+                                                 profile=profile.get() or "", expected_actor=actor)
                 except (ValueError, RuntimeError, OSError) as error:
                     parser.exit(1, f"{error}\n")
         recorded = dict(agents=[dict(role="Dispatchbot", agent_id=data.get("dispatch"))],

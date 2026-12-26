@@ -1,18 +1,24 @@
 import copy
+from functools import partial
 import getpass
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import password_gate as gate
+import multica_api
 import workflow_access as access
+import workflow_credentials
 from native_contract import control_description, CONTROL_STATUS
 from native_autopilots import TITLES
 
@@ -36,6 +42,12 @@ class SharedAccess(unittest.TestCase):
         self.comments = {}
         self.writes = []
         self.mock = self.enterContext(patch.object(access, "read_password", return_value=SECRET))
+        # Never read or write the developer's credential store, even on Windows.
+        self.store = {}
+        self.credentials = self.enterContext(patch.object(access, "workflow_credentials"))
+        self.credentials.read.side_effect = self.store.get
+        self.credentials.save.side_effect = self.store.__setitem__
+        self.credentials.forget.side_effect = lambda target: self.store.pop(target, None)
         self.enterContext(patch.dict(os.environ, MULTICA_AGENT_ID="", MULTICA_RUN_ID="", MULTICA_TASK_ID=""))
         # Exercise real signatures. Keep repeated scenario tests light; test production KDF separately.
         real = hashlib.scrypt
@@ -327,6 +339,7 @@ class SharedAccess(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "尚未设置"):
             self.call("edit", description="x")
         self.apply("set-password")
+        self.store.clear()
         self.mock.return_value = OTHER
         with self.assertRaisesRegex(ValueError, "密码不正确"):
             self.apply("edit", description="rejected")
@@ -334,6 +347,8 @@ class SharedAccess(unittest.TestCase):
         self.mock.return_value = SECRET
         self.apply("edit", description="approved")
         self.assertEqual(self.flow["description"], "approved")
+        self.mock.side_effect = AssertionError("saved edit password should be reused")
+        self.apply("edit", description="approved again")
 
     def test_online_update_needs_fresh_signature_from_the_valid_password(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -358,16 +373,249 @@ class SharedAccess(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "只有原安装管理员"):
             access.verify_update(self.config, challenge, proof, api=self.api)
         self.actor = "installer"
+        self.store.clear()
         self.mock.return_value = OTHER
         with self.assertRaisesRegex(ValueError, "次数过多"):
             access.sign_update(self.config, access.update_challenge("x"), tmp / "wrong.json", api=self.api, attempts=2)
         self.assertFalse((tmp / "wrong.json").exists())
+        self.assertFalse(self.store)
         # A rotated password invalidates proofs signed with the previous key.
         self.mock.return_value = None
         self.mock.side_effect = [SECRET, OTHER, OTHER]
         self.apply("change-password")
         with self.assertRaisesRegex(ValueError, "不符"):
             access.verify_update(self.config, challenge, proof, api=self.api)
+
+    def test_update_window_saves_once_and_gate_verifies_every_request(self):
+        self.apply("set-password")
+        self.store.clear()  # Existing install predating password storage.
+        self.credentials.save.reset_mock()
+        self.mock.reset_mock()
+        self.mock.side_effect = [OTHER, SECRET]
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / "native.json").write_text(json.dumps(self.config))
+        captured = io.StringIO()
+
+        def window(cmd):
+            self.assertNotIn("--saved-only", cmd)
+            self.assertNotIn(SECRET.decode(), str(cmd))
+            access.authorize(self.config, challenge=cmd[cmd.index("--challenge") + 1],
+                             out=cmd[cmd.index("--out") + 1], api=self.api)
+            return "launched"
+
+        with (
+            patch("sys.stdout", captured), patch("sys.stderr", captured),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(gate, "native_context"),
+            patch.object(gate.multica_api, "cli", side_effect=self.api),
+            patch.object(gate, "launch_window", side_effect=window) as launch,
+            patch.object(access, "verify_update", wraps=access.verify_update) as verify,
+        ):
+            self.assertTrue(gate.require_update_authorization(home, interactive=False, purpose="wizard-update"))
+            self.assertEqual(self.mock.call_count, 2)
+            self.assertEqual(self.credentials.save.call_count, 1)
+            self.assertTrue(gate.require_update_authorization(home, interactive=False, purpose="work-window"))
+            self.assertTrue(gate.require_update_authorization(home, interactive=True, purpose="wizard-update"))
+            launch.assert_called_once()
+            self.assertEqual(self.mock.call_count, 2)
+            self.assertEqual(self.credentials.save.call_count, 1)
+            self.assertEqual(verify.call_count, 3)
+            self.assertEqual(len({call.args[1] for call in verify.call_args_list}), 3)
+            for call in verify.call_args_list:
+                self.assertNotIn(SECRET.decode(), str(call.args[2]))
+        for value in (SECRET, OTHER):
+            self.assertNotIn(value.decode(), captured.getvalue())
+            self.assertNotIn(value.decode(), str(self.writes))
+            self.assertNotIn(value.decode(), str(list(self.store)))
+
+    def test_gate_reads_live_identity_at_signing_and_verification_even_in_wizard_session(self):
+        self.apply("set-password")
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / "native.json").write_text(json.dumps(self.config))
+        reads = []
+
+        def run(cmd, **kwargs):
+            args = tuple(cmd[1:-2])
+            if args[:1] == ("--workspace-id",):
+                args = args[2:]
+            if args == ("workspace", "get"):
+                data = dict(id="ws", name="ws", slug="ws")
+            elif args == ("project", "get", "p"):
+                data = dict(id="p", workspace_id="ws")
+            else:
+                reads.append(args)
+                data = self.api(*args)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
+
+        def update():
+            return gate.require_update_authorization(home, interactive=False, purpose="wizard-update")
+
+        with (
+            patch.object(multica_api.subprocess, "run", side_effect=run),
+            patch.object(gate, "run_in_terminal", side_effect=AssertionError("unexpected prompt")),
+            multica_api.api_session() as preview,
+        ):
+            self.addCleanup(multica_api.profile.reset, multica_api.profile.set(None))
+            self.addCleanup(multica_api.workspace_id.reset, multica_api.workspace_id.set("ws"))
+            multica_api.cli("user", "profile", "get")
+            multica_api.cli("workspace", "member", "list")
+            self.actor = "bob"
+            with self.assertRaisesRegex(ValueError, "只有原安装管理员"):
+                update()
+            self.credentials.read.assert_not_called()
+            self.assertIs(multica_api.current_session(), preview)
+            self.actor = "installer"
+            write = access.write_proof
+
+            def demote_after_signing(*args):
+                write(*args)
+                self.roles["installer"] = "member"
+
+            with patch.object(access, "write_proof", side_effect=demote_after_signing):
+                with self.assertRaisesRegex(ValueError, "只有当前工作区管理员"):
+                    update()
+            self.assertEqual(reads.count(("user", "profile", "get")), 4)
+            self.assertEqual(reads.count(("workspace", "member", "list")), 4)
+            self.assertIs(multica_api.current_session(), preview)
+
+    def test_switched_manager_cannot_access_credentials_for_the_previewing_actor(self):
+        self.apply("set-password")
+        self.actor = "bob"
+        self.apply("takeover")
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / "native.json").write_text(json.dumps(self.config))
+
+        def prompt(cmd, **kwargs):
+            # The CLI account can also change between the cache miss and opening the terminal.
+            self.actor = "bob"
+            access.main(cmd[cmd.index("--workflow-access") + 1:])
+            return True
+
+        for initial_actor in ("bob", "installer"):
+            self.actor = initial_actor
+            self.store.clear()
+            self.credentials.reset_mock()
+            self.mock.reset_mock()
+            with (
+                self.subTest(initial_actor=initial_actor),
+                patch.object(gate, "native_context"),
+                patch.object(gate.multica_api, "cli", side_effect=self.api),
+                patch.object(access, "check_scope"),
+                patch.object(access, "authorize", side_effect=partial(access.authorize, api=self.api)),
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch.object(gate, "run_in_terminal", side_effect=prompt) as window,
+            ):
+                with self.assertRaisesRegex(ValueError, "账号"):
+                    gate.require_update_authorization(home, interactive=False, purpose="wizard-update",
+                                                      expected_actor="installer")
+                self.assertEqual(window.call_count, int(initial_actor == "installer"))
+                self.assertEqual(self.credentials.read.call_count, int(initial_actor == "installer"))
+                self.mock.assert_not_called()
+                self.assertEqual(self.credentials.save.call_count, 0)
+                self.assertEqual(len(self.store), 0)
+
+    def test_account_change_during_input_does_not_persist_the_password(self):
+        self.apply("set-password")
+        self.actor = "bob"
+        self.apply("takeover")
+        self.actor = "installer"
+        self.store.clear()
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "proof.json"
+
+        def switch_actor(prompt):
+            self.actor = "bob"
+            return SECRET
+
+        self.mock.side_effect = switch_actor
+        with self.assertRaisesRegex(ValueError, "账号"):
+            access.sign_update(self.config, access.update_challenge("wizard-update"), out, api=self.api)
+        self.assertFalse(out.exists())
+        self.assertEqual(len(self.store), 0)
+        self.actor = "installer"
+        with self.assertRaisesRegex(ValueError, "发生变化"):
+            self.apply("edit", description="stale")
+        self.assertEqual(len(self.store), 0)
+        self.assertNotIn("description", self.flow)
+
+    def test_update_uses_selected_profile_for_saved_password_prompt_and_verification(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config["profile"] = "original"
+        (home / "native.json").write_text(json.dumps(self.config))
+        self.apply("set-password")
+        seen = []
+
+        def check(config):
+            seen.append((config.get("profile"), multica_api.profile.get()))
+
+        def window(cmd, **kwargs):
+            access.main(cmd[cmd.index("--workflow-access") + 1:])
+            return True
+
+        with (
+            patch.object(gate.multica_api, "check_scope", side_effect=check),
+            patch.object(access, "check_scope"),
+            patch.object(gate.multica_api, "cli", side_effect=self.api),
+            patch.object(access, "authorize", side_effect=partial(access.authorize, api=self.api)),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(gate, "run_in_terminal", side_effect=window) as prompt,
+        ):
+            self.addCleanup(multica_api.profile.reset, multica_api.profile.set("selected"))
+            for selected in ("selected", ""):
+                for _ in range(2):
+                    self.assertTrue(gate.require_update_authorization(
+                        home, interactive=False, purpose="wizard-update", profile=selected))
+                self.assertEqual(seen[-4:], [(selected or None, selected or None)] * 4)
+            self.assertEqual(prompt.call_count, 2)
+            self.assertEqual(len(self.store), 3)
+            self.assertEqual(json.loads((home / "native.json").read_text()), self.config)
+
+    def test_saved_only_is_bound_to_live_workflow_account_and_profile(self):
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "proof.json"
+
+        def attempt():
+            return access.authorize(self.config, challenge=access.update_challenge("work-window"),
+                                    out=out, api=self.api, saved_only=True)
+
+        self.assertFalse(attempt()["enabled"])
+        self.credentials.read.assert_not_called()
+        self.apply("set-password")
+        self.assertTrue(attempt()["signed"])
+        out.unlink()
+        with patch.dict(self.config, profile="other"):
+            self.assertFalse(attempt()["signed"])
+        self.actor = "bob"
+        self.credentials.read.reset_mock()
+        with self.assertRaisesRegex(ValueError, "只有原安装管理员"):
+            attempt()
+        self.credentials.read.assert_not_called()
+        self.apply("takeover")
+        self.assertFalse(attempt()["signed"])
+        self.assertFalse(out.exists())
+        self.actor = "installer"
+        self.apply("revoke")
+        self.assertFalse(self.store)
+        self.assertFalse(attempt()["enabled"])
+        self.assertFalse(out.exists())
+
+    def test_remote_rotation_discards_stale_password_without_spending_a_retry(self):
+        self.apply("set-password")
+        self.actor = "bob"
+        self.mock.side_effect = [SECRET, OTHER, OTHER]
+        self.apply("change-password")
+        self.actor = "installer"
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "proof.json"
+        challenge = access.update_challenge("wizard-update")
+        self.mock.reset_mock()
+        self.assertFalse(access.sign_update(self.config, challenge, out, api=self.api, saved_only=True)["signed"])
+        self.mock.assert_not_called()
+        self.assertFalse(self.store)
+        self.assertFalse(out.exists())
+        self.mock.side_effect = [OTHER]
+        access.sign_update(self.config, challenge, out, api=self.api, attempts=1)
+        self.mock.assert_called_once()
+        self.assertTrue(access.verify_update(self.config, challenge, json.loads(out.read_text()), api=self.api)["valid"])
+        self.assertTrue(access.sign_update(self.config, access.update_challenge("x"), out,
+                                           api=self.api, saved_only=True)["signed"])
 
     def test_mandatory_first_password_retries_and_never_resets(self):
         self.mock.side_effect = [SECRET, OTHER, SECRET, SECRET]
@@ -416,6 +664,59 @@ class SharedAccess(unittest.TestCase):
 
 
 class InputAndKey(unittest.TestCase):
+    def test_native_keyrings_only_on_mac_and_linux(self):
+        for platform, backend in (("darwin", "macOS"), ("linux", "SecretService")):
+            saved = {}
+            native = Mock()
+            native.get_password.side_effect = lambda name, user: saved.get((name, user))
+            native.set_password.side_effect = lambda name, user, value: saved.__setitem__((name, user), value)
+            native.delete_password.side_effect = lambda name, user: saved.pop((name, user))
+            module = Mock()
+            module.Keyring.return_value = native
+            with (
+                self.subTest(platform=platform),
+                patch.object(sys, "platform", platform),
+                patch.dict(os.environ, MTW_REMEMBER_PASSWORD="1", PYTHON_KEYRING_BACKEND="untrusted"),
+                patch.dict(sys.modules, {"keyring.backends." + backend: module}),
+                patch("sys.stderr", io.StringIO()) as stderr,
+            ):
+                self.assertIsNone(workflow_credentials.read("one"))
+                value = SECRET + "✓".encode()
+                workflow_credentials.save("one", value)
+                self.assertTrue(workflow_credentials.read("one") == value)
+                self.assertIsNone(workflow_credentials.read("two"))
+                workflow_credentials.forget("one")
+                self.assertFalse(saved)
+                native.get_password.side_effect = RuntimeError(SECRET.decode())
+                native.set_password.side_effect = RuntimeError(SECRET.decode())
+                self.assertIsNone(workflow_credentials.read("one"))
+                workflow_credentials.save("one", value)
+                self.assertIn("无法保存", stderr.getvalue())
+                self.assertNotIn(SECRET.decode(), stderr.getvalue())
+
+    def test_disabled_or_unavailable_credential_manager_never_stores_in_plaintext(self):
+        with (
+            patch.object(workflow_credentials, "_wincred") as wincred,
+            patch.object(workflow_credentials, "_keyring") as keyring,
+            patch.dict(os.environ, MTW_REMEMBER_PASSWORD="0"),
+        ):
+            workflow_credentials.save("test", SECRET)
+            self.assertIsNone(workflow_credentials.read("test"))
+            wincred.assert_not_called()
+            keyring.assert_not_called()
+        stderr = io.StringIO()
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch.object(workflow_credentials, "enabled", return_value=True),
+            patch.object(workflow_credentials, "_wincred", side_effect=OSError(SECRET.decode())),
+            patch("sys.stderr", stderr),
+        ):
+            self.assertIsNone(workflow_credentials.read("test"))
+            workflow_credentials.save("test", SECRET)
+            workflow_credentials.forget("test")
+        self.assertIn("无法保存", stderr.getvalue())
+        self.assertNotIn(SECRET.decode(), stderr.getvalue())
+
     def test_no_password_in_argv_or_fallback(self):
         with patch.object(sys.stdin, "isatty", return_value=False), self.assertRaises(ValueError):
             access.read_password("test")

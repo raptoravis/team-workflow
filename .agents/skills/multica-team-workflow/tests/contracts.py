@@ -4,9 +4,12 @@ import concurrent.futures
 import contextlib
 import io
 import os
+import shutil
 import sys
+import tempfile
 import time
 import unittest
+from itertools import zip_longest
 from pathlib import Path
 
 # Contract tests must never open a real password window on the developer's desktop.
@@ -102,7 +105,7 @@ def shard(module):
     return "core"
 
 
-def _worker_init(tests_dir_str, verified_runtime=""):
+def _worker_init(tests_dir_str, verified_runtime="", template=None):
     os.environ.setdefault("MTW_PASSWORD_POPUP", "0")
     for folder in (str(Path(tests_dir_str).parent / "scripts"), tests_dir_str):
         if folder not in sys.path:
@@ -110,18 +113,17 @@ def _worker_init(tests_dir_str, verified_runtime=""):
     if verified_runtime:
         import runtime_bundle
         runtime_bundle.mark_verified(verified_runtime)
+    if template:
+        import repo_fixture
+        repo_fixture.use_seed(template)
 
 
-def _preverify_runtime(tests_dir):
-    """Run the full release checks once on the real skill source; return its version."""
-    import tempfile
-    scripts_dir = str(tests_dir.parent / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
+def _preverify_runtime():
+    """Verify the exact source that the workers will use."""
     import runtime_bundle
     with tempfile.TemporaryDirectory() as verify_tmp:
-        runtime_bundle.runtime_scripts(Path(verify_tmp), apply=True)
-    version = runtime_bundle._version(runtime_bundle._files(runtime_bundle.SOURCE))
+        scripts = runtime_bundle.runtime_scripts(Path(verify_tmp), apply=True)
+        version = scripts.parent.name
     runtime_bundle.mark_verified(version)
     return version
 
@@ -156,39 +158,88 @@ def _build_chunks(suite):
     heavy_chunks = []
     light_chunks = []
     for mod, ids in by_module.items():
+        # Git-heavy cases can take longer individually than an entire lightweight module.
+        # Interleave them to avoid running a whole batch of identical I/O at once.
         if mod in _HEAVY_MODULES:
-            step = 2
-            for i in range(0, len(ids), step):
-                heavy_chunks.append(ids[i:i + step])
+            heavy_chunks.append(ids)
         else:
-            step = 8
-            for i in range(0, len(ids), step):
-                light_chunks.append(ids[i:i + step])
-    return heavy_chunks + light_chunks
+            light_chunks.extend(ids[i:i + 8] for i in range(0, len(ids), 8))
+    interleaved = [[tid] for group in zip_longest(*heavy_chunks) for tid in group if tid]
+    return interleaved + light_chunks
+
+
+def _git_path():
+    """Avoid spawning Git for Windows' cmd/git.exe launcher for every local operation."""
+    path = os.environ.get("PATH", "")
+    git = shutil.which("git") if sys.platform == "win32" else None
+    if git and Path(git).parent.name.lower() == "cmd":
+        binary_dir = Path(git).parents[1] / "mingw64" / "bin"
+        if (binary_dir / "git.exe").is_file():
+            return str(binary_dir) + os.pathsep + path
+    return path
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=("core", "install", "admin", "all"))
     parser.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker count (1 for serial)")
-    parser.add_argument("--timings", action="store_true", help="Print slowest test chunks")
+    parser.add_argument("--timings", action="store_true", help="显示最慢分片及含准备、清理的总耗时")
     args = parser.parse_args(argv)
-    tests_dir = TESTS_DIR
-    if str(tests_dir) not in sys.path:
-        sys.path.insert(0, str(tests_dir))
+    start = time.perf_counter()
+    # A concurrent save must not mix revisions across workers or invalidate a
+    # preverified release halfway through hundreds of installation tests.
+    with tempfile.TemporaryDirectory(prefix="mtw-suite-") as tmp:
+        root = Path(tmp).resolve()
+        source = TESTS_DIR.parent
+        kit = root / "skills" / source.name
+        shutil.copytree(source, kit, symlinks=True, copy_function=shutil.copyfile,
+                        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", ".ruff_cache",
+                                                      ".git", ".venv", "node_modules"))
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = _git_path()
+        try:
+            success = _run(args, kit / "tests", root)
+        finally:
+            os.environ["PATH"] = old_path
+    if args.timings:
+        print(f"Total including setup and cleanup: {time.perf_counter() - start:.2f}s", flush=True)
+    raise SystemExit(0 if success else 1)
+
+
+def _run(args, tests_dir, root):
+    _worker_init(str(tests_dir))
+    import repo_fixture
+    jobs = args.jobs if args.jobs is not None else min(os.cpu_count() or 4, 14)
+    if jobs > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            runtime = pool.submit(_preverify_runtime)
+            seed = pool.submit(repo_fixture.create_seed, root, TESTS_DIR.parent)
+            selected = _discover(args.suite, tests_dir)
+            verified_runtime, template = runtime.result(), seed.result()
+    else:
+        selected = _discover(args.suite, tests_dir)
+        verified_runtime = _preverify_runtime()
+        template = repo_fixture.create_seed(root, TESTS_DIR.parent)
+    repo_fixture.use_seed(template)
+    if jobs <= 1:
+        return unittest.TextTestRunner().run(selected).wasSuccessful()
+    return _run_parallel(selected, tests_dir, jobs, verified_runtime, template, args.timings)
+
+
+def _discover(suite, tests_dir):
     loader = unittest.defaultTestLoader
     selected = unittest.TestSuite()
     for path in sorted(tests_dir.glob("test*.py")):
-        if args.suite == "all" or shard(path.stem) == args.suite:
+        if suite == "all" or shard(path.stem) == suite:
             selected.addTests(loader.loadTestsFromName(path.stem))
     if loader.errors:
         raise SystemExit("\n".join(loader.errors))
     if not selected.countTestCases():
         raise SystemExit("Empty test shard")
-    jobs = args.jobs if args.jobs is not None else min(os.cpu_count() or 4, 14)
-    verified_runtime = _preverify_runtime(tests_dir)
-    if jobs <= 1:
-        raise SystemExit(not unittest.TextTestRunner().run(selected).wasSuccessful())
+    return selected
+
+
+def _run_parallel(selected, tests_dir, jobs, verified_runtime, template, show_timings):
     chunks = _build_chunks(selected)
     workers = max(1, min(jobs, len(chunks)))
     t0 = time.perf_counter()
@@ -200,7 +251,7 @@ def main(argv=None):
     with concurrent.futures.ProcessPoolExecutor(
         max_workers=workers,
         initializer=_worker_init,
-        initargs=(str(tests_dir), verified_runtime),
+        initargs=(str(tests_dir), verified_runtime, template),
     ) as pool:
         for ran, skipped, ok, report, dt, first_id in pool.map(_run_chunk, chunks):
             total_ran += ran
@@ -212,13 +263,16 @@ def main(argv=None):
     elapsed = time.perf_counter() - t0
     for report in failures:
         sys.stderr.write(report + "\n")
-    if args.timings:
+    if show_timings:
         for dt, ran, first_id in sorted(timings, reverse=True)[:10]:
             print(f"  {dt:6.2f}s ({ran} tests) {first_id}", flush=True)
+    if total_ran != selected.countTestCases():
+        print(f"Expected {selected.countTestCases()} tests, ran {total_ran}", file=sys.stderr)
+        all_ok = False
     print(f"Ran {total_ran} tests in {elapsed:.2f}s ({workers} workers)"
           + (f" (skipped={total_skipped})" if total_skipped else ""), flush=True)
     print("OK" if all_ok else "FAILED", flush=True)
-    raise SystemExit(0 if all_ok else 1)
+    return all_ok
 
 
 if __name__ == "__main__":

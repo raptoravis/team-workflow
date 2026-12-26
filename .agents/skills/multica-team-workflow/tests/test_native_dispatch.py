@@ -38,6 +38,21 @@ SHA_MERGED = "d" * 40
 SHA_TREE = "e" * 40
 
 
+class GitHubFileReadTests(unittest.TestCase):
+    def test_transient_file_read_is_retried_but_permanent_error_is_not(self):
+        runner = nd.NativeDispatcher.__new__(nd.NativeDispatcher)
+        runner.repo = "owner/repo"
+        response = {"type": "file", "content": base64.b64encode(b'{"ok":true}').decode()}
+        with patch.object(nd.time, "sleep"), patch.object(nd.DispatcherIO, "gh", side_effect=[RuntimeError("network EOF"), response]) as gh:
+            runner.io = nd.DispatcherIO()
+            self.assertEqual(runner._gh_read_file_at_sha(SHA_TIP, "catalog.json"), {"ok": True})
+            self.assertEqual(gh.call_count, 2)
+        with patch.object(nd.DispatcherIO, "gh", side_effect=RuntimeError("HTTP 404")) as gh:
+            with self.assertRaisesRegex(RuntimeError, "404"):
+                runner._gh_read_file_at_sha(SHA_TIP, "catalog.json")
+            self.assertEqual(gh.call_count, 1)
+
+
 class FakeIO:
     def __init__(self, config, *, now=None):
         self.config = config
@@ -1369,6 +1384,44 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(set(paused), {"general_patrol"})
         self.assertEqual(io.autopilots["general_weekly"]["status"], "active")
         self.assertEqual(io.autopilots["general_daily"]["status"], "active")
+
+    def test_quota_guard_requires_matching_installation_and_previous_runtime(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.autopilots["ap-dev"]["assignee_type"] = "agent"
+        io.ap_runs["ap-dev"].append(dict(id="old-run", task_id="old-task", autopilot_id="ap-dev",
+                                         status="failed", created_at=io.now().isoformat(), failure_reason="usage limit"))
+        aid = cfg["dispatcher_agent"]
+        agent = dict(id=aid, name="dispatch", workspace_id=cfg["workspace"], owner_id="owner", runtime_id="new")
+        task = dict(id="old-task", agent_id=aid, workspace_id=cfg["workspace"], autopilot_run_id="old-run",
+                    status="failed", runtime_id="old")
+        io.agent_tasks[aid] = [task]
+        state = dict(cfg, owner="owner", embedded=cfg, autopilot_id="ap-dev", bindings={"dispatch": "new"},
+                     agents=[dict(agent_id=aid, agent_name="dispatch", role="Dispatchbot")])
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        cli = io.cli
+
+        def api(*args, **kwargs):
+            if args == ("agent", "get", aid):
+                return agent
+            return cli(*args, **kwargs)
+
+        def guard():
+            runner = nd.NativeDispatcher(cfg, mode="dev", io=io, dry_run=True)
+            runner.runtime_home = home
+            return runner._check_autopilot_protection_and_staleness()
+
+        with patch.object(io, "cli", side_effect=api):
+            self.assertEqual(guard(), "protection_paused")
+            (home / "native.json").write_text(json.dumps(dict(state, control_issue="other")))
+            self.assertEqual(guard(), "protection_paused")
+            (home / "native.json").write_text(json.dumps(state))
+            self.assertIsNone(guard())
+            for changed in (dict(runtime_id="new"), dict(agent_id="other"), dict(autopilot_run_id="other")):
+                with self.subTest(changed=changed), patch.dict(task, changed):
+                    self.assertEqual(guard(), "protection_paused")
+            with patch.dict(agent, runtime_id="different"):
+                self.assertEqual(guard(), "protection_paused")
 
     def test_guards_halt_on_backlog_protection_and_paused_bot(self):
         cfg = make_config()

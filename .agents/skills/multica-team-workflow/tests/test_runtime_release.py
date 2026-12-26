@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -28,6 +29,31 @@ class RuntimeTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+
+    def test_release_scan_rejects_redirected_parent_and_reparse_leaf(self):
+        source = self.root / "source"
+        folder = source / "scripts"
+        folder.mkdir(parents=True)
+        script = folder / "main.py"
+        script.write_bytes(b"pass\n")
+        self.assertEqual(bundle._files(source), {"scripts/main.py": b"pass\n"})
+        resolve, lstat = Path.resolve, Path.lstat
+        with patch.object(Path, "resolve", lambda path: self.root if path == folder else resolve(path)):
+            with self.assertRaisesRegex(ValueError, "Redirected runtime"):
+                bundle._files(source)
+
+        def redirected(path):
+            info = lstat(path)
+            if path == script:
+                from types import SimpleNamespace
+                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return info
+
+        with patch.object(Path, "lstat", redirected):
+            with self.assertRaisesRegex(ValueError, "Redirected runtime"):
+                bundle._release_files(source)
+        script.write_bytes(b"edit\n")
+        self.assertEqual(bundle._release_files(source), {"scripts/main.py": b"edit\n"})
 
     def test_preview_is_read_only_and_release_is_pinned(self):
         expected = bundle.runtime_scripts(self.root, apply=False)

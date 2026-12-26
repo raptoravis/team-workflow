@@ -29,9 +29,9 @@ class Isolation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo with space"
-        from repo_fixture import clone_fixture
+        from repo_fixture import clone_fixture, seed_identity
         clone_fixture(self.repo)
-        self.branch = git(self.repo, "branch", "--show-current")
+        self.branch = seed_identity()[1]
         self.args = argparse.Namespace(
             repo_dir=self.repo,
             workspace="ws",

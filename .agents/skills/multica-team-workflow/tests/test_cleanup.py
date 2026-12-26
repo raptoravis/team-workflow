@@ -25,11 +25,11 @@ class Cleanup(unittest.TestCase):
         self.addCleanup(profile.set, None)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
-        from repo_fixture import clone_fixture
+        from repo_fixture import clone_fixture, seed_identity
         clone_fixture(self.repo)
         self.home = self.root / "controller" / ".multica" / "cache" / "test"
         args = argparse.Namespace(repo_dir=self.repo, state_dir=self.home, workspace="ws", project="p",
-                                  member="alice", tech_lead="lead", branch=setup.git(self.repo, "branch", "--show-current"),
+                                  member="alice", tech_lead="lead", branch=seed_identity()[1],
                                   qa_engines="codex", dev_engines="", review_engines="", verify_engines="")
         self.config = setup.install(args)
         self.node = self.config["agents"][0]
@@ -236,7 +236,8 @@ class Cleanup(unittest.TestCase):
         self.assertEqual(self.mutations(), [])
 
     def test_explicit_target_mismatch_is_rejected(self):
-        self.args.repo_dir = str(setup.ROOT)
+        from repo_fixture import seed
+        self.args.repo_dir = str(seed())
         self.args.apply = True
         with self.assertRaisesRegex(ValueError, "Explicit target repository differs"):
             c.cleanup(self.args)

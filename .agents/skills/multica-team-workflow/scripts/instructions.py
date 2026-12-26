@@ -34,7 +34,7 @@ def template(name: str) -> str:
     if name == "multica-issuebot-intake":
         content += (
             "只用指定入口建单。返回 draining 时回复正在处理存量，保留草稿，禁止改用直接建单或重试。"
-            "所有提单入口均支持 `--priority urgent|high|medium|low`（Dispatchbot 严格按高优先级优先派单）："
+            "所有提单入口均支持 `--priority urgent|high|medium|low`。Dispatchbot 会按等待时间提高派单优先级，建单时仍按实际影响定级。"
             "用户明确指定优先级时以用户为准；未指定时按规则评定——"
             "① `feature`（需求实现）优先级相对较高，默认 `high`（紧急/阻断发版设 `urgent`，明确低优/不急设 `medium` 或 `low`）；"
             "② `bug`（缺陷）按严重度分级：`urgent`（主流程阻断、崩溃/白屏/500、数据丢失或损坏、安全/鉴权/计费故障、严重线上回归）>"

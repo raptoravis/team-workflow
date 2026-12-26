@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 import sys
 import unittest
 import uuid
@@ -845,6 +846,33 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         self.assertEqual(set(resumed2["resumed_here"]), {"native-ap"})
         self.assertEqual(case.autos["ci-ap"]["status"], "paused")
         self.assertEqual(case.autos["qa-ap"]["status"], "paused")
+
+    def test_resume_and_inspection_share_quota_evidence_after_rebind(self):
+        case = self.fixture()
+        case.autos["native-ap"]["assignee_type"] = "agent"
+        run = dict(id="old-run", task_id="old-task", autopilot_id="native-ap",
+                   created_at="2026-12-19T00:00:00Z", status="failed", failure_reason="usage limit")
+        task = dict(id="old-task", status="failed", runtime_id="old", workspace_id="ws",
+                    agent_id="dispatch", autopilot_run_id="old-run")
+        remote = case.remote
+
+        def api(*args):
+            if args[:2] == ("agent", "tasks"):
+                if task["runtime_id"] == "timeout":
+                    raise subprocess.TimeoutExpired("multica", 60)
+                return [task]
+            return remote(*args)
+
+        self.enterContext(patch.object(case, "remote", side_effect=api))
+        self.make_api(case, runs={"native-ap": [run]})
+        self.assertNotIn("provider_quota:dev", health.inspect(case.home)["blockers"])
+        self.assertTrue(ww.configure(case.home, resume=True)["resume_requested"])
+        for runtime in ("runtime", "timeout"):
+            with self.subTest(runtime=runtime):
+                task["runtime_id"] = runtime
+                self.assertIn("provider_quota:dev", health.inspect(case.home)["blockers"])
+                with self.assertRaisesRegex(ValueError, "quota_blocked"):
+                    ww.configure(case.home, resume=True)
 
     def test_resume_blocked_on_quota_without_writing_work_window(self):
         case = self.fixture()

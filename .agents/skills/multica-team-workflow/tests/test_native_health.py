@@ -1,9 +1,10 @@
 import copy
+import subprocess
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import native_health as health
@@ -83,6 +84,95 @@ class NativeHealth(unittest.TestCase):
             self.assertIn('provider_quota:dev',self.summary(histories=rows)['blockers'])
         rows["dev"].append(dict(id="3",created_at="2026-12-15T22:00:00Z",status="completed"))
         self.assertNotIn("provider_quota:dev",self.summary(histories=rows)["blockers"])
+
+    def test_previous_runtime_quota_requires_verified_run_and_current_binding(self):
+        state = dict(owner="owner", workspace="ws", bindings={"explore": "new"},
+                     agents=[dict(agent_id="agent", agent_name="explore")])
+        autopilots = {"qa": dict(assignee_type="agent", assignee_id="agent")}
+        row = dict(id="ap-run", task_id="task", status="failed", failure_reason="usage limit")
+        agent = dict(id="agent", owner_id="owner", workspace_id="ws", runtime_id="new")
+        task = dict(id="task", status="failed", runtime_id="old")
+        def api(*args):
+            return agent if args[:2] == ("agent", "get") else [task]
+        health.identify_previous_runtime_failures(state, autopilots, {"qa": [row]}, api)
+        self.assertTrue(row["_mtw_other_runtime"])
+        for change in (dict(runtime_id="new"), dict(runtime_id=None), dict(status="completed"),
+                       dict(kind="issue"), dict(workspace_id="other")):
+            altered = dict(task, **change)
+            health.identify_previous_runtime_failures(state, autopilots, {"qa": [row]},
+                lambda *args: agent if args[:2] == ("agent", "get") else [altered])
+            self.assertNotIn("_mtw_other_runtime", row)
+        health.identify_previous_runtime_failures(state, autopilots, {"qa": [row]},
+            lambda *args: dict(agent, owner_id="other"))
+        self.assertNotIn("_mtw_other_runtime", row)
+
+    def test_quota_lookup_pages_until_all_failed_tasks_are_accounted_for(self):
+        state = dict(owner="owner", workspace="ws", bindings={"dispatch": "new"},
+                     agents=[dict(agent_id="agent", agent_name="dispatch")])
+        aps = {"dev": dict(assignee_id="agent")}
+        agent = dict(id="agent", owner_id="owner", workspace_id="ws", runtime_id="new")
+        now = datetime(2026, 12, 15, 23, tzinfo=timezone.utc)
+        rows = [dict(id=f"run{i}", task_id=f"task{i}", status="failed", failure_reason="usage limit",
+                     created_at=(now - timedelta(minutes=i)).isoformat()) for i in range(201)]
+        tasks = [dict(id=r["task_id"], autopilot_run_id=r["id"], status="failed", runtime_id="old",
+                      created_at=r["created_at"]) for r in rows]
+        first_page = tasks[:200]
+        cursor = first_page[-1]["created_at"] + "|" + first_page[-1]["id"]
+        command = ("agent", "tasks", "agent", "--limit", "200")
+        for last, blocked in ((tasks[-1], False), (dict(tasks[-1], runtime_id="new"), True)):
+            with self.subTest(runtime=last["runtime_id"]):
+                api = Mock(side_effect=[agent, first_page, [last]])
+                health.identify_previous_runtime_failures(state, aps, {"dev": rows}, api)
+                self.assertEqual(health.unresolved_quota_failures(rows), rows[-1:] if blocked else [])
+                api.assert_called_with(*command, "--before", cursor)
+                self.assertEqual(api.call_count, 3)
+        # A full page doesn't need a second query if all target IDs were already found.
+        api = Mock(side_effect=[agent, first_page])
+        health.identify_previous_runtime_failures(state, aps, {"dev": rows[:200]}, api)
+        api.assert_called_with(*command)
+        self.assertFalse(health.unresolved_quota_failures(rows[:200]))
+
+    def test_quota_lookup_keeps_protection_on_incomplete_or_conflicting_pages(self):
+        state = dict(owner="owner", workspace="ws", bindings={"dispatch": "new"},
+                     agents=[dict(agent_id="agent", agent_name="dispatch")])
+        aps = {"dev": dict(assignee_id="agent")}
+        agent = dict(id="agent", owner_id="owner", workspace_id="ws", runtime_id="new")
+        rows = [dict(id=f"run{i}", task_id=f"task{i}", status="failed", failure_reason="usage limit")
+                for i in range(2)]
+        tasks = [dict(id=r["task_id"], status="failed", runtime_id="old") for r in rows]
+        first = dict(tasks=tasks[:1], has_more=True, next_cursor="cursor")
+        for second in (first, subprocess.TimeoutExpired("multica", 60),
+                       dict(tasks=[dict(tasks[0], runtime_id="new"), tasks[1]], has_more=False)):
+            with self.subTest(page=type(second).__name__):
+                api = Mock(side_effect=[agent, first, second])
+                health.identify_previous_runtime_failures(state, aps, {"dev": rows}, api)
+                api.assert_called_with("agent", "tasks", "agent", "--limit", "200", "--before", "cursor")
+                self.assertTrue(health.unresolved_quota_failures(rows))
+
+    def test_ambiguous_or_timed_out_task_lookup_keeps_quota_protection(self):
+        state = dict(owner="owner", workspace="ws", bindings={"dispatch": "new"},
+                     agents=[dict(agent_id="agent", agent_name="dispatch")])
+        aps = {"dev": dict(assignee_type="agent", assignee_id="agent")}
+        failed = dict(id="run", task_id="task", status="failed", failure_reason="usage limit",
+                      created_at="2026-12-15T12:00:00Z")
+        agent = dict(id="agent", owner_id="owner", workspace_id="ws", runtime_id="new")
+        task = dict(id="task", status="failed", runtime_id="old")
+
+        def api(*args):
+            if args[:2] == ("agent", "get"):
+                return agent
+            return [dict(task, runtime_id="new"), task]
+
+        health.identify_previous_runtime_failures(state, aps, {"dev": [failed]}, api)
+        self.assertEqual(health.unresolved_quota_failures([failed]), [failed])
+        timeout = Mock(side_effect=subprocess.TimeoutExpired("multica", 60))
+        health.identify_previous_runtime_failures(state, aps, {"dev": [failed]}, timeout)
+        timeout.assert_called_once_with("agent", "get", "agent")
+        self.assertEqual(health.unresolved_quota_failures([failed]), [failed])
+        timeout.reset_mock()
+        success = dict(id="ok", status="completed", created_at="2026-12-15T12:01:00Z")
+        health.identify_previous_runtime_failures(state, aps, {"dev": [failed, success]}, timeout)
+        timeout.assert_not_called()
 
     def test_only_strictly_later_success_clears_quota_across_timezones(self):
         failure = dict(id="quota", status="failed", created_at="2026-12-15T12:00:00.500Z",

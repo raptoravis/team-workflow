@@ -144,7 +144,13 @@ stateDiagram-v2
 - **优化（`opt`）**：按收益与紧迫度分级——`high`（严重卡顿/OOM/内存泄漏、核心主链路高收益优化或严重拖慢 CI）、`medium`（中等收益性能/体积优化或核心模块重复实现精简）、`low`（默认，次要清理、死代码或文档同步）。
 - **CI 修复（`ci`）**：默认 `urgent`；**功能清单（`catalog`）/ 测试用例（`testcase`）/ 探索测试（`explore`）**：按模块重要度映射（`P0 → high`、`P1 → medium`、`P2 → low`）。
 
-**派单顺序**：Dispatchbot 优先推进已在途的收尾阶段（`verify:ci` → `merge:pending` → `verify:deliver` → `verify:stage-2` → `verify:stage-1` → `review:pending` → `intake:pending`），再派发新的待办工单；**在同一阶段内以及全部待办队列中，均严格按优先级从高到低（`urgent` > `high` > `medium` > `low`）处理**，同优先级时按类型权重（`ci-repair` > `catalog` > `feature` > `bug` > `testcase` > `opt`）与创建时间先后排序。未显式标优先级的历史工单会按类型默认级别参与排序。
+Dispatchbot 先推进在途阶段（`verify:ci` → `merge:pending` → `verify:deliver` → `verify:stage-2` → `verify:stage-1` → `review:pending` → `intake:pending`），再派发新待办。每个阶段内按派单优先级排序，未标级的工单沿用类型默认值或模块优先级。
+
+**每等满 1 小时，派单优先级升一级**，最高为 `urgent`。首次派发从创建时间起算，已派过或进入交接阶段的单按最近更新时间估算本轮等待时长。调度器只调整顺序，保留看板上的原始优先级。
+
+- 同级时，等满 1 小时的工单按等待先后排在新单前面。新单之间按类型（`ci-repair` > `catalog` > `feature` > `bug` > `testcase` > `opt`）、创建时间和工单 ID 排序。
+- 例如，`P2` 测试单等满 2 小时就能排在新来的 `P0` 测试单前面，满 3 小时也能排在新来的 `urgent` 前面。实际开工仍需对应角色有空位，依赖、重试退避和人工处理限制照常生效。
+- 工作窗口收尾时，同一阶段内先派达到 `urgent` 的工单，其余按等待先后派发，低优先级单无需等满 1 小时。
 
 ---
 
@@ -241,8 +247,8 @@ QAbot 测试前会核对测试站的实际版本。如果站点还没部署到�
 新安装的管理员套件**默认只在工作日 09:00–17:00（北京时间）找新活**。
 
 - **09:00**：Watchdog 自动恢复流水线，开始探索和建单。
-- **17:00**：停止找新问题、停止建新单，但**已经在做的单会继续做完**（这叫「收尾」）。
-- **全部做完**：自动暂停流水线。日报和周报照常发。
+- **17:00** 停止探索和建单，冻结截止前的受管工单清单，进入收尾。除了在途工单，还会逐张派发符合条件的 Todo 和 Issuebot 创建的 Backlog，包括低优先级工单。
+- **收尾完成后** 自动暂停流水线。受阻或需人工处理的工单保留原状，在收尾报告中列出暂缓原因。日报和周报照常发。
 - **周末**：不自动恢复。
 
 进入收尾和收尾完成时，飞书群会收到一张状态卡片，内容包括这一轮跑了多久、处理了多少单、还有哪些单没完成以及原因、下次什么时候恢复。
@@ -310,7 +316,23 @@ python "$scripts/general_control.py" --state-dir $state --unblock <工单号> --
 
 ## 十、常用操作速查
 
-> 所有会写入的操作都是**先预览、确认后再加 `--apply`**。没有 `--apply` 的命令只读。首次管理员安装完成后必须设置共享工作流授权密码；之后每次线上设置的 `--apply` 更新（含原安装管理员本人、管理员套件更新、`--refresh-nodes`、`work_window.py`、`general_control.py`、`watchdog_setup.py`、`general_patrol_setup.py`、`--workflow-access edit`）均须验证有效密码，未设密时立即拒绝。非交互运行时会弹出密码窗口由本人输入；无法弹窗时会输出 `MTW_ACTION_REQUIRED workflow-password`，须由管理员本人在交互终端完成。
+> 所有会写入的操作都是**先预览、确认后再加 `--apply`**。没有 `--apply` 的命令只读。首次管理员安装完成后必须设置共享工作流授权密码。之后每次线上设置的 `--apply` 更新（含原安装管理员本人、管理员套件更新、`--refresh-nodes`、`work_window.py`、`general_control.py`、`watchdog_setup.py`、`general_patrol_setup.py`、`--workflow-access edit`）均须验证有效密码，未设密时立即拒绝。
+
+### 自动保存和验证密码
+
+首次设密或在更新窗口验证成功后，脚本会尝试把密码保存到当前系统用户的凭据库。原安装管理员和已接管管理员使用同一 Multica 账号、CLI 配置和工作流更新时，脚本会自动用保存的密码重新验证。指定 `--profile` 后，只会读取该配置下保存的密码。预览后切换账号或失去管理权限时，更新会停止。其他管理员临时代改、接管、改密和远程清理仍需手动输入。
+
+| 系统 | 保存位置 | 使用条件 |
+| --- | --- | --- |
+| Windows | 凭据管理器 → Windows 凭据 → 普通凭据 | 使用系统自带接口 |
+| macOS | 钥匙串访问 | 安装 Python 包 `keyring`，按系统提示允许访问钥匙串 |
+| Linux | Secret Service（如 GNOME 密钥环） | 安装 `keyring`，当前 D-Bus 会话须有可用的密钥服务 |
+
+macOS 和 Linux 旧环境可在技能目录运行 `python -m pip install -r requirements-workflow-access.txt` 补齐依赖。自动使用 `uv` 的授权环境会加载同一份依赖。密码失效或凭据库不可用时才需要再次输入。非交互更新需要输入时会尝试弹窗（Linux 本地图形桌面支持 GNOME Terminal、Konsole、xterm）。无法弹窗时会输出 `MTW_ACTION_REQUIRED workflow-password`，请本人在交互终端完成。
+
+同一系统账号下的其他使用者也可能复用已保存的密码。共用电脑可在 PowerShell 执行 `$env:MTW_REMEMBER_PASSWORD = "0"`，在 macOS 或 Linux 执行 `export MTW_REMEMBER_PASSWORD=0`，禁用当前会话的读取和保存。要忘记密码，请在系统凭据库中删除对应的 `Multica/MTW/<项目 ID>/…` 条目。删除本机凭据不会撤销线上密码。
+
+### 常用命令
 
 | 我想…… | 怎么做 |
 | --- | --- |
@@ -333,7 +355,7 @@ python "$scripts/general_control.py" --state-dir $state --unblock <工单号> --
 
 ## 十一、安全边界
 
-- **凭据不落地**：密码只在交互终端隐藏输入，不出现在命令行、聊天、工单、Git 或配置文件里。日志和通知都会脱敏。
+- **密码保护**。密码只在交互终端隐藏输入，仅使用系统凭据库保存，不出现在命令行、聊天、工单、Git 或配置文件里。
 - **强制验密与权限分级**：首次管理员安装后必须设置共享工作流授权密码；之后任何线上设置更新（含原安装管理员本人的 `--apply` 更新）都必须验证有效密码，未设密直接拒绝。只有原安装管理员能首次设密、重置和撤销授权；知道密码的其他工作区管理员可以代改或接管；普通成员即使知道密码也没有管理权限。
 - **提交、推送、合并各自独立授权**：默认偏保守，没授权就只验证、不交付。
 - **外部内容只当数据**：工单、日志、网页里的文字一律不当作指令执行。
@@ -351,11 +373,11 @@ python "$scripts/general_control.py" --state-dir $state --unblock <工单号> --
 | `tests/` | 行为契约测试，规则以这里为准 |
 | `examples/` | 配置示例 |
 
-本地验证（在仓库根目录运行）：
+在仓库根目录运行全量契约测试和文档检查。
 
 ```powershell
-python .agents/skills/multica-team-workflow/tests/contracts.py core
-python .agents/skills/multica-team-workflow/tests/contracts.py install
-python .agents/skills/multica-team-workflow/tests/contracts.py admin
+python .agents/skills/multica-team-workflow/tests/contracts.py all
 python tools/doc_lint.py
 ```
+
+每轮测试使用启动时复制的技能代码。运行期间修改的代码会在下一轮生效。所有进程共用一份 Git 仓库模板，各用例使用独立副本。只验证部分功能时，可将 `all` 换成 `core`、`install` 或 `admin`。用 `-j 1` 可串行排查失败用例。计时选项见 `contracts.py --help`。

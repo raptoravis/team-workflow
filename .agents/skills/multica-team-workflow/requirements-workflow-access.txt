@@ -1,2 +1,3 @@
 cryptography>=43
+keyring>=25; sys_platform == "darwin" or sys_platform == "linux"
 tzdata; sys_platform == "win32"

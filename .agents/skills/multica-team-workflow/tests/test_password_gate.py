@@ -21,13 +21,80 @@ class PasswordGate(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / ".multica"
 
+    def test_provision_profile_is_consistent_from_scope_check_through_apply(self):
+        self.home.mkdir()
+        path = self.home / "team.json"
+        config = dict(workspace="ws", project="p", control_issue="ctrl", profile="saved")
+        path.write_text(json.dumps(config))
+        api = gate.multica_api
+        self.addCleanup(api.profile.reset, api.profile.set(None))
+        self.addCleanup(api.workspace_id.reset, api.workspace_id.set(None))
+        seen = []
+
+        def read(*args):
+            seen.append(api.profile.get())
+            return {
+                ("workspace", "get"): dict(id="ws", name="ws", slug="ws"),
+                ("project", "get", "p"): dict(id="p", workspace_id="ws"),
+                ("user", "profile", "get"): dict(id="admin"),
+            }[args]
+
+        for extra, expected in ((["--profile", "selected"], "selected"), (["--profile="], None), ([], "saved")):
+            with (
+                self.subTest(profile=expected),
+                patch.object(api, "cli", side_effect=read),
+                patch.object(provision, "cli", side_effect=read),
+                patch.object(gate, "require_update_authorization") as authorize,
+                patch.object(provision, "team", side_effect=lambda *a, **kw: seen.append(api.profile.get())) as team,
+            ):
+                seen.clear()
+                provision.main([str(path), *extra])
+                authorize.assert_not_called()
+                provision.main([str(path), *extra, "--apply"])
+                self.assertEqual(set(seen), {expected})
+                self.assertEqual([call.args[0].get("profile") for call in team.call_args_list], [expected] * 2)
+                self.assertEqual(authorize.call_args.kwargs["profile"], expected or "")
+                self.assertEqual(authorize.call_args.kwargs["expected_actor"], "admin")
+                self.assertEqual(json.loads(path.read_text()), config)
+
+    def test_macos_window_preserves_opt_out_in_the_new_login_shell(self):
+        with (
+            patch.object(gate.sys, "platform", "darwin"),
+            patch.dict(gate.os.environ, MTW_PASSWORD_POPUP="1", MTW_REMEMBER_PASSWORD="0",
+                       SSH_CONNECTION="", SSH_TTY=""),
+            patch.object(gate.subprocess, "run") as run,
+        ):
+            self.assertEqual(gate.launch_window(["python", "/with spaces/wizard.py"]), "launched")
+            self.assertIn("env MTW_REMEMBER_PASSWORD=0 python '/with spaces/wizard.py'", run.call_args.args[0][2])
+
+    def test_linux_window_passes_arguments_directly_only_on_local_desktops(self):
+        cmd = ["python", "/with spaces/wizard.py", "--state-dir", "/work/a & b", "--pause"]
+        with (
+            patch.object(gate.sys, "platform", "linux"),
+            patch.dict(gate.os.environ, MTW_PASSWORD_POPUP="1", SSH_CONNECTION="", SSH_TTY="",
+                       DISPLAY="", WAYLAND_DISPLAY=""),
+            patch.object(gate.shutil, "which") as which,
+            patch.object(gate.subprocess, "Popen") as popen,
+        ):
+            self.assertIsNone(gate.launch_window(cmd))
+            with patch.dict(gate.os.environ, DISPLAY=":1", SSH_CONNECTION="remote"):
+                self.assertIsNone(gate.launch_window(cmd))
+            popen.assert_not_called()
+            for terminal, flags in (("gnome-terminal", ["--wait", "--"]), ("konsole", ["--separate", "-e"]),
+                                    ("xterm", ["-e"])):
+                with self.subTest(terminal=terminal), patch.dict(gate.os.environ, DISPLAY=":1"):
+                    which.side_effect = lambda name: "/bin/" + name if name == terminal else None
+                    self.assertIs(gate.launch_window(cmd), popen.return_value)
+                    popen.assert_called_once_with(["/bin/" + terminal, *flags, *cmd])
+                    popen.reset_mock()
+
     def test_online_update_gate_requires_a_verified_password_proof(self):
         home = self.home
         home.mkdir(parents=True, exist_ok=True)
         (home / "native.json").write_text(json.dumps(dict(workspace="ws", project="p", control_issue="ctrl")))
         verified = []
 
-        def fake_verify(h, prefix, challenge, proof_file):
+        def fake_verify(h, prefix, challenge, proof_file, **kwargs):
             verified.append((challenge, json.loads(proof_file.read_text())))
 
         def signer(cmd, **kw):
@@ -50,30 +117,61 @@ class PasswordGate(unittest.TestCase):
         self.assertIn(gate.ACTION_MARKER, buf.getvalue())
         self.assertIn("--workflow-access authorize --state-dir", buf.getvalue())
 
-        # 0b) check_valid_password via uv status refuses disabled password and unauthorized actors,
+        # 0b) The uv helper checks permissions and tries the credential store without prompting,
         # and passes PYTHONUTF8=1 + errors="replace" so Windows pipes decode Chinese output safely.
+        challenge = workflow_access.update_challenge("wizard-update")
+        proof_file = home / "proof.json"
         with (
             patch.object(gate, "has_crypto", return_value=False),
             patch.object(gate.subprocess, "run",
-                         return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(enabled=False, actor="a", owner="a")), stderr="")) as uv_run,
+                         return_value=subprocess.CompletedProcess([], 0, stdout='{"enabled":false,"signed":false}', stderr="")) as uv_run,
         ):
             with self.assertRaises(workflow_access.MissingPasswordError):
-                gate.check_valid_password(home, ["uv"])
+                gate.check_valid_password(home, ["uv"], challenge, proof_file)
+            self.assertIn("--saved-only", uv_run.call_args.args[0])
             self.assertEqual(uv_run.call_args.kwargs["errors"], "replace")
             self.assertEqual(uv_run.call_args.kwargs["env"]["PYTHONUTF8"], "1")
         with (
             patch.object(gate, "has_crypto", return_value=False),
             patch.object(gate.subprocess, "run",
-                         return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(enabled=True, actor="bob", owner="alice", manager=None)), stderr="")),
+                         return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="只有原安装管理员或经密码授权的接管管理员可以更新线上设置")),
         ):
             with self.assertRaisesRegex(ValueError, "只有原安装管理员"):
-                gate.check_valid_password(home, ["uv"])
+                gate.check_valid_password(home, ["uv"], challenge, proof_file)
         with (
             patch.object(gate, "has_crypto", return_value=False),
             patch.object(gate.subprocess, "run",
-                         return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(enabled=True, actor="bob", owner="alice", manager="bob")), stderr="")),
+                         return_value=subprocess.CompletedProcess([], 0, stdout='{"signed":false}', stderr="")),
         ):
-            gate.check_valid_password(home, ["uv"])
+            self.assertFalse(gate.check_valid_password(home, ["uv"], challenge, proof_file))
+
+        saved_commands = []
+
+        def saved_uv(cmd, **kw):
+            self.assertIn("--profile=selected", cmd)
+            if "verify-update" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"valid":true,"actor":"installer"}', stderr="")
+            self.assertIn("--saved-only", cmd)
+            saved_commands.append(cmd)
+            signer(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"signed":true}', stderr="")
+
+        with (
+            patch.object(gate, "crypto_prefix", return_value=["uv"]),
+            patch.object(gate, "has_crypto", return_value=False),
+            patch.object(gate.subprocess, "run", side_effect=saved_uv),
+            patch.object(gate, "run_in_terminal", side_effect=AssertionError("unnecessary prompt")),
+        ):
+            with self.assertRaisesRegex(ValueError, "账号"):
+                gate.require_update_authorization(home, interactive=False, purpose="wizard-update",
+                                                  profile="selected", expected_actor="other")
+            self.assertIn("--expected-actor=other", saved_commands[-1])
+            self.assertTrue(gate.require_update_authorization(home, interactive=False, purpose="wizard-update",
+                                                             profile="selected", expected_actor="installer"))
+            self.assertIn("--expected-actor=installer", saved_commands[-1])
+            with patch.object(gate, "_verify", side_effect=ValueError("签名无效")):
+                with self.assertRaisesRegex(ValueError, "签名无效"):
+                    gate.require_update_authorization(home, interactive=False, purpose="work-window", profile="selected")
 
         # 1) Interactive: prompt in this terminal, then verify the signed proof for this very request.
         with (

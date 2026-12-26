@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import symtable
 import sys
@@ -72,17 +73,29 @@ def check_undefined_names(source, filename="<string>"):
     return sorted(set(missing))
 
 
+def _file_stat(path):
+    """The parent is already resolved. Reject links and Windows reparse points at the leaf."""
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"Redirected runtime source: {path}")
+    return info
+
+
 def _files(root, *, use_cache=True):
     root_path = Path(root)
     paths = []
     sig = []
-    for folder, pattern in (("scripts", "*.py"), ("scripts", "*.mjs"), ("templates", "*.tmpl")):
-        for path in sorted((root_path / folder).glob(pattern)):
-            if path.is_symlink() or path.resolve() != path:
-                raise ValueError(f"Redirected runtime source: {path}")
-            st = path.stat()
-            if not path.is_file():
-                raise ValueError(f"Redirected runtime source: {path}")
+    for folder, suffixes in (("scripts", (".py", ".mjs")), ("templates", (".tmpl",))):
+        directory = root_path / folder
+        if directory.is_symlink() or directory.resolve() != directory:
+            raise ValueError(f"Redirected runtime source: {directory}")
+        if not directory.exists():
+            continue
+        for path in sorted(directory.iterdir()):
+            if not any(path.match("*" + suffix) for suffix in suffixes):
+                continue
+            st = _file_stat(path)
             rel = path.relative_to(root_path).as_posix()
             paths.append((rel, path))
             sig.append((rel, st.st_mtime_ns, st.st_size))
@@ -112,12 +125,15 @@ def _release_files(root):
     while pending:
         path = pending.pop()
         name = path.relative_to(root).as_posix()
+        if name in files:
+            _file_stat(path)
+            continue
         if path.is_symlink() or path.resolve() != path:
             raise ValueError(f"Redirected runtime entry: {path}")
         if name in directories and path.is_dir():
             pending.extend(path.iterdir())
             continue
-        if name in files or (name == ".mtw-release" and path.is_file()):
+        if name == ".mtw-release" and path.is_file():
             continue
         bytecode = re.fullmatch(r"scripts/__pycache__/(\w+)\.(?:cpython|pypy)-\d+t?(?:\.opt-[12])?\.pyc", name)
         if bytecode and f"scripts/{bytecode[1]}.py" in files and path.is_file():
@@ -155,9 +171,10 @@ def runtime_scripts(home, *, apply, source=SOURCE):
         already_verified = (version, sys.executable) in _VERIFIED_SOURCES
         with tempfile.TemporaryDirectory(dir=releases) as tmp:
             stage = Path(tmp) / version
+            for folder in {Path(name).parent for name in files}:
+                (stage / folder).mkdir(parents=True, exist_ok=True)
             for name, body in files.items():
                 path = stage / name
-                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(body)
                 if not already_verified and name.endswith(".py"):
                     compile(body, name, "exec")

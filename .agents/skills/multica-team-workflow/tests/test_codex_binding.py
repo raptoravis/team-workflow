@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import codex_binding as cb
@@ -45,6 +45,34 @@ class CodexBinding(unittest.TestCase):
             with patch.object(cb, "cli", return_value=state), self.assertRaises(ValueError):
                 cb.check_account(self.runtime)
             self.assertEqual(cb.profile.get(), previous)
+
+    def test_owner_scoped_binding_preserves_other_owner_legacy_binding(self):
+        scoped = self.file.with_name("device.other.json")
+        scoped.write_text(json.dumps(dict(self.pin, owner_id="other")), encoding="utf-8")
+        self.assertEqual(cb.device_binding(dict(self.runtime, owner_id="other"))["runtime_id"], "rt")
+        self.assertEqual(cb.device_binding(self.runtime)["runtime_id"], "rt")
+        scoped.write_text(json.dumps(self.pin), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            cb.device_binding(dict(self.runtime, owner_id="other"))
+
+    def test_default_home_is_derived_from_daemon_only(self):
+        status = dict(status="running", pid=123, daemon_id="device",
+                      workspaces=[dict(id="space", runtimes=["rt"])])
+        psutil = Mock(Error=OSError)
+        process = psutil.Process.return_value
+        process.name.return_value = "multica"
+        daemon = self.root / "other-user"
+        with patch.object(cb, "cli", return_value=status), patch.dict(sys.modules, psutil=psutil):
+            for platform, variable in (("win32", "USERPROFILE"), ("linux", "HOME"), ("darwin", "HOME")):
+                with self.subTest(platform=platform), patch.object(cb.sys, "platform", platform):
+                    process.environ.return_value = {variable: str(daemon)}
+                    self.assertEqual(cb.daemon_home(self.runtime, self.pin), str(daemon / ".codex"))
+                    process.environ.return_value["CODEX_HOME"] = str(self.root)
+                    self.assertEqual(cb.daemon_home(self.runtime, self.pin), str(self.root))
+                    for env in ({}, {variable: "relative"}):
+                        process.environ.return_value = env
+                        with self.assertRaisesRegex(ValueError, "CODEX_HOME"):
+                            cb.check_account(self.runtime)
 
     def test_wrong_home_stops_before_quota_probe(self):
         with patch.object(cb, "daemon_home", return_value="old"), patch.object(cb, "read_limits") as query:
