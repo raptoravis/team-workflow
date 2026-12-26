@@ -35,7 +35,7 @@ class LiveSelection(unittest.TestCase):
         self.check()
 
     def test_post_experiment_guides_require_explicit_digests(self):
-        for name in (".agents/skills/multica-team-workflow/README.md", "docs/yunxing-onboarding.md"):
+        for name in (".agents/skills/multica-team-workflow/README.md", ".mtw/verify/SKILL.md", "docs/yunxing-onboarding.md"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"guide\n")

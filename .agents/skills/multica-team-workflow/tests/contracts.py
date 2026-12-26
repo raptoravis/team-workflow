@@ -12,6 +12,27 @@ from pathlib import Path
 # Contract tests must never open a real password window on the developer's desktop.
 os.environ.setdefault("MTW_PASSWORD_POPUP", "0")
 
+# Strip ambient Multica task identity env vars so offline contract tests run
+# identically inside a Multica agent task and in clean CI environments.
+_AMBIENT_MULTICA_KEYS = (
+    "MULTICA_AGENT_ID",
+    "MULTICA_TASK_ID",
+    "MULTICA_RUN_ID",
+    "MULTICA_WORKSPACE_ID",
+    "MULTICA_DAEMON_ID",
+    "MULTICA_TASK_WORK_DIR",
+    "MULTICA_TASK_ENV_FILE",
+    "MULTICA_TASK_CONFIG_ROOT",
+    "MULTICA_CLI_PATH",
+    "MULTICA_GH_PATH",
+)
+
+
+def _isolate_test_env():
+    os.environ.setdefault("MTW_PASSWORD_POPUP", "0")
+    for key in _AMBIENT_MULTICA_KEYS:
+        os.environ.pop(key, None)
+
 TESTS_DIR = Path(__file__).resolve().parent
 
 ADMIN_MODULES = {
@@ -103,7 +124,7 @@ def shard(module):
 
 
 def _worker_init(tests_dir_str, verified_runtime=""):
-    os.environ.setdefault("MTW_PASSWORD_POPUP", "0")
+    _isolate_test_env()
     for folder in (str(Path(tests_dir_str).parent / "scripts"), tests_dir_str):
         if folder not in sys.path:
             sys.path.insert(0, folder)
@@ -168,6 +189,7 @@ def _build_chunks(suite):
 
 
 def main(argv=None):
+    _isolate_test_env()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=("core", "install", "admin", "all"))
     parser.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker count (1 for serial)")
