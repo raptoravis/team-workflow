@@ -3,6 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from runtime_auth import auth_context_message, codex_auth_context, persistent_auth_context, quota_block_message
 
