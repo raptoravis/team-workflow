@@ -1,0 +1,23 @@
+{
+  "format": "mtw-tests-manifest-v1",
+  "scope": "21e10c08028f106b",
+  "last_verified_sha": "a41987b8d69d942c9905d6e2095fee7f0f3078d0",
+  "items": {
+    "immutable-runtime-bundle-release": {
+      "status": "covered",
+      "feature_commit": "7af4cb2cafa821a59101563ff67ca8d7b361d4b3",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_runtime_bundle.py",
+        ".agents/skills/multica-team-workflow/tests/test_runtime_release.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_runtime_bundle.py",
+        "tools/test_sandbox_harness.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "a41987b8d69d942c9905d6e2095fee7f0f3078d0",
+      "reason": ""
+    }
+  }
+}

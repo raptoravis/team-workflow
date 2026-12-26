@@ -76,6 +76,27 @@ class SandboxTests(unittest.TestCase):
         finally:
             self.assertTrue(self.invoke("cleanup")["sandbox_removed"])
 
+    def test_doctor_publishes_and_verifies_immutable_runtime_snapshot_in_external_sandbox(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import runtime_bundle as bundle
+
+        meta = self.invoke("launch")
+        try:
+            report = self.invoke("doctor")
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["status"], "ok")
+            by_name = {row["name"]: row for row in report["checks"]}
+            snap = by_name["runtime_bundle_snapshot"]
+            self.assertTrue(snap["ok"])
+            self.assertRegex(snap["release"], r"^[0-9a-f]{24}$")
+            releases_dir = Path(meta["state_dir"]) / "releases"
+            release_root = releases_dir / snap["release"]
+            self.assertEqual((release_root / ".mtw-release").read_text(encoding="ascii"), snap["release"])
+            self.assertEqual(bundle.installed_home(release_root / "scripts" / "worker_context.py"), Path(meta["state_dir"]))
+            bundle.validate_cache_entry(releases_dir)
+        finally:
+            self.assertTrue(self.invoke("cleanup")["sandbox_removed"])
+
     def test_forbidden_subprocess_fails_even_if_caller_swallows_error(self):
         meta = {"seed_repo": str(self.sandbox), "multica_config_root": str(self.base)}
         for cmd in (["git", "ls-remote", "origin"], ["gh", "api"], ["codex", "debug", "models"], ["multica"]):
