@@ -1,6 +1,8 @@
 """Offline checks for scoped Dev execution and opt-in model allocation."""
 
+import contextlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -123,6 +125,75 @@ class DevChecks(unittest.TestCase):
     def test_rejects_untrusted_revision(self):
         with self.assertRaises(ValueError):
             dev.snapshot("--output=other")
+
+    def _make_dir_link(self, link, target):
+        try:
+            os.symlink(str(target), str(link), target_is_directory=True)
+            self.addCleanup(lambda p=link: p.unlink(missing_ok=True))
+            return
+        except OSError:
+            if sys.platform != "win32":
+                raise
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+        self.addCleanup(lambda p=link: os.rmdir(p) if p.exists() else None)
+
+    def test_execute_rejects_in_tree_evidence_dir_variants_without_running_steps(self):
+        selected = dev.plan(SPEC, REPO, BACK, ordinary=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            outside = root / "outside"
+            work.mkdir()
+            outside.mkdir()
+            (work / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+            (work / "__pycache__").mkdir()
+            (work / ".git").write_text("gitdir: ../repo/.git/worktrees/work\n", encoding="utf-8")
+            link_to_work = root / "link_to_work"
+            self._make_dir_link(link_to_work, work)
+            link_to_outside = work / "link_to_outside"
+            self._make_dir_link(link_to_outside, outside)
+
+            calls = []
+            def spy_run(cwd, cmd, path):
+                calls.append((cwd, cmd, path))
+                return 0
+
+            bad_cases = [
+                ("worktree_root", work, None),
+                ("plain_subdir", work / "in_tree_ev", work / "in_tree_ev"),
+                ("relative_subdir", "in_tree_rel", work / "in_tree_rel"),
+                ("gitignored_subdir", work / "__pycache__" / "in_tree_ev", work / "__pycache__" / "in_tree_ev"),
+                ("dot_git_file_subpath", work / ".git" / "in_tree_ev", None),
+                ("symlink_into_worktree", link_to_work / "in_tree_ev", work / "in_tree_ev"),
+                ("symlink_inside_worktree", link_to_outside / "ev", outside / "ev"),
+            ]
+            with contextlib.chdir(work):
+                for label, ev_path, must_not_exist in bad_cases:
+                    with self.subTest(case=label):
+                        with self.assertRaisesRegex(ValueError, "Evidence must be outside the worktree"):
+                            dev.execute(selected, {}, ev_path, lambda: True, run=spy_run)
+                        self.assertEqual(calls, [])
+                        if must_not_exist is not None:
+                            self.assertFalse(must_not_exist.exists())
+
+                # Relative path outside worktree succeeds.
+                ok_res = dev.execute(selected, {}, "../outside_rel_ev", lambda: True, run=spy_run)
+                self.assertTrue(ok_res["ok"])
+                self.assertTrue(calls)
+
+            # Main checkout where `.git` is a directory also rejects `.git/...`.
+            work_dir_git = root / "work_dir_git"
+            (work_dir_git / ".git").mkdir(parents=True)
+            calls.clear()
+            with contextlib.chdir(work_dir_git):
+                with self.assertRaisesRegex(ValueError, "Evidence must be outside the worktree"):
+                    dev.execute(selected, {}, work_dir_git / ".git" / "in_tree_ev", lambda: True, run=spy_run)
+                self.assertEqual(calls, [])
+                self.assertFalse((work_dir_git / ".git" / "in_tree_ev").exists())
 
     def test_dev_dependency_reuse_does_not_replace_type_or_unit_checks(self):
         selected = dev.plan(SPEC, REPO, FRONT, ordinary=True)

@@ -1,5 +1,8 @@
+import contextlib
 import copy
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -478,7 +481,9 @@ class NativeVerifyTests(unittest.TestCase):
             # Unknown paths runs all scoped commands defensively
             self.assertEqual(len(checks_mod.select_commands_for_paths(spec, None)), 3)
 
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"500.n5.verify.{VER_ID}"
             self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
             io.git_state["diff_names"]["staged"] = ["backend/app/main.py"]
@@ -495,6 +500,8 @@ class NativeVerifyTests(unittest.TestCase):
 
     def test_check_scope_and_trusted_config_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
             spec = Path(tmp) / "checks.json"
             spec.write_text(json.dumps(dict(executor="host", commands=[["python", "-V"]],
                 scoped_commands=[dict(paths=["src/"], commands=[["pytest"]])])), encoding="utf8")
@@ -505,7 +512,7 @@ class NativeVerifyTests(unittest.TestCase):
                 ("stage-1", {}, "untrusted_checks_file"),
             ):
                 with self.subTest(stage=stage, error=error):
-                    io = FakeVerifyIO(tmp)
+                    io = FakeVerifyIO(work)
                     self._seed_issue(io, stage="mtw:verify:" + stage, ticket=f"500.n5.verify.{VER_ID}")
                     verifier = self._make_verifier(io)
                     verifier.runtime_home = Path(tmp)
@@ -553,7 +560,9 @@ class NativeVerifyTests(unittest.TestCase):
     def test_report_failure_after_checks_and_independent_acceptance(self):
         for stage, outcome in (("stage-1", "reject"), ("stage-2", "regression"), ("stage-1", "human")):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
-                io = FakeVerifyIO(tmp)
+                work = Path(tmp) / "work"
+                work.mkdir()
+                io = FakeVerifyIO(work)
                 ticket = f"500.n5.verify.{VER_ID}"
                 self._seed_issue(io, stage="mtw:verify:" + stage, ticket=ticket)
                 io.runs[ISSUE_ID].append(dict(id="run", status="running", agent_id=VER_ID))
@@ -572,7 +581,7 @@ class NativeVerifyTests(unittest.TestCase):
                     spec = Path(tmp) / "checks.json"
                     spec.write_text(json.dumps(dict(executor="host", commands=[["pytest"]])))
                     io.cmd_results[("pytest",)] = 1
-                    self.assertFalse(worker.run_checks(checks_file=spec, evidence_dir=tmp)["ok"])
+                    self.assertFalse(worker.run_checks(checks_file=spec, evidence_dir=Path(tmp) / "ev")["ok"])
                 self.assertNotIn("mtw_result", meta)
                 args = ["--action", "report-failure", "--ticket", ticket, "--outcome", outcome,
                         "--workspace", WS, "--project", PROJ, "--repository", REPO, "--branch", BRANCH,
@@ -750,11 +759,13 @@ class NativeVerifyTests(unittest.TestCase):
         io.git_state.update(branch="", head=SHA_MERGED, tree=SHA_MERGED_TREE, head_tree=SHA_MERGED_TREE)
         io.runs[ISSUE_ID].append(dict(id="run", status="running", agent_id=VER_ID))
         meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), run_id="run"))
-        self.assertTrue(self._make_verifier(io).run_checks(checks_file=spec, evidence_dir=tmp)["ok"])
+        self.assertTrue(self._make_verifier(io).run_checks(checks_file=spec, evidence_dir=Path(tmp) / "ev")["ok"])
 
     def test_stage2_accepts_legacy_published_chain_only_after_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"800.n8.verify.{VER_ID}"
             claim, meta = self._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
             for key in ("mtw_candidate", "mtw_review_input", "mtw_reviewed", "mtw_tested", "mtw_published"):
@@ -776,7 +787,9 @@ class NativeVerifyTests(unittest.TestCase):
 
     def test_stage2_plan_and_finalize_skip_tip_when_only_mtw_metadata_changed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"800.n8.verify.{VER_ID}"
             self._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
             io.gh_state["pr_view"]["910"] = {
@@ -1042,7 +1055,9 @@ class NativeVerifyTests(unittest.TestCase):
     def test_finalize_recovers_from_transient_network_errors(self):
         # Case A: transient write failure where write did NOT land -> retries safely after ownership readback.
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"920.n1.verify.{VER_ID}"
             claim, meta = self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
             io.runs[ISSUE_ID].append({"id": "run-fin-a", "status": "running", "agent_id": VER_ID})
@@ -1074,7 +1089,9 @@ class NativeVerifyTests(unittest.TestCase):
 
         # Case B: lost response (write DID land before network error) -> confirms via readback, no replay.
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"921.n1.verify.{VER_ID}"
             claim, meta = self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
             io.runs[ISSUE_ID].append({"id": "run-fin-b", "status": "running", "agent_id": VER_ID})
@@ -1288,7 +1305,9 @@ class NativeVerifyTests(unittest.TestCase):
 
     def test_stage2_skips_tip_and_reverify_when_drift_is_disjoint_from_pr(self):
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"934.n1.verify.{VER_ID}"
             self._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
             io.gh_state["pr_view"]["910"] = {
@@ -1514,6 +1533,130 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertIn("stale_manual_rerun", res["reasons"])
             self.assertNotIn("other_agent_run_active", res["reasons"])
             self.assertNotIn("mtw_result", meta)
+
+    def _make_dir_link(self, link, target):
+        try:
+            os.symlink(str(target), str(link), target_is_directory=True)
+            self.addCleanup(lambda p=link: p.unlink(missing_ok=True))
+            return
+        except OSError:
+            if sys.platform != "win32":
+                raise
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+        self.addCleanup(lambda p=link: os.rmdir(p) if p.exists() else None)
+
+    def test_run_checks_rejects_in_tree_evidence_dir_before_mkdir_or_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            outside = root / "outside"
+            work.mkdir()
+            outside.mkdir()
+            (work / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+            (work / "__pycache__").mkdir()
+            # Simulate a git worktree where `.git` is a regular file pointer.
+            (work / ".git").write_text("gitdir: ../repo/.git/worktrees/work\n", encoding="utf-8")
+            link_to_work = root / "link_to_work"
+            self._make_dir_link(link_to_work, work)
+            link_to_outside = work / "link_to_outside"
+            self._make_dir_link(link_to_outside, outside)
+
+            spec = root / "checks.json"
+            spec.write_text(json.dumps({"executor": "host", "commands": [["pytest", "-q"]]}), encoding="utf-8")
+
+            io = FakeVerifyIO(work)
+            ticket = f"960.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            executed = []
+
+            def spy_run_cmd(cwd, command, log_file, timeout=3600):
+                executed.append((command, log_file))
+                Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+                Path(log_file).write_text("ok\n", encoding="utf-8")
+                return 0, 0.1, "ok"
+
+            io.run_cmd = spy_run_cmd
+            verifier = self._make_verifier(io)
+            ctx = verifier._load_context()
+
+            bad_paths = [
+                ("worktree_root", work, None),
+                ("plain_subdir", work / "in_tree_verify_ev", work / "in_tree_verify_ev"),
+                ("gitignored_subdir", work / "__pycache__" / "in_tree_verify_ev", work / "__pycache__" / "in_tree_verify_ev"),
+                ("dot_git_file_subpath", work / ".git" / "in_tree_verify_ev", None),
+                ("dot_git_file", work / ".git", None),
+                ("symlink_into_worktree", link_to_work / "in_tree_verify_ev", work / "in_tree_verify_ev"),
+                ("symlink_inside_worktree", link_to_outside / "ev", outside / "ev"),
+            ]
+            for label, ev_path, must_not_exist in bad_paths:
+                with self.subTest(case=label):
+                    res = verifier.run_checks(checks_file=spec, evidence_dir=ev_path)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["reasons"], ["evidence_inside_worktree"])
+                    self.assertEqual(executed, [])
+                    self.assertEqual(nv.Receipt(verifier, ctx).read(), [])
+                    if must_not_exist is not None:
+                        self.assertFalse(must_not_exist.exists())
+
+            # Relative in-tree path when cwd == work is rejected; `../outside_ev` is allowed.
+            with contextlib.chdir(work):
+                rel_bad = verifier.run_checks(checks_file=spec, evidence_dir="in_tree_rel")
+                self.assertFalse(rel_bad["ok"])
+                self.assertEqual(rel_bad["reasons"], ["evidence_inside_worktree"])
+                self.assertFalse((work / "in_tree_rel").exists())
+                self.assertEqual(executed, [])
+
+                rel_ok = verifier.run_checks(checks_file=spec, evidence_dir="../outside_rel_ev")
+                self.assertTrue(rel_ok["ok"])
+                self.assertEqual(len(executed), 1)
+                self.assertEqual(len(nv.Receipt(verifier, ctx).read()), 1)
+
+            # A subsequent rejected call must not wipe the previously minted valid receipt.
+            again_bad = verifier.run_checks(checks_file=spec, evidence_dir=work / "after_valid_ev")
+            self.assertFalse(again_bad["ok"])
+            self.assertEqual(again_bad["reasons"], ["evidence_inside_worktree"])
+            self.assertFalse((work / "after_valid_ev").exists())
+            self.assertEqual(len(nv.Receipt(verifier, ctx).read()), 1)
+
+            # Main checkout where `.git` is a directory must also reject `.git/...`.
+            work_dir_git = root / "work_dir_git"
+            (work_dir_git / ".git").mkdir(parents=True)
+            io_git_dir = FakeVerifyIO(work_dir_git)
+            self._seed_issue(io_git_dir, stage="mtw:verify:stage-1", ticket=f"961.n1.verify.{VER_ID}")
+            git_dir_res = self._make_verifier(io_git_dir).run_checks(
+                checks_file=spec, evidence_dir=work_dir_git / ".git" / "in_tree_ev"
+            )
+            self.assertFalse(git_dir_res["ok"])
+            self.assertEqual(git_dir_res["reasons"], ["evidence_inside_worktree"])
+            self.assertFalse((work_dir_git / ".git" / "in_tree_ev").exists())
+
+            # Stage-2: outside base dir whose `<head>` child redirects into worktree must be rejected.
+            io_s2 = FakeVerifyIO(work)
+            s2_ticket = f"962.n1.verify.{VER_ID}"
+            claim, meta = self._seed_issue(io_s2, stage="mtw:verify:stage-2", ticket=s2_ticket)
+            io_s2.runs[ISSUE_ID].append({"id": "run-s2", "status": "running", "agent_id": VER_ID})
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run-s2"))
+            io_s2.gh_state["pr_view"]["910"] = {
+                "number": 910, "state": "MERGED", "headRefOid": SHA_COMMIT,
+                "mergeCommit": {"oid": SHA_MERGED}, "baseRefName": BRANCH, "isCrossRepository": False,
+            }
+            io_s2.git_state.update(fetch_head=SHA_MERGED, branch="", head=SHA_MERGED, tree=SHA_MERGED_TREE, head_tree=SHA_MERGED_TREE)
+            s2_executed = []
+            io_s2.run_cmd = lambda cwd, cmd, log, timeout=3600: (s2_executed.append(cmd) or (0, 0.1, "ok"))
+            v2 = self._make_verifier(io_s2)
+            self.assertEqual(v2.stage2_plan()["outcome"], "ready")
+            s2_ev_base = root / "stage2_ev"
+            s2_ev_base.mkdir()
+            self._make_dir_link(s2_ev_base / SHA_MERGED, work)
+            s2_res = v2.run_checks(checks_file=spec, evidence_dir=s2_ev_base)
+            self.assertFalse(s2_res["ok"])
+            self.assertEqual(s2_res["reasons"], ["evidence_inside_worktree"])
+            self.assertEqual(s2_executed, [])
+            self.assertEqual(nv.Receipt(v2, v2._load_context()).read(), [])
 
 
 if __name__ == "__main__":
