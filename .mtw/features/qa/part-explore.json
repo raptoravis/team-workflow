@@ -15,21 +15,21 @@
         "priority": "P0",
         "precondition": "在临时裸仓与克隆工作树中构造 `mtw-features-v2` 索引与多目录 `part-*.json` 分片。",
         "expected": "仅索引声明的合法分片通过校验；重复键、重复 ID、越界 part key、脏工作树或改非 `.mtw/features/**` 文件均被 `check_publication` 拒绝。",
-        "evidence": "test_feature_catalog.py 全量用例通过。"
+        "evidence": "test_feature_catalog.py 的 ERMT-31 用例覆盖暂存分片重复键/回归 ID、分片替换、未索引新增、全分片 scope 迁移、优先级优先顺序与纯测试资产新鲜度。"
       },
       "paths": [
         {
           "id": "split-publication-validation",
           "profile": "creator",
           "requires": [],
-          "focus": "测试 `check_publication` 与 `catalog_summary` 在分片新增/删除、跨分片 ID 冲突、scope 迁移模式与空清单引导探测下的行为。",
-          "expected": "缺失/空清单准确请求 bootstrap，跨分片冲突与非法路径零漏网，同仓同分支 scope 迁移模式精确返回 `scope_mismatch`。"
+          "focus": "测试 `check_publication` 与 `catalog_summary` 在分片新增/删除、跨分片 ID 冲突、scope 迁移模式与空清单引导探测下的行为。覆盖暂存分片重复键和回归 ID、已索引分片替换及未索引分片新增。",
+          "expected": "缺失/空清单准确请求 bootstrap，跨分片冲突与非法路径零漏网，同仓同分支 scope 迁移模式精确返回 `scope_mismatch`。合法替换通过，未索引新增被拒绝，scope 迁移要求全部分片与索引一致。"
         },
         {
           "id": "priority-inference-and-delta",
           "profile": "creator",
           "requires": [],
-          "focus": "验证 `feature_priority_rank`、`module_priority_rank` 及 Testcasebot 提交后的 `catalog_delta` 分类。",
+          "focus": "验证 `feature_priority_rank`、`module_priority_rank` 及 Testcasebot 提交后的 `catalog_delta` 分类。覆盖回归优先级与分片路径优先级的顺序，以及发布测试资产后的目录状态。",
           "expected": "显式 priority 优先，关键词推断中核心词赢平局；纯 `.mtw/tests/` 合法提交被识别为 `test_assets_only` 而不误报清单落后。"
         }
       ]

@@ -39,14 +39,14 @@
       "name": "串行合并槽位、PR 交付门禁与合并后基线回归建单",
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
-      "change": "通过单一合并槽位串行控制 PR 合并，区分普通工单与优化工单的 commit/push/merge 细粒度授权，支持技术负责人委派的 PR 合并请求，并在非快进合并后执行 Stage-2 复验及自动拆建 high 级基线回归 Bug 单。",
-      "focus": "验证合并槽位互斥、提交/推送/合并独立授权拦截、结果不明写入零盲目重放及 Stage-2 失败后的回归流转。",
+      "change": "通过单一合并槽位串行控制 PR 合并，区分普通工单与优化工单的 commit/push/merge 细粒度授权，支持技术负责人委派的 PR 合并请求，并在非快进合并后执行 Stage-2 复验及自动拆建 high 级基线回归 Bug 单。返工重提时，Dev 提交与 Testcase 交接共用候选记录逻辑，绑定已存在且包含于候选历史的远端交付分支 SHA。",
+      "focus": "验证合并槽位互斥、提交/推送/合并独立授权拦截、结果不明写入零盲目重放及 Stage-2 失败后的回归流转。验证已开 PR 的返工候选与远端交付分支的一致性。",
       "regression": {
         "id": "reg-serial-merge-and-regression",
         "priority": "P0",
         "precondition": "构造多张并发待合并候选单及模拟 GitHub PR/CI 状态（含快进合并、非快进合并与合并超时未知状态）。",
         "expected": "同一时刻仅一张工单持有合并槽位；未授权动作只验不推/不合；超时状态先核实远端实际结果绝不盲目重发；Stage-2 复验发现回归时自动路由 mtw:[bug] 基线回归单。",
-        "evidence": "test_pr_merge.py、test_baseline_regression.py 与 test_gate.py 验证记录。"
+        "evidence": "test_pr_merge.py、test_baseline_regression.py 与 test_gate.py 验证记录。 ERMT-26 自动化证据见 test_dispatch_efficiency.py、test_native_verify.py 与 test_unified_intake.py。"
       },
       "paths": [
         {
@@ -62,6 +62,13 @@
           "requires": [],
           "focus": "模拟非快进合并触发 Stage-2 复验失败及 baseline_regression.py 后续建单。",
           "expected": "准确携带合并 PR 上下文与 mtw:source:verifybot 标签进入托管 Todo 队列，默认赋予 high 优先级。"
+        },
+        {
+          "id": "open-pr-rework",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在隔离仓库模拟已开 PR 返工重提，分别走 Dev 提交和 Testcase 交接，检查远端 ref 与候选历史，再模拟交付分支保持原位、快进、改写或消失。",
+          "expected": "两条提交路径均记录同一合法远端 SHA；错误 ref 或无法证明远端 SHA 包含于候选历史时拒绝记录。远端等于候选提交时无需推送；远端仍为记录值且可快进到候选时可交付。远端自行快进或分支消失时返回 outdated（remote_branch_changed），历史被改写时转人工（remote_branch_rewritten）。"
         }
       ]
     },
