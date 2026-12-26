@@ -8,14 +8,14 @@
       "name": "管理员与成员套件非交互预览装配及部分节点刷新",
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
-      "change": "wizard.py 与 native.py 支持单工作区 `mtw:` 前缀管理员套件和成员执行节点的幂等预览/应用、模型档位切换（fast/balanced/quality）、指定节点免停机或强制刷新、引擎切换及卸载清理。",
-      "focus": "在离线假平台桩下验证管理员套件预览零写入、--reuse 配置保持、--refresh-nodes 局部刷新与模型分层绑定。",
+      "change": "wizard.py 与 native.py 支持单工作区 `mtw:` 前缀管理员套件和成员执行节点的幂等预览/应用、模型档位切换（fast/balanced/quality）、指定节点免停机或强制刷新、引擎切换及卸载清理。复用时将伴生管理节点与 Dispatchbot 的历史模型和推理档位比较，保留独立配置，使原本一致的节点跟随 Dispatchbot 的变更。",
+      "focus": "在离线假平台桩下验证管理员套件预览零写入、--reuse 配置保持、--refresh-nodes 局部刷新与模型分层绑定，并核对伴生节点独立档位的保留与继承。",
       "regression": {
         "id": "reg-wizard-offline-preview",
         "priority": "P0",
         "precondition": "初始化树外离线沙盒与 MockMulticaBackend（writes 计数初始为 0）。",
-        "expected": "不带 --apply 的 wizard.py 完整输出角色、工作树与 Autopilot 变更计划，且平台写入次数严格为 0；--reuse 未显式覆盖的线上授权与排班设置完整保留。",
-        "evidence": "test_wizard.py, test_node_refresh.py, test_model_settings.py"
+        "expected": "不带 --apply 的 wizard.py 完整输出角色、工作树与 Autopilot 变更计划，且平台写入次数严格为 0；--reuse 未显式覆盖的线上授权与排班设置完整保留。伴生节点的独立模型与推理档位在复用时保留，原配置一致的节点跟随 Dispatchbot 的模型或推理档位变更。",
+        "evidence": "test_wizard.py, test_node_refresh.py, test_model_settings.py, test_testbot.py"
       },
       "paths": [
         {
@@ -31,6 +31,27 @@
           "requires": [],
           "focus": "运行 test_wizard.py、test_node_refresh.py 与 test_model_settings.py，核对复用安装、按范围刷新和模型分层。",
           "expected": "复用保留现有配置，局部刷新只更新选中节点，模型分层按角色生效。"
+        },
+        {
+          "id": "reuse-companion-effort",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 test_generalbot_balanced_reuse_is_idempotent，核对 balanced 安装后重复装配的状态与代理更新计数。",
+          "expected": "Generalbot 与 Dispatchbot 共用模型时保留各自推理档位，重复装配不更新代理。"
+        },
+        {
+          "id": "reuse-companion-overrides",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 test_reuse_preserves_companion_efforts_until_explicit_override，依次验证无覆盖复用、单节点档位覆盖与 fast 分层。",
+          "expected": "Issuebot、Featurebot、Explorebot 和 Generalbot 保留已设置的推理档位，无覆盖复用不更新代理；显式覆盖 Featurebot 只改变该节点，显式 fast 按层级重算。"
+        },
+        {
+          "id": "reuse-dispatch-inheritance",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 test_dispatch_changes_only_propagate_to_matching_companions，依次仅更改 Dispatchbot 推理档位和模型。",
+          "expected": "此前与 Dispatchbot 设置一致的 Explorebot 跟随两次变更；已独立配置推理档位的 Issuebot 和已独立配置模型的 Featurebot 保留原设置。"
         }
       ]
     },
