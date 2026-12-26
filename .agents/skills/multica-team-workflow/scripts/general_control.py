@@ -15,8 +15,8 @@ from multica_api import check_scope, cli, load
 from native import native_agents, native_state
 from native_autopilots import TERMINAL, legacy_specs, rule_specs, validate_schedule
 from native_contract import (valid_sha, parse_candidate, POLICY, PR_MERGE_STAGE, pr_merge_request_valid, BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY,
-                             matches_control, parse_ticket, scope_digest, work_schedule_summary, work_window_summary, work_item_source_valid)
-from native_health import quota_failure
+                             parse_ticket, scope_digest, work_schedule_summary, work_window_summary, work_item_source_valid)
+from native_health import check_admin_cache_locks, load_admin_control_context, quota_failure
 from resources import save
 from setup_workflow import matches_scope
 
@@ -31,23 +31,13 @@ def digest(value):
 
 
 def guard(state, api, now):
-    owner = state["owner"]
-    require(api("user", "profile", "get")["id"] == owner, "仅原安装管理员可操作")
-    from workflow_admin import require_admin
-    require_admin(api("workspace", "member", "list"), owner)
-    node = native_agents(state)[0]
-    dispatch = api("agent", "get", node["agent_id"])
-    require(dispatch["id"] == node["agent_id"] == state["embedded"]["dispatcher_agent"]
-            and dispatch["name"] == node["agent_name"] and dispatch["owner_id"] == owner
-            and dispatch["runtime_id"] == state["bindings"][node["agent_name"]]
-            and matches_scope(state, dispatch, "dispatch") and not dispatch.get("archived_at"),
-            "Dispatch 身份变化")
-    control = api("issue", "get", state["control_issue"])
-    meta = control["metadata"]
-    scope = scope_digest(state)
-    require(matches_control(control, state["control_issue"], state["project"], scope)
-            and control["workspace_id"] == state["workspace"] and meta.get("mtw_native_scope") == scope
-            and meta.get("mtw_dispatcher_id") == dispatch["id"], "CONTROL 身份变化")
+    ctx = load_admin_control_context(
+        state, api=api, require_member_admin=True, verify_aux_publishers=False,
+        check_archived=True, check_workspace=True,
+        dispatch_check=lambda a: require(a["id"] == state["embedded"]["dispatcher_agent"], "Dispatch 身份变化"),
+        owner_error="仅原安装管理员可操作", dispatch_error="Dispatch 身份变化", control_error="CONTROL 身份变化",
+    )
+    dispatch, meta = ctx["dispatch"], ctx["metadata"]
     window = work_window_summary(meta.get(WORK_WINDOW_KEY), now=now)
     schedule = work_schedule_summary(meta.get(WORK_SCHEDULE_KEY), now=now)
     schedule_closed = (not window and bool(schedule) and (
@@ -383,8 +373,8 @@ def manage(home, args, api=cli):
     require(not any(os.getenv(k) for k in ("MULTICA_TASK_ID", "MULTICA_AGENT_ID", "MULTICA_RUN_ID")),
             "仅限安装管理员本机终端，禁止从 Agent 或自动化调用")
     with installation_lock(home, "Generalbot admin") if args.apply else nullcontext():
-        require(not any((home / name).exists() for name in ("cleanup-state.json", "admin-switch.json")),
-                "安装清理或管理员切换中")
+        check_admin_cache_locks(home, block_admin_switch=True,
+                                admin_switch_error="安装清理或管理员切换中", cleanup_error="安装清理或管理员切换中")
         state = native_state(home)
         require((args.unblock or state.get("general_enabled")) and state.get("control_issue"), "请先安装 Generalbot")
         check_scope(state)

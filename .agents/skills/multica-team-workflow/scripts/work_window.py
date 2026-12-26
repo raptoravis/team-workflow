@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from multica_api import check_scope, cli, hydrate_instructions
 import queue_drain
 from native import native_agents, native_state
-from native_autopilots import PROJECT_REPORTS, parse_protection_receipt, plan_rules, validate_schedule
+from native_autopilots import PROJECT_REPORTS, plan_rules, validate_schedule
 from native_contract import (
     DRAIN_MARKER,
     WORK_SCHEDULE_KEY,
@@ -35,23 +35,21 @@ from native_contract import (
     work_schedule_summary,
     work_window_summary,
 )
-from native_health import _verify_live_rule, control_snapshot, health_summary, quota_activation, read_histories, release_hold
+from native_health import (
+    PY_DISPATCH_MARKER, active_rule_plans, control_snapshot, dispatch_instruction_support,
+    health_summary, load_admin_control_context, pause_managed_rules, protection_state,
+    read_histories, release_hold, retired_autopilot_ids,
+)
 from resources import save
 
 
-PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
 IN_FLIGHT_POLICY = "stop_new_dispatch_only_never_kill_running"
 DRAIN_POLICY = "stop_exploration_and_creation_continue_existing_issues"
 TIMED_POLICY = "explore_and_create_until_deadline_then_drain_existing_issues"
 
 
 def _runtime_support(instructions):
-    lines = (instructions or "").splitlines()
-    if WORK_WINDOW_MARKER in lines:
-        return "work_window_marker"
-    if PY_DISPATCH_MARKER in lines:
-        return "py_dispatch"
-    return "unsupported"
+    return dispatch_instruction_support(instructions, WORK_WINDOW_MARKER, "work_window_marker")
 
 
 def _validate_timezone(tz_name):
@@ -136,53 +134,23 @@ def configure(
     elif pause_at is not None:
         pause_utc, tz_name, rolled_to_next_day = parse_pause_at(pause_at, now=now_utc, timezone_name=tz_name)
 
-    home = Path(home).expanduser().resolve()
-    if apply and (home / "admin-switch.json").exists():
-        raise ValueError("管理员切换中，不能修改工作窗口或自动化状态")
-    if (home / "cleanup-state.json").exists():
-        raise ValueError("Cleanup is in progress")
-    state = native_state(home)
-    check_scope(state)
-    user = cli("user", "profile", "get")
-    if user["id"] != state.get("owner"):
-        raise ValueError("Use the original administrator's native cache and account")
-    if apply:
-        from workflow_admin import require_admin
-        require_admin(cli("workspace", "member", "list"), user["id"])
-    nodes = native_agents(state)
-    if not nodes or not state.get("control_issue"):
-        raise ValueError("Select the original administrator's native installation cache")
-    node = nodes[0]
-    scan = next((n for n in nodes if n.get("role") in ("Featurebot", "Scanbot")), None)
-    test_node = next((n for n in nodes if n.get("role") in ("Testcasebot", "Testbot")), None)
-
-    def identity():
-        return control_snapshot(state, user["id"], node, scan, test_node, cli)[0]
-
-    metadata, dispatch = control_snapshot(state, user["id"], node, scan, test_node, cli)
+    ctx = load_admin_control_context(
+        home, api=cli, apply=apply, require_control_issue=True,
+        admin_switch_error="管理员切换中，不能修改工作窗口或自动化状态",
+        hooks=dict(check_scope=check_scope, native_state=native_state,
+                   native_agents=native_agents, control_snapshot=control_snapshot),
+    )
+    home, state, nodes = ctx["home"], ctx["state"], ctx["nodes"]
+    scan, test_node = ctx["scan"], ctx["test_node"]
+    identity, metadata, dispatch = ctx["identity"], ctx["metadata"], ctx["dispatch"]
     support = _runtime_support(dispatch.get("instructions"))
     if action in ("run_for", "pause_at", "schedule") and support == "unsupported":
         raise ValueError("Installed Dispatch does not support scheduled work windows; upgrade this native installation first")
 
-    plans = plan_rules(home, state, state, cli)
-    if "scan" in plans and not scan and not plans["scan"]["id"]:
-        del plans["scan"]
-    if "test" in plans and not test_node and not plans["test"]["id"]:
-        del plans["test"]
+    plans = active_rule_plans(home, state, scan, test_node, api=cli, plan_rules_fn=plan_rules)
     histories = read_histories(plans, cli)
     summary = health_summary(state, plans, histories, metadata, now=now_utc if now is not None else None)
-    quota_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="quota")
-    backlog_rec = parse_protection_receipt(metadata.get("mtw_native_protection"), scope_digest(state), kind="backlog")
-    active_quota_hold = (
-        quota_rec is not None
-        and (metadata.get("mtw_native_operator_hold") == "protection"
-             or metadata.get("mtw_native_activation") in ("paused", "quota_blocked"))
-    )
-    quota = (
-        state.get("activation", {}).get("status") == "quota_blocked"
-        or active_quota_hold
-        or any(b.startswith("provider_quota:") for b in summary["blockers"])
-    )
+    quota, _, backlog_rec = protection_state(state, summary, metadata)
     current_window_raw = metadata.get(WORK_WINDOW_KEY)
     current_window = work_window_summary(current_window_raw, now=now_utc)
     current_schedule_raw = metadata.get(WORK_SCHEDULE_KEY)
@@ -219,12 +187,7 @@ def configure(
         prior_window_ids.update(backlog_rec["paused"])
     prior_window_ids.difference_update(report_ids)
     paused_here = [rid for rid in state.get("pause_protection", {}).get("paused_here", []) if rid not in report_ids]
-    retired = {
-        state[k]
-        for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-                  "retired_qa_handoff_autopilot_id")
-        if state.get(k)
-    }
+    retired = retired_autopilot_ids(state)
     prior_window_ids.difference_update(retired)
     paused_here = [pid for pid in paused_here if pid not in retired]
     for pid in sorted(prior_window_ids):
@@ -361,62 +324,52 @@ def configure(
         return result
 
     control_id = state["control_issue"]
-    if action == "pause_now":
-        identity()
-        state["operator_hold"] = WORK_WINDOW_HOLD_VALUE
-        state["pause_protection"] = dict(
-            observed_at=summary["observed_at"],
-            reasons=["scheduled_pause"],
-            paused_here=paused_here,
-        )
-        state.pop("paused_for_update_ids", None)
-        state.pop("paused_for_update", None)
-        if quota:
-            state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
-        save(home / "native.json", state)
-        cli("issue", "metadata", "set", control_id, "--key", "mtw_native_operator_hold", "--type", "string", "--value", WORK_WINDOW_HOLD_VALUE)
-        if identity().get("mtw_native_operator_hold") != WORK_WINDOW_HOLD_VALUE:
-            raise ValueError("Operator hold was not confirmed; pause intent remains in the cache")
-        for lane, plan in plans.items():
-            if lane in PROJECT_REPORTS:
-                continue
-            fresh = _verify_live_rule(cli, plan, state)["autopilot"]
-            identity()
-            if fresh["status"] == "active":
-                if fresh["id"] not in paused_here:
-                    paused_here.append(fresh["id"])
-                    if quota:
-                        state["activation"] = quota_activation(state, plans, paused_here, metadata=metadata)
-                    save(home / "native.json", state)
-                cli("autopilot", "update", fresh["id"], "--status", "paused")
-            if cli("autopilot", "get", fresh["id"])["autopilot"]["status"] != "paused":
-                raise ValueError("Autopilot pause not confirmed; re-inspect before proceeding")
-        record = dict(planned_record, paused_autopilot_ids=list(paused_here))
-        encoded = encode_work_window(record)
-        cli("issue", "metadata", "set", control_id, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", encoded)
-        if identity().get(WORK_WINDOW_KEY) != encoded:
-            raise ValueError("Work window pause record was not confirmed on CONTROL")
-        cli("issue", "metadata", "set", control_id, "--key", "mtw_native_activation", "--type", "string", "--value", "paused")
-        state["work_window"] = record
-        if not quota:
-            state["activation"] = dict(state.get("activation", {}), status="paused")
-        save(home / "native.json", state)
-        result["work_window"] = work_window_summary(record, now=now_utc)
-        result["operator_hold"] = WORK_WINDOW_HOLD_VALUE
-        result["status"] = "paused"
-        result["lanes"] = {lane: status if lane in PROJECT_REPORTS else "paused" for lane, status in result["lanes"].items()}
-        return result
 
-    if action in ("run_for", "pause_at", "drain"):
+    def _preserve_paused():
         if prior_window_ids and not resume:
             state["pause_protection"] = dict(
-                state.get("pause_protection", {}),
-                observed_at=summary["observed_at"],
-                paused_here=list(paused_here),
-            )
+                state.get("pause_protection", {}), observed_at=summary["observed_at"], paused_here=list(paused_here))
             if metadata.get("mtw_native_operator_hold") and not state.get("operator_hold"):
                 state["operator_hold"] = metadata["mtw_native_operator_hold"]
             save(home / "native.json", state)
+
+    def _finish_apply(meta, *, replace_window_encoded=None, include_schedule=False):
+        nonlocal state
+        if resume:
+            state, meta, resumed = release_hold(
+                home, state, plans, identity, True,
+                extra_resume_ids=extra_ids, now=now, api=cli, replace_window_encoded=replace_window_encoded)
+            result["resumed_here"] = resumed
+        refreshed = health_summary(state, plans, histories, meta, now=now)
+        if include_schedule:
+            result["work_schedule"] = refreshed["work_schedule"]
+        result.update(work_window=refreshed["work_window"], operator_hold=refreshed["operator_hold"],
+                      status=refreshed["status"],
+                      lanes={lane: data["status"] for lane, data in refreshed["lanes"].items()})
+        return result
+
+    if action == "pause_now":
+        record = None
+
+        def _save_window_pause():
+            nonlocal record
+            record = dict(planned_record, paused_autopilot_ids=list(paused_here))
+            encoded = encode_work_window(record)
+            cli("issue", "metadata", "set", control_id, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", encoded)
+            if identity().get(WORK_WINDOW_KEY) != encoded:
+                raise ValueError("Work window pause record was not confirmed on CONTROL")
+            state["work_window"] = record
+
+        pause_managed_rules(home, state, plans, identity, summary, metadata,
+                            hold_value=WORK_WINDOW_HOLD_VALUE, reasons=["scheduled_pause"],
+                            paused_here=paused_here, quota=quota, api=cli, before_activation=_save_window_pause)
+        result.update(work_window=work_window_summary(record, now=now_utc), operator_hold=WORK_WINDOW_HOLD_VALUE,
+                      status="paused",
+                      lanes={lane: status if lane in PROJECT_REPORTS else "paused" for lane, status in result["lanes"].items()})
+        return result
+
+    if action in ("run_for", "pause_at", "drain"):
+        _preserve_paused()
         with _close_intake(control_id, identity, current_window_raw) if drain else nullcontext() as verify:
             if drain:
                 # A Run may have started after the preview. Once fenced, even a
@@ -436,66 +389,23 @@ def configure(
                 metadata = identity()
         state["work_window"] = planned_record
         save(home / "native.json", state)
-        if resume:
-            state, metadata, resumed = release_hold(
-                home,
-                state,
-                plans,
-                identity,
-                True,
-                extra_resume_ids=extra_ids,
-                now=now,
-            )
-            result["resumed_here"] = resumed
-        refreshed = health_summary(state, plans, histories, metadata, now=now)
-        result["work_window"] = refreshed["work_window"]
-        result["operator_hold"] = refreshed["operator_hold"]
-        result["status"] = refreshed["status"]
-        result["lanes"] = {lane: data["status"] for lane, data in refreshed["lanes"].items()}
-        return result
+        return _finish_apply(metadata)
 
     if action == "clear":
         metadata = identity()
-        if prior_window_ids and not resume:
-            state["pause_protection"] = dict(
-                state.get("pause_protection", {}),
-                observed_at=summary["observed_at"],
-                paused_here=list(paused_here),
-            )
-            if metadata.get("mtw_native_operator_hold") and not state.get("operator_hold"):
-                state["operator_hold"] = metadata["mtw_native_operator_hold"]
-            save(home / "native.json", state)
-        if queue_drain.CLOSING_KEY in metadata:
-            cli("issue", "metadata", "delete", control_id, "--key", queue_drain.CLOSING_KEY)
-            metadata = identity()
-            if queue_drain.CLOSING_KEY in metadata:
-                raise ValueError("Intake gate removal was not confirmed on CONTROL")
-        if WORK_WINDOW_KEY in metadata:
-            cli("issue", "metadata", "delete", control_id, "--key", WORK_WINDOW_KEY)
-            metadata = identity()
-            if WORK_WINDOW_KEY in metadata:
-                raise ValueError("Work window removal was not confirmed on CONTROL")
+        _preserve_paused()
+        for key_name, err in ((queue_drain.CLOSING_KEY, "Intake gate removal was not confirmed on CONTROL"),
+                              (WORK_WINDOW_KEY, "Work window removal was not confirmed on CONTROL")):
+            if key_name in metadata:
+                cli("issue", "metadata", "delete", control_id, "--key", key_name)
+                metadata = identity()
+                if key_name in metadata:
+                    raise ValueError(err)
         if queue_drain.clear_report_parts(cli, control_id, metadata):
             metadata = identity()
         state.pop("work_window", None)
         save(home / "native.json", state)
-        if resume:
-            state, metadata, resumed = release_hold(
-                home,
-                state,
-                plans,
-                identity,
-                True,
-                extra_resume_ids=extra_ids,
-                now=now,
-            )
-            result["resumed_here"] = resumed
-        refreshed = health_summary(state, plans, histories, metadata, now=now)
-        result["work_window"] = refreshed["work_window"]
-        result["operator_hold"] = refreshed["operator_hold"]
-        result["status"] = refreshed["status"]
-        result["lanes"] = {lane: data["status"] for lane, data in refreshed["lanes"].items()}
-        return result
+        return _finish_apply(metadata)
 
     if action == "schedule":
         metadata = identity()
@@ -531,30 +441,12 @@ def configure(
                     raise ValueError("Stale schedule window removal was not confirmed on CONTROL")
                 state.pop("work_window", None)
         save(home / "native.json", state)
-        if resume:
-            replace_win = None
-            if planned_schedule["enabled"] and work_schedule_state(planned_schedule, now=now_utc)["in_window"]:
-                live_after = parse_work_window(metadata.get(WORK_WINDOW_KEY)) if metadata.get(WORK_WINDOW_KEY) else None
-                if not live_after or live_after.get("state") == "paused":
-                    replace_win = encode_work_window(schedule_window_record(planned_schedule, now=now_utc))
-            state, metadata, resumed = release_hold(
-                home,
-                state,
-                plans,
-                identity,
-                True,
-                extra_resume_ids=extra_ids,
-                now=now,
-                replace_window_encoded=replace_win,
-            )
-            result["resumed_here"] = resumed
-        refreshed = health_summary(state, plans, histories, metadata, now=now)
-        result["work_schedule"] = refreshed["work_schedule"]
-        result["work_window"] = refreshed["work_window"]
-        result["operator_hold"] = refreshed["operator_hold"]
-        result["status"] = refreshed["status"]
-        result["lanes"] = {lane: data["status"] for lane, data in refreshed["lanes"].items()}
-        return result
+        replace_win = None
+        if resume and planned_schedule["enabled"] and work_schedule_state(planned_schedule, now=now_utc)["in_window"]:
+            live_after = parse_work_window(metadata.get(WORK_WINDOW_KEY)) if metadata.get(WORK_WINDOW_KEY) else None
+            if not live_after or live_after.get("state") == "paused":
+                replace_win = encode_work_window(schedule_window_record(planned_schedule, now=now_utc))
+        return _finish_apply(metadata, replace_window_encoded=replace_win, include_schedule=True)
 
     # action == "resume"
     replace_win = None
@@ -562,24 +454,7 @@ def configure(
         live_now = parse_work_window(metadata.get(WORK_WINDOW_KEY)) if metadata.get(WORK_WINDOW_KEY) else None
         if not live_now or live_now.get("state") == "paused":
             replace_win = encode_work_window(schedule_window_record(parsed_schedule, now=now_utc))
-    state, metadata, resumed = release_hold(
-        home,
-        state,
-        plans,
-        identity,
-        True,
-        extra_resume_ids=extra_ids,
-        now=now,
-        replace_window_encoded=replace_win,
-    )
-    refreshed = health_summary(state, plans, histories, metadata, now=now)
-    result["resumed_here"] = resumed
-    result["work_schedule"] = refreshed["work_schedule"]
-    result["work_window"] = refreshed["work_window"]
-    result["operator_hold"] = refreshed["operator_hold"]
-    result["status"] = refreshed["status"]
-    result["lanes"] = {lane: data["status"] for lane, data in refreshed["lanes"].items()}
-    return result
+    return _finish_apply(metadata, replace_window_encoded=replace_win, include_schedule=True)
 
 
 def main(argv=None):

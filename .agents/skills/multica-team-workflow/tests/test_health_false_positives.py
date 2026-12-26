@@ -300,5 +300,125 @@ class HealthFalsePositives(unittest.TestCase):
         self.assertEqual(report["status"], "active")
 
 
+class SharedAdminGuardTests(unittest.TestCase):
+    def test_py_dispatch_marker_reexports_and_tiered_support(self):
+        import feishu_notify
+        import work_window
+        from native_contract import FEISHU_NOTIFY_MARKER, WORK_WINDOW_MARKER
+
+        self.assertEqual(health.PY_DISPATCH_MARKER, "MTW_NATIVE_PY_DISPATCH 1")
+        self.assertEqual(work_window.PY_DISPATCH_MARKER, health.PY_DISPATCH_MARKER)
+        self.assertEqual(feishu_notify.PY_DISPATCH_MARKER, health.PY_DISPATCH_MARKER)
+
+        self.assertEqual(
+            work_window._runtime_support(f"{WORK_WINDOW_MARKER}\n{health.PY_DISPATCH_MARKER}"),
+            "work_window_marker",
+        )
+        self.assertEqual(work_window._runtime_support(health.PY_DISPATCH_MARKER), "py_dispatch")
+        self.assertEqual(work_window._runtime_support(None), "unsupported")
+
+        ctx = {"dispatch": "disp-1"}
+        self.assertEqual(
+            feishu_notify._dispatch_support_status(ctx, lambda *a: {"instructions": FEISHU_NOTIFY_MARKER}),
+            "feishu_notify_marker",
+        )
+        self.assertEqual(
+            feishu_notify._dispatch_support_status(ctx, lambda *a: {"instructions": health.PY_DISPATCH_MARKER}),
+            "py_dispatch",
+        )
+        self.assertEqual(
+            feishu_notify._dispatch_support_status(ctx, lambda *a: {"instructions": "other"}),
+            "unsupported",
+        )
+
+    def test_load_admin_control_context_boundaries_and_active_rule_plans(self):
+        from tempfile import TemporaryDirectory
+        from native_contract import CONTROL_STATUS, control_description, scope_digest
+        from resources import save
+        from setup_workflow import WORKFLOW_VERSION, scope_marker
+
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            state = dict(
+                workspace="ws-1", project="p-1", repository="github.com/org/repo", branch="main",
+                workflow_version=WORKFLOW_VERSION, owner="owner-1", control_issue="ctrl-1",
+                agents=[
+                    dict(role="Dispatchbot", agent_id="disp-1", agent_name="mtw:Dispatch"),
+                    dict(role="Explorebot", agent_id="exp-1", agent_name="mtw:Explore"),
+                ],
+                bindings={"mtw:Dispatch": "rt-1", "mtw:Explore": "rt-1"},
+            )
+            save(home / "native.json", state)
+            scope = scope_digest(state)
+            calls = []
+            member_role = ["admin"]
+            dispatch_archived = [None]
+            control_ws = ["ws-1"]
+
+            def fake_api(*a):
+                calls.append(a)
+                if a == ("user", "profile", "get"):
+                    return {"id": "owner-1"}
+                if a == ("workspace", "member", "list"):
+                    return [{"user_id": "owner-1", "role": member_role[0]}]
+                if a == ("agent", "get", "disp-1"):
+                    return {
+                        "id": "disp-1", "name": "mtw:Dispatch", "owner_id": "owner-1", "runtime_id": "rt-1",
+                        "archived_at": dispatch_archived[0],
+                        "instructions": scope_marker(state, "mtw:Dispatch", "dispatch"),
+                    }
+                if a == ("issue", "get", "ctrl-1"):
+                    return {
+                        "id": "ctrl-1", "workspace_id": control_ws[0], "project_id": "p-1",
+                        "status": CONTROL_STATUS, "description": control_description(scope),
+                        "metadata": {"mtw_native_scope": scope, "mtw_dispatcher_id": "disp-1"},
+                    }
+                raise AssertionError(f"Unexpected API call: {a}")
+
+            # Preview (apply=False, require_member_admin=False) skips member list; verify_aux_publishers=False skips Explorebot.
+            ctx = health.load_admin_control_context(
+                home, api=fake_api, apply=False, verify_aux_publishers=False,
+                hooks={"check_scope": lambda s: None},
+            )
+            self.assertEqual(ctx["dispatch"]["id"], "disp-1")
+            self.assertNotIn(("workspace", "member", "list"), calls)
+            self.assertNotIn(("agent", "get", "exp-1"), calls)
+
+            # require_member_admin=True enforces workspace admin even on preview (general_control.guard strength).
+            member_role[0] = "member"
+            with self.assertRaises(ValueError):
+                health.load_admin_control_context(
+                    state, api=fake_api, apply=False, require_member_admin=True, verify_aux_publishers=False,
+                )
+            member_role[0] = "admin"
+
+            # check_archived and check_workspace reject drifted Dispatch / CONTROL.
+            dispatch_archived[0] = "2026-12-26T00:00:00Z"
+            with self.assertRaisesRegex(ValueError, "Dispatch 身份变化"):
+                health.load_admin_control_context(
+                    state, api=fake_api, verify_aux_publishers=False,
+                    check_archived=True, dispatch_error="Dispatch 身份变化",
+                )
+            dispatch_archived[0] = None
+            control_ws[0] = "ws-other"
+            with self.assertRaisesRegex(ValueError, "CONTROL 身份变化"):
+                health.load_admin_control_context(
+                    state, api=fake_api, verify_aux_publishers=False,
+                    check_workspace=True, control_error="CONTROL 身份变化",
+                )
+
+            # active_rule_plans prunes unconfigured optional scan/test lanes and preserves configured ones.
+            pruned = health.active_rule_plans(
+                home, state, None, None, api=fake_api,
+                plan_rules_fn=lambda *a: {"dev": {"id": "ap-dev"}, "scan": {"id": None}, "test": {"id": None}},
+            )
+            self.assertEqual(list(pruned), ["dev"])
+            kept = health.active_rule_plans(
+                home, state, {"agent_id": "s"}, None, api=fake_api,
+                plan_rules_fn=lambda *a: {"dev": {"id": "ap-dev"}, "scan": {"id": None}, "test": {"id": "ap-test"}},
+            )
+            self.assertEqual(sorted(kept), ["dev", "scan", "test"])
+
+
 if __name__ == "__main__":
     unittest.main()
