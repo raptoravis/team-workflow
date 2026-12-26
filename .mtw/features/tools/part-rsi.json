@@ -8,14 +8,14 @@
       "name": "RSI 树外隔离引导、三阶段金丝雀升级（Promote）与台账回滚",
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
-      "change": "tools/rsi.py 将自举环境隔离在工作检出目录之外（默认 `<parent>/mtw-rsi`），首次安装全部 Git 交付授权默认 `deny`，提供 `status` 混合版本检测、临时工作树三阶段 `promote` 预检升级与基于 `promotion-ledger.json` 的一键 `rollback`。",
-      "focus": "验证树内路径拒绝、默认全 `deny` 授权、`status` 混合快照检测、`promote` 预检失败零破坏及 `rollback` 版本恢复。",
+      "change": "tools/rsi.py 将自举环境隔离在工作检出目录之外（默认 `<parent>/mtw-rsi`），首次安装全部 Git 交付授权默认 `deny`，提供 `status` 混合版本检测、临时工作树三阶段 `promote` 预检升级与基于 `promotion-ledger.json` 的一键 `rollback`。候选 Wizard 同步并核验节点后才快进引导仓并记账，支持补全中断的发布。",
+      "focus": "验证树内路径拒绝、默认全 `deny` 授权、`status` 混合快照检测、`promote` 预检失败零破坏及 `rollback` 版本恢复。在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。",
       "regression": {
         "id": "reg-rsi-isolation-and-canary-promote",
         "priority": "P0",
         "precondition": "在临时目录构造模拟开发检出仓与独立 `mtw-rsi` 根目录，准备两版不同快照哈希的候选提交。",
-        "expected": "将 `--root` 指入开发检出目录内立即拒绝；预览模式不改动引导仓当前 HEAD 与台账；仅预检全绿且全部注册节点快照版本统一后才原子更新 `promotion-ledger.json`，`rollback` 精确回退到上一版提交与快照。",
-        "evidence": "tools/test_rsi.py 全量单测通过。"
+        "expected": "将 `--root` 指入开发检出目录内立即拒绝；预览模式不改动引导仓当前 HEAD 与台账；仅预检全绿且全部注册节点快照版本统一后才原子更新 `promotion-ledger.json`，`rollback` 精确回退到上一版提交与快照。节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。",
+        "evidence": "tools/test_rsi.py 全量单测通过。 新增路径见 tools/test_rsi.py 对应回归用例。"
       },
       "paths": [
         {
@@ -31,6 +31,13 @@
           "requires": [],
           "focus": "测试 `rsi.py promote` 在临时工作树预检失败/节点版本未统一时的保护，以及成功升级后的 `rsi.py rollback`。",
           "expected": "预检或节点同步失败时保留原引导仓版本与原台账不变；回滚预览与执行准确恢复上一稳定提交和运行时版本。"
+        },
+        {
+          "id": "promote-publication-recovery",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。",
+          "expected": "节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。"
         }
       ]
     },
