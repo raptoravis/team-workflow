@@ -1,6 +1,7 @@
 """Manage native per-bot admission flags. Never dispatch or cancel a task."""
 
 import argparse
+import sys
 from pathlib import Path
 
 from multica_api import check_scope, cli
@@ -133,6 +134,9 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.apply:
+            from password_gate import require_update_authorization
+            require_update_authorization(args.state_dir, interactive=sys.stdin.isatty(), purpose="bot-dispatch")
         manage(args.state_dir, pause=args.pause_bot, resume=args.resume_bot, apply=args.apply)
     except (ValueError, RuntimeError, OSError) as error:
         parser.exit(1, f"{error}\n")

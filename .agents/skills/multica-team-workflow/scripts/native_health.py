@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -940,6 +941,9 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.apply:
+            from password_gate import require_update_authorization
+            require_update_authorization(args.state_dir, interactive=sys.stdin.isatty(), purpose="native-health")
         from contextlib import nullcontext
         from installation_lock import installation_lock
         with installation_lock(args.state_dir, "native health apply") if args.apply else nullcontext():

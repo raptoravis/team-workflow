@@ -14,10 +14,12 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import bot_dispatch
 import general_control
 import general_patrol_setup
 import multica_api
 from native_contract import CONTROL_STATUS, control_description, scope_digest
+import native_health
 import node_refresh
 import password_gate as gate
 import provision
@@ -324,6 +326,143 @@ class PasswordGate(unittest.TestCase):
             check.assert_called_once()
             self.assertEqual(check.call_args.kwargs["purpose"], "provision-team")
             team_fn.assert_not_called()
+
+        # bot_dispatch.main
+        with (
+            patch.object(gate, "require_update_authorization", side_effect=err) as check,
+            patch.object(bot_dispatch, "manage") as mgr,
+            patch("sys.stdout", io.StringIO()),
+            patch("sys.stderr", io.StringIO()),
+        ):
+            bot_dispatch.main(["--state-dir", str(home), "--pause-bot", "qa"])
+            check.assert_not_called()
+            mgr.assert_called_once()
+            mgr.reset_mock()
+            for flags in (["--pause-bot", "qa", "--apply"], ["--resume-bot", "qa", "--apply"]):
+                check.reset_mock()
+                with self.subTest(bot_dispatch_flags=flags):
+                    with self.assertRaises(SystemExit) as exc:
+                        bot_dispatch.main(["--state-dir", str(home), *flags])
+                    self.assertNotEqual(exc.exception.code, 0)
+                    check.assert_called_once()
+                    self.assertEqual(check.call_args.kwargs["purpose"], "bot-dispatch")
+                    mgr.assert_not_called()
+
+        # native_health.main
+        with (
+            patch.object(gate, "require_update_authorization", side_effect=err) as check,
+            patch.object(native_health, "inspect", return_value=dict(status="ok")) as insp,
+            patch("sys.stdout", io.StringIO()),
+            patch("sys.stderr", io.StringIO()),
+        ):
+            for preview_flags in ([], ["--hold"], ["--protect"], ["--unhold", "--resume"]):
+                insp.reset_mock()
+                with self.subTest(native_health_preview=preview_flags):
+                    native_health.main(["--state-dir", str(home), *preview_flags])
+                    check.assert_not_called()
+                    insp.assert_called_once()
+            insp.reset_mock()
+            for apply_flags in (
+                ["--hold", "--apply"],
+                ["--protect", "--apply"],
+                ["--unhold", "--apply"],
+                ["--unhold", "--resume", "--apply"],
+            ):
+                check.reset_mock()
+                with self.subTest(native_health_apply=apply_flags):
+                    with self.assertRaises(SystemExit) as exc:
+                        native_health.main(["--state-dir", str(home), *apply_flags])
+                    self.assertNotEqual(exc.exception.code, 0)
+                    check.assert_called_once()
+                    self.assertEqual(check.call_args.kwargs["purpose"], "native-health")
+                    insp.assert_not_called()
+
+        # Authorized apply proceeds for both bot_dispatch.main and native_health.main
+        with (
+            patch.object(gate, "require_update_authorization", return_value=True) as check,
+            patch.object(bot_dispatch, "manage") as mgr,
+            patch("sys.stdout", io.StringIO()),
+            patch("sys.stderr", io.StringIO()),
+        ):
+            bot_dispatch.main(["--state-dir", str(home), "--pause-bot", "qa", "--apply"])
+            check.assert_called_once()
+            self.assertEqual(check.call_args.kwargs["purpose"], "bot-dispatch")
+            mgr.assert_called_once_with(str(home), pause=["qa"], resume=[], apply=True)
+
+        with (
+            patch.object(gate, "require_update_authorization", return_value=True) as check,
+            patch.object(native_health, "inspect", return_value=dict(status="paused")) as insp,
+            patch("sys.stdout", io.StringIO()),
+            patch("sys.stderr", io.StringIO()),
+        ):
+            native_health.main(["--state-dir", str(home), "--hold", "--apply"])
+            check.assert_called_once()
+            self.assertEqual(check.call_args.kwargs["purpose"], "native-health")
+            insp.assert_called_once_with(str(home), hold=True, protect=False, unhold=False, resume=False, apply=True)
+
+    def test_bot_dispatch_and_native_health_apply_emit_action_marker_without_password_or_popup(self):
+        home = self.home
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "native.json").write_text(json.dumps(dict(workspace="ws", project="p", control_issue="ctrl")))
+        cases = (
+            ("bot-dispatch pause", bot_dispatch.main, ["--state-dir", str(home), "--pause-bot", "qa", "--apply"]),
+            ("bot-dispatch resume", bot_dispatch.main, ["--state-dir", str(home), "--resume-bot", "qa", "--apply"]),
+            ("native-health hold", native_health.main, ["--state-dir", str(home), "--hold", "--apply"]),
+            ("native-health protect", native_health.main, ["--state-dir", str(home), "--protect", "--apply"]),
+            ("native-health unhold resume", native_health.main, ["--state-dir", str(home), "--unhold", "--resume", "--apply"]),
+        )
+        # 1) Missing password refuses online writes immediately with MTW_ACTION_REQUIRED workflow-password.
+        for label, entry, argv in cases:
+            buf = io.StringIO()
+            err_buf = io.StringIO()
+            with self.subTest(mode="missing-password", case=label):
+                with (
+                    patch.object(gate, "crypto_prefix", return_value=["py"]),
+                    patch.object(gate, "check_valid_password",
+                                 side_effect=workflow_access.MissingPasswordError(gate.MISSING_MSG)),
+                    patch.object(gate, "launch_window", side_effect=AssertionError("must not open window")),
+                    patch.object(bot_dispatch, "manage", side_effect=AssertionError("must not mutate online state")),
+                    patch.object(native_health, "inspect", side_effect=AssertionError("must not mutate online state")),
+                    patch("sys.stdout", buf),
+                    patch("sys.stderr", err_buf),
+                ):
+                    with self.assertRaises(SystemExit) as exc:
+                        entry(argv)
+                    self.assertNotEqual(exc.exception.code, 0)
+                self.assertIn(gate.ACTION_MARKER, buf.getvalue())
+
+        # 2) Non-interactive with MTW_PASSWORD_POPUP=0 refuses online writes and outputs the action marker.
+        for label, entry, argv in cases:
+            buf = io.StringIO()
+            err_buf = io.StringIO()
+            fake_stdin = io.StringIO()
+            with self.subTest(mode="no-popup", case=label):
+                with (
+                    patch.dict(gate.os.environ, MTW_PASSWORD_POPUP="0"),
+                    patch.object(gate, "crypto_prefix", return_value=["py"]),
+                    patch.object(gate, "check_valid_password", return_value=None),
+                    patch.object(gate.subprocess, "Popen", side_effect=AssertionError("must not spawn popup")),
+                    patch.object(bot_dispatch, "manage", side_effect=AssertionError("must not mutate online state")),
+                    patch.object(native_health, "inspect", side_effect=AssertionError("must not mutate online state")),
+                    patch("sys.stdin", fake_stdin),
+                    patch("sys.stdout", buf),
+                    patch("sys.stderr", err_buf),
+                ):
+                    with self.assertRaises(SystemExit) as exc:
+                        entry(argv)
+                    self.assertNotEqual(exc.exception.code, 0)
+                self.assertIn(gate.ACTION_MARKER, buf.getvalue())
+
+        # 3) Scheduled Watchdog recovery path (scheduled=True) bypasses interactive password gate.
+        with (
+            patch.object(gate, "require_update_authorization",
+                         side_effect=AssertionError("scheduled watchdog must not require password")),
+            patch.object(native_health, "native_state", return_value=dict(workspace="ws", project="p", control_issue="ctrl")),
+            patch("watchdog_identity.authorize", side_effect=RuntimeError("reached-watchdog-auth")) as auth,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "reached-watchdog-auth"):
+                native_health.inspect(home, apply=True, recover_backlog=True, scheduled=True)
+            auth.assert_called_once()
 
     def test_end_to_end_cryptographic_gate_handover_member_denial_and_refresh_nodes(self):
         ws_id = "11111111-1111-1111-1111-111111111111"
