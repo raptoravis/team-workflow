@@ -1,7 +1,7 @@
 {
   "format": "mtw-tests-manifest-v1",
   "scope": "21e10c08028f106b",
-  "last_verified_sha": "0384c7e4e9d6616f348075fa9e6aca5ba44844a0",
+  "last_verified_sha": "6e051be0d594836755756ccf043c553c7000bf37",
   "items": {
     "shared-workflow-password-access-gate": {
       "status": "covered",
@@ -56,6 +56,21 @@
       "specs": [],
       "e2e": [],
       "last_passed_sha": "0384c7e4e9d6616f348075fa9e6aca5ba44844a0",
+      "reason": ""
+    },
+    "split-feature-catalog-and-priority-ranking": {
+      "status": "covered",
+      "feature_commit": "7328b273caa7640e5a2b0f54c8801bdb08d49381",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_feature_catalog.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_feature_catalog.py",
+        ".agents/skills/multica-team-workflow/tests/test_publisher_check.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "6e051be0d594836755756ccf043c553c7000bf37",
       "reason": ""
     }
   }
