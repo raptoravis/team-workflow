@@ -144,7 +144,9 @@ stateDiagram-v2
 - **优化（`opt`）**：按收益与紧迫度分级——`high`（严重卡顿/OOM/内存泄漏、核心主链路高收益优化或严重拖慢 CI）、`medium`（中等收益性能/体积优化或核心模块重复实现精简）、`low`（默认，次要清理、死代码或文档同步）。
 - **CI 修复（`ci`）**：默认 `urgent`；**功能清单（`catalog`）/ 测试用例（`testcase`）/ 探索测试（`explore`）**：按模块重要度映射（`P0 → high`、`P1 → medium`、`P2 → low`）。
 
-**派单顺序**：Dispatchbot 优先推进已在途的收尾阶段（`verify:ci` → `merge:pending` → `verify:deliver` → `verify:stage-2` → `verify:stage-1` → `review:pending` → `intake:pending`），再派发新的待办工单；**在同一阶段内以及全部待办队列中，均严格按优先级从高到低（`urgent` > `high` > `medium` > `low`）处理**，同优先级时按类型权重（`ci-repair` > `catalog` > `feature` > `bug` > `testcase` > `opt`）与创建时间先后排序。未显式标优先级的历史工单会按类型默认级别参与排序。
+**派单顺序**：Dispatchbot 优先推进已在途的收尾阶段（`verify:ci` → `merge:pending` → `verify:deliver` → `verify:stage-2` → `verify:stage-1` → `review:pending` → `intake:pending`），再派发新的待办工单。同一阶段和常规待办按优先级从高到低（`urgent` > `high` > `medium` > `low`）处理，同优先级依次按类型权重（`ci-repair` > `catalog` > `feature` > `bug` > `testcase` > `opt`）、创建时间和工单 ID 排序。未显式标优先级的历史工单按类型默认级别参与排序。
+
+**Dev 待办的等待上限**按成功派单次数计算。在无阶段 Dev 队列中，只有较新的工单获派时还有更早且当时可派的待办，才记一次让位。退避中或没有匹配节点的旧单不计。连续让位 8 次后，下一个 Dev 名额优先给最早创建且可派的待办，创建时间相同按 ID 升序。派出最老的可派单后立即恢复常规排序，即使同轮还有空位。计数保存在 CONTROL 的 `mtw_native_health.dev_bypasses` 中，空跑和其他角色派单不计数，队列清空时归零。在途阶段始终优先。
 
 ---
 

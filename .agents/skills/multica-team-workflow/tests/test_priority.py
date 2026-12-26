@@ -397,6 +397,100 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
             ["bug-urgent", "feat-high", "bug-high", "opt-high", "bug-med", "opt-med", "bug-low", "opt-low"],
         )
 
+    def _dev_bug(self, io, iid, priority, hour):
+        item = io.add_issue(
+            iid, status="backlog", priority=priority, creator_id="agent-issue",
+            labels=("mtw:type:bug", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"),
+            metadata={"mtw_native_scope": io.scope},
+        )
+        item["created_at"] = f"2026-12-18T{hour:02d}:00:00Z"
+        return item
+
+    def _dispatch_one_dev(self, io):
+        self.assertEqual(self._run_dev(io)["dispatched"], 1)
+        picked, = [i for i in io.issues.values() if i["assignee_id"] == "agent-dev"]
+        picked.update(status="done", assignee_id=None)
+        for run in io.runs[picked["id"]]:
+            run["status"] = "completed"
+        return picked["id"]
+
+    def test_ineligible_old_dev_does_not_give_new_low_a_fair_turn(self):
+        for blocker in ("absent", "backoff", "no_matching_worker"):
+            with self.subTest(blocker=blocker):
+                cfg = nd_fx.make_config()
+                io = nd_fx.FakeIO(cfg)
+                self._limit_role(cfg, io, "dev")
+                control = io.issues[cfg["control_issue"]]["metadata"]
+                if blocker != "absent":
+                    meta = self._dev_bug(io, "old-low", "low", 0)["metadata"]
+                    if blocker == "backoff":
+                        meta["mtw_native_retry_until"] = str(int(io.now().timestamp()) + 600)
+                    else:
+                        meta["mtw_issue_workspace"] = json.dumps({"root": "unavailable-root"})
+
+                counts = []
+                for hour in range(1, 9):
+                    self._dev_bug(io, f"urgent-{hour}", "urgent", hour)
+                    self.assertEqual(self._dispatch_one_dev(io), f"urgent-{hour}")
+                    counts.append(json.loads(control["mtw_native_health"])["dev_bypasses"])
+                self._dev_bug(io, "fresh-low", "low", 9)
+                self._dev_bug(io, "urgent-9", "urgent", 10)
+                self.assertEqual(self._dispatch_one_dev(io), "urgent-9")
+                self.assertEqual(counts, [0] * 8)
+                self.assertEqual(json.loads(control["mtw_native_health"])["dev_bypasses"], 1)
+
+    def test_dev_single_slot_bounds_wait_under_continuous_urgent_arrivals(self):
+        cfg = nd_fx.make_config()
+        io = nd_fx.FakeIO(cfg)
+        self._limit_role(cfg, io, "dev")
+        self._dev_bug(io, "old-low", "low", 0)
+        order = []
+        for hour in range(1, 14):
+            if hour <= 12:
+                self._dev_bug(io, f"urgent-{hour}", "urgent", hour)
+            order.append(self._dispatch_one_dev(io))
+
+        expected = [f"urgent-{hour}" for hour in range(1, 13)]
+        expected.insert(8, "old-low")
+        self.assertEqual(order, expected)
+
+    def test_dev_fair_turn_keeps_review_first_skips_backoff_and_resumes_priority(self):
+        cfg, io, template = nd_fx.NativeDispatchTests()._finished_dev()
+        candidate = template["metadata"]["mtw_candidate"]
+        del io.issues["feature"]
+        self._limit_role(cfg, io, "dev", 2)
+        control = io.issues[cfg["control_issue"]]["metadata"]
+        control["mtw_native_health"] = json.dumps({"dev_bypasses": 8})
+        retry = self._dev_bug(io, "retry", "low", 0)
+        retry["metadata"]["mtw_native_retry_until"] = str(int(io.now().timestamp()) + 600)
+        self._dev_bug(io, "b", "low", 1)
+        self._dev_bug(io, "a", "low", 1)
+        self._dev_bug(io, "urgent", "urgent", 2)
+        io.add_issue(
+            "review", status="in_review", priority="low", creator_id="agent-issue",
+            labels=("mtw:type:bug", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:review:pending"),
+            metadata={"mtw_native_scope": io.scope, "mtw_candidate": candidate},
+        )
+
+        report = self._run_dev(io)
+        claims = [a["issue"] for a in report["actions"] if a["kind"] == "dispatched"]
+        self.assertEqual(claims, ["REVIEW", "A", "URGENT"])
+        self.assertEqual(json.loads(control["mtw_native_health"])["dev_bypasses"], 1)
+
+    def test_dev_idle_pass_does_not_spend_a_turn_or_transfer_it_to_a_new_queue(self):
+        cfg = nd_fx.make_config()
+        io = nd_fx.FakeIO(cfg)
+        control = io.issues[cfg["control_issue"]]["metadata"]
+        control["mtw_native_health"] = json.dumps({"dev_bypasses": 8})
+        waiting = self._dev_bug(io, "waiting", "low", 0)
+        waiting["metadata"]["mtw_native_retry_until"] = str(int(io.now().timestamp()) + 600)
+        self.assertEqual(self._run_dev(io)["dispatched"], 0)
+        self.assertEqual(json.loads(control["mtw_native_health"])["dev_bypasses"], 8)
+
+        waiting["status"] = "cancelled"
+        self.assertEqual(self._run_dev(io)["dispatched"], 0)
+        self.assertEqual(json.loads(control["mtw_native_health"])["dev_bypasses"], 0)
+
     def test_unprioritized_feature_beats_ordinary_bug_and_opt(self):
         cfg = nd_fx.make_config()
         io = nd_fx.FakeIO(cfg)
