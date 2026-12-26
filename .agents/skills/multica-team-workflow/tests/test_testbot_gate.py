@@ -8,6 +8,9 @@ import unittest
 from unittest.mock import patch
 import uuid
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import testbot_gate as gate
 import testbot_deploy as deploy

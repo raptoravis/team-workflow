@@ -174,6 +174,39 @@ def parse_json_str(value):
         return None
 
 
+def resolve_evidence_dir(evidence_dir, worktree):
+    """Resolve evidence_dir and ensure it cannot target worktree (including via symlinks/junctions)."""
+    if evidence_dir is None or not str(evidence_dir).strip():
+        raise ValueError("invalid_evidence_dir")
+    wt_raw = Path(os.path.normpath(os.path.abspath(os.path.expanduser(str(worktree)))))
+    try:
+        wt_resolved = Path(worktree).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        wt_resolved = wt_raw
+    ev_abs = Path(evidence_dir).expanduser().absolute()
+    ev_norm = Path(os.path.normpath(str(ev_abs)))
+    if ev_norm.is_relative_to(wt_resolved) or ev_norm.is_relative_to(wt_raw):
+        raise ValueError("evidence_inside_worktree")
+    try:
+        resolved_ev = ev_abs.resolve()
+    except (OSError, RuntimeError):
+        resolved_ev = None
+    if resolved_ev is not None and (
+        resolved_ev.is_relative_to(wt_resolved) or resolved_ev.is_relative_to(wt_raw)
+    ):
+        raise ValueError("evidence_inside_worktree")
+    for candidate in ev_norm.parents:
+        try:
+            anc = candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if anc.is_relative_to(wt_resolved) or anc.is_relative_to(wt_raw):
+            raise ValueError("evidence_inside_worktree")
+    if resolved_ev is None:
+        raise ValueError("invalid_evidence_dir")
+    return resolved_ev
+
+
 def compact_json(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -1067,7 +1100,10 @@ class NativeVerifier:
     # ------------------------------------------------------------------
     def _verify_parent_failures(self, worktree, ev_dir, parent_sha, failed_rows):
         """Run only the failed stage-2 commands on merged^1 in an isolated detached worktree."""
-        parent_wt = ev_dir / "_parent_baseline"
+        try:
+            parent_wt = resolve_evidence_dir(ev_dir / "_parent_baseline", worktree)
+        except ValueError:
+            return False, []
         if parent_wt.exists():
             self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
         rc_add, _, _ = self.io.git(worktree, "worktree", "add", "--detach", str(parent_wt), parent_sha, check=False)
@@ -1096,6 +1132,10 @@ class NativeVerifier:
         stage_one = ctx["stage"] == "mtw:verify:stage-1"
         if not stage_one and (ctx["stage"] != "mtw:verify:stage-2" or scope_by_diff or base_sha):
             return dict(action="run-checks", ok=False, reasons=["invalid_check_scope"])
+        try:
+            ev_base = resolve_evidence_dir(evidence_dir, worktree)
+        except ValueError as exc:
+            return dict(action="run-checks", ok=False, reasons=[str(exc)])
         path = Path(checks_file).absolute()
         if self.runtime_home and (path != Path(self.runtime_home) / "checks.json" or path.resolve() != path):
             return dict(action="run-checks", ok=False, reasons=["untrusted_checks_file"])
@@ -1228,6 +1268,7 @@ class NativeVerifier:
         previous = receipt.read(expected_spec=path, expected_hash=fingerprint)
         before, before_errors = self._inspect_worktree(worktree, expect_clean_unstaged=bool(self.runtime_home))
         if stage_one:
+            ev_dir = ev_base
             receipt.reset()  # Never accept an older success after a failed or interrupted retry.
             previous = []
             if before_errors:
@@ -1249,6 +1290,10 @@ class NativeVerifier:
                     or preflight.get("agent") != self.agent_id or before["branch"] or before["merge"] != "-"
                     or before["tree"] != self.io.git(worktree, "rev-parse", "HEAD^{tree}")[1]):
                 return dict(action="run-checks", ok=False, reasons=["invalid_stage2_checkout"])
+            try:
+                ev_dir = resolve_evidence_dir(ev_base / before["head"], worktree)
+            except ValueError as exc:
+                return dict(action="run-checks", ok=False, reasons=[str(exc)])
             if before["head"] == targets[0]:
                 previous = []
                 receipt.reset()  # Re-running Target 1 invalidates all prior target receipts for this ticket.
@@ -1259,10 +1304,10 @@ class NativeVerifier:
                 if [r["head"] for r in previous] + [before["head"]] != targets[:len(previous)+1]:
                     return dict(action="run-checks", ok=False, reasons=["unexpected_stage2_target"])
                 receipt.retain(path, fingerprint, previous)
-        ev_dir = Path(evidence_dir).absolute()
-        if not stage_one:
-            ev_dir = ev_dir / before["head"]
-        ev_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return dict(action="run-checks", ok=False, reasons=["invalid_evidence_dir"])
         cache = None
         parallel = False
         npm_idx = None

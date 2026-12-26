@@ -1,5 +1,8 @@
+import copy
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,18 +10,35 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import general_control
 import general_patrol_setup
+import multica_api
+from native_contract import CONTROL_STATUS, control_description, scope_digest
+import node_refresh
 import password_gate as gate
 import provision
+from setup_workflow import WORKFLOW_VERSION
 import watchdog_setup
+import wizard
 import work_window
 import workflow_access
 
 
 class PasswordGate(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(
+            os.environ,
+            {
+                "MTW_PASSWORD_POPUP": "0",
+                "MULTICA_AGENT_ID": "",
+                "MULTICA_TASK_ID": "",
+                "MULTICA_RUN_ID": "",
+            },
+        ))
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / ".multica"
 
     def test_online_update_gate_requires_a_verified_password_proof(self):
@@ -304,6 +324,244 @@ class PasswordGate(unittest.TestCase):
             check.assert_called_once()
             self.assertEqual(check.call_args.kwargs["purpose"], "provision-team")
             team_fn.assert_not_called()
+
+    def test_end_to_end_cryptographic_gate_handover_member_denial_and_refresh_nodes(self):
+        ws_id = "11111111-1111-1111-1111-111111111111"
+        proj_id = "22222222-2222-2222-2222-222222222222"
+        home = self.home
+        home.mkdir(parents=True, exist_ok=True)
+        native_doc = dict(
+            workspace=ws_id,
+            project=proj_id,
+            owner="installer",
+            control_issue="ctrl",
+            repository="github.com/org/repo",
+            branch="rsi",
+            workflow_version=WORKFLOW_VERSION,
+            embedded=dict(dispatcher_agent="dispatch"),
+        )
+        scope = scope_digest(native_doc)
+        (home / "native.json").write_text(json.dumps(native_doc), encoding="utf-8")
+
+        state = dict(actor="installer")
+        roles = {"installer": "owner", "bob": "admin", "carol": "admin", "mallory": "member"}
+        flow = dict(
+            id="wf-1",
+            name=f"mtw:QA-Dev-Verify {proj_id}",
+            workspace_id=ws_id,
+            project_ids=[proj_id],
+            owner_id="installer",
+            description="initial",
+            steps=[dict(status_key=s) for s in sorted(workflow_access.REQUIRED)],
+        )
+        ctrl = dict(
+            id="ctrl",
+            workspace_id=ws_id,
+            project_id=proj_id,
+            creator_type="member",
+            creator_id="installer",
+            status=CONTROL_STATUS,
+            description=control_description(scope),
+            metadata=dict(mtw_native_scope=scope, mtw_dispatcher_id="dispatch"),
+        )
+        comments = {}
+        writes = []
+
+        def fake_cli(*cmd, stdin=None, json_output=True):
+            if cmd == ("workspace", "get"):
+                return dict(id=ws_id, slug="ws", name="WS")
+            if cmd == ("project", "get", proj_id):
+                return dict(id=proj_id, workspace_id=ws_id)
+            if cmd == ("user", "profile", "get"):
+                return dict(id=state["actor"])
+            if cmd == ("workspace", "member", "list"):
+                return [dict(user_id=u, role=r) for u, r in roles.items()]
+            if cmd == ("project", "workflow", "get", proj_id):
+                return dict(uses_default=False, workflow=dict(id="wf-1"))
+            if cmd == ("workflow", "get", "wf-1"):
+                return copy.deepcopy(flow)
+            if cmd[:2] == ("issue", "list"):
+                return dict(issues=[copy.deepcopy(ctrl)], has_more=False, offset=0, total=1)
+            if cmd == ("issue", "get", "ctrl"):
+                return copy.deepcopy(ctrl)
+            if cmd[:3] == ("issue", "comment", "list"):
+                if "--thread" in cmd:
+                    cid = cmd[cmd.index("--thread") + 1]
+                    return [copy.deepcopy(comments[cid])]
+                return copy.deepcopy(list(comments.values()))
+            writes.append((cmd, stdin))
+            if cmd[:3] == ("issue", "comment", "add"):
+                cid = str(len(comments) + 1)
+                comments[cid] = dict(
+                    id=cid,
+                    issue_id="ctrl",
+                    author_id=state["actor"],
+                    author_type="member",
+                    revision=1,
+                    content=stdin,
+                )
+                return dict(id=cid)
+            if cmd[:3] == ("issue", "comment", "update"):
+                row = comments[cmd[3]]
+                self.assertEqual(row["revision"], int(cmd[cmd.index("--expected-revision") + 1]))
+                row.update(revision=row["revision"] + 1, content=stdin)
+                return dict(id=cmd[3])
+            if cmd[:3] == ("workflow", "update", "wf-1"):
+                if "--description" in cmd:
+                    flow["description"] = cmd[cmd.index("--description") + 1]
+                return {}
+            raise AssertionError(f"Unexpected CLI call: {cmd}")
+
+        def inproc_terminal(cmd, **kw):
+            self.assertIn("--workflow-access", cmd, f"Unexpected subprocess in offline test: {cmd}")
+            idx = cmd.index("--workflow-access")
+            try:
+                with patch.object(sys, "stdin") as tty:
+                    tty.isatty.return_value = True
+                    wizard.main(cmd[idx:])
+                rc = 0
+            except SystemExit as exc:
+                rc = 0 if exc.code in (None, 0) else 1
+            return subprocess.CompletedProcess(cmd, rc)
+
+        real_scrypt = hashlib.scrypt
+        pw_eight = "Abcd1234"  # exact 8-character minimum
+        pw_wrong = "Wrong123"
+
+        for fn in (
+            workflow_access.manage,
+            workflow_access.sign_update,
+            workflow_access.verify_update,
+            workflow_access.ensure_password,
+            workflow_access.authorize,
+        ):
+            self.enterContext(patch.dict(fn.__kwdefaults__, {"api": fake_cli}))
+
+        with (
+            patch.object(multica_api, "cli", side_effect=fake_cli),
+            patch.object(workflow_access, "cli", side_effect=fake_cli),
+            patch.object(workflow_access.hashlib, "scrypt",
+                         side_effect=lambda pw, **kw: real_scrypt(pw, **dict(kw, n=1024))),
+            patch.object(gate.subprocess, "run", side_effect=inproc_terminal),
+        ):
+            # 1) Unconfigured CONTROL: password_enabled is False; non-interactive bootstrap outputs marker;
+            #    online --apply updates (incl. wizard --refresh-nodes --apply) refuse with zero writes,
+            #    while read-only preview succeeds without prompting.
+            self.assertFalse(gate.password_enabled(home))
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                boot_pending = gate.ensure_configured(home, interactive=False)
+            self.assertEqual(boot_pending, dict(status="pending", reason="no_terminal"))
+            self.assertIn(gate.ACTION_MARKER, buf.getvalue())
+            self.assertFalse(writes)
+
+            with (
+                patch.object(wizard, "git", return_value=str(home.parent)),
+                patch.object(wizard, "select_set", return_value=home),
+                patch.object(node_refresh, "refresh") as refresh_fn,
+                patch("sys.stdout", io.StringIO()) as out_preview,
+            ):
+                wizard.main([
+                    "--repo-dir", str(home.parent), "--state-dir", str(home),
+                    "--reuse", "--non-interactive", "--refresh-nodes", "dispatch",
+                ])
+                refresh_fn.assert_called_once_with(home, home.parent.resolve(), None, "dispatch", apply=False, force=False)
+                self.assertNotIn(gate.ACTION_MARKER, out_preview.getvalue())
+
+                refresh_fn.reset_mock()
+                out_apply = io.StringIO()
+                with patch("sys.stdout", out_apply), patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as stop:
+                        wizard.main([
+                            "--repo-dir", str(home.parent), "--state-dir", str(home),
+                            "--reuse", "--non-interactive", "--refresh-nodes", "dispatch", "--apply",
+                        ])
+                self.assertNotEqual(stop.exception.code, 0)
+                self.assertIn(gate.ACTION_MARKER, out_apply.getvalue())
+                refresh_fn.assert_not_called()
+
+            # 2) Interactive bootstrap sets an exact 8-character password (first rejecting a 7-char attempt).
+            prompts = iter(["Short12", pw_eight, pw_eight])
+            with (
+                patch("getpass.getpass", side_effect=lambda _p: next(prompts)),
+                patch("sys.stdout", io.StringIO()) as out_boot,
+            ):
+                boot_ok = gate.ensure_configured(home, interactive=True)
+            self.assertEqual(boot_ok, dict(status="configured"))
+            self.assertTrue(gate.password_enabled(home))
+            self.assertNotIn(pw_eight, out_boot.getvalue())
+            self.assertNotIn(pw_eight, json.dumps(comments))
+
+            # 3) Installer online update: wrong password fails; valid 8-char password signs & verifies Ed25519 proof;
+            #    non-interactive without popup outputs MTW_ACTION_REQUIRED workflow-password.
+            with (
+                patch("getpass.getpass", return_value=pw_wrong),
+                patch("sys.stdout", io.StringIO()),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                with self.assertRaisesRegex(ValueError, "未完成密码验证"):
+                    gate.require_update_authorization(home, interactive=True, purpose="work-window")
+
+            with (
+                patch("getpass.getpass", return_value=pw_eight),
+                patch("sys.stdout", io.StringIO()) as out_ok,
+            ):
+                self.assertTrue(gate.require_update_authorization(home, interactive=True, purpose="work-window"))
+            self.assertNotIn(pw_eight, out_ok.getvalue())
+
+            out_headless = io.StringIO()
+            with patch("sys.stdout", out_headless):
+                with self.assertRaisesRegex(ValueError, "无法打开密码窗口"):
+                    gate.require_update_authorization(home, interactive=False, purpose="wizard-update")
+            self.assertIn(gate.ACTION_MARKER, out_headless.getvalue())
+
+            # 4) Ordinary workspace member (even knowing the password) has zero admin write privileges.
+            state["actor"] = "mallory"
+            writes_before_member = len(writes)
+            with patch("getpass.getpass", return_value=pw_eight), patch("sys.stdout", io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "工作区管理员"):
+                    gate.require_update_authorization(home, interactive=True, purpose="work-window")
+                for act, kw in (("takeover", {}), ("edit", dict(description="hijack"))):
+                    with self.assertRaisesRegex(ValueError, "工作区管理员"):
+                        workflow_access.manage(native_doc, act, api=fake_cli, **kw)
+            self.assertEqual(len(writes), writes_before_member)
+
+            # 5) Another workspace admin (bob) cannot run state-dir --apply updates until password takeover,
+            #    can perform a one-off --workflow-access edit with the password, and gains update access after takeover.
+            state["actor"] = "bob"
+            with patch("getpass.getpass", return_value=pw_eight), patch("sys.stdout", io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "只有原安装管理员或经密码授权的接管管理员"):
+                    gate.require_update_authorization(home, interactive=True, purpose="general-control")
+                preview_edit = workflow_access.manage(native_doc, "edit", api=fake_cli, description="delegated")
+                with patch.object(sys.stdin, "isatty", return_value=True):
+                    workflow_access.manage(
+                        native_doc, "edit", api=fake_cli, description="delegated",
+                        apply=True, confirm=preview_edit["confirm"],
+                    )
+                self.assertEqual(flow["description"], "delegated")
+                self.assertIsNone(workflow_access.manage(native_doc, "status", api=fake_cli)["manager"])
+
+                preview_takeover = workflow_access.manage(native_doc, "takeover", api=fake_cli)
+                with patch.object(sys.stdin, "isatty", return_value=True):
+                    workflow_access.manage(
+                        native_doc, "takeover", api=fake_cli,
+                        apply=True, confirm=preview_takeover["confirm"],
+                    )
+                self.assertEqual(workflow_access.manage(native_doc, "status", api=fake_cli)["manager"], "bob")
+                self.assertTrue(gate.require_update_authorization(home, interactive=True, purpose="general-control"))
+
+            # 6) Original installer revokes password & takeover; all online --apply updates are refused again.
+            state["actor"] = "installer"
+            preview_revoke = workflow_access.manage(native_doc, "revoke", api=fake_cli)
+            workflow_access.manage(native_doc, "revoke", api=fake_cli, apply=True, confirm=preview_revoke["confirm"])
+            self.assertFalse(gate.password_enabled(home))
+            state["actor"] = "bob"
+            out_revoked = io.StringIO()
+            with patch("sys.stdout", out_revoked):
+                with self.assertRaises(workflow_access.MissingPasswordError):
+                    gate.require_update_authorization(home, interactive=False, purpose="general-control")
+            self.assertIn(gate.ACTION_MARKER, out_revoked.getvalue())
+            self.assertNotIn(pw_eight, json.dumps(writes))
 
 
 if __name__ == "__main__":

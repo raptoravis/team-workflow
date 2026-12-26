@@ -21,7 +21,7 @@ from native_contract import (
     scope_digest,
 )
 from native_contract import parse_candidate, valid_sha
-from native_verify import parse_json_str
+from native_verify import parse_json_str, resolve_evidence_dir
 from runtime_bundle import installed_home
 from setup_workflow import WORKFLOW_VERSION
 from verify_skill import is_verify_skill_maintain_issue, validate_verify_skill_paths
@@ -191,9 +191,10 @@ def run_step(root, command, log):
 
 def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
     """Persist a receipt even on timeout. Tool output never enters the JSON response."""
-    evidence = Path(evidence).resolve()
-    if evidence.is_relative_to(Path.cwd().resolve()):
-        raise ValueError("Evidence must be outside the worktree")
+    try:
+        evidence = resolve_evidence_dir(evidence, Path.cwd())
+    except ValueError:
+        raise ValueError("Evidence must be outside the worktree") from None
     evidence.mkdir(exist_ok=True, parents=True)
     folder = Path(tempfile.mkdtemp(prefix="dev-", dir=evidence))
     report = dict(candidate=before, mode=selected["mode"], ok=False, results=[])

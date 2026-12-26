@@ -9,8 +9,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import runtime_bundle as bundle
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
+import runtime_bundle as bundle  # noqa: E402
 
 
 def _copy_skill_tree(source: Path, dest: Path) -> Path:
@@ -197,10 +199,8 @@ class RuntimeBundleUnitTests(unittest.TestCase):
             ),
             [("fn_b", "math")],
         )
-        self.assertEqual(
-            bundle.check_undefined_names("items = [missing_comp for _ in range(3)]\n", "comp.py"),
-            [(bundle.check_undefined_names("items = [missing_comp for _ in range(3)]\n", "comp.py")[0][0], "missing_comp")],
-        )
+        comp_missing = bundle.check_undefined_names("items = [missing_comp for _ in range(3)]\n", "comp.py")
+        self.assertEqual([ident for _, ident in comp_missing], ["missing_comp"])
         self.assertEqual(
             bundle.check_undefined_names(
                 "from __future__ import annotations\n"
@@ -222,9 +222,22 @@ class RuntimeBundleUnitTests(unittest.TestCase):
             bundle._files(bad_src, use_cache=False)
 
         good_src = _write_minimal_source(self.root / "good-src")
+        (self.root / "nested").mkdir()
         dotdot_src = self.root / "nested" / ".." / "good-src"
         with self.assertRaisesRegex(ValueError, "Redirected runtime source"):
             bundle._files(dotdot_src, use_cache=False)
+
+        outside_py = self.root / "outside.py"
+        outside_py.write_text("OUTSIDE = 1\n", encoding="utf-8")
+        sym_src = _write_minimal_source(self.root / "sym-src")
+        sym_link = sym_src / "scripts" / "linked.py"
+        try:
+            sym_link.symlink_to(outside_py)
+        except OSError:
+            sym_link = None
+        if sym_link is not None:
+            with self.assertRaisesRegex(ValueError, "Redirected runtime source"):
+                bundle._files(sym_src, use_cache=False)
 
         dotdot_home = self.root / "nested" / ".." / "home"
         for apply_flag in (False, True):
@@ -290,6 +303,7 @@ class RuntimeBundleUnitTests(unittest.TestCase):
         plain_file.write_text("x", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Unrecognized runtime cache"):
             bundle.validate_cache_entry(plain_file)
+        (home / "nested").mkdir()
         with self.assertRaisesRegex(ValueError, "Unrecognized runtime cache"):
             bundle.validate_cache_entry(home / "nested" / ".." / "releases")
 

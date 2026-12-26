@@ -11,6 +11,9 @@ import unittest
 from unittest.mock import patch
 import warnings
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import workflow_access as access
 from native_contract import control_description, CONTROL_STATUS
@@ -414,6 +417,63 @@ class SharedAccess(unittest.TestCase):
             access.entry(["status", "--status-file", str(status_err)])
         self.assertEqual(json.loads(status_err.read_text()), dict(ok=False, error="bad"))
 
+    def test_base_scope_anchor_survives_explore_upgrade_takeover_and_rotation(self):
+        # Password configured before mtw_explore_id existed on CONTROL must remain valid after upgrade.
+        self.apply("set-password")
+        self.ctrl["metadata"]["mtw_explore_id"] = "explore-node"
+        self.assertTrue(self.call("status")["enabled"])
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        challenge = access.update_challenge("wizard-update")
+        out = tmp / "proof.json"
+        access.sign_update(self.config, challenge, out, api=self.api)
+        self.assertTrue(access.verify_update(self.config, challenge, json.loads(out.read_text()), api=self.api)["valid"])
+
+        self.actor = "bob"
+        self.apply("takeover")
+        self.assertEqual(self.call("status")["manager"], "bob")
+        challenge_bob = access.update_challenge("work-window")
+        out_bob = tmp / "proof-bob.json"
+        access.sign_update(self.config, challenge_bob, out_bob, api=self.api)
+        self.assertEqual(
+            access.verify_update(self.config, challenge_bob, json.loads(out_bob.read_text()), api=self.api),
+            dict(valid=True, purpose="work-window", actor="bob"),
+        )
+
+        self.actor = "carol"
+        self.mock.side_effect = [SECRET, OTHER, OTHER]
+        self.apply("change-password")
+        self.mock.side_effect = None
+        self.mock.return_value = OTHER
+        self.assertIsNone(self.call("status")["manager"])
+        self.apply("takeover")
+        self.assertEqual(self.call("status")["manager"], "carol")
+        self.assertNotIn(SECRET.decode(), str(self.writes))
+        self.assertNotIn(OTHER.decode(), str(self.writes))
+
+    def test_cli_entry_rejects_password_flags_and_conflicting_scope_options(self):
+        import io
+        import wizard
+
+        for bad_argv in (
+            ["status", "--workspace", "ws", "--project", "p", "--password", "12345678"],
+            ["set-password", "--workspace", "ws", "--project", "p", "--password=12345678"],
+            ["authorize", "--workspace", "ws", "--project", "p", "--passwd", "12345678"],
+            ["status", "--state-dir", "some-dir", "--workspace", "ws"],
+            ["status", "--workspace", "ws"],
+        ):
+            with self.subTest(argv=bad_argv), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as exc:
+                wizard.main(["--workflow-access", *bad_argv])
+            self.assertNotEqual(exc.exception.code, 0)
+        self.assertFalse(self.writes)
+
+        with patch.object(access.sys, "stdin") as stdin:
+            stdin.isatty.return_value = True
+            with self.assertRaisesRegex(ValueError, "同时指定"):
+                access.authorize(self.config, challenge=access.update_challenge("x"), out=None, api=self.api)
+            with self.assertRaisesRegex(ValueError, "同时指定"):
+                access.authorize(self.config, challenge=None, out=Path("out.json"), api=self.api)
+
 
 class InputAndKey(unittest.TestCase):
     def test_no_password_in_argv_or_fallback(self):
@@ -423,12 +483,39 @@ class InputAndKey(unittest.TestCase):
                 side_effect=lambda prompt: warnings.warn("no terminal", getpass.GetPassWarning)), self.assertRaises(ValueError):
             access.read_password("test")
         with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass",
-                return_value="x" * (access.MIN_PASSWORD_LENGTH - 1)), self.assertRaises(access.PasswordInputError):
+                side_effect=EOFError), self.assertRaisesRegex(ValueError, "不能安全隐藏输入"):
             access.read_password("test")
+        self.assertEqual(access.MIN_PASSWORD_LENGTH, 8)
+        for invalid in (
+            "",
+            "x" * (access.MIN_PASSWORD_LENGTH - 1),
+            "x" * 513,
+            " 12345678",
+            "12345678 ",
+            "\t12345678",
+            "12345678\n",
+            "e\u0301" + "123456",  # 8 code points in NFD, but only 7 NFC characters
+        ):
+            with self.subTest(invalid_len=len(invalid)), patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch.object(getpass, "getpass", return_value=invalid), self.assertRaises(access.PasswordInputError):
+                access.read_password("test")
         with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass",
                 return_value="x" * access.MIN_PASSWORD_LENGTH):
             self.assertEqual(access.read_password("test"), b"x" * access.MIN_PASSWORD_LENGTH)
-        self.assertEqual(access.MIN_PASSWORD_LENGTH, 8)
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass",
+                return_value="x" * 512):
+            self.assertEqual(access.read_password("test"), b"x" * 512)
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass",
+                return_value="pass phrase 8"):
+            self.assertEqual(access.read_password("test"), b"pass phrase 8")
+        # NFD and NFC forms of an 8-character password normalize to identical UTF-8 bytes.
+        nfd_eight = "e\u0301" + "1234567"
+        nfc_eight = "\u00e9" + "1234567"
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass", return_value=nfd_eight):
+            raw_nfd = access.read_password("test")
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(getpass, "getpass", return_value=nfc_eight):
+            raw_nfc = access.read_password("test")
+        self.assertEqual(raw_nfd, raw_nfc)
 
     def test_production_scrypt_and_signing(self):
         seed = access.keypair(SECRET, "01"*16, {"workflow":"test"})

@@ -8,6 +8,10 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import sys
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 import test_native as fixture
 import multica_api as api
 import native
