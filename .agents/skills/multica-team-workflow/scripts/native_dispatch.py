@@ -202,6 +202,8 @@ DEPLOY_MIGRATION_GATE_RE = re.compile(
     r"Apply a separately reviewed,\s*backwards-compatible migration before retrying",
     re.I,
 )
+# Match the HTTP status on the exception line, never a frame number or URL.
+DEPLOY_RATE_LIMIT_RE = re.compile(r"(?:[A-Za-z0-9_.]+\.)?HTTPError:[ \t]+(?:HTTP Error )?429\b")
 # Pure network/timeout/SSH exception classes raised inside deploy or host smoke
 # scripts point to transient host/network failures rather than a repository bug.
 DEPLOY_TRACEBACK_INFRA_RE = re.compile(
@@ -216,17 +218,25 @@ TRACEBACK_EXCERPT_CHARS = 4000
 
 
 def traceback_excerpt(log):
-    """Return a bounded, prefix-free excerpt from the first Python traceback in a CI log, or None."""
+    """Return the last traceback for CI repair, excluding HTTP rate-limit failures."""
     if not isinstance(log, str):
         return None
-    match = PY_TRACEBACK_RE.search(log)
-    if not match:
+    # A retry may have recovered from an earlier error in the same step.
+    start = None
+    for match in PY_TRACEBACK_RE.finditer(log):
+        start = match.start()
+    if start is None:
         return None
-    lines = log[match.start():].splitlines()
-    text = "\n".join(
-        CI_LOG_ANSI_RE.sub("", CI_LOG_PREFIX_RE.sub("", line, count=1)).rstrip()
-        for line in lines[:TRACEBACK_EXCERPT_LINES]
-    ).replace("```", "'''")
+    # The exception follows the indented frames and can lie beyond the excerpt.
+    lines = []
+    for raw in log[start:].splitlines():
+        line = CI_LOG_ANSI_RE.sub("", CI_LOG_PREFIX_RE.sub("", raw, count=1)).rstrip()
+        lines.append(line)
+        if len(lines) > 1 and line and not line[0].isspace():
+            if DEPLOY_RATE_LIMIT_RE.match(line):
+                return None
+            break
+    text = "\n".join(lines[:TRACEBACK_EXCERPT_LINES]).replace("```", "'''")
     if len(lines) > TRACEBACK_EXCERPT_LINES or len(text) > TRACEBACK_EXCERPT_CHARS:
         text = text[:TRACEBACK_EXCERPT_CHARS].rstrip() + "\n…（已截断）"
     return text
