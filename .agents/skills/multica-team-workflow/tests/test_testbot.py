@@ -330,6 +330,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             dict(id="rt-claude", provider="claude", owner_id="owner", status="online"),
             dict(id="rt-agy", provider="antigravity", owner_id="owner", status="online"),
         ]
+        self.agent_updates = []
         self.issues, self.autos, self.triggers, self.runs = {}, {}, {}, {}
         for mod in (native, provision):
             mock = patch.object(mod, "cli", side_effect=self.remote)
@@ -406,6 +407,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             self.agents.append(agent)
             return copy.deepcopy(agent)
         if a[:2] == ("agent", "update"):
+            self.agent_updates.append(a[2])
             agent = next(x for x in self.agents if x["id"] == a[2])
             for flag, key in (
                 ("--runtime-id", "runtime_id"),
@@ -1014,13 +1016,60 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         self.assertEqual(test_after["model"], "gpt-5.4")
         self.assertEqual(test_after["thinking_level"], "high")
 
-    def test_balanced_and_fast_model_tiers_differentiate_dispatch_from_test_and_general(self):
+    def _tier_catalog(self):
         rich_codex = [
             dict(slug="gpt-6.3-astra", priority=1, visibility="list", default_reasoning_level="medium",
                  supported_reasoning_levels=[{"effort": e} for e in ("low", "medium", "high", "xhigh")]),
             dict(slug="gpt-6.2-sol", priority=3, visibility="list", default_reasoning_level="low",
                  supported_reasoning_levels=[{"effort": e} for e in ("low", "medium", "high")]),
         ]
+        return patch.object(model_settings, "codex_catalog", return_value=rich_codex)
+
+    def _install_codex_admin(self, **options):
+        args = argparse.Namespace(machine="home", dispatch_engine="codex", scan_publish="allow",
+                                  ci_mode="configured", ci_checks=["Skill validation"], **options)
+        with self._tier_catalog():
+            native.provision_native(self.team, self.home, self.user, member="alice", rows=self.rows,
+                                    args=args, apply=True, trigger_scan=False)
+        return {a["role"]: (a["model"], a["thinking_level"]) for a in native.native_state(self.home)["agents"]}
+
+    def test_generalbot_balanced_reuse_is_idempotent(self):
+        initial = self._install_codex_admin(generalbot=True)
+        self.assertEqual(initial["Dispatchbot"], ("gpt-6.2-sol", "low"))
+        self.assertEqual(initial["Generalbot"], ("gpt-6.2-sol", "medium"))
+        self.agent_updates.clear()
+        self.assertEqual(self._install_codex_admin(), initial)
+        self.assertEqual(self.agent_updates, [])
+
+    def test_reuse_preserves_companion_efforts_until_explicit_override(self):
+        initial = self._install_codex_admin(generalbot=True, efforts="issue=high feature=high explore=high general=high")
+        roles = ("Issuebot", "Featurebot", "Explorebot", "Generalbot")
+        for role in roles:
+            self.assertEqual(initial[role], ("gpt-6.2-sol", "high"))
+        self.agent_updates.clear()
+        self.assertEqual(self._install_codex_admin(), initial)
+        self.assertEqual(self.agent_updates, [])
+        changed = self._install_codex_admin(efforts="feature=medium")
+        self.assertEqual(changed, dict(initial, Featurebot=("gpt-6.2-sol", "medium")))
+        fast = self._install_codex_admin(model_tier="fast")
+        for role in roles:
+            self.assertEqual(fast[role], ("gpt-6.2-sol", "low"))
+
+    def test_dispatch_changes_only_propagate_to_matching_companions(self):
+        initial = self._install_codex_admin(efforts="issue=high", models="feature=gpt-6.3-astra")
+        self.assertEqual(initial["Issuebot"], ("gpt-6.2-sol", "high"))
+        self.assertEqual(initial["Featurebot"], ("gpt-6.3-astra", "low"))
+        self.assertEqual(initial["Explorebot"], initial["Dispatchbot"])
+        for options, expected in ((dict(dispatch_effort="medium"), ("gpt-6.2-sol", "medium")),
+                                  (dict(dispatch_model="gpt-6.3-astra"), ("gpt-6.3-astra", "medium"))):
+            with self.subTest(**options):
+                changed = self._install_codex_admin(**options)
+                self.assertEqual(changed["Dispatchbot"], expected)
+                self.assertEqual(changed["Explorebot"], expected)
+                self.assertEqual(changed["Issuebot"], initial["Issuebot"])
+                self.assertEqual(changed["Featurebot"], initial["Featurebot"])
+
+    def test_balanced_and_fast_model_tiers_differentiate_dispatch_from_test_and_general(self):
         args = argparse.Namespace(
             machine="home",
             dispatch_engine="codex",
@@ -1037,7 +1086,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             playwright_root="frontend",
             playwright_test_dir="tests/e2e",
         )
-        with patch.object(model_settings, "codex_catalog", return_value=rich_codex):
+        with self._tier_catalog():
             native.provision_native(
                 self.team, self.home, self.user, member="alice", rows=self.rows, args=args, apply=True, trigger_scan=False
             )
