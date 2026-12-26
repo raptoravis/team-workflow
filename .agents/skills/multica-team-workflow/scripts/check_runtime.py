@@ -34,16 +34,6 @@ BACKEND_LANE = [BATCH[0], BATCH[2]]
 FRONTEND_LANE = [BATCH[1], BATCH[3], BATCH[4]]
 
 
-def batch_offset(repo, commands):
-    if repo != "raptoravis/dokiworlds":
-        return None
-    if commands[:5] == BATCH:
-        return 0
-    if commands[:1] == [DIFF_CHECK] and commands[1:6] == BATCH:
-        return 1
-    return None
-
-
 def parallel_plan(repo, commands):
     if repo != "raptoravis/dokiworlds":
         return None
