@@ -84,8 +84,8 @@
           "id": "test-only-path-enforcement",
           "profile": "creator",
           "requires": [],
-          "focus": "校验 `validate_testbot_paths` 与 `testbot_gate.py` 对测试文件、`.mtw/tests/manifest.json` 及混入业务源码改动的判定。",
-          "expected": "纯授权测试路径与验证技能维护路径放行，混入任何业务源码改动时立即拒绝交付。"
+          "focus": "用隔离工作树分别检查普通 testcase 的合法测试和账本变更，以及删除、符号链接与越界路径。",
+          "expected": "Dev 与 Stage-1 均接受合法候选并拒绝删除、符号链接或越界路径。"
         }
       ]
     },

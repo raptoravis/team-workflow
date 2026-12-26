@@ -84,8 +84,8 @@
           "id": "parallel-contracts-and-audit",
           "profile": "creator",
           "requires": [],
-          "focus": "核验 `contracts.py` 的 `core|install|admin` 分片划分完整性及 `audit/current/check.py` 离线证据校验。",
-          "expected": "所有 `test_*.py` 模块唯一归属一个分片且无弹窗阻塞，离线审计证据包完整性校验全部通过。"
+          "focus": "核验 contracts.py 分片与离线审计，再用 test_env_isolation.py 覆盖 unittest discover 与包模式直接运行。",
+          "expected": "分片互不重叠，审计证据可核验，两种 unittest 入口均隔离宿主任务变量并保留测试显式设置。"
         }
       ]
     }
