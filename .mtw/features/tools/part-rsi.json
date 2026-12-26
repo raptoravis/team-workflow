@@ -1,0 +1,93 @@
+{
+  "format": "mtw-features-part-v1",
+  "scope": "21e10c08028f106b",
+  "category": "独立工作流与契约工具",
+  "features": [
+    {
+      "id": "rsi-bootstrap-promote-rollback",
+      "name": "RSI 树外隔离引导、三阶段金丝雀升级（Promote）与台账回滚",
+      "priority": "P0",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "tools/rsi.py 将自举环境隔离在工作检出目录之外（默认 `<parent>/mtw-rsi`），首次安装全部 Git 交付授权默认 `deny`，提供 `status` 混合版本检测、临时工作树三阶段 `promote` 预检升级与基于 `promotion-ledger.json` 的一键 `rollback`。",
+      "focus": "验证树内路径拒绝、默认全 `deny` 授权、`status` 混合快照检测、`promote` 预检失败零破坏及 `rollback` 版本恢复。",
+      "regression": {
+        "id": "reg-rsi-isolation-and-canary-promote",
+        "priority": "P0",
+        "precondition": "在临时目录构造模拟开发检出仓与独立 `mtw-rsi` 根目录，准备两版不同快照哈希的候选提交。",
+        "expected": "将 `--root` 指入开发检出目录内立即拒绝；预览模式不改动引导仓当前 HEAD 与台账；仅预检全绿且全部注册节点快照版本统一后才原子更新 `promotion-ledger.json`，`rollback` 精确回退到上一版提交与快照。",
+        "evidence": "tools/test_rsi.py 全量单测通过。"
+      },
+      "paths": [
+        {
+          "id": "isolated-bootstrap-and-status",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试 `rsi.py bootstrap` 的仓库外部路径校验、远端分支前置核查、首次默认全 `deny` 授权与 `rsi.py status` 节点版本一致性检查。",
+          "expected": "嵌套路径与缺失远端分支在创建平台资源前即失败退出，已淘汰节点残留文件不干扰 `mixed_releases` 判定。"
+        },
+        {
+          "id": "canary-promote-and-rollback",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试 `rsi.py promote` 在临时工作树预检失败/节点版本未统一时的保护，以及成功升级后的 `rsi.py rollback`。",
+          "expected": "预检或节点同步失败时保留原引导仓版本与原台账不变；回滚预览与执行准确恢复上一稳定提交和运行时版本。"
+        }
+      ]
+    },
+    {
+      "id": "hermetic-offline-verify-sandbox",
+      "name": "零凭据树外离线验证沙盒（sandbox_harness.py）",
+      "priority": "P1",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "`.mtw/verify/scripts/sandbox_harness.py` 提供 `launch`、`doctor`、`drive`、`cleanup` 四阶段离线端到端 CLI 验证闭环，清洗环境变量并拦截所有非种子仓只读 Git 子进程与平台调用，保证在清理沙盒后树外独立证据依然完整留存。",
+      "focus": "在树外独立临时目录完整运行 `launch -> doctor -> drive --journey all -> cleanup` 并核验退出码、子进程拦截与留存证据文件。",
+      "regression": {
+        "id": "reg-hermetic-sandbox-lifecycle",
+        "priority": "P1",
+        "precondition": "在仓库目录之外创建两个互不嵌套的临时目录 `SANDBOX_DIR` 与 `EVIDENCE_DIR`。",
+        "expected": "`launch`、`doctor`、`drive --journey all`（wizard-preview、explore-audit、work-window）与 `cleanup` 全部退出码为 0；沙盒目录被彻底销毁且 `$EVIDENCE_DIR/verify-summary.json` 中 `ok=true`；传入树内或互嵌目录立即拒绝。",
+        "evidence": "tools/test_sandbox_harness.py 与 verify-summary.json 结构化回执。"
+      },
+      "paths": [
+        {
+          "id": "full-offline-journeys",
+          "profile": "creator",
+          "requires": [],
+          "focus": "按 `.mtw/verify/SKILL.md` 顺序执行 `launch`、`doctor`、`drive --journey all` 与 `cleanup`。",
+          "expected": "四步均零网络零凭据通过，产出 `verify-summary.json` 与三条 `journey-*.json` 且清理后沙盒无残留。"
+        },
+        {
+          "id": "boundary-and-subprocess-guards",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试将 `--sandbox-dir` 或 `--evidence-dir` 指向仓库内部、两者相互嵌套或重定向目录时的防御行为。",
+          "expected": "在触碰文件系统破坏前抛出明确的目录隔离校验错误。"
+        }
+      ]
+    },
+    {
+      "id": "doc-lint-and-parallel-contract-suite",
+      "name": "文档机械校验（doc_lint）与并行分片契约测试套件",
+      "priority": "P2",
+      "commit": "a53f17f9c6dc1760e5181d07f9f73d042e9298c3",
+      "change": "`tools/doc_lint.py` 机械核验 `AGENTS.md`、`SKILL.md` 与 `README.md` 的字节预算、命令行 `--flag` 与脚本存在性以及零命令行密码参数；`contracts.py` 将契约单测划分为互不重叠的 `core`、`install`、`admin` 三大分片，预验一次快照后按多核并行执行；`audit/` 与 `evals/ablation/` 保存离线审计和文档精简消融评估基线。",
+      "focus": "验证 `python tools/doc_lint.py` 预算/参数/密钥门禁、`contracts.py` 分片不重叠契约及离线审计校验脚本。",
+      "paths": [
+        {
+          "id": "doc-lint-mechanical-checks",
+          "profile": "creator",
+          "requires": [],
+          "focus": "对当前仓库及注入虚构 `--flag`、不存在脚本名、超预算 `SKILL.md` 或命令行 `--password` 参数的临时目录运行 `doc_lint.py`。",
+          "expected": "当前仓库输出 `doc_lint: ok`（退出码 0），所有违规注入均精确报错并以退出码 1 阻断。"
+        },
+        {
+          "id": "parallel-contracts-and-audit",
+          "profile": "creator",
+          "requires": [],
+          "focus": "核验 `contracts.py` 的 `core|install|admin` 分片划分完整性及 `audit/current/check.py` 离线证据校验。",
+          "expected": "所有 `test_*.py` 模块唯一归属一个分片且无弹窗阻塞，离线审计证据包完整性校验全部通过。"
+        }
+      ]
+    }
+  ]
+}

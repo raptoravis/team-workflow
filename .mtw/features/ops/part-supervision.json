@@ -1,0 +1,110 @@
+{
+  "format": "mtw-features-part-v1",
+  "scope": "21e10c08028f106b",
+  "category": "巡检守护与飞书通知",
+  "features": [
+    {
+      "id": "work-window-drain-and-auto-resume",
+      "name": "工作时间窗口排班、在途收尾（Drain）与自动恢复",
+      "priority": "P1",
+      "commit": "7af4cb2cafa821a59101563ff67ca8d7b361d4b3",
+      "change": "管理员套件默认启用工作日 09:00–17:00（Asia/Shanghai）循环排班：窗口外自动进入 `drain` 模式停找新活、做完在途工单后暂停托管自动化，并在下个工作日开窗时由本机零 Token Watchdog 自动恢复；支持 `work_window.py` 加班覆盖、立即收尾与手动急停。",
+      "focus": "验证循环排班时段开闭判定、到期进入 drain 在途放行与新单拦截、收尾完成自动暂停及 `--pause-now` 抑制自动恢复契约。",
+      "regression": {
+        "id": "reg-work-window-schedule-and-drain",
+        "priority": "P1",
+        "precondition": "构造工作日 09:00-17:00（Asia/Shanghai）排班记录，分别注入窗口内时间、窗口外含在途工单与窗口外无在途工单状态。",
+        "expected": "窗口内正常派发探索与新单；窗口外停止新探索与收单但继续推进已有未结工单至完成，全部收尾后自动暂停；手动 `--pause-now` 后次日不自动恢复。",
+        "evidence": "sandbox_harness.py journey-work-window.json 与 test_work_window.py 断言结果。"
+      },
+      "paths": [
+        {
+          "id": "schedule-and-override-cli",
+          "profile": "creator",
+          "requires": [],
+          "focus": "校验 `build_work_schedule`、`work_schedule_state` 及 `work_window.py` 的 `--schedule`、`--run-for`、`--drain`、`--pause-now` 状态编码。",
+          "expected": "跨时区与周末边界计算准确，临时加班覆盖与手动暂停标志互不串扰。"
+        },
+        {
+          "id": "drain-completion-and-watchdog-wake",
+          "profile": "creator",
+          "requires": [],
+          "focus": "模拟窗口到期后在途 Dev/Review/Verify 工单推进完结及下个工作窗口到达时 Watchdog 的恢复动作。",
+          "expected": "在途工单不烂尾，排空后暂停托管 Autopilot 并保留独立日报/周报排期，开窗后仅对排班暂停执行自动恢复。"
+        }
+      ]
+    },
+    {
+      "id": "zero-token-watchdog-and-patrol",
+      "name": "零 Token Watchdog 健康巡检与 4 小时项目风险巡检",
+      "priority": "P1",
+      "commit": "7af4cb2cafa821a59101563ff67ca8d7b361d4b3",
+      "change": "自动装配独立受限 Python Runtime Profile 承载每 5 分钟运行的 Watchdog（监测连续失败、心跳超时、积压、额度耗尽并负责开窗恢复）与每 4 小时运行的 General Patrol（统计阻塞、超期与停滞风险并与 Watchdog 告警去重），全程不消耗大模型 Token。",
+      "focus": "验证 `native_health.py`、`native_watchdog.py` 与 `general_patrol_*` 的身份隔离、时钟后采样防误报、Windows 持久化临时目录清洗及跨巡检告警去重。",
+      "paths": [
+        {
+          "id": "health-clock-and-anomaly-detection",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试 `native_health.py` 在并发运行快照读取后的时钟采样、额度耗尽识别、心跳超时与积压阈值告警。",
+          "expected": "长耗时 API 读取不产生负年龄或时钟倒流误报，真实连续失败、积压与配额异常被精准检出。"
+        },
+        {
+          "id": "patrol-risk-and-dedup",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试 4 小时 General Patrol 风险汇总卡片生成以及与 Watchdog 已报异常的去重抑制。",
+          "expected": "准确汇总 `need-human`、阻塞与停滞工单，已被 Watchdog 覆盖的运行故障不重复发送噪音通知。"
+        }
+      ]
+    },
+    {
+      "id": "generalbot-readonly-reports-and-control",
+      "name": "Generalbot 只读项目问答汇报与本机受控解阻入口",
+      "priority": "P2",
+      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "change": "Generalbot 默认具备工作区只读可见性，支持 overview/patrol/daily/weekly/quality/commits/release/efficiency 八类查询与日报周报归纳（忽略工单标题内夹带指令）；管理员通过本机 `general_control.py` 凭密码和证据评论 UUID 受控解阻。",
+      "focus": "验证 Generalbot 严格只读边界、日报/周报 JSON 来源工单校验及 `general_control.py --unblock` 预览确认码与验密流程。",
+      "paths": [
+        {
+          "id": "readonly-report-modes",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在模拟工单数据（含不同优先级与夹带提示词注入的标题）下运行 `generalbot.py` 各查询模式与日报/周报两步归纳。",
+          "expected": "八种模式均只读无副作用，日报归纳严格校验引用已完成工单号且同一编号不重复计数。"
+        },
+        {
+          "id": "local-controlled-unblock",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试 `general_control.py --unblock` 在缺少证据评论、活动 Run 未结束或确认码不匹配时的安全拦截。",
+          "expected": "仅在无活动 Run、证据评论真实存在且通过密码与确认码核验后才清理 `mtw:need-human` 并重置回 Todo。"
+        }
+      ]
+    },
+    {
+      "id": "feishu-alert-routing-and-dpapi-secrets",
+      "name": "飞书通知 Generalbot 优先路由、告警降噪与凭据加密存储",
+      "priority": "P2",
+      "commit": "a53f17f9c6dc1760e5181d07f9f73d042e9298c3",
+      "change": "feishu_notify.py 支持人工介入、手动合并、系统阻塞、节点告警与工作窗口 5 类卡片推送、`/mtw ack` 认领静音、失败补发及按应用隔离的成员 `open_id` 同步；配置 General 专用飞书应用后运营告警自动优先由 `mtw:General-*` 发出（核验机器人应用名，不可用时安全回退），Windows 下用 DPAPI 加密落盘密钥。",
+      "focus": "验证 General 专用通道优先路由与机器人身份校验、普通通道回退、事件去重/静音与密钥零明文泄漏。",
+      "paths": [
+        {
+          "id": "general-channel-routing-and-fallback",
+          "profile": "creator",
+          "requires": [],
+          "focus": "分别在启用合法 General 飞书配置、机器人名称不匹配及未配置专用通道三种场景下触发 Dispatch/Watchdog 告警。",
+          "expected": "合法专用配置下优先以 `mtw:General-*` 发送并解析对应应用 `open_id`；未配专用通道时平滑回退普通通道；身份核验不符时立即停止外发防止串号。"
+        },
+        {
+          "id": "dedupe-ack-and-secret-hygiene",
+          "profile": "creator",
+          "requires": [],
+          "focus": "测试同一告警冷却去重、原单 `/mtw ack` 认领暂缓提醒及 `--app-secret-stdin` / `env:` 凭据保护。",
+          "expected": "冷却期内与已 ack 工单不重复轰炸，发送失败记录在下一轮可靠补发，日志与卡片输出不含任何 App Secret 或 Webhook 明文。"
+        }
+      ]
+    }
+  ]
+}
