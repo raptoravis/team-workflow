@@ -66,8 +66,8 @@
   },
   ".agents/skills/multica-team-workflow/README.md": {
     "selected_sha256": null,
-    "live_sha256": "562135fedffabfd900ca09d15678cd256ea54ee4db7bffbae9bcf4a93112da4d",
-    "reason": "Document roles, schedules, intervention handling and verified Feishu notification routing with separate per-app bindings. Document native Multica issue priority tiers (urgent/high/medium/low) and Dispatchbot priority ordering."
+    "live_sha256": "fdcb100b9d62b6f81cf1d7309fa25be276d3d8917a2979020426f35d19d11f1d",
+    "reason": "Document roles, schedules, intervention handling and verified Feishu notification routing with separate per-app bindings. Document native Multica issue priority tiers (urgent/high/medium/low) and Dispatchbot priority ordering. Explain how Dev dispatch gives the oldest eligible item the next slot after eight consecutive bypasses."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,

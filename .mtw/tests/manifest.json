@@ -1,7 +1,7 @@
 {
   "format": "mtw-tests-manifest-v1",
   "scope": "21e10c08028f106b",
-  "last_verified_sha": "0384c7e4e9d6616f348075fa9e6aca5ba44844a0",
+  "last_verified_sha": "1a5a184acac26ed45b6192d0ff86c58b6e65a3e6",
   "items": {
     "shared-workflow-password-access-gate": {
       "status": "covered",
@@ -57,6 +57,36 @@
       "e2e": [],
       "last_passed_sha": "0384c7e4e9d6616f348075fa9e6aca5ba44844a0",
       "reason": ""
+    },
+    "split-feature-catalog-and-priority-ranking": {
+      "status": "covered",
+      "feature_commit": "7328b273caa7640e5a2b0f54c8801bdb08d49381",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_feature_catalog.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_feature_catalog.py",
+        ".agents/skills/multica-team-workflow/tests/test_publisher_check.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "6e051be0d594836755756ccf043c553c7000bf37",
+      "reason": ""
+    },
+    "branch-ci-failure-auto-repair": {
+      "status": "partial",
+      "feature_commit": "b566a45f40d87aae31787c3d228250c394825323",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_ci_policy.py",
+        ".agents/skills/multica-team-workflow/tests/test_native_dispatch.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_native_dispatch.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "1a5a184acac26ed45b6192d0ff86c58b6e65a3e6",
+      "reason": "已覆盖代码故障、Traceback 摘要、迁移门禁、授权与同提交去重。仅日志出现 HTTP 429 时仍会误派修复单，已通过 ERMT-37 交 Issuebot 跟踪。"
     }
   }
 }

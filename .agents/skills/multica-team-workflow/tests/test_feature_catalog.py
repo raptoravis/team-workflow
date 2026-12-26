@@ -11,7 +11,16 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from cleanup import local_paths
-from feature_catalog import check_publication, catalog_needs_bootstrap, catalog_path, catalog_summary, part_path, parts_root
+from feature_catalog import (
+    catalog_needs_bootstrap,
+    catalog_path,
+    catalog_summary,
+    check_publication,
+    feature_priority_rank,
+    module_priority_rank,
+    part_path,
+    parts_root,
+)
 from native_contract import scope_digest
 from setup_workflow import common, git, repository_id, worktree
 
@@ -46,6 +55,23 @@ class CatalogPaths(unittest.TestCase):
                     "a" * 49 + "/part-b", "play/part-" + "a" * 49):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "part key"):
                 part_path(index, key)
+
+
+    def test_priority_precedence_across_regressions_and_part_paths(self):
+        feature = dict(id="profile-bio", regression=[{"priority": "P1"}, {"priority": " p0 "}])
+        for cases in (feature["regression"], list(reversed(feature["regression"]))):
+            candidate = dict(feature, regression=cases)
+            self.assertEqual(feature_priority_rank("Profile", candidate), (0, "P0"))
+            self.assertEqual(
+                feature_priority_rank("Auth", dict(candidate, priority="P2")), (2, "P2")
+            )
+
+        self.assertEqual(feature_priority_rank("Profile", {}, "ops/part-auth"), (0, "P0"))
+        self.assertEqual(feature_priority_rank("Profile", {}, "ops/part-metrics"), (2, "P2"))
+        self.assertEqual(feature_priority_rank("Profile", {}, "people/part-bio"), (1, "P1"))
+        for path, rank in (("services/admin-auth", 0), ("services/metrics", 2), ("apps/profile", 1)):
+            with self.subTest(path=path):
+                self.assertEqual(module_priority_rank(path), rank)
 
 
 class FeatureCatalog(unittest.TestCase):
@@ -202,6 +228,144 @@ class FeatureCatalog(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             catalog_summary(self.config)
 
+    def stage_split_catalog(self, parts):
+        index = {key: part["category"] for key, part in parts.items()}
+        data = {key: value for key, value in self.data.items() if key != "categories"}
+        data.update(format="mtw-features-v2", parts=index)
+        files = {self.path: data}
+        files.update({part_path(self.path, key): part for key, part in parts.items()})
+        for path, document in files.items():
+            target = self.scan / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(document), encoding="utf-8")
+        git(self.scan, "add", "--", *files)
+
+    def split_parts(self):
+        part = dict(format="mtw-features-part-v1", scope=self.data["scope"],
+                    category="Account", features=[dict(self.feature)])
+        return {
+            "accounts/part-login": part,
+            "billing/part-pay": dict(part, category="Billing",
+                                     features=[dict(self.feature, id="pay")]),
+        }
+
+    def test_staged_split_catalog_rejects_duplicate_keys_and_regression_ids(self):
+        parts = self.split_parts()
+        login, pay = parts.values()
+        regression = dict(id="case-login", priority="P0", precondition="Signed out",
+                          expected="Login works", evidence="Home page reached")
+        login["features"][0]["regression"] = regression
+        pay["features"][0]["regression"] = dict(regression, id="case-pay")
+        self.stage_split_catalog(parts)
+
+        def check():
+            return check_publication(self.scan, self.config, self.path, "split", self.base)
+
+        self.assertEqual(check()["features"], 2)
+        pay["features"][0]["regression"]["id"] = " case-login "
+        self.stage_split_catalog(parts)
+        with self.assertRaisesRegex(ValueError, "duplicate Scanbot regression"):
+            check()
+
+        pay["features"][0]["regression"]["id"] = "case-pay"
+        self.stage_split_catalog(parts)
+        for path, duplicate in (
+            (self.path, '"parts": {}, "parts":'),
+            (part_path(self.path, "billing/part-pay"), '"features": [], "features":'),
+        ):
+            with self.subTest(path=path):
+                file = self.scan / path
+                original = file.read_text(encoding="utf-8")
+                key = duplicate.rsplit(", ", 1)[1]
+                self.assertIn(key, original)
+                file.write_text(original.replace(key, duplicate, 1), encoding="utf-8")
+                git(self.scan, "add", "--", path)
+                with self.assertRaisesRegex(ValueError, "Duplicate catalog key"):
+                    check()
+                file.write_text(original, encoding="utf-8")
+                git(self.scan, "add", "--", path)
+
+    def test_split_publication_allows_replacing_a_shard_and_rejects_unindexed_additions(self):
+        parts = self.split_parts()
+        self.stage_split_catalog(parts)
+        git(self.scan, "commit", "-m", "publish initial split catalog")
+        base = git(self.scan, "rev-parse", "HEAD")
+        self.data["head"] = base
+        old_key = "billing/part-pay"
+        old_path = part_path(self.path, old_key)
+        parts["billing/part-checkout"] = parts.pop(old_key)
+        git(self.scan, "rm", "--", old_path)
+        self.stage_split_catalog(parts)
+
+        def check():
+            return check_publication(self.scan, self.config, self.path, "split", base)
+
+        self.assertEqual(check(), {"revision": git(self.scan, "write-tree"), "features": 2})
+        orphan = part_path(self.path, "billing/part-orphan")
+        (self.scan / orphan).write_text(json.dumps(parts["billing/part-checkout"]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Unstaged, untracked or unmerged"):
+            check()
+        git(self.scan, "add", "--", orphan)
+        with self.assertRaisesRegex(ValueError, "Outside Scanbot publication scope"):
+            check()
+
+    def test_split_scope_migration_requires_all_shards_to_match_index_scope(self):
+        parts = self.split_parts()
+        current_scope = self.data["scope"]
+        self.data["scope"] = "previous-scope"
+        for part in parts.values():
+            part["scope"] = self.data["scope"]
+
+        def publish():
+            self.stage_split_catalog(parts)
+            git(self.scan, "commit", "-m", "publish migration fixture")
+            git(self.scan, "push", "origin", "HEAD:refs/heads/main")
+            return git(self.scan, "rev-parse", "HEAD")
+
+        tip = publish()
+        with self.assertRaisesRegex(ValueError, "catalog identity mismatch"):
+            catalog_summary(self.config)
+        self.assertEqual(catalog_summary(self.config, allow_scope_migration=True), {
+            "status": "scope_mismatch", "delta": "scope_mismatch", "previous_scope": "previous-scope",
+            "path": self.path, "tip": tip, "head": self.base, "categories": 2, "features": 2,
+        })
+
+        parts["billing/part-pay"]["scope"] = current_scope
+        publish()
+        with self.assertRaisesRegex(ValueError, "part identity mismatch"):
+            catalog_summary(self.config, allow_scope_migration=True)
+
+    def test_published_testcase_assets_keep_split_catalog_current(self):
+        self.stage_split_catalog(self.split_parts())
+        git(self.scan, "commit", "-m", "publish split catalog")
+        catalog_commit = git(self.scan, "rev-parse", "HEAD")
+
+        manifest_path = ".mtw/tests/manifest.json"
+        manifest = self.scan / manifest_path
+        manifest.parent.mkdir(parents=True)
+        test_path = "tests/test_login.py"
+        test = self.scan / test_path
+        test.parent.mkdir()
+        test.write_text('"""Fixture test asset."""\n', encoding="utf-8")
+        subject = "test(mtw): update automated test suite " + self.data["scope"]
+
+        def publish(verified_sha):
+            manifest.write_text(json.dumps(dict(
+                format="mtw-tests-manifest-v1", scope=self.data["scope"],
+                last_verified_sha=verified_sha, items={},
+            )), encoding="utf-8")
+            git(self.scan, "add", "--", manifest_path, test_path)
+            git(self.scan, "commit", "-m", subject)
+            git(self.scan, "push", "origin", "HEAD:refs/heads/main")
+            return catalog_summary(self.config)
+
+        current = publish(catalog_commit)
+        self.assertEqual((current["status"], current["delta"], current["head"], current["features"]),
+                         ("valid", "test_assets_only", self.base, 2))
+        stale = publish(self.base)
+        self.assertEqual((stale["status"], stale["delta"], stale["head"], stale["features"]),
+                         ("behind", "behind", self.base, 2))
+
     def test_regression_is_part_of_one_feature_across_categories(self):
         case = dict(id="case-login", priority="P0", precondition="Signed out",
                     expected="Invalid password rejected", evidence="Sign-in error")
@@ -299,8 +463,6 @@ class FeatureCatalog(unittest.TestCase):
         self.assertEqual(summary["status"], "unverified")
 
     def test_feature_priority_validation_and_core_module_ranking(self):
-        from feature_catalog import feature_priority_rank, module_priority_rank
-
         self.feature["priority"] = "P0"
         self.commit_catalog()
         git(self.scan, "push", "origin", "HEAD:refs/heads/main")

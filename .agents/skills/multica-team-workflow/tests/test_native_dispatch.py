@@ -1103,6 +1103,36 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["ci"]["deduped"], 1)
         self.assertEqual(sum(a[:2] == ("issue", "create") for a in io.calls), 1)
 
+    def test_code_failure_steps_distinguish_build_from_rollout_and_rate_limits(self):
+        for job_name, successful, failed, expected in (
+            ("Checks", ["Build"], ["Unit tests"], ["Unit tests"]),
+            ("deploy", ["Typecheck"], ["  Build frontend  ", "Smoke test"], ["Build frontend"]),
+            ("deploy", ["Compile"], ["Upload tarball to host"], None),
+            ("Checks", [], ["Build", "Runner network timeout"], None),
+            ("deploy", [], ["Build frontend (HTTP 429)"], None),
+        ):
+            with self.subTest(job=job_name, failed=failed):
+                steps = [
+                    dict(name=name, conclusion="success") for name in successful
+                ] + [
+                    dict(name=name, conclusion="failure") for name in failed
+                ]
+                self.assertEqual(nd._code_ci_failure_steps(dict(name=job_name, steps=steps)), expected)
+
+    def test_failed_branch_ci_without_verify_grant_does_not_create_repair(self):
+        cfg, io = self._failed_branch_ci()
+        verifier = next(agent for agent in io.agents if agent["id"] == "agent-verify")
+        verifier["instructions"] = verifier["instructions"].replace(
+            "MTW_VERIFY_BRANCH_CI auto", "MTW_VERIFY_BRANCH_CI deny"
+        )
+
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+
+        self.assertEqual(report["ci"]["failed_runs"], [55])
+        self.assertEqual(report["ci"]["waiting_reason"], "no_available_ci_workers")
+        self.assertEqual(report["dispatched"], 0)
+        self.assertFalse(any(call[:2] == ("issue", "create") for call in io.calls))
+
     def test_deploy_job_code_build_and_gate_failures_create_ci_repair(self):
         for step_name in (
             "Protocol and update safety gate",
@@ -1173,7 +1203,7 @@ class NativeDispatchTests(unittest.TestCase):
             "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.70Z [*]  checking rolling-release schema\n"
             "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.7198533Z Traceback (most recent call last):\r\n"
             "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.72Z   File \"backend/scripts/check.py\", line 39, in <module>\r\n"
-            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.73Z ModuleNotFoundError: No module named 'x'\r\n"
+            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.73Z \x1b[31mModuleNotFoundError: No module named 'x'\x1b[0m\r\n"
             "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:34.00Z ##[error]Process completed with exit code 1.\n"
         )
         for step_name in ("Run deploy-branch.sh on host", "Smoke test"):
@@ -1192,6 +1222,8 @@ class NativeDispatchTests(unittest.TestCase):
                               io.gh_calls)
                 issue = io.issues[iid]
                 self.assertIn(nd.CI_REPAIR_LABEL, nd.issue_labels(issue))
+                self.assertEqual(issue["priority"], "urgent")
+                self.assertEqual(issue["assignee_id"], "agent-dev")
                 desc = issue["description"]
                 self.assertTrue(desc.startswith(f"MTW_BRANCH_CI {cfg['native_scope']} {SHA_TIP} "))
                 self.assertIn(f"`{step_name}`", desc)
@@ -1200,8 +1232,44 @@ class NativeDispatchTests(unittest.TestCase):
                 self.assertIn("ModuleNotFoundError: No module named 'x'", desc)
                 self.assertNotIn("2026-12-25T10:27:33.72Z", desc)
                 self.assertNotIn("checking rolling-release schema", desc)
+                self.assertNotIn("\x1b", desc)
                 origin = json.loads(issue["metadata"]["mtw_ci_origin"])
                 self.assertEqual(origin["failures"][0]["job_id"], 160041900753)
+
+    def test_deploy_smoke_http_error_skips_ci_repair_only_for_rate_limit(self):
+        prefix = "deploy\tSmoke test\t2026-12-25T10:27:33.71Z "
+        header = f"{prefix}Traceback (most recent call last):\n"
+        frame = f'{prefix}  File "smoke.py", line 12, in check\n'
+        rate_limit = "requests.exceptions.HTTPError: 429 Client Error: Too Many Requests"
+        recovered = f"{prefix}{rate_limit}\n{prefix}Retry succeeded: HTTP 200\n"
+        for history, error, depth, limited in (
+            ("", rate_limit, 1, True),
+            ("", "urllib.error.HTTPError: HTTP Error 429: Too Many Requests", 80, True),
+            ("", "requests.exceptions.HTTPError: 404 Client Error: Not Found for url: /items/429", 1, False),
+            (recovered, "KeyError: 'version'", 1, False),
+            (header + frame + recovered, "KeyError: 'version'", 1, False),
+        ):
+            with self.subTest(history=history, error=error):
+                cfg, io = self._failed_branch_ci()
+                io.gh_responses[("run", "view", "55")] = {"jobs": [dict(
+                    databaseId=42, name="deploy", conclusion="failure",
+                    steps=[dict(name="Smoke test", conclusion="failure")],
+                )]}
+                io.gh_responses[("run", "view", "--job")] = (
+                    history + header + frame * depth + f"{prefix}{error}\n"
+                )
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+                if limited:
+                    self.assertEqual(report["ci"]["waiting_reason"], "ci_infrastructure")
+                    self.assertNotIn("created_issue", report["ci"])
+                    self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+                    self.assertEqual(report["dispatched"], 0)
+                else:
+                    self.assertIn("created_issue", report["ci"])
+                    self.assertEqual(report["dispatched"], 1)
+                    description = io.issues[report["ci"]["created_issue"]]["description"]
+                    self.assertIn(error, description)
+                    self.assertNotIn(rate_limit, description)
 
     def test_deploy_rolling_migration_gate_traceback_skips_ci_repair(self):
         long_frames = "".join(
