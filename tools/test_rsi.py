@@ -217,6 +217,106 @@ class RsiToolTests(unittest.TestCase):
             self.assertEqual(release(repo), releases[original])
             self.assertEqual(rsi.detect_active_release(paths["state"]), releases[original])
 
+    def test_promote_keeps_seed_and_ledger_until_all_nodes_are_synced(self):
+        self._exercise_promote_retry("partial")
+
+    def test_promote_rejects_conflicting_seed_changes_before_wizard(self):
+        self._exercise_promote_retry("dirty")
+
+    def test_promote_repairs_ledger_after_transient_fast_forward_failure(self):
+        self._exercise_promote_retry("merge")
+
+    def _exercise_promote_retry(self, failure):
+        paths = self.paths
+        paths["root"].mkdir()
+        repo = paths["repo"]
+        repo_fixture.clone_fixture(repo)
+
+        def git(*args):
+            return rsi._run(["git", *args], cwd=repo).stdout.strip()
+
+        branch = git("branch", "--show-current")
+        updated = git("rev-parse", "HEAD")
+        original = git("rev-parse", "HEAD^")
+        git("branch", "-m", "fixture-tip")
+        git("checkout", "-b", branch, original)
+        old, new = "a" * 24, "b" * 24
+        self.install_node("dispatch", old)
+        self.install_node("qa", old)
+        (paths["state"] / "native.json").write_text("{}", encoding="utf-8")
+        rsi._record_ledger_promotion(paths["ledger"], previous_release=None, previous_sha=None,
+                                     current_release=old, current_sha=original, branch=branch, note="bootstrap")
+        before = paths["ledger"].read_bytes()
+        worktrees = git("worktree", "list", "--porcelain")
+        promote = rsi.cmd_promote
+        applied = []
+        if failure == "dirty":
+            readme = repo / "README.md"
+            clean = readme.read_bytes()
+            readme.write_bytes(b"local edit")
+
+        def runner(cmd, **kw):
+            if cmd[0] == "git":
+                if failure == "merge" and cmd[:3] == ["git", "merge", "--ff-only"]:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return rsi._run(cmd, **kw)
+            self.assertIn("--apply", cmd)
+            self.assertEqual(cmd[cmd.index("--repo-dir") + 1], str(repo))
+            candidate = canary.call_args.args[0]
+            self.assertEqual(Path(cmd[1]), candidate / rsi.MTW_REL / "scripts" / "wizard.py")
+            applied.append(candidate)
+            self.install_node("qa", release(candidate))
+            if failure != "partial":
+                self.install_node("dispatch", new)
+            return subprocess.CompletedProcess(cmd, wizard_rc)
+
+        def release(directory):
+            head = rsi._run(["git", "rev-parse", "HEAD"], cwd=directory).stdout.strip()
+            return {original: old, updated: new}[head]
+
+        checks = dict(ok=True, refresh_strategy="refresh-nodes", results=[])
+        with (patch.object(rsi, "compute_mtw_release_hash", side_effect=release),
+              patch.object(rsi, "run_canary_checks", return_value=checks) as canary,
+              patch.object(rsi, "cmd_promote", side_effect=lambda args: promote(args, runner=runner)),
+              contextlib.redirect_stdout(io.StringIO())):
+            argv = ["promote", "--root", str(self.rsi_root), "--branch", branch, "--apply"]
+            for wizard_rc in ((0, 7) if failure == "partial" else (0,)):
+                with self.subTest(wizard_rc=wizard_rc), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(rsi.main(argv), wizard_rc or 1)
+                    if failure == "partial" and not wizard_rc:
+                        self.assertIn("节点版本未统一", err.getvalue())
+                    self.assertEqual(git("rev-parse", "HEAD"), original)
+                    self.assertEqual(paths["ledger"].read_bytes(), before)
+                    self.assertEqual(git("worktree", "list", "--porcelain"), worktrees)
+            if failure == "dirty":
+                self.assertEqual(readme.read_bytes(), b"local edit")
+                self.assertEqual(rsi.detect_active_release(paths["state"]), old)
+                self.assertFalse(applied)
+                readme.write_bytes(clean)
+            if failure == "merge":
+                self.assertEqual(rsi.detect_active_release(paths["state"]), new)
+                self.assertEqual(rsi.main(argv[:-1]), 0)
+                self.assertEqual(paths["ledger"].read_bytes(), before)
+            expected_calls = 3 if failure == "partial" else 1
+            wizard_rc, failure = 0, None
+            self.assertEqual(rsi.main(argv), 0)
+            self.assertEqual(git("rev-parse", "HEAD"), updated)
+            published = paths["ledger"].read_bytes()
+            ledger = json.loads(published)
+            self.assertEqual(ledger["current"]["sha"], updated)
+            self.assertEqual(ledger["current"]["release"], new)
+            self.assertEqual(ledger["last_known_good"], {"sha": original, "release": old})
+            self.assertEqual(len(ledger["history"]), 2)
+            self.assertEqual(rsi.main(argv), 0)
+            self.assertEqual(len(applied), expected_calls)
+            self.assertEqual(paths["ledger"].read_bytes(), published)
+            with contextlib.redirect_stdout(io.StringIO()) as preview:
+                self.assertEqual(rsi.cmd_rollback(self.args("rollback", "--branch", branch), runner=runner), 0)
+            plan, _ = json.JSONDecoder().raw_decode(preview.getvalue())
+            self.assertEqual((plan["current_sha"], plan["current_release"]), (updated, new))
+            self.assertEqual((plan["rollback_to_sha"], plan["rollback_to_release"]), (original, old))
+            self.assertEqual(paths["ledger"].read_bytes(), published)
+
     def test_mixed_versions_require_refresh_and_post_apply_verification(self):
         paths = self.paths
         (paths["repo"] / ".git").mkdir(parents=True)
