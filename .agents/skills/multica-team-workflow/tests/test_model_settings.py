@@ -164,3 +164,40 @@ class ModelSettings(unittest.TestCase):
             self.assertEqual(settings["Dev"]["thinking_level"], "")
             with self.assertRaisesRegex(ValueError, "Discover antigravity's model catalog"):
                 models.select_settings([dict(nodes[0])], {})
+
+    def test_all_admin_and_worker_roles_and_aliases_across_tiers(self):
+        all_roles = ("QA", "Dev", "Review", "Verify", "Dispatch", "Explore", "Issue", "Feature", "Scan", "Testcase", "Test", "General")
+        codex_nodes = [dict(agent_name=r, role=r + "bot", engine="codex") for r in all_roles]
+        with patch.object(models, "codex_catalog", return_value=self.full_codex_catalog):
+            balanced = models.select_settings([dict(n) for n in codex_nodes], {})
+            self.assertEqual(balanced["Dev"], dict(model="current", thinking_level="high"))
+            self.assertEqual(balanced["Review"], dict(model="current", thinking_level="medium"))
+            for r in ("QA", "Testcase", "Test", "General"):
+                self.assertEqual(balanced[r], dict(model="gpt-6.2-sol", thinking_level="medium"), r)
+            for r in ("Verify", "Dispatch", "Explore", "Issue", "Feature", "Scan"):
+                self.assertEqual(balanced[r], dict(model="gpt-6.2-sol", thinking_level="low"), r)
+
+            fast = models.select_settings([dict(n) for n in codex_nodes], {}, model_tier="fast")
+            self.assertEqual(fast["Dev"], dict(model="current", thinking_level="medium"))
+            self.assertEqual(fast["Review"], dict(model="gpt-6.2-sol", thinking_level="medium"))
+            for r in ("QA", "Verify", "Dispatch", "Explore", "Issue", "Feature", "Scan", "Testcase", "Test", "General"):
+                self.assertEqual(fast[r], dict(model="gpt-6.2-sol", thinking_level="low"), r)
+
+            quality = models.select_settings([dict(n) for n in codex_nodes], {}, model_tier="quality")
+            for r in ("Dev", "Review"):
+                self.assertEqual(quality[r], dict(model="current", thinking_level="xhigh"), r)
+            for r in ("QA", "Verify"):
+                self.assertEqual(quality[r], dict(model="current", thinking_level="high"), r)
+            for r in ("Dispatch", "Explore", "Issue", "Feature", "Scan", "Testcase", "Test", "General"):
+                self.assertEqual(quality[r], dict(model="gpt-6.2-sol", thinking_level="medium"), r)
+
+            # Alias cross-resolution: scan=... applies to Featurebot and test=... applies to Testcasebot
+            aliased = models.select_settings(
+                [dict(agent_name="Feat", role="Featurebot", engine="codex"),
+                 dict(agent_name="TC", role="Testcasebot", engine="codex")],
+                {},
+                models="scan=older test.codex=older",
+                efforts="scan=high test=high",
+            )
+            self.assertEqual(aliased["Feat"], dict(model="older", thinking_level="high"))
+            self.assertEqual(aliased["TC"], dict(model="older", thinking_level="high"))

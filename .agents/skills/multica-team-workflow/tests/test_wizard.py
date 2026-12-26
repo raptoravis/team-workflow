@@ -2725,3 +2725,1072 @@ class Installation(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
             self.assertIn("--profile", stderr.getvalue())
             self.assertIn(old_ws, stderr.getvalue())
+
+
+_PROV_AMBIENT_KEYS = (
+    "MULTICA_AGENT_ID",
+    "MULTICA_TASK_ID",
+    "MULTICA_RUN_ID",
+    "MULTICA_WORKSPACE_ID",
+    "MULTICA_DAEMON_ID",
+    "MULTICA_TASK_WORK_DIR",
+    "MULTICA_TASK_ENV_FILE",
+    "MULTICA_TASK_CONFIG_ROOT",
+    "MULTICA_CLI_PATH",
+    "MULTICA_GH_PATH",
+)
+_PROV_WS_ID = "11111111-1111-4111-8111-111111111111"
+_PROV_PROJ_ID = "22222222-2222-4222-8222-222222222222"
+_PROV_ADMIN_ID = "33333333-3333-4333-8333-333333333333"
+_PROV_MEMBER_ID = "44444444-4444-4444-8444-444444444444"
+_PROV_LEAD_ID = "55555555-5555-4555-8555-555555555555"
+
+_PROV_CODEX_MODELS = [
+    dict(
+        slug="gpt-6.3-astra",
+        priority=1,
+        visibility="list",
+        default_reasoning_level="medium",
+        supported_reasoning_levels=[{"effort": e} for e in ("low", "medium", "high", "xhigh")],
+    ),
+    dict(
+        slug="gpt-6.2-sol",
+        priority=3,
+        visibility="list",
+        default_reasoning_level="low",
+        supported_reasoning_levels=[{"effort": e} for e in ("low", "medium", "high", "xhigh")],
+    ),
+]
+
+_PROV_AGY_MODELS = [
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-low",
+]
+
+
+def _prov_flag(args, flag, default=None):
+    return args[args.index(flag) + 1] if flag in args else default
+
+
+def _prov_flags(args, flag):
+    return [args[i + 1] for i, item in enumerate(args) if item == flag]
+
+
+class _InMemoryProvisioningPlatform:
+    """Full in-memory Multica CLI backend for unmocked wizard.py + native.py + node_refresh + cleanup workflows."""
+
+    def __init__(self, host_device):
+        import copy as _copy
+        self._copy = _copy
+        self.actor = _PROV_ADMIN_ID
+        self.daemon_id = "daemon-admin"
+        self.host_device = host_device
+        self.writes = 0
+        self._seq = 0
+        self.workspaces = [
+            dict(id=_PROV_WS_ID, name="MTW Provisioning WS", slug="mtw-prov-ws", role="owner"),
+        ]
+        self.members = [
+            dict(id=_PROV_ADMIN_ID, user_id=_PROV_ADMIN_ID, name="Alex Admin", github_login="alex", role="owner"),
+            dict(id=_PROV_MEMBER_ID, user_id=_PROV_MEMBER_ID, name="Bob Member", github_login="bob", role="member"),
+            dict(id=_PROV_LEAD_ID, user_id=_PROV_LEAD_ID, name="Tech Lead", github_login="lead", role="admin"),
+        ]
+        default_steps = [
+            dict(status_key=k, handler=dict(type="none"), instructions="")
+            for k in provision.WORKFLOW_STATUS_KEYS
+        ]
+        self.workflows = {
+            "wf-default": dict(
+                id="wf-default",
+                name="Default Workflow",
+                workspace_id=_PROV_WS_ID,
+                owner_id=_PROV_ADMIN_ID,
+                is_default=True,
+                description="",
+                project_ids=[],
+                steps=_copy.deepcopy(default_steps),
+            )
+        }
+        self.projects = {
+            _PROV_PROJ_ID: dict(
+                id=_PROV_PROJ_ID,
+                workspace_id=_PROV_WS_ID,
+                title="MTW Provisioning Project",
+                lead_type="member",
+                lead_id=_PROV_LEAD_ID,
+                uses_default_workflow=True,
+                workflow_id="wf-default",
+            )
+        }
+        self.runtimes = [
+            dict(
+                id="rt-admin-codex",
+                workspace_id=_PROV_WS_ID,
+                owner_id=_PROV_ADMIN_ID,
+                name="Admin Codex",
+                provider="codex",
+                status="online",
+                daemon_id="daemon-admin",
+                device_info=f"{host_device} · Windows",
+            ),
+            dict(
+                id="rt-admin-agy",
+                workspace_id=_PROV_WS_ID,
+                owner_id=_PROV_ADMIN_ID,
+                name="Admin Antigravity",
+                provider="antigravity",
+                status="online",
+                daemon_id="daemon-admin",
+                device_info=f"{host_device} · Windows",
+            ),
+            dict(
+                id="rt-member-codex",
+                workspace_id=_PROV_WS_ID,
+                owner_id=_PROV_MEMBER_ID,
+                name="Member Codex",
+                provider="codex",
+                status="online",
+                daemon_id="daemon-member",
+                device_info=f"{host_device} · Windows",
+            ),
+        ]
+        self.runtime_profiles = []
+        self.agents = {}
+        self.agent_tasks = {}
+        self.labels = {}
+        self.views = {}
+        self.autopilots = {}
+        self.triggers = {}
+        self.autopilot_runs = {}
+        self.issues = {}
+
+    def _next_id(self, prefix):
+        self._seq += 1
+        return f"{prefix}-{self._seq}"
+
+    def cli(self, *cmd, stdin=None, json_output=True):
+        cp = self._copy.deepcopy
+        if "--dry-run" in cmd:
+            return {"dry_run": True}
+        if cmd == ("workspace", "list"):
+            return cp(self.workspaces)
+        if cmd[:2] == ("workspace", "get"):
+            return cp(self.workspaces[0])
+        if cmd == ("user", "profile", "get"):
+            member = next(m for m in self.members if m["user_id"] == self.actor)
+            return dict(id=member["user_id"], name=member["name"], github_login=member["github_login"])
+        if cmd == ("workspace", "member", "list"):
+            return cp(self.members)
+        if cmd == ("project", "list"):
+            return cp(list(self.projects.values()))
+        if cmd[:2] == ("project", "get"):
+            return cp(self.projects[cmd[2]])
+        if cmd[:3] == ("project", "workflow", "get"):
+            proj = self.projects[cmd[3]]
+            return dict(uses_default=bool(proj["uses_default_workflow"]), workflow=cp(self.workflows[proj["workflow_id"]]))
+        if cmd[:3] == ("project", "workflow", "set"):
+            self.writes += 1
+            proj = self.projects[cmd[3]]
+            wf_id = cmd[4]
+            if wf_id == "default":
+                proj["uses_default_workflow"] = True
+                proj["workflow_id"] = "wf-default"
+            else:
+                proj["uses_default_workflow"] = False
+                proj["workflow_id"] = wf_id
+                wf = self.workflows[wf_id]
+                if proj["id"] not in wf["project_ids"]:
+                    wf["project_ids"].append(proj["id"])
+            return {}
+        if cmd == ("workflow", "list"):
+            return cp([wf for wid, wf in self.workflows.items() if wid != "wf-default"])
+        if cmd[:2] == ("workflow", "get"):
+            return cp(self.workflows[cmd[2]])
+        if cmd[:2] == ("workflow", "create"):
+            self.writes += 1
+            wid = self._next_id("wf")
+            steps_raw = json.loads(Path(_prov_flag(cmd, "--steps-file")).read_text(encoding="utf-8"))
+            steps = [
+                dict(status_key=s["status_key"], handler=s.get("handler") or dict(type="none"), instructions=s.get("instructions") or "")
+                for s in steps_raw
+            ]
+            wf = dict(
+                id=wid,
+                name=_prov_flag(cmd, "--name"),
+                workspace_id=_PROV_WS_ID,
+                owner_id=self.actor,
+                is_default=False,
+                description=_prov_flag(cmd, "--description", ""),
+                project_ids=[],
+                steps=steps,
+            )
+            self.workflows[wid] = wf
+            return cp(wf)
+        if cmd[:2] == ("workflow", "update"):
+            self.writes += 1
+            wf = self.workflows[cmd[2]]
+            if "--name" in cmd:
+                wf["name"] = _prov_flag(cmd, "--name")
+            if "--description" in cmd:
+                wf["description"] = _prov_flag(cmd, "--description")
+            if "--steps-file" in cmd:
+                steps_raw = json.loads(Path(_prov_flag(cmd, "--steps-file")).read_text(encoding="utf-8"))
+                wf["steps"] = [
+                    dict(status_key=s["status_key"], handler=s.get("handler") or dict(type="none"), instructions=s.get("instructions") or "")
+                    for s in steps_raw
+                ]
+            return cp(wf)
+        if cmd[:2] == ("workflow", "delete"):
+            self.writes += 1
+            self.workflows.pop(cmd[2], None)
+            return {}
+        if cmd == ("runtime", "list"):
+            return cp(self.runtimes)
+        if cmd == ("runtime", "profile", "list"):
+            return cp(self.runtime_profiles)
+        if cmd[:3] == ("runtime", "profile", "create"):
+            self.writes += 1
+            rpid = self._next_id("rp")
+            daemon_id = _prov_flag(cmd, "--daemon-id")
+            rp = dict(
+                id=rpid,
+                daemon_id=daemon_id,
+                display_name=_prov_flag(cmd, "--display-name"),
+                command_name=_prov_flag(cmd, "--command-name"),
+                protocol_family=_prov_flag(cmd, "--protocol-family"),
+                fixed_args=json.loads(_prov_flag(cmd, "--fixed-args", "[]")),
+                description=_prov_flag(cmd, "--description", ""),
+                enabled=True,
+            )
+            self.runtime_profiles.append(rp)
+            self.runtimes.append(
+                dict(
+                    id=f"rt-{rpid}",
+                    workspace_id=_PROV_WS_ID,
+                    owner_id=self.actor,
+                    name=rp["display_name"],
+                    provider=rp["protocol_family"],
+                    profile_id=rpid,
+                    daemon_id=daemon_id,
+                    device_info=f"{self.host_device} · Profile",
+                    status="online",
+                )
+            )
+            return cp(rp)
+        if cmd[:3] == ("runtime", "profile", "update"):
+            self.writes += 1
+            rp = next(p for p in self.runtime_profiles if p["id"] == cmd[3])
+            if "--command-name" in cmd:
+                rp["command_name"] = _prov_flag(cmd, "--command-name")
+            if "--fixed-args" in cmd:
+                rp["fixed_args"] = json.loads(_prov_flag(cmd, "--fixed-args"))
+            if "--enabled" in cmd:
+                rp["enabled"] = True
+            if "--disabled" in cmd:
+                rp["enabled"] = False
+            return cp(rp)
+        if cmd[:3] == ("runtime", "profile", "delete"):
+            self.writes += 1
+            rpid = cmd[3]
+            self.runtime_profiles = [p for p in self.runtime_profiles if p["id"] != rpid]
+            self.runtimes = [r for r in self.runtimes if r.get("profile_id") != rpid]
+            return {}
+        if cmd == ("label", "list"):
+            return cp(list(self.labels.values()))
+        if cmd[:2] == ("label", "create"):
+            self.writes += 1
+            lid = self._next_id("lbl")
+            row = dict(id=lid, name=_prov_flag(cmd, "--name"), color=_prov_flag(cmd, "--color", "#4768B2"), resource_type="issue", usage_count=0)
+            self.labels[lid] = row
+            return cp(row)
+        if cmd[:2] == ("label", "update"):
+            self.writes += 1
+            row = self.labels[cmd[2]]
+            if "--name" in cmd:
+                row["name"] = _prov_flag(cmd, "--name")
+            return cp(row)
+        if cmd[:2] == ("label", "delete"):
+            self.writes += 1
+            self.labels.pop(cmd[2], None)
+            return {}
+        if cmd == ("view", "list"):
+            return cp(list(self.views.values()))
+        if cmd[:2] == ("view", "get"):
+            return cp(self.views[cmd[2]])
+        if cmd[:2] == ("view", "create"):
+            self.writes += 1
+            vid = self._next_id("view")
+            query = {"labelFilters": _prov_flags(cmd, "--label")}
+            negated = _prov_flags(cmd, "--negate")
+            if negated:
+                query["negatedFilters"] = negated
+            v = dict(
+                id=vid,
+                name=_prov_flag(cmd, "--name"),
+                workspace_id=_PROV_WS_ID,
+                owner_id=self.actor,
+                scope_type="project",
+                scope_id=_prov_flag(cmd, "--project"),
+                visibility=_prov_flag(cmd, "--visibility", "workspace"),
+                display={"viewMode": _prov_flag(cmd, "--view-mode", "board")},
+                query=query,
+            )
+            self.views[vid] = v
+            return cp(v)
+        if cmd[:2] == ("view", "update"):
+            self.writes += 1
+            v = self.views[cmd[2]]
+            if "--name" in cmd:
+                v["name"] = _prov_flag(cmd, "--name")
+            if "--visibility" in cmd:
+                v["visibility"] = _prov_flag(cmd, "--visibility")
+            if "--view-mode" in cmd:
+                v["display"] = {"viewMode": _prov_flag(cmd, "--view-mode")}
+            if "--clear-filters" in cmd or "--label" in cmd:
+                query = {"labelFilters": _prov_flags(cmd, "--label")}
+                negated = _prov_flags(cmd, "--negate")
+                if negated:
+                    query["negatedFilters"] = negated
+                v["query"] = query
+            return cp(v)
+        if cmd[:2] == ("view", "delete"):
+            self.writes += 1
+            self.views.pop(cmd[2], None)
+            return {}
+        if cmd[:2] == ("agent", "list"):
+            inc = "--include-archived" in cmd
+            return cp([a for a in self.agents.values() if inc or not a.get("archived_at")])
+        if cmd[:2] == ("agent", "get"):
+            return cp(self.agents[cmd[2]])
+        if cmd[:2] == ("agent", "tasks"):
+            return cp(self.agent_tasks.get(cmd[2], []))
+        if cmd[:3] == ("agent", "env", "get"):
+            env = self.agents[cmd[3]].get("custom_env", {})
+            return dict(agent_id=cmd[3], custom_env=dict(env) if "--show-values" in cmd else dict.fromkeys(env, "****"))
+        if cmd[:3] == ("agent", "env", "set"):
+            self.writes += 1
+            ag = self.agents[cmd[3]]
+            cur = dict(ag.get("custom_env", {}))
+            for k, val in json.loads(stdin or "{}").items():
+                if val != "****":
+                    cur[k] = val
+            ag["custom_env"] = cur
+            return {}
+        if cmd[:2] == ("agent", "create"):
+            self.writes += 1
+            aid = self._next_id("ag")
+            ag = dict(
+                id=aid,
+                workspace_id=_PROV_WS_ID,
+                owner_id=self.actor,
+                name=_prov_flag(cmd, "--name"),
+                runtime_id=_prov_flag(cmd, "--runtime-id"),
+                status="idle",
+                archived_at=None,
+                max_concurrent_tasks=int(_prov_flag(cmd, "--max-concurrent-tasks", "1")),
+                instructions=_prov_flag(cmd, "--instructions", ""),
+                custom_args=json.loads(_prov_flag(cmd, "--custom-args", "[]")),
+                model=_prov_flag(cmd, "--model", ""),
+                thinking_level=_prov_flag(cmd, "--thinking-level", ""),
+                permission_mode=_prov_flag(cmd, "--permission-mode", "private"),
+                public_to_workspace="--public-to-workspace" in cmd and "--public-to-workspace=false" not in cmd,
+                public_to_member_ids=_prov_flags(cmd, "--public-to-member"),
+            )
+            self.agents[aid] = ag
+            return cp(ag)
+        if cmd[:2] == ("agent", "update"):
+            self.writes += 1
+            ag = self.agents[cmd[2]]
+            for flag, field in (
+                ("--name", "name"),
+                ("--runtime-id", "runtime_id"),
+                ("--instructions", "instructions"),
+                ("--model", "model"),
+                ("--thinking-level", "thinking_level"),
+            ):
+                if flag in cmd:
+                    ag[field] = _prov_flag(cmd, flag)
+            if "--max-concurrent-tasks" in cmd:
+                ag["max_concurrent_tasks"] = int(_prov_flag(cmd, "--max-concurrent-tasks"))
+            if "--custom-args" in cmd:
+                ag["custom_args"] = json.loads(_prov_flag(cmd, "--custom-args"))
+            if "--permission-mode" in cmd:
+                ag["permission_mode"] = _prov_flag(cmd, "--permission-mode")
+                ag["public_to_workspace"] = "--public-to-workspace" in cmd and "--public-to-workspace=false" not in cmd
+                ag["public_to_member_ids"] = _prov_flags(cmd, "--public-to-member")
+            return cp(ag)
+        if cmd[:2] == ("agent", "archive"):
+            self.writes += 1
+            ag = self.agents[cmd[2]]
+            ag["status"] = "archived"
+            ag["archived_at"] = "2026-12-26T00:00:00Z"
+            return {}
+        if cmd[:2] == ("autopilot", "list"):
+            rows = list(self.autopilots.values())
+            if "--project" in cmd:
+                pid = _prov_flag(cmd, "--project")
+                rows = [r for r in rows if r.get("project_id") == pid]
+            return dict(autopilots=cp(rows), total=len(rows))
+        if cmd[:2] == ("autopilot", "get"):
+            apid = cmd[2]
+            if apid not in self.autopilots:
+                raise RuntimeError(f"autopilot not found: {apid}")
+            return dict(autopilot=cp(self.autopilots[apid]), triggers=cp(self.triggers.get(apid, [])))
+        if cmd[:2] == ("autopilot", "create"):
+            self.writes += 1
+            apid = self._next_id("ap")
+            ap = dict(
+                id=apid,
+                workspace_id=_PROV_WS_ID,
+                project_id=_prov_flag(cmd, "--project"),
+                title=_prov_flag(cmd, "--title"),
+                description=_prov_flag(cmd, "--description", ""),
+                execution_mode=_prov_flag(cmd, "--mode", "run_only"),
+                assignee_type="agent",
+                assignee_id=_prov_flag(cmd, "--agent"),
+                status="active",
+                created_by_type="member",
+                created_by_id=self.actor,
+            )
+            self.autopilots[apid] = ap
+            self.triggers[apid] = []
+            return dict(autopilot=cp(ap))
+        if cmd[:2] == ("autopilot", "update"):
+            self.writes += 1
+            ap = self.autopilots[cmd[2]]
+            for flag, field in (
+                ("--status", "status"),
+                ("--title", "title"),
+                ("--description", "description"),
+                ("--agent", "assignee_id"),
+                ("--mode", "execution_mode"),
+            ):
+                if flag in cmd:
+                    ap[field] = _prov_flag(cmd, flag)
+            return dict(autopilot=cp(ap))
+        if cmd[:2] == ("autopilot", "trigger-add"):
+            self.writes += 1
+            apid = cmd[2]
+            trig = dict(
+                id=self._next_id("trig"),
+                autopilot_id=apid,
+                kind=_prov_flag(cmd, "--kind", "schedule"),
+                enabled=True,
+                cron_expression=_prov_flag(cmd, "--cron", ""),
+                timezone=_prov_flag(cmd, "--timezone", "Asia/Shanghai"),
+                next_run_at="2099-01-01T00:00:00Z",
+            )
+            self.triggers.setdefault(apid, []).append(trig)
+            return cp(trig)
+        if cmd[:2] == ("autopilot", "trigger-update"):
+            self.writes += 1
+            trig = next(t for t in self.triggers[cmd[2]] if t["id"] == cmd[3])
+            if "--cron" in cmd:
+                trig["cron_expression"] = _prov_flag(cmd, "--cron")
+            if "--timezone" in cmd:
+                trig["timezone"] = _prov_flag(cmd, "--timezone")
+            return cp(trig)
+        if cmd[:2] == ("autopilot", "runs"):
+            rows = cp(self.autopilot_runs.get(cmd[2], []))
+            return dict(runs=rows, total=len(rows))
+        if cmd[:2] == ("autopilot", "trigger"):
+            self.writes += 1
+            return dict(run_id=self._next_id("run"))
+        if cmd[:2] == ("autopilot", "delete"):
+            self.writes += 1
+            self.autopilots.pop(cmd[2], None)
+            self.triggers.pop(cmd[2], None)
+            return {}
+        if cmd[:2] == ("issue", "list"):
+            rows = list(self.issues.values())
+            if "--project" in cmd:
+                pid = _prov_flag(cmd, "--project")
+                rows = [r for r in rows if r.get("project_id") == pid]
+            if "--status" in cmd:
+                wanted = set(_prov_flag(cmd, "--status").split(","))
+                rows = [r for r in rows if r.get("status") in wanted]
+            elif "--include-closed" not in cmd:
+                rows = [r for r in rows if r.get("status") not in ("done", "cancelled")]
+            return dict(issues=cp(rows), total=len(rows), has_more=False, offset=0)
+        if cmd[:2] == ("issue", "get"):
+            iid = cmd[2]
+            if iid not in self.issues:
+                raise RuntimeError("The requested resource was not found.")
+            return cp(self.issues[iid])
+        if cmd[:2] == ("issue", "create"):
+            self.writes += 1
+            iid = self._next_id("iss")
+            issue = dict(
+                id=iid,
+                workspace_id=_PROV_WS_ID,
+                project_id=_prov_flag(cmd, "--project"),
+                creator_type="member",
+                creator_id=self.actor,
+                title=_prov_flag(cmd, "--title"),
+                description=(stdin or ""),
+                status=_prov_flag(cmd, "--status", "backlog"),
+                assignee_id=None,
+                labels=[],
+                metadata={},
+            )
+            self.issues[iid] = issue
+            return cp(issue)
+        if cmd[:2] == ("issue", "status"):
+            self.writes += 1
+            self.issues[cmd[2]]["status"] = cmd[3]
+            return cp(self.issues[cmd[2]])
+        if cmd[:3] == ("issue", "label", "add"):
+            self.writes += 1
+            issue = self.issues[cmd[3]]
+            lbl = self.labels[cmd[4]]
+            if not any(x["id"] == lbl["id"] for x in issue["labels"]):
+                issue["labels"].append(cp(lbl))
+            return {}
+        if cmd[:3] == ("issue", "metadata", "set"):
+            self.writes += 1
+            self.issues[cmd[3]]["metadata"][_prov_flag(cmd, "--key")] = _prov_flag(cmd, "--value")
+            return {}
+        if cmd[:3] == ("issue", "metadata", "delete"):
+            self.writes += 1
+            self.issues[cmd[3]]["metadata"].pop(_prov_flag(cmd, "--key"), None)
+            return {}
+        if cmd[:2] == ("issue", "runs"):
+            return []
+        if cmd[:2] == ("issue", "delete"):
+            self.writes += 1
+            self.issues.pop(cmd[2], None)
+            return {}
+        raise AssertionError(f"Unhandled mock CLI command: {cmd!r}")
+
+
+class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
+    _VERIFIED_VERSION = ""
+
+    @classmethod
+    def setUpClass(cls):
+        import os as _os
+        import runtime_bundle as _rb
+        cls._VERIFIED_VERSION = _rb._version(_rb._files(_rb.SOURCE))
+        if (cls._VERIFIED_VERSION, sys.executable) in _rb._VERIFIED_SOURCES:
+            return
+        env_restore = {k: _os.environ.get(k) for k in _PROV_AMBIENT_KEYS}
+        try:
+            for k in _PROV_AMBIENT_KEYS:
+                _os.environ.pop(k, None)
+            with tempfile.TemporaryDirectory() as tmp:
+                _rb.runtime_scripts(Path(tmp), apply=True)
+            _rb.mark_verified(cls._VERIFIED_VERSION)
+        finally:
+            for k, v in env_restore.items():
+                if v is not None:
+                    _os.environ[k] = v
+
+    def setUp(self):
+        import cleanup as cleanup_mod
+        import codex_binding
+        import general_patrol_setup
+        import native
+        import os as _os
+        import runtime_bundle as _rb
+        import watchdog_setup
+        import watchdog_verify
+        import work_window
+        import workflow_access
+        from repo_fixture import clone_fixture
+
+        if self._VERIFIED_VERSION:
+            _rb.mark_verified(self._VERIFIED_VERSION)
+        clean_env = {k: "" for k in _PROV_AMBIENT_KEYS}
+        clean_env["MTW_PASSWORD_POPUP"] = "0"
+        self.enterContext(patch.dict(_os.environ, clean_env))
+        for k in _PROV_AMBIENT_KEYS:
+            _os.environ.pop(k, None)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(api.workspace_id.set, None)
+        self.addCleanup(api.profile.set, None)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "repo"
+        clone_fixture(self.repo)
+        self.admin_home = self.root / "admin-state" / ".multica"
+        self.member_home = self.root / "member-state" / ".multica"
+        self.admin_wt = self.root / "admin-worktrees"
+        self.member_wt = self.root / "member-worktrees"
+        self._native = native
+
+        host = w.socket.gethostname().split(".")[0].lower()
+        self.platform = _InMemoryProvisioningPlatform(host)
+
+        real_subprocess_run = api.subprocess.run
+
+        def guarded_subprocess_run(cmd, *a, **kw):
+            prog = Path(str(cmd[0])).stem.lower() if isinstance(cmd, (list, tuple)) and cmd else ""
+            if prog in ("multica", "gh", "codex", "agy"):
+                raise AssertionError(f"Hermetic test must never invoke external CLI subprocess: {cmd!r}")
+            return real_subprocess_run(cmd, *a, **kw)
+
+        self.enterContext(patch.object(api.subprocess, "run", side_effect=guarded_subprocess_run))
+        for mod in (
+            api,
+            w,
+            provision,
+            native,
+            cleanup_mod,
+            codex_binding,
+            general_patrol_setup,
+            issue_views,
+            resource_prefix,
+            watchdog_setup,
+            watchdog_verify,
+            work_window,
+            workflow_access,
+        ):
+            if hasattr(mod, "cli"):
+                self.enterContext(patch.object(mod, "cli", side_effect=self.platform.cli))
+        self.enterContext(patch.object(w, "ensure_local_tools", return_value={"ok": True, "tools": []}))
+        self.enterContext(patch.object(w, "device_binding", return_value=None))
+        self.enterContext(patch.object(native, "device_binding", return_value=None))
+        self.enterContext(patch.object(provision, "check_account", return_value=None))
+        self.enterContext(patch.object(task_environment, "host_defaults", return_value={}))
+        self.enterContext(patch.object(model_settings, "codex_catalog", return_value=_PROV_CODEX_MODELS))
+        self.enterContext(patch.object(model_settings, "antigravity_catalog", return_value=_PROV_AGY_MODELS))
+        self.enterContext(patch("setup_workflow.load_checks"))
+        self.enterContext(patch.object(w, "setup_initial_workflow_password", return_value={"status": "configured"}))
+        self.enterContext(patch("password_gate.require_update_authorization", return_value=True))
+        self.enterContext(patch.object(cleanup_mod, "service_control", return_value=None))
+
+    def _run_wizard(self, argv, *, actor=_PROV_ADMIN_ID, daemon_id="daemon-admin"):
+        import contextlib as _ctx
+        import os as _os
+        self.platform.actor = actor
+        self.platform.daemon_id = daemon_id
+        buf = io.StringIO()
+        with patch.dict(_os.environ, {"MULTICA_DAEMON_ID": daemon_id}), _ctx.redirect_stdout(buf):
+            w.main(argv)
+        return buf.getvalue()
+
+    def _admin_base_args(self):
+        return [
+            "--non-interactive",
+            "--mode", "admin",
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--worktree-root", str(self.admin_wt),
+            "--workspace", _PROV_WS_ID,
+            "--project", _PROV_PROJ_ID,
+            "--member", "alex",
+            "--machine", "desk",
+            "--postfix=-{machine}-{engine}",
+            "--tech-lead", _PROV_LEAD_ID,
+            "--roles", "qa=codex dev=codex review=codex verify=codex",
+            "--dispatch-engine", "codex",
+            "--qa-surface", "cli",
+            "--issue-workspace",
+            "--scan-publish", "split",
+            "--test-publish", "allow",
+            "--ci-mode", "configured",
+            "--ci-check", "Workflow contracts",
+            "--merge-policy", "manual",
+            "--work-window", "08:30-18:30",
+            "--work-days", "mon,wed,fri",
+            "--verify-commit", "allow",
+            "--verify-push", "allow",
+            "--verify-merge", "deny",
+            "--verify-ci-branch", "manual",
+        ]
+
+    def test_admin_preview_zero_writes_then_idempotent_apply_member_merge_and_reuse_preservation(self):
+        native = self._native
+        preview_out = self._run_wizard(self._admin_base_args() + ["--generalbot"])
+        self.assertEqual(self.platform.writes, 0)
+        self.assertEqual(self.platform.agents, {})
+        self.assertEqual(self.platform.autopilots, {})
+        self.assertEqual(self.platform.issues, {})
+        self.assertEqual(self.platform.views, {})
+        self.assertFalse(self.admin_home.exists())
+        self.assertFalse(self.admin_wt.exists())
+        self.assertIn("仅预览，未修改项目或节点。", preview_out)
+        self.assertIn("Native Autopilot mtw:Dispatchbot统一派发工单", preview_out)
+        self.assertIn("Native Autopilot mtw:Explorebot探索与提单", preview_out)
+        self.assertIn("Setup zero-token watchdog", preview_out)
+        self.assertIn("Setup zero-token general patrol", preview_out)
+        for prefix in ("mtw:QA-alex-desk-cd", "mtw:Dev-alex-desk-cd", "mtw:Review-alex-desk-cd", "mtw:Verify-alex-desk-cd"):
+            self.assertIn(prefix, preview_out)
+
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        self.assertGreater(self.platform.writes, 0)
+        team_doc = api.load(self.admin_home / "team.json")
+        native_doc = native.native_state(self.admin_home)
+        dispatch_cfg = api.load(self.admin_home / "dispatch-config.json")
+        self.assertEqual(native_doc["set_id"], "admin")
+        self.assertEqual(native_doc["qa_surface"], "cli")
+        self.assertEqual(native_doc["merge_policy"], "manual")
+        self.assertEqual(native_doc["ci_mode"], "configured")
+        self.assertEqual(native_doc["ci_checks"], ["Workflow contracts"])
+        self.assertEqual(native_doc["scan_git_authorization"]["publish"], "split")
+        self.assertEqual(native_doc["test_git_authorization"]["publish"], "allow")
+        self.assertTrue(native_doc["issue_public_to_workspace"])
+
+        created_names = [a["name"] for a in self.platform.agents.values()]
+        self.assertTrue(all(n.startswith("mtw:") for n in created_names), created_names)
+        for role in ("qa", "dev", "review", "verify"):
+            self.assertEqual(len(team_doc[role]), 1)
+            self.assertEqual(len(dispatch_cfg["pools"][role]), 1)
+
+        agent_count_after_install = len(self.platform.agents)
+        ap_count_after_install = len(self.platform.autopilots)
+        view_count_after_install = len(self.platform.views)
+
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--reuse",
+            "--apply",
+        ])
+        self.assertEqual(len(self.platform.agents), agent_count_after_install)
+        self.assertEqual(len(self.platform.autopilots), ap_count_after_install)
+        self.assertEqual(len(self.platform.views), view_count_after_install)
+
+        writes_before_member_preview = self.platform.writes
+        member_base = [
+            "--non-interactive",
+            "--mode", "admin",
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.member_home),
+            "--worktree-root", str(self.member_wt),
+            "--workspace", _PROV_WS_ID,
+            "--project", _PROV_PROJ_ID,
+            "--member", "bob",
+            "--machine", "laptop",
+            "--postfix=-{machine}-{engine}",
+            "--tech-lead", _PROV_LEAD_ID,
+            "--roles", "qa=codex dev=codex",
+        ]
+        member_preview_out = self._run_wizard(member_base, actor=_PROV_MEMBER_ID, daemon_id="daemon-member")
+        self.assertEqual(self.platform.writes, writes_before_member_preview)
+        self.assertFalse(self.member_home.exists())
+        self.assertIn("改为普通成员模式", member_preview_out)
+
+        self._run_wizard(member_base + ["--apply"], actor=_PROV_MEMBER_ID, daemon_id="daemon-member")
+        member_manifest = api.load(self.member_home / "local-node-bob.json")
+        self.assertEqual(member_manifest["installation_mode"], "member")
+        self.assertFalse((self.member_home / "native.json").exists())
+        bob_agent_ids = [n["agent_id"] for n in member_manifest["agents"]]
+        self.assertEqual(len(bob_agent_ids), 2)
+        for bid in bob_agent_ids:
+            bob_remote = self.platform.agents[bid]
+            self.assertTrue(bob_remote["name"].startswith("mtw:"))
+            self.assertEqual(bob_remote["permission_mode"], "public_to")
+            self.assertEqual(bob_remote["public_to_member_ids"], [_PROV_ADMIN_ID])
+
+        ctrl_id = native_doc["control_issue"]
+        online_sched = native.build_work_schedule("09:30-19:30", days="mon-thu", timezone_name="Asia/Shanghai")
+        self.platform.issues[ctrl_id]["metadata"][native.WORK_SCHEDULE_KEY] = native.encode_work_schedule(online_sched)
+        qa_ap_id = native_doc["qa_autopilot_id"]
+        self.platform.autopilots[qa_ap_id]["status"] = "paused"
+
+        reuse_out = self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--reuse",
+            "--apply",
+        ])
+        self.assertIn("线上被修改", reuse_out)
+        merged_team = api.load(self.admin_home / "team.json")
+        merged_native = native.native_state(self.admin_home)
+        merged_dispatch = api.load(self.admin_home / "dispatch-config.json")
+
+        self.assertEqual(len(merged_team["qa"]), 2)
+        self.assertEqual(len(merged_team["dev"]), 2)
+        self.assertEqual(len(merged_dispatch["pools"]["qa"]), 2)
+        self.assertEqual(len(merged_dispatch["pools"]["dev"]), 2)
+        self.assertTrue(set(bob_agent_ids).issubset(set(merged_team["qa"] + merged_team["dev"])))
+        self.assertEqual(merged_native["merge_policy"], "manual")
+        self.assertEqual(merged_native["ci_mode"], "configured")
+        self.assertEqual(merged_native["ci_checks"], ["Workflow contracts"])
+        self.assertEqual(merged_native["scan_git_authorization"]["publish"], "split")
+        self.assertEqual(merged_native["test_git_authorization"]["publish"], "allow")
+        self.assertEqual(merged_native["qa_surface"], "cli")
+        self.assertTrue(merged_native["issue_public_to_workspace"])
+        self.assertEqual(merged_native["work_schedule"]["start"], "09:30")
+        self.assertEqual(merged_native["work_schedule"]["end"], "19:30")
+        self.assertEqual(merged_native["work_schedule"]["days"], ["mon", "tue", "wed", "thu"])
+        self.assertEqual(self.platform.autopilots[qa_ap_id]["status"], "paused")
+
+    def test_reuse_model_tiers_and_partial_node_refresh(self):
+        native = self._native
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+
+        def worker_models():
+            manifest = api.load(self.admin_home / "local-node-alex.json")
+            return {
+                n["role"]: (self.platform.agents[n["agent_id"]]["model"], self.platform.agents[n["agent_id"]]["thinking_level"])
+                for n in manifest["agents"]
+            }
+
+        def admin_models():
+            state = native.native_state(self.admin_home)
+            return {
+                n["role"]: (self.platform.agents[n["agent_id"]]["model"], self.platform.agents[n["agent_id"]]["thinking_level"])
+                for n in state["agents"]
+            }
+
+        self.assertEqual(worker_models(), {
+            "Devbot": ("gpt-6.3-astra", "high"),
+            "Reviewbot": ("gpt-6.3-astra", "medium"),
+            "QAbot": ("gpt-6.2-sol", "medium"),
+            "Verifybot": ("gpt-6.2-sol", "low"),
+        })
+        self.assertEqual(admin_models(), {
+            "Dispatchbot": ("gpt-6.2-sol", "low"),
+            "Issuebot": ("gpt-6.2-sol", "low"),
+            "Featurebot": ("gpt-6.2-sol", "low"),
+            "Explorebot": ("gpt-6.2-sol", "low"),
+            "Testcasebot": ("gpt-6.2-sol", "medium"),
+        })
+
+        self._run_wizard([
+            "--non-interactive",
+            "--mode", "member",
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.member_home),
+            "--worktree-root", str(self.member_wt),
+            "--workspace", _PROV_WS_ID,
+            "--project", _PROV_PROJ_ID,
+            "--member", "bob",
+            "--machine", "laptop",
+            "--postfix=-{machine}-{engine}",
+            "--tech-lead", _PROV_LEAD_ID,
+            "--roles", "dev=codex",
+            "--apply",
+        ], actor=_PROV_MEMBER_ID, daemon_id="daemon-member")
+
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--reuse",
+            "--model-tier", "fast",
+            "--apply",
+        ])
+        self.assertEqual(worker_models(), {
+            "Devbot": ("gpt-6.3-astra", "medium"),
+            "Reviewbot": ("gpt-6.2-sol", "medium"),
+            "QAbot": ("gpt-6.2-sol", "low"),
+            "Verifybot": ("gpt-6.2-sol", "low"),
+        })
+        self.assertEqual(admin_models()["Testcasebot"], ("gpt-6.2-sol", "low"))
+
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--reuse",
+            "--model-tier", "quality",
+            "--apply",
+        ])
+        self.assertEqual(worker_models(), {
+            "Devbot": ("gpt-6.3-astra", "xhigh"),
+            "Reviewbot": ("gpt-6.3-astra", "xhigh"),
+            "QAbot": ("gpt-6.3-astra", "high"),
+            "Verifybot": ("gpt-6.3-astra", "high"),
+        })
+        self.assertEqual(admin_models(), {
+            "Dispatchbot": ("gpt-6.2-sol", "medium"),
+            "Issuebot": ("gpt-6.2-sol", "medium"),
+            "Featurebot": ("gpt-6.2-sol", "medium"),
+            "Explorebot": ("gpt-6.2-sol", "medium"),
+            "Testcasebot": ("gpt-6.2-sol", "medium"),
+        })
+        self.assertEqual(len(api.load(self.admin_home / "team.json")["dev"]), 2)
+
+        admin_manifest = api.load(self.admin_home / "local-node-alex.json")
+        admin_state = native.native_state(self.admin_home)
+        dev_node = next(n for n in admin_manifest["agents"] if n["role"] == "Devbot")
+        qa_node = next(n for n in admin_manifest["agents"] if n["role"] == "QAbot")
+        tc_node = next(n for n in admin_state["agents"] if n["role"] == "Testcasebot")
+
+        for node_entry in (dev_node, tc_node):
+            p = Path(node_entry["instructions"])
+            stale = p.read_text(encoding="utf-8") + "\n# stale-release\n"
+            p.write_text(stale, encoding="utf-8")
+            self.platform.agents[node_entry["agent_id"]]["instructions"] = stale
+
+        self.platform.agents[qa_node["agent_id"]]["status"] = "working"
+        writes_before_refresh = self.platform.writes
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--reuse",
+            "--refresh-nodes", "dev,test",
+        ])
+        self.assertEqual(self.platform.writes, writes_before_refresh)
+
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--reuse",
+            "--refresh-nodes", "dev,test",
+            "--apply",
+        ])
+        self.assertEqual(self.platform.writes - writes_before_refresh, 2)
+        self.assertNotIn("# stale-release", self.platform.agents[dev_node["agent_id"]]["instructions"])
+        self.assertNotIn("# stale-release", self.platform.agents[tc_node["agent_id"]]["instructions"])
+        self.assertIn("纯 CLI/库形态", self.platform.agents[tc_node["agent_id"]]["instructions"])
+
+        self.platform.agents[qa_node["agent_id"]].update(model="drifted-model", thinking_level="low")
+        self.platform.agents[qa_node["agent_id"]]["instructions"] += "\nmanual drift"
+        with self.assertRaises(SystemExit):
+            self._run_wizard([
+                "--repo-dir", str(self.repo),
+                "--state-dir", str(self.admin_home),
+                "--non-interactive",
+                "--reuse",
+                "--refresh-nodes", "qa",
+                "--apply",
+            ])
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--reuse",
+            "--refresh-nodes", "qa",
+            "--force",
+            "--apply",
+        ])
+        self.assertEqual(self.platform.agents[qa_node["agent_id"]]["model"], "gpt-6.3-astra")
+        self.assertEqual(self.platform.agents[qa_node["agent_id"]]["thinking_level"], "high")
+
+    def test_reuse_engine_switch_in_place_and_cleanup_ownership_gates(self):
+        native = self._native
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        self._run_wizard([
+            "--non-interactive",
+            "--mode", "member",
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.member_home),
+            "--worktree-root", str(self.member_wt),
+            "--workspace", _PROV_WS_ID,
+            "--project", _PROV_PROJ_ID,
+            "--member", "bob",
+            "--machine", "laptop",
+            "--postfix=-{machine}-{engine}",
+            "--tech-lead", _PROV_LEAD_ID,
+            "--roles", "dev=codex",
+            "--apply",
+        ], actor=_PROV_MEMBER_ID, daemon_id="daemon-member")
+
+        ids_before_switch = {
+            n["role"]: (n["agent_id"], n["agent_name"])
+            for n in [*api.load(self.admin_home / "local-node-alex.json")["agents"], *native.native_state(self.admin_home)["agents"]]
+        }
+        writes_before_switch_preview = self.platform.writes
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--reuse",
+            "--switch-engine", "codex=antigravity",
+        ])
+        self.assertEqual(self.platform.writes, writes_before_switch_preview)
+
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--reuse",
+            "--switch-engine", "codex=antigravity",
+            "--model-tier", "balanced",
+            "--apply",
+        ])
+        ids_after_switch = {
+            n["role"]: (n["agent_id"], n["agent_name"])
+            for n in [*api.load(self.admin_home / "local-node-alex.json")["agents"], *native.native_state(self.admin_home)["agents"]]
+        }
+        self.assertEqual(ids_after_switch, ids_before_switch)
+        worker_models = {
+            n["role"]: (self.platform.agents[n["agent_id"]]["model"], self.platform.agents[n["agent_id"]]["thinking_level"])
+            for n in api.load(self.admin_home / "local-node-alex.json")["agents"]
+        }
+        admin_models = {
+            n["role"]: (self.platform.agents[n["agent_id"]]["model"], self.platform.agents[n["agent_id"]]["thinking_level"])
+            for n in native.native_state(self.admin_home)["agents"]
+        }
+        self.assertEqual(worker_models, {
+            "Devbot": ("gemini-4-neon-high", ""),
+            "Reviewbot": ("gemini-4-neon-medium", ""),
+            "QAbot": ("gemini-4-carbon-medium", ""),
+            "Verifybot": ("gemini-4-carbon-low", ""),
+        })
+        self.assertEqual(admin_models["Dispatchbot"], ("gemini-4-carbon-low", ""))
+        self.assertEqual(admin_models["Testcasebot"], ("gemini-4-carbon-medium", ""))
+
+        writes_before_member_cleanup = self.platform.writes
+        member_err_buf = io.StringIO()
+        with patch("sys.stderr", member_err_buf), self.assertRaises(SystemExit) as mem_clean_err:
+            self._run_wizard([
+                "--repo-dir", str(self.repo),
+                "--state-dir", str(self.member_home),
+                "--non-interactive",
+                "--mode", "cleanup",
+            ], actor=_PROV_MEMBER_ID, daemon_id="daemon-member")
+        self.assertEqual(mem_clean_err.exception.code, 1)
+        self.assertIn("只有原安装管理员的管理套件可以执行 cleanup", member_err_buf.getvalue())
+        self.assertEqual(self.platform.writes, writes_before_member_cleanup)
+        self.assertTrue(self.member_home.exists())
+
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf), self.assertRaises(SystemExit) as clean_err:
+            self._run_wizard([
+                "--repo-dir", str(self.repo),
+                "--state-dir", str(self.admin_home),
+                "--non-interactive",
+                "--mode", "cleanup",
+            ])
+        self.assertEqual(clean_err.exception.code, 1)
+        self.assertIn("--workflow-access cleanup --whole-workflow", stderr_buf.getvalue())
+
+        for ag in self.platform.agents.values():
+            if ag["owner_id"] == _PROV_ADMIN_ID:
+                ag["status"] = "archived"
+                ag["archived_at"] = "2026-12-26T00:00:00Z"
+        for wid in list(self.platform.workflows):
+            if wid != "wf-default":
+                self.platform.workflows.pop(wid)
+        self.platform.projects[_PROV_PROJ_ID]["uses_default_workflow"] = True
+        self.platform.projects[_PROV_PROJ_ID]["workflow_id"] = "wf-default"
+        self.platform.autopilots.clear()
+        self.platform.triggers.clear()
+        self.platform.issues.clear()
+
+        writes_before_admin_cleanup_preview = self.platform.writes
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--mode", "cleanup",
+        ])
+        self.assertEqual(self.platform.writes, writes_before_admin_cleanup_preview)
+        self.assertTrue(self.admin_home.exists())
+
+        self._run_wizard([
+            "--repo-dir", str(self.repo),
+            "--state-dir", str(self.admin_home),
+            "--non-interactive",
+            "--mode", "cleanup",
+            "--apply",
+        ])
+        self.assertFalse(self.admin_home.exists())
+        admin_agents = [a for a in self.platform.agents.values() if a["owner_id"] == _PROV_ADMIN_ID]
+        member_agents = [a for a in self.platform.agents.values() if a["owner_id"] == _PROV_MEMBER_ID]
+        self.assertTrue(all(a["status"] == "archived" for a in admin_agents))
+        self.assertTrue(all(a["status"] == "idle" for a in member_agents))
