@@ -2254,8 +2254,8 @@ class NativeVerifier:
                 and isinstance(pr_after, dict)
                 and pr_after.get("state") == "OPEN"
                 and pr_after.get("headRefOid") == commit_sha
-                and pr_after.get("mergeable") != "CONFLICTING"
-                and pr_after.get("mergeStateStatus") not in ("DIRTY", "BEHIND")
+                and pr_after.get("mergeable") == "MERGEABLE"
+                and pr_after.get("mergeStateStatus") == "CLEAN"
             ):
                 time.sleep(2.0)
                 continue

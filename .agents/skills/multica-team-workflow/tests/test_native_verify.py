@@ -1332,23 +1332,79 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(dres["outcome"], "retry")
             self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket2}:retry")
 
+    def _seed_ci_merge(self, tmp):
+        io = FakeVerifyIO(tmp)
+        ticket = f"932.n1.verify.{VER_ID}"
+        self._seed_issue(io, stage="mtw:verify:ci", ticket=ticket)
+        io.gh_state["pr_view"]["910"] = {
+            "number": 910, "state": "OPEN", "isDraft": False, "baseRefName": BRANCH,
+            "headRefName": f"fix/issue-{ISSUE_ID}", "headRefOid": SHA_COMMIT, "isCrossRepository": False,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "url": "https://github.com/acme/demo/pull/910",
+        }
+        io.gh_state["pr_checks"] = [{"name": "Skill validation", "state": "SUCCESS"}]
+        io.gh_state["ref_sha"] = SHA_BASE
+        io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY] = json.dumps({
+            "scope": io.scope, "issue": ISSUE_ID, "pr": 910,
+            "commit": SHA_COMMIT, "base": SHA_BASE, "ticket": ticket, "verify": VER_ID,
+        })
+        return io, ticket
+
+    def test_ci_merge_transient_eof_requires_positive_readback_before_retry(self):
+        for mergeable, status in (
+            ("UNKNOWN", "UNKNOWN"), ("UNKNOWN", "CLEAN"), ("MERGEABLE", "UNKNOWN"),
+            (None, "CLEAN"), ("MERGEABLE", None), ("MERGEABLE", "BLOCKED"),
+        ):
+            with self.subTest(mergeable=mergeable, status=status), tempfile.TemporaryDirectory() as tmp:
+                io, ticket = self._seed_ci_merge(tmp)
+                slot = io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY]
+                pr = io.gh_state["pr_view"]["910"]
+                orig_gh = io.gh
+                events = []
+
+                def uncertain_merge(*args, parse_json=True):
+                    if args[:2] == ("pr", "merge"):
+                        events.append("merge")
+                        pr.update(mergeable=mergeable, mergeStateStatus=status)
+                        raise RuntimeError("gh pr merge: EOF")
+                    if events and args[:2] == ("pr", "view"):
+                        events.append("readback")
+                    return orig_gh(*args, parse_json=parse_json)
+
+                io.gh = uncertain_merge
+                with patch("native_verify.time.sleep"):
+                    res = self._make_verifier(io).ci()
+                self.assertEqual(events, ["merge", "readback"])
+                self.assertEqual(res["outcome"], "human")
+                self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_merge_request"],
+                                 f"{ticket}|910|{SHA_COMMIT}|{SHA_BASE}")
+                self.assertEqual(io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY], slot)
+
+                pr.update(state="MERGED", mergeCommit={"oid": SHA_MERGED})
+                io.gh_state["ref_sha"] = SHA_MERGED
+                self._make_verifier(io).ci()
+                self.assertEqual(events.count("merge"), 1)
+
+    def test_ci_merge_transient_eof_after_merge_only_verifies_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io, _ = self._seed_ci_merge(tmp)
+            orig_gh = io.gh
+
+            def lost_response(*args, parse_json=True):
+                result = orig_gh(*args, parse_json=parse_json)
+                if args[:2] == ("pr", "merge"):
+                    raise RuntimeError("gh pr merge: EOF")
+                return result
+
+            io.gh = lost_response
+            res = self._make_verifier(io).ci()
+            self.assertEqual(len(io.gh_state["merged_calls"]), 1)
+            self.assertEqual(res["outcome"], "awaiting_merge")
+            self.assertEqual(res["merged"], SHA_MERGED)
+
     def test_ci_merge_transient_eof_retries_once_when_pr_still_cleanly_open(self):
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
-            ticket = f"932.n1.verify.{VER_ID}"
-            self._seed_issue(io, stage="mtw:verify:ci", ticket=ticket)
-            io.gh_state["pr_view"]["910"] = {
-                "number": 910, "state": "OPEN", "isDraft": False, "baseRefName": BRANCH,
-                "headRefName": f"fix/issue-{ISSUE_ID}", "headRefOid": SHA_COMMIT, "isCrossRepository": False,
-                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "url": "https://github.com/acme/demo/pull/910",
-            }
-            io.gh_state["pr_checks"] = [{"name": "Skill validation", "state": "SUCCESS"}]
-            io.gh_state["ref_tip"] = SHA_BASE
-            io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY] = json.dumps({
-                "scope": io.scope, "issue": ISSUE_ID, "pr": 910,
-                "commit": SHA_COMMIT, "base": SHA_BASE, "ticket": ticket, "verify": VER_ID,
-            })
+            io, _ = self._seed_ci_merge(tmp)
             merge_calls = {"n": 0}
             orig_gh = io.gh
 
@@ -1359,7 +1415,7 @@ class NativeVerifyTests(unittest.TestCase):
                         raise RuntimeError('gh pr merge: Post "https://api.github.com/graphql": EOF')
                     io.gh_state["pr_view"]["910"]["state"] = "MERGED"
                     io.gh_state["pr_view"]["910"]["mergeCommit"] = {"oid": SHA_MERGED}
-                    io.gh_state["ref_tip"] = SHA_MERGED
+                    io.gh_state["ref_sha"] = SHA_MERGED
                     return ""
                 return orig_gh(*args, parse_json=parse_json)
 
@@ -1380,7 +1436,7 @@ class NativeVerifyTests(unittest.TestCase):
             })
             io.gh_state["pr_view"]["910"]["state"] = "OPEN"
             io.gh_state["pr_view"]["910"]["mergeCommit"] = None
-            io.gh_state["ref_tip"] = SHA_BASE
+            io.gh_state["ref_sha"] = SHA_BASE
             merge_calls["n"] = 0
 
             def policy_fail_gh(*args, parse_json=True):
