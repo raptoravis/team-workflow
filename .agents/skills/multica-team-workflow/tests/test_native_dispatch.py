@@ -1203,6 +1203,41 @@ class NativeDispatchTests(unittest.TestCase):
                 origin = json.loads(issue["metadata"]["mtw_ci_origin"])
                 self.assertEqual(origin["failures"][0]["job_id"], 160041900753)
 
+    def test_deploy_smoke_http_error_skips_ci_repair_only_for_rate_limit(self):
+        prefix = "deploy\tSmoke test\t2026-12-25T10:27:33.71Z "
+        header = f"{prefix}Traceback (most recent call last):\n"
+        frame = f'{prefix}  File "smoke.py", line 12, in check\n'
+        rate_limit = "requests.exceptions.HTTPError: 429 Client Error: Too Many Requests"
+        recovered = f"{prefix}{rate_limit}\n{prefix}Retry succeeded: HTTP 200\n"
+        for history, error, depth, limited in (
+            ("", rate_limit, 1, True),
+            ("", "urllib.error.HTTPError: HTTP Error 429: Too Many Requests", 80, True),
+            ("", "requests.exceptions.HTTPError: 404 Client Error: Not Found for url: /items/429", 1, False),
+            (recovered, "KeyError: 'version'", 1, False),
+            (header + frame + recovered, "KeyError: 'version'", 1, False),
+        ):
+            with self.subTest(history=history, error=error):
+                cfg, io = self._failed_branch_ci()
+                io.gh_responses[("run", "view", "55")] = {"jobs": [dict(
+                    databaseId=42, name="deploy", conclusion="failure",
+                    steps=[dict(name="Smoke test", conclusion="failure")],
+                )]}
+                io.gh_responses[("run", "view", "--job")] = (
+                    history + header + frame * depth + f"{prefix}{error}\n"
+                )
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+                if limited:
+                    self.assertEqual(report["ci"]["waiting_reason"], "ci_infrastructure")
+                    self.assertNotIn("created_issue", report["ci"])
+                    self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+                    self.assertEqual(report["dispatched"], 0)
+                else:
+                    self.assertIn("created_issue", report["ci"])
+                    self.assertEqual(report["dispatched"], 1)
+                    description = io.issues[report["ci"]["created_issue"]]["description"]
+                    self.assertIn(error, description)
+                    self.assertNotIn(rate_limit, description)
+
     def test_deploy_rolling_migration_gate_traceback_skips_ci_repair(self):
         long_frames = "".join(
             f'deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.72Z   File "frame_{i}.py", line {i}, in step\n'
