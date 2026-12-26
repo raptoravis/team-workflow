@@ -18,10 +18,30 @@ import sandbox_harness as harness
 
 class SandboxTests(unittest.TestCase):
     def setUp(self):
+        orig_sys_path = list(sys.path)
+        orig_sys_modules = dict(sys.modules)
+
+        def _restore_import_state():
+            api_mod = sys.modules.get("multica_api")
+            if api_mod is not None:
+                if hasattr(api_mod, "workspace_id"):
+                    api_mod.workspace_id.set(None)
+                if hasattr(api_mod, "profile"):
+                    api_mod.profile.set(None)
+            sys.path[:] = orig_sys_path
+            for mod_name in list(sys.modules):
+                if mod_name not in orig_sys_modules:
+                    sys.modules.pop(mod_name, None)
+                elif sys.modules[mod_name] is not orig_sys_modules[mod_name]:
+                    sys.modules[mod_name] = orig_sys_modules[mod_name]
+
+        self.addCleanup(_restore_import_state)
+        self.enterContext(patch.dict(os.environ, {"MTW_PASSWORD_POPUP": "0"}))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
         self.sandbox = self.base / "sandbox"
+        self.evidence = self.base / "evidence"
         self.args = ["--repo-dir", str(ROOT), "--sandbox-dir", str(self.sandbox)]
 
     def invoke(self, command, *extra):
@@ -105,6 +125,42 @@ class SandboxTests(unittest.TestCase):
                     with contextlib.suppress(RuntimeError):
                         subprocess.run(cmd, cwd=self.sandbox)
                 spawn.assert_not_called()
+
+    def test_drive_wizard_preview_emits_full_admin_plan_with_zero_platform_or_disk_writes(self):
+        meta = self.invoke("launch")
+        drive_report = self.invoke(
+            "drive",
+            "--evidence-dir", str(self.evidence),
+            "--journey", "wizard-preview",
+        )
+        self.assertTrue(drive_report["ok"])
+        self.assertEqual(drive_report["format"], "mtw-verify-evidence-v1")
+
+        journey_file = self.evidence / "journey-wizard-preview.json"
+        summary_file = self.evidence / "verify-summary.json"
+        self.assertTrue(journey_file.is_file())
+        self.assertTrue(summary_file.is_file())
+        journey_doc = json.loads(journey_file.read_text(encoding="utf-8"))
+        self.assertTrue(journey_doc["ok"])
+        self.assertEqual(journey_doc["platform_writes"], 0)
+        self.assertTrue(any("仅预览，未修改项目或节点。" in line for line in journey_doc["excerpt"]))
+
+        platform_doc = json.loads(Path(meta["mock_platform"]).read_text(encoding="utf-8"))
+        self.assertEqual(platform_doc["writes"], 0)
+
+        # Dry-run preview must not persist any installation manifests or create managed worktrees.
+        state_dir = Path(meta["state_dir"])
+        for forbidden in ("native.json", "team.json", "set.json", "resources.json", "dispatch-config.json"):
+            self.assertFalse((state_dir / forbidden).exists(), forbidden)
+        self.assertEqual(list(state_dir.glob("local-node-*.json*")), [])
+        self.assertEqual(list(Path(meta["worktrees_dir"]).iterdir()), [])
+
+        cleaned = self.invoke("cleanup", "--evidence-dir", str(self.evidence))
+        self.assertTrue(cleaned["sandbox_removed"])
+        self.assertTrue(cleaned["evidence_intact"])
+        self.assertTrue(journey_file.is_file())
+        self.assertTrue(summary_file.is_file())
+
 
 
 if __name__ == "__main__":

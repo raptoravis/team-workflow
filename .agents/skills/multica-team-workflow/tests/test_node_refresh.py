@@ -351,3 +351,61 @@ class NodeRefresh(unittest.TestCase):
         self.install.autos["qa-ap"]["assignee_id"] = "dispatch"
         with self.assertRaises(SystemExit):
             self.refresh("dispatch")
+
+    def test_refresh_testcase_feature_and_explore_aliases_preserve_cli_surface_and_member_pools(self):
+        # Upgrade installation fixture to include Testcasebot, split catalog, CLI QA surface, and a 2nd member dev worker.
+        self.install.args.test_publish = "allow"
+        self.install.args.scan_publish = "split"
+        self.install.args.qa_surface = "cli"
+        bob_name = fixture.setup.bot_name("dev", "bob", "laptop", "codex")
+        extra_dev = dict(
+            self.install.workers[1],
+            id="dev-bob",
+            name=bob_name,
+            instructions=(
+                "MTW_NATIVE_WORKER 1\nMTW_NATIVE_LABEL_PREFIX mtw:\n"
+                "MTW_NATIVE_ISSUE_WORKTREE 1\nMTW_NATIVE_PRECOMMIT 2\n"
+                + fixture.setup.scope_marker(self.install.team, bob_name, "dev")
+            ),
+        )
+        self.install.agents.append(deepcopy(extra_dev))
+        self.install.team["dev"] = ["dev", "dev-bob"]
+        self.install.team["qa_surface"] = "cli"
+        team = self.install.install()
+        self.state = native.native_state(self.home)
+        save(self.home / "team.json", team)
+        local = api.load(self.home / "local-node-alice.json")
+        local["qa_surface"] = "cli"
+        local["dev"] = ["dev", "dev-bob"]
+        save(self.home / "local-node-alice.json", local)
+        self.install.calls.clear()
+
+        tc_path, tc_agent, tc_target = self.stage_old("Testcasebot")
+        ft_path, ft_agent, ft_target = self.stage_old("Featurebot")
+        ex_path, ex_agent, ex_target = self.stage_old("Explorebot")
+        autos_before = deepcopy(self.install.autos)
+        ctrl_meta_before = deepcopy(self.install.issues["control"]["metadata"])
+
+        # Preview via legacy aliases `test,scan` causes zero mutations.
+        self.refresh("test,scan", apply=False)
+        self.assertFalse(self.writes())
+        self.assertNotEqual(tc_path.read_text(encoding="utf8"), tc_target)
+        self.assertNotEqual(ft_path.read_text(encoding="utf8"), ft_target)
+
+        # Apply via aliases `test,scan` refreshes only Testcasebot and Featurebot, preserving CLI surface & split catalog.
+        self.refresh("test,scan", apply=True)
+        self.assertEqual([c[2] for c in self.writes()], ["scanbot", "testbot"])
+        self.assertEqual(tc_agent["instructions"], tc_target)
+        self.assertEqual(ft_agent["instructions"], ft_target)
+        self.assertIn("纯 CLI/库形态", tc_agent["instructions"])
+        self.assertIn("清单模式=split", ft_agent["instructions"])
+        self.assertNotEqual(ex_agent["instructions"], ex_target)
+        self.assertEqual(self.install.autos, autos_before)
+        self.assertEqual(self.install.issues["control"]["metadata"], ctrl_meta_before)
+        self.assertEqual(api.load(self.home / "team.json")["dev"], ["dev", "dev-bob"])
+
+        # Subsequent canonical `testcase,feature,explore` refresh updates only Explorebot (others are already in sync).
+        self.install.calls.clear()
+        self.refresh("testcase,feature,explore", apply=True)
+        self.assertEqual([c[2] for c in self.writes()], ["explorebot"])
+        self.assertEqual(ex_path.read_text(encoding="utf8"), ex_target)

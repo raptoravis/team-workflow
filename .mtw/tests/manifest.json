@@ -1,7 +1,7 @@
 {
   "format": "mtw-tests-manifest-v1",
   "scope": "21e10c08028f106b",
-  "last_verified_sha": "21ff8d9a6d910917f02e1f62af39569dd3043391",
+  "last_verified_sha": "0384c7e4e9d6616f348075fa9e6aca5ba44844a0",
   "items": {
     "shared-workflow-password-access-gate": {
       "status": "covered",
@@ -35,6 +35,27 @@
       "specs": [],
       "e2e": [],
       "last_passed_sha": "21ff8d9a6d910917f02e1f62af39569dd3043391",
+      "reason": ""
+    },
+    "wizard-admin-member-provisioning": {
+      "status": "covered",
+      "feature_commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_model_settings.py",
+        ".agents/skills/multica-team-workflow/tests/test_engine_switch.py",
+        ".agents/skills/multica-team-workflow/tests/test_installation_sets.py",
+        ".agents/skills/multica-team-workflow/tests/test_naming.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_wizard.py",
+        ".agents/skills/multica-team-workflow/tests/test_native.py",
+        ".agents/skills/multica-team-workflow/tests/test_node_refresh.py",
+        ".agents/skills/multica-team-workflow/tests/test_cleanup.py",
+        "tools/test_sandbox_harness.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "0384c7e4e9d6616f348075fa9e6aca5ba44844a0",
       "reason": ""
     }
   }
