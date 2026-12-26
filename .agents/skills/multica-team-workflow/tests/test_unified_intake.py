@@ -467,6 +467,55 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         d._inspect_pools()
         return d, cli, cfg
 
+    def test_explore_drafts_keep_distinct_paths_and_stop_at_duplicate(self):
+        from test_qa_paths import path
+
+        exp, _, _ = self._make_dispatcher("qa")
+        worker = exp._pool_status["qa"][0]
+        worker["limit"] = 4
+        exp._gh_branch_tip = lambda: "a" * 40
+        exp._collect_probe_drafts = lambda *_: []
+        exp._select_next_qa_target = MagicMock(side_effect=[
+            dict(category="game", feature={"id": " dialogue "}, path=path(pid), worker=worker)
+            for pid in ("opening", "ending", "opening")
+        ])
+        exp._create_explore_intake_carrier = MagicMock()
+        exp._run_qa_lane([])
+
+        drafts = exp._create_explore_intake_carrier.call_args.kwargs["drafts"]
+        self.assertEqual([d["title"] for d in drafts],
+                         ["mtw:[explore] dialogue / opening", "mtw:[explore] dialogue / ending"])
+        for draft in drafts:
+            self.assertEqual(draft["feature_id"], "dialogue")
+            self.assertEqual(draft["priority"], "P1")
+            self.assertIn("MTW_QA_PATH", draft["body"])
+
+    def test_direct_deploy_wait_allows_refactor_after_missing_sweep_target(self):
+        exp, _, _ = self._make_dispatcher("qa")
+        exp.unified_intake = False
+        worker = exp._pool_status["qa"][0]
+        worker.update(has_qa_sweep=True, has_qa_refactor=False)
+        exp._settle_and_dispatch_explore_items = lambda *_: dict(
+            deploy_tip="a" * 40, deploy_unavailable=False, deploy_running=True, check_live=True, live=False)
+        exp._should_dispatch_sweep = exp._should_dispatch_refactor = lambda _: True
+        exp._select_next_sweep_target = MagicMock(return_value=None)
+        exp._gh_list_code_modules = lambda _: ["backend"]
+        exp._select_next_qa_target = MagicMock()
+        exp._claim_and_assign = MagicMock(return_value=False)
+        exp._run_qa_lane([])
+        exp._select_next_sweep_target.assert_called_once()
+        exp._select_next_qa_target.assert_not_called()
+        exp._claim_and_assign.assert_not_called()
+
+        worker["has_qa_refactor"] = True
+        exp._run_qa_lane([])
+        exp._claim_and_assign.assert_called_once()
+        issue, role, chosen = exp._claim_and_assign.call_args.args
+        self.assertIs(chosen, worker)
+        self.assertEqual(role, "qa")
+        self.assertTrue(issue["title"].startswith("mtw:[explore] refactor:backend-"))
+        self.assertIn("qa_mode=refactor", issue["description"])
+
     def test_step1_explorebot_queues_unified_intake_and_step2_dispatchbot_routes_all(self):
         # Step 1: Explorebot (mode="qa") queues ONE unassigned mtw:type:explore + mtw:intake:pending carrier
         # containing catalog/testcase/explore drafts WITHOUT directly assigning QAbot or Issuebot.
