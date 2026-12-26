@@ -115,8 +115,8 @@
           "id": "atomic-submit-wakeup",
           "profile": "creator",
           "requires": [],
-          "focus": "测试 dispatch_runtime.py --action submit 在候选树校验、树外评论幂等防重发与本地 recheck 唤醒标记上的表现。",
-          "expected": "工作树含未暂存或未跟踪文件时拒绝提交，重试提交不重复发评，完成后准确写入 mtw_result 并触发或合并调度唤醒。"
+          "focus": "在模拟平台下对照 worker_context、dev_checks 与 submit 的归属核验，并检查候选树变化与重试 Run。",
+          "expected": "当前归属和候选树一致时可交接，归属失效或快照变化时拒绝提交，幂等重试不重复发评论。"
         }
       ]
     },

@@ -53,8 +53,8 @@
           "id": "patrol-risk-and-dedup",
           "profile": "creator",
           "requires": [],
-          "focus": "测试 4 小时 General Patrol 风险汇总卡片生成以及与 Watchdog 已报异常的去重抑制。",
-          "expected": "准确汇总 `need-human`、阻塞与停滞工单，已被 Watchdog 覆盖的运行故障不重复发送噪音通知。"
+          "focus": "使用本地桩分别运行 Watchdog 与 General Patrol，检查共享运行器的身份校验与巡检去重。",
+          "expected": "两条入口维持各自身份约束，General Patrol 抑制 Watchdog 已报告的异常。"
         }
       ]
     },
@@ -70,15 +70,15 @@
           "id": "readonly-report-modes",
           "profile": "creator",
           "requires": [],
-          "focus": "在模拟工单数据（含不同优先级与夹带提示词注入的标题）下运行 `generalbot.py` 各查询模式与日报/周报两步归纳。",
-          "expected": "八种模式均只读无副作用，日报归纳严格校验引用已完成工单号且同一编号不重复计数。"
+          "focus": "在模拟分页平台上运行 Generalbot 查询和报告，覆盖扫描期间工单集合变化。",
+          "expected": "报告保持只读，重复工单按 ID 去重，分页期间的计数变化不会直接决定结束位置。"
         },
         {
           "id": "local-controlled-unblock",
           "profile": "creator",
           "requires": [],
-          "focus": "测试 `general_control.py --unblock` 在缺少证据评论、活动 Run 未结束或确认码不匹配时的安全拦截。",
-          "expected": "仅在无活动 Run、证据评论真实存在且通过密码与确认码核验后才清理 `mtw:need-human` 并重置回 Todo。"
+          "focus": "以本地平台桩验证管理员套件、CONTROL 快照、证据评论、活动 Run 和确认码校验。",
+          "expected": "任一前置失败时拒绝变更，通过前置后才进入受控解阻流程。"
         }
       ]
     },

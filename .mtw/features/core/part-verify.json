@@ -22,8 +22,8 @@
           "id": "role-scope-and-clean-tree",
           "profile": "creator",
           "requires": [],
-          "focus": "校验 scan 仅允许 .mtw/features/*.json、testcase 仅允许测试目录或 .mtw/verify/**，并测试树内 evidence-dir 拦截。",
-          "expected": "越权路径与树内取证目录均触发明确异常，工作树在检查前后发生变动时 unchanged=false 且整体判定失败。"
+          "focus": "在临时工作树中分别验证 Dev 与 Stage-1 对角色路径和树外取证目录的校验。",
+          "expected": "合法暂存候选可通过检查。树内取证目录在创建证据前被拒绝，普通 testcase 越界改动、删除和符号链接均被拒绝。"
         },
         {
           "id": "verify-receipt-binding",
@@ -84,8 +84,8 @@
           "id": "verify-drift-probe",
           "profile": "creator",
           "requires": [],
-          "focus": "在测试 Git 仓库推进源码提交与仅推进 `.mtw/features/**` 提交，观察 `probe_verify_skill_drift` 输出。",
-          "expected": "仅功能清单或测试账本变更不误报验证技能漂移，高信号业务代码变更准确触发维护提示。"
+          "focus": "以 manifest 的 last_verified_sha 为基准，分别检查源码推进与目录清单或测试账本推进。",
+          "expected": "高信号源码改动触发维护提示，只有功能清单或测试账本变化时不触发。"
         }
       ]
     }

@@ -15,7 +15,7 @@
         "priority": "P0",
         "precondition": "初始化树外离线沙盒与 MockMulticaBackend（writes 计数初始为 0）。",
         "expected": "不带 --apply 的 wizard.py 完整输出角色、工作树与 Autopilot 变更计划，且平台写入次数严格为 0；--reuse 未显式覆盖的线上授权与排班设置完整保留。",
-        "evidence": "sandbox_harness.py journey-wizard-preview.json 与 test_wizard.py 通过记录。"
+        "evidence": "test_wizard.py, test_node_refresh.py, test_model_settings.py"
       },
       "paths": [
         {
@@ -29,8 +29,8 @@
           "id": "reuse-refresh-and-tiers",
           "profile": "creator",
           "requires": [],
-          "focus": "验证 --reuse 下的 --model-tier、--refresh-nodes 局部节点同步及新增 worker 合并逻辑。",
-          "expected": "仅目标节点指令与模型配置按档位更新，其余节点排期、线上授权及既有成员 worker 不被意外重置。"
+          "focus": "运行 test_wizard.py、test_node_refresh.py 与 test_model_settings.py，核对复用安装、按范围刷新和模型分层。",
+          "expected": "复用保留现有配置，局部刷新只更新选中节点，模型分层按角色生效。"
         }
       ]
     },
@@ -46,15 +46,15 @@
         "priority": "P0",
         "precondition": "设置 `MTW_PASSWORD_POPUP=0` 并在模拟工作区分别构造未设密、原安装管理员、其他工作区管理员与普通成员身份。",
         "expected": "未设密或密码错误时拒绝一切线上 `--apply` 写入；非交互无弹窗环境输出 `MTW_ACTION_REQUIRED workflow-password`；普通成员即使持密也无管理写权限。",
-        "evidence": "test_password_gate.py、test_workflow_access.py 与 doc_lint 密钥参数扫描通过。"
+        "evidence": "test_password_gate.py, test_workflow_access.py, test_bot_dispatch.py, test_health_false_positives.py"
       },
       "paths": [
         {
           "id": "online-apply-enforcement",
           "profile": "creator",
           "requires": [],
-          "focus": "在测试桩下验证 wizard/work_window/general_control/watchdog_setup 执行 `--apply` 时的密码校验与非交互退避提示。",
-          "expected": "只读预览免密放行，任何线上写操作均触发密码门禁核验，最小密码长度为 8 位。"
+          "focus": "使用离线桩分别验证 wizard、work_window、general_control、watchdog_setup、native_health 和 bot_dispatch 的变更门禁。",
+          "expected": "线上变更在授权校验后才执行。native_health 与 bot_dispatch 的只读预览不触发验密。"
         },
         {
           "id": "admin-handover-and-revocation",
@@ -77,8 +77,8 @@
           "id": "snapshot-ast-and-import-gate",
           "profile": "creator",
           "requires": [],
-          "focus": "在树外临时目录运行 sandbox_harness.py doctor 或 runtime_bundle.runtime_scripts(apply=True) 验证快照生成。",
-          "expected": "生成 24 位十六进制版本目录，全部脚本通过 AST 未定义符号扫描与子进程清洁导入。"
+          "focus": "运行 test_runtime_bundle.py 检查版本哈希、缓存失效、已安装快照完整性及冷发布导入自检。",
+          "expected": "一致输入生成相同版本。内容变化使快照失效，冷发布通过 AST、符号表和隔离导入检查。"
         },
         {
           "id": "broken-bundle-rejection",
