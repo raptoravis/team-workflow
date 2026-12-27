@@ -1,7 +1,7 @@
 {
   "format": "mtw-tests-manifest-v1",
   "scope": "21e10c08028f106b",
-  "last_verified_sha": "b942bc914178eec6f358735cacdc12172fcb3f70",
+  "last_verified_sha": "c6a9f3fb7cbaaa98fe93677e25b5b01b2f39f82e",
   "items": {
     "rsi-bootstrap-promote-rollback": {
       "status": "covered",
@@ -86,6 +86,21 @@
       "e2e": [],
       "last_passed_sha": "6e051be0d594836755756ccf043c553c7000bf37",
       "reason": ""
+    },
+    "worker-context-unified-submit": {
+      "status": "partial",
+      "feature_commit": "d2060f907cba89915286e5ef916339df996a415c",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_dispatch_efficiency.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_dispatch_efficiency.py",
+        ".agents/skills/multica-team-workflow/tests/test_unified_intake.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "c6a9f3fb7cbaaa98fe93677e25b5b01b2f39f82e",
+      "reason": "Covers bounded context, staged-tree validation, handoff and QA closure. Standard Bearer authorization header values are not fully redacted. Tracked through Issuebot draft e40078e76ae9."
     },
     "branch-ci-failure-auto-repair": {
       "status": "partial",

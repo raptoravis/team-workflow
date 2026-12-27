@@ -21,7 +21,7 @@ from dispatch_runtime import _paths, verify_worker_claim
 
 
 _SECRET_SPAN_RE = re.compile(
-    r"(?i)(authorization\s*:\s*\S+|bearer\s+\S+|cookie\s*:\s*[^\r\n;]+|"
+    r"(?i)(authorization\s*:\s*(?:bearer\s+)?\S+|bearer\s+\S+|cookie\s*:\s*[^\r\n;]+|"
     r"(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|token)\s*[:=]\s*\S+|"
     r"://[^/\s:@]+:[^/\s@]+@)"
 )
