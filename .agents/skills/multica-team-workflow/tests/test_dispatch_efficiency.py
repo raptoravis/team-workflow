@@ -1,4 +1,5 @@
 import json
+from contextlib import chdir
 import subprocess
 from datetime import timedelta
 from pathlib import Path
@@ -183,6 +184,66 @@ class DispatchRegression(unittest.TestCase):
         rows[124]["id"] = "different"
         self.assertEqual(len(read()), 501)
         self.assertEqual(len(read(now + timedelta(hours=2))), 501)
+
+    def test_context_preview_redacts_complete_spans_at_truncation_boundary(self):
+        sample = "fixture-" + "value" * 30
+        spans = {
+            "scheme": ("Bearer " + sample, "[redacted]"),
+            "cookie": ("Cookie: session=" + sample + "; public=yes", "[redacted]; public=yes"),
+            "url": ("https://fixture:" + sample + "@example.invalid/path", "https[redacted]example.invalid/path"),
+        }
+        for kind, (span, redacted) in spans.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(worker_context.preview("Start " + span, 240), "Start " + redacted)
+                self.assertEqual(worker_context.preview("Start " + span, 13), ("Start " + redacted)[:13])
+
+    def test_context_only_reads_recent_root_previews_for_a_bound_run(self):
+        self.bug()
+        self.dispatch()
+        item = self.io.issues["bug"]
+        item["workspace_id"] = self.io.config["workspace"]
+        item["title"] = "Repair context display " + "t" * 300
+        item["description"] = "Description " + "d" * 2500
+        meta = item["metadata"]
+        run_id = self.io.runs["bug"][0]["id"]
+        meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), run_id=run_id))
+        args = SimpleNamespace(issue="bug", project=item["project_id"], workspace=item["workspace_id"],
+                               scope=self.io.scope, agent="agent-dev", role="dev")
+        sample = "fixture-" + "value" * 30
+        rows = [
+            dict(id=str(i), content="Bearer " + sample + "\n" + str(i) * 1500,
+                 last_activity_at=f"2026-12-26T00:00:0{i}Z")
+            for i in range(6)
+        ]
+        self.io.calls.clear()
+        result = worker_context.context(self.io.cli, args)
+        self.assertNotIn("threads", result)
+        self.assertEqual(self.io.calls, [("issue", "get", "bug"), ("issue", "runs", "bug", "--active")])
+
+        meta["mtw_result"] = meta["mtw_ticket"] + ":retry"
+        self.io.calls.clear()
+
+        def cli(*command):
+            if command[:3] == ("issue", "comment", "list"):
+                self.io.calls.append(command)
+                return {"comments": list(reversed(rows))}
+            return self.io.cli(*command)
+
+        result = worker_context.context(cli, args)
+        self.assertEqual(self.io.calls, [
+            ("issue", "get", "bug"), ("issue", "runs", "bug", "--active"),
+            ("issue", "comment", "list", "bug", "--roots-only", "--summary", "--compact"),
+        ])
+        self.assertEqual(result["run"], run_id)
+        self.assertEqual(result["ticket"], meta["mtw_ticket"])
+        self.assertEqual(len(result["title"]), 240)
+        self.assertEqual(len(result["description"]), 2400)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["older_threads"], 2)
+        self.assertEqual(result["threads"], [
+            dict(id=str(i), preview=("[redacted]\n" + str(i) * 1500)[:limit])
+            for i, limit in ((2, 300), (3, 300), (4, 1200), (5, 1200))
+        ])
 
     def test_context_omits_unrelated_metadata(self):
         self.bug()
@@ -610,6 +671,105 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
         with patch.object(dispatch_runtime, "_git_output", side_effect=subprocess.CalledProcessError(128, "git")):
             with self.assertRaises(subprocess.CalledProcessError):
                 dispatch_runtime._delivery_remote(item, ws, head)
+
+    def test_testcase_and_scan_submit_require_the_checked_staged_tree(self):
+        import dispatch_runtime
+        from native_contract import CATALOG_LABEL, TESTCASE_LABEL
+
+        origin = self.home / "origin.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(origin)], check=True)
+        for role, outcome, label in (("testcase", "review", TESTCASE_LABEL), ("scan", "verify", CATALOG_LABEL)):
+            with self.subTest(role=role):
+                ticket = f"701.test.{role}.agent-worker"
+                io = fixtures.FakeIO(fixtures.make_config())
+                item = io.add_issue("feature", status="in_progress", assignee="agent-worker", labels=(label,))
+                io.runs["feature"] = [dict(id="worker-run", agent_id="agent-worker", status="running")]
+                item["identifier"] = "BMTX-79"
+                directory = f"bmtx-79-{role}"
+                work = self.home / directory
+                work.mkdir()
+                branch = f"mtw/{directory}"
+
+                def git(*args):
+                    return subprocess.check_output(["git", *args], cwd=work, text=True).strip()
+
+                git("init", "--quiet")
+                git("checkout", "--quiet", "-b", branch)
+                git("remote", "add", "origin", str(origin))
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--allow-empty", "--quiet", "-m", "Base")
+                base = git("rev-parse", "HEAD")
+                changed = work / "test_candidate.py"
+                changed.write_text("version = 1\n", encoding="utf-8")
+                git("add", "--", changed.name)
+                checked_tree = git("write-tree")
+
+                meta = item["metadata"]
+                meta.update(
+                    mtw_native_scope=io.scope, mtw_ticket=ticket,
+                    mtw_native_claim=json.dumps(dict(ticket=ticket, role=role, agent="agent-worker",
+                                                    run_id="worker-run", state="assigned")),
+                    mtw_issue_workspace=json.dumps(dict(
+                        issue="feature", state="ready", scope=io.scope, path=str(work), branch=branch,
+                        common_dir=str(work / ".git"),
+                    )),
+                )
+                preflight = dispatch_runtime.worker_preflight(io.cli, "feature", ticket, role, "agent-worker")
+                self.assertEqual(preflight["run"], "worker-run")
+                self.assertEqual(json.loads(meta["mtw_native_preflight"])["ticket"], ticket)
+
+                changed.write_text("version = 2\n", encoding="utf-8")
+                git("add", "--", changed.name)
+                self.assertNotEqual(git("write-tree"), checked_tree)
+                before = dict(meta)
+
+                with chdir(work):
+                    with self.assertRaisesRegex(ValueError, "does not match expected TREE"):
+                        dispatch_runtime.worker_submit(
+                            io.cli, "feature", ticket, role, "agent-worker", outcome,
+                            base=base, expected_tree=checked_tree,
+                        )
+                    self.assertEqual(meta, before)
+
+                    changed.write_text("version = 1\n", encoding="utf-8")
+                    git("add", "--", changed.name)
+                    result = dispatch_runtime.worker_submit(
+                        io.cli, "feature", ticket, role, "agent-worker", outcome,
+                        base=base, expected_tree=checked_tree,
+                    )
+                self.assertEqual(result["candidate"], f"{ticket}:{base}:{base}:-:-:{checked_tree}")
+                self.assertEqual(meta["mtw_candidate"], result["candidate"])
+                self.assertEqual(meta["mtw_result"], f"{ticket}:{outcome}")
+                if role == "testcase":
+                    self.assertEqual(json.loads(meta["mtw_candidate_files"])["files"], [changed.name])
+
+    def test_issuebot_submit_requires_the_current_intake_stage(self):
+        import dispatch_runtime
+        from native_contract import INTAKE_STAGE, TESTCASE_LABEL
+
+        io = fixtures.FakeIO(fixtures.make_config())
+        ticket = "701.test.issue.agent-issue"
+        item = io.add_issue("intake", status="in_review", assignee="agent-issue",
+                            labels=(TESTCASE_LABEL, INTAKE_STAGE))
+        io.runs["intake"] = [dict(id="intake-run", agent_id="agent-issue", status="running")]
+        meta = item["metadata"]
+        meta.update(mtw_native_scope=io.scope, mtw_ticket=ticket,
+                    mtw_native_claim=json.dumps(dict(ticket=ticket, role="issue", agent="agent-issue",
+                                                    run_id="intake-run", stage=INTAKE_STAGE)))
+        preflight = dispatch_runtime.worker_preflight(io.cli, "intake", ticket, "issue", "agent-issue")
+        self.assertEqual(preflight["run"], "intake-run")
+        self.assertEqual(preflight["status"], "ready")
+
+        stage_label = item["labels"].pop()
+        with self.assertRaisesRegex(ValueError, "intake handoff stage label missing"):
+            dispatch_runtime.worker_submit(io.cli, "intake", ticket, "issue", "agent-issue", "done")
+        self.assertNotIn("mtw_result", meta)
+
+        item["labels"].append(stage_label)
+        result = dispatch_runtime.worker_submit(io.cli, "intake", ticket, "issue", "agent-issue", "done")
+        self.assertEqual(result["run"], "intake-run")
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(meta["mtw_result"], f"{ticket}:done")
 
     def test_worker_preflight_and_submit_for_dev_and_review(self):
         import dispatch_runtime
