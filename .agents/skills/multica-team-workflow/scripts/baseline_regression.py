@@ -149,7 +149,7 @@ def compare(report, ticket, candidate, trees, *, allowed_bases=None):
     return failures
 
 
-def tracking_issue(worker, ctx, base, failures, *, command=None, environment=None):
+def tracking_issue(worker, ctx, base, failures, *, command=None, environment=None, merge=None):
     """Reuse an open follow-up, or create a managed todo follow-up (including during an active drain)."""
     api = worker.io.cli
     base_marker = f"MTW_BASELINE {worker.issue_id} {base}"
@@ -238,6 +238,9 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
             "核实以下扩展用例的预期，修复原有失败并在相同环境复测，对照日志见原单验收记录。",
         ]
         details = []
+        if merge is not None:
+            pr, merged = merge
+            details.append(f"- 合并来源：[PR #{pr}](https://{worker.repository}/pull/{pr})，合并 SHA `{merged}`")
         if isinstance(command, str) and command.strip():
             details.append(f"- 复测命令：`{_format_retest_command(command, failures)}`")
         if isinstance(environment, str) and environment.strip():
@@ -290,7 +293,7 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
         return confirmed
 
 
-def record(worker, ctx, proof, path):
+def record(worker, ctx, proof, path, *, merge=None):
     if path is None:
         return None
     try:
@@ -329,7 +332,7 @@ def record(worker, ctx, proof, path):
         baseline_sha = report["base"]
         tracking = tracking_issue(
             worker, ctx, baseline_sha, failures,
-            command=report.get("command"), environment=report.get("environment"),
+            command=report.get("command"), environment=report.get("environment"), merge=merge,
         )
         if not worker._current_assignment(ctx, require_active=True):
             raise ValueError("ownership changed")
