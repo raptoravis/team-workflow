@@ -230,6 +230,19 @@ class DispatchRegression(unittest.TestCase):
         cache = check_runtime.CheckCache(self.home, self.home / "repo", ["a", "b", "c"], [["pytest"]], "t1", None)
         self.assertFalse(cache.ready)
 
+    def test_preview_redacts_bearer_header_before_truncation(self):
+        prefix = "before "
+        header = "Authorization: " + "Bearer "
+        value = "X" * 48
+        suffix = " after" * 6
+        text = prefix + header + value + suffix
+        expected = prefix + "[redacted]" + suffix
+        for limit in (len(text), len(prefix + header) + 4):
+            with self.subTest(limit=limit):
+                result = worker_context.preview(text, limit)
+                self.assertLessEqual(len(result), limit)
+                self.assertEqual(result, expected[:limit])
+
     def test_recent_rework_and_redacted_comment_previews(self):
         import dispatch_runtime
         cfg, io, issue = fixtures.NativeDispatchTests()._finished_dev()
