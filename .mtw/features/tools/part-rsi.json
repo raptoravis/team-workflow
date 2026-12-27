@@ -15,7 +15,7 @@
         "priority": "P0",
         "precondition": "在临时目录构造模拟开发检出仓与独立 `mtw-rsi` 根目录，准备两版不同快照哈希的候选提交。",
         "expected": "将 `--root` 指入开发检出目录内立即拒绝；预览模式不改动引导仓当前 HEAD 与台账；仅预检全绿且全部注册节点快照版本统一后才原子更新 `promotion-ledger.json`，`rollback` 精确回退到上一版提交与快照。节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。",
-        "evidence": "tools/test_rsi.py 全量单测通过。 新增路径见 tools/test_rsi.py 对应回归用例。"
+        "evidence": "tools/test_rsi.py 的 test_promote_rejects_clean_divergent_seed_before_wizard_then_retries 覆盖干净工作树分叉后修正分支并重试。"
       },
       "paths": [
         {
@@ -36,8 +36,8 @@
           "id": "promote-publication-recovery",
           "profile": "creator",
           "requires": [],
-          "focus": "在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。",
-          "expected": "节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。"
+          "focus": "在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。 单独构造干净但分叉的引导仓，确认拒绝后将候选调整为可快进，再重试。",
+          "expected": "节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。 干净分叉时也保留原 HEAD 和台账；可快进后重试成功。"
         }
       ]
     },
