@@ -139,9 +139,10 @@ class QaBugSource(unittest.TestCase):
             "不得自关单或写 `mtw_consumed`",
         ):
             self.assertIn(marker, qa)
-        result_pos = qa.index("写并回读 `mtw_result=TICKET:done`")
-        status_pos = qa.index("multica issue status ISSUE done --workspace-id __WORKSPACE__ --no-start --output json")
-        consumed_pos = qa.index("最后写并回读 `mtw_consumed=TICKET`")
+        self.assertNotIn("multica issue status", qa)
+        result_pos = qa.index("回读 `mtw_result=TICKET:done`")
+        status_pos = qa.index("`--no-start` 关单并回读 `status=done`")
+        consumed_pos = qa.index("回读 `mtw_consumed=TICKET`")
         self.assertLess(result_pos, status_pos)
         self.assertLess(status_pos, consumed_pos)
         self.assertIn("MTW_NATIVE_PY_DISPATCH 1", dispatch)

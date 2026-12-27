@@ -11,8 +11,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
-    "live_sha256": "ae038c7712855a01372084f2ff688c2125648937bc73d2e4fdf44b967a0d8e8c",
-    "reason": "QA runs on mtw:type:explore carrier issues and stages findings through intake_handoff.py stage and handoff --after done with complete CLI flags and worker_context/dispatch_runtime commands. Respect project-specific cleanup rules for fixed test accounts, ego-browser preference, and drain window boundaries. Specify module-scoped QA sweep checklists, deployment exceptions and finding types. Render the allowed read identities for shared MTW catalogs without changing the worker scope."
+    "live_sha256": "8c7eacf81944dfeffaefe4367b1db966de877962432ff524be0ec57f485745ac",
+    "reason": "QA runs on mtw:type:explore carrier issues and stages findings through intake_handoff.py stage and handoff --after done with complete CLI flags and worker_context/dispatch_runtime commands. Respect project-specific cleanup rules for fixed test accounts, ego-browser preference, and drain window boundaries. Specify module-scoped QA sweep checklists, deployment exceptions and finding types. Render the allowed read identities for shared MTW catalogs without changing the worker scope. Use a single dispatch_runtime.py submit for QA sessions without staged findings and confirm closure before consuming the ticket."
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
