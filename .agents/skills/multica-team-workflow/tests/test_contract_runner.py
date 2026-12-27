@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,56 @@ from setup_workflow import git, repository_id
 
 
 class ContractRunner(unittest.TestCase):
+    def run_chunk(self, writes, *, fail=False):
+        def emit():
+            for i, text in enumerate(writes):
+                stream = sys.stderr if i % 2 else sys.stdout
+                self.assertEqual(stream.write(text), len(text))
+            if fail:
+                self.fail("chunk assertion")
+
+        def skip():
+            self.skipTest("skipped case")
+
+        suite = unittest.TestSuite([unittest.FunctionTestCase(emit), unittest.FunctionTestCase(skip)])
+        with patch.object(unittest.defaultTestLoader, "loadTestsFromName", return_value=suite):
+            ran, skipped, ok, report, _, first = contracts._run_chunk(["sample"])
+        self.assertEqual((ran, skipped, ok, first), (2, 1, not fail, "sample"))
+        return report
+
+    def test_chunk_failure_keeps_stripped_combined_tail(self):
+        for writes in (
+            [],
+            [" \t", "\u3000\n" * 5000],
+            [" \n", " 甲\t", " \n", "乙 ", "\u2003" * 9000],
+            ["甲" * 8000 + "🙂末行" + " " * 65536],
+            ["甲", " \t" * 3000, "\u3000", "乙", "\n"],
+            [" " * 5000 + "甲", "\t", " " * 3999 + "乙", "\n" * 8000],
+            ["甲" * 4000, "乙" * 65536, "🙂", " " * 65536],
+            list(" 甲🙂\t乙\n" * 2000),
+        ):
+            with self.subTest(count=len(writes)):
+                report = self.run_chunk(writes, fail=True)
+                head, marker, logs = report.partition("--- captured output ---\n")
+                self.assertIn("Traceback", head)
+                self.assertIn("AssertionError: chunk assertion", head)
+                expected = "".join(writes).strip()[-4000:]
+                self.assertEqual(bool(marker), bool(expected))
+                self.assertEqual(logs, expected)
+
+    def test_passing_chunk_discards_large_output_with_bounded_memory(self):
+        if tracemalloc.is_tracing():
+            self.skipTest("preserve existing allocation tracing")
+        writes = ["甲" * 65536, "x" * 65536] * 64
+        tracemalloc.start()
+        try:
+            report = self.run_chunk(writes)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(report, "")
+        self.assertLess(peak, 1024 * 1024)
+
     def test_interleaving_keeps_each_selected_case_once(self):
         ids = [f"{mod}.Tests.test_{i}" for mod in ("test_native", "test_wizard", "test_light") for i in range(11)]
         suite = unittest.TestSuite()
