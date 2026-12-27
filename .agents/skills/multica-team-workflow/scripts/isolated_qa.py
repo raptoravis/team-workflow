@@ -22,6 +22,7 @@ from resources import save
 
 HERE = Path(__file__).resolve().parent
 SCOPE = {
+    "publish-diagnostics": ("creator-auto-publish-playability-gate", "creator-publish-diagnostics"),
     "billing": ("billing-membership-checkout-ledger", None),
     "campaign": ("ad-landing-launch-promo", None),
     "journey": ("home-available-quests-vs-goals", None),
@@ -39,6 +40,9 @@ TIME_CASES = (
     "test_mismatched_executor_still_raises_interaction_without_shared_executor[op.move]",
 )
 PYTEST = {
+    "publish-diagnostics": ["creator/test_auto_publish_playability_gate.py::TestTrilingualPublishGateAndDiagnostics::" + name
+        for name in ("test_publish_endpoint_localizes_gate_rejections_in_all_locales",
+                     "test_publish_endpoint_rejects_unmaterialized_oss_content_with_coded_409_in_all_locales")],
     ENCOUNTER: ["test_tool_director_http.py::test_http_v3_encounter_staged_settlement_multi_round_reentry_and_timeout_recovery"],
     TIME_BINDING: ["creator/test_auto_publish_playability_gate.py::TestTimeVerbOperationBindings"],
     "billing": ["test_subscription_payments.py"],
@@ -141,6 +145,13 @@ def dependencies(frontend, modules, env):
 def run_backend(case, backend, python, env):
     report = backend.parent / (case + ".xml")
     args = [python, "-m", "pytest", "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
+    if case == "publish-diagnostics":
+        args = [python, "-I", HERE / "isolated_guard.py", backend.parent.parent,
+                "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
+        env = dict(env, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", DATABASE_URL="sqlite:///:memory:", APP_ENV="dev",
+                   HOME=str(backend.parent.parent), USERPROFILE=str(backend.parent.parent),
+                   MTW_PUBLISH_PROOF=str(backend.parent / "publish-proof.ndjson"))
+        args.extend(["-p", "isolated_publish"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -157,6 +168,22 @@ def run_backend(case, backend, python, env):
     if case == TIME_BINDING:
         require(sorted(names) == sorted(TIME_CASES), "missing or duplicate time binding evidence")
         return dict(pytest=len(tests), cases=names, evidence="isolated_executor_only")
+    if case == "publish-diagnostics":
+        prefix = "test_publish_endpoint_"
+        expected = {prefix + "localizes_gate_rejections_in_all_locales[" + locale + "-" + scenario + "-" + code + "]"
+                    for locale in ("en", "zh-CN", "zh-TW") for scenario, code in (
+                        ("legacy_rules", "creator_runtime_incompatible"),
+                        ("placeholder_art", "creator_missing_media_fallback"),
+                        ("playability_failed", "creator_draft_validation_required"),
+                        ("guest_ineligible", "creator_runtime_incompatible"))}
+        expected.update(prefix + "rejects_unmaterialized_oss_content_with_coded_409_in_all_locales[" + locale + "]"
+                        for locale in ("en", "zh-CN", "zh-TW"))
+        require(len(names) == 15 and set(names) == expected, "incomplete publish rejection matrix")
+        proof = [json.loads(line) for line in Path(env["MTW_PUBLISH_PROOF"]).read_text(encoding="utf8").splitlines()]
+        require(len(proof) == 15 and all(row["draft_unchanged"] and row["status"] == 409 for row in proof),
+                "missing unchanged draft evidence")
+        return dict(pytest=15, cases=names, evidence="isolated_publish_rejections",
+                    network="denied", subprocess="denied", sqlite="sandbox_only", http=proof)
     expected = {
         "billing": ["test_oneoff_verified_checkout_replay_grants_once_and_preserves_paid_time",
                     "test_reconcile_and_cancel_are_owner_scoped_and_cannot_grant",
@@ -371,6 +398,8 @@ def execute(repo, cases, *, expected_sha=None):
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
     require(expected_sha is None or before["deployed_sha"] == expected_sha, "version changed before isolated checks")
+    require("publish-diagnostics" not in cases or (cases == ["publish-diagnostics"] and expected_sha),
+            "publish diagnostics requires one case and the tested deployment SHA")
     python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     require(python.is_file(), "backend test interpreter missing")
     base = repo / ".yunxing/validation/evaluate-scenario"
@@ -435,7 +464,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", choices=sorted(PYTEST), action="append", required=True)
-    parser.add_argument("--expected-sha", help="网页实测使用的完整部署 SHA，time-binding 和 encounter 补验时必填")
+    parser.add_argument("--expected-sha", help="网页实测使用的完整部署 SHA，time-binding、encounter 和 publish-diagnostics 必填")
     args = parser.parse_args()
     try:
         result = execute(args.repo_dir.resolve(), args.case, expected_sha=args.expected_sha)

@@ -309,7 +309,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
         "除下述 time-binding 和 encounter 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
-        "CASE 只取本票的 billing、campaign、journey、transfer 或 sessions。只运行所选一项。\n"
+        "CASE 只取本票的 billing、campaign、journey、transfer、sessions 或 publish-diagnostics。只运行所选一项。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE\n'
         "此命令是本票唯一隔离测试入口，允许它在目标仓库忽略目录 .yunxing/validation/evaluate-scenario "
         "创建临时副本、运行测试及保存脱敏证据。等待命令结束，保留 result.json 及截图。禁止改动工作树或手动运行副本。"
@@ -318,6 +318,10 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "原先记录的 paid、login_flow、advanced_mode 和 remote_read_cache 缺口仅允许用本次隔离环境补验。"
         "隔离结果不得表述为线上实测。脚本通过且版本一致、原验收项均有证据时才按原流程完成。"
         "版本漂移走 awaiting_deploy，临时故障复查后 retry，其他未通过保留证据转人工，不得另建单。\n"
+        "publish-diagnostics 仅覆盖 creator-auto-publish-playability-gate / creator-publish-diagnostics，必须增加 "
+        "--expected-sha DEPLOYED_SHA。入口在凭据排除的同 SHA 副本运行真实后端五类拒绝×三语言的15例，"
+        "禁止网络、子进程和隔离目录外写入/数据库，逐次核对409和草稿指针未变。它不需要额外发布授权，也不放开共享浏览器守卫。"
+        "仅结合原单同 SHA 的15项前端诊断及页面实测证据验收；版本不符时先补做页面诊断。不得声称验证真实线上发布。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"

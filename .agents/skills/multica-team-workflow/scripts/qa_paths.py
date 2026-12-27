@@ -273,6 +273,7 @@ def read_marker(issue):
 
 
 _ISOLATED = {
+    "creator-auto-publish-playability-gate": ("publish-diagnostics", {"creator-publish-diagnostics"}, set()),
     "billing-membership-checkout-ledger": ("billing", {None, "legacy", "checkout"}, {"paid"}),
     "ad-landing-launch-promo": ("campaign", {None, "legacy"}, {"login_flow"}),
     "home-available-quests-vs-goals": ("journey", {None, "legacy"}, set()),

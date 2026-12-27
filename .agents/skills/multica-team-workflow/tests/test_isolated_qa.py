@@ -16,6 +16,42 @@ import isolated_qa as runner
 
 
 class Sandbox(unittest.TestCase):
+    def test_publish_diagnostics_requires_pinned_version_and_complete_unskipped_matrix(self):
+        sha = "a"*40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with patch.object(runner, "versions", return_value=dict(deployed_sha=sha)):
+                for selected, expected in ((["publish-diagnostics"], None),
+                                           (["publish-diagnostics", "billing"], sha)):
+                    with self.assertRaises(ValueError):
+                        runner.execute(root, selected, expected_sha=expected)
+            names = ["test_publish_endpoint_localizes_gate_rejections_in_all_locales["+lang+"-"+scenario+"-"+code+"]"
+                     for lang in ("en", "zh-CN", "zh-TW") for scenario,code in (
+                         ("legacy_rules", "creator_runtime_incompatible"),
+                         ("placeholder_art", "creator_missing_media_fallback"),
+                         ("playability_failed", "creator_draft_validation_required"),
+                         ("guest_ineligible", "creator_runtime_incompatible"))]
+            names += ["test_publish_endpoint_rejects_unmaterialized_oss_content_with_coded_409_in_all_locales["+lang+"]"
+                      for lang in ("en", "zh-CN", "zh-TW")]
+            backend = root/"src/backend"
+            backend.mkdir(parents=True)
+            report = backend.parent/"publish-diagnostics.xml"
+            proof = backend.parent/"publish-proof.ndjson"
+            proof.write_text("\n".join(json.dumps(dict(status=409,draft_unchanged=True)) for _ in names),encoding="utf8")
+            def execute(rows):
+                report.write_text("<testsuite>"+"".join('<testcase name="'+n+'"/>' for n in rows)+"</testsuite>",encoding="utf8")
+                with patch.object(runner,"run") as run:
+                    run.return_value.returncode=0
+                    value=runner.run_backend("publish-diagnostics",backend,"python",{})
+                    self.assertIn("-I",run.call_args.args[0])
+                    self.assertIn("isolated_publish",run.call_args.args[0])
+                    return value
+            self.assertEqual(execute(names)["pytest"],15)
+            for incomplete in (names[:-1],names[1:]+names[1:2]):
+                with self.assertRaises(ValueError):execute(incomplete)
+            proof.write_text("",encoding="utf8")
+            with self.assertRaises(ValueError):execute(names)
+
     def test_encounter_supplement_is_version_bound_and_uses_only_the_preview_shell(self):
         sha = "a" * 40
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,7 +140,7 @@ class Sandbox(unittest.TestCase):
                 item, = f.sessions(io)
                 for field in ("title", "description"):
                     item[field] = item[field].replace("gameplay-dialogue", fid)
-                if pid:
+                if case == "sessions":
                     item["description"] = item["description"].replace('"requires":[]',
                         '"requires":["advanced_mode","remote_read_cache"]')
                 item.update(status="todo", assignee_id=None)
