@@ -2538,7 +2538,9 @@ class NativeVerifier:
 
             if any(r.get("upstream_failed") for r in proof) and baseline_report is None:
                 return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"])
-            blocked = baseline_regression.record(self, ctx, proof, baseline_report)
+            blocked = baseline_regression.record(
+                self, ctx, proof, baseline_report, merge=(pr_num, merged_oid),
+            )
             if blocked:
                 return blocked
             dedup = list(dict.fromkeys(shas_list))
