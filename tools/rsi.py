@@ -639,52 +639,22 @@ def cmd_status(args: argparse.Namespace, *, runner=_run) -> int:
     return 0
 
 
-def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | None = None, runner=_run) -> dict[str, Any]:
-    """Run 3-stage pre-promotion canary verification on seed_repo before touching live nodes."""
-    results: list[dict[str, Any]] = []
-
-    # Stage 1: Full MTW contracts + doc_lint + tools tests + verify_skill strict
-    for name, cmd in (
-        ("mtw_contracts_all", [sys.executable, ".agents/skills/multica-team-workflow/tests/contracts.py", "all"]),
-        ("doc_lint", [sys.executable, "tools/doc_lint.py"]),
-        ("tools_unittest", [sys.executable, "-m", "unittest", "discover", "-s", "tools"]),
-    ):
-        if name == "tools_unittest" and not (seed_repo / "tools").is_dir():
-            continue
-        proc = runner(cmd, cwd=seed_repo, check=False, timeout=900)
-        results.append({
+def _canary_runtime_check(seed_repo: Path, receipt: str | None, runner) -> dict[str, Any]:
+    name = "runtime_bundle_isolated_import"
+    if receipt is not None:
+        try:
+            valid = bool(re.fullmatch(r"[0-9a-f]{24}", receipt)) and receipt == compute_mtw_release_hash(seed_repo)
+        except (OSError, ValueError, SyntaxError):
+            valid = False
+        return {
             "check": name,
-            "ok": proc.returncode == 0,
-            "exit_code": proc.returncode,
-            "tail": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-400:],
-        })
-        if proc.returncode != 0:
-            return {"ok": False, "refresh_strategy": None, "results": results}
+            "ok": valid,
+            "exit_code": 0 if valid else 1,
+            "release": receipt if valid else "",
+            "tail": "" if valid else "契约套件的运行时回执缺失或与候选版本不符",
+        }
 
-    if (seed_repo / ".mtw" / "verify" / "SKILL.md").is_file():
-        vs_proc = runner(
-            [
-                sys.executable,
-                ".agents/skills/multica-team-workflow/scripts/verify_skill.py",
-                "validate",
-                "--strict",
-                "--repo-dir",
-                ".",
-            ],
-            cwd=seed_repo,
-            check=False,
-            timeout=60,
-        )
-        results.append({
-            "check": "verify_skill_strict",
-            "ok": vs_proc.returncode == 0,
-            "exit_code": vs_proc.returncode,
-            "tail": ((vs_proc.stdout or "") + "\n" + (vs_proc.stderr or "")).strip()[-400:],
-        })
-        if vs_proc.returncode != 0:
-            return {"ok": False, "refresh_strategy": None, "results": results}
-
-    # Stage 2: Runtime bundle isolated snapshot verification
+    # Older candidates have no receipt protocol. Keep their standalone isolated check.
     with tempfile.TemporaryDirectory(prefix="mtw-canary-release-") as tmp_rel:
         rb_code = (
             "import sys, pathlib; "
@@ -700,15 +670,66 @@ def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | Non
             check=False,
             timeout=60,
         )
-        results.append({
-            "check": "runtime_bundle_isolated_import",
+        return {
+            "check": name,
             "ok": rb_proc.returncode == 0,
             "exit_code": rb_proc.returncode,
             "release": (rb_proc.stdout or "").strip(),
             "tail": (rb_proc.stderr or "").strip()[-400:],
-        })
-        if rb_proc.returncode != 0:
-            return {"ok": False, "refresh_strategy": None, "results": results}
+        }
+
+
+def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | None = None, runner=_run) -> dict[str, Any]:
+    """Run 3-stage pre-promotion canary verification on seed_repo before touching live nodes."""
+    results: list[dict[str, Any]] = []
+
+    # Stage 1: Full MTW contracts + doc_lint + tools tests + verify_skill strict
+    contracts = (MTW_REL / "tests" / "contracts.py").as_posix()
+    suite = seed_repo / contracts
+    receipt = None
+    with tempfile.TemporaryDirectory(prefix="mtw-canary-") as tmp:
+        receipt_path = Path(tmp) / "runtime"
+        supports_receipt = suite.is_file() and b"--runtime-receipt" in suite.read_bytes()
+        if supports_receipt:
+            # Keep preverification isolated. Never retry without the declared flag.
+            contracts_cmd = [sys.executable, "-I", "-B", contracts, "all", "--runtime-receipt", str(receipt_path)]
+        else:
+            contracts_cmd = [sys.executable, contracts, "all"]
+
+        checks = [
+            ("mtw_contracts_all", contracts_cmd, 900),
+            ("doc_lint", [sys.executable, "tools/doc_lint.py"], 900),
+        ]
+        if (seed_repo / "tools").is_dir():
+            checks.append(("tools_unittest", [sys.executable, "-m", "unittest", "discover", "-s", "tools"], 900))
+        if (seed_repo / ".mtw" / "verify" / "SKILL.md").is_file():
+            checks.append(("verify_skill_strict", [
+                sys.executable, ".agents/skills/multica-team-workflow/scripts/verify_skill.py",
+                "validate", "--strict", "--repo-dir", ".",
+            ], 60))
+
+        for name, cmd, timeout in checks:
+            proc = runner(cmd, cwd=seed_repo, check=False, timeout=timeout)
+            results.append({
+                "check": name,
+                "ok": proc.returncode == 0,
+                "exit_code": proc.returncode,
+                "tail": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-400:],
+            })
+            if proc.returncode != 0:
+                return {"ok": False, "refresh_strategy": None, "results": results}
+            if name == "mtw_contracts_all" and supports_receipt:
+                try:
+                    with receipt_path.open("rb") as stream:
+                        receipt = stream.read(25).decode("ascii")
+                except (OSError, UnicodeError):
+                    receipt = ""  # Only legacy candidates use None.
+
+    # Stage 2: Check against the candidate after all other gates have run.
+    runtime = _canary_runtime_check(seed_repo, receipt, runner)
+    results.append(runtime)
+    if not runtime["ok"]:
+        return {"ok": False, "refresh_strategy": None, "results": results}
 
     # Stage 3: Compatibility dry-run against live state_dir (try lightweight refresh-nodes all, fallback to full --reuse)
     wizard_py = seed_repo / MTW_REL / "scripts" / "wizard.py"
