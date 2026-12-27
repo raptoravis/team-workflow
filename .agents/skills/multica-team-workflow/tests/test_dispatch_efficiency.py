@@ -719,6 +719,18 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
         self.assertTrue(rsub["comment_posted"])
         self.assertEqual(rsub["wake"], "requested")
 
+    def submit_event(self, args):
+        if args[0] != "issue":
+            return ".".join(args[:2])
+        if args[1] == "comment":
+            self.assertEqual(args[2], "add")
+        if args[1] == "metadata":
+            self.assertEqual(args[2], "set")
+            return args[args.index("--key") + 1]
+        if args[1] == "runs":
+            self.assertIn("--active", args)
+        return args[1]
+
     def test_worker_submit_retry_does_not_repost_comment(self):
         import dispatch_runtime
         from native_autopilots import qa_handoff_prompt
@@ -739,16 +751,17 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
         item["workspace_id"] = cfg["workspace"]
         io.runs["qa-1"] = [dict(id="qa-run-1", status="running", agent_id="agent-qa")]
         comments = []
-        fail_result = [True]
+        events = []
         orig_cli = io.cli
         def cli(*args, stdin=None, **kwargs):
-            if args[:3] == ("issue", "comment", "add"):
+            op = self.submit_event(args)
+            events.append(op)
+            if op == "comment":
                 comments.append(stdin)
                 return {"id": "c"}
-            if args[:2] == ("autopilot", "trigger"):
+            if op == "autopilot.trigger":
                 return {}
-            if args[:3] == ("issue", "metadata", "set") and "mtw_result" in args and fail_result[0]:
-                fail_result[0] = False
+            if op == "mtw_result" and events.count(op) == 1:
                 raise RuntimeError("('issue', 'metadata'): 503 service unavailable")
             return orig_cli(*args)
 
@@ -759,11 +772,171 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
                                            comment_file=str(reply), now=io.now())
         self.assertEqual(comments, ["deploying"])
         self.assertNotIn("mtw_result", item["metadata"])
+        start = ["get", "runs", "mtw_native_wait", "get"]
+        self.assertEqual(events, start + ["comment", "mtw_submit_comment", "get", "runs", "mtw_result"])
+        retry = len(events)
         res = dispatch_runtime.worker_submit(cli, "qa-1", qa_ticket, "qa", "agent-qa", "awaiting_deploy",
                                              comment_file=str(reply), now=io.now())
+        self.assertEqual(events[retry:], start + [
+            "get", "runs", "mtw_result", "get", "get", "runs",
+            "get", "autopilot.get", "autopilot.runs", "autopilot.trigger",
+        ])
+        self.assertEqual(res["wake"], "requested")
         self.assertEqual(comments, ["deploying"])
         self.assertTrue(res["comment_posted"])
         self.assertEqual(item["metadata"]["mtw_result"], f"{qa_ticket}:awaiting_deploy")
+
+    def qa_assignment(self, ticket):
+        io = fixtures.FakeIO(fixtures.make_config())
+        claim = dict(agent="agent-qa", role="qa", ticket=ticket, run_id="r", state="assigned")
+        item = io.add_issue(
+            "qa", status="in_progress", assignee="agent-qa", labels=("mtw:type:qa-session",),
+            metadata=dict(mtw_ticket=ticket, mtw_native_claim=json.dumps(claim)),
+        )
+        io.runs["qa"] = [dict(id="r", status="running", agent_id="agent-qa")]
+        reply = self.home / "report.md"
+        reply.write_text("all passed", encoding="utf-8")
+        return io, item, reply
+
+    def test_worker_submit_reuses_only_new_comment_readback(self):
+        import dispatch_runtime
+
+        for mode in ("new", "absent", "marked"):
+            with self.subTest(mode=mode):
+                io, item, reply = self.qa_assignment("t")
+                if mode == "marked":
+                    item["metadata"]["mtw_submit_comment"] = "t:wait_guard"
+                events = []
+
+                def cli(*args, stdin=None):
+                    op = self.submit_event(args)
+                    events.append(op)
+                    if op == "comment":
+                        self.assertEqual(stdin, "all passed")
+                        return {"id": "report"}
+                    return io.cli(*args)
+
+                dispatch_runtime.worker_submit(cli, "qa", "t", "qa", "agent-qa", "wait_guard",
+                                               comment_file=None if mode == "absent" else reply)
+                comment = ["comment", "mtw_submit_comment"] if mode == "new" else []
+                self.assertEqual(events, ["get", "runs"] + comment + [
+                    "get", "runs", "mtw_result", "get", "get", "runs",
+                ])
+                self.assertEqual(item["metadata"]["mtw_result"], "t:wait_guard")
+
+    def test_worker_submit_rejects_invalid_comment_readback_or_run(self):
+        import dispatch_runtime
+
+        for fault, value in (
+            ("mtw_submit_comment", "other"), ("mtw_ticket", "other"), ("mtw_consumed", "t"),
+            ("id", "other"), ("assignee_id", "other"), ("status", "done"),
+            ("labels", []), ("blocked_count", 1), ("run", []),
+        ):
+            with self.subTest(fault=fault):
+                io, item, reply = self.qa_assignment("t")
+
+                events = []
+
+                def cli(*args, stdin=None):
+                    op = self.submit_event(args)
+                    events.append(op)
+                    if op == "comment":
+                        return {"id": "report"}
+                    result = io.cli(*args)
+                    if events[-2:] == ["mtw_submit_comment", "get"]:
+                        # Only the marker read-back is stale. Another get would hide the conflict.
+                        if fault == "run":
+                            io.runs["qa"] = value
+                        elif fault.startswith("mtw_"):
+                            result["metadata"][fault] = value
+                        else:
+                            result[fault] = value
+                    return result
+
+                with self.assertRaises(ValueError):
+                    dispatch_runtime.worker_submit(cli, "qa", "t", "qa", "agent-qa", "wait_guard", comment_file=reply)
+                self.assertNotIn("mtw_result", events)
+                self.assertNotIn("mtw_result", item["metadata"])
+
+    def qa_closure(self, ticket, fault):
+        import dispatch_runtime
+
+        io, item, reply = self.qa_assignment(ticket)
+        events = []
+
+        def cli(*args, stdin=None):
+            op = self.submit_event(args)
+            events.append(op)
+            if op == "comment":
+                self.assertEqual(stdin, "all passed")
+                return {"id": "report"}
+            if op == "status":
+                self.assertEqual(args[2:], ("qa", "done", "--no-start"))
+            if op == "status" and fault == "failed" and events.count(op) == 1:
+                raise RuntimeError("close failed")
+            if op == "status" and fault == "ignored":
+                return {"status": "done"}
+            result = io.cli(*args)
+            if fault == op and events.count(op) == 1:
+                raise RuntimeError("response lost")
+            if op == "mtw_submit_comment" and fault == "run_changed":
+                io.runs["qa"][0]["id"] = "different"
+            if op == "mtw_result" and fault == "reassigned":
+                item["metadata"]["mtw_ticket"] = "next"
+            if op == "status" and fault == "draft":
+                item["metadata"]["mtw_intake_requests"] = json.dumps(dict(
+                    version=1, ticket=ticket, items=[dict(id="d", kind="bug", title="bug", body="details")],
+                ))
+            return result
+
+        def submit():
+            return dispatch_runtime.worker_submit(cli, "qa", ticket, "qa", "agent-qa", "done", comment_file=reply)
+
+        return item, events, submit
+
+    def test_qa_done_resumes_only_missing_writes_after_partial_failure(self):
+        ticket = "700.n7.qa.agent-qa"
+        for fault in ("failed", "mtw_submit_comment", "mtw_result", "status"):
+            with self.subTest(fault=fault):
+                item, events, submit = self.qa_closure(ticket, fault)
+                meta = item["metadata"]
+                with self.assertRaises(RuntimeError):
+                    submit()
+                self.assertNotIn("mtw_consumed", meta)
+                self.assertEqual(item["status"], "done" if fault == "status" else "in_progress")
+                self.assertTrue(submit()["closed"])
+                self.assertEqual(meta["mtw_result"], ticket + ":done")
+                self.assertEqual(meta["mtw_consumed"], ticket)
+                self.assertEqual(item["status"], "done")
+                writes = [op for op in events if op not in ("get", "runs")]
+                self.assertEqual(writes, ["comment", "mtw_submit_comment", "mtw_result"]
+                                 + ["status"] * (2 if fault == "failed" else 1) + ["mtw_consumed"])
+                for index, op in enumerate(events):
+                    if op in ("mtw_submit_comment", "mtw_result", "status", "mtw_consumed"):
+                        self.assertEqual(events[index + 1], "get")
+                with self.assertRaises(ValueError):
+                    submit()
+
+    def test_qa_done_stops_on_stale_or_conflicting_readback(self):
+        for fault in ("ignored", "reassigned", "draft", "run_changed", "prepared", "unrelated_done", "human", "unmarked"):
+            with self.subTest(fault=fault):
+                item, events, submit = self.qa_closure("t", fault)
+                if fault == "prepared":
+                    meta = item["metadata"]
+                    meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), state="prepared"))
+                if fault == "unrelated_done":
+                    item["status"] = "done"
+                if fault in ("human", "unmarked"):
+                    item["metadata"]["mtw_result"] = "t:human" if fault == "human" else "t:done"
+                with self.assertRaises(ValueError):
+                    submit()
+                self.assertNotIn("mtw_consumed", events)
+                if fault not in ("ignored", "draft"):
+                    self.assertNotIn("status", events)
+                if fault == "run_changed":
+                    self.assertNotIn("mtw_result", events)
+                if fault in ("prepared", "unrelated_done", "human", "unmarked"):
+                    self.assertNotIn("comment", events)
 
     def test_qa_preflight_submit_and_wait_guard_release_backoff(self):
         import dispatch_runtime
@@ -819,6 +992,7 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
 
         # Reset for done closure
         item["metadata"].pop("mtw_result")
+        item["metadata"]["mtw_native_claim"] = json.dumps(dict(claim, state="assigned"))
         done_reply = self.home / "qa-done.md"
         done_reply.write_text("all passed", encoding="utf-8")
         res_done = dispatch_runtime.worker_submit(

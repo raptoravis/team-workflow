@@ -24,7 +24,6 @@ refactor/sweep 只读核实 SHA，不等部署（sweep 模糊测试项除外）�
 python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __NATIVE_SCOPE__ stage --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --kind bug|opt|testcase|catalog --title "标题" --description-file "UTF-8证据文件"
 返回 draining 代表按计划停止建单，停止登记新草案并将发现记在本单评论即可。
 完成且无阻塞时，不得修改 `CONTROL`、负责人或其他业务单状态：
-1. 评论探索报告附完整证据。
-2. 若本轮已登记至少 1 条发现草案（且非 draining），执行 `intake_handoff.py handoff`：`python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __NATIVE_SCOPE__ handoff --issue ISSUE_UUID --ticket TICKET --agent 本人UUID`（写回 `mtw_result=TICKET:intake`）交由 Issuebot 统一查重提单，不得自关本探索单。
-3. 若本轮无新发现（全通过或仅 draining 记录），复核未消费票据与 `state=assigned` 后：写并回读 `mtw_result=TICKET:done`，执行 `multica issue status ISSUE done --workspace-id __WORKSPACE__ --no-start --output json` 回读 `status=done`，最后写并回读 `mtw_consumed=TICKET`。
+1. 若本轮已登记至少 1 条发现草案（且非 draining），评论探索报告附完整证据，再执行 `intake_handoff.py handoff`：`python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __NATIVE_SCOPE__ handoff --issue ISSUE_UUID --ticket TICKET --agent 本人UUID`（写回 `mtw_result=TICKET:intake`）交由 Issuebot 统一查重提单，不得自关本探索单。
+2. 本票无草案（全通过或仅 draining 记录）时，仅用下方统一入口提交一次 `--outcome done`，报告附完整证据。验收顺序为评论、回读 `mtw_result=TICKET:done`、`--no-start` 关单并回读 `status=done`、回读 `mtw_consumed=TICKET`。
 部署等待或其他阻塞不得自关单或写 `mtw_consumed`。

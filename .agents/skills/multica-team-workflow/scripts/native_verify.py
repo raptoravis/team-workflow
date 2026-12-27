@@ -2305,15 +2305,26 @@ class NativeVerifier:
             except RuntimeError as exc:
                 merge_err = str(exc)  # Always read back live PR state regardless of exit code
 
-            pr_after = self.io.gh(
-                "pr", "view", str(pr_num), "--repo", self.repo,
-                "--json", "number,state,headRefOid,mergeCommit,mergedAt,mergeable,mergeStateStatus,url",
-            )
+            try:
+                pr_after = self.io.gh(
+                    "pr", "view", str(pr_num), "--repo", self.repo,
+                    "--json", "number,state,headRefOid,mergeCommit,mergedAt,mergeable,mergeStateStatus,url",
+                )
+            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+                pr_after = None
+            # An uncertain write needs an identifiable PR before retry or drift classification.
+            if (
+                not isinstance(pr_after, dict)
+                or pr_after.get("number") != pr_num
+                or pr_after.get("state") not in ("OPEN", "CLOSED", "MERGED")
+                or not valid_sha(pr_after.get("headRefOid"))
+            ):
+                self._report_result(ticket, "human", action="merge")
+                return dict(action="ci", outcome="human", pr=pr_num, reasons=["post_merge_readback_invalid"])
             if (
                 merge_attempt == 0
                 and merge_err
                 and _is_transient_network_error(merge_err)
-                and isinstance(pr_after, dict)
                 and pr_after.get("state") == "OPEN"
                 and pr_after.get("headRefOid") == commit_sha
                 and pr_after.get("mergeable") == "MERGEABLE"
@@ -2323,7 +2334,8 @@ class NativeVerifier:
                 continue
             break
         if pr_after.get("state") == "MERGED":
-            merged_oid = (pr_after.get("mergeCommit") or {}).get("oid") or ""
+            merge_commit = pr_after.get("mergeCommit")
+            merged_oid = merge_commit.get("oid") if isinstance(merge_commit, dict) else None
             ref_after = self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}")
             tip_after = (ref_after.get("object") or {}).get("sha") if isinstance(ref_after, dict) else ""
             if (

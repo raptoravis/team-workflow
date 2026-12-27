@@ -519,5 +519,34 @@ class ForceReconcileTests(unittest.TestCase):
             self.assertEqual(calls.count(("issue", "get", "iss-2")), 1)
 
 
+    def test_nested_metadata_write_with_lost_response_invalidates_cached_issue(self):
+        import subprocess
+        import multica_api as api
+
+        get_issue = ("issue", "get", "iss-1")
+        set_metadata = ("issue", "metadata", "set", "iss-1",
+                        "--key", "claim", "--type", "string", "--value", "assigned")
+        remote = {"id": "iss-1", "metadata": {"claim": "prepared"}}
+        calls = []
+
+        def fake_run(cmd, *args, **kwargs):
+            cli_args = tuple(cmd[-len(get_issue) - 2:-2])
+            if cli_args == get_issue:
+                calls.append(get_issue)
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(remote), stderr="")
+            self.assertEqual(tuple(cmd[-len(set_metadata) - 2:-2]), set_metadata)
+            calls.append(set_metadata)
+            remote["metadata"]["claim"] = "assigned"
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected EOF")
+
+        with patch.object(api.subprocess, "run", side_effect=fake_run), api.api_session():
+            self.assertEqual(api.cli(*get_issue)["metadata"]["claim"], "prepared")
+            with api.api_session(), self.assertRaisesRegex(RuntimeError, "unexpected EOF"):
+                api.cli(*set_metadata)
+            self.assertEqual(api.cli(*get_issue)["metadata"]["claim"], "assigned")
+            self.assertEqual(api.cli(*get_issue)["metadata"]["claim"], "assigned")
+
+        self.assertEqual(calls, [get_issue, set_metadata, get_issue])
+
 if __name__ == "__main__":
     unittest.main()

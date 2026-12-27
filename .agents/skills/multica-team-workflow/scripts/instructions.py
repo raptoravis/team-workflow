@@ -404,6 +404,10 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
             ))
         elif role == "qa":
             worker = worker.replace(
+                "写结果前重新 issue get 确认归属，单键写 mtw_result=TICKET:RESULT 并回读一次。",
+                "统一入口会复核归属与票据。",
+            )
+            worker = worker.replace(
                 "阻塞、mtw:need-human、ai-fix、叫停或身份变化即停，不写入。",
                 "阻塞、mtw:need-human、ai-fix、叫停或身份/票据不符时立即静默退出，不写入、不评论、不继续读取。",
             )
@@ -451,7 +455,6 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
                 "优先在前 60% 调用预算内完成核心验收条件验证；若核心验收已通过而临近软上限，记录次要未展开项并正常按 done 结单，不为此报 human。"
                 "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )
-        condition = "非 done 结果" if role == "qa" else "结果"
         if role in ("dev", "review"):
             submit_hint = (
                 "（Dev 交接附 --base BASE [--expected-tree TREE]，报 human 可附 --human-action CODE）"
@@ -461,18 +464,19 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
             parts.append(
                 "预检与交接优先直接用下列统一入口（勿手拼多段 metadata set 脚本、查 --help 或读 native_verify.py 源码）："
                 f"加 --action preflight --role {role} --agent 本人UUID 一次写回读 preflight；"
-                f"加 --action submit --role {role} --agent 本人UUID --outcome RESULT --comment-file 树外评论文件{submit_hint}一次完成登记、评论、写回读 {condition}与唤醒 Dispatch 后立即结束 Run。"
+                f"加 --action submit --role {role} --agent 本人UUID --outcome RESULT --comment-file 树外评论文件{submit_hint}一次完成登记、评论、写回读 结果与唤醒 Dispatch 后立即结束 Run。"
                 "Dev 在本单工作树执行。非默认配置加 --profile PROFILE。若已手动写完结果，省略 --action 仅唤醒一次。唤醒失败由定时巡检接手，禁止重报或自行派单。\n"
                 'python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET'
             )
         else:
             deploy_hint = "" if qa_surface == "cli" else "awaiting_deploy 自动写 mtw_native_wait=deploy；"
             parts.append(
-                "预检与收尾优先用下列统一入口（勿手查 metadata --help 或重复发评）："
-                "加 --action preflight --role qa --agent 本人UUID 写回读 preflight；"
-                "加 --action submit --role qa --agent 本人UUID --outcome RESULT --comment-file 树外评论文件"
-                f"（done 自动消费票据并关单；{deploy_hint}报 human 可附 --qa-action CODE）"
-                "一次完成评论、写回读结果与唤醒 Dispatch 后立即结束 Run。若已手动写完结果，省略 --action 仅唤醒一次。非默认配置加 --profile PROFILE。\n"
+                "下列统一入口按需加参数，非默认配置加 --profile PROFILE。"
+                "预检加 --action preflight --role qa --agent 本人UUID。"
+                "收尾加 --action submit --role qa --agent 本人UUID --outcome RESULT --comment-file 树外评论文件，"
+                f"自动发评并写回读结果（{deploy_hint}报 human 可附 --qa-action CODE）。"
+                "done 以 closed=true 为准，其他结果自动唤醒 Dispatch。已手动写完非 done 结果时，省略 --action 仅唤醒一次。"
+                "成功后立即结束 Run，勿重复发评。\n"
                 'python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET'
             )
     if role in ("dev", "review", "verify"):

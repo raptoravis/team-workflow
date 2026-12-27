@@ -8,14 +8,14 @@
       "name": "RSI 树外隔离引导、三阶段金丝雀升级（Promote）与台账回滚",
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
-      "change": "tools/rsi.py 将自举环境隔离在工作检出目录之外（默认 `<parent>/mtw-rsi`），首次安装全部 Git 交付授权默认 `deny`，提供 `status` 混合版本检测、临时工作树三阶段 `promote` 预检升级与基于 `promotion-ledger.json` 的一键 `rollback`。候选 Wizard 同步并核验节点后才快进引导仓并记账，支持补全中断的发布。",
-      "focus": "验证树内路径拒绝、默认全 `deny` 授权、`status` 混合快照检测、`promote` 预检失败零破坏及 `rollback` 版本恢复。在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。",
+      "change": "tools/rsi.py 将自举环境隔离在工作检出目录之外（默认 `<parent>/mtw-rsi`），首次安装全部 Git 交付授权默认 `deny`，提供 `status` 混合版本检测、临时工作树三阶段 `promote` 预检升级与基于 `promotion-ledger.json` 的一键 `rollback`。候选 Wizard 同步并核验节点后才快进引导仓并记账，支持补全中断的发布。 支持回执的候选复用完整契约套件的隔离运行时校验，其他门禁完成后比对候选发布标识。旧候选继续执行独立隔离校验。",
+      "focus": "验证树内路径拒绝、默认全 `deny` 授权、`status` 混合快照检测、`promote` 预检失败零破坏及 `rollback` 版本恢复。在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。 验证候选运行时回执复用与旧候选兼容。",
       "regression": {
         "id": "reg-rsi-isolation-and-canary-promote",
         "priority": "P0",
         "precondition": "在临时目录构造模拟开发检出仓与独立 `mtw-rsi` 根目录，准备两版不同快照哈希的候选提交。",
-        "expected": "将 `--root` 指入开发检出目录内立即拒绝；预览模式不改动引导仓当前 HEAD 与台账；仅预检全绿且全部注册节点快照版本统一后才原子更新 `promotion-ledger.json`，`rollback` 精确回退到上一版提交与快照。节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。",
-        "evidence": "tools/test_rsi.py 全量单测通过。 新增路径见 tools/test_rsi.py 对应回归用例。"
+        "expected": "将 `--root` 指入开发检出目录内立即拒绝；预览模式不改动引导仓当前 HEAD 与台账；仅预检全绿且全部注册节点快照版本统一后才原子更新 `promotion-ledger.json`，`rollback` 精确回退到上一版提交与快照。节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。 回执缺失、无效或与当前候选不符时在运行 Wizard 前停止。",
+        "evidence": "tools/test_rsi.py 的 test_promote_rejects_clean_divergent_seed_before_wizard_then_retries 覆盖干净工作树分叉后修正分支并重试。 tools/test_rsi.py 覆盖完整套件成功才签发回执、匹配回执复用、候选漂移拒绝和旧候选独立校验。"
       },
       "paths": [
         {
@@ -36,8 +36,15 @@
           "id": "promote-publication-recovery",
           "profile": "creator",
           "requires": [],
-          "focus": "在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。",
-          "expected": "节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。"
+          "focus": "在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。 单独构造干净但分叉的引导仓，确认拒绝后将候选调整为可快进，再重试。",
+          "expected": "节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。 干净分叉时也保留原 HEAD 和台账；可快进后重试成功。"
+        },
+        {
+          "id": "canary-runtime-receipt",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在隔离候选中分别验证匹配、缺失和过期的运行时回执、契约失败以及旧候选兼容。",
+          "expected": "匹配回执跳过重复隔离校验。声明回执支持的候选在缺失或不匹配时停止，契约失败也停止。旧候选执行独立隔离校验，成功后才进入兼容性预演。"
         }
       ]
     },
@@ -78,7 +85,7 @@
       "priority": "P2",
       "commit": "ac37a5e12259006b725aa98c8e4934af02f1b9a4",
       "change": "`tools/doc_lint.py` 机械核验 `AGENTS.md`、`SKILL.md` 与 `README.md` 的字节预算、命令行 `--flag` 与脚本存在性以及零命令行密码参数；`contracts.py` 自动剥离宿主 `MULTICA_*` 任务环境变量并将契约单测划分为互不重叠的 `core`、`install`、`admin` 三大分片多核并行执行（CI push 仅限 `main`/`rsi` 避免 PR 重复跑）；`audit/` 与 `evals/ablation/` 保存离线审计和文档精简消融评估基线。",
-      "focus": "验证 `python tools/doc_lint.py` 预算/参数/密钥门禁、`contracts.py` 宿主环境隔离与分片不重叠契约及离线审计校验脚本。",
+      "focus": "验证 `python tools/doc_lint.py` 预算/参数/密钥门禁、`contracts.py` 宿主环境隔离与分片不重叠契约及离线审计校验脚本。 用 test_contract_runner.py 核对并行分片、独立测试工作树与显式分支探针。",
       "paths": [
         {
           "id": "doc-lint-mechanical-checks",
@@ -93,6 +100,13 @@
           "requires": [],
           "focus": "核验 contracts.py 分片与离线审计，再用 test_env_isolation.py 覆盖 unittest discover 与包模式直接运行。",
           "expected": "分片互不重叠，审计证据可核验，两种 unittest 入口均隔离宿主任务变量并保留测试显式设置。"
+        },
+        {
+          "id": "isolated-contract-shards",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_contract_runner.py 核对并行分片、独立测试工作树与显式分支探针。",
+          "expected": "每个选中用例执行一次，分片修改不影响种子或同级工作树；分支探针使用隔离仓库。"
         }
       ]
     }

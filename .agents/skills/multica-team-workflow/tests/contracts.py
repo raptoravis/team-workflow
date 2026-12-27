@@ -192,7 +192,10 @@ def main(argv=None):
     parser.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker count (1 for serial)")
     parser.add_argument("--timings", action="store_true", help="显示最慢分片及含准备、清理的总耗时")
     parser.add_argument("--progress", action="store_true", help="每个测试分片完成后立即显示结果")
+    parser.add_argument("--runtime-receipt", type=Path, help="完整套件成功后将已校验的运行时版本写入新文件")
     args = parser.parse_args(argv)
+    if args.runtime_receipt and args.suite != "all":
+        parser.error("--runtime-receipt 仅适用于 all")
     start = time.perf_counter()
     # A concurrent save must not mix revisions across workers or invalidate a
     # preverified release halfway through hundreds of installation tests.
@@ -206,12 +209,15 @@ def main(argv=None):
         old_path = os.environ.get("PATH", "")
         os.environ["PATH"] = _git_path()
         try:
-            success = _run(args, kit / "tests", root)
+            verified_runtime = _run(args, kit / "tests", root)
         finally:
             os.environ["PATH"] = old_path
     if args.timings:
         print(f"Total including setup and cleanup: {time.perf_counter() - start:.2f}s", flush=True)
-    raise SystemExit(0 if success else 1)
+    if verified_runtime and args.runtime_receipt:
+        with args.runtime_receipt.open("x", encoding="ascii") as receipt:
+            receipt.write(verified_runtime)
+    raise SystemExit(0 if verified_runtime else 1)
 
 
 def _run(args, tests_dir, root):
@@ -230,8 +236,10 @@ def _run(args, tests_dir, root):
         template = repo_fixture.create_seed(root, TESTS_DIR.parent)
     repo_fixture.use_seed(template)
     if jobs <= 1:
-        return unittest.TextTestRunner(verbosity=2 if args.progress else 1).run(selected).wasSuccessful()
-    return _run_parallel(selected, tests_dir, jobs, verified_runtime, template, args.timings, args.progress)
+        success = unittest.TextTestRunner(verbosity=2 if args.progress else 1).run(selected).wasSuccessful()
+    else:
+        success = _run_parallel(selected, tests_dir, jobs, verified_runtime, template, args.timings, args.progress)
+    return verified_runtime if success else None
 
 
 def _discover(suite, tests_dir):

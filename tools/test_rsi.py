@@ -10,13 +10,16 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
 import rsi
 
-sys.path.insert(0, str(rsi.REPO_ROOT / rsi.MTW_REL / "tests"))
-sys.path.insert(0, str(rsi.REPO_ROOT / rsi.MTW_REL / "scripts"))
+SKILL = TOOLS_DIR.parent / rsi.MTW_REL
+sys.path[:0] = [str(SKILL / "scripts"), str(SKILL / "tests")]
 import repo_fixture
 
 
@@ -45,7 +48,7 @@ class RsiToolTests(unittest.TestCase):
         from native_dispatch import NativeDispatcher
 
         def read_file(_sha, path):
-            return json.loads((rsi.REPO_ROOT / path).read_text(encoding="utf-8"))
+            return json.loads((TOOLS_DIR.parent / path).read_text(encoding="utf-8"))
 
         index = read_file(None, ".mtw/features/index.json")
         self.assertIn(index["branch"], ("main", "rsi"))
@@ -176,6 +179,145 @@ class RsiToolTests(unittest.TestCase):
             rsi._atomic_json(checks, rsi.build_mtw_checks_spec())
         self.assertEqual(checks.read_bytes(), b"original")
         self.assertEqual(list(checks.parent.iterdir()), [checks])
+
+    def test_contracts_receipt_requires_successful_full_suite(self):
+        # Run the real CLI and workers on a tiny suite, without recursively running all contracts.
+        tests = self.base / "tests"
+        tests.mkdir()
+        for name in ("contracts.py", "env_isolation.py"):
+            (tests / name).write_bytes((SKILL / "tests" / name).read_bytes())
+        (tests / "repo_fixture.py").write_text(
+            "def create_seed(root, source): return root\ndef use_seed(template): pass\n", encoding="utf-8")
+        (tests / "runtime_bundle.py").write_text(
+            "def runtime_scripts(home, *, apply):\n"
+            "    assert apply\n"
+            "    return home / ('a' * 24) / 'scripts'\n"
+            "def mark_verified(version): pass\n", encoding="utf-8")
+        probe = tests / "test_probe.py"
+        for jobs in ("1", "2"):
+            for success in (True, False):
+                with self.subTest(jobs=jobs, success=success):
+                    probe.write_text("import unittest\nclass Probe(unittest.TestCase):\n"
+                                     f"    def test_probe(self): self.assertTrue({success})\n", encoding="utf-8")
+                    receipt = self.base / f"receipt-{jobs}-{success}"
+                    proc = rsi._run([sys.executable, "-I", "-B", str(tests / "contracts.py"), "all",
+                                     "-j", jobs, "--runtime-receipt", str(receipt)], check=False)
+                    self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
+                    if success:
+                        self.assertEqual(receipt.read_bytes(), b"a" * 24)
+                    else:
+                        self.assertIn("test_probe", proc.stderr)
+                        self.assertFalse(receipt.exists())
+
+    def canary_candidate(self, *, legacy=False):
+        kit = self.fake_checkout / rsi.MTW_REL
+        (kit / "tests").mkdir(parents=True)
+        (kit / "scripts").mkdir()
+        (self.fake_checkout / "tools").mkdir()
+        verify = self.fake_checkout / ".mtw/verify/SKILL.md"
+        verify.parent.mkdir(parents=True)
+        verify.touch()
+        (kit / "tests/contracts.py").write_bytes(b"" if legacy else (SKILL / "tests/contracts.py").read_bytes())
+        (kit / "scripts/runtime_bundle.py").write_bytes((SKILL / "scripts/runtime_bundle.py").read_bytes())
+        return rsi.compute_mtw_release_hash(self.fake_checkout)
+
+    def test_canary_reuses_only_current_receipt_before_wizard(self):
+        release = self.canary_candidate()
+        receipts = set()
+        for body, fallback in ((release, False), (release, True), (None, False), ("b" * 24, False), ("invalid", False)):
+            with self.subTest(body=body, fallback=fallback):
+                calls = []
+
+                def runner(cmd, **kwargs):
+                    calls.append(cmd)
+                    if len(calls) == 1:
+                        self.assertEqual(cmd[1:3], ["-I", "-B"])
+                        path = Path(cmd[cmd.index("--runtime-receipt") + 1])
+                        self.assertFalse(path.exists())
+                        self.assertNotIn(path, receipts)
+                        receipts.add(path)
+                        if body is not None:
+                            path.write_text(body, encoding="ascii")
+                    self.assertNotIn("-c", cmd)
+                    self.assertNotIn("--apply", cmd)
+                    return subprocess.CompletedProcess(cmd, int(fallback and "--refresh-nodes" in cmd), release, "")
+
+                report = rsi.run_canary_checks(self.fake_checkout, self.paths["state"], runner=runner)
+                runtime = report["results"][4]
+                self.assertEqual(runtime["check"], "runtime_bundle_isolated_import")
+                self.assertEqual(runtime["ok"], body == release)
+                self.assertEqual(report["ok"], body == release)
+                if body == release:
+                    self.assertEqual(runtime["release"], release)
+                    self.assertEqual(len(calls), 6 if fallback else 5)
+                    self.assertEqual(report["refresh_strategy"], "full-reuse" if fallback else "refresh-nodes")
+                else:
+                    self.assertFalse(any("--reuse" in cmd for cmd in calls))
+                    self.assertIsNone(report["refresh_strategy"])
+
+    def test_scheduled_preview_requires_a_verified_receipt_for_the_expected_release(self):
+        release = self.canary_candidate()
+        preview = Mock()
+
+        def runner(cmd, **kwargs):
+            self.assertEqual(kwargs["env"]["GIT_ALLOW_PROTOCOL"], "file")
+            self.assertNotIn("-c", cmd)
+            self.assertNotIn("--reuse", cmd)
+            if "--runtime-receipt" in cmd:
+                Path(cmd[-1]).write_text(release, encoding="ascii")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def check(expected):
+            return rsi.run_canary_checks(self.fake_checkout, self.paths["state"], runner=runner,
+                                         refresh=preview, expected_release=expected)
+
+        with patch.object(rsi, "compute_mtw_release_hash", side_effect=subprocess.CalledProcessError(1, "python")):
+            self.assertFalse(check(release)["ok"])
+        with self.assertRaisesRegex(ValueError, "隔离构建"):
+            check("b" * 24)
+        preview.assert_not_called()
+        self.assertTrue(check(release)["ok"])
+        preview.assert_called_once_with(self.fake_checkout, apply=False, expected_release=release)
+
+    def test_canary_blocks_failed_suite_and_candidate_drift_even_with_receipt(self):
+        release = self.canary_candidate()
+        for suite_rc in (1, 0):
+            with self.subTest(suite_rc=suite_rc):
+                def runner(cmd, **kwargs):
+                    self.assertNotIn("--reuse", cmd)
+                    self.assertNotIn("-c", cmd)
+                    if "--runtime-receipt" in cmd:
+                        Path(cmd[-1]).write_text(release, encoding="ascii")
+                        return subprocess.CompletedProcess(cmd, suite_rc, "", "")
+                    self.assertEqual(suite_rc, 0)
+                    if "--strict" in cmd:
+                        (self.fake_checkout / rsi.MTW_REL / "scripts/changed.py").touch()
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                report = rsi.run_canary_checks(self.fake_checkout, self.paths["state"], runner=runner)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["results"][-1]["check"],
+                                 "mtw_contracts_all" if suite_rc else "runtime_bundle_isolated_import")
+
+    def test_canary_legacy_isolated_check_and_failure_stop(self):
+        release = self.canary_candidate(legacy=True)
+        for failed in (None, "contracts", "runtime"):
+            with self.subTest(failed=failed):
+                calls = []
+
+                def runner(cmd, **kwargs):
+                    calls.append(cmd)
+                    self.assertNotIn("--runtime-receipt", cmd)
+                    if "-c" in cmd:
+                        self.assertEqual(cmd[1:4], ["-I", "-B", "-c"])
+                        self.assertIn("apply=True", cmd[4])
+                    rc = int((failed == "contracts" and len(calls) == 1) or (failed == "runtime" and "-c" in cmd))
+                    return subprocess.CompletedProcess(cmd, rc, release, "")
+
+                report = rsi.run_canary_checks(self.fake_checkout, self.paths["state"], runner=runner)
+                self.assertEqual(report["ok"], failed is None)
+                self.assertEqual(len(calls), {None: 6, "contracts": 1, "runtime": 5}[failed])
+                self.assertEqual(any("--reuse" in cmd for cmd in calls), failed is None)
 
     def test_preview_apply_rollback_uses_published_pair_and_isolated_candidate(self):
         paths = self.paths
@@ -391,6 +533,9 @@ class RsiToolTests(unittest.TestCase):
     def test_promote_rejects_conflicting_seed_changes_before_wizard(self):
         self._exercise_promote_retry("dirty")
 
+    def test_promote_rejects_clean_divergent_seed_before_wizard_then_retries(self):
+        self._exercise_promote_retry("divergent")
+
     def test_promote_repairs_ledger_after_transient_fast_forward_failure(self):
         self._exercise_promote_retry("merge")
 
@@ -415,19 +560,34 @@ class RsiToolTests(unittest.TestCase):
         rsi._record_ledger_promotion(paths["ledger"], previous_release=None, previous_sha=None,
                                      current_release=old, current_sha=original, branch=branch, note="bootstrap")
         before = paths["ledger"].read_bytes()
-        worktrees = git("worktree", "list", "--porcelain")
         promote = rsi.cmd_promote
         applied = []
+        ancestor_failures = []
+        seed_head = original
         if failure == "dirty":
             readme = repo / "README.md"
             clean = readme.read_bytes()
             readme.write_bytes(b"local edit")
+        if failure == "divergent":
+            (repo / "README.md").write_text("# Local publication note\n", encoding="utf-8")
+            git("-c", "user.name=Workflow Fixture", "-c", "user.email=fixture@localhost",
+                "commit", "-am", "Local publication note")
+            seed_head = git("rev-parse", "HEAD")
+            self.assertEqual(git("status", "--porcelain"), "")
+            self.assertEqual(git("merge-base", seed_head, updated), original)
+            self.assertNotIn(original, (seed_head, updated))
+        worktrees = git("worktree", "list", "--porcelain")
 
         def runner(cmd, **kw):
             if cmd[0] == "git":
                 if failure == "merge" and cmd[:3] == ["git", "merge", "--ff-only"]:
                     raise subprocess.CalledProcessError(1, cmd)
-                return rsi._run(cmd, **kw)
+                try:
+                    return rsi._run(cmd, **kw)
+                except subprocess.CalledProcessError as exc:
+                    if cmd == ["git", "merge-base", "--is-ancestor", f"refs/heads/{branch}", updated]:
+                        ancestor_failures.append(exc.returncode)
+                    raise
             self.assertIn("--apply", cmd)
             self.assertEqual(cmd[cmd.index("--repo-dir") + 1], str(repo))
             candidate = canary.call_args.args[0]
@@ -453,7 +613,7 @@ class RsiToolTests(unittest.TestCase):
                     self.assertEqual(rsi.main(argv), wizard_rc or 1)
                     if failure == "partial" and not wizard_rc:
                         self.assertIn("节点版本未统一", err.getvalue())
-                    self.assertEqual(git("rev-parse", "HEAD"), original)
+                    self.assertEqual(git("rev-parse", "HEAD"), seed_head)
                     self.assertEqual(paths["ledger"].read_bytes(), before)
                     self.assertEqual(git("worktree", "list", "--porcelain"), worktrees)
             if failure == "dirty":
@@ -461,14 +621,30 @@ class RsiToolTests(unittest.TestCase):
                 self.assertEqual(rsi.detect_active_release(paths["state"]), old)
                 self.assertFalse(applied)
                 readme.write_bytes(clean)
+            if failure == "divergent":
+                self.assertEqual(ancestor_failures, [1])
+                self.assertFalse(applied)
+                self.assertFalse(canary.call_args.args[0].exists())
+                self.assertEqual(rsi.node_releases(paths["state"]), {"dispatch": [old], "qa": [old]})
+                self.assertEqual(git("status", "--porcelain"), "")
+                git("branch", "saved-local-publication", seed_head)
+                git("reset", "--keep", original)
+                self.assertEqual(git("rev-parse", f"refs/heads/{branch}"), original)
             if failure == "merge":
                 self.assertEqual(rsi.detect_active_release(paths["state"]), new)
                 self.assertEqual(rsi.main(argv[:-1]), 0)
                 self.assertEqual(paths["ledger"].read_bytes(), before)
             expected_calls = 3 if failure == "partial" else 1
+            was_divergent = failure == "divergent"
             wizard_rc, failure = 0, None
             self.assertEqual(rsi.main(argv), 0)
             self.assertEqual(git("rev-parse", "HEAD"), updated)
+            if was_divergent:
+                self.assertEqual(len(applied), 1)
+                self.assertFalse(applied[0].exists())
+                self.assertEqual(rsi.node_releases(paths["state"]), {"dispatch": [new], "qa": [new]})
+                self.assertEqual(git("rev-parse", "saved-local-publication"), seed_head)
+                self.assertEqual(git("rev-parse", f"refs/heads/{branch}"), updated)
             published = paths["ledger"].read_bytes()
             ledger = json.loads(published)
             self.assertEqual(ledger["current"]["sha"], updated)

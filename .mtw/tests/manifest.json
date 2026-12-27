@@ -1,8 +1,22 @@
 {
   "format": "mtw-tests-manifest-v1",
   "scope": "21e10c08028f106b",
-  "last_verified_sha": "1a5a184acac26ed45b6192d0ff86c58b6e65a3e6",
+  "last_verified_sha": "b942bc914178eec6f358735cacdc12172fcb3f70",
   "items": {
+    "rsi-bootstrap-promote-rollback": {
+      "status": "covered",
+      "feature_commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "unit": [
+        "tools/test_rsi.py"
+      ],
+      "integration": [
+        "tools/test_rsi.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "30296aea9851d6d5576fed9e158020ae4133c182",
+      "reason": ""
+    },
     "shared-workflow-password-access-gate": {
       "status": "covered",
       "feature_commit": "6327e88d7ed225098872f353271bad7b2116d097",
@@ -87,6 +101,39 @@
       "e2e": [],
       "last_passed_sha": "1a5a184acac26ed45b6192d0ff86c58b6e65a3e6",
       "reason": "已覆盖代码故障、Traceback 摘要、迁移门禁、授权与同提交去重。仅日志出现 HTTP 429 时仍会误派修复单，已通过 ERMT-37 交 Issuebot 跟踪。"
+    },
+    "stateless-dispatch-claim-recovery": {
+      "status": "covered",
+      "feature_commit": "a150cf7acc26c0109385bec0676ed910a4a4d857",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_resilience.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_dispatch_efficiency.py",
+        ".agents/skills/multica-team-workflow/tests/test_force_reconcile.py",
+        ".agents/skills/multica-team-workflow/tests/test_native_dispatch.py",
+        ".agents/skills/multica-team-workflow/tests/test_resilience.py",
+        ".agents/skills/multica-team-workflow/tests/test_runtime_release.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "b2381586523330eaf78a42aca1ebdd3387f53451",
+      "reason": ""
+    },
+    "unified-intake-dedup-handoff": {
+      "status": "covered",
+      "feature_commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_priority.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_unified_intake.py",
+        ".agents/skills/multica-team-workflow/tests/test_finding_intake.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "b942bc914178eec6f358735cacdc12172fcb3f70",
+      "reason": "qa_only: Issuebot semantic duplicate decisions require QA review. Automated tests cover inventory freshness, concurrent submissions, and duplicate receipt handling."
     }
   }
 }

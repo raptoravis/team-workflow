@@ -534,10 +534,10 @@ def verify_worker_claim(
     return item, meta, claim, labels, run
 
 
-def _verify_worker_assignment(cli, iid, ticket, role, agent):
+def _verify_worker_assignment(cli, iid, ticket, role, agent, *, issue=None):
     if role not in _ACTIVE_WORKER_ROLES:
         raise ValueError(f"Unsupported worker role: {role}")
-    item, meta, claim, _, run = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent)
+    item, meta, claim, _, run = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=issue)
     return item, meta, claim, run
 
 
@@ -664,6 +664,89 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
     return result
 
 
+def _read_submit_comment(meta, comment_file):
+    if not comment_file:
+        return None
+    ws_doc = parse_json_str(meta.get("mtw_issue_workspace"))
+    ws_path = None
+    if isinstance(ws_doc, dict) and ws_doc.get("path"):
+        try:
+            ws_path = Path(ws_doc["path"]).resolve()
+        except (TypeError, OSError):
+            ws_path = None
+
+    cpath = Path(comment_file)
+    if cpath.is_symlink() or not cpath.is_file():
+        raise ValueError("Comment file must be a regular file")
+    resolved = cpath.resolve()
+    if ws_path and resolved.is_relative_to(ws_path):
+        raise ValueError("Comment file must be outside the worktree")
+    comment_body = resolved.read_text(encoding="utf-8")
+    if not comment_body.strip():
+        raise ValueError("Comment file is empty")
+    return comment_body
+
+
+def _post_submit_comment(cli, iid, meta, marker, body):
+    if body is not None and meta.get("mtw_submit_comment") != marker:
+        cli("issue", "comment", "add", iid, "--content-stdin", stdin=body)
+        return _set_and_verify_meta(cli, iid, "mtw_submit_comment", marker)
+
+
+def _submit_qa_done(cli, iid, ticket, agent, comment_file):
+    from intake_handoff import parse_intake_requests
+
+    marker = f"{ticket}:done"
+
+    def verify(issue=None, expected_run=None):
+        item, meta, claim, _, run = verify_worker_claim(
+            cli, iid, ticket=ticket, roles=("qa",), agent=agent, issue=issue,
+            expected_run_id=expected_run, check_status=False, stage=None, forbid_intake_stage=True,
+        )
+        if claim.get("state") != "assigned" or item.get("status") not in ("in_progress", "done"):
+            raise ValueError("QA assignment or status changed")
+        raw = meta.get("mtw_intake_requests")
+        if raw:
+            drafts = parse_intake_requests(raw)
+            if not drafts or not drafts.get("ticket") or drafts["ticket"] == ticket:
+                raise ValueError("Staged intake findings exist or are invalid; cannot close QA session")
+        if item["status"] == "done" or str(meta.get("mtw_result", "")).startswith(ticket + ":"):
+            if meta.get("mtw_result") != marker or meta.get("mtw_submit_comment") != marker:
+                raise ValueError("QA completion does not match the registered report")
+        return item, meta, run
+
+    item, meta, run = verify()
+    if meta.get("mtw_submit_comment") != marker:
+        body = _read_submit_comment(meta, comment_file)
+        if not body:
+            raise ValueError("QA completion requires --comment-file")
+        fresh = _post_submit_comment(cli, iid, meta, marker, body)
+        item, meta, _ = verify(fresh, run)
+
+    # Reuse each read-back as the ownership and draft check for the next write.
+    if meta.get("mtw_result") != marker:
+        fresh = _set_and_verify_meta(cli, iid, "mtw_result", marker)
+        item, meta, _ = verify(fresh, run)
+    if item["status"] != "done":
+        cli("issue", "status", iid, "done", "--no-start")
+        item, meta, _ = verify(expected_run=run)
+        if item["status"] != "done":
+            raise ValueError("QA status read-back mismatch")
+
+    consumed = _set_and_verify_meta(cli, iid, "mtw_consumed", ticket)
+    meta = issue_meta(consumed)
+    if meta.get("mtw_ticket") != ticket or consumed.get("status") != "done":
+        raise ValueError("QA ticket or status changed during consumption")
+    for stale_key in ("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"):
+        if stale_key in meta:
+            try:
+                cli("issue", "metadata", "delete", iid, "--key", stale_key)
+            except RuntimeError as exc:
+                print(f"warning: could not delete stale metadata {stale_key}: {exc}", file=sys.stderr)
+    return dict(action="submit", role="qa", ticket=ticket, run=run, outcome="done",
+                comment_posted=True, closed=True)
+
+
 def worker_submit(
     cli,
     iid,
@@ -696,43 +779,22 @@ def worker_submit(
         raise ValueError(f"Invalid human_action code: {human_action}")
     if qa_action is not None and qa_action not in _QA_ACTION_CODES:
         raise ValueError(f"Invalid qa_action code: {qa_action}")
+    if role == "qa" and outcome == "done":
+        return _submit_qa_done(cli, iid, ticket, agent, comment_file)
+
     item, meta, claim, run = _verify_worker_assignment(cli, iid, ticket, role, agent)
     if str(meta.get("mtw_result", "")).startswith(ticket + ":"):
         raise ValueError("Ticket result already reported")
-    if role in ("qa", "testcase"):
+    if outcome == "intake":
         from intake_handoff import parse_intake_requests
         staged_reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
-        has_staged_for_ticket = bool(staged_reqs and staged_reqs.get("ticket") == ticket)
-        if role == "qa" and outcome == "done" and has_staged_for_ticket:
-            raise ValueError(
-                "Staged intake findings exist for this ticket; use intake_handoff.py handoff (or --outcome intake) instead of --outcome done"
-            )
-        if outcome == "intake" and not has_staged_for_ticket:
+        if not staged_reqs or staged_reqs.get("ticket") != ticket:
             raise ValueError(
                 "Outcome 'intake' requires staged findings in mtw_intake_requests for this ticket; run intake_handoff.py stage first"
             )
     now = now or datetime.now(timezone.utc)
 
-    ws_doc = parse_json_str(meta.get("mtw_issue_workspace"))
-    ws_path = None
-    if isinstance(ws_doc, dict) and ws_doc.get("path"):
-        try:
-            ws_path = Path(ws_doc["path"]).resolve()
-        except (TypeError, OSError):
-            ws_path = None
-
-    comment_body = None
-    if comment_file:
-        cpath = Path(comment_file)
-        if cpath.is_symlink() or not cpath.is_file():
-            raise ValueError("Comment file must be a regular file")
-        resolved = cpath.resolve()
-        if ws_path and resolved.is_relative_to(ws_path):
-            raise ValueError("Comment file must be outside the worktree")
-        comment_body = resolved.read_text(encoding="utf-8")
-        if not comment_body.strip():
-            raise ValueError("Comment file is empty")
-
+    comment_body = _read_submit_comment(meta, comment_file)
     candidate_val = None
     reviewed_val = None
     if role in ("dev", "testcase", "scan"):
@@ -757,37 +819,12 @@ def worker_submit(
     if human_action:
         _set_and_verify_meta(cli, iid, "mtw_human_action", f"{ticket}:{human_action}")
 
-    comment_posted = False
-    if comment_body is not None:
-        # A retry after a partial failure must not post the same handoff comment twice.
-        comment_marker = f"{ticket}:{outcome}"
-        if meta.get("mtw_submit_comment") != comment_marker:
-            cli("issue", "comment", "add", iid, "--content-stdin", stdin=comment_body)
-            _set_and_verify_meta(cli, iid, "mtw_submit_comment", comment_marker)
-        comment_posted = True
-
-    # Re-confirm ownership right before setting terminal result.
-    _verify_worker_assignment(cli, iid, ticket, role, agent)
     result_val = f"{ticket}:{outcome}"
+    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body)
+
+    # Reuse the marker read-back when available, but always recheck the active run.
+    _verify_worker_assignment(cli, iid, ticket, role, agent, issue=fresh)
     _set_and_verify_meta(cli, iid, "mtw_result", result_val)
-    if role == "qa" and outcome == "done":
-        _set_and_verify_meta(cli, iid, "mtw_consumed", ticket)
-        for stale_key in ("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"):
-            if stale_key in meta:
-                try:
-                    cli("issue", "metadata", "delete", iid, "--key", stale_key)
-                except RuntimeError as exc:
-                    print(f"warning: could not delete stale metadata {stale_key}: {exc}", file=sys.stderr)
-        cli("issue", "status", iid, "done")
-        return dict(
-            action="submit",
-            role=role,
-            ticket=ticket,
-            run=run,
-            outcome=outcome,
-            comment_posted=comment_posted,
-            closed=True,
-        )
     done = worker_done(cli, iid, ticket, now=now, home=home)
     out = dict(
         action="submit",
@@ -795,7 +832,7 @@ def worker_submit(
         ticket=ticket,
         run=run,
         outcome=outcome,
-        comment_posted=comment_posted,
+        comment_posted=comment_body is not None,
         files=done["files"],
         wake=done["wake"],
     )
