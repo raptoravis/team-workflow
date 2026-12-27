@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 import multica_api
 from dispatch_runtime import OVERLAP_STAGES, _paths, path_overlap
-from issue_workspace import workspace_names
+from issue_workspace import same_workspace_path, workspace_names
 from general_capacity import capacity
 import qa_paths
 import queue_drain
@@ -2435,7 +2435,7 @@ class NativeDispatcher:
                 continue
             if daemon_id and w["daemon_id"] != daemon_id:
                 continue
-            if ws_root and (w["ws_policy"] or {}).get("root") != ws_root:
+            if ws_root and not same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root):
                 continue
             result.append(w)
         return result
@@ -2453,7 +2453,7 @@ class NativeDispatcher:
                 continue
             if daemon_id and w["daemon_id"] != daemon_id:
                 continue
-            if ws_root and (w["ws_policy"] or {}).get("root") != ws_root:
+            if ws_root and not same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root):
                 continue
             if predicate and not predicate(w):
                 continue
@@ -4689,7 +4689,7 @@ class NativeDispatcher:
             scoped_pool = [
                 w for w in merge_pool
                 if (not daemon_id or w["daemon_id"] == daemon_id)
-                and (not ws_root or (w["ws_policy"] or {}).get("root") == ws_root)
+                and (not ws_root or same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root))
             ]
             authorized = [w for w in scoped_pool if can_merge(w)]
             # Busy or cooling workers can resume automatically.
@@ -5006,7 +5006,7 @@ class NativeDispatcher:
         def matches(w):
             if daemon_id and w["daemon_id"] != daemon_id:
                 return False
-            if ws_root and (w["ws_policy"] or {}).get("root") != ws_root:
+            if ws_root and not same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root):
                 return False
             if is_opt and not w["has_qa_findings"]:
                 return False
@@ -5201,7 +5201,7 @@ class NativeDispatcher:
                         extra = ("deliver",) if stage == "mtw:verify:deliver" and self._pool_status.get("deliver") else ()
                         self._check_role_pool_alert(role, item=item, extra_roles=extra, eligible=lambda candidate: (
                             (not daemon_id or candidate["daemon_id"] == daemon_id)
-                            and (not ws_root or (candidate["ws_policy"] or {}).get("root") == ws_root)
+                            and (not ws_root or same_workspace_path((candidate["ws_policy"] or {}).get("root"), ws_root))
                             and (not preferred or candidate["id"] == preferred or candidate["role"] == "deliver")
                             and stage_worker_ok(candidate)))
                         self.report["waiting"] += 1

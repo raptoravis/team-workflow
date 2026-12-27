@@ -715,6 +715,18 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(issue["metadata"]["mtw_consumed"], ticket)
         self.assertIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
 
+    def test_review_dispatch_matches_windows_separators_only(self):
+        for root, expected in (("D:/work/issues", 1), ("D:/other/issues", 0), ("E:/work/issues", 0)):
+            with self.subTest(root=root):
+                cfg, io, issue = self._finished_dev()
+                for agent in io.agents:
+                    agent["instructions"] = agent["instructions"].replace('"/wt"', json.dumps(r"D:\work\issues"))
+                issue["metadata"]["mtw_issue_workspace"] = json.dumps(
+                    dict(root=root, state="ready", dev_runtime_id="rt-1"))
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(report["dispatched"], expected)
+                self.assertEqual(issue.get("assignee_id"), "agent-review" if expected else None)
+
     def test_handoff_dispatches_next_stage_once_per_pass(self):
         cfg, io, issue = self._finished_dev()
         meta = issue["metadata"]

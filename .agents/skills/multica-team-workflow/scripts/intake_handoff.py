@@ -354,7 +354,9 @@ def _extract_explorebot_draft_body(description: str, item: dict[str, Any]) -> st
     return match.group(1).strip() if match else ""
 
 
-def inspect_handoff(cli, *, project: str, scope: str, issue_id: str, ticket: str, agent: str) -> dict[str, Any]:
+def inspect_handoff(
+    cli, *, project: str, scope: str, issue_id: str, agent: str, ticket: Any = dispatch_runtime._UNSET,
+) -> dict[str, Any]:
     """Read staged findings and full descriptions for an Issuebot intake handoff run."""
     issue, _, meta = _verify_issuebot_owner(
         cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent,
@@ -396,6 +398,7 @@ def inspect_handoff(cli, *, project: str, scope: str, issue_id: str, ticket: str
     return {
         "issue_id": issue_id,
         "identifier": issue.get("identifier"),
+        "ticket": meta["mtw_ticket"],
         "source": reqs.get("source") or "qabot",
         "items": hydrated,
     }
@@ -588,8 +591,10 @@ def main(argv: list[str] | None = None) -> int:
     p_handoff.add_argument("--expected-tree", help="Optional expected git write-tree SHA for Testcasebot --after review")
 
     p_inspect = sub.add_parser("inspect", help="Inspect staged finding drafts on an mtw:intake:pending session")
-    for flag in ("issue", "ticket", "agent"):
+    for flag in ("issue", "agent"):
         p_inspect.add_argument("--" + flag, required=True)
+    p_inspect.add_argument("--ticket", default=dispatch_runtime._UNSET,
+                           help="Optional expected current Issuebot ticket, checked against the active claim")
 
     p_submit = sub.add_parser("submit", help="Create one deduplicated business or explore issue as Issuebot with full labels")
     for flag in ("agent", "title", "description-file"):

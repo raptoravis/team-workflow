@@ -267,6 +267,15 @@ class IssueWorkspace(unittest.TestCase):
         setup.git(path, "switch", record["branch"])
         self.assertEqual(setup.git(path, "rev-parse", "HEAD"), record["base_sha"])
 
+    def test_workspace_path_separator_equivalence_is_windows_only(self):
+        same = issue_workspace.same_workspace_path
+        self.assertTrue(same(r"D:\repo\.git", "D:/repo/.git"))
+        self.assertTrue(same(r"\\server\share\dir", "//server/share/dir"))
+        self.assertFalse(same(r"/tmp/a\b", "/tmp/a/b"))
+        self.assertFalse(same(r"D:\repo", "D:/other/../repo"))
+        self.assertFalse(same(r"D:\repo", "D:/Repo"))
+        self.assertFalse(same(None, "D:/repo"))
+
     def test_record_drift_wrong_machine_and_path_injection_are_rejected(self):
         record=self.record()
         for field,value in (('issue',OTHER),('scope','other'),('path',str(self.repo)),('common_dir','other'),
