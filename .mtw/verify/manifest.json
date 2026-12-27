@@ -4,7 +4,7 @@
   "surface": [
     "cli"
   ],
-  "last_verified_sha": "30296aea9851d6d5576fed9e158020ae4133c182",
+  "last_verified_sha": "e74eb0a8f5bf571a54c936b23dd12d5c3365ccf7",
   "feature_catalog_ref": ".mtw/features/index.json",
   "helpers": [
     ".mtw/verify/scripts/sandbox_harness.py"

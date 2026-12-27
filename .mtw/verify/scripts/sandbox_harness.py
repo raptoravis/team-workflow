@@ -521,6 +521,16 @@ def _run_journey_explore_audit(repo: Path, meta: dict[str, Any], mtw_scripts: Pa
     })
     mods = rsi_disp._gh_list_code_modules(meta["seed_sha"])
     target = nd.NativeDispatcher._select_next_refactor_target(rsi_disp, meta["seed_sha"], [])
+    prior_refactors = [
+        {
+            "status": "done",
+            "created_at": f"2026-12-25T0{index}:00:00Z",
+            "title": f"mtw:[explore] refactor:tools-{lens_id}",
+            "description": f"重构目标 ID：`tools-{lens_id}`\n`tools`\n{lens_id}",
+        }
+        for index, (lens_id, _, _) in enumerate(nd.REFACTOR_LENSES, 1)
+    ]
+    cli_target = nd.NativeDispatcher._select_next_refactor_target(rsi_disp, meta["seed_sha"], prior_refactors)
     normal = SandboxDispatcher({})
     normal_mods = normal._gh_list_code_modules(meta["seed_sha"])
 
@@ -531,6 +541,8 @@ def _run_journey_explore_audit(repo: Path, meta: dict[str, Any], mtw_scripts: Pa
         and target is not None
         and not target["target_id"].startswith(".")
         and target["priority"] == "P0"
+        and cli_target is not None
+        and cli_target["lens_id"] == "workflow-prompt-efficiency"
     )
     return {
         "journey": "explore-audit",
@@ -538,6 +550,7 @@ def _run_journey_explore_audit(repo: Path, meta: dict[str, Any], mtw_scripts: Pa
         "rsi_modules": mods,
         "normal_repo_modules": normal_mods,
         "first_refactor_target": target,
+        "cli_refactor_target": cli_target,
         "seconds": round(time.perf_counter() - t0, 3),
     }
 
