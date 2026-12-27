@@ -9,6 +9,7 @@ import { Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { runInNewContext } from 'node:vm'
 import {
   acquireAccount,
   ensureLocalServer,
@@ -89,7 +90,7 @@ test('guest and header login helpers require a run before opening a browser', as
   }
 })
 
-test('guest entry uses local server origin, starts blank and blocks sign-in writes', async t => {
+test('guest QA isolates only the local Google SDK and keeps the guest sign-in guard', async t => {
   const repo = mkdtempSync(join(tmpdir(), 'mtw-guest-'))
   t.after(() => rmSync(repo, { recursive: true, force: true }))
   const modules = join(repo, 'frontend', 'node_modules')
@@ -109,28 +110,28 @@ test('guest entry uses local server origin, starts blank and blocks sign-in writ
   process.env.E2E_GATE_PASSWORD = 'test-gate'
   process.env.MTW_DOKI_QA_ORIGIN = localOrigin
   delete process.env.E2E_AUTH_CODE
-  let guard, closed = 0
+  const routes = new Map()
+  let closed = 0
   const context = {
     addCookies(cookies) {
+      const url = new URL(process.env.MTW_DOKI_QA_ORIGIN)
       assert.deepEqual(
         cookies.map(c => [c.domain, c.name, c.value, c.secure]),
-        [['127.0.0.1', 'dokiworlds_pass', 'test-gate', false]],
+        [[url.hostname, 'dokiworlds_pass', 'test-gate', url.protocol === 'https:']],
       )
     },
     request: { async fetch(url) {
-      assert.equal(url, localOrigin + '/api/deploy-info')
+      assert.equal(url, process.env.MTW_DOKI_QA_ORIGIN + '/api/deploy-info')
       return { ok: () => true, json: async () => ({ branch: 'dev', commit: sha }) }
     } },
-    newPage: () => ({}),
-    route(pattern, handler) {
-      assert.equal(pattern, '**/api/auth/**')
-      guard = handler
-    },
+    newPage: () => ({ on() {}, goto: async () => null }),
+    route(pattern, handler) { routes.set(pattern, handler) },
   }
   stub.chromium = { launch: async () => ({
     newContext(options) {
       assert.equal(options.storageState, undefined)
-      assert.equal(options.baseURL, localOrigin)
+      assert.equal(options.baseURL, process.env.MTW_DOKI_QA_ORIGIN)
+      routes.clear()
       return context
     },
     close() { closed++ },
@@ -138,11 +139,49 @@ test('guest entry uses local server origin, starts blank and blocks sign-in writ
   const qa = await openGuestQA(repo, run, sha)
   assert.equal(qa.origin, localOrigin)
   await qa.browser.close()
+  const guard = routes.get('**/api/auth/**')
   const route = method => guard({ request: () => ({ method: () => method }), continue: () => 'ok', abort: why => why })
   assert.equal(route('GET'), 'ok')
   assert.equal(route('POST'), 'blockedbyclient')
+  const client = 'https://accounts.google.com/gsi/client'
+  const matches = [...routes.keys()].find(pattern => typeof pattern === 'function')
+  assert.ok(matches, 'expected local Google SDK route')
+  const intercept = routes.get(matches)
+  assert.ok(matches(new URL(client)))
+  assert.ok(matches(new URL(client + '?hl=zh-TW')))
+  for (const other of [client + '2', 'https://accounts.google.com/gsi/button',
+    'https://accounts.google.com.example.org/gsi/client', localOrigin + '/gsi/client']) {
+    assert.equal(matches(new URL(other)), false)
+  }
+  const request = (method, type) => intercept({
+    request: () => ({ method: () => method, resourceType: () => type }),
+    fulfill: response => response, fallback: () => 'pass',
+  })
+  assert.equal(await request('POST', 'script'), 'pass')
+  assert.equal(await request('GET', 'fetch'), 'pass')
+  const response = await request('GET', 'script')
+  assert.equal(response.contentType, 'application/javascript')
+  const window = {}
+  runInNewContext(response.body, { window })
+  const id = window.google.accounts.id
+  id.initialize({ callback: () => assert.fail('unexpected Google login') })
+  id.renderButton({}, { click_listener: () => assert.fail('unexpected click') })
+
+  // The email-login check shares the local SDK stub but must be able to submit the form.
+  await assert.rejects(verifyHeaderCreateLogin(repo, run, sha), /homepage unavailable/)
+  assert.equal(routes.size, 1)
+  assert.ok([...routes.keys()][0](new URL(client)))
+  process.env.MTW_DOKI_QA_ORIGIN = 'https://dev.aimeng.ai'
+  const remote = await openGuestQA(repo, run, sha)
+  await remote.browser.close()
+  assert.deepEqual([...routes.keys()], ['**/api/auth/**'])
   await assert.rejects(openGuestQA(repo, run, 'c'.repeat(40)), /deployment does not match/)
-  assert.equal(closed, 2)
+  delete process.env.E2E_GATE_PASSWORD
+  mkdirSync(join(repo, 'scripts'))
+  writeFileSync(join(repo, 'scripts', 'prepare-qa-identities.mjs'),
+    `const gate = process.env.E2E_GATE_PASSWORD ?? '${randomBytes(8).toString('hex')}'`)
+  await assert.rejects(openGuestQA(repo, run, sha), /Missing dev gate configuration/)
+  assert.equal(closed, 5)
 })
 
 test('ensureLocalServer restricts explicit origin override to loopback or dev host', t => {

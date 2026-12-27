@@ -316,6 +316,8 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "仅 guest-trial-save-transfer 的 header-create-login（gameplay）用 "
         f"await verifyHeaderCreateLogin({json.dumps(str(repo))}, runId, sha)，"
         "脚本独占专号从游客弹窗登录，核验回跳和意图清除后自动关闭，记录 slot、destination、cleared。"
+        "这两种入口在本地隔离 Google Identity SDK，验收报告注明未实测 Google 登录。"
+        "页头拦截仅匹配目标脚本和 feed，宽泛路由对其他请求用 route.fallback()。"
         "这两种入口均不用 openQA。其他需预登录的路径才用下例，仅创作生成传 creator:true。\n"
         f"const qa = await openQA({json.dumps(str(repo))}, runId, sha, {{creator:false, locale:'en'}})\n"
         "私有临时稿断线或跨 Run 复验时，先查原单置顶评论和当前任务记录，核对本单的 slot 与 creator_playtest_ 开头的 packId。"

@@ -210,6 +210,9 @@ class InstructionContracts(unittest.TestCase):
         self.assertIn('openGuestQA("D:/repo", runId, sha)', result)
         self.assertIn('header-create-login（gameplay）', result)
         self.assertIn('verifyHeaderCreateLogin("D:/repo", runId, sha)', result)
+        self.assertIn('本地隔离 Google Identity SDK', result)
+        self.assertIn('未实测 Google 登录', result)
+        self.assertIn('route.fallback()', result)
         self.assertIn("不提交邮箱", result)
         self.assertIn("confirmFree()", result)
         for text in ("qa.reviewDraft('en')", "qa.reviewDraft('zh')", "tool-copy-review", "pressOnToolId",

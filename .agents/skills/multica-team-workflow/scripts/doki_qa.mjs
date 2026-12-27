@@ -281,17 +281,9 @@ function fixedCode(repo) {
   return code
 }
 
-function gateCookies(repo, targetOrigin) {
+function gateCookies(targetOrigin) {
   const parsed = new URL(targetOrigin)
-  let gate = process.env.E2E_GATE_PASSWORD
-  if (!gate) {
-    try {
-      gate = readFileSync(resolve(repo, 'scripts/prepare-qa-identities.mjs'), 'utf8')
-        .match(/E2E_GATE_PASSWORD \?\? '([^']+)'/)?.[1]
-    } catch {
-      gate = undefined
-    }
-  }
+  const gate = process.env.E2E_GATE_PASSWORD
   if (!gate || /[;\s]/.test(gate)) {
     if (parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1') return []
     throw Error('Missing dev gate configuration')
@@ -775,10 +767,22 @@ async function guestBrowser(repo, runId, sha) {
     browser.once?.('disconnected', () => server.release())
     const context = await browser.newContext({ baseURL: targetOrigin, locale: 'zh-TW', serviceWorkers: 'block',
       extraHTTPHeaders: { 'Accept-Language': 'zh-TW,en;q=0.9' } })
-    const cookies = gateCookies(repo, targetOrigin)
+    const cookies = gateCookies(targetOrigin)
     if (cookies.length) await context.addCookies(cookies)
     const check = async () => verifyDeployment(await json(context.request, '/api/deploy-info', {}, targetOrigin), sha)
     await check()
+    // Local ports are outside Google's allowed origins. These checks only exercise email login.
+    if (isLoopbackHttp(targetOrigin)) {
+      await context.route(url => url.origin === 'https://accounts.google.com' && url.pathname === '/gsi/client',
+        route => {
+          const request = route.request()
+          if (request.method() !== 'GET' || request.resourceType() !== 'script') return route.fallback()
+          return route.fulfill({
+            contentType: 'application/javascript',
+            body: 'window.google = { accounts: { id: { initialize() {}, renderButton() {} } } }',
+          })
+        })
+    }
     return { browser, context, page: await context.newPage(), check, origin: targetOrigin }
   } catch (error) {
     if (browser) await browser.close()
@@ -956,7 +960,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
   try {
     const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
     const code = fixedCode(repo)
-    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(repo, targetOrigin) } })
+    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin) } })
     verifyDeployment(await json(client, '/api/deploy-info', {}, targetOrigin), sha)
     account = await acquireAccount({ slot: requestedSlot, waitMs: 30000, pollMs: 2000, runId, issue: freeStoryIssue })
     const { email, slot } = account
