@@ -1426,6 +1426,75 @@ class NativeVerifyTests(unittest.TestCase):
                 self._make_verifier(io).ci()
                 self.assertEqual(events.count("merge"), 1)
 
+    def _ci_merge_eof(self, io, first_readback):
+        orig_gh = io.gh
+        events = []
+
+        def uncertain_merge(*args, parse_json=True):
+            if args[:2] == ("pr", "merge"):
+                events.append("merge")
+                raise RuntimeError("gh pr merge: EOF")
+            if events and args[:2] == ("pr", "view"):
+                events.append("readback")
+                if len(events) == 2:
+                    if isinstance(first_readback, Exception):
+                        raise first_readback
+                    return first_readback
+            return orig_gh(*args, parse_json=parse_json)
+
+        io.gh = uncertain_merge
+        with patch("native_verify.time.sleep"):
+            return self._make_verifier(io).ci(), events
+
+    def test_ci_merge_transient_eof_incomplete_readback_requires_human(self):
+        for readback in (
+            RuntimeError("gh pr view: EOF"), json.JSONDecodeError("invalid JSON", "{", 0),
+            subprocess.TimeoutExpired("gh", 90), None, [],
+            {"number": 910, "state": "OPEN"},
+            {"number": 910, "state": "OPEN", "headRefOid": "invalid"},
+            {"number": 910, "headRefOid": SHA_COMMIT},
+            {"state": "OPEN", "headRefOid": SHA_COMMIT, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"},
+            {"number": 911, "state": "OPEN", "headRefOid": SHA_COMMIT,
+             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"},
+            {"number": 910, "state": "MERGED", "headRefOid": SHA_COMMIT, "mergeCommit": "invalid"},
+        ):
+            with self.subTest(readback=readback), tempfile.TemporaryDirectory() as tmp:
+                io, ticket = self._seed_ci_merge(tmp)
+                slot = io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY]
+                res, events = self._ci_merge_eof(io, readback)
+                self.assertEqual(events, ["merge", "readback"])
+                self.assertEqual(res["outcome"], "human")
+                self.assertEqual(res["reasons"], ["post_merge_readback_invalid"])
+                meta = io.issues[ISSUE_ID]["metadata"]
+                self.assertEqual(meta["mtw_result"], f"{ticket}:human")
+                self.assertEqual(meta["mtw_merge_request"], f"{ticket}|910|{SHA_COMMIT}|{SHA_BASE}")
+                self.assertEqual(io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY], slot)
+
+                next_ticket = f"933.n2.verify.{VER_ID}"
+                self._seed_issue(io, stage="mtw:verify:ci", ticket=next_ticket,
+                                 extra_meta={"mtw_merge_request": meta["mtw_merge_request"]})
+                io.gh_state["pr_view"]["910"].update(state="MERGED", mergeCommit={"oid": SHA_MERGED})
+                io.gh_state["ref_sha"] = SHA_MERGED
+                self.assertEqual(self._make_verifier(io).ci()["outcome"], "awaiting_merge")
+                self.assertEqual(events.count("merge"), 1)
+
+    def test_ci_merge_transient_eof_stops_after_one_clean_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io, ticket = self._seed_ci_merge(tmp)
+            res, events = self._ci_merge_eof(io, io.gh_state["pr_view"]["910"])
+            self.assertEqual(res["outcome"], "human")
+            self.assertEqual(events, ["merge", "readback", "merge", "readback"])
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket}:human")
+
+    def test_ci_merge_transient_eof_confirmed_head_change_is_outdated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io, ticket = self._seed_ci_merge(tmp)
+            readback = dict(io.gh_state["pr_view"]["910"], headRefOid=SHA_BASE)
+            res, events = self._ci_merge_eof(io, readback)
+            self.assertEqual(events, ["merge", "readback"])
+            self.assertEqual(res["outcome"], "outdated")
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket}:outdated")
+
     def test_ci_merge_transient_eof_after_merge_only_verifies_readback(self):
         with tempfile.TemporaryDirectory() as tmp:
             io, _ = self._seed_ci_merge(tmp)
