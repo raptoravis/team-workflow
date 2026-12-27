@@ -321,7 +321,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
     )
 
 
-def worker_template(skill: str, role: str) -> str:
+def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
     parts = [
         template(skill),
         "MTW_NATIVE_WORKER 1",
@@ -408,11 +408,12 @@ def worker_template(skill: str, role: str) -> str:
                 'python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET'
             )
         else:
+            deploy_hint = "" if qa_surface == "cli" else "awaiting_deploy 自动写 mtw_native_wait=deploy；"
             parts.append(
                 "预检与收尾优先用下列统一入口（勿手查 metadata --help 或重复发评）："
                 "加 --action preflight --role qa --agent 本人UUID 写回读 preflight；"
                 "加 --action submit --role qa --agent 本人UUID --outcome RESULT --comment-file 树外评论文件"
-                "（done 自动消费票据并关单；awaiting_deploy 自动写 mtw_native_wait=deploy；报 human 可附 --qa-action CODE）"
+                f"（done 自动消费票据并关单；{deploy_hint}报 human 可附 --qa-action CODE）"
                 "一次完成评论、写回读结果与唤醒 Dispatch 后立即结束 Run。若已手动写完结果，省略 --action 仅唤醒一次。非默认配置加 --profile PROFILE。\n"
                 'python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET'
             )

@@ -58,6 +58,7 @@ class RsiSurfaceContracts(unittest.TestCase):
             self.repo, self.home, SCRIPTS, self.wt_root, None,
         )
         self.assertIn("/api/deploy-info", qa_web)
+        self.assertEqual(qa_web.count("awaiting_deploy 自动写 mtw_native_wait=deploy"), 1)
         self.assertIn("ego-browser", qa_web)
         self.assertNotIn(contract.QA_SURFACE_CLI_MARKER, qa_web)
         self.assertEqual(instructions.cli_qa_instructions(qa_web, web_scope), qa_web)
@@ -69,6 +70,7 @@ class RsiSurfaceContracts(unittest.TestCase):
         )
         self.assertIn("MTW_NATIVE_QA_DOKI 1", qa_doki)
         self.assertIn("/api/deploy-info", qa_doki)
+        self.assertEqual(qa_doki.count("awaiting_deploy 自动写 mtw_native_wait=deploy"), 1)
         self.assertNotIn(contract.QA_SURFACE_CLI_MARKER, qa_doki)
 
         guide_web = pa.playwright_loop_guide("codex")
@@ -111,6 +113,10 @@ class RsiSurfaceContracts(unittest.TestCase):
         self.assertIn(contract.QA_SURFACE_CLI_MARKER, qa_cli)
         self.assertIn(".mtw/verify/SKILL.md", qa_cli)
         self.assertNotIn("/api/deploy-info", qa_cli)
+        self.assertIn("禁止请求网页部署接口或报 awaiting_deploy", qa_cli)
+        self.assertEqual(qa_cli.count("awaiting_deploy"), 1)
+        self.assertNotIn("mtw_native_wait=deploy", qa_cli)
+        self.assertIn("（done 自动消费票据并关单；报 human 可附 --qa-action CODE）", qa_cli)
         self.assertNotIn("ego-browser skill", qa_cli)
 
         guide_cli = pa.playwright_loop_guide("codex", qa_surface="cli")
