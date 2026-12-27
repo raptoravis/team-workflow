@@ -42,6 +42,15 @@ class RuntimeBundleUnitTests(unittest.TestCase):
         saved_cache = dict(bundle._SOURCE_CACHE)
         self.addCleanup(lambda: (bundle._SOURCE_CACHE.clear(), bundle._SOURCE_CACHE.update(saved_cache)))
 
+    def test_import_probe_uses_supplied_environment_and_staging_directory(self):
+        src = _write_minimal_source(self.root / "src")
+        env = {"HOME": str(self.root)}
+        with patch.object(bundle.subprocess, "run") as run:
+            scripts = bundle.runtime_scripts(self.root / "home", apply=True, source=src, import_env=env)
+        self.assertEqual(run.call_args.kwargs["env"], env)
+        self.assertEqual(run.call_args.kwargs["cwd"], Path(run.call_args.args[0][-1]).parent)
+        self.assertEqual(run.call_args.kwargs["cwd"].name, scripts.parent.name)
+
     def test_publish_retries_transient_windows_rename_but_not_permanent_errors(self):
         src = _write_minimal_source(self.root / "src")
         original = Path.rename

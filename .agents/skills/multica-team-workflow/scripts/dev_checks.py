@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from check_runtime import BACKEND_LANE, BATCH, CheckCache, FRONTEND, FRONTEND_LANE, digest, execute as parallel_execute, parallel_plan
+from check_runtime import BACKEND_LANE, BATCH, CheckCache, FRONTEND, FRONTEND_LANE, check_environment, digest, execute as parallel_execute, parallel_plan
 from checks import load_checks_spec, select_commands_for_paths
 from dispatch_runtime import (
     git_changed_paths,
@@ -159,7 +159,7 @@ def authorize(cli, args):
 def run_step(root, command, log):
     with log.open("xb") as stream:
         proc = subprocess.run(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, timeout=3600)
+                              stdin=subprocess.DEVNULL, timeout=3600, env=check_environment(command))
     return proc.returncode
 
 

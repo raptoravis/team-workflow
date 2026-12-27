@@ -8,6 +8,7 @@ import { createRequire } from 'node:module'
 import { Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   acquireAccount,
   ensureLocalServer,
@@ -21,14 +22,66 @@ import {
   loopbackCookieHeader,
   openGuestQA,
   openQA,
+  prepareFreeStory,
   posixLockDir,
   qaEmail,
   rtcHandshake,
   saveSpaceGuard,
   slotLockPath,
+  timeBindingProof,
   verifyDeployment,
   verifyHeaderCreateLogin,
 } from '../scripts/doki_qa.mjs'
+
+test('time binding proof stays separate from live evidence and rejects drift or a partial run', () => {
+  const sha = 'a'.repeat(40)
+  const proof = { passed: true, pytest: 5, evidence: 'isolated_executor_only' }
+  const output = row => 'evidence /tmp/qa\ntime-binding backend 5\n' + JSON.stringify({
+    passed: true, environment: 'isolated', version: { deployed_sha: sha }, cases: { 'time-binding': row },
+  }) + '\n'
+  assert.deepEqual(timeBindingProof(output(proof), sha),
+    { sha, evidence: '/tmp/qa', checks: 5, scope: 'isolated_executor_only' })
+  assert.throws(() => timeBindingProof(output(proof), 'b'.repeat(40)), /Invalid isolated/)
+  for (const change of [{ pytest: 4 }, { passed: false }, { evidence: 'live' }]) {
+    assert.throws(() => timeBindingProof(output({ ...proof, ...change }), sha), /Invalid isolated/)
+  }
+})
+
+test('creator preparation only renews a spent first story and rechecks the same wallet', async () => {
+  const spent = { status: 'used', packId: 'previous' }
+  for (const status of ['available', 'held', 'none']) {
+    assert.equal(await prepareFreeStory(async () => ({ status }), () => assert.fail('unexpected reset')), status)
+  }
+  let writes = 0
+  const reset = action => {
+    assert.equal(action, 'prepare')
+    writes++
+    return { status: 'reset' }
+  }
+  const reads = [spent, { status: 'available' }]
+  assert.equal(await prepareFreeStory(async () => reads.shift(), reset), 'reset')
+  assert.equal(writes, 1)
+  assert.equal(reads.length, 0)
+  assert.equal(await prepareFreeStory(async () => spent, () => ({ status: 'pending' })), 'pending')
+  await assert.rejects(prepareFreeStory(async () => spent, reset), /could not be verified/)
+  await assert.rejects(prepareFreeStory(async () => ({ status: 'used' }), reset), /Unknown/)
+  assert.equal(writes, 2)
+})
+
+test('free story preparation rejects non-creator sessions and unmanaged origins before login', async t => {
+  const run = '01234567-1234-1234-1234-0123456789ab'
+  const opts = { freeStoryIssue: run }
+  await assert.rejects(openQA('.', run, 'a'.repeat(40), opts), /managed local creator/)
+  const saved = process.env.MTW_DOKI_QA_ORIGIN
+  t.after(() => {
+    if (saved === undefined) delete process.env.MTW_DOKI_QA_ORIGIN
+    else process.env.MTW_DOKI_QA_ORIGIN = saved
+  })
+  for (const origin of ['https://dev.aimeng.ai', 'http://127.0.0.1:35178']) {
+    process.env.MTW_DOKI_QA_ORIGIN = origin
+    await assert.rejects(openQA('.', run, 'a'.repeat(40), { ...opts, creator: true }), /managed local creator/)
+  }
+})
 
 test('guest and header login helpers require a run before opening a browser', async () => {
   for (const open of [openGuestQA, verifyHeaderCreateLogin]) {
@@ -591,6 +644,44 @@ test('slotLockPath uses OS IPC endpoints instead of TCP ports', () => {
   }
 })
 
+test('Python verifies the live account lock for the exact Run and request, including at reset', async t => {
+  const lockPath = testSlotPathFactory(t)
+  const account = await acquireAccount({ slot: 1, lockPath, runId: 'run', issue: 'issue' })
+  t.after(() => account.release())
+  const request = { run: 'run', issue: 'issue', action: 'prepare', user: '42', slot: 1, pid: process.pid,
+    repo: 'QA 测试', sha: 'a'.repeat(40), lease: 'active' }
+  const verify = input => new Promise((resolve, reject) => {
+    const program = `
+import json, os, sys
+sys.path.insert(0, os.getcwd())
+import doki_story
+doki_story.slot_endpoint = lambda slot: sys.argv[1]
+request = json.load(sys.stdin)
+doki_story.verify_slot(request)
+for change in (dict(run='different'), dict(lease='different'), dict(user='43'), dict(slot=2), dict(action='evidence')):
+    try:
+        doki_story.verify_slot(dict(request, **change))
+    except ValueError:
+        continue
+    raise AssertionError("wrong request accepted")
+doki_story.verify_slot(request)
+`
+    const child = spawn(process.env.MTW_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+      ['-I', '-B', '-X', 'utf8', '-c', program, lockPath(1)],
+      { cwd: new URL('../scripts/', import.meta.url), stdio: ['pipe', 'ignore', 'inherit'], timeout: 10000 })
+    child.on('error', reject)
+    child.stdin.on('error', reject)
+    child.on('close', code => code === 0 ? resolve() : reject(Error('lock check failed: ' + code)))
+    child.stdin.end(input)
+  })
+  await account.withStoryRequest(request, verify)
+  for (const change of [{ slot: 2 }, { run: 'different' }, { issue: 'different' }, { pid: process.pid + 1 }]) {
+    await assert.rejects(account.withStoryRequest({ ...request, ...change }, verify), /slot ownership/)
+  }
+  account.release()
+  await assert.rejects(account.withStoryRequest(request, verify), /slot ownership/)
+})
+
 test('fixed dev emails are reused after release and never shared concurrently', async t => {
   // Retain real exclusive OS IPC locks without competing with live QA browsers on this machine.
   const listen = Server.prototype.listen
@@ -647,6 +738,37 @@ test('refuse to sign in on the wrong branch or build', () => {
     assert.throws(() => verifyDeployment({...dev, ...change}, sha))
   }
   assert.throws(() => verifyDeployment(dev, dev.commit))
+})
+
+test('reconnect waits only for the requested slot even when earlier slots are free', async t => {
+  const lockPath = testSlotPathFactory(t)
+  const held = await acquireAccount({ slot: 2, lockPath })
+  t.after(() => held.release())
+  assert.equal(held.slot, 2)
+  assert.equal(held.email, qaEmail(2))
+  await assert.rejects(acquireAccount({ slot: 2, lockPath }), /slot 2 is busy/)
+  const other = await acquireAccount({ lockPath })
+  assert.equal(other.slot, 1)
+  other.release()
+  setTimeout(() => held.release(), 60)
+  const next = await acquireAccount({ slot: 2, waitMs: 1000, pollMs: 25, lockPath })
+  t.after(() => next.release())
+  assert.equal(next.slot, 2)
+  assert.equal(next.email, held.email)
+})
+
+test('invalid reconnect options fail before locking accounts or opening the server', async () => {
+  const packId = 'creator_playtest_' + 'a'.repeat(32)
+  const open = options => openQA('.', '01234567-1234-1234-1234-0123456789ab', 'a'.repeat(40), options)
+  for (const slot of [null, 0, -1, 1.5, 4, '2', true, [2]]) {
+    await assert.rejects(acquireAccount({ slot, lockPath: () => assert.fail('unexpected lock') }), /Unknown QA account/)
+    await assert.rejects(open({ reconnect: { slot, packId } }), /Unknown QA account/)
+  }
+  for (const reconnect of [null, {}, { packId }, { slot: 2 }, { slot: 2, packId: '../other' },
+    { slot: 2, packId: [packId] }, { slot: 2, packId: packId + '/status' }]) {
+    await assert.rejects(open({ reconnect }), /Invalid QA reconnect|Unknown QA account/)
+  }
+  await assert.rejects(open({ creator: true, reconnect: { slot: 2, packId } }), /Invalid QA reconnect/)
 })
 
 test('acquireAccount waits briefly and acquires a slot released within waitMs', async t => {
@@ -1030,7 +1152,7 @@ test('freeReviewGuard releaseApproval allows bounded 4xx validation retries with
   await assert.rejects(guard.approve(path, 'PATCH', body), /QA review not permitted/)
 })
 
-test('openQA checkpoint route releases approval on 4xx validation errors but keeps lock on 2xx and 5xx', async t => {
+function creatorFixture(t, slot = 1) {
   const repo = mkdtempSync(join(tmpdir(), 'mtw-openqa-checkpoint-'))
   t.after(() => rmSync(repo, { recursive: true, force: true }))
   const modules = join(repo, 'frontend', 'node_modules')
@@ -1066,7 +1188,10 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
   process.env.E2E_AUTH_CODE = '042042'
   process.env.MTW_DOKI_QA_ORIGIN = localOrigin
 
-  let activeStage = 'chapters'
+  const fixture = {
+    repo, run, sha, packId, localOrigin, sessionId, activeStage: 'chapters',
+    waiver: { packId, status: 'used' }, generation: { packId, status: 'running' }, statusReads: 0,
+  }
   const makeApiClient = jar => ({
     async storageState() { return { cookies: structuredClone(jar), origins: [] } },
     async fetch(url, opts = {}) {
@@ -1084,15 +1209,27 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
         }
       }
       if (parsed.pathname === '/api/auth/me') {
-        return { ok: () => true, status: () => 200, json: async () => ({ id: '42', email: qaEmail(1), permissions: [] }) }
+        return { ok: () => true, status: () => 200, json: async () => ({ id: '42', email: qaEmail(slot), permissions: [] }) }
       }
       if (parsed.pathname === '/api/billing/me') {
-        return { ok: () => true, status: () => 200, json: async () => ({ creatorFirstStory: { packId, status: 'used' }, liveChat: { trial: { remaining: 0 } } }) }
+        return { ok: () => true, status: () => 200, json: async () => ({ creatorFirstStory: fixture.waiver, liveChat: { trial: { remaining: 0 } } }) }
+      }
+      if (fixture.publicReads?.has(parsed.pathname)) {
+        assert.equal(opts.method ?? 'GET', 'GET')
+        assert.equal(opts.headers.Authorization, 'DokiSession ' + sessionId)
+        assert.equal(opts.headers['Sec-Fetch-Site'], 'same-origin')
+        assert.equal(opts.maxRedirects, 0)
+        return { ok: () => true, status: () => 200, json: async () => fixture.publicReads.get(parsed.pathname) }
+      }
+      if (parsed.pathname === '/api/creator/packs/' + packId + '/status') {
+        assert.equal(opts.method ?? 'GET', 'GET')
+        fixture.statusReads++
+        return { ok: () => true, status: () => 200, json: async () => fixture.generation }
       }
       if (parsed.pathname === '/api/creator/packs/generations') {
         return {
           ok: () => true, status: () => 200,
-          json: async () => [{ packId, status: 'review', reviewStage: activeStage, error: null }],
+          json: async () => [{ packId, status: 'review', reviewStage: fixture.activeStage, error: null }],
         }
       }
       return { ok: () => false, status: () => 404, json: async () => ({}) }
@@ -1108,10 +1245,12 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
     launch: async () => {
       const emitter = new EventEmitter()
       return Object.assign(emitter, {
+        isConnected: () => true,
         newContext: async ({ storageState }) => ({
           request: makeApiClient(structuredClone(storageState?.cookies ?? [])),
           route: async (_pattern, handler) => { routeHandler = handler },
           newPage: async () => ({
+            getByRole: () => fixture.dialog,
             url: () => localOrigin + '/',
             goto: async () => ({ ok: () => true }),
           }),
@@ -1121,6 +1260,140 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
     },
   }
 
+  fixture.route = request => routeHandler(request)
+  return fixture
+}
+
+test('only a confirmed non-preview creation supplies the idempotency key for new story evidence', async t => {
+  const f = creatorFixture(t)
+  const saved = process.env.MTW_DOKI_LOCAL_SERVER_DIR
+  t.after(() => {
+    if (saved === undefined) delete process.env.MTW_DOKI_LOCAL_SERVER_DIR
+    else process.env.MTW_DOKI_LOCAL_SERVER_DIR = saved
+  })
+  delete process.env.MTW_DOKI_LOCAL_SERVER_DIR
+  delete process.env.MTW_DOKI_QA_ORIGIN
+  // The copied helper uses local fixture entry points. No live server, account or DB is involved.
+  const module = join(f.repo, 'doki_qa.mjs')
+  const creationKey = 'abcdef01-2345-6789-abcd-ef0123456789'
+  writeFileSync(module, readFileSync(new URL('../scripts/doki_qa.mjs', import.meta.url)))
+  writeFileSync(join(f.repo, 'doki_local_server.py'), `
+import json, sys
+print(json.dumps(dict(origin="${f.localOrigin}", sha="${f.sha}", lease_id="test", backend_python=sys.executable)))
+`)
+  writeFileSync(join(f.repo, 'doki_story.py'), `
+import json, sys
+data = json.load(sys.stdin)
+assert data["action"] == "evidence" and data["generationKey"] == "${creationKey}"
+print(json.dumps(dict(status="pending")))
+`)
+  f.waiver = { status: 'available' }
+  const helper = await import(pathToFileURL(module).href)
+  const qa = await helper.openQA(f.repo, f.run, f.sha, { creator: true, freeStoryIssue: f.run })
+  t.after(() => qa.browser.close())
+  let key
+  f.dialog = {
+    waitFor: async () => {},
+    locator: () => ({ filter: () => ({ isVisible: async () => true, innerText: async () => 'Charged now 0' }) }),
+    getByRole: () => ({ click: () => f.route({
+      request: () => ({
+        url: () => f.localOrigin + '/api/creator/packs/stream', method: () => 'POST',
+        headers: () => ({ authorization: 'DokiSession ' + f.sessionId, 'idempotency-key': key }),
+        postDataJSON: () => ({ durationTier: 'short' }),
+      }),
+      abort: async () => {}, continue: async () => {},
+    }) }),
+  }
+  await assert.rejects(qa.storyEvidence(), /No published-story submission/)
+  await qa.confirmFree({ preview: true })
+  await assert.rejects(qa.storyEvidence(), /No published-story submission/)
+  await assert.rejects(qa.confirmFree(), /Invalid QA Run UUID/)
+  await assert.rejects(qa.storyEvidence(), /No published-story submission/)
+  key = creationKey
+  await qa.confirmFree()
+  assert.deepEqual(await qa.storyEvidence(), { status: 'pending' })
+})
+
+test('published story reads authenticated evidence for one release and never arms a new generation', async t => {
+  const f = creatorFixture(t, 2)
+  const packId = 'creator_' + 'b'.repeat(32)
+  const packHash = createHash('sha256').update(packId).digest('hex').slice(0, 10)
+  const publishedStory = { slot: 2, packHash }
+  const open = extra => openQA(f.repo, f.run, f.sha, { publishedStory, ...extra })
+  const contentHash = 'd'.repeat(64)
+  const row = { packId, versionId: 'pv_pub_example', published: true, visibility: 'public', versionKind: 'published', contentHash }
+  const toolId = 'wait_tide'
+  const step = { request: { toolId }, questResults: { toolResolution: { toolId, passed: true } },
+    effects: [{ type: 'time', target: 'clock', operation: 'advance', value: 1, reason: toolId }] }
+  const report = { contentHash, status: 'passed', previewEligible: true, issues: [], routes: { r: { steps: [step] } } }
+  const path = '/api/creator/packs/'
+  const rows = [{ ...row, versionKind: 'draft', published: false }, row]
+  f.publicReads = new Map([[path + 'summary', rows], [path + packId + '/status', row], [path + packId + '/feasibility', report]])
+  f.waiver = { status: 'available' }
+  await assert.rejects(open({ creator: true }), /Invalid published/)
+  await assert.rejects(open({ publishedStory: { slot: 2, packHash: 'abc' } }), /Invalid published/)
+  const qa = await open()
+  try {
+    assert.equal(qa.slot, 2)
+    assert.equal(qa.confirmFree, undefined)
+    assert.deepEqual(qa.published, { pack: packHash, versionId: row.versionId, contentHash, status: 'published',
+      playability: true, issueCodes: [], advances: [{ toolId, amount: 1 }] })
+    const result = await f.route({
+      request: () => ({ method: () => 'POST', url: () => f.localOrigin + path + 'stream' }),
+      abort: reason => reason, continue: () => assert.fail('unexpected write'),
+    })
+    assert.equal(result, 'blockedbyclient')
+  } finally { await qa.browser.close() }
+  step.questResults.toolResolution.passed = false
+  const failed = await open()
+  try { assert.deepEqual(failed.published.advances, []) } finally { await failed.browser.close() }
+  report.contentHash = 'e'.repeat(64)
+  await assert.rejects(open(), /do not match/)
+  rows.push(row)
+  await assert.rejects(open(), /Expected one published/)
+})
+
+test('openQA reconnect binds slot and original pack, rechecks on polling, and refuses writes', async t => {
+  const f = creatorFixture(t, 2)
+  const reconnect = { slot: 2, packId: f.packId }
+  const open = () => openQA(f.repo, f.run, f.sha, { reconnect })
+  const other = 'creator_playtest_' + '8'.repeat(32)
+  f.waiver = { packId: other, status: 'used' }
+  await assert.rejects(open(), /original free story/)
+  assert.equal(f.statusReads, 0)
+  f.waiver = { packId: f.packId, status: 'held' }
+  f.generation = { packId: other, status: 'running' }
+  await assert.rejects(open(), /different pack/)
+  f.generation = { packId: f.packId, status: 'running' }
+  const qa = await open()
+  try {
+    assert.equal(qa.slot, 2)
+    assert.equal(qa.generation.status, 'running')
+    assert.equal(qa.confirmFree, undefined)
+    f.generation = { packId: f.packId, status: 'draft' }
+    f.waiver.status = 'used'
+    assert.deepEqual(await qa.generationStatus(), f.generation)
+    for (const path of ['/api/creator/packs', '/api/creator/packs/' + f.packId + '/resume/stream', '/api/studio/save']) {
+      const result = await f.route({
+        request: () => ({ method: () => 'POST', url: () => f.localOrigin + path }),
+        abort: reason => reason,
+        continue: () => assert.fail('unexpected creator write'),
+      })
+      assert.equal(result, 'blockedbyclient')
+      assert.match(qa.blocked.at(-1), /reconnect forbids creator writes/)
+    }
+    f.waiver = { status: 'available' }
+    await assert.rejects(qa.generationStatus(), /original free story/)
+  } finally {
+    await qa.browser.close()
+  }
+  const released = await acquireAccount({ slot: 2 })
+  released.release()
+})
+
+test('openQA checkpoint route releases approval on 4xx validation errors but keeps lock on 2xx and 5xx', async t => {
+  const fixture = creatorFixture(t)
+  const { repo, run, sha, packId, sessionId, localOrigin, route: routeHandler } = fixture
   const qa = await openQA(repo, run, sha, { creator: true, locale: 'en' })
   try {
     const sendPatch = async (stage, statusCode) => {
@@ -1147,7 +1420,7 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
     assert.deepEqual(await sendPatch('chapters', 200), { kind: 'aborted', why: 'blockedbyclient' })
     assert.match(qa.blocked.at(-1), /QA review not permitted/)
 
-    activeStage = 'locations'
+    fixture.activeStage = 'locations'
     assert.deepEqual(await sendPatch('locations', 500), { kind: 'fulfilled', status: 500 })
     assert.deepEqual(await sendPatch('locations', 200), { kind: 'aborted', why: 'blockedbyclient' })
     assert.match(qa.blocked.at(-1), /QA review not permitted/)

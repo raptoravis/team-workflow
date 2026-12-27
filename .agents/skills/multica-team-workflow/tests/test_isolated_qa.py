@@ -16,6 +16,33 @@ import isolated_qa as runner
 
 
 class Sandbox(unittest.TestCase):
+    def test_time_binding_supplement_requires_matching_live_sha_and_all_cases(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(runner, "versions", return_value=dict(deployed_sha=sha)):
+                for selected, expected in ((["time-binding"], None), (["time-binding"], "b"*40),
+                                           (["time-binding", "billing"], sha)):
+                    with self.assertRaises(ValueError):
+                        runner.execute(root, selected, expected_sha=expected)
+            report = root / "time-binding.xml"
+            nodes = ['<testcase name="' + name + '"/>' for name in runner.TIME_CASES]
+            def evaluate(rows):
+                report.write_text("<testsuite>" + "".join(rows) + "</testsuite>", encoding="utf8")
+                with patch.object(runner, "run") as run:
+                    run.return_value.returncode = 0
+                    result = runner.run_backend("time-binding", root / "backend", "python", {})
+                    self.assertIn("tests/creator/test_auto_publish_playability_gate.py::TestTimeVerbOperationBindings",
+                                  run.call_args.args[0])
+                    return result
+            success = evaluate(nodes)
+            self.assertEqual(success["pytest"], 5)
+            self.assertEqual(success["evidence"], "isolated_executor_only")
+            for invalid in (nodes[:-1], nodes[1:] + nodes[1:2], nodes + nodes[:1],
+                            nodes[:-1] + [nodes[-1].replace('/>', '><skipped/></testcase>')]):
+                with self.assertRaises(ValueError):
+                    evaluate(invalid)
+
     def test_legacy_issues_are_bound_to_isolated_claims(self):
         for case, (fid, pid) in runner.SCOPE.items():
             with self.subTest(case=case):

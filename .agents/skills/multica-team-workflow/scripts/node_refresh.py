@@ -170,6 +170,12 @@ class Change:
 
 
 def inspect(home, state, workers, roles, scripts, *, force=False):
+    return plan_changes(home, state, workers, roles, scripts, force=force, render_node=render,
+                        authority=lambda: check_project(api.cli, workers, state, state["owner"]))
+
+
+def plan_changes(home, state, workers, roles, scripts, *, force, render_node, authority):
+    """Read-only plan shared by administrator refresh and the scoped RSI publisher."""
     admins = native.native_agents(state)
     require(admins and admins[0]["agent_id"] == state["embedded"]["dispatcher_agent"], "Dispatch mismatch")
     role_aliases = {"scan": "feature", "test": "testcase"}
@@ -179,7 +185,7 @@ def inspect(home, state, workers, roles, scripts, *, force=False):
             and len(selected) == len({n["agent_id"] for n in selected}), "Unknown or duplicate node")
     project = state["project"]
     jobs = {
-        "authority": lambda: check_project(api.cli, workers, state, state["owner"]),
+        "authority": authority,
         "workflow": lambda: verify_workflow(api.cli, state, read(home, "resources.json")),
         "rules": lambda: rules(home, state),
         "control": lambda: control(state),
@@ -221,7 +227,7 @@ def inspect(home, state, workers, roles, scripts, *, force=False):
         path = home / "skills" / local_name(name) / "SKILL.md"
         require(path.resolve() == path == Path(node["instructions"]), "Invalid node instructions path")
         previous = path.read_text(encoding="utf8")
-        desired = render(home, state, workers, node, scripts)
+        desired = render_node(home, state, workers, node, scripts)
         current = agent["instructions"].strip()
         require(grants(current) == grants(desired), "Git authorization change requires full update: " + name)
         require(matches_scope(state, dict(name=name, instructions=desired), role)

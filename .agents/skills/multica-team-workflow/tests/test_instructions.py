@@ -204,6 +204,9 @@ class InstructionContracts(unittest.TestCase):
         result = instructions.doki_qa_instructions(scope, "D:/repo", "D:/runtime")
         self.assertIn("doki_qa.mjs", result)
         self.assertIn('openQA("D:/repo", runId, sha', result)
+        self.assertIn('{reconnect:{slot, packId}}', result)
+        self.assertIn('await qa.generationStatus()', result)
+        self.assertIn('原槽位忙按 wait_account', result)
         self.assertIn('openGuestQA("D:/repo", runId, sha)', result)
         self.assertIn('header-create-login（gameplay）', result)
         self.assertIn('verifyHeaderCreateLogin("D:/repo", runId, sha)', result)
@@ -223,6 +226,14 @@ class InstructionContracts(unittest.TestCase):
         qa = instructions.worker_template("multica-qabot-runner", "qa")
         for text in ("【QA 阻塞】", "未测项", "可复验条件", "issue comment pin", "pinned_comments"):
             self.assertIn(text, qa)
+
+    def test_qa_drain_still_requires_current_ticket_result(self):
+        for surface in ("web", "cli"):
+            qa = instructions.worker_template("multica-qabot-runner", "qa", qa_surface=surface)
+            self.assertNotIn("排班时段外立即停止探索，即使", qa)
+            self.assertIn("control.intake_closed=true", qa)
+            self.assertIn("仍须执行原单指定的路径或审计范围", qa)
+            self.assertIn("无需重复评论也须提交本轮 wait_* 结果", qa)
 
     def test_each_budget_reserves_time_and_calls_for_handoff(self):
         for mode, budget in contract.QA_BUDGETS.items():

@@ -1295,7 +1295,21 @@ def _wait_for_ready(supervisor_pid, sha, frontend_port, backend_port, *, timeout
     raise RuntimeError("Local DokiWorlds server timed out waiting for readiness")
 
 
+class _LeasedProbeError(RuntimeError):
+    """A live supervisor still has clients, but its HTTP probe failed."""
+
+
 def ensure(repo, sha, *, holder_pid=None, lease_seconds=DEFAULT_LEASE_SECONDS, root_override=None):
+    try:
+        return _ensure_once(repo, sha, holder_pid, lease_seconds, root_override)
+    except _LeasedProbeError:
+        # A busy backend can miss a probe while streaming. Let holders release
+        # their leases and the supervisor update its state during the retry.
+        time.sleep(0.5)
+        return _ensure_once(repo, sha, holder_pid, lease_seconds, root_override)
+
+
+def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
     repo = Path(repo).resolve(strict=True)
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         raise ValueError("Invalid target SHA")
@@ -1332,12 +1346,17 @@ def ensure(repo, sha, *, holder_pid=None, lease_seconds=DEFAULT_LEASE_SECONDS, r
                     frontend_port=existing["frontend_port"],
                     backend_port=existing["backend_port"],
                     backend_url=f"http://{HOST}:{existing['backend_port']}",
+                    backend_python=existing.get("python_exe"),
                     lease_id=lease_id,
                     reused=True,
                 )
             else:
                 mutated = False
                 if existing:
+                    # _prune_state_locked has already discarded dead supervisors
+                    # and expired holders. Never evict a live stream on HTTP alone.
+                    if existing.get("leases"):
+                        raise _LeasedProbeError("Shared server is busy or unavailable; active leases preserved")
                     dead_existing = instances.pop(sha)
                     mutated = True
 
@@ -1445,6 +1464,7 @@ def ensure(repo, sha, *, holder_pid=None, lease_seconds=DEFAULT_LEASE_SECONDS, r
             frontend_port=frontend_port,
             backend_port=backend_port,
             backend_url=f"http://{HOST}:{backend_port}",
+            backend_python=str(python_exe),
             lease_id=lease_id,
             reused=False,
         )

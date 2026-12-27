@@ -152,7 +152,7 @@ def installed_home(script):
     return release.parent.parent
 
 
-def runtime_scripts(home, *, apply, source=SOURCE):
+def runtime_scripts(home, *, apply, source=SOURCE, import_env=None):
     """Preview only computes the path. Publish complete trees by same-volume rename."""
     releases = Path(home).absolute() / "releases"
     files = _files(source)
@@ -193,7 +193,8 @@ def runtime_scripts(home, *, apply, source=SOURCE):
                      "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,intake_handoff,testbot_gate,publisher_plan,dispatch_entry,worker_context,"
                      "doki_local_server,general_patrol_runtime,general_patrol_entry,general_patrol_identity,general_patrol_setup,"
                      "watchdog_runtime,watchdog_entry,watchdog_identity,watchdog_verify,watchdog_setup", str(stage / "scripts")],
-                    check=True, timeout=30, capture_output=True,
+                    check=True, timeout=30, capture_output=True, env=import_env,
+                    cwd=stage if import_env is not None else None,
                 )
             for delay in (0.05, 0.15, 0.4, None):
                 try:

@@ -58,6 +58,24 @@ class DokiLocalServerTests(unittest.TestCase):
                 patch.object(srv.time, "time", return_value=now):
             return srv.ensure(self.repo, sha, holder_pid=holder_pid, root_override=self.root)
 
+    def test_missed_probe_does_not_evict_a_leased_server(self):
+        first = self._run_ensure(self.sha1, holder_pid=50001)
+        with patch.object(srv.time, "sleep"), patch.object(srv, "_instance_alive", side_effect=[False, True]):
+            self.assertTrue(self._run_ensure(self.sha1, holder_pid=50002, now=1005)["reused"])
+        before = srv._load_state(self.root)["instances"][self.sha1]["leases"]
+        self.assertIn(first["lease_id"], before)
+        with patch.object(srv.time, "sleep"), patch.object(srv, "_instance_alive", return_value=False) as probe:
+            with self.assertRaisesRegex(RuntimeError, "active leases preserved"):
+                self._run_ensure(self.sha1, holder_pid=50003, now=1010)
+            self.assertEqual(probe.call_count, 2)
+        self.assertEqual(srv._load_state(self.root)["instances"][self.sha1]["leases"], before)
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(len(self.started), 1)
+        self.alive_pids.difference_update({50001, 50002})
+        with patch.object(srv, "_instance_alive", return_value=False):
+            self.assertFalse(self._run_ensure(self.sha1, holder_pid=50003, now=1020)["reused"])
+        self.assertIn(self.started[0][3], self.stopped)
+
     def test_same_sha_is_shared_and_reused_across_concurrent_leases(self):
         first = self._run_ensure(self.sha1, holder_pid=50001, now=1000.0)
         self.assertFalse(first["reused"])

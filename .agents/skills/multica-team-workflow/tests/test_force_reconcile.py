@@ -18,6 +18,26 @@ from resources import save
 
 
 class ForceReconcileTests(unittest.TestCase):
+    def test_force_preserves_only_the_bound_rsi_promotion_rule_even_when_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = dict(workspace="ws", project="p", owner="admin", set_id="s", branch="rsi",
+                       repository="github.com/raptoravis/team-workflow", control_issue="ctrl")
+            binding = dict(cfg, scope=scope_digest(cfg), autopilot="bound")
+            rows = [dict(id=aid, project_id="p", workspace_id="ws", created_by_type="member",
+                         created_by_id="admin", title="mtw:RSI 自动晋升") for aid in ("bound", "stale")]
+            def api(*args):
+                self.assertEqual(args, ("autopilot", "list"))
+                return dict(autopilots=rows)
+
+            path = home / "rsi-promote-binding.json"
+            for row in (binding, dict(binding, signature="signed")):
+                save(path, row)
+                self.assertEqual(na.extra_autopilots(home, cfg, cfg, {}, api), rows[1:])
+            save(path, dict(binding, project="other"))
+            with self.assertRaises(ValueError):
+                na.extra_autopilots(home, cfg, cfg, {}, api)
+
     def test_force_workflow_repairs_drifted_steps_and_deletes_extra_managed_workflow(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
