@@ -180,6 +180,121 @@ class RsiToolTests(unittest.TestCase):
         self.assertEqual(checks.read_bytes(), b"original")
         self.assertEqual(list(checks.parent.iterdir()), [checks])
 
+    def test_contracts_receipt_requires_successful_full_suite(self):
+        # Run the real CLI and workers on a tiny suite, without recursively running all contracts.
+        tests = self.base / "tests"
+        tests.mkdir()
+        for name in ("contracts.py", "env_isolation.py"):
+            (tests / name).write_bytes((SKILL / "tests" / name).read_bytes())
+        (tests / "repo_fixture.py").write_text(
+            "def create_seed(root, source): return root\ndef use_seed(template): pass\n", encoding="utf-8")
+        (tests / "runtime_bundle.py").write_text(
+            "def runtime_scripts(home, *, apply):\n"
+            "    assert apply\n"
+            "    return home / ('a' * 24) / 'scripts'\n"
+            "def mark_verified(version): pass\n", encoding="utf-8")
+        probe = tests / "test_probe.py"
+        for jobs in ("1", "2"):
+            for success in (True, False):
+                with self.subTest(jobs=jobs, success=success):
+                    probe.write_text("import unittest\nclass Probe(unittest.TestCase):\n"
+                                     f"    def test_probe(self): self.assertTrue({success})\n", encoding="utf-8")
+                    receipt = self.base / f"receipt-{jobs}-{success}"
+                    proc = rsi._run([sys.executable, "-I", "-B", str(tests / "contracts.py"), "all",
+                                     "-j", jobs, "--runtime-receipt", str(receipt)], check=False)
+                    self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
+                    if success:
+                        self.assertEqual(receipt.read_bytes(), b"a" * 24)
+                    else:
+                        self.assertIn("test_probe", proc.stderr)
+                        self.assertFalse(receipt.exists())
+
+    def canary_candidate(self, *, legacy=False):
+        kit = self.fake_checkout / rsi.MTW_REL
+        (kit / "tests").mkdir(parents=True)
+        (kit / "scripts").mkdir()
+        (self.fake_checkout / "tools").mkdir()
+        verify = self.fake_checkout / ".mtw/verify/SKILL.md"
+        verify.parent.mkdir(parents=True)
+        verify.touch()
+        (kit / "tests/contracts.py").write_bytes(b"" if legacy else (SKILL / "tests/contracts.py").read_bytes())
+        (kit / "scripts/runtime_bundle.py").write_bytes((SKILL / "scripts/runtime_bundle.py").read_bytes())
+        return rsi.compute_mtw_release_hash(self.fake_checkout)
+
+    def test_canary_reuses_only_current_receipt_before_wizard(self):
+        release = self.canary_candidate()
+        receipts = set()
+        for body, fallback in ((release, False), (release, True), (None, False), ("b" * 24, False), ("invalid", False)):
+            with self.subTest(body=body, fallback=fallback):
+                calls = []
+
+                def runner(cmd, **kwargs):
+                    calls.append(cmd)
+                    if len(calls) == 1:
+                        self.assertEqual(cmd[1:3], ["-I", "-B"])
+                        path = Path(cmd[cmd.index("--runtime-receipt") + 1])
+                        self.assertFalse(path.exists())
+                        self.assertNotIn(path, receipts)
+                        receipts.add(path)
+                        if body is not None:
+                            path.write_text(body, encoding="ascii")
+                    self.assertNotIn("-c", cmd)
+                    self.assertNotIn("--apply", cmd)
+                    return subprocess.CompletedProcess(cmd, int(fallback and "--refresh-nodes" in cmd), release, "")
+
+                report = rsi.run_canary_checks(self.fake_checkout, self.paths["state"], runner=runner)
+                runtime = report["results"][4]
+                self.assertEqual(runtime["check"], "runtime_bundle_isolated_import")
+                self.assertEqual(runtime["ok"], body == release)
+                self.assertEqual(report["ok"], body == release)
+                if body == release:
+                    self.assertEqual(runtime["release"], release)
+                    self.assertEqual(len(calls), 6 if fallback else 5)
+                    self.assertEqual(report["refresh_strategy"], "full-reuse" if fallback else "refresh-nodes")
+                else:
+                    self.assertFalse(any("--reuse" in cmd for cmd in calls))
+                    self.assertIsNone(report["refresh_strategy"])
+
+    def test_canary_blocks_failed_suite_and_candidate_drift_even_with_receipt(self):
+        release = self.canary_candidate()
+        for suite_rc in (1, 0):
+            with self.subTest(suite_rc=suite_rc):
+                def runner(cmd, **kwargs):
+                    self.assertNotIn("--reuse", cmd)
+                    self.assertNotIn("-c", cmd)
+                    if "--runtime-receipt" in cmd:
+                        Path(cmd[-1]).write_text(release, encoding="ascii")
+                        return subprocess.CompletedProcess(cmd, suite_rc, "", "")
+                    self.assertEqual(suite_rc, 0)
+                    if "--strict" in cmd:
+                        (self.fake_checkout / rsi.MTW_REL / "scripts/changed.py").touch()
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                report = rsi.run_canary_checks(self.fake_checkout, self.paths["state"], runner=runner)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["results"][-1]["check"],
+                                 "mtw_contracts_all" if suite_rc else "runtime_bundle_isolated_import")
+
+    def test_canary_legacy_isolated_check_and_failure_stop(self):
+        release = self.canary_candidate(legacy=True)
+        for failed in (None, "contracts", "runtime"):
+            with self.subTest(failed=failed):
+                calls = []
+
+                def runner(cmd, **kwargs):
+                    calls.append(cmd)
+                    self.assertNotIn("--runtime-receipt", cmd)
+                    if "-c" in cmd:
+                        self.assertEqual(cmd[1:4], ["-I", "-B", "-c"])
+                        self.assertIn("apply=True", cmd[4])
+                    rc = int((failed == "contracts" and len(calls) == 1) or (failed == "runtime" and "-c" in cmd))
+                    return subprocess.CompletedProcess(cmd, rc, release, "")
+
+                report = rsi.run_canary_checks(self.fake_checkout, self.paths["state"], runner=runner)
+                self.assertEqual(report["ok"], failed is None)
+                self.assertEqual(len(calls), {None: 6, "contracts": 1, "runtime": 5}[failed])
+                self.assertEqual(any("--reuse" in cmd for cmd in calls), failed is None)
+
     def test_preview_apply_rollback_uses_published_pair_and_isolated_candidate(self):
         paths = self.paths
         paths["root"].mkdir()
