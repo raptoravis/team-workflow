@@ -92,13 +92,13 @@
       "priority": "P0",
       "commit": "a150cf7acc26c0109385bec0676ed910a4a4d857",
       "change": "native_dispatch 完全基于 Multica Issue 元数据驱动签票与状态流转，支持瞬态元数据写重试、中断预签票快速恢复、自动重试 Run 链识别及嵌套写操作后 ApiSession 缓存失效。",
-      "focus": "验证签票恢复、平台自动重试 Run 链归属判定、8KB 元数据限额回收与 ApiSession 嵌套写缓存一致性。 用 test_native_dispatch.py 模拟终态运行处理期间认领人或运行 ID 已变化。",
+      "focus": "验证签票恢复、平台自动重试 Run 链归属判定、8KB 元数据限额回收与 ApiSession 嵌套写缓存一致性。 用 test_native_dispatch.py 模拟终态运行处理期间认领人或运行 ID 已变化。 补验歧义重试链、嵌套写丢响应与 UTF-8 文件清单容量。",
       "regression": {
         "id": "reg-stateless-dispatch-recovery",
         "priority": "P0",
         "precondition": "在离线桩环境模拟预签票中断、平台自动重试新 Run、超大候选文件列表及嵌套 CLI 写调用。",
         "expected": "中断签票与自动重试 Run 被安全识别与恢复，不重放已消费票据；嵌套写操作立即失效会话读缓存；元数据严格控制在 8KB 限制内。",
-        "evidence": "test_native_dispatch.py 与 test_dispatch_efficiency.py 通过回执。"
+        "evidence": "test_native_dispatch.py 验证终态 Run 查询后的归属变化；test_force_reconcile.py 验证嵌套写丢响应后缓存失效；test_resilience.py 验证歧义重试历史与候选清单 UTF-8 字节预算；test_dispatch_efficiency.py 覆盖常规读写。"
       },
       "paths": [
         {
@@ -106,14 +106,14 @@
           "profile": "creator",
           "requires": [],
           "focus": "模拟 prepared 态中断签票与平台派生的 retry Run 链，检查 active_claim_run 与 dispatch_recovery 恢复行为。",
-          "expected": "有效活动 Run 保持归属不误判失联，僵死预签票按宽限期安全回收重派。"
+          "expected": "有效活动 Run 保持归属不误判失联，僵死预签票按宽限期安全回收重派。 历史中有多个可能的重试 Run 时拒绝认领。"
         },
         {
           "id": "session-cache-and-meta-budget",
           "profile": "creator",
           "requires": [],
           "focus": "验证 multica_api 会话读缓存在嵌套变更命令后的自动失效及 mtw_candidate_files 容量裁剪保护。",
-          "expected": "写后回读拿到最新远端状态无脏缓存，元数据体积不触发 8KB 超限异常。"
+          "expected": "写后回读拿到最新远端状态无脏缓存，元数据体积不触发 8KB 超限异常。 写入响应丢失也失效缓存；预算按 UTF-8 字节计算，完整清单可容纳时保留全部条目。"
         },
         {
           "id": "terminal-claim-readback",
@@ -128,9 +128,9 @@
       "id": "worker-context-unified-submit",
       "name": "执行节点有界上下文预取与单命令交接",
       "priority": "P0",
-      "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
-      "change": "提供 worker_context.py 合并读取并脱敏工单上下文，配合 dispatch_runtime.py preflight/submit 原子完成归属校验、树快照登记、幂等评论、结果写回读与调度即时唤醒。",
-      "focus": "验证 worker_context.py 凭据脱敏截断及 dispatch_runtime.py preflight/submit 对 dev/testcase/scan/review/qa/issue 各角色的原子交接契约。",
+      "commit": "d2060f907cba89915286e5ef916339df996a415c",
+      "change": "提供 worker_context.py 合并读取并脱敏工单上下文，配合 dispatch_runtime.py preflight/submit 原子完成归属校验、树快照登记、幂等评论、结果写回读与调度即时唤醒。 普通回交复用本次评论标记写后的工单回读，并重新核对活动 Run。QA 无草案时统一经 submit 结单，确认 done 状态后再消费票据。",
+      "focus": "验证 worker_context.py 凭据脱敏截断及 dispatch_runtime.py preflight/submit 对 dev/testcase/scan/review/qa/issue 各角色的原子交接契约。 用 test_dispatch_efficiency.py 验证普通回交的读取次数及 QA 无草案结单的写入顺序和断点续跑。",
       "paths": [
         {
           "id": "redacted-worker-context",
@@ -144,7 +144,14 @@
           "profile": "creator",
           "requires": [],
           "focus": "在模拟平台下对照 worker_context、dev_checks 与 submit 的归属核验，并检查候选树变化与重试 Run。",
-          "expected": "当前归属和候选树一致时可交接，归属失效或快照变化时拒绝提交，幂等重试不重复发评论。"
+          "expected": "当前归属和候选树一致时可交接，归属失效或快照变化时拒绝提交，幂等重试不重复发评论。 新写评论标记时复用该次回读；已有标记或无评论时重新读取工单。归属或活动 Run 不一致时停止写结果。"
+        },
+        {
+          "id": "qa-done-readback",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_dispatch_efficiency.py 模拟 QA 无草案结单，在评论标记、结果和状态写入处模拟中断与重试，并检查旧认领、冲突回读和本票草案。",
+          "expected": "评论和结果回读后以 --no-start 关单，确认状态为 done 后才写回读消费票据。重试只补缺失步骤，不重复评论。本票有草案或归属、状态回读冲突时拒绝完成。"
         }
       ]
     },
