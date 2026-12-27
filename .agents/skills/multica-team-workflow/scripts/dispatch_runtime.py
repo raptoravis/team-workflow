@@ -534,10 +534,10 @@ def verify_worker_claim(
     return item, meta, claim, labels, run
 
 
-def _verify_worker_assignment(cli, iid, ticket, role, agent):
+def _verify_worker_assignment(cli, iid, ticket, role, agent, *, issue=None):
     if role not in _ACTIVE_WORKER_ROLES:
         raise ValueError(f"Unsupported worker role: {role}")
-    item, meta, claim, _, run = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent)
+    item, meta, claim, _, run = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=issue)
     return item, meta, claim, run
 
 
@@ -820,10 +820,10 @@ def worker_submit(
         _set_and_verify_meta(cli, iid, "mtw_human_action", f"{ticket}:{human_action}")
 
     result_val = f"{ticket}:{outcome}"
-    _post_submit_comment(cli, iid, meta, result_val, comment_body)
+    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body)
 
-    # Re-confirm ownership right before setting terminal result.
-    _verify_worker_assignment(cli, iid, ticket, role, agent)
+    # Reuse the marker read-back when available, but always recheck the active run.
+    _verify_worker_assignment(cli, iid, ticket, role, agent, issue=fresh)
     _set_and_verify_meta(cli, iid, "mtw_result", result_val)
     done = worker_done(cli, iid, ticket, now=now, home=home)
     out = dict(
