@@ -1,8 +1,22 @@
 {
   "format": "mtw-tests-manifest-v1",
   "scope": "21e10c08028f106b",
-  "last_verified_sha": "1a5a184acac26ed45b6192d0ff86c58b6e65a3e6",
+  "last_verified_sha": "30296aea9851d6d5576fed9e158020ae4133c182",
   "items": {
+    "rsi-bootstrap-promote-rollback": {
+      "status": "covered",
+      "feature_commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "unit": [
+        "tools/test_rsi.py"
+      ],
+      "integration": [
+        "tools/test_rsi.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "30296aea9851d6d5576fed9e158020ae4133c182",
+      "reason": ""
+    },
     "shared-workflow-password-access-gate": {
       "status": "covered",
       "feature_commit": "6327e88d7ed225098872f353271bad7b2116d097",
