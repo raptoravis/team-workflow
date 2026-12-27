@@ -644,6 +644,64 @@ class Resilience(unittest.TestCase):
         self.assertEqual(meta["mtw_consumed"], ticket)
         self.assertEqual(item["status"], "in_review")
 
+    def test_prepared_claim_rejects_ambiguous_retry_history(self):
+        from native_contract import active_claim_run
+
+        claim = dict(agent="agent-dev", state="prepared", prior_run_ids=["prior"])
+        prior = dict(id="prior", agent_id=claim["agent"], status="failed")
+        root = dict(id="root", agent_id=claim["agent"], status="failed")
+        retry = dict(id="retry", agent_id=claim["agent"], status="failed",
+                     attribution={"retry_of_task_id": root["id"]})
+        tip = dict(id="tip", agent_id=claim["agent"], status="running",
+                   attribution={"retry_of_task_id": retry["id"]})
+
+        self.assertEqual(active_claim_run(claim, [tip], [tip, prior, retry, root]), tip["id"])
+        invalid_histories = {
+            "fork": [prior, root, retry, tip, dict(retry, id="sibling")],
+            "foreign owner": [prior, root, dict(retry, agent_id="another-agent"), tip],
+            "nonterminal parent": [prior, dict(root, status="running"), retry, tip],
+            "missing parent": [prior, root, tip],
+            "retry from prior ticket": [prior, dict(tip, attribution={"retry_of_task_id": prior["id"]})],
+        }
+        for case, history in invalid_histories.items():
+            with self.subTest(case=case):
+                active = [row for row in history if row["id"] == tip["id"]]
+                self.assertIsNone(active_claim_run(claim, active, history))
+
+    def test_candidate_file_budget_counts_utf8_and_preserves_complete_list(self):
+        import dispatch_runtime as dr
+
+        cfg, io, issue = self.fixture._finished_dev()
+        issue["identifier"] = "BMTX-109"
+        work = self.home / "bmtx-109-opt"
+        work.mkdir()
+        meta = issue["metadata"]
+        meta["mtw_issue_workspace"] = json.dumps(dict(
+            issue=issue["id"], state="ready", path=str(work), branch="mtw/bmtx-109-opt",
+            scope=cfg["native_scope"],
+        ))
+        ticket = meta["mtw_ticket"]
+        claim = json.loads(meta["mtw_native_claim"])
+        files = [f"src/{i:02d}-" + "测" * 21 + ".py" for i in range(8)]
+        payload = dict(candidate=meta["mtw_candidate"], files=files)
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        payload_bytes = len(encoded.encode("utf-8"))
+        overhead = len(json.dumps(dict(meta, padding=""), ensure_ascii=False,
+                                  separators=(",", ":")).encode("utf-8"))
+        remaining = 5200 - overhead - payload_bytes
+        self.assertGreater(remaining, 0)
+
+        with patch.object(Path, "cwd", return_value=work), patch.object(
+                dr, "git_changed_paths", return_value=[*reversed(files), files[0]]):
+            meta["padding"] = "x" * (remaining + 1)
+            self.assertEqual(dr.record_candidate_files(io.cli, issue, meta, claim, ticket), 0)
+            self.assertNotIn("mtw_candidate_files", meta)
+            self.assertFalse(io.calls)
+
+            meta["padding"] = "x" * remaining
+            self.assertEqual(dr.record_candidate_files(io.cli, issue, meta, claim, ticket), len(files))
+            self.assertEqual(json.loads(meta["mtw_candidate_files"]), payload)
+
     def test_worker_done_skips_candidate_files_when_metadata_near_capacity(self):
         import dispatch_runtime as dr
 
