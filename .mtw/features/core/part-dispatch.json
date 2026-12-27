@@ -59,8 +59,8 @@
         "id": "reg-unified-intake-handoff",
         "priority": "P0",
         "precondition": "准备模拟工单上下文与树外 UTF-8 草案描述文件，分别模拟正常窗口与 draining 收尾状态。",
-        "expected": "正常状态下草案写入 mtw_intake_requests 并切换 mtw_intake:pending 交由 Issuebot 查重落单；draining 状态下返回按计划停建信号且不产生越权业务新单。超限时在发布评论前返回错误和已登记数量，保留原队列，handoff 仅交接已登记草案。",
-        "evidence": "test_unified_intake.py 与 test_finding_intake.py 执行结果及元数据快照。 新增路径见 test_unified_intake.py 对应回归用例。"
+        "expected": "正常状态下草案写入 mtw_intake_requests 并切换 mtw_intake:pending 交由 Issuebot 查重落单；draining 状态下返回按计划停建信号且不产生越权业务新单。超限时在发布评论前返回错误和已登记数量，保留原队列，handoff 仅交接已登记草案。 draining 前已登记的草案保留且仍可交接。",
+        "evidence": "test_unified_intake.py 与 test_finding_intake.py 执行结果及元数据快照。 新增路径见 test_unified_intake.py 对应回归用例。 ERMT-97 见 test_unified_intake.py 的 test_draining_preserves_registered_drafts_and_allows_handoff。"
       },
       "paths": [
         {
@@ -74,8 +74,8 @@
           "id": "draining-and-dedup",
           "profile": "creator",
           "requires": [],
-          "focus": "验证工作窗口进入 draining 时停止登记新草案，以及 Issuebot 对开放和已关闭历史工单的查重跳过。",
-          "expected": "draining 时立即返回停建状态不污染工单池；重复主题命中已有工单时不重复创建。"
+          "focus": "验证工作窗口进入 draining 时停止登记新草案，以及 Issuebot 对开放和已关闭历史工单的查重跳过。 先登记草案，再切换至 draining，尝试追加草案并交接已有草案。",
+          "expected": "draining 时立即返回停建状态不污染工单池；重复主题命中已有工单时不重复创建。 已登记草案保留并可交接。"
         },
         {
           "id": "windows-draft-length",

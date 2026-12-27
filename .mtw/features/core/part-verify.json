@@ -46,14 +46,14 @@
       "name": "串行合并槽位、PR 交付门禁与合并后基线回归建单",
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
-      "change": "通过单一合并槽位串行控制 PR 合并，区分普通工单与优化工单的 commit/push/merge 细粒度授权，支持技术负责人委派的 PR 合并请求，并在非快进合并后执行 Stage-2 复验及自动拆建 high 级基线回归 Bug 单。返工重提时，Dev 提交与 Testcase 交接共用候选记录逻辑，绑定已存在且包含于候选历史的远端交付分支 SHA。合并写入 EOF 后，自动重试须回读明确可合并且头提交匹配的开放 PR。",
+      "change": "通过单一合并槽位串行控制 PR 合并，区分普通工单与优化工单的 commit/push/merge 细粒度授权，支持技术负责人委派的 PR 合并请求，并在非快进合并后执行 Stage-2 复验及自动拆建 high 级基线回归 Bug 单。返工重提时，Dev 提交与 Testcase 交接共用候选记录逻辑，绑定已存在且包含于候选历史的远端交付分支 SHA。合并写入 EOF 后，自动重试须回读明确可合并且头提交匹配的开放 PR。 合并后 PR 回读失败或身份、状态、头提交字段不完整时，转人工核实。",
       "focus": "验证合并槽位互斥、提交/推送/合并独立授权拦截、结果不明写入零盲目重放及 Stage-2 失败后的回归流转。验证已开 PR 的返工候选与远端交付分支的一致性。模拟合并写入返回 EOF，分别回读已合并、相同头提交的 OPEN/MERGEABLE/CLEAN、UNKNOWN 或字段缺失及 BLOCKED。 模拟 Stage-2 已确认的基线失败，给验收上下文提供 PR 编号与实际合并提交。",
       "regression": {
         "id": "reg-serial-merge-and-regression",
         "priority": "P0",
         "precondition": "构造多张并发待合并候选单及模拟 GitHub PR/CI 状态（含快进合并、非快进合并与合并超时未知状态）。",
-        "expected": "同一时刻仅一张工单持有合并槽位；未授权动作只验不推/不合；超时状态先核实远端实际结果绝不盲目重发；Stage-2 复验发现回归时自动路由 mtw:[bug] 基线回归单。已合并时只核实结果。仅 OPEN、头提交一致且同时为 MERGEABLE/CLEAN 时允许受限重试。其余不明状态转人工并保留合并请求与槽位。",
-        "evidence": "test_pr_merge.py、test_baseline_regression.py 与 test_gate.py 验证记录。 ERMT-26 自动化证据见 test_dispatch_efficiency.py、test_native_verify.py 与 test_unified_intake.py。 新增路径见 test_native_verify.py 对应回归用例。 ERMT-70 的已验 PR 和合并 SHA 见 test_baseline_regression.py。"
+        "expected": "同一时刻仅一张工单持有合并槽位；未授权动作只验不推/不合；超时状态先核实远端实际结果绝不盲目重发；Stage-2 复验发现回归时自动路由 mtw:[bug] 基线回归单。已合并时只核实结果。仅 OPEN、头提交一致且同时为 MERGEABLE/CLEAN 时允许受限重试。其余不明状态转人工并保留合并请求与槽位。 无效回读直接转人工。有效回读确认开放 PR 的头提交发生变化时标记 outdated。",
+        "evidence": "test_pr_merge.py、test_baseline_regression.py 与 test_gate.py 验证记录。 ERMT-26 自动化证据见 test_dispatch_efficiency.py、test_native_verify.py 与 test_unified_intake.py。 新增路径见 test_native_verify.py 对应回归用例。 ERMT-70 的已验 PR 和合并 SHA 见 test_baseline_regression.py。 ERMT-102 见 test_native_verify.py 的回读不完整、仅重试一次和确认头提交变化用例。"
       },
       "paths": [
         {
@@ -81,8 +81,8 @@
           "id": "merge-eof-readback",
           "profile": "creator",
           "requires": [],
-          "focus": "模拟合并写入返回 EOF，分别回读已合并、相同头提交的 OPEN/MERGEABLE/CLEAN、UNKNOWN 或字段缺失及 BLOCKED。",
-          "expected": "已合并时只核实结果。仅 OPEN、头提交一致且同时为 MERGEABLE/CLEAN 时允许受限重试。其余不明状态转人工并保留合并请求与槽位。"
+          "focus": "模拟合并写入返回 EOF，分别回读已合并、相同头提交的 OPEN/MERGEABLE/CLEAN、UNKNOWN 或字段缺失及 BLOCKED。 同时模拟回读抛错、PR 编号不符、状态或头提交无效，以及可确认的头提交变化。",
+          "expected": "已合并时只核实结果。仅 OPEN、头提交一致且同时为 MERGEABLE/CLEAN 时允许受限重试。其余不明状态转人工并保留合并请求与槽位。 无法确认 PR 时报告 post_merge_readback_invalid 并转人工。有效回读确认开放 PR 头提交变化时标记 outdated。同头且明确可合并时最多重试一次。"
         },
         {
           "id": "stage2-verified-merge-source",
