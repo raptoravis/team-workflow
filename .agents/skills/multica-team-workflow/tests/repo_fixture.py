@@ -14,7 +14,11 @@ _template = None
 
 
 def create_seed(root, source=ROOT):
-    branch = git(source, "branch", "--show-current") or "main"
+    try:
+        branch = git(source, "branch", "--show-current") or "main"
+    except RuntimeError:
+        # Snapshot-based test runs do not include the source repository's .git.
+        branch = "main"
     bare = root / "seed.git"
     work = root / "work"
     template = root / "template"

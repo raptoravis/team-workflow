@@ -5,9 +5,9 @@ import hashlib
 import json
 import uuid
 
-from native_contract import (CONTROL_LABEL, EXPLORE_LABELS, ISSUE_BUG_SOURCE_LABEL, MERGE_SLOT_KEY, POLICY, PR_TYPE_LABELS,
-                             WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, format_utc, parse_work_schedule,
-                             parse_work_window, work_schedule_state)
+from native_contract import (CONTROL_HOLDS, CONTROL_LABEL, EXPLORE_LABELS, ISSUE_BUG_SOURCE_LABEL, MERGE_SLOT_KEY,
+                             POLICY, PR_TYPE_LABELS, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, format_utc, issue_labels,
+                             issue_meta, matches_control, parse_work_schedule, parse_work_window, work_schedule_state)
 from workflow_admin import project_issues
 
 CLOSING_KEY = "mtw_native_drain_closing"
@@ -74,10 +74,10 @@ def intake_closed(meta, now=None):
     return False
 
 
-def _check_control(api, iid, project, scope, *, followup_issue=None):
-    from native_contract import matches_control
-    item = api("issue", "get", iid)
-    meta = item.get("metadata") or {}
+def check_intake_control(api, iid, project, scope, *, followup_issue=None, check_holds=False, item=None):
+    if item is None:
+        item = api("issue", "get", iid)
+    meta = issue_meta(item)
     if (not matches_control(item, iid, project, scope) or meta.get("mtw_native_scope") != scope
             or not meta.get("mtw_dispatcher_id")):
         raise ValueError("Invalid intake CONTROL")
@@ -92,7 +92,12 @@ def _check_control(api, iid, project, scope, *, followup_issue=None):
                 raise IntakeClosed("Issue not in active drain batch")
     elif intake_closed(meta):
         raise IntakeClosed("Draining existing issues")
+    if check_holds and any(meta.get(k) for k in CONTROL_HOLDS):
+        raise ValueError("Held CONTROL")
     return meta
+
+
+_check_control = check_intake_control
 
 
 @contextmanager
@@ -157,8 +162,8 @@ def before_cutoff(row, cutoff):
 def snapshot(rows, scope, control, *, cutoff=None):
     ids = []
     for iid, row in rows.items():
-        labels = {l["name"] for l in row.get("labels") or []}
-        owner = (row.get("metadata") or {}).get("mtw_native_scope")
+        labels = issue_labels(row)
+        owner = issue_meta(row).get("mtw_native_scope")
         if iid == control or CONTROL_LABEL in labels or closed(row):
             continue
         if ((owner == scope and labels & PR_TYPE_LABELS)
@@ -210,7 +215,7 @@ def arm(rows, scope, control, now, timezone_name, prior, *, origin=None, cutoff_
 
 
 def reason(row, excluded, now):
-    labels = {l["name"] for l in row.get("labels") or []}
+    labels = issue_labels(row)
     if "mtw:need-human" in labels or row.get("assignee_type") == "member":
         return "need_human"
     if row["status"] == "blocked" or row.get("blocked_count"):

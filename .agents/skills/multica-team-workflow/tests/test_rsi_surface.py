@@ -8,6 +8,9 @@ import types
 import unittest
 from pathlib import Path
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 TESTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
@@ -47,6 +50,17 @@ class RsiSurfaceContracts(unittest.TestCase):
         if qa_surface:
             scope["qa_surface"] = qa_surface
         return scope
+
+    def test_discover_roundtrip_is_only_for_doki_dev_verify(self):
+        for repo, branch, enabled in (("github.com/raptoravis/dokiworlds", "dev", True),
+                                      ("github.com/raptoravis/dokiworlds", "main", False),
+                                      ("github.com/example/webapp", "dev", False)):
+            scope = self._base_scope(repository=repo, branch=branch)
+            text, _ = sw.render_worker(scope, "verify", "mtw:verify", self.wt_root / "verify", 1,
+                                       self.repo, self.home, SCRIPTS, self.wt_root, None)
+            self.assertEqual("doki_discover_verify.py" in text, enabled)
+        for suffix in (".py", ".mjs"):
+            self.assertTrue((SCRIPTS / ("doki_discover_verify" + suffix)).is_file())
 
     def test_web_and_doki_projects_have_zero_prompt_or_schema_pollution(self):
         web_scope = self._base_scope(repository="github.com/example/webapp", branch="main")

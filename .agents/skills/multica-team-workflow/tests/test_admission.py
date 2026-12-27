@@ -4,6 +4,11 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 import test_native_dispatch as dispatch
 import test_native_verify as verify
 from native_admission import stage_one_blocker

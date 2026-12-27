@@ -6,6 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import task_environment as env
 
@@ -165,3 +168,13 @@ class TaskEnvironment(unittest.TestCase):
                 persistent_temp=str(persistent),
             )
             self.assertEqual(posix_sanitized["TMPDIR"], str(persistent))
+
+            # POSIX TEMP/TMP/TMPDIR pointing at acp-temp are all sanitized too.
+            posix_all = env.daemon_process_env(
+                {"PATH": "/usr/bin", "TEMP": str(ephemeral), "TMP": str(ephemeral), "TMPDIR": str(ephemeral)},
+                platform="linux",
+                persistent_temp=str(persistent),
+            )
+            self.assertEqual(posix_all["TMPDIR"], str(persistent))
+            self.assertEqual(posix_all["TEMP"], str(persistent))
+            self.assertEqual(posix_all["TMP"], str(persistent))

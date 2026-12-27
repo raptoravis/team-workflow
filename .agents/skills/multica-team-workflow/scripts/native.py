@@ -926,10 +926,6 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
             (n for n in old.get("agents", []) if n.get("role") in accepted_titles and (n.get("engine") or "").lower() == entry["engine"]),
             {},
         )
-        # Tier this entry independently of Dispatch only when the operator asked for it
-        # (explicit override or --model-tier), when Generalbot has no saved model on a
-        # catalog engine, when its engine differs from Dispatch, or when its saved model
-        # already diverged from Dispatch.
         explicit_request = bool(emodel or eeffort or model_tier is not None)
         first_general_on_catalog = (
             erole == "general"
@@ -937,9 +933,12 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
             and not dispatch_explicit_only
             and not prior_entry.get("model")
         )
+        # Compare with the previous Dispatch settings so matching companions
+        # follow a Dispatch-only change while independent choices survive reuse.
         diverged_from_dispatch = bool(
             entry["engine"] != node["engine"]
-            or (prior_entry.get("model") and prior_entry.get("model") != node.get("model"))
+            or (prior_entry.get("model") and prior_entry["model"] != prior.get("model"))
+            or ("thinking_level" in prior_entry and prior_entry["thinking_level"] != prior.get("thinking_level"))
         )
         if explicit_request or first_general_on_catalog or diverged_from_dispatch:
             entry_rt = next((r for r in all_rows if r["id"] == node_runtimes[entry["agent_name"]]), runtime)

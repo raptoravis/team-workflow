@@ -12,10 +12,14 @@ import unittest
 from itertools import zip_longest
 from pathlib import Path
 
-# Contract tests must never open a real password window on the developer's desktop.
-os.environ.setdefault("MTW_PASSWORD_POPUP", "0")
-
 TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+from env_isolation import (  # noqa: E402
+    AMBIENT_MULTICA_KEYS as _AMBIENT_MULTICA_KEYS,
+    isolate_test_env as _isolate_test_env,
+)
 
 ADMIN_MODULES = {
     "test_native",
@@ -43,6 +47,7 @@ INSTALL_MODULES = {
     "test_shared_cleanup",
     "test_work_window",
     "test_node_refresh",
+    "test_runtime_bundle",
     "test_runtime_release",
     "test_runtime_auth",
     "test_runtime_arguments",
@@ -69,6 +74,7 @@ _HEAVY_MODULES = frozenset({
     "test_work_window",
     "test_general_patrol_optimization",
     "test_testbot",
+    "test_runtime_bundle",
     "test_runtime_release",
     "test_issue_workspace",
     "test_qa_paths",
@@ -106,7 +112,7 @@ def shard(module):
 
 
 def _worker_init(tests_dir_str, verified_runtime="", template=None):
-    os.environ.setdefault("MTW_PASSWORD_POPUP", "0")
+    _isolate_test_env()
     for folder in (str(Path(tests_dir_str).parent / "scripts"), tests_dir_str):
         if folder not in sys.path:
             sys.path.insert(0, folder)
@@ -180,6 +186,7 @@ def _git_path():
 
 
 def main(argv=None):
+    _isolate_test_env()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=("core", "install", "admin", "all"))
     parser.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker count (1 for serial)")

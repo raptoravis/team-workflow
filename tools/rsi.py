@@ -419,16 +419,19 @@ def _record_ledger_promotion(
     return doc
 
 
-def _published_snapshot(paths, branch, versions, *, runner):
+def _published_snapshot(paths, branch, versions, *, runner, prefer_ledger=False):
     """Use the last confirmed publication, even if the seed was advanced independently."""
     if paths["ledger"].is_file():
         ledger = json.loads(paths["ledger"].read_text(encoding="utf-8"))
         current = ledger.get("current") or {}
         if ledger.get("branch") != branch:
             raise ValueError("发布台账与目标分支不一致")
-        if (current.get("release") in versions
-                and re.fullmatch(r"[0-9a-f]{40}", current.get("sha") or "")):
-            return current["release"], current["sha"]
+        # A failed fast-forward can leave every node ahead of the last publication.
+        release, sha = current.get("release"), current.get("sha")
+        if (isinstance(release, str) and re.fullmatch(r"[0-9a-f]{24}", release)
+                and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+                and (prefer_ledger or release in versions)):
+            return release, sha
     # A pre-ledger installation is recoverable only if its checkout matches its active bundle.
     if len(versions) == 1 and compute_mtw_release_hash(paths["repo"]) in versions:
         sha = runner(["git", "rev-parse", "HEAD"], cwd=paths["repo"]).stdout.strip()
@@ -755,7 +758,8 @@ def cmd_promote(args: argparse.Namespace, *, runner=_run) -> int:
     repo = paths["repo"]
     nodes = node_releases(paths["state"])
     versions = _versions(nodes)
-    previous_release, previous_sha = _published_snapshot(paths, args.branch, versions, runner=runner)
+    previous_release, previous_sha = _published_snapshot(
+        paths, args.branch, versions, runner=runner, prefer_ledger=True)
     if args.no_fetch:
         candidate_sha = runner(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
     else:
@@ -767,68 +771,93 @@ def cmd_promote(args: argparse.Namespace, *, runner=_run) -> int:
                 "origin", f"refs/heads/{args.branch}"], cwd=repo)
     with _candidate_checkout(repo, candidate_sha, runner=runner) as candidate:
         candidate_release = compute_mtw_release_hash(candidate)
-        unchanged = _uniform_release(nodes) == candidate_release and not args.force
-        if not unchanged:
-            canary = run_canary_checks(candidate, paths["state"], live_repo=repo, runner=runner)
-    if unchanged:
-        if args.apply and not args.no_fetch:
-            _advance_seed(repo, args.branch, candidate_sha, candidate_release, runner=runner)
-        print(json.dumps({"status": "up_to_date", "active_release": candidate_release,
-                          "head_sha": candidate_sha, "node_releases": nodes}, ensure_ascii=False, indent=2))
-        return 0
-    report = {
-        "mode": "apply" if args.apply else "preview",
-        "from_release": previous_release,
-        "from_sha": previous_sha,
-        "node_releases": nodes,
-        "mixed_releases": len(versions) > 1,
-        "candidate_release": candidate_release,
-        "candidate_sha": candidate_sha,
-        "canary_ok": canary["ok"],
-        "refresh_strategy": canary["refresh_strategy"],
-        "canary_checks": canary["results"],
-    }
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    if not canary["ok"]:
-        return 1
+        if _uniform_release(nodes) == candidate_release and not args.force:
+            if args.apply and not args.no_fetch:
+                _check_seed_target(repo, args.branch, candidate_sha, runner=runner)
+                _verify_installed(paths["state"], candidate_release)
+                _advance_seed(repo, args.branch, candidate_sha, candidate_release, runner=runner)
+                if previous_release and previous_release != candidate_release:
+                    _record_ledger_promotion(
+                        paths["ledger"], previous_release=previous_release, previous_sha=previous_sha,
+                        current_release=candidate_release, current_sha=candidate_sha,
+                        branch=args.branch, note="promote",
+                    )
+            print(json.dumps({"status": "up_to_date", "active_release": candidate_release,
+                              "head_sha": candidate_sha, "node_releases": nodes}, ensure_ascii=False, indent=2))
+            return 0
 
-    if not args.apply:
-        print("\n[金丝雀预检全绿] 确认晋升请在交互终端运行本命令并追加 `--apply`（将触发标准共享工作流密码验证）。")
-        return 0
+        canary = run_canary_checks(candidate, paths["state"], live_repo=repo, runner=runner)
+        report = {
+            "mode": "apply" if args.apply else "preview",
+            "from_release": previous_release,
+            "from_sha": previous_sha,
+            "node_releases": nodes,
+            "mixed_releases": len(versions) > 1,
+            "candidate_release": candidate_release,
+            "candidate_sha": candidate_sha,
+            "canary_ok": canary["ok"],
+            "refresh_strategy": canary["refresh_strategy"],
+            "canary_checks": canary["results"],
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if not canary["ok"]:
+            return 1
+
+        if not args.apply:
+            print("\n[金丝雀预检全绿] 确认晋升请在交互终端运行本命令并追加 `--apply`（将触发标准共享工作流密码验证）。")
+            return 0
+
+        if not args.no_fetch:
+            _check_seed_target(repo, args.branch, candidate_sha, runner=runner)
+        elif compute_mtw_release_hash(repo) != candidate_release:
+            raise ValueError("本地运行时代码与预检的 HEAD 不一致")
+        if compute_mtw_release_hash(candidate) != candidate_release:
+            raise ValueError("预检期间候选运行时代码已变化，请重新运行预检")
+
+        # Run the pinned Wizard against the registered installation without moving the seed.
+        wizard_py = candidate / MTW_REL / "scripts" / "wizard.py"
+        apply_cmd = [sys.executable, str(wizard_py), "--reuse",
+                     "--repo-dir", str(repo), "--state-dir", str(paths["state"])]
+        if canary["refresh_strategy"] == "refresh-nodes":
+            apply_cmd.extend(["--refresh-nodes", "all"])
+        if args.force:
+            apply_cmd.append("--force")
+        apply_cmd.append("--apply")
+
+        proc = runner(apply_cmd, capture=False, check=False, timeout=None)
+        if proc.returncode:
+            return proc.returncode
+        _verify_installed(paths["state"], candidate_release)
 
     if not args.no_fetch:
         _advance_seed(repo, args.branch, candidate_sha, candidate_release, runner=runner)
-    elif compute_mtw_release_hash(repo) != candidate_release:
-        raise ValueError("本地运行时代码与预检的 HEAD 不一致")
-    wizard_py = paths["repo"] / MTW_REL / "scripts" / "wizard.py"
-    apply_cmd = [sys.executable, str(wizard_py), "--reuse", "--repo-dir", str(paths["repo"]), "--state-dir", str(paths["state"])]
-    if canary["refresh_strategy"] == "refresh-nodes":
-        apply_cmd.extend(["--refresh-nodes", "all"])
-    if args.force:
-        apply_cmd.append("--force")
-    apply_cmd.append("--apply")
-
-    proc = runner(apply_cmd, capture=False, check=False, timeout=None)
-    if proc.returncode == 0:
-        _verify_installed(paths["state"], candidate_release)
-        _record_ledger_promotion(
-            paths["ledger"],
-            previous_release=previous_release,
-            previous_sha=previous_sha,
-            current_release=candidate_release,
-            current_sha=candidate_sha,
-            branch=args.branch,
-            note="promote",
-        )
-    return proc.returncode
+    _record_ledger_promotion(
+        paths["ledger"],
+        previous_release=previous_release,
+        previous_sha=previous_sha,
+        current_release=candidate_release,
+        current_sha=candidate_sha,
+        branch=args.branch,
+        note="promote",
+    )
+    return 0
 
 
-def _advance_seed(repo, branch, sha, release, *, runner):
+def _check_seed_target(repo, branch, sha, *, runner):
+    if runner(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo).stdout.strip():
+        raise ValueError("引导仓存在本地变更，请先处理后再晋升")
     # Recheck the tracked ref before applying a potentially long-running canary.
     ref = f"refs/remotes/origin/{branch}"
     runner(["git", "fetch", "--no-tags", "origin", f"refs/heads/{branch}:{ref}"], cwd=repo)
     if runner(["git", "rev-parse", "--verify", ref], cwd=repo).stdout.strip() != sha:
         raise ValueError("预检期间目标分支已变化，请重新运行预检")
+    # Reject a divergent local branch before changing any nodes.
+    local = f"refs/heads/{branch}"
+    if runner(["git", "show-ref", "--verify", "--quiet", local], cwd=repo, check=False).returncode == 0:
+        runner(["git", "merge-base", "--is-ancestor", local, sha], cwd=repo)
+
+
+def _advance_seed(repo, branch, sha, release, *, runner):
     runner(["git", "checkout", branch], cwd=repo)
     runner(["git", "merge", "--ff-only", sha], cwd=repo)
     if (runner(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip() != sha

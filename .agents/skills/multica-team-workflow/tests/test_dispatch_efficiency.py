@@ -1,4 +1,5 @@
 import json
+import subprocess
 from datetime import timedelta
 from pathlib import Path
 import tempfile
@@ -6,6 +7,10 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
+import sys
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 import test_native_dispatch as fixtures
 import test_native_verify as verify
 import test_qa_paths as qa
@@ -569,6 +574,42 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
         self.assertEqual(merged["writes"], 3)
         self.assertEqual(merged["notifications"]["sent"], 1)
         self.assertEqual(first.report["notifications"]["sent"], 1)
+
+    def test_candidate_remote_requires_exact_ref_and_verified_ancestor(self):
+        import dispatch_runtime
+
+        ws = {"issue": "feature", "path": str(self.home / "feature"), "branch": "mtw/issue-feature-after-12"}
+        ref = "refs/heads/fix/issue-feature-after-12"
+        remote, head = "a" * 40, "b" * 40
+        published = f"4.n.verify.v:23:{remote}:3.n.verify.v:2.n.review.r:1.n.dev.d:{head}:{head}:-:-:{head}"
+        meta = dict(mtw_remote="fix/issue-feature-after-12", mtw_pr="23", mtw_published=published)
+        item = {"id": "feature", "metadata": meta}
+        row = f"{remote}\t{ref}\n"
+        with patch.object(dispatch_runtime, "_git_output", return_value=""):
+            self.assertEqual(dispatch_runtime._delivery_remote(dict(id="feature"), ws, head), "-")
+            with self.assertRaisesRegex(ValueError, "missing"):
+                dispatch_runtime._delivery_remote(item, ws, head)
+        for wrong in ({}, dict(meta, mtw_remote="fix/issue-feature"), dict(meta, mtw_pr="12"),
+                      dict(meta, mtw_published="malformed"), dict(meta, mtw_published=published.replace(remote, head))):
+            with self.subTest(wrong=wrong), patch.object(dispatch_runtime, "_git_output", return_value=row) as git:
+                with self.assertRaisesRegex(ValueError, "publication"):
+                    dispatch_runtime._delivery_remote(dict(item, metadata=wrong), ws, head)
+                self.assertEqual(git.call_count, 1)
+        with patch.object(dispatch_runtime, "_git_output", side_effect=[row, ""]) as git:
+            self.assertEqual(dispatch_runtime._delivery_remote(item, ws, head), remote)
+            self.assertEqual([call.args for call in git.call_args_list], [
+                ("ls-remote", "--heads", "origin", ref),
+                ("merge-base", "--is-ancestor", remote, head),
+            ])
+        for response in (row + row, row.replace(ref, ref + "-other"), f"bad\t{ref}\n"):
+            with patch.object(dispatch_runtime, "_git_output", return_value=response), self.assertRaises(ValueError):
+                dispatch_runtime._delivery_remote(item, ws, head)
+        with patch.object(dispatch_runtime, "_git_output", side_effect=[row, subprocess.CalledProcessError(1, "git")]):
+            with self.assertRaisesRegex(ValueError, "candidate HEAD"):
+                dispatch_runtime._delivery_remote(item, ws, head)
+        with patch.object(dispatch_runtime, "_git_output", side_effect=subprocess.CalledProcessError(128, "git")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                dispatch_runtime._delivery_remote(item, ws, head)
 
     def test_worker_preflight_and_submit_for_dev_and_review(self):
         import dispatch_runtime

@@ -331,6 +331,13 @@ def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_ro
             content = cli_qa_instructions(content, scope)
         else:
             content += doki_qa_instructions(scope, repo, scripts_dir)
+    if role == "verify" and (scope["repository"], scope["branch"]) == ("github.com/raptoravis/dokiworlds", "dev"):
+        content += (
+            "\n涉及手机发现页访客进入 V3 故事并退出时，在候选工作树根目录执行专项浏览器验收 "
+            f'python -B "{Path(scripts_dir) / "doki_discover_verify.py"}" --evidence-dir "树外新目录"。'
+            "工具沿用 .mtw/verify 隔离启动与清理，临时发布 19 张搜索卡片，验证关闭分发、模拟分发同序及重排。"
+            "记录 JSON、截图、实际偏移和模拟范围，区分替代夹具与原作品。仍须执行标准门禁与工单其他验收要求。\n"
+        )
     content += "\n" + scope_marker(scope, name, role) + "\n"
     return content, policy
 

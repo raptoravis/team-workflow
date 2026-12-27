@@ -92,23 +92,10 @@ def migrate_sessions(home, config, apply=False):
     origins = state.get("embedded") or {}
     if origins.get("native_scope", scope) != scope or origins.get("dispatcher_agent", dispatcher) != dispatcher:
         raise ValueError("Issue origin registry changed")
-    import multica_api
-    if multica_api.is_real_cli(cli) and multica_api.current_session() is not None:
-        from workflow_admin import project_issues
-        rows = list(project_issues(config, cli, fields="id,title,project_id,creator_type,creator_id,metadata,labels"))
-    else:
-        rows, seen, offset = [], set(), 0
-        while True:
-            page = cli("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100", "--offset", str(offset),
-                       "--fields", "id,title,project_id,creator_type,creator_id,metadata,labels")
-            batch = page["issues"]
-            if any(i["id"] in seen for i in batch) or (page.get("has_more") and not batch):
-                raise ValueError("Incomplete project issue inventory")
-            rows.extend(batch)
-            seen.update(i["id"] for i in batch)
-            if not page.get("has_more"):
-                break
-            offset += len(batch)
+    from workflow_admin import project_issues
+    rows = list(project_issues(
+        config, cli, fields="id,title,project_id,creator_type,creator_id,metadata,labels", verify_project=False,
+    ))
     def managed_kind(item):
         if work_item_source_valid(item, origins.get("qa_origin_agent_ids", []),
                                   origins.get("issue_origin_agent_ids", []), scope, config["project"],

@@ -5,15 +5,21 @@ Step 2: Ticketed routing -> Featurebot (`mtw:type:catalog`, skips Review -> Veri
         Devbot (`bug`/`feature`/`opt`/`ci` -> Reviewbot -> Verifybot).
 """
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import dispatch_runtime
@@ -252,7 +258,7 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
             meta={"mtw_native_scope": self.scope, "mtw_dispatcher_id": "dispatch-1"},
         )
 
-    def test_step1_qa_stages_drafts_then_issuebot_submits_and_finalizes(self):
+    def _start_qa_session(self):
         qa_ticket = "100.abc.qa.qa-1"
         self.cli.add_issue(
             "qa-sess-1",
@@ -274,6 +280,78 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
             },
         )
         self.cli.runs["qa-sess-1"].append({"id": "run-qa-1", "issue_id": "qa-sess-1", "agent_id": "qa-1", "status": "running"})
+        return qa_ticket
+
+    @patch.object(sys, "platform", "win32")
+    def test_windows_stage_checks_metadata_before_comment_and_hands_off_only_registered_drafts(self):
+        ticket = self._start_qa_session()
+        iid = "qa-sess-1"
+        writes = []
+
+        def checked_cli(*args, **kwargs):
+            command = multica_api.cli_command(*args)
+            multica_api.check_command_length(command)
+            if args[:3] == ("issue", "metadata", "set"):
+                writes.append(command)
+            result = self.cli(*args, **kwargs)
+            if args[:3] == ("issue", "comment", "add"):
+                result["id"] = str(uuid.uuid4())
+            return result
+
+        def units(command):
+            return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 + 1
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(multica_api, "cli", checked_cli):
+            body = Path(tmp) / "draft.md"
+            body.write_text("复现步骤", encoding="utf-8")
+            argv = [
+                "--workspace-id", "ws-1", "--project", "proj-1", "--scope", self.scope, "--profile", "qa profile",
+                "stage", "--issue", iid, "--ticket", ticket, "--agent", "qa-1", "--kind", "bug",
+                "--priority", "medium", "--feature-id", "login", "--test-layers", "unit,e2e",
+                "--description-file", str(body), "--title",
+            ]
+
+            def stage(title, expected_code):
+                with patch.object(sys, "stdout", io.StringIO()) as output:
+                    self.assertEqual(copy_context().run(intake_handoff.main, argv + [title]), expected_code)
+                    return json.loads(output.getvalue())
+
+            title = '登录 "边界" 🚀'
+            oversized = stage("x" * 32767, 2)
+            self.assertEqual(oversized["count"], 0)
+            self.assertIn("缩短", oversized["error"])
+            self.assertFalse(self.cli.comments[iid])
+            self.assertNotIn("mtw_intake_requests", self.cli.issues[iid]["metadata"])
+            self.assertEqual(stage(title, 0)["count"], 1)
+            meta = self.cli.issues[iid]["metadata"]
+            first = meta["mtw_intake_requests"]
+            # A second entry has the same encoded size before padding (fixed-width IDs).
+            probe = writes[0].copy()
+            payload = json.loads(first)
+            payload["items"] *= 2
+            probe[probe.index("--value") + 1] = intake_handoff._compact_json(payload)
+            boundary = title + "x" * (32767 - units(probe))
+            for _ in range(2):
+                error = stage(boundary + "x", 2)
+                self.assertEqual(error["status"], "error")
+                self.assertEqual(error["count"], 1)
+                self.assertIn("handoff", error["error"])
+                self.assertEqual(len(self.cli.comments[iid]), 1)
+                self.assertEqual(meta["mtw_intake_requests"], first)
+
+            self.assertEqual(stage(boundary, 0)["count"], 2)
+            self.assertEqual(units(writes[-1]), 32767)
+            items = json.loads(meta["mtw_intake_requests"])["items"]
+            self.assertEqual([i["comment_id"] for i in items], [c["id"] for c in self.cli.comments[iid]])
+
+        result = intake_handoff.handoff_to_issuebot(
+            checked_cli, project="proj-1", scope=self.scope, issue_id=iid, ticket=ticket, agent="qa-1", wake=False,
+        )
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(meta["mtw_result"], f"{ticket}:intake")
+
+    def test_step1_qa_stages_drafts_then_issuebot_submits_and_finalizes(self):
+        qa_ticket = self._start_qa_session()
 
         # QAbot stages both a testcase and a bug finding (cannot directly create business issues)
         s1 = intake_handoff.stage_finding(
@@ -463,6 +541,55 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         d._control_meta = dict(cli.issues["ctrl-1"]["metadata"])
         d._inspect_pools()
         return d, cli, cfg
+
+    def test_explore_drafts_keep_distinct_paths_and_stop_at_duplicate(self):
+        from test_qa_paths import path
+
+        exp, _, _ = self._make_dispatcher("qa")
+        worker = exp._pool_status["qa"][0]
+        worker["limit"] = 4
+        exp._gh_branch_tip = lambda: "a" * 40
+        exp._collect_probe_drafts = lambda *_: []
+        exp._select_next_qa_target = MagicMock(side_effect=[
+            dict(category="game", feature={"id": " dialogue "}, path=path(pid), worker=worker)
+            for pid in ("opening", "ending", "opening")
+        ])
+        exp._create_explore_intake_carrier = MagicMock()
+        exp._run_qa_lane([])
+
+        drafts = exp._create_explore_intake_carrier.call_args.kwargs["drafts"]
+        self.assertEqual([d["title"] for d in drafts],
+                         ["mtw:[explore] dialogue / opening", "mtw:[explore] dialogue / ending"])
+        for draft in drafts:
+            self.assertEqual(draft["feature_id"], "dialogue")
+            self.assertEqual(draft["priority"], "P1")
+            self.assertIn("MTW_QA_PATH", draft["body"])
+
+    def test_direct_deploy_wait_allows_refactor_after_missing_sweep_target(self):
+        exp, _, _ = self._make_dispatcher("qa")
+        exp.unified_intake = False
+        worker = exp._pool_status["qa"][0]
+        worker.update(has_qa_sweep=True, has_qa_refactor=False)
+        exp._settle_and_dispatch_explore_items = lambda *_: dict(
+            deploy_tip="a" * 40, deploy_unavailable=False, deploy_running=True, check_live=True, live=False)
+        exp._should_dispatch_sweep = exp._should_dispatch_refactor = lambda _: True
+        exp._select_next_sweep_target = MagicMock(return_value=None)
+        exp._gh_list_code_modules = lambda _: ["backend"]
+        exp._select_next_qa_target = MagicMock()
+        exp._claim_and_assign = MagicMock(return_value=False)
+        exp._run_qa_lane([])
+        exp._select_next_sweep_target.assert_called_once()
+        exp._select_next_qa_target.assert_not_called()
+        exp._claim_and_assign.assert_not_called()
+
+        worker["has_qa_refactor"] = True
+        exp._run_qa_lane([])
+        exp._claim_and_assign.assert_called_once()
+        issue, role, chosen = exp._claim_and_assign.call_args.args
+        self.assertIs(chosen, worker)
+        self.assertEqual(role, "qa")
+        self.assertTrue(issue["title"].startswith("mtw:[explore] refactor:backend-"))
+        self.assertIn("qa_mode=refactor", issue["description"])
 
     def test_step1_explorebot_queues_unified_intake_and_step2_dispatchbot_routes_all(self):
         # Step 1: Explorebot (mode="qa") queues ONE unassigned mtw:type:explore + mtw:intake:pending carrier
@@ -1084,6 +1211,8 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
             dir_name = names["directory"]
             branch_name = names["branch"]
             wt_dir = root / dir_name
+            _git(repo, "remote", "add", "origin", str(repo))
+            _git(repo, "branch", names["remote"], base_sha)
             _git(repo, "worktree", "add", "-b", branch_name, str(wt_dir), "HEAD")
             common_dir = str((Path(_git(wt_dir, "rev-parse", "--git-common-dir"))).resolve())
             ws_record = {
@@ -1140,6 +1269,20 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
             prev_cwd = Path.cwd()
             try:
                 os.chdir(wt_dir)
+                # A matching branch at BASE is not enough to prove a prior delivery.
+                tc_meta = cli.issues[tc_iid]["metadata"]
+                with self.assertRaisesRegex(ValueError, "publication"):
+                    intake_handoff.handoff_to_issuebot(
+                        cli_with_trigger, project="proj-1", scope=scope, issue_id=tc_iid,
+                        ticket=tc_tk, agent="tc-1", after="review", base=base_sha,
+                    )
+                for field in ("mtw_candidate", "mtw_candidate_files", "mtw_intake_after", "mtw_result"):
+                    self.assertNotIn(field, tc_meta)
+                old_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+                tc_meta.update(mtw_remote=names["remote"], mtw_pr="12", mtw_published=(
+                    f"190.d.verify.v:12:{base_sha}:180.v.verify.v:170.r.review.r:"
+                    f"160.tc.testcase.tc-1:{base_sha}:{base_sha}:-:-:{old_tree}"
+                ))
                 ho = intake_handoff.handoff_to_issuebot(
                     cli_with_trigger, project="proj-1", scope=scope, issue_id=tc_iid,
                     ticket=tc_tk, agent="tc-1", after="review", base=base_sha,
@@ -1148,6 +1291,7 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
                 os.chdir(prev_cwd)
 
             self.assertIn("candidate", ho)
+            self.assertEqual(contract.parse_candidate(ho["candidate"])["remote"], base_sha)
             self.assertEqual(ho["files"], 1)
             self.assertIn("mtw_candidate_files", cli.issues[tc_iid]["metadata"])
 
@@ -1678,7 +1822,20 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
                 with patch.object(sys, "argv", argv), \
                         patch.object(dev_checks, "installed_home", return_value=home), \
                         patch.object(dev_checks, "authorize", side_effect=fake_scan_auth), \
-                        patch.object(dev_checks, "snapshot", return_value={"paths": [".mtw/features/index.json"], "tree": "a" * 40}), \
+                        patch.object(
+                            dev_checks,
+                            "snapshot",
+                            return_value={
+                                "paths": [".mtw/features/index.json"],
+                                "entries": [{
+                                    "old_mode": "000000",
+                                    "new_mode": "100644",
+                                    "status": "A",
+                                    "path": ".mtw/features/index.json",
+                                }],
+                                "tree": "a" * 40,
+                            },
+                        ), \
                         self.assertRaisesRegex(ValueError, "Missing or invalid feature catalog JSON"):
                     dev_checks.main()
             finally:
@@ -1889,6 +2046,105 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
         sweeps = [x for x in reqs["items"] if x["kind"] == "explore" and " sweep:" in x["title"]]
         self.assertEqual(len(sweeps), 1)
         self.assertEqual(sweeps[0]["title"], "mtw:[explore] sweep:backend")
+
+    def test_consolidated_parallel_reads_and_single_control_get_on_followup_intake(self):
+        import threading
+        import multica_api
+        import queue_drain
+
+        helper = UnifiedTwoStepDispatchAndVerifyTest()
+        _, cli, cfg = helper._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+
+        # 1) Testcasebot followup_issue path calls `issue get CONTROL` ONLY ONCE (no double read),
+        #    and still enforces drain batch membership, pause, and CONTROL_HOLDS.
+        tc_tk = "500.t1.testcase.test-1"
+        cli.add_issue(
+            "tc-1", title="mtw:[testcase] checkout", status="in_progress", assignee="test-1",
+            labels=[contract.TESTCASE_LABEL],
+            meta={
+                "mtw_native_scope": scope, "mtw_ticket": tc_tk,
+                "mtw_native_claim": json.dumps({
+                    "ticket": tc_tk, "role": "testcase", "agent": "test-1",
+                    "control_issue": "ctrl-1", "state": "assigned", "run_id": "run-tc-1",
+                }),
+            },
+        )
+        cli.runs["tc-1"].append({"id": "run-tc-1", "issue_id": "tc-1", "agent_id": "test-1", "status": "running"})
+
+        recorded = []
+        orig_cli = cli
+        def tracking_cli(*args, **kw):
+            recorded.append(args)
+            return orig_cli(*args, **kw)
+
+        with patch.object(dispatch_runtime, "parallel_reads", wraps=dispatch_runtime.parallel_reads) as spy_pr:
+            res = intake_handoff.stage_finding(
+                tracking_cli, project="proj-1", scope=scope, issue_id="tc-1",
+                ticket=tc_tk, agent="test-1", kind="bug", title="结账失败", description="复现步骤",
+            )
+        self.assertEqual(res["status"], "staged")
+        self.assertEqual(spy_pr.call_count, 0)  # fake cli stays deterministic/sequential
+        ctrl_gets = [c for c in recorded if c[:3] == ("issue", "get", "ctrl-1")]
+        self.assertEqual(len(ctrl_gets), 1)
+
+        # Hold and drain checks still work via unified queue_drain.check_intake_control (including item reuse)
+        ctrl_item = cli.issues["ctrl-1"]
+        ctrl_item["metadata"]["mtw_native_operator_hold"] = "manual"
+        with self.assertRaisesRegex(ValueError, "Held CONTROL"):
+            queue_drain.check_intake_control(
+                tracking_cli, "ctrl-1", "proj-1", scope, followup_issue="tc-1", check_holds=True, item=ctrl_item,
+            )
+        self.assertEqual(len([c for c in recorded if c[:3] == ("issue", "get", "ctrl-1")]), 1)
+        ctrl_item["metadata"].pop("mtw_native_operator_hold")
+
+        # 2) When invoked with real multica_api.cli, intake_handoff and worker_done fetch
+        #    `issue get` + `issue runs --active` concurrently via parallel_reads.
+        barrier = threading.Barrier(2, timeout=5)
+        def concurrent_cli(*args, **kw):
+            if args in (("issue", "get", "tc-1"), ("issue", "runs", "tc-1", "--active")):
+                barrier.wait()
+            return orig_cli(*args, **kw)
+
+        with patch.object(multica_api, "cli", side_effect=concurrent_cli):
+            handoff_res = intake_handoff.handoff_to_issuebot(
+                multica_api.cli, project="proj-1", scope=scope, issue_id="tc-1",
+                ticket=tc_tk, agent="test-1", after="human", wake=False,
+            )
+        self.assertEqual(handoff_res["status"], "handoff")
+
+        barrier.reset()
+        with patch.object(multica_api, "cli", side_effect=concurrent_cli):
+            done_res = dispatch_runtime.worker_done(multica_api.cli, "tc-1", tc_tk)
+        self.assertIn("wake", done_res)
+
+        # Issuebot inspect/finalize also use parallel_reads with real multica_api.cli
+        ib_tk = "510.i1.issue.issue-1"
+        cli.issues["tc-1"]["status"] = "in_review"
+        cli.issues["tc-1"]["assignee_id"] = "issue-1"
+        cli.issues["tc-1"]["labels"].append({"id": cli.labels[contract.INTAKE_STAGE], "name": contract.INTAKE_STAGE})
+        cli.issues["tc-1"]["metadata"]["mtw_ticket"] = ib_tk
+        cli.issues["tc-1"]["metadata"]["mtw_native_claim"] = json.dumps({
+            "ticket": ib_tk, "role": "issue", "stage": contract.INTAKE_STAGE,
+            "agent": "issue-1", "state": "assigned", "run_id": "run-ib-1",
+        })
+        cli.runs["tc-1"] = [{"id": "run-ib-1", "issue_id": "tc-1", "agent_id": "issue-1", "status": "running"}]
+
+        barrier.reset()
+        with patch.object(multica_api, "cli", side_effect=concurrent_cli):
+            inspected = intake_handoff.inspect_handoff(
+                multica_api.cli, project="proj-1", scope=scope, issue_id="tc-1", ticket=ib_tk, agent="issue-1",
+            )
+        self.assertEqual(len(inspected["items"]), 1)
+
+        barrier.reset()
+        with patch.object(multica_api, "cli", side_effect=concurrent_cli):
+            fin = intake_handoff.finalize_handoff(
+                multica_api.cli, project="proj-1", scope=scope, issue_id="tc-1", ticket=ib_tk, agent="issue-1",
+                results=[{"draft_id": inspected["items"][0]["id"], "status": "skipped", "note": "dup"}],
+                wake=False,
+            )
+        self.assertEqual(fin["status"], "done")
 
 
 if __name__ == "__main__":

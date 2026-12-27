@@ -47,6 +47,7 @@ SAFE_ENV_KEYS = frozenset({
 _INPROC_LOCKS_GUARD = threading.Lock()
 _INPROC_LOCKS = {}
 _KERNEL32 = None
+_SCRIPT_PATH = Path(__file__).resolve()
 
 
 def _get_inproc_lock(key):
@@ -1251,7 +1252,7 @@ def _start_supervisor(root, sha, snapshot, python_exe, frontend_port, backend_po
     sup_log = logs / f"supervisor-{sha[:12]}.log"
     cmd = [
         sys.executable,
-        str(Path(__file__).resolve()),
+        str(_SCRIPT_PATH),
         "_supervise",
         "--root", str(root),
         "--sha", sha,

@@ -23,6 +23,7 @@ from native_autopilots import (GENERAL_RULES, execution_history, general_rule_as
                                rule_specs, schedule_overdue, scheduled_status, validate_schedule)
 from native_contract import CONTROL_LABEL, matches_control, parse_candidate, scope_digest
 from setup_workflow import matches_scope
+from workflow_admin import project_issues as _project_issues
 
 CST = timezone(timedelta(hours=8))
 FIELDS = ("id,identifier,project_id,workspace_id,title,status,status_category,priority,labels,metadata,"
@@ -140,27 +141,23 @@ def stamp(value):
     raise ValueError("缺少带时区的工单时间")
 
 
+def _created_sort_key(row):
+    value = row.get("created_at")
+    if value:
+        try:
+            return (0, stamp(value))
+        except ValueError:
+            pass
+    return (1, datetime.min.replace(tzinfo=CST))
+
+
 def project_issues(state, api):
-    rows = {}
-    total = None
-    while True:
-        page = api("issue", "list", "--project", state["project"], "--include-closed", "--fields", FIELDS,
-                   "--sort", "created_at", "--direction", "asc", "--limit", "100", "--offset", str(len(rows)))
-        if total is None:
-            total = page["total"]
-        if total != page["total"] or page["offset"] != len(rows):
-            raise ValueError("工单分页发生变化，停止汇总")
-        for row in page["issues"]:
-            if (row["project_id"] != state["project"] or row["workspace_id"] != state["workspace"]
-                    or row["id"] in rows):
-                raise ValueError("工单范围或分页重复")
-            rows[row["id"]] = row
-        if not page["has_more"]:
-            if len(rows) != total:
-                raise ValueError("工单数量未核齐")
-            return list(rows.values())
-        if not page["issues"] or len(rows) >= total:
-            raise ValueError("工单分页不完整")
+    rows = list(_project_issues(state, api, fields=FIELDS))
+    for row in rows:
+        if row.get("workspace_id") != state["workspace"]:
+            raise ValueError("工单范围或分页重复")
+    rows.sort(key=_created_sort_key)
+    return rows
 
 
 def _is_patrol_spec(spec):

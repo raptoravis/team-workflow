@@ -1,7 +1,6 @@
 """Bounded issue context for Dev and Review. Never echo raw Run output or other metadata."""
 import argparse
 import json
-import os
 import re
 import sys
 
@@ -10,13 +9,12 @@ from issue_workspace import needs_english_slug, regression_pr, workspace_names
 from native_contract import (
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_KEY,
-    active_claim_run,
-    needs_claim_history,
     parse_candidate,
+    parse_json_str,
     work_schedule_summary,
     work_window_summary,
 )
-from dispatch_runtime import _paths
+from dispatch_runtime import _paths, verify_worker_claim
 
 
 _SECRET_SPAN_RE = re.compile(
@@ -36,34 +34,17 @@ def preview(text, limit):
 
 def context(cli, args):
     iid = args.issue
-    pair = api.parallel_reads({
-        "issue": lambda: cli("issue", "get", iid),
-        "active": lambda: cli("issue", "runs", iid, "--active"),
-    })
-    item = pair["issue"]
-    meta = item.get("metadata") or {}
-    claim = json.loads(meta["mtw_native_claim"])
-    labels = {l["name"] for l in (item.get("labels") or []) if isinstance(l, dict) and l.get("name")}
-    if (item["id"] != iid or item["workspace_id"] != args.workspace or item["project_id"] != args.project
-            or meta.get("mtw_native_scope") != args.scope or item.get("assignee_id") != args.agent
-            or args.agent != os.environ.get("MULTICA_AGENT_ID", args.agent)
-            or claim.get("agent") != args.agent or claim.get("role") != args.role
-            or not claim.get("ticket") or claim["ticket"] != meta["mtw_ticket"]
-            or meta.get("mtw_consumed") == claim["ticket"] or item.get("blocked_count")
-            or labels & {"mtw:need-human", "ai-fix"}
-            or item.get("status") != ("in_progress" if args.role in ("dev", "testcase", "scan", "qa") else "in_review")):
-        raise ValueError("Worker identity changed")
-    history = cli("issue", "runs", iid) if needs_claim_history(claim, pair["active"]) else None
-    run = active_claim_run(claim, pair["active"], history)
-    if not run:
-        raise ValueError("Worker run changed")
+    item, meta, claim, labels, run = verify_worker_claim(
+        cli, iid, roles=(args.role,), agent=args.agent, workspace=args.workspace,
+        project=args.project, scope=args.scope, error_message="Worker identity changed",
+    )
     raw_title = item.get("title") or ""
     result = {k: item.get(k) for k in ("identifier", "title", "status", "priority", "creator_type", "creator_id")}
     result["title"] = preview(raw_title, 240)
     if args.role in ("dev", "testcase", "scan"):
         record = None
         if meta.get("mtw_issue_workspace"):
-            record = json.loads(meta["mtw_issue_workspace"])
+            record = parse_json_str(meta["mtw_issue_workspace"])
             if not isinstance(record, dict):
                 raise ValueError("Invalid Issue workspace record")
         after_pr = regression_pr(labels, meta, record)

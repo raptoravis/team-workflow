@@ -1,5 +1,8 @@
+import contextlib
 import copy
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -7,9 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import checks as checks_mod
+import dispatch_runtime
 import instructions
 import native_verify as nv
 from native_contract import (
@@ -88,6 +95,7 @@ class FakeVerifyIO:
             "unmerged": "",
             "untracked": "",
             "fetch_head": SHA_BASE,
+            "fetched_refs": [],
             "ancestors": {(SHA_BASE, SHA_BASE), (SHA_BASE, SHA_TIP), (SHA_BASE, SHA_COMMIT), (SHA_MERGED, SHA_MERGED), (SHA_MERGED, SHA_TIP)},
             "merge_tree_rc": 0,
             "remote_sha": "",
@@ -214,6 +222,7 @@ class FakeVerifyIO:
         if args == ("ls-files", "--others", "--exclude-standard"):
             return 0, st["untracked"], ""
         if args[0] == "fetch":
+            st["fetched_refs"].append(args[-1])
             return 0, "", ""
         if args[:2] == ("merge-base", "--is-ancestor"):
             ok = (args[2], args[3]) in st["ancestors"] or args[2] == args[3]
@@ -222,9 +231,10 @@ class FakeVerifyIO:
             return st["merge_tree_rc"], SHA_TREE if st["merge_tree_rc"] == 0 else "", ""
         if args[:2] == ("commit", "-m"):
             st["committed"].append(args[2])
+            parents = [st["head"]] + ([st["merge"]] if st["merge"] != "-" else [])
             st["head"] = SHA_COMMIT
             st["head_tree"] = st["tree"]
-            st["commits"][SHA_COMMIT] = {"tree": st["tree"], "parents": [SHA_BASE] if st["merge"] == "-" else [SHA_BASE, st["merge"]]}
+            st["commits"][SHA_COMMIT] = {"tree": st["tree"], "parents": parents}
             return 0, "[branch commit]", ""
         if args[:3] == ("show", "-s", "--format=%P"):
             return 0, " ".join(st["commits"][args[3]]["parents"]), ""
@@ -233,8 +243,29 @@ class FakeVerifyIO:
             return 0, out, ""
         if args[0] == "push":
             st["pushed"].append(args)
-            st["remote_sha"] = args[2].split(":")[0]
+            commit, ref = args[-1].split(":")
+            if args[1] != f"--force-with-lease={ref}:{st['remote_sha']}":
+                raise AssertionError("Push did not pin the observed remote")
+            st["remote_sha"] = commit
+            for pr in self.gh_state["prs"]:
+                if pr["state"] == "OPEN" and ref.endswith("/" + pr["headRefName"]):
+                    pr["headRefOid"] = st["remote_sha"]
             return 0, "", ""
+        if args[:2] == ("diff", "--cached") and "--raw" in args:
+            raw_spec = (st.get("diff_raw") or {}).get("staged")
+            if isinstance(raw_spec, str):
+                return 0, raw_spec, ""
+            if isinstance(raw_spec, list):
+                out = "".join(
+                    f":{old_m} {new_m} {'0' * 40} {'1' * 40} {status}\0{path}\0"
+                    for old_m, new_m, status, path in raw_spec
+                )
+                return 0, out, ""
+            out = "".join(
+                f":000000 100644 {'0' * 40} {'1' * 40} A\0{path}\0"
+                for path in st["diff_names"].get("staged", [])
+            )
+            return 0, out, ""
         if args[:2] == ("diff", "--cached") and "--name-only" in args:
             sep = "\0" if "-z" in args else "\n"
             return 0, sep.join(st["diff_names"].get("staged", [])), ""
@@ -478,7 +509,9 @@ class NativeVerifyTests(unittest.TestCase):
             # Unknown paths runs all scoped commands defensively
             self.assertEqual(len(checks_mod.select_commands_for_paths(spec, None)), 3)
 
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"500.n5.verify.{VER_ID}"
             self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
             io.git_state["diff_names"]["staged"] = ["backend/app/main.py"]
@@ -495,6 +528,8 @@ class NativeVerifyTests(unittest.TestCase):
 
     def test_check_scope_and_trusted_config_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
             spec = Path(tmp) / "checks.json"
             spec.write_text(json.dumps(dict(executor="host", commands=[["python", "-V"]],
                 scoped_commands=[dict(paths=["src/"], commands=[["pytest"]])])), encoding="utf8")
@@ -505,7 +540,7 @@ class NativeVerifyTests(unittest.TestCase):
                 ("stage-1", {}, "untrusted_checks_file"),
             ):
                 with self.subTest(stage=stage, error=error):
-                    io = FakeVerifyIO(tmp)
+                    io = FakeVerifyIO(work)
                     self._seed_issue(io, stage="mtw:verify:" + stage, ticket=f"500.n5.verify.{VER_ID}")
                     verifier = self._make_verifier(io)
                     verifier.runtime_home = Path(tmp)
@@ -553,7 +588,9 @@ class NativeVerifyTests(unittest.TestCase):
     def test_report_failure_after_checks_and_independent_acceptance(self):
         for stage, outcome in (("stage-1", "reject"), ("stage-2", "regression"), ("stage-1", "human")):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
-                io = FakeVerifyIO(tmp)
+                work = Path(tmp) / "work"
+                work.mkdir()
+                io = FakeVerifyIO(work)
                 ticket = f"500.n5.verify.{VER_ID}"
                 self._seed_issue(io, stage="mtw:verify:" + stage, ticket=ticket)
                 io.runs[ISSUE_ID].append(dict(id="run", status="running", agent_id=VER_ID))
@@ -572,7 +609,7 @@ class NativeVerifyTests(unittest.TestCase):
                     spec = Path(tmp) / "checks.json"
                     spec.write_text(json.dumps(dict(executor="host", commands=[["pytest"]])))
                     io.cmd_results[("pytest",)] = 1
-                    self.assertFalse(worker.run_checks(checks_file=spec, evidence_dir=tmp)["ok"])
+                    self.assertFalse(worker.run_checks(checks_file=spec, evidence_dir=Path(tmp) / "ev")["ok"])
                 self.assertNotIn("mtw_result", meta)
                 args = ["--action", "report-failure", "--ticket", ticket, "--outcome", outcome,
                         "--workspace", WS, "--project", PROJ, "--repository", REPO, "--branch", BRANCH,
@@ -676,6 +713,110 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertNotIn("Closes #42", body_val)
             self.assertNotIn("fixes #99", body_val)
 
+    def test_first_delivery_cannot_update_a_branch_created_after_the_remote_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            _, meta = self._seed_issue(io, stage="mtw:verify:deliver", ticket=f"600.n6.verify.{VER_ID}")
+            for field in ("mtw_pr", "mtw_remote", "mtw_published"):
+                meta.pop(field)
+            original = io.git
+            attempts = []
+
+            def race(cwd, *args, **kwargs):
+                if args[0] == "push":
+                    attempts.append(args)
+                    io.git_state["remote_sha"] = SHA_BASE
+                    raise RuntimeError("[rejected] (stale info)")
+                return original(cwd, *args, **kwargs)
+
+            io.git = race
+            result = self._make_verifier(io).deliver()
+            ref = f"refs/heads/fix/issue-{ISSUE_ID}"
+            self.assertEqual(attempts, [("push", f"--force-with-lease={ref}:", "origin", f"{SHA_COMMIT}:{ref}")])
+            self.assertEqual(result["outcome"], "outdated")
+            self.assertEqual(result["reasons"], ["remote_branch_changed"])
+            self.assertFalse(io.gh_state["created_prs"])
+            self.assertNotIn("mtw_published", meta)
+
+    def test_rework_submission_pins_open_pr_head_until_delivery(self):
+        for drift, outcome, reason in (
+            ("unchanged", "published", None),
+            ("deleted", "outdated", "remote_branch_changed"),
+            ("advance", "outdated", "remote_branch_changed"),
+            ("rewrite", "human", "remote_branch_rewritten"),
+            ("unowned", "human", "unowned_remote_branch"),
+            ("closed", "human", "rework_pr_mismatch"),
+            ("foreign", "human", "rework_pr_mismatch"),
+            ("changed_head", "human", "rework_pr_mismatch"),
+        ):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as tmp:
+                io = FakeVerifyIO(tmp)
+                claim, meta = self._seed_issue(io, stage="mtw:verify:deliver", ticket=f"600.n6.verify.{VER_ID}")
+                st = io.git_state
+                st.update(head=SHA_TIP, remote_sha=SHA_TIP)
+                st["commits"][SHA_TIP] = {"tree": SHA_BASE, "parents": [SHA_BASE]}
+                st["ancestors"].add((SHA_TIP, SHA_COMMIT))
+                meta["mtw_published"] = meta["mtw_published"].replace(SHA_COMMIT, SHA_TIP)
+                pr = dict(number=910, state="OPEN", headRefName=meta["mtw_remote"], headRefOid=SHA_TIP,
+                          baseRefName=BRANCH, isDraft=False, isCrossRepository=False,
+                          url="https://github.com/acme/demo/pull/910")
+                io.gh_state["prs"] = [pr]
+                io.gh_state["pr_view"]["910"] = pr
+
+                def git_output(*args):
+                    rc, out, _ = io.git(tmp, *args)
+                    if rc:
+                        raise subprocess.CalledProcessError(rc, args)
+                    return out
+
+                item = io.issues[ISSUE_ID]
+                ws = json.loads(meta["mtw_issue_workspace"])
+                staged = dict(base=SHA_BASE, head=SHA_TIP, merge="-", tree=SHA_TREE)
+                with patch.object(dispatch_runtime, "_verify_worker_assignment", return_value=(item, meta, {}, "run")), \
+                        patch.object(dispatch_runtime, "verify_registered_worktree", return_value=(ws, Path(io.worktree))), \
+                        patch.object(dispatch_runtime, "_git_output", side_effect=git_output), \
+                        patch.object(dispatch_runtime, "snapshot_staged_tree", return_value=staged), \
+                        patch.object(dispatch_runtime, "worker_done", return_value=dict(files=1, wake="requested")):
+                    dispatch_runtime.worker_submit(io.cli, ISSUE_ID, f"500.n5.dev.{DEV_ID}", "dev", DEV_ID,
+                                                   "review", base=SHA_BASE)
+                cand = meta["mtw_candidate"]
+                rev = f"510.n5.review.{REV_ID}:{cand}"
+                claim["input"] = f"520.n5.verify.{VER_ID}:{rev}"
+                meta.update(mtw_review_input=rev, mtw_reviewed=rev, mtw_tested=claim["input"],
+                            mtw_native_claim=json.dumps(claim))
+                if drift == "deleted":
+                    st["remote_sha"] = ""
+                elif drift in ("advance", "rewrite"):
+                    st["remote_sha"] = pr["headRefOid"] = SHA_TIP2
+                    if drift == "advance":
+                        st["ancestors"].add((SHA_TIP, SHA_TIP2))
+                elif drift == "unowned":
+                    meta.pop("mtw_published")
+                elif drift == "closed":
+                    pr["state"] = "CLOSED"
+                elif drift == "foreign":
+                    pr["isCrossRepository"] = True
+                elif drift == "changed_head":
+                    pr["headRefOid"] = SHA_TIP2
+                res = self._make_verifier(io).deliver()
+                self.assertEqual(res["outcome"], outcome, res.get("reasons"))
+                self.assertEqual(meta["mtw_result"], f"{claim['ticket']}:{outcome}")
+                remote_ref = f"refs/heads/{meta['mtw_remote']}"
+                if drift == "deleted":
+                    self.assertNotIn(remote_ref, st["fetched_refs"])
+                elif drift in ("advance", "rewrite"):
+                    self.assertIn(remote_ref, st["fetched_refs"])
+                if reason:
+                    self.assertEqual(res["reasons"], [reason])
+                    self.assertFalse(st["pushed"])
+                else:
+                    self.assertEqual(res["pr"], 910)
+                    self.assertEqual(st["pushed"], [("push", f"--force-with-lease={remote_ref}:{SHA_TIP}",
+                                                     "origin", f"{SHA_COMMIT}:{remote_ref}")])
+                    self.assertEqual(st["commits"][SHA_COMMIT]["parents"], [SHA_TIP])
+                self.assertFalse(io.gh_state["created_prs"])
+                self.assertEqual(nv.parse_candidate(cand)["remote"], SHA_TIP)
+
     def test_ci_auto_merge_enforces_slot_and_merges_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             io = FakeVerifyIO(tmp)
@@ -750,11 +891,13 @@ class NativeVerifyTests(unittest.TestCase):
         io.git_state.update(branch="", head=SHA_MERGED, tree=SHA_MERGED_TREE, head_tree=SHA_MERGED_TREE)
         io.runs[ISSUE_ID].append(dict(id="run", status="running", agent_id=VER_ID))
         meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), run_id="run"))
-        self.assertTrue(self._make_verifier(io).run_checks(checks_file=spec, evidence_dir=tmp)["ok"])
+        self.assertTrue(self._make_verifier(io).run_checks(checks_file=spec, evidence_dir=Path(tmp) / "ev")["ok"])
 
     def test_stage2_accepts_legacy_published_chain_only_after_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"800.n8.verify.{VER_ID}"
             claim, meta = self._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
             for key in ("mtw_candidate", "mtw_review_input", "mtw_reviewed", "mtw_tested", "mtw_published"):
@@ -776,7 +919,9 @@ class NativeVerifyTests(unittest.TestCase):
 
     def test_stage2_plan_and_finalize_skip_tip_when_only_mtw_metadata_changed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"800.n8.verify.{VER_ID}"
             self._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
             io.gh_state["pr_view"]["910"] = {
@@ -874,6 +1019,7 @@ class NativeVerifyTests(unittest.TestCase):
             res2 = self._make_verifier(io).deliver()
             self.assertEqual(res2["outcome"], "published")
             self.assertEqual(res2["commit"], SHA_COMMIT)
+            self.assertEqual(len(io.git_state["pushed"]), 1)
 
     def test_ci_strict_requires_real_branch_protection_and_pr_ticket_checks_mergeability(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1042,7 +1188,9 @@ class NativeVerifyTests(unittest.TestCase):
     def test_finalize_recovers_from_transient_network_errors(self):
         # Case A: transient write failure where write did NOT land -> retries safely after ownership readback.
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"920.n1.verify.{VER_ID}"
             claim, meta = self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
             io.runs[ISSUE_ID].append({"id": "run-fin-a", "status": "running", "agent_id": VER_ID})
@@ -1074,7 +1222,9 @@ class NativeVerifyTests(unittest.TestCase):
 
         # Case B: lost response (write DID land before network error) -> confirms via readback, no replay.
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"921.n1.verify.{VER_ID}"
             claim, meta = self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
             io.runs[ISSUE_ID].append({"id": "run-fin-b", "status": "running", "agent_id": VER_ID})
@@ -1223,23 +1373,79 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(dres["outcome"], "retry")
             self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket2}:retry")
 
+    def _seed_ci_merge(self, tmp):
+        io = FakeVerifyIO(tmp)
+        ticket = f"932.n1.verify.{VER_ID}"
+        self._seed_issue(io, stage="mtw:verify:ci", ticket=ticket)
+        io.gh_state["pr_view"]["910"] = {
+            "number": 910, "state": "OPEN", "isDraft": False, "baseRefName": BRANCH,
+            "headRefName": f"fix/issue-{ISSUE_ID}", "headRefOid": SHA_COMMIT, "isCrossRepository": False,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "url": "https://github.com/acme/demo/pull/910",
+        }
+        io.gh_state["pr_checks"] = [{"name": "Skill validation", "state": "SUCCESS"}]
+        io.gh_state["ref_sha"] = SHA_BASE
+        io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY] = json.dumps({
+            "scope": io.scope, "issue": ISSUE_ID, "pr": 910,
+            "commit": SHA_COMMIT, "base": SHA_BASE, "ticket": ticket, "verify": VER_ID,
+        })
+        return io, ticket
+
+    def test_ci_merge_transient_eof_requires_positive_readback_before_retry(self):
+        for mergeable, status in (
+            ("UNKNOWN", "UNKNOWN"), ("UNKNOWN", "CLEAN"), ("MERGEABLE", "UNKNOWN"),
+            (None, "CLEAN"), ("MERGEABLE", None), ("MERGEABLE", "BLOCKED"),
+        ):
+            with self.subTest(mergeable=mergeable, status=status), tempfile.TemporaryDirectory() as tmp:
+                io, ticket = self._seed_ci_merge(tmp)
+                slot = io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY]
+                pr = io.gh_state["pr_view"]["910"]
+                orig_gh = io.gh
+                events = []
+
+                def uncertain_merge(*args, parse_json=True):
+                    if args[:2] == ("pr", "merge"):
+                        events.append("merge")
+                        pr.update(mergeable=mergeable, mergeStateStatus=status)
+                        raise RuntimeError("gh pr merge: EOF")
+                    if events and args[:2] == ("pr", "view"):
+                        events.append("readback")
+                    return orig_gh(*args, parse_json=parse_json)
+
+                io.gh = uncertain_merge
+                with patch("native_verify.time.sleep"):
+                    res = self._make_verifier(io).ci()
+                self.assertEqual(events, ["merge", "readback"])
+                self.assertEqual(res["outcome"], "human")
+                self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_merge_request"],
+                                 f"{ticket}|910|{SHA_COMMIT}|{SHA_BASE}")
+                self.assertEqual(io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY], slot)
+
+                pr.update(state="MERGED", mergeCommit={"oid": SHA_MERGED})
+                io.gh_state["ref_sha"] = SHA_MERGED
+                self._make_verifier(io).ci()
+                self.assertEqual(events.count("merge"), 1)
+
+    def test_ci_merge_transient_eof_after_merge_only_verifies_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io, _ = self._seed_ci_merge(tmp)
+            orig_gh = io.gh
+
+            def lost_response(*args, parse_json=True):
+                result = orig_gh(*args, parse_json=parse_json)
+                if args[:2] == ("pr", "merge"):
+                    raise RuntimeError("gh pr merge: EOF")
+                return result
+
+            io.gh = lost_response
+            res = self._make_verifier(io).ci()
+            self.assertEqual(len(io.gh_state["merged_calls"]), 1)
+            self.assertEqual(res["outcome"], "awaiting_merge")
+            self.assertEqual(res["merged"], SHA_MERGED)
+
     def test_ci_merge_transient_eof_retries_once_when_pr_still_cleanly_open(self):
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
-            ticket = f"932.n1.verify.{VER_ID}"
-            self._seed_issue(io, stage="mtw:verify:ci", ticket=ticket)
-            io.gh_state["pr_view"]["910"] = {
-                "number": 910, "state": "OPEN", "isDraft": False, "baseRefName": BRANCH,
-                "headRefName": f"fix/issue-{ISSUE_ID}", "headRefOid": SHA_COMMIT, "isCrossRepository": False,
-                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "url": "https://github.com/acme/demo/pull/910",
-            }
-            io.gh_state["pr_checks"] = [{"name": "Skill validation", "state": "SUCCESS"}]
-            io.gh_state["ref_tip"] = SHA_BASE
-            io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY] = json.dumps({
-                "scope": io.scope, "issue": ISSUE_ID, "pr": 910,
-                "commit": SHA_COMMIT, "base": SHA_BASE, "ticket": ticket, "verify": VER_ID,
-            })
+            io, _ = self._seed_ci_merge(tmp)
             merge_calls = {"n": 0}
             orig_gh = io.gh
 
@@ -1250,7 +1456,7 @@ class NativeVerifyTests(unittest.TestCase):
                         raise RuntimeError('gh pr merge: Post "https://api.github.com/graphql": EOF')
                     io.gh_state["pr_view"]["910"]["state"] = "MERGED"
                     io.gh_state["pr_view"]["910"]["mergeCommit"] = {"oid": SHA_MERGED}
-                    io.gh_state["ref_tip"] = SHA_MERGED
+                    io.gh_state["ref_sha"] = SHA_MERGED
                     return ""
                 return orig_gh(*args, parse_json=parse_json)
 
@@ -1271,7 +1477,7 @@ class NativeVerifyTests(unittest.TestCase):
             })
             io.gh_state["pr_view"]["910"]["state"] = "OPEN"
             io.gh_state["pr_view"]["910"]["mergeCommit"] = None
-            io.gh_state["ref_tip"] = SHA_BASE
+            io.gh_state["ref_sha"] = SHA_BASE
             merge_calls["n"] = 0
 
             def policy_fail_gh(*args, parse_json=True):
@@ -1288,7 +1494,9 @@ class NativeVerifyTests(unittest.TestCase):
 
     def test_stage2_skips_tip_and_reverify_when_drift_is_disjoint_from_pr(self):
         with tempfile.TemporaryDirectory() as tmp:
-            io = FakeVerifyIO(tmp)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
             ticket = f"934.n1.verify.{VER_ID}"
             self._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
             io.gh_state["pr_view"]["910"] = {
@@ -1514,6 +1722,378 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertIn("stale_manual_rerun", res["reasons"])
             self.assertNotIn("other_agent_run_active", res["reasons"])
             self.assertNotIn("mtw_result", meta)
+
+    def _make_dir_link(self, link, target):
+        try:
+            os.symlink(str(target), str(link), target_is_directory=True)
+            self.addCleanup(lambda p=link: p.unlink(missing_ok=True))
+            return
+        except OSError:
+            if sys.platform != "win32":
+                raise
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+        self.addCleanup(lambda p=link: os.rmdir(p) if p.exists() else None)
+
+    def test_parent_baseline_cleans_only_its_own_git_worktree(self):
+        import repo_fixture
+        from setup_workflow import git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, evidence, foreign = root / "repo", root / "evidence", root / "other"
+            repo_fixture.clone_fixture(repo)
+            evidence.mkdir()
+            git(repo, "worktree", "add", "--detach", str(foreign), "HEAD")
+            sentinel = foreign / "local.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+            self._make_dir_link(evidence / "_parent_baseline", foreign)
+            before = git(repo, "worktree", "list", "--porcelain")
+            parent = git(repo, "rev-parse", "HEAD^")
+            verifier = self._make_verifier(nv.VerifyIO(workspace_id=WS))
+            rows = [dict(index=1, command=[sys.executable, "-c", "raise SystemExit(1)"])]
+            matched, logs = verifier._verify_parent_failures(repo, evidence, parent, rows)
+            self.assertTrue(matched)
+            self.assertTrue(Path(logs[0]).is_file())
+            self.assertEqual(git(repo, "worktree", "list", "--porcelain"), before)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(list(evidence.glob("_parent_baseline-*")), [])
+
+    def test_parent_baseline_never_removes_foreign_or_replaced_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work, other, evidence = root / "work", root / "other", root / "evidence"
+            for directory in (work, other, evidence):
+                directory.mkdir()
+            self._make_dir_link(evidence / "_parent_baseline", other)
+            io = FakeVerifyIO(work)
+            verifier = self._make_verifier(io)
+            rows = [dict(index=1, command=["pytest"])]
+            for scenario in ("success", "add_failed", "redirected", "replaced"):
+                with self.subTest(scenario=scenario):
+                    calls = []
+
+                    def git(cwd, *args, check=True):
+                        calls.append(args)
+                        return (int(scenario == "add_failed"), "", "")
+
+                    def run(cwd, command, log_file, timeout):
+                        path = Path(cwd)
+                        if scenario in ("redirected", "replaced"):
+                            path.rename(path.with_suffix(".original"))
+                            if scenario == "redirected":
+                                self._make_dir_link(path, other)
+                            else:
+                                path.mkdir()
+                        return 1, 0, "failed"
+
+                    io.git, io.run_cmd = git, run
+                    matched, _ = verifier._verify_parent_failures(work, evidence, SHA_BASE, rows)
+                    self.assertEqual(matched, scenario == "success")
+                    self.assertEqual(calls[0][:3], ("worktree", "add", "--detach"))
+                    target = Path(calls[0][3])
+                    self.assertEqual(target.parent, evidence)
+                    self.assertNotEqual(target, evidence / "_parent_baseline")
+                    self.assertEqual(calls[1:], [("worktree", "remove", "--force", str(target))]
+                                     if scenario == "success" else [])
+
+    def test_run_checks_rejects_in_tree_evidence_dir_before_mkdir_or_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            outside = root / "outside"
+            work.mkdir()
+            outside.mkdir()
+            (work / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+            (work / "__pycache__").mkdir()
+            # Simulate a git worktree where `.git` is a regular file pointer.
+            (work / ".git").write_text("gitdir: ../repo/.git/worktrees/work\n", encoding="utf-8")
+            link_to_work = root / "link_to_work"
+            self._make_dir_link(link_to_work, work)
+            link_to_outside = work / "link_to_outside"
+            self._make_dir_link(link_to_outside, outside)
+
+            spec = root / "checks.json"
+            spec.write_text(json.dumps({"executor": "host", "commands": [["pytest", "-q"]]}), encoding="utf-8")
+
+            io = FakeVerifyIO(work)
+            ticket = f"960.n1.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            executed = []
+
+            def spy_run_cmd(cwd, command, log_file, timeout=3600):
+                executed.append((command, log_file))
+                Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+                Path(log_file).write_text("ok\n", encoding="utf-8")
+                return 0, 0.1, "ok"
+
+            io.run_cmd = spy_run_cmd
+            verifier = self._make_verifier(io)
+            ctx = verifier._load_context()
+
+            bad_paths = [
+                ("worktree_root", work, None),
+                ("plain_subdir", work / "in_tree_verify_ev", work / "in_tree_verify_ev"),
+                ("gitignored_subdir", work / "__pycache__" / "in_tree_verify_ev", work / "__pycache__" / "in_tree_verify_ev"),
+                ("dot_git_file_subpath", work / ".git" / "in_tree_verify_ev", None),
+                ("dot_git_file", work / ".git", None),
+                ("symlink_into_worktree", link_to_work / "in_tree_verify_ev", work / "in_tree_verify_ev"),
+                ("symlink_inside_worktree", link_to_outside / "ev", outside / "ev"),
+            ]
+            for label, ev_path, must_not_exist in bad_paths:
+                with self.subTest(case=label):
+                    res = verifier.run_checks(checks_file=spec, evidence_dir=ev_path)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["reasons"], ["evidence_inside_worktree"])
+                    self.assertEqual(executed, [])
+                    self.assertEqual(nv.Receipt(verifier, ctx).read(), [])
+                    if must_not_exist is not None:
+                        self.assertFalse(must_not_exist.exists())
+
+            # Relative in-tree path when cwd == work is rejected; `../outside_ev` is allowed.
+            with contextlib.chdir(work):
+                rel_bad = verifier.run_checks(checks_file=spec, evidence_dir="in_tree_rel")
+                self.assertFalse(rel_bad["ok"])
+                self.assertEqual(rel_bad["reasons"], ["evidence_inside_worktree"])
+                self.assertFalse((work / "in_tree_rel").exists())
+                self.assertEqual(executed, [])
+
+                rel_ok = verifier.run_checks(checks_file=spec, evidence_dir="../outside_rel_ev")
+                self.assertTrue(rel_ok["ok"])
+                self.assertEqual(len(executed), 1)
+                self.assertEqual(len(nv.Receipt(verifier, ctx).read()), 1)
+
+            # A subsequent rejected call must not wipe the previously minted valid receipt.
+            again_bad = verifier.run_checks(checks_file=spec, evidence_dir=work / "after_valid_ev")
+            self.assertFalse(again_bad["ok"])
+            self.assertEqual(again_bad["reasons"], ["evidence_inside_worktree"])
+            self.assertFalse((work / "after_valid_ev").exists())
+            self.assertEqual(len(nv.Receipt(verifier, ctx).read()), 1)
+
+            # Main checkout where `.git` is a directory must also reject `.git/...`.
+            work_dir_git = root / "work_dir_git"
+            (work_dir_git / ".git").mkdir(parents=True)
+            io_git_dir = FakeVerifyIO(work_dir_git)
+            self._seed_issue(io_git_dir, stage="mtw:verify:stage-1", ticket=f"961.n1.verify.{VER_ID}")
+            git_dir_res = self._make_verifier(io_git_dir).run_checks(
+                checks_file=spec, evidence_dir=work_dir_git / ".git" / "in_tree_ev"
+            )
+            self.assertFalse(git_dir_res["ok"])
+            self.assertEqual(git_dir_res["reasons"], ["evidence_inside_worktree"])
+            self.assertFalse((work_dir_git / ".git" / "in_tree_ev").exists())
+
+            # Stage-2: outside base dir whose `<head>` child redirects into worktree must be rejected.
+            io_s2 = FakeVerifyIO(work)
+            s2_ticket = f"962.n1.verify.{VER_ID}"
+            claim, meta = self._seed_issue(io_s2, stage="mtw:verify:stage-2", ticket=s2_ticket)
+            io_s2.runs[ISSUE_ID].append({"id": "run-s2", "status": "running", "agent_id": VER_ID})
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run-s2"))
+            io_s2.gh_state["pr_view"]["910"] = {
+                "number": 910, "state": "MERGED", "headRefOid": SHA_COMMIT,
+                "mergeCommit": {"oid": SHA_MERGED}, "baseRefName": BRANCH, "isCrossRepository": False,
+            }
+            io_s2.git_state.update(fetch_head=SHA_MERGED, branch="", head=SHA_MERGED, tree=SHA_MERGED_TREE, head_tree=SHA_MERGED_TREE)
+            s2_executed = []
+            io_s2.run_cmd = lambda cwd, cmd, log, timeout=3600: (s2_executed.append(cmd) or (0, 0.1, "ok"))
+            v2 = self._make_verifier(io_s2)
+            self.assertEqual(v2.stage2_plan()["outcome"], "ready")
+            s2_ev_base = root / "stage2_ev"
+            s2_ev_base.mkdir()
+            self._make_dir_link(s2_ev_base / SHA_MERGED, work)
+            s2_res = v2.run_checks(checks_file=spec, evidence_dir=s2_ev_base)
+            self.assertFalse(s2_res["ok"])
+            self.assertEqual(s2_res["reasons"], ["evidence_inside_worktree"])
+            self.assertEqual(s2_executed, [])
+            self.assertEqual(nv.Receipt(v2, v2._load_context()).read(), [])
+
+    def test_stage1_run_checks_blocks_regular_testcase_disallowed_paths_modes_and_tree_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+                    cwd=repo,
+                ).decode("utf-8").strip()
+
+            git("init", "-q", "-b", "main")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_existing.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+            git("add", "tests/test_existing.py")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("checkout", "-qb", f"mtw/issue-{ISSUE_ID}")
+            blob = git("rev-parse", ":tests/test_existing.py")
+
+            checks_file = root / "checks.json"
+            checks_file.write_text(
+                json.dumps({"executor": "host", "commands": [[sys.executable, "-c", "print('ok')"]]}),
+                encoding="utf-8",
+            )
+
+            def make_case(tree_sha, *, ticket_suffix):
+                io = FakeVerifyIO(repo)
+                io.git = nv.VerifyIO(workspace_id=WS).git
+                seen = []
+
+                def fake_run_cmd(cwd, command, log_file, timeout=3600):
+                    seen.append(list(command))
+                    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+                    Path(log_file).write_text("ok\n", encoding="utf-8")
+                    return 0, 0.01, "ok"
+
+                io.run_cmd = fake_run_cmd
+                ticket = f"965.{ticket_suffix}.verify.{VER_ID}"
+                self._seed_issue(
+                    io,
+                    stage="mtw:verify:stage-1",
+                    ticket=ticket,
+                    labels=["mtw:type:testcase", "mtw:source:issuebot", "mtw:verify:stage-1"],
+                    creator_id="agent-issue",
+                )
+                marker = scope_marker(make_scope_cfg(), "mtw:Issue-a", "issue")
+                io.agents["agent-issue"] = {
+                    "id": "agent-issue",
+                    "name": "mtw:Issue-a",
+                    "instructions": f"MTW_NATIVE_ISSUEBOT 1\n{marker}\n",
+                }
+                cand = f"100.n1.dev.{DEV_ID}:{base}:{base}:-:-:{tree_sha}"
+                rev = f"200.n2.review.{REV_ID}:{cand}"
+                meta = io.issues[ISSUE_ID]["metadata"]
+                meta.update(mtw_candidate=cand, mtw_reviewed=rev, mtw_review_input=rev)
+                claim = json.loads(meta["mtw_native_claim"])
+                claim["input"] = rev
+                meta["mtw_native_claim"] = json.dumps(claim)
+                return self._make_verifier(io), seen
+
+            # 1) Disallowed production source path on regular testcase
+            (repo / "src").mkdir()
+            (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            git("add", "src/app.py")
+            ver, seen = make_case(git("write-tree"), ticket_suffix="n1")
+            ev1 = root / "ev1"
+            res = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(ev1))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reasons"], ["testcase_disallowed_paths"])
+            self.assertEqual(seen, [])
+            self.assertFalse(ev1.exists())
+
+            # 2) Deleting existing test file (status D)
+            git("reset", "--hard", "-q", base)
+            git("rm", "-q", "tests/test_existing.py")
+            ver, seen = make_case(git("write-tree"), ticket_suffix="n2")
+            self.assertEqual(ver.preflight()["reasons"], ["testcase_disallowed_paths"])
+            ev2 = root / "ev2"
+            res = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(ev2))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reasons"], ["testcase_disallowed_paths"])
+            self.assertEqual(seen, [])
+            self.assertFalse(ev2.exists())
+
+            # 3) Staging 120000 symlink in index (with clean working tree)
+            git("reset", "--hard", "-q", base)
+            git("config", "core.symlinks", "false")
+            git("update-index", "--add", "--cacheinfo", f"120000,{blob},tests/test_symlink.py")
+            git("checkout", "--", "tests/test_symlink.py")
+            ver, seen = make_case(git("write-tree"), ticket_suffix="n3")
+            self.assertEqual(ver.preflight()["reasons"], ["testcase_disallowed_paths"])
+            ev3 = root / "ev3"
+            res = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(ev3))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reasons"], ["testcase_disallowed_paths"])
+            self.assertEqual(seen, [])
+            self.assertFalse(ev3.exists())
+
+            # 4) Staging 160000 gitlink in index (with clean working tree)
+            git("reset", "--hard", "-q", base)
+            git("update-index", "--add", "--cacheinfo", f"160000,{base},tests/submod")
+            (repo / "tests" / "submod").mkdir(parents=True, exist_ok=True)
+            ver, seen = make_case(git("write-tree"), ticket_suffix="n4")
+            self.assertEqual(ver.preflight()["reasons"], ["testcase_disallowed_paths"])
+            ev4 = root / "ev4"
+            res = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(ev4))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reasons"], ["testcase_disallowed_paths"])
+            self.assertEqual(seen, [])
+            self.assertFalse(ev4.exists())
+
+            # 5) Valid new test file passes; mutating staged tree after candidate registration fails closed
+            git("reset", "--hard", "-q", base)
+            if (repo / "tests" / "submod").exists():
+                (repo / "tests" / "submod").rmdir()
+            (repo / "tests" / "test_added.py").write_text("def test_new(): assert True\n", encoding="utf-8")
+            git("add", "tests/test_added.py")
+            valid_tree = git("write-tree")
+            ver, seen = make_case(valid_tree, ticket_suffix="n5")
+            res_ok = ver.run_checks(checks_file=str(checks_file), evidence_dir=str(root / "ev5"))
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertTrue(seen)
+
+            (repo / "tests" / "test_added.py").write_text("def test_new(): assert 1 == 1\n", encoding="utf-8")
+            git("add", "tests/test_added.py")
+            ver_drift, seen_drift = make_case(valid_tree, ticket_suffix="n6")
+            ev6 = root / "ev6"
+            res_drift = ver_drift.run_checks(checks_file=str(checks_file), evidence_dir=str(ev6))
+            self.assertFalse(res_drift["ok"])
+            self.assertEqual(res_drift["reasons"], ["worktree_snapshot_mismatch"])
+            self.assertEqual(seen_drift, [])
+            self.assertFalse(ev6.exists())
+
+    def test_work_type_paths_blocks_symlinks_and_gitlinks_for_verify_skill_and_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+                    cwd=repo,
+                ).decode("utf-8").strip()
+
+            git("init", "-q", "-b", "main")
+            (repo / ".mtw" / "verify").mkdir(parents=True)
+            (repo / ".mtw" / "verify" / "SKILL.md").write_text("base\n", encoding="utf-8")
+            (repo / ".mtw" / "features").mkdir(parents=True)
+            (repo / ".mtw" / "features" / "index.json").write_text("{}\n", encoding="utf-8")
+            (repo / ".mtw" / "features" / "part-old.json").write_text("{}\n", encoding="utf-8")
+            git("add", ".mtw")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            blob = git("rev-parse", ":.mtw/verify/SKILL.md")
+
+            ver = nv.NativeVerifier(
+                workspace=WS, project=PROJ, repository=REPO, branch=BRANCH,
+                agent_id=VER_ID, tech_lead=TECH_LEAD, issue_id=ISSUE_ID,
+                io=nv.VerifyIO(workspace_id=WS),
+            )
+            vs_issue = {"description": "MTW_VERIFY_SKILL_MAINTAIN\n\n维护 .mtw/verify/", "metadata": {}}
+
+            # Verify-skill maintain: 120000 symlink & 160000 gitlink rejected
+            for mode, obj, path in (("120000", blob, ".mtw/verify/link.md"), ("160000", base, ".mtw/verify/sub")):
+                git("reset", "--hard", "-q", base)
+                git("update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}")
+                self.assertEqual(
+                    ver._validate_work_type_paths(str(repo), "mtw:type:testcase", base, issue=vs_issue),
+                    ["verify_skill_disallowed_paths"],
+                )
+
+            # Catalog: 120000 symlink & 160000 gitlink rejected; deleting obsolete part JSON stays allowed
+            for mode, obj, path in (("120000", blob, ".mtw/features/link.json"), ("160000", base, ".mtw/features/sub.json")):
+                git("reset", "--hard", "-q", base)
+                git("update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}")
+                self.assertEqual(
+                    ver._validate_work_type_paths(str(repo), "mtw:type:catalog", base),
+                    ["catalog_disallowed_paths"],
+                )
+            git("reset", "--hard", "-q", base)
+            git("rm", "-q", ".mtw/features/part-old.json")
+            self.assertEqual(ver._validate_work_type_paths(str(repo), "mtw:type:catalog", base), [])
 
 
 if __name__ == "__main__":

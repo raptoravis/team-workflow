@@ -4,6 +4,11 @@ import unittest
 from unittest.mock import patch
 from datetime import timedelta
 
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 from test_native_dispatch import FakeIO, SHA_BASE, SHA_TIP, make_config, nd, scope_digest
 
 import feature_catalog

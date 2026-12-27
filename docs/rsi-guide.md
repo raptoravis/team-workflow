@@ -203,7 +203,7 @@ git log --oneline main..origin/rsi
 git diff --stat main..origin/rsi
 ```
 > **小提示**：
-> - `origin/rsi` 里可能会包含本仓库自己的 `.mtw/features/` 与 `.mtw/tests/` 账本；如果你希望 `main` 也保留它们就直接整分支合并 PR，否则可以只合并或 cherry-pick `.agents/skills/multica-team-workflow/`、`tools/`、`.github/` 等核心改动。
+> - 若同时同步 `.mtw/features/`，请在合入前将目标分支的 `index.json` 中的 `branch` 设为 `main`。`rsi` 分支保留自己的清单。索引与各分片要保留一致的原 `scope`，让启用了清单发布的 Explorebot 为目标安装生成迁移工单。迁移完成前可以读取功能条目，旧 `.mtw/tests/` 账本不能证明新作用域的测试覆盖。
 > - 合并进 `main` 后，记得在 `D:\dev\team-workflow` 拉取最新主线：
 >   ```powershell
 >   git checkout main

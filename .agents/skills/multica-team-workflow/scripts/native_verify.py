@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -174,6 +175,39 @@ def parse_json_str(value):
         return None
 
 
+def resolve_evidence_dir(evidence_dir, worktree):
+    """Resolve evidence_dir and ensure it cannot target worktree (including via symlinks/junctions)."""
+    if evidence_dir is None or not str(evidence_dir).strip():
+        raise ValueError("invalid_evidence_dir")
+    wt_raw = Path(os.path.normpath(os.path.abspath(os.path.expanduser(str(worktree)))))
+    try:
+        wt_resolved = Path(worktree).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        wt_resolved = wt_raw
+    ev_abs = Path(evidence_dir).expanduser().absolute()
+    ev_norm = Path(os.path.normpath(str(ev_abs)))
+    if ev_norm.is_relative_to(wt_resolved) or ev_norm.is_relative_to(wt_raw):
+        raise ValueError("evidence_inside_worktree")
+    try:
+        resolved_ev = ev_abs.resolve()
+    except (OSError, RuntimeError):
+        resolved_ev = None
+    if resolved_ev is not None and (
+        resolved_ev.is_relative_to(wt_resolved) or resolved_ev.is_relative_to(wt_raw)
+    ):
+        raise ValueError("evidence_inside_worktree")
+    for candidate in ev_norm.parents:
+        try:
+            anc = candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if anc.is_relative_to(wt_resolved) or anc.is_relative_to(wt_raw):
+            raise ValueError("evidence_inside_worktree")
+    if resolved_ev is None:
+        raise ValueError("invalid_evidence_dir")
+    return resolved_ev
+
+
 def compact_json(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -229,6 +263,14 @@ def parse_published(raw, *, allow_legacy=False, allow_skip_review=False):
         tested_raw=tested_raw,
         tested=tested,
     )
+
+
+def published_branch_matches(item, branch, sha):
+    """An existing ref belongs to this issue only at its recorded publication."""
+    meta = issue_meta(item)
+    pub = parse_published(meta.get("mtw_published"), allow_skip_review=CATALOG_LABEL in issue_labels(item))
+    return bool(pub and meta.get("mtw_remote") == branch and meta.get("mtw_pr") == str(pub["pr"])
+                and pub["commit"] == sha)
 
 
 class VerifyIO:
@@ -310,7 +352,8 @@ class VerifyIO:
                 break
         if check and result.returncode:
             raise RuntimeError(f"git {' '.join(args[:3])} (exit {result.returncode}): {result.stderr.strip() or result.stdout.strip()}")
-        return result.returncode, result.stdout.strip(), result.stderr.strip()
+        stdout = result.stdout if "-z" in args else result.stdout.strip()
+        return result.returncode, stdout, result.stderr.strip()
 
     def git(self, cwd, *args, check=True, timeout=120):
         return self._git(cwd, *args, check=check, timeout=timeout)
@@ -536,24 +579,41 @@ class NativeVerifier:
         return False
 
     def _validate_work_type_paths(self, worktree, work_type, base, *, issue=None):
-        """Enforce strict path boundaries for catalog (Featurebot) and testcase (Testcasebot) issues."""
+        """Enforce strict path and Git index mode/status boundaries for catalog and testcase issues."""
         if work_type not in (CATALOG_LABEL, TESTCASE_LABEL):
             return []
-        _, raw_paths, _ = self.io.git(worktree, "diff", "--cached", "--no-renames", "--name-only", "-z", base, "--")
-        raw_split = raw_paths.split("\0") if "\0" in raw_paths else raw_paths.splitlines()
-        paths = [p.strip() if "\0" not in raw_paths else p for p in raw_split if (p.strip() if "\0" not in raw_paths else p)]
-        if not paths:
+        import playwright_agents as pw
+        _, raw_diff, _ = self.io.git(
+            worktree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "--no-renames", "-z", base, "--"
+        )
+        try:
+            entries = pw.parse_raw_diff(raw_diff)
+        except ValueError:
+            if work_type == CATALOG_LABEL:
+                return ["catalog_disallowed_paths"]
+            if is_verify_skill_maintain_issue(issue):
+                return ["verify_skill_disallowed_paths"]
+            return ["testcase_disallowed_paths"]
+        if not entries:
             return ["empty_staged_diff"]
         if work_type == CATALOG_LABEL:
+            try:
+                paths = pw.validate_raw_diff_entries(
+                    entries, allow_delete=True, allow_mode_change=False, label="Featurebot catalog"
+                )
+            except ValueError:
+                return ["catalog_disallowed_paths"]
             bad = [p for p in paths if not (p.startswith(".mtw/features/") and p.endswith(".json"))]
             return ["catalog_disallowed_paths"] if bad else []
         if work_type == TESTCASE_LABEL and is_verify_skill_maintain_issue(issue):
             try:
+                paths = pw.validate_raw_diff_entries(
+                    entries, allow_delete=True, allow_mode_change=True, label="Verify skill"
+                )
                 validate_verify_skill_paths(paths)
             except ValueError:
                 return ["verify_skill_disallowed_paths"]
             return []
-        import playwright_agents as pw
         pw_root, pw_dir = "", pw.DEFAULT_TEST_DIR
         nstate = self._load_native_state()
         if nstate is not None:
@@ -570,6 +630,9 @@ class NativeVerifier:
                 or pw.DEFAULT_TEST_DIR
             )
         try:
+            paths = pw.validate_raw_diff_entries(
+                entries, allow_delete=False, allow_mode_change=False, label="Testbot"
+            )
             pw.validate_testbot_paths(paths, playwright_root=pw_root, playwright_test_dir=pw_dir)
         except ValueError:
             return ["testcase_disallowed_paths"]
@@ -856,7 +919,7 @@ class NativeVerifier:
         fresh = self.io.cli("issue", "get", self.issue_id)
         current = issue_meta(fresh)
         fields = ("mtw_native_claim", "mtw_issue_workspace", "mtw_ci_origin", "mtw_candidate",
-                  "mtw_reviewed", "mtw_review_input", "mtw_tested", "mtw_published")
+                  "mtw_reviewed", "mtw_review_input", "mtw_tested", "mtw_published", "mtw_pr", "mtw_remote")
         if (fresh.get("id") != self.issue_id or fresh.get("assignee_id") != self.agent_id
                 or fresh.get("project_id") != self.project or fresh.get("status") != "in_review"
                 or fresh.get("blocked_count") or issue_labels(fresh) != ctx["labels"]
@@ -1067,23 +1130,50 @@ class NativeVerifier:
     # ------------------------------------------------------------------
     def _verify_parent_failures(self, worktree, ev_dir, parent_sha, failed_rows):
         """Run only the failed stage-2 commands on merged^1 in an isolated detached worktree."""
-        parent_wt = ev_dir / "_parent_baseline"
-        if parent_wt.exists():
-            self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
-        rc_add, _, _ = self.io.git(worktree, "worktree", "add", "--detach", str(parent_wt), parent_sha, check=False)
-        if rc_add != 0:
+        try:
+            if resolve_evidence_dir(ev_dir, worktree) != ev_dir:
+                return False, []
+            # Never adopt or remove an existing worktree under the evidence directory.
+            parent_wt = Path(tempfile.mkdtemp(prefix="_parent_baseline-", dir=ev_dir))
+            original = parent_wt.stat()
+        except (OSError, ValueError):
             return False, []
+
+        def still_owned():
+            try:
+                current = parent_wt.stat()
+                return (parent_wt.resolve() == parent_wt
+                        and (original.st_dev, original.st_ino) == (current.st_dev, current.st_ino))
+            except (OSError, RuntimeError):
+                return False
+
+        added = False
         logs = []
         try:
+            if not still_owned():
+                return False, []
+            rc_add, _, _ = self.io.git(worktree, "worktree", "add", "--detach", str(parent_wt), parent_sha, check=False)
+            added = rc_add == 0
+            if not added:
+                return False, []
             for row in failed_rows:
+                if not still_owned():
+                    return False, logs
                 plog = ev_dir / f"{row['index']:02d}-parent-check.log"
                 rc, _, _ = self.io.run_cmd(str(parent_wt), row["command"], str(plog), timeout=3600)
                 logs.append(str(plog))
                 if rc == 0:
                     return False, logs
-            return True, logs
+            return still_owned(), logs
         finally:
-            self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
+            if still_owned():
+                if added:
+                    self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
+                else:
+                    try:
+                        parent_wt.rmdir()
+                    except OSError:
+                        pass  # Preserve a partial checkout for inspection.
 
     def run_checks(self, *, checks_file, evidence_dir, base_sha=None, scope_by_diff=False, allow_upstream_baseline=False):
         ctx = self._load_context()
@@ -1096,6 +1186,10 @@ class NativeVerifier:
         stage_one = ctx["stage"] == "mtw:verify:stage-1"
         if not stage_one and (ctx["stage"] != "mtw:verify:stage-2" or scope_by_diff or base_sha):
             return dict(action="run-checks", ok=False, reasons=["invalid_check_scope"])
+        try:
+            ev_base = resolve_evidence_dir(evidence_dir, worktree)
+        except ValueError as exc:
+            return dict(action="run-checks", ok=False, reasons=[str(exc)])
         path = Path(checks_file).absolute()
         if self.runtime_home and (path != Path(self.runtime_home) / "checks.json" or path.resolve() != path):
             return dict(action="run-checks", ok=False, reasons=["untrusted_checks_file"])
@@ -1104,9 +1198,10 @@ class NativeVerifier:
         if spec["executor"] != "host":
             return dict(action="run-checks", ok=False, reasons=["non_host_executor_unsupported"])
 
+        stage_one_cand = parse_candidate(ctx["meta"].get("mtw_candidate", "")) if stage_one else None
         changed_paths = None
         if scope_by_diff and spec.get("scoped_commands"):
-            cand = parse_candidate(ctx["meta"].get("mtw_candidate", ""))
+            cand = stage_one_cand
             if not cand or (base_sha is not None and base_sha != cand["base"]):
                 return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
             _, diff_out, _ = self.io.git(worktree, "diff", "--cached", "--name-only", cand["base"], "--")
@@ -1119,7 +1214,7 @@ class NativeVerifier:
                 return dict(action="run-checks", ok=False, reasons=["catalog_publish_denied"])
             cat_path = ".mtw/features/index.json"
             if stage_one:
-                cand = parse_candidate(ctx["meta"].get("mtw_candidate", ""))
+                cand = stage_one_cand
                 if not cand:
                     return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
                 path_errs = self._validate_work_type_paths(worktree, CATALOG_LABEL, cand["base"])
@@ -1214,10 +1309,17 @@ class NativeVerifier:
                     ],
                 ]
         else:
-            if stage_one and ctx["work_type"] == TESTCASE_LABEL and nstate is not None:
-                configured_test = (nstate.get("test_git_authorization") or {}).get("publish")
-                if configured_test == "deny":
-                    return dict(action="run-checks", ok=False, reasons=["testcase_publish_denied"])
+            if stage_one and ctx["work_type"] == TESTCASE_LABEL:
+                if nstate is not None:
+                    configured_test = (nstate.get("test_git_authorization") or {}).get("publish")
+                    if configured_test == "deny":
+                        return dict(action="run-checks", ok=False, reasons=["testcase_publish_denied"])
+                cand = stage_one_cand
+                if not cand:
+                    return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
+                path_errs = self._validate_work_type_paths(worktree, TESTCASE_LABEL, cand["base"], issue=ctx["issue"])
+                if path_errs:
+                    return dict(action="run-checks", ok=False, reasons=path_errs)
             commands = select_commands_for_paths(spec, changed_paths)
             if spec.get("diff_whitespace_check") and ctx["stage"] == "mtw:verify:stage-1":
                 ws_cmd = ["git", "diff", "--cached", "--check"]
@@ -1228,10 +1330,19 @@ class NativeVerifier:
         previous = receipt.read(expected_spec=path, expected_hash=fingerprint)
         before, before_errors = self._inspect_worktree(worktree, expect_clean_unstaged=bool(self.runtime_home))
         if stage_one:
+            ev_dir = ev_base
             receipt.reset()  # Never accept an older success after a failed or interrupted retry.
             previous = []
             if before_errors:
                 return dict(action="run-checks", ok=False, reasons=before_errors)
+            if (
+                not stage_one_cand
+                or not before
+                or before["head"] != stage_one_cand["head"]
+                or before["merge"] != stage_one_cand["merge"]
+                or before["tree"] != stage_one_cand["tree"]
+            ):
+                return dict(action="run-checks", ok=False, reasons=["worktree_snapshot_mismatch"])
             targets = []
         else:
             preflight = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
@@ -1249,6 +1360,10 @@ class NativeVerifier:
                     or preflight.get("agent") != self.agent_id or before["branch"] or before["merge"] != "-"
                     or before["tree"] != self.io.git(worktree, "rev-parse", "HEAD^{tree}")[1]):
                 return dict(action="run-checks", ok=False, reasons=["invalid_stage2_checkout"])
+            try:
+                ev_dir = resolve_evidence_dir(ev_base / before["head"], worktree)
+            except ValueError as exc:
+                return dict(action="run-checks", ok=False, reasons=[str(exc)])
             if before["head"] == targets[0]:
                 previous = []
                 receipt.reset()  # Re-running Target 1 invalidates all prior target receipts for this ticket.
@@ -1259,10 +1374,10 @@ class NativeVerifier:
                 if [r["head"] for r in previous] + [before["head"]] != targets[:len(previous)+1]:
                     return dict(action="run-checks", ok=False, reasons=["unexpected_stage2_target"])
                 receipt.retain(path, fingerprint, previous)
-        ev_dir = Path(evidence_dir).absolute()
-        if not stage_one:
-            ev_dir = ev_dir / before["head"]
-        ev_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return dict(action="run-checks", ok=False, reasons=["invalid_evidence_dir"])
         cache = None
         parallel = False
         npm_idx = None
@@ -1638,16 +1753,20 @@ class NativeVerifier:
                 return dict(action="deliver", outcome="human", reasons=["base_not_in_commit"])
 
             remote_branch = names["remote"]
-            _, ls_out, _ = self.io.git(worktree, "ls-remote", "--heads", "origin", f"refs/heads/{remote_branch}")
+            remote_ref = f"refs/heads/{remote_branch}"
+            _, ls_out, _ = self.io.git(worktree, "ls-remote", "--heads", "origin", remote_ref)
             remote_sha = ls_out.split()[0] if ls_out.strip() else "-"
-            if remote_sha != "-" and not valid_sha(remote_sha):
+            if ls_out.strip() and (not valid_sha(remote_sha) or ls_out.split() != [remote_sha, remote_ref]):
                 self._report_result(ticket, "human")
                 return dict(action="deliver", outcome="human", reasons=["invalid_remote_sha"])
 
+            if remote_sha == commit_sha and not reused_commit and cand["remote"] != commit_sha:
+                self._report_result(ticket, "human", action="pr")
+                return dict(action="deliver", outcome="human", reasons=["unowned_remote_branch"], commit=commit_sha)
             if remote_sha != commit_sha:
-                if remote_sha != "-" and remote_sha != cand["remote"]:
-                    self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
-                    if cand["remote"] != "-":
+                if remote_sha != cand["remote"]:
+                    if remote_sha != "-" and cand["remote"] != "-":
+                        self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
                         rc_hist, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", cand["remote"], remote_sha, check=False)
                         if rc_hist != 0:
                             self._report_result(ticket, "human")
@@ -1655,17 +1774,36 @@ class NativeVerifier:
                     self._report_result(ticket, "outdated")
                     return dict(action="deliver", outcome="outdated", reasons=["remote_branch_changed"], commit=commit_sha)
                 if remote_sha != "-":
+                    if not published_branch_matches(ctx["issue"], remote_branch, remote_sha):
+                        self._report_result(ticket, "human", action="pr")
+                        return dict(action="deliver", outcome="human", reasons=["unowned_remote_branch"], commit=commit_sha)
+                    prior_pr = self.io.gh(
+                        "pr", "view", meta["mtw_pr"], "--repo", self.repo,
+                        "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository",
+                    )
+                    if (not isinstance(prior_pr, dict) or str(prior_pr.get("number")) != meta["mtw_pr"]
+                            or prior_pr.get("state") != "OPEN" or prior_pr.get("isCrossRepository") is not False
+                            or prior_pr.get("isDraft") is not False or prior_pr.get("baseRefName") != self.branch
+                            or prior_pr.get("headRefName") != remote_branch or prior_pr.get("headRefOid") != remote_sha):
+                        self._report_result(ticket, "human", action="pr")
+                        return dict(action="deliver", outcome="human", reasons=["rework_pr_mismatch"], commit=commit_sha)
                     self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
                     rc_rem, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", remote_sha, commit_sha, check=False)
                     if rc_rem != 0:
                         self._report_result(ticket, "outdated")
                         return dict(action="deliver", outcome="outdated", reasons=["remote_branch_diverged"], commit=commit_sha)
-                prev_remote_sha = remote_sha
+                # Create only an absent ref, or fast-forward only from the ancestor checked above.
+                lease = f"--force-with-lease={remote_ref}:" + ("" if remote_sha == "-" else remote_sha)
                 for push_attempt in range(2):
+                    if not self._current_assignment(ctx):
+                        return dict(action="deliver", outcome="human", reasons=["ownership_changed"], commit=commit_sha)
                     try:
-                        self.io.git(worktree, "push", "origin", f"{commit_sha}:refs/heads/{remote_branch}")
+                        self.io.git(worktree, "push", lease, "origin", f"{commit_sha}:{remote_ref}")
                         break
                     except RuntimeError as push_exc:
+                        if "stale info" in str(push_exc).lower():
+                            self._report_result(ticket, "outdated")
+                            return dict(action="deliver", outcome="outdated", reasons=["remote_branch_changed"], commit=commit_sha)
                         if push_attempt > 0 or not _is_transient_network_error(push_exc):
                             raise
                         time.sleep(2.0)
@@ -1673,7 +1811,7 @@ class NativeVerifier:
                         after_sha = ls_after.split()[0] if ls_after.strip() else "-"
                         if after_sha == commit_sha:
                             break
-                        if after_sha != prev_remote_sha:
+                        if after_sha != remote_sha:
                             self._report_result(ticket, "outdated")
                             return dict(action="deliver", outcome="outdated", reasons=["remote_branch_changed"], commit=commit_sha)
 
@@ -2172,8 +2310,8 @@ class NativeVerifier:
                 and isinstance(pr_after, dict)
                 and pr_after.get("state") == "OPEN"
                 and pr_after.get("headRefOid") == commit_sha
-                and pr_after.get("mergeable") != "CONFLICTING"
-                and pr_after.get("mergeStateStatus") not in ("DIRTY", "BEHIND")
+                and pr_after.get("mergeable") == "MERGEABLE"
+                and pr_after.get("mergeStateStatus") == "CLEAN"
             ):
                 time.sleep(2.0)
                 continue

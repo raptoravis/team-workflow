@@ -206,6 +206,8 @@ DEPLOY_MIGRATION_GATE_RE = re.compile(
     r"Apply a separately reviewed,\s*backwards-compatible migration before retrying",
     re.I,
 )
+# Match the HTTP status on the exception line, never a frame number or URL.
+DEPLOY_RATE_LIMIT_RE = re.compile(r"(?:[A-Za-z0-9_.]+\.)?HTTPError:[ \t]+(?:HTTP Error )?429\b")
 # Pure network/timeout/SSH exception classes raised inside deploy or host smoke
 # scripts point to transient host/network failures rather than a repository bug.
 DEPLOY_TRACEBACK_INFRA_RE = re.compile(
@@ -217,20 +219,46 @@ DEPLOY_TRACEBACK_INFRA_RE = re.compile(
 )
 TRACEBACK_EXCERPT_LINES = 60
 TRACEBACK_EXCERPT_CHARS = 4000
+TRACEBACK_CHAIN_MARKERS = {
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:",
+}
 
 
 def traceback_excerpt(log):
-    """Return a bounded, prefix-free excerpt from the first Python traceback in a CI log, or None."""
+    """Classify the final Python exception chain before truncating it for CI repair."""
     if not isinstance(log, str):
         return None
-    match = PY_TRACEBACK_RE.search(log)
-    if not match:
+    lines = []
+    in_traceback = infrastructure = False
+    separator = None
+    for raw in log.splitlines():
+        if PY_TRACEBACK_RE.fullmatch(raw):
+            if separator:
+                lines.extend(("", separator, ""))
+            else:
+                # A new attempt supersedes any earlier, recovered failure.
+                lines = []
+                infrastructure = False
+            separator = None
+            in_traceback = True
+            lines.append("Traceback (most recent call last):")
+            continue
+        if not lines:
+            continue
+        line = CI_LOG_ANSI_RE.sub("", CI_LOG_PREFIX_RE.sub("", raw, count=1)).rstrip()
+        if not in_traceback:
+            if line:
+                separator = line if line in TRACEBACK_CHAIN_MARKERS else None
+            continue
+        lines.append(line)
+        if line and not line[0].isspace():
+            in_traceback = False
+            if DEPLOY_RATE_LIMIT_RE.match(line) or DEPLOY_TRACEBACK_INFRA_RE.match(line):
+                infrastructure = True
+    if not lines or infrastructure:
         return None
-    lines = log[match.start():].splitlines()
-    text = "\n".join(
-        CI_LOG_ANSI_RE.sub("", CI_LOG_PREFIX_RE.sub("", line, count=1)).rstrip()
-        for line in lines[:TRACEBACK_EXCERPT_LINES]
-    ).replace("```", "'''")
+    text = "\n".join(lines[:TRACEBACK_EXCERPT_LINES]).replace("```", "'''")
     if len(lines) > TRACEBACK_EXCERPT_LINES or len(text) > TRACEBACK_EXCERPT_CHARS:
         text = text[:TRACEBACK_EXCERPT_CHARS].rstrip() + "\n…（已截断）"
     return text
@@ -1207,54 +1235,10 @@ class NativeDispatcher:
         return self.io.cli(*args)
 
     def _list_issues(self, *, include_closed=False):
-        for attempt in range(4):
-            rows = []
-            seen = set()
-            offset = 0
-            total = None
-            shifted = False
-            while True:
-                args = [
-                    "issue", "list",
-                    "--project", self.project,
-                    "--limit", "100",
-                    "--offset", str(offset),
-                    "--fields", ISSUE_LIST_FIELDS,
-                ]
-                if include_closed:
-                    args.append("--include-closed")
-                else:
-                    args.extend(["--status", OPEN_STATUSES])
-                page = self.io.cli(*args)
-                if not isinstance(page, dict) or not isinstance(page.get("issues"), list):
-                    raise RuntimeError("Incomplete issue list response")
-                batch = page["issues"]
-                has_more = bool(page.get("has_more"))
-                if has_more and not batch:
-                    raise RuntimeError("Empty paginated issue page")
-                if total is None:
-                    total = page.get("total")
-                elif page.get("total") is not None and page.get("total") != total:
-                    if attempt < 3:
-                        shifted = True
-                        break
-                    raise RuntimeError("Issue list changed during pagination")
-                for item in batch:
-                    if item.get("project_id") != self.project or not item.get("id"):
-                        raise RuntimeError("Project mismatch or invalid issue row")
-                    if item["id"] in seen:
-                        if attempt < 3:
-                            shifted = True
-                            break
-                        raise RuntimeError("Duplicate issue page detected")
-                    seen.add(item["id"])
-                    rows.append(item)
-                if shifted:
-                    break
-                if not has_more:
-                    return rows
-                offset += len(batch)
-        raise RuntimeError("Incomplete issue list after 3 retries")
+        return multica_api.paginate_issues(
+            self.io.cli, project=self.project, include_closed=include_closed,
+            statuses=None if include_closed else OPEN_STATUSES, fields=ISSUE_LIST_FIELDS,
+        )
 
     def _issue_runs(self, issue_id, *, active=False):
         args = ["issue", "runs", issue_id]
@@ -2856,6 +2840,8 @@ class NativeDispatcher:
         ]
         actual_add = [n for n in add_labels if n not in cur_labels]
         actual_remove = [n for n in remove_labels if n in cur_labels and n not in add_labels]
+        retry_run = (extra_meta or {}).get("mtw_native_retry_run")
+        retry_count = (extra_meta or {}).get("mtw_native_retries")
         if self.runtime_home and extra_meta:
             extra_meta = {key: value for key, value in extra_meta.items() if meta.get(key) != value}
         if not self.dry_run:
@@ -2885,6 +2871,9 @@ class NativeDispatcher:
             already_consumed=already_consumed,
             phase="prepared",
         )
+        if retry_run:
+            # The count and Run ID below are separate metadata writes.
+            handoff_doc.update(retry_run=retry_run, retry_count=retry_count)
         if already_consumed:
             pending_clear = [k for k in clear_keys if k in meta]
             if pending_clear:
@@ -3639,6 +3628,43 @@ class NativeDispatcher:
                 self._note(reason + "_requeue", issue=item["id"], previous_run=run["id"])
                 return fresh
 
+    def _terminal_snapshot(self, item, claim, run):
+        """An issue list can predate a worker report even after the Run is terminal."""
+        meta = issue_meta(item)
+        ticket = claim["ticket"]
+        if str(meta.get("mtw_result", "")).startswith(ticket + ":"):
+            return item
+        # A description hydration may already have cached the same stale issue.
+        with multica_api.uncached_reads():
+            fresh = self._get_issue(item["id"])
+        current = issue_meta(fresh)
+        owner = parse_json_str(current.get("mtw_native_claim"))
+        # A previous pass may have prepared this retry before losing the
+        # mtw_consumed write. Only replay the same, unchanged retry intent.
+        marker = current.get("mtw_native_handoff")
+        if marker is not None:
+            plan = parse_json_str(marker)
+            if (marker != meta.get("mtw_native_handoff") or not isinstance(plan, dict)
+                    or plan.get("phase") != "prepared" or plan.get("already_consumed")
+                    or plan.get("ticket") != ticket or plan.get("owner") != claim["agent"]
+                    or plan.get("original_status") != item.get("status")
+                    or plan.get("next_status") != ("in_review" if claim.get("stage") else "todo")
+                    or plan.get("result") != current.get("mtw_result")
+                    or plan.get("add_labels") or plan.get("remove_labels") or plan.get("next_key")):
+                self.report["waiting"] += 1
+                return None
+        if (fresh.get("id") != item["id"] or fresh.get("project_id") != self.project
+                or fresh.get("status") != item.get("status") or fresh.get("blocked_count")
+                or fresh.get("assignee_id") != claim["agent"] or issue_labels(fresh) != issue_labels(item)
+                or current.get("mtw_native_scope") != meta.get("mtw_native_scope")
+                or current.get("mtw_ticket") != ticket or current.get("mtw_consumed") == ticket
+                or not isinstance(owner, dict)
+                or owner.get("run_id") != run["id"]
+                or any(owner.get(k) != claim.get(k) for k in ("ticket", "agent", "role", "stage", "input"))):
+            self.report["waiting"] += 1
+            return None
+        return fresh
+
     def _handle_terminal_without_result(self, item, claim, run):
         iid = item["id"]
         meta = issue_meta(item)
@@ -3662,7 +3688,11 @@ class NativeDispatcher:
         if retries >= POLICY["infrastructure_retry_budget"] and meta.get("mtw_native_retry_run") != run["id"]:
             # A different Run after exhaustion requires a new admission following release.
             retries = 0
-        if meta.get("mtw_native_retry_run") != run["id"]:
+        pending = parse_json_str(meta.get("mtw_native_handoff"))
+        count_written = (isinstance(pending, dict) and pending.get("ticket") == ticket
+                         and pending.get("phase") == "prepared" and pending.get("owner") == claim["agent"]
+                         and pending.get("retry_run") == run["id"] and pending.get("retry_count") == str(retries))
+        if meta.get("mtw_native_retry_run") != run["id"] and not count_written:
             retries += 1
         # Back off the failing worker, not every eligible spare. Only keep the
         # conservative 45m delay when delivery or merge may have started writing.
@@ -4895,6 +4925,9 @@ class NativeDispatcher:
                 if item.get("assignee_id") and isinstance(claim, dict) and claim.get("ticket") != meta.get("mtw_consumed"):
                     state, run = self._recover_or_wait_claim(item, claim)
                     if state == "terminal" and run:
+                        item = self._terminal_snapshot(item, claim, run)
+                        if item is None:
+                            continue
                         self._release_worker_slot(claim.get("agent"), item["id"])
                         ready = self._with_github_evidence(item, self._process_dev_handoff, claim, run)
                         if ready:
@@ -6309,6 +6342,52 @@ class NativeDispatcher:
                 })
         return drafts
 
+    def _next_qa_session(self, tip, history, *, allow_feature=True, planned_keys=None):
+        """Select one session. Only intake supplies a set of keys for the current batch."""
+        sweep_worker = None
+        if self._should_dispatch_sweep(history):
+            sweep_worker = self._select_worker("qa", predicate=lambda w: w.get("has_qa_sweep", False))
+        sweep = self._select_next_sweep_target(tip, history) if sweep_worker else None
+        refactor_worker = None
+        if not sweep and self._should_dispatch_refactor(history):
+            refactor_worker = self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
+
+        nonce = uuid.uuid4().hex
+        since = int(self.io.now().timestamp()) if planned_keys is None else None
+        refactor = self._select_next_refactor_target(tip, history) if refactor_worker else None
+        feature_id = path_id = key = None
+        if sweep:
+            worker, target = sweep_worker, sweep
+            subject = f"sweep:{target['target_id']}"
+            build = self._build_sweep_session_description
+        elif refactor:
+            worker, target = refactor_worker, refactor
+            key = ("refactor", target["target_id"])
+            subject = f"refactor:{target['target_id']}"
+            build = self._build_refactor_session_description
+        else:
+            if not allow_feature:
+                return None
+            target = self._select_next_qa_target(tip, history)
+            if not target:
+                return None
+            worker = target["worker"]
+            feature_id = target["feature"]["id"].strip()
+            path_id = target["path"]["id"] if target["path"] else None
+            key = ("feature", feature_id, path_id)
+            subject = feature_id
+            build = self._build_qa_session_description
+
+        if planned_keys is not None and key is not None:
+            if key in planned_keys:
+                return None
+            planned_keys.add(key)
+        title = multica_api.issue_title(subject, "explore")
+        if path_id is not None:
+            title += " / " + path_id
+        return dict(nonce=nonce, since=since, worker=worker, priority=target.get("priority"),
+                    feature_id=feature_id, title=title, body=build(nonce, tip, target))
+
     def _plan_unified_explore_intake(self, open_issues, qa_items):
         """Step 1 (Explorebot): plan catalog, testcase, and AI explore drafts -> single Issuebot intake carrier."""
         if self._intake_closed() or self._maintenance == "handoff-only":
@@ -6356,74 +6435,25 @@ class NativeDispatcher:
             now_iso = self.io.now().strftime("%Y-%m-%dT%H:%M:%SZ")
             planned_keys = set()
             for _ in range(explore_slots):
-                sweep_w = (
-                    self._select_worker("qa", predicate=lambda w: w.get("has_qa_sweep", False))
-                    if self._should_dispatch_sweep(virtual_issues)
-                    else None
-                )
-                sweep_target = self._select_next_sweep_target(tip, virtual_issues) if sweep_w else None
-                want_refactor = not sweep_target and self._should_dispatch_refactor(virtual_issues)
-                refactor_w = (
-                    self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
-                    if want_refactor
-                    else None
-                )
-                nonce = uuid.uuid4().hex
-                refactor_target = self._select_next_refactor_target(tip, virtual_issues) if refactor_w else None
-                if sweep_target:
-                    draft_id = f"exp-{nonce[:10]}"
-                    etitle = multica_api.issue_title(f"sweep:{sweep_target['target_id']}", "explore")
-                    edesc = self._build_sweep_session_description(nonce, tip, sweep_target)
-                    drafts.append({
-                        "id": draft_id,
-                        "kind": "explore",
-                        "title": etitle,
-                        "priority": sweep_target.get("priority") or "P1",
-                        "body": edesc,
-                    })
-                elif refactor_w and refactor_target:
-                    key = ("refactor", refactor_target["target_id"])
-                    if key in planned_keys:
-                        break
-                    planned_keys.add(key)
-                    draft_id = f"exp-{nonce[:10]}"
-                    etitle = multica_api.issue_title(f"refactor:{refactor_target['target_id']}", "explore")
-                    edesc = self._build_refactor_session_description(nonce, tip, refactor_target)
-                    drafts.append({
-                        "id": draft_id,
-                        "kind": "explore",
-                        "title": etitle,
-                        "priority": refactor_target.get("priority") or "P1",
-                        "body": edesc,
-                    })
-                else:
-                    target = self._select_next_qa_target(tip, virtual_issues)
-                    if not target:
-                        break
-                    fid = target["feature"]["id"].strip()
-                    path_id = target["path"]["id"] if target.get("path") else None
-                    key = ("feature", fid, path_id)
-                    if key in planned_keys:
-                        break
-                    planned_keys.add(key)
-                    draft_id = f"exp-{nonce[:10]}"
-                    etitle = multica_api.issue_title(fid, "explore")
-                    if target["path"]:
-                        etitle += " / " + target["path"]["id"]
-                    edesc = self._build_qa_session_description(nonce, tip, target)
-                    drafts.append({
-                        "id": draft_id,
-                        "kind": "explore",
-                        "title": etitle,
-                        "priority": target.get("priority") or "P1",
-                        "feature_id": fid,
-                        "body": edesc,
-                    })
+                session = self._next_qa_session(tip, virtual_issues, planned_keys=planned_keys)
+                if not session:
+                    break
+                draft_id = f"exp-{session['nonce'][:10]}"
+                draft = {
+                    "id": draft_id,
+                    "kind": "explore",
+                    "title": session["title"],
+                    "priority": session["priority"] or "P1",
+                }
+                if session["feature_id"] is not None:
+                    draft["feature_id"] = session["feature_id"]
+                draft["body"] = session["body"]
+                drafts.append(draft)
                 virtual_issues.append({
                     "id": f"virtual-{draft_id}",
                     "status": "todo",
-                    "title": etitle,
-                    "description": edesc,
+                    "title": session["title"],
+                    "description": session["body"],
                     "created_at": now_iso,
                     "updated_at": now_iso,
                     "labels": [{"name": EXPLORE_LABEL}],
@@ -6473,6 +6503,10 @@ class NativeDispatcher:
                         continue
                     if state != "terminal" or not run:
                         continue
+                    item = self._terminal_snapshot(item, claim, run)
+                    if item is None:
+                        continue
+                    meta = issue_meta(item)
                     self._release_worker_slot(claim.get("agent"), item["id"])
                     ticket = claim["ticket"]
                     result = terminal_result(ticket, meta.get("mtw_result"), run)
@@ -6914,65 +6948,34 @@ class NativeDispatcher:
                 all_issues = [i for i in self._list_issues(include_closed=True) if is_explore_labels(issue_labels(i))
                               and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)]
                 self._ensure_descriptions(all_issues)
-            sweep_w = (
-                self._select_worker("qa", predicate=lambda w: w.get("has_qa_sweep", False))
-                if self._should_dispatch_sweep(all_issues)
-                else None
+            session = self._next_qa_session(
+                tip, all_issues, allow_feature=not (check_live and (not live or deploy_running)),
             )
-            sweep_target = self._select_next_sweep_target(tip, all_issues) if sweep_w else None
-            want_refactor = not sweep_target and self._should_dispatch_refactor(all_issues)
-            refactor_w = (
-                self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
-                if want_refactor
-                else None
-            )
-            nonce = uuid.uuid4().hex
-            now_ts = int(self.io.now().timestamp())
-            refactor_target = self._select_next_refactor_target(tip, all_issues) if refactor_w else None
-            if sweep_target:
-                qa_w = sweep_w
-                target = sweep_target
-                title = multica_api.issue_title(f"sweep:{target['target_id']}", "explore")
-                desc = self._build_sweep_session_description(nonce, tip, target)
-            elif refactor_w and refactor_target:
-                qa_w = refactor_w
-                target = refactor_target
-                title = multica_api.issue_title(f"refactor:{target['target_id']}", "explore")
-                desc = self._build_refactor_session_description(nonce, tip, target)
-            else:
-                if check_live and (not live or deploy_running):
-                    break
-                target = self._select_next_qa_target(tip, all_issues)
-                if not target:
-                    break
-                qa_w = target["worker"]
-                fid = target["feature"]["id"].strip()
-                title = multica_api.issue_title(fid, "explore")
-                if target["path"]:
-                    title += " / " + target["path"]["id"]
-                desc = self._build_qa_session_description(nonce, tip, target)
+            if not session:
+                break
+            qa_w = session["worker"]
             if self._check_control_safe_for_write() or self._maintenance or self._intake_closed():
                 return
-            rec = dict(nonce=nonce, since=now_ts, state="prepared", issue_id=None, misses=0)
+            rec = dict(nonce=session["nonce"], since=session["since"], state="prepared", issue_id=None, misses=0)
             self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
             if self._intake_closed():
                 self._delete_meta(self.control_id, "mtw_native_qa_session")
                 return
             if self.dry_run:
-                self._note("dry_create_qa_session", title=title, agent=qa_w["name"])
+                self._note("dry_create_qa_session", title=session["title"], agent=qa_w["name"])
                 qa_w["reserved"] += 1
                 break
             self._consume_write()
-            qa_priority = resolve_issue_priority(target.get("priority"), kind="explore")
+            qa_priority = resolve_issue_priority(session["priority"], kind="explore")
             created = self.io.cli(
                 "issue", "create",
                 "--project", self.project,
                 "--status", "todo",
-                "--title", title,
+                "--title", session["title"],
                 "--priority", qa_priority,
                 "--description-stdin",
                 "--pr-auto-complete", "off",
-                stdin=desc,
+                stdin=session["body"],
             )
             iid = created["id"]
             rec["issue_id"] = iid
@@ -7076,7 +7079,7 @@ class NativeDispatcher:
         if isinstance(log, str) and DEPLOY_MIGRATION_GATE_RE.search(CI_LOG_ANSI_RE.sub("", log)):
             return None, None
         excerpt = traceback_excerpt(log)
-        if not excerpt or DEPLOY_TRACEBACK_INFRA_RE.search(excerpt):
+        if not excerpt:
             return None, None
         return failed_steps, excerpt
 

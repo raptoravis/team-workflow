@@ -11,17 +11,20 @@ import time
 
 from check_runtime import BACKEND_LANE, BATCH, CheckCache, FRONTEND, FRONTEND_LANE, digest, execute as parallel_execute, parallel_plan
 from checks import load_checks_spec, select_commands_for_paths
-from issue_workspace import workspace_names
+from dispatch_runtime import (
+    git_changed_paths,
+    snapshot_staged_tree,
+    verify_registered_worktree,
+    verify_worker_claim,
+)
 from native_contract import (
-    CATALOG_LABEL,
     QA_OPTIMIZATION_LABEL,
     TESTCASE_LABEL,
-    active_claim_run,
-    needs_claim_history,
+    parse_candidate,
     scope_digest,
+    valid_sha,
 )
-from native_contract import parse_candidate, valid_sha
-from native_verify import parse_json_str
+from native_verify import resolve_evidence_dir
 from runtime_bundle import installed_home
 from setup_workflow import WORKFLOW_VERSION
 from verify_skill import is_verify_skill_maintain_issue, validate_verify_skill_paths
@@ -114,66 +117,37 @@ def git(*args):
 
 
 def snapshot(base):
-    if not valid_sha(base):
-        raise ValueError("BASE must be a full commit ID")
-    head = git("rev-parse", "HEAD").strip()
-    if (git("diff", "--name-only", "-z") or git("ls-files", "-u")
-            or git("ls-files", "--others", "--exclude-standard", "-z")):
-        raise ValueError("Unstaged, untracked or unmerged paths")
-    tree = git("write-tree").strip()
-    raw = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--no-renames", base, tree, "--")
-    paths = raw.rstrip("\0").split("\0") if raw else []
-    return dict(base=base, head=head, tree=tree, paths=paths)
+    snap = snapshot_staged_tree(base, include_paths=False, git_fn=git)
+    raw = git("diff", "--no-ext-diff", "--no-textconv", "--raw", "--no-renames", "-z", base, snap["tree"], "--")
+    import playwright_agents as pw
+    entries = pw.parse_raw_diff(raw)
+    snap["paths"] = [entry["path"] for entry in entries]
+    snap["entries"] = entries
+    return snap
+
+
+def _raw_diff_entries(before, base):
+    entries = before.get("entries")
+    if isinstance(entries, list):
+        return entries
+    import playwright_agents as pw
+    raw = git("diff", "--no-ext-diff", "--no-textconv", "--raw", "--no-renames", "-z", base, before["tree"], "--")
+    return pw.parse_raw_diff(raw)
 
 
 def authorize(cli, args):
-    real_cli = getattr(sys.modules.get("multica_api"), "cli", None)
-    if cli is real_cli and real_cli is not None:
-        from multica_api import parallel_reads
-        pair = parallel_reads({
-            "issue": lambda: cli("issue", "get", args.issue),
-            "active": lambda: cli("issue", "runs", args.issue, "--active"),
-        })
-        issue = pair["issue"]
-        prefetched_active = pair["active"]
-    else:
-        issue = cli("issue", "get", args.issue)
-        prefetched_active = None
-    meta = issue.get("metadata") or {}
-    claim = parse_json_str(meta.get("mtw_native_claim"))
-    record = parse_json_str(meta.get("mtw_issue_workspace"))
-    labels = {row["name"] for row in (issue.get("labels") or [])}
-    agent = issue.get("assignee_id")
-    cwd_resolved = Path.cwd().resolve()
-    claim_role = claim.get("role") if isinstance(claim, dict) else None
-    work_types = {s for s in labels if s.startswith("mtw:type:")}
-    role_type_ok = (
-        (claim_role == "scan" and work_types == {CATALOG_LABEL})
-        or (claim_role == "testcase" and work_types == {TESTCASE_LABEL})
-        or (claim_role == "dev" and not work_types.intersection({CATALOG_LABEL, TESTCASE_LABEL}))
+    err = "Dev ticket, active run or registered worktree mismatch"
+    issue, meta, claim, labels, rid = verify_worker_claim(
+        cli, args.issue, ticket=args.ticket, roles=("dev", "testcase", "scan"),
+        workspace=args.workspace, project=args.project, scope=args.scope, stage=None,
+        check_work_types=True, expected_run_id=getattr(args, "run_id", None),
+        error_message=err, run_error_message="Dev active run changed or ambiguous",
     )
-    if (issue["id"] != args.issue or issue.get("project_id") != args.project
-            or issue.get("workspace_id") != args.workspace or meta.get("mtw_native_scope") != args.scope
-            or issue.get("status") != "in_progress" or issue.get("blocked_count") or not agent
-            or labels.intersection({"ai-fix", "mtw:need-human"})
-            or not isinstance(claim, dict) or not role_type_ok or claim.get("stage")
-            or claim.get("agent") != agent or claim.get("ticket") != args.ticket
-            or meta.get("mtw_ticket") != args.ticket or meta.get("mtw_consumed") == args.ticket
-            or not isinstance(record, dict) or record.get("state") != "ready"
-            or record.get("issue") != args.issue or record.get("scope") != args.scope
-            or Path(record["path"]).resolve() != cwd_resolved
-            or cwd_resolved.name != workspace_names(issue, record)["directory"]
-            or git("branch", "--show-current").strip() != record["branch"]
-            or Path(git("rev-parse", "--git-common-dir").strip()).resolve() != Path(record["common_dir"]).resolve()):
-        raise ValueError("Dev ticket, active run or registered worktree mismatch")
-    active = prefetched_active if prefetched_active is not None else cli("issue", "runs", args.issue, "--active")
-    history = cli("issue", "runs", args.issue) if needs_claim_history(claim, active) else None
-    rid = active_claim_run(claim, active, history)
-    if not rid or rid != getattr(args, "run_id", rid):
-        raise ValueError("Dev active run changed or ambiguous")
+    record, _ = verify_registered_worktree(issue, meta, scope=args.scope, check_git=True, git_fn=git, error_message=err)
     args.run_id = rid
-    args.role = claim_role
+    args.role = claim["role"]
     args.verify_skill_maintain = is_verify_skill_maintain_issue(issue)
+    work_types = {s for s in labels if s.startswith("mtw:type:")}
     previous = parse_candidate(claim.get("input"))
     baseline = previous["base"] if previous else record.get("base_sha")
     ordinary = (work_types in ({"mtw:type:bug"}, {QA_OPTIMIZATION_LABEL}, {TESTCASE_LABEL})
@@ -191,9 +165,10 @@ def run_step(root, command, log):
 
 def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
     """Persist a receipt even on timeout. Tool output never enters the JSON response."""
-    evidence = Path(evidence).resolve()
-    if evidence.is_relative_to(Path.cwd().resolve()):
-        raise ValueError("Evidence must be outside the worktree")
+    try:
+        evidence = resolve_evidence_dir(evidence, Path.cwd())
+    except ValueError:
+        raise ValueError("Evidence must be outside the worktree") from None
     evidence.mkdir(exist_ok=True, parents=True)
     folder = Path(tempfile.mkdtemp(prefix="dev-", dir=evidence))
     report = dict(candidate=before, mode=selected["mode"], ok=False, results=[])
@@ -341,6 +316,11 @@ def main():
         before = snapshot(args.base)
         if not before["paths"]:
             raise ValueError("Empty candidate")
+
+        def valid():
+            return (authorize(multica_api.cli, args) == (ordinary, previous)
+                    and all(before[key] == value for key, value in snapshot(args.base).items()))
+
         cwd_resolved = Path.cwd().resolve()
         role = getattr(args, "role", "dev")
         nstate = None
@@ -353,13 +333,20 @@ def main():
             except (OSError, ValueError):
                 nstate = None
         if role == "scan":
+            import playwright_agents as pw
             configured_scan = (
                 ((nstate.get("scan_git_authorization") or {}).get("publish"))
                 if isinstance(nstate, dict) else None
             )
             if configured_scan == "deny":
                 raise ValueError("Scanbot catalog publication denied by scan_git_authorization")
-            bad_catalog = [p for p in before["paths"] if not (p.startswith(".mtw/features/") and p.endswith(".json"))]
+            scan_paths = pw.validate_raw_diff_entries(
+                _raw_diff_entries(before, args.base),
+                allow_delete=True,
+                allow_mode_change=False,
+                label="Featurebot catalog",
+            )
+            bad_catalog = [p for p in scan_paths if not (p.startswith(".mtw/features/") and p.endswith(".json"))]
             if bad_catalog:
                 raise ValueError(f"Disallowed Featurebot catalog path(s): {bad_catalog!r}")
             cat_path = ".mtw/features/index.json"
@@ -396,19 +383,23 @@ def main():
                     ]),
                 ],
             }
-            def valid():
-                return (authorize(multica_api.cli, args) == (ordinary, previous)
-                        and all(before[key] == value for key, value in snapshot(args.base).items()))
             summary = execute(selected, before, args.evidence_dir, valid, cache=None)
             print(json.dumps(summary, ensure_ascii=False))
             return 0 if summary["ok"] else 1
         if role == "testcase":
+            import playwright_agents as pw
             tgrant = (nstate.get("test_git_authorization") or {}) if isinstance(nstate, dict) else {}
             configured_test = tgrant.get("publish") if isinstance(tgrant, dict) else None
             if configured_test == "deny":
                 raise ValueError("Testcasebot test publication denied by test_git_authorization")
             if getattr(args, "verify_skill_maintain", False):
-                validate_verify_skill_paths(before["paths"])
+                vs_paths = pw.validate_raw_diff_entries(
+                    _raw_diff_entries(before, args.base),
+                    allow_delete=True,
+                    allow_mode_change=True,
+                    label="Verify skill",
+                )
+                validate_verify_skill_paths(vs_paths)
                 selected = {
                     "mode": "verify_skill",
                     "steps": [
@@ -422,13 +413,9 @@ def main():
                         ]),
                     ],
                 }
-                def valid():
-                    return (authorize(multica_api.cli, args) == (ordinary, previous)
-                            and all(before[key] == value for key, value in snapshot(args.base).items()))
                 summary = execute(selected, before, args.evidence_dir, valid, cache=None)
                 print(json.dumps(summary, ensure_ascii=False))
                 return 0 if summary["ok"] else 1
-            import playwright_agents as pw
             tscope = (tgrant.get("scope") or {}) if isinstance(tgrant, dict) else {}
             pw_root = (
                 (tscope.get("playwright_root") if isinstance(tscope, dict) else None)
@@ -440,14 +427,19 @@ def main():
                 or (tgrant.get("playwright_test_dir") if isinstance(tgrant, dict) else None)
                 or pw.DEFAULT_TEST_DIR
             )
-            pw.validate_testbot_paths(before["paths"], playwright_root=pw_root, playwright_test_dir=pw_dir)
+            tc_paths = pw.validate_raw_diff_entries(
+                _raw_diff_entries(before, args.base),
+                allow_delete=False,
+                allow_mode_change=False,
+                label="Testbot",
+            )
+            pw.validate_testbot_paths(tc_paths, playwright_root=pw_root, playwright_test_dir=pw_dir)
         existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
         spec = load_checks_spec(home / "checks.json")
         spec_digest = digest(spec)
         if previous and valid_sha(previous["tree"]):
             try:
-                delta = git("diff", "--name-only", "--no-renames", "-z", previous["tree"], before["tree"], "--")
-                before["rework_paths"] = delta.rstrip("\0").split("\0") if delta else []
+                before["rework_paths"] = git_changed_paths(previous["tree"], before["tree"], git_fn=git)
             except subprocess.CalledProcessError:
                 before["rework_paths"] = None
         selected = plan(spec, args.repository, before["paths"], ordinary=ordinary, existing=existing)
@@ -471,9 +463,6 @@ def main():
                 selected = rework_candidate
                 rework_scoped = True
         npm_cache = cache if (".", [*FRONTEND, "ci"]) in selected["steps"] else None
-        def valid():
-            return (authorize(multica_api.cli, args) == (ordinary, previous)
-                    and all(before[key] == value for key, value in snapshot(args.base).items()))
         summary = execute(selected, before, args.evidence_dir, valid, cache=npm_cache)
         if summary["ok"] and selected["mode"] == "full" and not rework_scoped:
             cache.record_dev_full(before["tree"], spec_digest)

@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import env_isolation  # noqa: F401
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import contracts
 import repo_fixture

@@ -71,14 +71,19 @@ def daemon_process_env(environ=None, *, extra=None, platform=None, persistent_te
                 base["TMP"] = target
                 changed = True
     else:
-        tmpdir = base.get("TMPDIR")
-        if tmpdir and _is_ephemeral_temp_path(tmpdir):
-            target = persistent_temp if persistent_temp is not None else persistent_temp_dir(base, platform=plat)
-            if target:
-                base["TMPDIR"] = target
-            else:
-                base.pop("TMPDIR", None)
-            changed = True
+        target_resolved = False
+        target = None
+        for key in ("TMPDIR", "TEMP", "TMP"):
+            val = base.get(key)
+            if val and _is_ephemeral_temp_path(val):
+                if not target_resolved:
+                    target = persistent_temp if persistent_temp is not None else persistent_temp_dir(base, platform=plat)
+                    target_resolved = True
+                if target:
+                    base[key] = target
+                else:
+                    base.pop(key, None)
+                changed = True
     if extra:
         base.update(extra)
         changed = True

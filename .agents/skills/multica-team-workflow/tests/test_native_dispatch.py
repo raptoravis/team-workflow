@@ -9,7 +9,11 @@ from unittest.mock import patch
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import native
@@ -488,6 +492,57 @@ class NativeDispatchTests(unittest.TestCase):
         )
         return cfg, io, issue
 
+    def test_report_after_inventory_uses_fresh_qa_drafts_even_after_grace(self):
+        cfg = dict(make_config(), unified_intake=True)
+        io = FakeIO(cfg)
+        ticket = "100.n1.qa.agent-qa"
+        claim = dict(ticket=ticket, agent="agent-qa", role="qa", run_id="qa-run", state="assigned")
+        item = io.add_issue("session", status="in_progress", assignee="agent-qa",
+                            labels=("mtw:type:explore", "mtw:source:issuebot", "mtw:attempt:0"),
+                            metadata=dict(mtw_ticket=ticket, mtw_native_scope=cfg["native_scope"],
+                                          mtw_native_claim=json.dumps(claim), mtw_result="older:done"))
+        io.runs["session"].append(dict(id="qa-run", agent_id="agent-qa", status="completed",
+                                       completed_at=(io.now() - timedelta(seconds=77)).isoformat()))
+        io.issues["ctrl-1"]["metadata"]["mtw_native_maintenance"] = "handoff-only"
+        drafts = json.dumps(dict(version=1, ticket=ticket, source="qabot", items=[
+            dict(id=i, kind="opt", comment_id=i, title="mtw:[opt] draft") for i in ("a", "b")]))
+        source = io.cli
+
+        def cli(*args, **kwargs):
+            result = source(*args, **kwargs)
+            if args[:2] == ("issue", "list"):
+                item["metadata"].update(mtw_result=ticket + ":intake", mtw_intake_requests=drafts)
+            return result
+
+        io.cli = cli
+        nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(item["status"], "in_review")
+        self.assertIn("mtw:intake:pending", nd.issue_labels(item))
+        self.assertEqual(item["metadata"]["mtw_next"], ticket + "|mtw:intake:pending|" + drafts)
+        self.assertEqual(item["metadata"]["mtw_native_retries"], "0")
+        self.assertNotIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
+
+    def test_terminal_snapshot_requires_same_owner_and_run_and_uncached_read(self):
+        cfg, io, item = self._finished_dev()
+        runner = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        stale = copy.deepcopy(item)
+        stale["metadata"].pop("mtw_result")
+        stale["metadata"].pop("mtw_candidate")
+        claim = json.loads(item["metadata"]["mtw_native_claim"])
+        run = io.runs["feature"][0]
+        with nd.multica_api.api_session(), patch.object(runner, "_get_issue", wraps=runner._get_issue) as read:
+            def fetch(iid):
+                self.assertIsNone(nd.multica_api.current_session())
+                return io.cli("issue", "get", iid)
+            read.side_effect = fetch
+            self.assertEqual(runner._terminal_snapshot(stale, claim, run), item)
+            item["assignee_id"] = "another"
+            self.assertIsNone(runner._terminal_snapshot(stale, claim, run))
+            item["assignee_id"] = claim["agent"]
+            item["metadata"]["mtw_native_claim"] = json.dumps(dict(claim, run_id="other"))
+            self.assertIsNone(runner._terminal_snapshot(stale, claim, run))
+        self.assertNotIn("mtw_consumed", item["metadata"])
+
     def test_handoff_requires_complete_candidate_and_matching_approval(self):
         cfg, io, item = self._finished_dev()
         runner = nd.NativeDispatcher(cfg, mode="dev", io=io)
@@ -670,6 +725,37 @@ class NativeDispatchTests(unittest.TestCase):
                 nd.NativeDispatcher(cfg, mode=mode, io=io).run()
         finally:
             io.cli = original
+
+    def test_resume_unreported_retry_after_interrupted_consumption(self):
+        for reason, interrupted_key in (("environment_prepare_failed", "mtw_native_retries"),
+                                        ("environment_prepare_failed", "mtw_native_retry_run"),
+                                        ("environment_prepare_failed", "mtw_consumed"),
+                                        ("quota exceeded", "mtw_consumed")):
+            with self.subTest(reason=reason, interrupted_key=interrupted_key):
+                cfg, io, item = self._finished_dev()
+                meta = item["metadata"]
+                meta.pop("mtw_result")
+                meta.pop("mtw_candidate")
+                io.runs["feature"][0].update(status="failed", failure_reason=reason)
+                with patch.object(nd.time, "sleep"):
+                    self._interrupt_handoff(cfg, io, ("issue", "metadata", "set", "feature", "--key", interrupted_key))
+                self.assertNotIn("mtw_consumed", meta)
+                marker = json.loads(meta["mtw_native_handoff"])
+                self.assertEqual(marker["phase"], "prepared")
+                for change in (dict(owner="another"), dict(phase="completion_submitted"), dict(next_status="done")):
+                    meta["mtw_native_handoff"] = json.dumps(dict(marker, **change))
+                    self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["handoffs"], 0)
+                    self.assertNotIn("mtw_consumed", meta)
+                meta["mtw_native_handoff"] = json.dumps(marker)
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(report["handoffs"], 1)
+                self.assertEqual(meta["mtw_consumed"], marker["ticket"])
+                self.assertNotIn("mtw_native_handoff", meta)
+                self.assertIsNone(item["assignee_id"])
+                self.assertEqual(item["status"], "todo")
+                if reason == "environment_prepare_failed":
+                    self.assertEqual(meta["mtw_native_retries"], "1")
+                self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["handoffs"], 0)
 
     def test_resume_consumed_handoff_once_after_timeout(self):
         for step in [
@@ -1114,6 +1200,36 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["ci"]["deduped"], 1)
         self.assertEqual(sum(a[:2] == ("issue", "create") for a in io.calls), 1)
 
+    def test_code_failure_steps_distinguish_build_from_rollout_and_rate_limits(self):
+        for job_name, successful, failed, expected in (
+            ("Checks", ["Build"], ["Unit tests"], ["Unit tests"]),
+            ("deploy", ["Typecheck"], ["  Build frontend  ", "Smoke test"], ["Build frontend"]),
+            ("deploy", ["Compile"], ["Upload tarball to host"], None),
+            ("Checks", [], ["Build", "Runner network timeout"], None),
+            ("deploy", [], ["Build frontend (HTTP 429)"], None),
+        ):
+            with self.subTest(job=job_name, failed=failed):
+                steps = [
+                    dict(name=name, conclusion="success") for name in successful
+                ] + [
+                    dict(name=name, conclusion="failure") for name in failed
+                ]
+                self.assertEqual(nd._code_ci_failure_steps(dict(name=job_name, steps=steps)), expected)
+
+    def test_failed_branch_ci_without_verify_grant_does_not_create_repair(self):
+        cfg, io = self._failed_branch_ci()
+        verifier = next(agent for agent in io.agents if agent["id"] == "agent-verify")
+        verifier["instructions"] = verifier["instructions"].replace(
+            "MTW_VERIFY_BRANCH_CI auto", "MTW_VERIFY_BRANCH_CI deny"
+        )
+
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+
+        self.assertEqual(report["ci"]["failed_runs"], [55])
+        self.assertEqual(report["ci"]["waiting_reason"], "no_available_ci_workers")
+        self.assertEqual(report["dispatched"], 0)
+        self.assertFalse(any(call[:2] == ("issue", "create") for call in io.calls))
+
     def test_deploy_job_code_build_and_gate_failures_create_ci_repair(self):
         for step_name in (
             "Protocol and update safety gate",
@@ -1184,7 +1300,7 @@ class NativeDispatchTests(unittest.TestCase):
             "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.70Z [*]  checking rolling-release schema\n"
             "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.7198533Z Traceback (most recent call last):\r\n"
             "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.72Z   File \"backend/scripts/check.py\", line 39, in <module>\r\n"
-            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.73Z ModuleNotFoundError: No module named 'x'\r\n"
+            "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:33.73Z \x1b[31mModuleNotFoundError: No module named 'x'\x1b[0m\r\n"
             "deploy\tRun deploy-branch.sh on host\t2026-12-25T10:27:34.00Z ##[error]Process completed with exit code 1.\n"
         )
         for step_name in ("Run deploy-branch.sh on host", "Smoke test"):
@@ -1203,6 +1319,8 @@ class NativeDispatchTests(unittest.TestCase):
                               io.gh_calls)
                 issue = io.issues[iid]
                 self.assertIn(nd.CI_REPAIR_LABEL, nd.issue_labels(issue))
+                self.assertEqual(issue["priority"], "urgent")
+                self.assertEqual(issue["assignee_id"], "agent-dev")
                 desc = issue["description"]
                 self.assertTrue(desc.startswith(f"MTW_BRANCH_CI {cfg['native_scope']} {SHA_TIP} "))
                 self.assertIn(f"`{step_name}`", desc)
@@ -1211,8 +1329,68 @@ class NativeDispatchTests(unittest.TestCase):
                 self.assertIn("ModuleNotFoundError: No module named 'x'", desc)
                 self.assertNotIn("2026-12-25T10:27:33.72Z", desc)
                 self.assertNotIn("checking rolling-release schema", desc)
+                self.assertNotIn("\x1b", desc)
                 origin = json.loads(issue["metadata"]["mtw_ci_origin"])
                 self.assertEqual(origin["failures"][0]["job_id"], 160041900753)
+
+    def test_deploy_smoke_http_error_skips_ci_repair_only_for_rate_limit(self):
+        prefix = "deploy\tSmoke test\t2026-12-25T10:27:33.71Z "
+        header = f"{prefix}Traceback (most recent call last):\n"
+        frame = f'{prefix}  File "smoke.py", line 12, in check\n'
+        rate_limit = "requests.exceptions.HTTPError: 429 Client Error: Too Many Requests"
+        recovered = f"{prefix}{rate_limit}\n{prefix}Retry succeeded: HTTP 200\n"
+        for history, error, depth, limited in (
+            ("", rate_limit, 1, True),
+            ("", "urllib.error.HTTPError: HTTP Error 429: Too Many Requests", 80, True),
+            ("", "requests.exceptions.HTTPError: 404 Client Error: Not Found for url: /items/429", 1, False),
+            (recovered, "KeyError: 'version'", 1, False),
+            (header + frame + recovered, "KeyError: 'version'", 1, False),
+        ):
+            with self.subTest(history=history, error=error):
+                cfg, io = self._failed_branch_ci()
+                io.gh_responses[("run", "view", "55")] = {"jobs": [dict(
+                    databaseId=42, name="deploy", conclusion="failure",
+                    steps=[dict(name="Smoke test", conclusion="failure")],
+                )]}
+                io.gh_responses[("run", "view", "--job")] = (
+                    history + header + frame * depth + f"{prefix}{error}\n"
+                )
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+                if limited:
+                    self.assertEqual(report["ci"]["waiting_reason"], "ci_infrastructure")
+                    self.assertNotIn("created_issue", report["ci"])
+                    self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+                    self.assertEqual(report["dispatched"], 0)
+                else:
+                    self.assertIn("created_issue", report["ci"])
+                    self.assertEqual(report["dispatched"], 1)
+                    description = io.issues[report["ci"]["created_issue"]]["description"]
+                    self.assertIn(error, description)
+                    self.assertNotIn(rate_limit, description)
+
+    def test_deploy_classifies_the_final_exception_chain_before_truncation(self):
+        prefix = "deploy\tSmoke test\t2026-12-25T10:27:33.71Z "
+        header = "Traceback (most recent call last):"
+        frame = '  File "smoke.py", line 12, in check'
+        direct = "The above exception was the direct cause of the following exception:"
+        implicit = "During handling of the above exception, another exception occurred:"
+        for cause in ("requests.exceptions.ConnectionError: refused", "urllib.error.HTTPError: HTTP Error 429"):
+            with self.subTest(cause=cause):
+                lines = [header, *([frame] * 80), cause, "", direct, "", header, frame, "ValueError: wrapped",
+                         "", implicit, "", header, frame, "RuntimeError: smoke failed"]
+                log = "\r\n".join(prefix + line for line in lines)
+                cfg, io = self._failed_branch_ci()
+                io.gh_responses[("run", "view", "55")] = {"jobs": [dict(
+                    databaseId=42, name="deploy", conclusion="failure",
+                    steps=[dict(name="Smoke test", conclusion="failure")],
+                )]}
+                io.gh_responses[("run", "view", "--job")] = log
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+                self.assertEqual(report["ci"]["waiting_reason"], "ci_infrastructure")
+                self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+                code_error = "\n".join([header, frame, "KeyError: missing", "", direct, "", header, frame,
+                                        "ValueError: invalid config"])
+                self.assertEqual(nd.traceback_excerpt(log + "\nRetry succeeded\n" + code_error), code_error)
 
     def test_deploy_rolling_migration_gate_traceback_skips_ci_repair(self):
         long_frames = "".join(
@@ -2604,7 +2782,7 @@ class NativeDispatchTests(unittest.TestCase):
                 "mergeCommit": {"oid": commit_sha}, "url": f"https://github.com/{repo_slug_str}/pull/88",
             }
             io.gh_responses[("pr", "checks", "88")] = [{"name": "Skill validation", "state": "SUCCESS"}]
-            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{branch}")] = {"object": {"sha": commit_sha}}
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{quote(branch, safe='')}")] = {"object": {"sha": commit_sha}}
             io.gh_responses[f"compare/{base_sha}...{commit_sha}"] = {"status": "ahead"}
 
             dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io)
@@ -2675,7 +2853,7 @@ class NativeDispatchTests(unittest.TestCase):
             }
             io.gh_responses[("pr", "checks", "89")] = [{"name": "Skill validation", "state": "SUCCESS"}]
             base_tree2 = run_git(origin, "rev-parse", f"{base_sha2}^{{tree}}")
-            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{branch}")] = {"object": {"sha": merge_sha2}}
+            io.gh_responses[("api", f"repos/{repo_slug_str}/git/ref/heads/{quote(branch, safe='')}")] = {"object": {"sha": merge_sha2}}
             io.gh_responses[f"compare/{base_sha2}...{merge_sha2}"] = {"status": "ahead"}
             io.gh_responses[f"compare/{base_sha2}...{commit_sha2}"] = {"status": "ahead"}
             io.gh_responses[f"compare/{base_sha2}...{base_sha2}"] = {"status": "identical"}

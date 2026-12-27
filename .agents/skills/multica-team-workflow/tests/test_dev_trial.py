@@ -1,6 +1,8 @@
 """Offline checks for scoped Dev execution and opt-in model allocation."""
 
+import contextlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import check_runtime
 import dev_checks as dev
@@ -116,13 +121,88 @@ class DevChecks(unittest.TestCase):
                     dev.authorize(io.cli, args)
                 del meta["mtw_consumed"]
                 args.base = "a" * 40
+                import os
                 import multica_api
+                with patch.dict(os.environ, {"MULTICA_AGENT_ID": "agent-dev"}):
+                    self.assertTrue(dev.authorize(io.cli, args)[0])
+                with patch.dict(os.environ, {"MULTICA_AGENT_ID": "other-agent"}), \
+                        self.assertRaisesRegex(ValueError, "environment mismatch"):
+                    dev.authorize(io.cli, args)
                 with patch.object(multica_api, "cli", side_effect=io.cli):
                     self.assertTrue(dev.authorize(multica_api.cli, args)[0])
 
     def test_rejects_untrusted_revision(self):
         with self.assertRaises(ValueError):
             dev.snapshot("--output=other")
+
+    def _make_dir_link(self, link, target):
+        try:
+            os.symlink(str(target), str(link), target_is_directory=True)
+            self.addCleanup(lambda p=link: p.unlink(missing_ok=True))
+            return
+        except OSError:
+            if sys.platform != "win32":
+                raise
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+        self.addCleanup(lambda p=link: os.rmdir(p) if p.exists() else None)
+
+    def test_execute_rejects_in_tree_evidence_dir_variants_without_running_steps(self):
+        selected = dev.plan(SPEC, REPO, BACK, ordinary=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            outside = root / "outside"
+            work.mkdir()
+            outside.mkdir()
+            (work / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+            (work / "__pycache__").mkdir()
+            (work / ".git").write_text("gitdir: ../repo/.git/worktrees/work\n", encoding="utf-8")
+            link_to_work = root / "link_to_work"
+            self._make_dir_link(link_to_work, work)
+            link_to_outside = work / "link_to_outside"
+            self._make_dir_link(link_to_outside, outside)
+
+            calls = []
+            def spy_run(cwd, cmd, path):
+                calls.append((cwd, cmd, path))
+                return 0
+
+            bad_cases = [
+                ("worktree_root", work, None),
+                ("plain_subdir", work / "in_tree_ev", work / "in_tree_ev"),
+                ("relative_subdir", "in_tree_rel", work / "in_tree_rel"),
+                ("gitignored_subdir", work / "__pycache__" / "in_tree_ev", work / "__pycache__" / "in_tree_ev"),
+                ("dot_git_file_subpath", work / ".git" / "in_tree_ev", None),
+                ("symlink_into_worktree", link_to_work / "in_tree_ev", work / "in_tree_ev"),
+                ("symlink_inside_worktree", link_to_outside / "ev", outside / "ev"),
+            ]
+            with contextlib.chdir(work):
+                for label, ev_path, must_not_exist in bad_cases:
+                    with self.subTest(case=label):
+                        with self.assertRaisesRegex(ValueError, "Evidence must be outside the worktree"):
+                            dev.execute(selected, {}, ev_path, lambda: True, run=spy_run)
+                        self.assertEqual(calls, [])
+                        if must_not_exist is not None:
+                            self.assertFalse(must_not_exist.exists())
+
+                # Relative path outside worktree succeeds.
+                ok_res = dev.execute(selected, {}, "../outside_rel_ev", lambda: True, run=spy_run)
+                self.assertTrue(ok_res["ok"])
+                self.assertTrue(calls)
+
+            # Main checkout where `.git` is a directory also rejects `.git/...`.
+            work_dir_git = root / "work_dir_git"
+            (work_dir_git / ".git").mkdir(parents=True)
+            calls.clear()
+            with contextlib.chdir(work_dir_git):
+                with self.assertRaisesRegex(ValueError, "Evidence must be outside the worktree"):
+                    dev.execute(selected, {}, work_dir_git / ".git" / "in_tree_ev", lambda: True, run=spy_run)
+                self.assertEqual(calls, [])
+                self.assertFalse((work_dir_git / ".git" / "in_tree_ev").exists())
 
     def test_dev_dependency_reuse_does_not_replace_type_or_unit_checks(self):
         selected = dev.plan(SPEC, REPO, FRONT, ordinary=True)
@@ -325,6 +405,160 @@ class DevChecks(unittest.TestCase):
             self.assertIn(check_runtime.BATCH[1], cmds)  # frontend lane kept
             self.assertNotIn(check_runtime.BATCH[2], cmds)  # backend lane skipped
             self.assertFalse(cache.has_dev_full(new_tree, spec_digest))
+
+    def test_dev_checks_blocks_disallowed_paths_deletes_and_special_modes_for_scoped_roles(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            work = root / "work"
+            (home / "releases" / "rel1" / "scripts").mkdir(parents=True)
+            (home / "releases" / "rel1" / ".mtw-release").write_text("rel1", encoding="ascii")
+            (home / "checks.json").write_text(
+                json.dumps({"executor": "host", "commands": [[sys.executable, "-c", "print('ok')"]]}),
+                encoding="utf8",
+            )
+            work.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+                    cwd=work,
+                ).decode("utf8").strip()
+
+            git("init", "-q", "-b", "main")
+            (work / "tests").mkdir()
+            (work / "tests" / "test_existing.py").write_text("def test_ok(): pass\n", encoding="utf8")
+            (work / ".mtw" / "verify").mkdir(parents=True)
+            (work / ".mtw" / "verify" / "SKILL.md").write_text("base\n", encoding="utf8")
+            (work / ".mtw" / "features").mkdir(parents=True)
+            (work / ".mtw" / "features" / "index.json").write_text('{"format":"mtw-features-v2"}\n', encoding="utf8")
+            (work / ".mtw" / "features" / "part-old.json").write_text("{}\n", encoding="utf8")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            blob = git("rev-parse", ":tests/test_existing.py")
+
+            def run_main(*, role, verify_skill_maintain=False):
+                executed = []
+
+                def fake_auth(cli_fn, args):
+                    args.role = role
+                    args.verify_skill_maintain = verify_skill_maintain
+                    args.run_id = "run-1"
+                    return True, None
+
+                def fake_execute(selected, before, evidence, validate, *, run=None, cache=None):
+                    self.assertIsInstance(before.get("entries"), list)
+                    self.assertTrue(validate())
+                    executed.append(selected)
+                    return dict(
+                        ok=True, mode=selected["mode"], planned=len(selected["steps"]),
+                        reused=0, passed=len(selected["steps"]), parallel=False,
+                        failed_log=None, unchanged=True, summary=str(root / "summary.json"),
+                    )
+
+                argv = [
+                    "dev_checks.py", "--workspace", "ws", "--project", "p", "--repository", REPO,
+                    "--branch", "dev", "--issue", "issue-1", "--ticket", "t1", "--base", base,
+                    "--evidence-dir", str(root / "ev"),
+                ]
+                with contextlib.chdir(work), \
+                        patch.object(sys, "argv", argv), \
+                        patch.object(dev, "installed_home", return_value=home), \
+                        patch.object(dev, "__file__", str(home / "releases" / "rel1" / "scripts" / "dev_checks.py")), \
+                        patch.object(dev, "authorize", side_effect=fake_auth), \
+                        patch.object(dev, "execute", side_effect=fake_execute), \
+                        patch("builtins.print"):
+                    return dev.main(), executed
+
+            # Regular testcase: disallow production code, deleting tests, 120000 symlink, 160000 gitlink
+            git("config", "core.symlinks", "false")
+            (work / "src").mkdir()
+            (work / "src" / "app.py").write_text("x = 1\n", encoding="utf8")
+            git("add", "src/app.py")
+            with self.assertRaisesRegex(ValueError, "Disallowed Testbot commit path"):
+                run_main(role="testcase")
+
+            git("reset", "--hard", "-q", base)
+            git("rm", "-q", "tests/test_existing.py")
+            with self.assertRaisesRegex(ValueError, "Unexpected Testbot change"):
+                run_main(role="testcase")
+
+            for mode, obj, path in (("120000", blob, "tests/test_symlink.py"), ("160000", base, "tests/submod")):
+                git("reset", "--hard", "-q", base)
+                git("clean", "-fdq")
+                git("update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}")
+                if mode == "120000":
+                    git("checkout", "--", path)
+                else:
+                    (work / path).mkdir(parents=True, exist_ok=True)
+                with self.assertRaisesRegex(ValueError, "Unexpected Testbot change"):
+                    run_main(role="testcase")
+
+            git("reset", "--hard", "-q", base)
+            git("clean", "-fdq")
+            (work / "tests" / "test_new.py").write_text("def test_new(): pass\n", encoding="utf8")
+            git("add", "tests/test_new.py")
+            rc, executed = run_main(role="testcase")
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(executed), 1)
+
+            # Verify-skill maintain: disallow outside .mtw/verify/, 120000 symlink, 160000 gitlink
+            git("reset", "--hard", "-q", base)
+            git("clean", "-fdq")
+            (work / "tests" / "test_new.py").write_text("def test_new(): pass\n", encoding="utf8")
+            git("add", "tests/test_new.py")
+            with self.assertRaisesRegex(ValueError, "Disallowed verify-skill maintenance path"):
+                run_main(role="testcase", verify_skill_maintain=True)
+
+            for mode, obj, path in (("120000", blob, ".mtw/verify/link.md"), ("160000", base, ".mtw/verify/sub")):
+                git("reset", "--hard", "-q", base)
+                git("clean", "-fdq")
+                git("update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}")
+                if mode == "120000":
+                    git("checkout", "--", path)
+                else:
+                    (work / path).mkdir(parents=True, exist_ok=True)
+                with self.assertRaisesRegex(ValueError, "Unexpected Verify skill change"):
+                    run_main(role="testcase", verify_skill_maintain=True)
+
+            git("reset", "--hard", "-q", base)
+            git("clean", "-fdq")
+            (work / ".mtw" / "verify" / "SKILL.md").write_text("updated\n", encoding="utf8")
+            git("add", ".mtw/verify/SKILL.md")
+            rc, executed = run_main(role="testcase", verify_skill_maintain=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(executed[0]["mode"], "verify_skill")
+
+            # Scan/catalog: disallow outside .mtw/features/*.json, 120000 symlink, 160000 gitlink; allow part delete
+            git("reset", "--hard", "-q", base)
+            git("clean", "-fdq")
+            (work / "src").mkdir(exist_ok=True)
+            (work / "src" / "app.py").write_text("x = 1\n", encoding="utf8")
+            git("add", "src/app.py")
+            with self.assertRaisesRegex(ValueError, "Disallowed Featurebot catalog path"):
+                run_main(role="scan")
+
+            for mode, obj, path in (("120000", blob, ".mtw/features/link.json"), ("160000", base, ".mtw/features/sub.json")):
+                git("reset", "--hard", "-q", base)
+                git("clean", "-fdq")
+                git("update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}")
+                if mode == "120000":
+                    git("checkout", "--", path)
+                else:
+                    (work / path).mkdir(parents=True, exist_ok=True)
+                with self.assertRaisesRegex(ValueError, "Unexpected Featurebot catalog change"):
+                    run_main(role="scan")
+
+            git("reset", "--hard", "-q", base)
+            git("clean", "-fdq")
+            git("rm", "-q", ".mtw/features/part-old.json")
+            (work / ".mtw" / "features" / "index.json").write_text('{"format":"mtw-features-v2","parts":{}}\n', encoding="utf8")
+            git("add", ".mtw/features/index.json")
+            rc, executed = run_main(role="scan")
+            self.assertEqual(rc, 0)
+            self.assertEqual(executed[0]["mode"], "catalog")
 
 
 class ModelTrial(unittest.TestCase):

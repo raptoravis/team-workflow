@@ -3,6 +3,9 @@ import sys
 import unittest
 from pathlib import Path
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from native_contract import (FEATURE_LABEL, ISSUE_BUG_SOURCE_LABEL, QA_BUG_SOURCE_LABEL, QA_OPTIMIZATION_LABEL,
                              issuebot_source_valid, qa_bug_source_valid, qa_finding_source_valid, work_item_source_valid)

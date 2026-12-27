@@ -187,6 +187,75 @@ def validate_testbot_paths(paths, *, playwright_root="", playwright_test_dir=DEF
     return list(paths)
 
 
+REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+
+
+def parse_raw_diff(raw: str) -> list[dict[str, str]]:
+    """Parse `git diff --raw --no-renames -z` output into structured change records."""
+    if not isinstance(raw, str):
+        raise ValueError("Incomplete Git diff")
+    if not raw:
+        return []
+    fields = raw.split("\0")
+    if fields.pop() or len(fields) % 2:
+        raise ValueError("Incomplete Git diff")
+    entries = []
+    for header, name in zip(fields[::2], fields[1::2]):
+        parts = header.split()
+        if len(parts) != 5 or not parts[0].startswith(":"):
+            raise ValueError(f"Incomplete Git diff header: {header!r}")
+        old_raw, new_mode, old_sha, new_sha, status = parts
+        old_mode = old_raw[1:]
+        if not name:
+            raise ValueError(f"Incomplete Git diff path for {header!r}")
+        entries.append({
+            "old_mode": old_mode,
+            "new_mode": new_mode,
+            "old_sha": old_sha,
+            "new_sha": new_sha,
+            "status": status,
+            "path": name,
+            "header": header,
+        })
+    return entries
+
+
+def validate_raw_diff_entries(
+    entries,
+    *,
+    allow_delete: bool = False,
+    allow_mode_change: bool = False,
+    label: str = "Testbot",
+) -> list[str]:
+    """Validate Git index change statuses and file modes from `parse_raw_diff`."""
+    if not isinstance(entries, (list, tuple)) or not entries:
+        raise ValueError(f"{label} diff cannot be empty")
+    paths = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid {label} diff entry")
+        old_mode = entry.get("old_mode", "")
+        new_mode = entry.get("new_mode", "")
+        status = entry.get("status", "")
+        name = entry.get("path", "")
+        header = entry.get("header") or f":{old_mode} {new_mode} - - {status}"
+        if status == "A":
+            ok = old_mode == "000000" and new_mode in REGULAR_FILE_MODES
+        elif status == "M":
+            if allow_mode_change:
+                ok = old_mode in REGULAR_FILE_MODES and new_mode in REGULAR_FILE_MODES
+            else:
+                ok = new_mode in REGULAR_FILE_MODES and old_mode == new_mode
+        elif status == "D" and allow_delete:
+            ok = old_mode in REGULAR_FILE_MODES and new_mode == "000000"
+        else:
+            ok = False
+        if not ok:
+            raise ValueError(f"Unexpected {label} change: {header} {name!r}")
+        paths.append(name)
+    return paths
+
+
 def publication_paths(repo: Path, base: str, *, committed: bool, **options) -> list[str]:
     """Check the actual index or the single child commit of the approved base."""
     if not re.fullmatch(r"[0-9a-f]{40}", base):
@@ -203,16 +272,8 @@ def publication_paths(repo: Path, base: str, *, committed: bool, **options) -> l
         raise ValueError("Unexpected Testbot publication base")
     revisions = [base, head[0]] if committed else ["--cached", base]
     raw = git("diff", "--raw", "--no-renames", "-z", *revisions, "--")
-    fields = raw.split("\0")
-    if fields.pop() or len(fields) % 2:
-        raise ValueError("Incomplete Git diff")
-    paths = []
-    for header, name in zip(fields[::2], fields[1::2]):
-        old, new, _, _, status = header.split()
-        if (status not in ("A", "M") or new not in ("100644", "100755")
-                or (status == "M" and old != ":" + new)):
-            raise ValueError(f"Unexpected Testbot change: {header} {name!r}")
-        paths.append(name)
+    entries = parse_raw_diff(raw)
+    paths = validate_raw_diff_entries(entries, allow_delete=False, allow_mode_change=False, label="Testbot")
     validate_testbot_paths(paths, **options)
     git("diff", "--check", *revisions, "--")
     return paths

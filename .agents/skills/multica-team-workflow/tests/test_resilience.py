@@ -6,6 +6,10 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import sys
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 import test_native_dispatch as fixtures
 import test_qa_paths as qa
 import test_feishu_notify as feishu

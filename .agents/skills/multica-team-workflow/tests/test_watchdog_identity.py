@@ -6,6 +6,9 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from watchdog_identity import recovery_api, verify, work_window_resume_api
 

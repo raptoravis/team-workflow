@@ -4,79 +4,27 @@ Identity alone does not authorize administrative mutations. A caller must also
 use an independently scoped capability for every privileged action.
 """
 
-
 import json
 import os
-from pathlib import Path
+
+from zero_token_runner import (
+    load_installed_runner_binding,
+    resolve_runner_task_id,
+    verify_runner_binding,
+)
 
 
 def task_id(binding, env, cli):
     """Pooled runtimes give the CLI the task session, not the shell's task ID."""
-    if (env.get("MULTICA_AGENT_ID") != binding["agent"]
-            or env.get("MULTICA_WORKSPACE_ID") != binding["workspace"]):
-        raise ValueError("Wrong watchdog task identity")
-    if env.get("MULTICA_TASK_ID"):
-        return env["MULTICA_TASK_ID"]
-    if not env.get("MULTICA_TASK_ENV_FILE"):
-        raise ValueError("Missing watchdog session")
-    # Only the CLI consumes the task environment. Never open or log the file.
-    tasks = cli("agent", "tasks", binding["agent"], "--limit", "100")
-    if isinstance(tasks, dict):
-        tasks = tasks.get("tasks") or tasks.get("items") or []
-    running = [r for r in (tasks or []) if isinstance(r, dict) and r.get("status") == "running" and r.get("agent_id") == binding["agent"]]
-    if (len(running) != 1 or not running[0].get("work_dir")
-            or Path(running[0]["work_dir"]).resolve() != Path.cwd().resolve() or not running[0].get("id")):
-        raise ValueError("Ambiguous watchdog work directory")
-    return running[0]["id"]
+    return resolve_runner_task_id(binding, env, cli, label="watchdog")
 
 
 def verify(binding, env, cli):
     """Verify the pinned owner, agent, runtime, project and active scheduled Run."""
-    required = ("workspace", "project", "owner", "agent", "runtime", "autopilot", "trigger", "instructions", "prompt", "cron")
-    if not isinstance(binding, dict) or any(not isinstance(binding.get(k), str) or not binding[k] for k in required):
-        raise ValueError("Incomplete watchdog binding")
-    task = task_id(binding, env, cli)
-    agent = cli("agent", "get", binding["agent"])
-    if (agent.get("permission_mode") != "private" or agent.get("max_concurrent_tasks") != 1
-            or agent.get("instructions") != binding["instructions"] or (agent.get("custom_args") or []) != binding["custom_args"]
-            or agent.get("id") != binding["agent"] or agent.get("owner_id") != binding["owner"]
-            or agent.get("workspace_id") != binding["workspace"]
-            or agent.get("runtime_id") != binding["runtime"] or agent.get("archived_at")):
-        raise ValueError("Wrong watchdog agent binding")
-    detail = cli("autopilot", "get", binding["autopilot"])
-    rule = detail["autopilot"]
-    if (rule.get("description") != binding["prompt"] or detail.get("collaborators")
-            or rule.get("id") != binding["autopilot"] or rule.get("workspace_id") != binding["workspace"]
-            or rule.get("project_id") != binding["project"] or rule.get("assignee_id") != binding["agent"]
-            or rule.get("assignee_type") != "agent" or rule.get("created_by_type") != "member"
-            or rule.get("created_by_id") != binding["owner"] or rule.get("execution_mode") != "run_only"
-            or rule.get("status") != "active"):
-        raise ValueError("Wrong watchdog automation binding")
-    triggers = [t for t in detail.get("triggers", []) if t.get("id") == binding["trigger"]]
-    if (len(detail["triggers"]) != 1 or len(triggers) != 1 or triggers[0].get("autopilot_id") != binding["autopilot"]
-            or triggers[0].get("cron_expression") != binding["cron"] or triggers[0].get("timezone") != "Asia/Shanghai"
-            or triggers[0].get("kind") != "schedule" or triggers[0].get("enabled") is not True):
-        raise ValueError("Wrong watchdog schedule")
-    tasks = cli("agent", "tasks", binding["agent"], "--limit", "100")
-    if isinstance(tasks, dict):
-        tasks = tasks.get("tasks") or tasks.get("items") or []
-    found = [row for row in (tasks or []) if isinstance(row, dict) and row.get("id") == task]
-    if len(found) != 1:
-        raise ValueError("Watchdog task unavailable")
-    current = found[0]
-    if (current.get("agent_id") != binding["agent"] or current.get("workspace_id") != binding["workspace"]
-            or current.get("runtime_id") != binding["runtime"] or current.get("kind") != "autopilot"
-            or current.get("status") != "running"):
-        raise ValueError("Wrong watchdog task")
-    page = cli("autopilot", "runs", binding["autopilot"], "--limit", "100")
-    matches = [row for row in page["runs"] if row.get("task_id") == task]
-    if len(matches) != 1:
-        raise ValueError("Watchdog Run unavailable")
-    run = matches[0]
-    if (not run.get("id") or run.get("id") != current.get("autopilot_run_id") or run.get("autopilot_id") != binding["autopilot"]
-            or run.get("trigger_id") != binding["trigger"] or run.get("source") != "schedule"
-            or run.get("status") != "running"):
-        raise ValueError("Wrong watchdog Run")
+    run, _ = verify_runner_binding(
+        binding, env, cli, label="watchdog", title="Watchdog",
+        allowed_sources=("schedule",), task_id_fn=task_id,
+    )
     return run["id"]
 
 
@@ -95,26 +43,58 @@ def pinned_rules(state):
 
 
 def authorize(home, state, cli):
-    from multica_api import load, workspace_id, profile
-    from runtime_bundle import installed_home
-    path = home / "watchdog-binding.json"
-    if installed_home(__file__) != home or path.resolve() != path:
-        raise ValueError("Unpinned watchdog installation")
-    binding = load(path)
-    from native_contract import scope_digest
-    if (binding["scope"] != scope_digest(state) or binding["release"] != Path(__file__).resolve().parents[1].name
-            or any(binding[k] != state[k] for k in ("workspace", "project", "owner", "control_issue",
-                                                    "repository", "branch", "tech_lead"))
-            or binding["rules"] != pinned_rules(state) or binding["autopilot"] in binding["rules"].values()
-            or binding["agent"] in {a["agent_id"] for a in state["agents"]}):
-        raise ValueError("Watchdog installation changed")
-    workspace_id.set(binding["workspace"])
-    profile.set(None)
+    binding = load_installed_runner_binding(
+        home, state, filename="watchdog-binding.json", caller_file=__file__,
+        label="watchdog", title="Watchdog",
+        state_keys=("workspace", "project", "owner", "control_issue", "repository", "branch", "tech_lead"),
+        extra_valid=lambda b, s: (
+            isinstance(b.get("rules"), dict)
+            and b["rules"] == pinned_rules(s)
+            and b.get("autopilot") not in b["rules"].values()
+        ),
+    )
     run = verify(binding, os.environ, cli)
     members = cli("workspace", "member", "list")
     if [m["role"] for m in members if m.get("user_id") == binding["owner"]] not in (["owner"], ["admin"]):
         raise ValueError("Watchdog owner no longer administers workspace")
     return binding, run, task_id(binding, os.environ, cli)
+
+
+def _allow_target_autopilot_ops(allowed, plans, targets):
+    for lane, plan in plans.items():
+        rid = plan["id"]
+        if rid not in targets:
+            continue
+        for status in ("active", "paused"):
+            allowed.add(("autopilot", "update", rid, "--status", status))
+        if plan["spec"].get("cron"):
+            trigger, = plan["data"]["triggers"]
+            allowed_crons = {plan["spec"]["cron"]}
+            if lane == "general_patrol":
+                allowed_crons.update(plan["spec"].get("legacy_crons") or ())
+            for cron in allowed_crons:
+                allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
+                             cron, "--timezone", "Asia/Shanghai"))
+
+
+def _make_scoped_cli(binding, run, cli, allowed, check_meta):
+    control = binding["control_issue"]
+
+    def scoped(*args):
+        if (args == ("autopilot", "list") or args == ("issue", "get", control)
+                or (len(args) == 3 and args[:2] == ("autopilot", "get") and args[2] in binding["rules"].values())):
+            return cli(*args)
+        is_drain_report_delete = (
+            len(args) == 6 and args[:5] == ("issue", "metadata", "delete", control, "--key")
+            and isinstance(args[5], str) and args[5].startswith("mtw_drain_report.")
+        )
+        if (args not in allowed and not is_drain_report_delete) or verify(binding, os.environ, cli) != run:
+            raise ValueError("Unauthorized watchdog write")
+        meta = cli("issue", "get", control).get("metadata") or {}
+        check_meta(meta, args)
+        return cli(*args)
+
+    return scoped
 
 
 def recovery_api(binding, run, cli, plans, receipt, wanted=()):
@@ -134,32 +114,9 @@ def recovery_api(binding, run, cli, plans, receipt, wanted=()):
         for field, value in (("mtw_native_activation", "awaiting_run"), ("mtw_native_activation", "paused"),
                              ("mtw_native_operator_hold", "protection")):
             allowed.add(("issue", "metadata", "set", control, "--key", field, "--type", "string", "--value", value))
-        for lane, plan in plans.items():
-            rid = plan["id"]
-            if rid not in targets:
-                continue
-            for status in ("active", "paused"):
-                allowed.add(("autopilot", "update", rid, "--status", status))
-            if plan["spec"].get("cron"):
-                trigger, = plan["data"]["triggers"]
-                allowed_crons = {plan["spec"]["cron"]}
-                if lane == "general_patrol":
-                    allowed_crons.update(plan["spec"].get("legacy_crons") or ())
-                for cron in allowed_crons:
-                    allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
-                                 cron, "--timezone", "Asia/Shanghai"))
+        _allow_target_autopilot_ops(allowed, plans, targets)
 
-    def scoped(*args):
-        if (args == ("autopilot", "list") or args == ("issue", "get", control)
-                or (len(args) == 3 and args[:2] == ("autopilot", "get") and args[2] in binding["rules"].values())):
-            return cli(*args)
-        is_drain_report_delete = (
-            len(args) == 6 and args[:5] == ("issue", "metadata", "delete", control, "--key")
-            and isinstance(args[5], str) and args[5].startswith("mtw_drain_report.")
-        )
-        if (args not in allowed and not is_drain_report_delete) or verify(binding, os.environ, cli) != run:
-            raise ValueError("Unauthorized watchdog write")
-        meta = cli("issue", "get", control)["metadata"]
+    def _check_meta(meta, args):
         if (meta.get("mtw_native_scope") != binding["scope"] or meta.get("mtw_native_protection") != receipt
                 or (args[:2] == ("autopilot", "update") and args[-1] == "active"
                     and meta.get("mtw_native_operator_hold") != "protection")
@@ -167,8 +124,8 @@ def recovery_api(binding, run, cli, plans, receipt, wanted=()):
                 or meta.get("mtw_native_operator_hold") not in (None, "protection")
                 or (targets and any(k in meta for k in ("mtw_native_work_window", "mtw_native_merge_slot")))):
             raise ValueError("Watchdog protection changed")
-        return cli(*args)
-    return scoped
+
+    return _make_scoped_cli(binding, run, cli, allowed, _check_meta)
 
 
 def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, next_window_encoded, wanted):
@@ -203,32 +160,9 @@ def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, n
         ("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", next_window_encoded),
         ("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", window_raw),
     }
-    for lane, plan in plans.items():
-        rid = plan["id"]
-        if rid not in targets:
-            continue
-        for status in ("active", "paused"):
-            allowed.add(("autopilot", "update", rid, "--status", status))
-        if "cron" in plan["spec"] and plan["spec"]["cron"]:
-            trigger, = plan["data"]["triggers"]
-            allowed_crons = {plan["spec"]["cron"]}
-            if lane == "general_patrol":
-                allowed_crons.update(plan["spec"].get("legacy_crons") or ())
-            for cron in allowed_crons:
-                allowed.add(("autopilot", "trigger-update", rid, trigger["id"], "--cron",
-                             cron, "--timezone", "Asia/Shanghai"))
+    _allow_target_autopilot_ops(allowed, plans, targets)
 
-    def scoped(*args):
-        if (args == ("autopilot", "list") or args == ("issue", "get", control)
-                or (len(args) == 3 and args[:2] == ("autopilot", "get") and args[2] in binding["rules"].values())):
-            return cli(*args)
-        is_drain_report_delete = (
-            len(args) == 6 and args[:5] == ("issue", "metadata", "delete", control, "--key")
-            and isinstance(args[5], str) and args[5].startswith("mtw_drain_report.")
-        )
-        if (args not in allowed and not is_drain_report_delete) or verify(binding, os.environ, cli) != run:
-            raise ValueError("Unauthorized watchdog write")
-        meta = cli("issue", "get", control).get("metadata") or {}
+    def _check_meta(meta, args):
         if (meta.get("mtw_native_scope") != binding["scope"]
                 or meta.get(WORK_SCHEDULE_KEY) != schedule_raw
                 or meta.get(WORK_WINDOW_KEY) not in (window_raw, next_window_encoded)
@@ -239,5 +173,5 @@ def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, n
                      or (args[:3] == ("issue", "metadata", "set") and WORK_WINDOW_KEY in args and next_window_encoded in args))
                     and meta.get("mtw_native_operator_hold") != WORK_WINDOW_HOLD_VALUE)):
             raise ValueError("Watchdog work window state changed")
-        return cli(*args)
-    return scoped
+
+    return _make_scoped_cli(binding, run, cli, allowed, _check_meta)
