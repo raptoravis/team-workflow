@@ -6,6 +6,7 @@ import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -15,9 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import native_dispatch as nd
 import native_health as health
+import dispatch_runtime
 import work_window as ww
 import issue_intake
 import queue_drain
+import worker_context
 from native_autopilots import legacy_scan_spec, rule_specs
 from native_contract import (
     WORK_SCHEDULE_KEY,
@@ -289,6 +292,98 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
             self.assertEqual(result["dispatched"], 0)
             self.assertFalse(result["drain"]["ready"])
             self.assertNotIn("mtw_native_operator_hold", ctrl)
+
+    def test_off_hours_drain_defers_confirmed_benefit_wait_and_resumes_on_open(self):
+        # DOKI-134: the second benefit check backed off 12h, expiring on Sunday.
+        for lane in ("dev", "qa"):
+            with self.subTest(lane=lane):
+                cfg, io = self.make_io(now=datetime(2026, 12, 26, 22, 15, tzinfo=timezone.utc))
+                cfg["unified_intake"] = lane == "dev"
+                io.agents[0]["instructions"] += "\n" + nd.qa_paths.PATH_MARKER
+                ctrl = self.drain(io, "story", "other")
+                ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+                ctrl[WORK_WINDOW_KEY] = encode_work_window(dict(
+                    parse_work_window(ctrl[WORK_WINDOW_KEY]), origin="schedule",
+                    armed_at="2026-12-26T15:47:37Z"))
+                retry = dict(ticket="prior", count=2, reason="wait_benefit",
+                             retry_at=int(io.now().timestamp()) - 180)
+                story = io.add_issue("story", labels=("mtw:type:explore", "mtw:source:issuebot"),
+                                     metadata=dict(mtw_native_scope=io.scope, mtw_ticket="prior",
+                                                   mtw_consumed="prior", mtw_result="prior:wait_benefit",
+                                                   mtw_qa_retry=json.dumps(retry)))
+                before = copy.deepcopy(story)
+                other = io.add_issue("other", labels=("mtw:type:qa-session",),
+                                     metadata={"mtw_native_scope": io.scope})
+                for minutes in (0, 10, 15):
+                    io.now_dt += timedelta(minutes=minutes)
+                    result = nd.NativeDispatcher(cfg, mode=lane, io=io).run()
+                    self.assertEqual(result["drain"]["deferred"], {"STORY": "qa_wait_benefit"})
+                    self.assertEqual(result["drain"]["remaining"], ["OTHER"])
+                    self.assertEqual(story, before)
+                    self.assertFalse(io.runs["story"])
+                    self.assertEqual(other["assignee_id"], "agent-qa")
+                self.assertEqual(len(io.runs["other"]), 1)
+                io.now_dt = datetime(2026, 12, 28, 2, 0, tzinfo=timezone.utc)
+                # Resume existing tickets only, without planning unrelated QA sessions.
+                resume_lane = "qa_handoff" if lane == "qa" else lane
+                result = nd.NativeDispatcher(cfg, mode=resume_lane, io=io).run()
+                self.assertEqual(story["assignee_id"], "agent-qa", result)
+                self.assertEqual(len(io.runs["story"]), 1)
+                self.assertNotEqual(story["metadata"]["mtw_ticket"], "prior")
+                self.assertEqual(story["metadata"]["mtw_consumed"], "prior")
+
+    def test_drain_qa_context_distinguishes_intake_from_current_assignment(self):
+        cfg, io = self.make_io()
+        io.agents[0]["instructions"] += "\n" + nd.qa_paths.PATH_MARKER
+        ctrl = self.drain(io, "qa")
+        ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        item = io.add_issue("qa", labels=("mtw:type:explore",), metadata={"mtw_native_scope": io.scope})
+        item["workspace_id"] = cfg["workspace"]
+        nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        args = SimpleNamespace(issue="qa", role="qa", agent="agent-qa", project=cfg["project"],
+                               workspace=cfg["workspace"], scope=io.scope)
+        ctx = worker_context.context(io.cli, args)
+        self.assertTrue(ctx["claim"]["drain"])
+        self.assertEqual(ctx["claim"]["qa_paths"], 1)
+        self.assertTrue(ctx["control"]["intake_closed"])
+        self.assertEqual(ctx["ticket"], item["metadata"]["mtw_ticket"])
+        # A new wait must be submitted against this ticket even without a repeat comment.
+        dispatch_runtime.worker_submit(io.cli, "qa", ctx["ticket"], role="qa", agent=args.agent,
+                                       outcome="wait_benefit", now=io.now())
+        io.runs["qa"][0]["status"] = "completed"
+        result = nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        self.assertEqual(result["exit_reason"], "work_window_paused")
+        self.assertEqual(result["drain"]["deferred"], {"QA": "qa_wait_benefit"})
+        self.assertEqual(item["status"], "todo")
+        self.assertIsNone(item["assignee_id"])
+        self.assertEqual(item["metadata"]["mtw_consumed"], ctx["ticket"])
+        self.assertEqual(item["metadata"]["mtw_native_retries"], "0")
+        self.assertNotIn("mtw:need-human", nd.issue_labels(item))
+
+    def test_off_hours_benefit_retry_honors_override_and_skips_stale_records(self):
+        for case in ("overtime", "stale", "pending_snapshot", "disabled"):
+            with self.subTest(case=case):
+                cfg, io = self.make_io()
+                io.agents[0]["instructions"] += "\n" + nd.qa_paths.PATH_MARKER
+                ctrl = self.drain(io, "qa")
+                schedule = dict(default_work_schedule(), enabled=case != "disabled")
+                ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(schedule)
+                if case in ("overtime", "pending_snapshot"):
+                    cutoff = io.now() + timedelta(hours=1) if case == "overtime" else io.now()
+                    ctrl[WORK_WINDOW_KEY] = encode_work_window(dict(
+                        state="armed", mode="run_for", pause_at=cutoff.isoformat()))
+                    if case == "pending_snapshot":
+                        ctrl["mtw_finding.pending"] = "agent-qa"
+                retry = dict(ticket="prior", count=1, reason="wait_benefit", retry_at=int(io.now().timestamp()))
+                last = "newer" if case == "stale" else "prior"
+                item = io.add_issue("qa", labels=("mtw:type:explore",), metadata=dict(
+                    mtw_native_scope=io.scope, mtw_ticket=last, mtw_consumed=last,
+                    mtw_result="prior:wait_benefit", mtw_qa_retry=json.dumps(retry)))
+                result = nd.NativeDispatcher(cfg, mode="qa_handoff", io=io).run()
+                self.assertEqual(result["dispatched"], int(case != "pending_snapshot"), result)
+                self.assertEqual(item["metadata"]["mtw_consumed"], last)
+                if case == "overtime":
+                    self.assertNotIn("drain", json.loads(item["metadata"]["mtw_native_claim"]))
 
     def test_drain_classifies_all_sessions_and_mixed_paused_pools(self):
         for lane in ("qa", "dev"):

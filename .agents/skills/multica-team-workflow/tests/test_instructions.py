@@ -224,6 +224,14 @@ class InstructionContracts(unittest.TestCase):
         for text in ("【QA 阻塞】", "未测项", "可复验条件", "issue comment pin", "pinned_comments"):
             self.assertIn(text, qa)
 
+    def test_qa_drain_still_requires_current_ticket_result(self):
+        for surface in ("web", "cli"):
+            qa = instructions.worker_template("multica-qabot-runner", "qa", qa_surface=surface)
+            self.assertNotIn("排班时段外立即停止探索，即使", qa)
+            self.assertIn("control.intake_closed=true", qa)
+            self.assertIn("仍须执行原单指定的路径或审计范围", qa)
+            self.assertIn("无需重复评论也须提交本轮 wait_* 结果", qa)
+
     def test_each_budget_reserves_time_and_calls_for_handoff(self):
         for mode, budget in contract.QA_BUDGETS.items():
             self.assertTrue(0 < budget.stop_minutes < budget.minutes, mode)

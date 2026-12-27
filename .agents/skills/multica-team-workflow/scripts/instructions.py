@@ -126,9 +126,11 @@ def template(name: str) -> str:
     if name == "multica-qabot-runner":
         content = (
             f"接单时及每轮探索、提单前回读 mtw_native_claim.control_issue 对应 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，"
-            "按带时区的 pause_at 或启用的循环排班核对当前时间。到点或处于排班时段外立即停止探索，即使本次 Run 在截止前启动。"
-            "已到期、无临时覆盖且不在排班时段内、mode=drain、mtw_native_claim.drain 为 true 或存在 mtw_native_drain_closing 时只完成原单指定的路径或审计范围，"
-            "禁止探索新问题、另选路径或登记新提单草案；偶遇问题和证据记在原单评论，按实际结果正常报告和交接。\n"
+            "核对带时区的 pause_at 和循环排班，临时工作窗口优先。control.intake_closed=true、mtw_native_claim.drain 为 true、"
+            "mode=drain、存在 mtw_native_drain_closing、到期或无临时覆盖且处于排班时段外时，立即停止探索新问题、另选路径和登记新提单草案。"
+            "收尾期间持有效票据仍须执行原单指定的路径或审计范围，偶遇问题和证据记在原单评论。"
+            "不得仅因排班时段外或 drain 静默退出、等下次排班或沿用旧票结果。按本轮实测写回并核对 mtw_result=TICKET:RESULT，"
+            "符合暂缓条件时即使无需重复评论也须提交本轮 wait_* 结果。身份、票据、阻塞及明确叫停检查仍优先。\n"
             "refactor 审计发现多类互不依赖的优化项时，须按独立主题拆单（每单严格聚焦 1 个优化主题且目标文件不超过 8 个），禁止将多类无关优化或 20+ 文件打包进同一张超大工单；"
             "sweep 大模块定期维护单须按正文清单逐项检查并逐项写结论，每项发现各自登记草案，不得合并成一张单；"
             "登记每条草案调 `intake_handoff.py stage` 时须附 `--priority urgent|high|medium|low`："

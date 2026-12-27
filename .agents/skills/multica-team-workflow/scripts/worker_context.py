@@ -3,8 +3,10 @@ import argparse
 import json
 import re
 import sys
+from datetime import datetime, timezone
 
 import multica_api as api
+import queue_drain
 from issue_workspace import needs_english_slug, regression_pr, workspace_names
 from native_contract import (
     WORK_SCHEDULE_KEY,
@@ -60,19 +62,21 @@ def context(cli, args):
                   truncated=len(description) > 2400, ticket=claim["ticket"],
                   claim={k: claim[k] for k in ("agent", "role", "stage", "state", "run_id", "input",
                          "ci_mode", "ci_origin_key", "dispatch_wake", "workspace_mode", "delivery_mode",
-                         "isolated_case", "drain", "control_issue") if k in claim})
+                         "isolated_case", "qa_paths", "drain", "control_issue") if k in claim})
     if args.role == "qa":
         ctrl_id = claim.get("control_issue") or (claim.get("dispatch_wake") or {}).get("control")
         if isinstance(ctrl_id, str) and ctrl_id:
             try:
                 ctrl = cli("issue", "get", ctrl_id)
                 cmeta = ctrl.get("metadata") or {}
+                now = datetime.now(timezone.utc)
                 result["control"] = {
                     "id": ctrl_id,
-                    "work_window": work_window_summary(cmeta.get(WORK_WINDOW_KEY)),
-                    "work_schedule": work_schedule_summary(cmeta.get(WORK_SCHEDULE_KEY)),
-                    "drain_closing": bool(cmeta.get("mtw_native_drain_closing")),
+                    "work_window": work_window_summary(cmeta.get(WORK_WINDOW_KEY), now=now),
+                    "work_schedule": work_schedule_summary(cmeta.get(WORK_SCHEDULE_KEY), now=now),
+                    "drain_closing": queue_drain.CLOSING_KEY in cmeta,
                 }
+                result["control"]["intake_closed"] = queue_drain.intake_closed(cmeta, now)
             except Exception:
                 pass
     result["metadata"] = {k: meta[k] for k in (

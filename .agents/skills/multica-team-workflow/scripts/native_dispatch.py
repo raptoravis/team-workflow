@@ -1741,6 +1741,7 @@ class NativeDispatcher:
             return f"缺少测试环境能力（{code.split(':', 1)[1]}）"
         return {
             "need_human": "需要人工介入",
+            "qa_wait_benefit": "免费权益不足，排班恢复后按原重试时间复查",
             "blocked": "存在阻塞/依赖未解",
             "excluded": "已标记排除标签",
             "backlog": "处于 Backlog",
@@ -3199,6 +3200,11 @@ class NativeDispatcher:
                                 or issue_meta(fresh).get("mtw_native_scope") != issue_meta(item).get("mtw_native_scope")):
             return False
         if NEED_HUMAN_LABEL in issue_labels(fresh) or fresh.get("blocked_count"):
+            return False
+        # The deadline can pass before the drain snapshot is ready or while a pass is running.
+        if (role == "qa" and queue_drain.defer_benefit_retry(fresh, self._control_meta, self.io.now())
+                and self._intake_closed()):
+            self.report["waiting"] += 1
             return False
 
         isolated = self._isolated_case(fresh) if role == "qa" else None
@@ -7504,7 +7510,8 @@ class NativeDispatcher:
                     self._retry_interventions(open_issues)
                 if drain:
                     open_issues = [i for i in open_issues
-                                   if not queue_drain.reason(i, self.excluded_labels, self.io.now())]
+                                   if not queue_drain.reason(i, self.excluded_labels, self.io.now(),
+                                                             control=self._control_meta)]
                 if self.mode == "dev":
                     if drain:
                         self._check_drain_qa_pool(open_issues)

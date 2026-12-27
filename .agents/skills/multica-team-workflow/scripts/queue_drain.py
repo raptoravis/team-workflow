@@ -5,9 +5,11 @@ import hashlib
 import json
 import uuid
 
-from native_contract import (CONTROL_HOLDS, CONTROL_LABEL, EXPLORE_LABELS, ISSUE_BUG_SOURCE_LABEL, MERGE_SLOT_KEY,
+import qa_paths
+from native_contract import (CONTROL_HOLDS, CONTROL_LABEL, EXPLORE_LABELS, INTAKE_STAGE, ISSUE_BUG_SOURCE_LABEL, MERGE_SLOT_KEY,
                              POLICY, PR_TYPE_LABELS, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, format_utc, issue_labels,
-                             issue_meta, matches_control, parse_work_schedule, parse_work_window, work_schedule_state)
+                             issue_meta, matches_control, parse_json_str, parse_work_schedule, parse_work_window,
+                             work_schedule_state)
 from workflow_admin import project_issues
 
 CLOSING_KEY = "mtw_native_drain_closing"
@@ -214,7 +216,23 @@ def arm(rows, scope, control, now, timezone_name, prior, *, origin=None, cutoff_
     return record
 
 
-def reason(row, excluded, now):
+def defer_benefit_retry(row, control, now):
+    """A benefit recheck can wait for staffed hours. Never interrupt a live handoff."""
+    meta = issue_meta(row)
+    if (not meta.get("mtw_qa_retry") or row.get("assignee_id") or row.get("status") != "todo"
+            or meta.get("mtw_native_handoff") or meta.get("mtw_native_wait") == "deploy"):
+        return False
+    labels = issue_labels(row)
+    retry = parse_json_str(meta["mtw_qa_retry"])
+    if (not labels & EXPLORE_LABELS or INTAKE_STAGE in labels
+            or not qa_paths.valid_retry(retry) or retry["reason"] != "wait_benefit"
+            or not retry["ticket"] == meta.get("mtw_consumed") == meta.get("mtw_ticket")):
+        return False
+    schedule = parse_work_schedule(control.get(WORK_SCHEDULE_KEY))
+    return bool(schedule and schedule["enabled"] and not work_schedule_state(schedule, now)["in_window"])
+
+
+def reason(row, excluded, now, *, control):
     labels = issue_labels(row)
     if "mtw:need-human" in labels or row.get("assignee_type") == "member":
         return "need_human"
@@ -225,8 +243,9 @@ def reason(row, excluded, now):
     if row["status"] == "backlog":
         if ISSUE_BUG_SOURCE_LABEL not in labels or (labels & set(POLICY["stage_roles"])):
             return "backlog"
-    # QA enforces retry_at at admission. A future retry still needs its
-    # scheduler. Both lanes must see it until it runs or a real blocker is found.
+    if defer_benefit_retry(row, control, now):
+        return "qa_wait_benefit"
+    # Other future retries still need their scheduler until they run or a real blocker is found.
     return None
 
 
@@ -247,7 +266,7 @@ def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=()
         elif fields.get("mtw_native_handoff"):
             remaining.append(key)
         elif not closed(row):
-            why = reason(row, excluded, now)
+            why = reason(row, excluded, now, control=meta)
             lane = "qa_handoff" if (
                 any(l["name"] in EXPLORE_LABELS for l in row.get("labels") or [])
                 and "qa_handoff" in paused_lanes
