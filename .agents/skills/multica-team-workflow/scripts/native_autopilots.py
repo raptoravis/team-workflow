@@ -552,6 +552,19 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
     keep_ids = {plan["id"] for plan in plans.values() if plan.get("id")}
     if watchdog_id:
         keep_ids.add(watchdog_id)
+    # The RSI controller owns a separate rule, including while its grant is paused.
+    binding_path = Path(home) / "rsi-promote-binding.json"
+    if binding_path.is_symlink() or binding_path.exists():
+        if binding_path.resolve() != binding_path or not binding_path.is_file():
+            raise ValueError("RSI 自动晋升绑定路径异常")
+        binding = load(binding_path)
+        if (config.get("repository") != "github.com/raptoravis/team-workflow" or config.get("branch") != "rsi"
+                or binding.get("scope") != scope_digest(config)
+                or any(binding.get(k) != config.get(k) for k in ("workspace", "project", "owner", "repository", "branch", "set_id"))
+                or binding.get("control_issue") != old.get("control_issue")):
+            raise ValueError("RSI 自动晋升绑定与当前套件不一致")
+        if binding.get("autopilot"):
+            keep_ids.add(binding["autopilot"])
     listing = api("autopilot", "list")
     listed = listing["autopilots"]
     if listing.get("total", len(listed)) != len(listed):

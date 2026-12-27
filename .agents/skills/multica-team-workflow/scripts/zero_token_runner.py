@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sys
 
 PYTHON_COMMAND_NAMES = ("python", "python3", "python.exe", "python3.exe")
@@ -12,6 +13,21 @@ FIXED_RUNTIME_FLAGS = ("-I", "-B", "-X", "utf8")
 def runner_fixed_args(scripts_dir, runtime_script):
     """Build the isolated Python fixed_args vector for a zero-token runner script."""
     return [*FIXED_RUNTIME_FLAGS, str(Path(scripts_dir) / runtime_script)]
+
+
+def bound_runner_args(home, binding, scripts_dir, runtime_script):
+    """RSI can switch a local release without giving an agent profile editing rights."""
+    controller = binding.get("rsi_controller")
+    if controller is None:
+        return runner_fixed_args(scripts_dir, runtime_script)
+    if (binding.get("repository") != "github.com/raptoravis/team-workflow" or binding.get("branch") != "rsi"
+            or not isinstance(controller, str) or not re.fullmatch("[0-9a-f]{24}", controller)
+            or runtime_script not in ("watchdog_runtime.py", "general_patrol_runtime.py")):
+        raise ValueError("Invalid RSI inspection controller")
+    entry = Path(home).parent / "controllers" / controller / "tools" / "rsi_inspection.py"
+    if entry.resolve() != entry or not entry.is_file():
+        raise ValueError("Missing or redirected RSI inspection controller")
+    return [*FIXED_RUNTIME_FLAGS, str(entry), runtime_script]
 
 
 def is_valid_python_command(command_name, pinned_cmd=None):
@@ -245,7 +261,7 @@ def confirm_runner_installation(
             or profile["daemon_id"] != binding["daemon"] or not profile["enabled"]
             or not is_valid_python_command(profile.get("command_name"), binding.get("command_name"))
             or profile["protocol_family"] != "claude"
-            or profile["fixed_args"] != runner_fixed_args(tree / "scripts", runtime_script)):
+            or profile["fixed_args"] != bound_runner_args(home, binding, tree / "scripts", runtime_script)):
         raise ValueError(f"{title} runtime changed or offline")
     if (agent["id"] != binding["agent"] or agent.get("archived_at") or agent["owner_id"] != state["owner"]
             or not _agent_settings_match(agent, binding)
@@ -304,7 +320,7 @@ def sync_runner_binding(
         return None
     extra_updates = dict(extra_binding_updates or {})
     release = Path(scripts_dir).parent.name
-    desired_args = runner_fixed_args(scripts_dir, runtime_script)
+    desired_args = bound_runner_args(home, binding, scripts_dir, runtime_script)
     legacy_cron_set = set(legacy_crons)
     desired_name = binding.get("agent_name") or bot_name(
         bot_role, state["member"], state.get("machine", ""), "python",

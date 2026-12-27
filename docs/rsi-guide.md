@@ -11,12 +11,12 @@
 flowchart LR
     Run["1. 流水线自动运转\nExplorebot 找优化/补测试\nDevbot 改 mtw 代码\nVerifybot 自动合并进 origin/rsi"]
     Check["2. 你随时看一眼\nrsi.py status / generalbot 效率\n确认有没有好优化"]
-    Promote["3. 升级 RSI 自己（吃自己的狗粮）\nrsi.py promote --apply\n让 RSI 流水线用上刚进化出的新版本"]
+    Promote["3. 升级 RSI 自己\nMultica 每两小时检查一次\n授权和预检通过后晋升"]
     MergeMain["4. 挑成熟成果合回 main\nGitHub PR: rsi → main\nD:\\dev\\team-workflow 同步最新 main"]
     SyncBiz["5. 同步回正常业务项目\nwizard.py --reuse --refresh-nodes all --apply\n让 dokiworlds 等项目享受提速与修复"]
 
     Run --> Check
-    Check -->|"RSI 自己先用上新版本"| Promote
+    Run -->|"定时检查 origin/rsi"| Promote
     Promote -->|"继续下一轮更强进化"| Run
     Check -->|"攒够一批高质量优化"| MergeMain
     MergeMain --> SyncBiz
@@ -24,7 +24,7 @@ flowchart LR
 
 记住这个核心分层：
 - **每天自动干活**：PR 自动合进 **`origin/rsi`**（不会动 `main`）。
-- **让 RSI 自己变强**：运行 `tools/rsi.py promote`（把 `origin/rsi` 的新脚本/新模板热刷到 RSI 自己的 Bot 上）。
+- **升级 RSI 自己**可以启用每两小时自动晋升，也可以手动运行 `python tools/rsi.py promote --apply`。
 - **让业务项目（如 `dokiworlds`）变强**：先把 `rsi` 的好改动合回 **`main`**，再对 `dokiworlds-yunxing` 跑一次 `wizard.py --reuse --refresh-nodes all --apply`。
 
 ---
@@ -37,11 +37,12 @@ flowchart LR
 ```powershell
 python tools/rsi.py status
 ```
-重点看这 4 个字段：
-- `active_runtime_release`：线上 RSI 正在跑的快照版本哈希；
-- `seed_behind_remote_commits`：`origin/rsi` 比本机引导仓多合入了几个新提交；
-- `needs_promotion`：**如果是 `true`，说明 `origin/rsi` 已经有了新代码，可以准备给 RSI 自己升级了**；
-- `rollback_available`：是否已存有上一版健康快照（可一键回滚）。
+重点看以下字段。
+- `active_runtime_release` 是线上 RSI 正在跑的快照版本。
+- `seed_behind_remote_commits` 是本机引导仓落后于 `origin/rsi` 的提交数。
+- `needs_promotion` 为 `true` 时，引导仓落后、节点版本不一致或与本机快照不同。只改了文档也可能触发检查。
+- `auto_promote_last_run` 记录最近一次自动晋升的结果和阶段。首次运行完成前为 `null`。
+- `rollback_available` 表示是否已保存可回滚的快照。
 
 ### 2. 看流水线健不健康、有没有卡住或报错
 ```powershell
@@ -158,11 +159,41 @@ python .agents/skills/multica-team-workflow/scripts/feishu_notify.py --state-dir
 
 ## 五、怎么提升 RSI 自己？（金丝雀晋升与一键回滚）
 
-当 `python tools/rsi.py status` 显示 **`needs_promotion: true`**，说明 `origin/rsi` 上已经合入了 `mtw` 的 `scripts/` 或 `templates/` 改动——此时代码已经在 `origin/rsi` 里了，但正在运行的 RSI 节点还在用旧快照。
+### 自动晋升
 
-建议在**每天收尾空闲时**执行一次晋升，让 RSI 吃上自己刚写出的新引擎：
+由原安装管理员在 RSI 所在设备上启用。Multica 项目里的 **mtw:RSI 自动晋升** 使用 `run_only` 定时规则，每两小时检查一次 `origin/rsi`。首次启用约三分钟后开始，具体时间见规则中的触发器。调度由 Multica 管理，执行依赖这台设备上在线的 Multica Daemon、Python、Git 和 RSI 引导仓。无需 Windows 计划任务或另装常驻服务。
 
-### 第 1 步：跑三道金丝雀预检（只读，不改线上）
+```powershell
+# 先预览，再启用。重复启用沿用已有任务。
+python tools/rsi.py schedule enable
+python tools/rsi.py schedule enable --apply
+
+# 查看任务状态、下次触发时间及最近一次执行结果
+python tools/rsi.py schedule status
+python tools/rsi.py status
+```
+
+启用时管理员验密，使用本机保存的授权签发仅限本套 RSI 的晋升权限。私有节点运行固定的 Python 脚本，不调用模型，不执行任务消息中的命令。控制脚本快照保存在 RSI 根目录的 `controllers/` 下，更新控制脚本后由管理员重新执行启用命令。Multica 里的手动触发只检查身份和权限。
+
+每次发布都要核对在线授权记录、项目、私有节点、运行时、定时触发器及正在运行的 Run。授权仅允许临时停止本套接单节点的新派单、更新既有节点的指令和切换 Watchdog、General 巡检的本地快照。管理员启用规则时为两个巡检配置固定入口，入口启动前会核对快照内容与版本。定时 Run 不能改 Multica 运行时配置、全量迁移、强制刷新、回滚、变更 Git 权限或操作其他项目。
+
+共享密码轮换、节点身份或授权范围变化后须重新授权。旧版自动化需重新启用一次，确认 `drain_before_promote` 为 `true`。如果旧版安装器或手动回滚把巡检路径改回了某个快照，也请重新启用以恢复固定入口。要调整定时触发的分钟，可在 `schedule enable` 后加 `--minute 10`，小时间隔仍为两小时。
+
+调整分钟时会先暂停本地授权。若中途断开，`schedule status` 会显示尚未完成的 `pending_minute`。重新执行 `python tools/rsi.py schedule enable --apply` 会核实原触发器，按需补写排程并重新签发授权。全量强制更新会保留本套 RSI 绑定的晋升规则，包括已暂停的规则。
+
+候选版本的测试、打包检查和指令渲染使用临时用户目录，不继承 Multica 任务会话。若控制器打包结果与候选版本不一致，或 General 巡检仍使用需要迁移的旧排程，自动晋升会在更新节点前停止。请管理员按下方手动流程迁移，再用最新控制脚本重新启用自动晋升。
+
+快照相同或离线预检失败不会影响派单。有新版本且测试与隔离构建通过后，自动化按以下顺序升级。
+
+1. 将 RSI 接单节点的临时并发上限设为 0。Dispatch 仍处理在途结果和交接，不必清空未分配的待办。人工暂停、已有临时限额和工作排班保持不变。
+2. 每 20 秒检查一次节点、工单归属和合并状态，最多等待 30 分钟。空闲后再预览节点变更。如果期间 `origin/rsi` 前进，保持停派并对新提交重新预检一次。
+3. 刷新并回读全部节点，确认版本一致后快进引导仓、更新台账。无论成功、失败还是超时，都只撤除本轮写入且未被别人改过的限额。进程意外退出时，限额从设置起 40 分钟自动失效。
+
+在 Multica 中查看 Run 历史，或读 `state/auto-promote.json` 查看最近一次晋升结果。`dispatch=restored` 表示本轮停派已解除。`drain_timeout` 表示等待超时，下一轮重试。`restore_pending` 表示尚未确认撤除全部限额，可检查 `dispatch_expires_at`（Unix 秒）。需要全量迁移时按下方手动流程操作。
+
+运行 `python tools/rsi.py schedule disable --apply` 暂停后续触发并撤销本地授权。手动回滚后引导仓处于分离状态，任务记录 `paused_detached` 并跳过晋升。准备恢复时，手动晋升一次，让引导仓回到 `rsi` 分支。
+
+### 手动预检
 ```powershell
 python tools/rsi.py promote
 ```
@@ -171,15 +202,15 @@ python tools/rsi.py promote
 2. 跑 `runtime_bundle` 静态编译、未定义符号与 25 个核心模块隔离导入检查；
 3. 用新代码对现有 `D:\dev\mtw-rsi\state` 干跑一次只读兼容性预览（自动识别该走轻量 `--refresh-nodes all` 还是全量 `--reuse` 迁移）。
 
-### 第 2 步：预检全绿后，验密热升级
+### 手动晋升
 ```powershell
 python tools/rsi.py promote --apply
 ```
-在弹出的密码窗口输入密码，几秒钟内会把 RSI 的 10 个节点及 Watchdog/Patrol 统一升级到新快照，并把上一版健康快照记进 `D:\dev\mtw-rsi\state\promotion-ledger.json`。
+命令会重新执行预检，优先用本机保存的密码验密。更新所有节点和 Watchdog/Patrol 后，上一版快照会记入 `D:\dev\mtw-rsi\state\promotion-ledger.json`。
 
 > 若个别节点当时正忙且你想强制立刻刷新，可加 `--force`（不会杀掉在途 Run）。
 
-### 第 3 步：万一升级后跑出毛病，一键回滚
+### 回滚
 ```powershell
 # 先预览回滚目标
 python tools/rsi.py rollback
@@ -290,6 +321,7 @@ python .agents/skills/multica-team-workflow/scripts/native_health.py --state-dir
 | 看 RSI 合并了哪些优化 PR | `gh pr list --base rsi --state merged --limit 20` |
 | 临时试跑 / 加班 3 小时 | `python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir D:\dev\mtw-rsi\state --run-for 3h --resume --apply` |
 | 让 RSI 做完手头单就收工 | `python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir D:\dev\mtw-rsi\state --drain --apply` |
+| 管理每两小时自动晋升 | `python tools/rsi.py schedule` 查看状态，`schedule enable --apply` 启用，`schedule disable --apply` 停用 |
 | 预检并升级 RSI 自己到最新版 | `python tools/rsi.py promote` → 通过后 `python tools/rsi.py promote --apply` |
 | RSI 升级出问题一键回滚 | `python tools/rsi.py rollback --apply` |
 | 把 `main` 的进化版同步给 `dokiworlds` | `python .agents/skills/multica-team-workflow/scripts/wizard.py --reuse --refresh-nodes all --repo-dir "D:\dev\dokiworlds.git" --state-dir "D:\dev\team-workflow\.multica\cache\dokiworlds-yunxing" --apply`（先不带 `--apply` 预览） |

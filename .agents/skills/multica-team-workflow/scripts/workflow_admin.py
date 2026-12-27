@@ -86,6 +86,11 @@ def project_issues(config, api, *, fields="id,project_id,metadata,assignee_id,st
 def check_project(api, config, state, actor):
     """Require a matching local binding and the live project authority, including orphan CONTROLs."""
     require_operator(api, actor)
+    check_project_binding(api, config, state, actor)
+
+
+def check_project_binding(api, config, state, actor):
+    """Validate project ownership only. Callers must separately authorize the operation."""
     if (config.get("installation_mode") != "admin" or state.get("owner", actor) != actor
             or config.get("owner", actor) != actor):
         raise ValueError("当前套件不属于原安装管理员")

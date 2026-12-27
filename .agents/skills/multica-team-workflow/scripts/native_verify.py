@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 import multica_api
 import baseline_regression
+from check_runtime import check_environment
 from issue_workspace import regression_pr, workspace_names
 from verification_receipt import Receipt, _file_hash
 from native_admission import negative_checks, source_type_blocker, stage_one_blocker
@@ -366,6 +367,7 @@ class VerifyIO:
             proc = subprocess.run(
                 command,
                 cwd=cwd,
+                env=check_environment(command),
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,

@@ -8,4 +8,6 @@
 
 `python tools/rsi.py status` 显示各节点的运行版本。出现 `mixed_releases` 为 `true` 时，需完成节点同步。`promote` 在临时工作树预检候选提交，预览保留引导仓的当前提交。应用成功且节点版本一致后才更新发布台账。`rollback` 使用台账中上一版的提交和运行版本，默认也只预览。
 
+用 `python tools/rsi.py schedule enable` 预览 [Multica 每两小时自动晋升](docs/rsi-guide.md#自动晋升)，追加 `--apply` 为 RSI 私有节点签发晋升权限。用 `python tools/rsi.py schedule` 查看下次执行时间，用 `python tools/rsi.py schedule disable --apply` 暂停规则并撤销授权。
+
 离线验证步骤见 [验证技能](.mtw/verify/SKILL.md)。运行 `python -m unittest discover -s tools` 可检查安装、发布、回滚和沙盒隔离行为。

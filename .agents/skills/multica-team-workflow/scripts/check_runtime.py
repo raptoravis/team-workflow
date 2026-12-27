@@ -34,6 +34,14 @@ BACKEND_LANE = [BATCH[0], BATCH[2]]
 FRONTEND_LANE = [BATCH[1], BATCH[3], BATCH[4]]
 
 
+def check_environment(command):
+    # Older Doki snapshots set -X utf8 only on the pytest controller. The
+    # environment reaches xdist workers too, without affecting parallel lanes.
+    if command == BATCH[2]:
+        return dict(os.environ, PYTHONUTF8="1")
+    return None
+
+
 def parallel_plan(repo, commands):
     if repo != "raptoravis/dokiworlds":
         return None

@@ -1,7 +1,7 @@
 // DokiWorlds QA browser helper backed by the SHA-shared local server (or an explicit test origin).
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { createConnection, createServer } from 'node:net'
 import { hostname, tmpdir } from 'node:os'
@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url'
 
 const DEFAULT_REMOTE_ORIGIN = 'https://dev.aimeng.ai'
 const LOCAL_SERVER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'doki_local_server.py')
+const STORY_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'doki_story.py')
+const ISOLATED_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'isolated_qa.py')
 // Agora choose-server endpoints used during PixVerse warmup, before the trial dialog.
 const rtcOrigins = new Set([
   'https://webrtc2-ap-web-1.agora.io', 'https://webrtc2-ap-web-3.agora.io',
@@ -82,6 +84,7 @@ export function ensureLocalServer(repo, sha) {
   return {
     origin: parsed.origin,
     leaseId,
+    backendPython: info.backend_python,
     release: () => {
       if (released || !leaseId) return
       released = true
@@ -163,7 +166,11 @@ function isLiveUnixSocket(path, timeoutMs = 500) {
 }
 
 async function listenExclusive(path) {
-  const lock = createServer(socket => socket.destroy())
+  const lock = createServer(socket => {
+    socket.on('error', () => socket.destroy())
+    if (lock.storyProof) socket.end(lock.storyProof)
+    else socket.destroy()
+  })
   await new Promise((ready, reject) => {
     lock.once('error', reject)
     lock.listen({ path, exclusive: true }, ready)
@@ -214,7 +221,7 @@ async function tryAcquireUnixStale(path) {
 // false EADDRINUSE, while the OS still releases the lock on process exit.
 // Scope: Windows pipes are machine-wide; POSIX sockets live in a per-uid 0700 directory, so slots are
 // exclusive per OS user (not across users). QA accounts are per machine, so run QA under one OS user.
-export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs = 2000, lockPath } = {}) {
+export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs = 2000, lockPath, runId, issue } = {}) {
   const candidates = requestedSlot === undefined ? qaSlots : [requireSlot(requestedSlot)]
   const deadline = Date.now() + Math.max(0, Number(waitMs) || 0)
   const stepMs = Math.max(50, Number(pollMs) || 2000)
@@ -235,9 +242,23 @@ export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs =
         return {
           slot,
           email: qaEmail(slot),
+          async withStoryRequest(request, invoke) {
+            if (released || lock.storyProof || request.slot !== slot || request.pid !== process.pid ||
+                !runId || !issue || request.run !== runId || request.issue !== issue) {
+              throw Error('QA slot ownership unavailable')
+            }
+            const input = JSON.stringify({ ...request, nonce: randomBytes(32).toString('hex') })
+            lock.storyProof = createHash('sha256').update(input).digest('hex')
+            try {
+              return await invoke(input)
+            } finally {
+              lock.storyProof = undefined
+            }
+          },
           release: () => {
             if (!released) {
               released = true
+              lock.storyProof = undefined
               lock.close()
             }
           },
@@ -844,16 +865,90 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
   }
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect } = {}) {
+// Only the owner of this browser's exclusive slot can prepare a new short story.
+// Reconnecting to a running generation must never replenish its waiver.
+export async function prepareFreeStory(verify, invoke) {
+  const prior = await verify(true)
+  if (prior?.status === 'available') return 'available'
+  if (prior?.status === 'held' || prior?.status === 'none') return prior.status
+  if (prior?.status !== 'used' || !prior.packId) throw Error('Unknown QA first story state')
+  const result = await invoke('prepare')
+  if (result?.status === 'pending') return 'pending'
+  if (!['reset', 'available'].includes(result?.status) || (await verify(true))?.status !== 'available') {
+    throw Error('QA first story reset could not be verified')
+  }
+  return result.status
+}
+
+export function timeBindingProof(output, sha) {
+  const lines = output.trim().split(/\r?\n/)
+  const result = JSON.parse(lines.at(-1))
+  const proof = result?.cases?.['time-binding']
+  const evidence = lines.find(line => line.startsWith('evidence '))?.slice(9)
+  if (!evidence || result?.environment !== 'isolated' || result.version?.deployed_sha !== sha ||
+      result.passed !== true || proof?.passed !== true || proof.pytest !== 5 ||
+      proof.evidence !== 'isolated_executor_only') throw Error('Invalid isolated time binding evidence')
+  return { sha, evidence, checks: proof.pytest, scope: proof.evidence }
+}
+
+// The feasibility endpoint prefers the draft. Never attach its evidence to a
+// different published revision, even when both rows have the same pack ID.
+async function publishedStoryEvidence(api, packHash) {
+  const summaries = await api('/api/creator/packs/summary')
+  const matches = (summaries.packs ?? summaries).filter(row =>
+    row.published === true && row.visibility === 'public' && row.versionKind === 'published' &&
+    /^creator_[a-f0-9]{32}$/.test(row.packId) &&
+    createHash('sha256').update(row.packId).digest('hex').slice(0, 10) === packHash)
+  if (matches.length !== 1) throw Error('Expected one published story for the original QA account')
+  const [row] = matches
+  const path = '/api/creator/packs/' + row.packId
+  const status = await api(path + '/status')
+  const report = await api(path + '/feasibility')
+  if (!row.versionId || !/^[a-f0-9]{64}$/.test(row.contentHash) || status.packId !== row.packId ||
+      status.published !== true || status.contentHash !== row.contentHash || report.contentHash !== row.contentHash) {
+    throw Error('Published story and feasibility report do not match')
+  }
+  const advances = []
+  for (const route of Object.values(report.routes ?? {})) {
+    for (const step of route.steps ?? []) {
+      const toolId = step.request?.toolId
+      const resolved = step.questResults?.toolResolution
+      if (!toolId || resolved?.toolId !== toolId || resolved.passed !== true) continue
+      for (const effect of step.effects ?? []) {
+        if (effect.type === 'time' && effect.target === 'clock' && effect.operation === 'advance' &&
+            effect.reason === toolId && Number.isInteger(effect.value) && effect.value > 0) {
+          advances.push({ toolId, amount: effect.value })
+        }
+      }
+    }
+  }
+  return { pack: packHash, versionId: row.versionId, contentHash: row.contentHash, status: 'published',
+    playability: report.status === 'passed' && report.previewEligible === true,
+    issueCodes: report.issues.map(issue => issue.code), advances }
+}
+
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue } = {}) {
   requireRun(runId)
   // Snapshot both identifiers before the first await. Never fall back to a fresh account.
   const packId = reconnect?.packId
-  const requestedSlot = reconnect?.slot
+  const requestedSlot = publishedStory?.slot ?? reconnect?.slot
+  const packHash = publishedStory?.packHash
+  if (publishedStory !== undefined) {
+    if (creator !== false || reconnect !== undefined || freeStoryIssue !== undefined ||
+        typeof packHash !== 'string' || !/^[a-f0-9]{10}$/.test(packHash)) throw Error('Invalid published story lookup')
+    requireSlot(requestedSlot)
+  }
   if (reconnect !== undefined) {
     if (creator !== false || typeof packId !== 'string' || !ephemeralPackPattern.test(packId)) {
       throw Error('Invalid QA reconnect')
     }
     requireSlot(requestedSlot)
+  }
+  if (freeStoryIssue !== undefined) {
+    requireRun(freeStoryIssue)
+    if (creator !== true || process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR) {
+      throw Error('First story preparation requires managed local creator QA')
+    }
   }
   const server = ensureLocalServer(repo, sha)
   const targetOrigin = server.origin
@@ -863,7 +958,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     const code = fixedCode(repo)
     client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(repo, targetOrigin) } })
     verifyDeployment(await json(client, '/api/deploy-info', {}, targetOrigin), sha)
-    account = await acquireAccount({ slot: requestedSlot, waitMs: 30000, pollMs: 2000 })
+    account = await acquireAccount({ slot: requestedSlot, waitMs: 30000, pollMs: 2000, runId, issue: freeStoryIssue })
     const { email, slot } = account
     await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, targetOrigin)
     const session = await json(client, '/api/auth/email/verify', {
@@ -873,6 +968,31 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       throw Error('Invalid dev browser login')
     }
     await checkAccount(client, session, email, undefined, targetOrigin)
+    let generationKey
+    const storyOperation = async action => {
+      if (!freeStoryIssue || !server.backendPython || !server.leaseId || !isLoopbackHttp(targetOrigin) ||
+          (browser && !browser.isConnected())) throw Error('Managed QA story context unavailable')
+      const operation = {
+        action, issue: freeStoryIssue, run: runId, repo: resolve(repo), sha, slot, user: String(session.user.id),
+        origin: targetOrigin, lease: server.leaseId, pid: process.pid, generationKey,
+      }
+      try {
+        // Keep the event loop serving the account lock while Python verifies ownership.
+        const output = await account.withStoryRequest(operation, input => new Promise((resolve, reject) => {
+          const child = execFile(server.backendPython, ['-I', '-B', '-X', 'utf8', STORY_SCRIPT], {
+            encoding: 'utf8', windowsHide: true, timeout: 90000,
+          }, (error, stdout) => error ? reject(error) : resolve(stdout))
+          child.stdin.on('error', reject)
+          child.stdin.end(input)
+        }))
+        return JSON.parse(output)
+      } catch {
+        throw Error('Managed QA story check failed; do not generate or retry payment')
+      }
+    }
+    const firstStory = freeStoryIssue
+      ? await prepareFreeStory(() => checkAccount(client, session, email, true, targetOrigin), storyOperation)
+      : undefined
     const state = await client.storageState()
     state.origins = [{ origin: targetOrigin, localStorage: [
       { name: 'dokiworlds:session-id', value: session.session_id },
@@ -893,6 +1013,33 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       return checkAccount(context.request, session, email, reviewPack, targetOrigin)
     }
     const check = () => verifyAccount()
+    let bindingProof
+    const storyEvidence = async () => {
+      if (!generationKey) throw Error('No published-story submission in this QA session')
+      await verifyAccount(true)
+      const result = await storyOperation('evidence')
+      if (result.status !== 'published') return result
+      const published = await publishedStoryEvidence(accountApi, result.pack)
+      if (published.versionId !== result.versionId || published.contentHash !== result.contentHash) {
+        throw Error('Published story changed during evidence collection')
+      }
+      if (result.supplement !== true) return { ...result, published }
+      if (!bindingProof) {
+        try {
+          const output = execFileSync(server.backendPython, [
+            '-B', ISOLATED_SCRIPT, '--repo-dir', resolve(repo), '--case', 'time-binding', '--expected-sha', sha,
+          ], {
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 540000,
+            env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+          })
+          bindingProof = timeBindingProof(output, sha)
+        } catch {
+          // Preserve the live observation even if the supplemental check fails or dev moves.
+          bindingProof = { status: 'unverified' }
+        }
+      }
+      return { ...result, published, bindingProof }
+    }
     const accountApi = (path, options = {}) => json(context.request, path, { ...options, headers: {
       ...options.headers, Authorization: 'DokiSession ' + session.session_id,
     } }, targetOrigin)
@@ -921,6 +1068,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       const path = url.pathname
       let isPackCreate = false
       try {
+        if (publishedStory) throw Error('Published story verification is read-only')
         if (url.origin !== targetOrigin) {
           if (!rtcHandshake(url, req.method(), req.headers(), targetOrigin)) throw Error('Outside dev QA write scope')
           const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('RTC handshake failed') })
@@ -972,8 +1120,13 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
               confirmation?.resolve()
               return
             }
-            submitted = true
             if (req.postDataJSON().ephemeralPlaytest === true) review.arm(req.headers()['idempotency-key'])
+            else if (freeStoryIssue) {
+              const key = req.headers()['idempotency-key']
+              requireRun(key)
+              generationKey = key
+            }
+            submitted = true
             confirmation.resolve()
           } finally {
             submitting = false
@@ -1017,6 +1170,11 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     const home = await page.goto(targetOrigin, { waitUntil: 'domcontentloaded' })
     if (!home?.ok() || new URL(page.url()).origin !== targetOrigin || page.url().includes('/gate.html')) {
       throw Error('dev homepage gate failed')
+    }
+    if (publishedStory) {
+      await check()
+      const published = await publishedStoryEvidence(accountApi, packHash)
+      return { slot, origin: targetOrigin, browser, context, page, published, blocked, blockedCounts }
     }
     if (reconnect) {
       const generation = await generationStatus()
@@ -1069,7 +1227,8 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       }
       return reviews.get(language)
     }
-    return { slot, origin: targetOrigin, browser, context, page, check, story, reviewDraft, ensureSaveSpace, confirmFree, blocked, blockedCounts }
+    return { slot, origin: targetOrigin, browser, context, page, check, story, reviewDraft, ensureSaveSpace, confirmFree,
+      firstStory, storyEvidence, blocked, blockedCounts }
   } catch (error) {
     if (browser) await browser.close()
     else {

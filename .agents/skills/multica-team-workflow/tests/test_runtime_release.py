@@ -294,6 +294,22 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(wake(io.now()), "not_eligible")
         self.assertEqual(len(calls), 1)
 
+    def test_release_safety_utf8_reaches_dev_and_verify_workers_only(self):
+        import dev_checks
+        from native_verify import VerifyIO
+
+        io = VerifyIO(workspace_id="offline")
+        with patch.dict(os.environ, PYTHONUTF8="0", CHECK_SENTINEL="keep"), patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            for name, runner in (("dev", dev_checks.run_step), ("verify", io.run_cmd)):
+                runner(self.root, checks.BATCH[2].copy(), self.root / (name + "-gate.log"))
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["PYTHONUTF8"], "1")
+                self.assertEqual(env["CHECK_SENTINEL"], "keep")
+                self.assertEqual(os.environ["PYTHONUTF8"], "0")
+                runner(self.root, checks.BATCH[0], self.root / (name + "-sync.log"))
+                self.assertIsNone(run.call_args.kwargs.get("env"))
+
     def test_lane_barrier_and_failure_order(self):
         barrier = threading.Barrier(2, timeout=5)
         finished = []

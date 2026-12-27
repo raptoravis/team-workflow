@@ -12,14 +12,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-TOOLS_DIR = Path(__file__).resolve().parent
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
-
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rsi
 
-SKILL = TOOLS_DIR.parent / rsi.MTW_REL
-sys.path[:0] = [str(SKILL / "scripts"), str(SKILL / "tests")]
+sys.path.insert(0, str(rsi.REPO_ROOT / rsi.MTW_REL / "tests"))
+sys.path.insert(0, str(rsi.REPO_ROOT / rsi.MTW_REL / "scripts"))
 import repo_fixture
 
 
@@ -48,7 +45,7 @@ class RsiToolTests(unittest.TestCase):
         from native_dispatch import NativeDispatcher
 
         def read_file(_sha, path):
-            return json.loads((TOOLS_DIR.parent / path).read_text(encoding="utf-8"))
+            return json.loads((rsi.REPO_ROOT / path).read_text(encoding="utf-8"))
 
         index = read_file(None, ".mtw/features/index.json")
         self.assertIn(index["branch"], ("main", "rsi"))
@@ -203,7 +200,9 @@ class RsiToolTests(unittest.TestCase):
         def release(directory):
             return releases[git(directory, "rev-parse", "HEAD")]
 
-        def canary(directory, state, *, live_repo, runner):
+        def canary(directory, state, *, live_repo, runner, refresh, expected_release):
+            self.assertIsNone(refresh)
+            self.assertEqual(expected_release, releases[updated])
             self.assertNotEqual(directory, repo)
             self.assertEqual(live_repo, repo)
             self.assertEqual(state, paths["state"])
@@ -235,6 +234,156 @@ class RsiToolTests(unittest.TestCase):
             self.assertEqual(rsi.cmd_rollback(self.args("rollback", "--apply", "--branch", branch), runner=runner), 0)
             self.assertEqual(release(repo), releases[original])
             self.assertEqual(rsi.detect_active_release(paths["state"]), releases[original])
+
+    def _register_rsi(self, branch="rsi"):
+        self.install_node("qa", "a" * 24)
+        config = {"qa_surface": "cli", "installation_mode": "admin", "repo_dir": str(self.paths["repo"]),
+                  "branch": branch, "repository": "github.com/raptoravis/team-workflow"}
+        (self.paths["state"] / "native.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def test_schedule_preview_and_target_guards(self):
+        (self.paths["repo"] / ".git").mkdir(parents=True)
+        self._register_rsi()
+        import rsi_autopilot as ap
+
+        def runner(cmd, **kw):
+            self.assertEqual(cmd[1:], ["remote", "get-url", "origin"])
+            return subprocess.CompletedProcess(cmd, 0, origin, "")
+
+        origin = rsi.DEFAULT_REPO_URL
+        with patch.object(ap.api, "check_scope"), contextlib.redirect_stdout(io.StringIO()) as result:
+            self.assertEqual(rsi.cmd_schedule(self.args("schedule", "enable"), runner=runner), 0)
+            self.assertTrue(json.loads(result.getvalue())["preview"])
+            self.assertFalse((self.paths["state"] / ap.FILE).exists())
+        with self.assertRaises(ValueError):
+            ap.check_installation(self.paths, "main")
+        origin = "https://github.com/other/repo.git"
+        with self.assertRaisesRegex(ValueError, "origin"):
+            rsi.cmd_schedule(self.args("schedule", "enable", "--apply"), runner=runner)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.args("promote", "--scheduled", "--apply")
+
+    def test_scheduled_promote_retries_without_forcing_and_respects_rollback(self):
+        repo = self.paths["repo"]
+        repo_fixture.clone_fixture(repo)
+
+        def git(*args):
+            return rsi._run(["git", *args], cwd=repo).stdout.strip()
+
+        branch = git("branch", "--show-current")
+        tip, old = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^")
+        git("branch", "-m", "fixture-tip")
+        git("checkout", "-b", branch, old)
+        self._register_rsi(branch)
+        self.enterContext(patch.object(rsi, "DEFAULT_BRANCH", branch))
+        releases = {old: "a" * 24, tip: "b" * 24}
+        wizard_calls = []
+
+        def release(directory):
+            return releases[rsi._run(["git", "rev-parse", "HEAD"], cwd=directory).stdout.strip()]
+
+        def runner(cmd, **kw):
+            self.assertEqual(kw["env"]["MTW_PASSWORD_POPUP"], "0")
+            self.assertEqual(kw["env"]["GIT_TERMINAL_PROMPT"], "0")
+            if cmd[:2] == ["git", "remote"]:
+                return subprocess.CompletedProcess(cmd, 0, rsi.DEFAULT_REPO_URL, "")
+            if cmd[0] == "git":
+                return rsi._run(cmd, **kw)
+            self.assertFalse(cmd[1].endswith("wizard.py"))
+            return subprocess.CompletedProcess(cmd, 0, releases[tip], "")
+
+        def refresh(candidate, *, apply, expected_release):
+            self.assertEqual(expected_release, releases[tip])
+            self.assertEqual(release(candidate), releases[tip])
+            wizard_calls.append(apply)
+            if outcome == "control_blocked":
+                raise ValueError("CONTROL changed, merging or under maintenance")
+            if outcome == "busy":
+                raise ValueError("节点仍有未完成的派单或交接 private-task")
+            if apply:
+                if outcome == "failed":
+                    raise ValueError("private-task")
+                self.install_node("qa", releases[tip])
+
+        pauses = []
+
+        @contextlib.contextmanager
+        def pause(summary):
+            pauses.append(("stop", outcome))
+            try:
+                yield
+            finally:
+                pauses.append(("resume", outcome))
+
+        with patch.object(rsi, "compute_mtw_release_hash", side_effect=release):
+            for outcome in ("control_blocked", "busy", "failed", "promoted", "up_to_date", "paused_detached"):
+                if outcome == "paused_detached":
+                    git("checkout", "--detach", old)
+                with self.subTest(outcome=outcome):
+                    result = rsi.run_scheduled(self.paths, "run", refresh, pause, runner=runner)
+                    log = (self.paths["state"] / rsi.AUTO_RESULT).read_text(encoding="utf-8")
+                    self.assertNotIn("private-task", log)
+                    self.assertEqual(result["status"], outcome)
+                    self.assertEqual(result, json.loads(log))
+                    self.assertEqual(result["exit_code"], int(outcome in ("control_blocked", "failed")))
+                    if outcome not in ("promoted", "up_to_date", "paused_detached"):
+                        self.assertFalse(self.paths["ledger"].exists())
+                    self.assertEqual(git("rev-parse", "HEAD"), tip if outcome in ("promoted", "up_to_date") else old)
+        self.assertEqual(wizard_calls, [False, False, False, True, False, True])
+        self.assertEqual(pauses, [(phase, outcome) for outcome in ("control_blocked", "busy", "failed", "promoted")
+                                  for phase in ("stop", "resume")])
+        ledger = json.loads(self.paths["ledger"].read_text(encoding="utf-8"))
+        self.assertEqual(ledger["last_known_good"]["sha"], old)
+        self.assertEqual(len(ledger["history"]), 1)
+
+    def test_rsi_write_lock_covers_manual_rollback_and_scheduled_promotion(self):
+        from installation_lock import installation_lock
+        with (installation_lock(self.rsi_root), patch.object(rsi, "cmd_promote") as promote,
+              patch.object(rsi, "cmd_rollback") as rollback, contextlib.redirect_stderr(io.StringIO())):
+            for cmd in (["promote"], ["rollback"], ["schedule", "disable"]):
+                self.assertEqual(rsi.main([*cmd, "--root", str(self.rsi_root), "--apply"]), 1)
+            promote.assert_not_called()
+            rollback.assert_not_called()
+
+    def test_tip_changed_during_drain_runs_new_canary_inside_same_pause(self):
+        (self.paths["repo"] / ".git").mkdir(parents=True)
+        self._register_rsi()
+        events = []
+
+        def runner(cmd, **kw):
+            value = rsi.DEFAULT_REPO_URL if cmd[1] == "remote" else "rsi"
+            return subprocess.CompletedProcess(cmd, 0, value, "")
+
+        @contextlib.contextmanager
+        def pause(summary):
+            events.append("pause")
+            try:
+                yield
+            finally:
+                events.append("resume")
+
+        def check(args, paths, summary, *, runner, refresh):
+            events.append("canary")
+            refresh(paths["repo"], apply=False, expected_release="b" * 24)
+            if not summary.get("rechecked_tip"):
+                raise rsi.TargetMoved("moved")
+            if fail_twice:
+                raise rsi.TargetMoved("moved again")
+            refresh(paths["repo"], apply=True, expected_release="b" * 24)
+            summary["status"] = "promoted"
+            return 0
+
+        def publish(candidate, *, apply, expected_release):
+            self.assertEqual(expected_release, "b" * 24)
+            events.append("apply" if apply else "preview")
+
+        with patch.object(rsi, "_promote", side_effect=check):
+            for fail_twice in (False, True):
+                events.clear()
+                result = rsi.run_scheduled(self.paths, "run", publish, pause, runner=runner)
+                self.assertEqual(result["exit_code"], int(fail_twice))
+                self.assertEqual(events, ["canary", "pause", "preview", "canary", "preview",
+                                          *([] if fail_twice else ["apply"]), "resume"])
 
     def test_promote_keeps_seed_and_ledger_until_all_nodes_are_synced(self):
         self._exercise_promote_retry("partial")

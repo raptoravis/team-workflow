@@ -13,7 +13,6 @@ Architecture:
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 import json
 import os
 import re
@@ -21,7 +20,9 @@ import runpy
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ DEFAULT_AUDIT_MODULES = (
     "tools",
 )
 LEDGER_FILENAME = "promotion-ledger.json"
+AUTO_RESULT = "auto-promote.json"
 RELEASE_RE = re.compile(r"releases[/\\]([0-9a-f]{24})[/\\]scripts")
 GIT_CHOICES = {
     **{f"verify_{prefix}{action}": ("deny", "allow")
@@ -86,9 +88,11 @@ def build_mtw_checks_spec(python_cmd: str = "python") -> dict[str, Any]:
     }
 
 
-def _run(cmd: list[str], *, cwd: Path | None = None, check: bool = True, capture: bool = True, timeout: int | None = 300) -> subprocess.CompletedProcess[str]:
+def _run(cmd: list[str], *, cwd: Path | None = None, check: bool = True, capture: bool = True,
+         timeout: int | None = 300, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
+        env=env,
         cwd=str(cwd) if cwd is not None else None,
         capture_output=capture,
         text=True,
@@ -112,11 +116,40 @@ def _multica_json(args: list[str], *, profile: str | None = None, workspace_id: 
     return json.loads(out) if out else None
 
 
+@contextmanager
+def candidate_environment():
+    """Keep the task session and the operator's CLI profiles out of candidate processes."""
+    with tempfile.TemporaryDirectory(prefix="mtw-offline-") as home:
+        env = {k: v for k, v in os.environ.items() if k.upper() in {
+            "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
+            "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        }}
+        env.update(HOME=home, USERPROFILE=home, LOCALAPPDATA=home, APPDATA=home,
+                   XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home, PYTHONNOUSERSITE="1", PYTHONUTF8="1",
+                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file",
+                   GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GH_PROMPT_DISABLED="1",
+                   MTW_PASSWORD_POPUP="0")
+        if os.name == "nt":
+            (Path(home) / "Temp").mkdir()
+            # Git for Windows normally supplies this in its disabled system config.
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.autocrlf", GIT_CONFIG_VALUE_0="true")
+        yield env
+
+
 def compute_mtw_release_hash(repo_dir: Path) -> str:
     mtw_dir = repo_dir / MTW_REL
-    # Candidate and installed snapshots can use different bundle implementations.
-    bundle = runpy.run_path(str(mtw_dir / "scripts" / "runtime_bundle.py"))
-    return bundle["_version"](bundle["_files"](mtw_dir, use_cache=False))
+    # Never load candidate code into the process holding the promotion capability.
+    code = (
+        "import pathlib, runpy, sys; root = pathlib.Path(sys.argv[1]); "
+        "bundle = runpy.run_path(str(root / 'scripts' / 'runtime_bundle.py')); "
+        "print(bundle['_version'](bundle['_files'](root, use_cache=False)))"
+    )
+    with candidate_environment() as env:
+        version = _run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code, str(mtw_dir)],
+                       cwd=repo_dir, timeout=60, env=env).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{24}", version):
+        raise ValueError("无效的运行时版本")
+    return version
 
 
 def node_releases(state_dir: Path) -> dict[str, list[str]]:
@@ -382,6 +415,10 @@ def build_wizard_bootstrap_args(
     return cmd
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _record_ledger_promotion(
     ledger_path: Path,
     *,
@@ -395,7 +432,7 @@ def _record_ledger_promotion(
     existing = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.is_file() else {}
     history = list(existing.get("history") or [])
     entry = {
-        "promoted_at": datetime.now(timezone.utc).isoformat(),
+        "promoted_at": _utc_now(),
         "branch": branch,
         "from_release": previous_release,
         "from_sha": previous_sha,
@@ -614,6 +651,7 @@ def cmd_status(args: argparse.Namespace, *, runner=_run) -> int:
                 behind_commits = int(cnt.stdout.strip())
 
     ledger = json.loads(paths["ledger"].read_text(encoding="utf-8")) if paths["ledger"].is_file() else None
+    last_run = paths["state"] / AUTO_RESULT
     report = {
         "rsi_root": str(paths["root"]),
         "installed": installed,
@@ -634,13 +672,24 @@ def cmd_status(args: argparse.Namespace, *, runner=_run) -> int:
         ),
         "rollback_available": bool(ledger and ledger.get("last_known_good")),
         "last_known_good": (ledger or {}).get("last_known_good"),
+        "auto_promote_last_run": json.loads(last_run.read_text(encoding="utf-8")) if last_run.is_file() else None,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 
-def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | None = None, runner=_run) -> dict[str, Any]:
-    """Run 3-stage pre-promotion canary verification on seed_repo before touching live nodes."""
+def _wizard_blocker(detail: str) -> str | None:
+    if "CONTROL changed, merging or under maintenance" in detail or "项目仍有自动合并票据" in detail:
+        return "control_blocked"
+    if any(marker in detail for marker in (
+        "节点仍有未完成的派单或交接", "节点仍有活动任务", "节点仍在运行或不可用",
+        "Selected nodes still busy", "Node became busy", "is busy or unmanaged",
+    )):
+        return "busy"
+    return None
+
+
+def _offline_checks(seed_repo, runner):
     results: list[dict[str, Any]] = []
 
     # Stage 1: Full MTW contracts + doc_lint + tools tests + verify_skill strict
@@ -659,7 +708,7 @@ def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | Non
             "tail": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-400:],
         })
         if proc.returncode != 0:
-            return {"ok": False, "refresh_strategy": None, "results": results}
+            return results
 
     if (seed_repo / ".mtw" / "verify" / "SKILL.md").is_file():
         vs_proc = runner(
@@ -682,7 +731,7 @@ def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | Non
             "tail": ((vs_proc.stdout or "") + "\n" + (vs_proc.stderr or "")).strip()[-400:],
         })
         if vs_proc.returncode != 0:
-            return {"ok": False, "refresh_strategy": None, "results": results}
+            return results
 
     # Stage 2: Runtime bundle isolated snapshot verification
     with tempfile.TemporaryDirectory(prefix="mtw-canary-release-") as tmp_rel:
@@ -707,8 +756,24 @@ def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | Non
             "release": (rb_proc.stdout or "").strip(),
             "tail": (rb_proc.stderr or "").strip()[-400:],
         })
-        if rb_proc.returncode != 0:
-            return {"ok": False, "refresh_strategy": None, "results": results}
+    return results
+
+
+def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | None = None, runner=_run,
+                      refresh=None, expected_release=None) -> dict[str, Any]:
+    """Run offline checks before the delegated refresh or administrator preview."""
+    with candidate_environment() as env:
+        results = _offline_checks(seed_repo, partial(runner, env=env))
+    if not results[-1]["ok"]:
+        return {"ok": False, "refresh_strategy": None, "results": results}
+
+    if refresh is not None:
+        # Delegated promotion can refresh existing nodes only. Full reuse requires an administrator.
+        if not expected_release or results[-1]["release"] != expected_release:
+            raise ValueError("隔离构建与候选版本不一致")
+        refresh(seed_repo, apply=False, expected_release=expected_release)
+        results.append({"check": "rsi_refresh_preview", "ok": True})
+        return {"ok": True, "refresh_strategy": "refresh-nodes", "results": results}
 
     # Stage 3: Compatibility dry-run against live state_dir (try lightweight refresh-nodes all, fallback to full --reuse)
     wizard_py = seed_repo / MTW_REL / "scripts" / "wizard.py"
@@ -749,12 +814,110 @@ def run_canary_checks(seed_repo: Path, state_dir: Path, *, live_repo: Path | Non
     }
 
 
+def _check_auto_target(paths, branch, *, runner):
+    """Check the registered installation before running any code from the remote."""
+    repo = paths["repo"]
+    native = paths["state"] / "native.json"
+    if (not native.is_file() or native.resolve() != native or repo.resolve() != repo
+            or not (repo / ".git").is_dir() or paths["root"].is_relative_to(REPO_ROOT)):
+        raise ValueError("自动晋升需要独立的 RSI 引导仓和已安装的套件")
+    config = json.loads(native.read_text(encoding="utf-8-sig"))
+    if (config.get("branch") != branch or Path(config.get("repo_dir") or "") != repo
+            or config.get("qa_surface") != "cli" or config.get("installation_mode") != "admin"):
+        raise ValueError("自动晋升目标与已安装的 RSI 管理套件不一致")
+    origin = runner(["git", "remote", "get-url", "origin"], cwd=repo).stdout.strip()
+    repository = config.get("repository")
+    if not repository or origin.rstrip("/").removesuffix(".git") not in (
+        f"https://{repository}", "git@" + repository.replace("/", ":", 1), f"ssh://git@{repository}",
+    ):
+        raise ValueError("引导仓 origin 与已安装的 RSI 仓库不一致")
+
+
+def cmd_schedule(args: argparse.Namespace, *, runner=_run) -> int:
+    paths = layout(Path(args.root) if args.root else default_rsi_root(Path(args.source_repo)))
+    if args.action == "enable":
+        _check_auto_target(paths, args.branch, runner=runner)
+    from rsi_autopilot import configure
+    result = configure(paths, args.branch, args.action, apply=args.apply, minute=args.minute)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_promote(args: argparse.Namespace, *, runner=_run) -> int:
     source_repo = Path(args.source_repo).expanduser().resolve()
     paths = layout(Path(args.root) if args.root else default_rsi_root(source_repo))
     if not (paths["state"] / "native.json").is_file() or not (paths["repo"] / ".git").exists():
         raise ValueError(f"RSI installation not found in {paths['root']}; run `rsi.py bootstrap` first")
 
+    return _promote(args, paths, {}, runner=runner)
+
+
+class TargetMoved(ValueError):
+    """The checked remote ref moved before any nodes were changed."""
+
+
+def run_scheduled(paths, run_id, refresh, pause_dispatch, *, runner=_run):
+    """Called only by the verified Multica runner, with no task-controlled arguments."""
+    if not run_id or not callable(refresh) or not callable(pause_dispatch):
+        raise ValueError("需要已核验的 Multica Run 和晋升权限")
+    args = argparse.Namespace(apply=True, force=False, no_fetch=False, branch=DEFAULT_BRANCH)
+    # Only trusted Git commands need the host's transport configuration.
+    git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("MULTICA_")}
+    git_env.update(MTW_PASSWORD_POPUP="0", GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never",
+                   GH_PROMPT_DISABLED="1", PYTHONUTF8="1")
+    runner = partial(runner, env=git_env)
+    _check_auto_target(paths, args.branch, runner=runner)
+    # Store only structured outcomes. Wizard output can contain private task details.
+    summary = {"run": run_id, "started_at": _utc_now(), "stage": "seed", "status": "failed"}
+    code = 1
+    try:
+        branch = runner(["git", "branch", "--show-current"], cwd=paths["repo"]).stdout.strip()
+        if branch != args.branch:
+            # Rollback deliberately detaches HEAD. Only a manual promotion should resume upgrades.
+            summary["status"] = "paused_detached" if not branch else "paused_wrong_branch"
+            code = 0
+        else:
+            # Only interrupt admission after the offline checks pass. Keep the same
+            # pause through publication, including a fresh canary if a merge landed.
+            with ExitStack() as stack:
+                paused = False
+
+                def when_idle(candidate, *, apply, expected_release):
+                    nonlocal paused
+                    if not paused:
+                        summary["stage"] = "drain"
+                        stack.enter_context(pause_dispatch(summary))
+                        paused = True
+                    summary["stage"] = "refresh" if apply else "refresh_preview"
+                    refresh(candidate, apply=apply, expected_release=expected_release)
+
+                try:
+                    code = _promote(args, paths, summary, runner=runner, refresh=when_idle)
+                except TargetMoved:
+                    if not paused:
+                        raise
+                    summary["rechecked_tip"] = True
+                    code = _promote(args, paths, summary, runner=runner, refresh=when_idle)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        code = 1
+        summary["status"] = _wizard_blocker(str(exc)) or "failed"
+        if summary["status"] == "failed":
+            summary["error"] = type(exc).__name__
+        elif summary["stage"] == "canary":
+            summary["stage"] = "refresh_preview"
+        if summary.get("dispatch") == "restore_pending":
+            summary.update(status="restore_pending", stage="resume")
+        elif summary.get("drain_timeout"):
+            summary.update(status="drain_timeout", stage="drain")
+        elif summary["status"] == "busy":
+            code = 0
+    finally:
+        summary.update(exit_code=code, finished_at=_utc_now())
+        _atomic_json(paths["state"] / AUTO_RESULT, summary)
+    return summary
+
+
+def _promote(args, paths, summary, *, runner, refresh=None):
     repo = paths["repo"]
     nodes = node_releases(paths["state"])
     versions = _versions(nodes)
@@ -764,11 +927,19 @@ def cmd_promote(args: argparse.Namespace, *, runner=_run) -> int:
         candidate_sha = runner(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
     else:
         # Pin the exact remote tip. Live workers can fetch concurrently, so never read FETCH_HEAD.
+        summary["stage"] = "remote"
         candidate_sha = _remote_branch_sha(repo, args.branch, runner=runner)
         if not candidate_sha:
             raise ValueError(f"远端缺少目标分支 {args.branch}")
+        summary["candidate_sha"] = candidate_sha
+        if (refresh is not None and _uniform_release(nodes) == previous_release and previous_release
+                and runner(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip() == candidate_sha
+                and compute_mtw_release_hash(repo) == previous_release):
+            summary.update(status="up_to_date", stage="done")
+            return 0
         runner(["git", "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=",
                 "origin", f"refs/heads/{args.branch}"], cwd=repo)
+    summary["stage"] = "candidate"
     with _candidate_checkout(repo, candidate_sha, runner=runner) as candidate:
         candidate_release = compute_mtw_release_hash(candidate)
         if _uniform_release(nodes) == candidate_release and not args.force:
@@ -782,11 +953,15 @@ def cmd_promote(args: argparse.Namespace, *, runner=_run) -> int:
                         current_release=candidate_release, current_sha=candidate_sha,
                         branch=args.branch, note="promote",
                     )
-            print(json.dumps({"status": "up_to_date", "active_release": candidate_release,
-                              "head_sha": candidate_sha, "node_releases": nodes}, ensure_ascii=False, indent=2))
+            summary.update(status="up_to_date", stage="done")
+            if refresh is None:
+                print(json.dumps({"status": "up_to_date", "active_release": candidate_release,
+                                  "head_sha": candidate_sha, "node_releases": nodes}, ensure_ascii=False, indent=2))
             return 0
 
-        canary = run_canary_checks(candidate, paths["state"], live_repo=repo, runner=runner)
+        summary["stage"] = "canary"
+        canary = run_canary_checks(candidate, paths["state"], live_repo=repo, runner=runner,
+                                   refresh=refresh, expected_release=candidate_release)
         report = {
             "mode": "apply" if args.apply else "preview",
             "from_release": previous_release,
@@ -799,14 +974,19 @@ def cmd_promote(args: argparse.Namespace, *, runner=_run) -> int:
             "refresh_strategy": canary["refresh_strategy"],
             "canary_checks": canary["results"],
         }
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if refresh is None:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
         if not canary["ok"]:
+            if canary["results"]:
+                failed = canary["results"][-1]
+                summary["stage"] = failed["check"]
             return 1
 
         if not args.apply:
             print("\n[金丝雀预检全绿] 确认晋升请在交互终端运行本命令并追加 `--apply`（将触发标准共享工作流密码验证）。")
             return 0
 
+        summary["stage"] = "recheck"
         if not args.no_fetch:
             _check_seed_target(repo, args.branch, candidate_sha, runner=runner)
         elif compute_mtw_release_hash(repo) != candidate_release:
@@ -814,21 +994,24 @@ def cmd_promote(args: argparse.Namespace, *, runner=_run) -> int:
         if compute_mtw_release_hash(candidate) != candidate_release:
             raise ValueError("预检期间候选运行时代码已变化，请重新运行预检")
 
-        # Run the pinned Wizard against the registered installation without moving the seed.
-        wizard_py = candidate / MTW_REL / "scripts" / "wizard.py"
-        apply_cmd = [sys.executable, str(wizard_py), "--reuse",
-                     "--repo-dir", str(repo), "--state-dir", str(paths["state"])]
-        if canary["refresh_strategy"] == "refresh-nodes":
-            apply_cmd.extend(["--refresh-nodes", "all"])
-        if args.force:
-            apply_cmd.append("--force")
-        apply_cmd.append("--apply")
-
-        proc = runner(apply_cmd, capture=False, check=False, timeout=None)
-        if proc.returncode:
-            return proc.returncode
+        summary["stage"] = "refresh"
+        if refresh is not None:
+            refresh(candidate, apply=True, expected_release=candidate_release)
+        else:
+            wizard_py = candidate / MTW_REL / "scripts" / "wizard.py"
+            apply_cmd = [sys.executable, str(wizard_py), "--reuse",
+                         "--repo-dir", str(repo), "--state-dir", str(paths["state"])]
+            if canary["refresh_strategy"] == "refresh-nodes":
+                apply_cmd.extend(["--refresh-nodes", "all"])
+            if args.force:
+                apply_cmd.append("--force")
+            proc = runner([*apply_cmd, "--apply"], capture=False, check=False, timeout=None)
+            if proc.returncode:
+                return proc.returncode
+        summary["stage"] = "verify_nodes"
         _verify_installed(paths["state"], candidate_release)
 
+    summary["stage"] = "publish"
     if not args.no_fetch:
         _advance_seed(repo, args.branch, candidate_sha, candidate_release, runner=runner)
     _record_ledger_promotion(
@@ -840,6 +1023,7 @@ def cmd_promote(args: argparse.Namespace, *, runner=_run) -> int:
         branch=args.branch,
         note="promote",
     )
+    summary.update(status="promoted", stage="done")
     return 0
 
 
@@ -850,7 +1034,7 @@ def _check_seed_target(repo, branch, sha, *, runner):
     ref = f"refs/remotes/origin/{branch}"
     runner(["git", "fetch", "--no-tags", "origin", f"refs/heads/{branch}:{ref}"], cwd=repo)
     if runner(["git", "rev-parse", "--verify", ref], cwd=repo).stdout.strip() != sha:
-        raise ValueError("预检期间目标分支已变化，请重新运行预检")
+        raise TargetMoved("预检期间目标分支已变化，请重新运行预检")
     # Reject a divergent local branch before changing any nodes.
     local = f"refs/heads/{branch}"
     if runner(["git", "show-ref", "--verify", "--quiet", local], cwd=repo, check=False).returncode == 0:
@@ -965,6 +1149,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prom.add_argument("--force", action="store_true", help="Force immediate node refresh even if nodes are busy or hash unchanged")
     p_prom.add_argument("--apply", action="store_true", help="Apply promotion after canary checks pass (prompts for workflow password)")
 
+    p_sched = sub.add_parser("schedule", help="管理 Multica 内每两小时运行一次的 RSI 自动晋升规则")
+    _add_common(p_sched)
+    p_sched.add_argument("action", choices=("status", "enable", "disable"), nargs="?", default="status")
+    p_sched.add_argument("--minute", type=int, help="启用时指定每两小时的触发分钟（0–59），默认沿用现有规则")
+    p_sched.add_argument("--apply", action="store_true", help="实际启用或停用任务，省略时仅预览")
+
     p_roll = sub.add_parser("rollback", help="Roll back live nodes to the last known good runtime release snapshot.")
     _add_common(p_roll)
     p_roll.add_argument("--force", action="store_true", help="Force immediate rollback without waiting for busy nodes")
@@ -980,9 +1170,17 @@ def main(argv: list[str] | None = None) -> int:
         "bootstrap": cmd_bootstrap,
         "status": cmd_status,
         "promote": cmd_promote,
+        "schedule": cmd_schedule,
         "rollback": cmd_rollback,
     }
     try:
+        if args.subcommand in ("bootstrap", "promote", "rollback", "schedule") and args.apply:
+            # The wizard separately locks state/. Serialize the entire RSI transaction,
+            # including canary checks, seed changes and ledger publication, on the parent.
+            root = Path(args.root) if args.root else default_rsi_root(Path(args.source_repo))
+            lock = runpy.run_path(str(REPO_ROOT / MTW_REL / "scripts" / "installation_lock.py"))["installation_lock"]
+            with lock(root.expanduser(), f"RSI {args.subcommand}"):
+                return dispatch[args.subcommand](args)
         return dispatch[args.subcommand](args)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

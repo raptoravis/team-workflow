@@ -53,7 +53,7 @@ def general_patrol_binding(home, state):
     )
 
 
-def sync_general_patrol(home, state, scripts_dir, cli, *, apply=False, force=False):
+def sync_general_patrol(home, state, scripts_dir, cli, *, apply=False, force=False, allow_migration=True):
     """Keep an installed zero-token General Patrol runner pinned to the latest release and exact settings."""
     from native_autopilots import GENERAL_PATROL_LEGACY_CRONS, GENERAL_RULES
     binding = general_patrol_binding(home, state)
@@ -64,7 +64,7 @@ def sync_general_patrol(home, state, scripts_dir, cli, *, apply=False, force=Fal
         home, state, scripts_dir, cli, binding=binding,
         binding_filename="general-patrol-binding.json", runtime_script="general_patrol_runtime.py",
         bot_role="patrol", title="General patrol", label="general patrol",
-        desired_cron=desired_cron, legacy_crons=GENERAL_PATROL_LEGACY_CRONS,
+        desired_cron=desired_cron, legacy_crons=GENERAL_PATROL_LEGACY_CRONS if allow_migration else (),
         extra_binding_updates={"cron": desired_cron}, apply=apply, force=force,
     )
 

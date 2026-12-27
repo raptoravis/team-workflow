@@ -28,7 +28,17 @@ SCOPE = {
     "transfer": ("guest-trial-save-transfer", None),
     "sessions": ("dsh-advanced-mode-authoring", "session-read-coalescing"),
 }
+# Supplemental checks never replace a live browser path or confer a worker capability.
+TIME_BINDING = "time-binding"
+TIME_CASES = (
+    "test_fixed_recovery_time_verb_accepts_op_time_and_op_rest[op.time]",
+    "test_fixed_recovery_time_verb_accepts_op_time_and_op_rest[op.rest]",
+    "test_authored_wait_time_verb_accepts_op_time",
+    "test_mismatched_executor_still_raises_interaction_without_shared_executor[op.observe]",
+    "test_mismatched_executor_still_raises_interaction_without_shared_executor[op.move]",
+)
 PYTEST = {
+    TIME_BINDING: ["creator/test_auto_publish_playability_gate.py::TestTimeVerbOperationBindings"],
     "billing": ["test_subscription_payments.py"],
     "campaign": ["test_launch_promo.py::test_hot_config_public_v3_only"],
     "journey": ["test_save_listing.py::test_finished_journey_keeps_unaccepted_quests_out_of_the_active_summary",
@@ -141,6 +151,9 @@ def run_backend(case, backend, python, env):
     names = [t.get("name", "") for t in tests]
     require(result.returncode == 0 and tests and not any(t.find(k) is not None for t in tests
             for k in ("failure", "error", "skipped")), "backend tests failed or skipped")
+    if case == TIME_BINDING:
+        require(sorted(names) == sorted(TIME_CASES), "missing or duplicate time binding evidence")
+        return dict(pytest=len(tests), cases=names, evidence="isolated_executor_only")
     expected = {
         "billing": ["test_oneoff_verified_checkout_replay_grants_once_and_preserves_paid_time",
                     "test_reconcile_and_cancel_are_owner_scoped_and_cannot_grant",
@@ -338,9 +351,12 @@ def versions(repo):
     return info
 
 
-def execute(repo, cases):
-    require(cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys(), "invalid selection")
+def execute(repo, cases, *, expected_sha=None):
+    supplement = cases == [TIME_BINDING]
+    require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
+    require(not supplement or expected_sha, "time-binding requires the tested deployment SHA")
     before = versions(repo)
+    require(expected_sha is None or before["deployed_sha"] == expected_sha, "version changed before isolated checks")
     python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     require(python.is_file(), "backend test interpreter missing")
     base = repo / ".yunxing/validation/evaluate-scenario"
@@ -399,10 +415,11 @@ def execute(repo, cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
-    parser.add_argument("--case", choices=sorted(SCOPE), action="append", required=True)
+    parser.add_argument("--case", choices=sorted(PYTEST), action="append", required=True)
+    parser.add_argument("--expected-sha", help="网页实测使用的完整部署 SHA，time-binding 补验时必填")
     args = parser.parse_args()
     try:
-        result = execute(args.repo_dir.resolve(), args.case)
+        result = execute(args.repo_dir.resolve(), args.case, expected_sha=args.expected_sha)
         print(json.dumps(result, ensure_ascii=False))
         return int(not result["passed"])
     except Exception as exc:
