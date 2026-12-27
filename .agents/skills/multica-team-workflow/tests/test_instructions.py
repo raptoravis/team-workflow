@@ -244,7 +244,15 @@ class InstructionContracts(unittest.TestCase):
             self.assertEqual("needs_english_slug" in content, role == "dev")
             self.assertEqual("issue_workspace.py" in content, role == "dev")
             self.assertEqual("mtw_consumed=TICKET" in content, role == "qa")
-            self.assertEqual("issue status ISSUE done" in content, role == "qa")
+            self.assertNotIn("issue status ISSUE done", content)
+            self.assertEqual(content.count("--outcome done"), int(role == "qa"))
+            if role == "qa":
+                self.assertIn("本票无草案（全通过或仅 draining 记录）", content)
+                self.assertIn("已登记至少 1 条发现草案（且非 draining）", content)
+                self.assertIn("intake_handoff.py handoff", content)
+                self.assertIn("--action submit --role qa --agent 本人UUID --outcome RESULT --comment-file", content)
+                self.assertIn("closed=true", content)
+                self.assertNotIn("单键写 mtw_result", content)
 
     def test_verify_gets_only_role_text_and_installation_markers(self):
         skill = "multica-" + ROLES["verify"]
