@@ -191,6 +191,7 @@ def main(argv=None):
     parser.add_argument("suite", choices=("core", "install", "admin", "all"))
     parser.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker count (1 for serial)")
     parser.add_argument("--timings", action="store_true", help="显示最慢分片及含准备、清理的总耗时")
+    parser.add_argument("--progress", action="store_true", help="每个测试分片完成后立即显示结果")
     args = parser.parse_args(argv)
     start = time.perf_counter()
     # A concurrent save must not mix revisions across workers or invalidate a
@@ -229,8 +230,8 @@ def _run(args, tests_dir, root):
         template = repo_fixture.create_seed(root, TESTS_DIR.parent)
     repo_fixture.use_seed(template)
     if jobs <= 1:
-        return unittest.TextTestRunner().run(selected).wasSuccessful()
-    return _run_parallel(selected, tests_dir, jobs, verified_runtime, template, args.timings)
+        return unittest.TextTestRunner(verbosity=2 if args.progress else 1).run(selected).wasSuccessful()
+    return _run_parallel(selected, tests_dir, jobs, verified_runtime, template, args.timings, args.progress)
 
 
 def _discover(suite, tests_dir):
@@ -246,7 +247,7 @@ def _discover(suite, tests_dir):
     return selected
 
 
-def _run_parallel(selected, tests_dir, jobs, verified_runtime, template, show_timings):
+def _run_parallel(selected, tests_dir, jobs, verified_runtime, template, show_timings, show_progress):
     chunks = _build_chunks(selected)
     workers = max(1, min(jobs, len(chunks)))
     t0 = time.perf_counter()
@@ -260,9 +261,17 @@ def _run_parallel(selected, tests_dir, jobs, verified_runtime, template, show_ti
         initializer=_worker_init,
         initargs=(str(tests_dir), verified_runtime, template),
     ) as pool:
-        for ran, skipped, ok, report, dt, first_id in pool.map(_run_chunk, chunks):
+        if show_progress:
+            futures = [pool.submit(_run_chunk, chunk) for chunk in chunks]
+            results = (f.result() for f in concurrent.futures.as_completed(futures))
+        else:
+            results = pool.map(_run_chunk, chunks)
+        for ran, skipped, ok, report, dt, first_id in results:
             total_ran += ran
             total_skipped += skipped
+            if show_progress:
+                print(f"{'OK' if ok else 'FAILED'} {first_id} batch={ran} skipped={skipped} "
+                      f"elapsed={dt:.2f}s total={total_ran}", flush=True)
             timings.append((dt, ran, first_id))
             if not ok:
                 all_ok = False

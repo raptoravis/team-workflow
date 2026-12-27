@@ -66,13 +66,13 @@
   },
   ".agents/skills/multica-team-workflow/README.md": {
     "selected_sha256": null,
-    "live_sha256": "bc7c80b0d3bbe145ac0c71898ef48af712b15eb70dbb5b94dbcfb22d53903f69",
-    "reason": "Document roles, schedules, intervention handling and verified Feishu notification routing with separate per-app bindings. Document native Multica issue priority tiers (urgent/high/medium/low) and Dispatchbot priority ordering. Explain priority aging and drain order, credential storage and the full contract test command."
+    "live_sha256": "162738079633bd90be1c1218066c96592a7e919113d8f4182b766d04d0cb09d9",
+    "reason": "Document roles, schedules, intervention handling and verified Feishu notification routing with separate per-app bindings. Document native Multica issue priority tiers (urgent/high/medium/low) and Dispatchbot priority ordering. Explain priority aging and drain order, credential storage and the full contract test command. Explain how Dev dispatch gives the oldest eligible item the next slot after eight consecutive bypasses."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,
-    "live_sha256": "a560fd64b13997c5345e4b85e1cd0ee02d55623ddfc7f6e31841f25463951ba4",
-    "reason": "Add offline CLI verification skill defining sandbox_harness.py launch, doctor, drive, evidence, and cleanup contracts for team-workflow."
+    "live_sha256": "25751264246bedccf00a3d0f93a65ec13e7a484ea611cf3e4ea07cb0faeaf510",
+    "reason": "Add offline CLI verification skill defining sandbox_harness.py launch, doctor, drive, evidence, and cleanup contracts for team-workflow. Document the isolated installation tests for reuse, node refresh and model tiers with per-batch progress."
   },
   "docs/yunxing-onboarding.md": {
     "selected_sha256": null,

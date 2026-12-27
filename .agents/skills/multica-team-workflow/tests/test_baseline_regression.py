@@ -168,6 +168,8 @@ class BaselineRegression(unittest.TestCase):
         self.assertNotIn("mtw_result", self.meta)
 
     def test_followup_is_created_as_managed_mtw_todo_bug_once_and_reused(self):
+        self.meta.pop("mtw_pr", None)
+        self.meta.pop("mtw_published", None)
         self.assertTrue(self.checks()["ok"])
         tracking, label_ops = self._wire_live_intake_cli()
         with patch.object(baseline, "reserve_intake", return_value=nullcontext("a" * 32)) as reserve:
@@ -187,8 +189,47 @@ class BaselineRegression(unittest.TestCase):
         self.assertEqual([name for _, name in label_ops], ["mtw:type:bug", "mtw:attempt:0", "mtw:source:verifybot"])
         self.assertIn("- 复测命令：`pytest tests/test_old.py`", created["description"])
         self.assertIn("- 复测环境：`sqlite`", created["description"])
+        self.assertNotIn("PR #", created["description"])
+        self.assertNotIn("合并 SHA", created["description"])
         self.assertIn(f"MTW_INTAKE {self.worker.scope} ", created["description"])
         self.assertEqual(json.loads(self.meta["mtw_baseline_regression"])["identifier"], "TRACK-1")
+
+    def test_stage2_followup_names_verified_pr_and_merge_commit(self):
+        claim, meta = fx.NativeVerifyTests()._seed_issue(
+            self.io, stage="mtw:verify:stage-2", ticket=self.ticket,
+        )
+        meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run"))
+        self.io.runs[fx.ISSUE_ID].append(dict(id="run", status="running", agent_id=fx.VER_ID))
+        self.io.gh_state["pr_view"]["910"] = dict(
+            number=910, state="MERGED", headRefOid=fx.SHA_COMMIT,
+            mergeCommit=dict(oid=fx.SHA_MERGED), baseRefName=fx.BRANCH, isCrossRepository=False,
+        )
+        parent = "d" * 40
+        self.io.git_state["commits"][fx.SHA_MERGED]["parents"] = [parent, fx.SHA_COMMIT]
+        self.io.git_state["diff_names"][f"{fx.SHA_MERGED}..{fx.SHA_TIP}"] = [".mtw/features/index.json"]
+        self.io.git_state.update(fetch_head=fx.SHA_TIP, branch="", head=fx.SHA_MERGED,
+                                 tree=fx.SHA_MERGED_TREE, head_tree=fx.SHA_MERGED_TREE)
+        plan = self.worker.stage2_plan()
+        self.assertEqual(plan["outcome"], "ready")
+        self.assertEqual(plan["parent"], parent)
+        self.assertTrue(self.checks()["ok"])
+        self.report.write_text(json.dumps(dict(self.data, base=parent, targets={fx.SHA_MERGED_TREE: self.cases})))
+        tracking, _ = self._wire_live_intake_cli()
+        result = self.worker.finalize(tested_shas=fx.SHA_MERGED, baseline_report=self.report)
+        self.assertEqual(result["outcome"], "passed")
+        self.assertEqual(result["baseline_issue"], "TRACK-1")
+        self.worker.finalize(tested_shas=fx.SHA_MERGED, baseline_report=self.report)
+        self.assertEqual(len(tracking), 1)
+        created = tracking[0]
+        self.assertEqual((created["status"], created["priority"]), ("todo", "high"))
+        self.assertEqual(created["metadata"]["mtw_native_scope"], self.worker.scope)
+        self.assertEqual({label["name"] for label in created["labels"]}, set(LABEL_NAMES.values()))
+        body = created["description"]
+        self.assertIn(f"[BMTX-99](mention://issue/{fx.ISSUE_ID})", body)
+        self.assertIn(f"基线 {parent}", body)
+        self.assertIn(f"[PR #910](https://{fx.REPO}/pull/910)", body)
+        self.assertIn(f"合并 SHA `{fx.SHA_MERGED}`", body)
+        self.assertNotIn(fx.SHA_COMMIT, body)
 
     def test_cross_issue_dedup_reuses_open_managed_verifybot_followup(self):
         self.assertTrue(self.checks()["ok"])
