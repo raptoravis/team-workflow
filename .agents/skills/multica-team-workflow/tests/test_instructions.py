@@ -223,12 +223,34 @@ class InstructionContracts(unittest.TestCase):
         self.assertNotIn("禁止付费、改全局配置和删除已有存档", result)
         self.assertIn("固定 QA 专用账号", result)
         self.assertIn("Escape from Manhattan", result)
+        for text in ("v3-post-action-npc-reaction-english-opening / encounter", "精简 HUD",
+                     "--case encounter --expected-sha DEPLOYED_SHA", "v3-objective-route-recap / route-recap",
+                     "qa.routeRecap('en')", "qa.routeRecap('zh')", "勿用公共档或 ensureSaveSpace",
+                     "QA · The Rescue Window", "nextRoom", "conversation-identity", "v3-dossier-story",
+                     "branchChoices[node]", "仅查询入口不算通过"):
+            self.assertIn(text, result)
         self.assertIn("freeCall", result)
         for change in (dict(branch="main"), dict(repository="github.com/other/dokiworlds")):
             self.assertEqual(instructions.doki_qa_instructions(scope | change, ".", "."), "")
         qa = instructions.worker_template("multica-qabot-runner", "qa")
         for text in ("【QA 阻塞】", "未测项", "可复验条件", "issue comment pin", "pinned_comments"):
             self.assertIn(text, qa)
+
+    def test_performance_hint_is_advisory_from_intake_through_verification(self):
+        for role in ("qa", "issue", "dev", "review", "verify"):
+            with self.subTest(role=role):
+                body = (instructions.template("multica-issuebot-intake") if role == "issue"
+                        else instructions.worker_template("multica-" + ROLES[role], role))
+                self.assertEqual(body.count("make this 100x faster"), 1)
+                self.assertIn("仅为优化方向，不作为硬性验收指标", body)
+                if role in ("qa", "issue"):
+                    self.assertIn("可验证的收益", body)
+                else:
+                    self.assertIn("旧工单", body)
+                    self.assertIn("不得仅因未达 100 倍", body)
+                    self.assertIn("退回、判回归或转人工", body)
+                    self.assertIn("明确的验收条件", body)
+                    self.assertIn("可复现", body)
 
     def test_qa_drain_still_requires_current_ticket_result(self):
         for surface in ("web", "cli"):

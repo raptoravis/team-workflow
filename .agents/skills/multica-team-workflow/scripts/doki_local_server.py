@@ -1,6 +1,7 @@
 """SHA-shared local frontend/backend server manager for DokiWorlds QA and Testbot."""
 
 import argparse
+import base64
 from contextlib import contextmanager, suppress
 import ctypes
 import errno
@@ -29,6 +30,9 @@ from runtime_bundle import installed_home
 FRONTEND_PORTS = tuple(range(35178, 35188))
 BACKEND_PORTS = tuple(range(18875, 19875))
 HOST = "127.0.0.1"
+MOBILE_FIXTURE_ROOT = "mobile-fixture-v1"
+MOBILE_FIXTURE_FRONTEND_PORTS = tuple(range(35188, 35191))
+MOBILE_FIXTURE_BACKEND_PORTS = tuple(range(19875, 19878))
 IDLE_TTL_SECONDS = 1800
 STALE_IDLE_TTL_SECONDS = 120
 MAX_INSTANCES = 3
@@ -473,10 +477,10 @@ def server_root(root_override=None):
 def _read_state_checked(root):
     """Return parsed state, empty default if missing, or None on transient read/parse errors."""
     path = root / "state.json"
-    if not path.is_file():
-        return {"version": 1, "latest_sha": None, "instances": {}}
     try:
         data = json.loads(path.read_text(encoding="utf8"))
+    except FileNotFoundError:
+        return {"version": 1, "latest_sha": None, "instances": {}}
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("instances"), dict):
@@ -487,7 +491,7 @@ def _read_state_checked(root):
 def _load_state(root):
     data = _read_state_checked(root)
     if data is None:
-        return {"version": 1, "latest_sha": None, "instances": {}}
+        raise RuntimeError("Managed local server state is unreadable")
     return data
 
 
@@ -697,7 +701,12 @@ def _prune_backend_venvs(root, state):
                     shutil.rmtree(child, ignore_errors=True)
 
 
-def _prune_state_locked(root, state, *, now=None):
+def _idle_expired(inst, active, now, *, latest):
+    ttl = IDLE_TTL_SECONDS if latest else STALE_IDLE_TTL_SECONDS
+    return not active and now - float(inst.get("last_used_at") or 0) > ttl
+
+
+def _prune_state_locked(root, state, *, now=None, target_sha=None):
     now = time.time() if now is None else now
     instances = state.get("instances") or {}
     pending = state.get("pending_evictions")
@@ -706,7 +715,8 @@ def _prune_state_locked(root, state, *, now=None):
         state["pending_evictions"] = pending
     latest = state.get("latest_sha")
     changed = False
-    for sha in list(instances):
+    targets = list(instances) if target_sha is None else (target_sha,)
+    for sha in targets:
         inst = instances[sha]
         if not isinstance(inst, dict):
             del instances[sha]
@@ -720,8 +730,7 @@ def _prune_state_locked(root, state, *, now=None):
             pending.append(instances.pop(sha))
             changed = True
             continue
-        ttl = IDLE_TTL_SECONDS if sha == latest else STALE_IDLE_TTL_SECONDS
-        if not active and (now - float(inst.get("last_used_at") or 0)) > ttl:
+        if _idle_expired(inst, active, now, latest=sha == latest):
             pending.append(instances.pop(sha))
             changed = True
     if latest and latest not in instances:
@@ -1179,9 +1188,11 @@ def _prepare_snapshot(root, repo, sha):
     snaps.mkdir(parents=True, exist_ok=True)
     dest = snaps / sha
     marker = dest / ".mtw-snapshot-ready"
-    env_source = _locate_backend_env(repo)
+    fixture = root.name == MOBILE_FIXTURE_ROOT
+    env_source = None if fixture else _locate_backend_env(repo)
     if (marker.is_file() and marker.read_text(encoding="ascii").strip() == sha
-            and (dest / ".deploy-info").is_file() and (dest / "backend" / ".env").is_file()):
+            and (dest / ".deploy-info").is_file()
+            and (fixture or (dest / "backend" / ".env").is_file())):
         return dest
     _ensure_commit_available(repo, sha)
     tmp = snaps / f"{sha}.tmp-{uuid.uuid4().hex[:8]}"
@@ -1211,9 +1222,10 @@ def _prepare_snapshot(root, repo, sha):
         archive.unlink()
         (tmp / ".deploy-info").write_text(f"branch=dev\ncommit={sha}\n", encoding="ascii")
         env_dest = tmp / "backend" / ".env"
-        shutil.copyfile(env_source, env_dest)
-        with suppress(OSError):
-            os.chmod(env_dest, 0o600)
+        if env_source is not None:
+            shutil.copyfile(env_source, env_dest)
+            with suppress(OSError):
+                os.chmod(env_dest, 0o600)
         (tmp / ".mtw-snapshot-ready").write_text(sha, encoding="ascii")
         if dest.exists():
             _remove_snapshot(str(dest), root)
@@ -1299,7 +1311,15 @@ class _LeasedProbeError(RuntimeError):
     """A live supervisor still has clients, but its HTTP probe failed."""
 
 
-def ensure(repo, sha, *, holder_pid=None, lease_seconds=DEFAULT_LEASE_SECONDS, root_override=None):
+def ensure(repo, sha, *, holder_pid=None, lease_seconds=DEFAULT_LEASE_SECONDS, root_override=None,
+           sandbox_reload_lease=False):
+    # The sandbox lease is released after DELETE and token revocation. Its
+    # ordinary TTL bounds retention if the QA process disappears during cleanup.
+    if sandbox_reload_lease:
+        if holder_pid is not None or lease_seconds != DEFAULT_LEASE_SECONDS or root_override is not None:
+            raise ValueError("Sandbox reload requires the default managed lease")
+    elif holder_pid is None:
+        holder_pid = os.getpid()
     try:
         return _ensure_once(repo, sha, holder_pid, lease_seconds, root_override)
     except _LeasedProbeError:
@@ -1313,7 +1333,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
     repo = Path(repo).resolve(strict=True)
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         raise ValueError("Invalid target SHA")
-    holder = os.getpid() if holder_pid is None else int(holder_pid)
+    holder = None if holder_pid is None else int(holder_pid)
     holder_birth = _pid_create_time(holder)
     root = server_root(root_override)
     with _prepare_lock(root):
@@ -1397,8 +1417,14 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
                     if isinstance(row, dict):
                         reserved_ports.add(row.get("frontend_port"))
                         reserved_ports.add(row.get("backend_port"))
-                frontend_port = _select_port(FRONTEND_PORTS, reserved_ports)
-                backend_port = _select_port(BACKEND_PORTS, reserved_ports | {frontend_port})
+                if root.name == MOBILE_FIXTURE_ROOT:
+                    frontend_ports = MOBILE_FIXTURE_FRONTEND_PORTS
+                    backend_ports = MOBILE_FIXTURE_BACKEND_PORTS
+                else:
+                    frontend_ports = FRONTEND_PORTS
+                    backend_ports = BACKEND_PORTS
+                frontend_port = _select_port(frontend_ports, reserved_ports)
+                backend_port = _select_port(backend_ports, reserved_ports | {frontend_port})
             sup_pid = _start_supervisor(root, sha, snapshot, python_exe, frontend_port, backend_port)
         except BaseException:
             _remove_snapshot(str(snapshot), root)
@@ -1536,6 +1562,57 @@ def status(*, root_override=None):
     return result
 
 
+def _mobile_fixture_backend(root, snapshot, sha, env):
+    """Seed an isolated catalog and bind the real backend to it for this start."""
+    if not SHA_RE.fullmatch(sha) or snapshot != root / "snapshots" / sha:
+        raise ValueError("Mobile fixture requires its managed SHA snapshot")
+    if any(os.path.lexists(snapshot / "backend" / name) for name in (".env", ".env.local")):
+        raise ValueError("Mobile fixture snapshot must be credential-free")
+    # A fresh child per start avoids overwriting partial or previous fixtures.
+    # The existing snapshot eviction also removes this catalog and SQLite DB.
+    fixture = Path(tempfile.mkdtemp(prefix="synthetic-mobile-", dir=snapshot))
+    catalog = fixture / "mobile-home"
+    work = "mtw-synthetic-mobile-language"
+    version = "1.0.0"
+    release = catalog / work / version
+    release.mkdir(parents=True)
+    script = b'document.title = "MTW synthetic mobile fixture";'
+    files = {
+        "index.html": b'<!doctype html><title>MTW synthetic mobile fixture</title><script>'
+                      + script + b'</script>',
+        "cover.svg": b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>',
+    }
+    for name, data in files.items():
+        (release / name).write_bytes(data)
+    script_hash = base64.b64encode(hashlib.sha256(script).digest()).decode("ascii")
+    manifest = dict(
+        id=work, version=version, visibility="internal", packageType="world",
+        schemaVersion=3, surfaces=["mobile-home"], save="none", entry="index.html",
+        cover="cover.svg", scripts=["sha256-" + script_hash],
+        locales={"en": {"name": "MTW synthetic mobile fixture",
+                        "description": "Disposable local mobile feed language fixture."}},
+        files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+    )
+    (release / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (catalog / "catalog.json").write_text(
+        json.dumps({work: dict(active=version, latest=version, save="none")}), encoding="utf-8",
+    )
+    backend_env = dict(
+        env, APP_ENV="dev", BRANCH="dev", DOKI_DEPLOYED_SERVICE="0",
+        DATABASE_URL=f"sqlite:///{(fixture / 'game.db').as_posix()}",
+        MTW_SYNTHETIC_MOBILE_CATALOG=str(catalog),
+    )
+    # Use the same ROOT seam as backend/tests/test_mobile_works.py in this
+    # disposable process. The router, catalog parser and DB stay real.
+    launch = (
+        "import os, runpy; from pathlib import Path; "
+        "from app.ops import mobile_works; "
+        "mobile_works.ROOT = Path(os.environ['MTW_SYNTHETIC_MOBILE_CATALOG']); "
+        "runpy.run_module('uvicorn', run_name='__main__', alter_sys=True)"
+    )
+    return ["-c", launch], backend_env
+
+
 def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
     root = Path(root).resolve()
     snapshot = Path(snapshot).resolve()
@@ -1548,6 +1625,11 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
         DOKI_RUN_ALL_NEXT_DEV="1",
         AUTH_LOCAL_CODE_ECHO="1",
     )
+    backend_entry = ["-m", "uvicorn"]
+    backend_env = env
+    if root.name == MOBILE_FIXTURE_ROOT:
+        env.pop("AUTH_LOCAL_CODE_ECHO")
+        backend_entry, backend_env = _mobile_fixture_backend(root, snapshot, sha, env)
     backend_log = (logs / f"backend-{sha[:12]}.log").open("ab")
     frontend_log = (logs / f"frontend-{sha[:12]}.log").open("ab")
     backend = None
@@ -1565,12 +1647,12 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
     try:
         backend = subprocess.Popen(
             [
-                str(python_exe), "-m", "uvicorn", "app.main:app",
+                str(python_exe), *backend_entry, "app.main:app",
                 "--host", HOST, "--port", str(backend_port),
                 "--timeout-graceful-shutdown", "15",
             ],
             cwd=str(snapshot / "backend"),
-            env=env,
+            env=backend_env,
             stdin=subprocess.DEVNULL,
             stdout=backend_log,
             stderr=backend_log,
@@ -1629,13 +1711,27 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
         seen_registered = False
         loop_started = time.monotonic()
         while not stop_event.is_set():
-            if backend.poll() is not None or frontend.poll() is not None:
+            backend_exit = backend.poll()
+            frontend_exit = frontend.poll()
+            if backend_exit is not None or frontend_exit is not None:
+                print(f"Local server child exited: backend={backend_exit}, frontend={frontend_exit}", flush=True)
                 return 1
-            now = time.time()
             state = None
-            with suppress(TimeoutError):
+            with suppress(TimeoutError, OSError):
                 with _state_lock(root, timeout_seconds=5.0):
-                    state = _read_state_checked(root)
+                    current = _read_state_checked(root)
+                    if current is not None:
+                        # Decide and persist idle eviction under the same lock as acquisition.
+                        # Otherwise ensure() can reuse the instance after the idle decision.
+                        now = time.time()
+                        inst = current["instances"].get(sha)
+                        if isinstance(inst, dict) and inst.get("supervisor_pid") == os.getpid():
+                            active = _active_leases(inst, now)
+                            if _idle_expired(inst, active, now, latest=current.get("latest_sha") == sha):
+                                _prune_state_locked(root, current, now=now, target_sha=sha)
+                                print("Local server idle eviction committed", flush=True)
+                                return 0
+                        state = current
             if state is None:
                 stop_event.wait(10)
                 continue
@@ -1644,13 +1740,11 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
                 if not seen_registered and (time.monotonic() - loop_started) < 30:
                     stop_event.wait(1)
                     continue
+                print("Local server instance no longer registered", flush=True)
                 return 0
             seen_registered = True
-            active = _active_leases(inst, now)
-            ttl = IDLE_TTL_SECONDS if state.get("latest_sha") == sha else STALE_IDLE_TTL_SECONDS
-            if not active and (now - float(inst.get("last_used_at") or 0)) > ttl:
-                return 0
             stop_event.wait(10)
+        print("Local server supervisor received a stop signal", flush=True)
         return 0
     finally:
         for proc in (frontend, backend):
@@ -1672,7 +1766,9 @@ def main(argv=None):
     p_ensure = sub.add_parser("ensure")
     p_ensure.add_argument("--repo", required=True, type=Path)
     p_ensure.add_argument("--sha", required=True)
-    p_ensure.add_argument("--holder-pid", type=int, default=None)
+    holder_mode = p_ensure.add_mutually_exclusive_group()
+    holder_mode.add_argument("--holder-pid", type=int, default=None)
+    holder_mode.add_argument("--sandbox-reload-lease", action="store_true")
     p_ensure.add_argument("--lease-seconds", type=int, default=DEFAULT_LEASE_SECONDS)
     p_ensure.add_argument("--root", type=Path, default=None)
 
@@ -1695,12 +1791,20 @@ def main(argv=None):
     p_sup.add_argument("--frontend-port", required=True, type=int)
     p_sup.add_argument("--backend-port", required=True, type=int)
 
+    for command in (p_ensure, p_release, p_stop, p_status):
+        command.add_argument("--mobile-feed-fixture", action="store_true")
+
     args = parser.parse_args(argv)
     try:
+        if getattr(args, "mobile_feed_fixture", False):
+            if args.root is not None or getattr(args, "sandbox_reload_lease", False):
+                raise ValueError("Mobile fixture requires its own managed server root")
+            args.root = server_root() / MOBILE_FIXTURE_ROOT
         if args.cmd == "ensure":
             print(json.dumps(ensure(
                 args.repo, args.sha, holder_pid=args.holder_pid,
                 lease_seconds=args.lease_seconds, root_override=args.root,
+                sandbox_reload_lease=args.sandbox_reload_lease,
             )))
             return 0
         if args.cmd == "release":

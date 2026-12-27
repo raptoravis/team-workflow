@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import dispatch_recovery
+import external_intake
 from dispatch_recovery import GitHubReadUnavailable, issue_labels, issue_meta, parse_iso, parse_json_str
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,7 +29,7 @@ from zoneinfo import ZoneInfo
 
 import multica_api
 from dispatch_runtime import OVERLAP_STAGES, _paths, path_overlap
-from issue_workspace import workspace_names
+from issue_workspace import same_workspace_path, workspace_names
 from general_capacity import capacity
 import qa_paths
 import queue_drain
@@ -66,6 +67,7 @@ from native_contract import (
     ISSUE_PRIORITY_RANK,
     MERGE_SLOT_KEY,
     MERGE_SLOT_MARKER,
+    PERFORMANCE_INTAKE,
     POLICY,
     PROVIDER_RESULTS,
     PR_MERGE_LABEL,
@@ -79,6 +81,8 @@ from native_contract import (
     TESTCASE_LABEL,
     UNIFIED_INTAKE_MARKER,
     VERIFY_BUG_SOURCE_LABEL,
+    WORK_MODE_KEY,
+    HUMAN_RECOVERY_KEY,
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_DEFAULT_TIMEZONE,
     WORK_WINDOW_HOLD_VALUE,
@@ -92,6 +96,7 @@ from native_contract import (
     ci_decision,
     ci_settings,
     encode_work_window,
+    effective_work_mode,
     format_utc,
     is_disjoint_drift_paths,
     is_metadata_only_paths,
@@ -108,6 +113,7 @@ from native_contract import (
     valid_sha,
     parse_pr_request,
     parse_work_schedule,
+    parse_work_mode,
     parse_work_window,
     post_merge_plan,
     pr_merge_request_valid,
@@ -352,13 +358,13 @@ SWEEP_CHECKLIST = (
         "ci-speed",
         "优化 CI 速度",
         "只读分析 `.github/workflows` 与近期 `gh run list --json` / `gh run view` 的作业和步骤耗时，定位与本模块相关的最慢作业、重复安装或构建、缓存未命中、可并行或可按路径过滤跳过的步骤",
-        "`opt`（性能类，写明基线耗时与预期收益），正文末尾附“make this 100x faster”",
+        "`opt`（性能类，写明基线耗时与预期收益）",
     ),
     (
         "bundle-size",
         "缩减包体积",
         "只读审查本模块的依赖声明、重型依赖、整包导入、未按需或懒加载的大组件与静态资源，可对照测试环境已部署产物或 CI 构建产物体积；非前端模块看依赖、镜像或发布产物体积",
-        "`opt`（性能类，写明当前体积基线与测量方式），正文末尾附“make this 100x faster”",
+        "`opt`（性能类，写明当前体积基线与测量方式）",
     ),
     (
         "docs-sync",
@@ -1416,11 +1422,21 @@ class NativeDispatcher:
         # A single dispatch pass can cross the deadline.
         return queue_drain.intake_closed(self._control_meta, self.io.now())
 
+    def _exploration_closed(self):
+        return effective_work_mode(self._control_meta, self.io.now()) == "existing-only" or self._intake_closed()
+
     def _check_work_window_pause(self):
+        try:
+            self.report["work_mode"] = parse_work_mode(self._control_meta.get(WORK_MODE_KEY))
+        except ValueError as exc:
+            self._block(self.control_id, "invalid_work_mode")
+            self._note("invalid_work_mode", error=str(exc))
+            return "invalid_work_mode"
         raw_schedule = self._control_meta.get(WORK_SCHEDULE_KEY)
+        schedule = None
         if raw_schedule is not None and raw_schedule != "":
             try:
-                parse_work_schedule(raw_schedule)
+                schedule = parse_work_schedule(raw_schedule)
             except ValueError as exc:
                 self._block(self.control_id, "invalid_work_schedule")
                 self._note("invalid_work_schedule", error=str(exc))
@@ -1428,6 +1444,10 @@ class NativeDispatcher:
                 return "invalid_work_schedule"
         raw = self._control_meta.get(WORK_WINDOW_KEY)
         if raw is None or raw == "":
+            self.report["work_mode"] = effective_work_mode(self._control_meta, self.io.now())
+            if self.report["work_mode"] == "existing-only" and not (schedule and schedule["enabled"]):
+                self._block(self.control_id, "work_mode_requires_window")
+                return "work_mode_requires_window"
             return None
         try:
             window = parse_work_window(raw)
@@ -1438,6 +1458,7 @@ class NativeDispatcher:
             return "invalid_work_window"
         if window["state"] == "paused":
             return "work_window_paused"
+        self.report["work_mode"] = effective_work_mode(self._control_meta, self.io.now())
         return None  # Timed windows close intake, not dispatch.
 
     @contextmanager
@@ -1470,6 +1491,23 @@ class NativeDispatcher:
                 return parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)), None
             now = self.io.now()
             st = work_schedule_state(schedule, now=now)
+            if (schedule.get("version") == 2 and st["in_window"] and window
+                    and window.get("state") == "armed" and window.get("mode") == "schedule"):
+                record = schedule_window_record(schedule, now=now)
+                if any(window.get(k) != record.get(k) for k in ("schedule_start", "pause_at", "work_mode")):
+                    if self._maintenance or self.dry_run:
+                        self.report["work_window"] = work_window_summary(record, now=now)
+                        return record, None
+                    guard = self._check_control_safe_for_write()
+                    if (guard or self._maintenance
+                            or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) != window
+                            or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
+                        return None, guard or "drain_changed"
+                    self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+                    self.report["work_window"] = work_window_summary(record, now=now)
+                    self.report["work_mode"] = effective_work_mode(self._control_meta, now)
+                    self._note("work_window_schedule_transition", pause_at=record["pause_at"])
+                    return record, None
             if window is None:
                 if st["in_window"]:
                     record = schedule_window_record(schedule, now=now)
@@ -1494,8 +1532,12 @@ class NativeDispatcher:
                     return None, None
                 rows = queue_drain.inventory(self.project, self.io.cli)
                 now = self.io.now()
+                # A first pass after closing must not admit manual tickets added
+                # outside the window in existing-only mode.
+                cutoff = (st["last_end"] if schedule.get("version") == 2 or parse_work_mode(self._control_meta.get(WORK_MODE_KEY)) == "existing-only"
+                          else now)
                 record = queue_drain.arm(rows, self.scope, self.control_id, now, schedule["timezone"], None,
-                                         origin="schedule", cutoff_override=now)
+                                         origin="schedule", cutoff_override=cutoff)
                 guard = self._check_control_safe_for_write()
                 if (guard or self._maintenance
                         or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) is not None
@@ -2435,7 +2477,7 @@ class NativeDispatcher:
                 continue
             if daemon_id and w["daemon_id"] != daemon_id:
                 continue
-            if ws_root and (w["ws_policy"] or {}).get("root") != ws_root:
+            if ws_root and not same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root):
                 continue
             result.append(w)
         return result
@@ -2453,7 +2495,7 @@ class NativeDispatcher:
                 continue
             if daemon_id and w["daemon_id"] != daemon_id:
                 continue
-            if ws_root and (w["ws_policy"] or {}).get("root") != ws_root:
+            if ws_root and not same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root):
                 continue
             if predicate and not predicate(w):
                 continue
@@ -2741,6 +2783,14 @@ class NativeDispatcher:
         if status in ("sent", "skipped_dedupe") and self.writes < self.write_limit and not self.dry_run:
             try:
                 if issue_meta(self._get_issue(iid)).get(NOTICE_KEY) == compact_json(notice):
+                    # Keep recovery evidence after the delivery outbox is acknowledged.
+                    if reason.startswith("infrastructure_retry_exhausted:") or reason == "qa_exhausted_wait_guard":
+                        if self.writes + 2 > self.write_limit:
+                            return  # Retry the deduplicated acknowledgement on the next pass.
+                        self._set_meta(iid, HUMAN_RECOVERY_KEY, compact_json(notice))
+                        fresh = issue_meta(self._get_issue(iid))
+                        if fresh.get(HUMAN_RECOVERY_KEY) != compact_json(notice) or fresh.get(NOTICE_KEY) != compact_json(notice):
+                            return
                     self._delete_meta(iid, NOTICE_KEY)
                 return
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -3990,6 +4040,8 @@ class NativeDispatcher:
         meta = issue_meta(item)
         if meta.get("mtw_native_scope") != self.scope:
             return False
+        if external_intake.KEY in meta:
+            return bool(external_intake.signed_by(self.io.cli, item, self.scope, self.project, self.issue_origin_ids))
         if work_item_source_valid(item, self.qa_origin_ids, self.issue_origin_ids, self.scope, self.project, self.test_origin_ids, self.verify_origin_ids):
             return True
         if (labels_set & TYPE_LABELS) == {CI_REPAIR_LABEL} and not (labels_set & SOURCE_LABELS):
@@ -4689,7 +4741,7 @@ class NativeDispatcher:
             scoped_pool = [
                 w for w in merge_pool
                 if (not daemon_id or w["daemon_id"] == daemon_id)
-                and (not ws_root or (w["ws_policy"] or {}).get("root") == ws_root)
+                and (not ws_root or same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root))
             ]
             authorized = [w for w in scoped_pool if can_merge(w)]
             # Busy or cooling workers can resume automatically.
@@ -4917,10 +4969,56 @@ class NativeDispatcher:
                                       details=["异常字段 " + ", ".join(invalid)] if invalid else
                                               ["数据解析失败 " + type(exc).__name__])
 
+    def _complete_external_intake(self, item):
+        """Wait for Issuebot to finish before releasing its assignment to the ordinary queue."""
+        iid = item["id"]
+
+        def handoff_open():
+            if self._check_control_safe_for_write() or self._maintenance or queue_drain.CLOSING_KEY in self._control_meta:
+                return False
+            if not self._intake_closed():
+                return True
+            drain = queue_drain.current(self._control_meta)
+            return bool(drain and drain["state"] == "armed" and iid in drain["issue_ids"])
+
+        if self.dry_run or self._maintenance or not handoff_open():
+            return None
+        agent = item["assignee_id"]
+        proof = parse_json_str(issue_meta(item).get(external_intake.KEY))
+        if (not isinstance(proof, dict) or proof.get("kind") not in external_intake.KINDS
+                or self._issue_runs(iid, active=True)):
+            return None
+        kind = proof["kind"]
+        current = self._get_issue(iid)
+        if (not external_intake.eligible(current, self.config, kind)
+                or external_intake.signed_by(self.io.cli, current, self.scope, self.project, {agent}, pending=True) != agent):
+            return None
+        # Resume interrupted writes only for the attested type, adding the source last.
+        if not issue_meta(current).get("mtw_native_scope"):
+            self._set_meta(iid, "mtw_native_scope", self.scope)
+        for label in ("mtw:attempt:0", external_intake.KINDS[kind], ISSUE_BUG_SOURCE_LABEL):
+            if label not in issue_labels(current):
+                self._add_label(iid, label)
+        fresh = self._get_issue(iid)
+        if (not external_intake.eligible(fresh, self.config, kind) or not self._is_dev_lane_issue(fresh)
+                or self._issue_runs(iid, active=True) or not handoff_open()):
+            return None
+        self._assign(iid, unassign=True)
+        self._note("external_intake", issue=iid)
+        return self._get_issue(iid)
+
     def _run_dev_lane(self, open_issues):
         self._assigned_files.clear()
         dev_items = []
         for item in open_issues:
+            if (item.get("assignee_id") in self.issue_origin_ids and external_intake.KEY in issue_meta(item)
+                    and not issue_meta(item).get("mtw_ticket")):
+                ready = None
+                with self._isolate_issue(item):
+                    ready = self._complete_external_intake(item)
+                if not ready:
+                    continue
+                item = ready
             if self._is_dev_lane_issue(item):
                 dev_items.append(item)
             else:
@@ -5006,7 +5104,7 @@ class NativeDispatcher:
         def matches(w):
             if daemon_id and w["daemon_id"] != daemon_id:
                 return False
-            if ws_root and (w["ws_policy"] or {}).get("root") != ws_root:
+            if ws_root and not same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root):
                 return False
             if is_opt and not w["has_qa_findings"]:
                 return False
@@ -5201,7 +5299,7 @@ class NativeDispatcher:
                         extra = ("deliver",) if stage == "mtw:verify:deliver" and self._pool_status.get("deliver") else ()
                         self._check_role_pool_alert(role, item=item, extra_roles=extra, eligible=lambda candidate: (
                             (not daemon_id or candidate["daemon_id"] == daemon_id)
-                            and (not ws_root or (candidate["ws_policy"] or {}).get("root") == ws_root)
+                            and (not ws_root or same_workspace_path((candidate["ws_policy"] or {}).get("root"), ws_root))
                             and (not preferred or candidate["id"] == preferred or candidate["role"] == "deliver")
                             and stage_worker_ok(candidate)))
                         self.report["waiting"] += 1
@@ -5629,7 +5727,7 @@ class NativeDispatcher:
             f"## 维护清单（逐项完成，每项约 15 分钟）\n"
             f"{items}\n"
             f"每项发现单独登记草案：一单一主题且目标文件不超过 8 个，附实测 SHA、路径、符号、基线或等价边界和验证方式。"
-            f"优化项用 `--kind opt` 提 {QA_OPTIMIZATION_LABEL}。"
+            f"优化项用 `--kind opt` 提 {QA_OPTIMIZATION_LABEL}。{PERFORMANCE_INTAKE}\n"
             f"报告逐项写结论：已登记发现 / 无发现 / 不适用（写原因）；到预算止损线时未完成的项列为缺口，由下次维护继续。\n"
         )
 
@@ -5725,6 +5823,7 @@ class NativeDispatcher:
             f"- **目标仓库与分支**：`{self.repository}` @ `{self.branch}`（派单时 HEAD：`{sha}`）\n\n"
             f"{budget_line('refactor')}\n"
             f"无需等待或核对线上网页部署。仅有可核实收益（性能、内存/资源或代码质量优化：更直接、更简单、更少代码量且行为等价）时用 `--kind opt` 提 {QA_OPTIMIZATION_LABEL}，附实测 SHA、路径、符号、等价边界和验证方式。\n"
+            f"{PERFORMANCE_INTAKE}\n"
         )
 
     def _select_next_qa_target(self, sha, all_qa_sessions):
@@ -6192,7 +6291,7 @@ class NativeDispatcher:
 
     def _create_explore_intake_carrier(self, *, drafts, tip):
         """Step 1 (Explorebot): stage one unassigned mtw:intake:pending carrier for Dispatchbot -> Issuebot."""
-        if not drafts or self._check_control_safe_for_write() or self._maintenance or self._intake_closed():
+        if not drafts or self._check_control_safe_for_write() or self._maintenance or self._exploration_closed():
             return False
         nonce = uuid.uuid4().hex
         now_ts = int(self.io.now().timestamp())
@@ -6222,7 +6321,8 @@ class NativeDispatcher:
         desc = "\n".join(sections).strip() + "\n"
         rec = dict(nonce=nonce, since=now_ts, state="prepared", issue_id=None, misses=0)
         self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
-        if self._intake_closed():
+        self._verify_control()
+        if self._exploration_closed():
             self._delete_meta(self.control_id, "mtw_native_qa_session")
             return False
         if self.dry_run:
@@ -6458,7 +6558,7 @@ class NativeDispatcher:
 
     def _plan_unified_explore_intake(self, open_issues, qa_items):
         """Step 1 (Explorebot): plan catalog, testcase, and AI explore drafts -> single Issuebot intake carrier."""
-        if self._intake_closed() or self._maintenance == "handoff-only":
+        if self._exploration_closed() or self._maintenance == "handoff-only":
             return
         if (self.write_limit - self.writes) < 10:
             return
@@ -6770,7 +6870,7 @@ class NativeDispatcher:
         qa = dict(deploy_tip=deploy_tip, deploy_unavailable=deploy_unavailable,
                   deploy_waiting=deploy_waiting, unassigned_todo=unassigned_todo)
         if self._maintenance == "handoff-only" or (
-                not (deploy_waiting or unassigned_todo or pending_intake) and self._intake_closed()):
+                not (deploy_waiting or unassigned_todo or pending_intake) and self._exploration_closed()):
             return dict(qa, skip=True)
 
         # Phase 1.5: one queue for testcase, QA and Explorebot handoffs.
@@ -6990,7 +7090,7 @@ class NativeDispatcher:
         live = state["live"]
 
         # Phase 4: legacy direct QA session creation (only when unified_intake is off)
-        if self._maintenance == "handoff-only" or self.mode == "qa_handoff" or self._intake_closed():
+        if self._maintenance == "handoff-only" or self.mode == "qa_handoff" or self._exploration_closed():
             return
         if not creation_clear or deploy_unavailable or (deploy_running and not check_live):
             return
@@ -7005,7 +7105,7 @@ class NativeDispatcher:
 
         all_issues = None
         tip = deploy_tip
-        while (self.write_limit - self.writes) >= 12 and not self._intake_closed():
+        while (self.write_limit - self.writes) >= 12 and not self._exploration_closed():
             any_qa = self._select_worker("qa")
             if not any_qa:
                 self._check_role_pool_alert("qa")
@@ -7022,11 +7122,12 @@ class NativeDispatcher:
             if not session:
                 break
             qa_w = session["worker"]
-            if self._check_control_safe_for_write() or self._maintenance or self._intake_closed():
+            if self._check_control_safe_for_write() or self._maintenance or self._exploration_closed():
                 return
             rec = dict(nonce=session["nonce"], since=session["since"], state="prepared", issue_id=None, misses=0)
             self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
-            if self._intake_closed():
+            self._verify_control()
+            if self._exploration_closed():
                 self._delete_meta(self.control_id, "mtw_native_qa_session")
                 return
             if self.dry_run:

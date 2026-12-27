@@ -413,10 +413,30 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
         })
         self.cli.runs["qa-sess-1"].append({"id": "run-iss-1", "issue_id": "qa-sess-1", "agent_id": "issue-1", "status": "running"})
 
+        # The description digest and the QA ticket are not the current Issuebot ticket.
+        digest = "a" * 64
+        sess["description"] = f"MTW_INTAKE {self.scope} {digest}"
+        args = ["--workspace-id", "ws-1", "--project", "proj-1", "--scope", self.scope,
+                "inspect", "--issue", "qa-sess-1", "--agent", "issue-1"]
+        with patch.object(intake_handoff.multica_api, "cli", self.cli), patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(copy_context().run(intake_handoff.main, args), 0)
+            self.assertEqual(json.loads(out.getvalue())["ticket"], issue_ticket)
+            for invalid in (digest, qa_ticket, ""):
+                with self.assertRaisesRegex(ValueError, "ownership mismatch"):
+                    copy_context().run(intake_handoff.main, args + ["--ticket", invalid])
+            with patch.dict(sess["metadata"], mtw_consumed=issue_ticket), self.assertRaises(ValueError):
+                copy_context().run(intake_handoff.main, args)
+            with patch.dict(sess["metadata"], mtw_ticket=digest), self.assertRaises(ValueError):
+                copy_context().run(intake_handoff.main, args)
+            with patch.dict(self.cli.runs, {"qa-sess-1": []}), self.assertRaisesRegex(ValueError, "run changed"):
+                copy_context().run(intake_handoff.main, args)
+            with patch.dict(sess, assignee_id="other"), self.assertRaises(ValueError):
+                copy_context().run(intake_handoff.main, args)
         inspected = intake_handoff.inspect_handoff(
             self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
             ticket=issue_ticket, agent="issue-1",
         )
+        self.assertEqual(inspected["ticket"], issue_ticket)
         items = inspected["items"]
         self.assertEqual([item["kind"] for item in items], ["testcase", "catalog", "bug", "opt"])
         self.assertEqual(items[0]["feature_id"], "auth-login")
@@ -506,6 +526,52 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
 
 
 class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
+    def test_existing_only_dispatches_issuebot_tickets_added_after_the_mode_switch(self):
+        d, cli, cfg = self._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+        cli.issues["ctrl-1"]["metadata"].update({
+            contract.WORK_MODE_KEY: "existing-only",
+            contract.WORK_SCHEDULE_KEY: contract.encode_work_schedule(contract.default_work_schedule()),
+        })
+        d._verify_control()
+        # The queue is initially empty. Later Issuebot tickets of every execution
+        # kind still enter the ordinary routing flow, without a fixed batch.
+        d._run_dev_lane(list(cli.issues.values()))
+        expected = {"bug": "dev-1", "catalog": "feat-1", "testcase": "tc-1", "explore": "qa-1"}
+        for kind in expected:
+            cli.add_issue(kind, title=f"mtw:[{kind}] 手工需求", status="backlog",
+                          labels=[f"mtw:type:{kind}", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+                          creator_id="issue-1", meta={"mtw_native_scope": scope})
+        d._run_dev_lane(list(cli.issues.values()))
+        for iid, assignee in expected.items():
+            self.assertEqual(cli.issues[iid]["assignee_id"], assignee)
+
+    def test_existing_only_skips_all_automatic_planning_probes(self):
+        exp, cli, _ = self._make_dispatcher("qa")
+        cli.issues["ctrl-1"]["metadata"][contract.WORK_MODE_KEY] = "existing-only"
+        exp._verify_control()
+        with patch.object(exp, "_gh_branch_tip", side_effect=AssertionError("automatic exploration")), \
+             patch.object(exp, "_collect_probe_drafts", side_effect=AssertionError("automatic probes")):
+            exp._run_qa_lane(list(cli.issues.values()))
+            exp._plan_unified_explore_intake(list(cli.issues.values()), [])
+        self.assertEqual(set(cli.issues), {"ctrl-1"})
+
+    def test_existing_only_fences_creation_if_mode_changes_after_planning(self):
+        exp, cli, _ = self._make_dispatcher("qa")
+        original = exp._set_meta
+
+        def switch_mode(iid, key, value, **kwargs):
+            original(iid, key, value, **kwargs)
+            if key == "mtw_native_qa_session":
+                cli.issues["ctrl-1"]["metadata"][contract.WORK_MODE_KEY] = "existing-only"
+
+        exp._set_meta = switch_mode
+        created = exp._create_explore_intake_carrier(
+            drafts=[dict(id="draft", kind="catalog", title="mtw:[catalog] 缺口", body="补齐清单")], tip="a" * 40)
+        self.assertFalse(created)
+        self.assertEqual(set(cli.issues), {"ctrl-1"})
+        self.assertNotIn("mtw_native_qa_session", cli.issues["ctrl-1"]["metadata"])
+
     def _make_dispatcher(self, mode):
         from setup_workflow import WORKFLOW_VERSION
         cfg = {

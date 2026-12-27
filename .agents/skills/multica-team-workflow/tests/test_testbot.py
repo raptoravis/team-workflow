@@ -317,7 +317,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
                 status="idle",
                 permission_mode="private",
                 instructions=(
-                    "MTW_NATIVE_WORKER 1\nMTW_NATIVE_LABEL_PREFIX mtw:\n"
+                    "MTW_NATIVE_WORKER 1\nMTW_NATIVE_WORK_SCHEDULE 2\nMTW_NATIVE_LABEL_PREFIX mtw:\n"
                     "MTW_NATIVE_ISSUE_WORKTREE 1\nMTW_NATIVE_PRECOMMIT 2\n"
                     "MTW_NATIVE_CI_POLICY 1\nMTW_NATIVE_MERGE_SLOT 1\n"
                     "MTW_VERIFY_MERGE allow\n"

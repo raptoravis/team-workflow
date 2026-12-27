@@ -238,6 +238,9 @@ def unblock_plan(state, api, item, dispatcher, evidence):
         normal = work_item_source_valid(item, origin["qa_origin_agent_ids"], origin["issue_origin_agent_ids"],
                                         scope, state["project"], origin.get("test_origin_agent_ids", []),
                                         verify_origins)
+        if "mtw_external_intake" in meta:
+            from external_intake import signed_by
+            normal = bool(signed_by(api, item, scope, state["project"], issue_origin_ids))
         ci = ("mtw:type:ci-repair" in names and item.get("creator_type") == "agent"
               and item.get("creator_id") == dispatcher and bool(meta.get("mtw_ci_origin")))
         explore_intake = (

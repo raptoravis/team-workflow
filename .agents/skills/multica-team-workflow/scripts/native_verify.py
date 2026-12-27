@@ -672,13 +672,22 @@ class NativeVerifier:
         has_ver = VERIFY_BUG_SOURCE_LABEL in labels_set
         if sum((has_qa, has_ib, has_test, has_ver)) != 1:
             return None, "missing_or_conflicting_source_label"
-        if issue.get("creator_type") != "agent" or not issue.get("creator_id"):
+        import external_intake
+        origin_id = issue.get("creator_id")
+        external = external_intake.KEY in issue_meta(issue)
+        if external:
+            state = self._load_native_state() or {}
+            allowed = (state.get("embedded") or {}).get("issue_origin_agent_ids")
+            origin_id = external_intake.signed_by(self.io.cli, issue, self.scope, self.project, allowed)
+            if not has_ib or not origin_id:
+                return None, "invalid_external_intake"
+        elif issue.get("creator_type") != "agent" or not origin_id:
             return None, "invalid_creator_type"
         reason = source_type_blocker(next(iter(sources)), wtype)
         if reason:
             return None, reason
         try:
-            creator = self.io.cli("agent", "get", issue["creator_id"])
+            creator = self.io.cli("agent", "get", origin_id)
         except RuntimeError as exc:
             err = str(exc).lower()
             is_perm = any(tok in err for tok in ("403", "forbidden", "permission", "unauthorized", "access denied"))
@@ -687,7 +696,7 @@ class NativeVerifier:
             ticket = meta.get("mtw_ticket")
             ctrl_id = claim.get("control_issue") if isinstance(claim, dict) else None
             dispatcher_id = claim.get("dispatcher_agent") if isinstance(claim, dict) else None
-            if (is_perm and meta.get("mtw_native_scope") == self.scope
+            if (is_perm and (not external or allowed) and meta.get("mtw_native_scope") == self.scope
                     and isinstance(ticket, str) and ticket
                     and isinstance(claim, dict)
                     and claim.get("agent") == self.agent_id

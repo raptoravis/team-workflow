@@ -31,6 +31,7 @@ from native_contract import (
     GENERAL_WORKSPACE_SYNCED,
     WORK_SCHEDULE_KEY,
     WORK_SCHEDULE_SYNCED,
+    WORK_SCHEDULE_WINDOWS_MARKER,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     build_work_schedule,
@@ -246,7 +247,7 @@ def merge_policy(old, requested=None, transfer=None):
 
 
 def work_schedule_setting(old, metadata, args):
-    """Default new and upgraded installations to weekday 09:00-17:00 Asia/Shanghai; preserve saved choices."""
+    """Default to weekday 09:00-18:00 exploration and issue handling at other times; preserve saved choices."""
     spec = getattr(args, "work_window", None)
     days = getattr(args, "work_days", None)
     tz = getattr(args, "work_timezone", None)
@@ -1150,9 +1151,18 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
           "Verify 授权", [(workers[i]["name"], ci_workers.get(i, "deny")) for i in team["verify"]])
     work_schedule = work_schedule_setting(old, metadata, args)
     if work_schedule["enabled"]:
-        print("工作时间窗口", ",".join(work_schedule["days"]),
-              f"{work_schedule['start']}-{work_schedule['end']}", work_schedule["timezone"],
-              "（到点停探索建单并收尾已有工单后暂停，下个工作日开班自动恢复）")
+        for window in work_schedule.get("windows", [work_schedule]):
+            print("工作时间窗口", ",".join(window["days"]),
+                  f"{window['start']}-{window['end']}", work_schedule["timezone"],
+                  window.get("mode", "沿用缺省模式"),
+                  "（窗口外停探索建单并收尾已有工单后暂停，下个窗口开班自动恢复）")
+        if work_schedule.get("version") == 2:
+            outdated = [workers[aid].get("name", aid) for aid in team["qa"]
+                        if WORK_SCHEDULE_WINDOWS_MARKER not in (workers[aid].get("instructions") or "").splitlines()]
+            if outdated:
+                print("多窗口排班需先更新 QAbot：", ", ".join(outdated))
+                if apply:
+                    raise ValueError("请先更新执行节点以支持多工作窗口：" + ", ".join(outdated))
     else:
         print("工作时间窗口", "关闭（全天运行）")
     embedded = {k:scope[k] for k in ("workspace", "project", "repository", "branch", "tech_lead", "merge_policy")}

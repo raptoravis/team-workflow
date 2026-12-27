@@ -1,0 +1,193 @@
+"""Exercise Issuebot, Dispatch and Verify against the same external issue."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import external_intake as intake
+import native_contract as contract
+import native_verify
+import queue_drain
+import test_unified_intake as unified
+
+
+class ExternalIntakeTest(unittest.TestCase):
+    def setUp(self):
+        self.d, self.cli, self.cfg = unified.UnifiedTwoStepDispatchAndVerifyTest()._make_dispatcher("dev")
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        self.iid = str(uuid.uuid4())
+        self.item = self.cli.add_issue(self.iid, title="本地 CLI 提交游戏", creator_type="agent", creator_id="external",
+                                       assignee="issue-1", desc="以同一作品 ID 验证两版。")
+        self.item.update(assignee_type="agent", identifier="DOKI-204")
+        self.run = dict(id="run-1", workspace_id=self.cli.workspace, issue_id=self.iid, runtime_id="rt-1",
+                        agent_id="issue-1", status="running", kind="direct")
+        self.cli.runs[self.iid] = [self.run]
+        self.env = {"MULTICA_TASK_ID": "run-1", "MULTICA_AGENT_ID": "issue-1",
+                    "MULTICA_WORKSPACE_ID": self.cfg["workspace"]}
+        self.meta = self.cli.issues["ctrl-1"]["metadata"]
+        self.comment_agent = "issue-1"
+        self.verifier = native_verify.NativeVerifier(
+            workspace=self.cli.workspace, project=self.cli.project, repository=self.cfg["repository"],
+            branch=self.cfg["branch"], agent_id="ver-1", tech_lead="lead-1", issue_id=self.iid,
+            io=native_verify.VerifyIO(workspace_id=self.cli.workspace, cli_fn=self.cli),
+        )
+
+    def api(self, *args, **kwargs):
+        if args[:2] == ("issue", "create"):
+            self.fail("External intake must never create another issue")
+        if args[:2] == ("issue", "update") and "--priority" in args:
+            self.item["priority"] = args[args.index("--priority")+1]
+        result = self.cli(*args, **kwargs)
+        if args[:3] == ("issue", "comment", "add"):
+            result.update(issue_id=self.iid, author_id=self.comment_agent, author_type="agent",
+                          source_task_id=self.run["id"], revision=1)
+        return result
+
+    def submit(self, api=None, kind="feature"):
+        return intake.submit(api or self.api, self.cfg, self.env, issue_id=self.iid, kind=kind)
+
+    def test_identifier_requires_exact_key_even_when_cli_matches_by_number(self):
+        def resolve(*args, **kwargs):
+            if args[:2] == ("issue", "get") and args[2] in ("DOKI-204", "WRONG-204"):
+                return self.item
+            return self.api(*args, **kwargs)
+        with self.assertRaises(ValueError):
+            intake.submit(resolve, self.cfg, self.env, issue_id="WRONG-204", kind="feature")
+        result = intake.submit(resolve, self.cfg, self.env, issue_id="DOKI-204", kind="feature")
+        self.assertEqual(result["id"], self.iid)
+
+    def verify(self):
+        return self.verifier._validate_source(self.item, contract.issue_labels(self.item))
+
+    def test_original_issue_runs_through_dev_dispatch_and_verify_admission(self):
+        initial = {k: self.item[k] for k in ("identifier", "id", "title", "description", "creator_id")}
+        self.env.clear()
+        first = self.submit()
+        self.assertEqual(first["status"], "queued")
+        self.assertEqual(first["id"], self.iid)
+        self.assertEqual(self.item["priority"], "high")
+        self.assertEqual(first, self.submit())
+        self.assertEqual(len(self.cli.comments[self.iid]), 1)
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "issue-1")
+        self.run["status"] = "completed"
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "dev-1")
+        self.assertIn("mtw_ticket", self.item["metadata"])
+        self.assertEqual(self.verify(), ("mtw:type:feature", None))
+        self.assertEqual(len(self.cli.issues), 2)
+        self.assertEqual({k: self.item[k] for k in initial}, initial)
+
+    def test_member_and_existing_priority_and_description_missing_in_list(self):
+        self.item.update(creator_type="member", priority="urgent", status="backlog")
+        self.submit(kind="bug")
+        self.assertEqual(self.item["priority"], "urgent")
+        self.assertTrue(self.d._is_dev_lane_issue(dict(self.item, description=None)))
+        self.assertEqual(self.verify(), ("mtw:type:bug", None))
+
+    def test_labels_and_metadata_cannot_replace_issuebot_comment(self):
+        self.submit()
+        c = self.cli.comments[self.iid][0]
+        for change in (dict(author_id="wrong"), dict(author_type="member"), dict(source_task_id="other"),
+                       dict(issue_id="other"), dict(revision=2), dict(content="已受理")):
+            with self.subTest(change=change), patch.dict(c, change):
+                self.assertFalse(self.d._is_dev_lane_issue(self.item))
+                self.assertEqual(self.verify()[1], "invalid_external_intake")
+        for change in (dict(description="edited"), dict(creator_id="other"), dict(title="changed"),
+                       dict(labels=[{"name": intake.SOURCE}, {"name": "mtw:type:bug"}])):
+            with self.subTest(change=change), patch.dict(self.item, change):
+                self.assertFalse(self.d._is_dev_lane_issue(self.item))
+                self.assertEqual(self.verify()[1], "invalid_external_intake")
+        self.cli.comments[self.iid].clear()
+        self.assertFalse(self.d._is_dev_lane_issue(self.item))
+        self.assertEqual(self.verify()[1], "invalid_external_intake")
+
+    def test_foreign_blocked_managed_and_ambiguous_assignments_do_not_write(self):
+        for target, overrides in (
+            (self.item, dict(workspace_id="other")), (self.item, dict(project_id="other")),
+            (self.item, dict(assignee_id=None)), (self.item, dict(assignee_type="member")),
+            (self.item, dict(creator_id="issue-1")), (self.item, dict(status="cancelled")),
+            (self.item, dict(blocked_count=1)), (self.item, dict(duplicate_of="old")),
+            (self.item, dict(labels=[{"name": "ai-fix"}])),
+            (self.item, dict(labels=[{"name": contract.INTAKE_STAGE}])),
+            (self.item, dict(metadata={"mtw_native_scope": self.cli.scope})),
+            (self.run, dict(agent_id="wrong")), (self.run, dict(runtime_id="other")),
+            (self.run, dict(status="queued")), (self.run, dict(issue_id="other")),
+            (self.env, dict(MULTICA_TASK_ID="other")), (self.env, dict(MULTICA_AGENT_ID="other")),
+            (self.env, dict(MULTICA_WORKSPACE_ID="other")), (self.cfg, dict(native_scope="stale")),
+        ):
+            with self.subTest(change=overrides), patch.dict(target, overrides), self.assertRaises(ValueError):
+                self.submit()
+        self.cli.runs[self.iid].append(dict(self.run, id="other"))
+        with self.assertRaises(ValueError):
+            self.submit()
+        self.assertFalse(self.cli.comments[self.iid])
+        self.assertFalse(self.item["metadata"])
+
+    def test_wrong_comment_author_or_run_never_enrolls(self):
+        self.comment_agent = "wrong"
+        with self.assertRaises(ValueError):
+            self.submit()
+        self.assertFalse(self.item["labels"])
+        self.assertFalse(self.item["metadata"])
+
+    def test_draining_and_held_control_do_not_sign(self):
+        for change in ({queue_drain.CLOSING_KEY: "now"}, {"mtw_native_activation": "paused"},
+                       {"mtw_native_operator_hold": "1"}):
+            with patch.dict(self.meta, change), self.assertRaises(ValueError):
+                self.submit()
+        self.assertFalse(self.cli.comments[self.iid])
+
+    def test_drain_completes_only_external_handoffs_already_in_the_snapshot(self):
+        self.submit()
+        window = queue_drain.arm(self.cli.issues, self.cli.scope, "ctrl-1", self.d.io.now(), "UTC", None)
+        self.assertEqual(window["issue_ids"], [self.iid])
+        self.meta[contract.WORK_WINDOW_KEY] = contract.encode_work_window(window)
+        self.d._verify_control()
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "issue-1")
+        self.run["status"] = "completed"
+        for blocked in (dict(window, issue_ids=[]), dict(window, state="paused")):
+            self.meta[contract.WORK_WINDOW_KEY] = contract.encode_work_window(blocked)
+            self.d._run_dev_lane([self.item])
+            self.assertEqual(self.item["assignee_id"], "issue-1")
+        self.meta[contract.WORK_WINDOW_KEY] = contract.encode_work_window(window)
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "dev-1")
+        self.assertIn("mtw_ticket", self.item["metadata"])
+
+    def test_interrupted_writes_recovered_only_after_run_and_if_still_assigned(self):
+        def interrupted(*args, **kwargs):
+            if args[:3] == ("issue", "label", "add"):
+                raise RuntimeError("interrupted")
+            return self.api(*args, **kwargs)
+        with self.assertRaises(RuntimeError):
+            self.submit(interrupted)
+        self.run["status"] = "completed"
+        with patch.dict(self.item, {"assignee_id": "elsewhere"}):
+            self.d._run_dev_lane([self.item])
+            self.assertEqual(self.item["assignee_id"], "elsewhere")
+        self.assertFalse(self.item["labels"])
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "dev-1")
+
+    def test_installed_entrypoint_only_returns_short_receipt(self):
+        (self.home / "dispatch-config.json").write_text(json.dumps(self.cfg), encoding="utf-8")
+        output = io.StringIO()
+        with (patch.object(intake, "installed_home", return_value=self.home),
+              patch.object(intake.multica_api, "cli", self.api),
+              patch.dict(intake.os.environ, self.env), contextlib.redirect_stdout(output)):
+            self.assertEqual(intake.main(["--issue", self.iid, "--kind", "feature"]), 0)
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt["status"], "queued")
+        self.assertNotIn("description", receipt)

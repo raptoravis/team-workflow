@@ -5,7 +5,10 @@ GUEST = "guest-home-launch.spec.ts"
 ACCOUNT = "account-checkout-return.spec.ts"
 HOME = "home-journey-save.spec.ts"
 LANDING = "lp-first-click.spec.ts"
+ENCOUNTER = "encounter.spec.ts"
+TOUCH = "encounter-touch.spec.ts"
 CASES = {
+    "encounter": {ENCOUNTER: ["MTW compact encounter desktop"], TOUCH: ["MTW compact encounter touch"]},
     "billing": {ACCOUNT: ["account checkout waits for its own posted order across reloads"]},
     "campaign": {LANDING: ["accepts the first click before hydration (en)", "accepts the first click before hydration (zh-TW)"],
                  GUEST: ["MTW call locale handoff retains campaign through email login",
@@ -138,6 +141,86 @@ test('MTW offered quest switches to an active goal and survives refresh', async 
   await card.screenshot({path:info.outputPath('active.png')})
 })
 """
+
+
+ENCOUNTER_TEST = r"""
+  test.use({hasTouch:touch})
+  test('MTW compact encounter ' + (touch ? 'touch' : 'desktop'), async ({page, baseURL}, info) => {
+    const user = {id:'encounter-player', display_name:'QA', permissions:[]}
+    await page.setViewportSize(touch ? {width:390,height:844} : {width:1024,height:520})
+    async function select(target: ReturnType<Page['locator']>) {
+      if (touch) await target.tap()
+      else await target.click()
+    }
+    await page.context().addCookies([{name:'NEXT_LOCALE',value:'zh-TW',url:baseURL!}])
+    await page.route('**/api/**', route => {
+      const path = new URL(route.request().url()).pathname
+      return route.fulfill({json:path === '/api/auth/me' ? user : {}})
+    })
+    await mockAccount(page,user)
+    const toolbar = page.getByTestId('v3-preview-toolbar')
+    const drawer = page.getByTestId('npc-actions-all-drawer')
+    const meter = page.getByTestId('v3-encounter-meter-value')
+    const action = (i:number) => drawer.getByTestId('npc-drawer-action-'+i)
+    async function openDrawer() {
+      if (!await drawer.isVisible()) {
+        await select(page.getByTestId(touch ? 'npc-compact-actions-toggle' : 'npc-actions-expand-all'))
+      }
+      await expect(drawer).toBeVisible()
+    }
+    await page.goto('/v3-orthogonal-preview')
+    await select(toolbar.getByText('捷径',{exact:true}))
+    await select(toolbar.getByText('质证（顾管家对话）',{exact:true}))
+    await select(toolbar.getByText('收起',{exact:true}))
+    await expect(meter.first()).toHaveText('4 / 4')
+    for (const [index,expected] of [[0,2],[1,1],[2,0]]) {
+      await openDrawer()
+      const tokens = await drawer.locator('[data-proposal-token]').evaluateAll(
+        els => els.map(e => e.getAttribute('data-proposal-token')))
+      expect(tokens).toEqual([index ? 'prop_enc_counter_k_watch_oil' : 'prop_enc_counter_k_ledger_gap',
+        'prop_enc_press','prop_enc_retreat'])
+      const buttons = drawer.getByRole('button',{name:/玩法[說说]明/})
+      await expect(buttons).toHaveCount(3)
+      for (const i of [0,1,2,0]) {
+        const button = buttons.nth(i)
+        const title = (await button.getAttribute('aria-label'))!.split(' · ')[1]
+        await expect(action(i)).toContainText(title)
+        await select(button)
+        await expect(button, 'step '+index+', detail '+i).toHaveAttribute('aria-pressed','true')
+        await expect(drawer.locator('[aria-pressed=true]')).toHaveCount(1)
+        await expect(drawer.getByTestId('npc-drawer-detail')).toContainText(title)
+      }
+      if (index === 0) await page.screenshot({path:info.outputPath('active.png')})
+      await select(action(index))
+      if (expected) await expect(meter.first()).toHaveText(expected + ' / 4')
+      else await expect(meter).toHaveCount(0)
+    }
+  })
+"""
+
+
+def prepare_encounter(frontend: Path):
+    """Supply the missing story context in the disposable preview, never change game components."""
+    preview = frontend / "src/app/v3-orthogonal-preview/Preview.tsx"
+    source = preview.read_text(encoding="utf8")
+    start = "function PreviewBody() {"
+    shell = "<GameShell controller={controller} />"
+    anchor = "const switchTab = "
+    if any(source.count(text) != 1 for text in (start, shell, anchor)):
+        raise ValueError("Unexpected encounter preview structure")
+    source = source.replace(start, "import { StoryHookContext, useStoryHookState } from "
+                            "'@/free-roam/ui/extensions/guidance/StoryHook'\n" + start)
+    source = source.replace(anchor, "const hook = useStoryHookState(registry.pack, "
+                            "(state.activeEncounter?.roundIndex ?? 0) + 1, 'mtw-preview', 'fixture')\n  " + anchor)
+    preview.write_text(source.replace(shell, "<StoryHookContext.Provider value={hook}>" + shell +
+                                      "</StoryHookContext.Provider>"), encoding="utf8")
+    tests = frontend / "tests/e2e"
+    helpers, sep, _ = (tests / HOME).read_text(encoding="utf8").partition("test('journey follows")
+    if not sep or "function mockAccount(" not in helpers:
+        raise ValueError("Missing isolated account fixture")
+    for name in (ENCOUNTER, TOUCH):
+        mode = "const touch = " + ("true" if name == TOUCH else "false") + "\n"
+        (tests / ("mtw-" + name)).write_text(GUARD + helpers + mode + ENCOUNTER_TEST, encoding="utf8")
 
 
 def prepare(frontend: Path):

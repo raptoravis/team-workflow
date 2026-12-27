@@ -15,6 +15,10 @@ from native import native_agents, native_state
 from native_autopilots import PROJECT_REPORTS, plan_rules, validate_schedule
 from native_contract import (
     DRAIN_MARKER,
+    WORK_MODE_KEY,
+    WORK_MODE_MARKER,
+    WORK_MODES,
+    WORK_SCHEDULE_WINDOWS_MARKER,
     WORK_SCHEDULE_KEY,
     WORK_SCHEDULE_SYNCED,
     WORK_WINDOW_DEFAULT_TIMEZONE,
@@ -24,9 +28,11 @@ from native_contract import (
     build_work_schedule,
     encode_work_schedule,
     encode_work_window,
+    effective_work_mode,
     format_utc,
     parse_duration_seconds,
     parse_pause_at,
+    parse_work_mode,
     parse_work_schedule,
     parse_work_window,
     schedule_window_record,
@@ -96,6 +102,7 @@ def configure(
     clear=False,
     resume=False,
     resume_all=False,
+    mode=None,
     schedule=None,
     days=None,
     timezone_name=None,
@@ -122,7 +129,9 @@ def configure(
         raise ValueError("--resume cannot be combined with --pause-now")
     explicit_tz = timezone_name
     tz_name = _validate_timezone(timezone_name or WORK_WINDOW_DEFAULT_TIMEZONE)
-    action = actions[0] if actions else ("resume" if resume else "status")
+    if mode is not None and mode not in WORK_MODES:
+        raise ValueError("--mode must be explore or existing-only")
+    action = actions[0] if actions else ("mode" if mode is not None else "resume" if resume else "status")
 
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     duration_seconds = None
@@ -144,6 +153,24 @@ def configure(
     scan, test_node = ctx["scan"], ctx["test_node"]
     identity, metadata, dispatch = ctx["identity"], ctx["metadata"], ctx["dispatch"]
     support = _runtime_support(dispatch.get("instructions"))
+    # CONTROL is authoritative across machines; never restore a stale local mode.
+    current_mode_raw = metadata.get(WORK_MODE_KEY)
+    try:
+        current_mode = parse_work_mode(current_mode_raw)
+    except ValueError:
+        if mode is None:
+            raise
+        current_mode = "invalid"
+    mode_upgrade_required = []
+    if mode is not None:
+        actors = {dispatch["id"]}
+        actors.update(n["agent_id"] for n in nodes if n.get("role") == "Explorebot")
+        for aid in sorted(actors):
+            agent = dispatch if aid == dispatch["id"] else cli("agent", "get", aid)
+            if WORK_MODE_MARKER not in (agent.get("instructions") or "").splitlines():
+                mode_upgrade_required.append(agent.get("name", aid))
+        if apply and mode_upgrade_required:
+            raise ValueError("Upgrade work mode support before applying: " + ", ".join(mode_upgrade_required))
     if action in ("run_for", "pause_at", "schedule") and support == "unsupported":
         raise ValueError("Installed Dispatch does not support scheduled work windows; upgrade this native installation first")
 
@@ -212,9 +239,10 @@ def configure(
         rows = queue_drain.inventory(state["project"], cli)
         prior = parse_work_window(live.get(WORK_WINDOW_KEY))
         if prior and prior.get("mode") == "drain" and prior["state"] == "armed":
-            record = prior  # Retrying must never expand the original batch.
+            record = dict(prior, origin="manual")  # Keep the batch even across a schedule transition.
         else:
-            record = queue_drain.arm(rows, scope_digest(state), state["control_issue"], now_utc, tz_name, prior)
+            record = queue_drain.arm(rows, scope_digest(state), state["control_issue"], now_utc, tz_name, prior,
+                                     origin="manual")
         paused = {lane for lane, plan in plans.items() if plan["data"]["autopilot"]["status"] == "paused"
                   and not (resume and plan["id"] in resume_candidates)}
         return record, queue_drain.progress(record, rows, live, state.get("excluded_labels", ["ai-fix"]),
@@ -248,17 +276,35 @@ def configure(
             paused_autopilot_ids=would_pause,
         )
 
+    projected = dict(metadata)
+    if mode is not None:
+        projected[WORK_MODE_KEY] = mode
+    if planned_schedule is not None:
+        projected[WORK_SCHEDULE_KEY] = planned_schedule
+    if planned_record:
+        projected[WORK_WINDOW_KEY] = planned_record
+    elif action == "clear":
+        projected.pop(WORK_WINDOW_KEY, None)
+    effective_mode = effective_work_mode(projected, now_utc)
+    effective_window = planned_record or (current_window if action != "clear" else None)
+    if effective_mode == "existing-only" and action not in ("status", "pause_now", "drain"):
+        timed_window = bool(effective_window and effective_window.get("state") == "armed"
+                            and effective_window.get("mode") in ("run_for", "pause_at")
+                            and not effective_window.get("expired"))
+        if not (effective_schedule and effective_schedule.get("enabled")) and not timed_window:
+            raise ValueError("existing-only requires an enabled work schedule or an unexpired timed work window")
+
     warnings = []
-    if action in ("run_for", "pause_at", "drain") and not resume:
+    if action in ("run_for", "pause_at", "drain", "mode") and not resume:
         if summary["operator_hold"] or any(p["data"]["autopilot"]["status"] != "active" for p in plans.values()):
             warnings.append("Managed automations are currently paused or held; pass --resume to resume them now.")
     if effective_schedule and effective_schedule.get("enabled") and not watchdog_configured:
-        warnings.append("未检测到本机 Watchdog 绑定，到点收尾暂停后不会在下个工作日自动恢复；请安装 Watchdog 或手动运行 --resume。")
+        warnings.append("未检测到本机 Watchdog 绑定，到点收尾暂停后不会在下个工作窗口自动恢复；请安装 Watchdog 或手动运行 --resume。")
     if action == "resume" and effective_schedule and effective_schedule.get("enabled"):
         if not work_schedule_state(effective_schedule, now=now_utc)["in_window"]:
             warnings.append("当前时间不在循环工作时段内；如要临时加班运行，请配合 --run-for 或 --pause-at，或用 --schedule off 关闭排班。")
     if action == "pause_now" and effective_schedule and effective_schedule.get("enabled"):
-        warnings.append("--pause-now 属于显式立即暂停，不会在下个工作日由排班自动恢复；恢复请运行 --resume。")
+        warnings.append("--pause-now 属于显式立即暂停，不会在下个工作窗口由排班自动恢复；恢复请运行 --resume。")
 
     still_paused_manual = sorted(
         lane
@@ -267,7 +313,7 @@ def configure(
     )
 
     policy = IN_FLIGHT_POLICY
-    effective = planned_record or (current_window if action in ("status", "resume") else None)
+    effective = planned_record or (current_window if action in ("status", "resume", "mode") else None)
     if drain or (effective and effective.get("state") == "armed"):
         policy = DRAIN_POLICY if drain or effective.get("mode") == "drain" or effective.get("expired") else TIMED_POLICY
     elif effective_schedule and effective_schedule.get("enabled") and action in ("status", "schedule", "resume"):
@@ -284,6 +330,11 @@ def configure(
         operator_hold=summary["operator_hold"],
         lanes={lane: data["status"] for lane, data in summary["lanes"].items()},
         current_work_window=current_window,
+        current_work_mode=current_mode,
+        planned_work_mode=mode,
+        work_mode=effective_mode,
+        mode_upgrade_required=mode_upgrade_required,
+        exploration_policy="manual_intake_only" if effective_mode == "existing-only" else "automatic",
         planned_work_window=work_window_summary(planned_record, now=now_utc) if planned_record else None,
         current_work_schedule=current_schedule,
         planned_work_schedule=work_schedule_summary(planned_schedule, now=now_utc) if planned_schedule is not None else None,
@@ -298,7 +349,9 @@ def configure(
         agents = {a["id"]: a for a in cli("agent", "list")}
         hydrate_instructions(agents.values(), cli, predicate=lambda a: a.get("id") in creators)
         outdated = [agents.get(i, {}).get("name", i) for i in sorted(creators)
-                    if DRAIN_MARKER not in (agents.get(i, {}).get("instructions") or "").splitlines()]
+                    if DRAIN_MARKER not in (agents.get(i, {}).get("instructions") or "").splitlines()
+                    or (planned_schedule and planned_schedule.get("version") == 2
+                        and WORK_SCHEDULE_WINDOWS_MARKER not in (agents.get(i, {}).get("instructions") or "").splitlines())]
         result["upgrade_required"] = outdated
         if drain and not apply:
             planned_record, result["drain"] = plan_drain(metadata)
@@ -344,9 +397,19 @@ def configure(
         if include_schedule:
             result["work_schedule"] = refreshed["work_schedule"]
         result.update(work_window=refreshed["work_window"], operator_hold=refreshed["operator_hold"],
+                      work_mode=effective_work_mode(meta, now or datetime.now(timezone.utc)),
                       status=refreshed["status"],
                       lanes={lane: data["status"] for lane, data in refreshed["lanes"].items()})
         return result
+
+    if mode is not None:
+        live = identity()
+        if live.get(WORK_MODE_KEY) != current_mode_raw:
+            raise ValueError("Work mode changed; re-inspect before applying")
+        cli("issue", "metadata", "set", control_id, "--key", WORK_MODE_KEY, "--type", "string", "--value", mode)
+        metadata = identity()
+        if metadata.get(WORK_MODE_KEY) != mode:
+            raise ValueError("Work mode write was not confirmed on CONTROL")
 
     if action == "pause_now":
         record = None
@@ -460,11 +523,12 @@ def configure(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, help="Selected administrator set's exact cache directory")
-    parser.add_argument("--schedule", help="设置循环工作时间窗口（如 09:00-17:00、default 恢复缺省工作日 09:00-17:00，或 off 关闭改为全天运行）")
+    parser.add_argument("--mode", choices=WORK_MODES, help="缺省工作模式：explore 自动探索提单；existing-only 仅处理已有及 Issuebot 手工工单。窗口显式 =MODE 优先；临时窗口使用此缺省值")
+    parser.add_argument("--schedule", action="append", help="可重复，整组替换排班：[DAYS@]HH:MM-HH:MM[=explore|existing-only]。default 恢复缺省多窗口（工作日 09:00-18:00 探索，其余时间仅处理工单），off 关闭排班；窗口不得重叠")
     parser.add_argument("--days", help="配合 --schedule 设置生效星期（如 mon-fri、weekdays、daily 或 mon,tue,wed,thu,fri）")
     parser.add_argument("--drain", action="store_true", help="停止探索新问题和新建工单，继续派发并完成已有工单，自动暂停时汇报未完成项")
-    parser.add_argument("--run-for", help="限时探索和建单（如 2h、4h），到期后继续处理已有工单，完成后暂停（单次覆盖）")
-    parser.add_argument("--pause-at", help="指定停止探索和建单的时间（如 18:00 或 ISO-8601），已有工单处理完后暂停（单次覆盖）")
+    parser.add_argument("--run-for", help="临时工作窗口（如 2h、4h），使用缺省 --mode，到期收尾已有工单后暂停（单次覆盖）")
+    parser.add_argument("--pause-at", help="指定临时窗口截止时间（如 18:00 或 ISO-8601），使用缺省 --mode，截止后收尾暂停（单次覆盖）")
     parser.add_argument("--timezone", default=None, help="IANA timezone for naive --pause-at, --schedule and display (default Asia/Shanghai)")
     parser.add_argument("--pause-now", action="store_true", help="Pause all managed automations immediately without killing in-flight runs")
     parser.add_argument("--clear", action="store_true", help="Clear any active/paused work window from CONTROL and local cache (preserves --schedule)")
@@ -487,6 +551,7 @@ def main(argv=None):
                 clear=args.clear,
                 resume=args.resume,
                 resume_all=args.resume_all,
+                mode=args.mode,
                 schedule=args.schedule,
                 days=args.days,
                 timezone_name=args.timezone,

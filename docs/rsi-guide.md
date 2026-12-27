@@ -1,5 +1,11 @@
 # MTW RSI（递归自我进化）日常操作与同步指南
 
+日常开发可在业务项目中直接启用 [mtw:RSI](../.agents/skills/multica-team-workflow/README.md#在现有项目启用-rsi)。使用当前管理员套件的缓存目录运行 `project_rsi_setup.py preview` 可核对本项目的恢复条件和慢任务。用 `status` 查看定时记录。该模式不需要创建项目、工作区或额外的开发分支。
+
+## 已有独立流水线的维护与停用
+
+下文的独立模式适用于已部署的隔离环境。退役时先预览并停用自动晋升，再关闭重复排班，收尾已有工单。仅关闭排班会改成全天运行，须同时安排收尾。核对 `work_window.py` 的 `remaining`、`deferred`、`pending` 和活动 Run，保留未结单的工作树。最后核实独立项目的调度、巡检和日报周报均已暂停。业务项目中的 RSI 不依赖该环境。
+
 > 一句话看懂：**RSI 是一条跑在 `EuropaMatrix / mtw` 项目里的独立流水线，专门用 `multica-team-workflow`（`mtw`）来测试、挑刺、瘦身和提速 `mtw` 自己。**
 > 它只在独立分支 `origin/rsi` 和本机隔离目录 `D:\dev\mtw-rsi` 里折腾，**绝不碰你日常开发的 `D:\dev\team-workflow` 主线，也不会擅自改动 `dokiworlds` 等线上项目**。
 
@@ -113,7 +119,7 @@ python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir D
 > 规则提醒：所有带 `--apply` 的线上设置修改都会自动弹出密码框，需要你本人在终端窗口输入共享工作流密码。
 
 ### 1. 控制开关机与排班（`work_window.py`）
-默认排班是 **工作日 `09:00–17:00`** 自动开机、17:00 后做完在途单自动休眠。
+缺省排班是 **工作日 `09:00–18:00` 允许探索，其他时间只处理已有工单和 Issuebot 手工提单**（默认北京时间）。夜间和周末继续处理工单，不因下班自动休眠；只有自定义排班留出空档时，才在窗口外收尾暂停。已有自定义排班在更新时保留。
 
 ```powershell
 # 临时开跑 3 小时（例如周末或晚上试跑，到期自动收尾）
@@ -128,8 +134,8 @@ python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir D
 # 改成 7×24 全天自动跑
 python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir D:\dev\mtw-rsi\state --schedule off --apply
 
-# 改回工作日 09:00-17:00
-python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir D:\dev\mtw-rsi\state --schedule 09:00-17:00 --days mon-fri --apply
+# 恢复缺省：工作日 09:00-18:00 探索，其他时间仅处理工单
+python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir D:\dev\mtw-rsi\state --schedule default --apply
 ```
 
 ### 2. 主动给 RSI 塞你的优化想法

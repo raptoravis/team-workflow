@@ -46,6 +46,7 @@ INSTALL_MODULES = {
     "test_cleanup_worktrees",
     "test_shared_cleanup",
     "test_work_window",
+    "test_work_schedule_windows",
     "test_node_refresh",
     "test_runtime_bundle",
     "test_runtime_release",

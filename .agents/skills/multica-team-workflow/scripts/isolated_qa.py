@@ -30,6 +30,7 @@ SCOPE = {
 }
 # Supplemental checks never replace a live browser path or confer a worker capability.
 TIME_BINDING = "time-binding"
+ENCOUNTER = "encounter"
 TIME_CASES = (
     "test_fixed_recovery_time_verb_accepts_op_time_and_op_rest[op.time]",
     "test_fixed_recovery_time_verb_accepts_op_time_and_op_rest[op.rest]",
@@ -38,6 +39,7 @@ TIME_CASES = (
     "test_mismatched_executor_still_raises_interaction_without_shared_executor[op.move]",
 )
 PYTEST = {
+    ENCOUNTER: ["test_tool_director_http.py::test_http_v3_encounter_staged_settlement_multi_round_reentry_and_timeout_recovery"],
     TIME_BINDING: ["creator/test_auto_publish_playability_gate.py::TestTimeVerbOperationBindings"],
     "billing": ["test_subscription_payments.py"],
     "campaign": ["test_launch_promo.py::test_hot_config_public_v3_only"],
@@ -52,6 +54,7 @@ PYTEST = {
     "sessions": ["test_dsh_read_locks.py"],
 }
 VITEST = {
+    ENCOUNTER: ["free-roam/ui/story-hook.test.tsx", "free-roam/ui/npc-action-counts.test.ts"],
     "billing": ["components/SubscriptionCheckout.test.tsx", "components/PaypalCheckoutReturn.test.tsx"],
     "campaign": ["components/PlayLaunchBanner.test.tsx", "lib/launch-promo.test.ts",
                  "components/lp-call.test.tsx", "lib/lp-stream.test.ts",
@@ -245,7 +248,7 @@ def _stop_process_tree(proc):
 
 
 @contextmanager
-def web_server(frontend, env):
+def web_server(frontend, env, *, encounter=False):
     import threading
     for script in ("generate-gameplay-i18n-slice.mjs", "generate-world-first-screen-css.mjs"):
         require(run(["node", "scripts/" + script], frontend, env).returncode == 0, "asset build failed")
@@ -276,8 +279,10 @@ def web_server(frontend, env):
             # Compile routes before measurement. Lazy Next dev rebuilds can replace
             # chunks midway through a client-side transition.
             from http.client import HTTPConnection
-            for route in ("/", "/scripts/speckled_band_en/info", "/scripts/speckled_band_en", "/home",
-                          "/lp/three-heirs?lang=en", "/settings/account"):
+            routes = ("/v3-orthogonal-preview",) if encounter else (
+                "/", "/scripts/speckled_band_en/info", "/scripts/speckled_band_en", "/home",
+                "/lp/three-heirs?lang=en", "/settings/account")
+            for route in routes:
                 conn = HTTPConnection("127.0.0.1", port, timeout=120)
                 try:
                     conn.request("GET", route)
@@ -332,6 +337,10 @@ def run_browser(case, frontend, env, url, evidence):
             "(?:" + "|".join(re.escape(t) for t in titles) + ")$",
             *[re.escape("mtw-" + file) + "$" for file in selected]]
     result = run(args, frontend, dict(env, E2E_BASE_URL=url, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report)), timeout=600)
+    if case == ENCOUNTER and result.returncode:
+        for n, path in enumerate(sorted(out.glob("*/final.png"))):
+            if path.is_file() and not path.is_symlink() and path.resolve().parent.parent == out:
+                shutil.copyfile(path, evidence / f"encounter-{n}-diagnostic.png")
     require(not result.returncode and report.exists(), "browser run failed")
     details = check_browser(json.loads(report.read_text(encoding="utf8")), selected)
     for n, path in enumerate(sorted(out.glob("*/*.png"))):
@@ -342,7 +351,12 @@ def run_browser(case, frontend, env, url, evidence):
 
 def versions(repo):
     require(repository_id(repo) == DOKI, "wrong project")
-    info = qa_versions(repo)
+    try:
+        info = qa_versions(repo)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        # One fresh read on transport failure. Never retry a mismatching SHA or a test run.
+        time.sleep(1)
+        info = qa_versions(repo)
     # qa_versions has already verified the remote head and the catalog-only exception.
     for sha in (info["catalog_sha"], info["deployed_sha"]):
         require(re.fullmatch("[a-f0-9]{40}", sha) and
@@ -352,9 +366,9 @@ def versions(repo):
 
 
 def execute(repo, cases, *, expected_sha=None):
-    supplement = cases == [TIME_BINDING]
+    supplement = cases in ([TIME_BINDING], [ENCOUNTER])
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
-    require(not supplement or expected_sha, "time-binding requires the tested deployment SHA")
+    require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
     require(expected_sha is None or before["deployed_sha"] == expected_sha, "version changed before isolated checks")
     python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -386,7 +400,10 @@ def execute(repo, cases, *, expected_sha=None):
         if web:
             frontend = src / "frontend"
             with dependencies(frontend, repo / "frontend/node_modules", env):
-                isolated_web.prepare(frontend)
+                if cases == [ENCOUNTER]:
+                    isolated_web.prepare_encounter(frontend)
+                else:
+                    isolated_web.prepare(frontend)
                 for case in web:
                     try:
                         result["cases"][case].update(run_unit(case, frontend, env))
@@ -394,11 +411,13 @@ def execute(repo, cases, *, expected_sha=None):
                         code = "unit:" + type(exc).__name__
                         result["cases"][case].setdefault("failure", code)
                         result["cases"][case].setdefault("failures", []).append(code)
-                with web_server(frontend, env) as url:
+                with web_server(frontend, env, encounter=cases == [ENCOUNTER]) as url:
                     for case in web:
                         row = result["cases"][case]
                         try:
                             row.update(run_browser(case, frontend, env, url, evidence))
+                            if case == ENCOUNTER:
+                                row["evidence"] = "isolated_preview_and_http_fixture"
                             row["passed"] = "failure" not in row
                         except Exception as exc:
                             code = "browser:" + type(exc).__name__
@@ -416,7 +435,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", choices=sorted(PYTEST), action="append", required=True)
-    parser.add_argument("--expected-sha", help="网页实测使用的完整部署 SHA，time-binding 补验时必填")
+    parser.add_argument("--expected-sha", help="网页实测使用的完整部署 SHA，time-binding 和 encounter 补验时必填")
     args = parser.parse_args()
     try:
         result = execute(args.repo_dir.resolve(), args.case, expected_sha=args.expected_sha)

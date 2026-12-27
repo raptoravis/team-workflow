@@ -73,7 +73,7 @@ def submitted_pack(request, uid):
     return "creator_" + hashlib.sha256(f"{uid}:{key}".encode()).hexdigest()[:32]
 
 
-def validate_path(item, claim, state):
+def assigned_path(item, claim, state):
     scope = scope_digest(state)
     path = qa_paths.read_marker(item)
     creators = {n["agent_id"] for n in state["agents"] if n["role"] in ("Dispatchbot", "Explorebot", "Issuebot")}
@@ -81,8 +81,41 @@ def validate_path(item, claim, state):
             and claim.get("control_issue") == state["control_issue"] and claim.get("qa_paths") == 1
             and claim.get("state") == "assigned" and not claim.get("isolated_case")
             and item["description"].startswith(f"MTW_QA_SESSION {scope} ")
-            and path and path["profile"] == "creator" and path["requires"] == ["free_story"])
+            and path)
     return path
+
+
+def validate_path(item, claim, state):
+    path = assigned_path(item, claim, state)
+    require(path["profile"] == "creator" and path["requires"] == ["free_story"])
+    return path
+
+
+@api.restore_api_context
+def authorize_sandbox_reload(repo, run_id):
+    """Check the actual DOKI-207 claim before opening the session and before device approval."""
+    state = server._home_state()
+    require(state and (state["repository"], state["branch"]) == qa_paths.DOKI
+            and not os.getenv("MTW_DOKI_QA_ORIGIN") and not os.getenv("MTW_DOKI_LOCAL_SERVER_DIR")
+            and Path(repo).resolve() == Path(state["repo_dir"]).resolve() and repository_id(repo) == qa_paths.DOKI[0]
+            and os.getenv("MULTICA_WORKSPACE_ID", state["workspace"]) == state["workspace"]
+            and run_id and os.getenv("MULTICA_TASK_ID", run_id) == run_id)
+    api.workspace_id.set(state["workspace"])
+    api.profile.set(state.get("profile") or None)
+    with api.uncached_reads():
+        item = api.cli("issue", "get", "DOKI-207")
+        require(item.get("identifier") == "DOKI-207" and item.get("id") and item.get("assignee_type") == "agent")
+        iid = item["id"]
+        _, _, claim, _, run = verify_worker_claim(
+            api.cli, iid, issue=item, roles=("qa",), workspace=state["workspace"], project=state["project"],
+            scope=scope_digest(state), stage=None, forbid_result=True, forbid_intake_stage=True, expected_run_id=run_id)
+        path = assigned_path(item, claim, state)
+        require(path["id"] == "sandbox-reload" and claim["agent"] in state["qa"] and claim.get("run_id") == run
+                and re.findall(r"^- 功能 ID：`([^`\r\n]+)`", item["description"], re.M) == ["doki-cli-sdk-authoring"])
+        active = api.cli("issue", "runs", iid, "--active")
+        require(len(active) == 1 and active[0].get("id") == run and active[0].get("status") == "running"
+                and active[0].get("issue_id") == iid and active[0].get("agent_id") == claim["agent"]
+                and active[0].get("workspace_id") == state["workspace"])
 
 
 @api.restore_api_context
@@ -265,7 +298,11 @@ def execute(request):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(execute(json.load(sys.stdin))))
+        if sys.argv[1:2] == ["--sandbox-reload"]:
+            authorize_sandbox_reload(*sys.argv[2:])
+            print("ok")
+        else:
+            print(json.dumps(execute(json.load(sys.stdin))))
     except Exception:
         print("Doki QA story check unavailable", file=sys.stderr)
         raise SystemExit(1)

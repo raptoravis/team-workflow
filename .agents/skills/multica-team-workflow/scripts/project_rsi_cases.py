@@ -1,0 +1,823 @@
+"""Bounded reasoning jobs and independent verification for project RSI."""
+import hashlib
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from general_quality import labels, time_of
+from native_contract import HUMAN_RECOVERY_KEY, RUN_TERMINAL, scope_digest
+from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, require, scoped
+from resources import save
+from worker_context import preview
+
+TITLE = "mtw:RSI 根因分析与修复"
+JOURNAL = "project-rsi-cases.json"
+MAX_DAILY = 6
+MAX_MINUTES = 20
+MAX_AUTO_ROUNDS = 3
+EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "scripts/worker_context.py",
+            "scripts/intake_handoff.py", "scripts/general_followup.py", "scripts/general_metrics.py",
+            "scripts/issue_workspace.py", "scripts/instructions.py",
+            "scripts/doki_qa.mjs", "scripts/doki_local_server.py",
+            *{"templates/" + name + ".tmpl" for name in ("multica-dispatchbot-coordinator",
+                "multica-explorebot-coordinator", "multica-devbot-fixer", "multica-reviewbot-reviewer",
+                "multica-issuebot-intake", "multica-qabot-runner")}}
+
+
+def validate_report(report):
+    require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes"}
+            and report.get("action") in {"diagnosed", "wait", "handoff", "retry_guard", "patch", "needs_human"}
+            and all(isinstance(report.get(k), str) and 10 <= len(report[k]) <= 3000 for k in ("diagnosis", "resolution"))
+            and isinstance(report.get("evidence"), list) and 1 <= len(report["evidence"]) <= 12
+            and all(isinstance(e, str) and 5 <= len(e) <= 1000 for e in report["evidence"]), "报告缺少具体诊断或证据")
+    value = report.get("next_check_minutes", 60)
+    require(type(value) is int and 15 <= value <= 1440, "复查时间不合法")
+    return {**report, "diagnosis": preview(report["diagnosis"], 3000),
+            "resolution": preview(report["resolution"], 3000), "evidence": [preview(e, 1000) for e in report["evidence"]]}
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def budget_kind(data, key):
+    """Revisions inherit their root budget; legacy revision objectives are not operator grants."""
+    seen = set()
+    while key in data["cases"] and key not in seen:
+        seen.add(key)
+        case = data["cases"][key]
+        if case.get("previous"):
+            key = case["previous"]
+            continue
+        return case.get("budget", "operator" if case.get("packet", {}).get("objective") else "automatic")
+    return "automatic"
+
+
+def budget_usage(data, now):
+    counts = dict(automatic=0, operator=0)
+    for key, case in data["cases"].items():
+        if now.timestamp() - 86400 < case["at"] <= now.timestamp():
+            kind = budget_kind(data, key)
+            counts[kind if kind in counts else "automatic"] += 1
+    return counts
+
+
+def fingerprint(item):
+    m = item.get("metadata") or {}
+    facts = {k: m.get(k) for k in (
+        "mtw_ticket", "mtw_consumed", "mtw_result", "mtw_candidate", "mtw_native_claim",
+        "mtw_qa_retry", "mtw_pending_human_notice", "mtw_human_action")}
+    if m.get("mtw_qa_action"):
+        facts["mtw_qa_action"] = m["mtw_qa_action"]
+    if human_notice(m) and "mtw_pending_human_notice" not in m:
+        facts["mtw_pending_human_notice"] = m[HUMAN_RECOVERY_KEY]
+    return digest(dict(id=item["id"], status=item["status"], assignee=item.get("assignee_id"),
+                       labels=sorted(labels(item)), facts=facts))
+
+
+def journal(home, state):
+    path = home / JOURNAL
+    require(path.resolve() == path, "RSI 案例记录重定向")
+    data = json.loads(path.read_text(encoding="utf8")) if path.exists() else dict(scope=scope_digest(state), cases={})
+    require(data["scope"] == scope_digest(state), "RSI 案例范围变化")
+    return data
+
+
+def case_dir(home, key):
+    require(bool(re.fullmatch("[0-9a-f]{32}", key)), "RSI 案例编号无效")
+    path = home / "project-rsi-cases" / key
+    require(path.resolve() == path, "RSI 案例路径重定向")
+    return path
+
+
+def check_engineer(b, state, api):
+    e = b["engineer"]
+    agent = api("agent", "get", e["agent"])
+    require(agent["workspace_id"] == state["workspace"] and agent["owner_id"] == state["owner"]
+            and agent["runtime_id"] == e["runtime"] and agent["name"] == "mtw:RSI-修复"
+            and agent["instructions"] == e["instructions"] and not agent.get("archived_at")
+            and agent["permission_mode"] == "private" and agent["max_concurrent_tasks"] == 1
+            and agent.get("model") == e["model"] and agent.get("thinking_level") == e["thinking_level"]
+            and (agent.get("custom_args") or []) == e["custom_args"], "RSI 分析节点身份发生变化")
+    doc = api("autopilot", "get", e["rule"])
+    rule = doc["autopilot"]
+    require(not doc.get("triggers") and not doc.get("collaborators") and rule["id"] == e["rule"]
+            and rule["title"] == TITLE and rule["description"] == e["prompt"]
+            and rule["project_id"] == state["project"] and rule["workspace_id"] == state["workspace"]
+            and rule["created_by_type"] == "member" and rule["created_by_id"] == state["owner"]
+            and rule["assignee_type"] == "agent" and rule["assignee_id"] == e["agent"]
+            and rule["execution_mode"] == "run_only", "RSI 分析规则身份变化")
+    return agent, rule
+
+
+def packet(state, item, api):
+    """Only relevant text and whitelisted metadata enter the model context."""
+    require(scoped(item, state), "工单不属于当前 RSI")
+    iid = item["id"]
+    runs = sorted(api("issue", "runs", iid), key=lambda r: time_of(r["created_at"]), reverse=True)
+    require(all(r["workspace_id"] == state["workspace"] and r["issue_id"] == iid for r in runs), "运行范围不符")
+    comments = api("issue", "comment", "list", iid, "--roots-only", "--summary", "--compact")
+    comments = comments.get("comments", []) if isinstance(comments, dict) else comments
+    # Avoid raw provider errors and tool output that can contain credentials.
+    recent = [dict(id=r["id"], agent=r.get("agent_id"), runtime=r.get("runtime_id"), status=r["status"],
+                   started=r.get("started_at"), finished=r.get("completed_at"), created=r["created_at"])
+              for r in runs[:5]]
+    selected = sorted(comments, key=lambda c: time_of(c["created_at"]), reverse=True)[:4]
+    meta = item.get("metadata") or {}
+    return dict(issue=iid, identifier=item["identifier"], title=preview(item.get("title"), 240),
+                status=item["status"], revision=item.get("revision"), fingerprint=fingerprint(item),
+                description=preview(item.get("description"), 3000), labels=sorted(labels(item)), runs=recent,
+                comments=[dict(id=c["id"], created=c["created_at"], text=preview(c.get("content"), 1800)) for c in selected],
+                facts={k: obj(meta.get(k)) if k in {"mtw_qa_retry", "mtw_native_claim"} else meta.get(k)
+                       for k in ("mtw_qa_retry", "mtw_native_claim", "mtw_result", "mtw_consumed",
+                                 "mtw_ticket", "mtw_human_action", "mtw_qa_action", "mtw_pr") if k in meta},
+                usage=api("issue", "usage", iid), repository=state["repository"], branch=state["branch"])
+
+
+def snapshot(source, target):
+    """A repair candidate contains workflow code only, excluding caches and local credentials."""
+    require(source.is_dir() and source.resolve() == source, "MTW 源码路径无效")
+    manifest = {}
+    for path in sorted(source.rglob("*")):
+        rel = path.relative_to(source)
+        if any(x.startswith(".") or x in {"__pycache__", "node_modules"} for x in rel.parts):
+            continue
+        require(not path.is_symlink() and path.resolve() == path, "源码重定向")
+        if not path.is_file() or path.suffix not in {".py", ".mjs", ".tmpl", ".md", ".txt", ".json"}:
+            continue
+        body = path.read_bytes()
+        dest = target / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(body)
+        manifest[rel.as_posix()] = hashlib.sha256(body).hexdigest()
+    return manifest
+
+
+def followup(home, state, api, data, now):
+    """Reopen is not completion. Compare actual later runs, stages and final state."""
+    for key, case in data["cases"].items():
+        if case.get("status") not in {"submitted", "applied", "diagnosed", "waiting", "failed", "patch_pending"}:
+            continue
+        item = api("issue", "get", case["issue"])
+        require(item["workspace_id"] == state["workspace"] and item["project_id"] == state["project"], "工单范围改变")
+        if item["status"] in {"done", "cancelled", "canceled"}:
+            case["outcome"] = dict(status="closed", at=now.isoformat(), issue_status=item["status"],
+                                   attributed=bool(case.get("applied_at")))
+            continue
+        if case.get("packet"):
+            original = {r["id"] for r in case["packet"]["runs"]}
+            runs = api("issue", "runs", item["id"])
+            cutoff = time_of(case.get("applied_at") or case.get("finished") or now.isoformat()).timestamp()
+            newer = [r for r in runs if r["id"] not in original and time_of(r["created_at"]).timestamp() >= cutoff]
+            case["outcome"] = dict(status="advanced" if newer else "awaiting_dispatch", runs=len(newer),
+                                   succeeded=sum(r["status"] == "completed" for r in newer), at=now.isoformat(),
+                                   attributed=bool(case.get("applied_at")))
+
+
+def choose(items, report, data, now):
+    candidates = {d["issue"]: d for d in report.get("issues", [])
+                  if d["cause"] in {"worker_reported_human", "qa_reported_human", "manual",
+                      "infrastructure_retry_exhausted", "qa_exhausted_wait_guard", "qa_exhausted_wait_fixture",
+                      "ci_origin_now_green", "wait_guard", "wait_fixture", "long_run", "handoff", "queue", "await_dispatch"}}
+    ordered = sorted((r for r in items if r["identifier"] in candidates),
+                     key=lambda r: (HUMAN not in labels(r), r["created_at"], r["id"]))
+    focus = data.get("focus")
+    if focus and not focus.get("case") and focus["until"] > now.timestamp():
+        selected = [r for r in items if r["id"] == focus["issue"]]
+        if selected:
+            return selected[0], candidates.get(selected[0]["identifier"], dict(cause="focused_verification"))
+    for item in ordered:
+        old = [c for c in data["cases"].values() if c["issue"] == item["id"]
+               and c.get("status") != "installation_failed"]
+        fp = fingerprint(item)
+        if any(c["fingerprint"] == fp and now.timestamp() - c["at"] < (
+                max(60, c["report"].get("next_check_minutes", 60)) * 60
+                if c.get("report", {}).get("action") in {"wait", "handoff"} else 86400) for c in old):
+            continue
+        rounds = [c for k, c in data["cases"].items() if c["issue"] == item["id"]
+                  and budget_kind(data, k) == "automatic" and not c.get("previous")
+                  and c["at"] > now.timestamp() - 86400]
+        if len(rounds) >= MAX_AUTO_ROUNDS:
+            continue
+        failed_again = HUMAN in labels(item) and any(c.get("resumed") and c["fingerprint"] != fp for c in old)
+        if old and not failed_again and max(c["at"] for c in old) > now.timestamp() - 3600:
+            continue
+        return item, candidates[item["identifier"]]
+    return None
+
+
+def apply_report(home, state, b, api, key, case, report, now, authorize):
+    """Apply an evidence-backed request; retain the distinction between diagnosis and recovery."""
+    answer = case["report"]
+    item = api("issue", "get", case["issue"])
+    require(scoped(item, state), "案例工单范围已变化")
+    action = answer["action"]
+    receipt_path = case_dir(home, key) / "patch-receipt.json"
+    already_published = action == "patch" and receipt_path.exists() and json.loads(
+        receipt_path.read_text(encoding="utf8")).get("status") in {"published_local", "deployed"}
+    if fingerprint(item) != case["fingerprint"] and not already_published:
+        case.update(status="diagnosed", application="原单已变化，保留诊断供复查")
+        return
+    if action == "patch":
+        if report.get("hold"):
+            case.update(status="waiting", application=report["hold"])
+            return
+        root = receipt_path.parent
+        if not receipt_path.exists():
+            install_patch(home, state, b, case, root, authorize)
+        elif not case.get("verified_release"):
+            # Older or interrupted publications have no trusted pin in the controller journal.
+            receipt = json.loads(receipt_path.read_text(encoding="utf8"))
+            checked = dict(case)
+            changed = validate_patch(root, checked)
+            require(receipt.get("files") == patch_hashes(changed)
+                    and receipt.get("release", checked["verified_release"]) == checked["verified_release"],
+                    "历史发布记录与复验版本不符")
+            case["verified_release"] = checked["verified_release"]
+            receipt["verified_release"] = checked["verified_release"]
+            save(receipt_path, receipt)
+        case["status"] = "patch_pending"
+        save(home / JOURNAL, journal_with_case(home, state, key, case))
+        case["application"] = deploy_patch(home, state, b, root, api, authorize,
+                                          verified_release=case["verified_release"])
+        receipt = json.loads(receipt_path.read_text(encoding="utf8"))
+        original_agent = obj(case["packet"].get("facts", {}).get("mtw_native_claim")).get("agent")
+        if original_agent and original_agent not in receipt.get("pending", []) and state["embedded"]["dispatcher_agent"] not in receipt.get("pending", []):
+            case.setdefault("applied_at", now.isoformat())
+            restore_repaired_issue(home, state, api, key, case, now, authorize)
+        if case["application"] == "deployed":
+            case.update(status="applied", applied_at=now.isoformat())
+    elif action == "retry_guard":
+        if report.get("hold"):
+            case.update(status="waiting", application=report["hold"])
+            return
+        from project_rsi_worker import retry_plan
+        from project_rsi import control
+        authorize()
+        require(not control(state, api, now)[1], "项目保护状态已变化")
+        fresh = retry_plan(state, case, api)
+        value = fresh["metadata"]["mtw_qa_retry"]
+        retry = obj(value)
+        # Retain counters and reason; only make this one justified recheck due.
+        retry["retry_at"] = int(now.timestamp())
+        case["application"] = "retry_intent"
+        save(home / JOURNAL, journal_with_case(home, state, key, case))
+        require(api("issue", "get", fresh["id"])["metadata"]["mtw_qa_retry"] == value, "退避记录已变化")
+        api("issue", "metadata", "set", fresh["id"], "--key", "mtw_qa_retry", "--type", "string",
+            "--value", json.dumps(retry, separators=(",", ":")))
+        require(obj(api("issue", "get", fresh["id"])["metadata"]["mtw_qa_retry"]) == retry, "退避回读失败")
+        case.update(status="applied", application="environment_recheck", applied_at=now.isoformat())
+    elif action == "handoff":
+        case.update(status="waiting", application=report.get("hold") or "由原调度器核实交接")
+    else:
+        case.update(status="diagnosed", application="requires_decision" if action == "needs_human" else "diagnosis_recorded")
+    if not case.get("comment") and case.get("status") != "waiting":
+        text = (f"[RSI {key}]\n根因分析\n{answer['diagnosis']}\n\n证据\n"
+                + "\n".join("- " + e for e in answer["evidence"]) + f"\n\n处理与复查\n{answer['resolution']}"
+                + f"\n\nRSI 实际结果 {case.get('application')}。原单是否完成以原流程结果为准。")
+        # This marker is persisted before sending; uncertain comments are read
+        # back by marker, never blindly repeated.
+        case["comment"] = "pending"
+        save(home / JOURNAL, journal_with_case(home, state, key, case))
+        authorize()
+        result = api("issue", "comment", "add", item["id"], "--content", text)
+        case["comment"] = result.get("id", "posted") if isinstance(result, dict) else "posted"
+
+
+def journal_with_case(home, state, key, case):
+    data = journal(home, state)
+    data["cases"][key] = case
+    return data
+
+
+def restore_repaired_issue(home, state, api, key, case, now, authorize):
+    """Requeue only a verified, deployed repair of the unchanged completed human handoff."""
+    from project_rsi import control, reopen
+    import general_control
+    data = journal(home, state)
+    if case.get("resumed") or case.get("report", {}).get("action") != "patch" or not case.get("applied_at"):
+        return
+    receipt = json.loads((case_dir(home, key) / "patch-receipt.json").read_text(encoding="utf8"))
+    original = obj(case["packet"].get("facts", {}).get("mtw_native_claim"))
+    agent = original.get("agent")
+    if (not agent or agent in receipt.get("pending", [])
+            or state["embedded"]["dispatcher_agent"] in receipt.get("pending", [])
+            or receipt.get("status") not in {"published_local", "deployed"} or not receipt.get("release")
+            or receipt["release"] != case.get("verified_release")):
+        return
+    item = api("issue", "get", case["issue"])
+    m = item.get("metadata") or {}
+    claim = obj(m.get("mtw_native_claim"))
+    intent = case.get("resume_intent")
+    if not intent and fingerprint(item) != case["fingerprint"]:
+        return
+    if claim.get("run_id") != original.get("run_id") or claim.get("agent") != agent:
+        return
+    if intent and intent.get("original_run") != claim.get("run_id"):
+        return  # A fresh owner or Run is already responsible for this ticket.
+    if intent and HUMAN not in labels(item) and item["status"] == "todo" and not item.get("assignee_id"):
+        case["resumed"] = True
+        return
+    protected = ("mtw_pr", "mtw_remote", "mtw_published", "mtw_merged", "mtw_delivery", "mtw_native_handoff",
+                 "mtw_candidate", "mtw_merge_request", "mtw_ci_origin", "mtw_intake_requests")
+    if (HUMAN not in labels(item) or claim.get("role") not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")
+            or m.get("mtw_result") not in {str(m.get("mtw_ticket")) + ":" + code for code in
+                (("human", "wait_guard", "wait_fixture") if claim.get("role") == "qa" else ("human",))}
+            or human_decision(m) or any(k in m for k in protected)):
+        return
+    focus = data.get("focus", {})
+    ancestor = key
+    for _ in range(4):
+        if ancestor == focus.get("case") or not ancestor:
+            break
+        ancestor = data.get("cases", {}).get(ancestor, {}).get("previous")
+    reviewed = (bool(focus.get("case")) and focus.get("issue") == case["issue"] and focus.get("case") == ancestor
+                and focus.get("until", 0) > now.timestamp() and bool(case["packet"].get("objective")))
+    # A targeted administrator review can resolve a model's decision request.
+    # Explicit human-action metadata and all protected workflow states above remain binding.
+    if not reviewed and any(c.get("issue") == case["issue"] and c.get("fingerprint") == case["fingerprint"]
+                            and c.get("report", {}).get("action") == "needs_human" for c in data["cases"].values()):
+        return
+    from project_rsi import worker_release
+    for aid in (agent, state["embedded"]["dispatcher_agent"]):
+        require(worker_release(api("agent", "get", aid)) == receipt["release"], "原执行节点或调度器未运行已验证修复版本")
+    proof = "RSI 技术修复已通过独立验证并更新原执行节点和调度器"
+
+    def probe():
+        authorize()
+        require(not control(state, api, datetime.now(timezone.utc))[1],
+                "恢复期间工作窗口或保护状态变化")
+        fresh = api("issue", "get", case["issue"])
+        fm = fresh.get("metadata") or {}
+        require(not human_decision(fm) and not any(k in fm for k in protected)
+                and fingerprint(dict(fresh, status=item["status"], assignee_id=item.get("assignee_id"),
+                                     labels=item["labels"])) == fingerprint(item), "恢复期间原单决策或票据变化")
+        plan = general_control.unblock_plan(state, api, fresh, state["embedded"]["dispatcher_agent"], None)
+        return dict(plan, proof=proof)
+
+    plan = probe()
+    case.setdefault("resume_intent", dict(at=now.isoformat(), original_run=plan["run"]))
+    save(home / JOURNAL, journal_with_case(home, state, key, case))
+    reopen(state, api, plan, probe)
+    case["resumed"] = True
+
+
+def verifier_feedback(root, error):
+    parts = [preview(str(error), 400)]
+    for name in ("verification.log", "node-verification.log"):
+        path = root / name
+        if path.is_file() and path.resolve() == path:
+            text = path.read_text(encoding="utf8", errors="replace")
+            parts.append(name + "\n" + preview(text[-6500:], 6500))
+    return "\n".join(parts)[-9000:]
+
+
+def revision_candidate(home, state, binding, data, api, report, now, authorize):
+    """A verifier rejection returns the existing candidate to the model with concrete failures."""
+    revisions = [(key, c) for key, c in data["cases"].items() if c.get("status") == "needs_revision"]
+    for previous_key, previous in revisions:
+        if budget_kind(data, previous_key) != "operator" and budget_usage(data, now)["automatic"] >= MAX_DAILY:
+            continue
+        if previous.get("attempt", 0) >= 2:
+            previous.update(status="diagnosed", application="revision_budget_exhausted")
+            continue
+        item = api("issue", "get", previous["issue"])
+        if not scoped(item, state) or fingerprint(item) != previous["fingerprint"]:
+            previous.update(status="diagnosed", application="original_changed_during_revision")
+            continue
+        key = digest([previous_key, now.isoformat()])[:32]
+        root = case_dir(home, key)
+        root.mkdir(parents=True, exist_ok=False)
+        base = snapshot(Path(binding["source"]), root / "candidate")
+        older = case_dir(home, previous_key) / "candidate"
+        review_tests = {}
+        # Warm-start the permitted changes and newly added regression tests.
+        # Protected files and existing baseline tests always come from source.
+        for path in older.rglob("*"):
+            if not path.is_file() or path.resolve() != path:
+                continue
+            rel = path.relative_to(older).as_posix()
+            if rel in EDITABLE or (rel not in previous["base"] and re.fullmatch(r"tests/test_rsi_[a-z0-9_]+\.(?:py|mjs)", rel)):
+                body = path.read_bytes()
+                before = previous["base"].get(rel)
+                if before and hashlib.sha256(body).hexdigest() == before:
+                    continue
+                # Never overwrite a source edit made while the previous model ran.
+                if before and base.get(rel) != before:
+                    continue
+                target = root / "candidate" / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(body)
+                if re.fullmatch(r"tests/test_rsi_[a-z0-9_]+_review\.(?:py|mjs)", rel):
+                    review_tests[rel] = hashlib.sha256(body).hexdigest()
+        body = packet(state, item, api)
+        body.update(case=key, source=binding["source"], candidate=str(root / "candidate"),
+                    cause="verifier_rejected_patch", feedback=previous["feedback"])
+        if budget_kind(data, previous_key) == "operator":
+            body["objective"] = previous["packet"].get("objective", "管理员指定案例的修订")
+        save(root / "context.json", body)
+        current = dict(issue=item["id"], identifier=item["identifier"], fingerprint=fingerprint(item),
+                       at=int(now.timestamp()), status="reserved", packet=body, base=base,
+                       previous=previous_key, attempt=previous.get("attempt", 0) + 1,
+                       budget=budget_kind(data, previous_key))
+        current["review_tests"] = review_tests
+        previous.update(status="revision_requested", revision=key)
+        data["cases"][key] = current
+        authorize()
+        save(home / JOURNAL, data)
+        api("autopilot", "trigger", binding["engineer"]["rule"])
+        return dict(created=item["identifier"], case=key, revision=current["attempt"])
+    return None
+
+
+def wake_repaired(home, state, data, api, now, authorize):
+    """Coalesce repaired handoffs into one wake; persist intent before the request."""
+    from project_rsi import control, dispatch_state
+    ready = [(key, c) for key, c in data["cases"].items() if c.get("resumed") and not c.get("wake_intent")
+             and c.get("outcome", {}).get("status") == "awaiting_dispatch"]
+    if not ready or control(state, api, now)[1] or not dispatch_state(state, api, now)[1]:
+        return
+    eligible = []
+    for key, case in ready:
+        item = api("issue", "get", case["issue"])
+        if (scoped(item, state) and item["status"] == "todo" and not item.get("assignee_id")
+                and HUMAN not in labels(item) and obj(item["metadata"].get("mtw_native_claim")).get("run_id")
+                == case.get("resume_intent", {}).get("original_run")):
+            eligible.append(case)
+    if not eligible:
+        return
+    authorize()
+    stamp = datetime.now(timezone.utc)
+    require(not control(state, api, stamp)[1] and dispatch_state(state, api, stamp)[1], "派单或工作窗口已变化")
+    for case in eligible:
+        case["wake_intent"] = stamp.isoformat()
+    save(home / JOURNAL, data)
+    api("autopilot", "trigger", state["autopilot_id"])
+
+
+def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
+    """One analysis in flight, six per day, with deduplication and durable write intents."""
+    if not binding.get("engineer"):
+        return {}
+    data = journal(home, state)
+    e = binding["engineer"]
+    agent, rule = check_engineer(binding, state, api)
+    for key, case in data["cases"].items():
+        if case.get("status") not in {"patch_pending", "revision_requested"}:
+            continue
+        newer = [(k, c) for k, c in data["cases"].items() if c["issue"] == case["issue"]
+                 and c["at"] > case["at"] and c.get("applied_at") and c.get("report", {}).get("action") == "patch"]
+        if newer:
+            latest, _ = max(newer, key=lambda value: value[1]["at"])
+            case.update(status="superseded", application="superseded_by_later_repair", superseded_by=latest)
+    for key, case in data["cases"].items():
+        receipt = case_dir(home, key) / "patch-receipt.json"
+        if case.get("status") == "revision_requested" and receipt.is_file():
+            value = json.loads(receipt.read_text(encoding="utf8"))
+            source = Path(binding["source"])
+            if value.get("status") == "published_local" and all(
+                    (source / rel).is_file() and hashlib.sha256((source / rel).read_bytes()).hexdigest() == expected
+                    for rel, expected in value.get("files", {}).items()):
+                case.update(status="patch_pending", application="deployment_pending")
+    runs = api("autopilot", "runs", e["rule"], "--limit", "20")["runs"]
+    for case in data["cases"].values():
+        if case.get("status") not in {"reserved", "running"}:
+            continue
+        after = [r for r in runs if time_of(r["created_at"]).timestamp() >= case["at"] - 2]
+        if after:
+            run = min(after, key=lambda r: time_of(r["created_at"]))
+            case["analysis_run"] = run["id"]
+            case["status"] = "failed" if run["status"] in RUN_TERMINAL else "running"
+        elif now.timestamp() - case["at"] > 120:
+            case.update(status="failed", application="trigger_unconfirmed")
+        if now.timestamp() - case["at"] > MAX_MINUTES * 60:
+            case["overdue"] = True
+    for key, case in data["cases"].items():
+        if (case.get("report") or case.get("status") not in {"reserved", "running", "failed"}
+                or case.get("report_rejected")):
+            continue
+        try:
+            report_file = case_dir(home, key) / "report.json"
+            if not report_file.is_file():
+                continue
+            require(report_file.resolve() == report_file and report_file.stat().st_size < 25000, "报告文件重定向或超限")
+            envelope = json.loads(report_file.read_text(encoding="utf8"))
+            require(isinstance(envelope, dict), "报告格式不符")
+            matches = [r for r in runs if r["id"] == envelope.get("analysis_run")]
+            require(len(matches) == 1 and matches[0]["autopilot_id"] == e["rule"]
+                    and matches[0]["source"] == "manual" and matches[0]["id"] == case.get("analysis_run")
+                    and abs(time_of(matches[0]["created_at"]).timestamp() - case["at"]) < 120
+                    and envelope.get("case") == key and envelope.get("fingerprint") == case["fingerprint"], "报告运行身份不符")
+            # finish may precede a final worker error. Never apply a still-running worker's report.
+            if matches[0]["status"] not in RUN_TERMINAL:
+                continue
+            require(matches[0]["status"] == "completed", "分析运行未成功完成")
+            require(isinstance(envelope.get("finished"), str), "报告缺少完成时间")
+            time_of(envelope["finished"])
+            answer = validate_report(envelope["report"])
+        except (ValueError, TypeError, KeyError) as error:
+            if scheduled:
+                case.update(status="failed", application="report_rejected", report_rejected=True,
+                            error=type(error).__name__)
+            continue
+        if scheduled:
+            case.update(status="submitted", report=answer, analysis_run=envelope["analysis_run"], finished=envelope["finished"])
+    if scheduled:
+        for key, case in data["cases"].items():
+            if case.get("status") in {"submitted", "waiting", "patch_pending"}:
+                try:
+                    apply_report(home, state, binding, api, key, case, report, now, authorize)
+                except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    receipt = case_dir(home, key) / "patch-receipt.json"
+                    published = receipt.is_file() and json.loads(receipt.read_text(encoding="utf8")).get("status") in {"published_local", "deployed"}
+                    retry_patch = not published and case.get("report", {}).get("action") == "patch" and case.get("attempt", 0) < 2
+                    case.update(status="patch_pending" if published else "needs_revision" if retry_patch else "diagnosed",
+                                application="deployment_pending" if published else "verification_failed", error=type(error).__name__,
+                                feedback=verifier_feedback(case_dir(home, key), error))
+                save(home / JOURNAL, data)
+    followup(home, state, api, data, now)
+    if scheduled:
+        wake_repaired(home, state, data, api, now, authorize)
+    active = [r for r in runs if r["status"] not in RUN_TERMINAL]
+    usage = budget_usage(data, now)
+    spent = usage["automatic"]
+    focus = data.get("focus") or {}
+    explicit = bool(focus.get("issue") and not focus.get("case") and focus.get("until", 0) > now.timestamp())
+    focused_revision = any(c.get("status") == "needs_revision" and budget_kind(data, k) == "operator"
+                           for k, c in data["cases"].items())
+    summary = dict(cases=len(data["cases"]), daily=spent, operator_daily=usage["operator"],
+                   total_daily=sum(usage.values()), daily_limit=MAX_DAILY, active=len(active),
+                   diagnoses=sum(bool(c.get("report")) for c in data["cases"].values()),
+                   applied=sum(bool(c.get("applied_at")) for c in data["cases"].values()),
+                   advanced=sum(c.get("outcome", {}).get("status") == "advanced" and c["outcome"].get("attributed")
+                                for c in data["cases"].values()),
+                   observed_progress=sum(c.get("outcome", {}).get("status") in {"advanced", "closed"}
+                                         for c in data["cases"].values()))
+    if scheduled:
+        save(home / JOURNAL, data)
+    # Paused Dispatch is observed but RSI still diagnoses the queue. Explicit
+    # operator holds, quota failures or a paused reasoning rule block new model work.
+    stopped = report.get("hold") not in (None, "派单规则已暂停")
+    if (not scheduled or stopped or rule["status"] != "active" or agent["status"] != "idle"
+            or active or (spent >= MAX_DAILY and not explicit and not focused_revision)
+            or any(c.get("status") in {"reserved", "running"} for c in data["cases"].values())):
+        return summary
+    if (revision := revision_candidate(home, state, binding, data, api, report, now, authorize)):
+        summary.update(revision)
+        return summary
+    items = [r for r in open_issues(state, api) if scoped(r, state)]
+    selected = choose(items, report, data, now)
+    if not selected:
+        return summary
+    item, detail = selected
+    is_operator = explicit and focus["issue"] == item["id"]
+    if spent >= MAX_DAILY and not is_operator:
+        return summary
+    latest = api("issue", "get", item["id"])
+    require(scoped(latest, state) and fingerprint(latest) == fingerprint(item), "分析前工单状态已变化")
+    item = latest
+    key = digest([item["id"], fingerprint(item), now.isoformat()])[:32]
+    root = case_dir(home, key)
+    root.mkdir(parents=True, exist_ok=False)
+    # Snapshots are evidence directories under the existing project cache.
+    candidate = root / "candidate"
+    source = Path(binding["source"])
+    base = snapshot(source, candidate)
+    body = packet(state, item, api)
+    body.update(cause=detail["cause"], case=key, candidate=str(candidate), source=str(source))
+    focus = data.get("focus")
+    if focus and not focus.get("case") and focus["issue"] == item["id"] and focus["until"] > now.timestamp():
+        body["objective"] = focus["objective"]
+        focus["case"] = key
+    save(root / "context.json", body)
+    case = dict(issue=item["id"], identifier=item["identifier"], fingerprint=fingerprint(item), at=int(now.timestamp()),
+                status="reserved", packet=body, base=base, budget="operator" if is_operator else "automatic")
+    data["cases"][key] = case
+    authorize()
+    require(api("issue", "get", item["id"])["revision"] == item["revision"], "分析派发前工单已变化")
+    save(home / JOURNAL, data)
+    api("autopilot", "trigger", e["rule"])
+    summary.update(created=item["identifier"], case=key)
+    return summary
+
+
+def patch_hashes(changed):
+    return {rel: hashlib.sha256(body).hexdigest() for rel, body in changed.items()}
+
+
+def validate_patch(root, case):
+    from runtime_bundle import _files, _version
+    candidate = root / "candidate"
+    runtime_before = _files(candidate, use_cache=False)
+    for rel, expected in case.get("review_tests", {}).items():
+        path = candidate / rel
+        require(path.is_file() and path.resolve() == path
+                and hashlib.sha256(path.read_bytes()).hexdigest() == expected, "返修不得删除或修改独立复核用例")
+    changed = {}
+    for rel, before in case["base"].items():
+        path = candidate / rel
+        require(path.is_file() and path.resolve() == path, "候选删除或重定向了基线文件")
+        body = path.read_bytes()
+        if hashlib.sha256(body).hexdigest() != before:
+            require(rel in EDITABLE, "修复超出允许的流水线文件")
+            changed[rel] = body
+    for path in candidate.rglob("*"):
+        if any(p.startswith(".") or p == "__pycache__" for p in path.relative_to(candidate).parts):
+            continue
+        require(not path.is_symlink() and path.resolve() == path, "候选重定向")
+        if path.is_file() and path.relative_to(candidate).as_posix() not in case["base"]:
+            rel = path.relative_to(candidate).as_posix()
+            require(re.fullmatch(r"tests/test_rsi_[a-z0-9_]+\.(?:py|mjs)", rel), "只能新增 RSI 回归测试")
+            changed[rel] = path.read_bytes()
+    require(changed and any(rel.startswith("tests/") for rel in changed), "代码修复必须新增回归测试")
+    require(EDITABLE.intersection(changed), "代码修复必须包含运行代码或模板变更")
+    for rel, body in changed.items():
+        if rel.endswith(".py"):
+            compile(body, rel, "exec")
+    # Discovery contracts depend on the package name in SKILL.md. Execute in
+    # the canonical package directory, independently of the case directory name.
+    verified = root / "verification" / "multica-team-workflow"
+    if verified.exists():
+        import shutil
+        require(verified.resolve() == verified, "验证目录重定向")
+        shutil.rmtree(verified)
+    manifest = snapshot(candidate, verified)
+    require(manifest == {**case["base"], **patch_hashes(changed)}
+            and _files(verified, use_cache=False) == runtime_before, "验证快照与审查内容不符")
+    # Execute the standard unchanged contract runner, not model-supplied commands.
+    log = root / "verification.log"
+    with log.open("wb") as output:
+        proc = subprocess.run([sys.executable, "-B", str(verified / "tests/contracts.py"), "all"],
+                              stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=1200)
+    require(proc.returncode == 0, "候选未通过全部契约测试")
+    if any(rel.endswith(".mjs") for rel in changed):
+        tests = [verified / "tests/doki_qa.test.mjs", *sorted((verified / "tests").glob("test_rsi_*.mjs"))]
+        with (root / "node-verification.log").open("wb") as output:
+            result = subprocess.run(["node", "--test", *map(str, tests)], stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.STDOUT, timeout=180)
+        require(result.returncode == 0, "候选未通过 QA 浏览器保护回归测试")
+    require(_files(candidate, use_cache=False) == runtime_before == _files(verified, use_cache=False),
+            "验证期间候选运行代码发生变化")
+    case["verified_release"] = _version(runtime_before)
+    return changed
+
+
+def replace_bytes(target, body):
+    """Keep the original source intact if writing the replacement fails."""
+    require(target.resolve() == target, "源码路径发生重定向")
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=".rsi-", suffix=".tmp")
+    pending = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def refresh_controller_baseline(home, binding, case, root):
+    """Only administrator-installed, immutable RSI control files may refresh the baseline."""
+    source = Path(binding["source"])
+    # An administrator may update RSI itself during a long analysis. Bring only
+    # unchanged RSI controller files forward from the signed installed snapshot,
+    # then include them in the independent verification. Model edits cannot do this.
+    signed = home / "releases" / binding["release"]
+    changed = False
+    for rel, before in list(case["base"].items()):
+        if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker)?\.py", rel):
+            continue
+        candidate = root / "candidate" / rel
+        current = source / rel
+        pinned = signed / rel
+        if (pinned.is_file() and candidate.is_file() and current.is_file()
+                and hashlib.sha256(candidate.read_bytes()).hexdigest() == before
+                and current.read_bytes() == pinned.read_bytes()):
+            body = pinned.read_bytes()
+            changed = changed or hashlib.sha256(body).hexdigest() != before
+            candidate.write_bytes(body)
+            case["base"][rel] = hashlib.sha256(body).hexdigest()
+    # Corresponding controller regressions are explicitly hashed into the
+    # administrator-signed binding. A model cannot change this test baseline.
+    for rel, expected in binding.get("controller_tests", {}).items():
+        require(re.fullmatch(r"tests/test_project_rsi[a-z0-9_]*\.py", rel), "控制器测试路径异常")
+        original = source / rel
+        candidate = root / "candidate" / rel
+        before = case["base"].get(rel)
+        untouched = (candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == before) if before else not candidate.exists()
+        if untouched and original.is_file() and hashlib.sha256(original.read_bytes()).hexdigest() == expected:
+            body = original.read_bytes()
+            changed = changed or before != expected
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.write_bytes(body)
+            case["base"][rel] = expected
+    return changed
+
+
+def install_patch(home, state, binding, case, root, authorize):
+    """Publish a tested MTW change locally; node installation is recorded separately."""
+    from installation_lock import installation_lock
+    source = Path(binding["source"])
+    refresh_controller_baseline(home, binding, case, root)
+    changed = validate_patch(root, case)
+    with installation_lock(source, "RSI verified code repair"):
+        authorize()
+        for rel in changed:
+            target = source / rel
+            require(target.resolve() == target, "源码路径重定向")
+            if rel in case["base"]:
+                require(hashlib.sha256(target.read_bytes()).hexdigest() == case["base"][rel], "源码已有并发修改")
+            else:
+                require(not target.exists(), "同名测试已由其他任务创建")
+        receipt = dict(files=patch_hashes(changed), status="verified", verified_release=case["verified_release"])
+        save(root / "patch-receipt.json", receipt)
+        backups = {rel: (source / rel).read_bytes() if (source / rel).exists() else None for rel in changed}
+        published = []
+        try:
+            for rel, body in changed.items():
+                target = source / rel
+                replace_bytes(target, body)
+                published.append(rel)
+        except OSError:
+            for rel in reversed(published):
+                target = source / rel
+                if target.read_bytes() != changed[rel]:
+                    continue  # A concurrent editor owns this file now.
+                if backups[rel] is None:
+                    target.unlink()
+                else:
+                    replace_bytes(target, backups[rel])
+            receipt["status"] = "publication_failed"
+            save(root / "patch-receipt.json", receipt)
+            raise
+        receipt["status"] = "published_local"
+        save(root / "patch-receipt.json", receipt)
+    return receipt
+
+
+def deploy_patch(home, state, binding, root, api, authorize, *, verified_release):
+    """Refresh idle nodes through existing MTW identity and Git-grant checks."""
+    import node_refresh as nodes
+    from installation_lock import installation_lock
+    from runtime_bundle import runtime_scripts
+    from workflow_admin import check_project_binding
+
+    receipt_file = root / "patch-receipt.json"
+    receipt = json.loads(receipt_file.read_text(encoding="utf8"))
+    require(verified_release and receipt.get("verified_release") == verified_release
+            and receipt.get("release", verified_release) == verified_release, "发布回执与验证版本不符")
+    if receipt["status"] == "deployed":
+        require(receipt.get("release") == verified_release, "缺少已部署版本")
+        return "deployed"
+    require(receipt["status"] == "published_local", "本地代码发布未完成")
+    source = Path(binding["source"])
+    candidate = root / "candidate"
+    # Deploy exactly the verified candidate. Unrelated work in the shared source
+    # tree is preserved and must not accidentally enter this repair's runtime.
+    for rel, expected in receipt["files"].items():
+        target = source / rel
+        require(target.is_file() and target.resolve() == target
+                and hashlib.sha256(target.read_bytes()).hexdigest() == expected, "已发布修复文件又被并发修改")
+    scripts = runtime_scripts(home, apply=True, source=candidate, expected_version=verified_release)
+    with installation_lock(home, "RSI verified workflow refresh"):
+        authorize()
+        live, workers = nodes.installation(home, Path(state["repo_dir"]), state.get("set_id"))
+        require(live == state, "管理员套件已变化")
+        all_nodes = workers["agents"] + nodes.native.native_agents(state)
+        # Render from the pinned release, including templates. The existing publisher
+        # independently checks identity, permissions and every managed setting.
+        code = ("import sys,json;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
+                "import node_refresh as n,multica_api as a;h=Path(sys.argv[2]);s,w=n.installation(h,Path(sys.argv[3]),sys.argv[4]);"
+                "a.workspace_id.set(s['workspace']);a.profile.set(None);"
+                "print(json.dumps({v['agent_id']:n.render(h,s,w,v,Path(sys.argv[1])) for v in w['agents']+n.native.native_agents(s)},ensure_ascii=False))")
+        result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code, str(scripts), str(home),
+                                 state["repo_dir"], state.get("set_id", "default")],
+                                capture_output=True, text=True, encoding="utf8", timeout=120)
+        require(result.returncode == 0, "候选节点渲染失败")
+        desired = json.loads(result.stdout)
+        require(set(desired) == {n["agent_id"] for n in all_nodes}, "节点清单不匹配")
+        roles = {n["role"][:-3].lower() for n in all_nodes}
+        changes = nodes.plan_changes(home, state, workers, roles, scripts, force=False,
+                                     render_node=lambda h, s, w, n, path: desired[n["agent_id"]],
+                                     authority=lambda: check_project_binding(api, workers, state, state["owner"]))
+        occupied = {r.get("assignee_id") for r in open_issues(state, api, "id,project_id,assignee_id")}
+        pending = []
+        for change in changes:
+            if change.agent["status"] != "idle" or change.agent["id"] in occupied:
+                pending.append(change.agent["id"])
+                continue
+            authorize()
+            from contextlib import redirect_stdout
+            from io import StringIO
+            with redirect_stdout(StringIO()):
+                nodes.publish(state, change, force=False)
+        receipt.update(release=scripts.parent.name, pending=pending,
+                       status="published_local" if pending else "deployed")
+        save(receipt_file, receipt)
+        return "awaiting_idle" if pending else "deployed"

@@ -43,6 +43,37 @@ class StoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 story.validate_path(self.item, self.claim | change, self.state)
 
+    def test_sandbox_reload_binds_the_named_issue_path_and_active_run(self):
+        path = dict(id="sandbox-reload", profile="creator", requires=[])
+        ticket = "1.nonce.qa.qa"
+        self.state["repo_dir"] = str(Path.cwd())
+        claim = dict(self.claim, role="qa", ticket=ticket)
+        description = (f"MTW_QA_SESSION {self.scope} nonce\n" + qa_paths.marker(path)
+                       + "- 功能 ID：`doki-cli-sdk-authoring`\n")
+        item = dict(self.item, description=description, id="issue", identifier="DOKI-207", status="in_progress",
+                    project_id="project", workspace_id="workspace", assignee_id="qa", assignee_type="agent",
+                    labels=[dict(name="mtw:type:explore")], metadata=dict(mtw_ticket=ticket, mtw_native_scope=self.scope,
+                                                                        mtw_native_claim=json.dumps(claim)))
+        run = dict(id="run", issue_id="issue", agent_id="qa", workspace_id="workspace", status="running")
+
+        def api(*args):
+            if args == ("issue", "get", "DOKI-207"):
+                return item
+            self.assertEqual(args, ("issue", "runs", "issue", "--active"))
+            return [run]
+
+        with (patch.dict(os.environ, {}, clear=True), patch.object(story.server, "_home_state", return_value=self.state),
+              patch.object(story, "repository_id", return_value=self.state["repository"]),
+              patch.object(story.api, "cli", side_effect=api)):
+            story.authorize_sandbox_reload(".", "run")
+            for target, changes in ((item, dict(identifier="DOKI-208")), (item, dict(project_id="elsewhere")),
+                                    (item, dict(description=description.replace("sandbox-reload", "other"))),
+                                    (item["metadata"], dict(mtw_consumed=ticket)), (run, dict(id="other")),
+                                    (run, dict(status="queued")), (run, dict(agent_id="other")),
+                                    (os.environ, dict(MULTICA_TASK_ID="other"))):
+                with self.subTest(changes=changes), patch.dict(target, changes), self.assertRaises(ValueError):
+                    story.authorize_sandbox_reload(".", "run")
+
     def test_live_deployment_slot_and_ticket_are_required(self):
         server = story.server
         sha = "a"*40

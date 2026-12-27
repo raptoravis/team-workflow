@@ -225,6 +225,12 @@ TEST_BUG_SOURCE_LABEL = "mtw:source:testbot"
 VERIFY_BUG_SOURCE_LABEL = "mtw:source:verifybot"
 FEATURE_LABEL = "mtw:type:feature"
 QA_OPTIMIZATION_LABEL = "mtw:type:optimization"
+PERFORMANCE_PROMPT = "make this 100x faster"
+PERFORMANCE_HINT = f"“{PERFORMANCE_PROMPT}”（提速 100 倍）仅为优化方向，不作为硬性验收指标。"
+PERFORMANCE_INTAKE = (
+    "性能或内存优化单写明可验证的收益、代表性负载和测量方法。"
+    f"在验收条件之外，单末只附一次完整提示「{PERFORMANCE_HINT}」"
+)
 TESTCASE_LABEL = "mtw:type:testcase"
 CATALOG_LABEL = "mtw:type:catalog"
 EXPLORE_LABEL = "mtw:type:explore"
@@ -232,6 +238,15 @@ LEGACY_EXPLORE_LABEL = "mtw:type:qa-session"
 EXPLORE_LABELS = frozenset({EXPLORE_LABEL, LEGACY_EXPLORE_LABEL})
 INTAKE_STAGE = "mtw:intake:pending"
 UNIFIED_INTAKE_MARKER = "MTW_NATIVE_UNIFIED_INTAKE 1"
+
+
+def clarify_performance_hint(kind: str, body: str) -> str:
+    """Qualify the standalone footer from older drafts before adding intake markers."""
+    if kind == "opt":
+        prefix, newline, last = body.rstrip().rpartition("\n")
+        if last.strip().casefold() == PERFORMANCE_PROMPT:
+            return prefix + newline + PERFORMANCE_HINT
+    return body
 
 
 def is_explore_labels(labels):
@@ -277,6 +292,21 @@ WORKFLOW_LABELS = frozenset({
 BOT_PAUSE_MARKER = "MTW_NATIVE_BOT_PAUSE 1"
 BOT_PAUSE_PREFIX = "mtw_dispatch_pause."
 WORK_WINDOW_KEY = "mtw_native_work_window"
+HUMAN_RECOVERY_KEY = "mtw_human_recovery"
+WORK_MODE_KEY = "mtw_native_work_mode"
+WORK_MODES = ("explore", "existing-only")
+WORK_MODE_MARKER = "MTW_NATIVE_WORK_MODE 1"
+WORK_SCHEDULE_WINDOWS_MARKER = "MTW_NATIVE_WORK_SCHEDULE 2"
+
+
+def parse_work_mode(raw):
+    if raw is None or raw == "":
+        return "explore"
+    if raw not in WORK_MODES:
+        raise ValueError("Invalid mtw_native_work_mode; expected explore or existing-only")
+    return raw
+
+
 WORK_SCHEDULE_KEY = "mtw_native_work_schedule"
 # Local native.json key: the encoded CONTROL schedule this machine last wrote or confirmed.
 WORK_SCHEDULE_SYNCED = "work_schedule_synced"
@@ -289,7 +319,7 @@ WORK_WINDOW_HOLD_VALUE = "scheduled_pause"
 FEISHU_NOTIFY_MARKER = "MTW_NATIVE_FEISHU_NOTIFY 1"
 WORK_WINDOW_DEFAULT_TIMEZONE = "Asia/Shanghai"
 WORK_SCHEDULE_DEFAULT_START = "09:00"
-WORK_SCHEDULE_DEFAULT_END = "17:00"
+WORK_SCHEDULE_DEFAULT_END = "18:00"
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 WORK_SCHEDULE_DEFAULT_DAYS = ("mon", "tue", "wed", "thu", "fri")
 WORK_WINDOW_MIN_SECONDS = 60
@@ -1214,6 +1244,9 @@ def work_window_summary(raw, now=None):
         out["started_at"] = data["started_at"]
     if data.get("schedule_date"):
         out["schedule_date"] = data["schedule_date"]
+    for key in ("schedule_start", "work_mode"):
+        if key in data:
+            out[key] = data[key]
     if data.get("duration_seconds") is not None:
         out["duration_seconds"] = data["duration_seconds"]
     if data.get("pause_at"):
@@ -1312,19 +1345,21 @@ def parse_work_window_range(spec):
     return start_norm, end_norm
 
 
-def default_work_schedule(timezone_name=WORK_WINDOW_DEFAULT_TIMEZONE):
+def default_work_schedule(timezone_name=WORK_WINDOW_DEFAULT_TIMEZONE, *, days=None):
     try:
         ZoneInfo(timezone_name)
     except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
         raise ValueError(f"Invalid work schedule timezone: {timezone_name!r}") from exc
-    return dict(
-        version=1,
-        enabled=True,
-        start=WORK_SCHEDULE_DEFAULT_START,
-        end=WORK_SCHEDULE_DEFAULT_END,
-        days=list(WORK_SCHEDULE_DEFAULT_DAYS),
-        timezone=timezone_name,
-    )
+    explore_days = parse_work_days(days) if days is not None else list(WORK_SCHEDULE_DEFAULT_DAYS)
+    other_days = [day for day in WEEKDAY_NAMES if day not in explore_days]
+    windows = [
+        dict(days=explore_days, start="00:00", end=WORK_SCHEDULE_DEFAULT_START, mode="existing-only"),
+        dict(days=explore_days, start=WORK_SCHEDULE_DEFAULT_START, end=WORK_SCHEDULE_DEFAULT_END, mode="explore"),
+        dict(days=explore_days, start=WORK_SCHEDULE_DEFAULT_END, end="24:00", mode="existing-only"),
+    ]
+    if other_days:
+        windows.append(dict(days=other_days, start="00:00", end="24:00", mode="existing-only"))
+    return parse_work_schedule(dict(version=2, enabled=True, windows=windows, timezone=timezone_name))
 
 
 def build_work_schedule(spec=None, *, days=None, timezone_name=None, previous=None):
@@ -1335,27 +1370,40 @@ def build_work_schedule(spec=None, *, days=None, timezone_name=None, previous=No
         ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
         raise ValueError(f"Invalid work schedule timezone: {tz_name!r}") from exc
+    if isinstance(spec, (list, tuple)):
+        if not spec:
+            raise ValueError("至少指定一个工作时间窗口")
+        if len(spec) == 1:
+            spec = spec[0]
+        else:
+            return _build_schedule_windows(spec, days, tz_name, prior)
+    if isinstance(spec, str) and ("@" in spec or "=" in spec):
+        return _build_schedule_windows([spec], days, tz_name, prior)
+    if spec is None and prior and prior.get("version") == 2:
+        windows = [dict(w, days=parse_work_days(days)) if days is not None else dict(w)
+                   for w in prior["windows"]]
+        return parse_work_schedule(dict(prior, windows=windows, timezone=tz_name))
     low = spec.strip().lower() if isinstance(spec, str) else None
     if low in ("off", "none", "disable", "disabled"):
         if days is not None:
             raise ValueError("--days cannot be combined with disabling the work schedule")
         return dict(version=1, enabled=False, timezone=tz_name)
     if low == "default":
-        start, end = WORK_SCHEDULE_DEFAULT_START, WORK_SCHEDULE_DEFAULT_END
-        resolved_days = parse_work_days(days) if days is not None else list(WORK_SCHEDULE_DEFAULT_DAYS)
-        return dict(version=1, enabled=True, start=start, end=end, days=resolved_days, timezone=tz_name)
+        return default_work_schedule(tz_name, days=days)
     if spec is not None:
         start, end = parse_work_window_range(spec)
         if days is not None:
             resolved_days = parse_work_days(days)
-        elif prior and prior.get("enabled"):
+        elif prior and prior.get("enabled") and prior.get("version") == 1:
             resolved_days = list(prior["days"])
         else:
             resolved_days = list(WORK_SCHEDULE_DEFAULT_DAYS)
         return dict(version=1, enabled=True, start=start, end=end, days=resolved_days, timezone=tz_name)
     if prior and not prior.get("enabled") and days is None:
         return dict(version=1, enabled=False, timezone=tz_name)
-    base = prior if prior and prior.get("enabled") else default_work_schedule(tz_name)
+    if not prior or not prior.get("enabled"):
+        return default_work_schedule(tz_name, days=days)
+    base = prior
     resolved_days = parse_work_days(days) if days is not None else list(base["days"])
     return dict(
         version=1,
@@ -1365,6 +1413,27 @@ def build_work_schedule(spec=None, *, days=None, timezone_name=None, previous=No
         days=resolved_days,
         timezone=tz_name,
     )
+
+
+def _build_schedule_windows(specs, days, timezone_name, prior):
+    default_days = (parse_work_days(days) if days is not None else
+                    list(prior["days"]) if prior and prior.get("enabled") and prior.get("version") == 1 else
+                    list(WORK_SCHEDULE_DEFAULT_DAYS))
+    windows = []
+    for spec in specs:
+        if not isinstance(spec, str):
+            raise ValueError("工作窗口须使用 [DAYS@]HH:MM-HH:MM[=MODE]")
+        left, sep, mode = spec.strip().partition("=")
+        entry = {}
+        if sep:
+            if mode not in WORK_MODES:
+                raise ValueError("工作窗口模式须为 explore 或 existing-only")
+            entry["mode"] = mode
+        day_spec, at, hours = left.partition("@")
+        entry["days"] = parse_work_days(day_spec) if at else default_days
+        entry["start"], entry["end"] = parse_work_window_range(hours if at else left)
+        windows.append(entry)
+    return parse_work_schedule(dict(version=2, enabled=True, timezone=timezone_name, windows=windows))
 
 
 def parse_work_schedule(raw):
@@ -1382,7 +1451,8 @@ def parse_work_schedule(raw):
         raise ValueError("Malformed mtw_native_work_schedule value")
     if not isinstance(data, dict):
         raise ValueError("Malformed mtw_native_work_schedule object")
-    if data.get("version", 1) != 1:
+    version = data.get("version", 1)
+    if type(version) is not int or version not in (1, 2):
         raise ValueError(f"Unsupported work schedule version: {data.get('version')!r}")
     enabled = data.get("enabled")
     if type(enabled) is not bool:
@@ -1394,6 +1464,27 @@ def parse_work_schedule(raw):
         raise ValueError(f"Invalid work schedule timezone: {tz_name!r}") from exc
     if not enabled:
         return dict(version=1, enabled=False, timezone=tz_name)
+    if version == 2:
+        raw_windows = data.get("windows")
+        if not isinstance(raw_windows, list) or not 1 <= len(raw_windows) <= 32:
+            raise ValueError("多窗口排班须包含 1 到 32 个工作窗口")
+        windows, intervals = [], {day: [] for day in WEEKDAY_NAMES}
+        for raw_window in raw_windows:
+            if not isinstance(raw_window, dict):
+                raise ValueError("工作窗口格式无效")
+            start, end = parse_work_window_range(f"{raw_window.get('start')}-{raw_window.get('end')}")
+            window = dict(start=start, end=end, days=parse_work_days(raw_window.get("days")))
+            if "mode" in raw_window:
+                if raw_window["mode"] not in WORK_MODES:
+                    raise ValueError("工作窗口模式须为 explore 或 existing-only")
+                window["mode"] = raw_window["mode"]
+            for day in window["days"]:
+                if any(start < stop and begin < end for begin, stop in intervals[day]):
+                    raise ValueError(f"工作时间窗口重叠：{day} {start}-{end}")
+                intervals[day].append((start, end))
+            windows.append(window)
+        windows.sort(key=lambda w: (w["start"], w["end"], w["days"], w.get("mode", "")))
+        return dict(version=2, enabled=True, windows=windows, timezone=tz_name)
     sh, sm, start_norm = _parse_hhmm(data.get("start"), label="work schedule start")
     eh, em, end_norm = _parse_hhmm(data.get("end"), label="work schedule end", allow_24=True)
     if (sh, sm) >= (eh, em):
@@ -1425,6 +1516,28 @@ def work_schedule_state(schedule, now=None):
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     tz = ZoneInfo(parsed["timezone"])
     local_now = now_utc.astimezone(tz)
+    if parsed.get("version") == 2:
+        periods = []
+        for offset in range(-7, 8):
+            day = local_now.date() + timedelta(days=offset)
+            for window in parsed["windows"]:
+                if WEEKDAY_NAMES[day.weekday()] not in window["days"]:
+                    continue
+                start = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+                sh, sm, _ = _parse_hhmm(window["start"], label="start")
+                eh, em, _ = _parse_hhmm(window["end"], label="end", allow_24=True)
+                begin = (start + timedelta(hours=sh, minutes=sm)).astimezone(timezone.utc)
+                end = (start + timedelta(hours=eh, minutes=em)).astimezone(timezone.utc)
+                periods.append((begin, end, window, day.isoformat()))
+        active = next((p for p in periods if p[0] <= now_utc < p[1]), None)
+        return dict(enabled=True, in_window=active is not None,
+                    period_date=active[3] if active else None,
+                    period_start=active[0] if active else None,
+                    period_end=active[1] if active else None,
+                    work_mode=active[2].get("mode") if active else None,
+                    active_window=dict(active[2]) if active else None,
+                    last_end=max((p[1] for p in periods if p[1] <= now_utc), default=None),
+                    next_open_at=min((p[0] for p in periods if p[0] > now_utc), default=None))
     sh, sm, _ = _parse_hhmm(parsed["start"], label="work schedule start")
     eh, em, _ = _parse_hhmm(parsed["end"], label="work schedule end", allow_24=True)
     allowed = {WEEKDAY_NAMES.index(d) for d in parsed["days"]}
@@ -1478,7 +1591,7 @@ def schedule_window_record(schedule, now=None):
     st = work_schedule_state(parsed, now=now_utc)
     if not st["in_window"]:
         raise ValueError("Current time is outside the recurring work schedule")
-    return dict(
+    record = dict(
         version=1,
         state="armed",
         mode="schedule",
@@ -1488,6 +1601,24 @@ def schedule_window_record(schedule, now=None):
         timezone=parsed["timezone"],
         armed_at=format_utc(now_utc),
     )
+    if parsed.get("version") == 2:
+        record["schedule_start"] = format_utc(st["period_start"])
+        if st["work_mode"] is not None:
+            record["work_mode"] = st["work_mode"]
+    return record
+
+
+def effective_work_mode(metadata, now=None):
+    """Explicit slot policies override the default mode; temporary windows use the default."""
+    default = parse_work_mode(metadata.get(WORK_MODE_KEY))
+    window = parse_work_window(metadata.get(WORK_WINDOW_KEY))
+    if window and window.get("mode") != "schedule" and not (
+            window.get("mode") == "drain" and window.get("origin") == "schedule"):
+        return default
+    schedule = parse_work_schedule(metadata.get(WORK_SCHEDULE_KEY))
+    if schedule and schedule.get("version") == 2:
+        return work_schedule_state(schedule, now).get("work_mode") or default
+    return default
 
 
 def work_schedule_summary(raw, now=None):
@@ -1505,13 +1636,14 @@ def work_schedule_summary(raw, now=None):
     st = work_schedule_state(parsed, now=now_utc)
     out = dict(
         enabled=True,
-        start=parsed["start"],
-        end=parsed["end"],
-        days=list(parsed["days"]),
         timezone=parsed["timezone"],
         in_window=st["in_window"],
         period_date=st["period_date"],
     )
+    if parsed.get("version") == 2:
+        out.update(version=2, windows=parsed["windows"], active_window=st["active_window"], work_mode=st["work_mode"])
+    else:
+        out.update(start=parsed["start"], end=parsed["end"], days=list(parsed["days"]))
     if st["period_end"] is not None:
         out["current_close_at"] = format_utc(st["period_end"])
         out["current_close_at_local"] = st["period_end"].astimezone(tz).isoformat()

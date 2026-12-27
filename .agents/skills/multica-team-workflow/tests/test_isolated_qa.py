@@ -16,6 +16,59 @@ import isolated_qa as runner
 
 
 class Sandbox(unittest.TestCase):
+    def test_encounter_supplement_is_version_bound_and_uses_only_the_preview_shell(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(runner, "versions", return_value=dict(deployed_sha=sha)):
+                for cases, expected in ((["encounter"], None), (["encounter"], "b"*40),
+                                        (["encounter", "billing"], sha)):
+                    with self.assertRaises(ValueError):
+                        runner.execute(root, cases, expected_sha=expected)
+            preview = root / "src/app/v3-orthogonal-preview/Preview.tsx"
+            preview.parent.mkdir(parents=True)
+            preview.write_text("function PreviewBody() { const switchTab = null; "
+                               "return <GameShell controller={controller} /> }", encoding="utf8")
+            web = runner.isolated_web
+            tests = root / "tests/e2e"
+            tests.mkdir(parents=True)
+            (tests / web.HOME).write_text("function mockAccount() {}\ntest('journey follows", encoding="utf8")
+            web.prepare_encounter(root)
+            self.assertIn("StoryHookContext.Provider", preview.read_text(encoding="utf8"))
+            spec = (tests / ("mtw-" + web.ENCOUNTER)).read_text(encoding="utf8")
+            self.assertIn("const touch = false", spec)
+            mobile = (tests / ("mtw-" + web.TOUCH)).read_text(encoding="utf8")
+            self.assertIn("const touch = true", mobile)
+            self.assertIn("target.tap()", mobile)
+            self.assertIn("npc-drawer-detail", spec)
+            self.assertEqual(set(web.CASES["encounter"]), {web.ENCOUNTER, web.TOUCH})
+            self.assertIn("test_tool_director_http.py", runner.PYTEST["encounter"][0])
+            preview.write_text("renamed component", encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "preview structure"):
+                web.prepare_encounter(root)
+
+    def test_retry_only_a_failed_remote_version_read(self):
+        sha = "a" * 40
+        version = dict(catalog_sha=sha, deployed_sha=sha)
+        with (patch.object(runner, "repository_id", return_value=runner.DOKI),
+              patch.object(runner, "git", return_value=sha), patch.object(runner.time, "sleep"),
+              patch.object(runner, "qa_versions", side_effect=[RuntimeError(), version, ValueError("drift")]) as get):
+            self.assertEqual(runner.versions(Path(".")), version)
+            with self.assertRaisesRegex(ValueError, "drift"):
+                runner.versions(Path("."))
+            self.assertEqual(get.call_count, 3)
+
+    def test_failed_encounter_keeps_local_diagnostic_but_cannot_pass(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "run") as run:
+            root = Path(tmp).resolve()
+            output = root / "encounter-out" / "failed"
+            output.mkdir(parents=True)
+            (output / "final.png").write_bytes(b"failed preview")
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(ValueError, "browser run failed"):
+                runner.run_browser("encounter", root / "frontend", {}, "http://127.0.0.1:1234", root)
+            self.assertEqual((root / "encounter-0-diagnostic.png").read_bytes(), b"failed preview")
+
     def test_time_binding_supplement_requires_matching_live_sha_and_all_cases(self):
         sha = "a" * 40
         with tempfile.TemporaryDirectory() as tmp:

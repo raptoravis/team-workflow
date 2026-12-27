@@ -68,6 +68,10 @@ def intake_closed(meta, now=None):
         return True
     window = parse_work_window(meta.get(WORK_WINDOW_KEY))
     if window is not None:
+        if window.get("state") == "armed" and window.get("mode") == "schedule":
+            schedule = parse_work_schedule(meta.get(WORK_SCHEDULE_KEY))
+            if schedule and schedule.get("version") == 2:
+                return not work_schedule_state(schedule, current_now)["in_window"]
         return (window.get("mode") == "drain" or window.get("state") == "paused"
                 or expired_cutoff(window, current_now) is not None)
     schedule = parse_work_schedule(meta.get(WORK_SCHEDULE_KEY))

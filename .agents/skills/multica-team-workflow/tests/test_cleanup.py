@@ -100,6 +100,87 @@ class Cleanup(unittest.TestCase):
     def mutations(self):
         return [a for a in self.calls if a[1] in {"delete", "update", "archive", "set"}]
 
+    def project_rsi_fixture(self):
+        import project_rsi_cleanup as rsi
+        from project_rsi_setup import CRON
+        state = dict(self.config, control_issue="ctrl", autopilot_id="auto", set_id="default")
+        (self.home / "native.json").write_text(json.dumps(state), encoding="utf8")
+        scope = rsi.scope_digest(state)
+        binding = {k: state[k] for k in rsi.KEYS}
+        binding.update(scope=scope, daemon="local", runtime_profile="private-profile",
+                       command_name="python", fixed_args=["fixed"], cron=CRON, trigger="clock",
+                       autopilot="scan-rule", agent="scanner", runtime="scanner-rt", instructions="scanner",
+                       prompt="MTW_PROJECT_RSI " + scope,
+                       engineer=dict(agent="repair", runtime="shared-general", rule="repair-rule",
+                                     instructions="repair", prompt="MTW_PROJECT_RSI_REPAIR " + scope))
+        (self.home / rsi.BINDING).write_text(json.dumps(binding), encoding="utf8")
+        key = "c"*32
+        root = self.home / rsi.CASES / key
+        (root / "candidate").mkdir(parents=True)
+        packet = dict(case=key, issue="one", candidate=str(root / "candidate"))
+        (root / "context.json").write_text(json.dumps(packet), encoding="utf8")
+        data = dict(scope=scope, cases={key: dict(packet=packet, issue="one", status="diagnosed")})
+        (self.home / rsi.JOURNAL).write_text(json.dumps(data), encoding="utf8")
+        (self.home / rsi.HISTORY).write_text(json.dumps(dict(scope=scope)), encoding="utf8")
+        for node, rid, title, name in ((binding, "scan-rule", rsi.TITLE, "mtw:RSI"),
+                                       (binding["engineer"], "repair-rule", rsi.REPAIR_TITLE, "mtw:RSI-修复")):
+            self.remote.append(dict(id=node["agent"], name=name, owner_id="owner", runtime_id=node["runtime"],
+                                    workspace_id="ws", instructions=node["instructions"], status="idle",
+                                    permission_mode="private"))
+            self.autos[rid] = dict(id=rid, title=title, created_by_type="member", created_by_id="owner",
+                                   assignee_type="agent", assignee_id=node["agent"], execution_mode="run_only",
+                                   description=node["prompt"], workspace_id="ws", project_id="p", status="paused")
+        profile = dict(id="private-profile", enabled=True, protocol_family="claude", daemon_id="local",
+                       command_name="python", fixed_args=["fixed"], display_name="mtw-project-rsi-" + scope)
+        trigger = dict(id="clock", autopilot_id="scan-rule", enabled=True, kind="schedule", timezone="Asia/Shanghai",
+                       cron_expression=CRON)
+
+        def api(*args, **kwargs):
+            if args[:2] in (("agent", "tasks"), ("autopilot", "runs")):
+                return [] if args[0] == "agent" else dict(runs=[])
+            if args[:3] == ("autopilot", "get", "scan-rule"):
+                return dict(autopilot=self.autos["scan-rule"], triggers=[trigger])
+            if args[:2] == ("autopilot", "update"):
+                self.autos[args[2]]["status"] = args[-1]
+                return {}
+            if args == ("runtime", "profile", "list"):
+                return [dict(profile)]
+            if args == ("runtime", "profile", "update", "private-profile", "--disabled"):
+                profile["enabled"] = False
+                return {}
+            return self.cli(*args, **kwargs)
+
+        self.enterContext(patch.object(c, "cli", side_effect=api))
+        return root, profile
+
+    def test_disabled_project_rsi_is_inventoried_and_retired_with_cache(self):
+        root, profile = self.project_rsi_fixture()
+        c.cleanup(self.args)
+        self.assertFalse(self.mutations())
+        self.assertTrue(root.exists())
+        self.assertTrue(profile["enabled"])
+        self.autos["scan-rule"]["status"] = "active"
+        self.args.apply = True
+        c.cleanup(self.args)
+        self.assertFalse(profile["enabled"])
+        self.assertFalse(self.home.exists())
+        self.assertFalse(self.autos)
+        self.assertEqual({a["id"] for a in self.remote if a.get("archived_at")}, {"agent", "repair", "scanner"})
+
+    def test_rsi_busy_or_changed_resources_and_unknown_files_prevent_removal(self):
+        root, profile = self.project_rsi_fixture()
+        self.args.apply = True
+        for target, change in ((self.remote[-1], dict(status="working")), (profile, dict(daemon_id="foreign")),
+                               (self.autos["repair-rule"], dict(assignee_id="other"))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                c.cleanup(self.args)
+        (root / "candidate" / "unrelated.txt").write_text("preserve", encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "未知 RSI"):
+            c.cleanup(self.args)
+        self.assertFalse(self.mutations())
+        self.assertTrue(profile["enabled"])
+        self.assertTrue(root.exists())
+
     def test_cleanup_rejects_member_other_admin_and_revoked_owner(self):
         for account, role in (("other", "admin"), ("other", "owner"), ("owner", "member"), ("owner", "guest")):
             self.account, self.workspace_role = account, role

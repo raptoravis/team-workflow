@@ -164,6 +164,37 @@ class FindingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             intake.submit(Server().client("qa"), "p", "s", "ctrl", "qa", self.token, "简化模块", "steps", "feature")
 
+    def test_legacy_speed_hint_is_qualified_before_marking_new_optimization_issues(self):
+        import issue_intake
+
+        hint = "make this 100x faster"
+        for kind, body, qualify in (
+            ("opt", "每条任务边只遍历一次\r\n\r\n" + hint + "\r\n", True),
+            ("opt", "每条回源记录只编码一次\n\n" + hint, True),
+            ("opt", "提速方向 “make this 100x faster” 仅供参考", False),
+            ("opt", "校验结果一致，P95 低于 80 ms", False),
+            ("opt", "正文引用 make this 100x faster 的含义", False),
+            ("opt", "delete half the codebase without breaking anything", False),
+            ("bug", "原始输入\n" + hint, False),
+        ):
+            with self.subTest(kind=kind, body=body):
+                server = Server()
+                intake.submit(server.client("qa"), "p", "s", "ctrl", "qa", self.token, "查询", body, kind)
+                with patch.object(issue_intake, "reserve_intake") as reserve:
+                    reserve.return_value.__enter__.return_value = "nonce"
+                    issue_intake.create(server.client("issue"), "p", "s", f"mtw:[{kind}] 查询", body)
+                self.assertEqual(len(server.rows), 2)
+                for row in server.rows:
+                    text, marker, _ = row["description"].rsplit("\n", 2)
+                    self.assertEqual(row["description"], intake.queue_drain.marked_body(text, marker, "s", row["title"]))
+                    if qualify:
+                        self.assertIn(body.splitlines()[0], text)
+                        self.assertEqual(text.count(hint), 1)
+                        self.assertIn("仅为优化方向，不作为硬性验收指标", text)
+                        self.assertNotIn(hint, text.splitlines())
+                    else:
+                        self.assertEqual(text.strip(), body)
+
     def test_deprecated_refactor_kind_is_accepted_by_issue_intake(self):
         import issue_intake
         created = []
@@ -464,6 +495,9 @@ class FindingTests(unittest.TestCase):
         issue_values["NODE"] = "agent"
         issue_rendered = instructions.render(issue_body, issue_values)
         self.assertIn("intake_handoff.py", issue_rendered)
+        self.assertIn("inspect --issue ISSUE_UUID --agent", issue_rendered)
+        self.assertIn("顶层 ticket", issue_rendered)
+        self.assertIn("MTW_INTAKE", issue_rendered)
         self.assertIn("mtw:type:testcase", issue_rendered)
         self.assertIn("mtw:type:catalog", issue_rendered)
         self.assertIn("mtw:source:issuebot", issue_rendered)

@@ -133,6 +133,17 @@ class Resilience(unittest.TestCase):
         self.assertNotIn(nd.NOTICE_KEY, meta)
         self.assertEqual(len(io.runs[item["id"]]), 1)
 
+    def test_technical_handoff_evidence_outlives_notification_acknowledgement(self):
+        for reason in ("infrastructure_retry_exhausted:run", "qa_exhausted_wait_guard"):
+            _, io, item = self.fixture._finished_dev()
+            d = self.runner(io)
+            meta = item["metadata"]
+            notice = dict(id="a"*32, reason=reason, ticket=meta["mtw_ticket"], owner=item["assignee_id"], consume=True)
+            meta[nd.NOTICE_KEY] = nd.compact_json(notice)
+            d._send_intervention(item, notice)
+            self.assertNotIn(nd.NOTICE_KEY, meta)
+            self.assertEqual(json.loads(meta[nd.HUMAN_RECOVERY_KEY]), notice)
+
     def test_unmapped_then_routed_without_dedupe_loss(self):
         _, io, item = self.fixture._finished_dev()
         meta = item["metadata"]

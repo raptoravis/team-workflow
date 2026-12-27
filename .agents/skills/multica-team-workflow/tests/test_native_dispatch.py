@@ -715,6 +715,18 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(issue["metadata"]["mtw_consumed"], ticket)
         self.assertIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
 
+    def test_review_dispatch_matches_windows_separators_only(self):
+        for root, expected in (("D:/work/issues", 1), ("D:/other/issues", 0), ("E:/work/issues", 0)):
+            with self.subTest(root=root):
+                cfg, io, issue = self._finished_dev()
+                for agent in io.agents:
+                    agent["instructions"] = agent["instructions"].replace('"/wt"', json.dumps(r"D:\work\issues"))
+                issue["metadata"]["mtw_issue_workspace"] = json.dumps(
+                    dict(root=root, state="ready", dev_runtime_id="rt-1"))
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(report["dispatched"], expected)
+                self.assertEqual(issue.get("assignee_id"), "agent-review" if expected else None)
+
     def test_handoff_dispatches_next_stage_once_per_pass(self):
         cfg, io, issue = self._finished_dev()
         meta = issue["metadata"]
@@ -2161,6 +2173,7 @@ class NativeDispatchTests(unittest.TestCase):
                          nd.REFACTOR_TARGET_RE.search(refactor_session["title"])[1])
         self.assertEqual(refactor_session["description"].count(nd.budget_line("refactor")), 1)
         self.assertIn("mtw:type:optimization", refactor_session["description"])
+        self.assertIn("仅为优化方向，不作为硬性验收指标", refactor_session["description"])
         self.assertIn("packages/core", refactor_session["description"])
         self.assertIn("无需等待或核对线上网页部署", refactor_session["description"])
         self.assertIn(SHA_TIP, refactor_session["description"])
@@ -2302,6 +2315,8 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertTrue(title.startswith("mtw:[explore] sweep:"))
         self.assertEqual(nd.SWEEP_TARGET_RE.search(title)[1], nd.SWEEP_TARGET_RE.search(desc)[1])
         self.assertEqual(desc.count(nd.budget_line("sweep")), 1)
+        self.assertEqual(desc.count("make this 100x faster"), 1)
+        self.assertIn("仅为优化方向，不作为硬性验收指标", desc)
         for cid, name, _, _ in nd.SWEEP_CHECKLIST:
             self.assertIn(f"`{cid}` {name}", desc)
         self.assertIn(SHA_TIP, desc)

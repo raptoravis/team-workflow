@@ -21,10 +21,13 @@ from native_contract import (
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
+    WORK_MODE_KEY,
     encode_work_window,
+    effective_work_mode,
     matches_control,
     parse_work_schedule,
     parse_work_window,
+    parse_work_mode,
     schedule_window_record,
     scope_digest,
     valid_sha,
@@ -227,6 +230,11 @@ def health_summary(state, plans, histories, metadata, now=None):
                   merge_slot_held=MERGE_SLOT_KEY in metadata, work_window=window, work_schedule=schedule, lanes={})
     pending = dispatch_pending = 0
     blockers = []
+    try:
+        result["work_mode"] = parse_work_mode(metadata.get(WORK_MODE_KEY))
+    except ValueError:
+        result["work_mode"] = "invalid"
+        blockers.append("invalid_work_mode")
     waiting = []
     invalid_window = window is not None and window["state"] == "invalid"
     if invalid_window:
@@ -234,6 +242,8 @@ def health_summary(state, plans, histories, metadata, now=None):
     invalid_schedule = schedule is not None and schedule.get("state") == "invalid"
     if invalid_schedule:
         blockers.append("invalid_work_schedule")
+    if not (invalid_window or invalid_schedule) and result["work_mode"] != "invalid":
+        result["work_mode"] = effective_work_mode(metadata, now)
     for lane, plan in plans.items():
         ap = plan["data"]["autopilot"]
         spec = plan.get("spec", {})
@@ -421,7 +431,7 @@ def _paused_window_ids(metadata):
 
 
 def scheduled_work_window_resume(state, plans, summary, metadata, now):
-    """Determine if a schedule-paused installation should auto-resume at the start of a new workday."""
+    """Resume a schedule-paused installation in the next period, including later the same day."""
     raw_schedule = metadata.get(WORK_SCHEDULE_KEY)
     raw_window = metadata.get(WORK_WINDOW_KEY)
     if not raw_schedule or not raw_window:
@@ -446,13 +456,13 @@ def scheduled_work_window_resume(state, plans, summary, metadata, now):
             or any(b.startswith("provider_quota:") or b in ("invalid_work_window", "invalid_work_schedule")
                    for b in summary.get("blockers", []))):
         return None, None
-    if window.get("state") != "paused" or window.get("mode") == "pause_now":
+    if window.get("state") != "paused" or window.get("mode") == "pause_now" or window.get("origin") == "manual":
         return None, None
     if (window.get("origin") != "schedule"
             and window.get("mode") not in ("schedule", "run_for", "pause_at")
             and window.get("window_mode") not in ("run_for", "pause_at")):
         return None, None
-    if window.get("schedule_date") and window.get("schedule_date") >= st["period_date"]:
+    if schedule.get("version") != 2 and window.get("schedule_date") and window.get("schedule_date") >= st["period_date"]:
         return None, None
     paused_at_raw = window.get("paused_at")
     if not isinstance(paused_at_raw, str) or not paused_at_raw:
@@ -463,7 +473,7 @@ def scheduled_work_window_resume(state, plans, summary, metadata, now):
         return None, None
     if paused_at.tzinfo is None:
         return None, None
-    if not (window.get("schedule_date") and window["schedule_date"] < st["period_date"]):
+    if schedule.get("version") == 2 or not (window.get("schedule_date") and window["schedule_date"] < st["period_date"]):
         if paused_at.astimezone(timezone.utc) >= st["period_start"]:
             return None, None
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}

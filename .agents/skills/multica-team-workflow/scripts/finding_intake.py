@@ -10,7 +10,8 @@ import uuid
 
 import multica_api
 import queue_drain
-from native_contract import CONTROL_HOLDS, ISSUE_PRIORITY_CLI_CHOICES, matches_control, resolve_issue_priority
+from native_contract import (CONTROL_HOLDS, ISSUE_PRIORITY_CLI_CHOICES, clarify_performance_hint,
+                             matches_control, resolve_issue_priority)
 
 PREFIX = "mtw_finding."
 LIST_FIELDS = "id,project_id,identifier,status,status_category,title,creator_type,creator_id"
@@ -120,6 +121,7 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
     if kind not in ("bug", "opt", "testcase", "catalog"):
         raise ValueError("Invalid finding kind")
     resolved_priority = resolve_issue_priority(priority, kind=kind)
+    description = clarify_performance_hint(kind, description)
     title = multica_api.issue_title(title, kind)
 
     def pending():

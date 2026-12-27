@@ -1,12 +1,13 @@
 // DokiWorlds QA browser helper backed by the SHA-shared local server (or an explicit test origin).
 import { execFile, execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { createConnection, createServer } from 'node:net'
 import { hostname, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { parentPort, Worker, workerData } from 'node:worker_threads'
 
 const DEFAULT_REMOTE_ORIGIN = 'https://dev.aimeng.ai'
 const LOCAL_SERVER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'doki_local_server.py')
@@ -28,14 +29,14 @@ export function rtcHandshake(url, method, headers, targetOrigin = DEFAULT_REMOTE
      (rtcConfig.has(url.origin) && url.href === url.origin + '/api/v1?action=config'))
 }
 
-function runLocalServerCli(args, timeoutMs = 660000) {
+function runLocalServerCli(args, timeoutMs = 660000, script = LOCAL_SERVER_SCRIPT) {
   const candidates = process.env.MTW_PYTHON
     ? [process.env.MTW_PYTHON]
     : (process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])
   let lastError
   for (const bin of candidates) {
     try {
-      return execFileSync(bin, [LOCAL_SERVER_SCRIPT, ...args], {
+      return execFileSync(bin, [script, ...args], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: timeoutMs,
@@ -57,8 +58,15 @@ function runLocalServerCli(args, timeoutMs = 660000) {
   throw lastError ?? Error('Python unavailable for local DokiWorlds server')
 }
 
-export function ensureLocalServer(repo, sha) {
+export function ensureLocalServer(repo, sha, { sandboxReload = false, mobileFeedFixture } = {}) {
   const override = process.env.MTW_DOKI_QA_ORIGIN
+  const fixtureArgs = []
+  if (mobileFeedFixture !== undefined) {
+    if (mobileFeedFixture !== 'guest-mobile-feed-language' || override || sandboxReload) {
+      throw Error('Mobile feed fixture requires its dedicated managed local server')
+    }
+    fixtureArgs.push('--mobile-feed-fixture')
+  }
   if (override) {
     const parsed = new URL(override)
     const isLocal = parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1' && parsed.port
@@ -66,8 +74,10 @@ export function ensureLocalServer(repo, sha) {
     if (!isLocal && !isDev) throw Error('Unsupported QA origin override')
     return { origin: parsed.origin, leaseId: null, release: () => {} }
   }
+  const leaseStarted = Date.now()
   const raw = runLocalServerCli([
-    'ensure', '--repo', resolve(repo), '--sha', sha, '--holder-pid', String(process.pid),
+    'ensure', '--repo', resolve(repo), '--sha', sha, ...fixtureArgs,
+    ...(sandboxReload ? ['--sandbox-reload-lease'] : ['--holder-pid', String(process.pid)]),
   ])
   let info
   try {
@@ -85,11 +95,12 @@ export function ensureLocalServer(repo, sha) {
     origin: parsed.origin,
     leaseId,
     backendPython: info.backend_python,
+    active: () => !released && Boolean(leaseId) && Date.now() - leaseStarted < 3600000,
     release: () => {
       if (released || !leaseId) return
       released = true
       try {
-        runLocalServerCli(['release', '--lease', leaseId], 15000)
+        runLocalServerCli(['release', '--lease', leaseId, ...fixtureArgs], 15000)
       } catch {
         // Best-effort release; holder PID liveness cleans up automatically.
       }
@@ -242,6 +253,7 @@ export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs =
         return {
           slot,
           email: qaEmail(slot),
+          active: () => !released && lock.listening,
           async withStoryRequest(request, invoke) {
             if (released || lock.storyProof || request.slot !== slot || request.pid !== process.pid ||
                 !runId || !issue || request.run !== runId || request.issue !== issue) {
@@ -563,6 +575,59 @@ export async function ensureStory(language, owner, api) {
   return privateFork(language, owner, api, stories.get(language), 'QA · ')
 }
 
+// The Manhattan giver leaves after chapter one. Use a separate copy from the editable review fixture.
+export async function ensureRouteRecap(language, owner, api, check) {
+  if (!stories.has(language) || !owner) throw Error('Unknown QA recap language or owner')
+  await check()
+  const source = language === 'en' ? reviewSources.get('en') : stories.get(language)
+  const draft = await privateFork(language, owner, api, source, 'QA · ', check)
+  return routeRecapEntry(draft, api)
+}
+
+// Return a checked entry point, never start a journey or change a save here.
+export async function routeRecapEntry({packId, title}, api) {
+  if (!/^proj_[a-f0-9]{16}$/.test(packId)) throw Error('Unexpected QA fork ID')
+  const {versionId, published} = await api('/api/game/owner-playtest?packId=' + packId)
+  if (published !== false || !/^(?:pv_)?[a-f0-9]{32}$/.test(versionId)) throw Error('Expected a private QA version')
+  const id = 'playtest_' + versionId
+  const {pack, entry} = await api('/api/game/playtest-content?packId=' + id)
+  const listingEntry = await api('/api/game/playtest-entry?packId=' + id)
+  const listing = listingEntry.listing
+  if (![entry, listingEntry].every(e => e?.packId === id && e.sourcePackId === packId && e.versionId === versionId) ||
+      pack?.packId !== packId || pack.manifest?.actionRulesVersion !== 3 || listing?.quota !== null ||
+      !Array.isArray(listing.slots)) throw Error('QA playtest identity or quota mismatch')
+  const empty = listing.slots.find(s => s.packId === id && s.status === 'empty' && s.canCreate === true &&
+    Number.isSafeInteger(s.slot) && s.slot > 0 && listing.slots.filter(row => row.slot === s.slot).length === 1)
+  if (!empty) throw Error('No empty private QA playtest slot')
+  const chapters = pack.manifest.story_chapters?.chapters ?? []
+  const [first, next] = chapters
+  if (!next || pack.manifest.story_chapters.playable_chapter_count === 1 ||
+      !(first.recap ?? first.objective)?.trim()) throw Error('Missing QA chapter recap')
+  for (const questId of first.main_quest_ids ?? []) {
+    const quest = pack.entities.find(e => e.kind === 'quest' && e.id === questId && e.v3_native)
+    const npc = quest && pack.entities.find(e => e.kind === 'npc' && e.id === quest.giver_id)
+    if (!npc) continue
+    const position = next.npc_positions?.find(p => p.npc_id === npc.id)
+    const room = position && pack.entities.find(e => e.kind === 'room' && e.id === position.room_id)
+    if (!room || !next.npc_ids?.includes(npc.id) || !next.room_ids?.includes(room.id)) continue
+    for (const node of quest.nodes) {
+      if (node.node_role !== 'objective') continue
+      const routes = (node.automatic_transitions ?? []).filter(e => ['active','completed'].includes(e.status ?? 'active'))
+      const labels = routes.map(e => e.reason?.trim())
+      if (routes.length < 2 || !routes.every(e => e.to && e.to === routes[0].to &&
+          (e.status ?? 'active') === (routes[0].status ?? 'active') && e.id) ||
+          new Set(routes.map(e => e.id)).size !== routes.length || new Set(labels).size !== routes.length ||
+          labels.some(l => !l || l === node.objective?.trim())) continue
+      const query = new URLSearchParams({packId, entry:'works', saveSlot:String(empty.slot)})
+      return {title, saveSlot:empty.slot, path:'/create/playtest/' + versionId + '?' + query,
+        chapter:first.title, questId, quest:quest.name, npc:npc.name, npcId:npc.id,
+        nextChapter:next.title, nextRoom:room.name, nextRoomId:room.id, node:node.id, objective:node.objective,
+        routes:routes.map((e,i) => ({id:e.id, label:labels[i]}))}
+    }
+  }
+  throw Error('Missing distinct V3 first chapter routes or returning NPC')
+}
+
 // These public templates include the authoring checkpoint needed for V3 editing.
 // Keep mutable fixtures distinct from the two protected gameplay baselines.
 const reviewSources = new Map([
@@ -656,7 +721,11 @@ async function privateFork(language, owner, api, [source, name], prefix, check) 
     await check?.()
     await api('/api/studio/projects/fork', { method: 'POST', data: { templatePackId: source, title } })
       .catch(() => null)
-    packId = await lookup()
+    for (const delay of [0, 1000, 3000, 6000]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+      packId = await lookup()
+      if (packId) break
+    }
     if (!packId) throw Error('QA draft creation unconfirmed')
   }
   const summaries = await api('/api/creator/packs/summary')
@@ -752,9 +821,9 @@ function requireRun(runId) {
 }
 
 // Leave the page blank so the caller can hold hydration before the first navigation.
-async function guestBrowser(repo, runId, sha) {
+async function guestBrowser(repo, runId, sha, { mobileFeedFixture } = {}) {
   requireRun(runId)
-  const server = ensureLocalServer(repo, sha)
+  const server = ensureLocalServer(repo, sha, { mobileFeedFixture })
   const targetOrigin = server.origin
   let browser
   try {
@@ -791,8 +860,8 @@ async function guestBrowser(repo, runId, sha) {
   }
 }
 
-export async function openGuestQA(repo, runId, sha) {
-  const qa = await guestBrowser(repo, runId, sha)
+export async function openGuestQA(repo, runId, sha, { mobileFeedFixture } = {}) {
+  const qa = await guestBrowser(repo, runId, sha, { mobileFeedFixture })
   try {
     await qa.context.route('**/api/auth/**', route =>
       ['GET', 'HEAD', 'OPTIONS'].includes(route.request().method()) ? route.continue() : route.abort('blockedbyclient'))
@@ -931,7 +1000,732 @@ async function publishedStoryEvidence(api, packHash) {
     issueCodes: report.issues.map(issue => issue.code), advances }
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue } = {}) {
+
+const sandboxPath = '/api/authoring/v1/sandbox/sessions'
+const sandboxScope = 'authoring:sandbox'
+const sandboxIdPattern = /^sb_[a-f0-9]{32}$/
+const tokenIdPattern = /^tok_[a-f0-9]{24}$/
+const devicePath = '/api/auth/cli/device/'
+const tokenList = '/api/auth/tokens'
+
+function sandboxOnly(scopes) {
+  return Array.isArray(scopes) && scopes.length === 1 && scopes[0] === sandboxScope
+}
+
+export async function issueSandboxAccess(api, verify, owner, use, report = () => {}) {
+  const clientName = 'mtw-sandbox-reload-' + randomBytes(16).toString('hex')
+  let approved = false
+  let tokenId
+  try {
+    await verify()
+    const device = await api(devicePath + 'start', 'POST', { clientName, scopes: [sandboxScope] })
+    if (!/^DK-[A-Z0-9]{6}$/.test(device?.userCode) ||
+        !/^dkd_[\w-]{32}$/.test(device?.deviceCode) || !sandboxOnly(device.scopes)) {
+      throw Error('Invalid QA device challenge')
+    }
+    const status = await api(devicePath + 'status?code=' + device.userCode, 'GET')
+    if (status?.userCode !== device.userCode || status.clientName !== clientName ||
+        status.status !== 'pending' || status.membershipEligible !== true || !sandboxOnly(status.scopes)) {
+      throw Error('QA device challenge is ineligible or changed')
+    }
+    await verify()
+    approved = true
+    const grant = await api(devicePath + 'approve', 'POST', { userCode: device.userCode })
+    if (grant?.ok !== true || grant.userCode !== device.userCode ||
+        !tokenIdPattern.test(grant.tokenId) || !sandboxOnly(grant.scopes)) {
+      throw Error('Invalid QA device approval')
+    }
+    tokenId = grant.tokenId
+    const pickup = await api(devicePath + 'poll', 'POST', { deviceCode: device.deviceCode })
+    if (pickup?.status !== 'approved' || pickup.user?.id !== String(owner) ||
+        !/^doki_pat_[\w-]{32}$/.test(pickup.accessToken) || !sandboxOnly(pickup.scopes) ||
+        typeof grant.tokenPrefix !== 'string' || grant.tokenPrefix.length !== 16 ||
+        pickup.tokenPrefix !== grant.tokenPrefix || pickup.accessToken.slice(0, 16) !== grant.tokenPrefix) {
+      throw Error('Invalid QA CLI identity or scope')
+    }
+    return await use(pickup.accessToken)
+  } finally {
+    if (approved) {
+      try {
+        // The unique server-side name also identifies a grant if the approve response was lost.
+        const find = async () => {
+          const inventory = await api(tokenList, 'GET')
+          const tokens = inventory?.tokens
+          if (!Array.isArray(tokens)) throw Error('Invalid QA token inventory')
+          const rows = tokens.filter(row => row.name === clientName)
+          if (rows.length > 1 || rows.some(row => !tokenIdPattern.test(row.id) ||
+              (tokenId && row.id !== tokenId))) throw Error('Unexpected QA token inventory')
+          return rows[0]
+        }
+        const row = await find()
+        if (tokenId && !row) throw Error('QA token missing from cleanup inventory')
+        if (row && !row.revokedAt) {
+          await api(tokenList + '/' + row.id, 'DELETE')
+          if (!(await find())?.revokedAt) throw Error('QA CLI revocation could not be verified')
+        }
+        if (row) report({ phase: 'token-revoked', method: 'GET', route: tokenList, status: 200 })
+      } catch (error) {
+        report({ phase: 'token-revocation-unverified' })
+        throw error
+      }
+    }
+  }
+}
+
+function safeNextStaticPath(path) {
+  try {
+    // Decode each segment once for validation. Forward the original URL to Next.
+    return path.split('/').every(segment => {
+      const decoded = decodeURIComponent(segment)
+      return decoded !== '.' && decoded !== '..' && !/[/%\\\u0000-\u001f\u007f-\u009f]/u.test(decoded)
+    })
+  } catch {
+    return false
+  }
+}
+
+const runtimeNetCodes = new Set([
+  'ABORTED', 'ACCESS_DENIED', 'ADDRESS_UNREACHABLE', 'BLOCKED_BY_CLIENT',
+  'BLOCKED_BY_ORB', 'BLOCKED_BY_RESPONSE', 'CERT_AUTHORITY_INVALID',
+  'CONNECTION_ABORTED', 'CONNECTION_CLOSED', 'CONNECTION_REFUSED', 'CONNECTION_RESET',
+  'CONTENT_DECODING_FAILED', 'DISALLOWED_URL_SCHEME', 'EMPTY_RESPONSE', 'FAILED',
+  'FILE_NOT_FOUND', 'HTTP2_PROTOCOL_ERROR', 'INTERNET_DISCONNECTED', 'INVALID_HTTP_RESPONSE',
+  'INVALID_RESPONSE', 'NAME_NOT_RESOLVED', 'NETWORK_CHANGED', 'SSL_PROTOCOL_ERROR',
+  'TIMED_OUT', 'TOO_MANY_REDIRECTS', 'UNKNOWN_URL_SCHEME', 'UNSAFE_PORT', 'WS_PROTOCOL_ERROR',
+])
+const runtimeGameRoutes = new Set(['/api/game/playtest-entry', '/api/game/playtest-content', '/api/game/new'])
+
+function runtimeNetCode(message) {
+  const code = /\bnet::ERR_([A-Z0-9_]+)\b/.exec(message)?.[1]
+  return runtimeNetCodes.has(code) ? 'net::ERR_' + code : undefined
+}
+
+export function sandboxRuntimeEvidence(page, frontendOrigin, getPlayUrl) {
+  const rows = []
+  const limit = 200
+  let dropped = 0
+  let previewNavigation = 0
+  const record = (event, fields) => {
+    if (rows.length === limit) {
+      dropped++
+      return
+    }
+    rows.push({ event, previewNavigation, ...fields })
+  }
+
+  const source = (value, socket = false) => {
+    if (!value) return { origin: 'unknown' }
+    let url
+    try { url = new URL(value) } catch { return { origin: 'unknown' } }
+    const playUrl = getPlayUrl()
+    const preview = playUrl && new URL(playUrl)
+    const httpOrigin = socket
+      ? url.origin.replace(/^ws(s?):/, 'http$1:')
+      : url.origin
+    if (url.username || url.password || !(socket ? /^wss?:$/ : /^https?:$/).test(url.protocol)) {
+      return { origin: 'unscoped' }
+    }
+    const origin = httpOrigin === frontendOrigin ? 'frontend' : httpOrigin === preview?.origin ? 'preview' : 'unscoped'
+    if (origin === 'unscoped') return { origin }
+    const path = url.pathname
+    if (path === '/_next/webpack-hmr') return { origin, category: 'next-hmr', path }
+    if (/^\/favicon\.(?:ico|svg|png)$/.test(path)) return { origin, category: 'favicon', path }
+    if (path.length <= 350 && /^\/_next\/static\/[\w./%()[\]@-]+\.(?:js|css|woff2?|ttf|otf|ico|png|svg|webp)$/.test(path)
+        && safeNextStaticPath(path) && path.split('/').every(segment =>
+          /^[\p{L}\p{N}_. ()[\]-]*$|^@[\w-]+$/u.test(decodeURIComponent(segment)))) {
+      return { origin, category: 'next-static', path }
+    }
+    if (!socket && runtimeGameRoutes.has(path)) {
+      const pack = url.searchParams.getAll('packId')
+      const sandbox = !pack.length ? 'absent' : pack.length === 1 && preview?.pathname === '/scripts/' + pack[0]
+        ? 'current' : 'other'
+      return { origin, category: 'game-api', path, sandbox }
+    }
+    if (!socket && origin === 'preview' && path === preview.pathname) {
+      return { origin, category: 'preview-document', path: '/scripts/:sandbox' }
+    }
+    return { origin }
+  }
+
+  page.on('request', request => {
+    if (!request.isNavigationRequest()) return
+    // A pending or detached frame can have no accessible frame object.
+    try { if (request.frame() !== page.mainFrame()) return } catch { return }
+    const location = source(request.url())
+    if (location.category !== 'preview-document') return
+    previewNavigation++
+    record('navigation', location)
+  })
+  page.on('response', response => {
+    const location = source(response.url())
+    const status = response.status()
+    if (status >= 400 || location.path === '/api/game/playtest-entry' ||
+        location.path === '/api/game/new' || location.category === 'preview-document') {
+      record('response', { ...location, status })
+    }
+  })
+  page.on('requestfailed', request => {
+    const code = runtimeNetCode(request.failure()?.errorText)
+    record('requestfailed', { ...source(request.url()), ...(code && { code }) })
+  })
+  page.on('pageerror', () => record('pageerror', { category: 'uncaught-exception' }))
+  page.on('console', message => {
+    if (message.type() !== 'error') return
+    const location = message.location()
+    const from = source(location.url)
+    const body = message.text()
+    const code = runtimeNetCode(body)
+    const resourceError = /^Failed to load resource\b/.test(body)
+    const socketUrl = /^WebSocket connection to ['"](wss?:\/\/[^'"\s]+)['"] failed\b/.exec(body)?.[1]
+    const resourceUrl = resourceError && /\bhttps?:\/\/[^'"\s<>]+/.exec(body)?.[0]
+    const resource = socketUrl ? source(socketUrl, true) : source(resourceUrl)
+    const line = location.lineNumber
+    record('console', {
+      category: socketUrl ? 'websocket' : resourceError ? 'resource-loading' : 'console-error',
+      location: { ...from, ...(Number.isSafeInteger(line) && line >= 0 && { line }) },
+      ...(resource.path && ['next-hmr', 'next-static', 'favicon'].includes(resource.category) && { resource }),
+      ...(code && { code }),
+    })
+  })
+  page.on('websocket', socket => {
+    socket.on('socketerror', message => {
+      const code = runtimeNetCode(message)
+      record('websocket-error', { ...source(socket.url(), true), ...(code && { code }) })
+    })
+  })
+
+  return () => ({ events: rows.map(row => structuredClone(row)), dropped })
+}
+
+// Separate the CLI's internal API calls from requests forwarded by its player proxy.
+function sandboxTransportFailure(error) {
+  const known = /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)\b/
+  const code = [error?.cause?.code, error?.code, error?.message]
+    .map(value => typeof value === 'string' ? known.exec(value)?.[0] : undefined)
+    .find(Boolean) ?? (['TimeoutError', 'AbortError'].includes(error?.name) ? error.name : 'UNKNOWN')
+  const reason = code === 'ECONNREFUSED' ? 'connection-refused'
+    : ['TimeoutError', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code) ? 'timeout'
+    : code === 'AbortError' ? 'aborted' : 'transport-failed'
+  return { reason, code }
+}
+
+export function sandboxReloadFetch({ origin, token, transport, report, live, closing = () => false }) {
+  if (!isLoopbackHttp(origin) || new URL(origin).origin !== origin || !new URL(origin).port) {
+    throw Error('Managed loopback origin required')
+  }
+  let id
+  let attempted = false
+  return async (input, options = {}) => {
+    if (!live() || (closing() && (options.signal || options.method !== 'DELETE'))) {
+      throw Error('QA sandbox reload is closed')
+    }
+    const url = new URL(input)
+    const method = options.method ?? 'GET'
+    const path = url.pathname
+    const headers = new Headers(options.headers)
+    const rawPath = String(input).split(/[?#]/, 1)[0]
+    const nextStatic = options.signal && ['GET', 'HEAD'].includes(method) &&
+      path.startsWith('/_next/static/') && safeNextStaticPath(path)
+    if (url.origin !== origin || url.username || url.password || url.hash ||
+        /[\\\u0000-\u0020\u007f-\u009f]|\/(?:\.|%2e){1,2}(?:\/|$)/i.test(rawPath) || (path.includes('%') && !nextStatic)) {
+      throw Error('Outside QA sandbox reload origin')
+    }
+    headers.delete('authorization')
+    headers.delete('cookie')
+    let write = false
+    if (options.signal) {
+      // The CLI proxy always supplies its own upstream abort signal.
+      if (!['GET', 'HEAD'].includes(method) ||
+          /^\/api\/(?:auth|authoring|billing|payments?|checkout|entitlements|ops|creator|studio|director)(?:\/|$)/i.test(path)) {
+        throw Error('Outside QA preview read scope')
+      }
+      if (id && path.startsWith('/api/game/') && url.searchParams.getAll('packId').length === 1 &&
+          url.searchParams.get('packId') === 'playtest_' + id) {
+        headers.set('Authorization', 'Bearer ' + token)
+      }
+    } else {
+      const create = method === 'POST' && path === sandboxPath && !attempted
+      const existing = id && path === sandboxPath + '/' + id && ['PUT', 'DELETE'].includes(method)
+      if (url.search || (!create && !existing) || (method !== 'DELETE' &&
+          (!(options.body instanceof FormData) || options.body.getAll('mode').length !== 1 ||
+           options.body.get('mode') !== 'rules' || options.body.has('pack_id')))) {
+        throw Error('Outside QA sandbox write scope')
+      }
+      if (create) attempted = true
+      write = true
+      headers.set('Authorization', 'Bearer ' + token)
+      headers.set('Origin', origin)
+    }
+    const response = await Promise.resolve().then(() => transport(url, {
+      ...options, headers, redirect: 'manual', signal: options.signal ?? AbortSignal.timeout(30000),
+    })).catch(error => {
+      if (write) report({ phase: 'sandbox-write-transport', method, ...sandboxTransportFailure(error) })
+      throw Error('QA sandbox upstream transport failed')
+    })
+    if (response.status >= 300 && response.status < 400 && response.status !== 304) {
+      await response.body?.cancel()
+      throw Error('QA sandbox redirect refused')
+    }
+    if (write) {
+      const expected = { POST: 201, PUT: 200, DELETE: 204 }[method]
+      if (response.status !== expected) {
+        await response.body?.cancel()
+        report({ method, status: response.status })
+        throw Error('QA sandbox HTTP ' + response.status)
+      }
+      if (method === 'DELETE') {
+        id = undefined
+        report({ method, status: expected })
+      } else {
+        const row = await response.clone().json()
+        if (method === 'POST' && sandboxIdPattern.test(row?.sandboxId)) {
+          id = row.sandboxId
+          report({ method, status: expected, sandboxId: id })
+        }
+        if (!id || row?.sandboxId !== id || row.playtestPackId !== 'playtest_' + id || row.mode !== 'rules') {
+          throw Error('Invalid QA sandbox response')
+        }
+        if (method === 'PUT') report({ method, status: expected, sandboxId: id })
+      }
+    }
+    return response
+  }
+}
+
+const sandboxCliSha = /^[0-9a-f]{40}$/
+
+export function stageSandboxReloadCli(repo, sha, tempRoot = tmpdir()) {
+  if (typeof sha !== 'string' || !sandboxCliSha.test(sha)) throw Error('Invalid QA CLI deployment SHA')
+  // Read immutable local objects without checkout, filters, replacement refs or lazy fetch.
+  const git = (...args) => execFileSync('git', ['--no-replace-objects', '--no-lazy-fetch', ...args], {
+    cwd: resolve(repo), stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000, windowsHide: true,
+  })
+  let listing
+  try {
+    if (git('cat-file', '-t', sha).toString().trim() !== 'commit') throw Error()
+    listing = git('ls-tree', '-r', '-z', sha, '--', 'packages/doki-cli/src', 'packages/doki-cli/package.json')
+  } catch {
+    throw Error('QA CLI deployment commit is unavailable')
+  }
+  const files = new Map()
+  for (const entry of listing.toString().split('\0').slice(0, -1)) {
+    const match = /^100(?:644|755) blob ([a-f0-9]{40})\tpackages\/doki-cli\/(package\.json|src\/[a-z0-9][a-z0-9-]*\.mjs)$/.exec(entry)
+    if (!match || files.has(match[2]) || /^src\/(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\./.test(match[2])) {
+      throw Error('Unexpected file in QA CLI source tree')
+    }
+    files.set(match[2], match[1])
+  }
+  if (!files.has('src/commands.mjs') || !files.has('package.json')) throw Error('QA CLI source tree is incomplete')
+
+  const root = mkdtempSync(join(tempRoot, 'mtw-qa-cli-'))
+  const close = () => rmSync(root, { recursive: true, force: true })
+  try {
+    chmodSync(root, 0o700)
+    mkdirSync(join(root, 'src'))
+    for (const [file, oid] of files) {
+      writeFileSync(join(root, file), git('cat-file', 'blob', oid), { flag: 'wx', mode: 0o600 })
+    }
+    return { entry: join(root, 'src', 'commands.mjs'), close }
+  } catch {
+    close()
+    throw Error('Could not stage QA CLI source')
+  }
+}
+
+async function sandboxReloadWorker({ origin, token, entry, dir }) {
+  let live = true
+  let closing = false
+  const writes = new Set()
+  let sandboxId
+  let createAttempted = false
+  let deleted = false
+  const upstreamFetch = globalThis.fetch
+  const transport = (url, options) => {
+    if (options.method === 'POST') {
+      createAttempted = true
+      parentPort.postMessage({ createAttempted: true })
+    }
+    return upstreamFetch(url, options)
+  }
+  const scopedFetch = sandboxReloadFetch({
+    origin, token, transport, live: () => live, closing: () => closing,
+    report: event => {
+      if (event.method === 'POST' && event.status === 201) sandboxId = event.sandboxId
+      if (event.method === 'DELETE' && event.status === 204) {
+        sandboxId = undefined
+        deleted = true
+      }
+      parentPort.postMessage({ event })
+    },
+  })
+  globalThis.fetch = async (input, options) => {
+    const pending = scopedFetch(input, options)
+    const write = !options?.signal && ['POST', 'PUT'].includes(options?.method)
+    if (write) writes.add(pending)
+    try { return await pending } finally { writes.delete(pending) }
+  }
+  const removeSandbox = async () => {
+    if (sandboxId) await scopedFetch(origin + sandboxPath + '/' + sandboxId, { method: 'DELETE' })
+    if (createAttempted && !deleted) throw Error('QA sandbox creation unconfirmed; server TTL applies')
+  }
+  const acknowledge = ok => {
+    live = false
+    parentPort.postMessage({ cleanup: ok ? 'complete' : 'failed' })
+    parentPort.close()
+  }
+  let play
+  try {
+    const { cmdPlay } = await import(pathToFileURL(entry))
+    play = await cmdPlay({
+      dir, mode: 'rules', token: 'mtw-private-context', 'api-url': origin, 'no-open': true, json: true,
+    }, { returnController: true })
+  } catch {
+    closing = true
+    parentPort.postMessage({ failed: true })
+    try {
+      await Promise.allSettled(writes)
+      await removeSandbox()
+      acknowledge(true)
+    } catch {
+      acknowledge(false)
+    }
+    return
+  }
+  parentPort.once('message', async () => {
+    closing = true
+    try {
+      await Promise.allSettled(writes)
+      try {
+        await play.cleanup()
+        parentPort.postMessage({ proxyClosed: true })
+      } finally {
+        await removeSandbox()
+      }
+      acknowledge(true)
+    } catch {
+      acknowledge(false)
+    }
+  })
+  parentPort.postMessage({ playUrl: play.playUrl })
+}
+
+if (parentPort && workerData?.mtwSandboxReload === true) {
+  sandboxReloadWorker(workerData).catch(() => {
+    parentPort.postMessage({ failed: true })
+    parentPort.close()
+  })
+}
+
+function startSandboxReloadWorker(origin, token, entry, dir, report) {
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { mtwSandboxReload: true, origin, token, entry, dir },
+    // The CLI config reader sees only a fresh, unused directory and a placeholder token.
+    env: { XDG_CONFIG_HOME: join(tmpdir(), 'mtw-cli-' + randomBytes(16).toString('hex')) },
+    stdout: true,
+    stderr: true,
+    execArgv: [],
+  })
+  worker.stdout.resume()
+  worker.stderr.resume()
+  const exited = new Promise(resolve => worker.once('exit', resolve))
+  let cleanupVerified = false
+  let cleanupTimedOut = false
+  let createAttempted = false
+  let created = false
+  let deleted = false
+  let proxyStarted = false
+  let proxyClosed = false
+  const ready = new Promise((resolve, reject) => {
+    worker.on('message', message => {
+      if (message.event) {
+        const { method, status } = message.event
+        if (method === 'POST' && status === 201) created = true
+        if (method === 'DELETE' && status === 204) deleted = true
+        report(message.event)
+      }
+      if (message.createAttempted) createAttempted = true
+      if (message.playUrl) {
+        proxyStarted = true
+        resolve(message.playUrl)
+      }
+      if (message.proxyClosed) {
+        proxyClosed = true
+        report({ phase: 'proxy-closed' })
+      }
+      if (message.cleanup) {
+        cleanupVerified = message.cleanup === 'complete' &&
+          (!proxyStarted || (proxyClosed && created && deleted)) && (!createAttempted || deleted)
+        if (cleanupVerified) void worker.terminate()
+        else report({
+          phase: createAttempted && !created ? 'sandbox-create-unconfirmed-ttl' : 'cleanup-unverified',
+          reason: !created ? 'creation-unconfirmed' : !deleted ? 'delete-unconfirmed' : 'proxy-close-unconfirmed',
+          code: !created ? 'CREATE_UNCONFIRMED' : !deleted ? 'DELETE_UNCONFIRMED' : 'PROXY_CLOSE_UNCONFIRMED',
+        })
+      }
+      if (message.failed) reject(Error('QA CLI play failed'))
+    })
+    worker.once('error', () => reject(Error('QA CLI worker failed')))
+    worker.once('exit', () => reject(Error('QA CLI exited during startup')))
+  })
+  return {
+    ready,
+    async close() {
+      worker.postMessage('close')
+      let timer
+      const timeout = new Promise(resolve => {
+        timer = setTimeout(() => {
+          cleanupTimedOut = true
+          report({ phase: 'worker-cleanup-timeout' })
+          worker.unref()
+          resolve()
+        }, 65000)
+      })
+      try { await Promise.race([exited, timeout]) } finally { clearTimeout(timer) }
+      if (cleanupTimedOut || !cleanupVerified) throw Error('QA sandbox cleanup could not be verified')
+      report({ phase: 'worker-stopped' })
+    },
+  }
+}
+
+function localSandboxAccountApi(origin, client, owned, sessionSelector, report) {
+  if (!isLoopbackHttp(origin) || new URL(origin).origin !== origin || !new URL(origin).port) {
+    throw Error('Managed loopback origin required')
+  }
+  return async (path, method, data) => {
+    let response
+    const route = path.startsWith(tokenList + '/') ? tokenList + '/:id' : path.split('?', 1)[0]
+    const requireOwnership = () => {
+      if (owned()) return
+      report({ phase: 'account-ownership-lost', method, route, reason: 'ownership', code: 'OWNERSHIP_LOST' })
+      throw Error('Managed QA sandbox ownership lost')
+    }
+    requireOwnership()
+    const headers = { Origin: origin, 'Sec-Fetch-Site': 'same-origin' }
+    if (sessionSelector) headers.Authorization = 'DokiSession ' + sessionSelector
+    try {
+      const cookie = await loopbackCookieHeader(client, origin, path)
+      if (cookie) headers.Cookie = cookie
+    } catch {
+      report({ phase: 'account-cookie-unavailable', method, route, reason: 'cookie-context', code: 'COOKIE_CONTEXT_FAILED' })
+      throw Error('Local QA sandbox API unavailable')
+    }
+    requireOwnership()
+    try {
+      response = await client.fetch(origin + path, { method, data, headers, maxRedirects: 0, timeout: 30000 })
+    } catch (error) {
+      report({ phase: 'account-http-unavailable', method, route, ...sandboxTransportFailure(error) })
+      throw Error('Local QA sandbox API unavailable')
+    }
+    report({ phase: 'account-http', method, route, status: response.status() })
+    const expected = method === 'DELETE' ? 204 : 200
+    if (response.status() !== expected) throw Error('Local QA sandbox API HTTP ' + response.status())
+    if (method !== 'DELETE') return response.json().catch(() => { throw Error('Invalid local QA sandbox response') })
+  }
+}
+
+export function sandboxReloadInitializer({ origin, playUrl, sandboxId, token, live, report, transport = fetch }) {
+  const preview = new URL(playUrl)
+  const packId = 'playtest_' + sandboxId
+  if (!isLoopbackHttp(origin) || new URL(origin).origin !== origin || !new URL(origin).port ||
+      !sandboxIdPattern.test(sandboxId) ||
+      preview.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(preview.hostname) ||
+      !preview.port || preview.origin === origin || playUrl !== preview.origin + '/scripts/' + packId) {
+    throw Error('Invalid managed QA preview binding')
+  }
+  const path = '/api/game/new'
+  const query = '?packId=' + packId
+  return async req => {
+    let frameUrl
+    try {
+      const frame = req.frame()
+      if (!frame.parentFrame()) frameUrl = frame.url()
+    } catch { /* Service and detached frames have no preview grant. */ }
+    const fail = (phase, reason, code, message) => {
+      report({ phase, method: 'POST', route: path, reason, code })
+      throw Error(message)
+    }
+    if (frameUrl !== playUrl) {
+      if (req.url().split('?', 1)[0] === preview.origin + path) {
+        report({ phase: 'preview-binding-rejected', method: 'POST', route: path, reason: 'top-frame', code: 'FRAME_MISMATCH' })
+      }
+      return
+    }
+    const headers = req.headers()
+    const contentType = headers['content-type'] ?? ''
+    if (!live() || req.method() !== 'POST' ||
+        ![preview.origin + path + query, preview.origin + path + query + '&saveSlot=1'].includes(req.url()) ||
+        (headers.origin && headers.origin !== preview.origin) ||
+        !/^application\/json(?:;\s*charset=utf-8)?$/i.test(contentType)) {
+      fail('preview-binding-rejected', 'request-scope', 'REQUEST_SCOPE', 'Outside managed QA preview initialization scope')
+    }
+    const invalidBody = () => fail('preview-body-rejected', 'body-protocol', 'INVALID_BODY', 'Invalid QA preview initialization body')
+    const raw = req.postData()
+    if (typeof raw !== 'string' || raw.length > 1024) invalidBody()
+    let data
+    try { data = JSON.parse(raw) } catch { invalidBody() }
+    const booleans = ['confirm', 'emptyOnly', 'includeBootstrap']
+    const selections = ['name', 'professionId', 'talentId']
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        !Object.entries(data).every(([key, value]) =>
+          (booleans.includes(key) && typeof value === 'boolean') ||
+          (selections.includes(key) && typeof value === 'string' && value.length <= 100) ||
+          (key === 'levelMode' && value === 'scenario') ||
+          (key === 'avatarId' && typeof value === 'string' && value.length > 0 && value.length <= 40))) {
+      invalidBody()
+    }
+    const upstreamHeaders = {
+      Authorization: 'Bearer ' + token, Origin: origin, 'Content-Type': 'application/json',
+      'Sec-Fetch-Site': 'same-origin',
+    }
+    const language = headers['x-doki-content-language']
+    if (language === 'en' || language === 'zh-TW') upstreamHeaders['X-Doki-Content-Language'] = language
+    if (Object.hasOwn(data, 'avatarId')) {
+      // The real player echoes the Avatar returned by this sandbox's bootstrap.
+      // Resolve that binding with the sandbox PAT, never with browser headers.
+      const bootstrap = await transport(origin + '/api/game/bootstrap' + query, {
+        method: 'GET', headers: upstreamHeaders, redirect: 'manual', signal: AbortSignal.timeout(30000),
+      }).catch(error => {
+        report({ phase: 'preview-upstream-transport', method: 'GET', route: '/api/game/bootstrap', ...sandboxTransportFailure(error) })
+        throw Error('QA preview bootstrap unavailable')
+      })
+      if (bootstrap.status !== 200 || !/^application\/json\b/i.test(bootstrap.headers.get('content-type') ?? '')) {
+        await bootstrap.body?.cancel()
+        invalidBody()
+      }
+      const binding = await bootstrap.json().catch(() => invalidBody())
+      if (binding?.avatarId !== data.avatarId) invalidBody()
+      if (!live()) {
+        fail('preview-binding-rejected', 'request-scope', 'REQUEST_SCOPE', 'Outside managed QA preview initialization scope')
+      }
+    }
+    const response = await transport(origin + path + query, {
+      method: 'POST', headers: upstreamHeaders, body: JSON.stringify(data),
+      redirect: 'manual', signal: AbortSignal.timeout(30000),
+    }).catch(error => {
+      report({ phase: 'preview-upstream-transport', method: 'POST', route: path, ...sandboxTransportFailure(error) })
+      throw Error('QA preview initialization unavailable')
+    })
+    report({ phase: 'preview-initialize', method: 'POST', route: path, status: response.status })
+    if (response.status !== 200 || !/^application\/json\b/i.test(response.headers.get('content-type') ?? '')) {
+      await response.body?.cancel()
+      fail('preview-upstream-rejected', response.status !== 200 ? 'http-status' : 'content-type',
+        response.status !== 200 ? 'UNEXPECTED_STATUS' : 'UNEXPECTED_CONTENT_TYPE', 'QA preview initialization response refused')
+    }
+    let body
+    try {
+      body = Buffer.from(await response.arrayBuffer())
+    } catch (error) {
+      report({ phase: 'preview-upstream-body', method: 'POST', route: path, ...sandboxTransportFailure(error) })
+      throw Error('QA preview initialization response unavailable')
+    }
+    return { status: response.status, contentType: 'application/json', body }
+  }
+}
+
+export function sandboxReloadSession({
+  origin, client, owner, repo, sha, verify, live, owned, sessionSelector,
+  stageCli = stageSandboxReloadCli, startWorker = startSandboxReloadWorker,
+}) {
+  const evidence = []
+  const record = event => evidence.push(event)
+  const api = localSandboxAccountApi(origin, client, owned, sessionSelector, record)
+  let used = false
+  let initializePreview
+  let boundPlayUrl
+  const previewRequests = new Set()
+  let active
+  let stop
+  let closed
+  return {
+    evidence: () => evidence.map(row => ({ ...row })),
+    boundPlayUrl: () => boundPlayUrl,
+    async initialize(req) {
+      if (!initializePreview) return
+      const request = initializePreview(req)
+      previewRequests.add(request)
+      try { return await request } finally { previewRequests.delete(request) }
+    },
+    async run(dir, exercise) {
+      if (used || closed || !live() || typeof dir !== 'string' || !dir || typeof exercise !== 'function') {
+        throw Error('Managed QA sandbox reload unavailable')
+      }
+      used = true
+      const stopped = new Promise(resolve => { stop = resolve })
+      const check = async () => {
+        if (!live() || !stop) throw Error('QA sandbox reload is closed')
+        await verify()
+        if (!live() || !stop) throw Error('QA sandbox reload is closed')
+      }
+      const cli = stageCli(repo, sha)
+      active = issueSandboxAccess(api, check, owner, async token => {
+        await check()
+        const history = []
+        const worker = startWorker(origin, token, cli.entry, resolve(dir), event => {
+          if (event.phase) {
+            const { phase, method, reason, code } = event
+            record({ phase, ...(method && { method }), ...(reason && { reason }), ...(code && { code }) })
+          } else {
+            const { method, status } = event
+            record({ phase: 'sandbox-http', method, status, route: method === 'POST' ? sandboxPath : sandboxPath + '/:id' })
+            history.push({ ...event, at: Date.now() })
+          }
+        })
+        let exerciseFailed = false
+        let exerciseError
+        try {
+          const playUrl = await Promise.race([worker.ready, stopped])
+          if (!playUrl || !live() || !stop) throw Error('QA sandbox reload closed during startup')
+          const created = history.find(row => row.method === 'POST' && row.status === 201)
+          if (created && new URL(playUrl).pathname === '/scripts/playtest_' + created.sandboxId) {
+            initializePreview = sandboxReloadInitializer({
+              origin, playUrl, sandboxId: created.sandboxId, token, report: record,
+              live: () => Boolean(stop) && !closed && live() && owned(),
+            })
+            boundPlayUrl = playUrl
+          } else if (created) {
+            record({ phase: 'preview-binding-rejected', reason: 'play-url', code: 'PLAY_URL_MISMATCH' })
+          }
+          await Promise.race([
+            Promise.resolve().then(() => exercise({ playUrl, observations: () => history.map(row => ({ ...row })) })),
+            stopped,
+          ])
+          if (!stop) throw Error('QA sandbox reload closed before exercise completed')
+        } catch (error) {
+          exerciseFailed = true
+          exerciseError = error
+          throw error
+        } finally {
+          initializePreview = undefined
+          await Promise.allSettled(previewRequests)
+          try {
+            await worker.close()
+          } catch (error) {
+            if (exerciseFailed) throw new AggregateError([exerciseError, error], error.message)
+            throw error
+          }
+        }
+        return history
+      }, record).finally(cli.close)
+      return active
+    },
+    close() {
+      stop?.()
+      stop = undefined
+      closed ??= Promise.resolve(active).catch(() => {}).then(async () => {
+        try {
+          await client.dispose()
+          record({ phase: 'context-disposed' })
+        } catch {
+          record({ phase: 'context-disposal-failed' })
+          throw Error('QA sandbox API context disposal failed')
+        }
+      })
+      return closed
+    },
+  }
+}
+
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue, sandboxReload } = {}) {
   requireRun(runId)
   // Snapshot both identifiers before the first await. Never fall back to a fresh account.
   const packId = reconnect?.packId
@@ -954,10 +1748,29 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       throw Error('First story preparation requires managed local creator QA')
     }
   }
-  const server = ensureLocalServer(repo, sha)
+  if (sandboxReload !== undefined && (sandboxReload !== 'DOKI-207' || creator !== true ||
+      reconnect !== undefined || publishedStory !== undefined || freeStoryIssue !== undefined ||
+      process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR)) {
+    throw Error('Sandbox reload requires the DOKI-207 managed local creator session')
+  }
+  if (sandboxReload && (typeof sha !== 'string' || !sandboxCliSha.test(sha))) {
+    throw Error('Invalid QA CLI deployment SHA')
+  }
+  const verifyReloadClaim = () => {
+    try {
+      if (runLocalServerCli(['--sandbox-reload', resolve(repo), runId], 60000, STORY_SCRIPT) === 'ok') return
+    } catch { /* Keep raw task and CLI errors private. */ }
+    throw Error('DOKI-207 active QA claim could not be confirmed')
+  }
+  if (sandboxReload) verifyReloadClaim()
+  const server = ensureLocalServer(repo, sha, { sandboxReload: sandboxReload === 'DOKI-207' })
   const targetOrigin = server.origin
-  let client, browser, account
+  let client, browser, account, sandbox
   try {
+    if (sandboxReload && (!server.active?.() || !/^[a-f0-9]{32}$/.test(server.leaseId) ||
+        !isLoopbackHttp(targetOrigin) || !new URL(targetOrigin).port)) {
+      throw Error('Managed QA sandbox lease unavailable')
+    }
     const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
     const code = fixedCode(repo)
     client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin) } })
@@ -1008,13 +1821,36 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     }
     const rawClose = browser.close.bind(browser)
     browser.close = async (...args) => {
-      try { return await rawClose(...args) } finally { releaseAll() }
+      try {
+        await sandbox?.close()
+      } finally {
+        try { await rawClose(...args) } finally { releaseAll() }
+      }
     }
-    browser.once('disconnected', releaseAll)
+    browser.once('disconnected', () => {
+      if (!sandbox) return releaseAll()
+      void sandbox.close().catch(() => {}).finally(releaseAll)
+    })
     const context = await browser.newContext({ storageState: state, locale, serviceWorkers: 'block' })
     const verifyAccount = async reviewPack => {
       verifyDeployment(await json(context.request, '/api/deploy-info', {}, targetOrigin), sha)
       return checkAccount(context.request, session, email, reviewPack, targetOrigin)
+    }
+    if (sandboxReload) {
+      if (!account.active()) throw Error('Managed QA sandbox account lock unavailable')
+      const sandboxClient = client
+      const owned = () => server.active() && account.active()
+      sandbox = sandboxReloadSession({
+        origin: targetOrigin, client: sandboxClient, owner: session.user.id, repo, sha, owned,
+        sessionSelector: session.session_id,
+        live: () => owned() && browser.isConnected(),
+        verify: async () => {
+          verifyReloadClaim()
+          verifyDeployment(await json(sandboxClient, '/api/deploy-info', {}, targetOrigin), sha)
+          return checkAccount(sandboxClient, session, email, undefined, targetOrigin)
+        },
+      })
+      client = undefined // The sandbox session owns disposal, including after browser disconnect.
     }
     const check = () => verifyAccount()
     let bindingProof
@@ -1073,6 +1909,8 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       let isPackCreate = false
       try {
         if (publishedStory) throw Error('Published story verification is read-only')
+        const previewResponse = await sandbox?.initialize(req)
+        if (previewResponse) return route.fulfill(previewResponse)
         if (url.origin !== targetOrigin) {
           if (!rtcHandshake(url, req.method(), req.headers(), targetOrigin)) throw Error('Outside dev QA write scope')
           const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('RTC handshake failed') })
@@ -1171,6 +2009,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       return route.continue()
     })
     const page = await context.newPage()
+    const runtimeEvidence = sandbox && sandboxRuntimeEvidence(page, targetOrigin, sandbox.boundPlayUrl)
     const home = await page.goto(targetOrigin, { waitUntil: 'domcontentloaded' })
     if (!home?.ok() || new URL(page.url()).origin !== targetOrigin || page.url().includes('/gate.html')) {
       throw Error('dev homepage gate failed')
@@ -1231,8 +2070,9 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       }
       return reviews.get(language)
     }
-    return { slot, origin: targetOrigin, browser, context, page, check, story, reviewDraft, ensureSaveSpace, confirmFree,
-      firstStory, storyEvidence, blocked, blockedCounts }
+    const routeRecap = language => ensureRouteRecap(language, session.user.id, accountApi, check)
+    return { slot, origin: targetOrigin, browser, context, page, check, story, routeRecap, reviewDraft, ensureSaveSpace, confirmFree,
+      firstStory, storyEvidence, blocked, blockedCounts, ...(sandbox && { runSandboxReload: sandbox.run, sandboxReloadEvidence: sandbox.evidence, runtimeEvidence }) }
   } catch (error) {
     if (browser) await browser.close()
     else {

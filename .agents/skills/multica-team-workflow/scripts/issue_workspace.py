@@ -186,6 +186,18 @@ def issue_path(policy, issue_id, *, name=None, identifier=None, allow_legacy_cjk
     return path
 
 
+def same_workspace_path(left, right):
+    """Compare registered paths across hosts, tolerating only Windows separator changes."""
+    if not isinstance(left, str) or not isinstance(right, str) or not left or not right:
+        return False
+    if left == right:
+        return True
+    # Dispatch may run on POSIX. Do not resolve paths on its host or fold case,
+    # dot segments, or backslashes in POSIX filenames.
+    return (PureWindowsPath(left).is_absolute() and PureWindowsPath(right).is_absolute()
+            and left.replace("/", "\\") == right.replace("/", "\\"))
+
+
 def validate_record(record, policy, issue_id, daemon_id, *, identifier=None):
     if not isinstance(record, dict):
         raise ValueError("Missing Issue workspace record")
@@ -193,7 +205,8 @@ def validate_record(record, policy, issue_id, daemon_id, *, identifier=None):
     path = issue_path(policy, issue_id, name=names["directory"], identifier=identifier, allow_legacy_cjk=True)
     if (record.get("version") != 1
             or record.get("scope") != policy["scope"] or record.get("issue") != issue_id
-            or record.get("path") != str(path) or record.get("common_dir") != policy["common_dir"]
+            or not same_workspace_path(record.get("path"), str(path))
+            or not same_workspace_path(record.get("common_dir"), policy["common_dir"])
             or not daemon_id or record.get("daemon_id") != daemon_id
             or not isinstance(record.get("dev_runtime_id"), str) or not record["dev_runtime_id"]
             or record.get("state") not in ("prepared", "ready")

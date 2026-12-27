@@ -45,7 +45,7 @@ class NativeInstallation(unittest.TestCase):
                          installation_mode="admin",excluded_labels=["ai-fix"],**{r:[r] for r in setup.ROLES})
         self.workers = [dict(id=r,name=setup.bot_name(r,"alice","home","codex"),owner_id="owner",runtime_id="runtime",
                              max_concurrent_tasks=1,status="idle",permission_mode="private",
-                             instructions="MTW_NATIVE_WORKER 1\nMTW_NATIVE_LABEL_PREFIX mtw:\nMTW_NATIVE_ISSUE_WORKTREE 1\nMTW_NATIVE_PRECOMMIT 2\nMTW_NATIVE_CI_POLICY 1\nMTW_NATIVE_MERGE_SLOT 1\nMTW_VERIFY_MERGE allow\n"+setup.scope_marker(self.team,setup.bot_name(r,"alice","home","codex"),r))
+                             instructions="MTW_NATIVE_WORKER 1\nMTW_NATIVE_WORK_SCHEDULE 2\nMTW_NATIVE_LABEL_PREFIX mtw:\nMTW_NATIVE_ISSUE_WORKTREE 1\nMTW_NATIVE_PRECOMMIT 2\nMTW_NATIVE_CI_POLICY 1\nMTW_NATIVE_MERGE_SLOT 1\nMTW_VERIFY_MERGE allow\n"+setup.scope_marker(self.team,setup.bot_name(r,"alice","home","codex"),r))
                         for r in setup.ROLES]
         self.agents = copy.deepcopy(self.workers)
         self.rows = [dict(id="runtime",provider="codex",owner_id="owner",status="online")]
@@ -714,6 +714,8 @@ class NativeInstallation(unittest.TestCase):
             self.assertIn(guard, instructions)
         self.assertEqual(instructions, Path(intake["instructions"]).read_text(encoding="utf-8"))
         for text in ("MTW_NATIVE_ISSUEBOT 1", "Multica Chat", "飞书私聊", "飞书群聊", "明确 @", "查重",
+                     'external_intake.py" --issue 原单编号 --kind KIND', "指派即为受理请求",
+                     "仅 queued", "不建子单", "不重建", "排除原单自身",
                      'issue_intake.py" --workspace-id ws --project project --scope',
                      'intake_handoff.py" --workspace-id ws --project project --scope',
                      '--title "mtw:[kind] <稳定标题>"',
@@ -992,7 +994,7 @@ class NativeInstallation(unittest.TestCase):
         qa2 = copy.deepcopy(self.workers[0])
         qa2["id"] = "qa2"
         qa2["name"] = "QA-bob-home-cd"
-        qa2["instructions"]="MTW_NATIVE_WORKER 1\nMTW_NATIVE_LABEL_PREFIX mtw:\n"+setup.scope_marker(self.team,qa2["name"],"qa")
+        qa2["instructions"]="MTW_NATIVE_WORKER 1\nMTW_NATIVE_WORK_SCHEDULE 2\nMTW_NATIVE_LABEL_PREFIX mtw:\n"+setup.scope_marker(self.team,qa2["name"],"qa")
         self.agents.append(qa2)
         self.team["qa"] = ["qa2"]
         self.install()

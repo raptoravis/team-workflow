@@ -832,7 +832,7 @@ class NativeHealth(unittest.TestCase):
         case.team["repository"] = setup.repository_id(local)
         for worker, role in zip(case.workers, setup.ROLES):
             worker["instructions"] = (
-                "MTW_NATIVE_WORKER 1\nMTW_NATIVE_LABEL_PREFIX mtw:\nMTW_NATIVE_ISSUE_WORKTREE 1\n"
+                "MTW_NATIVE_WORKER 1\nMTW_NATIVE_WORK_SCHEDULE 2\nMTW_NATIVE_LABEL_PREFIX mtw:\nMTW_NATIVE_ISSUE_WORKTREE 1\n"
                 "MTW_NATIVE_PRECOMMIT 2\nMTW_NATIVE_CI_POLICY 1\nMTW_NATIVE_MERGE_SLOT 1\nMTW_VERIFY_MERGE allow\n"
                 + setup.scope_marker(case.team, worker["name"], role)
             )

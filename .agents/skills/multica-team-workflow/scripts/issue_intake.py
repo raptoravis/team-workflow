@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 import multica_api
-from native_contract import ISSUE_PRIORITY_CLI_CHOICES, resolve_issue_priority
+from native_contract import ISSUE_PRIORITY_CLI_CHOICES, clarify_performance_hint, resolve_issue_priority
 from queue_drain import IntakeClosed, reserve_intake, marked_body
 from workflow_admin import project_issues
 
@@ -20,6 +20,7 @@ def create(cli, project, scope, title, body, *, followup_issue=None, priority=No
         title = "mtw:[opt] " + title[len("mtw:[refactor] "):]
         kind = "opt"
     resolved_priority = resolve_issue_priority(priority, kind=kind)
+    body = clarify_performance_hint(kind, body)
     reservation = (
         reserve_intake(cli, project, scope, owner=f"followup:{scope}", followup_issue=followup_issue)
         if followup_issue is not None

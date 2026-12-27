@@ -1,6 +1,6 @@
 ---
 name: multica-team-workflow
-description: 安装、更新、清理 Multica 团队工作流，清理已结工单的 worktree 和本地、远端分支，设置工作窗口让团队做完剩余工单后暂停，或创建与维护目标仓库的 `.mtw/verify/` 验证技能。
+description: 安装、更新、清理 Multica 团队工作流，清理已结工单的 worktree 和本地、远端分支，设置多个工作时间窗口及各窗口的探索或仅处理工单模式（保留 Issuebot 手工提单），或创建与维护目标仓库的 `.mtw/verify/` 验证技能。
 ---
 
 未指定目标时先查 `.multica/cache/`（`set.json` 含 `repo_dir`），问复用已有 cache 还是全新安装。

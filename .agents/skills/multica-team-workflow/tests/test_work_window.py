@@ -23,6 +23,9 @@ import queue_drain
 import worker_context
 from native_autopilots import legacy_scan_spec, rule_specs
 from native_contract import (
+    WORK_MODE_KEY,
+    WORK_MODE_MARKER,
+    parse_work_mode,
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
@@ -44,7 +47,20 @@ import test_native
 import test_native_dispatch as tnd
 
 
+def legacy_work_schedule():
+    """Keep coverage for saved weekday 09:00-17:00 single-window schedules."""
+    return build_work_schedule("09:00-17:00")
+
+
 class WorkWindowParsingTests(unittest.TestCase):
+    def test_work_mode_defaults_and_validation(self):
+        for raw in (None, "", "explore"):
+            self.assertEqual(parse_work_mode(raw), "explore")
+        self.assertEqual(parse_work_mode("existing-only"), "existing-only")
+        for raw in ("drain", "off", True, {}, []):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse_work_mode(raw)
+
     def test_drain_requires_fixed_unique_ids_and_no_deadline(self):
         for delta in ({}, {"issue_ids":"one"}, {"issue_ids":[""]}, {"issue_ids":["x","x"]},
                       {"issue_ids":[], "pause_at":"2026-12-19T04:00:00Z"}):
@@ -97,6 +113,73 @@ class WorkWindowParsingTests(unittest.TestCase):
 
 
 class NativeDispatchWorkWindowTests(unittest.TestCase):
+    def test_existing_only_keeps_legacy_qa_and_manual_intake_without_new_exploration(self):
+        import test_qa_paths
+        io = test_qa_paths.catalog([test_qa_paths.path()])
+        io.now_dt = datetime(2026, 12, 22, 2, tzinfo=timezone.utc)
+        meta = io.issues[io.config["control_issue"]]["metadata"]
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
+        meta[WORK_MODE_KEY] = "existing-only"
+        io.add_issue("old-qa", labels=("mtw:type:qa-session",), metadata={"mtw_native_scope": io.scope})
+        first = test_qa_paths.dispatch(io)
+        self.assertEqual(first["work_mode"], "existing-only")
+        self.assertEqual(first["dispatched"], 1)
+        self.assertEqual(io.issues["old-qa"]["assignee_id"], "agent-qa")
+        self.assertNotIn("drain", json.loads(io.issues["old-qa"]["metadata"]["mtw_native_claim"]))
+        self.assertFalse(test_qa_paths.sessions(io))
+        # Manual Issuebot creates still use the ordinary intake gate.
+        actual_gate = queue_drain.intake_closed
+        with patch.object(queue_drain, "intake_closed", side_effect=lambda m, now=None: actual_gate(m, io.now())):
+            self.assertTrue(issue_intake.create(io.cli, io.config["project"], io.scope,
+                                               "mtw:[bug] 手工新增", "复现步骤")["id"])
+
+    def test_existing_only_idle_does_not_probe_or_pause_and_explicit_explore_restores_creation(self):
+        import test_qa_paths
+        io = test_qa_paths.catalog([test_qa_paths.path()])
+        io.now_dt = datetime(2026, 12, 22, 2, tzinfo=timezone.utc)
+        meta = io.issues[io.config["control_issue"]]["metadata"]
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
+        meta[WORK_MODE_KEY] = "existing-only"
+        for _ in range(2):
+            report = test_qa_paths.dispatch(io)
+            self.assertEqual(report["exit_reason"], "completed")
+            self.assertFalse(test_qa_paths.sessions(io))
+        self.assertFalse(io.gh_calls)
+        self.assertNotIn("mtw_native_operator_hold", meta)
+        meta[WORK_MODE_KEY] = "explore"
+        test_qa_paths.dispatch(io)
+        self.assertEqual(len(test_qa_paths.sessions(io)), 1)
+
+    def test_existing_only_keeps_work_schedule_cutoff_and_defers_late_manual_ticket(self):
+        cfg, io = self.make_io(datetime(2026, 12, 22, 9, 0, 5, tzinfo=timezone.utc))
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[WORK_MODE_KEY] = "existing-only"
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
+        for iid, created in (("old", "2026-12-22T08:00:00Z"), ("late", "2026-12-22T09:00:01Z")):
+            row = io.add_issue(iid, labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                               metadata={"mtw_native_scope": io.scope})
+            row["created_at"] = created
+        result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(parse_work_window(meta[WORK_WINDOW_KEY])["issue_ids"], ["old"])
+        self.assertEqual(io.issues["old"]["assignee_id"], "agent-dev")
+        self.assertIsNone(io.issues["late"]["assignee_id"])
+        self.assertEqual(result["work_mode"], "existing-only")
+        self.assertEqual(meta[WORK_MODE_KEY], "existing-only")
+
+    def test_invalid_work_mode_blocks_dispatch(self):
+        cfg, io = self.make_io()
+        io.issues[cfg["control_issue"]]["metadata"][WORK_MODE_KEY] = "unknown"
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["exit_reason"], "invalid_work_mode")
+        self.assertEqual(report["dispatched"], 0)
+
+    def test_existing_only_without_any_work_window_blocks_dispatch(self):
+        cfg, io = self.make_io()
+        io.issues[cfg["control_issue"]]["metadata"][WORK_MODE_KEY] = "existing-only"
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["exit_reason"], "work_mode_requires_window")
+        self.assertEqual(report["dispatched"], 0)
+
     def make_io(self, now=None, *, with_scan=True):
         cfg = tnd.make_config()
         io = tnd.FakeIO(cfg, now=now or datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc))
@@ -301,7 +384,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
                 cfg["unified_intake"] = lane == "dev"
                 io.agents[0]["instructions"] += "\n" + nd.qa_paths.PATH_MARKER
                 ctrl = self.drain(io, "story", "other")
-                ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+                ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
                 ctrl[WORK_WINDOW_KEY] = encode_work_window(dict(
                     parse_work_window(ctrl[WORK_WINDOW_KEY]), origin="schedule",
                     armed_at="2026-12-26T15:47:37Z"))
@@ -336,7 +419,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         cfg, io = self.make_io()
         io.agents[0]["instructions"] += "\n" + nd.qa_paths.PATH_MARKER
         ctrl = self.drain(io, "qa")
-        ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
         item = io.add_issue("qa", labels=("mtw:type:explore",), metadata={"mtw_native_scope": io.scope})
         item["workspace_id"] = cfg["workspace"]
         nd.NativeDispatcher(cfg, mode="qa", io=io).run()
@@ -366,7 +449,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
                 cfg, io = self.make_io()
                 io.agents[0]["instructions"] += "\n" + nd.qa_paths.PATH_MARKER
                 ctrl = self.drain(io, "qa")
-                schedule = dict(default_work_schedule(), enabled=case != "disabled")
+                schedule = dict(legacy_work_schedule(), enabled=case != "disabled")
                 ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(schedule)
                 if case in ("overtime", "pending_snapshot"):
                     cutoff = io.now() + timedelta(hours=1) if case == "overtime" else io.now()
@@ -685,6 +768,60 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
 
 
 class WorkWindowManagementCLITests(unittest.TestCase):
+    def test_mode_preview_apply_resume_and_install_preserve_operator_choice(self):
+        case = self.fixture()
+        self.make_api(case)
+        live = case.issues["control"]["metadata"]
+        before = copy.deepcopy(live)
+        preview = ww.configure(case.home, mode="existing-only")
+        self.assertEqual(preview["planned_work_mode"], "existing-only")
+        self.assertEqual(preview["current_work_mode"], "explore")
+        self.assertEqual(live, before)
+        result = ww.configure(case.home, mode="existing-only", apply=True)
+        self.assertEqual(result["work_mode"], "existing-only")
+        self.assertEqual(health.inspect(case.home)["work_mode"], "existing-only")
+        now = datetime(2026, 12, 22, 2, tzinfo=timezone.utc)
+        ww.configure(case.home, pause_now=True, apply=True, now=now)
+        ww.configure(case.home, resume=True, apply=True, now=now)
+        ww.configure(case.home, run_for="2h", apply=True, now=now)
+        ww.configure(case.home, clear=True, apply=True, now=now)
+        self.assertEqual(live[WORK_MODE_KEY], "existing-only")
+        case.install()
+        self.assertEqual(live[WORK_MODE_KEY], "existing-only")
+        self.assertEqual(ww.configure(case.home)["work_mode"], "existing-only")
+        ww.configure(case.home, mode="explore", apply=True)
+        self.assertEqual(live[WORK_MODE_KEY], "explore")
+
+    def test_existing_only_requires_schedule_or_unexpired_timed_window(self):
+        case = self.fixture()
+        self.make_api(case)
+        now = datetime(2026, 12, 22, 2, tzinfo=timezone.utc)
+        ww.configure(case.home, schedule="off", apply=True, now=now)
+        with self.assertRaisesRegex(ValueError, "requires.*work"):
+            ww.configure(case.home, mode="existing-only", apply=True, now=now)
+        self.assertNotIn(WORK_MODE_KEY, case.issues["control"]["metadata"])
+        result = ww.configure(case.home, mode="existing-only", run_for="2h", apply=True, now=now)
+        self.assertEqual(result["work_mode"], "existing-only")
+        with self.assertRaisesRegex(ValueError, "requires.*work"):
+            ww.configure(case.home, clear=True, apply=True, now=now)
+        with self.assertRaisesRegex(ValueError, "requires.*work"):
+            ww.configure(case.home, mode="existing-only", now=now + timedelta(hours=3))
+        ww.configure(case.home, schedule="default", apply=True, now=now)
+        ww.configure(case.home, clear=True, apply=True, now=now)
+        with self.assertRaisesRegex(ValueError, "requires.*work"):
+            ww.configure(case.home, schedule="off", apply=True, now=now)
+
+    def test_mode_requires_upgraded_producers_before_writing(self):
+        case = self.fixture()
+        self.make_api(case)
+        dispatch = next(a for a in case.agents if a["id"] == "dispatch")
+        dispatch["instructions"] = dispatch["instructions"].replace(WORK_MODE_MARKER, "")
+        result = ww.configure(case.home, mode="existing-only")
+        self.assertIn(dispatch["name"], result["mode_upgrade_required"])
+        with self.assertRaisesRegex(ValueError, "Upgrade work mode"):
+            ww.configure(case.home, mode="existing-only", apply=True)
+        self.assertNotIn(WORK_MODE_KEY, case.issues["control"]["metadata"])
+
     def test_drain_fences_intake_before_final_snapshot_and_unwinds_on_pending(self):
         case = self.fixture()
         api = self.make_api(case)
@@ -750,6 +887,8 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         case.install()
+        # Global mode tests use an existing single-window schedule without slot overrides.
+        case.issues["control"]["metadata"][WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
         next(agent for agent in case.agents if agent["id"] == "qa")["instructions"] += "\n" + ww.DRAIN_MARKER
         return case
 
@@ -1031,8 +1170,8 @@ class WorkWindowManagementCLITests(unittest.TestCase):
 
 
 class RecurringWorkScheduleTests(unittest.TestCase):
-    def test_default_schedule_and_weekday_window_evaluation(self):
-        sched = default_work_schedule()
+    def test_legacy_schedule_and_weekday_window_evaluation(self):
+        sched = legacy_work_schedule()
         self.assertEqual(sched, dict(
             version=1,
             enabled=True,
@@ -1102,7 +1241,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         tue_morning = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
         cfg, io = self._make_io(tue_morning)
         meta = io.issues[cfg["control_issue"]]["metadata"]
-        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
         io.add_issue("bug-1", status="todo",
                      labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
                      metadata={"mtw_native_scope": io.scope})
@@ -1147,7 +1286,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         sat = datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc)
         cfg, io = self._make_io(sat)
         meta = io.issues[cfg["control_issue"]]["metadata"]
-        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
         self.assertTrue(queue_drain.intake_closed(meta, sat))
         # Explicit operator overtime override allows intake and dispatch
         meta[WORK_WINDOW_KEY] = encode_work_window(dict(
@@ -1168,7 +1307,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         wed_open = datetime(2026, 12, 23, 1, 5, 0, tzinfo=timezone.utc)
         cfg, io = self._make_io(wed_open)
         meta = io.issues[cfg["control_issue"]]["metadata"]
-        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
         io.add_issue("carry", status="todo",
                      labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
                      metadata={"mtw_native_scope": io.scope})
@@ -1246,6 +1385,8 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         case.autos["qa-ap"]["status"] = "paused"  # Manually paused beforehand
         case.autos["native-ap"]["status"] = "paused"
         meta = case.issues["control"]["metadata"]
+        # Retain coverage for an existing weekday-only custom schedule.
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
         meta["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
         meta["mtw_native_activation"] = "paused"
         # Paused Friday 17:05 CST (2026-12-25 09:05Z)
@@ -1348,7 +1489,7 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
         expire_utc = datetime(2026, 12, 22, 9, 0, 5, tzinfo=timezone.utc)
         cfg, io = self._make_io(expire_utc)
         meta = io.issues[cfg["control_issue"]]["metadata"]
-        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(default_work_schedule())
+        meta[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
         meta[WORK_WINDOW_KEY] = encode_work_window(dict(
             version=1,
             state="armed",
@@ -1544,7 +1685,7 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
         # Wednesday 09:05 CST (01:05Z) after Tuesday run_for window drained and paused at 18:10 CST (10:10Z)
         now = datetime(2026, 12, 23, 1, 5, 0, tzinfo=timezone.utc)
         meta = {
-            WORK_SCHEDULE_KEY: encode_work_schedule(default_work_schedule()),
+            WORK_SCHEDULE_KEY: encode_work_schedule(legacy_work_schedule()),
             WORK_WINDOW_KEY: encode_work_window(dict(
                 version=1,
                 state="paused",

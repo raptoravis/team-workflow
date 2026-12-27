@@ -13,6 +13,7 @@ from native_contract import (
     WORK_WINDOW_KEY,
     parse_candidate,
     parse_json_str,
+    effective_work_mode,
     work_schedule_summary,
     work_window_summary,
 )
@@ -77,6 +78,7 @@ def context(cli, args):
                     "drain_closing": queue_drain.CLOSING_KEY in cmeta,
                 }
                 result["control"]["intake_closed"] = queue_drain.intake_closed(cmeta, now)
+                result["control"]["work_mode"] = effective_work_mode(cmeta, now)
             except Exception:
                 pass
     result["metadata"] = {k: meta[k] for k in (

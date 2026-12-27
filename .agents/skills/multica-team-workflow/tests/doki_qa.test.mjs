@@ -14,6 +14,7 @@ import {
   acquireAccount,
   ensureLocalServer,
   ensureReviewDraft,
+  ensureRouteRecap,
   ensureStory,
   fetchSameOriginRoute,
   freeDialogue,
@@ -27,6 +28,7 @@ import {
   posixLockDir,
   qaEmail,
   rtcHandshake,
+  routeRecapEntry,
   saveSpaceGuard,
   slotLockPath,
   timeBindingProof,
@@ -434,7 +436,12 @@ test('a live trial requires a confirmed zero-cost reservation', () => {
 test('both languages reuse one private draft even after a lost fork response', async () => {
   const projects = []
   let posts = 0
+  let delayed = true
   const api = async (path, opts) => {
+    if (path === '/api/studio/projects' && posts === 1 && delayed) {
+      delayed = false
+      return {projects:[]}
+    }
     if (path === '/api/studio/projects') return { projects }
     if (path === '/api/plaza') return { market: [
       { title: 'Escape from Manhattan', language: 'en', packId: 'escape_manhattan_en', playable: true },
@@ -460,6 +467,64 @@ test('both languages reuse one private draft even after a lost fork response', a
   await assert.rejects(ensureStory('zh', 42, api), /Ambiguous/)
   await assert.rejects(ensureStory('ja', 42, api), /Unknown/)
   assert.equal(posts, 2)
+})
+
+test('route recap matches one private version, named parallel branches and an unused preview slot without writes', async () => {
+  const packId = 'proj_' + 'a'.repeat(16)
+  const versionId = 'pv_' + 'b'.repeat(32)
+  const id = 'playtest_' + versionId
+  const draft = {packId, title:'QA · The Rescue Window'}
+  const entry = {sourcePackId:packId, packId:id, versionId}
+  const slot = {packId:id, slot:6, status:'empty', canCreate:true}
+  const node = {node_role:'objective', id:'start', objective:'Find proof', automatic_transitions:[
+    {id:'a',to:'next',reason:'Follow the trail'}, {id:'b',to:'next',reason:'Ask the guard'},
+  ]}
+  const quest = {kind:'quest', id:'main', v3_native:true, giver_id:'giver', nodes:[node]}
+  const next = {title:'Next',npc_ids:['giver'],room_ids:['tower'],npc_positions:[{npc_id:'giver',room_id:'tower'}]}
+  const pack = {packId, manifest:{actionRulesVersion:3,story_chapters:{chapters:[
+    {title:'First',recap:'Done',main_quest_ids:['main']}, next,
+  ]}}, entities:[quest,{kind:'npc', id:'giver',name:'Guard'},{kind:'room',id:'tower',name:'Tower'}]}
+  const calls = {
+    ['/api/game/owner-playtest?packId='+packId]:{versionId,published:false},
+    ['/api/game/playtest-content?packId='+id]:{pack,entry},
+    ['/api/game/playtest-entry?packId='+id]:{...entry,listing:{quota:null,slots:[{...slot,slot:1,status:'ready'},slot]}},
+  }
+  const read = async (path, options) => {
+    assert.equal(options, undefined)
+    assert.ok(Object.hasOwn(calls,path))
+    return calls[path]
+  }
+  const result = await routeRecapEntry(draft,read)
+  assert.equal(result.path,'/create/playtest/'+versionId+'?packId='+packId+'&entry=works&saveSlot=6')
+  assert.deepEqual(result.routes,[{id:'a',label:'Follow the trail'},{id:'b',label:'Ask the guard'}])
+  assert.equal(result.npc,'Guard')
+  assert.equal(result.nextRoom,'Tower')
+  assert.equal(result.nextRoomId,'tower')
+  assert.equal(result.npcId,'giver')
+  let checks = 0
+  for (const [lang,title] of [['en','QA · The Rescue Window'],['zh','QA · 奪回我的週末']]) {
+    const project = {packId,title,ownerUserId:'42',visibility:'private',currentVersion:{status:'draft'}}
+    calls['/api/studio/projects'] = {projects:[project]}
+    calls['/api/creator/packs/summary'] = [{...project,versionKind:'draft',published:false}]
+    assert.equal((await ensureRouteRecap(lang,42,read,()=>checks++)).title,title)
+  }
+  assert.equal(checks,2)
+  await assert.rejects(ensureRouteRecap('fr',42,read,assert.fail),/Unknown/)
+  const listing = calls['/api/game/playtest-entry?packId='+id].listing
+  for (const [obj,change] of [
+    [entry,{sourcePackId:'other'}], [pack,{packId:'other'}], [listing,{quota:{used:10,limit:10}}],
+    [slot,{status:'ready'}], [slot,{canCreate:false}], [listing,{slots:[slot,slot]}],
+    [quest,{v3_native:false}], [node.automatic_transitions[1],{to:'other'}],
+    [next,{npc_positions:[]}], [next,{npc_ids:[]}], [next,{room_ids:[]}],
+    [pack.manifest.story_chapters,{playable_chapter_count:1}],
+    [node.automatic_transitions[1],{reason:'Follow the trail'}], [node.automatic_transitions[1],{status:'completed'}],
+  ]) {
+    const before = {...obj}
+    Object.assign(obj,change)
+    await assert.rejects(routeRecapEntry(draft,read))
+    for (const key of Object.keys(change)) delete obj[key]
+    Object.assign(obj,before)
+  }
 })
 
 function reviewAccount(lang) {
