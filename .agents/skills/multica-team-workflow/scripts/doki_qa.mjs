@@ -102,8 +102,14 @@ export function freeReceipt(receipt) {
 
 // Stable per QA machine. Neither Run IDs nor exhausted benefits create identities.
 const machine = createHash('sha256').update(hostname().toLowerCase()).digest('hex').slice(0, 12)
+const qaSlots = [1, 2, 3]
+function requireSlot(slot) {
+  if (!qaSlots.includes(slot)) throw Error('Unknown QA account')
+  return slot
+}
+
 export function qaEmail(slot) {
-  if (![1, 2, 3].includes(slot)) throw Error('Unknown QA account')
+  requireSlot(slot)
   return 'qa-mtw-dev-' + machine + '-' + slot + '@e2e.dokiworlds.local'
 }
 
@@ -129,7 +135,7 @@ export function posixLockDir({ baseTmp = tmpdir(), fallbackTmp = '/tmp', maxByte
 }
 
 export function slotLockPath(slot, { platform = process.platform, dir } = {}) {
-  if (![1, 2, 3].includes(slot)) throw Error('Unknown QA account')
+  requireSlot(slot)
   if (platform === 'win32') return `\\\\.\\pipe\\mtw-doki-qa-${machine}-${slot}`
   return join(dir ?? posixLockDir(), `mtw-doki-qa-${machine}-${slot}.sock`)
 }
@@ -208,11 +214,12 @@ async function tryAcquireUnixStale(path) {
 // false EADDRINUSE, while the OS still releases the lock on process exit.
 // Scope: Windows pipes are machine-wide; POSIX sockets live in a per-uid 0700 directory, so slots are
 // exclusive per OS user (not across users). QA accounts are per machine, so run QA under one OS user.
-export async function acquireAccount({ waitMs = 0, pollMs = 2000, lockPath } = {}) {
+export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs = 2000, lockPath } = {}) {
+  const candidates = requestedSlot === undefined ? qaSlots : [requireSlot(requestedSlot)]
   const deadline = Date.now() + Math.max(0, Number(waitMs) || 0)
   const stepMs = Math.max(50, Number(pollMs) || 2000)
   while (true) {
-    for (const slot of [1, 2, 3]) {
+    for (const slot of candidates) {
       const path = lockPath ? lockPath(slot) : slotLockPath(slot)
       let lock = null
       try {
@@ -241,6 +248,7 @@ export async function acquireAccount({ waitMs = 0, pollMs = 2000, lockPath } = {
     if (remaining <= 0) break
     await new Promise(r => setTimeout(r, Math.min(stepMs, remaining)))
   }
+  if (requestedSlot !== undefined) throw Error('Dedicated dev QA account slot ' + requestedSlot + ' is busy')
   throw Error('All three dedicated dev QA account slots are busy')
 }
 
@@ -836,8 +844,17 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
   }
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en' } = {}) {
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect } = {}) {
   requireRun(runId)
+  // Snapshot both identifiers before the first await. Never fall back to a fresh account.
+  const packId = reconnect?.packId
+  const requestedSlot = reconnect?.slot
+  if (reconnect !== undefined) {
+    if (creator !== false || typeof packId !== 'string' || !ephemeralPackPattern.test(packId)) {
+      throw Error('Invalid QA reconnect')
+    }
+    requireSlot(requestedSlot)
+  }
   const server = ensureLocalServer(repo, sha)
   const targetOrigin = server.origin
   let client, browser, account
@@ -846,7 +863,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
     const code = fixedCode(repo)
     client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(repo, targetOrigin) } })
     verifyDeployment(await json(client, '/api/deploy-info', {}, targetOrigin), sha)
-    account = await acquireAccount({ waitMs: 30000, pollMs: 2000 })
+    account = await acquireAccount({ slot: requestedSlot, waitMs: 30000, pollMs: 2000 })
     const { email, slot } = account
     await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, targetOrigin)
     const session = await json(client, '/api/auth/email/verify', {
@@ -879,6 +896,16 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
     const accountApi = (path, options = {}) => json(context.request, path, { ...options, headers: {
       ...options.headers, Authorization: 'DokiSession ' + session.session_id,
     } }, targetOrigin)
+    const generationStatus = async () => {
+      const waiver = await verifyAccount(true)
+      if (waiver?.packId !== packId || !['held', 'used'].includes(waiver.status)) {
+        throw Error('QA reconnect does not match the original free story')
+      }
+      // Completed drafts disappear from the list of in-flight generations.
+      const result = await accountApi('/api/creator/packs/' + packId + '/status')
+      if (result?.packId !== packId) throw Error('QA reconnect returned a different pack')
+      return result
+    }
     const review = freeReviewGuard(session.user.id, verifyAccount, accountApi)
     let submitted = false
     let submitting = false
@@ -925,6 +952,9 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
             return route.fulfill({ response })
           }
           throw Error('Outside dev QA write scope')
+        }
+        if (reconnect && /^\/api\/(creator|studio)(\/|$)/.test(path)) {
+          throw Error('QA reconnect forbids creator writes')
         }
         if (/^\/api\/creator\/packs(?:\/stream)?\/?$/.test(path)) {
           isPackCreate = true
@@ -987,6 +1017,10 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en' 
     const home = await page.goto(targetOrigin, { waitUntil: 'domcontentloaded' })
     if (!home?.ok() || new URL(page.url()).origin !== targetOrigin || page.url().includes('/gate.html')) {
       throw Error('dev homepage gate failed')
+    }
+    if (reconnect) {
+      const generation = await generationStatus()
+      return { slot, origin: targetOrigin, browser, context, page, check, generation, generationStatus, blocked, blockedCounts }
     }
     await check()
     // Only the visible, zero-diamond confirmation can arm the generation request.

@@ -649,6 +649,37 @@ test('refuse to sign in on the wrong branch or build', () => {
   assert.throws(() => verifyDeployment(dev, dev.commit))
 })
 
+test('reconnect waits only for the requested slot even when earlier slots are free', async t => {
+  const lockPath = testSlotPathFactory(t)
+  const held = await acquireAccount({ slot: 2, lockPath })
+  t.after(() => held.release())
+  assert.equal(held.slot, 2)
+  assert.equal(held.email, qaEmail(2))
+  await assert.rejects(acquireAccount({ slot: 2, lockPath }), /slot 2 is busy/)
+  const other = await acquireAccount({ lockPath })
+  assert.equal(other.slot, 1)
+  other.release()
+  setTimeout(() => held.release(), 60)
+  const next = await acquireAccount({ slot: 2, waitMs: 1000, pollMs: 25, lockPath })
+  t.after(() => next.release())
+  assert.equal(next.slot, 2)
+  assert.equal(next.email, held.email)
+})
+
+test('invalid reconnect options fail before locking accounts or opening the server', async () => {
+  const packId = 'creator_playtest_' + 'a'.repeat(32)
+  const open = options => openQA('.', '01234567-1234-1234-1234-0123456789ab', 'a'.repeat(40), options)
+  for (const slot of [null, 0, -1, 1.5, 4, '2', true, [2]]) {
+    await assert.rejects(acquireAccount({ slot, lockPath: () => assert.fail('unexpected lock') }), /Unknown QA account/)
+    await assert.rejects(open({ reconnect: { slot, packId } }), /Unknown QA account/)
+  }
+  for (const reconnect of [null, {}, { packId }, { slot: 2 }, { slot: 2, packId: '../other' },
+    { slot: 2, packId: [packId] }, { slot: 2, packId: packId + '/status' }]) {
+    await assert.rejects(open({ reconnect }), /Invalid QA reconnect|Unknown QA account/)
+  }
+  await assert.rejects(open({ creator: true, reconnect: { slot: 2, packId } }), /Invalid QA reconnect/)
+})
+
 test('acquireAccount waits briefly and acquires a slot released within waitMs', async t => {
   const lockPath = testSlotPathFactory(t)
   const held = [
@@ -1030,7 +1061,7 @@ test('freeReviewGuard releaseApproval allows bounded 4xx validation retries with
   await assert.rejects(guard.approve(path, 'PATCH', body), /QA review not permitted/)
 })
 
-test('openQA checkpoint route releases approval on 4xx validation errors but keeps lock on 2xx and 5xx', async t => {
+function creatorFixture(t, slot = 1) {
   const repo = mkdtempSync(join(tmpdir(), 'mtw-openqa-checkpoint-'))
   t.after(() => rmSync(repo, { recursive: true, force: true }))
   const modules = join(repo, 'frontend', 'node_modules')
@@ -1066,7 +1097,10 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
   process.env.E2E_AUTH_CODE = '042042'
   process.env.MTW_DOKI_QA_ORIGIN = localOrigin
 
-  let activeStage = 'chapters'
+  const fixture = {
+    repo, run, sha, packId, localOrigin, sessionId, activeStage: 'chapters',
+    waiver: { packId, status: 'used' }, generation: { packId, status: 'running' }, statusReads: 0,
+  }
   const makeApiClient = jar => ({
     async storageState() { return { cookies: structuredClone(jar), origins: [] } },
     async fetch(url, opts = {}) {
@@ -1084,15 +1118,20 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
         }
       }
       if (parsed.pathname === '/api/auth/me') {
-        return { ok: () => true, status: () => 200, json: async () => ({ id: '42', email: qaEmail(1), permissions: [] }) }
+        return { ok: () => true, status: () => 200, json: async () => ({ id: '42', email: qaEmail(slot), permissions: [] }) }
       }
       if (parsed.pathname === '/api/billing/me') {
-        return { ok: () => true, status: () => 200, json: async () => ({ creatorFirstStory: { packId, status: 'used' }, liveChat: { trial: { remaining: 0 } } }) }
+        return { ok: () => true, status: () => 200, json: async () => ({ creatorFirstStory: fixture.waiver, liveChat: { trial: { remaining: 0 } } }) }
+      }
+      if (parsed.pathname === '/api/creator/packs/' + packId + '/status') {
+        assert.equal(opts.method ?? 'GET', 'GET')
+        fixture.statusReads++
+        return { ok: () => true, status: () => 200, json: async () => fixture.generation }
       }
       if (parsed.pathname === '/api/creator/packs/generations') {
         return {
           ok: () => true, status: () => 200,
-          json: async () => [{ packId, status: 'review', reviewStage: activeStage, error: null }],
+          json: async () => [{ packId, status: 'review', reviewStage: fixture.activeStage, error: null }],
         }
       }
       return { ok: () => false, status: () => 404, json: async () => ({}) }
@@ -1121,6 +1160,51 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
     },
   }
 
+  fixture.route = request => routeHandler(request)
+  return fixture
+}
+
+test('openQA reconnect binds slot and original pack, rechecks on polling, and refuses writes', async t => {
+  const f = creatorFixture(t, 2)
+  const reconnect = { slot: 2, packId: f.packId }
+  const open = () => openQA(f.repo, f.run, f.sha, { reconnect })
+  const other = 'creator_playtest_' + '8'.repeat(32)
+  f.waiver = { packId: other, status: 'used' }
+  await assert.rejects(open(), /original free story/)
+  assert.equal(f.statusReads, 0)
+  f.waiver = { packId: f.packId, status: 'held' }
+  f.generation = { packId: other, status: 'running' }
+  await assert.rejects(open(), /different pack/)
+  f.generation = { packId: f.packId, status: 'running' }
+  const qa = await open()
+  try {
+    assert.equal(qa.slot, 2)
+    assert.equal(qa.generation.status, 'running')
+    assert.equal(qa.confirmFree, undefined)
+    f.generation = { packId: f.packId, status: 'draft' }
+    f.waiver.status = 'used'
+    assert.deepEqual(await qa.generationStatus(), f.generation)
+    for (const path of ['/api/creator/packs', '/api/creator/packs/' + f.packId + '/resume/stream', '/api/studio/save']) {
+      const result = await f.route({
+        request: () => ({ method: () => 'POST', url: () => f.localOrigin + path }),
+        abort: reason => reason,
+        continue: () => assert.fail('unexpected creator write'),
+      })
+      assert.equal(result, 'blockedbyclient')
+      assert.match(qa.blocked.at(-1), /reconnect forbids creator writes/)
+    }
+    f.waiver = { status: 'available' }
+    await assert.rejects(qa.generationStatus(), /original free story/)
+  } finally {
+    await qa.browser.close()
+  }
+  const released = await acquireAccount({ slot: 2 })
+  released.release()
+})
+
+test('openQA checkpoint route releases approval on 4xx validation errors but keeps lock on 2xx and 5xx', async t => {
+  const fixture = creatorFixture(t)
+  const { repo, run, sha, packId, sessionId, localOrigin, route: routeHandler } = fixture
   const qa = await openQA(repo, run, sha, { creator: true, locale: 'en' })
   try {
     const sendPatch = async (stage, statusCode) => {
@@ -1147,7 +1231,7 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
     assert.deepEqual(await sendPatch('chapters', 200), { kind: 'aborted', why: 'blockedbyclient' })
     assert.match(qa.blocked.at(-1), /QA review not permitted/)
 
-    activeStage = 'locations'
+    fixture.activeStage = 'locations'
     assert.deepEqual(await sendPatch('locations', 500), { kind: 'fulfilled', status: 500 })
     assert.deepEqual(await sendPatch('locations', 200), { kind: 'aborted', why: 'blockedbyclient' })
     assert.match(qa.blocked.at(-1), /QA review not permitted/)

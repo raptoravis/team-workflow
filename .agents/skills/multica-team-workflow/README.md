@@ -244,6 +244,22 @@ QAbot 测试前会核对测试站的实际版本。如果站点还没部署到�
 
 ---
 
+### DokiWorlds 私有临时稿重连
+
+生成提交后，记录工单对应的 `qa.slot` 和 `packId`。断线或跨轮复验时，用当前 Run 和已核实的 dev SHA 接续原稿。
+
+```js
+const qa = await openQA(repo, runId, sha, { reconnect: { slot, packId } })
+try {
+  const current = await qa.generationStatus()
+  console.log(qa.slot, current.packId, current.status, current.checkpointStep)
+} finally {
+  await qa.browser.close()
+}
+```
+
+重连只等待指定槽位，超时按 `wait_account` 暂缓。助手核对专用账号、首作权益绑定和原稿 ID，禁止重新生成及修改创作内容。若原稿归属不符，保留现场并交人工核对。
+
 ## 七、工作时间窗口：下班自动收工
 
 新安装的管理员套件**默认只在工作日 09:00–17:00（北京时间）找新活**。
