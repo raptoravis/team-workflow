@@ -242,6 +242,9 @@ class RsiToolTests(unittest.TestCase):
     def test_promote_rejects_conflicting_seed_changes_before_wizard(self):
         self._exercise_promote_retry("dirty")
 
+    def test_promote_rejects_clean_divergent_seed_before_wizard_then_retries(self):
+        self._exercise_promote_retry("divergent")
+
     def test_promote_repairs_ledger_after_transient_fast_forward_failure(self):
         self._exercise_promote_retry("merge")
 
@@ -266,19 +269,34 @@ class RsiToolTests(unittest.TestCase):
         rsi._record_ledger_promotion(paths["ledger"], previous_release=None, previous_sha=None,
                                      current_release=old, current_sha=original, branch=branch, note="bootstrap")
         before = paths["ledger"].read_bytes()
-        worktrees = git("worktree", "list", "--porcelain")
         promote = rsi.cmd_promote
         applied = []
+        ancestor_failures = []
+        seed_head = original
         if failure == "dirty":
             readme = repo / "README.md"
             clean = readme.read_bytes()
             readme.write_bytes(b"local edit")
+        if failure == "divergent":
+            (repo / "README.md").write_text("# Local publication note\n", encoding="utf-8")
+            git("-c", "user.name=Workflow Fixture", "-c", "user.email=fixture@localhost",
+                "commit", "-am", "Local publication note")
+            seed_head = git("rev-parse", "HEAD")
+            self.assertEqual(git("status", "--porcelain"), "")
+            self.assertEqual(git("merge-base", seed_head, updated), original)
+            self.assertNotIn(original, (seed_head, updated))
+        worktrees = git("worktree", "list", "--porcelain")
 
         def runner(cmd, **kw):
             if cmd[0] == "git":
                 if failure == "merge" and cmd[:3] == ["git", "merge", "--ff-only"]:
                     raise subprocess.CalledProcessError(1, cmd)
-                return rsi._run(cmd, **kw)
+                try:
+                    return rsi._run(cmd, **kw)
+                except subprocess.CalledProcessError as exc:
+                    if cmd == ["git", "merge-base", "--is-ancestor", f"refs/heads/{branch}", updated]:
+                        ancestor_failures.append(exc.returncode)
+                    raise
             self.assertIn("--apply", cmd)
             self.assertEqual(cmd[cmd.index("--repo-dir") + 1], str(repo))
             candidate = canary.call_args.args[0]
@@ -304,7 +322,7 @@ class RsiToolTests(unittest.TestCase):
                     self.assertEqual(rsi.main(argv), wizard_rc or 1)
                     if failure == "partial" and not wizard_rc:
                         self.assertIn("节点版本未统一", err.getvalue())
-                    self.assertEqual(git("rev-parse", "HEAD"), original)
+                    self.assertEqual(git("rev-parse", "HEAD"), seed_head)
                     self.assertEqual(paths["ledger"].read_bytes(), before)
                     self.assertEqual(git("worktree", "list", "--porcelain"), worktrees)
             if failure == "dirty":
@@ -312,14 +330,30 @@ class RsiToolTests(unittest.TestCase):
                 self.assertEqual(rsi.detect_active_release(paths["state"]), old)
                 self.assertFalse(applied)
                 readme.write_bytes(clean)
+            if failure == "divergent":
+                self.assertEqual(ancestor_failures, [1])
+                self.assertFalse(applied)
+                self.assertFalse(canary.call_args.args[0].exists())
+                self.assertEqual(rsi.node_releases(paths["state"]), {"dispatch": [old], "qa": [old]})
+                self.assertEqual(git("status", "--porcelain"), "")
+                git("branch", "saved-local-publication", seed_head)
+                git("reset", "--keep", original)
+                self.assertEqual(git("rev-parse", f"refs/heads/{branch}"), original)
             if failure == "merge":
                 self.assertEqual(rsi.detect_active_release(paths["state"]), new)
                 self.assertEqual(rsi.main(argv[:-1]), 0)
                 self.assertEqual(paths["ledger"].read_bytes(), before)
             expected_calls = 3 if failure == "partial" else 1
+            was_divergent = failure == "divergent"
             wizard_rc, failure = 0, None
             self.assertEqual(rsi.main(argv), 0)
             self.assertEqual(git("rev-parse", "HEAD"), updated)
+            if was_divergent:
+                self.assertEqual(len(applied), 1)
+                self.assertFalse(applied[0].exists())
+                self.assertEqual(rsi.node_releases(paths["state"]), {"dispatch": [new], "qa": [new]})
+                self.assertEqual(git("rev-parse", "saved-local-publication"), seed_head)
+                self.assertEqual(git("rev-parse", f"refs/heads/{branch}"), updated)
             published = paths["ledger"].read_bytes()
             ledger = json.loads(published)
             self.assertEqual(ledger["current"]["sha"], updated)
