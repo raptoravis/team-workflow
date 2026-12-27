@@ -9,13 +9,13 @@
       "priority": "P0",
       "commit": "7328b273caa7640e5a2b0f54c8801bdb08d49381",
       "change": "feature_catalog.py 支持 v1 单文件与 v2 分片目录清单（`mtw-features-v2` + `mtw-features-part-v1`）、重复 JSON 键/越界路径/Windows 保留名拦截、P0-P2 显式与关键词优先级推断、Testcase 纯资产提交识别及同仓同分支跨 scope 迁移检测。",
-      "focus": "验证分片清单完整性、跨分片重复 feature/regression ID 拦截、核心信号词优先于次要词的 P0-P2 推断及返工暂存树校验。",
+      "focus": "验证分片清单完整性、跨分片重复 feature/regression ID 拦截、核心信号词优先于次要词的 P0-P2 推断及返工暂存树校验。 在固定提交读取另一个分支发布的 MTW 分片索引，覆盖 main 与 rsi 双向读取、错误 scope、陈旧 head 和第三分支。",
       "regression": {
         "id": "reg-split-feature-catalog-gate",
         "priority": "P0",
         "precondition": "在临时裸仓与克隆工作树中构造 `mtw-features-v2` 索引与多目录 `part-*.json` 分片。",
         "expected": "仅索引声明的合法分片通过校验；重复键、重复 ID、越界 part key、脏工作树或改非 `.mtw/features/**` 文件均被 `check_publication` 拒绝。",
-        "evidence": "test_feature_catalog.py 的 ERMT-31 用例覆盖暂存分片重复键/回归 ID、分片替换、未索引新增、全分片 scope 迁移、优先级优先顺序与纯测试资产新鲜度。"
+        "evidence": "test_feature_catalog.py 的 ERMT-31 用例覆盖暂存分片重复键/回归 ID、分片替换、未索引新增、全分片 scope 迁移、优先级优先顺序与纯测试资产新鲜度。 test_feature_catalog.py 与 test_rsi_surface.py 覆盖 main/rsi 双向读取和发布边界。"
       },
       "paths": [
         {
@@ -31,6 +31,13 @@
           "requires": [],
           "focus": "验证 `feature_priority_rank`、`module_priority_rank` 及 Testcasebot 提交后的 `catalog_delta` 分类。覆盖回归优先级与分片路径优先级的顺序，以及发布测试资产后的目录状态。",
           "expected": "显式 priority 优先，关键词推断中核心词赢平局；纯 `.mtw/tests/` 合法提交被识别为 `test_assets_only` 而不误报清单落后。"
+        },
+        {
+          "id": "main-rsi-shared-read",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在固定提交读取另一个分支发布的 MTW 分片索引，覆盖 main 与 rsi 双向读取、错误 scope、陈旧 head 和第三分支。",
+          "expected": "已授权的分支对按同一提交读取全部索引分片并保留真实来源分支和 scope；继续检查新鲜度，发布仍要求本分支和本 scope。"
         }
       ]
     },
@@ -40,13 +47,13 @@
       "priority": "P1",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
       "change": "Explorebot 先执行零 Token 本地/远端探针（功能清单新鲜度、按 P0>P1>P2 排序的缺测功能推荐、验证技能漂移），再按空闲 QA 槽位轮转派发单功能单路径探索、每 4 轮一次的单模块单视角重构审计及每 48 小时一次的大模块全清单维护（sweep），并支持 `audit_modules` 白名单与 CLI 提示词净化第 5 视角。统一草案和直接派单入口共用会话选择器，依次尝试 sweep、refactor、功能路径。",
-      "focus": "验证 QA 功能路径优先级轮转、暂缓状态冷却、`audit_modules` 白名单模块发现与重构/维护会话生成。",
+      "focus": "验证 QA 功能路径优先级轮转、暂缓状态冷却、`audit_modules` 白名单模块发现与重构/维护会话生成。 在 test_qa_snapshot.py 模拟引导树落后、缺少目标对象和源分支在准备期间移动。 在 test_native_dispatch.py 模拟普通 QA、维护审计和 sweep 混排，含同时间戳记录与超过 30 项的候选集。",
       "regression": {
         "id": "reg-explore-audit-whitelist",
         "priority": "P1",
         "precondition": "配置 `qa_surface=cli` 与 `audit_modules` 白名单（含 `.agents/skills/multica-team-workflow/*` 与 `tools`），在离线树桩下运行模块发现与重构选点。",
         "expected": "仅白名单内实际存在的模块被纳入审计，排除非目标技能目录，首轮点前缀目录生成的重构目标 slug 合法且核心模块标为 P0，常规未配置项目仍自动忽略 `.agents`。",
-        "evidence": "sandbox_harness.py journey-explore-audit.json 与 test_rsi_surface.py 覆盖白名单；test_unified_intake.py 覆盖两种入口的路径去重与部署门禁。"
+        "evidence": "sandbox_harness.py journey-explore-audit.json 与 test_rsi_surface.py 覆盖白名单；test_unified_intake.py 覆盖两种入口的路径去重与部署门禁。 test_qa_snapshot.py 与 test_native_dispatch.py 覆盖固定提交快照和维护目标轮转。"
       },
       "paths": [
         {
@@ -62,6 +69,20 @@
           "requires": [],
           "focus": "验证每 4 轮穿插 refactor 会话（CLI 形态含 `workflow-prompt-efficiency` 视角）及 48 小时周期 sweep 维护清单派发。",
           "expected": "重构与维护目标按模块优先级和最近未审计顺序无饥饿轮转，点开头路径转写为合法无前导点 slug。直接派单等待部署时，无可用 sweep 目标则继续尝试 refactor，普通功能路径仍受部署门禁约束。"
+        },
+        {
+          "id": "exact-source-snapshot",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在 test_qa_snapshot.py 模拟引导树落后、缺少目标对象和源分支在准备期间移动。",
+          "expected": "快照固定到已验证目标 SHA；缺失对象只在新仓库内抓取，目标变动时不发布未经核验的快照。"
+        },
+        {
+          "id": "refactor-target-rotation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在 test_native_dispatch.py 模拟普通 QA、维护审计和 sweep 混排，含同时间戳记录与超过 30 项的候选集。",
+          "expected": "维护审计轮转模块和检查角度，先筛选再取最近记录，同时间戳的记录均计入；sweep 不改变维护节拍。"
         }
       ]
     },

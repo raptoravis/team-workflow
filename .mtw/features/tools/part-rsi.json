@@ -78,7 +78,7 @@
       "priority": "P2",
       "commit": "ac37a5e12259006b725aa98c8e4934af02f1b9a4",
       "change": "`tools/doc_lint.py` 机械核验 `AGENTS.md`、`SKILL.md` 与 `README.md` 的字节预算、命令行 `--flag` 与脚本存在性以及零命令行密码参数；`contracts.py` 自动剥离宿主 `MULTICA_*` 任务环境变量并将契约单测划分为互不重叠的 `core`、`install`、`admin` 三大分片多核并行执行（CI push 仅限 `main`/`rsi` 避免 PR 重复跑）；`audit/` 与 `evals/ablation/` 保存离线审计和文档精简消融评估基线。",
-      "focus": "验证 `python tools/doc_lint.py` 预算/参数/密钥门禁、`contracts.py` 宿主环境隔离与分片不重叠契约及离线审计校验脚本。",
+      "focus": "验证 `python tools/doc_lint.py` 预算/参数/密钥门禁、`contracts.py` 宿主环境隔离与分片不重叠契约及离线审计校验脚本。 用 test_contract_runner.py 核对并行分片、独立测试工作树与显式分支探针。",
       "paths": [
         {
           "id": "doc-lint-mechanical-checks",
@@ -93,6 +93,13 @@
           "requires": [],
           "focus": "核验 contracts.py 分片与离线审计，再用 test_env_isolation.py 覆盖 unittest discover 与包模式直接运行。",
           "expected": "分片互不重叠，审计证据可核验，两种 unittest 入口均隔离宿主任务变量并保留测试显式设置。"
+        },
+        {
+          "id": "isolated-contract-shards",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_contract_runner.py 核对并行分片、独立测试工作树与显式分支探针。",
+          "expected": "每个选中用例执行一次，分片修改不影响种子或同级工作树；分支探针使用隔离仓库。"
         }
       ]
     }

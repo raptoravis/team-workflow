@@ -9,13 +9,13 @@
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
       "change": "支持 Multica 原生 urgent/high/medium/low 与 P0-P3 优先级归一化，优先排空在途收尾阶段，同阶段内按优先级与工单类型权重确定性派单。",
-      "focus": "在树外沙盒验证不同工单类型的默认优先级映射、P0-P3 简写转换及在途阶段优先于新建 Todo 工单的排序契约。",
+      "focus": "在树外沙盒验证不同工单类型的默认优先级映射、P0-P3 简写转换及在途阶段优先于新建 Todo 工单的排序契约。 用 test_priority.py 模拟单 Dev 槽持续收到 urgent、已有久候 low、在途 review 与退避中的旧单。 固定时钟，核对 low 等待 3599、3600、7200 和 10800 秒的排序，再模拟刚交接的 review。",
       "regression": {
         "id": "reg-priority-dispatch-ordering",
         "priority": "P0",
         "precondition": "构造含不同阶段标签（verify:ci、review:pending、intake:pending 与无阶段 Todo）及不同优先级的工单集合。",
-        "expected": "在途收尾阶段始终排在新建 Todo 之前；同一阶段与待办队列严格按 urgent > high > medium > low 及类型权重（ci-repair > catalog > feature > bug > testcase > optimization）排序，非法优先级立即拒绝。",
-        "evidence": "test_priority.py 与 dispatch_runtime.priority 排序断言通过记录。"
+        "expected": "在途阶段先于新建 Todo。同阶段按有效优先级排序，新的待办按原始优先级和类型权重排序；符合条件的久候 Dev 工单可获得公平派发。非法优先级立即拒绝。",
+        "evidence": "test_priority.py 覆盖提龄边界、单槽公平派发、退避跳过、排班收尾和文件占用排序。"
       },
       "paths": [
         {
@@ -31,6 +31,20 @@
           "requires": [],
           "focus": "构造跨阶段与同阶段混合优先级候选集，验证 dispatch_runtime.priority 与调度队列排序。",
           "expected": "收尾阶段工单优先推进，同阶段内高优先级与核心类型稳定排前，无优先级饥饿或顺序抖动。"
+        },
+        {
+          "id": "aged-dev-fair-turn",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_priority.py 模拟单 Dev 槽持续收到 urgent、已有久候 low、在途 review 与退避中的旧单。",
+          "expected": "在途 review 先处理；符合条件的久候 low 获得派发；退避或无可用执行者的工单不占公平轮次，随后恢复优先级派发。"
+        },
+        {
+          "id": "priority-aging-boundaries",
+          "profile": "creator",
+          "requires": [],
+          "focus": "固定时钟，核对 low 等待 3599、3600、7200 和 10800 秒的排序，再模拟刚交接的 review。",
+          "expected": "low 的有效等级依次为 low、medium、high、urgent；新交接从当前阶段重新计时，且在途阶段仍优先。"
         }
       ]
     },
@@ -78,7 +92,7 @@
       "priority": "P0",
       "commit": "a150cf7acc26c0109385bec0676ed910a4a4d857",
       "change": "native_dispatch 完全基于 Multica Issue 元数据驱动签票与状态流转，支持瞬态元数据写重试、中断预签票快速恢复、自动重试 Run 链识别及嵌套写操作后 ApiSession 缓存失效。",
-      "focus": "验证签票恢复、平台自动重试 Run 链归属判定、8KB 元数据限额回收与 ApiSession 嵌套写缓存一致性。",
+      "focus": "验证签票恢复、平台自动重试 Run 链归属判定、8KB 元数据限额回收与 ApiSession 嵌套写缓存一致性。 用 test_native_dispatch.py 模拟终态运行处理期间认领人或运行 ID 已变化。",
       "regression": {
         "id": "reg-stateless-dispatch-recovery",
         "priority": "P0",
@@ -100,6 +114,13 @@
           "requires": [],
           "focus": "验证 multica_api 会话读缓存在嵌套变更命令后的自动失效及 mtw_candidate_files 容量裁剪保护。",
           "expected": "写后回读拿到最新远端状态无脏缓存，元数据体积不触发 8KB 超限异常。"
+        },
+        {
+          "id": "terminal-claim-readback",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_native_dispatch.py 模拟终态运行处理期间认领人或运行 ID 已变化。",
+          "expected": "终态处理前直接回读工单；认领人或运行 ID 不匹配时跳过收尾。"
         }
       ]
     },

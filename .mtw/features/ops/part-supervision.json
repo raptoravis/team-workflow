@@ -9,13 +9,13 @@
       "priority": "P1",
       "commit": "7af4cb2cafa821a59101563ff67ca8d7b361d4b3",
       "change": "管理员套件默认启用工作日 09:00–17:00（Asia/Shanghai）循环排班：窗口外自动进入 `drain` 模式停找新活、做完在途工单后暂停托管自动化，并在下个工作日开窗时由本机零 Token Watchdog 自动恢复；支持 `work_window.py` 加班覆盖、立即收尾与手动急停。",
-      "focus": "验证循环排班时段开闭判定、到期进入 drain 在途放行与新单拦截、收尾完成自动暂停及 `--pause-now` 抑制自动恢复契约。",
+      "focus": "验证循环排班时段开闭判定、到期进入 drain 在途放行与新单拦截、收尾完成自动暂停及 `--pause-now` 抑制自动恢复契约。 在收尾窗口中仅保留在途 Dev 任务，触发 QA 调度。",
       "regression": {
         "id": "reg-work-window-schedule-and-drain",
         "priority": "P1",
         "precondition": "构造工作日 09:00-17:00（Asia/Shanghai）排班记录，分别注入窗口内时间、窗口外含在途工单与窗口外无在途工单状态。",
         "expected": "窗口内正常派发探索与新单；窗口外停止新探索与收单但继续推进已有未结工单至完成，全部收尾后自动暂停；手动 `--pause-now` 后次日不自动恢复。",
-        "evidence": "sandbox_harness.py journey-work-window.json 与 test_work_window.py 断言结果。"
+        "evidence": "sandbox_harness.py journey-work-window.json 与 test_work_window.py 断言结果。 test_work_window.py 覆盖收尾窗口只剩 Dev 任务时的 QA 调度。"
       },
       "paths": [
         {
@@ -31,6 +31,13 @@
           "requires": [],
           "focus": "模拟窗口到期后在途 Dev/Review/Verify 工单推进完结及下个工作窗口到达时 Watchdog 的恢复动作。",
           "expected": "在途工单不烂尾，排空后暂停托管 Autopilot 并保留独立日报/周报排期，开窗后仅对排班暂停执行自动恢复。"
+        },
+        {
+          "id": "drain-dev-only",
+          "profile": "creator",
+          "requires": [],
+          "focus": "在收尾窗口中仅保留在途 Dev 任务，触发 QA 调度。",
+          "expected": "已有 Dev 任务继续收尾，空闲 QA 跳过部署与清单探测。"
         }
       ]
     },
@@ -40,7 +47,7 @@
       "priority": "P1",
       "commit": "c2311ad87dab49bf10409f48560475cf5f15d5ef",
       "change": "自动装配独立受限 Python Runtime Profile 承载每 5 分钟运行的 Watchdog（监测连续失败、心跳超时、积压、额度耗尽并负责开窗恢复）与每 4 小时运行的 General Patrol（统计阻塞、超期与停滞风险并与 Watchdog 告警去重），在 Windows/POSIX 下统一将临时环境变量（TMPDIR/TEMP/TMP）清洗至持久化目录，全程不消耗大模型 Token。",
-      "focus": "验证 `native_health.py`、`native_watchdog.py` 与 `general_patrol_*` 的身份隔离、时钟后采样防误报、跨平台持久化临时目录清洗及跨巡检告警去重。",
+      "focus": "验证 `native_health.py`、`native_watchdog.py` 与 `general_patrol_*` 的身份隔离、时钟后采样防误报、跨平台持久化临时目录清洗及跨巡检告警去重。 用 test_native_health.py 模拟旧运行时发生配额失败、分页查询缺失及现有绑定上严格晚于失败的成功运行。",
       "paths": [
         {
           "id": "health-clock-and-anomaly-detection",
@@ -55,6 +62,13 @@
           "requires": [],
           "focus": "使用本地桩分别运行 Watchdog 与 General Patrol，检查共享运行器的身份校验与巡检去重。",
           "expected": "两条入口维持各自身份约束，General Patrol 抑制 Watchdog 已报告的异常。"
+        },
+        {
+          "id": "quota-recovery-binding",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_native_health.py 模拟旧运行时发生配额失败、分页查询缺失及现有绑定上严格晚于失败的成功运行。",
+          "expected": "只有当前绑定及可核实的成功运行可解除相应保护；查询不完整或冲突时保留保护。"
         }
       ]
     },
