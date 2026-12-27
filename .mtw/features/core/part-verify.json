@@ -9,7 +9,7 @@
       "priority": "P0",
       "commit": "7b0035c8fb557fa00db70495b5151a5b4d715741",
       "change": "dev_checks.py 对暂存区候选树执行空白字符检查、按路径聚焦或并行全量检查及 catalog/verify_skill/testcase 专用范围门禁；native_verify.py 产出独立验收回执，隔离缓存命名空间防止开发自测冒充正式验收。",
-      "focus": "验证 dev_checks.py 树外取证目录强校验、角色文件范围白名单、返工增量聚焦及 verification_receipt 签名绑定。",
+      "focus": "验证 dev_checks.py 树外取证目录强校验、角色文件范围白名单、返工增量聚焦及 verification_receipt 签名绑定。 用 test_native_verify.py 模拟验收抓取期间共享远端跟踪引用保持旧值。",
       "regression": {
         "id": "reg-dev-checks-and-verify-isolation",
         "priority": "P0",
@@ -31,6 +31,13 @@
           "requires": [],
           "focus": "验证 Stage-1 与 Stage-2 验收回执对精确 base/tree/head SHA 与检查规范摘要的绑定及并行分片执行。",
           "expected": "任一 SHA 或 checks.json 摘要不匹配时回执失效重跑，Stage-2 回执妥善保留且已验合并目标可安全复用。"
+        },
+        {
+          "id": "isolated-verify-fetch",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_native_verify.py 模拟验收抓取期间共享远端跟踪引用保持旧值。",
+          "expected": "验收取得目标对象，共享远端跟踪引用保持原值。"
         }
       ]
     },
@@ -40,13 +47,13 @@
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
       "change": "通过单一合并槽位串行控制 PR 合并，区分普通工单与优化工单的 commit/push/merge 细粒度授权，支持技术负责人委派的 PR 合并请求，并在非快进合并后执行 Stage-2 复验及自动拆建 high 级基线回归 Bug 单。返工重提时，Dev 提交与 Testcase 交接共用候选记录逻辑，绑定已存在且包含于候选历史的远端交付分支 SHA。合并写入 EOF 后，自动重试须回读明确可合并且头提交匹配的开放 PR。",
-      "focus": "验证合并槽位互斥、提交/推送/合并独立授权拦截、结果不明写入零盲目重放及 Stage-2 失败后的回归流转。验证已开 PR 的返工候选与远端交付分支的一致性。模拟合并写入返回 EOF，分别回读已合并、相同头提交的 OPEN/MERGEABLE/CLEAN、UNKNOWN 或字段缺失及 BLOCKED。",
+      "focus": "验证合并槽位互斥、提交/推送/合并独立授权拦截、结果不明写入零盲目重放及 Stage-2 失败后的回归流转。验证已开 PR 的返工候选与远端交付分支的一致性。模拟合并写入返回 EOF，分别回读已合并、相同头提交的 OPEN/MERGEABLE/CLEAN、UNKNOWN 或字段缺失及 BLOCKED。 模拟 Stage-2 已确认的基线失败，给验收上下文提供 PR 编号与实际合并提交。",
       "regression": {
         "id": "reg-serial-merge-and-regression",
         "priority": "P0",
         "precondition": "构造多张并发待合并候选单及模拟 GitHub PR/CI 状态（含快进合并、非快进合并与合并超时未知状态）。",
         "expected": "同一时刻仅一张工单持有合并槽位；未授权动作只验不推/不合；超时状态先核实远端实际结果绝不盲目重发；Stage-2 复验发现回归时自动路由 mtw:[bug] 基线回归单。已合并时只核实结果。仅 OPEN、头提交一致且同时为 MERGEABLE/CLEAN 时允许受限重试。其余不明状态转人工并保留合并请求与槽位。",
-        "evidence": "test_pr_merge.py、test_baseline_regression.py 与 test_gate.py 验证记录。 ERMT-26 自动化证据见 test_dispatch_efficiency.py、test_native_verify.py 与 test_unified_intake.py。 新增路径见 test_native_verify.py 对应回归用例。"
+        "evidence": "test_pr_merge.py、test_baseline_regression.py 与 test_gate.py 验证记录。 ERMT-26 自动化证据见 test_dispatch_efficiency.py、test_native_verify.py 与 test_unified_intake.py。 新增路径见 test_native_verify.py 对应回归用例。 ERMT-70 的已验 PR 和合并 SHA 见 test_baseline_regression.py。"
       },
       "paths": [
         {
@@ -76,6 +83,13 @@
           "requires": [],
           "focus": "模拟合并写入返回 EOF，分别回读已合并、相同头提交的 OPEN/MERGEABLE/CLEAN、UNKNOWN 或字段缺失及 BLOCKED。",
           "expected": "已合并时只核实结果。仅 OPEN、头提交一致且同时为 MERGEABLE/CLEAN 时允许受限重试。其余不明状态转人工并保留合并请求与槽位。"
+        },
+        {
+          "id": "stage2-verified-merge-source",
+          "profile": "creator",
+          "requires": [],
+          "focus": "模拟 Stage-2 已确认的基线失败，给验收上下文提供 PR 编号与实际合并提交。",
+          "expected": "跟踪单写明已验 PR 和合并 SHA；相同基线回归继续复用已有跟踪单。"
         }
       ]
     },
@@ -85,7 +99,7 @@
       "priority": "P1",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
       "change": "verify_skill.py 定义并严格校验目标仓库 `.mtw/verify/SKILL.md` 与 `manifest.json`（必填章节、无占位符/凭据泄漏、无逃逸软链、辅助脚本登记一致性）及源码演进后的零 Token 漂移检测。",
-      "focus": "验证 `verify_skill.py validate --strict` 对合法/违规 `.mtw/verify/` 目录的静态门禁及 `probe_verify_skill_drift` 漂移判定。",
+      "focus": "验证 `verify_skill.py validate --strict` 对合法/违规 `.mtw/verify/` 目录的静态门禁及 `probe_verify_skill_drift` 漂移判定。 用 test_rsi_surface.py 对比普通仓库和 Doki dev 的 Verify 技能生成结果。",
       "paths": [
         {
           "id": "strict-skill-validation",
@@ -100,6 +114,13 @@
           "requires": [],
           "focus": "以 .mtw/verify/manifest.json 在 ERMT-32 更新的 last_verified_sha（6e051be0）为基准，分别检查源码推进与目录清单或测试账本推进。",
           "expected": "高信号源码改动触发维护提示，只有功能清单或测试账本变化时不触发。"
+        },
+        {
+          "id": "doki-discover-roundtrip",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_rsi_surface.py 对比普通仓库和 Doki dev 的 Verify 技能生成结果。",
+          "expected": "仅 Doki dev 的 Verify 指引纳入遭遇提案验证往返。"
         }
       ]
     }

@@ -61,13 +61,13 @@
       "priority": "P0",
       "commit": "6327e88d7ed225098872f353271bad7b2116d097",
       "change": "首次管理员安装后强制设置至少 8 位共享授权密码，后续所有线上 `--apply` 变更（含原安装管理员本人、work_window、general_control、watchdog/patrol 装配）均须验密；无交互终端无法弹窗时返回 `MTW_ACTION_REQUIRED workflow-password`，严禁命令行传密。",
-      "focus": "验证密码最小长度（8 位）、线上变更强制验密、普通成员越权拦截、管理员授权接管及无命令行密码参数契约。",
+      "focus": "验证密码最小长度（8 位）、线上变更强制验密、普通成员越权拦截、管理员授权接管及无命令行密码参数契约。 用离线桩模拟保存的工作流授权与当前账户或 profile 匹配及不匹配。",
       "regression": {
         "id": "reg-workflow-password-gate",
         "priority": "P0",
         "precondition": "设置 `MTW_PASSWORD_POPUP=0` 并在模拟工作区分别构造未设密、原安装管理员、其他工作区管理员与普通成员身份。",
         "expected": "未设密或密码错误时拒绝一切线上 `--apply` 写入；非交互无弹窗环境输出 `MTW_ACTION_REQUIRED workflow-password`；普通成员即使持密也无管理写权限。",
-        "evidence": "test_password_gate.py, test_workflow_access.py, test_bot_dispatch.py, test_health_false_positives.py"
+        "evidence": "test_password_gate.py, test_workflow_access.py, test_bot_dispatch.py, test_health_false_positives.py 账户和 profile 绑定见 test_workflow_access.py 的离线保存凭据场景。"
       },
       "paths": [
         {
@@ -83,6 +83,13 @@
           "requires": [],
           "focus": "验证原管理员设密/重置/撤销授权与获知密码的其他工作区管理员代管或接管流程。",
           "expected": "权限分级严格生效，交接后控制权与审计状态一致，全程无明文密码落盘或入参。"
+        },
+        {
+          "id": "saved-access-binding",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用离线桩模拟保存的工作流授权与当前账户或 profile 匹配及不匹配。",
+          "expected": "仅绑定匹配时复用保存的授权；绑定不匹配时拒绝该路径。"
         }
       ]
     },
@@ -116,7 +123,7 @@
       "priority": "P1",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
       "change": "`--qa-surface cli` 将 QAbot 与 Testcasebot 切换为免浏览器、免 `/api/deploy-info` 阻塞的树外沙盒命令行实测模式，并在默认 Web/Doki 安装清单中省略 `qa_surface` 字段实现零提示词膨胀与零行为漂移。",
-      "focus": "对比 `qa_surface=cli` 与默认 `web` / `dokiworlds` 渲染出的节点指令、Playwright 引导和 manifest 字段差异。",
+      "focus": "对比 `qa_surface=cli` 与默认 `web` / `dokiworlds` 渲染出的节点指令、Playwright 引导和 manifest 字段差异。 用 test_rsi_surface.py 检查 CLI QA 的引导和收尾指引。",
       "paths": [
         {
           "id": "cli-surface-adaptation",
@@ -131,6 +138,13 @@
           "requires": [],
           "focus": "渲染普通 Web 仓库与 `dokiworlds@dev` 节点指令及安装清单。",
           "expected": "Web/Doki 指令字节级保留原有浏览器与部署校验契约，manifest 不写入多余 `qa_surface` 键。"
+        },
+        {
+          "id": "cli-qa-finish-without-deployment",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_rsi_surface.py 检查 CLI QA 的引导和收尾指引。",
+          "expected": "CLI QA 按命令行探针直接收尾；部署等待指引仅出现在需要部署检查的路径。"
         }
       ]
     }
