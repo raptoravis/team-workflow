@@ -72,6 +72,9 @@ python .mtw/verify/scripts/sandbox_harness.py cleanup --repo-dir . --sandbox-dir
 
 ## Features
 
-- `wizard-cli-bootstrap`：管理员套件在 `qa_surface=cli` 形态下的免 Playwright 预检与预览装配。
-- `rsi-explore-audit`：`audit_modules` 白名单模块发现（锁定 `multica-team-workflow`）与提示词效率净化审计视角。
-- `runtime-snapshot-release`：`runtime_bundle.py` 不可变快照静态符号检查与隔离进程导入验证。
+功能 ID 以 `.mtw/features/index.json` 索引的分片为准。
+
+- `wizard-admin-member-provisioning`（`setup/part-install`）：`wizard-preview` 核验 CLI 管理员预览与零平台写入，安装契约补充复用、局部刷新与模型档位。
+- `explore-zero-token-probes-and-qa-rotation`（`qa/part-explore`）：`explore-audit` 核验 `audit_modules` 白名单、重构目标和常规项目隔离。
+- `immutable-runtime-bundle-release`（`setup/part-install`）：Doctor 核验运行时快照的静态符号检查与隔离进程导入。
+- `work-window-drain-and-auto-resume`（`ops/part-supervision`）：`work-window` 核验排班开闭和 CLI 形态 QA 指令，安装契约覆盖收尾状态。
