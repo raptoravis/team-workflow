@@ -30,6 +30,7 @@ import naming
 import native_contract as contract
 import native_dispatch
 import native_verify
+from queue_drain import IntakeClosed
 
 
 def _git(cwd, *args):
@@ -353,7 +354,7 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
     def test_step1_qa_stages_drafts_then_issuebot_submits_and_finalizes(self):
         qa_ticket = self._start_qa_session()
 
-        # QAbot stages both a testcase and a bug finding (cannot directly create business issues)
+        # QAbot registers drafts under its ticket before Issuebot can create work.
         s1 = intake_handoff.stage_finding(
             self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
             ticket=qa_ticket, agent="qa-1", kind="testcase",
@@ -365,19 +366,37 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
             ticket=qa_ticket, agent="qa-1", kind="catalog",
             title="同步 auth-login 入口变更", description="登录入口路径已变更为 /signin，需更新 features 清单",
         )
+        bug = intake_handoff.stage_finding(
+            self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
+            ticket=qa_ticket, agent="qa-1", kind="bug",
+            title="保存失败", description="保存设置后页面空白", priority="P1",
+        )
+        opt = intake_handoff.stage_finding(
+            self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
+            ticket=qa_ticket, agent="qa-1", kind="opt",
+            title="减少查询次数", description="合并重复查询", priority="P3",
+        )
         self.assertEqual(s1["status"], "staged")
         self.assertEqual(s2["count"], 2)
+
+        sess = self.cli.issues["qa-sess-1"]
+        requests = json.loads(sess["metadata"]["mtw_intake_requests"])
+        self.assertEqual(requests["ticket"], qa_ticket)
+        self.assertEqual(requests["source"], "qabot")
+        self.assertEqual(requests["items"], [draft["item"] for draft in (s1, s2, bug, opt)])
+        self.assertEqual(set(self.cli.issues), {"ctrl-1", "qa-sess-1"})
 
         ho = intake_handoff.handoff_to_issuebot(
             self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
             ticket=qa_ticket, agent="qa-1",
         )
         self.assertEqual(ho["result"], f"{qa_ticket}:intake")
+        self.assertEqual(ho["count"], 4)
+        self.assertEqual(sess["metadata"]["mtw_result"], f"{qa_ticket}:intake")
 
         # Simulate Dispatchbot moving qa-sess-1 to mtw:intake:pending and assigning Issuebot
         self.cli.runs["qa-sess-1"][-1]["status"] = "completed"
         issue_ticket = "200.def.issue.issue-1"
-        sess = self.cli.issues["qa-sess-1"]
         sess["status"] = "in_review"
         sess["assignee_id"] = "issue-1"
         sess["labels"].append({"id": self.cli.labels[contract.INTAKE_STAGE], "name": contract.INTAKE_STAGE})
@@ -398,22 +417,52 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
             self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
             ticket=issue_ticket, agent="issue-1",
         )
-        self.assertEqual(len(inspected["items"]), 2)
-        self.assertEqual(inspected["items"][0]["kind"], "testcase")
-        self.assertEqual(inspected["items"][1]["kind"], "catalog")
+        items = inspected["items"]
+        self.assertEqual([item["kind"] for item in items], ["testcase", "catalog", "bug", "opt"])
+        self.assertEqual(items[0]["feature_id"], "auth-login")
+        self.assertEqual(items[0]["test_layers"], ["unit", "e2e"])
+        self.assertEqual(items[2]["body"], "保存设置后页面空白")
+        self.assertEqual(items[3]["body"], "合并重复查询")
+        expected_priorities = {"testcase": "high", "bug": "high", "opt": "low"}
+        for item in (items[0], items[2], items[3]):
+            self.assertEqual(item["issue_priority"], expected_priorities[item["kind"]])
 
-        # Issuebot creates both work items under its own identity (mtw:source:issuebot)
+        # Issuebot supplies the duplicate decision after reviewing issue history.
+        history = self.cli.add_issue(
+            "historical-bug", title=items[2]["title"], status="done", desc=items[2]["body"],
+        )
         self.cli.caller_id = "issue-1"
-        results = []
-        for item in inspected["items"]:
+        expected_labels = {
+            "testcase": "mtw:type:testcase",
+            "catalog": "mtw:type:catalog",
+            "opt": "mtw:type:optimization",
+        }
+        results = [{
+            "draft_id": bug["draft_id"], "status": "duplicate",
+            "issue_id": history["id"], "identifier": history["identifier"],
+        }]
+        for item in (items[0], items[1], items[3]):
             created = intake_handoff.submit_as_issuebot(
                 self.cli, project="proj-1", scope=self.scope,
                 kind=item["kind"], title=item["title"], body=item["body"], agent="issue-1",
+                source_issue="qa-sess-1", source_ticket=issue_ticket, draft_id=item["id"],
             )
             self.assertEqual(created["status"], "created")
             self.assertIn(contract.ISSUE_BUG_SOURCE_LABEL, created["labels"])
-            self.assertIn(f"mtw:type:{item['kind']}", created["labels"])
+            self.assertIn(expected_labels[item["kind"]], created["labels"])
+            if item["kind"] in expected_priorities:
+                self.assertEqual(self.cli.issues[created["id"]]["priority"], expected_priorities[item["kind"]])
             results.append({"draft_id": item["id"], "status": "created", "issue_id": created["id"], "identifier": created["identifier"]})
+
+        comments_before = list(self.cli.comments["qa-sess-1"])
+        with self.assertRaisesRegex(ValueError, "every staged draft_id"):
+            intake_handoff.finalize_handoff(
+                self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
+                ticket=issue_ticket, agent="issue-1", results=results[1:], wake=False,
+            )
+        self.assertEqual(self.cli.comments["qa-sess-1"], comments_before)
+        self.assertNotIn("mtw_intake_receipt", sess["metadata"])
+        self.assertEqual(sess["metadata"]["mtw_result"], f"{qa_ticket}:intake")
 
         fin = intake_handoff.finalize_handoff(
             self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
@@ -423,9 +472,37 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
         receipt = intake_handoff.parse_intake_receipt(
             self.cli.issues["qa-sess-1"]["metadata"]["mtw_intake_receipt"],
             expected_ticket=issue_ticket,
-            expected_ids={s1["draft_id"], s2["draft_id"]},
+            expected_ids={draft["draft_id"] for draft in (s1, s2, bug, opt)},
         )
-        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt, {"version": 1, "ticket": issue_ticket, "results": results})
+        self.assertEqual(sess["metadata"]["mtw_result"], f"{issue_ticket}:done")
+        self.assertEqual([row["id"] for row in self.cli.issues.values() if row["title"] == history["title"]],
+                         [history["id"]])
+
+    def test_draining_preserves_registered_drafts_and_allows_handoff(self):
+        ticket = self._start_qa_session()
+        owner = dict(project="proj-1", scope=self.scope, issue_id="qa-sess-1", ticket=ticket, agent="qa-1")
+        intake_handoff.stage_finding(
+            self.cli, **owner, kind="bug", title="保存失败", description="保存后出现空白页面",
+        )
+        sess = self.cli.issues["qa-sess-1"]
+        requests_before = sess["metadata"]["mtw_intake_requests"]
+        comments_before = list(self.cli.comments["qa-sess-1"])
+        self.cli.issues["ctrl-1"]["metadata"]["mtw_native_work_window"] = json.dumps({
+            "mode": "drain", "state": "armed", "issue_ids": ["qa-sess-1"], "timezone": "UTC",
+        })
+
+        with self.assertRaises(IntakeClosed):
+            intake_handoff.stage_finding(
+                self.cli, **owner, kind="bug", title="加载失败", description="加载后出现空白页面",
+            )
+        self.assertEqual(sess["metadata"]["mtw_intake_requests"], requests_before)
+        self.assertEqual(self.cli.comments["qa-sess-1"], comments_before)
+        self.assertEqual(set(self.cli.issues), {"ctrl-1", "qa-sess-1"})
+
+        result = intake_handoff.handoff_to_issuebot(self.cli, **owner, wake=False)
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(sess["metadata"]["mtw_result"], f"{ticket}:intake")
 
 
 class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
