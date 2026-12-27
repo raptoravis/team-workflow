@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from multica_api import current_session
-from native_contract import CATALOG_FORMAT, scope_digest
+from native_contract import CATALOG_FORMAT, catalog_peer_branch, scope_digest
 from qa_paths import validate_paths
 from setup_workflow import git, repository_id
 
@@ -120,6 +120,30 @@ def catalog_path(config):
 
 def legacy_catalog_path(config):
     return ".mtw/features/" + scope_digest(config) + ".json"
+
+
+def catalog_read_identity(config, path, data, *, allow_scope_migration=False):
+    """Classify a catalog for reading only. Publication and test evidence stay branch-bound."""
+    if (not isinstance(data, dict) or data.get("format") not in CATALOG_FORMAT.values()
+            or data.get("repository") != config["repository"]):
+        return None
+    branch, scope = data.get("branch"), data.get("scope")
+    expected = scope_digest(config)
+    if branch == config["branch"] and scope == expected:
+        return "local"
+    if path != catalog_path(config) or not isinstance(scope, str) or not scope.strip():
+        return None
+
+    # Past merges relabelled the index as main but kept rsi's scope on every
+    # shard. Check both fields against this installation's pair, independently.
+    peer = catalog_peer_branch(config)
+    if (peer and data["format"] == CATALOG_FORMAT["split"]
+            and branch in (config["branch"], peer)
+            and scope in (expected, scope_digest(dict(config, branch=peer)))):
+        return "shared"
+    if allow_scope_migration and branch == config["branch"]:
+        return "scope_mismatch"
+    return None
 
 
 def parts_root(index_path):
@@ -334,18 +358,8 @@ def _compute_catalog_summary(config, *, allow_local_ref=False, github_fallback=F
         if rev != tip:
             raise ValueError("Cannot verify empty Scanbot catalog at stale local ref")
         return dict(status="empty", path=path, tip=tip, categories=0, features=0)
-    expected_scope = scope_digest(config)
-    data_scope = data.get("scope") if isinstance(data, dict) else None
-    scope_migrating = (
-        allow_scope_migration
-        and path == catalog_path(config)
-        and isinstance(data_scope, str)
-        and bool(data_scope.strip())
-        and data_scope != expected_scope
-    )
-    if (not isinstance(data, dict) or data.get("format") not in ("mtw-features-v1", "mtw-features-v2")
-            or (data_scope != expected_scope and not scope_migrating)
-            or any(data.get(k) != config[k] for k in ("repository", "branch"))):
+    identity = catalog_read_identity(config, path, data, allow_scope_migration=allow_scope_migration)
+    if identity is None:
         raise ValueError("Scanbot catalog identity mismatch")
 
     if data["format"] == "mtw-features-v2" and "categories" not in data and data.get("parts") == {}:
@@ -358,14 +372,14 @@ def _compute_catalog_summary(config, *, allow_local_ref=False, github_fallback=F
         return dict(status="empty", path=path, tip=tip, categories=0, features=0)
     categories, features = validate_features(repo, rev, path, data)
     git(repo, "merge-base", "--is-ancestor", data["head"], rev)
-    if scope_migrating:
+    if identity == "scope_mismatch":
         return dict(
             status="scope_mismatch",
             delta="scope_mismatch",
             path=path,
             tip=tip,
             head=data["head"],
-            previous_scope=data_scope,
+            previous_scope=data["scope"],
             categories=categories,
             features=features,
         )

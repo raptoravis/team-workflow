@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from checks import load_checks
-from instructions import cli_qa_instructions, doki_qa_instructions, render, worker_template
+from instructions import cli_qa_instructions, doki_qa_instructions, qa_catalog_identity, render, worker_template
 from native_contract import normalize_qa_surface, scope_digest, QA_BUG_SOURCE_LABEL, VERIFY_MERGE
 from native_contract import BRANCH_CI_GRANT, CI_DELIVERY
 from native_contract import DEV_FOLLOWERS, PARALLEL_ROLES, DEFAULT_CONCURRENCY, MAX_CONCURRENCY, CONCURRENCY_MARKER, valid_concurrency
@@ -327,6 +327,7 @@ def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_ro
         PROJECT=scope["project"], WORKSPACE=scope["workspace"], SCRIPTS=scripts_dir,
         CHECKS_FILE=home / "checks.json", REPOSITORY=scope["repository"],
         NATIVE_SCOPE=scope_digest(scope), QA_ORIGIN_LABEL=QA_BUG_SOURCE_LABEL,
+        QA_CATALOG_IDENTITY=qa_catalog_identity(scope) if role == "qa" else "",
         VERIFY_GIT_AUTHORIZATION=verify_git_instructions(decision) if role == "verify" else "",
     ))
     if role == "qa" and qa_surface != "cli":

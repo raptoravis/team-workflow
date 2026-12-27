@@ -7,6 +7,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,6 +63,41 @@ class RsiSurfaceContracts(unittest.TestCase):
         for suffix in (".py", ".mjs"):
             self.assertTrue((SCRIPTS / ("doki_discover_verify" + suffix)).is_file())
 
+    def test_shared_catalog_qa_reads_only_the_selected_sha_and_retains_worker_scope(self):
+        tip = "a" * 40
+        for branch, peer in (("main", "rsi"), ("rsi", "main")):
+            cfg = self._base_scope(branch=branch, qa_surface="cli")
+            local_scope = contract.scope_digest(cfg)
+            peer_scope = contract.scope_digest(dict(cfg, branch=peer))
+            worker, _ = sw.render_worker(cfg, "qa", "mtw:qa", self.wt_root / "qa", 1,
+                                         self.repo, self.home, SCRIPTS, self.wt_root, None)
+            self.assertIn(f"branch 也可为 {peer}，scope 也可为 {peer_scope}", worker)
+            self.assertIn(f"--scope {local_scope} stage", worker)
+            self.assertNotIn(f"--scope {peer_scope}", worker)
+            self.assertIn(f'--branch "{branch}"', worker)
+            cfg.update(native_scope=local_scope, control_issue="ctrl", dispatcher_agent="dispatch",
+                       ci_checks=["contracts"])
+            runner = nd.NativeDispatcher(cfg, mode="qa", dry_run=True)
+            index = dict(format="mtw-features-v2", repository=cfg["repository"], branch=peer,
+                         scope=peer_scope, head=tip, parts={"core/part-login": "Account"})
+            part = dict(format="mtw-features-part-v1", scope=peer_scope, category="Account",
+                        features=[dict(id="login")])
+            files = {".mtw/features/index.json": index, ".mtw/features/core/part-login.json": part}
+
+            def read(sha, path):
+                self.assertEqual(sha, tip)
+                return files[path]
+
+            with patch.object(runner, "_gh_read_file_at_sha", side_effect=read):
+                self.assertEqual(runner._load_remote_features(tip),
+                                 [("Account", ".mtw/features/core/part-login.json", part["features"])])
+                index["scope"] = contract.scope_digest(dict(cfg, branch=peer, project="other"))
+                with self.assertRaisesRegex(ValueError, "Invalid feature catalog identity"):
+                    runner._load_remote_features(tip)
+                index.update(scope=local_scope, repository="github.com/other/repo")
+                with self.assertRaisesRegex(ValueError, "Invalid feature catalog identity"):
+                    runner._load_remote_features(tip)
+
     def test_web_and_doki_projects_have_zero_prompt_or_schema_pollution(self):
         web_scope = self._base_scope(repository="github.com/example/webapp", branch="main")
         qa_web, _ = sw.render_worker(
@@ -71,6 +107,7 @@ class RsiSurfaceContracts(unittest.TestCase):
         self.assertIn("/api/deploy-info", qa_web)
         self.assertEqual(qa_web.count("awaiting_deploy 自动写 mtw_native_wait=deploy"), 1)
         self.assertNotIn("qa_snapshot.py", qa_web)
+        self.assertNotIn("只读共享", qa_web)
         self.assertIn("ego-browser", qa_web)
         self.assertNotIn(contract.QA_SURFACE_CLI_MARKER, qa_web)
         self.assertEqual(instructions.cli_qa_instructions(qa_web, web_scope), qa_web)

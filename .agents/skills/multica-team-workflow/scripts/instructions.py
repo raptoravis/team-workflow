@@ -229,6 +229,19 @@ def general_instructions(config, home, scripts_dir):
     ])
 
 
+def qa_catalog_identity(scope: dict) -> str:
+    rule = f"分支和 scope={contract.scope_digest(scope)}。"
+    peer = contract.catalog_peer_branch(scope)
+    if peer:
+        peer_scope = contract.scope_digest(dict(scope, branch=peer))
+        rule += (
+            "仅对 .mtw/features/index.json 的 v2 分片清单，允许只读共享。"
+            f"branch 也可为 {peer}，scope 也可为 {peer_scope}，所有分片的 scope 必须与索引一致。"
+            "仍只读目标分支的实测 SHA，工单和测试账本限本分支。"
+        )
+    return rule
+
+
 def cli_qa_instructions(content: str, scope: dict) -> str:
     """Adapt QAbot instructions for pure CLI / skill repositories without modifying default web output."""
     if (scope or {}).get("qa_surface") != "cli":

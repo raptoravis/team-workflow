@@ -305,6 +305,7 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(grant["scope"]["parts_dir"], folder)
         text = self.remote("agent", "get", "scanbot")["instructions"]
         for marker in ("清单模式=split", folder + "/", "MTW_NATIVE_SCAN_PARTS 1",
+                       f"索引 branch={state['branch']}，索引及分片 scope={scope_digest(state)}",
                        "MTW_NATIVE_SCAN_FEATURE_DIRS 1", "mtw-features-v2", "禁通配符"):
             self.assertIn(marker, text)
         self.assertEqual(state["embedded"]["scan_publish"], "split")

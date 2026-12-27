@@ -38,6 +38,7 @@ from feature_catalog import (
     PRIORITY_LABELS,
     PRIORITY_RANK,
     RESERVED_AREA,
+    catalog_read_identity,
     feature_priority_rank,
     module_priority_rank,
     part_path,
@@ -5445,23 +5446,10 @@ class NativeDispatcher:
         except Exception:
             index_path = f".mtw/features/{self.scope}.json"
             data = self._gh_read_file_at_sha(sha, index_path)
-        fmt = data.get("format")
-        if fmt not in ("mtw-features-v1", "mtw-features-v2"):
+        if catalog_read_identity(self.config, index_path, data, allow_scope_migration=True) is None:
             raise ValueError("Invalid feature catalog identity")
-        catalog_scope = data.get("scope")
-        if catalog_scope != self.scope:
-            same_repo_branch = (
-                data.get("repository") == self.repository
-                and data.get("branch") == self.branch
-            )
-            if not (
-                index_path == ".mtw/features/index.json"
-                and isinstance(catalog_scope, str)
-                and catalog_scope.strip()
-                and same_repo_branch
-            ):
-                raise ValueError("Invalid feature catalog identity")
-        if fmt == "mtw-features-v1":
+        catalog_scope = data["scope"]
+        if data["format"] == "mtw-features-v1":
             groups = data.get("categories") or {}
             return [(cat, None, items) for cat, items in groups.items()]
         parts = data.get("parts") or {}

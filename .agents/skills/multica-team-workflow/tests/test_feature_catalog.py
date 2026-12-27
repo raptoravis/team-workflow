@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -14,20 +15,43 @@ from cleanup import local_paths
 from feature_catalog import (
     catalog_needs_bootstrap,
     catalog_path,
+    catalog_read_identity,
     catalog_summary,
     check_publication,
     feature_priority_rank,
     module_priority_rank,
     part_path,
     parts_root,
+    validate_head_catalog,
 )
 from native_contract import scope_digest
 from setup_workflow import common, git, repository_id, worktree
 
 
 class CatalogPaths(unittest.TestCase):
+    def test_split_catalog_sharing_is_limited_to_the_mtw_installation_and_branch_pair(self):
+        main = dict(workspace="w", project="p", repository="github.com/raptoravis/team-workflow", branch="main")
+        rsi = dict(main, branch="rsi")
+        path = catalog_path(main)
+        data = dict(repository=main["repository"], format="mtw-features-v2", branch="main", scope=scope_digest(main))
+        self.assertEqual(catalog_read_identity(rsi, path, data), "shared")
+        self.assertIsNone(catalog_read_identity(rsi, path, dict(data, format="mtw-features-v1")))
+        self.assertIsNone(catalog_read_identity(rsi, ".mtw/features/old.json", data))
+        for cfg, index in (
+            (dict(rsi, project="other"), data),
+            (dict(rsi, workspace="other"), data),
+            (dict(rsi, branch="staging"), data),
+            (rsi, dict(data, branch="staging", scope=scope_digest(rsi))),
+            (rsi, dict(data, repository="github.com/other/repo", scope=scope_digest(rsi))),
+            (rsi, dict(data, scope="foreign")),
+        ):
+            with self.subTest(config=cfg, index=index):
+                self.assertIsNone(catalog_read_identity(cfg, path, index, allow_scope_migration=True))
+        other = dict(main, repository="github.com/other/repo")
+        foreign = dict(data, repository=other["repository"], scope=scope_digest(other))
+        self.assertIsNone(catalog_read_identity(dict(other, branch="rsi"), path, foreign))
+
     def test_unattended_git_failure_requires_exact_github_ref_and_commit(self):
-        from unittest.mock import patch
         from feature_catalog import remote_tip
         config = dict(repository="github.com/team/app", branch="dev", repo_dir="repo")
         response = dict(ref="refs/heads/dev", object=dict(type="commit", sha="a" * 40))
@@ -248,6 +272,67 @@ class FeatureCatalog(unittest.TestCase):
             "billing/part-pay": dict(part, category="Billing",
                                      features=[dict(self.feature, id="pay")]),
         }
+
+    def test_bidirectional_catalog_reads_preserve_publication_and_coverage_boundaries(self):
+        import general_quality
+        import publisher_plan
+
+        # Keep all Git operations on the disposable bare repository.
+        main = dict(self.config, repository="github.com/raptoravis/team-workflow")
+        rsi = dict(main, branch="rsi")
+        for module in ("feature_catalog", "general_quality"):
+            self.enterContext(patch(module + ".repository_id", return_value=main["repository"]))
+        manifest = self.scan / ".mtw/tests/manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps(dict(
+            format="mtw-tests-manifest-v1", scope=scope_digest(rsi), last_verified_sha=self.base,
+            items={"login": dict(feature_commit=self.base, status="qa_only", reason="manual")},
+        )), encoding="utf-8")
+        git(self.scan, "add", ".mtw/tests/manifest.json")
+        git(self.scan, "commit", "-m", "record rsi-only QA evidence")
+
+        for owner, peer in ((rsi, main), (main, rsi)):
+            base = git(self.scan, "rev-parse", "HEAD")
+            self.data.update(repository=owner["repository"], branch=owner["branch"],
+                             scope=scope_digest(owner), head=base)
+            self.stage_split_catalog(self.split_parts())
+            self.assertEqual(check_publication(self.scan, owner, self.path, "split", base)["features"], 2)
+            with self.assertRaisesRegex(ValueError, "identity"):
+                check_publication(self.scan, peer, self.path, "split", base)
+            git(self.scan, "commit", "-m", "publish on " + owner["branch"])
+            self.assertEqual(validate_head_catalog(self.scan, owner, self.path, "split")["features"], 2)
+            with self.assertRaisesRegex(ValueError, "identity"):
+                validate_head_catalog(self.scan, peer, self.path, "split")
+            git(self.scan, "push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/rsi")
+            summary = catalog_summary(peer, allow_scope_migration=True)
+            self.assertEqual((summary["status"], summary["features"]), ("valid", 2))
+            self.assertEqual(catalog_summary(peer), summary)
+            for cfg in (main, rsi):
+                report = general_quality.read_quality(cfg)
+                self.assertEqual(len(report["groups"]), 2)
+                self.assertEqual(report["manifest"] is not None, cfg == rsi)
+                targets = publisher_plan.recommended_targets(cfg, summary)
+                self.assertEqual({row["id"] for row in targets}, {"pay"} if cfg == rsi else {"login", "pay"})
+
+    def test_merged_main_index_with_rsi_shards_checks_actual_scope_and_freshness(self):
+        main = dict(self.config, repository="github.com/raptoravis/team-workflow")
+        rsi = dict(main, branch="rsi")
+        self.enterContext(patch("feature_catalog.repository_id", return_value=main["repository"]))
+        self.data.update(repository=main["repository"], scope=scope_digest(rsi))
+        parts = self.split_parts()
+        self.stage_split_catalog(parts)
+        (self.scan / "login.txt").write_text("new product behavior", encoding="utf-8")
+        git(self.scan, "commit", "-am", "merge rsi catalog and product changes")
+        git(self.scan, "push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/rsi")
+        for cfg in (main, rsi):
+            self.assertEqual(catalog_summary(cfg)["status"], "behind")
+            self.assertEqual(catalog_summary(cfg, allow_scope_migration=True)["status"], "behind")
+        parts["billing/part-pay"]["scope"] = scope_digest(main)
+        self.stage_split_catalog(parts)
+        git(self.scan, "commit", "-m", "inconsistent shard")
+        git(self.scan, "push", "origin", "HEAD:refs/heads/main")
+        with self.assertRaisesRegex(ValueError, "part identity mismatch"):
+            catalog_summary(main)
 
     def test_staged_split_catalog_rejects_duplicate_keys_and_regression_ids(self):
         parts = self.split_parts()

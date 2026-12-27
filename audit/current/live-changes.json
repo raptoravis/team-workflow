@@ -11,8 +11,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
-    "live_sha256": "c9ab41ac8131dc780a3c5c400500749fb9eb7557a114f6cc8e66dc8969d9bc6a",
-    "reason": "QA runs on mtw:type:explore carrier issues and stages findings through intake_handoff.py stage and handoff --after done with complete CLI flags and worker_context/dispatch_runtime commands. Respect project-specific cleanup rules for fixed test accounts, ego-browser preference, and drain window boundaries. Specify module-scoped QA sweep checklists, deployment exceptions and finding types."
+    "live_sha256": "ae038c7712855a01372084f2ff688c2125648937bc73d2e4fdf44b967a0d8e8c",
+    "reason": "QA runs on mtw:type:explore carrier issues and stages findings through intake_handoff.py stage and handoff --after done with complete CLI flags and worker_context/dispatch_runtime commands. Respect project-specific cleanup rules for fixed test accounts, ego-browser preference, and drain window boundaries. Specify module-scoped QA sweep checklists, deployment exceptions and finding types. Render the allowed read identities for shared MTW catalogs without changing the worker scope."
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
@@ -21,8 +21,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl": {
     "selected_sha256": "36454ad7726934651cd205d1243707fc15fbc5c013d17a29ca6b48d1c5a9a2b2",
-    "live_sha256": "aae23454891937457a2c9495204164ead7916f0b1f9ac644f09cbad8612f3e6c",
-    "reason": "Featurebot operates on mtw:type:catalog issue worktrees via worker_context.py --role scan and issue_workspace.py --issue/--slug, validates staged feature catalog publications with feature_catalog.py and dev_checks.py (with --profile when non-empty), and submits through dispatch_runtime.py into Review/Verify instead of pushing directly to origin."
+    "live_sha256": "e6b1353e416e26fdefca310b9881b9c676ae85a08c9dfa01f673b41b9c5e4326",
+    "reason": "Featurebot operates on mtw:type:catalog issue worktrees via worker_context.py --role scan and issue_workspace.py --issue/--slug, validates staged feature catalog publications with feature_catalog.py and dev_checks.py (with --profile when non-empty), and submits through dispatch_runtime.py into Review/Verify instead of pushing directly to origin. Require the target branch and its scope on every publication, including all shards."
   },
   ".agents/skills/multica-team-workflow/templates/publisher.tmpl": {
     "selected_sha256": "ccb569c11d30af58cc5cb03b03636099496c7446657179196fb5b21f2db13987",
@@ -81,7 +81,7 @@
   },
   "docs/rsi-guide.md": {
     "selected_sha256": null,
-    "live_sha256": "b1d850b964b44934f7a8ec048e5d6f0f7e26020558c522546112adba18fcaf55",
-    "reason": "Document RSI operations, promotion, rollback and catalog migration when synchronizing with main."
+    "live_sha256": "06488c6d223a7d2163a6f7948c0c7fcb4ee00fdefdaa9f271ac2f12cb382c5d4",
+    "reason": "Document RSI operations, promotion, rollback and bidirectional catalog sharing with branch-specific publication and test evidence."
   }
 }

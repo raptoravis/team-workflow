@@ -43,20 +43,20 @@ class RsiToolTests(unittest.TestCase):
         skill.parent.mkdir(parents=True, exist_ok=True)
         skill.write_text(f"python releases/{release}/scripts/worker.py", encoding="utf-8")
 
-    def test_main_dispatch_reads_imported_split_catalog_before_scope_migration(self):
+    def test_dispatch_reads_checked_in_split_catalog_before_same_branch_scope_migration(self):
         from native_contract import scope_digest
         from native_dispatch import NativeDispatcher
-
-        cfg = dict(workspace="w", project="p", repository=rsi.DEFAULT_REPO_URL.removeprefix("https://").removesuffix(".git"),
-                   branch="main", tech_lead="owner", control_issue="ctrl", dispatcher_agent="dispatch",
-                   ci_checks=["contracts"], scan_publish="split")
-        cfg["native_scope"] = scope_digest(cfg)
-        runner = NativeDispatcher(cfg, mode="qa", dry_run=True)
 
         def read_file(_sha, path):
             return json.loads((TOOLS_DIR.parent / path).read_text(encoding="utf-8"))
 
         index = read_file(None, ".mtw/features/index.json")
+        self.assertIn(index["branch"], ("main", "rsi"))
+        cfg = dict(workspace="w", project="p", repository=rsi.DEFAULT_REPO_URL.removeprefix("https://").removesuffix(".git"),
+                   branch=index["branch"], tech_lead="owner", control_issue="ctrl", dispatcher_agent="dispatch",
+                   ci_checks=["contracts"], scan_publish="split")
+        cfg["native_scope"] = scope_digest(cfg)
+        runner = NativeDispatcher(cfg, mode="qa", dry_run=True)
         with patch.object(runner, "_gh_read_file_at_sha", side_effect=read_file):
             groups = runner._load_remote_features(index["head"])
         self.assertEqual(len(groups), len(index["parts"]))

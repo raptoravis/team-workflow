@@ -203,7 +203,9 @@ git log --oneline main..origin/rsi
 git diff --stat main..origin/rsi
 ```
 > **小提示**：
-> - 若同时同步 `.mtw/features/`，请在合入前将目标分支的 `index.json` 中的 `branch` 设为 `main`。`rsi` 分支保留自己的清单。索引与各分片要保留一致的原 `scope`，让启用了清单发布的 Explorebot 为目标安装生成迁移工单。迁移完成前可以读取功能条目，旧 `.mtw/tests/` 账本不能证明新作用域的测试覆盖。
+> - **双向合并时保留整份功能清单。** 本仓库的 `main` 和 `rsi` 在同一 Multica 工作区、同一项目下可共享 `.mtw/features/index.json` 的 v2 分片清单。合并或快进时无需改写 `branch`、`scope` 或 `head`。若有冲突，核对双方功能变更，并让所有分片的 `scope` 与索引一致。
+> - 读取只使用目标分支上的文件。索引的 `branch` 必须是 `main` 或 `rsi`，`scope` 必须属于该工作区和项目的这两个分支之一。旧版合并留下的 `branch=main` 搭配 `rsi` 的 `scope` 也可以读取。清单基线落后时仍需增量扫描。其他仓库、分支、v1 清单和旧路径不共享。
+> - **发布和测试证据仍按分支隔离。** Featurebot 发布时将索引的 `branch`、索引和全部分片的 `scope` 写为当前目标分支的值。授权、工单和 `.mtw/tests/` 覆盖记录只对原分支生效。已安装的节点需更新运行时和指令后才能使用共享规则。
 > - 合并进 `main` 后，记得在 `D:\dev\team-workflow` 拉取最新主线：
 >   ```powershell
 >   git checkout main

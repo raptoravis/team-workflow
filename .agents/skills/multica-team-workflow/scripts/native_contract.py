@@ -597,6 +597,13 @@ def scope_digest(config):
     return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
+def catalog_peer_branch(config):
+    """Only the MTW self-hosting branches share read access to the split catalog."""
+    if config["repository"] == "github.com/raptoravis/team-workflow":
+        return {"main": "rsi", "rsi": "main"}.get(config["branch"])
+    return None
+
+
 def canonical_text(value):
     """Windows CLI stdin may store CRLF; that is not an ownership or content change."""
     return value.replace("\r\n", "\n") if isinstance(value, str) else value

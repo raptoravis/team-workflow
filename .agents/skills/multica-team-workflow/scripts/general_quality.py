@@ -94,9 +94,7 @@ def read_quality(state):
     if not git(repo, "ls-tree", rev, "--", path):
         path = catalog.legacy_catalog_path(state)
     index = catalog.read_catalog_file(repo, rev, path)
-    if (not isinstance(index, dict) or index.get("scope") != scope_digest(state)
-            or index.get("format") not in ("mtw-features-v1", "mtw-features-v2")
-            or any(index.get(k) != state[k] for k in ("repository", "branch"))):
+    if catalog.catalog_read_identity(state, path, index) is None:
         raise ValueError("清单范围不符")
     catalog.validate_features(repo, rev, path, index)
     groups = (catalog.split_categories(repo, rev, path, index) if index["format"] == "mtw-features-v2"
