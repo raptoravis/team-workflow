@@ -66,7 +66,7 @@
   },
   ".agents/skills/multica-team-workflow/README.md": {
     "selected_sha256": null,
-    "live_sha256": "c209160aca44ed4a030e729e3db4298b5400d57c1d39fe650f1d104445a4f072",
+    "live_sha256": "4e166a8d4b90a5ab3ead5ce492b5a9d52fdbb42958573fb6dc42ae5e82d83810",
     "reason": "Document roles, schedules, intervention handling and verified Feishu notification routing with separate per-app bindings. Document native Multica issue priority tiers (urgent/high/medium/low) and Dispatchbot priority ordering. Explain priority aging and drain order, credential storage and the full contract test command. Explain how Dev dispatch gives the oldest eligible item the next slot after eight consecutive bypasses. Document free story QA, published story evidence, draft reconnection and deferral of benefit retries outside work hours. Describe existing ticket intake, measured performance criteria and opt-in project RSI with bounded recovery and capacity feedback. Document on-demand model diagnosis, independently verified workflow patches, original-ticket outcomes, bounded cases and explicit human decisions. Clarify recurring work windows, verified RSI releases, failed reports and scoped RSI cleanup."
   },
   ".mtw/verify/SKILL.md": {

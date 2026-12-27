@@ -195,7 +195,7 @@ def provision(home, state, binding, scripts, cli):
     save(path, b)
 
 
-def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objective_file=None):
+def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objective_file=None, unattended_validation=False):
     # A processing pass acquires the installation lock only around deployment.
     # Holding it here would make the same pass's non-reentrant deploy lock fail.
     lock_target = home / "project-rsi-admin" if operation == "run" else home
@@ -223,6 +223,19 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
             with installation_lock(home / "project-rsi", "RSI administrator pass"):
                 authorize()
                 now = datetime.now(timezone.utc)
+                if unattended_validation:
+                    from project_rsi_cases import journal, JOURNAL
+                    data = journal(home, state)
+                    require(not issue and not objective_file, "无人干预验证不能指定工单或补充目标")
+                    require(not any(c.get("status") in {"reserved", "running"} for c in data["cases"].values()),
+                            "已有活动分析案例")
+                    prior = data.get("validation", {})
+                    require(prior.get("until", 0) <= now.timestamp(), "已有有效验证额度，不可重复扩展")
+                    focus = data.get("focus", {})
+                    require(not focus or focus.get("case") or focus.get("until", 0) <= now.timestamp(),
+                            "先前仍有未执行的指定目标")
+                    data["validation"] = dict(at=int(now.timestamp()), until=int(now.timestamp()) + 3600)
+                    save(home / JOURNAL, data)
                 if issue:
                     from project_rsi import scoped
                     from project_rsi_cases import journal, JOURNAL
@@ -301,14 +314,18 @@ def main(argv=None):
     p.add_argument("--apply", action="store_true")
     p.add_argument("--issue", help="管理员明确要求立即验证的本项目工单")
     p.add_argument("--objective-file", type=Path, help="重点案例的 UTF-8 验证目标")
+    p.add_argument("--unattended-validation", action="store_true", help="单独资助普通筛选的一个案例及有限修订，不指定目标或增加权限")
     args = p.parse_args(argv)
+    if args.unattended_validation and (args.operation != "run" or not args.apply or args.issue or args.objective_file):
+        p.error("--unattended-validation 仅配合 run --apply，不能指定工单或目标")
     if args.apply and args.operation not in ("enable", "disable", "run"):
         p.error("--apply 仅适用于 enable、disable 或 run")
     if bool(args.issue) != bool(args.objective_file) or args.issue and (args.operation != "run" or not args.apply):
         p.error("--issue 与 --objective-file 需配合 run --apply")
     try:
         result = configure(args.state_dir.resolve(), args.operation, args.apply, issue=args.issue,
-                           objective_file=args.objective_file.absolute() if args.objective_file else None)
+                           objective_file=args.objective_file.absolute() if args.objective_file else None,
+                           unattended_validation=args.unattended_validation)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as exc:
         if isinstance(exc, ValueError):

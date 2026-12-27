@@ -19,6 +19,43 @@ from test_project_rsi import ProjectRSI
 
 
 class CaseContracts(unittest.TestCase):
+    def test_untargeted_validation_funds_one_ordinary_case_without_objective(self):
+        state = dict(workspace="ws", project="p", repository="a/b", branch="dev", control_issue="ctrl")
+        self.item["metadata"]["mtw_native_scope"] = scope_digest(state)
+        source = self.root / "source"
+        source.mkdir()
+        binding = dict(source=str(source), engineer=dict(rule="repair"))
+        data = dict(scope=scope_digest(state), validation=dict(until=self.now.timestamp()+600), cases={})
+        for i in range(cases.MAX_DAILY):
+            data["cases"][f"{i:032x}"] = dict(issue="other", at=int(self.now.timestamp()), status="archived", packet={})
+        path = self.root/cases.JOURNAL
+        path.write_text(json.dumps(data), encoding="utf8")
+        writes = []
+
+        def api(*args):
+            if args[:2] == ("autopilot", "runs"):
+                return dict(runs=[])
+            if args[:2] == ("issue", "list"):
+                return dict(issues=[self.item], has_more=False)
+            if args[:2] == ("issue", "get"):
+                return self.item
+            writes.append(args)
+
+        report = dict(issues=[dict(issue="P-1", cause="manual")], hold=None)
+        with patch.object(cases, "check_engineer", return_value=(dict(status="idle"), dict(status="active"))), \
+                patch.object(cases, "packet", return_value=dict(runs=[])):
+            result = cases.reconcile(self.root, state, binding, api, report, self.now, scheduled=True, authorize=lambda: None)
+            saved = json.loads(path.read_text(encoding="utf8"))
+            key = saved["validation"]["case"]
+            self.assertEqual(key, result["case"])
+            self.assertTrue(saved["cases"][key]["unattended_validation"])
+            self.assertNotIn("objective", saved["cases"][key]["packet"])
+            self.assertEqual(saved["cases"][key]["budget"], "operator")
+            saved["cases"][key]["status"] = "archived"
+            path.write_text(json.dumps(saved), encoding="utf8")
+            cases.reconcile(self.root, state, binding, api, report, self.now, scheduled=True, authorize=lambda: None)
+        self.assertEqual(writes, [("autopilot", "trigger", "repair")])
+
     def test_automatic_dispatch_enforces_its_own_budget_after_manual_verifications(self):
         state = dict(workspace="ws", project="p", repository="a/b", branch="dev", control_issue="ctrl")
         self.item["metadata"]["mtw_native_scope"] = scope_digest(state)

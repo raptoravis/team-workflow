@@ -548,6 +548,8 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     spent = usage["automatic"]
     focus = data.get("focus") or {}
     explicit = bool(focus.get("issue") and not focus.get("case") and focus.get("until", 0) > now.timestamp())
+    validation = data.get("validation", {})
+    untargeted = bool(not validation.get("case") and validation.get("until", 0) > now.timestamp())
     focused_revision = any(c.get("status") == "needs_revision" and budget_kind(data, k) == "operator"
                            for k, c in data["cases"].items())
     summary = dict(cases=len(data["cases"]), daily=spent, operator_daily=usage["operator"],
@@ -564,7 +566,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     # operator holds, quota failures or a paused reasoning rule block new model work.
     stopped = report.get("hold") not in (None, "派单规则已暂停")
     if (not scheduled or stopped or rule["status"] != "active" or agent["status"] != "idle"
-            or active or (spent >= MAX_DAILY and not explicit and not focused_revision)
+            or active or (spent >= MAX_DAILY and not explicit and not focused_revision and not untargeted)
             or any(c.get("status") in {"reserved", "running"} for c in data["cases"].values())):
         return summary
     if (revision := revision_candidate(home, state, binding, data, api, report, now, authorize)):
@@ -575,7 +577,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     if not selected:
         return summary
     item, detail = selected
-    is_operator = explicit and focus["issue"] == item["id"]
+    is_operator = (explicit and focus["issue"] == item["id"]) or untargeted
     if spent >= MAX_DAILY and not is_operator:
         return summary
     latest = api("issue", "get", item["id"])
@@ -597,6 +599,9 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     save(root / "context.json", body)
     case = dict(issue=item["id"], identifier=item["identifier"], fingerprint=fingerprint(item), at=int(now.timestamp()),
                 status="reserved", packet=body, base=base, budget="operator" if is_operator else "automatic")
+    if untargeted:
+        validation["case"] = key
+        case["unattended_validation"] = True
     data["cases"][key] = case
     authorize()
     require(api("issue", "get", item["id"])["revision"] == item["revision"], "分析派发前工单已变化")
