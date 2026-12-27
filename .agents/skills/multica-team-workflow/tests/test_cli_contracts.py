@@ -4,6 +4,7 @@ import io
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -14,6 +15,33 @@ import wizard  # noqa: E402
 
 
 class CliContracts(unittest.TestCase):
+    def test_contract_progress_keeps_failures_and_reports_finished_batches(self):
+        import contracts
+        from concurrent.futures import ThreadPoolExecutor
+        out, err = io.StringIO(), io.StringIO()
+        chunks = [["test_wizard.Installation.sample"], ["test_node_refresh.NodeRefresh.sample"]]
+
+        def sample(ids):
+            failed = ids == chunks[1]
+            return 1, 0, not failed, "sample failure" if failed else "", 0.1, ids[0]
+
+        with (
+            patch.object(contracts, "_build_chunks", return_value=chunks),
+            patch.object(contracts, "_preverify_runtime", return_value=""),
+            patch.object(contracts, "_run_chunk", sample),
+            patch.object(contracts.concurrent.futures, "ProcessPoolExecutor", ThreadPoolExecutor),
+            patch.object(contracts.unittest.defaultTestLoader, "loadTestsFromName",
+                         return_value=unittest.TestSuite([self])),
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+            self.assertRaises(SystemExit) as stop,
+        ):
+            contracts.main(["install", "--progress", "-j", "2"])
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn("OK test_wizard.Installation.sample batch=1", out.getvalue())
+        self.assertIn("FAILED test_node_refresh.NodeRefresh.sample batch=1", out.getvalue())
+        self.assertIn("Ran 2 tests", out.getvalue())
+        self.assertIn("sample failure", err.getvalue())
+
     def test_uninstall_mode_names_itself_and_points_to_worktree_cleanup(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:

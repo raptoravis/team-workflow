@@ -854,11 +854,15 @@ class NativeVerifier:
             untracked_empty=(not untracked),
         ), errs
 
+    def _fetch_branch(self, worktree, branch):
+        # FETCH_HEAD is worktree-local. Never race other workers updating origin/*.
+        self.io.git(worktree, "fetch", "--no-tags", "--refmap=", "origin", f"refs/heads/{branch}")
+
     def _check_target_drift_local(self, worktree, *, ci_mode, base, tree_or_commit, is_commit=False,
                                   is_ci_repair=False, origin_sha=None, skip_fetch=False):
         """Read-only fetch + ancestor + merge-tree preflight."""
         if not skip_fetch:
-            self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
+            self._fetch_branch(worktree, self.branch)
         _, fetch_head, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
         rc_anc, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", base, fetch_head, check=False)
         base_is_anc = (rc_anc == 0)
@@ -1729,7 +1733,7 @@ class NativeVerifier:
             if remote_sha != commit_sha:
                 if remote_sha != cand["remote"]:
                     if remote_sha != "-" and cand["remote"] != "-":
-                        self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
+                        self._fetch_branch(worktree, remote_branch)
                         rc_hist, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", cand["remote"], remote_sha, check=False)
                         if rc_hist != 0:
                             self._report_result(ticket, "human")
@@ -1737,7 +1741,7 @@ class NativeVerifier:
                     self._report_result(ticket, "outdated")
                     return dict(action="deliver", outcome="outdated", reasons=["remote_branch_changed"], commit=commit_sha)
                 if remote_sha != "-":
-                    self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{remote_branch}")
+                    self._fetch_branch(worktree, remote_branch)
                     rc_rem, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", remote_sha, commit_sha, check=False)
                     if rc_rem != 0:
                         self._report_result(ticket, "outdated")
@@ -1855,7 +1859,7 @@ class NativeVerifier:
 
             if pr.get("state") == "MERGED":
                 merged_oid = (pr.get("mergeCommit") or {}).get("oid")
-                self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
+                self._fetch_branch(worktree, self.branch)
                 _, tip_sha, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
                 rc_in, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", merged_oid or "", tip_sha, check=False)
                 if not valid_sha(merged_oid) or rc_in != 0:
@@ -2351,7 +2355,7 @@ class NativeVerifier:
 
         worktree = ctx["worktree"]
         try:
-            self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
+            self._fetch_branch(worktree, self.branch)
         except RuntimeError as exc:
             if not _is_transient_network_error(exc):
                 raise
@@ -2499,7 +2503,13 @@ class NativeVerifier:
                 self._report_result(ticket, "human")
                 return dict(action="finalize", outcome="human", reasons=["stage2_pr_mismatch"])
 
-            self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
+            try:
+                self._fetch_branch(worktree, self.branch)
+            except RuntimeError as exc:
+                if not _is_transient_network_error(exc):
+                    raise
+                self._report_result(ticket, "retry")
+                return dict(action="finalize", outcome="retry", reasons=["transient_network_error"])
             _, live_tip, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
             _, merged_tree, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^{{tree}}")
             checkout, wt_errs = self._inspect_worktree(worktree, expect_clean_unstaged=True)

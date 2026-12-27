@@ -1451,6 +1451,55 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(merge_calls["n"], 1)
             self.assertEqual(res2["outcome"], "human")
 
+    def test_verify_fetch_keeps_shared_tracking_ref_unchanged(self):
+        import repo_fixture
+        from setup_workflow import git
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            repo_fixture.clone_fixture(repo)
+            branch = git(repo, "branch", "--show-current")
+            tip = git(repo, "rev-parse", "HEAD")
+            older = git(repo, "rev-parse", "HEAD~1")
+            work = root / "verify"
+            git(repo, "worktree", "add", "--detach", str(work), older)
+            tracking = "refs/remotes/origin/" + branch
+            git(repo, "update-ref", tracking, older)
+            verifier = self._make_verifier(nv.VerifyIO(workspace_id=WS))
+            verifier._fetch_branch(work, branch)
+            self.assertEqual(git(work, "rev-parse", "FETCH_HEAD"), tip)
+            self.assertEqual(git(repo, "rev-parse", tracking), older)
+            self.assertEqual(git(work, "rev-parse", "HEAD"), older)
+
+    def test_stage2_finalize_fetch_timeout_reports_retry_without_accepting_stale_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            io = FakeVerifyIO(work)
+            ticket = f"999.n1.verify.{VER_ID}"
+            _, meta = self._seed_issue(io, stage="mtw:verify:stage-2", ticket=ticket)
+            io.gh_state["pr_view"]["910"] = dict(state="MERGED", headRefOid=SHA_COMMIT,
+                mergeCommit=dict(oid=SHA_MERGED), baseRefName=BRANCH, isCrossRepository=False)
+            io.git_state["fetch_head"] = SHA_MERGED
+            verifier = self._make_verifier(io)
+            original = io.git
+            fetches = []
+
+            def fetch(cwd, *args, **kwargs):
+                if args[0] == "fetch":
+                    fetches.append(args)
+                    if len(fetches) == 2:
+                        raise RuntimeError("git fetch: connection timed out")
+                return original(cwd, *args, **kwargs)
+
+            io.git = fetch
+            self.assertEqual(verifier.stage2_plan()["targets"], [SHA_MERGED])
+            self.check_merged(io, meta, tmp)
+            self.assertEqual(verifier.finalize(tested_shas=SHA_MERGED)["outcome"], "retry")
+            self.assertEqual(meta["mtw_result"], ticket + ":retry")
+            self.assertNotIn("mtw_verified", meta)
+            self.assertEqual(fetches, [("fetch", "--no-tags", "--refmap=", "origin", f"refs/heads/{BRANCH}")] * 2)
+
     def test_stage2_skips_tip_and_reverify_when_drift_is_disjoint_from_pr(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"

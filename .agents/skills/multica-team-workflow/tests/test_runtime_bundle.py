@@ -42,6 +42,35 @@ class RuntimeBundleUnitTests(unittest.TestCase):
         saved_cache = dict(bundle._SOURCE_CACHE)
         self.addCleanup(lambda: (bundle._SOURCE_CACHE.clear(), bundle._SOURCE_CACHE.update(saved_cache)))
 
+    def test_publish_retries_transient_windows_rename_but_not_permanent_errors(self):
+        src = _write_minimal_source(self.root / "src")
+        original = Path.rename
+        for code, attempts in ((5, 4), (32, 4), (87, 1)):
+            home = self.root / str(code)
+            error = PermissionError("busy")
+            error.winerror = code
+            with patch.object(bundle.subprocess, "run"), patch.object(bundle.time, "sleep"), \
+                    patch.object(Path, "rename", side_effect=error) as rename:
+                with self.assertRaises(PermissionError):
+                    bundle.runtime_scripts(home, apply=True, source=src)
+                self.assertEqual(rename.call_count, attempts)
+                self.assertFalse(any(p.is_dir() for p in (home / "releases").iterdir()))
+
+        attempts = []
+        def busy_once(path, target):
+            attempts.append(path)
+            if len(attempts) == 1:
+                transient = PermissionError("busy")
+                transient.winerror = 5
+                raise transient
+            return original(path, target)
+
+        with patch.object(bundle.subprocess, "run"), patch.object(bundle.time, "sleep"), \
+                patch.object(Path, "rename", busy_once):
+            scripts = bundle.runtime_scripts(self.root / "retry", apply=True, source=src)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual((scripts / "alpha.py").read_bytes(), (src / "scripts/alpha.py").read_bytes())
+
     def test_version_hash_determinism_sensitivity_and_ignored_entries(self):
         src_a = _write_minimal_source(self.root / "src-a")
         src_b = _write_minimal_source(self.root / "src-b")

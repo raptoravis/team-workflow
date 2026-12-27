@@ -10,6 +10,7 @@ import subprocess
 import symtable
 import sys
 import tempfile
+import time
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -177,11 +178,16 @@ def runtime_scripts(home, *, apply, source=SOURCE):
                      "watchdog_runtime,watchdog_entry,watchdog_identity,watchdog_verify,watchdog_setup", str(stage / "scripts")],
                     check=True, timeout=30, capture_output=True,
                 )
-            try:
-                stage.rename(target)
-            except OSError:
-                if not target.is_dir():
-                    raise
+            for delay in (0.05, 0.15, 0.4, None):
+                try:
+                    stage.rename(target)
+                    break
+                except OSError as exc:
+                    if target.is_dir():
+                        break  # A concurrent publisher won. Verify its contents below.
+                    if getattr(exc, "winerror", None) not in (5, 32) or delay is None:
+                        raise
+                    time.sleep(delay)
     if (target.resolve() != target or _release_files(target) != files
             or (target / ".mtw-release").read_text(encoding="ascii") != version):
         raise ValueError("Runtime snapshot changed; refusing to overwrite it")

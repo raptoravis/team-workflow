@@ -7,6 +7,7 @@ metadata). No local mutable state file or background daemon is created or read.
 import argparse
 import base64
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -5538,18 +5539,17 @@ class NativeDispatcher:
             if self.config.get("qa_surface") == "cli"
             else REFACTOR_LENSES
         )
-        ordered_refactor = [
-            s for _, s in sorted(
-                enumerate(all_qa_sessions),
-                key=lambda pair: (pair[1].get("created_at") or "", pair[0]),
-                reverse=True,
-            )
-            if _is_refactor_qa_session(s) and not _is_sweep_qa_session(s)
-        ][:30]
+        # Ties (including missing dates) prefer the later input, as in the original reverse sort.
+        ordered_refactor = heapq.nlargest(
+            30,
+            ((i, row) for i, row in enumerate(all_qa_sessions)
+             if _is_refactor_qa_session(row) and not _is_sweep_qa_session(row)),
+            key=lambda pair: (pair[1].get("created_at") or "", pair[0]),
+        )
         recent_targets = set()
         recent_modules = []
         recent_lenses = []
-        for s in ordered_refactor:
+        for _, s in ordered_refactor:
             text = (s.get("title") or "") + "\n" + (s.get("description") or "")
             m = REFACTOR_TARGET_RE.search(text)
             if m:

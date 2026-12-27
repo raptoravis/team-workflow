@@ -42,6 +42,16 @@ python .mtw/verify/scripts/sandbox_harness.py drive --repo-dir . --sandbox-dir "
 2. `explore-audit`：基于已发布的不可变快照驱动 `Explorebot` 模块发现、零 Token 探针与第 5 重构视角（`workflow-prompt-efficiency`），确认仅审计 `multica-team-workflow` 与 `tools` 且对常规 Web/`dokiworlds` 项目保持零污染隔离。
 3. `work-window`：验证工作时间窗口排班、`drain` 收尾状态编码以及 CLI 形态 QAbot 指令无 `/api/deploy-info` 阻塞契约。
 
+### 安装复用、局部刷新与模型档位
+
+验证 `reuse-refresh-and-tiers` 时，先完成 `wizard-preview` 并核对 `platform_writes=0`。使用完整的树外 Git 快照，核对 `git rev-parse HEAD` 与实测 SHA。Windows 沙盒需提供短路径的临时目录并创建隔离的 `%LOCALAPPDATA%\Temp`。在快照根目录执行以下命令，将输出保存到树外证据目录。
+
+```bash
+python -B .agents/skills/multica-team-workflow/tests/contracts.py install -j 4 --progress --timings
+```
+
+此入口先完整预检一次运行时，再分批运行安装测试，包括 `test_wizard`、`test_node_refresh`、`test_model_settings`。逐批核对运行数、跳过数和结果，记录进程退出码。故障注入应覆盖断线和落盘失败后重试、第二节点忙碌、回读不一致、设置未生效及在途任务拦截。中断时保留已完成的批次记录。
+
 ## Evidence
 
 取证文件统一保存在树外独立的 `$EVIDENCE_DIR`（不得放在代码仓库内或 `$SANDBOX_DIR` 内部）：

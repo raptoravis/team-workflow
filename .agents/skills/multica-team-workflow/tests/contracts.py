@@ -179,6 +179,7 @@ def main(argv=None):
     parser.add_argument("suite", choices=("core", "install", "admin", "all"))
     parser.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker count (1 for serial)")
     parser.add_argument("--timings", action="store_true", help="Print slowest test chunks")
+    parser.add_argument("--progress", action="store_true", help="Flush each test batch result as it finishes")
     args = parser.parse_args(argv)
     tests_dir = TESTS_DIR
     if str(tests_dir) not in sys.path:
@@ -195,7 +196,7 @@ def main(argv=None):
     jobs = args.jobs if args.jobs is not None else min(os.cpu_count() or 4, 14)
     verified_runtime = _preverify_runtime(tests_dir)
     if jobs <= 1:
-        raise SystemExit(not unittest.TextTestRunner().run(selected).wasSuccessful())
+        raise SystemExit(not unittest.TextTestRunner(verbosity=2 if args.progress else 1).run(selected).wasSuccessful())
     chunks = _build_chunks(selected)
     workers = max(1, min(jobs, len(chunks)))
     t0 = time.perf_counter()
@@ -209,9 +210,17 @@ def main(argv=None):
         initializer=_worker_init,
         initargs=(str(tests_dir), verified_runtime),
     ) as pool:
-        for ran, skipped, ok, report, dt, first_id in pool.map(_run_chunk, chunks):
+        if args.progress:
+            futures = [pool.submit(_run_chunk, chunk) for chunk in chunks]
+            results = (f.result() for f in concurrent.futures.as_completed(futures))
+        else:
+            results = pool.map(_run_chunk, chunks)
+        for ran, skipped, ok, report, dt, first_id in results:
             total_ran += ran
             total_skipped += skipped
+            if args.progress:
+                print(f"{'OK' if ok else 'FAILED'} {first_id} batch={ran} skipped={skipped} "
+                      f"elapsed={dt:.2f}s total={total_ran}", flush=True)
             timings.append((dt, ran, first_id))
             if not ok:
                 all_ok = False

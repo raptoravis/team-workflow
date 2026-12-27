@@ -316,6 +316,8 @@ def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_ro
     skill = "multica-" + ROLES[role]
     qa_surface = scope.get("qa_surface", "web")
     content = worker_template(skill, role, qa_surface=qa_surface)
+    if role == "qa" and qa_surface == "cli":
+        content = cli_qa_instructions(content, scope)
     if role in PARALLEL_ROLES:
         content += f"\n{CONCURRENCY_MARKER}{limit}\n"
     policy = workspace_policy(repo, scope, common(repo), worktree_root=wt_root)
@@ -327,11 +329,8 @@ def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_ro
         NATIVE_SCOPE=scope_digest(scope), QA_ORIGIN_LABEL=QA_BUG_SOURCE_LABEL,
         VERIFY_GIT_AUTHORIZATION=verify_git_instructions(decision) if role == "verify" else "",
     ))
-    if role == "qa":
-        if qa_surface == "cli":
-            content = cli_qa_instructions(content, scope)
-        else:
-            content += doki_qa_instructions(scope, repo, scripts_dir)
+    if role == "qa" and qa_surface != "cli":
+        content += doki_qa_instructions(scope, repo, scripts_dir)
     content += "\n" + scope_marker(scope, name, role) + "\n"
     return content, policy
 

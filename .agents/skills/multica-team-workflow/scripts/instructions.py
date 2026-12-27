@@ -240,12 +240,26 @@ def cli_qa_instructions(content: str, scope: dict) -> str:
         "网页优先使用 `ego-browser`，先跑 `ego-browser skill`。",
         "纯 CLI/技能仓形态无需启动浏览器，全程通过命令行与树外隔离沙盒实测取证。",
     ).replace(
+        "仓库只读，禁 fetch、检出、构建、安装、复制 env 或切环境。",
+        "引导目录只读，禁在其中 fetch、检出、构建或安装。禁止复制 env 或切环境。",
+    ).replace(
+        "开始、发布新 Bug 或追加证据前、结束前核实 origin 和 git ls-remote --exit-code origin refs/heads/__BRANCH__，"
         "无缓存核对 /api/deploy-info 分支和唯一版本，再核远端。变更重新复现和取证。发布中落后写回读 mtw_native_wait=deploy 报 TICKET:awaiting_deploy，其他不明报 human。",
-        "纯 CLI/技能仓形态无线上网页站点（禁止请求网页部署接口或报 awaiting_deploy）：核实远端与只读引导目录对应目标 SHA；若仓库存在 .mtw/verify/SKILL.md，按其在树外隔离临时沙盒中驱动命令行旅程、故障注入与边界实测并留存结构化证据，严禁触碰真实线上工作区或凭据。",
+        "纯 CLI 禁止请求网页部署接口或报 awaiting_deploy。引导 HEAD 可落后。开测先运行 "
+        'python -B "__SCRIPTS__/qa_snapshot.py" --bootstrap "__DIRECTORY__" --repository "__REPOSITORY__" --branch "__BRANCH__"。'
+        "它核实 origin 和远端 SHA，只在树外新目录取回并检出该版本。用返回的 path 读取清单和 .mtw/verify/SKILL.md，按配方离线实测，禁止接触真实平台或凭据。"
+        "发布发现、追加证据及结束前重跑同一命令加 --tested 实测SHA。unchanged 可沿用，ready 必须在新快照复测后更新证据。"
+        "暂时性读取失败先重试一次，禁以旧版本代替。取证后清理本次临时副本。",
     ).replace(
         "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。",
         "在树外临时沙盒复现边界输入、并发锁、状态机恢复与跨平台路径问题，严禁直连真实线上服务或改动只读引导目录。",
     )
+    if scope.get("repository") == "github.com/raptoravis/team-workflow":
+        updated += (
+            "\n验证安装复用与节点刷新时，先按配方完成离线预览。保留快照的 .git 并创建隔离的 LOCALAPPDATA/Temp。"
+            "从快照根目录运行 python -B .agents/skills/multica-team-workflow/tests/contracts.py install -j 4 --timings，"
+            "若 --help 列出 --progress 则加上，分批留存输出。复用已预检的运行时，避免逐例重复编译。\n"
+        )
     if "MTW_NATIVE_QA_READ_ONLY 1\n" in updated and contract.QA_SURFACE_CLI_MARKER not in updated.splitlines():
         updated = updated.replace(
             "MTW_NATIVE_QA_READ_ONLY 1\n",

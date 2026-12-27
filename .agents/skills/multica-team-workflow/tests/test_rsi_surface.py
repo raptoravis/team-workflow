@@ -59,6 +59,7 @@ class RsiSurfaceContracts(unittest.TestCase):
         )
         self.assertIn("/api/deploy-info", qa_web)
         self.assertEqual(qa_web.count("awaiting_deploy 自动写 mtw_native_wait=deploy"), 1)
+        self.assertNotIn("qa_snapshot.py", qa_web)
         self.assertIn("ego-browser", qa_web)
         self.assertNotIn(contract.QA_SURFACE_CLI_MARKER, qa_web)
         self.assertEqual(instructions.cli_qa_instructions(qa_web, web_scope), qa_web)
@@ -71,6 +72,7 @@ class RsiSurfaceContracts(unittest.TestCase):
         self.assertIn("MTW_NATIVE_QA_DOKI 1", qa_doki)
         self.assertIn("/api/deploy-info", qa_doki)
         self.assertEqual(qa_doki.count("awaiting_deploy 自动写 mtw_native_wait=deploy"), 1)
+        self.assertNotIn("qa_snapshot.py", qa_doki)
         self.assertNotIn(contract.QA_SURFACE_CLI_MARKER, qa_doki)
 
         guide_web = pa.playwright_loop_guide("codex")
@@ -118,6 +120,12 @@ class RsiSurfaceContracts(unittest.TestCase):
         self.assertNotIn("mtw_native_wait=deploy", qa_cli)
         self.assertIn("（done 自动消费票据并关单；报 human 可附 --qa-action CODE）", qa_cli)
         self.assertNotIn("ego-browser skill", qa_cli)
+        self.assertIn(f'{SCRIPTS}/qa_snapshot.py', qa_cli)
+        self.assertIn(f'--bootstrap "{self.wt_root / "wt-qa-cli"}"', qa_cli)
+        self.assertIn('--branch "rsi"', qa_cli)
+        self.assertIn("--tested", qa_cli)
+        self.assertIn("contracts.py install -j 4", qa_cli)
+        self.assertIn("--progress", qa_cli)
 
         guide_cli = pa.playwright_loop_guide("codex", qa_surface="cli")
         self.assertIn("纯 CLI/库形态", guide_cli)

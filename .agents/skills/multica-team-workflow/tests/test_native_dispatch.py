@@ -2051,6 +2051,30 @@ class NativeDispatchTests(unittest.TestCase):
             })
         self.assertEqual(len(set(seen_ids)), len(nd.REFACTOR_LENSES) * 2)
 
+    def test_refactor_rotation_filters_before_top_30_and_preserves_timestamp_ties(self):
+        for surface in ("web", "cli"):
+            cfg = make_config()
+            cfg["qa_surface"] = surface
+            disp = nd.NativeDispatcher(cfg, mode="qa", io=FakeIO(cfg))
+            disp._gh_list_code_modules = lambda _: ["backend", "frontend"]
+            first = disp._select_next_refactor_target(SHA_TIP, [])
+            recent = {"title": "mtw:[explore] refactor:" + first["target_id"],
+                      "description": disp._build_refactor_session_description("n", SHA_TIP, first)}
+            other = {"description": "qa_mode=refactor"}
+            noise = [{"description": mode, "created_at": "2026-12-26"}
+                     for mode in ("qa_mode=standard", "qa_mode=sweep")] * 50
+            different = disp._select_next_refactor_target(SHA_TIP, [recent])
+            self.assertNotEqual(first, different)
+            for stamp in (None, "2026-12-24"):
+                recent["created_at"] = other["created_at"] = stamp
+                for count in (28, 29, 30, 500):
+                    with self.subTest(surface=surface, stamp=stamp, count=count):
+                        history = [recent] + [other] * count + noise
+                        self.assertEqual(disp._select_next_refactor_target(SHA_TIP, history),
+                                         first if count >= 30 else different)
+                        history.append(recent)
+                        self.assertEqual(disp._select_next_refactor_target(SHA_TIP, history), different)
+
     def _sweep_tree(self):
         return {
             "git/ref/heads/dev": {"object": {"sha": SHA_TIP}},
