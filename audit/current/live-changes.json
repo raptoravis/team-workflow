@@ -31,8 +31,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
-    "live_sha256": "1d37852a92f3758f05936845f01c822337b426a95cbb703413e4a5cbc14d5f19",
-    "reason": "Issuebot processes mtw:intake:pending carrier issues across explore and testcase handoffs via intake_handoff.py inspect, submit (passing --source-issue/--source-ticket for in-batch drain follow-ups), and finalize with explicit receipt schema and root scope flags."
+    "live_sha256": "a3e0f5c763a07a4f803e137ee8057713b55eb15f6a9ae1b4c90ee992fe5aa9b5",
+    "reason": "Issuebot processes mtw:intake:pending carrier issues across explore and testcase handoffs via intake_handoff.py inspect, submit (passing --source-issue/--source-ticket for in-batch drain follow-ups), and finalize with explicit receipt schema and root scope flags. Issuebot uses the active claim ticket returned by inspect for submit and finalize, excluding the description digest and previous runs."
   },
   ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
