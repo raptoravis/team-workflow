@@ -21,7 +21,9 @@ from testbot_deploy import DOKI, qa_versions
 from resources import save
 
 HERE = Path(__file__).resolve().parent
+LEGACY_NAME = "legacy-name"
 SCOPE = {
+    LEGACY_NAME: ("character-creation-avatar-upgrade", LEGACY_NAME),
     "guest-action-save": ("v3-post-action-npc-reaction-english-opening", "guest-action-save"),
     "chapter-travel": ("v3-objective-route-recap", "chapter-travel-scope"),
     "legacy-sqlite-migration": ("guest-trial-save-transfer", "legacy-sqlite-migration"),
@@ -85,6 +87,7 @@ GUEST_ACTION_CASES = (
     "test_greystone_unconfirmed_commit_recovers_once_and_replays[lost-ack]",
 )
 FIXED_CASES = {
+    LEGACY_NAME: ("test_legacy_avatar_home",),
     GUEST_PREVIEW: tuple(f"{name}[{variant}]" for name, variants in GUEST_PREVIEW_TESTS.items()
                          for variant in variants),
     HANDOVER: HANDOVER_CASES,
@@ -92,6 +95,7 @@ FIXED_CASES = {
                "legacy-sqlite-migration": MIGRATION_CASES,
                "loopback-assets": ("test_pull_draft_loopback_forwarded_host_origin",)}
 PYTEST = {
+    LEGACY_NAME: ["test_mtw_legacy_avatar_home.py"],
     GUEST_PREVIEW: ["test_operation_view.py::" + name for name in GUEST_PREVIEW_TESTS],
     HANDOVER: ["test_mtw_synthetic_handover.py"],
     QUEST_GATES: ["test_mtw_synthetic_quest_gates.py"],
@@ -368,7 +372,111 @@ def dependencies(frontend, modules, env):
                 link.unlink()
 
 
+LEGACY_NAME_BACKEND = '''# MTW synthetic legacy avatar fixture.
+import json
+from pathlib import Path
+from app.collection.models import PlayerAvatar
+from fastapi.testclient import TestClient
+import pytest
+from app.main import create_app
+from tests.creator.auth import creator_auth_headers
+
+
+@pytest.fixture
+def account(tmp_path):
+    owner = 100_000_000_001
+    app = create_app(f"sqlite:///{(tmp_path / 'legacy-name.db').as_posix()}")
+    headers = creator_auth_headers(app, user_id=owner)
+    with TestClient(app) as client:
+        yield app, client, headers, owner
+
+
+def test_legacy_avatar_home(account):
+    app, client, headers, owner = account
+    initial = client.get("/api/home", headers=headers)
+    assert initial.status_code == 200
+    selected = initial.json()["player"]["id"]
+    matrix = [("Traveler", None), ("旅人", None), ("TRAVELER", None),
+              ("Unnamed Traveler", None), ("Traveler", False), ("旅人", False)]
+    with app.state.sessions() as session:
+        original = session.get(PlayerAvatar, selected)
+        settings = json.loads(original.settings_json)
+        settings.pop("isDefaultDisplayName", None)
+        for index, (name, origin) in enumerate(matrix):
+            values = {**settings, "displayName": name}
+            if origin is not None:
+                values["isDefaultDisplayName"] = origin
+            row = original if index == 0 else PlayerAvatar(user_id=owner, id=f"mtw-legacy-{index}")
+            row.settings_json = json.dumps(values)
+            session.add(row)
+        session.commit()
+
+    for lang in ("en", "zh-TW"):
+        response = client.get("/api/home", headers={**headers, "Accept-Language": lang})
+        assert response.status_code == 200
+        home = response.json()
+        assert home["defaultAvatarId"] == home["player"]["id"] == selected
+        rows = {row["id"]: row for row in home["avatars"]}
+        assert len(rows) == len(matrix)
+        for index, (name, origin) in enumerate(matrix):
+            row = rows[selected if index == 0 else f"mtw-legacy-{index}"]
+            assert row["displayName"] == name
+            assert ("isDefaultDisplayName" in row) == (origin is not None)
+            assert row.get("isDefaultDisplayName") is origin
+        if lang == "en":
+            with (Path.cwd().parent / "legacy-name-home.json").open("x", encoding="utf8") as proof:
+                json.dump({key: home[key] for key in ("avatars", "avatarCount", "player", "defaultAvatarId")}, proof)
+'''
+
+
+LEGACY_NAME_COMPONENT = '''
+  it('checks the isolated home payload in both locales', async () => {
+    const client = new QueryClient()
+    clients.push(client)
+    const selected = legacyHome.defaultAvatarId
+    window.history.replaceState(null, '', '/home?panel=character')
+    api.fetchHome.mockResolvedValue(legacyHome)
+    const view = render(archive(client, 'en'))
+    for (const [locale, copy] of [['en', english], ['zh-TW', traditional]] as const) {
+      view.rerender(archive(client, locale))
+      const picker = await screen.findByRole('combobox', { name: copy.avatar.heading })
+      expect(picker).toHaveValue(selected)
+      const expected = new Map([
+        [selected, copy.hub.playerFallback], ['mtw-legacy-1', copy.hub.playerFallback],
+        ['mtw-legacy-2', 'TRAVELER'], ['mtw-legacy-3', 'Unnamed Traveler'],
+        ['mtw-legacy-4', 'Traveler'], ['mtw-legacy-5', '旅人'],
+      ])
+      expect(new Map(within(picker).getAllByRole<HTMLOptionElement>('option')
+        .map(option => [option.value, option.textContent]))).toEqual(expected)
+    }
+    fireEvent.click(screen.getByRole('button', { name: traditional.avatar.edit }))
+    expect(await screen.findByRole('textbox', { name: traditional.avatarSetup.name })).toHaveValue('Traveler')
+    expect(api.saveAvatar).not.toHaveBeenCalled()
+  })
+'''
+
+
+def run_legacy_name_components(frontend, env):
+    test_dir = frontend / "tests/unit/components"
+    source = (test_dir / "HomeTab.test.tsx").read_text(encoding="utf8")
+    marker = "  it('localizes legacy placeholder options"
+    require(source.count(marker) == 1, "missing legacy selector test anchor")
+    proof = json.loads((frontend.parent / "legacy-name-home.json").read_text(encoding="utf8"))
+    fixture = "const legacyHome = { ...home(), ..." + json.dumps(proof) + "}\n"
+    target = test_dir / "HomeTab.mtw-legacy-name.test.tsx"
+    with target.open("x", encoding="utf8") as stream:
+        stream.write(source.replace(marker, fixture + LEGACY_NAME_COMPONENT + marker))
+    count = run_vitest(frontend, env, [target.relative_to(frontend).as_posix()],
+                       frontend.parent / "legacy-name-components.json",
+                       test_name="checks the isolated home payload in both locales")
+    return dict(component_cases=count, home_http={"en": 200, "zh-TW": 200})
+
+
 def run_backend(case, backend, python, env):
+    if case == LEGACY_NAME:
+        with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
+            fixture.write(LEGACY_NAME_BACKEND)
+
     if case == HANDOVER:
         with (backend / "tests/test_mtw_synthetic_handover.py").open("x", encoding="utf8") as fixture:
             fixture.write(HANDOVER_TEST)
@@ -391,6 +499,8 @@ def run_backend(case, backend, python, env):
             args.extend(["-p", "isolated_publish"])
         if case == QUEST_GATES:
             args.extend(["--basetemp", backend.parent / "quest-gate-data"])
+        if case == LEGACY_NAME:
+            args.extend(["--basetemp", backend.parent / "legacy-name-data"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -462,14 +572,20 @@ def run_unit(case, frontend, env):
     return {"vitest": count}
 
 
-def run_vitest(frontend, env, files, path, *, timeout=240):
-    result = run(["node", "node_modules/vitest/vitest.mjs", "run", *files, "--maxWorkers=2",
+def run_vitest(frontend, env, files, path, *, timeout=240, test_name=None):
+    selection = ["-t", test_name] if test_name else []
+    result = run(["node", "node_modules/vitest/vitest.mjs", "run", *files, *selection, "--maxWorkers=2",
                   "--reporter=json", "--outputFile", path], frontend, env, timeout=timeout)
     require(not result.returncode and path.is_file(), "frontend tests failed")
     data = json.loads(path.read_text(encoding="utf8"))
-    require(data["success"] is True and data["numTotalTests"] == data["numPassedTests"] > 0
+    expected = 1 if test_name else data["numTotalTests"]
+    require(data["success"] is True and data["numPassedTests"] == expected > 0
             and all(any(Path(t["name"]).as_posix().endswith(f) for t in data["testResults"]) for f in files),
             "incomplete frontend tests")
+    if test_name:
+        passed = [test["title"] for suite in data["testResults"] for test in suite["assertionResults"]
+                  if test["status"] == "passed"]
+        require(passed == [test_name], "wrong targeted frontend test")
     return data["numPassedTests"]
 
 
@@ -675,12 +791,16 @@ def execute(repo, cases, *, expected_sha=None):
         env = clean_env(root)
         src = root / "src"
         extract(repo, src, before["deployed_sha"],
-                bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, "loopback-assets"} & set(cases)))
+                bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, "loopback-assets"} & set(cases)))
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
             phase = "backend"
             try:
                 row.update(run_backend(case, src / "backend", python, env))
+                if case == LEGACY_NAME:
+                    phase = "legacy-name-components"
+                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                        row.update(run_legacy_name_components(src / "frontend", env))
                 if case == "loopback-assets":
                     with dependencies(src / "frontend", repo / "frontend/node_modules", env):
                         row.update(run_loopback(src, python, env))

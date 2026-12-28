@@ -9,7 +9,7 @@ DOKI_MARKER = "MTW_NATIVE_QA_DOKI 1"
 ISOLATED_MARKER = "MTW_NATIVE_QA_ISOLATED 1"
 FIXED_MARKER = "MTW_NATIVE_QA_FIXED_PATHS 2"
 RETEST_MARKER = "MTW_DOKI_TECHNICAL_RETEST 1"
-FIXED_RUNNERS = {"chapter-travel", "legacy-sqlite-migration", "loopback-assets", "guest-action-save"}
+FIXED_RUNNERS = {"chapter-travel", "legacy-sqlite-migration", "loopback-assets", "guest-action-save", "legacy-name"}
 REPAIR_KEY = "mtw_qa_repair"
 DOKI = ("github.com/raptoravis/dokiworlds", "dev")
 CAPABILITIES = {"story_en", "story_zh", "free_story", "free_call"}
@@ -277,6 +277,7 @@ def read_marker(issue):
 
 
 _ISOLATED = {
+    "character-creation-avatar-upgrade": ("legacy-name", {"legacy-name"}, set()),
     "v3-post-action-npc-reaction-english-opening": ("guest-action-save", {"guest-action-save"}, set()),
     "v3-objective-route-recap": ("chapter-travel", {"chapter-travel-scope"}, set()),
     "doki-cli-sdk-authoring": ("loopback-assets", {"loopback-asset-origin"}, set()),
