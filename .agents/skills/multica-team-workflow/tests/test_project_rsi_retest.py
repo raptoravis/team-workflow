@@ -178,6 +178,62 @@ class TechnicalHandoff(unittest.TestCase):
         for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-opening"), dict(status="verified")):
             self.assertFalse(retest.changed_transport(dict(previous, **change), item))
 
+    def test_previous_step_event_does_not_starve_a_retry_after_merge_hold(self):
+        fx = self.fx
+        tree = "b" * 40
+        old = int(fx.now.timestamp()) - 3600
+        fx.issue.update(status="in_review", description="CORS 390×844 1440×900")
+        fx.issue["labels"][0]["name"] = "mtw:type:bug"
+        fx.issue["labels"].append(dict(name="mtw:verify:stage-1"))
+        fx.issue["metadata"].update(
+            mtw_candidate=":".join(["1.n.dev.worker", "a"*40, "a"*40, "-", "-", tree]),
+            mtw_native_claim=json.dumps(dict(role="verify", state="assigned", stage="mtw:verify:stage-1",
+                                            ticket=fx.ticket, agent="qa", run_id="run")))
+        fx.run.update(result={"output": "T-1 新版返回编辑器入口仍超时，素材加载失败和 CORS 错误均为 0"})
+        prior = dict(issue="T-1", case="candidate-editor", run="old", status="requeued",
+                     release="a"*24, tree=tree, at=old)
+        event = dict(status="confirmed", at=old)
+        log = dict(events={"retest/i": event}, fixed_qa={"i": prior},
+                   history=[dict(at=old, actions=[dict(kind="reopen", issue="T-1", reason="candidate-editor")])])
+        worker = dict(id="qa", runtime_id="rt", role="verify")
+        plan = dict(target="i", run="run", lane="verify", stage="mtw:verify:stage-1")
+        self.enterContext(patch.object(retest.general_control, "unblock_plan", return_value=plan))
+        self.enterContext(patch("doki_candidate.candidate", return_value={"tree": tree}))
+        reopen = self.enterContext(patch.object(retest, "reopen"))
+
+        def attempt(seconds, control):
+            report = dict(actions=[])
+            retest.recover_technical(fx.home, fx.state, fx.api, fx.issue, worker, [fx.run], log, report, {},
+                                     fx.now + timedelta(seconds=seconds), scheduled=True, fresh_control=control)
+            return report
+
+        calls = iter([{}, None])
+        def interrupted():
+            if next(calls) is None:
+                raise ValueError("merge in flight")
+            return {}
+
+        self.assertEqual(attempt(0, interrupted)["fixed_qa"]["status"], "unverified")
+        self.assertEqual(log["events"]["retest/i"], event)
+        proof = log["fixed_qa"]["i"]
+        self.assertEqual(proof["phase"], "handoff")
+        for bad_event in (dict(event, status="pending"), dict(event, at=proof["at"]),
+                          dict(event, case="candidate-opening", run="old", tree=tree),
+                          dict(event, case="candidate-editor", run="run", tree=tree),
+                          dict(event, case="candidate-editor", run="old", tree="e"*40)):
+            self.assertFalse(retest.previous_step_confirmed(log, bad_event, proof, fx.issue, fx.run, proof["case"]))
+        self.assertFalse(retest.previous_step_confirmed({}, event, proof, fx.issue, fx.run, proof["case"]))
+        self.assertTrue(retest.previous_step_confirmed({}, dict(event, case="candidate-editor", run="old", tree=tree),
+                                                       proof, fx.issue, fx.run, proof["case"]))
+        self.assertFalse(attempt(299, lambda: {})["actions"])
+        with patch.dict(fx.issue["metadata"], mtw_human_action="decision"):
+            self.assertFalse(attempt(300, lambda: {})["actions"])
+        reopen.assert_not_called()
+        self.assertEqual(attempt(301, lambda: {})["fixed_qa"]["status"], "requeued")
+        self.assertEqual(log["events"]["retest/i"]["case"], "candidate-opening")
+        self.assertFalse(attempt(2000, lambda: {})["actions"])
+        reopen.assert_called_once()
+
     def test_other_ticket_backoff_allows_queue_only_and_is_never_modified(self):
         worker = dict(id="qa", runtime_id="runtime")
         backoff = dict(reason="infrastructure_retry", issue="other", runtime_id="runtime", run_id="r", until=60)

@@ -10,7 +10,7 @@ import re
 import subprocess
 
 import general_control
-from general_quality import labels
+from general_quality import labels, time_of
 from multica_api import uncached_reads
 from native_contract import BOT_PAUSE_PREFIX, scope_digest, valid_sha
 from project_rsi import HISTORY, SENSITIVE, obj, reopen, require, scoped, worker_release
@@ -148,13 +148,42 @@ def queue_allowed(meta, worker, iid, now):
                 and cooldown.get("run_id") and cooldown.get("issue") and cooldown["issue"] != iid)
 
 
+NEXT_TRANSPORT = {
+    "candidate-media": "candidate-direct",
+    "candidate-direct": "candidate-play",
+    "candidate-play": "candidate-editor",
+    "candidate-editor": "candidate-opening",
+}
+
+
+def previous_step_confirmed(log, event, prior, item, run, case):
+    """A failed probe replaced fixed_qa, but the confirmed event may be for its predecessor."""
+    from native_contract import parse_candidate
+    if (event.get("status") != "confirmed" or prior.get("status") not in ("unverified", "checking")
+            or prior.get("case") != case or prior.get("run") != run["id"]
+            or prior.get("issue") != item["identifier"] or not isinstance(run.get("created_at"), str)
+            or not isinstance(event.get("at"), int) or not isinstance(prior.get("at"), int)
+            or not event["at"] < time_of(run["created_at"]).timestamp() <= prior["at"]):
+        return False
+    candidate = parse_candidate(item["metadata"].get("mtw_candidate"))
+    if not candidate or candidate["tree"] != prior.get("tree") or not valid_sha(prior.get("tree")):
+        return False
+    if "case" in event:
+        return (NEXT_TRANSPORT.get(event["case"]) == case and event.get("tree") == prior["tree"]
+                and bool(event.get("run")) and event["run"] != run["id"])
+    # Older installations recorded the previous step only in the scan's action list.
+    return any(row.get("at") == event["at"] and action.get("kind") == "reopen"
+               and action.get("issue") == item["identifier"] and NEXT_TRANSPORT.get(action.get("reason")) == case
+               for row in log.get("history", []) for action in row.get("actions", []))
+
+
 def changed_transport(prior, item):
     """A new, independently confirmed transport failure permits one further stage-one check."""
     from native_contract import parse_candidate
     meta = item["metadata"]
     claim = obj(meta.get("mtw_native_claim"))
     cand = parse_candidate(meta.get("mtw_candidate"))
-    return bool(prior.get("case") in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor") and prior.get("status") == "requeued"
+    return bool(prior.get("case") in NEXT_TRANSPORT and prior.get("status") == "requeued"
                 and cand and cand["tree"] == prior.get("tree") and claim.get("run_id") != prior.get("run")
                 and claim.get("role") == "verify" and claim.get("stage") == "mtw:verify:stage-1")
 
@@ -172,17 +201,17 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
                   and prior.get("run") == obj(item["metadata"].get("mtw_native_claim")).get("run_id"))
     transport = changed_transport(prior, item)
     if not continuing and not transport and (prior.get("status") in ("verified", "requeued")
-                           or (cooling and prior.get("tests") is None) or event):
+                           or (cooling and prior.get("tests") is None)):
         return False
     try:
         original = api("issue", "get", iid)
         run = max(runs, key=lambda r: r["created_at"])
         case = classify(state, original, run)
         if (not case or original["revision"] != item["revision"]
-                or (transport and case != {"candidate-media": "candidate-direct",
-                                          "candidate-direct": "candidate-play",
-                                          "candidate-play": "candidate-editor",
-                                          "candidate-editor": "candidate-opening"}[prior["case"]])):
+                or (transport and case != NEXT_TRANSPORT[prior["case"]])):
+            return False
+        if (event and not continuing and not transport
+                and not previous_step_confirmed(log, event, prior, original, run, case)):
             return False
         binding = json.loads((home / BINDING).read_text(encoding="utf8"))
         release = binding["release"]
@@ -264,7 +293,7 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
     key = "retest/" + iid
     if transport:
         proof["previous_run"] = prior["run"]
-    log["events"][key] = dict(at=ts, status="pending")
+    log["events"][key] = dict(at=ts, status="pending", case=case, run=run["id"], tree=proof.get("tree"))
     proof["status"] = "verified"
     log["fixed_qa"][iid] = proof
     save(home / HISTORY, log)
