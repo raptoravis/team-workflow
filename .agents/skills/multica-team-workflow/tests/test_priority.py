@@ -129,6 +129,48 @@ class PriorityContractTests(unittest.TestCase):
         self.assertLess(dispatch_runtime.priority(rev_urgent), dispatch_runtime.priority(rev_low))
         self.assertLess(dispatch_runtime.priority(rev_low), dispatch_runtime.priority(todo_urgent))
 
+    def test_every_in_flight_stage_precedes_more_urgent_later_work(self):
+        stages = (
+            "mtw:verify:ci",
+            "mtw:merge:pending",
+            "mtw:verify:deliver",
+            "mtw:verify:stage-2",
+            "mtw:verify:stage-1",
+            "mtw:review:pending",
+            "mtw:intake:pending",
+            None,
+        )
+        expected = [
+            (stage, priority)
+            for stage in stages
+            for priority in ("urgent", "high", "medium", "low")
+        ]
+
+        def rank(case):
+            stage, priority = case
+            labels = [{"name": "mtw:type:bug"}]
+            if stage is not None:
+                labels.append({"name": stage})
+            return dispatch_runtime.priority({"labels": labels, "priority": priority})
+
+        self.assertEqual(sorted(reversed(expected), key=rank), expected)
+
+    def test_equal_priority_uses_all_dispatch_type_weights(self):
+        expected = ("ci-repair", "catalog", "feature", "bug", "testcase", "optimization")
+        for stage in (None, "mtw:review:pending", "mtw:intake:pending"):
+            with self.subTest(stage=stage):
+                stage_labels = [] if stage is None else [{"name": stage}]
+                issues = [
+                    {
+                        "kind": kind,
+                        "labels": [{"name": f"mtw:type:{kind}"}, *stage_labels],
+                        "priority": "medium",
+                    }
+                    for kind in reversed(expected)
+                ]
+                ordered = sorted(issues, key=dispatch_runtime.priority)
+                self.assertEqual(tuple(item["kind"] for item in ordered), expected)
+
     def test_aging_boundaries_and_stage_wait(self):
         now = datetime(2026, 12, 26, 12, tzinfo=timezone.utc)
         low = dict(id="low", priority="low", updated_at=now.isoformat(), labels=[{"name": "mtw:type:optimization"}])
@@ -644,6 +686,46 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
         self.assertEqual(report["dispatched"], 1)
         self.assertEqual(io.issues["rev-urgent"]["assignee_id"], "agent-review")
         self.assertIsNone(io.issues["rev-low"]["assignee_id"])
+
+    def test_verify_stage_reserves_shared_files_ahead_of_urgent_review_and_todo(self):
+        cfg, io, template = nd_fx.NativeDispatchTests()._finished_dev()
+        candidate = template["metadata"]["mtw_candidate"]
+        del io.issues["feature"]
+        self._backlog(io, "new-dev", "urgent", 8)
+        for iid, stage, priority, filename in (
+            ("review-conflict", "mtw:review:pending", "urgent", "shared.py"),
+            ("review-independent", "mtw:review:pending", "high", "other.py"),
+            ("verify", "mtw:verify:stage-1", "low", "shared.py"),
+        ):
+            metadata = {
+                "mtw_native_scope": io.scope,
+                "mtw_candidate": candidate,
+                "mtw_candidate_files": json.dumps({"candidate": candidate, "files": [filename]}),
+            }
+            if stage == "mtw:verify:stage-1":
+                metadata["mtw_reviewed"] = f"200.n2.review.agent-review:{candidate}"
+            row = io.add_issue(
+                iid, status="in_review", priority=priority, creator_id="agent-issue",
+                labels=("mtw:type:bug", contract.ISSUE_BUG_SOURCE_LABEL, stage),
+                metadata=metadata,
+            )
+            row["created_at"] = row["updated_at"] = io.now().isoformat()
+
+        report = self._run_dev(io)
+        self.assertEqual(report["dispatched"], 3)
+        self.assertEqual(
+            [action["issue"] for action in report["actions"] if action["kind"] == "dispatched"],
+            ["VERIFY", "REVIEW-INDEPENDENT", "NEW-DEV"],
+        )
+        self.assertEqual(io.issues["verify"]["assignee_id"], "agent-verify")
+        self.assertEqual(io.issues["review-independent"]["assignee_id"], "agent-review")
+        self.assertEqual(io.issues["new-dev"]["assignee_id"], "agent-dev")
+        self.assertIsNone(io.issues["review-conflict"]["assignee_id"])
+        self.assertEqual(
+            [(action["issue"], action["earlier"], action["files"])
+             for action in report["actions"] if action["kind"] == "wait_overlap"],
+            [("review-conflict", ["VERIFY"], 1)],
+        )
 
     def test_aged_review_reserves_files_only_when_dispatched(self):
         for age, retry, winner in ((179, False, "fresh"), (180, False, "aged"), (180, True, "fresh")):

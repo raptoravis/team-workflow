@@ -149,6 +149,20 @@
       "e2e": [],
       "last_passed_sha": "b942bc914178eec6f358735cacdc12172fcb3f70",
       "reason": "qa_only: Issuebot semantic duplicate decisions require QA review. Automated tests cover inventory freshness, concurrent submissions, and duplicate receipt handling."
+    },
+    "priority-dispatch-stage-ordering": {
+      "status": "covered",
+      "feature_commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
+      "unit": [
+        ".agents/skills/multica-team-workflow/tests/test_priority.py"
+      ],
+      "integration": [
+        ".agents/skills/multica-team-workflow/tests/test_priority.py"
+      ],
+      "specs": [],
+      "e2e": [],
+      "last_passed_sha": "c6a9f3fb7cbaaa98fe93677e25b5b01b2f39f82e",
+      "reason": ""
     }
   }
 }
