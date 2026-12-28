@@ -540,6 +540,27 @@ def reconcile_triggers(api, ap_id, spec, triggers, *, force=False):
     return fresh
 
 
+def _load_rsi_binding(home, filename, config, old, *, label, require_self_hosting=False, expected_dev_ap=None):
+    """Load and scope-validate an optional RSI binding file under home."""
+    path = Path(home) / filename
+    if not (path.is_symlink() or path.exists()):
+        return None
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f"{label}路径异常")
+    binding = load(path)
+    if (
+        (require_self_hosting and (
+            config.get("repository") != "github.com/raptoravis/team-workflow" or config.get("branch") != "rsi"
+        ))
+        or binding.get("scope") != scope_digest(config)
+        or any(binding.get(k) != config.get(k) for k in ("workspace", "project", "owner", "repository", "branch", "set_id"))
+        or binding.get("control_issue") != old.get("control_issue")
+        or (expected_dev_ap is not None and binding.get("autopilot_id") != expected_dev_ap)
+    ):
+        raise ValueError(f"{label}与当前套件不一致")
+    return binding
+
+
 def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
     """Find extra online MTW-managed autopilots in this project owned by this admin."""
     path = Path(home) / "resources.json"
@@ -552,19 +573,24 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
     keep_ids = {plan["id"] for plan in plans.values() if plan.get("id")}
     if watchdog_id:
         keep_ids.add(watchdog_id)
-    # The RSI controller owns a separate rule, including while its grant is paused.
-    binding_path = Path(home) / "rsi-promote-binding.json"
-    if binding_path.is_symlink() or binding_path.exists():
-        if binding_path.resolve() != binding_path or not binding_path.is_file():
-            raise ValueError("RSI 自动晋升绑定路径异常")
-        binding = load(binding_path)
-        if (config.get("repository") != "github.com/raptoravis/team-workflow" or config.get("branch") != "rsi"
-                or binding.get("scope") != scope_digest(config)
-                or any(binding.get(k) != config.get(k) for k in ("workspace", "project", "owner", "repository", "branch", "set_id"))
-                or binding.get("control_issue") != old.get("control_issue")):
-            raise ValueError("RSI 自动晋升绑定与当前套件不一致")
-        if binding.get("autopilot"):
-            keep_ids.add(binding["autopilot"])
+    # The RSI controllers own separate rules, including while grants are paused.
+    promote_binding = _load_rsi_binding(
+        home, "rsi-promote-binding.json", config, old,
+        label="RSI 自动晋升绑定", require_self_hosting=True,
+    )
+    if promote_binding and promote_binding.get("autopilot"):
+        keep_ids.add(promote_binding["autopilot"])
+    expected_dev_ap = (plans.get("dev") or {}).get("id") or old.get("autopilot_id")
+    project_rsi = _load_rsi_binding(
+        home, "project-rsi-binding.json", config, old,
+        label="项目 RSI 绑定", expected_dev_ap=expected_dev_ap,
+    )
+    if project_rsi:
+        if project_rsi.get("autopilot"):
+            keep_ids.add(project_rsi["autopilot"])
+        engineer = project_rsi.get("engineer")
+        if isinstance(engineer, dict) and engineer.get("rule"):
+            keep_ids.add(engineer["rule"])
     listing = api("autopilot", "list")
     listed = listing["autopilots"]
     if listing.get("total", len(listed)) != len(listed):
@@ -574,6 +600,8 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
         *(f"MTW_NATIVE_{k.upper()}" for k in GENERAL_RULES),
     ))
     extras = []
+    from project_rsi_cases import TITLE as repair_title
+    from project_rsi_runtime import TITLE as rsi_title
     for ap in listed:
         aid = ap.get("id")
         if not aid or aid in keep_ids or ap.get("project_id") != config["project"]:
@@ -584,6 +612,8 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
             continue
         title = ap.get("title") or ""
         desc = ap.get("description") or ""
+        if title in (rsi_title, repair_title) or desc.startswith(("MTW_PROJECT_RSI ", "MTW_PROJECT_RSI_REPAIR ")):
+            raise ValueError("存在未绑定的 RSI 规则，请先核对本项目的管理员缓存")
         if aid in recorded_ids or title.startswith(("mtw:", "mtw-")) or desc.startswith(markers):
             extras.append(ap)
     return sorted(extras, key=lambda a: (a.get("title") or "", a["id"]))

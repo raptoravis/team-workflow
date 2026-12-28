@@ -1,12 +1,14 @@
 # MTW RSI（递归自我进化）日常操作与同步指南
 
-日常开发可在业务项目中直接启用 [mtw:RSI](../.agents/skills/multica-team-workflow/README.md#在现有项目启用-rsi)。使用当前管理员套件的缓存目录运行 `project_rsi_setup.py preview` 可核对本项目的恢复条件和慢任务。用 `status` 查看定时记录。该模式不需要创建项目、工作区或额外的开发分支。
+业务项目的管理员套件在首次设密后的安装和完整更新中默认启用 [mtw:RSI](../.agents/skills/multica-team-workflow/README.md#在现有项目启用-rsi)。Multica 在本项目运行「工单恢复与效率优化」和「根因分析与修复」。前者每 5 分钟扫描，后者按需触发。无需单独创建项目、工作区或分支。
+
+已有管理员套件可用 `wizard.py --reuse --force` 预览补建计划，确认后追加 `--apply`。已停用的项目保持停用，显式加 `--project-rsi` 才会重新启用。用当前项目的缓存目录运行 `project_rsi_setup.py status` 查看规则状态和定时记录，运行 `preview` 核对恢复条件和慢任务。
 
 ## 已有独立流水线的维护与停用
 
 下文的独立模式适用于已部署的隔离环境。退役时先预览并停用自动晋升，再关闭重复排班，收尾已有工单。仅关闭排班会改成全天运行，须同时安排收尾。核对 `work_window.py` 的 `remaining`、`deferred`、`pending` 和活动 Run，保留未结单的工作树。最后核实独立项目的调度、巡检和日报周报均已暂停。业务项目中的 RSI 不依赖该环境。
 
-> 一句话看懂：**RSI 是一条跑在 `EuropaMatrix / mtw` 项目里的独立流水线，专门用 `multica-team-workflow`（`mtw`）来测试、挑刺、瘦身和提速 `mtw` 自己。**
+> 历史示例中的独立流水线曾在 `EuropaMatrix / mtw` 项目运行，用 `multica-team-workflow`（`mtw`）测试和优化工作流自身。该项目已退役。下文的查询、晋升和同步命令仅供仍有独立部署的环境参考。
 > 它只在独立分支 `origin/rsi` 和本机隔离目录 `D:\dev\mtw-rsi` 里折腾，**绝不碰你日常开发的 `D:\dev\team-workflow` 主线，也不会擅自改动 `dokiworlds` 等线上项目**。
 
 ---

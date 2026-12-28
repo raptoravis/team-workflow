@@ -12,6 +12,7 @@ import tempfile
 from general_quality import labels, time_of
 from native_contract import HUMAN_RECOVERY_KEY, RUN_TERMINAL, scope_digest
 from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, require, scoped
+from project_rsi_runtime import agent_name
 from resources import save
 from worker_context import preview
 
@@ -99,7 +100,7 @@ def check_engineer(b, state, api):
     e = b["engineer"]
     agent = api("agent", "get", e["agent"])
     require(agent["workspace_id"] == state["workspace"] and agent["owner_id"] == state["owner"]
-            and agent["runtime_id"] == e["runtime"] and agent["name"] == "mtw:RSI-修复"
+            and agent["runtime_id"] == e["runtime"] and agent["name"] == agent_name(b, repair=True)
             and agent["instructions"] == e["instructions"] and not agent.get("archived_at")
             and agent["permission_mode"] == "private" and agent["max_concurrent_tasks"] == 1
             and agent.get("model") == e["model"] and agent.get("thinking_level") == e["thinking_level"]

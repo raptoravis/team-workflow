@@ -744,6 +744,8 @@ def configure(args):
     if args.engine_switches and (not args.reuse or args.new_set or args.roles is not None or args.mode == "cleanup"):
         raise ValueError("--switch-engine requires --reuse and cannot be combined with --roles, --new-set or cleanup")
     if args.mode == "cleanup":
+        if getattr(args, "project_rsi", None) is not None:
+            raise ValueError("清理不支持修改项目 RSI 设置")
         if general_options:
             raise ValueError("清理不支持修改 Generalbot 设置")
         from cleanup import cleanup
@@ -774,6 +776,8 @@ def configure(args):
         raise ValueError("--force 需要已有的本机节点清单")
     last = manifests[0] if len(manifests) == 1 else (previous or descriptor(home) or native_state(home)) if not manifests else {}
     select_mode(args, last, interactive)
+    if not args.team and getattr(args, "project_rsi", None) is not None:
+        raise ValueError("仅管理员套件可配置项目 RSI")
     sync_first_set_id(args, home)
     if args.mode == "cleanup":
         if general_options:
@@ -791,8 +795,18 @@ def configure(args):
         raise ValueError("Cleanup is in progress; resume with --mode cleanup before installing again")
     with api_session():
         outcome = _configure_in_session(args, repo, home, team_file, previous, manifests, last, interactive, concurrency, general_options)
-    if outcome and outcome.get("first_admin_setup"):
-        setup_initial_workflow_password(home, interactive=password_interactive)
+    if outcome and outcome.get("admin_applied"):
+        # RSI signs the final worker pools and needs the first administrator's key.
+        # Its own installation lock must be acquired after the wizard releases it.
+        ready = True
+        if outcome["first_admin_setup"]:
+            password = setup_initial_workflow_password(home, interactive=password_interactive)
+            ready = password["status"] in ("configured", "already_set")
+        if ready:
+            from project_rsi_setup import sync_installation
+            sync_installation(home, args.project_rsi, cli, force=args.force)
+        elif args.project_rsi is not False:
+            print("项目 RSI 尚未授权。设密后请重新执行管理员完整更新 --reuse --apply。")
     if outcome and outcome.get("admin_applied") and interactive:
         from feishu_notify import run_setup_guide, setup_guidance
         feishu_guide = setup_guidance(home)
@@ -1068,6 +1082,10 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         manifests = existing(repo, home)
     if args.team:
         check_project(cli, dict(project_scope, installation_mode="admin"), saved_native_preflight, user["id"])
+        from project_rsi_setup import preview_installation
+        preview_installation(home, saved_native_preflight, args.project_rsi, cli, force=args.force)
+    elif args.project_rsi is not None:
+        raise ValueError("仅管理员套件可配置项目 RSI")
     if not args.team and (args.merge_policy or args.ci_mode or args.ci_checks):
         raise ValueError("--merge-policy、--ci-mode 和 --ci-check 仅可由本项目的管理员套件设置")
     if not args.team and getattr(args, "model_trial", None):
@@ -1423,7 +1441,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                 select_admin_options(args, config, user["id"], native_state(home), interactive)
                 preview_native = provision_native(planned, home, user, member=member, rows=rows, args=args, agents=simulated, apply=False)
                 if args.force:
-                    from force_reconcile import general_patrol_binding, prune_extra_agents, watchdog_binding
+                    from force_reconcile import prune_extra_agents, runner_keep_agent_ids
                     keep = {a["id"] for a in simulated if any(a["id"] in planned[r] for r in ROLES)}
                     keep |= {n["agent_id"] for n in config.get("agents", []) if n.get("agent_id")}
                     keep |= {
@@ -1431,12 +1449,10 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                         for k in ("dispatch", "explorebot", "issuebot", "featurebot", "scanbot", "testcasebot", "testbot", "generalbot", "watchdog_agent")
                         if preview_native.get(k) and not str(preview_native.get(k)).startswith("PREVIEW_")
                     }
-                    wd = watchdog_binding(home, dict(planned, owner=user["id"], control_issue=preview_native.get("control_issue"))) if preview_native.get("control_issue") else None
-                    if wd:
-                        keep.add(wd["agent"])
-                    gp = general_patrol_binding(home, dict(planned, owner=user["id"], control_issue=preview_native.get("control_issue"))) if preview_native.get("control_issue") else None
-                    if gp:
-                        keep.add(gp["agent"])
+                    if preview_native.get("control_issue"):
+                        keep |= runner_keep_agent_ids(
+                            home, dict(planned, owner=user["id"], control_issue=preview_native.get("control_issue")),
+                        )
                     prune_extra_agents(home, dict(planned, owner=user["id"]), keep, cli, apply=False, agents=remote)
     if not args.apply and (not interactive or input("应用以上变更？[y/N] ").strip().lower() != "y"):
         if args.team and _completed_admin(saved_native_preflight, saved_set_preflight):
@@ -1455,6 +1471,8 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         if stored_host and stored_host != host_name():
             raise ValueError("Cached set belongs to another computer; use --new-set with another --set ID")
         if select_project_mode(args, home, project_scope):
+            if args.project_rsi is not None:
+                raise ValueError("仅管理员套件可配置项目 RSI")
             options.mode = "member"
             config["installation_mode"] = "member"
             if sync_first_set_id(args, home):
@@ -1572,16 +1590,11 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
             ensure_issue_views(home, dict(data, owner=user["id"]), True, force=args.force)
             data = provision_native(data, home, user, member=member, rows=rows, args=args, agents=agents, apply=True, trigger_scan=False)
             if args.force:
-                from force_reconcile import general_patrol_binding, prune_extra_agents, watchdog_binding
+                from force_reconcile import prune_extra_agents, runner_keep_agent_ids
                 live_state = native_state(home)
                 keep = {id_ for r in ROLES for id_ in data[r]}
                 keep |= {n["agent_id"] for n in live_state.get("agents", []) if n.get("agent_id")}
-                wd = watchdog_binding(home, live_state)
-                if wd:
-                    keep.add(wd["agent"])
-                gp = general_patrol_binding(home, live_state)
-                if gp:
-                    keep.add(gp["agent"])
+                keep |= runner_keep_agent_ids(home, live_state)
                 saved_admin_ids = {n.get("agent_id") for n in saved_native_preflight.get("agents", []) if n.get("agent_id")}
                 current_admin_ids = {n.get("agent_id") for n in live_state.get("agents", []) if n.get("agent_id")}
                 reuse_inventory = agents if (multica_api.is_real_cli(cli) and current_admin_ids <= saved_admin_ids) else None
@@ -1589,7 +1602,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
             ledger.require_resolved()
             write_json(team_file, data)
             print("团队配置已同步", team_file)
-        complete_set(home, args.mode)
+        complete_set(home, args.mode, project_rsi=args.project_rsi)
         if args.team and (data.get("scan_bootstrap") or {}).get("action") == "deferred":
             scan_bootstrap = bootstrap_scan_if_needed(native_state(home), cli, apply=True)
             data["scan_bootstrap"] = scan_bootstrap
@@ -1633,6 +1646,8 @@ def main(argv=None):
     parser.add_argument("--scan-publish", choices=("allow", "split", "deny"),
                         help="Scanbot commit and push: allow (one catalog), split (index and scoped parts with optional feature directories), deny (read only)")
     parser.add_argument("--generalbot", action="store_true", help="管理员增装 Generalbot 和巡检、日报、周报")
+    parser.add_argument("--project-rsi", action=argparse.BooleanOptionalAction, default=None,
+                        help="管理员完整安装和更新默认启用项目 RSI，--no-project-rsi 停用并记住选择，--project-rsi 重新启用")
     parser.add_argument("--general-workspace", action=argparse.BooleanOptionalAction, help="允许工作区成员调用 Generalbot，默认对工作区开放（传 --no-general-workspace 限制为仅本人）")
     parser.add_argument("--general-notify", action=argparse.BooleanOptionalAction, help="允许 Generalbot 向已配置飞书群推送摘要，默认关闭")
     parser.add_argument("--test-publish", choices=("allow", "deny", "skip"),

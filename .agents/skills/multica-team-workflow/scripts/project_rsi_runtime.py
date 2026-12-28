@@ -10,6 +10,11 @@ KEYS = ("workspace", "project", "owner", "control_issue", "repository", "branch"
 ENTRY = "project_rsi_runtime.py"
 
 
+def agent_name(binding, *, repair=False):
+    base = "mtw:RSI-修复" if repair else "mtw:RSI"
+    return f"{base}-{binding['scope']}" if binding.get("scoped_names") else base
+
+
 def signing_input(binding):
     from workflow_access import canonical
     payload = {k: v for k, v in binding.items() if k != "signature"}

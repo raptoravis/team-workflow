@@ -548,5 +548,52 @@ class ForceReconcileTests(unittest.TestCase):
 
         self.assertEqual(calls, [get_issue, set_metadata, get_issue])
 
+    def test_force_preserves_bound_project_rsi_autopilots_and_agents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = dict(
+                workspace="ws", project="p", owner="admin", set_id="admin",
+                branch="dev", repository="github.com/org/demo", control_issue="ctrl",
+                autopilot_id="ap-dev",
+            )
+            binding = dict(
+                cfg,
+                scope=scope_digest(cfg),
+                agent="ag-prsi",
+                autopilot="ap-prsi",
+                engineer=dict(agent="ag-prsi-eng", rule="ap-prsi-eng"),
+            )
+            rows = [
+                dict(id="ap-dev", project_id="p", workspace_id="ws", created_by_type="member",
+                     created_by_id="admin", title="mtw:Dispatchbot派发Dev处理工单"),
+                dict(id="ap-prsi", project_id="p", workspace_id="ws", created_by_type="member",
+                     created_by_id="admin", title="mtw:RSI 工单恢复与效率优化"),
+                dict(id="ap-prsi-eng", project_id="p", workspace_id="ws", created_by_type="member",
+                     created_by_id="admin", title="mtw:RSI 根因分析与修复"),
+                dict(id="ap-stale", project_id="p", workspace_id="ws", created_by_type="member",
+                     created_by_id="admin", title="mtw:旧规则"),
+            ]
+
+            def api(*args):
+                self.assertEqual(args, ("autopilot", "list"))
+                return dict(autopilots=rows)
+
+            path = home / "project-rsi-binding.json"
+            save(path, binding)
+            self.assertEqual(
+                [row["id"] for row in na.extra_autopilots(home, cfg, cfg, {"dev": {"id": "ap-dev"}}, api)],
+                ["ap-stale"],
+            )
+            self.assertEqual(fr.runner_keep_agent_ids(home, cfg), {"ag-prsi", "ag-prsi-eng"})
+
+            save(path, dict(binding, autopilot_id="ap-other"))
+            with self.assertRaises(ValueError):
+                na.extra_autopilots(home, cfg, cfg, {"dev": {"id": "ap-dev"}}, api)
+
+            save(path, dict(binding, project="other"))
+            with self.assertRaises(ValueError):
+                na.extra_autopilots(home, cfg, cfg, {"dev": {"id": "ap-dev"}}, api)
+
+
 if __name__ == "__main__":
     unittest.main()

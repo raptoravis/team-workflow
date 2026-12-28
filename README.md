@@ -4,7 +4,9 @@
 
 ## 在开发项目中运行 RSI
 
-优先把 [mtw:RSI](.agents/skills/multica-team-workflow/README.md#在现有项目启用-rsi) 装在已有的管理员套件中。它每 5 分钟分析卡单、等待时间和 Token 用量，在权限范围内恢复工单、合并派单请求、调整临时并发上限。项目、分支、模型和交付权限保持不变。
+管理员首次安装和完整更新默认在当前 Multica 项目启用 [mtw:RSI](.agents/skills/multica-team-workflow/README.md#在现有项目启用-rsi)。每 5 分钟巡检卡单、等待时间和 Token 用量，按需调用修复节点，独立验证通过后可发布工作流修复。无需另建项目或分支。
+
+已有项目可用 `wizard.py --reuse --force` 预览完整更新，追加 `--apply` 后补齐缺失的 RSI 规则。用 `--no-project-rsi` 停用，后续更新保留停用选择。用 `--project-rsi` 重新启用。
 
 ## 本仓库的独立工作流
 

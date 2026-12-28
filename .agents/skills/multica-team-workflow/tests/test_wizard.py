@@ -19,9 +19,9 @@ import task_environment
 import issue_views
 import resource_prefix
 import node
-from native_autopilots import dispatch_specs, legacy_scan_spec, rule_specs
+from native_autopilots import dispatch_specs, legacy_scan_spec
 from setup_workflow import WORKFLOW_VERSION, scope_marker, repository_id
-from setup_workflow import ROOT, bot_name, git, machine_name
+from setup_workflow import bot_name, git, machine_name
 
 
 def run_wizard(args):
@@ -721,6 +721,7 @@ class Installation(unittest.TestCase):
         native = patch.object(w, "provision_native", side_effect=lambda team, *a, **kw: team)
         native.start()
         self.addCleanup(native.stop)
+        self.enterContext(patch("project_rsi_setup.sync_installation"))
         catalog = patch.object(model_settings, "codex_catalog", return_value=[dict(
             slug="test-model", priority=1, visibility="list", default_reasoning_level="high",
             supported_reasoning_levels=[{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}])])
@@ -3368,6 +3369,20 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.enterContext(patch("setup_workflow.load_checks"))
         self.enterContext(patch.object(w, "setup_initial_workflow_password", return_value={"status": "configured"}))
         self.enterContext(patch("password_gate.require_update_authorization", return_value=True))
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from native_contract import scope_digest
+        signer = Ed25519PrivateKey.generate()
+        key = dict(id="test-root", public=signer.public_key().public_bytes_raw().hex())
+
+        def effective_key(cli, state, *, expected_actor):
+            self.assertEqual(state["owner"], expected_actor)
+            scope = dict(workspace=state["workspace"], project=state["project"], owner=expected_actor,
+                         control=state["control_issue"], native=scope_digest(state))
+            return dict(scope=scope), key
+
+        self.enterContext(patch.object(workflow_access, "effective_key", side_effect=effective_key))
+        self.enterContext(patch.object(workflow_access, "saved_signer", return_value=signer))
+        self.enterContext(patch.object(workflow_access, "roots", return_value=[key]))
         self.enterContext(patch.object(cleanup_mod, "service_control", return_value=None))
 
     def _run_wizard(self, argv, *, actor=_PROV_ADMIN_ID, daemon_id="daemon-admin"):
@@ -3410,6 +3425,91 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
             "--verify-ci-branch", "manual",
         ]
 
+    def test_project_rsi_bootstrap_force_repair_and_explicit_disable(self):
+        import project_rsi_setup as rsi
+        path = self.admin_home / rsi.BINDING
+        force = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home),
+                 "--reuse", "--force"]
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        initial = api.load(path)
+        self.assertTrue(initial["signature"])
+        rules = self.platform.autopilots
+        scan, repair = initial["autopilot"], initial["engineer"]["rule"]
+        self.assertEqual(rules[scan]["title"], rsi.TITLE)
+        self.assertEqual(rules[repair]["title"], rsi.REPAIR_TITLE)
+        self.assertEqual(self.platform.triggers[scan][0]["cron_expression"], rsi.CRON)
+        self.assertFalse(self.platform.triggers[repair])
+        del rules[repair]
+        self.platform.triggers[scan] = []
+        before = self.platform.writes
+        self.assertIn(rsi.TITLE, self._run_wizard(force))
+        self.assertEqual(before, self.platform.writes)
+        self._run_wizard(force + ["--apply"])
+        updated = api.load(path)
+        self.assertEqual(updated["autopilot"], scan)
+        self.assertEqual(updated["agent"], initial["agent"])
+        self.assertEqual(updated["engineer"]["agent"], initial["engineer"]["agent"])
+        repair = updated["engineer"]["rule"]
+        self.assertIn(repair, rules)
+        self.assertEqual(len(self.platform.triggers[scan]), 1)
+        with patch.dict(rules[scan], assignee_id="other-agent"):
+            before = self.platform.writes
+            with self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
+                self._run_wizard(force + ["--apply"])
+            self.assertEqual(self.platform.writes, before)
+            self.assertEqual(api.load(path), updated)
+        rules[repair]["status"] = "paused"
+        self._run_wizard(force + ["--apply"])
+        self.assertEqual(rules[repair]["status"], "paused")
+        self._run_wizard(force + ["--no-project-rsi", "--apply"])
+        self._run_wizard(force + ["--apply"])
+        self.assertNotIn("signature", api.load(path))
+        self.assertEqual([rules[k]["status"] for k in (scan, repair)], ["paused", "paused"])
+        self._run_wizard(force + ["--project-rsi", "--apply"])
+        self.assertEqual([rules[k]["status"] for k in (scan, repair)], ["active", "active"])
+        self.assertTrue(api.load(path)["signature"])
+
+    def test_project_rsi_opt_out_and_force_upgrade_of_legacy_installation(self):
+        import project_rsi_setup as rsi
+        path = self.admin_home / rsi.BINDING
+        force = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home),
+                 "--reuse", "--force", "--apply"]
+        self._run_wizard(self._admin_base_args() + ["--generalbot", "--no-project-rsi", "--apply"])
+        self.assertFalse(path.exists())
+        self._run_wizard(force)
+        self.assertFalse(path.exists())
+        # Legacy sets have neither a preference nor an RSI binding.
+        settings = api.load(self.admin_home / "set.json")
+        self.assertFalse(settings.pop("project_rsi_enabled"))
+        w.write_json(self.admin_home / "set.json", settings)
+        other = dict(next(iter(self.platform.agents.values())), id="other-rsi", name="mtw:RSI",
+                     instructions="Another project", owner_id=_PROV_MEMBER_ID)
+        self.platform.agents["other-rsi"] = other.copy()
+        self._run_wizard(force)
+        first = api.load(path)
+        self.assertTrue(first["signature"])
+        self.assertEqual(self.platform.agents["other-rsi"], other)
+        self.assertEqual(self.platform.agents[first["agent"]]["name"], "mtw:RSI-" + first["scope"])
+        self.assertEqual(self.platform.agents[first["engineer"]["agent"]]["name"], "mtw:RSI-修复-" + first["scope"])
+        self.assertEqual(self.platform.autopilots[first["autopilot"]]["status"], "active")
+        del self.platform.autopilots[first["autopilot"]]
+        self._run_wizard(force)
+        current = api.load(path)
+        self.assertNotEqual(current["autopilot"], first["autopilot"])
+        self.assertNotEqual(current["trigger"], first["trigger"])
+        self.assertEqual(current["engineer"]["rule"], first["engineer"]["rule"])
+        self.assertEqual(current["agent"], first["agent"])
+
+    def test_project_rsi_waits_for_initial_password_and_retries_on_full_update(self):
+        import project_rsi_setup as rsi
+        with patch.object(w, "setup_initial_workflow_password", return_value={"status": "pending"}):
+            output = self._run_wizard(self._admin_base_args() + ["--apply"])
+        self.assertIn("项目 RSI 尚未授权", output)
+        self.assertFalse((self.admin_home / rsi.BINDING).exists())
+        self._run_wizard(["--non-interactive", "--repo-dir", str(self.repo), "--state-dir",
+                          str(self.admin_home), "--reuse", "--apply"])
+        self.assertTrue(api.load(self.admin_home / rsi.BINDING)["signature"])
+
     def test_admin_preview_zero_writes_then_idempotent_apply_member_merge_and_reuse_preservation(self):
         native = self._native
         preview_out = self._run_wizard(self._admin_base_args() + ["--generalbot"])
@@ -3425,6 +3525,7 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.assertIn("Native Autopilot mtw:Explorebot探索与提单", preview_out)
         self.assertIn("Setup zero-token watchdog", preview_out)
         self.assertIn("Setup zero-token general patrol", preview_out)
+        self.assertIn("mtw:RSI 工单恢复与效率优化", preview_out)
         for prefix in ("mtw:QA-alex-desk-cd", "mtw:Dev-alex-desk-cd", "mtw:Review-alex-desk-cd", "mtw:Verify-alex-desk-cd"):
             self.assertIn(prefix, preview_out)
 
@@ -3518,6 +3619,8 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.assertEqual(len(merged_dispatch["pools"]["qa"]), 2)
         self.assertEqual(len(merged_dispatch["pools"]["dev"]), 2)
         self.assertTrue(set(bob_agent_ids).issubset(set(merged_team["qa"] + merged_team["dev"])))
+        self.assertFalse((self.member_home / "project-rsi-binding.json").exists())
+        self.assertEqual(api.load(self.admin_home / "project-rsi-binding.json")["workers"], merged_dispatch["pools"])
         self.assertEqual(merged_native["merge_policy"], "manual")
         self.assertEqual(merged_native["ci_mode"], "configured")
         self.assertEqual(merged_native["ci_checks"], ["Workflow contracts"])

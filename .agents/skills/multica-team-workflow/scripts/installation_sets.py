@@ -199,10 +199,12 @@ def begin_set(home,args,config,owner):
         save(home/"set.json",data)
 
 
-def complete_set(home, installation_mode=None):
+def complete_set(home, installation_mode=None, *, project_rsi=None):
     data=descriptor(home)
     if data:
         data["provisioning"]=False
         if installation_mode is not None:
             data["installation_mode"]=installation_mode
+        if installation_mode == "admin" and project_rsi is not None:
+            data["project_rsi_enabled"] = project_rsi
         save(home/"set.json",data)

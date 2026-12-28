@@ -5,7 +5,7 @@ from multica_api import load
 from native_contract import RUN_TERMINAL, scope_digest
 from project_rsi import HISTORY, require
 from project_rsi_cases import JOURNAL, TITLE as REPAIR_TITLE
-from project_rsi_runtime import BINDING, KEYS, TITLE
+from project_rsi_runtime import BINDING, KEYS, TITLE, agent_name
 from shared_cleanup import idle
 from zero_token_runner import load_runner_binding
 
@@ -71,8 +71,8 @@ def plan(home, config, api, remote):
     ids = {r["id"] for r in listing["autopilots"]}
     require(len(ids) == len(listing["autopilots"]) == listing.get("total", len(ids)), "RSI 规则清单不完整")
     rules, agents = [], []
-    for node, name, rid, title in ((b, "mtw:RSI", b.get("autopilot"), TITLE),
-                                   (engineer, "mtw:RSI-修复", engineer.get("rule"), REPAIR_TITLE)):
+    for node, name, rid, title in ((b, agent_name(b), b.get("autopilot"), TITLE),
+                                   (engineer, agent_name(b, repair=True), engineer.get("rule"), REPAIR_TITLE)):
         if rid and rid in ids:
             detail = api("autopilot", "get", rid)
             rule = detail["autopilot"]

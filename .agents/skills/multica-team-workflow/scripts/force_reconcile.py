@@ -53,6 +53,29 @@ def general_patrol_binding(home, state):
     )
 
 
+def project_rsi_binding(home, state):
+    return load_runner_binding(
+        home, state, filename="project-rsi-binding.json", title="Project RSI",
+        state_keys=("workspace", "project", "owner", "control_issue", "repository", "branch", "set_id"),
+    )
+
+
+def runner_keep_agent_ids(home, state):
+    """Collect agent IDs belonging to bound zero-token and project RSI runners."""
+    keep = set()
+    for binding in (watchdog_binding(home, state), general_patrol_binding(home, state)):
+        if binding and binding.get("agent"):
+            keep.add(binding["agent"])
+    prsi = project_rsi_binding(home, state)
+    if prsi:
+        if prsi.get("agent"):
+            keep.add(prsi["agent"])
+        engineer = prsi.get("engineer")
+        if isinstance(engineer, dict) and engineer.get("agent"):
+            keep.add(engineer["agent"])
+    return keep
+
+
 def sync_general_patrol(home, state, scripts_dir, cli, *, apply=False, force=False, allow_migration=True):
     """Keep an installed zero-token General Patrol runner pinned to the latest release and exact settings."""
     from native_autopilots import GENERAL_PATROL_LEGACY_CRONS, GENERAL_RULES
