@@ -1,0 +1,290 @@
+"""Exercise the push gate with real local Git objects and no external writes."""
+from datetime import datetime, timezone
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import env_isolation  # noqa: F401
+from native_contract import scope_digest
+import project_rsi_cases as cases
+import project_rsi_setup as setup
+import project_rsi_push as push
+import project_rsi_worktrees as work
+
+
+class PushContract(unittest.TestCase):
+    def test_authorization_is_explicit_and_depends_on_worktrees(self):
+        self.assertFalse(setup.repair_permissions({}, True, None)["repair_push"])
+        with self.assertRaises(ValueError):
+            setup.repair_permissions({}, None, True)
+        with self.assertRaises(ValueError):
+            setup.repair_permissions({}, False, True)
+        both = setup.repair_permissions({}, True, True)
+        self.assertTrue(push.enabled(both))
+        self.assertEqual(setup.repair_permissions(both, None, None), both)
+        self.assertFalse(setup.repair_permissions(both, False, None)["repair_push"])
+        self.assertFalse(setup.repair_permissions(both, None, False)["repair_push"])
+        for grant in ({}, {"epoch": "before-revocation"}):
+            with self.assertRaises(ValueError):
+                push.authorized(dict(both, repair_push_epoch="after"), dict(push_grant=grant))
+
+    def test_ci_rejects_wrong_ref_workflow_head_or_incomplete_jobs(self):
+        sha = "a"*40
+        repo = dict(full_name=push.REPO)
+        run = dict(id=11, run_attempt=1, status="completed", conclusion="success", event="push",
+                   head_branch="main", path=push.WORKFLOW, head_sha=sha, repository=repo, head_repository=repo)
+        jobs = [dict(name=name, run_id=11, head_sha=sha, status="completed", conclusion="success")
+                for name in push.JOBS]
+        with patch.object(push, "github") as get:
+            get.side_effect = [dict(total_count=1, workflow_runs=[run]), dict(total_count=len(jobs), jobs=jobs)]
+            self.assertEqual(push.read_ci(sha), run)
+            for change in (dict(event="pull_request"), dict(path="other.yml"), dict(head_sha="c"*40),
+                           dict(head_branch="test"), dict(head_repository={}), dict(run_attempt=False)):
+                get.side_effect = [dict(total_count=1, workflow_runs=[dict(run, **change)])]
+                with self.assertRaises(ValueError):
+                    push.read_ci(sha)
+            for bad in ([], jobs[:-1], [dict(jobs[0], conclusion="skipped"), *jobs[1:]]):
+                get.side_effect = [dict(total_count=1, workflow_runs=[run]), dict(total_count=len(bad), jobs=bad)]
+                with self.assertRaises(ValueError):
+                    push.read_ci(sha)
+
+    def test_failed_jobs_rerun_once_per_attempt_and_stop_at_budget(self):
+        state = dict(commit="c"*40)
+        attempts = []
+        def save():
+            attempts.append(state["rerun_intent"])
+        def send(run_id):
+            self.assertEqual(run_id, 5)
+            self.assertEqual(attempts[-1], state["rerun_intent"])
+        with patch.object(push, "rerun_failed", side_effect=send) as rerun, patch.object(push, "read_ci") as read:
+            for num in [1, 1, 2, 2, 3]:
+                read.return_value = dict(id=5, run_attempt=num, status="completed", conclusion="failure")
+                self.assertEqual(push.check_ci(state, lambda: None, save),
+                                 "ci_failed" if num == 3 else "awaiting_ci_retry")
+            read.return_value.update(conclusion="cancelled")
+            self.assertEqual(push.check_ci(state, lambda: None, save), "ci_stopped")
+            self.assertEqual(rerun.call_count, 2)
+            self.assertEqual(attempts, ["5:1", "5:2"])
+
+
+class RealPush(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.repo = self.home / "repo"
+        self.remote = self.home / "remote.git"
+        self.repo.mkdir()
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "RSI test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("remote", "add", "origin", "https://github.com/" + push.REPO + ".git")
+        self.source = self.repo / work.SKILL
+        (self.source / "scripts").mkdir(parents=True)
+        (self.source / "tests").mkdir()
+        (self.source / "scripts/native_dispatch.py").write_text("VALUE = 1\n")
+        (self.source / "tests/contracts.py").write_text("pass\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("clone", "--bare", str(self.repo), str(self.remote))
+        self.peer = self.home / "peer"
+        self.git("clone", str(self.remote), str(self.peer))
+        for k, val in (("user.name", "test"), ("user.email", "test@example.invalid")):
+            work.git(self.peer, "config", k, val)
+        self.binding = dict(repair_worktrees=True, repair_push=True, repair_push_epoch="active", source=str(self.source))
+        self.key = "c"*32
+        self.root = self.home / "project-rsi-cases" / self.key
+        self.root.mkdir(parents=True)
+        self.case = dict(identifier="T-1", at=1, issue="i", status="submitted", report={"action": "patch"})
+        self.sent = []
+        network = push.network
+
+        def local(repo, *args):
+            # Route only these test Git invocations to the bare repository.
+            self.assertIn("origin", args)
+            self.assertNotIn("--force", args)
+            if "push" in args:
+                self.assertNotIn("+", args[-1])
+                self.assertEqual(args[-1].split(":")[1], push.REF)
+                self.sent.append(args[-1].split(":")[0])
+            return network(repo, *(str(self.remote) if a == "origin" else a for a in args))
+
+        self.enterContext(patch.object(push, "network", side_effect=local))
+        self.ci = self.enterContext(patch.object(push, "read_ci", return_value=None))
+
+    def git(self, *args):
+        return work.git(self.repo, *args)
+
+    def start(self):
+        self.case["base"] = cases.prepare_candidate(self.binding, self.root, lambda: None)
+        push.arm(self.binding, self.root, self.case)
+        self.path = work.candidate(self.root)
+        (self.path / "scripts/native_dispatch.py").write_text("VALUE = 2\n")
+        (self.path / "tests/test_rsi_new.py").write_text("assert True\n")
+
+    def publish(self):
+        self.start()
+        receipt = cases.install_patch(self.home, {}, self.binding, self.case, self.root, lambda: None)
+        self.assertEqual(receipt["git_commit"], self.git("rev-parse", "main"))
+        self.assertEqual(self.tip(), self.base)
+        return receipt["git_commit"]
+
+    def tip(self):
+        return work.git(self.remote, "rev-parse", "main")
+
+    def tick(self):
+        return push.gate(self.binding, self.root, self.case, lambda: None, lambda: None)
+
+    def green(self):
+        self.ci.return_value = dict(id=9, run_attempt=1, status="completed", conclusion="success")
+
+    def advance_peer(self, overlap=False):
+        work.git(self.peer, "pull", "--ff-only", "origin", "main")
+        file = self.peer / work.SKILL / "scripts/native_dispatch.py" if overlap else self.peer / "other.txt"
+        file.write_text("other\n")
+        work.git(self.peer, "add", ".")
+        work.git(self.peer, "commit", "-m", "peer")
+        work.git(self.peer, "push", "origin", "main")
+        return self.tip()
+
+    def test_controller_waits_for_green_after_restart_and_checks_the_live_grant(self):
+        self.start()
+        state = dict(workspace="ws", project="p", repository="github.com/owner/app", branch="dev",
+                     control_issue="ctrl", embedded=dict(dispatcher_agent="dp"))
+        item = dict(id="i", identifier="T-1", status="blocked", labels=[], workspace_id="ws",
+                    project_id="p", metadata=dict(mtw_native_scope=scope_digest(state)))
+        self.case.update(fingerprint=cases.fingerprint(item), packet=dict(runs=[], facts={}), comment=True)
+        cases.save(self.home / cases.JOURNAL, dict(scope=scope_digest(state), cases={self.key: self.case}))
+        self.enterContext(patch("project_rsi.control", return_value=({}, None)))
+        self.enterContext(patch("project_rsi.dispatch_state", return_value=(None, False)))
+        deploy = self.enterContext(patch.object(cases, "deploy_patch", return_value="deployed"))
+        cleanup = self.enterContext(patch.object(work, "cleanup"))
+        rerun = self.enterContext(patch.object(push, "rerun_failed"))
+
+        def scan(**report):
+            case = cases.journal(self.home, state)["cases"][self.key]
+            cases.apply_report(self.home, state, self.binding, lambda *a: item, self.key, case, report,
+                               datetime.now(timezone.utc), lambda: None)
+            return case
+
+        self.assertEqual(scan(hold="paused")["status"], "waiting")
+        self.assertEqual(self.tip(), self.base)
+        self.assertEqual(scan()["application"], "awaiting_ci")
+        self.ci.return_value = dict(id=9, run_attempt=1, status="completed", conclusion="failure")
+        self.assertEqual(scan()["application"], "awaiting_ci_retry")
+        rerun.assert_called_once_with(9)
+        self.green()
+        self.binding["repair_push"] = False
+        self.assertEqual(scan()["application"], "push_authorization_required")
+        self.binding["repair_push"] = True
+        self.binding["repair_push_epoch"] = "new"
+        self.assertEqual(scan()["application"], "push_authorization_required")
+        deploy.assert_not_called()
+        cleanup.assert_not_called()
+        self.binding["repair_push_epoch"] = "active"
+        self.assertEqual(scan()["status"], "applied")
+        self.assertEqual(self.sent, [self.tip()])
+        deploy.assert_called_once()
+        cleanup.assert_called_once()
+        data = cases.journal(self.home, state)
+        self.assertEqual(push.summaries(data)[0]["status"], "ci_passed")
+
+    def test_remote_rollback_is_respected(self):
+        self.publish()
+        self.assertFalse(self.tick())
+        with patch.object(push, "remote_head", return_value=self.base):
+            self.assertFalse(self.tick())
+        self.assertEqual(self.sent, [self.tip()])
+        self.assertEqual(self.case["application"], "publication_blocked")
+
+    def test_only_exact_verified_commit_is_pushed_and_delayed_ci_gates_deployment(self):
+        sha = self.publish()
+        self.git("tag", "-a", "unrelated", "-m", "local tag")
+        self.git("config", "push.followTags", "true")
+        self.assertFalse(self.tick())
+        self.assertEqual(self.case["application"], "awaiting_ci")
+        self.assertEqual(self.tip(), sha)
+        self.assertEqual(work.git(self.remote, "tag"), "")
+        with self.assertRaises(ValueError):
+            push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        self.green()
+        self.assertTrue(self.tick())
+        push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        self.assertEqual(self.sent, [sha])
+        self.advance_peer()
+        with self.assertRaises(ValueError):
+            push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        self.assertTrue(self.tick())
+        self.assertEqual(self.sent, [sha])
+        self.assertEqual(self.tip(), self.git("rev-parse", "main"))
+
+    def test_unpublished_local_parent_unrelated_tip_and_wrong_push_url_are_blocked(self):
+        (self.repo / "other").write_text("private change")
+        self.git("add", "other")
+        self.git("commit", "-m", "unpublished")
+        self.publish()
+        self.assertFalse(self.tick())
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.tip(), self.base)
+        self.assertEqual(self.case["application"], "publication_blocked")
+        self.git("remote", "set-url", "--push", "origin", "https://example.invalid/other")
+        with self.assertRaises(ValueError):
+            push.remote_head(self.repo)
+
+    def test_changed_or_revoked_publication_cannot_push(self):
+        self.publish()
+        self.binding.update(repair_push=False)
+        self.assertFalse(self.tick())
+        self.binding.update(repair_push=True)
+        (self.path / "scripts/native_dispatch.py").write_text("VALUE = 3\n")
+        self.assertFalse(self.tick())
+        self.assertFalse(self.sent)
+        self.ci.assert_not_called()
+
+    def test_unrelated_remote_advance_is_integrated_and_retested(self):
+        sha = self.publish()
+        peer = self.advance_peer()
+        self.green()
+        with patch.object(cases, "recheck_snapshot", wraps=cases.recheck_snapshot) as verify:
+            self.assertTrue(self.tick(), self.case["application"])
+            verify.assert_called_once()
+        new = self.tip()
+        self.assertEqual(self.git("rev-list", "--parents", "-1", new).split(), [new, sha, peer])
+        self.assertEqual(self.git("rev-parse", "main"), new)
+        self.assertEqual(self.sent, [new])
+        self.assertEqual((self.repo / "other.txt").read_text(), "other\n")
+
+    def test_conflicting_remote_never_overwritten(self):
+        sha = self.publish()
+        peer = self.advance_peer(overlap=True)
+        self.assertFalse(self.tick())
+        self.assertEqual(self.tip(), peer)
+        self.assertEqual(self.git("rev-parse", "main"), sha)
+        self.assertEqual(self.sent, [])
+
+    def test_lost_response_is_confirmed_without_repeating_push(self):
+        sha = self.publish()
+        real = push.push_exact
+        def lost(repo, commit):
+            real(repo, commit)
+            raise subprocess.TimeoutExpired("git", 2)
+        with patch.object(push, "push_exact", side_effect=lost):
+            self.assertFalse(self.tick())
+        self.assertEqual(self.sent, [sha])
+        self.assertEqual(self.tip(), sha)
+        self.green()
+        self.assertTrue(self.tick())
+        self.assertEqual(self.sent, [sha])
+
+    def test_push_retry_has_a_bound_and_no_ci_or_cleanup_on_failure(self):
+        self.publish()
+        with patch.object(push, "push_exact", side_effect=RuntimeError("network")) as send:
+            for _ in range(5):
+                self.assertFalse(self.tick())
+        self.assertEqual(send.call_count, push.MAX_PUSHES)
+        self.assertEqual(self.case["application"], "push_exhausted")
+        self.ci.assert_not_called()
+        self.assertTrue(self.path.is_dir())

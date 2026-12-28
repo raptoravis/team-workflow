@@ -1,0 +1,280 @@
+"""Signed, single-repository publication gate for verified RSI workflow repairs."""
+import json
+import os
+import re
+import subprocess
+
+from general_delivery import github
+from installation_lock import installation_lock
+from project_rsi import require
+import project_rsi_worktrees as work
+from resources import save
+from runtime_bundle import _files, _version
+
+REPO = "raptoravis/team-workflow"
+REF = "refs/heads/main"
+WORKFLOW = ".github/workflows/contracts.yml"
+MAX_PUSHES = 3
+MAX_RERUNS = 2
+MAX_UPDATES = 3
+JOBS = {"contracts", "docs", "checks (core)", "checks (install)", "checks (admin)", "checks (audit)"}
+ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
+
+
+def summaries(data):
+    return [dict(issue=row["identifier"], **row["push"])
+            for row in sorted(data["cases"].values(), key=lambda r: r.get("at", 0), reverse=True)
+            if row.get("push")][:20]
+
+
+def enabled(binding):
+    return binding.get("repair_worktrees") is True and binding.get("repair_push") is True
+
+
+def arm(binding, root, case):
+    """Persist the grant and base in the controller's journal, outside the worker's writable directory."""
+    if not enabled(binding):
+        return
+    record, repo, path = work.inspect(root)
+    require(work.primary(binding["source"]) == repo and record["base"] == work.git(path, "rev-parse", "HEAD"),
+            "推送基线与登记仓库不符")
+    case["push_grant"] = dict(epoch=binding["repair_push_epoch"], base=record["base"])
+
+
+def authorized(binding, case):
+    grant = case.get("push_grant") or {}
+    require(enabled(binding) and grant.get("epoch") and binding.get("repair_push_epoch") == grant["epoch"],
+            "本案例没有当前自动推送授权")
+
+
+def remote_url(repo):
+    for flags in ((), ("--push",)):
+        url = work.git(repo, "remote", "get-url", *flags, "--all", "origin")
+        require(re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                             + REPO + r"(?:\.git)?", url), "仅接受唯一且已绑定的 team-workflow origin")
+    require(work.git(repo, "config", "--type=bool", "--default=false", "--get", "remote.origin.mirror") == "false",
+            "禁止镜像推送")
+
+
+def network(repo, *args):
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args],
+        stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=90,
+        env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never"),
+    ).decode("utf8").strip()
+
+
+def remote_head(repo):
+    remote_url(repo)
+    row = network(repo, "ls-remote", "--exit-code", "origin", REF).split()
+    require(len(row) == 2 and row[1] == REF and re.fullmatch("[0-9a-f]{40}", row[0]), "远端 main 不明确")
+    return row[0]
+
+
+def push_exact(repo, sha):
+    remote_url(repo)
+    network(repo, "-c", "push.followTags=false", "push", "--porcelain", "--no-follow-tags",
+            "--recurse-submodules=no", "origin", sha + ":" + REF)
+
+
+def read_ci(sha):
+    """Only the push workflow for this exact repository, ref and SHA counts."""
+    state = {"repository": "github.com/" + REPO}
+    page = github(state, f"actions/workflows/contracts.yml/runs?event=push&branch=main&head_sha={sha}&per_page=5")
+    runs = page.get("workflow_runs")
+    if runs == [] and page.get("total_count") == 0:
+        return None
+    require(isinstance(runs, list) and len(runs) == page.get("total_count") == 1, "工作流记录不唯一")
+    run = runs[0]
+    require(run.get("event") == "push" and run.get("path") == WORKFLOW
+            and run.get("head_branch") == "main" and run.get("head_sha") == sha
+            and all((run.get(k) or {}).get("full_name") == REPO for k in ("repository", "head_repository"))
+            and all(type(run.get(k)) is int and run[k] > 0 for k in ("id", "run_attempt")), "CI 身份不匹配")
+    if run.get("status") == "completed" and run.get("conclusion") == "success":
+        data = github(state, f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
+        jobs = data.get("jobs")
+        require(isinstance(jobs, list) and len(jobs) == data.get("total_count") == len(JOBS)
+                and {j.get("name") for j in jobs} == JOBS
+                and all(j.get("run_id") == run["id"] and j.get("head_sha") == sha
+                        and j.get("status") == "completed" and j.get("conclusion") == "success" for j in jobs),
+                "工作流测试项不全或未通过")
+    return run
+
+
+def rerun_failed(run_id):
+    subprocess.run(["gh", "api", "--hostname", "github.com", "--method", "POST",
+                    f"repos/{REPO}/actions/runs/{run_id}/rerun-failed-jobs"],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=True, timeout=30)
+
+
+def check_ci(progress, authorize, persist):
+    run = read_ci(progress["commit"])
+    if run is None:
+        return "awaiting_ci"
+    progress.update(run_id=run["id"], run_attempt=run["run_attempt"])
+    if run["status"] != "completed":
+        return "awaiting_ci"
+    if run["conclusion"] == "success":
+        return "ci_passed"
+    if run["conclusion"] not in ("failure", "timed_out"):
+        return "ci_stopped"
+    # A lost response is not authority to replay the same request on every pass.
+    attempt = f"{run['id']}:{run['run_attempt']}"
+    if progress.get("rerun_intent") == attempt:
+        return "ci_retry_unconfirmed" if progress.get("unconfirmed") == attempt else "awaiting_ci_retry"
+    if progress.get("reruns", 0) >= MAX_RERUNS:
+        return "ci_failed"
+    authorize()
+    progress.update(rerun_intent=attempt, reruns=progress.get("reruns", 0) + 1, status="awaiting_ci_retry")
+    persist()
+    try:
+        rerun_failed(run["id"])
+    except ERRORS:
+        progress["unconfirmed"] = attempt
+        return "ci_retry_unconfirmed"
+    return "awaiting_ci_retry"
+
+
+def local_pin(binding, root, case):
+    """Trust only the controller's verification record, never a worker-supplied receipt alone."""
+    authorized(binding, case)
+    pin = case["push"]
+    record, repo, path = work.inspect(root)
+    commit = pin["commit"]
+    require(work.primary(binding["source"]) == repo and record["base"] == case["push_grant"]["base"]
+            and work.git(repo, "branch", "--show-current") == "main"
+            and work.git(repo, "rev-parse", "main") == commit == work.git(path, "rev-parse", "HEAD")
+            and not work.git(repo, "status", "--porcelain") and not work.git(path, "status", "--porcelain"),
+            "本地 main 或案例提交发生变化")
+    receipt = json.loads((root / "patch-receipt.json").read_text(encoding="utf8"))
+    require(receipt["files"] == case["push_files"] and receipt["git_commit"] == commit
+            and receipt["verified_release"] == case["verified_release"] ==
+            _version(_files(work.candidate(root), use_cache=False)), "已验证发布内容变化")
+    return repo, path
+
+
+def integrate(root, case, repo, path, remote, authorize):
+    """Reconcile a concurrent advance without rebasing or replacing local main."""
+    from project_rsi_cases import recheck_snapshot
+    progress = case["push"]
+    current = progress["commit"]
+    require(progress.get("updates", 0) < MAX_UPDATES, "远端连续变化，保留现场")
+    authorize()
+    remote_url(repo)
+    network(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", REF)
+    require(remote_head(repo) == remote, "拉取期间远端变化")
+    # Never incorporate unrelated commits from local main, nor accept a rewritten origin.
+    require(work.git(repo, "merge-base", progress["base"], remote) == progress["base"],
+            "本地含未发布提交或远端历史变化")
+    base = work.git(repo, "merge-base", current, remote)
+    require(not work.git(repo, "diff", "--name-only", base, remote, "--",
+                         *((work.SKILL / rel).as_posix() for rel in case["push_files"])),
+            "远端改动涉及本次修复，保留候选待重新审查")
+    landed = base == current
+    require(landed or not progress.get("pushed"), "远端已撤回修复，不自动重新推送")
+    if landed:
+        tree = work.git(repo, "rev-parse", remote + "^{tree}")
+    else:
+        # Fail on conflicts before modifying the case checkout. Only the exact
+        # validated delta may be present on top of the new remote parent.
+        tree = work.git(path, "merge-tree", "--write-tree", current, remote)
+        work.verify_delta(path, remote, tree, case["push_contents"])
+    authorize()
+    if landed:
+        work.git(path, "merge", "--ff-only", remote)
+    else:
+        work.git(path, "merge", "--no-commit", "--no-ff", remote)
+    require(work.git(path, "write-tree") == tree, "整合后的候选树不符")
+    release = recheck_snapshot(root, tree)
+    authorize()
+    require(work.git(repo, "rev-parse", "main") == current and not work.git(repo, "status", "--porcelain")
+            and work.git(path, "write-tree") == tree and not work.git(path, "diff", "--name-only")
+            and not work.git(path, "ls-files", "--others", "--exclude-standard"), "整合验证期间出现并发改动")
+    if not landed:
+        work.git(path, "commit", "-m", "merge: RSI 整合 origin/main 并重新验证修复")
+    tip = work.git(path, "rev-parse", "HEAD")
+    require(work.git(path, "rev-parse", "HEAD^{tree}") == tree
+            and (tip == remote if landed else work.git(path, "rev-list", "--parents", "-1", tip).split()
+                 == [tip, current, remote]), "整合提交不符合预期")
+    authorize()
+    require(work.git(repo, "branch", "--show-current") == "main" and work.git(repo, "rev-parse", "main") == current
+            and not work.git(repo, "status", "--porcelain"), "main 已推进")
+    work.git(repo, "merge", "--ff-only", tip)
+    require(work.git(repo, "rev-parse", "main") == tip, "整合后 main 回读失败")
+    publication_file = root / "git-publication.json"
+    publication = json.loads(publication_file.read_text())
+    publication.setdefault("original_commit", current)
+    publication.update(commit=tip, revalidated_main=tip)
+    save(publication_file, publication)
+    receipt_file = root / "patch-receipt.json"
+    receipt = json.loads(receipt_file.read_text())
+    receipt.update(git_commit=tip, verified_release=release, release=release, pending=[], status="published_local")
+    save(receipt_file, receipt)
+    case["verified_release"] = release
+    case["push"] = dict(base=remote, commit=tip, updates=progress.get("updates", 0) + 1,
+                        status="revalidated", attempts=0)
+
+
+def advance(binding, root, case, authorize, persist):
+    """One idempotent push/CI step for an already verified local transaction."""
+    authorized(binding, case)
+    require(case.get("push") and case.get("push_files"), "缺少控制器验证记录")
+    with installation_lock(work.primary(binding["source"]), "RSI remote publication"):
+        authorize()
+        repo, path = local_pin(binding, root, case)
+        progress = case["push"]
+        remote = remote_head(repo)
+        if remote not in (progress["base"], progress["commit"]):
+            integrate(root, case, repo, path, remote, authorize)
+            persist()
+            repo, path = local_pin(binding, root, case)
+            progress = case["push"]
+            remote = remote_head(repo)
+        sha = progress["commit"]
+        if remote != sha:
+            require(not progress.get("pushed") and remote == progress["base"], "远端已变化，不重推已发布的修复")
+            if progress["attempts"] >= MAX_PUSHES:
+                return "push_exhausted"
+            work.verify_delta(repo, remote, sha, case["push_contents"])
+            authorize()
+            local_pin(binding, root, case)
+            progress.update(status="push_intent", attempts=progress["attempts"] + 1)
+            persist()
+            try:
+                push_exact(repo, sha)
+            except ERRORS:
+                pass  # An ambiguous exit still requires remote readback.
+            if remote_head(repo) != sha:
+                return "push_retry" if progress["attempts"] < MAX_PUSHES else "push_exhausted"
+        progress.update(status="awaiting_ci", pushed=sha)
+        persist()
+        result = check_ci(progress, authorize, persist)
+        if result == "ci_passed":
+            local_pin(binding, root, case)
+            require(remote_head(repo) == sha, "CI 期间 main 已推进")
+        return result
+
+
+def before_deploy(binding, root, case, release):
+    """Require the controller's live success record, not a case-directory claim."""
+    progress = case.get("push") or {}
+    require(progress.get("status") == "ci_passed" and progress.get("commit") == progress.get("pushed")
+            and progress.get("run_id") and case.get("verified_release") == release,
+            "部署缺少匹配当前提交的 CI 通过记录")
+    repo, _ = local_pin(binding, root, case)
+    require(remote_head(repo) == progress["commit"], "节点部署前远端 main 已变化")
+
+
+def gate(binding, root, case, authorize, persist):
+    try:
+        result = advance(binding, root, case, authorize, persist)
+    except ERRORS:
+        result = "publication_retry"
+    except (ValueError, TypeError, KeyError, AttributeError):
+        result = "publication_blocked"
+    if case.get("push"):
+        case["push"]["status"] = result
+    case.update(status="patch_pending", application=result)
+    persist()
+    return result == "ci_passed"

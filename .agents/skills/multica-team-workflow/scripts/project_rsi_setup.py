@@ -3,6 +3,7 @@ import argparse
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
+import secrets
 from pathlib import Path
 import sys
 
@@ -316,8 +317,17 @@ def reconcile_rules(state, binding, cli, *, force):
         require(force or agent["status"] == "idle", "分析节点仍在运行，请等待其提交")
 
 
+def repair_permissions(binding, worktrees, push):
+    trees = binding.get("repair_worktrees", False) if worktrees is None else worktrees
+    enabled = binding.get("repair_push", False) if push is None else push
+    if worktrees is False and push is None:
+        enabled = False
+    require(not enabled or trees is True, "--repair-push 需要先启用或同时指定 --repair-worktrees")
+    return dict(repair_worktrees=trees, repair_push=enabled)
+
+
 def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objective_file=None, unattended_validation=False, queue=False,
-              requested=None, force=False, repair_worktrees=None, project_repairs=None):
+              requested=None, force=False, repair_worktrees=None, project_repairs=None, repair_push=None):
     # A processing pass acquires the installation lock only around deployment.
     # Holding it here would make the same pass's non-reentrant deploy lock fail.
     lock_target = home / "project-rsi-admin" if operation == "run" else home
@@ -394,11 +404,13 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                 log["last"] = report
                 save(home / HISTORY, log)
                 return report
+        require(repair_push is None or operation == "enable", "只能通过 enable 修改自动推送授权")
+        permissions = repair_permissions(binding, repair_worktrees, repair_push)
         if operation in ("enable", "sync"):
             reconcile_rules(state, binding, cli, force=force)
         result = dict(title=TITLE, project=state["project"], scope=scope, operation=operation, apply=apply,
                       cron=CRON, enabled=False, candidate=runtime_scripts(home, apply=False).parent.name,
-                      repair_worktrees=binding.get("repair_worktrees", False) if repair_worktrees is None else repair_worktrees,
+                      **permissions,
                       project_repairs=binding.get("project_repairs", False) if project_repairs is None else project_repairs)
         if operation in ("enable", "sync") and binding.get("autopilot") and binding.get("engineer", {}).get("rule"):
             result["agent_names"] = [dict(id=node["agent"], current=agent["name"], desired=name)
@@ -420,8 +432,13 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                     activate_scan = operation == "enable" or not binding.get("autopilot")
                     activate_repair = operation == "enable" or not binding.get("engineer", {}).get("rule")
                     binding.pop("signature", None)
-                    if repair_worktrees is not None:
-                        binding["repair_worktrees"] = repair_worktrees
+                    if repair_worktrees is not None or repair_push is not None:
+                        if permissions["repair_push"]:
+                            if not binding.get("repair_push"):
+                                binding["repair_push_epoch"] = secrets.token_hex(16)
+                        else:
+                            binding.pop("repair_push_epoch", None)
+                        binding.update(permissions)
                     if project_repairs is not None:
                         binding["project_repairs"] = project_repairs
                     provision(home, state, binding, scripts, cli)
@@ -462,7 +479,10 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
             if result["enabled"] and operation == "status":
                 check_grant(state, binding, cli)
                 from project_rsi_cases import journal
-                records = journal(home, state).get("regressions", {})
+                data = journal(home, state)
+                from project_rsi_push import summaries
+                result["pushes"] = summaries(data)
+                records = data.get("regressions", {})
                 result["regressions"] = sorted(records.values(), key=lambda row: row["at"], reverse=True)[:20]
             history = home / HISTORY
             if history.exists() and history.resolve() == history:
@@ -483,12 +503,14 @@ def main(argv=None):
                    help="授权 RSI 在原工单登记的本机 worktree 修复业务代码，保留原交付流水线与 Git 授权")
     p.add_argument("--repair-worktrees", action=argparse.BooleanOptionalAction, default=None,
                    help="显式授权 RSI 按案例创建 team-workflow worktree，独立验证后本地提交、合并 main 并清理；不含推送")
+    p.add_argument("--repair-push", action=argparse.BooleanOptionalAction, default=None,
+                   help="另行授权固定控制器仅推送已验证的工作流修复到 origin/main，GitHub Actions 通过后部署")
     p.add_argument("--issue", help="管理员明确要求立即验证的本项目工单")
     p.add_argument("--objective-file", type=Path, help="重点案例的 UTF-8 验证目标")
     p.add_argument("--queue", action="store_true", help="仅登记指定复查，待下一次空闲巡检处理，不打断当前分析")
     p.add_argument("--unattended-validation", action="store_true", help="单独资助普通筛选的一个案例及有限修订，不指定目标或增加权限")
     args = p.parse_args(argv)
-    if (args.repair_worktrees is not None or args.project_repairs is not None) and args.operation != "enable":
+    if (args.repair_worktrees is not None or args.project_repairs is not None or args.repair_push is not None) and args.operation != "enable":
         p.error("修复权限参数仅配合 enable；可先预览，--apply 须管理员验密授权")
     if args.unattended_validation and (args.operation != "run" or not args.apply or args.issue or args.objective_file):
         p.error("--unattended-validation 仅配合 run --apply，不能指定工单或目标")
@@ -502,7 +524,7 @@ def main(argv=None):
         result = configure(args.state_dir.resolve(), args.operation, args.apply, issue=args.issue,
                            objective_file=args.objective_file.absolute() if args.objective_file else None,
                            unattended_validation=args.unattended_validation, queue=args.queue,
-                           repair_worktrees=args.repair_worktrees, project_repairs=args.project_repairs)
+                           repair_worktrees=args.repair_worktrees, project_repairs=args.project_repairs, repair_push=args.repair_push)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as exc:
         if isinstance(exc, ValueError):

@@ -19,6 +19,7 @@ from worker_context import preview
 import qa_paths
 import project_rsi_worktrees as repair_git
 import project_rsi_project as project_repair
+import project_rsi_push as repair_push
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
@@ -341,8 +342,25 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
             case.update(status="waiting", application=report["hold"])
             return
         root = receipt_path.parent
+        gated = bool(b.get("repair_push") or case.get("push_grant") or case.get("push"))
+        if gated:
+            # Do not retroactively publish old jobs or silently fall back to local deployment.
+            if (not repair_push.enabled(b) or not b.get("repair_push_epoch")
+                    or case.get("push_grant", {}).get("epoch") != b["repair_push_epoch"]):
+                case.update(status="patch_pending", application="push_authorization_required")
+                return
+            if not (root / repair_git.RECORD).is_file() or (receipt_path.exists() and not case.get("push")):
+                case.update(status="patch_pending", application="missing_publication_proof")
+                return
         if not receipt_path.exists():
+            if gated and any(k != key and prior.get("push") and prior.get("status") in {"patch_pending", "waiting"}
+                             for k, prior in journal(home, state)["cases"].items()):
+                case.update(status="waiting", application="awaiting_previous_publication")
+                return
             install_patch(home, state, b, case, root, authorize)
+            if gated:
+                case["status"] = "patch_pending"
+                save(home / JOURNAL, journal_with_case(home, state, key, case))
         elif not case.get("verified_release"):
             # Older or interrupted publications have no trusted pin in the controller journal.
             receipt = json.loads(receipt_path.read_text(encoding="utf8"))
@@ -354,11 +372,25 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
             case["verified_release"] = checked["verified_release"]
             receipt["verified_release"] = checked["verified_release"]
             save(receipt_path, receipt)
-        if (root / repair_git.RECORD).is_file():
+        if gated:
+            def persist():
+                save(home / JOURNAL, journal_with_case(home, state, key, case))
+
+            def authorize_publication():
+                from project_rsi import control, dispatch_state
+                authorize()
+                current = datetime.now(timezone.utc)
+                require(not control(state, api, current)[1] and not dispatch_state(state, api, current)[0],
+                        "发布期间调度保护已变化")
+
+            if not repair_push.gate(b, root, case, authorize_publication, persist):
+                return
+            deploy_authorize = authorize_publication
+        elif (root / repair_git.RECORD).is_file():
             refresh_integrated_main(root, case, authorize)
         case["status"] = "patch_pending"
         save(home / JOURNAL, journal_with_case(home, state, key, case))
-        case["application"] = deploy_patch(home, state, b, root, api, authorize,
+        case["application"] = deploy_patch(home, state, b, root, api, deploy_authorize if gated else authorize,
                                           verified_release=case["verified_release"])
         receipt = json.loads(receipt_path.read_text(encoding="utf8"))
         original_agent = obj(case["packet"].get("facts", {}).get("mtw_native_claim")).get("agent")
@@ -706,6 +738,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
                                 for c in data["cases"].values()),
                    observed_progress=sum(c.get("outcome", {}).get("status") in {"advanced", "closed"}
                                          for c in data["cases"].values()))
+    summary["pushes"] = repair_push.summaries(data)
     if scheduled:
         save(home / JOURNAL, data)
     # Paused Dispatch is observed but RSI still diagnoses the queue. Explicit
@@ -766,6 +799,9 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
 
 
 def prepare_project_case(home, state, binding, data, key, item, api, authorize):
+    if repair_push.enabled(binding):
+        repair_push.arm(binding, case_dir(home, key), data["cases"][key])
+        save(home / JOURNAL, data)
     if not binding.get("project_repairs"):
         return
     case = data["cases"][key]
@@ -850,9 +886,30 @@ def validate_patch(root, case):
     return changed
 
 
+def recheck_snapshot(root, tip):
+    """Independently test a changed base, including Node regressions."""
+    from runtime_bundle import _files, _version
+    candidate = repair_git.candidate(root)
+    files = _files(candidate, use_cache=False)
+    verified = Path(tempfile.mkdtemp(prefix="main-recheck-" + tip[:12] + "-", dir=root)) / "multica-team-workflow"
+    snapshot(candidate, verified)
+    with (root / "main-recheck.log").open("wb") as output:
+        result = subprocess.run([sys.executable, "-B", str(verified / "tests/contracts.py"), "all"],
+                                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=1200)
+    require(result.returncode == 0, "最新 main 未通过独立契约复验")
+    with (root / "main-node-recheck.log").open("wb") as output:
+        tests = [verified / "tests/doki_qa.test.mjs", *sorted((verified / "tests").glob("test_rsi_*.mjs"))]
+        if tests[0].is_file():
+            result = subprocess.run(["node", "--test", *map(str, tests)], stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.STDOUT, timeout=180)
+            require(result.returncode == 0, "最新 main 未通过 Node 回归复验")
+    require(_files(candidate, use_cache=False) == files == _files(verified, use_cache=False),
+            "复验期间候选发生变化")
+    return _version(files)
+
+
 def refresh_integrated_main(root, case, authorize):
     """A concurrent main advance is revalidated, never overwritten or deployed backwards."""
-    from runtime_bundle import _files, _version
     record, repo, path = repair_git.inspect(root)
     receipt_file = root / "patch-receipt.json"
     receipt = json.loads(receipt_file.read_text())
@@ -867,24 +924,10 @@ def refresh_integrated_main(root, case, authorize):
     authorize()
     repair_git.git(path, "merge", "--ff-only", "main")
     candidate = repair_git.candidate(root)
-    files = _files(candidate, use_cache=False)
-    verified = root / ("main-recheck-" + tip[:12]) / "multica-team-workflow"
-    snapshot(candidate, verified)
-    with (root / "main-recheck.log").open("wb") as output:
-        result = subprocess.run([sys.executable, "-B", str(verified / "tests/contracts.py"), "all"],
-                                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=1200)
-    require(result.returncode == 0, "最新 main 未通过独立契约复验")
-    with (root / "main-node-recheck.log").open("wb") as output:
-        tests = [verified / "tests/doki_qa.test.mjs", *sorted((verified / "tests").glob("test_rsi_*.mjs"))]
-        if tests[0].is_file():
-            result = subprocess.run(["node", "--test", *map(str, tests)], stdin=subprocess.DEVNULL,
-                                    stdout=output, stderr=subprocess.STDOUT, timeout=180)
-            require(result.returncode == 0, "最新 main 未通过 Node 回归复验")
-    require(_files(candidate, use_cache=False) == files == _files(verified, use_cache=False)
-            and repair_git.git(repo, "rev-parse", "main") == tip, "复验期间 main 又变化，等待下一轮自动复验")
+    release = recheck_snapshot(root, tip)
+    require(repair_git.git(repo, "rev-parse", "main") == tip, "复验期间 main 又变化，等待下一轮自动复验")
     for rel in receipt["files"]:
         require((candidate / rel).is_file(), "修复文件已被 main 的其它变更替代，需重新诊断")
-    release = _version(files)
     publication = json.loads((root / "git-publication.json").read_text())
     publication.setdefault("original_commit", publication["commit"])
     publication.update(commit=tip, revalidated_main=tip)
@@ -954,12 +997,21 @@ def install_patch(home, state, binding, case, root, authorize):
     source = Path(binding["source"])
     if (root / repair_git.RECORD).is_file():
         require(binding.get("repair_worktrees") is True, "工作流本地提交合并授权已撤销")
+        if binding.get("repair_push") or case.get("push_grant"):
+            repair_push.authorized(binding, case)
+            record, repo, _ = repair_git.inspect(root)
+            require(repo == repair_git.primary(source) and record["base"] == case["push_grant"]["base"],
+                    "推送授权与工作树基线不符")
         changed = validate_patch(root, case)
-        from installation_lock import installation_lock
         with installation_lock(repair_git.primary(source), "RSI Git publication"):
             publication = repair_git.publish(root, changed, case.get("identifier", "RSI"), authorize)
         receipt = dict(files=patch_hashes(changed), status="published_local",
                        verified_release=case["verified_release"], git_commit=publication["commit"])
+        if binding.get("repair_push"):
+            case["push"] = dict(status="published_local", commit=publication["commit"], base=record["base"], attempts=0)
+            receipt["push_required"] = True
+            case["push_files"] = receipt["files"]
+            case["push_contents"] = repair_git.content_hashes(changed)
         save(root / "patch-receipt.json", receipt)
         return receipt
     require(not binding.get("repair_worktrees"), "旧案例须在新的 Git worktree 中重新验证")
@@ -1009,6 +1061,10 @@ def deploy_patch(home, state, binding, root, api, authorize, *, verified_release
 
     receipt_file = root / "patch-receipt.json"
     receipt = json.loads(receipt_file.read_text(encoding="utf8"))
+    gated = binding.get("repair_push") or receipt.get("push_required")
+    if gated:
+        authorized_case = journal(home, state)["cases"][root.name]
+        repair_push.before_deploy(binding, root, authorized_case, verified_release)
     require(verified_release and receipt.get("verified_release") == verified_release
             and receipt.get("release", verified_release) == verified_release, "发布回执与验证版本不符")
     if receipt["status"] == "deployed":
@@ -1025,8 +1081,12 @@ def deploy_patch(home, state, binding, root, api, authorize, *, verified_release
     # tree is preserved and must not accidentally enter this repair's runtime.
     for rel, expected in receipt["files"].items():
         target = source / rel
-        require(target.is_file() and target.resolve() == target
-                and hashlib.sha256(target.read_bytes()).hexdigest() == expected, "已发布修复文件又被并发修改")
+        require(target.is_file() and target.resolve() == target, "已发布文件缺失或重定向")
+        if gated:
+            require(repair_git.content_hashes({rel: target.read_bytes()})[rel] == authorized_case["push_contents"][rel],
+                    "已发布修复文件又被并发修改")
+        else:
+            require(hashlib.sha256(target.read_bytes()).hexdigest() == expected, "已发布修复文件又被并发修改")
     scripts = runtime_scripts(home, apply=True, source=candidate, expected_version=verified_release)
     with installation_lock(home, "RSI verified workflow refresh"):
         authorize()
@@ -1051,6 +1111,8 @@ def deploy_patch(home, state, binding, root, api, authorize, *, verified_release
                                      authority=lambda: check_project_binding(api, workers, state, state["owner"]))
         occupied = {r.get("assignee_id") for r in open_issues(state, api, "id,project_id,assignee_id")}
         pending = []
+        if gated:
+            repair_push.before_deploy(binding, root, authorized_case, verified_release)
         for change in changes:
             if change.agent["status"] != "idle" or change.agent["id"] in occupied:
                 pending.append(change.agent["id"])

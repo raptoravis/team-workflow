@@ -30,6 +30,10 @@ def check_grant(state, binding, api):
     from project_rsi import require
     from workflow_access import roots
 
+    if binding.get("repair_push"):
+        require(binding["repair_push"] is True and binding.get("repair_worktrees") is True
+                and isinstance(binding.get("repair_push_epoch"), str) and binding["repair_push_epoch"],
+                "自动推送缺少独立的工作树授权")
     scope = binding["workflow_scope"]
     require(binding.get("signature") and state.get("installation_mode") == "admin"
             and all(binding[k] == state[k] for k in KEYS)
