@@ -134,6 +134,61 @@ def _preverify_runtime():
     return version
 
 
+class _LogTail(io.TextIOBase):
+    """Keep the last 4000 characters of the combined output after strip()."""
+
+    _limit = 4000
+
+    def __init__(self):
+        super().__init__()
+        self._buffer = io.StringIO()
+        self._tail = ""
+        self._pending = ""
+
+    def writable(self):
+        return True
+
+    def write(self, text):
+        if not isinstance(text, str):
+            raise TypeError("expected str")
+        # Batch small writes so a single character doesn't copy the whole tail.
+        if len(text) < self._limit:
+            size = self._buffer.write(text)
+            if self._buffer.tell() >= self._limit:
+                self._drain()
+            return size
+        self._drain()
+        # Once leading whitespace is settled, a full tail can replace all prior output.
+        if not text[-1].isspace() and (self._tail or not text[0].isspace()):
+            self._tail = text[-self._limit:]
+            self._pending = ""
+            return len(text)
+        # Bound temporary slices too, even for a single very large write.
+        for start in range(0, len(text), self._limit):
+            self._append(text[start:start + self._limit])
+        return len(text)
+
+    def _drain(self):
+        if self._buffer.tell():
+            self._append(self._buffer.getvalue())
+            self._buffer = io.StringIO()
+
+    def _append(self, block):
+        if not self._tail:
+            block = block.lstrip()
+        content = block.rstrip()
+        # Trailing whitespace becomes internal only when more content arrives.
+        if content:
+            self._tail = (self._tail + self._pending + content)[-self._limit:]
+            self._pending = block[len(content):]
+        else:
+            self._pending = (self._pending + block)[-self._limit:]
+
+    def getvalue(self):
+        self._drain()
+        return self._tail
+
+
 def _run_chunk(test_ids):
     t0 = time.perf_counter()
     loader = unittest.defaultTestLoader
@@ -141,16 +196,16 @@ def _run_chunk(test_ids):
     for test_id in test_ids:
         suite.addTests(loader.loadTestsFromName(test_id))
     runner_out = io.StringIO()
-    captured = io.StringIO()
+    captured = _LogTail()
     with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
         result = unittest.TextTestRunner(stream=runner_out, verbosity=1).run(suite)
     dt = time.perf_counter() - t0
     report = ""
     if not result.wasSuccessful():
         parts = [runner_out.getvalue()]
-        logs = captured.getvalue().strip()
+        logs = captured.getvalue()
         if logs:
-            parts.append(f"--- captured output ---\n{logs[-4000:]}")
+            parts.append(f"--- captured output ---\n{logs}")
         report = "\n".join(parts)
     return result.testsRun, len(result.skipped), result.wasSuccessful(), report, dt, test_ids[0]
 
