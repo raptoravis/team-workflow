@@ -2,3 +2,4 @@
 - 验证：`python .agents/skills/multica-team-workflow/tests/contracts.py all`（也可单跑 `core|install|admin`，默认按 CPU 并行，`-j 1` 串行、`--timings` 看最慢分片）。
 - 脚本的参数与行为以代码和 `--help` 为准，不要凭记忆；改了行为就改测试。
 - 不得披露任何凭据；密码不得出现在命令行或聊天里；提交、推送、合并分别需要用户授权。
+- 修改本仓库或所管理目标仓库的受版本控制文件前，先创建或核实本任务的独立 Git worktree，并在该目录内编辑、运行测试。主工作目录仅用于定位与只读检查；人工协助、凭据清理和临时补救也遵守此规则。活动工单 worktree 不得借用，另建人工修复 worktree。已有误写须先确认归属、备份并校验迁移，禁止整体 reset、stash 或清理未知改动。
