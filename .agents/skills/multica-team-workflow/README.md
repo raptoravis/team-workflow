@@ -255,6 +255,10 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 ### 固定隔离测试与原单恢复
 
+需要补齐网页 QA 前提时，可用 `openQA(repo, runId, sha, {fixture: "handover-with-cards"})` 或 `fixture: "deck-preview-cache-freshness"`。该入口使用同 SHA 的无凭据源码快照、临时 SQLite 和合成私有草稿，只监听本机回环地址。`qa.fixture.handover(case)` 提供当前节点、错节点、错状态、退出和失败五组起点；每次切换只重置本合成用户的矩阵存档，不增加真实账号权益。所有剧本经过实际 V3 编译器校验，业务行动仍走真实 HTTP 路由。
+
+缓存夹具有两个独立后端进程，共享 SQLite 和文件对象存储，各自保留独立 SWR 缓存。`qa.fixtureApi(path, options, "A"|"B")` 可定向请求；页面的本草稿保存定向到 B，读取经过 A。用 `doki_fixture_verify.mjs` 核对部署、SWR 正对照、跨进程即时读写、DSH 同步和页面入口。证据保存在仓库外，服务闲置四小时后退出。夹具准备通过只代表原 QA 可开始，不替代原单的网页验收，也不证明真实第三方服务。
+
 Doki dev 的 `chapter-travel-scope`、`legacy-sqlite-migration`、`guest-action-save` 和 `loopback-asset-origin` 使用固定隔离执行器。
 派单要求节点声明 `MTW_NATIVE_QA_FIXED_PATHS 2`，旧节点会记录能力缺口，不转交普通网页 QA。
 前两条路径分别核验章节 7 例和迁移 8 例，不附加页面验收。CLI 路径使用同 SHA 的真实 Next.js/FastAPI、

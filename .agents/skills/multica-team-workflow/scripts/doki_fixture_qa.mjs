@@ -1,0 +1,123 @@
+// Real browser / HTTP access to the disposable, SHA-pinned prepared QA environment.
+import { execFileSync } from 'node:child_process'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+import { acquireAccount, loopbackCookieHeader } from './doki_qa.mjs'
+
+const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness'])
+
+export function fixtureMutationAllowed(path, method, packId) {
+  if (!['POST', 'PUT', 'PATCH'].includes(method)) return false
+  if (path.startsWith('/api/game/') || path.startsWith('/api/director/')) return true
+  if (/^\/api\/_verify\/handover\/(current|wrong-node|wrong-status|exit|failure)$/.test(path)) return method === 'POST'
+  const prefix = '/api/creator/packs/' + packId + '/'
+  if (path.startsWith(prefix)) return method === 'PUT' &&
+    /^(v3-framework|generated-fields\/[a-z_]+)$/.test(path.slice(prefix.length))
+  return path === '/api/dsh/authoring/packs/' + packId + '/sync-content' && method === 'POST'
+}
+
+export async function openFixtureQA(repo, runId, sha, fixture) {
+  if (!cases.has(fixture) || !/^[0-9a-f]{40}$/.test(sha)) throw Error('Unknown prepared QA fixture')
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'doki_fixture_server.py')
+  const server = JSON.parse(execFileSync(process.env.MTW_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+    [script, 'ensure', '--repo', resolve(repo), '--sha', sha],
+    { encoding: 'utf8', windowsHide: true, timeout: 660000, stdio: ['ignore', 'pipe', 'pipe'] }))
+  for (const endpoint of [server.origin, server.backend_a, server.backend_b]) {
+    const url = new URL(endpoint)
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || server.sha !== sha) {
+      throw Error('Prepared fixtures require SHA-pinned loopback workers')
+    }
+  }
+  const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+  const account = await acquireAccount({ runId, waitMs: 30000, pollMs: 2000 })
+  let browser, loginClient
+  try {
+    loginClient = await request.newContext()
+    const login = await loginClient.post(server.origin + '/api/_verify/fixture-session')
+    if (!login.ok()) throw Error('Prepared fixture login failed')
+    const session = await login.json()
+    if (session.isolated !== true || !session.user?.id || !/^[0-9a-f]{32}$/.test(session.session_id)) {
+      throw Error('Prepared QA identity mismatch')
+    }
+    const storage = await loginClient.storageState()
+    storage.origins = [{ origin: server.origin, localStorage: [
+      { name: 'dokiworlds:session-id', value: session.session_id },
+      { name: 'dokiworlds:user', value: JSON.stringify(session.user) },
+    ] }]
+    browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] })
+    const context = await browser.newContext({ storageState: storage, locale: 'en', serviceWorkers: 'block' })
+    const origin = server.origin
+    const endpoints = { A: server.backend_a, B: server.backend_b }
+    const packId = session.creator_pack
+    const allowed = path => path.startsWith('/api/game/') || path.startsWith('/api/director/') || path === '/api/auth/me' ||
+      /^\/api\/_verify\/handover\/(current|wrong-node|wrong-status|exit|failure)$/.test(path) ||
+      path.startsWith('/api/creator/packs/' + packId + '/') ||
+      path.startsWith('/api/dsh/authoring/packs/' + packId + '/')
+    const api = async (path, options = {}, worker = 'A') => {
+      if (!endpoints[worker] || !allowed(path.split('?')[0])) throw Error('Outside prepared fixture scope')
+      const method = (options.method || 'GET').toUpperCase()
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !fixtureMutationAllowed(path.split('?')[0], method, packId)) {
+        throw Error('Outside prepared fixture write scope')
+      }
+      const base = endpoints[worker]
+      const headers = { Origin: base, 'Sec-Fetch-Site': 'same-origin', Authorization: 'DokiSession ' + session.session_id,
+        ...options.headers }
+      const cookie = await loopbackCookieHeader(context.request, base, path, headers)
+      if (cookie) headers.Cookie = cookie
+      return context.request.fetch(base + path, { ...options, headers })
+    }
+    const check = async () => {
+      const pids = []
+      for (const [name, base] of Object.entries(endpoints)) {
+        const response = await context.request.get(base + '/api/_verify/meta')
+        const meta = await response.json()
+        if (!response.ok() || meta.head_sha !== sha || meta.run_id !== server.run_id ||
+          response.headers()['x-mtw-qa-worker'] !== name) throw Error('Prepared fixture deployment mismatch')
+        pids.push(meta.pid)
+      }
+      if (new Set(pids).size !== 2) throw Error('Separate backend processes required')
+      const me = await api('/api/auth/me')
+      if (!me.ok() || (await me.json()).id !== session.user.id) throw Error('Prepared fixture owner changed')
+      return { sha, workers: pids.length, ownerVerified: true }
+    }
+    await context.route('**/*', async route => {
+      const req = route.request(), url = new URL(req.url())
+      if (url.origin !== origin) return route.abort('blockedbyclient')
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method()) && !fixtureMutationAllowed(url.pathname, req.method(), packId)) {
+        return route.abort('blockedbyclient')
+      }
+      if (fixture === 'deck-preview-cache-freshness' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method()) &&
+        (url.pathname.startsWith('/api/creator/packs/' + packId + '/') ||
+         url.pathname.startsWith('/api/dsh/authoring/packs/' + packId + '/'))) {
+        const headers = { ...await req.allHeaders(), Origin: endpoints.B, 'Sec-Fetch-Site': 'same-origin' }
+        delete headers.host
+        const cookie = await loopbackCookieHeader(context.request, endpoints.B, url.pathname, headers)
+        if (cookie) headers.cookie = cookie
+        const response = await route.fetch({ url: endpoints.B + url.pathname + url.search, headers })
+        return route.fulfill({ response })
+      }
+      return route.continue()
+    })
+    const page = await context.newPage()
+    const handover = async name => {
+      await check()
+      await context.addCookies([{ name: 'NEXT_LOCALE', value: 'zh-TW', url: origin }])
+      const response = await api('/api/_verify/handover/' + name, { method: 'POST' })
+      if (!response.ok()) throw Error('Handover fixture unavailable (HTTP ' + response.status() + ')')
+      return response.json()
+    }
+    const close = browser.close.bind(browser)
+    browser.close = async (...args) => { try { return await close(...args) } finally { account.release() } }
+    browser.once('disconnected', () => account.release())
+    await check()
+    return { slot: account.slot, origin, browser, context, page, check,
+      fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover }, fixtureApi: api }
+  } catch (error) {
+    if (browser) await browser.close()
+    account.release()
+    throw error
+  } finally {
+    await loginClient?.dispose()
+  }
+}

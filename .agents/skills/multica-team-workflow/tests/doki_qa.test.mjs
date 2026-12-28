@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { fixtureMutationAllowed } from '../scripts/doki_fixture_qa.mjs'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
@@ -35,6 +36,28 @@ import {
   verifyDeployment,
   verifyHeaderCreateLogin,
 } from '../scripts/doki_qa.mjs'
+
+test('prepared fixture writes stay on synthetic game state and the owned draft, excluding publication and billing', () => {
+  const pack = 'proj_fixture_owner'
+  assert.equal(fixtureMutationAllowed('/api/creator/packs/' + pack + '/generated-fields/chapters', 'PUT', pack), true)
+  assert.equal(fixtureMutationAllowed('/api/dsh/authoring/packs/' + pack + '/sync-content', 'POST', pack), true)
+  for (const path of ['/api/creator/packs/' + pack + '/publish', '/api/billing/charges',
+    '/api/creator/packs/another/generated-fields/chapters']) {
+    assert.equal(fixtureMutationAllowed(path, 'PUT', pack), false)
+    assert.equal(fixtureMutationAllowed(path, 'POST', pack), false)
+  }
+  assert.equal(fixtureMutationAllowed('/api/game/save', 'DELETE', pack), false)
+})
+
+test('prepared QA rejects unsupported fixtures and mixed live entitlements before opening a server', async () => {
+  const run = '00000000-0000-4000-8000-000000000001'
+  const sha = 'a'.repeat(40)
+  await assert.rejects(openQA('/unused', run, sha, { fixture: 'unknown' }), /Unknown prepared QA fixture/)
+  for (const options of [{ reconnect: {} }, { publishedStory: {} }, { freeStoryIssue: run }, { sandboxReload: 'DOKI-207' }]) {
+    await assert.rejects(openQA('/unused', run, sha, { fixture: 'handover-with-cards', ...options }),
+      /Prepared fixtures require their own isolated environment/)
+  }
+})
 
 test('time binding proof stays separate from live evidence and rejects drift or a partial run', () => {
   const sha = 'a'.repeat(40)

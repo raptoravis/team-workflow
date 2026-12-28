@@ -1725,8 +1725,15 @@ export function sandboxReloadSession({
   }
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue, sandboxReload } = {}) {
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture } = {}) {
   requireRun(runId)
+  if (fixture !== undefined) {
+    if (reconnect || publishedStory || freeStoryIssue || sandboxReload || process.env.MTW_DOKI_QA_ORIGIN) {
+      throw Error('Prepared fixtures require their own isolated environment')
+    }
+    const { openFixtureQA } = await import('./doki_fixture_qa.mjs')
+    return openFixtureQA(repo, runId, sha, fixture)
+  }
   // Snapshot both identifiers before the first await. Never fall back to a fresh account.
   const packId = reconnect?.packId
   const requestedSlot = publishedStory?.slot ?? reconnect?.slot
