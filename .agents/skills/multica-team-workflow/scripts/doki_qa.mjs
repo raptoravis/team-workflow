@@ -1820,8 +1820,20 @@ function storyRecheck(issue) {
   return requireSlot(entry.slot)
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate } = {}) {
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue } = {}) {
   requireRun(runId)
+  let checkOriginalSave
+  if (originalSaveIssue !== undefined) {
+    if (originalSaveIssue !== '01a2bbdd-69fb-7701-a431-fc5adbc60525' || creator || reconnect ||
+        publishedStory || freeStoryIssue || sandboxReload || fixture || candidate ||
+        process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR) {
+      throw Error('Original save inspection cannot mix privileges')
+    }
+    checkOriginalSave = () => JSON.parse(runLocalServerCli(
+      [originalSaveIssue, runId, resolve(repo), sha], 60000,
+      join(dirname(LOCAL_SERVER_SCRIPT), 'doki_original_save.py')))
+    checkOriginalSave()
+  }
   let reviewed, verifyTree
   if (candidate) {
     if (repo || sha || reconnect || publishedStory || freeStoryIssue || sandboxReload || fixture || creator) {
@@ -1844,7 +1856,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
   // Snapshot both identifiers before the first await. Never fall back to a fresh account.
   const packId = reconnect?.packId
   const priorSlot = storyRecheck(freeStoryIssue)
-  const requestedSlot = reviewed?.slot ?? publishedStory?.slot ?? reconnect?.slot ?? priorSlot
+  const requestedSlot = originalSaveIssue ? 2 : reviewed?.slot ?? publishedStory?.slot ?? reconnect?.slot ?? priorSlot
   const packHash = publishedStory?.packHash
   if (publishedStory !== undefined) {
     if (creator !== false || reconnect !== undefined || freeStoryIssue !== undefined ||
@@ -2035,7 +2047,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       const path = url.pathname
       let isPackCreate = false
       try {
-        if (publishedStory) throw Error('Published story verification is read-only')
+        if (publishedStory || originalSaveIssue) throw Error('Original story verification is read-only')
         const previewResponse = await sandbox?.initialize(req)
         if (previewResponse) return route.fulfill(previewResponse)
         if (url.origin !== targetOrigin) {
@@ -2158,6 +2170,15 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     const home = await page.goto(targetOrigin, { waitUntil: 'domcontentloaded' })
     if (!home?.ok() || new URL(page.url()).origin !== targetOrigin || page.url().includes('/gate.html')) {
       throw Error('dev homepage gate failed')
+    }
+    if (originalSaveIssue) {
+      const { originalSaveProbe } = await import('./doki_original_save.mjs')
+      const inspect = originalSaveProbe(accountApi, async () => {
+        if (!server.active?.() || !account.active() || !browser.isConnected()) throw Error('Original save lease expired')
+        checkOriginalSave()
+        await check()
+      }, slot)
+      return { slot, origin: targetOrigin, browser, context, page, inspectOriginalSave: inspect, blocked, blockedCounts }
     }
     if (reviewed) {
       let pinnedVersion
