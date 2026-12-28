@@ -7,8 +7,8 @@ import re
 PATH_MARKER = "MTW_NATIVE_QA_PATHS 1"
 DOKI_MARKER = "MTW_NATIVE_QA_DOKI 1"
 ISOLATED_MARKER = "MTW_NATIVE_QA_ISOLATED 1"
-FIXED_MARKER = "MTW_NATIVE_QA_FIXED_PATHS 1"
-FIXED_RUNNERS = {"chapter-travel", "legacy-sqlite-migration", "loopback-assets"}
+FIXED_MARKER = "MTW_NATIVE_QA_FIXED_PATHS 2"
+FIXED_RUNNERS = {"chapter-travel", "legacy-sqlite-migration", "loopback-assets", "guest-action-save"}
 REPAIR_KEY = "mtw_qa_repair"
 DOKI = ("github.com/raptoravis/dokiworlds", "dev")
 CAPABILITIES = {"story_en", "story_zh", "free_story", "free_call"}
@@ -276,6 +276,7 @@ def read_marker(issue):
 
 
 _ISOLATED = {
+    "v3-post-action-npc-reaction-english-opening": ("guest-action-save", {"guest-action-save"}, set()),
     "v3-objective-route-recap": ("chapter-travel", {"chapter-travel-scope"}, set()),
     "doki-cli-sdk-authoring": ("loopback-assets", {"loopback-asset-origin"}, set()),
     "creator-auto-publish-playability-gate": ("publish-diagnostics", {"creator-publish-diagnostics"}, set()),

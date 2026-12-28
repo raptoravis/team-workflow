@@ -5966,7 +5966,7 @@ class NativeDispatcher:
         reg_line = f"- **回归用例 ID**：`{reg['id']}`（优先级 {reg['priority']}）\n" if isinstance(reg, dict) else ""
         fixed_case = qa_paths.isolated_case(fid, target.get("path"),
                                            (target.get("path") or {}).get("requires", []))
-        is_backend_path = fixed_case in {"chapter-travel", "legacy-sqlite-migration"}
+        is_backend_path = fixed_case in {"chapter-travel", "legacy-sqlite-migration", "guest-action-save"}
         is_cli_surface = self.config.get("qa_surface") == "cli" or is_backend_path
         default_expected = (
             "实测命令行路径核心契约正常完成，退出码、标准输出/错误流与状态回执准确，无未捕获异常或状态污染。"

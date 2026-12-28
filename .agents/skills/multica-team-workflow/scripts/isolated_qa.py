@@ -22,6 +22,7 @@ from resources import save
 
 HERE = Path(__file__).resolve().parent
 SCOPE = {
+    "guest-action-save": ("v3-post-action-npc-reaction-english-opening", "guest-action-save"),
     "chapter-travel": ("v3-objective-route-recap", "chapter-travel-scope"),
     "legacy-sqlite-migration": ("guest-trial-save-transfer", "legacy-sqlite-migration"),
     "loopback-assets": ("doki-cli-sdk-authoring", "loopback-asset-origin"),
@@ -61,9 +62,24 @@ MIGRATION_CASES = (
     "test_non_transactional_ddl_conflict_drops_temp_table_and_retries",
     "test_legacy_sqlite_direct_upgrade_starts_transaction_for_ddl",
 )
-FIXED_CASES = {"chapter-travel": CHAPTER_CASES, "legacy-sqlite-migration": MIGRATION_CASES,
+GUEST_ACTION_CASES = (
+    "test_unconfirmed_action_commit_recovers_once_from_database[rolled-back]",
+    "test_unconfirmed_action_commit_recovers_once_from_database[lost-ack]",
+    "test_consecutive_actions_read_neither_save_nor_receipt_and_commit_exact_state",
+    "test_evicted_save_reloads_current_slot_then_next_action_hits_memory",
+    "test_other_worker_same_revision_metadata_is_preserved_by_conflict_reload",
+    "test_other_worker_advanced_revision_is_not_overwritten",
+    "test_stale_command_stops_before_content_preparation",
+    "test_same_revision_receipt_collision_replays_without_double_applying",
+    "test_greystone_consecutive_actions_use_memory_without_save_or_receipt_reads",
+    "test_greystone_unconfirmed_commit_recovers_once_and_replays[rolled-back]",
+    "test_greystone_unconfirmed_commit_recovers_once_and_replays[lost-ack]",
+)
+FIXED_CASES = {"guest-action-save": GUEST_ACTION_CASES, "chapter-travel": CHAPTER_CASES,
+               "legacy-sqlite-migration": MIGRATION_CASES,
                "loopback-assets": ("test_pull_draft_loopback_forwarded_host_origin",)}
 PYTEST = {
+    "guest-action-save": ["test_action_active_save.py", "test_mtw_guest_action.py"],
     "chapter-travel": ["test_chapter_slice.py::" + name for name in CHAPTER_CASES],
     "legacy-sqlite-migration": ["test_account_scoped_saves_migration.py"],
     "loopback-assets": ["test_authoring_cli.py::test_pull_draft_loopback_forwarded_host_origin"],
@@ -174,6 +190,10 @@ def dependencies(frontend, modules, env):
 
 
 def run_backend(case, backend, python, env):
+    if case == "guest-action-save":
+        target = backend / "tests/test_mtw_guest_action.py"
+        require(not target.exists(), "guest acceptance module conflicts with snapshot")
+        target.write_bytes((HERE / "isolated_guest_action.py").read_bytes())
     report = backend.parent / (case + ".xml")
     args = [python, "-m", "pytest", "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
     if case == "publish-diagnostics" or case in FIXED_CASES:
@@ -522,7 +542,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", choices=sorted(PYTEST), action="append", required=True)
-    parser.add_argument("--expected-sha", help="网页实测使用的完整部署 SHA，time-binding、encounter 和 publish-diagnostics 必填")
+    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter 必填")
     args = parser.parse_args()
     try:
         result = execute(args.repo_dir.resolve(), args.case, expected_sha=args.expected_sha)

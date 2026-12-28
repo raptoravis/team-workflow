@@ -19,6 +19,7 @@ from runtime_bundle import _release_files, _version
 
 # Registration by a repair candidate alone must not confer automatic recovery.
 RECOVERABLE = {
+    ("v3-post-action-npc-reaction-english-opening", "guest-action-save", "guest"): "guest-action-save",
     ("v3-objective-route-recap", "chapter-travel-scope", "gameplay"): "chapter-travel",
     ("guest-trial-save-transfer", "legacy-sqlite-migration", "gameplay"): "legacy-sqlite-migration",
     ("doki-cli-sdk-authoring", "loopback-asset-origin", "creator"): "loopback-assets",
@@ -86,7 +87,7 @@ def verify(repo, case, sha):
         result = isolated_qa.execute(repo, [case], expected_sha=sha)
     row = result["cases"][case]
     expected = isolated_qa.FIXED_CASES[case]
-    require(len(expected) == {"chapter-travel": 7, "legacy-sqlite-migration": 8, "loopback-assets": 1}[case]
+    require(len(expected) == {"chapter-travel": 7, "legacy-sqlite-migration": 8, "loopback-assets": 1, "guest-action-save": 11}[case]
             and result["passed"] is True and result["environment"] == "isolated"
             and result["version"]["mode"] == "local" and result["version"]["deployed_sha"] == sha
             and row["passed"] is True and row["pytest"] == len(expected)
@@ -163,7 +164,7 @@ def recover(home, state, api, item, worker, meta, log, report, detail, now, *, s
                 "RSI 运行快照有变化")
         require(all((release_root / "scripts" / name).read_bytes() == (isolated_qa.HERE / name).read_bytes()
                     for name in ("isolated_qa.py", "isolated_guard.py", "isolated_loopback.py",
-                                 "isolated_loopback.mjs", "qa_paths.py")), "隔离执行器尚未同步")
+                                 "isolated_loopback.mjs", "isolated_guest_action.py", "qa_paths.py")), "隔离执行器尚未同步")
         proof = dict(issue=item["identifier"], case=case, release=release, sha=sha, at=stamp, status="checking")
         report["fixed_qa"] = attempts[iid] = proof
 
