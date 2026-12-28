@@ -354,6 +354,8 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"
+        "需要直接操作网页时，先运行 `ego-browser skill`，在不借用个人登录态、不修改共享数据且不依赖专用隔离夹具、请求拦截或测试账号的情况下优先使用 ego-browser。"
+        "记录实际使用的浏览器与实测版本；ego-browser 无法满足隔离或验收要求时，使用下述专用验证入口，不得降低断言或将不同版本的证据混用。"
         "若开始时已核实版本并完成全部无缺陷验收，仅在结束收尾时遇到 origin/dev 新合入与本功能无关文件的新提交，保留已完成实测版本并按 done 结单，勿为此丢弃已测证据反复重跑。"
         "仅发现缺陷或新提交改动本功能相关代码时才按新版本复测。\n"
         "dev 登录用 Playwright 自动邮箱验证，复用本机 3 个固定 QA 专用账号，自动锁定空闲位。"
