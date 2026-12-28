@@ -620,19 +620,13 @@ def notify(home, state, result, api, now, *, live=None):
         raise ValueError("未开启该推送")
     if live is None:
         live = authorize(state, result["mode"], api, allow_manual=True)
+    if result["mode"] == "patrol":
+        # Scheduled runs still record transitions. Manual previews never post either.
+        return "quiet"
     manual = live["source"] == "manual"
     if manual:
         key = f"manual:{live['id']}"
         ttl = 8 * 86400
-    elif result["mode"] == "patrol":
-        diag = result.get("diagnostics", {})
-        stages = sorted((e["id"], e["stage"]) for e in diag.get("interventions", {}).values())
-        ended = sorted(e["id"] for e in diag.get("transitions", []) if e["stage"] in ("done", "closed"))
-        events = [result["risks"], result["health"]["faults"], diag.get("alerts"), stages, ended]
-        if not any(result["risks"].values()) and not any(events[1:]):
-            return "quiet"
-        key = hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
-        ttl = 86400
     elif result["mode"] in ("commits", "release"):
         if not result.get("event_key"):
             return "quiet"
@@ -880,7 +874,7 @@ def main():
     parser.add_argument("--scope")
     parser.add_argument("--issue")
     parser.add_argument("--offset", type=int, default=0)
-    parser.add_argument("--notify", action="store_true")
+    parser.add_argument("--notify", action="store_true", help="推送独立汇报。项目巡检始终静默")
     parser.add_argument("--brief", action="store_true", help="只读提取日报或周报的已完成功能素材")
     parser.add_argument("--product-stdin", action="store_true", help="从标准输入读取带佐证的产品总结 JSON")
     parser.add_argument("--record", action="store_true", help="仅当前托管 Run 可更新本地跟踪记录")

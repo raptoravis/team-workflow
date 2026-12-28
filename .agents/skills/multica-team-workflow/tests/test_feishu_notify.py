@@ -111,7 +111,7 @@ class OperationalFeishuTests(unittest.TestCase):
         return fn.FeishuNotifier.from_cache_dir(self.home, **self.io, **kwargs)
 
     def notify(self, sender, **kwargs):
-        return sender.notify(event_type="need_human", reason="review", repository="r", branch="dev", **kwargs)
+        return sender.notify(event_type="need_human", reason="ci_check_policy_human", repository="r", branch="dev", **kwargs)
 
     def test_unauthorized_guide_and_direct_mutations_leave_files_unchanged(self):
         self.account = "someone-else"
@@ -196,6 +196,22 @@ class OperationalFeishuTests(unittest.TestCase):
 
 
 class FeishuNotifyUnitTests(unittest.TestCase):
+    def test_non_actionable_legacy_posts_are_filtered_before_contact_lookup(self):
+        server = FakeFeishuServer()
+        sender = fn.FeishuNotifier({"enabled": True, "mode": "app"}, http_post=server.post)
+        for kind, reason in (("need_human", "qa_reported_human"), ("need_human", "worker_reported_human:dev"),
+                             ("need_human", "transition_human:dev:fail"), ("recovered", "intervention_recovered"),
+                             ("system_block", "intervention_pending"), ("worker_alert", "worker_cooldown:quota"),
+                             ("system_block", "silent_run:run"), ("general_patrol", "项目汇总"),
+                             ("system_block", "auxiliary_stalled"), ("system_block", "qa_precheck_timeout"),
+                             ("system_block", "github_check_pending"), ("system_block", "github_read_unavailable"),
+                             ("system_block", "github_checks_unavailable"), ("system_block", "ci_infrastructure"),
+                             ("system_block", "mergeability_pending"), ("system_block", "unknown")):
+            with self.subTest(reason=reason):
+                result = sender.notify(event_type=kind, repository="r", branch="dev", reason=reason)
+                self.assertEqual(result["status"], "suppressed")
+        self.assertFalse(server.requests)
+
     def test_webhook_signature_and_card_mentions(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / fn.FEISHU_STATE_FILENAME
@@ -219,9 +235,9 @@ class FeishuNotifyUnitTests(unittest.TestCase):
                 event_type="need_human",
                 repository="github.com/org/repo",
                 branch="dev",
-                reason="transition_human:dev:fail",
+                reason="ci_check_policy_human",
                 target_user_ids=["lead-1", "dev-owner", "lead-1"],
-                dedupe_key="need_human:scope:iss-1:transition_human:dev:fail",
+                dedupe_key="need_human:scope:iss-1:ci_check_policy_human",
                 issue={"id": "iss-1", "identifier": "DOK-42", "title": "Double click saves twice"},
                 pr_number=99,
                 pr_url="https://github.com/org/repo/pull/99",
@@ -256,9 +272,9 @@ class FeishuNotifyUnitTests(unittest.TestCase):
                 event_type="need_human",
                 repository="github.com/org/repo",
                 branch="dev",
-                reason="transition_human:dev:fail",
+                reason="ci_check_policy_human",
                 target_user_ids=["lead-1"],
-                dedupe_key="need_human:scope:iss-1:transition_human:dev:fail",
+                dedupe_key="need_human:scope:iss-1:ci_check_policy_human",
             )
             self.assertEqual(res2["status"], "skipped_dedupe")
             self.assertEqual(len(server.requests), 1)
@@ -270,9 +286,9 @@ class FeishuNotifyUnitTests(unittest.TestCase):
                 event_type="need_human",
                 repository="github.com/org/repo",
                 branch="dev",
-                reason="transition_human:dev:fail",
+                reason="ci_check_policy_human",
                 target_user_ids=["lead-1"],
-                dedupe_key="need_human:scope:iss-1:transition_human:dev:fail",
+                dedupe_key="need_human:scope:iss-1:ci_check_policy_human",
             )
             self.assertEqual(res3["status"], "sent")
             self.assertEqual(len(server.requests), 2)
@@ -353,7 +369,7 @@ class FeishuNotifyUnitTests(unittest.TestCase):
                 event_type="need_human",
                 repository="github.com/org/repo",
                 branch="dev",
-                reason="qa_reported_human",
+                reason="ci_check_policy_human",
                 target_user_ids=["unknown-user"],
                 fallback_user_ids=["lead-1"],
             )
@@ -414,6 +430,33 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
         for a in io.agents:
             a["owner_id"] = owner_map.get(a["id"], "admin-1")
 
+    def test_only_current_explicit_actions_or_specific_decisions_trigger_issue_alerts(self):
+        def action(reason, *, human=None, qa=None, pending=False, ticket="current"):
+            meta = dict(mtw_ticket="current", mtw_human_action=human, mtw_qa_action=qa)
+            return fn.intervention_action(reason, meta, ticket, qa_handoff=reason == "qa_reported_human",
+                                          merge_pending=pending)
+
+        dev, qa = "worker_reported_human:dev", "qa_reported_human"
+        for raw in (None, "old:decision", "current:unknown", "current:access\nprivate", "current:workspace",
+                    "current:environment", "current:art", "current:model", 42):
+            self.assertIsNone(action(dev, human=raw, qa="current:decision"))
+            self.assertIsNone(action(qa, qa=raw, human="current:decision"))
+        self.assertIsNone(action(dev, human="old:decision", ticket="old"))
+        self.assertIsNone(action(dev, human="current:billing"))
+        self.assertIsNone(action(qa, qa="current:delivery"))
+        for reason in ("transition_human:dev:fail", "unrecognized_worker_result", "unknown",
+                       "infrastructure_retry_exhausted:run", "qa_exhausted_wait_fixture",
+                       "qa_deploy_wait_exceeded", "deploy_workflow_failed", "ci_reject_budget_exhausted"):
+            self.assertIsNone(action(reason, human="current:access", qa="current:billing"))
+        for code in ("access", "decision", "git_identity", "delivery", "pr", "merge"):
+            self.assertEqual(action("worker_reported_human:verify", human="current:" + code)[0], code)
+        for code in ("identity", "billing", "access", "scope", "decision"):
+            self.assertEqual(action(qa, qa="current:" + code)[0], code)
+        self.assertEqual(action("worker_reported_human:verify", pending=True)[0], "merge")
+        self.assertEqual(action("merge_request_outcome_unknown:run")[0], "merge")
+        self.assertIn("关闭", action("ci_origin_now_green")[1])
+        self.assertIn("授权", action("catalog_publish_denied")[1])
+
     def test_need_human_mentions_tech_lead_and_worker_owner_and_is_fault_tolerant(self):
         cfg = make_config()
         io = FakeIO(cfg)
@@ -429,11 +472,12 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
                 "mtw_native_scope": cfg["native_scope"],
                 "mtw_ticket": ticket,
                 "mtw_result": f"{ticket}:human",
+                "mtw_human_action": f"{ticket}:access",
                 "mtw_native_claim": json.dumps({"ticket": ticket, "agent": "agent-dev", "role": "dev", "run_id": "run-1", "state": "assigned"}),
             },
         )
         io.runs["iss-1"] = [{"id": "run-1", "agent_id": "agent-dev", "status": "completed"}]
-        # Also a bug with conflicting stage labels and an existing published PR -> includes PR #77 link button
+        # Conflicting stage labels alone must not alert, even with a PR link.
         io.add_issue(
             "iss-conflict",
             status="in_review",
@@ -450,16 +494,23 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
             notifier = self._make_notifier(tmp, server)
             report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
             self.assertEqual(report["exit_reason"], "completed")
-            self.assertEqual(report["notifications"]["sent"], 2)
-            self.assertEqual(len(server.requests), 2)
+            self.assertEqual(report["notifications"]["sent"], 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(io.issues["iss-conflict"]))
+            self.assertNotIn(nd.NOTICE_KEY, io.issues["iss-conflict"]["metadata"])
             md_bug = server.requests[0]["payload"]["card"]["elements"][0]["content"]
             self.assertIn('<at id="ou_lead"></at>', md_bug)
             self.assertIn('<at id="ou_dev_owner"></at>', md_bug)
-            self.assertIn("worker_reported_human:dev", md_bug)
+            self.assertIn("缺少必要授权", md_bug)
+            self.assertNotIn("worker_reported_human", md_bug)
+            self.assertEqual(server.requests[0]["payload"]["card"]["header"]["title"]["content"], "[MTW] 请确认授权范围")
+            dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier)
+            dispatcher._send_intervention(io.issues["iss-conflict"],
+                                          dict(reason="pr_identity_mismatch", ticket=None, id="b" * 32))
             card_conflict = server.requests[1]["payload"]["card"]
             md_conflict = card_conflict["elements"][0]["content"]
             self.assertIn('<at id="ou_lead"></at>', md_conflict)
-            self.assertIn("conflicting_stage_labels", md_conflict)
+            self.assertIn("请核实交付 PR", card_conflict["header"]["title"]["content"])
             self.assertIn("#77", md_conflict)
             self.assertEqual(card_conflict["elements"][1]["actions"][0]["url"], "https://github.com/org/repo/pull/77")
 
@@ -475,6 +526,7 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
                     "mtw_native_scope": cfg["native_scope"],
                     "mtw_ticket": ticket,
                     "mtw_result": f"{ticket}:human",
+                    "mtw_human_action": f"{ticket}:decision",
                     "mtw_native_claim": json.dumps({"ticket": ticket, "agent": "agent-dev", "role": "dev", "run_id": "run-2", "state": "assigned"}),
                 },
             )
@@ -629,11 +681,11 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
             self.assertEqual(report2["notifications"]["sent"], 1)
             self.assertIn("invalid_work_window", server.requests[-1]["payload"]["card"]["elements"][0]["content"])
 
-    def test_worker_cooldown_and_all_workers_cooling_or_offline_alerts(self):
+    def test_worker_cooldown_is_quiet_but_offline_pool_alerts(self):
         cfg = make_config()
         io = FakeIO(cfg)
         self._wire_agent_owners(io)
-        # Dev worker hits quota -> triggers worker_cooldown:quota alert AND then all_workers_cooling when Todo cannot be dispatched
+        # The waiting issue can resume after the Dev worker's automatic cooldown.
         ticket = "1700000000.abcdef.dev.agent-dev"
         io.add_issue(
             "iss-q",
@@ -660,13 +712,8 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
             notifier = self._make_notifier(tmp, server)
             report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
             self.assertEqual(report["exit_reason"], "completed")
-            reasons = [ev["reason"] for ev in report["notifications"]["events"]]
-            self.assertIn("worker_cooldown:quota", reasons)
-            self.assertIn("all_workers_cooling", reasons)
-            for req in server.requests:
-                md = req["payload"]["card"]["elements"][0]["content"]
-                self.assertIn('<at id="ou_dev_owner"></at>', md)
-                self.assertIn('<at id="ou_lead"></at>', md)
+            self.assertEqual(server.requests, [])
+            self.assertIn("mtw_cooldown.agent-dev", io.issues["ctrl-1"]["metadata"])
 
             # Runtime offline with waiting Todo -> triggers all_workers_unavailable
             io_off = FakeIO(cfg)
@@ -681,8 +728,11 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
             r_off = nd.NativeDispatcher(cfg, mode="dev", io=io_off, notifier=notifier).run()
             reasons_off = [ev["reason"] for ev in r_off["notifications"]["events"]]
             self.assertIn("all_workers_unavailable", reasons_off)
+            md = server.requests[0]["payload"]["card"]["elements"][0]["content"]
+            self.assertIn('<at id="ou_dev_owner"></at>', md)
+            self.assertIn('<at id="ou_lead"></at>', md)
 
-    def test_silent_run_threshold_and_soft_orange_worker_alert_card(self):
+    def test_silent_run_threshold_is_recorded_without_alerting(self):
         cfg = make_config()
         ticket = "1700000000.abcdef.dev.agent-dev"
 
@@ -719,19 +769,11 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
             self.assertEqual(report["blocked"], [])
             self.assertEqual(reqs, [])
 
-        # Past 4 hours fires soft orange worker_alert card (not red system_block)
+        # Past 4 hours the running task remains visible in the local report.
         report, reqs = run_with_age(14520)
         self.assertEqual(report["blocked"], [{"id": "iss-long", "reason": "silent_run:run-long-1"}])
-        self.assertEqual(len(reqs), 1)
-        self.assertEqual(report["notifications"]["events"][0]["event_type"], "worker_alert")
-        card = reqs[0]["payload"]["card"]
-        self.assertEqual(card["header"]["template"], "orange")
-        self.assertIn("长耗时提醒", card["header"]["title"]["content"])
-        self.assertIn("流程未中断", card["header"]["title"]["content"])
-        md = card["elements"][0]["content"]
-        self.assertIn("调度正常等待中", md)
-        self.assertIn("提醒阈值 240 分钟", md)
-        self.assertIn("调度器未中断且会继续等待", md)
+        self.assertEqual(reqs, [])
+        self.assertEqual(report["notifications"]["events"], [])
 
         # Fallback: even legacy event_type="system_block" with silent_run reason renders soft orange card
         legacy_card = fn.build_card(
@@ -807,7 +849,7 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
         )
         self.assertIn("- 当前巡检 1 个节点", legacy_patrol["elements"][0]["content"])
 
-    def test_simultaneous_silent_runs_are_merged_into_one_digest_card(self):
+    def test_simultaneous_silent_runs_remain_quiet(self):
         cfg = make_config()
         io = FakeIO(cfg)
         self._wire_agent_owners(io)
@@ -836,25 +878,15 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
             notifier = self._make_notifier(tmp, server)
             report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
             self.assertEqual({b["reason"] for b in report["blocked"]}, {"silent_run:run-long-1", "silent_run:run-long-2"})
-            self.assertEqual(len(server.requests), 1)
-            # Health snapshot on CONTROL must include the silent-run notification sent before _write_health().
+            self.assertEqual(server.requests, [])
             health = json.loads(io.issues[cfg["control_issue"]]["metadata"]["mtw_native_health"])
-            self.assertEqual(health["notifications"]["sent"], 1)
-            card = server.requests[0]["payload"]["card"]
-            self.assertEqual(card["header"]["template"], "orange")
-            self.assertIn("长耗时提醒", card["header"]["title"]["content"])
-            md = card["elements"][0]["content"]
-            self.assertIn("多个执行节点 Run", md)
-            self.assertIn("这些 Run 仍在运行中", md)
-            self.assertIn("共 2 个 Run", md)
-            self.assertIn("run-long-1", md)
-            self.assertIn("run-long-2", md)
+            self.assertEqual(health["notifications"]["sent"], 0)
 
             # When run-long-1 finishes and only run-long-2 remains stalled, run-long-2 must NOT re-alert.
             io.issues["iss-long-1"]["status"] = "done"
             report2 = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
-            self.assertEqual(len(server.requests), 1)
-            self.assertEqual(report2["notifications"]["skipped_dedupe"], 1)
+            self.assertEqual(server.requests, [])
+            self.assertEqual(report2["notifications"]["events"], [])
 
 
 class FeishuCliHealthAndCleanupTests(unittest.TestCase):
@@ -1158,6 +1190,11 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             "fallback_mention_all": True,
             "members": {"u1": {"name": "Alice", "open_id": "ou_alice"}},
         }
+        default_sender = fn.FeishuNotifier(cfg, http_post=server.post)
+        self.assertEqual(default_sender.notify(event_type="work_window", repository="r", branch="dev",
+                                               reason="work_window_expired_draining")["status"], "event_disabled")
+        self.assertEqual(server.requests, [])
+        cfg["events"] = {"work_window": True}
         notifier = fn.FeishuNotifier(cfg, http_post=server.post)
         res = notifier.notify(
             event_type="work_window",
@@ -1206,7 +1243,7 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
                 event_type="need_human",
                 repository="github.com/org/repo",
                 branch="dev",
-                reason="test",
+                reason="ci_check_policy_human",
                 dedupe_key="valid-key",
             )
             self.assertEqual(res["status"], "sent")
@@ -1476,14 +1513,14 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             self.assertEqual(notifier.config["multica_app_url"], "https://yunxing.ccwu.cc")
 
             res = notifier.notify(
-                event_type="recovered",
+                event_type="need_human",
                 repository="github.com/org/repo",
                 branch="dev",
-                reason="intervention_recovered",
+                reason="ci_check_policy_human",
                 target_user_ids=["uid-li", "uid-bob"],
                 route="admin",
                 issue={"id": "iss-31", "identifier": "DOKI-31", "title": "Fix 422 i18n"},
-                dedupe_key="resolved:scope:iss-31:1",
+                dedupe_key="need_human:scope:iss-31:1",
             )
             self.assertEqual(res["status"], "sent")
             self.assertEqual(res["mentions"], ["ou_li_general", "ou_bob_general"])
@@ -1496,21 +1533,21 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             self.assertIn('<at id="ou_bob_general"></at>', md)
             self.assertNotIn("ou_li_issue", md)
             self.assertNotIn("ou_bob_issue", md)
-            self.assertIn("工单已解除人工介入或进入终态", md)
-            self.assertNotIn("`intervention_recovered`", md)
+            self.assertIn("CI 检查策略", md)
+            self.assertNotIn("`ci_check_policy_human`", md)
             self.assertEqual(card["elements"][1]["actions"][0]["url"], "https://yunxing.ccwu.cc/issues/DOKI-31")
 
             # Second notifier instance reuses app-scoped cache for cli_general without re-calling batch_get_id or list_chat_members
             calls.clear()
             notifier2 = fn.FeishuNotifier.from_cache_dir(home, cli_fn=fake_cli, http_post=fake_post, http_get=fake_get)
             res2 = notifier2.notify(
-                event_type="recovered",
+                event_type="need_human",
                 repository="github.com/org/repo",
                 branch="dev",
-                reason="intervention_recovered",
+                reason="ci_check_policy_human",
                 target_user_ids=["uid-li", "uid-bob"],
                 issue={"id": "iss-52", "identifier": "DOKI-52", "title": "Explore retry"},
-                dedupe_key="resolved:scope:iss-52:1",
+                dedupe_key="need_human:scope:iss-52:1",
             )
             self.assertEqual(res2["status"], "sent")
             self.assertEqual(res2["mentions"], ["ou_li_general", "ou_bob_general"])
@@ -1538,7 +1575,7 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             self.assertEqual(reloaded.config["routes"]["admin"], ["uid-li"])
             self.assertEqual(reloaded.config["default_mentions"], ["uid-li"])
             self.assertEqual(reloaded.notify(
-                event_type="system_block", repository="r", branch="dev", reason="test", route="admin",
+                event_type="system_block", repository="r", branch="dev", reason="intake_uncertain", route="admin",
             )["mentions"], ["ou_li_general"])
             test_msg_calls = [c for c in calls if "/open-apis/im/v1/messages" in c[1]]
             self.assertEqual(test_msg_calls[-1][3]["Authorization"], "Bearer tok-cli_general")
@@ -1569,7 +1606,7 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
                 event_type="need_human",
                 repository="github.com/org/repo",
                 branch="dev",
-                reason="qa_reported_human",
+                reason="ci_check_policy_human",
                 target_user_ids=["uid-li"],
             )
             self.assertEqual(res_only["status"], "sent")

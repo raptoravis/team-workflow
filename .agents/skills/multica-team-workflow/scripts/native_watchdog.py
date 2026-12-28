@@ -20,14 +20,11 @@ from native_autopilots import TITLES
 from queue_drain import inventory, closed
 from resources import save
 
-CATALOG_LAG_GRACE_SECONDS = 6 * 60 * 60
-AUX_HEARTBEAT_GRACE_SECONDS = 6 * 60 * 60
-AUX_RECENT_COMPLETED_MAX_AGE_SECONDS = 5400
 RUN_FAILURE_ALERT_THRESHOLD = 2
 # Network-class failures (EOF/timeout/5xx) on high-frequency lanes usually self-heal; only alert when they persist.
 TRANSIENT_NETWORK_GRACE_SECONDS = 30 * 60
 _TRANSIENT_NETWORK_CODES = frozenset({"latest_run_failed", "missing_or_stale_heartbeat"})
-HIGH_FREQ_LANES = frozenset({"dev", "qa_handoff", "qa", "scan", "test", "ci", "general_patrol"})
+HIGH_FREQ_LANES = frozenset({"dev", "qa_handoff", "qa", "ci"})
 
 _COMPLETED_NO_HEARTBEAT_GUIDANCE = {
     "wait_deployment": "线上环境尚未部署到目标提交（wait_deployment），按规则跳过发布与心跳；请检查目标分支部署流水线是否延迟或失败，部署对齐后下轮会自动恢复",
@@ -219,28 +216,6 @@ def is_transient_network_blocker(blocker, health):
     return isinstance(error, str) and bool(_NETWORK_FAILURE_RE.search(error.lower()))
 
 
-def _is_healthy_aux_unmatched_heartbeat(blocker, health):
-    """True when scan/test lacks a rule-scoped heartbeat yet recent Runs are completing cleanly."""
-    code, _, lane = blocker.partition(":")
-    if code != "missing_or_stale_heartbeat" or lane not in ("scan", "test"):
-        return False
-    lanes = health.get("lanes")
-    if not isinstance(lanes, dict):
-        return False
-    info = lanes.get(lane)
-    if not isinstance(info, dict):
-        return False
-    if info.get("heartbeat_state") not in ("missing", "unmatched"):
-        return False
-    if info.get("latest_terminal_status") != "completed":
-        return False
-    pending = info.get("pending_or_running", 0)
-    if type(pending) is not int or pending > 1:
-        return False
-    comp_age = info.get("latest_completed_age_seconds")
-    return isinstance(comp_age, (int, float)) and 0 <= comp_age <= AUX_RECENT_COMPLETED_MAX_AGE_SECONDS
-
-
 def describe_recovered_blocker(blocker):
     """Format a concise recovery item for a previously alerted blocker."""
     code, _, lane = blocker.partition(":")
@@ -312,7 +287,7 @@ def backlog_ids(home, state, plans, health, meta):
 
 
 def acknowledged(state, iid, since, now):
-    """A scoped, human-authored root comment delays reminders only."""
+    """Count a scoped, human-authored acknowledgement without changing the issue."""
     try:
         rows = cli("issue", "comment", "list", iid, "--roots-only")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -366,7 +341,8 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                 and type(raw_stalled.get("since")) is int and 0 < raw_stalled["since"] <= now
                 and isinstance(raw_stalled.get("blockers"), list) and raw_stalled["blockers"]
                 and all(isinstance(x, str) and x for x in raw_stalled["blockers"])):
-            active_stalled = dict(since=raw_stalled["since"], blockers=list(raw_stalled["blockers"]))
+            core = [b for b in raw_stalled["blockers"] if not _is_auxiliary_blocker(b)]
+            active_stalled = dict(since=raw_stalled["since"], blockers=core) if core else None
         else:
             active_stalled = None
         stalled_lanes = {
@@ -392,7 +368,12 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
         suppressed_blockers = []
         for blocker in health["blockers"]:
             lane = blocker.partition(":")[2]
-            if blocker == "scan_catalog:behind" and now - catalog_since < CATALOG_LAG_GRACE_SECONDS:
+            if _is_auxiliary_blocker(blocker):
+                # Preserve local observations without letting them change the
+                # recipients, contents or dedupe key of a core dispatch alert.
+                if blocker.startswith("missing_or_stale_heartbeat:"):
+                    since = prev_aux_hb.get(blocker)
+                    aux_hb_since[blocker] = since if type(since) is int and 0 < since <= now else now
                 suppressed_blockers.append(blocker)
             elif should_suppress_run_failure(blocker, health):
                 if is_transient_network_blocker(blocker, health) and lane not in stalled_lanes:
@@ -401,15 +382,6 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
             elif is_transient_network_blocker(blocker, health) and lane not in stalled_lanes:
                 since = _lane_net_since(lane)
                 if now - since < TRANSIENT_NETWORK_GRACE_SECONDS:
-                    suppressed_blockers.append(blocker)
-                else:
-                    alert_blockers.append(blocker)
-            elif _is_healthy_aux_unmatched_heartbeat(blocker, health):
-                since = prev_aux_hb.get(blocker)
-                if type(since) is not int or not 0 < since <= now:
-                    since = now
-                aux_hb_since[blocker] = since
-                if now - since < AUX_HEARTBEAT_GRACE_SECONDS:
                     suppressed_blockers.append(blocker)
                 else:
                     alert_blockers.append(blocker)
@@ -426,22 +398,18 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
         if suppressed_blockers:
             result["suppressed_blockers"] = suppressed_blockers[:20]
 
-        def send_status(reason, *, issue=None, details=None, recovered=False, key=None, route="admin", hint=None):
+        def send(reason, *, details=None, key=None, route="admin", hint=None):
             key = key or f"watch:{scope}:{reason}"
             response = notifier.notify(
-                event_type="recovered" if recovered else "system_block",
+                event_type="system_block",
                 repository=state["repository"], branch=state["branch"], reason=reason,
                 target_user_ids=[state["owner"], state["tech_lead"]], route=route, action_hint=hint,
-                details=details, issue=issue, dedupe_key=key) if notifier else {"status": "unconfigured"}
+                details=details, dedupe_key=key) if notifier else {"status": "unconfigured"}
             status = response["status"]
             result["notices"][status] = result["notices"].get(status, 0) + 1
             return status
 
-        def send(reason, *, issue=None, details=None, recovered=False, key=None, route="admin", hint=None):
-            return send_status(reason, issue=issue, details=details, recovered=recovered,
-                               key=key, route=route, hint=hint) != "failed"
-
-        quota = sorted(b.split(":", 1)[1] for b in health["blockers"] if b.startswith("provider_quota:"))
+        quota = sorted(b.split(":", 1)[1] for b in alert_blockers if b.startswith("provider_quota:"))
         result["blockers"] = health["blockers"][:20]
         if quota and health.get("operator_hold") in (None, "protection"):
             # An older heartbeat warning must never suppress a new provider outage.
@@ -454,7 +422,6 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
             send("protection_paused", key=f"system_block:{scope}:{state['control_issue']}:protection_paused")
             active_stalled = None
         elif result["resumed"]:
-            send("protection_recovered", recovered=True)
             active_stalled = None
         elif not health.get("operator_hold") and alert_blockers:
             fingerprint = ",".join(sorted(set(alert_blockers)))
@@ -462,9 +429,7 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
             details = [describe_blocker(b, lanes_map.get(b.partition(":")[2])) for b in alert_blockers[:10]]
             if len(alert_blockers) > 10:
                 details.append(f"另有 {len(alert_blockers) - 10} 项阻塞，请查看管理员巡检输出。")
-            alert_reason = "auxiliary_stalled" if alert_blockers and all(_is_auxiliary_blocker(b) for b in alert_blockers) else "dispatch_stalled"
-            status = send_status(alert_reason, details=details,
-                                 key=f"watch:{scope}:dispatch_stalled:{fingerprint}")
+            status = send("dispatch_stalled", details=details, key=f"watch:{scope}:dispatch_stalled:{fingerprint}")
             if status in ("sent", "skipped_dedupe") or active_stalled is not None:
                 since = active_stalled["since"] if active_stalled else now
                 seen = set(active_stalled["blockers"]) if active_stalled else set()
@@ -475,13 +440,10 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                 for b in suppressed_blockers
             )
             if not still_failing:
-                recovered_details = [describe_recovered_blocker(b) for b in active_stalled["blockers"][:10]]
-                if len(active_stalled["blockers"]) > 10:
-                    recovered_details.append(f"另有 {len(active_stalled['blockers']) - 10} 项阻塞已解除。")
-                if send("dispatch_recovered", recovered=True, details=recovered_details,
-                        key=f"watch:{scope}:dispatch_recovered:{active_stalled['since']}"):
-                    active_stalled = None
+                active_stalled = None
 
+        # Dispatch owns delivery and retries. A label alone is only a local status,
+        # including entries tracked before the switch to action-specific alerts.
         rows = inventory(state["project"], cli)
         current = {}
         for iid, row in rows.items():
@@ -490,9 +452,6 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                 continue
             prior = tracked.get(iid)
             if closed(row) or not any(l["name"] == "mtw:need-human" for l in row.get("labels") or []):
-                if prior and not send("intervention_recovered", issue=row, recovered=True,
-                                      key=f"resolved:{scope}:{iid}:{prior['since']}"):
-                    current[iid] = prior
                 continue
             if not prior or prior["ticket"] != meta.get("mtw_ticket"):
                 from dispatch_recovery import parse_json_str
@@ -505,10 +464,6 @@ def check(home, *, apply=False, recover=False, recover_work_window=False, retire
                 prior["ack"] = True
             if prior.get("ack"):
                 result["acknowledged"] += 1
-            deadline = 86400 if prior.get("ack") else 21600
-            if elapsed >= deadline or (meta.get("mtw_pending_human_notice") and health.get("operator_hold")):
-                send("intervention_pending", issue=row, key=f"pending:{scope}:{iid}:{prior['since']}",
-                     details=[f"已观察到人工介入 {elapsed // 60} 分钟，请核实原单最近 Run 和阻塞评论。"])
         if apply:
             save(path, dict(scope=scope, pending=current, observed_at=now,
                             catalog_behind_since=catalog_since, aux_heartbeat_since=aux_hb_since,

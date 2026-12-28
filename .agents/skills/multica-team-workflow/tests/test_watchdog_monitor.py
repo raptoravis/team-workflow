@@ -66,7 +66,7 @@ class WatchdogMonitor(unittest.TestCase):
         state = dict(fixtures.make_config(), owner="admin-1")
         server = feishu.FakeFeishuServer()
         notifier = feishu.NativeDispatchFeishuIntegrationTests()._make_notifier(self.home, server)
-        health = dict(status="degraded", operator_hold=None, blockers=["missing_or_stale_heartbeat:test"])
+        health = dict(status="degraded", operator_hold=None, blockers=["missing_or_stale_heartbeat:dev"])
         with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
               patch.object(watch, "native_state", return_value=state),
               patch.object(watch, "inspect", return_value=health),
@@ -82,7 +82,7 @@ class WatchdogMonitor(unittest.TestCase):
             self.assertEqual(len(server.requests), 2)
 
 
-    def test_catalog_lag_gets_time_to_recover_without_hiding_other_failures(self):
+    def test_catalog_lag_stays_local_without_hiding_core_failures(self):
         import os
         import time
         state = dict(fixtures.make_config(), owner="admin-1")
@@ -100,10 +100,12 @@ class WatchdogMonitor(unittest.TestCase):
             health["blockers"] = ["scan_catalog:behind"]
             path = self.home / "watchdog.json"
             record = json.loads(path.read_text(encoding="utf8"))
-            record["catalog_behind_since"] = int(time.time()) - watch.CATALOG_LAG_GRACE_SECONDS
+            record["catalog_behind_since"] = int(time.time()) - 86400
             path.write_text(json.dumps(record), encoding="utf8")
-            watch.check(self.home, apply=True)
-            self.assertEqual(self.alerts.notify.call_args.kwargs["details"], [watch.describe_blocker("scan_catalog:behind")])
+            self.alerts.notify.reset_mock()
+            report = watch.check(self.home, apply=True)
+            self.assertEqual(report["suppressed_blockers"], ["scan_catalog:behind"])
+            self.alerts.notify.assert_not_called()
             health["blockers"] = []
             watch.check(self.home, apply=True)
             self.assertIsNone(json.loads(path.read_text(encoding="utf8"))["catalog_behind_since"])
@@ -113,7 +115,7 @@ class WatchdogMonitor(unittest.TestCase):
             self.alerts.notify.assert_not_called()
 
 
-    def test_watchdog_followup_escalation_resolution_and_preview(self):
+    def test_watchdog_tracks_labels_without_reminders_or_resolution_posts(self):
         import os
         state = dict(fixtures.make_config(), owner="admin")
         row = dict(id="bug", identifier="P-1", status="todo",
@@ -131,19 +133,18 @@ class WatchdogMonitor(unittest.TestCase):
             self.assertFalse(path.exists())
             watch.check(self.home, apply=True)
             self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "protection_paused")
+            self.alerts.notify.reset_mock()
             saved = json.loads(path.read_text())
-            saved["pending"]["bug"]["since"] -= 21600
+            saved["pending"]["bug"]["since"] -= 86401
             path.write_text(json.dumps(saved))
-            health.update(status="active", operator_hold=None)
-            watch.check(self.home, apply=True)
-            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "intervention_pending")
+            row["metadata"][nd.NOTICE_KEY] = json.dumps(dict(ticket="ticket", reason="qa_reported_human"))
+            for hold in ("manual", None):
+                health.update(status="active", operator_hold=hold)
+                self.assertEqual(watch.check(self.home, apply=True)["pending"], 1)
+                self.alerts.notify.assert_not_called()
             row["labels"] = []
-            self.alerts.notify.return_value = {"status": "failed"}
-            watch.check(self.home, apply=True)
-            self.assertIn("bug", json.loads(path.read_text())["pending"])
-            self.alerts.notify.return_value = {"status": "sent"}
-            watch.check(self.home, apply=True)
-            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "intervention_recovered")
+            self.assertEqual(watch.check(self.home, apply=True)["pending"], 0)
+            self.alerts.notify.assert_not_called()
             self.assertFalse(json.loads(path.read_text())["pending"])
 
 
@@ -219,22 +220,14 @@ class WatchdogMonitor(unittest.TestCase):
             self.assertNotIn("secret", detail)
             self.assertIsNotNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
 
-            # When it recovers after an alert, recovery notice is sent; retry if delivery fails.
+            # Recovery clears the alert locally without posting a second card.
             health["blockers"] = []
             health["status"] = "active"
             health["lanes"]["dev"]["consecutive_failures"] = 0
-            self.alerts.notify.return_value = {"status": "failed"}
-            watch.check(self.home, apply=True)
-            self.assertIsNotNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
-
-            self.alerts.notify.return_value = {"status": "sent"}
+            self.alerts.notify.reset_mock()
             recovered = watch.check(self.home, apply=True)
-            self.assertEqual(recovered["notices"], {"sent": 1})
-            r_kwargs = self.alerts.notify.call_args.kwargs
-            self.assertEqual(r_kwargs["event_type"], "recovered")
-            self.assertEqual(r_kwargs["reason"], "dispatch_recovered")
-            self.assertIn("mtw:Dispatchbot统一派发工单", r_kwargs["details"][0])
-            self.assertIn("latest_run_failed:dev", r_kwargs["details"][0])
+            self.assertEqual(recovered["notices"], {})
+            self.alerts.notify.assert_not_called()
             self.assertIsNone(json.loads(path.read_text(encoding="utf8"))["active_stalled"])
 
             # Subsequent healthy checks stay silent.
@@ -311,7 +304,7 @@ class WatchdogMonitor(unittest.TestCase):
     def test_low_freq_and_quota_and_scheduled_run_failure_policies(self):
         import os
         state = dict(fixtures.make_config(), owner="admin-1")
-        # Low-frequency daily report alerts on 1st failure immediately.
+        # Report delivery failures stay local. They are not a core dispatch outage.
         health_daily = dict(
             status="degraded",
             operator_hold=None,
@@ -324,8 +317,9 @@ class WatchdogMonitor(unittest.TestCase):
               patch.object(watch, "inventory", return_value={}),
               patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
             res = watch.check(self.home, apply=True)
-            self.assertEqual(res["notices"], {"sent": 1})
-            self.assertIn("网络或上游连接中断", self.alerts.notify.call_args.kwargs["details"][0])
+            self.assertEqual(res["notices"], {})
+            self.assertEqual(res["suppressed_blockers"], ["latest_run_failed:general_daily"])
+            self.alerts.notify.assert_not_called()
 
         # High-frequency scheduled_run_failed is debounced on 1st failure, alerts on 2nd.
         self.alerts.notify.reset_mock()
@@ -340,8 +334,6 @@ class WatchdogMonitor(unittest.TestCase):
               patch.object(watch, "inspect", return_value=health_sched),
               patch.object(watch, "inventory", return_value={}),
               patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
-            # Clear prior active_stalled from daily check
-            (self.home / "watchdog.json").unlink(missing_ok=True)
             self.assertEqual(watch.check(self.home, apply=True)["suppressed_blockers"], ["scheduled_run_failed:qa"])
             self.alerts.notify.assert_not_called()
             health_sched["lanes"]["qa"]["consecutive_scheduled_failures"] = 2
@@ -365,7 +357,7 @@ class WatchdogMonitor(unittest.TestCase):
         self.assertIn("此前巡检告警的异常项已恢复正常", body)
         self.assertIn("mtw:Dispatchbot统一派发工单", body)
 
-    def test_testbot_stale_heartbeat_surfaces_actionable_reason_recent_blocker_and_auxiliary_card(self):
+    def test_testbot_stale_heartbeat_keeps_local_diagnostics_without_auxiliary_card(self):
         import os
         from datetime import datetime, timezone
         import feishu_notify as fn
@@ -405,10 +397,10 @@ class WatchdogMonitor(unittest.TestCase):
               patch.object(watch, "inspect", return_value=health),
               patch.object(watch, "inventory", return_value={}),
               patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
-            watch.check(self.home, apply=True)
-            kwargs = self.alerts.notify.call_args.kwargs
-            self.assertEqual(kwargs["reason"], "auxiliary_stalled")
-            detail, = kwargs["details"]
+            result = watch.check(self.home, apply=True)
+            self.alerts.notify.assert_not_called()
+            self.assertEqual(result["suppressed_blockers"], health["blockers"])
+            detail = watch.describe_blocker(health["blockers"][0], test_lane)
             self.assertIn("心跳已过期", detail)
             self.assertIn("阈值 6 小时", detail)
             self.assertIn("调度与 Runtime 正常", detail)
@@ -486,78 +478,42 @@ class WatchdogMonitor(unittest.TestCase):
               patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
             watch.check(self.home, apply=True)
             self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "dispatch_stalled")
+            first = self.alerts.notify.call_args.kwargs
+            self.assertNotIn("heartbeat:test", str(first))
+            mixed_health["blockers"] = ["missing_or_stale_heartbeat:dev"]
+            watch.check(self.home, apply=True)
+            self.assertEqual(self.alerts.notify.call_args.kwargs, first)
 
-    def test_aux_unmatched_heartbeat_gets_grace_while_runs_complete_and_alerts_after_threshold(self):
+    def test_auxiliary_failures_always_stay_local_even_with_legacy_tracking(self):
         import os
         import time
         state = dict(fixtures.make_config(), owner="admin-1")
 
-        def make_health(**lane_overrides):
-            lane = dict(
-                status="active",
-                pending_or_running=0,
-                latest_status="completed",
-                latest_terminal_status="completed",
-                latest_run_id="run-scan-1",
-                latest_completed_run_id="run-scan-1",
-                latest_completed_at="2026-12-23T03:50:00Z",
-                latest_completed_age_seconds=300,
-                heartbeat=None,
-                heartbeat_age_seconds=None,
-                heartbeat_state="missing",
-                stale_after_seconds=6 * 3600,
-                latest_completed_hint="tip_changed",
-            )
-            lane.update(lane_overrides)
-            return dict(
-                status="degraded",
-                operator_hold=None,
-                blockers=["missing_or_stale_heartbeat:scan"],
-                lanes={"scan": lane},
-            )
-
+        blockers = ["missing_or_stale_heartbeat:scan", "latest_run_failed:test", "provider_quota:general_daily",
+                    "schedule_overdue:general_patrol", "provider_quota:scan", "scan_catalog:missing"]
+        health = dict(status="degraded", operator_hold=None, blockers=blockers)
+        old = int(time.time()) - 86400
+        path = self.home / "watchdog.json"
+        path.write_text(json.dumps(dict(scope=watch.scope_digest(state),
+                                        active_stalled=dict(since=old, blockers=blockers),
+                                        aux_heartbeat_since={blockers[0]: old})), encoding="utf8")
         with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
               patch.object(watch, "native_state", return_value=state),
+              patch.object(watch, "inspect", return_value=health),
               patch.object(watch, "inventory", return_value={}),
               patch.object(watch.FeishuNotifier, "from_cache_dir", return_value=self.alerts)):
-            # Recent completed run with missing heartbeat is suppressed during grace window
-            with patch.object(watch, "inspect", return_value=make_health()):
-                res = watch.check(self.home, apply=True)
-            self.assertEqual(res["suppressed_blockers"], ["missing_or_stale_heartbeat:scan"])
+            report = watch.check(self.home, apply=True)
+            self.assertEqual(report["suppressed_blockers"], blockers)
+            self.assertEqual(report["blockers"], blockers)
             self.alerts.notify.assert_not_called()
-
-            # A single in-flight run during normal 30-min cadence still stays within grace
-            with patch.object(watch, "inspect", return_value=make_health(
-                    pending_or_running=1, latest_status="running")):
-                res_running = watch.check(self.home, apply=True)
-            self.assertEqual(res_running["suppressed_blockers"], ["missing_or_stale_heartbeat:scan"])
-            self.alerts.notify.assert_not_called()
-
-            # Once grace threshold elapses, soft orange auxiliary_stalled reminder fires
-            path = self.home / "watchdog.json"
-            record = json.loads(path.read_text(encoding="utf-8"))
-            record["aux_heartbeat_since"]["missing_or_stale_heartbeat:scan"] = (
-                int(time.time()) - watch.AUX_HEARTBEAT_GRACE_SECONDS
-            )
-            path.write_text(json.dumps(record), encoding="utf-8")
-            with patch.object(watch, "inspect", return_value=make_health()):
-                watch.check(self.home, apply=True)
-            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "auxiliary_stalled")
-
-            # Failed terminal status, backlog > 1, stale completion, or invalid heartbeat bypass grace immediately
-            for bad_overrides in (
-                dict(latest_terminal_status="failed", latest_status="failed"),
-                dict(pending_or_running=2, latest_status="running"),
-                dict(latest_completed_age_seconds=watch.AUX_RECENT_COMPLETED_MAX_AGE_SECONDS + 1),
-                dict(heartbeat="bad", heartbeat_state="invalid"),
-                dict(heartbeat="2099-01-01T00:00:00Z", heartbeat_state="future"),
-            ):
-                with self.subTest(bad_overrides=bad_overrides):
-                    self.alerts.notify.reset_mock()
-                    path.unlink(missing_ok=True)
-                    with patch.object(watch, "inspect", return_value=make_health(**bad_overrides)):
-                        watch.check(self.home, apply=True)
-                    self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "auxiliary_stalled")
+            saved = json.loads(path.read_text(encoding="utf8"))
+            self.assertIsNone(saved["active_stalled"])
+            self.assertEqual(saved["aux_heartbeat_since"][blockers[0]], old)
+            health["blockers"].append("provider_quota:dev")
+            watch.check(self.home, apply=True)
+            kwargs = self.alerts.notify.call_args.kwargs
+            self.assertEqual(kwargs["reason"], "provider_quota")
+            self.assertEqual(kwargs["details"][0], "受影响的自动化：dev")
 
     def test_invalid_general_config_keeps_watchdog_and_base_channel_running(self):
         import os
@@ -590,7 +546,7 @@ class WatchdogMonitor(unittest.TestCase):
         self.assertEqual(len(server.requests), 1)
         self.assertIn("/hook/test", server.requests[0]["url"])
 
-    def test_watchdog_intervention_recovered_uses_general_feishu_app_not_issue_app(self):
+    def test_watchdog_protection_uses_general_feishu_app_and_ignores_resolved_issue(self):
         import os
         import time
         import feishu_notify as fn
@@ -637,7 +593,7 @@ class WatchdogMonitor(unittest.TestCase):
             "labels": [],
             "metadata": {"mtw_native_scope": scope, "mtw_ticket": "t-1"},
         }
-        health = dict(status="active", operator_hold=None, blockers=[])
+        health = dict(status="paused", operator_hold="protection", blockers=[])
         sent_messages = []
 
         def fake_post(url, payload, headers=None, timeout=15):
@@ -669,12 +625,12 @@ class WatchdogMonitor(unittest.TestCase):
         hdrs, payload = sent_messages[0]
         self.assertEqual(hdrs["Authorization"], "Bearer tok-cli_general")
         card = json.loads(payload["content"])
-        self.assertEqual(card["header"]["title"]["content"], "[MTW] 阻塞已解除")
+        self.assertIn("系统异常", card["header"]["title"]["content"])
         md = card["elements"][0]["content"]
         self.assertIn('<at id="ou_li_general"></at>', md)
         self.assertNotIn("ou_li_issue", md)
-        self.assertIn("工单已解除人工介入或进入终态", md)
-        self.assertNotIn("`intervention_recovered`", md)
-        self.assertEqual(card["elements"][1]["actions"][0]["url"], "https://yunxing.ccwu.cc/issues/DOKI-31")
+        self.assertIn("保护暂停", md)
+        self.assertNotIn("DOKI-31", md)
+        self.assertEqual(report["pending"], 0)
 
 

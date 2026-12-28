@@ -195,6 +195,9 @@ class ForceReconcileTests(unittest.TestCase):
                 "v-int": dict(id="v-int", name="mtw:内部调度记录", workspace_id="ws", owner_id="me",
                               scope_type="project", scope_id="proj", visibility="workspace",
                               query={"labelFilters": expected_ids}, display={"viewMode": "board"}),
+                "v-all": dict(id="v-all", name="mtw:全部", workspace_id="ws", owner_id="me",
+                              scope_type="project", scope_id="proj", visibility="workspace",
+                              query={"labelFilters": ["wrong"]}, display={"viewMode": "board"}),
                 "v-extra": dict(id="v-extra", name="mtw:旧视图", workspace_id="ws", owner_id="me",
                                 scope_type="project", scope_id="proj", visibility="workspace", query={}),
                 "v-user": dict(id="v-user", name="My Personal View", workspace_id="ws", owner_id="me",
@@ -205,6 +208,7 @@ class ForceReconcileTests(unittest.TestCase):
                      details={"query": {"labelFilters": expected_ids, "negatedFilters": ["label"]}}),
                 dict(kind="issue_view", id="v-int", name="mtw:内部调度记录",
                      details={"query": {"labelFilters": expected_ids}}),
+                dict(kind="issue_view", id="v-all", name="mtw:全部", details={"query": {}}),
                 dict(kind="issue_view", id="v-extra", name="mtw:旧视图", details={"query": {}}),
             ]))
 
@@ -221,7 +225,8 @@ class ForceReconcileTests(unittest.TestCase):
                     v["visibility"] = args[args.index("--visibility") + 1]
                     v["display"] = {"viewMode": args[args.index("--view-mode") + 1]}
                     ls = [args[i + 1] for i, tok in enumerate(args) if tok == "--label"]
-                    q = {"labelFilters": ls}
+                    self.assertIn("--clear-filters", args)
+                    q = {"labelFilters": ls} if ls else {}
                     if "--negate" in args:
                         q["negatedFilters"] = [args[args.index("--negate") + 1]]
                     v["query"] = q
@@ -235,10 +240,11 @@ class ForceReconcileTests(unittest.TestCase):
                 issue_views.ensure_issue_views(home, cfg, True, force=True)
             self.assertEqual(views["v-biz"]["visibility"], "workspace")
             self.assertEqual(views["v-biz"]["query"], {"labelFilters": expected_ids, "negatedFilters": ["label"]})
+            self.assertEqual(views["v-all"]["query"], {})
             self.assertNotIn("v-extra", views)
             self.assertIn("v-user", views)
             saved_ids = [e["id"] for e in json.loads((home / "resources.json").read_text())["created"]]
-            self.assertEqual(saved_ids, ["v-biz", "v-int"])
+            self.assertEqual(saved_ids, ["v-biz", "v-int", "v-all"])
 
     def test_force_trigger_reconcile_and_extra_autopilot_detection(self):
         with tempfile.TemporaryDirectory() as tmp:

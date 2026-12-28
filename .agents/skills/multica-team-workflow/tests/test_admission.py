@@ -209,8 +209,9 @@ class AdmissionTests(unittest.TestCase):
         notifier = Mock()
         io.now_dt += timedelta(minutes=16)
         io.issues["ctrl-1"]["metadata"]["mtw_native_ci_heartbeat"] = io.now().isoformat()
-        dispatch.nd.NativeDispatcher(config, mode="dev", io=io, notifier=notifier).run()
-        self.assertEqual(notifier.notify.call_args.kwargs["reason"], "github_read_unavailable")
+        later = dispatch.nd.NativeDispatcher(config, mode="dev", io=io, notifier=notifier).run()
+        notifier.notify.assert_not_called()
+        self.assertEqual(later["ci_origin_wait"], report["ci_origin_wait"])
         self.assertEqual(item, original)
 
     def test_ci_checks_latest_attempt_of_the_right_workflow(self):

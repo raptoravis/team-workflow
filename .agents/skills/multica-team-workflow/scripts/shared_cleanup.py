@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from issue_views import VIEW_LABELS, _effective_view_labels, validate_view
+from issue_views import VIEW_LABELS, _effective_view_labels, validate_view, view_query
 from multica_api import hydrate_instructions
 from native_autopilots import TITLES, TERMINAL
 from native_contract import (BOT_PAUSE_PREFIX, LEGACY_EXPLORE_LABEL, MERGE_SLOT_KEY, matches_control, scope_digest)
@@ -128,10 +128,7 @@ def views(api, scope):
         effective_names = _effective_view_labels(base_names, label_map, duplicate_labels)
         legacy_id = label_map.get(LEGACY_EXPLORE_LABEL)
         use_names = effective_names if (legacy_id and legacy_id in live_filters) else base_names
-        ids = [label_map[n] for n in use_names]
-        query = dict(labelFilters=ids)
-        if view["name"] == "mtw:业务看板":
-            query["negatedFilters"] = ["label"]
+        query = view_query(view["name"], [label_map[n] for n in use_names])
         entry = dict(id=view["id"], name=view["name"], details=dict(query=query))
         validate_view(live_view, entry, scope)
         result.append(entry)

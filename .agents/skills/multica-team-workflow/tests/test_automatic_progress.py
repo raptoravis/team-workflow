@@ -218,6 +218,40 @@ class AutomaticProgress(unittest.TestCase):
         self.assertEqual(len(io.runs["feature"]), 1)
         self.assertEqual(sum(c[:2] == ("issue", "assign") for c in io.calls), 1)
 
+    def test_drain_silently_retires_generic_handoff_even_during_outage(self):
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        meta = item["metadata"]
+        meta["mtw_result"] = meta["mtw_ticket"] + ":human"
+        control = io.issues[cfg["control_issue"]]["metadata"]
+        control[nd.WORK_WINDOW_KEY] = nd.encode_work_window(dict(
+            state="armed", mode="drain", timezone="UTC", issue_ids=["feature"]))
+        server = feishu.FakeFeishuServer(fail=True)
+        notifier = feishu.NativeDispatchFeishuIntegrationTests()._make_notifier(self.home, server)
+        result = self.runner(io, notifier=notifier).run()
+        self.assertEqual(result["exit_reason"], "work_window_paused")
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.assertEqual(item["assignee_id"], cfg["tech_lead"])
+        self.assertEqual(meta["mtw_consumed"], meta["mtw_ticket"])
+        self.assertNotIn(nd.NOTICE_KEY, meta)
+        self.assertEqual(result["notifications"]["failed"], 0)
+        self.assertFalse(server.requests)
+
+    def test_legacy_pending_generic_notice_cannot_bypass_filter(self):
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        meta.update(mtw_result=ticket + ":human", mtw_human_action=ticket + ":access")
+        self.runner(io).run()
+        self.assertIn(nd.NOTICE_KEY, meta)
+        meta["mtw_human_action"] = "old:access"
+        notifier = Mock()
+        for _ in range(2):
+            self.runner(io, notifier=notifier).run()
+        notifier.notify.assert_not_called()
+        self.assertNotIn(nd.NOTICE_KEY, meta)
+        self.assertEqual(item["assignee_id"], cfg["tech_lead"])
+        self.assertEqual(len(io.runs["feature"]), 1)
+
     def test_drain_retries_last_intervention_before_pausing(self):
         cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
         helpers = feishu.NativeDispatchFeishuIntegrationTests()
@@ -228,6 +262,7 @@ class AutomaticProgress(unittest.TestCase):
             state="armed", mode="drain", timezone="UTC", issue_ids=["feature"]))
         meta = item["metadata"]
         meta["mtw_result"] = meta["mtw_ticket"] + ":human"
+        meta["mtw_human_action"] = meta["mtw_ticket"] + ":decision"
 
         def run(mode="dev"):
             return self.runner(io, mode, notifier=helpers._make_notifier(self.home, server)).run()
@@ -238,11 +273,12 @@ class AutomaticProgress(unittest.TestCase):
         self.assertNotIn("mtw_native_operator_hold", control)
         server.fail = False
         result = run()
-        self.assertEqual(result["notifications"]["sent"], 2)
+        self.assertEqual(result["notifications"]["sent"], 1)
         self.assertEqual(
             [ev["event_type"] for ev in result["notifications"]["events"]],
             ["need_human", "work_window"],
         )
+        self.assertEqual(result["notifications"]["events"][-1]["status"], "event_disabled")
         self.assertNotIn(nd.NOTICE_KEY, meta)
         self.assertEqual(result["exit_reason"], "work_window_paused")
         self.assertEqual(result["drain"]["deferred"], {"FEATURE": "need_human"})
@@ -254,7 +290,9 @@ class AutomaticProgress(unittest.TestCase):
             _, io, item = fixtures.NativeDispatchTests()._finished_dev()
             meta = item["metadata"]
             meta["mtw_result"] = meta["mtw_ticket"] + ":human"
+            meta["mtw_human_action"] = meta["mtw_ticket"] + ":decision"
             self.runner(io).run()
+            self.assertIn(nd.NOTICE_KEY, meta)
             if change == "released":
                 item["labels"] = [lab for lab in item["labels"] if lab["name"] != nd.NEED_HUMAN_LABEL]
             elif change == "reticketed":
@@ -297,8 +335,9 @@ class AutomaticProgress(unittest.TestCase):
             self.assertEqual((first["dispatched"], first["waiting"]), (1, 1))
             notifier.notify.assert_not_called()
             io.now_dt += timedelta(minutes=16)
-            self.runner(io, notifier=notifier).run()
-            self.assertEqual(notifier.notify.call_args.kwargs["reason"], "github_read_unavailable")
+            later = self.runner(io, notifier=notifier).run()
+            notifier.notify.assert_not_called()
+            self.assertTrue(any(b["reason"] == "github_read_unavailable" for b in later["blocked"]))
         self.assertEqual(self.runner(io).run()["closed"], 1)
 
     def test_confirmed_merge_can_close_in_same_pass(self):

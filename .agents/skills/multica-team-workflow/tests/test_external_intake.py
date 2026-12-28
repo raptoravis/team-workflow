@@ -14,6 +14,7 @@ import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import external_intake as intake
 import native_contract as contract
+import native_dispatch
 import native_verify
 import queue_drain
 import test_unified_intake as unified
@@ -29,6 +30,11 @@ class ExternalIntakeTest(unittest.TestCase):
         self.item = self.cli.add_issue(self.iid, title="本地 CLI 提交游戏", creator_type="agent", creator_id="external",
                                        assignee="issue-1", desc="以同一作品 ID 验证两版。")
         self.item.update(assignee_type="agent", identifier="DOKI-204")
+        self.cli.agents["external"] = dict(id="external", owner_id="user-1")
+        self.cli.agents["issue-1"]["owner_id"] = "admin"
+        for agent in ("dev-1", "rev-1", "ver-1"):
+            self.cli.agents[agent]["owner_id"] = "user-1"
+        self.d._inspect_pools()
         self.run = dict(id="run-1", workspace_id=self.cli.workspace, issue_id=self.iid, runtime_id="rt-1",
                         agent_id="issue-1", status="running", kind="direct")
         self.cli.runs[self.iid] = [self.run]
@@ -76,6 +82,7 @@ class ExternalIntakeTest(unittest.TestCase):
         self.assertEqual(first["status"], "queued")
         self.assertEqual(first["id"], self.iid)
         self.assertEqual(self.item["priority"], "high")
+        self.assertIn(contract.CREATOR_ROUTE_LABEL, contract.issue_labels(self.item))
         self.assertEqual(first, self.submit())
         self.assertEqual(len(self.cli.comments[self.iid]), 1)
         self.d._run_dev_lane([self.item])
@@ -89,19 +96,46 @@ class ExternalIntakeTest(unittest.TestCase):
         self.assertEqual({k: self.item[k] for k in initial}, initial)
 
     def test_member_and_existing_priority_and_description_missing_in_list(self):
-        self.item.update(creator_type="member", priority="urgent", status="backlog")
+        self.item.update(creator_type="member", creator_id="user-1", priority="urgent", status="backlog")
         self.submit(kind="bug")
         self.assertEqual(self.item["priority"], "urgent")
+        self.assertIn(contract.CREATOR_ROUTE_LABEL, contract.issue_labels(self.item))
         self.assertTrue(self.d._is_dev_lane_issue(dict(self.item, description=None)))
         self.assertEqual(self.verify(), ("mtw:type:bug", None))
 
+    def test_external_bot_uses_requester_even_when_bot_belongs_to_another_user(self):
+        self.assertIn("requester_id", native_dispatch.ISSUE_LIST_FIELDS.split(","))
+        self.item["requester_id"] = "user-1"
+        self.cli.agents["external"]["owner_id"] = "admin"
+        self.submit()
+        self.run["status"] = "completed"
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "dev-1")
+
+    def test_unavailable_requester_waits_until_explicitly_switched_to_shared(self):
+        self.item["requester_id"] = "other-user"
+        self.submit()
+        self.run["status"] = "completed"
+        self.d._run_dev_lane([self.item])
+        self.assertIsNone(self.item["assignee_id"])
+        self.assertNotIn("mtw_ticket", self.item["metadata"])
+        self.api("issue", "label", "remove", self.iid, self.cli.labels[contract.CREATOR_ROUTE_LABEL])
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "dev-1")
+
+    def test_existing_unlabelled_external_issue_is_not_retroactively_routed(self):
+        self.submit()
+        self.run["status"] = "completed"
+        self.api("issue", "assign", self.iid, "--unassign")
+        self.api("issue", "label", "remove", self.iid, self.cli.labels[contract.CREATOR_ROUTE_LABEL])
+        self.item["requester_id"] = "other-user"
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "dev-1")
+        self.assertNotIn(contract.CREATOR_ROUTE_LABEL, contract.issue_labels(self.item))
+
     def test_creator_routing_survives_external_intake_and_member_creator_is_used(self):
-        self.item.update(creator_type="member", creator_id="user-1")
+        self.item.update(creator_type="member", creator_id="user-1", requester_id="admin")
         self.item["labels"].append({"name": contract.CREATOR_ROUTE_LABEL})
-        self.cli.agents["dev-1"]["owner_id"] = "user-1"
-        self.cli.agents["rev-1"]["owner_id"] = "user-1"
-        self.cli.agents["ver-1"]["owner_id"] = "user-1"
-        self.d._inspect_pools()
         self.assertEqual(self.submit()["status"], "queued")
         self.assertIn(contract.CREATOR_ROUTE_LABEL, contract.issue_labels(self.item))
         self.run["status"] = "completed"
@@ -194,6 +228,27 @@ class ExternalIntakeTest(unittest.TestCase):
             self.assertEqual(self.item["assignee_id"], "elsewhere")
         self.assertFalse(self.item["labels"])
         self.d._run_dev_lane([self.item])
+        self.assertIn(contract.CREATOR_ROUTE_LABEL, contract.issue_labels(self.item))
+        self.assertEqual(self.item["assignee_id"], "dev-1")
+
+    def test_routing_write_failure_cannot_release_to_the_shared_pool(self):
+        def interrupted(*args, **kwargs):
+            if args[:3] == ("issue", "label", "add") and args[4] == self.cli.labels[contract.CREATOR_ROUTE_LABEL]:
+                raise RuntimeError("interrupted")
+            return self.api(*args, **kwargs)
+
+        with self.assertRaises(RuntimeError):
+            self.submit(interrupted)
+        self.assertNotIn(intake.SOURCE, contract.issue_labels(self.item))
+        self.run["status"] = "completed"
+        # Even with a source left by an old Issuebot, a lost routing write must block release.
+        self.api("issue", "label", "add", self.iid, self.cli.labels[intake.SOURCE])
+        with patch.object(self.d, "_add_label", return_value=None):
+            self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "issue-1")
+        self.assertNotIn("mtw_ticket", self.item["metadata"])
+        self.d._run_dev_lane([self.item])
+        self.assertIn(contract.CREATOR_ROUTE_LABEL, contract.issue_labels(self.item))
         self.assertEqual(self.item["assignee_id"], "dev-1")
 
     def test_installed_entrypoint_only_returns_short_receipt(self):

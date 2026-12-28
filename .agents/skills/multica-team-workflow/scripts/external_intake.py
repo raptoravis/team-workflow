@@ -23,6 +23,11 @@ class IntakeRejected(ValueError):
     """Only fixed, public reasons belong in the receipt."""
 
 
+def required_labels(kind):
+    """Original issues enter through manual intake. Publish the source last, including on recovery."""
+    return ["mtw:attempt:0", KINDS[kind], CREATOR_ROUTE_LABEL, SOURCE]
+
+
 def _body(item, scope, kind):
     # Bind the original content, but allow ordinary status, priority and assignment changes.
     content = [item["project_id"], item["id"], item["creator_type"], item["creator_id"],
@@ -145,7 +150,7 @@ def submit(cli, cfg, env, *, issue_id, kind):
             raise queue_drain.IntakeClosed()
         if gate.get("mtw_dispatcher_id") != cfg["dispatcher_agent"]:
             raise IntakeRejected("调度器与安装配置不符")
-        required = ["mtw:attempt:0", KINDS[kind], SOURCE]
+        required = required_labels(kind)
         label_ids = resolve_label_ids(cli, required)
         body = _body(item, scope, kind)
         if KEY not in issue_meta(item):

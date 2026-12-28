@@ -45,10 +45,10 @@ EVENT_STYLE = {
     "general_daily": ("blue", "[MTW] 项目日报"),
     "general_weekly": ("blue", "[MTW] 项目周报"),
     "general_patrol": ("orange", "[MTW] 项目巡检"),
-    "need_human": ("red", "🚨 [MTW] 工单需要人工介入"),
+    "need_human": ("red", "[MTW] 工单待处理"),
     "manual_merge": ("blue", "🔀 [MTW] PR 已通过 CI，等待人工合并"),
     "system_block": ("red", "⛔ [MTW] 调度/系统异常需要人工处理"),
-    "worker_alert": ("orange", "⚠️ [MTW] 节点异常/额度冷却提醒"),
+    "worker_alert": ("orange", "⚠️ [MTW] 请恢复可用的执行节点"),
     "work_window": ("blue", "⏰ [MTW] 工作时间窗口通知"),
 }
 
@@ -68,7 +68,7 @@ REASON_HINTS = {
     "intervention_recovered": "该工单已解除人工介入或进入终态，请以原单最新进度为准。",
     "intervention_pending": "该工单仍等待处理。请技术负责人核对原单处理记录、明确接手人，并在满足恢复条件后解阻。",
     "protection_recovered": "调度积压已消退，原暂停的受管规则已恢复。请以新心跳为准。",
-    "ci_approval_required": "请仓库审批人打开 PR 的 Checks，核实并批准所需任务。通过后自动继续，不要修改代码绕过审批。",
+    "ci_approval_required": "请仓库审批人在 GitHub Actions 或 PR 的 Checks 中核实并批准所需任务。通过后自动继续，不要修改代码绕过审批。",
     "ci_infrastructure": "请 CI 管理员检查 Runner、额度和任务取消原因，在原提交上恢复失败检查。巡检会重新读取结果。",
     "incomplete_ci_snapshot": "请管理员核对目标分支 Actions 历史读取权限与分页结果，恢复完整记录后巡检会继续。",
     "no_available_ci_workers": "请管理员核对同机 Dev、Review、Verify 节点和 CI 授权，恢复后自动建修复单。",
@@ -119,13 +119,16 @@ REASON_HINTS = {
     "conflicting_stage_labels": "工单同时存在多个冲突的阶段标签，请清理至唯一有效阶段后再恢复。",
     "post_merge_verification_failed": "PR 合并后的版本校验未通过，请核查目标分支提交与合并状态。",
     "pr_identity_mismatch": "工单记录的 PR 身份或仓库/分支与远端不一致，请人工核对。",
+    "published_commit_tree_mismatch": "请仓库管理员核对 PR 实际提交和已验收的文件树，确认可交付的版本。核实前不要合并。",
+    "catalog_publish_denied": "请仓库管理员决定是否授权发布功能清单，并在原单记录授权范围或拒绝理由。",
+    "testcase_publish_denied": "请仓库管理员决定是否授权发布测试用例，并在原单记录授权范围或拒绝理由。",
     "incomplete_ci_published_chain": "工单缺少完整的发布与验收链证据，已停止自动流转。",
     "invalid_base_or_commit_sha": "工单记录的基线或提交 SHA 无效，请人工核对。",
     "invalid_pr_request": "人工 PR 合并请求格式或前置校验未通过，请核对工单描述与权限。",
-    "pr_request_identity_mismatch": "PR 合并请求的身份或仓库与工单声明不一致。",
-    "pr_request_merged_verification_failed": "PR 合并请求已合并但未能通过合并后核验。",
-    "pr_request_outdated_or_closed": "PR 合并请求对应的 PR 已关闭或基线过期。",
-    "pr_request_conflicting_or_behind": "PR 存在冲突或落后于目标分支，无法直接合并。",
+    "pr_request_identity_mismatch": "请提单人核对 PR 所属仓库和目标分支，确认要合并的 PR。",
+    "pr_request_merged_verification_failed": "请仓库管理员核对已合并的 PR 与目标分支实际提交，勿重复合并。",
+    "pr_request_outdated_or_closed": "PR 已关闭或基线过期。请提单人决定撤销请求还是更新 PR 后重新提交。",
+    "pr_request_conflicting_or_behind": "请 PR 作者处理冲突或同步目标分支，再请求合并。",
     "pr_request_unmergeable": "GitHub 返回该 PR 当前不可合并，请人工处理。",
     "qa_deploy_wait_exceeded": "QA 等待测试站部署同步超时，请检查发布流水线。",
     "qa_reported_human": "QAbot 主动上报需要人工介入，请查看工单评论详情。",
@@ -165,7 +168,7 @@ def default_config():
         "default_mentions": [],
         "fallback_mention_all": False,
         "dedupe_seconds": DEFAULT_DEDUPE_SECONDS,
-        "events": {name: True for name in EVENT_TYPES},
+        "events": {name: name != "work_window" for name in EVENT_TYPES},
         "multica_app_url": "",
     }
 
@@ -711,30 +714,87 @@ HUMAN_ACTIONS = {
     "merge": "无法确认合并结果。请技术负责人核对 GitHub PR、目标分支及合并票据，确认实际合并状态后回填原单，禁止重复合并。",
     "access": "缺少必要授权。请节点负责人核对原单列出的权限，按最小范围授权或明确拒绝，再由技术负责人确认是否继续。",
     "decision": "需求或验收条件有冲突。请需求负责人在原单选定预期行为，并给出可验证的验收条件。",
-    "workspace": "无法确认工作树或候选版本。请节点负责人保留现场，核对工单目录、分支和未提交修改，确认可继续的版本。",
-    "environment": "执行环境无法自行恢复。请节点负责人核对日志、依赖和服务状态，复跑失败的只读检查并将结果写回原单。",
 }
 
 
-def intervention_hint(reason, metadata, ticket):
-    """Use only ticket-bound codes. Never copy a worker's free text to the group."""
-    if reason.startswith("worker_reported_human:"):
+# A stop in the workflow does not by itself establish a task for a person.
+# Keep the allowed actions separate from the larger vocabulary of diagnostic hints.
+ACTION_TITLES = {
+    "access": "请确认授权范围",
+    "decision": "请决定验收标准",
+    "scope": "请确定验收范围",
+    "identity": "请核实测试账号权限",
+    "billing": "请核实扣费与结算",
+    "git_identity": "请修复 Git 提交身份",
+    "delivery": "请确认提交是否完成",
+    "pr": "请确认交付 PR",
+    "merge": "请核实合并结果",
+}
+ISSUE_ACTION_TITLES = {
+    "catalog_publish_denied": "请决定是否授权发布功能清单",
+    "testcase_publish_denied": "请决定是否授权发布测试用例",
+    "ci_origin_now_green": "请决定是否关闭 CI 修复单",
+    "ci_origin_superseded": "请决定是否继续修复 CI",
+    "ci_check_policy_human": "请核实 PR 检查策略",
+    "pr_request_ci_human": "请核实 PR 检查结果",
+    "base_drift_human": "请核对目标分支历史",
+    "published_commit_tree_mismatch": "请核对交付版本",
+    "post_merge_verification_failed": "请核实合并结果",
+    "pr_identity_mismatch": "请核实交付 PR",
+    "pr_request_identity_mismatch": "请确认合并目标",
+    "pr_request_merged_verification_failed": "请核实合并结果",
+    "pr_request_outdated_or_closed": "请决定是否撤销合并请求",
+    "pr_request_conflicting_or_behind": "请更新 PR 分支",
+    "pr_request_unmergeable": "请处理 PR 合并阻塞",
+}
+
+
+# Waiting for another poll is not a request for an operator. Only admit known
+# cases where someone must approve, restore service or reconcile uncertain writes.
+ACTIONABLE_SYSTEM_BLOCKS = frozenset({
+    "ci_approval_required", "merge_slot_uncertain", "intake_uncertain",
+    "provider_quota", "protection_paused", "native_health_protection_pause",
+    "dispatch_failure", "dispatch_stalled", "required_worker_unavailable",
+    "invalid_work_schedule", "invalid_work_window", "invalid_ci_repair_origin",
+    "issue_data_invalid", "issue_metadata_capacity", "invalid_qa_path", "invalid_qa_retry",
+    "invalid_qa_session_creation_record", "duplicate_qa_session_creation",
+    "unfinished_qa_session_creation", "creation_unknown", "invalid_ci_intake_record",
+    "duplicate_ci_intake_creation", "ci_intake_creation_unknown", "completion_unknown",
+    "handoff_incomplete", "handoff_ticket_mismatch", "handoff_state_mismatch",
+    "handoff_evidence_mismatch", "uncertain_assignment", "invalid_superseded_history",
+    "claim_assignee_mismatch", "claim_ticket_mismatch", "terminal_claim_mismatch",
+    "ambiguous_retry_run", "ci_origin_now_green", "ci_origin_superseded",
+})
+
+
+def actionable_system_block(reason):
+    return (reason in ACTIONABLE_SYSTEM_BLOCKS
+            or reason.startswith(("missing_claimed_run:", "pause_not_confirmed:"))
+            or reason.endswith("_disallowed_type"))
+
+
+def intervention_action(reason, metadata, ticket, *, qa_handoff, merge_pending):
+    """Return a route and a fixed instruction, or None for a local-only handoff."""
+    if merge_pending or reason.startswith("merge_request_outcome_unknown:"):
+        return "merge", HUMAN_ACTIONS["merge"]
+    if reason in ISSUE_ACTION_TITLES:
+        return None, _reason_hint(reason)
+    if not isinstance(ticket, str) or not ticket or ticket != metadata.get("mtw_ticket"):
+        return None
+    if reason == "qa_reported_human" and qa_handoff:
+        import qa_paths
+        raw = metadata.get("mtw_qa_action")
+        hints = qa_paths.HUMAN_ACTIONS
+    elif reason in {"worker_reported_human:" + role for role in ("dev", "review", "verify", "scan", "testcase")}:
         raw = metadata.get("mtw_human_action")
-        if isinstance(ticket, str) and ticket and isinstance(raw, str) and raw.startswith(ticket + ":"):
-            hint = HUMAN_ACTIONS.get(raw[len(ticket) + 1:])
-            if hint:
-                return hint
-        role = reason.split(":", 1)[1]
-        return {
-            "dev": "开发节点无法安全继续。请技术负责人核对原单的【需要人工】评论，明确需求、工作树归属或授权范围。",
-            "review": "审查节点无法确认候选版本或评审前提。请技术负责人核对原单、目标分支和候选差异，确认可审版本。",
-            "verify": "验收或交付节点请求介入。请核对验收记录、授权和远端 PR 的实际状态，确认提交、推送或合并是否已经发生。不要重复发布。",
-        }.get(role, _reason_hint(reason))
-    if reason.startswith("transition_human:"):
-        return "失败次数达到上限或结果与阶段不匹配。请技术负责人对照最近一次失败证据和历次返工记录，明确修复方案及复验标准。"
-    if reason.startswith(("invalid_", "incomplete_", "published_", "delivery_record_", "missing_wait_")) and reason not in REASON_HINTS:
-        return "阶段交接证据缺失或不一致。请节点负责人核对原票据、候选版本与实际运行结果，补齐可核实的证据，禁止跳过验收。"
-    return _reason_hint(reason)
+        hints = HUMAN_ACTIONS
+    else:
+        return None
+    if isinstance(raw, str) and raw.startswith(ticket + ":"):
+        code = raw[len(ticket) + 1:]
+        if code in ACTION_TITLES and code in hints:
+            return code, hints[code]
+    return None
 
 
 def _reason_hint(reason):
@@ -873,10 +933,14 @@ def _patrol_card(title, color, *, repository, branch, agent_name, reason, action
 
 def build_card(*, event_type, repository, branch, reason, mentions, unmapped_names,
                issue=None, pr_number=None, pr_url=None, commit_sha=None,
-               agent_name=None, details=None, action_hint=None,
+               agent_name=None, details=None, action_hint=None, route=None,
                multica_app_url="", now_utc=None):
     color, title = EVENT_STYLE.get(event_type, ("orange", "⚠️ [MTW] 需要人工干预"))
-    if event_type == "work_window" and reason in WORK_WINDOW_STYLE:
+    if event_type == "need_human":
+        action = ACTION_TITLES.get(route) or ISSUE_ACTION_TITLES.get(reason)
+        if action:
+            title = f"[MTW] {action}"
+    elif event_type == "work_window" and reason in WORK_WINDOW_STYLE:
         color, title = WORK_WINDOW_STYLE[reason]
     elif event_type in ("worker_alert", "system_block") and isinstance(reason, str) and reason.startswith("silent_run:"):
         color, title = SILENT_RUN_STYLE
@@ -931,7 +995,7 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
         lines.append(f"**关联 PR**：{pr_text}")
     if agent_name:
         lines.append(f"**关联节点**：`{_escape_md(agent_name)}`")
-    if reason:
+    if reason and event_type != "need_human":
         if reason == "silent_run:batch":
             display_reason = "多个执行节点 Run 持续运行时间较长（调度正常等待中）"
         elif isinstance(reason, str) and reason.startswith("silent_run:"):
@@ -1510,6 +1574,15 @@ class FeishuNotifier:
             return {"status": "disabled", "event_type": event_type, "reason": reason}
         if event_type in EVENT_TYPES and not self.config["events"].get(event_type, True) and not force:
             return {"status": "event_disabled", "event_type": event_type, "reason": reason}
+        # Legacy producers must not turn a bare label, retry, or recovery into a group post.
+        if not force and (
+            event_type in ("recovered", "general_patrol") or reason == "intervention_pending"
+            or (event_type == "worker_alert" and reason != "all_workers_unavailable")
+            or (event_type == "system_block" and not actionable_system_block(reason))
+            or (event_type == "need_human" and reason not in ISSUE_ACTION_TITLES
+                and not (route in ACTION_TITLES and action_hint))
+        ):
+            return {"status": "suppressed", "event_type": event_type, "reason": reason}
 
         try:
             mode, creds = resolve_effective_mode(self.config)
@@ -1581,6 +1654,7 @@ class FeishuNotifier:
             agent_name=agent_name,
             details=details,
             action_hint=action_hint,
+            route=route,
             multica_app_url=self.config.get("multica_app_url", ""),
             now_utc=now_dt,
         )
@@ -1754,7 +1828,7 @@ def setup_guidance(home, *, issuebot_name=None, generalbot_name=None):
         if general_name:
             summary = (
                 f"飞书人工干预群聊提醒 未配置：在 Multica 为 {general_name} 扫码绑定飞书并拉入目标群聊后，"
-                f"运行 {guide_cmd} 引导完成群聊与成员 @ 映射（调度、巡检与阻塞解除将优先由 {general_name} 发出）"
+                f"运行 {guide_cmd} 引导完成群聊与成员 @ 映射（人工处理请求将优先由 {general_name} 发出）"
             )
         else:
             summary = (
@@ -2247,7 +2321,7 @@ def run_setup_guide(
     output_fn(info["summary_line"])
     output_fn("选择接入方式：")
     if general_name:
-        output_fn(f"  1) 使用 General 机器人 {general_name}（推荐：调度、巡检、人工介入与阻塞解除统一由 General 发出，Issue 机器人专注收单）")
+        output_fn(f"  1) 使用 General 机器人 {general_name}（推荐由 General 发送人工处理请求，Issue 机器人专注收单）")
     else:
         output_fn(f"  1) 复用 Multica 扫码创建的 {bot_name} 机器人（推荐：无需额外建机器人，自动发现群聊与全群成员 open_id）")
     output_fn("  2) 飞书群自定义机器人 Webhook（粘贴 Webhook 地址，可选加签与 @所有人 兜底）")

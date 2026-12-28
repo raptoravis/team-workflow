@@ -43,7 +43,7 @@ class IssueViews(unittest.TestCase):
                 return next(v for v in remote if v["id"] == args[2])
             self.assertEqual(args[:2], ("view", "create"))
             ids = [args[i+1] for i, x in enumerate(args) if x == "--label"]
-            query = dict(labelFilters=ids)
+            query = dict(labelFilters=ids) if ids else {}
             if "--negate" in args:
                 query["negatedFilters"] = ["label"]
             view = dict(id=str(len(remote)), name=args[args.index("--name")+1], workspace_id="w", owner_id="o", scope_type="project", scope_id="p", visibility="workspace", query=query)
@@ -52,9 +52,12 @@ class IssueViews(unittest.TestCase):
         with patch.object(views, "cli", side_effect=api):
             views.ensure_issue_views(self.home, self.config, True)
             views.ensure_issue_views(self.home, self.config, True)
-        self.assertEqual(len(remote), 2)
-        self.assertEqual(remote[0]["query"], {"labelFilters": ["0", "1"], "negatedFilters": ["label"]})
-        self.assertEqual(remote[1]["query"], {"labelFilters": ["0", "1"]})
+        self.assertEqual(len(remote), 3)
+        self.assertEqual({v["name"]: v["query"] for v in remote}, {
+            "mtw:业务看板": {"labelFilters": ["0", "1"], "negatedFilters": ["label"]},
+            "mtw:内部调度记录": {"labelFilters": ["0", "1"]},
+            "mtw:全部": {},
+        })
         remote[0]["owner_id"] = "someone_else"
         with patch.object(views, "cli", side_effect=api), self.assertRaisesRegex(ValueError, "identity"):
             views.ensure_issue_views(self.home, self.config)
@@ -129,7 +132,7 @@ class IssueViews(unittest.TestCase):
             if args[:2] == ("view", "get"):
                 return next(v for v in remote if v["id"] == args[2])
             ids = [args[i + 1] for i, x in enumerate(args) if x == "--label"]
-            query = dict(labelFilters=ids)
+            query = dict(labelFilters=ids) if ids else {}
             if "--negate" in args:
                 query["negatedFilters"] = ["label"]
             view = dict(id=str(len(remote)), name=args[args.index("--name") + 1], workspace_id="w", owner_id="o",
@@ -190,6 +193,12 @@ class IssueViews(unittest.TestCase):
                 return list(remote)
             if args[:2] == ("view", "get"):
                 return dict(next(v for v in remote if v["id"] == args[2]))
+            if args[:2] == ("view", "create"):
+                self.assertEqual(args, ("view", "create", "--name", "mtw:全部", "--project", "p",
+                                        "--visibility", "workspace", "--view-mode", "board"))
+                remote.append(dict(id="v2", name="mtw:全部", workspace_id="w", owner_id="o",
+                                   scope_type="project", scope_id="p", visibility="workspace", query={}))
+                return dict(remote[-1])
             if args[:2] == ("view", "update"):
                 vid = args[2]
                 target = next(v for v in remote if v["id"] == vid)
@@ -212,6 +221,9 @@ class IssueViews(unittest.TestCase):
 
         self.assertEqual(remote[0]["query"], {"labelFilters": ["0", "1", "qa-old"], "negatedFilters": ["label"]})
         self.assertEqual(remote[1]["query"], {"labelFilters": ["0", "1", "qa-old"]})
+        self.assertEqual(remote[2]["query"], {})
+        created = views.load(self.home / "resources.json")["created"]
+        self.assertIn(dict(kind="issue_view", id="v2", name="mtw:全部", details=dict(query={})), created)
 
         # Verify provision.team(--force) preserves mtw:type:qa-session when usage_count > 0, but deletes unused extra label
         for idx, wf_name in enumerate(sorted(provision.LABELS)):

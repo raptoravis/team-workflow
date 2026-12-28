@@ -438,14 +438,15 @@ class QAPathTests(unittest.TestCase):
         issue, = sessions(io)
         meta = issue["metadata"]
         ticket = meta["mtw_ticket"]
-        meta.update(mtw_result=ticket + ":human", mtw_qa_action=ticket + ":art")
+        meta.update(mtw_result=ticket + ":human", mtw_qa_action=ticket + ":billing")
         io.runs[issue["id"]][0]["status"] = "completed"
         from unittest.mock import Mock
         dispatcher = nd.NativeDispatcher(io.config, mode="qa", io=io)
         dispatcher._notify = Mock()
         dispatcher.run()
         call, = [c for c in dispatcher._notify.call_args_list if c.kwargs["event_type"] == "need_human"]
-        self.assertIn("缺封面", call.kwargs["action_hint"])
+        self.assertIn("重复扣款", call.kwargs["action_hint"])
+        self.assertEqual(call.kwargs["route"], "billing")
         self.assertIn(qa_paths.QA_RESUME, call.kwargs["details"])
         issue.update(status="todo", assignee_id=None)
         dispatch(io)

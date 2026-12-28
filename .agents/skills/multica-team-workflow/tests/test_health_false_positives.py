@@ -139,8 +139,10 @@ class HealthFalsePositives(unittest.TestCase):
             self.assertFalse(notifier.notify.called)
             io.now_dt += timedelta(minutes=91)
             nd.NativeDispatcher(io.config, mode="qa_handoff", io=io, notifier=notifier).run()
-            self.assertTrue(notifier.notify.called)
-            self.assertEqual(notifier.notify.call_args.kwargs["reason"], "qa_precheck_timeout")
+            notifier.notify.assert_not_called()
+            health_record = json.loads(io.issues["ctrl-1"]["metadata"]["mtw_native_qa_handoff_health"])
+            self.assertTrue(health_record["deployment_wait"])
+            self.assertTrue(health_record["deployment_since"])
 
     def test_inspect_samples_now_after_slow_snapshot_and_history_reads(self):
         from datetime import datetime, timezone

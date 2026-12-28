@@ -134,15 +134,38 @@ class Resilience(unittest.TestCase):
         self.assertEqual(len(io.runs[item["id"]]), 1)
 
     def test_technical_handoff_evidence_outlives_notification_acknowledgement(self):
-        for reason in ("infrastructure_retry_exhausted:run", "qa_exhausted_wait_guard"):
+        for reason in ("infrastructure_retry_exhausted:run", "qa_exhausted_wait_guard", "qa_exhausted_wait_fixture",
+                       "worker_reported_human:dev", "qa_reported_human"):
             _, io, item = self.fixture._finished_dev()
             d = self.runner(io)
             meta = item["metadata"]
             notice = dict(id="a"*32, reason=reason, ticket=meta["mtw_ticket"], owner=item["assignee_id"], consume=True)
             meta[nd.NOTICE_KEY] = nd.compact_json(notice)
             d._send_intervention(item, notice)
+            self.alerts.notify.assert_not_called()
             self.assertNotIn(nd.NOTICE_KEY, meta)
             self.assertEqual(json.loads(meta[nd.HUMAN_RECOVERY_KEY]), notice)
+
+    def test_silent_ack_preserves_replaced_notice_and_retries_with_write_budget(self):
+        _, io, item = self.fixture._finished_dev()
+        d = self.runner(io)
+        meta = item["metadata"]
+        notice = dict(id="a"*32, reason="worker_reported_human:dev", ticket=meta["mtw_ticket"])
+        meta[nd.NOTICE_KEY] = nd.compact_json(notice)
+        d.write_limit = d.writes + 1
+        d._send_intervention(item, notice)
+        self.assertIn(nd.NOTICE_KEY, meta)
+        self.assertNotIn(nd.HUMAN_RECOVERY_KEY, meta)
+        d.write_limit += 2
+        replaced = nd.compact_json(dict(notice, id="b"*32))
+        meta[nd.NOTICE_KEY] = replaced
+        d._send_intervention(item, notice)
+        self.assertEqual(meta[nd.NOTICE_KEY], replaced)
+        self.assertNotIn(nd.HUMAN_RECOVERY_KEY, meta)
+        d._send_intervention(item, json.loads(replaced))
+        self.assertNotIn(nd.NOTICE_KEY, meta)
+        self.assertEqual(meta[nd.HUMAN_RECOVERY_KEY], replaced)
+        self.alerts.notify.assert_not_called()
 
     def test_unmapped_then_routed_without_dedupe_loss(self):
         _, io, item = self.fixture._finished_dev()
@@ -186,12 +209,44 @@ class Resilience(unittest.TestCase):
                 self.assertEqual(self.alerts.notify.called, state == "ACTION_REQUIRED")
                 self.advance(io)
                 self.runner(io).run()
-                self.assertTrue(self.alerts.notify.called)
+                self.assertEqual(self.alerts.notify.called, state == "ACTION_REQUIRED")
+                if self.alerts.notify.called:
+                    self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "ci_approval_required")
                 self.assertIn("mtw:attempt:0", nd.issue_labels(io.issues["bug-ci"]))
                 self.assertFalse(io.runs["bug-ci"])
                 check["state"] = "SUCCESS"
                 self.assertEqual(self.runner(io).run()["dispatched"], 1)
                 self.assertEqual(io.issues["bug-ci"]["assignee_id"], "agent-verify")
+
+    def test_repeated_branch_ci_waits_are_silent_but_approval_still_alerts(self):
+        for conclusion, expected in (("timed_out", "ci_infrastructure"), ("cancelled", "ci_infrastructure"),
+                                     (None, "github_check_pending"), ("action_required", "ci_approval_required")):
+            with self.subTest(conclusion=conclusion):
+                _, io = self.fixture._failed_branch_ci()
+                run = io.gh_responses["actions/runs"]["workflow_runs"][0]
+                run.update(status="completed" if conclusion else "in_progress", conclusion=conclusion)
+                self.alerts.reset_mock()
+                for _ in range(2):
+                    io.ap_runs["ap-dev"][0]["created_at"] = io.now().isoformat()
+                    report = self.runner(io).run()
+                    self.assertEqual(report["ci"]["waiting_reason"], expected)
+                    io.now_dt += timedelta(minutes=30)
+                if conclusion == "action_required":
+                    self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "ci_approval_required")
+                else:
+                    self.alerts.notify.assert_not_called()
+
+    def test_only_uncertain_merge_requires_confirmation_after_waiting(self):
+        _, io = self.fixture._merge_ready()
+        item = io.issues["bug-ci"]
+        for reason in ("merge_file_evidence_pending", "github_checks_unavailable", "workspace_not_ready",
+                       "merge_slot_uncertain"):
+            self.alerts.reset_mock()
+            self.runner(io)._wait_for_evidence(item, reason)
+            self.alerts.notify.assert_not_called()
+            self.advance(io, 180)
+            self.runner(io)._wait_for_evidence(item, reason)
+            self.assertEqual(self.alerts.notify.called, reason == "merge_slot_uncertain")
 
     def test_branch_mixed_code_and_infra_failures(self):
         _, io = self.fixture._failed_branch_ci()
@@ -199,14 +254,17 @@ class Resilience(unittest.TestCase):
             databaseId=43, name="deploy", conclusion="failure"))
         self.assertTrue(self.runner(io).run()["ci"]["created_issue"])
 
-    def test_initial_precheck_has_its_own_timer(self):
+    def test_initial_precheck_tracks_wait_without_alerting(self):
         io = qa.catalog([qa.path()])
         io.config["qa_deploy_precheck"] = True
         with patch.object(nd.NativeDispatcher, "_verified_deployment", return_value=None):
-            for minutes in (0, 89, 1):
+            starts = set()
+            for minutes in (0, 89, 1, 120):
                 self.advance(io, minutes)
                 self.runner(io, "qa").run()
-                self.assertEqual(self.alerts.notify.called, minutes == 1)
+                starts.add(json.loads(io.issues["ctrl-1"]["metadata"]["mtw_native_qa_health"])["deployment_since"])
+                self.alerts.notify.assert_not_called()
+            self.assertEqual(len(starts), 1)
         self.assertFalse(qa.sessions(io))
 
     def test_deployment_only_latest_per_workflow(self):
@@ -250,7 +308,8 @@ class Resilience(unittest.TestCase):
             if not attempt:
                 self.advance(io, 31)
                 self.runner(io, "qa").run()
-        self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "qa_exhausted_wait_fixture")
+        self.alerts.notify.assert_not_called()
+        self.assertNotIn(nd.NOTICE_KEY, issue["metadata"])
 
     def test_exact_intake_repaired_but_edited_issue_not_adopted(self):
         for issuer, changed in ((True, False), (False, False), (True, True)):
@@ -378,7 +437,7 @@ class Resilience(unittest.TestCase):
         state = dict(fixtures.make_config(), owner="admin-1")
         server = feishu.FakeFeishuServer()
         notifier = feishu.NativeDispatchFeishuIntegrationTests()._make_notifier(self.home, server)
-        health = dict(status="degraded", operator_hold=None, blockers=["missing_or_stale_heartbeat:test"])
+        health = dict(status="degraded", operator_hold=None, blockers=["missing_or_stale_heartbeat:dev"])
         with (patch.dict(os.environ, MULTICA_TASK_ID="", MULTICA_AGENT_ID="", MULTICA_RUN_ID=""),
               patch.object(watch, "native_state", return_value=state),
               patch.object(watch, "inspect", return_value=health),
@@ -393,7 +452,7 @@ class Resilience(unittest.TestCase):
             self.assertEqual(watch.check(self.home, apply=True)["notices"], {"skipped_dedupe": 1})
             self.assertEqual(len(server.requests), 2)
 
-    def test_catalog_lag_gets_time_to_recover_without_hiding_other_failures(self):
+    def test_catalog_lag_stays_local_without_hiding_core_failures(self):
         import os
         import time
         state = dict(fixtures.make_config(), owner="admin-1")
@@ -411,10 +470,12 @@ class Resilience(unittest.TestCase):
             health["blockers"] = ["scan_catalog:behind"]
             path = self.home / "watchdog.json"
             record = json.loads(path.read_text(encoding="utf8"))
-            record["catalog_behind_since"] = int(time.time()) - watch.CATALOG_LAG_GRACE_SECONDS
+            record["catalog_behind_since"] = int(time.time()) - 86400
             path.write_text(json.dumps(record), encoding="utf8")
-            watch.check(self.home, apply=True)
-            self.assertEqual(self.alerts.notify.call_args.kwargs["details"], [watch.describe_blocker("scan_catalog:behind")])
+            self.alerts.notify.reset_mock()
+            report = watch.check(self.home, apply=True)
+            self.assertEqual(report["suppressed_blockers"], ["scan_catalog:behind"])
+            self.alerts.notify.assert_not_called()
             health["blockers"] = []
             watch.check(self.home, apply=True)
             self.assertIsNone(json.loads(path.read_text(encoding="utf8"))["catalog_behind_since"])
@@ -423,7 +484,7 @@ class Resilience(unittest.TestCase):
             watch.check(self.home, apply=True)
             self.alerts.notify.assert_not_called()
 
-    def test_watchdog_followup_escalation_resolution_and_preview(self):
+    def test_watchdog_tracks_labels_without_reminders_or_resolution_posts(self):
         import os
         state = dict(fixtures.make_config(), owner="admin")
         row = dict(id="bug", identifier="P-1", status="todo",
@@ -441,19 +502,18 @@ class Resilience(unittest.TestCase):
             self.assertFalse(path.exists())
             watch.check(self.home, apply=True)
             self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "protection_paused")
+            self.alerts.notify.reset_mock()
             saved = json.loads(path.read_text())
-            saved["pending"]["bug"]["since"] -= 21600
+            saved["pending"]["bug"]["since"] -= 86401
             path.write_text(json.dumps(saved))
-            health.update(status="active", operator_hold=None)
-            watch.check(self.home, apply=True)
-            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "intervention_pending")
+            row["metadata"][nd.NOTICE_KEY] = json.dumps(dict(ticket="ticket", reason="qa_reported_human"))
+            for hold in ("manual", None):
+                health.update(status="active", operator_hold=hold)
+                self.assertEqual(watch.check(self.home, apply=True)["pending"], 1)
+                self.alerts.notify.assert_not_called()
             row["labels"] = []
-            self.alerts.notify.return_value = {"status": "failed"}
-            watch.check(self.home, apply=True)
-            self.assertIn("bug", json.loads(path.read_text())["pending"])
-            self.alerts.notify.return_value = {"status": "sent"}
-            watch.check(self.home, apply=True)
-            self.assertEqual(self.alerts.notify.call_args.kwargs["reason"], "intervention_recovered")
+            self.assertEqual(watch.check(self.home, apply=True)["pending"], 0)
+            self.alerts.notify.assert_not_called()
             self.assertFalse(json.loads(path.read_text())["pending"])
 
     def test_deployment_history_paginates_and_fails_closed_on_overlap(self):
@@ -872,7 +932,7 @@ class Resilience(unittest.TestCase):
         self.runner(io).run()
         self.assertLessEqual(int(item["metadata"]["mtw_native_retry_until"]) - int(io.now().timestamp()), 300)
 
-    def test_mergeability_alert_only_when_unknown_on_unchanged_refs(self):
+    def test_mergeability_wait_keeps_observing_without_alerting_even_on_unchanged_refs(self):
         _, io = self.fixture._merge_ready()
         item = io.issues["bug-ci"]
         io.gh_responses[("pr", "view")].update(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
@@ -894,13 +954,12 @@ class Resilience(unittest.TestCase):
             io.gh_responses[f"compare/{fixtures.SHA_BASE}...{tip}"] = {"status": "ahead"}
             self.assertEqual(run()["scope"], f"{tip}:{fixtures.SHA_COMMIT}")
         self.assertEqual(alerts(), [])
-        # Unchanged refs: alert only once GitHub stays undecided past the threshold.
-        self.advance(io, minutes=nd.MERGEABILITY_ALERT_AFTER // 60 - 1)
-        run()
+        self.advance(io, minutes=29)
+        unchanged = run()
         self.assertEqual(alerts(), [])
-        self.advance(io, minutes=2)
-        run()
-        self.assertEqual(len(alerts()), 1)
+        self.advance(io, minutes=120)
+        self.assertEqual(run(), unchanged)
+        self.assertEqual(alerts(), [])
         self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
 
     def test_fresh_pr_empty_checks_waits_gracefully_and_wake_does_not_coalesce_completed_run(self):

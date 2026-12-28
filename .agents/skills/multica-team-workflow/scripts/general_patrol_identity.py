@@ -1,8 +1,7 @@
 """Fail-closed identity checks for the zero-token Multica General Patrol task.
 
-Strictly read-only on Multica tickets, Git, and automations: this runner may
-only update local general-records history and send Generalbot Feishu summaries
-when enabled.
+Strictly read-only on Multica tickets, Git, and automations. The runner only
+updates local general-records history and never sends Feishu summaries.
 """
 
 import os

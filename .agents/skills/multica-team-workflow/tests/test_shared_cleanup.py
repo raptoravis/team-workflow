@@ -298,6 +298,7 @@ class SharedCleanup(unittest.TestCase):
             workspace_id="ws", visibility="workspace", name="mtw:内部调度记录",
             query={"labelFilters": ["qa", "ctrl"]},
         )
+        self.views["all"] = dict(self.views["internal"], id="all", name="mtw:全部", query={})
         base_api = self.api
 
         def unified_api(*cmd, **kw):

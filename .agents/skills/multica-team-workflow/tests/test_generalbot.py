@@ -314,7 +314,7 @@ class GeneralbotTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "身份不符"):
                         gb.verify_general_sender(sender, self.state)
 
-    def test_manual_runs_send_once_per_run_even_when_quiet_and_preserve_history(self):
+    def test_manual_patrol_is_silent_and_preserves_history(self):
         lane = "general_patrol"
         rule = next(r for r in self.data["rules"]["autopilots"] if r["id"] == lane)
         live = dict(id="first", source="manual", status="running", task_id="job", autopilot_id=lane)
@@ -338,16 +338,46 @@ class GeneralbotTests(unittest.TestCase):
                     gb.authorize(self.state, "patrol", api, allow_manual=True)
             with self.assertRaises(ValueError):
                 gb.authorize(self.state, "patrol", api)
-            for rid, expected in (("first", "sent"), ("first", "skipped_dedupe"), ("second", "sent")):
+            for rid in ("first", "second"):
                 live["id"] = rid
                 result = gb.run(home, self.state, api, "patrol", NOW, record=True, push=True)
-                self.assertEqual(result["notification"], expected)
+                self.assertEqual(result["notification"], "quiet")
                 self.assertFalse(result["recorded"])
             self.assertFalse(gb.followup.history_file(home).exists())
-            self.assertTrue((home / "general-records/general-notify-state.json").exists())
-            self.assertEqual(send.call_count, 2)
-            self.assertIn("Generalbot", str(send.call_args))
-            self.assertNotIn("<at ", str(send.call_args))
+            self.assertFalse((home / "general-records/general-notify-state.json").exists())
+            send.assert_not_called()
+
+    def test_patrol_records_risks_and_transitions_without_sending_anything(self):
+        self.state["general_notify"] = True
+        self.data["issues"] = [issue(1, "mtw:need-human", status="todo")]
+        diag = dict(interventions={"i1": dict(id="P-1", stage="waiting_human")},
+                    alerts=[dict(target="P-1", action="check", code="stalled")],
+                    transitions=[dict(id="P-2", stage="closed")], unchecked=0)
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(gb, "snapshot", return_value=self.data),
+              patch.object(gb.followup, "collect_runs", return_value=({}, 0)),
+              patch.object(gb.followup, "diagnose", return_value=diag),
+              patch.object(gb, "general_feishu_config") as load_sender):
+            home = Path(tmp)
+            result = gb.run(home, self.state, None, "patrol", NOW, record=True, push=True,
+                            live_run=dict(id="run", source="schedule"))
+            self.assertEqual(result["notification"], "quiet")
+            self.assertTrue(result["recorded"])
+            self.assertEqual(gb.followup.read_history(home, self.state)["interventions"], diag["interventions"])
+            load_sender.assert_not_called()
+
+    def test_only_the_five_report_modes_still_push_and_deduplicate(self):
+        self.state["general_notify"] = True
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(feishu_notify, "_default_http_post", return_value=(200, {"code": 0})) as send):
+            home = Path(tmp)
+            self.configure_general_sender(home)
+            for mode in ("daily", "weekly", "quality", "commits", "release"):
+                report = dict(mode=mode, summary=["report"], event_key="change")
+                live = dict(id=mode, source="webhook" if mode in ("commits", "release") else "schedule")
+                for expected in ("sent", "skipped_dedupe"):
+                    self.assertEqual(gb.notify(home, self.state, report, None, NOW, live=live), expected)
+            self.assertEqual(send.call_count, 5)
+            self.assertNotIn("<at ", str(send.call_args_list))
 
     def test_no_push_without_live_schedule_and_deduplicate(self):
         def api(*args):

@@ -3032,7 +3032,7 @@ class _InMemoryProvisioningPlatform:
         if cmd[:2] == ("view", "create"):
             self.writes += 1
             vid = self._next_id("view")
-            query = {"labelFilters": _prov_flags(cmd, "--label")}
+            query = {"labelFilters": _prov_flags(cmd, "--label")} if "--label" in cmd else {}
             negated = _prov_flags(cmd, "--negate")
             if negated:
                 query["negatedFilters"] = negated
@@ -3059,7 +3059,7 @@ class _InMemoryProvisioningPlatform:
             if "--view-mode" in cmd:
                 v["display"] = {"viewMode": _prov_flag(cmd, "--view-mode")}
             if "--clear-filters" in cmd or "--label" in cmd:
-                query = {"labelFilters": _prov_flags(cmd, "--label")}
+                query = {"labelFilters": _prov_flags(cmd, "--label")} if "--label" in cmd else {}
                 negated = _prov_flags(cmd, "--negate")
                 if negated:
                     query["negatedFilters"] = negated
@@ -3713,6 +3713,8 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         agent_count_after_install = len(self.platform.agents)
         ap_count_after_install = len(self.platform.autopilots)
         view_count_after_install = len(self.platform.views)
+        self.assertEqual({v["name"] for v in self.platform.views.values()},
+                         {"mtw:业务看板", "mtw:内部调度记录", "mtw:全部"})
 
         self._run_wizard([
             "--repo-dir", str(self.repo),

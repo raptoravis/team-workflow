@@ -1341,9 +1341,11 @@ class RecurringWorkScheduleTests(unittest.TestCase):
                 meta[WORK_WINDOW_KEY] = encode_work_window(dict(
                     version=1, state="armed", mode="drain", window_mode=mode, timezone="Asia/Shanghai",
                     armed_at="2026-12-27T12:45:31Z", intake_until="2026-12-27T11:17:31Z", issue_ids=["human"]))
-                notice = nd.compact_json(dict(id="f"*32, ticket=None, reason="worker_reported_human"))
+                ticket = "1700000000.abcdef.dev.agent-dev"
+                notice = nd.compact_json(dict(id="f"*32, ticket=ticket, reason="worker_reported_human:dev"))
                 io.add_issue("human", status="in_progress", labels=("mtw:type:bug", "mtw:need-human"),
-                             metadata={"mtw_native_scope": io.scope, "mtw_human_action": "decision",
+                             metadata={"mtw_native_scope": io.scope, "mtw_ticket": ticket,
+                                       "mtw_human_action": ticket + ":decision",
                                        nd.NOTICE_KEY: notice})
                 io.add_issue("new", status="todo", labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
                              metadata={"mtw_native_scope": io.scope})
@@ -1355,7 +1357,7 @@ class RecurringWorkScheduleTests(unittest.TestCase):
                 self.assertEqual(result["dispatched"], 1)
                 self.assertEqual(result["notifications"]["unmapped"], 1)
                 self.assertEqual(io.issues["human"]["metadata"][nd.NOTICE_KEY], notice)
-                self.assertEqual(io.issues["human"]["metadata"]["mtw_human_action"], "decision")
+                self.assertEqual(io.issues["human"]["metadata"]["mtw_human_action"], ticket + ":decision")
                 self.assertFalse(queue_drain.intake_closed(meta, now))
 
     def test_late_timed_deadline_rolls_into_correct_slot_without_overriding_manual_drain(self):
