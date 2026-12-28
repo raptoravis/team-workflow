@@ -30,7 +30,8 @@ context.regression 记录按工单号关联的业务仓库和工作流提交、�
 按 objective 中的验收范围完成最小修复。不得自行增加必须先改业务后端或必须同步兜底所有故障的条件。现有 TTL、已有权限和受支持的清理接口能满足本次测试时，使用这些机制。模型自身沙箱导致的无关基线测试失败可以明确记为运行器限制，保留定向测试证据并交由独立验证器复测，不因此省略可实施的代码修复。
 环境保护、计费、账号、隐私和安全限制不能通过删除检查解除。若是配置或许可限制，明确指出所需负责人和客观恢复条件。不可把处理记录中的 100x 提示词当作验收指标。
 最后将 UTF-8 JSON 写入 context.report_dir 中的 submission.json，再执行 python "{entry}" finish --report-file "报告文件完整路径"。
-格式 {{"diagnosis":"具体根因","evidence":["文件行号或运行/评论编号、实测命令和结果"],"action":"diagnosed|wait|handoff|retry_guard|patch|project_patch|needs_human","resolution":"已完成的修复或继续所需条件","next_check_minutes":60}}。
+格式 {{"diagnosis":"具体根因","evidence":["文件行号或运行/评论编号、实测命令和结果"],"action":"diagnosed|wait|handoff|retry_guard|patch|project_patch|testcase_rework|needs_human","resolution":"已完成的修复或继续所需条件","next_check_minutes":60}}。
+仅当 mtw:type:testcase 在一阶段 Verify 转人工，已审查候选未交付，且验收记录与候选源码共同证明失败源于测试自身、无需产品或权限决策时，优先 action=testcase_rework。只读核对候选树，额外提供 "rework":{{"path":"已修改的测试文件相对路径","line":正整数,"code":"该行完整代码","failure":"逐字摘录 runs[0].verify_summary 中同时含测试框架名和失败或超时的连续原文"}}。在 diagnosis 开头写明修复点，resolution 说明保留哪些断言、如何复验。由固定程序核实后限次退回原 Testcasebot，再走 Review 和 Verify，不要求 project_worktree。环境、真实产品缺陷及原因不明时禁止使用此动作。
 工作流修复 action=patch 必须有针对性代码改动和新增回归测试。管理员启用 repair_worktrees 后，固定控制器负责临时 team-workflow worktree 的本地提交、合并与清理，模型没有 Git 写权限。业务修复 action=project_patch 只允许 context.project_worktree，必须新增或调整回归测试，并将 UTF-8 JSON 数组写入 context.report_dir/project-patch.json，每项仅含 path（仓库内相对路径）、before_sha256（原文件原始字节 SHA256，新文件为 null）、content（完整新文本）。不得给出命令。固定程序核对版本后直接写回原单 worktree，不复制到替代业务目录。其结果是交回原 Dev/Review/Verify 流水线待独立验收，不能宣称已通过、已交付或直接关闭原单。
 action=patch 必须有针对性代码改动和新增回归测试。入口会独立运行基线契约测试、检查并发修改、发布本地源码，待节点空闲后部署并跟踪原单。不得只为消除失败而弱化断言。
 action=retry_guard 仅请求后端核实真实 QA 运行版本已更新后重排，不能用自己的判断代替权限校验。action=handoff 请求当前已完成的交接重新调度。需要人工时写具体决策，不能仅重复“请人工处理”。无源码修复时禁止用 patch。
