@@ -89,6 +89,7 @@ class FakeIO:
                 "mtw:verify:stage-2",
                 "mtw:merge:pending",
                 "mtw:need-human",
+                "mtw:route:creator",
                 "mtw:regression",
                 "mtw:attempt:0",
                 "mtw:attempt:1",

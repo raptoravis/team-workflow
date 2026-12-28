@@ -56,6 +56,7 @@ from native_contract import (
     CI_MARKER,
     CI_REPAIR_LABEL,
     CONTROL_LABEL,
+    CREATOR_ROUTE_LABEL,
     DELIVERY_MARKER,
     DISPATCH_TRIGGERS,
     EXPLORE_LABEL,
@@ -758,6 +759,19 @@ class NativeDispatcher:
                     return entry.get("name") or agent_id
         return agent_id
 
+    def _worker_matches_creator(self, item, worker):
+        """Resolve agent-created issues to their human owner; unknown owners never match."""
+        if CREATOR_ROUTE_LABEL not in issue_labels(item):
+            return True
+        creator = item.get("creator_id")
+        if item.get("creator_type") == "member":
+            owner = creator
+        elif item.get("creator_type") == "agent":
+            owner = self._agent_owner_id(creator)
+        else:
+            owner = None
+        return bool(owner and self._agent_owner_id(worker["id"]) == owner)
+
     def _dispatcher_owner_id(self):
         if self.config.get("owner"):
             return self.config["owner"]
@@ -1019,6 +1033,9 @@ class NativeDispatcher:
         return active, None if active else "worker_pool_paused"
 
     def _check_role_pool_alert(self, role, *, item=None, extra_roles=(), eligible=None):
+        if item is not None and CREATOR_ROUTE_LABEL in issue_labels(item):
+            original = eligible
+            eligible = lambda w: self._worker_matches_creator(item, w) and (original is None or original(w))
         active, cause = self._matching_pool(role, extra_roles, eligible)
         if cause:
             if not any(self._pool_status.get(key) for key in (role, *extra_roles)):
@@ -2498,9 +2515,11 @@ class NativeDispatcher:
             and (w["occupied"] + w["reserved"]) < w["limit"]
         )
 
-    def _same_daemon_workers(self, role, daemon_id, ws_root=None):
+    def _same_daemon_workers(self, role, daemon_id, ws_root=None, *, item=None):
         result = []
         for w in self._pool_status.get(role, []):
+            if item is not None and not self._worker_matches_creator(item, w):
+                continue
             if w["reasons"]:
                 continue
             if daemon_id and w["daemon_id"] != daemon_id:
@@ -2511,7 +2530,8 @@ class NativeDispatcher:
         return result
 
     def _select_worker(self, role, *, preferred_id=None, daemon_id=None, ws_root=None, predicate=None,
-                       trial_item=None, trial_role=None):
+                       trial_item=None, trial_role=None, item=None):
+        item = item if item is not None else trial_item
         candidates = list(self._pool_status.get(role, []))
         policy = self.config.get("model_trial") if self.runtime_home and trial_item else None
         trial = policy and policy.get("role") == (trial_role or role)
@@ -2519,6 +2539,8 @@ class NativeDispatcher:
         if preferred_id:
             candidates.sort(key=lambda w: 0 if w["id"] == preferred_id else 1)
         for w in candidates:
+            if item is not None and not self._worker_matches_creator(item, w):
+                continue
             if not self._can_dispatch_worker(w):
                 continue
             if daemon_id and w["daemon_id"] != daemon_id:
@@ -2539,7 +2561,7 @@ class NativeDispatcher:
         return None
 
     def _select_delivery_worker(self, *, preferred_id=None, daemon_id=None, ws_root=None, predicate=None,
-                                trial_item=None, trial_role="deliver"):
+                                trial_item=None, trial_role="deliver", item=None):
         """Prefer an isolated 'deliver' pool when configured to avoid sharing stage-1 session history."""
         def eligible(worker):
             # Only a separately scoped Deliver agent may use someone else's Stage 1 receipt.
@@ -2551,13 +2573,13 @@ class NativeDispatcher:
         if self._pool_status.get("deliver"):
             w = self._select_worker(
                 "deliver", preferred_id=preferred_id, daemon_id=daemon_id, ws_root=ws_root, predicate=eligible,
-                trial_item=trial_item, trial_role=trial_role,
+                trial_item=trial_item, trial_role=trial_role, item=item,
             )
             if w:
                 return w
         return self._select_worker(
             "verify", preferred_id=preferred_id, daemon_id=daemon_id, ws_root=ws_root, predicate=eligible,
-            trial_item=trial_item, trial_role=trial_role,
+            trial_item=trial_item, trial_role=trial_role, item=item,
         )
 
     def _worker_runtime_id(self, agent_id):
@@ -3214,6 +3236,8 @@ class NativeDispatcher:
         return (
             self._is_dev_lane_issue(fresh) and not fresh.get("assignee_id")
             and fresh.get("status") == item.get("status")
+            and fresh.get("creator_id") == item.get("creator_id")
+            and fresh.get("creator_type") == item.get("creator_type")
             and issue_labels(fresh) == issue_labels(item)
             and issue_meta(fresh) == issue_meta(item)
             and not issue_meta(fresh).get("mtw_native_handoff")
@@ -3221,6 +3245,8 @@ class NativeDispatcher:
 
     def _admit_claim(self, item, worker):
         """Re-read CONTROL for every ticket, including both serial merge paths."""
+        if not self._worker_matches_creator(item, worker):
+            return False
         if self._check_control_safe_for_write() or self._maintenance == "handoff-only":
             return False
         window = work_window_summary(self._control_meta.get(WORK_WINDOW_KEY), now=self.io.now())
@@ -3261,6 +3287,8 @@ class NativeDispatcher:
             if fresh.get("assignee_id") or self._issue_runs(item["id"], active=True):
                 return False
         if self.mode == "dev" and role not in ("qa", "issue") and not self._dev_dispatch_current(item, fresh):
+            return False
+        if not self._worker_matches_creator(fresh, worker):
             return False
         if role == "qa" and ((fresh.get("status") != "todo"
                               and not (fresh.get("status") == "backlog" and ISSUE_BUG_SOURCE_LABEL in issue_labels(fresh)))
@@ -4759,6 +4787,8 @@ class NativeDispatcher:
         is_ci_fix = CI_REPAIR_LABEL in labels_set
 
         def can_merge(w):
+            if not self._worker_matches_creator(item, w):
+                return False
             if is_ci_fix:
                 return w["ci_grant"] == "auto"
             if is_opt:
@@ -5134,6 +5164,8 @@ class NativeDispatcher:
         is_testcase = exec_role == "testcase"
 
         def matches(w):
+            if not self._worker_matches_creator(item, w):
+                return False
             if daemon_id and w["daemon_id"] != daemon_id:
                 return False
             if ws_root and not same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root):
@@ -5144,12 +5176,12 @@ class NativeDispatcher:
                 return False
             d = w["daemon_id"]
             r = (w["ws_policy"] or {}).get("root")
-            vers = self._same_daemon_workers("verify", d, r)
+            vers = self._same_daemon_workers("verify", d, r, item=item)
             if is_catalog:
                 # Featurebot -> Verifybot (deterministic catalog validation, skips code Review).
                 vers = [x for x in vers if x["delivery_allow"]]
                 return bool(vers)
-            revs = self._same_daemon_workers("review", d, r)
+            revs = self._same_daemon_workers("review", d, r, item=item)
             if is_opt:
                 revs = [x for x in revs if x["has_qa_findings"]]
                 vers = [x for x in vers if x["has_qa_findings"] and x["opt_grant"].get("commit") == "allow" and x["opt_grant"].get("push") == "allow"]
@@ -5171,7 +5203,7 @@ class NativeDispatcher:
         except (TypeError, ValueError, OverflowError):
             # The regular dispatch pass isolates malformed metadata on the affected issue.
             return False
-        return self._select_worker("dev", predicate=matches) is not None
+        return self._select_worker("dev", predicate=matches, item=item) is not None
 
     def _in_retry_backoff(self, item):
         retry_until = int(issue_meta(item).get("mtw_native_retry_until") or "0")
@@ -5471,7 +5503,7 @@ class NativeDispatcher:
             self.report["waiting"] += 1
             return
 
-        verify_w = self._select_delivery_worker(predicate=lambda w: w["merge_allow"])
+        verify_w = self._select_delivery_worker(predicate=lambda w: w["merge_allow"], item=item)
         if not verify_w:
             pool = [w for role in ("deliver", "verify") for w in self._pool_status.get(role, [])]
             if not any(w["merge_allow"] for w in pool):
@@ -6966,7 +6998,7 @@ class NativeDispatcher:
                         self._escalate_human(fresh_item, "missing_intake_requests")
                         continue
                 self.report["eligible"] += 1
-                issue_w = self._select_worker("issue")
+                issue_w = self._select_worker("issue", item=item)
                 if not issue_w:
                     if not alerted_issue_pool:
                         self._check_role_pool_alert("issue", item=item)
@@ -7058,7 +7090,7 @@ class NativeDispatcher:
                 except ValueError:
                     self._blocked_handoff(item, "invalid_qa_path")
                     continue
-                qa_w = self._select_worker("qa", predicate=eligible)
+                qa_w = self._select_worker("qa", predicate=eligible, item=item)
                 if not qa_w:
                     draining = self._intake_closed()
                     if not is_refactor or draining:

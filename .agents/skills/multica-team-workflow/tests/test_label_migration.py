@@ -55,7 +55,7 @@ class LabelMigration(unittest.TestCase):
                  "type:bug", "type:feature", "type:optimization", "type:testcase", "type:catalog",
                  "type:ci-repair", "type:explore", "type:dispatch-control", "type:pr",
                  "intake:pending", "review:pending", "verify:stage-1", "verify:stage-2", "verify:deliver", "verify:ci", "merge:pending", "need-human",
-                 "quota-retry", "regression", *(f"attempt:{i}" for i in range(4))}
+                 "quota-retry", "regression", "route:creator", *(f"attempt:{i}" for i in range(4))}
         self.assertEqual(WORKFLOW_LABELS, {"mtw:" + name for name in names})
         self.assertEqual(POLICY["managed_labels"], sorted(WORKFLOW_LABELS))
         self.assertEqual(transition("verify", "regression", stage="mtw:verify:stage-2")["add"], "mtw:regression")

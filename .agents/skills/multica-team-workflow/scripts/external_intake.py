@@ -9,7 +9,7 @@ import uuid
 
 import multica_api
 import queue_drain
-from native_contract import (ISSUE_BUG_SOURCE_LABEL, ISSUEBOT_TYPES, canonical_text, issue_labels,
+from native_contract import (CREATOR_ROUTE_LABEL, ISSUE_BUG_SOURCE_LABEL, ISSUEBOT_TYPES, canonical_text, issue_labels,
                              issue_meta, parse_json_str, resolve_issue_priority, scope_digest)
 from runtime_bundle import installed_home
 
@@ -81,7 +81,8 @@ def eligible(item, cfg, kind):
     """Only an explicitly assigned, unclaimed business issue may be enrolled."""
     agent = cfg["issuebot_agent"]["id"]
     labels, meta = issue_labels(item), issue_meta(item)
-    workflow = {name for name in labels if name.startswith("mtw:")}
+    # A routing preference does not make an otherwise external issue managed.
+    workflow = {name for name in labels if name.startswith("mtw:")} - {CREATOR_ROUTE_LABEL}
     keys = {key for key in meta if key.startswith("mtw_")}
     return (item.get("workspace_id") == cfg["workspace"] and item.get("project_id") == cfg["project"]
             and item.get("assignee_type") == "agent" and item.get("assignee_id") == agent

@@ -95,6 +95,21 @@ class ExternalIntakeTest(unittest.TestCase):
         self.assertTrue(self.d._is_dev_lane_issue(dict(self.item, description=None)))
         self.assertEqual(self.verify(), ("mtw:type:bug", None))
 
+    def test_creator_routing_survives_external_intake_and_member_creator_is_used(self):
+        self.item.update(creator_type="member", creator_id="user-1")
+        self.item["labels"].append({"name": contract.CREATOR_ROUTE_LABEL})
+        self.cli.agents["dev-1"]["owner_id"] = "user-1"
+        self.cli.agents["rev-1"]["owner_id"] = "user-1"
+        self.cli.agents["ver-1"]["owner_id"] = "user-1"
+        self.d._inspect_pools()
+        self.assertEqual(self.submit()["status"], "queued")
+        self.assertIn(contract.CREATOR_ROUTE_LABEL, contract.issue_labels(self.item))
+        self.run["status"] = "completed"
+        self.d._run_dev_lane([self.item])
+        self.assertEqual(self.item["assignee_id"], "dev-1")
+        self.assertEqual(self.item["creator_id"], "user-1")
+        self.assertEqual(self.verify(), ("mtw:type:feature", None))
+
     def test_labels_and_metadata_cannot_replace_issuebot_comment(self):
         self.submit()
         c = self.cli.comments[self.iid][0]
