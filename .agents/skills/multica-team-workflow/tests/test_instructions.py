@@ -202,6 +202,9 @@ class InstructionContracts(unittest.TestCase):
     def test_qa_dev_login_and_blocker_report(self):
         scope = dict(repository="github.com/raptoravis/dokiworlds", branch="dev")
         result = instructions.doki_qa_instructions(scope, "D:/repo", "D:/runtime")
+        self.assertIn("优先使用 ego-browser", result)
+        self.assertIn("ego-browser 无法满足隔离或验收要求时", result)
+        self.assertIn("不得降低断言或将不同版本的证据混用", result)
         self.assertIn("doki_qa.mjs", result)
         self.assertIn('openQA("D:/repo", runId, sha', result)
         self.assertIn('{reconnect:{slot, packId}}', result)
