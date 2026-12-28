@@ -11,6 +11,21 @@ from naming import bot_name,chosen_name,local_name,naming_options
 
 
 class Naming(unittest.TestCase):
+    def test_rsi_roles_use_shared_prefix_postfix_and_node_overrides(self):
+        from project_rsi_setup import desired_agent_name
+        state = dict(member="raptoravis", machine="pc-work", postfix="-{machine}", set_id="admin")
+        self.assertEqual(desired_agent_name(state, "python"), "mtw:RSI-raptoravis-pc-work")
+        self.assertEqual(desired_agent_name(state, "codex", repair=True), "mtw:RSIFix-raptoravis-pc-work")
+        state["postfix"] = "-{machine}-{engine}-{provider}-{set}"
+        self.assertEqual(desired_agent_name(state, "python"), "mtw:RSI-raptoravis-pc-work-python-python-admin")
+        self.assertEqual(desired_agent_name(state, "codex", repair=True), "mtw:RSIFix-raptoravis-pc-work-cd-codex-admin")
+        args = argparse.Namespace(postfix=None, node_postfix=["rsi.python=-巡检", "rsi-repair.codex=-修复"])
+        _, state["node_postfix"], _ = naming_options(args, state)
+        self.assertEqual(desired_agent_name(state, "python"), "mtw:RSI-raptoravis-巡检")
+        self.assertEqual(desired_agent_name(state, "codex", repair=True), "mtw:RSIFix-raptoravis-修复")
+        state.update(postfix="", node_postfix={})
+        self.assertEqual(desired_agent_name(state, "python"), "mtw:RSI-raptoravis")
+
     def test_postfix_forms_and_literal_append(self):
         self.assertEqual(bot_name("qa","raptoravis","pc-work","codex"),"mtw:QA-raptoravis-pc-work-cd")
         cases={"":"QA-raptoravis","-custom":"QA-raptoravis-custom","[{machine}-{engine}]":"QA-raptoravis[pc-work-cd]",

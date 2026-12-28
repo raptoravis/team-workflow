@@ -222,7 +222,9 @@ Watchdog、General 项目巡检和 RSI 的常规扫描执行固定 Python 脚本
 | **Watchdog 健康巡检** | 每 5 分钟检查一次：自动化有没有连续失败，心跳是否过期，排队是否积压，额度有没有出问题。发现异常就发飞书提醒。每个工作日早上工作窗口打开时，也由它自动恢复流水线。安装管理员套件时自动配好 |
 | **General 项目巡检** | 每 4 小时统计一次工单风险，例如需要人工介入、阻塞、超期、长时间没进展的单。已经被 Watchdog 报过的问题不会重复报。安装 Generalbot 时自动配好 |
 | **mtw:RSI**（管理员默认启用） | 检查人工交接、慢任务和 Token 消耗。按需派给 RSI 修复节点分析根因，独立验证修复后发布并复查原单 |
-| **mtw:RSI-修复** | 创建时优先复用本项目 Generalbot 的模型和运行时，未安装 Generalbot 时复用 Dispatchbot 的配置。读取单个案例的相关证据，在案例目录提出修复和回归测试，提交结构化结果 |
+| **mtw:RSIFix** | 创建时优先复用本项目 Generalbot 的模型和运行时，未安装 Generalbot 时复用 Dispatchbot 的配置。读取单个案例的相关证据，在案例目录提出修复和回归测试，提交结构化结果 |
+
+两个 RSI 节点使用统一命名规则：`mtw:RSI-<member><postfix>` 和 `mtw:RSIFix-<member><postfix>`。后缀沿用本套 `--postfix`，支持 `--node-postfix rsi.python=...` 和 `--node-postfix rsi-repair.<provider>=...` 单独设置；`{engine}` / `{provider}` 在巡检节点使用 `python`，修复节点使用其实际模型运行时的 provider。完整更新会将旧短名、旧 scope 名或 `RSI-修复` 前缀迁移到统一名称，保留 BOT ID、案例和规则绑定。重名或待改名节点仍在运行时停止，不接管其他节点。也可执行 `project_rsi_setup.py sync --state-dir "<缓存目录>" --apply` 单独同步 RSI 运行版本和名称，保留规则暂停状态。
 
 ### RSI 自动恢复目标与修复位置
 

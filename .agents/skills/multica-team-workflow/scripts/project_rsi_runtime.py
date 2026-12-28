@@ -11,6 +11,9 @@ ENTRY = "project_rsi_runtime.py"
 
 
 def agent_name(binding, *, repair=False):
+    node = binding.get("engineer", {}) if repair else binding
+    if node.get("agent_name"):
+        return node["agent_name"]
     base = "mtw:RSI-修复" if repair else "mtw:RSI"
     return f"{base}-{binding['scope']}" if binding.get("scoped_names") else base
 

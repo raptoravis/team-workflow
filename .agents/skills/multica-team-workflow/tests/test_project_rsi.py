@@ -19,6 +19,18 @@ from setup_workflow import WORKFLOW_VERSION
 
 
 class ProjectRSI(unittest.TestCase):
+    def test_legacy_and_recorded_node_names_remain_readable(self):
+        from project_rsi_runtime import agent_name
+        binding = dict(scope="scope")
+        self.assertEqual(agent_name(binding), "mtw:RSI")
+        self.assertEqual(agent_name(binding, repair=True), "mtw:RSI-修复")
+        binding["scoped_names"] = True
+        self.assertEqual(agent_name(binding), "mtw:RSI-scope")
+        self.assertEqual(agent_name(binding, repair=True), "mtw:RSI-修复-scope")
+        binding.update(agent_name="mtw:RSI-alex-desk", engineer=dict(agent_name="mtw:RSI-修复-alex-desk"))
+        self.assertEqual(agent_name(binding), "mtw:RSI-alex-desk")
+        self.assertEqual(agent_name(binding, repair=True), "mtw:RSI-修复-alex-desk")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
