@@ -108,35 +108,69 @@ export async function attachFrontend(browser, client, session, managed, candidat
     } }
 }
 
+async function clearPlaytestOverlay(page) {
+  const frame = page.locator('[data-testid="conversation-frame"]:visible').first()
+  const chapter = page.getByTestId('chapter-transition')
+  const panel = page.locator('[data-system-panel="true"]:visible, [data-object-conversation="true"]:visible, [role="dialog"]:visible').first()
+  if (await chapter.isVisible()) {
+    await chapter.getByRole('button', { name: /^(Continue|繼續|继续)$/i }).click({ timeout: 5000 })
+    await chapter.waitFor({ state: 'hidden', timeout: 10000 })
+  } else if (await frame.isVisible()) {
+    const next = frame.getByTestId('opening-arrival-continue')
+    const close = frame.getByRole('button', { name: /^(Close conversation|Back to scene|End conversation|Leave conversation|關閉對話|結束對話)$/i }).first()
+    if (await next.isVisible()) await next.click({ timeout: 5000 })
+    else if (await close.isVisible()) await close.click({ timeout: 5000 })
+    else await page.keyboard.press('Escape')
+    await frame.waitFor({ state: 'hidden', timeout: 10000 })
+  } else if (await panel.isVisible()) {
+    // Dismiss only. Never accept a dialog, submit a form or force a click through it.
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'hidden', timeout: 5000 })
+  } else return false
+  return true
+}
+
 export async function returnToEditor(page, origin, pack, version) {
   const current = new URL(page.url())
   if (current.origin !== origin || current.pathname !== '/create/playtest/' + encodeURIComponent(version) ||
       current.searchParams.get('packId') !== pack) throw Error('Not on the original playtest')
   // Scope both controls to the toolbar. A nested "details a" filter searches
   // for a second details element and cannot find the menu it is filtering.
-  let step = 'opening'
+  let step = 'desktop'
   try {
-    const frame = page.getByTestId('conversation-frame').first()
-    if (await frame.isVisible()) {
-      const next = frame.getByTestId('opening-arrival-continue')
-      const close = frame.getByRole('button', { name: /^(Close conversation|Back to scene|End conversation|Leave conversation|關閉對話|結束對話)$/i }).first()
-      if (await next.isVisible()) await next.click({ timeout: 10000 })
-      else if (await close.isVisible()) await close.click({ timeout: 10000 })
-      else await page.keyboard.press('Escape')
-      await frame.waitFor({ state: 'hidden', timeout: 12000 })
-    }
-    step = 'toolbar'
+    await page.getByTestId('mobile-stage').waitFor({ state: 'hidden', timeout: 25000 })
+    await page.getByTestId('world-layout').waitFor({ state: 'visible', timeout: 25000 })
     const toolbar = page.getByRole('complementary', { name: /^(Playtest|試玩|试玩)$/i })
     const menu = toolbar.locator('details')
-    await menu.waitFor({ state: 'visible', timeout: 30000 })
-    if (!await menu.evaluate(el => el.open)) await menu.locator('summary').click({ timeout: 15000 })
+    // The desktop portal may mount before a chapter or conversation takes focus.
+    // Re-evaluate overlays while waiting for a genuinely interactive toolbar.
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (page.url() !== current.href) throw Error('Playtest changed')
+      step = 'opening'
+      if (await clearPlaytestOverlay(page)) continue
+      step = 'toolbar-visible'
+      if (!await menu.isVisible() || !await toolbar.evaluate(el => {
+        const style = getComputedStyle(el)
+        return style.pointerEvents !== 'none' && Number(style.opacity) > 0
+      })) {
+        await page.waitForTimeout(400)
+        continue
+      }
+      step = 'toolbar-toggle'
+      if (!await menu.evaluate(el => el.open)) {
+        const summary = menu.locator('summary')
+        await summary.press('Enter', { timeout: 5000 })
+      }
+      if (await menu.evaluate(el => el.open)) break
+    }
+    if (!await menu.evaluate(el => el.open, undefined, { timeout: 3000 })) throw Error('Toolbar did not open')
     step = 'return-link'
     const path = '/create/deck/' + encodeURIComponent(pack)
     const back = menu.getByRole('link', { name: /^(Back to editor|返回編輯器|回到編輯器|返回编辑器)$/i })
     await back.waitFor({ state: 'visible', timeout: 15000 })
     const href = new URL(await back.getAttribute('href'), origin)
     if (href.origin !== origin || href.pathname !== path) throw Error('Editor target mismatch')
-    await back.click({ timeout: 15000 })
+    await back.press('Enter', { timeout: 15000 })
     step = 'editor-navigation'
     await page.waitForURL(url => url.origin === origin && url.pathname === path,
       { waitUntil: 'domcontentloaded', timeout: 90000 })

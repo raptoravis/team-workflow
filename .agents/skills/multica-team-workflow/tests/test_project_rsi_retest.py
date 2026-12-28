@@ -175,7 +175,8 @@ class TechnicalHandoff(unittest.TestCase):
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-direct"), item))
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-play"), item))
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-editor"), item))
-        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-opening"), dict(status="verified")):
+        self.assertTrue(retest.changed_transport(dict(previous, case="candidate-opening"), item))
+        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-toolbar"), dict(status="verified")):
             self.assertFalse(retest.changed_transport(dict(previous, **change), item))
 
     def test_previous_step_event_does_not_starve_a_retry_after_merge_hold(self):

@@ -147,7 +147,7 @@ def template(name: str) -> str:
             "在原登记工作树启动 Verify Skill 隔离栈，核实 Doctor，使用已启动的前端回环地址。"
             "通过 __SCRIPTS__/doki_candidate.mjs 导入 openCandidateQA，执行 const qa=await openCandidateQA(工单UUID,本次Run的UUID,隔离栈的绝对 state-dir)。"
             "先设定 qa.page 的竖屏尺寸，执行 const card=await qa.openWorks()。入口按原稿指纹和编辑链接唯一匹配作品卡。执行 await qa.playOriginal(card) 点击作品卡的 Play 按钮并核对目标稿件，勿自行等待旧版链接或重放点击。"
-            "390×844 Continue 后同页切到 1440×900，检查素材渲染、播放与控制台，先记录 await qa.check() 媒体证据，再执行 await qa.returnToEditor() 关闭 conversation-frame 开场对话并经 Playtest 工具栏回到原稿，核对编辑器。失败时只记录 opening、toolbar、return-link 或 editor-navigation 阶段。勿手拼嵌套 details 选择器。"
+            "390×844 Continue 后同页切到 1440×900，检查素材渲染、播放与控制台，先记录 await qa.check() 媒体证据，再执行 await qa.returnToEditor() 等待桌面布局、关闭遮挡后用键盘打开 Playtest 工具栏并回到原稿，核对编辑器。失败时记录脱敏失败阶段。勿手拼嵌套 details 选择器。"
             "记录 await qa.check() 的候选树、媒体响应和异常，单列统计。"
             "finally 关闭 qa.browser 并清理隔离栈。"
             "不得将账号凭据交给候选服务，不得用其他草稿或仅单测替代。"

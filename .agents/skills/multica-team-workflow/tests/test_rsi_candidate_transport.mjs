@@ -67,19 +67,31 @@ test('candidate API stays scoped to the reviewed pack without creation, replacem
 test('uses the actual toolbar menu and returns only to the bound editor', async () => {
   const origin = 'http://127.0.0.1:7360'
   const actions = []
-  const menu = { waitFor: async () => {}, evaluate: async () => false,
-    locator: s => ({ click: async () => actions.push(s) }),
+  let open = false, interactive = false, overlay = ''
+  const menu = { isVisible: async () => true, evaluate: async () => open,
+    locator: s => ({ press: async key => { assert.equal(key, 'Enter'); actions.push(s); open = true } }),
     getByRole: role => ({ waitFor: async () => {}, getAttribute: async () => '/create/deck/mine',
-      click: async () => actions.push(role) }) }
-  const frame = { isVisible: async () => true, getByTestId: () => ({ isVisible: async () => false }),
+      press: async key => { assert.equal(key, 'Enter'); actions.push(role) } }) }
+  const mask = name => ({
+    isVisible: async () => overlay === name, getByTestId: () => ({ isVisible: async () => false }),
     getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
-    waitFor: async opts => { assert.equal(opts.state, 'hidden') } }
+    waitFor: async opts => {
+      assert.equal(opts.state, 'hidden')
+      overlay = name === 'frame' ? 'panel' : ''
+      interactive = !overlay
+    },
+  })
   const page = {
-    getByTestId: id => { assert.equal(id, 'conversation-frame'); return {first: () => frame} },
+    getByTestId: id => ({
+      isVisible: async () => false,
+      waitFor: async opts => { assert.equal(opts.state, id === 'world-layout' ? 'visible' : 'hidden') },
+    }),
+    locator: selector => ({ first: () => mask(selector.includes('conversation-frame') ? 'frame' : 'panel') }),
+    waitForTimeout: async () => { overlay = 'frame' },
     keyboard: { press: async key => actions.push(key) },
     url: () => origin + '/create/playtest/v1?packId=mine',
     getByRole: role => { assert.equal(role, 'complementary'); return {
-      locator: s => { assert.equal(s, 'details'); return menu },
+      locator: s => { assert.equal(s, 'details'); return menu }, evaluate: async () => interactive,
     } },
     waitForURL: async f => {
       assert.ok(f(new URL(origin + '/create/deck/mine')))
@@ -88,11 +100,11 @@ test('uses the actual toolbar menu and returns only to the bound editor', async 
   }
   await returnToEditor(page, origin, 'mine', 'v1')
   await assert.rejects(returnToEditor(page, origin, 'other', 'v1'), /original/)
-  assert.deepEqual(actions, ['Escape', 'summary', 'link'])
-  frame.isVisible = async () => false
+  assert.deepEqual(actions, ['Escape', 'Escape', 'summary', 'link'])
+  open = false
   menu.getByRole = () => ({waitFor: async () => {}, getAttribute: async () => '/create/deck/wrong'})
   await assert.rejects(returnToEditor(page, origin, 'mine', 'v1'), /return-link/)
-  assert.deepEqual(actions, ['Escape', 'summary', 'link', 'summary'])
+  assert.deepEqual(actions, ['Escape', 'Escape', 'summary', 'link', 'summary'])
 })
 
 test('public fixture API cannot issue a direct save deletion', () => {
