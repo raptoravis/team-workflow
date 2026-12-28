@@ -734,8 +734,16 @@ export async function ensureFallbackDraft(scenario, owner, api, check) {
     const preview = await api(path + '/deck-preview')
     if (preview.packId !== draft.packId || preview.visibility !== 'private' || preview.published !== false ||
         preview.canEdit !== true || preview.versionKind !== 'draft' || preview.actionRulesVersion !== 3 ||
-        preview.manifest?.language !== 'en' || !Array.isArray(preview.manifest.tools)) {
+        !Array.isArray(preview.manifest?.tools)) {
       throw Error('Unsafe English fallback QA preview')
+    }
+    // The compact deck preview can omit language; verify it on the same draft.
+    const detail = preview.manifest.language === undefined ? await api(path) : preview
+    if (detail.packId !== draft.packId || detail.visibility !== 'private' || detail.published !== false ||
+        detail.versionKind !== 'draft' || detail.manifest?.language !== 'en' ||
+        (detail !== preview && (typeof preview.versionId !== 'string' || !preview.versionId ||
+          detail.versionId !== preview.versionId))) {
+      throw Error('Unsafe English fallback QA draft language or version')
     }
     const frame = await api(path + '/v3-framework')
     const tools = frame.toolFramework?.tools
