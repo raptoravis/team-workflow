@@ -316,7 +316,7 @@ def reconcile_rules(state, binding, cli, *, force):
         require(force or agent["status"] == "idle", "分析节点仍在运行，请等待其提交")
 
 
-def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objective_file=None, unattended_validation=False,
+def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objective_file=None, unattended_validation=False, queue=False,
               requested=None, force=False, repair_worktrees=None, project_repairs=None):
     # A processing pass acquires the installation lock only around deployment.
     # Holding it here would make the same pass's non-reentrant deploy lock fail.
@@ -373,10 +373,21 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                     text = objective_file.read_text(encoding="utf-8-sig")
                     require(len(text.strip()) >= 30, "验证目标需要具体说明")
                     data = journal(home, state)
-                    require(not any(c.get("status") in {"reserved", "running"} for c in data["cases"].values()),
+                    active = [c for c in data["cases"].values() if c.get("status") in {"reserved", "running"}]
+                    focus = data.get("focus") or {}
+                    require(not focus or focus.get("until", 0) <= now.timestamp()
+                            or (focus.get("case") and not any(c.get("packet", {}).get("objective") for c in active)),
+                            "先前仍有未执行或正在分析的指定目标")
+                    require(not active or (queue and all(c["issue"] != target["id"] for c in active)),
                             "已有活动分析案例")
+                    validation = data.get("validation") or {}
+                    require(validation.get("until", 0) <= now.timestamp() or validation.get("case"),
+                            "请等待无人干预验证选定案例")
                     data["focus"] = dict(issue=target["id"], objective=text, until=int(now.timestamp()) + 14400)
                     save(home / JOURNAL, data)
+                    if queue:
+                        require(journal(home, state)["focus"] == data["focus"], "指定复查排队未确认")
+                        return dict(queued=target["identifier"], until=data["focus"]["until"])
                 report = scan(home, state, cli, now, scheduled=True, authorize=authorize)
                 report["reasoning"] = reconcile(home, state, binding, cli, report, now, scheduled=True, authorize=authorize)
                 log = api.load(home / HISTORY)
@@ -474,6 +485,7 @@ def main(argv=None):
                    help="显式授权 RSI 按案例创建 team-workflow worktree，独立验证后本地提交、合并 main 并清理；不含推送")
     p.add_argument("--issue", help="管理员明确要求立即验证的本项目工单")
     p.add_argument("--objective-file", type=Path, help="重点案例的 UTF-8 验证目标")
+    p.add_argument("--queue", action="store_true", help="仅登记指定复查，待下一次空闲巡检处理，不打断当前分析")
     p.add_argument("--unattended-validation", action="store_true", help="单独资助普通筛选的一个案例及有限修订，不指定目标或增加权限")
     args = p.parse_args(argv)
     if (args.repair_worktrees is not None or args.project_repairs is not None) and args.operation != "enable":
@@ -484,10 +496,13 @@ def main(argv=None):
         p.error("--apply 仅适用于 enable、disable、sync 或 run")
     if bool(args.issue) != bool(args.objective_file) or args.issue and (args.operation != "run" or not args.apply):
         p.error("--issue 与 --objective-file 需配合 run --apply")
+    if args.queue and not args.issue:
+        p.error("--queue 必须指定 --issue 与 --objective-file")
     try:
         result = configure(args.state_dir.resolve(), args.operation, args.apply, issue=args.issue,
                            objective_file=args.objective_file.absolute() if args.objective_file else None,
-                           unattended_validation=args.unattended_validation, repair_worktrees=args.repair_worktrees, project_repairs=args.project_repairs)
+                           unattended_validation=args.unattended_validation, queue=args.queue,
+                           repair_worktrees=args.repair_worktrees, project_repairs=args.project_repairs)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as exc:
         if isinstance(exc, ValueError):
