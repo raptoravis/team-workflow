@@ -28,8 +28,10 @@ from setup_workflow import git, repository_id
 from testbot_deploy import DOKI, qa_versions
 from resources import save
 LEGACY_NAME = "legacy-name"
+MOBILE_PKCE_OAUTH = "mobile-pkce-oauth"
 SCOPE = {
     LEGACY_NAME: ("character-creation-avatar-upgrade", LEGACY_NAME),
+    MOBILE_PKCE_OAUTH: ("expo-mobile-app-webview-bridge", "pkce-google-oauth"),
     "guest-action-save": ("v3-post-action-npc-reaction-english-opening", "guest-action-save"),
     "chapter-travel": ("v3-objective-route-recap", "chapter-travel-scope"),
     "legacy-sqlite-migration": ("guest-trial-save-transfer", "legacy-sqlite-migration"),
@@ -92,8 +94,17 @@ GUEST_ACTION_CASES = (
     "test_greystone_unconfirmed_commit_recovers_once_and_replays[rolled-back]",
     "test_greystone_unconfirmed_commit_recovers_once_and_replays[lost-ack]",
 )
+MOBILE_PKCE_OAUTH_CASES = (
+    "test_mobile_google_oauth_happy_path_and_single_use",
+    "test_mobile_google_oauth_rejects_csrf_cookie_and_pkce_mismatches",
+    "test_mobile_google_oauth_rejects_expired_ticket_and_code",
+    "test_mobile_google_oauth_rejects_suspended_account",
+    "test_mobile_google_oauth_start_purges_abandoned_rows",
+    "test_mobile_google_oauth_supports_expo_go_redirect_and_blocks_open_redirects",
+)
 FIXED_CASES = {
     LEGACY_NAME: ("test_legacy_avatar_home",),
+    MOBILE_PKCE_OAUTH: MOBILE_PKCE_OAUTH_CASES,
     GUEST_PREVIEW: tuple(f"{name}[{variant}]" for name, variants in GUEST_PREVIEW_TESTS.items()
                          for variant in variants),
     HANDOVER: HANDOVER_CASES,
@@ -102,6 +113,7 @@ FIXED_CASES = {
                "loopback-assets": ("test_pull_draft_loopback_forwarded_host_origin",)}
 PYTEST = {
     LEGACY_NAME: ["test_mtw_legacy_avatar_home.py"],
+    MOBILE_PKCE_OAUTH: ["test_mobile_oauth.py::" + name for name in MOBILE_PKCE_OAUTH_CASES],
     GUEST_PREVIEW: ["test_operation_view.py::" + name for name in GUEST_PREVIEW_TESTS],
     HANDOVER: ["test_mtw_synthetic_handover.py"],
     QUEST_GATES: ["test_mtw_synthetic_quest_gates.py"],
@@ -336,8 +348,10 @@ def run(args, cwd, env, timeout=240, *, input=None):
         return subprocess.CompletedProcess(str_args, proc.returncode, stdout, None)
 
 
-def extract(repo, dest, sha, web):
+def extract(repo, dest, sha, web, *, mobile=False):
     paths = ["backend", "packages", "scripts", "frontend" if web else "frontend/messages"]
+    if mobile:
+        paths.append("mobile/src/lib")
     extract_paths(repo, dest, sha, paths)
 
 
@@ -476,6 +490,418 @@ def run_legacy_name_components(frontend, env):
                        frontend.parent / "legacy-name-components.json",
                        test_name="checks the isolated home payload in both locales")
     return dict(component_cases=count, home_http={"en": 200, "zh-TW": 200})
+
+
+MOBILE_PKCE_BRIDGE_TEST = r'''// MTW isolated /auth/mobile bridge page verification.
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { NextIntlClientProvider } from 'next-intl'
+import { afterEach, expect, it, vi } from 'vitest'
+import MobileAuthPage from '@/app/auth/mobile/page'
+import english from '../../../messages/en.json'
+
+let currentParams = new URLSearchParams()
+const mocks = vi.hoisted(() => ({ loadGoogle: vi.fn(async () => {}) }))
+
+vi.mock('next/navigation', () => ({ useSearchParams: () => currentParams }))
+vi.mock('@/auth/google', async importOriginal => ({
+  ...await importOriginal<typeof import('@/auth/google')>(),
+  loadGoogleIdentity: mocks.loadGoogle,
+}))
+
+afterEach(() => {
+  cleanup()
+  vi.clearAllMocks()
+  vi.restoreAllMocks()
+  delete window.google
+  currentParams = new URLSearchParams()
+})
+
+function renderBridge() {
+  return render(
+    <NextIntlClientProvider locale="en" messages={english}>
+      <MobileAuthPage />
+    </NextIntlClientProvider>,
+  )
+}
+
+it('shows missing-ticket error link without calling bind for malformed ticket', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+  currentParams = new URLSearchParams({ ticket: 'short' })
+
+  renderBridge()
+
+  expect(await screen.findByText(english.mobileAuth.missingTicket)).toBeTruthy()
+  const link = screen.getByRole('link', { name: english.mobileAuth.returnToApp })
+  expect(link.getAttribute('href')).toBe('dokiworlds://auth-callback?error=missing_ticket')
+  expect(fetchSpy).not.toHaveBeenCalled()
+  expect(consoleError).not.toHaveBeenCalled()
+})
+
+it('binds valid ticket, mounts GIS redirect button, and uses returned exp:// callback', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const initialize = vi.fn()
+  const renderButton = vi.fn()
+  window.google = { accounts: { id: { initialize, renderButton, prompt: vi.fn() } } }
+  const expoReturn = 'exp://127.0.0.1:8081/--/auth-callback'
+  const ticket = 'mtw_valid_ticket_1234567890abcdef'
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(JSON.stringify({ ok: true, returnUrl: expoReturn }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  )
+  currentParams = new URLSearchParams({ ticket })
+
+  renderBridge()
+
+  await waitFor(() => expect(renderButton).toHaveBeenCalledOnce())
+  expect(fetchSpy).toHaveBeenCalledWith(
+    '/api/auth/mobile/oauth/bind',
+    expect.objectContaining({
+      method: 'POST',
+      credentials: 'same-origin',
+      body: JSON.stringify({ ticket }),
+    }),
+  )
+  expect(initialize).toHaveBeenCalledWith(
+    expect.objectContaining({
+      ux_mode: 'redirect',
+      login_uri: `${window.location.origin}/api/auth/mobile/google/callback`,
+    }),
+  )
+  expect(renderButton.mock.calls[0][1]).not.toHaveProperty('state')
+  const cancel = screen.getByRole('link', { name: english.mobileAuth.cancelAndReturn })
+  expect(cancel.getAttribute('href')).toBe(`${expoReturn}?error=cancelled`)
+  expect(consoleError).not.toHaveBeenCalled()
+})
+
+it('shows expired-ticket link when bind rejects with 400', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const ticket = 'mtw_expired_ticket_1234567890abcd'
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(JSON.stringify({ detail: 'expired' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  )
+  currentParams = new URLSearchParams({ ticket })
+
+  renderBridge()
+
+  expect(await screen.findByText(english.mobileAuth.missingTicket)).toBeTruthy()
+  const link = screen.getByRole('link', { name: english.mobileAuth.returnToApp })
+  expect(link.getAttribute('href')).toBe('dokiworlds://auth-callback?error=expired_ticket')
+  expect(consoleError).not.toHaveBeenCalled()
+})
+
+it('shows failure state on injected 500 bind error and recovers on retry', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const initialize = vi.fn()
+  const renderButton = vi.fn()
+  window.google = { accounts: { id: { initialize, renderButton, prompt: vi.fn() } } }
+  const ticket = 'mtw_retry_ticket_1234567890abcdef'
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response('server error', { status: 500 }))
+    .mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, returnUrl: 'dokiworlds://auth-callback' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+  currentParams = new URLSearchParams({ ticket })
+
+  renderBridge()
+
+  expect(await screen.findByText(english.mobileAuth.googleLoadFailed)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: english.mobileAuth.retry }))
+
+  await waitFor(() => expect(renderButton).toHaveBeenCalledOnce())
+  expect(fetchSpy).toHaveBeenCalledTimes(2)
+  expect(screen.queryByText(english.mobileAuth.googleLoadFailed)).toBeNull()
+  expect(consoleError).not.toHaveBeenCalled()
+})
+'''
+
+
+MOBILE_PKCE_CLIENT_TEST = r'''// MTW isolated mobile PKCE & OAuth deduplication / FIFO cache verification.
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import * as nodeModule from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { resolve } from 'node:path'
+
+const store = new Map()
+globalThis.__MTW_MOBILE_OAUTH_MOCKS__ = {
+  Platform: { OS: 'ios' },
+  secureStore: {
+    getItemAsync: async key => store.get(key) ?? null,
+    setItemAsync: async (key, value) => { store.set(key, value) },
+    deleteItemAsync: async key => { store.delete(key) },
+  },
+}
+
+const MOCKS = {
+  'test-mock:///react-native': 'export const Platform = globalThis.__MTW_MOBILE_OAUTH_MOCKS__.Platform;',
+  'test-mock:///expo-secure-store': [
+    'const s = globalThis.__MTW_MOBILE_OAUTH_MOCKS__.secureStore;',
+    'export const getItemAsync = k => s.getItemAsync(k);',
+    'export const setItemAsync = (k, v) => s.setItemAsync(k, v);',
+    'export const deleteItemAsync = k => s.deleteItemAsync(k);',
+  ].join('\n'),
+}
+
+if (typeof nodeModule.registerHooks !== 'function') {
+  throw new Error('Node registerHooks required for isolated mobile PKCE verification')
+}
+
+nodeModule.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'react-native') return { url: 'test-mock:///react-native', shortCircuit: true }
+    if (specifier === 'expo-secure-store') return { url: 'test-mock:///expo-secure-store', shortCircuit: true }
+    try {
+      return nextResolve(specifier, context)
+    } catch (error) {
+      if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\.[a-z0-9]+$/i.test(specifier)) {
+        return nextResolve(`${specifier}.ts`, context)
+      }
+      throw error
+    }
+  },
+  load(url, context, nextLoad) {
+    const source = MOCKS[url]
+    if (source) return { format: 'module', shortCircuit: true, source }
+    return nextLoad(url, context)
+  },
+})
+
+const libDir = resolve(process.argv[2], 'src/lib')
+const oauth = await import(pathToFileURL(resolve(libDir, 'mobile-oauth.ts')).href)
+const oauthStore = await import(pathToFileURL(resolve(libDir, 'mobile-oauth-store.ts')).href)
+
+const passed = []
+
+// 1. PKCE S256, draft generation, allowlist callback URL resolution, and callback parsing.
+{
+  const verifier = 'doki_pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz'
+  const expected = createHash('sha256').update(verifier, 'ascii').digest('base64url')
+  assert.equal(oauth.pkceS256(verifier), expected)
+
+  const draft = oauth.createMobileOAuthSessionDraft()
+  assert.match(draft.state, /^[A-Za-z0-9_-]{16,128}$/)
+  assert.match(draft.codeVerifier, /^[A-Za-z0-9._~-]{43,128}$/)
+  assert.equal(draft.codeChallenge, oauth.pkceS256(draft.codeVerifier))
+
+  assert.equal(
+    oauth.buildMobileAuthWebUrl('https://dev.aimeng.ai/', 'ticket_123', 'zh-TW'),
+    'https://dev.aimeng.ai/auth/mobile?ticket=ticket_123&lang=zh-TW',
+  )
+  assert.equal(
+    oauth.resolveMobileOAuthCallbackUrl(() => 'exp://192.168.1.25:8081/--/auth-callback'),
+    'exp://192.168.1.25:8081/--/auth-callback',
+  )
+  assert.equal(
+    oauth.resolveMobileOAuthCallbackUrl(() => 'dokiworlds:///auth-callback'),
+    'dokiworlds://auth-callback',
+  )
+  assert.equal(
+    oauth.resolveMobileOAuthCallbackUrl(() => 'https://evil.example/steal'),
+    'dokiworlds://auth-callback',
+  )
+  assert.deepEqual(
+    oauth.parseMobileOAuthCallbackUrl('dokiworlds://auth-callback?code=c_ok&state=st_ok'),
+    { ok: true, code: 'c_ok', state: 'st_ok' },
+  )
+  assert.deepEqual(
+    oauth.parseMobileOAuthCallbackUrl(
+      'exp://127.0.0.1:8081/--/auth-callback?code=c_exp&state=st_exp',
+      'exp://127.0.0.1:8081/--/auth-callback',
+    ),
+    { ok: true, code: 'c_exp', state: 'st_exp' },
+  )
+  assert.deepEqual(
+    oauth.parseMobileOAuthCallbackUrl('dokiworlds://auth-callback?error=cancelled'),
+    { ok: false, error: 'cancelled', state: undefined },
+  )
+  assert.equal(oauth.parseMobileOAuthCallbackUrl('https://evil.example/auth-callback?code=x&state=y'), null)
+  passed.push('pkce_s256_and_callback_url_parsing')
+}
+
+// 2. Concurrent and within-TTL duplicate completion deduplication + TTL expiration.
+{
+  const originalNow = Date.now
+  let fakeNow = 1_700_000_000_000
+  Date.now = () => fakeNow
+  try {
+    await oauthStore.clearPendingMobileOAuth()
+    await oauthStore.savePendingMobileOAuth({
+      state: 'state_dedup_1',
+      codeVerifier: 'verifier_dedup_1',
+      createdAt: fakeNow,
+    })
+    let exchangeCalls = 0
+    let commitCalls = 0
+    let releaseExchange
+    const gate = new Promise(resolveGate => { releaseExchange = resolveGate })
+    const deps = {
+      exchange: async args => {
+        exchangeCalls += 1
+        assert.equal(args.codeVerifier, 'verifier_dedup_1')
+        await gate
+        return { access_token: 'tok_dedup', user: { id: 'u_dedup' } }
+      },
+      commit: async (token, user) => {
+        commitCalls += 1
+        assert.equal(token, 'tok_dedup')
+        assert.equal(user.id, 'u_dedup')
+      },
+    }
+    const p1 = oauthStore.completeMobileOAuthLogin({ code: 'code_1', state: 'state_dedup_1' }, deps)
+    const p2 = oauthStore.completeMobileOAuthLogin({ code: 'code_1', state: 'state_dedup_1' }, deps)
+    releaseExchange()
+    assert.deepEqual(await Promise.all([p1, p2]), [true, true])
+    assert.equal(exchangeCalls, 1)
+    assert.equal(commitCalls, 1)
+
+    fakeNow += 5 * 60 * 1000
+    assert.equal(await oauthStore.completeMobileOAuthLogin({ code: 'code_1', state: 'state_dedup_1' }, deps), true)
+    assert.equal(exchangeCalls, 1)
+
+    fakeNow += 5 * 60 * 1000
+    assert.equal(await oauthStore.completeMobileOAuthLogin({ code: 'code_1', state: 'state_dedup_1' }, deps), false)
+    assert.equal(exchangeCalls, 1)
+  } finally {
+    Date.now = originalNow
+    await oauthStore.clearPendingMobileOAuth()
+  }
+  passed.push('concurrent_and_ttl_repeat_deduplication')
+}
+
+// 3. Unknown state / failed exchange / failed commit do not poison retry.
+{
+  await oauthStore.clearPendingMobileOAuth()
+  let exchangeCalls = 0
+  const noopCommit = async () => {}
+  assert.equal(
+    await oauthStore.completeMobileOAuthLogin(
+      { code: 'bad', state: 'state_retry_check' },
+      { exchange: async () => { exchangeCalls += 1; return { access_token: 't', user: { id: 'u' } } }, commit: noopCommit },
+    ),
+    false,
+  )
+  assert.equal(exchangeCalls, 0)
+
+  await oauthStore.savePendingMobileOAuth({ state: 'state_retry_check', codeVerifier: 'v1', createdAt: Date.now() })
+  await assert.rejects(
+    oauthStore.completeMobileOAuthLogin(
+      { code: 'c1', state: 'state_retry_check' },
+      { exchange: async () => { exchangeCalls += 1; throw new Error('network error') }, commit: noopCommit },
+    ),
+    /network error/,
+  )
+  await oauthStore.savePendingMobileOAuth({ state: 'state_retry_check', codeVerifier: 'v2', createdAt: Date.now() })
+  await assert.rejects(
+    oauthStore.completeMobileOAuthLogin(
+      { code: 'c2', state: 'state_retry_check' },
+      {
+        exchange: async () => { exchangeCalls += 1; return { access_token: 't2', user: { id: 'u2' } } },
+        commit: async () => { throw new Error('commit failed') },
+      },
+    ),
+    /commit failed/,
+  )
+  await oauthStore.savePendingMobileOAuth({ state: 'state_retry_check', codeVerifier: 'v3', createdAt: Date.now() })
+  assert.equal(
+    await oauthStore.completeMobileOAuthLogin(
+      { code: 'c3', state: 'state_retry_check' },
+      { exchange: async () => { exchangeCalls += 1; return { access_token: 't3', user: { id: 'u3' } } }, commit: noopCommit },
+    ),
+    true,
+  )
+  assert.equal(exchangeCalls, 3)
+  await oauthStore.clearPendingMobileOAuth()
+  passed.push('unknown_and_failed_completion_recovery')
+}
+
+// 4. Bounded 16-entry FIFO cache eviction + re-saving clears stale completion entry.
+{
+  const originalNow = Date.now
+  let fakeNow = 1_700_001_000_000
+  Date.now = () => fakeNow
+  try {
+    await oauthStore.clearPendingMobileOAuth()
+    let exchangeCalls = 0
+    const deps = {
+      exchange: async () => { exchangeCalls += 1; return { access_token: 'tok', user: { id: 'u' } } },
+      commit: async () => {},
+    }
+    for (let i = 0; i < 20; i += 1) {
+      fakeNow += 1000
+      const state = `cap_state_${i}`
+      await oauthStore.savePendingMobileOAuth({ state, codeVerifier: `verifier_${i}`, createdAt: fakeNow })
+      assert.equal(await oauthStore.completeMobileOAuthLogin({ code: `c_${i}`, state }, deps), true)
+    }
+    assert.equal(exchangeCalls, 20)
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal(await oauthStore.completeMobileOAuthLogin({ code: `c_${i}`, state: `cap_state_${i}` }, deps), false)
+    }
+    for (let i = 4; i < 20; i += 1) {
+      assert.equal(await oauthStore.completeMobileOAuthLogin({ code: `c_${i}`, state: `cap_state_${i}` }, deps), true)
+    }
+    assert.equal(exchangeCalls, 20)
+    await oauthStore.savePendingMobileOAuth({ state: 'cap_state_19', codeVerifier: 'verifier_fresh', createdAt: fakeNow })
+    assert.equal(await oauthStore.completeMobileOAuthLogin({ code: 'c_fresh', state: 'cap_state_19' }, deps), true)
+    assert.equal(exchangeCalls, 21)
+  } finally {
+    Date.now = originalNow
+    await oauthStore.clearPendingMobileOAuth()
+  }
+  passed.push('bounded_fifo_cache_eviction')
+}
+
+console.log(JSON.stringify({ mobile_client_cases: passed.length, mobile_client_checks: passed }))
+'''
+
+
+def run_mobile_pkce_frontend(frontend, env):
+    bridge_test = frontend / "tests/unit/components/MobileAuthPage.mtw-pkce.test.tsx"
+    with bridge_test.open("x", encoding="utf8") as stream:
+        stream.write(MOBILE_PKCE_BRIDGE_TEST)
+    files = [
+        "tests/unit/auth/google.test.ts",
+        bridge_test.relative_to(frontend).as_posix(),
+    ]
+    report = frontend.parent / "mobile-pkce-frontend.json"
+    count = run_vitest(frontend, env, files, report)
+    require(count >= 8, "incomplete mobile PKCE frontend bridge evidence")
+    return dict(
+        frontend_vitest=count,
+        bridge_page_cases=4,
+        bridge_fault_recovery=True,
+        console_errors=[],
+    )
+
+
+def run_mobile_pkce_client(mobile, env):
+    script = mobile.parent / "mtw-mobile-pkce-client.mjs"
+    with script.open("x", encoding="utf8") as stream:
+        stream.write(MOBILE_PKCE_CLIENT_TEST)
+    result = run(["node", script, mobile], mobile.parent, env, timeout=120)
+    require(result.returncode == 0, "mobile PKCE client checks failed")
+    lines = [line.strip() for line in result.stdout.decode("utf8", "replace").splitlines() if line.strip()]
+    proof = json.loads(lines[-1])
+    expected_checks = [
+        "pkce_s256_and_callback_url_parsing",
+        "concurrent_and_ttl_repeat_deduplication",
+        "unknown_and_failed_completion_recovery",
+        "bounded_fifo_cache_eviction",
+    ]
+    require(
+        proof.get("mobile_client_cases") == len(expected_checks)
+        and proof.get("mobile_client_checks") == expected_checks,
+        "incomplete mobile PKCE client evidence",
+    )
+    return proof
 
 
 def run_backend(case, backend, python, env):
@@ -797,7 +1223,8 @@ def execute(repo, cases, *, expected_sha=None):
         env = clean_env(root)
         src = root / "src"
         extract(repo, src, before["deployed_sha"],
-                bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, "loopback-assets"} & set(cases)))
+                bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH, "loopback-assets"} & set(cases)),
+                mobile=MOBILE_PKCE_OAUTH in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
             phase = "backend"
@@ -807,6 +1234,12 @@ def execute(repo, cases, *, expected_sha=None):
                     phase = "legacy-name-components"
                     with dependencies(src / "frontend", repo / "frontend/node_modules", env):
                         row.update(run_legacy_name_components(src / "frontend", env))
+                if case == MOBILE_PKCE_OAUTH:
+                    phase = "mobile-pkce-frontend"
+                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                        row.update(run_mobile_pkce_frontend(src / "frontend", env))
+                    phase = "mobile-pkce-client"
+                    row.update(run_mobile_pkce_client(src / "mobile", env))
                 if case == "loopback-assets":
                     with dependencies(src / "frontend", repo / "frontend/node_modules", env):
                         row.update(run_loopback(src, python, env))

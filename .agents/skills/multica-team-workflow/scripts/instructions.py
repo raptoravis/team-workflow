@@ -330,7 +330,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         f"{qa_paths.ISOLATED_MARKER}\n"
         f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
-        "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save 或 loopback-assets。只运行所选一项。\n"
+        "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
         "除下述专用合成网页补验外，此命令是本票唯一隔离测试入口，允许它在目标仓库忽略目录 .yunxing/validation/evaluate-scenario "
         "创建临时副本、运行测试及保存脱敏证据。等待命令结束，保留 result.json 及截图。禁止改动工作树或手动运行副本。"
@@ -357,6 +357,13 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "--expected-sha DEPLOYED_SHA。入口在凭据排除的同 SHA 副本运行真实后端五类拒绝×三语言的15例，"
         "禁止网络、子进程和隔离目录外写入/数据库，逐次核对409和草稿指针未变。它不需要额外发布授权，也不放开共享浏览器守卫。"
         "仅结合原单同 SHA 的15项前端诊断及页面实测证据验收；版本不符时先补做页面诊断。不得声称验证真实线上发布。\n"
+        "mobile-pkce-oauth 仅覆盖 expo-mobile-app-webview-bridge / pkce-google-oauth，必须增加 "
+        "--expected-sha DEPLOYED_SHA。入口在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行："
+        "后端 6 项 PKCE OAuth 契约（/start、同源/跨站 /bind HttpOnly Cookie 绑定、/callback 一次性授权码与重放/CSRF/错票拒绝、"
+        "/exchange code_verifier 一次性消费与销毁/过期/停用拒绝、dokiworlds:// 与非生产 exp:// 白名单及开放重定向拦截），"
+        "前端 google.test.ts 与 /auth/mobile 桥接页（缺票、有效绑定+exp:// 回跳+GIS 重定向挂载、400 过期票、500 故障注入与重试恢复、零控制台报错），"
+        "以及移动端 mobile-oauth.ts 与 mobile-oauth-store.ts 的 PKCE S256、回调解析、同 state 并发/重复幂等、失败恢复与 16 条 FIFO 有界淘汰（不依赖 mobile/node_modules）。"
+        "不放宽 openGuestQA 的 /api/auth 守卫，不接触真实 Google 账号。回读 result.json 并注明隔离快照边界（未测真实 Google 登录）；入口就绪且票据匹配时勿再报 wait_guard。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"
