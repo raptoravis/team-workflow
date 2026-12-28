@@ -1168,14 +1168,295 @@ def run_guest_preview(src, python, env, modules, row):
         backend.stdout.close()
 
 
+CREATOR_RECOVERY_TEST = r"""
+import asyncio
+import json
+import socket
+import sys
+from threading import local
+
+import httpx
+import uvicorn
+from sqlalchemy import select
+
+from app.billing import creator_first_story
+from app import oss_client
+from app.creator.generation.source_review import CLASSIFY_SCHEMA
+from jsonschema import validate
+from app.creator.jobs.test_retention import is_ephemeral_playtest
+from app.creator import service as creator
+from app.main import create_app
+from app.storage import Charge, Pack
+from tests.creator.auth import creator_auth_headers
+
+
+def test_creator_recovery_over_loopback(tmp_path, monkeypatch, caplog):
+    app = create_app(f"sqlite:///{(tmp_path / 'creator.sqlite').as_posix()}")
+    objects = {}
+
+    async def upload(key, data, *args, **kwargs):
+        objects[key] = data
+
+    async def download(key, *args, **kwargs):
+        return objects[key]
+
+    async def exists(key):
+        return key in objects
+
+    monkeypatch.setattr(creator, "upload_bytes", upload)
+    monkeypatch.setattr(creator, "get_bytes", download)
+    monkeypatch.setattr(creator, "object_exists", exists)
+    story = "Mara tracks a missing ledger at the harbor. At dusk she must decide whether to trust the ferryman."
+    async def list_objects(prefix):
+        return [key for key in objects if key.startswith(prefix)]
+
+    reclaimed = []
+
+    async def delete_media(pack, keys):
+        assert is_ephemeral_playtest(pack)
+        assert all(key.startswith(f"packs/{pack}/assets/") for key in keys)
+        for key in keys:
+            del objects[key]
+        reclaimed.append(pack)
+
+    monkeypatch.setattr(oss_client, "get_bytes_sync", lambda key, **kwargs: objects.get(key))
+    monkeypatch.setattr(oss_client, "list_object_keys", list_objects)
+    monkeypatch.setattr(oss_client, "delete_pack_media_objects", delete_media)
+    model_calls = []
+
+    async def model_output(_service, _llm, _pack, *, task, schema, payload, **kwargs):
+        model_calls.append(task)
+        if task == "classifySource":
+            assert payload["material"] == story
+            assert schema == CLASSIFY_SCHEMA
+            output = dict(kind="concept", lookupTitle="", summary=story, knownFacts=[],
+                          assumptions=[], missing=[], adaptationBoundary="", plot=[],
+                          relationships=[], eventOrder=[],
+                          artEvidence=dict(intent="none", words="", worldFacts=[], observations=[]))
+        elif task == "recommendProtagonist":
+            output = {"name": "Mara"}
+        else:
+            raise AssertionError(f"Unexpected model task: {task}")
+        validate(output, schema)
+        return output
+
+    # Route registration constructs its own CreatorService instance.
+    monkeypatch.setattr(creator.CreatorService, "_source_json", model_output)
+    owner = dict(creator_auth_headers(app), **{"Idempotency-Key": "mtw-creator-recovery"})
+    stranger = dict(creator_auth_headers(app, user_id=100_000_000_002),
+                    **{"Idempotency-Key": owner["Idempotency-Key"]})
+    with app.state.sessions.begin() as db:
+        assert creator_first_story.ensure(db, 100_000_000_001)["status"] == "available"
+    lookup = "/api/creator/packs/submission/lookup"
+    stream = "/api/creator/packs/stream"
+    body = dict(mode="story", content=story, sequenceTier="comic", reviewPolicy="all",
+                durationTier="short", ephemeralPlaytest=True)
+
+    async def exercise():
+        admitted = asyncio.Event()
+        cut = asyncio.Event()
+        deliver = asyncio.Event()
+
+        async def observe(scope, receive, send):
+            if scope.get("path") != stream or not any(
+                key == b"x-mtw-cut" for key, _ in scope.get("headers", ())
+            ):
+                await app(scope, receive, send)
+                return
+
+            async def hold_headers(message):
+                if message["type"] == "http.response.start":
+                    assert message["status"] == 200
+                    admitted.set()
+                    await deliver.wait()
+                await send(message)
+
+            async def observe_receive():
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    cut.set()
+                    deliver.set()
+                return message
+
+            await app(scope, observe_receive, hold_headers)
+
+        listener = socket.socket()
+        with listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+
+            # Windows asyncio uses socketpair when cleanup opens a worker loop.
+            # The outer isolation guard also validates socketpair addresses.
+            pair_state = local()
+            guarded_pair = socket.socketpair
+
+            def private_pair(*args, **kwargs):
+                pair_state.active = True
+                try:
+                    return guarded_pair(*args, **kwargs)
+                finally:
+                    pair_state.active = False
+
+            monkeypatch.setattr(socket, "socketpair", private_pair)
+
+            def protect_local_services(event, args):
+                if getattr(pair_state, "active", False):
+                    return
+                if event == "socket.connect" and args[1] != ("127.0.0.1", port):
+                    raise PermissionError("creator recovery may connect only to its own listener")
+                if event == "socket.bind":
+                    raise PermissionError("creator recovery listener already reserved")
+
+            sys.addaudithook(protect_local_services)
+            server = uvicorn.Server(uvicorn.Config(observe, lifespan="on", interface="asgi3", access_log=False,
+                                                   log_config=None, log_level="warning", timeout_graceful_shutdown=3))
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(35):
+                    while not server.started:
+                        if task.done():
+                            await task
+                            raise AssertionError("isolated backend startup failed")
+                        await asyncio.sleep(0.02)
+                    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+                        assert (await client.get(lookup, headers=owner)).json() == {"packId": None}
+                        monkeypatch.setenv("APP_ENV", "local")
+                        rejected = await client.post(stream, headers=owner, json=body)
+                        assert rejected.status_code == 403
+                        assert (await client.get(lookup, headers=owner)).json() == {"packId": None}
+                        monkeypatch.setenv("APP_ENV", "test")
+                        assert (await client.post(stream, json=body)).status_code == 401
+                        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                        try:
+                            payload = json.dumps(body).encode()
+                            headers = {"Host": "127.0.0.1", "Content-Type": "application/json",
+                                       "Content-Length": str(len(payload)), "X-MTW-Cut": "1", **owner}
+                            request = f"POST {stream} HTTP/1.1\r\n" + "".join(
+                                f"{key}: {value}\r\n" for key, value in headers.items()
+                            ) + "\r\n"
+                            writer.write(request.encode("ascii") + payload)
+                            await writer.drain()
+                            await asyncio.wait_for(admitted.wait(), 10)
+                        finally:
+                            writer.close()
+                            await writer.wait_closed()
+                        await asyncio.wait_for(cut.wait(), 5)
+                        recovered = await client.get(lookup, headers=owner)
+                        assert recovered.status_code == 200
+                        pack = recovered.json()["packId"]
+                        assert pack and is_ephemeral_playtest(pack)
+                        assert (await client.get(lookup, headers=stranger)).json() == {"packId": None}
+                        while True:
+                            status = await client.get(f"/api/creator/packs/{pack}/status", headers=owner)
+                            assert status.status_code == 200
+                            current = status.json()
+                            assert current["status"] not in {"failed", "error"}, (
+                                current.get("errorCode"),
+                                [(r.name, r.funcName, r.exc_info[0].__name__ if r.exc_info else None)
+                                 for r in caplog.records if r.levelno >= 40],
+                                [list(r.exc_info[1].absolute_path) for r in caplog.records
+                                 if r.exc_info and hasattr(r.exc_info[1], "absolute_path")],
+                            )
+                            assert current.get("messageCode") != "network_waiting"
+                            if current["status"] == "checkpoint":
+                                break
+                            await asyncio.sleep(0.10)
+                        assert current["packId"] == pack
+                        assert current["reviewStage"] == "source"
+                        assert model_calls == ["classifySource", "recommendProtagonist"]
+                        with app.state.sessions() as db:
+                            row = db.get(Pack, pack)
+                            assert row.owner_user_id == 100_000_000_001
+                            assert row.visibility == "private"
+                            assert db.scalars(select(Pack.id)).all() == [pack]
+                            assert not db.scalars(select(Charge.id).where(
+                                Charge.user_id == 100_000_000_001, Charge.amount > 0,
+                            )).all()
+                        while True:
+                            removed = await client.delete(f"/api/creator/packs/{pack}/generation", headers=owner)
+                            if removed.status_code == 204:
+                                break
+                            assert removed.status_code == 409 and "active" in removed.json()["detail"]["message"].lower(), (
+                                removed.status_code,
+                                [r.args[1:] for r in caplog.records
+                                 if isinstance(r.msg, str) and r.msg.startswith("Story media cleanup failed")],
+                            )
+                            await asyncio.sleep(0.10)
+                        assert reclaimed == [pack]
+                        assert (await client.get(f"/api/creator/packs/{pack}/status", headers=owner)).status_code == 404
+                        with app.state.sessions() as db:
+                            assert db.scalars(select(Pack.id)).all() == []
+                            assert not db.scalars(select(Charge.id).where(
+                                Charge.user_id == 100_000_000_001, Charge.amount > 0,
+                            )).all()
+            finally:
+                deliver.set()
+                server.should_exit = True
+                await task
+
+    asyncio.run(exercise())
+"""
+
+DOKI_315_CASE = "doki-315-creator-recovery"
+DOKI_315_TREE = "7fdb5c319ff35275c5917623be3c00848c2b1516"
+DOKI_315_TEST = "test_creator_recovery_over_loopback"
+
+
+def creator_recovery(repo):
+    """Run only the reviewed DOKI-315 tree with synthetic identities and loopback."""
+    python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    require(python.is_file(), "backend test interpreter missing")
+    with tempfile.TemporaryDirectory(prefix="mtw-creator-recovery-") as tmp:
+        root = Path(tmp).resolve()
+        src = root / "src"
+        extract(repo, src, DOKI_315_TREE, False)
+        backend = src / "backend"
+        fixture = backend / "tests/test_mtw_creator_recovery.py"
+        with fixture.open("x", encoding="utf8") as stream:
+            stream.write(CREATOR_RECOVERY_TEST)
+        report = root / "recovery.xml"
+        env = dict(clean_env(root), APP_ENV="test", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+                   DATABASE_URL="sqlite:///:memory:", PYTHON_DOTENV_DISABLED="1",
+                   ARK_API_KEY="mtw-synthetic-no-network", ARK_IMAGEGEN_MODEL="mtw-synthetic-unused",
+                   HOME=str(root), USERPROFILE=str(root))
+        launch = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                  "from isolated_qa import creator_recovery_child; "
+                  "raise SystemExit(creator_recovery_child(*map(Path, sys.argv[2:])))")
+        result = run([python, "-I", "-B", "-c", launch, HERE, root, report, fixture],
+                     backend, env, timeout=90)
+        tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
+        require(result.returncode == 0 and len(tests) == 1 and tests[0].get("name") == DOKI_315_TEST
+                and not any(tests[0].find(tag) is not None for tag in ("failure", "error", "skipped")),
+                "creator recovery failed or evidence incomplete")
+    return dict(passed=True, tree=DOKI_315_TREE, case=DOKI_315_CASE,
+                evidence="isolated_loopback_source_checkpoint_zero_positive_charges_one_private_pack",
+                cleanup="pack_deleted_and_temporary_root_removed")
+
+
+def creator_recovery_child(root, report, fixture):
+    from isolated_guard import install
+
+    backend = Path.cwd().resolve()
+    require(root.resolve() in backend.parents, "backend must be inside isolated root")
+    sys.path.insert(0, str(backend))
+    install(root, loopback=True)
+    import pytest
+    return pytest.main(["-q", "--tb=no", "--disable-warnings", "--junitxml", str(report), str(fixture)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
-    parser.add_argument("--case", choices=sorted(PYTEST), action="append", required=True)
+    parser.add_argument("--case", choices=sorted([*PYTEST, DOKI_315_CASE]), action="append", required=True)
     parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview 必填")
     args = parser.parse_args()
     try:
-        result = execute(args.repo_dir.resolve(), args.case, expected_sha=args.expected_sha)
+        if DOKI_315_CASE in args.case:
+            require(args.case == [DOKI_315_CASE] and args.expected_sha == DOKI_315_TREE,
+                    "creator recovery requires one case and the reviewed candidate tree")
+            result = creator_recovery(args.repo_dir.resolve())
+        else:
+            result = execute(args.repo_dir.resolve(), args.case, expected_sha=args.expected_sha)
         print(json.dumps(result, ensure_ascii=False))
         return int(not result["passed"])
     except Exception as exc:
