@@ -282,6 +282,16 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 运行 `project_rsi_setup.py status --state-dir "<缓存目录>"` 查看 `regressions` 中最近 20 条记录。每条记录包含工单号、两个仓库的版本和关联提交。双侧测试通过记为 `passed`，仅一侧测试通过记为 `partial`。未找到双侧提交为 `no_match`，没有适用的本地测试为 `uncovered`。测试失败、证据过期或无法核实分别显示 `failed`、`stale` 或 `unavailable`。结果仅覆盖列出的测试，不能证明真实第三方登录、凭据轮换或历史日志清理完成。回归检查不会自动关闭工单或撤销人工保护。
 
+### 测试单验收失败后自动退回
+
+当 `mtw:type:testcase` 在一阶段 Verify 转人工，且根因定位到本次改动的测试时，RSI 可提交 `testcase_rework`。报告须附验收运行中的失败原文、候选文件路径、行号和该行代码。固定程序核对已消费的票据、同一审查候选、原工作树、实际 Git 变更和测试白名单。此动作无需开启 `project_repairs`，RSI 不改目标仓库。
+
+程序先记录退回意图，再将原单改回 Todo、清空负责人，按正常验收退回计一次失败。核实移除 `mtw:verify:stage-1` 后，最后解除 `mtw:need-human`。Dispatch 给 Testcasebot 签发新票，修复后重新审查和验收。`testcase_requeued` 表示已回到队列，是否通过看原单的后续运行。
+
+同一候选树只退回一次。已有人工操作、依赖、活动运行、PR 或交付记录，失败次数达上限，证据不足或回读不一致时，保留人工确认。已有 `needs_human` 诊断的旧单需由管理员指定原单复查，仍不能覆盖人工决定。产品缺陷交 Issuebot 另立工单。
+
+分析节点忙时，管理员可用 `python scripts/project_rsi_setup.py run --state-dir "<缓存目录>" --apply --issue <工单号> --objective-file "<UTF-8 目标文件>" --queue` 登记一次指定复查。它沿用四小时有效期，等待巡检空闲，不打断当前分析，也不覆盖尚未执行的指定任务。返回 `queued` 表示已登记。
+
 ### 固定隔离测试与原单恢复
 
 需要补齐网页 QA 前提时，可用 `openQA(repo, runId, sha, {fixture: "handover-with-cards"})` 或 `fixture: "deck-preview-cache-freshness"`。该入口使用同 SHA 的无凭据源码快照、临时 SQLite 和合成私有草稿，只监听本机回环地址。`qa.fixture.handover(case)` 提供当前节点、错节点、错状态、退出和失败五组起点；每次切换只重置本合成用户的矩阵存档，不增加真实账号权益。所有剧本经过实际 V3 编译器校验，业务行动仍走真实 HTTP 路由。
@@ -529,6 +539,10 @@ macOS 和 Linux 旧环境可在技能目录运行 `python -m pip install -r requ
 ### 管理员更新范围
 
 普通更新和 `--force` 都只修改本套 MTW 安装管理员创建的受管资源。其他成员共享的节点可以参与派单，更新时保留其节点配置、权限和工单标题。资源同名或带有 `mtw:` 前缀不能证明归属。若已绑定资源的创建人或所属项目发生变化，更新会停止，保留原配置。
+
+普通成员首次创建 Verify 时，如果能核实同一仓库和目标分支的项目合并策略为 `auto`，默认授权该节点在满足项目验收与 CI 策略后合并 PR；可用 `--verify-merge deny` 明确关闭。已有安装保存的选择不会被默认值覆盖。项目为人工合并或无法核实策略时，仍需明确选择合并权限；优化和目标分支 CI 修复权限仍独立设置。
+
+普通成员更新已有套件且未指定 `--verify-merge` 时，会先核对原 Verify 节点的身份、运行环境及项目范围，再将线上合并权限同步到本机配置。多个节点的授权不一致或无法核实时会停止并要求明确指定；更新过程中线上权限发生变化也会停止。显式的 `--verify-merge allow|deny` 优先。
 
 完整强制更新只按本套创建记录或退役记录清理旧资源。标签还须核对 ID、名称和工作区使用量，仍在使用或用量不明时保留。创建人字段与本套管理员不符时，即使有本地记录也不会清理。旧版无项目账户验证任务的识别条件见下文。
 

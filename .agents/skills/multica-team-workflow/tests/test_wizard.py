@@ -47,6 +47,50 @@ def run_wizard(args):
 
 
 class Discovery(unittest.TestCase):
+    def test_member_auto_merge_default_requires_matching_control_and_preserves_choices(self):
+        from native_contract import control_description, scope_digest
+        scope = dict(owner="me", member="alex", set_id="default", workspace="ws", project="p",
+                     profile=None, repository="github.com/example/app", branch="main")
+        digest = scope_digest(scope)
+        meta = dict(mtw_native_scope=digest, mtw_dispatcher_id="dispatch",
+                    mtw_native_merge_policy=json.dumps({"merge_policy": "auto"}))
+        item = dict(id="control", project_id="p", description=control_description(digest),
+                    status="cancelled", assignee_id=None, creator_type="member", creator_id="admin", metadata=meta)
+        agents = [dict(id="dispatch", owner_id="admin")]
+        def read(*args):
+            self.assertEqual(args, ("issue", "get", "control"))
+            return item
+        with patch("workflow_admin.project_issues", return_value=[item]):
+            self.assertTrue(w.member_auto_merge_default(scope, agents, read))
+            self.assertFalse(w.member_auto_merge_default(scope, [dict(id="dispatch", owner_id="other")], read))
+            item["metadata"]["mtw_native_merge_policy"] = json.dumps({"merge_policy": "manual"})
+            self.assertFalse(w.member_auto_merge_default(scope, agents, read))
+        args = argparse.Namespace(verify_commit="allow", verify_push="allow", verify_merge=None)
+        fresh = w.select_verify_git(args, {}, scope, default_merge=True)
+        self.assertEqual(fresh["merge"], "allow")
+        args.verify_merge = "deny"
+        self.assertEqual(w.select_verify_git(args, {}, scope, default_merge=True)["merge"], "deny")
+        args.verify_merge = None
+        saved = dict(fresh, merge="deny")
+        self.assertEqual(w.select_verify_git(args, {"verify_git_authorization": saved}, scope,
+                                             default_merge=True)["merge"], "deny")
+
+    def test_member_online_merge_checks_scope_identity_and_consistency(self):
+        from setup_workflow import WORKFLOW_VERSION, scope_marker
+        scope = dict(owner="me", member="alex", set_id="default", workspace="ws", project="p",
+                     profile=None, repository="github.com/example/app", branch="main")
+        agent = dict(id="a", name="mtw:Verify-alex", owner_id="me", runtime_id="rt")
+        agent["instructions"] = scope_marker(dict(scope, workflow_version=WORKFLOW_VERSION), agent["name"], "verify") + "\nMTW_VERIFY_MERGE allow"
+        old = dict(verify_git_authorization=dict(scope=scope, merge="deny"),
+                   bindings={agent["name"]: "rt"},
+                   agents=[dict(role="Verifybot", agent_id="a", agent_name=agent["name"])])
+        self.assertEqual(w.member_online_merge(old, scope, lambda *a: agent), "allow")
+        for change in ({"owner_id": "other"}, {"runtime_id": "other"},
+                       {"instructions": agent["instructions"] + "\nMTW_VERIFY_MERGE deny"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                w.member_online_merge(old, scope, lambda *a: dict(agent, **change))
+        self.assertIsNone(w.member_online_merge(old, dict(scope, branch="other"), lambda *a: agent))
+
     def test_admin_merge_choice_and_upgrade_defaults(self):
         team = dict(repository="github.com/example/app", branch="main", workspace="ws", project="p")
         def select(old, answer=None, requested=None, transfer=None):
@@ -1290,6 +1334,14 @@ class Installation(unittest.TestCase):
         self.writes.clear()
         w.main(reuse)
         self.assertFalse(self.writes)
+        verify["instructions"] = verify["instructions"].replace("MTW_VERIFY_MERGE deny", "MTW_VERIFY_MERGE allow")
+        w.main(reuse)
+        self.assertEqual(api.load(manifest)["verify_git_authorization"]["merge"], "allow")
+        self.assertIn("MTW_VERIFY_MERGE allow", verify["instructions"])
+        self.writes.clear()
+        with patch.object(w, "member_online_merge", side_effect=["allow", "deny"]), self.assertRaises(SystemExit):
+            w.main(reuse)
+        self.assertEqual(self.writes, [])
 
     def test_new_set_requires_its_own_postfix_choice(self):
         common = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p"]

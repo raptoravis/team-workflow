@@ -543,7 +543,61 @@ def select_admin_options(args, team, owner, old, interactive=False, transfer=Non
     args.ci_mode, args.ci_checks = ci["ci_mode"], ci["ci_checks"]
 
 
-def select_verify_git(args, old, scope, interactive=False):
+def member_auto_merge_default(scope, agents, api):
+    """Use only a uniquely identified live CONTROL for this repository and branch."""
+    from native_contract import matches_control, scope_digest
+    from workflow_admin import project_issues
+    digest = scope_digest(scope)
+    rows = list(project_issues(scope, api, fields="id,project_id,metadata"))
+    candidates = [r for r in rows if (r.get("metadata") or {}).get("mtw_native_scope") == digest
+                  and (r.get("metadata") or {}).get("mtw_native_merge_policy")]
+    if len(candidates) != 1:
+        return False
+    item = api("issue", "get", candidates[0]["id"])
+    meta = item.get("metadata") or {}
+    dispatch = next((a for a in agents if a.get("id") == meta.get("mtw_dispatcher_id")), None)
+    if (not matches_control(item, candidates[0]["id"], scope["project"], digest)
+            or meta.get("mtw_native_scope") != digest or item.get("creator_type") != "member"
+            or not dispatch or dispatch.get("owner_id") != item.get("creator_id")):
+        return False
+    try:
+        policy = json.loads(meta["mtw_native_merge_policy"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return isinstance(policy, dict) and policy.get("merge_policy") == "auto"
+
+
+def member_online_merge(old, scope, api):
+    """Read the existing owner's Verify grants without guessing at identities."""
+    from native_contract import verify_merge_grant
+    from setup_workflow import WORKFLOW_VERSION
+    saved = old.get("verify_git_authorization")
+    if not isinstance(saved, dict) or saved.get("scope") != scope:
+        return None
+    nodes = [n for n in old.get("agents", []) if n.get("role", "").lower() == "verifybot"]
+    if not nodes:
+        return None
+    values = []
+    for node in nodes:
+        aid, name = node.get("agent_id"), node.get("agent_name")
+        runtime = old.get("bindings", {}).get(name)
+        if not aid or not name or not runtime:
+            raise ValueError("无法核实原 Verify 节点身份，请明确指定 --verify-merge")
+        agent = api("agent", "get", aid)
+        if (agent.get("id") != aid or agent.get("name") != name
+                or agent.get("owner_id") != scope["owner"] or agent.get("runtime_id") != runtime
+                or not matches_scope(dict(scope, workflow_version=WORKFLOW_VERSION), agent, "verify")):
+            raise ValueError("原 Verify 节点身份或项目范围不匹配，请核实后明确指定 --verify-merge")
+        try:
+            values.append("allow" if verify_merge_grant((agent.get("instructions") or "").splitlines()) else "deny")
+        except ValueError:
+            raise ValueError("原 Verify 节点合并授权无效，请核实后明确指定 --verify-merge") from None
+    if len(set(values)) != 1:
+        raise ValueError("本套 Verify 节点的合并授权不一致，请明确指定 --verify-merge")
+    return values[0]
+
+
+def select_verify_git(args, old, scope, interactive=False, default_merge=False):
     """Only an explicit decision by this installation's owner can authorize delivery."""
     saved = old.get("verify_git_authorization")
     if not isinstance(saved, dict) or saved.get("scope") != scope:
@@ -557,6 +611,9 @@ def select_verify_git(args, old, scope, interactive=False):
     missing = False
     for key, title in actions.items():
         value = getattr(args, "verify_" + key) or saved.get(key)
+        if key == "merge" and not value and not old and default_merge:
+            value = "allow"
+            print("项目自动合并已开启：本套 Verify 默认获合并授权；可用 --verify-merge deny 关闭。")
         if value not in ("allow", "deny"):
             if not interactive:
                 print(f"请选择 --verify-{key} allow 或 deny · {title}")
@@ -1281,11 +1338,26 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         **{role + "_engines": ",".join(roles.get(role, {})) for role in ROLES},
     )
     options.previous = old
+    online_merge = None
     if roles.get("verify"):
-        options.verify_git_authorization = select_verify_git(
-            args, old, dict(workspace=space["id"], project=project["id"], owner=user["id"],
+        verify_scope = dict(workspace=space["id"], project=project["id"], owner=user["id"],
                             repository=project_scope["repository"], branch=branch, member=member,
-                            set_id=args.set_id, profile=profile.get()), interactive)
+                            set_id=args.set_id, profile=profile.get())
+        default_merge = False
+        if not args.team and not old and not args.verify_merge:
+            try:
+                default_merge = member_auto_merge_default(verify_scope, remote, cli)
+            except (RuntimeError, ValueError, KeyError, TypeError):
+                print("无法核实项目合并策略，请明确选择 Verify 合并授权。")
+        grant_source = old
+        if not args.team and old and not args.verify_merge:
+            online_merge = member_online_merge(old, verify_scope, cli)
+            if online_merge is not None:
+                grant_source = copy.deepcopy(old)
+                grant_source["verify_git_authorization"]["merge"] = online_merge
+                print("同步原 Verify 节点的线上合并授权：", online_merge)
+        options.verify_git_authorization = select_verify_git(
+            args, grant_source, verify_scope, interactive, default_merge=default_merge)
     elif args.verify_commit or args.verify_push or args.verify_merge or args.verify_ci_branch or any(getattr(args, "verify_optimization_" + k, None) for k in ("commit", "push", "merge")):
         raise ValueError("Git 授权只适用于本套已选择的 Verify 节点")
     options.managed_task_environment = selected_defaults(old)
@@ -1473,6 +1545,8 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                                      profile=profile.get() or "", expected_actor=user["id"])
     from installation_lock import installation_lock
     with installation_lock(home, "wizard apply"):
+        if online_merge is not None and member_online_merge(old, verify_scope, cli) != online_merge:
+            raise ValueError("Verify 线上合并授权在预览后发生变化，请重新预览")
         stored_host = descriptor(home).get("hostname")
         if stored_host and stored_host != host_name():
             raise ValueError("Cached set belongs to another computer; use --new-set with another --set ID")

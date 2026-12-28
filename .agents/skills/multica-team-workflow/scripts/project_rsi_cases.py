@@ -34,11 +34,15 @@ EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "script
 
 
 def validate_report(report):
-    require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes"}
-            and report.get("action") in {"diagnosed", "wait", "handoff", "retry_guard", "patch", "project_patch", "needs_human"}
+    require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes", "rework"}
+            and report.get("action") in {"diagnosed", "wait", "handoff", "retry_guard", "patch", "project_patch", "needs_human", "testcase_rework"}
+            and ("rework" in report) == (report["action"] == "testcase_rework")
             and all(isinstance(report.get(k), str) and 10 <= len(report[k]) <= 3000 for k in ("diagnosis", "resolution"))
             and isinstance(report.get("evidence"), list) and 1 <= len(report["evidence"]) <= 12
             and all(isinstance(e, str) and 5 <= len(e) <= 1000 for e in report["evidence"]), "报告缺少具体诊断或证据")
+    if report["action"] == "testcase_rework":
+        from project_rsi_testcase import validate_evidence
+        validate_evidence(report["rework"])
     value = report.get("next_check_minutes", 60)
     require(type(value) is int and 15 <= value <= 1440, "复查时间不合法")
     return {**report, "diagnosis": preview(report["diagnosis"], 3000),
@@ -171,6 +175,11 @@ def packet(state, item, api):
               for r in runs[:5]]
     selected = sorted(comments, key=lambda c: time_of(c["created_at"]), reverse=True)[:4]
     meta = item.get("metadata") or {}
+    if ("mtw:type:testcase" in labels(item) and "mtw:verify:stage-1" in labels(item)
+            and runs and runs[0]["status"] == "completed"):
+        output = (runs[0].get("result") or {}).get("output")
+        if isinstance(output, str):
+            recent[0]["verify_summary"] = preview(output, 1800)
     return dict(issue=iid, identifier=item["identifier"], title=preview(item.get("title"), 240),
                 status=item["status"], revision=item.get("revision"), fingerprint=fingerprint(item),
                 description=preview(item.get("description"), 3000), labels=sorted(labels(item)), runs=recent,
@@ -272,7 +281,26 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
     if fingerprint(item) != case["fingerprint"] and not already_published and not case.get("project_resume_intent") and not case.get("project_retest_queued"):
         case.update(status="diagnosed", application="原单已变化，保留诊断供复查")
         return
-    if action == "project_patch":
+    if action == "testcase_rework":
+        if report.get("hold") or report.get("actions"):
+            case.update(status="waiting", application=report.get("hold") or "等待下一轮派单")
+            return
+        from project_rsi_testcase import handoff
+        data = journal_with_case(home, state, key, case)
+        focus = data.get("focus") or {}
+        focused = (focus.get("case") == key and focus.get("issue") == item["id"]
+                   and focus.get("until", 0) > now.timestamp() and case["packet"].get("objective"))
+        for prior in data["cases"].values():
+            if prior.get("issue") != item["id"]:
+                continue
+            require(not (prior.get("resume_intent") or {}).get("tree") or
+                    prior["resume_intent"]["tree"] != str(item["metadata"].get("mtw_candidate")).split(":")[-1],
+                    "同一候选已退回或退回结果待核对")
+            require(focused or prior.get("fingerprint") != case["fingerprint"]
+                    or prior.get("report", {}).get("action") != "needs_human", "已有待确认决定")
+        handoff(state, b, api, item, case, now, authorize, lambda: save(home / JOURNAL, data))
+        report.setdefault("actions", []).append(dict(kind="testcase_rework", issue=item["identifier"]))
+    elif action == "project_patch":
         if report.get("hold"):
             case.update(status="waiting", application=report["hold"])
             return
