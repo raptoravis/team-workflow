@@ -28,8 +28,13 @@ export function originalSaveProbe(api, check, slot) {
     return {
       slot: 2, saveSlot: 2, title, packHash: hash(row.packId), revision: row.revision,
       summaryHash: hash(row), backupHash: hash(backup), hasBackup: row.hasBackup === true,
-      currentBefore: contains(row, before), currentAfter: contains(row, after),
-      backupBefore: contains(backup?.recovery, before), backupAfter: contains(backup?.recovery, after),
+      currentBefore: contains([row.currentObjective, row.currentObjectiveDetail], before),
+      currentAfter: contains([row.currentObjective, row.currentObjectiveDetail], after),
+      backupContainsBeforeText: contains(backup?.recovery, before),
+      backupContainsAfterText: contains(backup?.recovery, after),
+      // Historical text may remain in a journal. Text presence is not proof of a starting state.
+      backupStartVerified: false,
+      backupRevision: Number.isInteger(backup?.recovery?.state?.revision) ? backup.recovery.state.revision : null,
       readOnly: true,
     }
   }
