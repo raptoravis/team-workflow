@@ -1,0 +1,274 @@
+"""One bounded, capability-specific return to QA or stage-one Verify.
+
+A deployment can supply a missing technical prerequisite. It never grants the
+scanner authority to run private workflows, issue a ticket or accept delivery.
+"""
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import subprocess
+
+import general_control
+from general_quality import labels
+from multica_api import uncached_reads
+from native_contract import BOT_PAUSE_PREFIX, scope_digest, valid_sha
+from project_rsi import HISTORY, SENSITIVE, obj, reopen, require, scoped, worker_release
+from rsi_queue import held
+from project_rsi_runtime import BINDING
+from resources import save
+from runtime_bundle import _release_files, _version
+import isolated_qa
+import qa_paths
+
+
+# The claim, source session, emitted result, expected suite and specific failure
+# must agree. Comments or a model decision by themselves never authorize a write.
+_CREATOR = "creator-english-copy-punctuation-closure"
+_PATHS = {
+    ("v3-objective-route-recap", "quest-gates-without-cards", "gameplay"):
+        ("quest-gates-without-cards", "human", None, ("browser:ValueError",)),
+    ("full-slot-signin-save-manager", None, None):
+        ("full-slots", "wait_fixture", None, ("满档", "免费")),
+    ("home-available-quests-vs-goals", None, None):
+        ("offered-quests", "wait_fixture", "journey", ("可接任務", "存檔")),
+    (_CREATOR, "rule-review", "creator"):
+        ("rule-review", "human", None, ("跳过序章", "HUD", "保存")),
+    (_CREATOR, "english-generation", "creator"):
+        ("story-reconcile", "human", None, ("生成流未返回 HTTP 响应", "实扣为 0", "未发现本轮草稿")),
+}
+EXTRA = {"mtw_qa_action", "mtw_pending_manual_merge", "mtw_native_wait",
+         "mtw_native_deploy_wait", "mtw_rsi_project_repair", qa_paths.REPAIR_KEY}
+
+
+def classify(state, item, run):
+    m = item["metadata"]
+    c = obj(m.get("mtw_native_claim"))
+    ticket = m.get("mtw_ticket")
+    verify = c.get("role") == "verify"
+    protected = SENSITIVE - ({"mtw_candidate"} if verify else set())
+    if ((state["repository"], state["branch"]) != qa_paths.DOKI or not scoped(item, state)
+            or not held(item) or (protected | EXTRA).intersection(m)
+            or not ticket or ticket != m.get("mtw_consumed") or ticket != c.get("ticket")
+            or c.get("state") != "assigned" or c.get("run_id") != run.get("id")
+            or run.get("status") != "completed" or run.get("agent_id") != c.get("agent")
+            or run.get("issue_id") != item["id"] or run.get("workspace_id") != state["workspace"]):
+        return None
+    text = (run.get("result") or {}).get("output") or ""
+    if not isinstance(text, str) or not text.startswith(item["identifier"] + " "):
+        return None
+    desc = item.get("description") or ""
+    if verify:
+        if (c.get("stage") == "mtw:verify:stage-1" and item["status"] == "in_review"
+                and "mtw:type:bug" in labels(item) and m.get("mtw_result") == ticket + ":human"
+                and "CORS" in desc and "390×844" in desc and "1440×900" in desc):
+            if "原 QA 私有草稿" in text and "尚未绑定待验收的候选树" in text:
+                return "candidate-media"
+            if "成功加载了「我的作品」" in text and "原稿卡片" in text and "未显示" in text:
+                return "candidate-direct"
+            if "找到了槽位" in text and "原稿卡片" in text and "进入试玩时超时" in text:
+                return "candidate-play"
+            if "原稿素材复验通过" in text and "返回原稿编辑器" in text and "超时" in text:
+                return "candidate-editor"
+        return None
+    if (c.get("role") != "qa" or c.get("stage") or c.get("qa_paths") != 1
+            or c.get("control_issue") != state["control_issue"] or item["status"] not in ("todo", "in_progress")
+            or not desc.startswith(f"MTW_QA_SESSION {scope_digest(state)} ")
+            or re.findall(r"qa_mode=(\w+)", desc) != ["standard"]):
+        return None
+    ids = re.findall(r"^- 功能 ID：\x60([^\x60\r\n]+)\x60", desc, re.M)
+    path = qa_paths.read_marker(item)
+    if len(ids) != 1:
+        return None
+    entry = _PATHS.get((ids[0], (path or {}).get("id"), (path or {}).get("profile")))
+    if not entry:
+        return None
+    case, result, suite, symptoms = entry
+    focus = desc.partition("**实测路径**：")[2].partition("## 通过条件")[0]
+    expected = ["free_story"] if case == "story-reconcile" else []
+    if (m.get("mtw_result") != f"{ticket}:{result}" or c.get("isolated_case") != suite
+            or not focus or qa_paths.requirements(ids[0], path, focus, True) != expected
+            or not all(s in text for s in symptoms)):
+        return None
+    if result == "wait_fixture" and (obj(m.get("mtw_qa_retry")).get("reason") != result
+                                     or obj(m.get("mtw_qa_retry")).get("ticket") == ticket):
+        return None
+    return case
+
+
+def save_probe(repo, case, sha):
+    require(case in ("full-slots", "offered-quests"), "未登记的存档专项")
+    proc = subprocess.run(["node", str(isolated_qa.HERE / "doki_save_probe.mjs"), str(repo), sha, case],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True, timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    result = json.loads(proc.stdout.splitlines()[-1])
+    require(result == dict(fixture=case, sha=sha, locales=["en", "zh-TW"], passed=True,
+                           isolated=True, reopened=case == "full-slots"), "存档专项证据不全")
+    return 2
+
+
+def prerequisite(repo, case, sha):
+    if case in ("full-slots", "offered-quests"):
+        return save_probe(repo, case, sha)
+    if case == isolated_qa.QUEST_GATES:
+        from project_rsi_fixed import verify
+        return verify(repo, case, sha)
+    # Only the new, authorized worker may touch a private account. The proof
+    # here is readiness of a dedicated entry point, never private QA success.
+    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "rule-review", "story-reconcile"), "未知技术补验")
+    return 0
+
+
+def retry_after_drift(prior, version, ts):
+    return (prior.get("status") == "unverified" and prior.get("tests") is not None
+            and ts >= prior["at"] + 300 and valid_sha(prior.get("sha"))
+            and (version["deployed_sha"] != prior["sha"] or prior.get("phase") == "handoff"))
+
+
+def queue_allowed(meta, worker, iid, now):
+    """Returning a consumed ticket to the queue never assigns or wakes a worker."""
+    aid = worker["id"]
+    if BOT_PAUSE_PREFIX + aid in meta:
+        return False
+    key = "mtw_cooldown." + aid
+    if key not in meta:
+        return True
+    cooldown = obj(meta[key])
+    until = cooldown.get("until")
+    if type(until) not in (int, float):
+        return False
+    if until <= now:
+        return True
+    # A different ticket's transient failure belongs to the scheduler. Leave
+    # its cooldown intact. Quota, unknown reasons and this ticket remain held.
+    return bool(cooldown.get("reason") == "infrastructure_retry"
+                and cooldown.get("runtime_id") == worker["runtime_id"]
+                and cooldown.get("run_id") and cooldown.get("issue") and cooldown["issue"] != iid)
+
+
+def changed_transport(prior, item):
+    """A new, independently confirmed transport failure permits one further stage-one check."""
+    from native_contract import parse_candidate
+    meta = item["metadata"]
+    claim = obj(meta.get("mtw_native_claim"))
+    cand = parse_candidate(meta.get("mtw_candidate"))
+    return bool(prior.get("case") in ("candidate-media", "candidate-direct", "candidate-play") and prior.get("status") == "requeued"
+                and cand and cand["tree"] == prior.get("tree") and claim.get("run_id") != prior.get("run")
+                and claim.get("role") == "verify" and claim.get("stage") == "mtw:verify:stage-1")
+
+
+def recover_technical(home, state, api, item, worker, runs, log, report, detail, now, *, scheduled, fresh_control):
+    if (not runs or report.get("hold") or report.get("actions") or report.get("fixed_qa")
+            or (state["repository"], state["branch"]) != qa_paths.DOKI):
+        return False
+    iid = item["id"]
+    ts = int(now.timestamp())
+    prior = log.get("fixed_qa", {}).get(iid, {})
+    cooling = ts - prior.get("at", 0) < 1800
+    event = log["events"].get("retest/" + iid)
+    continuing = (prior.get("status") == "verified" and event and event.get("status") == "pending"
+                  and prior.get("run") == obj(item["metadata"].get("mtw_native_claim")).get("run_id"))
+    transport = changed_transport(prior, item)
+    if not continuing and not transport and (prior.get("status") in ("verified", "requeued")
+                           or (cooling and prior.get("tests") is None) or event):
+        return False
+    try:
+        original = api("issue", "get", iid)
+        run = max(runs, key=lambda r: r["created_at"])
+        case = classify(state, original, run)
+        if (not case or original["revision"] != item["revision"]
+                or (transport and case != {"candidate-media": "candidate-direct",
+                                          "candidate-direct": "candidate-play",
+                                          "candidate-play": "candidate-editor"}[prior["case"]])):
+            return False
+        binding = json.loads((home / BINDING).read_text(encoding="utf8"))
+        release = binding["release"]
+        require(re.fullmatch("[0-9a-f]{24}", release) and binding["scope"] == scope_digest(state), "安装范围变化")
+        root = home / "releases" / release
+        require(root.resolve() == root and _version(_release_files(root)) == release
+                and (root / "scripts") == isolated_qa.HERE, "补验必须由当前安装版本执行")
+        aid = worker["id"]
+        dispatcher = state["embedded"]["dispatcher_agent"]
+        repo = Path(state["repo_dir"])
+        proof = dict(issue=item["identifier"], case=case, run=run["id"], release=release, at=ts, status="checking")
+
+        def probe():
+            with uncached_reads():
+                return inspect_current()
+
+        def inspect_current():
+            meta = fresh_control() if scheduled else {}
+            fresh = api("issue", "get", iid)
+            require(fresh.get("description") == original.get("description")
+                    and fresh["metadata"] == original["metadata"] and labels(fresh) == labels(original)
+                    and classify(state, fresh, run) == case and run["agent_id"] == aid
+                    and worker["runtime_id"] == run["runtime_id"]
+                    and queue_allowed(meta, worker, iid, datetime.now(timezone.utc).timestamp()),
+                    "原单、运行身份或调度条件变化")
+            discussion = api("issue", "comment", "list", iid, "--since", run["completed_at"])
+            require(isinstance(discussion, list) and all(row.get("author_type") == "agent" for row in discussion),
+                    "原单已有人工接手或新增意见")
+            for key in (aid, dispatcher):
+                node = api("agent", "get", key)
+                require(node["id"] == key and node["workspace_id"] == state["workspace"]
+                        and node["owner_id"] == state["owner"] and not node.get("archived_at")
+                        and worker_release(node) == release, "补验版本未同步")
+                if key == aid:
+                    require(node["runtime_id"] == worker["runtime_id"]
+                            and qa_paths.RETEST_MARKER in node["instructions"].splitlines(), "缺少补验入口")
+            plan = general_control.unblock_plan(state, api, fresh, dispatcher, None, rsi=True)
+            require(plan["run"] == run["id"] and plan["lane"] == worker["role"], "原执行记录变化")
+            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor"):
+                if transport:
+                    require(prior["release"] != release, "需更新候选页面传输入口")
+                from doki_candidate import candidate
+                proof["tree"] = candidate(state, binding, fresh)["tree"]
+            return plan
+
+        initial = probe()
+        if not scheduled:
+            detail["action"] = "可核对技术补验条件 " + case
+            return True
+        version = isolated_qa.versions(repo)
+        if cooling and not transport and not continuing and not retry_after_drift(prior, version, ts):
+            return False
+        require(version.get("mode") == "local" and valid_sha(version["deployed_sha"]), "仅限本地 dev")
+        proof["sha"] = version["deployed_sha"]
+        if continuing:
+            require(prior["case"] == case and prior.get("sha") == proof["sha"]
+                    and prior.get("tree") == proof.get("tree") and prior["release"] == release,
+                    "中断恢复前版本已变化")
+        if case == "story-reconcile":
+            from doki_story import interrupted_slot
+            proof["slot"] = interrupted_slot(api, original, run)
+        report["fixed_qa"] = proof
+        if not continuing:
+            log.setdefault("fixed_qa", {})[iid] = proof
+            save(home / HISTORY, log)
+        proof["phase"] = "prerequisite"
+        proof["tests"] = prerequisite(repo, case, proof["sha"])
+        proof["phase"] = "version"
+        require(version == isolated_qa.versions(repo), "补验期间版本已变化")
+        proof["phase"] = "handoff"
+        require(initial == probe(), "补验期间状态已变化")
+        proof.pop("phase")
+    except (KeyError, TypeError, ValueError, IndexError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        if report.get("fixed_qa"):
+            report["fixed_qa"].update(status="unverified", error=type(exc).__name__)
+            detail["action"] = "技术补验条件暂未满足"
+            return True
+        return False
+    key = "retest/" + iid
+    if transport:
+        proof["previous_run"] = prior["run"]
+    log["events"][key] = dict(at=ts, status="pending")
+    proof["status"] = "verified"
+    log["fixed_qa"][iid] = proof
+    save(home / HISTORY, log)
+    reopen(state, api, initial, probe)
+    proof["status"] = "requeued"
+    log["events"][key]["status"] = "confirmed"
+    detail["action"] = "已交原节点补验 " + case
+    report["actions"].append(dict(kind="reopen", issue=item["identifier"], reason=case))
+    save(home / HISTORY, log)
+    return True

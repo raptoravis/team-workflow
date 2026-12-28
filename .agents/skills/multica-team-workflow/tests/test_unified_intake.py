@@ -812,7 +812,7 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         self.assertEqual(cli.issues[created_by_kind["explore"]]["assignee_id"], "qa-1")
         self.assertEqual(cli.issues[created_by_kind["explore"]]["status"], "in_progress")
 
-    def test_testcasebot_discovers_bug_and_hands_off_to_issuebot_for_review_or_human(self):
+    def test_testcasebot_intake_returns_to_review_or_waits_for_product_bug(self):
         d, cli, cfg = self._make_dispatcher("dev")
         scope = cfg["native_scope"]
         base_sha, head_sha, tree_sha = "1" * 40, "2" * 40, "3" * 40
@@ -889,7 +889,7 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         self.assertEqual(cli.issues["tc-bug-review"]["assignee_id"], "rev-1")
         self.assertEqual(cli.issues[bug["id"]]["assignee_id"], "dev-1")
 
-        # Case B: Testcasebot blocked by product bug -> --after human -> Issuebot creates bug -> todo + mtw:need-human
+        # A verified product bug is a dependency. Do not assign it to a person.
         cli.add_issue(
             "tc-bug-human", title="mtw:[testcase] [P0] checkout", status="backlog",
             creator_type="agent", creator_id="issue-1",
@@ -941,18 +941,18 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         d._run_dev_lane(list(cli.issues.values()))
         tc2_labels = {l["name"] for l in cli.issues["tc-bug-human"]["labels"]}
         self.assertEqual(cli.issues["tc-bug-human"]["status"], "todo")
-        self.assertIn("mtw:need-human", tc2_labels)
+        self.assertNotIn("mtw:need-human", tc2_labels)
         self.assertNotIn(contract.INTAKE_STAGE, tc2_labels)
         self.assertNotIn("mtw_intake_after", cli.issues["tc-bug-human"]["metadata"])
         self.assertNotIn("mtw_intake_requests", cli.issues["tc-bug-human"]["metadata"])
         self.assertNotIn("mtw_intake_receipt", cli.issues["tc-bug-human"]["metadata"])
-        self.assertEqual(cli.issues["tc-bug-human"]["assignee_id"], "lead-1")
-
-        # Once unblocked (unassigned + mtw:need-human removed), _run_dev_lane re-dispatches tc-bug-human to Testcasebot!
-        cli.issues["tc-bug-human"]["assignee_id"] = None
-        cli.issues["tc-bug-human"]["labels"] = [
-            row for row in cli.issues["tc-bug-human"]["labels"] if row["name"] != "mtw:need-human"
-        ]
+        self.assertIsNone(cli.issues["tc-bug-human"]["assignee_id"])
+        deps = json.loads(cli.issues["tc-bug-human"]["metadata"]["mtw_testcase_dependencies"])
+        self.assertEqual(deps, dict(ticket=i2_ticket, bugs=[bug2["id"]]))
+        d.writes = 0
+        d._run_dev_lane(list(cli.issues.values()))
+        self.assertIsNone(cli.issues["tc-bug-human"]["assignee_id"])
+        cli.issues[bug2["id"]]["status"] = "done"
         d.writes = 0
         d.write_limit = 60
         d._inspect_pools()

@@ -11,7 +11,8 @@ import general_control
 from general_quality import labels
 import isolated_qa
 from native_contract import BOT_PAUSE_PREFIX, scope_digest, valid_sha
-from project_rsi import HUMAN, SENSITIVE, obj, reopen, require, scoped, worker_release
+from project_rsi import SENSITIVE, obj, reopen, require, scoped, worker_release
+from rsi_queue import held
 import qa_paths
 from resources import save
 from runtime_bundle import _release_files, _version
@@ -53,7 +54,7 @@ def eligible(item):
     m = item.get("metadata") or {}
     claim = obj(m.get("mtw_native_claim"))
     ticket = m.get("mtw_ticket")
-    if (HUMAN not in labels(item) or item["status"] not in ("todo", "in_progress")
+    if (not held(item) or item["status"] not in ("todo", "in_progress")
             or claim.get("role") != "qa" or claim.get("stage") or claim.get("isolated_case")
             or not ticket or ticket != claim.get("ticket") or ticket != m.get("mtw_consumed")
             or SENSITIVE.intersection(m)
@@ -87,7 +88,11 @@ def verify(repo, case, sha):
         result = isolated_qa.execute(repo, [case], expected_sha=sha)
     row = result["cases"][case]
     expected = isolated_qa.FIXED_CASES[case]
-    require(len(expected) == {"chapter-travel": 7, "legacy-sqlite-migration": 8, "loopback-assets": 1, "guest-action-save": 11}[case]
+    if case == isolated_qa.QUEST_GATES:
+        browser = row["browser"]
+        require(browser == dict(surface="isolated_npc_action_cards", current="enabled", wrong_node="hidden",
+                                lock_reason_parity=True, console_errors=[], unexpected_http=[]), "浏览器证据不完整")
+    require(len(expected) == {isolated_qa.QUEST_GATES: 2, "chapter-travel": 7, "legacy-sqlite-migration": 8, "loopback-assets": 1, "guest-action-save": 11}[case]
             and result["passed"] is True and result["environment"] == "isolated"
             and result["version"]["mode"] == "local" and result["version"]["deployed_sha"] == sha
             and row["passed"] is True and row["pytest"] == len(expected)
@@ -120,7 +125,7 @@ def plan(state, item, api, worker, meta, case, release):
             lines = agent["instructions"].splitlines()
             require(agent["runtime_id"] == worker["runtime_id"] and qa_paths.FIXED_MARKER in lines
                     and qa_paths.ISOLATED_MARKER in lines, "原 QA 节点未部署固定执行器")
-    result = general_control.unblock_plan(state, api, item, dispatcher, None)
+    result = general_control.unblock_plan(state, api, item, dispatcher, None, rsi=True)
     require(result["lane"] == "qa" and not result["stage"], "QA 阶段变化")
     return result
 

@@ -633,10 +633,21 @@ def versions(repo):
         time.sleep(1)
         info = qa_versions(repo)
     # qa_versions has already verified the remote head and the catalog-only exception.
-    for sha in (info["catalog_sha"], info["deployed_sha"]):
-        require(re.fullmatch("[a-f0-9]{40}", sha) and
-                git(repo, "--no-replace-objects", "rev-parse", "--verify", sha + "^{commit}") == sha,
-                "verified commit missing locally")
+    for sha in dict.fromkeys((info["catalog_sha"], info["deployed_sha"])):
+        require(re.fullmatch("[a-f0-9]{40}", sha), "invalid verified commit")
+        resolve = ("--no-replace-objects", "rev-parse", "--verify", sha + "^{commit}")
+        try:
+            actual = git(repo, *resolve)
+        except RuntimeError:
+            # A new dev head may not yet be in the local mirror. Fetch objects
+            # only, never check out files or update the caller's refs/FETCH_HEAD.
+            if info.get("mode") != "local" or info["catalog_sha"] != info["deployed_sha"]:
+                raise
+            git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=",
+                "origin", "refs/heads/dev", timeout=120)
+            require(qa_versions(repo) == info, "dev changed during snapshot preparation")
+            actual = git(repo, *resolve)
+        require(actual == sha, "verified commit missing locally")
     return info
 
 
@@ -681,9 +692,10 @@ def execute(repo, cases, *, expected_sha=None):
                     phase = "guest-preview-backend-startup"
                     row.update(run_guest_preview(src, python, env, modules, row))
                 if case == QUEST_GATES:
-                    phase = "browser"
+                    phase = "quest-dependencies"
                     with dependencies(src / "frontend", repo / "frontend/node_modules", env):
-                        row.update(run_quest_gate_browser(src, env, evidence))
+                        phase = "quest-browser"
+                        row.update(run_quest_gate_browser(src, env, evidence, row))
                 if case not in web:
                     row["passed"] = True
             except Exception as exc:
@@ -777,16 +789,23 @@ QUEST_GATE_BROWSER = r"""
 const {chromium, expect} = require('@playwright/test');
 const {resolve} = require('node:path');
 const evidence = process.argv[1];
+let phase = 'dependencies';
 (async () => {
-  const {createServer} = await import('vite');
-  const server = await createServer({
-    configFile: false, resolve: {alias: {'@': resolve('src')}},
-    esbuild: {jsx: 'automatic'},
-    server: {host: '127.0.0.1', port: 0, hmr: false, fs: {allow: [process.cwd()]}},
-    cacheDir: './.mtw-quest-gate-cache',
-  });
+  phase = 'build';
+  const {build, preview} = await import('vite');
+  // Build once before navigation. Dev dependency optimization can reload React mid-render.
+  const config = {
+    root: resolve('mtw-quest-gates'), configFile: false, envFile: false, publicDir: false,
+    resolve: {alias: {'@': resolve('src')}, dedupe: ['react','react-dom']},
+    define: {'process.env': '{}'}, logLevel: 'error',
+    build: {minify: false, reportCompressedSize: false},
+    preview: {host: '127.0.0.1', port: 0},
+  };
+  await build(config);
+  phase = 'preview';
+  const server = await preview(config);
   try {
-    await server.listen();
+    phase = 'launch';
     const origin = new URL(server.resolvedUrls.local[0]).origin;
     const browser = await chromium.launch({headless: true});
     try {
@@ -800,7 +819,9 @@ const evidence = process.argv[1];
       page.on('console', msg => { if (msg.type() === 'error') failures.push('console'); });
       page.on('response', res => { if (res.status() >= 400) failures.push(res.status()); });
       for (const node of ['current', 'wrong-node']) {
-        expect((await page.goto(origin + '/mtw-quest-gates/index.html?node=' + node)).status()).toBe(200);
+        phase = 'navigate-' + node;
+        expect((await page.goto(origin + '/index.html?node=' + node)).status()).toBe(200);
+        phase = 'actions-' + node;
         await page.getByRole('button', {name: 'Open NPC actions'}).click();
         await expect(page.getByTestId('target-action-cards')).toBeVisible();
         const action = page.getByTestId('target-action-action_quest_1_goal_1_deliver');
@@ -817,11 +838,11 @@ const evidence = process.argv[1];
   } finally {
     await server.close();
   }
-})().catch(error => { console.error(error.message); process.exitCode = 1; });
+})().catch(() => { console.log('MTW_QUEST_FAILURE ' + phase); process.exitCode = 1; });
 """
 
 
-def run_quest_gate_browser(src, env, evidence):
+def run_quest_gate_browser(src, env, evidence, row=None):
     frontend = src / "frontend"
     page = frontend / "mtw-quest-gates"
     page.mkdir()
@@ -834,7 +855,11 @@ def run_quest_gate_browser(src, env, evidence):
         '<script type="module" src="./preview.tsx"></script>', encoding="utf8")
     (page / "preview.tsx").write_text(QUEST_GATE_PAGE, encoding="utf8")
     proof = run(["node", "-e", QUEST_GATE_BROWSER, evidence], frontend, env, timeout=120)
-    require(proof.returncode == 0, "no-card quest browser check failed")
+    if proof.returncode:
+        marker = re.search(rb"(?m)^MTW_QUEST_FAILURE (dependencies|build|preview|launch|(?:navigate|actions)-(?:current|wrong-node))\r?$", proof.stdout)
+        if row is not None:
+            row["phase"] = "quest-" + (marker[1].decode("ascii") if marker else "browser-process")
+        raise ValueError("no-card quest browser check failed")
     browser = json.loads(proof.stdout.splitlines()[-1])
     require(browser.get("current") == "enabled" and browser.get("wrong_node") == "hidden"
             and browser.get("lock_reason_parity") is True

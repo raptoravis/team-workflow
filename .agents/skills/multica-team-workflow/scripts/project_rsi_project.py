@@ -181,7 +181,8 @@ def apply_proposal(root, path, authorize):
 
 def handoff(home, state, binding, case, key, api, authorize):
     """Static validation is preliminary; original Dev/Review/Verify perform acceptance."""
-    from project_rsi import HUMAN, control, reopen
+    from project_rsi import control, reopen
+    from rsi_queue import held
     from general_control import unblock_plan
     from general_quality import labels
     from project_rsi_cases import JOURNAL, journal_with_case, case_dir
@@ -198,12 +199,12 @@ def handoff(home, state, binding, case, key, api, authorize):
     case['project_patch_ready'] = True
     save(home / JOURNAL, journal_with_case(home, state, key, case))
     require(not control(state, api, datetime.now(timezone.utc))[1], '项目仍在暂停或保护中')
-    if HUMAN in labels(item):
+    if held(item):
         def probe():
             authorize()
             require(not control(state, api, datetime.now(timezone.utc))[1], '恢复期间项目保护状态变化')
             fresh, _, _ = inspect(state, binding, case, key, api)
-            return unblock_plan(state, api, fresh, state['embedded']['dispatcher_agent'], None)
+            return unblock_plan(state, api, fresh, state['embedded']['dispatcher_agent'], None, rsi=True)
         plan = probe()
         case['project_resume_intent'] = True
         save(home / JOURNAL, journal_with_case(home, state, key, case))

@@ -238,6 +238,8 @@ def defer_benefit_retry(row, control, now):
 
 def reason(row, excluded, now, *, control):
     labels = issue_labels(row)
+    if "mtw_rsi_pending" in (row.get("metadata") or {}):
+        return "rsi_pending"
     if "mtw:need-human" in labels or row.get("assignee_type") == "member":
         return "need_human"
     if row["status"] == "blocked" or row.get("blocked_count"):

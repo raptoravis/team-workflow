@@ -3,9 +3,10 @@ import { execFileSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
-import { acquireAccount, loopbackCookieHeader } from './doki_qa.mjs'
+import { acquireAccount, loopbackCookieHeader, saveSpaceGuard } from './doki_qa.mjs'
 
-const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness'])
+const saves = new Set(['offered-quests', 'full-slots'])
+const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness', ...saves])
 
 export function fixtureMutationAllowed(path, method, packId) {
   if (!['POST', 'PUT', 'PATCH'].includes(method)) return false
@@ -34,10 +35,11 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
   let browser, loginClient
   try {
     loginClient = await request.newContext()
-    const login = await loginClient.post(server.origin + '/api/_verify/fixture-session')
+    const scenario = saves.has(fixture) ? fixture : ''
+    const login = await loginClient.post(server.origin + '/api/_verify/fixture-session?scenario=' + scenario)
     if (!login.ok()) throw Error('Prepared fixture login failed')
     const session = await login.json()
-    if (session.isolated !== true || !session.user?.id || !/^[0-9a-f]{32}$/.test(session.session_id)) {
+    if (session.scenario !== scenario || session.isolated !== true || !session.user?.id || !/^[0-9a-f]{32}$/.test(session.session_id)) {
       throw Error('Prepared QA identity mismatch')
     }
     const storage = await loginClient.storageState()
@@ -54,10 +56,11 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       /^\/api\/_verify\/handover\/(current|wrong-node|wrong-status|exit|failure)$/.test(path) ||
       path.startsWith('/api/creator/packs/' + packId + '/') ||
       path.startsWith('/api/dsh/authoring/packs/' + packId + '/')
-    const api = async (path, options = {}, worker = 'A') => {
+    const requestFixture = async (path, options = {}, worker = 'A', cleanup = false) => {
       if (!endpoints[worker] || !allowed(path.split('?')[0])) throw Error('Outside prepared fixture scope')
       const method = (options.method || 'GET').toUpperCase()
-      if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !fixtureMutationAllowed(path.split('?')[0], method, packId)) {
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !fixtureMutationAllowed(path.split('?')[0], method, packId) &&
+        !(cleanup && fixture === 'full-slots' && method === 'DELETE' && path.startsWith('/api/game/save?'))) {
         throw Error('Outside prepared fixture write scope')
       }
       const base = endpoints[worker]
@@ -65,8 +68,9 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
         ...options.headers }
       const cookie = await loopbackCookieHeader(context.request, base, path, headers)
       if (cookie) headers.Cookie = cookie
-      return context.request.fetch(base + path, { ...options, headers })
+      return context.request.fetch(base + path, { ...options, headers, maxRedirects: 0 })
     }
+    const api = (path, options, worker) => requestFixture(path, options, worker)
     const check = async () => {
       const pids = []
       for (const [name, base] of Object.entries(endpoints)) {
@@ -111,7 +115,12 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
     browser.close = async (...args) => { try { return await close(...args) } finally { account.release() } }
     browser.once('disconnected', () => account.release())
     await check()
-    return { slot: account.slot, origin, browser, context, page, check,
+    const ensureSaveSpace = fixture === 'full-slots' ? saveSpaceGuard(check, async (path, options) => {
+      const response = await requestFixture(path, options, 'A', true)
+      if (!response.ok()) throw Error('Fixture save operation refused ' + response.status())
+      return response.json()
+    }) : undefined
+    return { slot: account.slot, origin, browser, context, page, check, ensureSaveSpace,
       fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover }, fixtureApi: api }
   } catch (error) {
     if (browser) await browser.close()

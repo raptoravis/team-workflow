@@ -118,6 +118,52 @@ def authorize_sandbox_reload(repo, run_id):
                 and active[0].get("workspace_id") == state["workspace"])
 
 
+def interrupted_slot(cli, item, run):
+    """Only the source task's pinned QA report may identify its exclusive slot."""
+    comments = cli("issue", "comment", "list", item["id"], "--full")
+    reports = [c["content"] for c in comments if c.get("source_task_id") == run["id"]
+               and c.get("pinned_at") and c.get("author_type") == "agent"
+               and c.get("author_id") == run["agent_id"] and c.get("issue_id") == item["id"]]
+    require(len(reports) == 1 and "POST /api/creator/packs/stream" in reports[0]
+            and "实扣 0" in reports[0] and "首篇权益仍可用" in reports[0])
+    slots = re.findall(r"独占槽位 ([123])", reports[0])
+    require(len(slots) == 1)
+    return int(slots[0])
+
+
+def prior_window(item, request, state):
+    home = server.installed_home(__file__)
+    require(home)
+    history = api.load(home / "project-rsi-history.json")
+    require(history["scope"] == scope_digest(state))
+    prior = history["fixed_qa"][item["id"]]
+    require(prior["case"] == "story-reconcile" and prior["status"] == "requeued"
+            and prior["slot"] == request["slot"] and prior["run"] != request["run"])
+    runs = api.cli("issue", "runs", item["id"])
+    before = [r for r in runs if r["id"] != request["run"]]
+    run = max(before, key=lambda r: r["created_at"])
+    require(run["id"] == prior["run"] and run["status"] == "completed"
+            and run["agent_id"] in state["qa"] and run["issue_id"] == item["id"]
+            and run["workspace_id"] == state["workspace"]
+            and interrupted_slot(api.cli, item, run) == prior["slot"])
+    start, end = [datetime.fromisoformat(run[k].replace("Z", "+00:00")).timestamp()
+                  for k in ("started_at", "completed_at")]
+    require(0 < start < end < time.time() - 300 and end - start <= 3600)
+    return start - 5, end + 300
+
+
+def reconcile_story(state, drafts, charges, busy):
+    """Unknown outcomes are never retried. No waiver reset in this path."""
+    if busy or any(amount != 0 or status not in ("released", "settled") for amount, status in charges):
+        return {"status": "pending"}
+    if not drafts and not charges and state == {"status": "available"}:
+        return {"status": "clear"}
+    if (len(drafts) == 1 and re.fullmatch("creator_playtest_[0-9a-f]{32}", drafts[0])
+            and state.get("packId") == drafts[0] and state.get("status") in ("held", "used")):
+        return {"status": "resume", "packId": drafts[0]}
+    return {"status": "pending"}
+
+
 @api.restore_api_context
 def authorize(request):
     state = server._home_state()
@@ -125,7 +171,7 @@ def authorize(request):
             and not os.getenv("MTW_DOKI_QA_ORIGIN") and not os.getenv("MTW_DOKI_LOCAL_SERVER_DIR"))
     repo = Path(state["repo_dir"]).resolve()
     require(Path(request["repo"]).resolve() == repo and repository_id(repo) == qa_paths.DOKI[0])
-    require(request["action"] in ("prepare", "evidence") and type(request["slot"]) is int
+    require(request["action"] in ("prepare", "evidence", "reconcile") and type(request["slot"]) is int
             and request["slot"] in (1, 2, 3) and re.fullmatch(r"[0-9a-f]{40}", request["sha"]))
     api.workspace_id.set(state["workspace"])
     api.profile.set(state.get("profile") or None)
@@ -155,7 +201,10 @@ def authorize(request):
             and (snapshot / ".mtw-snapshot-ready").read_text(encoding="ascii") == sha
             and Path(inst["python_exe"]).resolve() == Path(sys.executable).resolve())
     verify_slot(request)
-    if request["action"] == "prepare":
+    if request["action"] in ("prepare", "reconcile"):
+        if request["action"] == "reconcile":
+            require(path["id"] == "english-generation")
+            request["window"] = prior_window(item, request, state)
         version = qa_versions(repo)
         require(version.get("mode") == "local" and version["deployed_sha"] == version["catalog_sha"] == sha)
     else:
@@ -212,6 +261,18 @@ def inspect_story(db, uid, request, started):
     require(row and row.user_id == uid and row.code == story.CODE and row.source == "first_login")
     data = json.loads(row.meta_json)
     state = story.view(db, uid)
+    if request["action"] == "reconcile":
+        start, end = request["window"]
+        drafts = db.scalars(select(Pack.id).where(Pack.owner_user_id == uid,
+                            func.unix_timestamp(Pack.created_at).between(start, end)).limit(2)).all()
+        charges = db.execute(select(Charge.amount, Charge.status).where(Charge.user_id == uid,
+                             Charge.capability.like("creator.%"),
+                             func.unix_timestamp(Charge.created_at).between(start, end))).all()
+        busy = db.scalar(select(CreatorGenerationJob.id).join(Pack, Pack.id == CreatorGenerationJob.pack_id)
+                         .where(Pack.owner_user_id == uid, CreatorGenerationJob.state != "finished").limit(1))
+        busy = busy or db.scalar(select(Charge.id).where(Charge.user_id == uid, Charge.status == "reserved",
+                                                         Charge.capability.like("creator.%")).limit(1))
+        return reconcile_story(state, drafts, charges, busy)
     if not prepare:
         expected = submitted_pack(request, uid)
         if state["status"] in ("held", "used"):

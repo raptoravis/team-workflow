@@ -12,6 +12,7 @@ import tempfile
 from general_quality import labels, time_of
 from native_contract import HUMAN_RECOVERY_KEY, RUN_TERMINAL, scope_digest
 from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, require, scoped
+import rsi_queue
 from project_rsi_runtime import agent_name
 from resources import admin_owned, save
 from worker_context import preview
@@ -69,7 +70,7 @@ def budget_kind(data, key):
 def budget_usage(data, now):
     counts = dict(automatic=0, operator=0)
     for key, case in data["cases"].items():
-        if now.timestamp() - 86400 < case["at"] <= now.timestamp():
+        if now.timestamp() - 86400 < case["at"] <= now.timestamp() and not missed_start(case):
             kind = budget_kind(data, key)
             counts[kind if kind in counts else "automatic"] += 1
     return counts
@@ -82,7 +83,9 @@ def fingerprint(item):
         "mtw_qa_retry", "mtw_pending_human_notice", "mtw_human_action")}
     if m.get("mtw_qa_action"):
         facts["mtw_qa_action"] = m["mtw_qa_action"]
-    if human_notice(m) and "mtw_pending_human_notice" not in m:
+    if rsi_queue.PENDING in m:
+        facts[rsi_queue.PENDING] = m[rsi_queue.PENDING]
+    elif human_notice(m) and "mtw_pending_human_notice" not in m:
         facts["mtw_pending_human_notice"] = m[HUMAN_RECOVERY_KEY]
     return digest(dict(id=item["id"], status=item["status"], assignee=item.get("assignee_id"),
                        labels=sorted(labels(item)), facts=facts))
@@ -180,14 +183,19 @@ def packet(state, item, api):
         output = (runs[0].get("result") or {}).get("output")
         if isinstance(output, str):
             recent[0]["verify_summary"] = preview(output, 1800)
+    try:
+        usage = api("issue", "usage", iid)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        usage = {"unavailable": True}
     return dict(issue=iid, identifier=item["identifier"], title=preview(item.get("title"), 240),
                 status=item["status"], revision=item.get("revision"), fingerprint=fingerprint(item),
                 description=preview(item.get("description"), 3000), labels=sorted(labels(item)), runs=recent,
                 comments=[dict(id=c["id"], created=c["created_at"], text=preview(c.get("content"), 1800)) for c in selected],
                 facts={k: obj(meta.get(k)) if k in {"mtw_qa_retry", "mtw_native_claim"} else meta.get(k)
                        for k in ("mtw_qa_retry", "mtw_native_claim", "mtw_result", "mtw_consumed",
-                                 "mtw_ticket", "mtw_human_action", "mtw_qa_action", "mtw_pr", "mtw_issue_workspace") if k in meta},
-                usage=api("issue", "usage", iid), repository=state["repository"], branch=state["branch"])
+                                  "mtw_ticket", "mtw_human_action", "mtw_qa_action", "mtw_pr", "mtw_issue_workspace",
+                                  rsi_queue.PENDING) if k in meta},
+                usage=usage, repository=state["repository"], branch=state["branch"])
 
 
 def snapshot(source, target):
@@ -223,18 +231,34 @@ def followup(home, state, api, data, now):
         if case.get("packet"):
             original = {r["id"] for r in case["packet"]["runs"]}
             runs = api("issue", "runs", item["id"])
-            cutoff = time_of(case.get("applied_at") or case.get("finished") or now.isoformat()).timestamp()
+            cutoff = time_of((case.get("resume_intent") or {}).get("at") or case.get("applied_at")
+                             or case.get("finished") or now.isoformat()).timestamp()
             newer = [r for r in runs if r["id"] not in original and time_of(r["created_at"]).timestamp() >= cutoff]
             meta = item.get("metadata") or {}
             value = str(meta.get("mtw_result", ""))
             prefix = str(meta.get("mtw_ticket") or "") + ":"
             result = value[len(prefix):] if meta.get("mtw_ticket") and value.startswith(prefix) else ""
-            reblocked = HUMAN in labels(item) or result in {"human", *qa_paths.WAIT_SECONDS}
+            reblocked = rsi_queue.held(item) or result in {"human", *qa_paths.WAIT_SECONDS}
             status = ("reblocked" if reblocked else "advanced") if newer else "awaiting_dispatch"
             case["outcome"] = dict(status=status, runs=len(newer),
                                    succeeded=sum(r["status"] == "completed" for r in newer) if not reblocked else 0,
                                    at=now.isoformat(),
                                    attributed=bool(case.get("applied_at")))
+
+
+def missed_start(case):
+    """Retain the audit record without charging an unstarted repair round."""
+    return (case.get("status") == "failed" and not case.get("report")
+            and not case.get("report_rejected") and not case.get("applied_at")
+            and case.get("application") in ("trigger_unconfirmed", "start_mismatch"))
+
+
+def trigger_analysis(home, data, case, api, rule):
+    # Snapshot creation, regression checks and workspace preparation can take minutes.
+    # Persist the dispatch clock before the worker can see the case, including revisions.
+    case["trigger_at"] = int(datetime.now(timezone.utc).timestamp())
+    save(home / JOURNAL, data)
+    api("autopilot", "trigger", rule)
 
 
 def choose(items, report, data, now):
@@ -243,7 +267,7 @@ def choose(items, report, data, now):
                       "infrastructure_retry_exhausted", "qa_exhausted_wait_guard", "qa_exhausted_wait_fixture",
                       "ci_origin_now_green", "wait_guard", "wait_fixture", "long_run", "handoff", "queue", "await_dispatch"}}
     ordered = sorted((r for r in items if r["identifier"] in candidates),
-                     key=lambda r: (HUMAN not in labels(r), r["created_at"], r["id"]))
+                     key=lambda r: (not rsi_queue.pending(r), HUMAN not in labels(r), r["created_at"], r["id"]))
     focus = data.get("focus")
     if focus and not focus.get("case") and focus["until"] > now.timestamp():
         selected = [r for r in items if r["id"] == focus["issue"]]
@@ -253,16 +277,23 @@ def choose(items, report, data, now):
         old = [c for c in data["cases"].values() if c["issue"] == item["id"]
                and c.get("status") != "installation_failed"]
         fp = fingerprint(item)
+        missed = [c for c in old if missed_start(c) and c["fingerprint"] == fp
+                  and c["at"] > now.timestamp() - 86400]
+        if len(missed) >= 3 or any(c["at"] > now.timestamp() - 900 for c in missed):
+            continue
+        old = [c for c in old if not missed_start(c)]
         if any(c["fingerprint"] == fp and now.timestamp() - c["at"] < (
                 max(60, c["report"].get("next_check_minutes", 60)) * 60
                 if c.get("report", {}).get("action") in {"wait", "handoff"} else 86400) for c in old):
             continue
         rounds = [c for k, c in data["cases"].items() if c["issue"] == item["id"]
-                  and budget_kind(data, k) == "automatic" and not c.get("previous")
+                  and budget_kind(data, k) == "automatic" and not c.get("previous") and not missed_start(c)
                   and c["at"] > now.timestamp() - 86400]
         if len(rounds) >= MAX_AUTO_ROUNDS:
             continue
-        failed_again = HUMAN in labels(item) and any(c.get("resumed") and c["fingerprint"] != fp for c in old)
+        failed_again = rsi_queue.held(item) and any(c.get("resumed") and c["fingerprint"] != fp for c in old)
+        if rsi_queue.pending(item) and not any(c["fingerprint"] == fp for c in old):
+            return item, candidates[item["identifier"]]
         if old and not failed_again and max(c["at"] for c in old) > now.timestamp() - 3600:
             continue
         return item, candidates[item["identifier"]]
@@ -335,7 +366,8 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
             case.setdefault("applied_at", now.isoformat())
             restore_repaired_issue(home, state, api, key, case, now, authorize)
         if case["application"] == "deployed":
-            case.update(status="applied", applied_at=now.isoformat())
+            case["status"] = "applied"
+            case.setdefault("applied_at", now.isoformat())
             if (root / repair_git.RECORD).is_file():
                 repair_git.cleanup(root)
     elif action == "retry_guard":
@@ -362,9 +394,20 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
         case.update(status="waiting", application=report.get("hold") or "由原调度器核实交接")
     else:
         case.update(status="diagnosed", application="requires_decision" if action == "needs_human" else "diagnosis_recorded")
+        if action == "needs_human" and rsi_queue.pending(item):
+            from rsi_catalog import candidate, prove
+            if candidate(item):
+                try:
+                    prove(state, item)
+                except ValueError:
+                    case["branch_check_failed"] = True
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    case.update(status="waiting", application="awaiting_github_read")
+                    return
     if action != "patch":
         repair_git.cleanup_unused(case_dir(home, key))
-    if not case.get("comment") and case.get("status") != "waiting":
+    if (not case.get("comment") and case.get("status") != "waiting"
+            and rsi_queue.PENDING not in case.get("packet", {}).get("facts", {})):
         text = (f"[RSI {key}]\n根因分析\n{answer['diagnosis']}\n\n证据\n"
                 + "\n".join("- " + e for e in answer["evidence"]) + f"\n\n处理与复查\n{answer['resolution']}"
                 + f"\n\nRSI 实际结果 {case.get('application')}。原单是否完成以原流程结果为准。")
@@ -408,12 +451,12 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize):
         return
     if intent and intent.get("original_run") != claim.get("run_id"):
         return  # A fresh owner or Run is already responsible for this ticket.
-    if intent and HUMAN not in labels(item) and item["status"] == "todo" and not item.get("assignee_id"):
+    if intent and not rsi_queue.held(item) and item["status"] == "todo" and not item.get("assignee_id"):
         case["resumed"] = True
         return
     protected = ("mtw_pr", "mtw_remote", "mtw_published", "mtw_merged", "mtw_delivery", "mtw_native_handoff",
                  "mtw_candidate", "mtw_merge_request", "mtw_ci_origin", "mtw_intake_requests")
-    if (HUMAN not in labels(item) or claim.get("role") not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")
+    if (not rsi_queue.held(item) or claim.get("role") not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")
             or m.get("mtw_result") not in {str(m.get("mtw_ticket")) + ":" + code for code in
                 (("human", "wait_guard", "wait_fixture") if claim.get("role") == "qa" else ("human",))}
             or human_decision(m) or any(k in m for k in protected)):
@@ -445,7 +488,7 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize):
         require(not human_decision(fm) and not any(k in fm for k in protected)
                 and fingerprint(dict(fresh, status=item["status"], assignee_id=item.get("assignee_id"),
                                      labels=item["labels"])) == fingerprint(item), "恢复期间原单决策或票据变化")
-        plan = general_control.unblock_plan(state, api, fresh, state["embedded"]["dispatcher_agent"], None)
+        plan = general_control.unblock_plan(state, api, fresh, state["embedded"]["dispatcher_agent"], None, rsi=True)
         return dict(plan, proof=proof)
 
     plan = probe()
@@ -518,7 +561,7 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
         save(home / JOURNAL, data)
         reserve_qa_repair(state, api, key, current, item)
         prepare_project_case(home, state, binding, data, key, item, api, authorize)
-        api("autopilot", "trigger", binding["engineer"]["rule"])
+        trigger_analysis(home, data, current, api, binding["engineer"]["rule"])
         return dict(created=item["identifier"], case=key, revision=current["attempt"])
     return None
 
@@ -534,7 +577,7 @@ def wake_repaired(home, state, data, api, now, authorize):
     for key, case in ready:
         item = api("issue", "get", case["issue"])
         if (scoped(item, state) and item["status"] == "todo" and not item.get("assignee_id")
-                and HUMAN not in labels(item) and obj(item["metadata"].get("mtw_native_claim")).get("run_id")
+                and not rsi_queue.held(item) and obj(item["metadata"].get("mtw_native_claim")).get("run_id")
                 == case.get("resume_intent", {}).get("original_run")):
             eligible.append(case)
     if not eligible:
@@ -574,16 +617,25 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
                 case.update(status="patch_pending", application="deployment_pending")
     runs = api("autopilot", "runs", e["rule"], "--limit", "20")["runs"]
     for case in data["cases"].values():
+        started = case.get("trigger_at", case["at"])
+        if case.get("status") == "failed" and case.get("analysis_run") and not case.get("application"):
+            prior = next((r for r in runs if r["id"] == case["analysis_run"]), None)
+            if (prior and prior["status"] in RUN_TERMINAL and prior.get("source") == "manual"
+                    and time_of(prior["created_at"]).timestamp() - started >= 120):
+                case["application"] = "start_mismatch"
         if case.get("status") not in {"reserved", "running"}:
             continue
-        after = [r for r in runs if time_of(r["created_at"]).timestamp() >= case["at"] - 2]
+        after = [r for r in runs if time_of(r["created_at"]).timestamp() >= started - 2
+                 and (not case.get("analysis_run") or case["analysis_run"] == r["id"])]
         if after:
             run = min(after, key=lambda r: time_of(r["created_at"]))
             case["analysis_run"] = run["id"]
             case["status"] = "failed" if run["status"] in RUN_TERMINAL else "running"
-        elif now.timestamp() - case["at"] > 120:
+            if case["status"] == "failed" and time_of(run["created_at"]).timestamp() - started >= 120:
+                case["application"] = "start_mismatch"
+        elif now.timestamp() - started > 120:
             case.update(status="failed", application="trigger_unconfirmed")
-        if now.timestamp() - case["at"] > MAX_MINUTES * 60:
+        if now.timestamp() - started > MAX_MINUTES * 60:
             case["overdue"] = True
     for key, case in data["cases"].items():
         if (case.get("report") or case.get("status") not in {"reserved", "running", "failed"}
@@ -599,7 +651,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
             matches = [r for r in runs if r["id"] == envelope.get("analysis_run")]
             require(len(matches) == 1 and matches[0]["autopilot_id"] == e["rule"]
                     and matches[0]["source"] == "manual" and matches[0]["id"] == case.get("analysis_run")
-                    and abs(time_of(matches[0]["created_at"]).timestamp() - case["at"]) < 120
+                    and abs(time_of(matches[0]["created_at"]).timestamp() - case.get("trigger_at", case["at"])) < 120
                     and envelope.get("case") == key and envelope.get("fingerprint") == case["fingerprint"], "报告运行身份不符")
             # finish may precede a final worker error. Never apply a still-running worker's report.
             if matches[0]["status"] not in RUN_TERMINAL:
@@ -708,7 +760,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     save(home / JOURNAL, data)
     reserve_qa_repair(state, api, key, case, item)
     prepare_project_case(home, state, binding, data, key, item, api, authorize)
-    api("autopilot", "trigger", e["rule"])
+    trigger_analysis(home, data, case, api, e["rule"])
     summary.update(created=item["identifier"], case=key)
     return summary
 

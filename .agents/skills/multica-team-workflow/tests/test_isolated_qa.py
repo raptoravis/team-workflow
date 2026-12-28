@@ -83,6 +83,21 @@ class Sandbox(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "preview structure"):
                 web.prepare_encounter(root)
 
+    def test_missing_local_dev_object_uses_pinned_fetch_and_requires_stable_tip(self):
+        sha = "a" * 40
+        version = dict(catalog_sha=sha, deployed_sha=sha, mode="local")
+        with (patch.object(runner, "repository_id", return_value=runner.DOKI),
+              patch.object(runner, "git", side_effect=[RuntimeError("missing"), "", sha]) as git,
+              patch.object(runner, "qa_versions", return_value=version)):
+            self.assertEqual(runner.versions(Path(".")), version)
+            self.assertEqual(git.call_args_list[1].args[1:], (
+                "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", "refs/heads/dev"))
+        with (patch.object(runner, "repository_id", return_value=runner.DOKI),
+              patch.object(runner, "git", side_effect=[RuntimeError("missing"), ""]),
+              patch.object(runner, "qa_versions", side_effect=[version, dict(version, deployed_sha="b"*40)])):
+            with self.assertRaisesRegex(ValueError, "dev changed"):
+                runner.versions(Path("."))
+
     def test_retry_only_a_failed_remote_version_read(self):
         sha = "a" * 40
         version = dict(catalog_sha=sha, deployed_sha=sha)

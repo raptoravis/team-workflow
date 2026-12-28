@@ -10,6 +10,7 @@ import project_rsi as rsi
 import project_rsi_cases as cases
 import project_rsi_setup as setup
 import project_rsi_testcase as tc
+import rsi_queue
 from native_dispatch import _todo_role
 from resources import save
 
@@ -57,6 +58,12 @@ class TestcaseReturn(unittest.TestCase):
 
     def api(self, *args):
         fx = self.fx
+        if args[:3] == ("issue", "metadata", "delete"):
+            self.assertEqual(args[5], rsi_queue.PENDING)
+            fx.writes.append(args)
+            del fx.issue["metadata"][args[5]]
+            fx.issue["revision"] += 1
+            return
         if args[:3] == ("issue", "comment", "list"):
             return self.comments
         if args[:2] == ("issue", "pull-requests"):
@@ -99,6 +106,30 @@ class TestcaseReturn(unittest.TestCase):
         self.assertEqual(self.check.call_count, 2)
         self.assertEqual(len(self.pass_report["actions"]), 1)
         self.assertEqual(self.case["comment"], "msg")
+
+    def test_pending_testcase_returns_without_human_handoff_or_comment(self):
+        fx = self.fx
+        fx.issue.update(assignee_id=None, assignee_type=None)
+        fx.issue["labels"] = [lab for lab in fx.issue["labels"] if lab["name"] != rsi.HUMAN]
+        before = dict(fx.issue["metadata"])
+        fx.issue["metadata"][rsi_queue.PENDING] = json.dumps(dict(
+            issue="i", scope=fx.scope, ticket=self.ticket, owner="verify", run="run", consume=True,
+            reason="worker_reported_human:verify", id="c" * 32))
+        def unavailable(*args):
+            if args[:2] == ("issue", "usage"):
+                raise RuntimeError("no metering")
+            return self.api(*args)
+        packet = cases.packet(fx.state, fx.issue, unavailable)
+        self.assertEqual(packet["runs"][0]["verify_summary"], self.failure)
+        self.assertTrue(packet["usage"]["unavailable"])
+        self.case.update(packet=packet, fingerprint=cases.fingerprint(fx.issue))
+        save(fx.home / cases.JOURNAL, self.data)
+        self.apply()
+        self.assertEqual(self.case["application"], "testcase_requeued")
+        self.assertEqual(fx.issue["metadata"], before)
+        self.assertEqual(rsi.labels(fx.issue), {"mtw:type:testcase", "mtw:source:issuebot", "mtw:attempt:2"})
+        self.assertEqual([a[1] for a in fx.writes], ["status", "label", "label", "label", "metadata"])
+        self.assertEqual(self.check.call_count, 2)
 
     def test_report_needs_test_location_and_literal_failure(self):
         for bad in (None, {}, dict(self.proof, code=""), dict(self.proof, path=tc.TEST_MANIFEST_PATH),

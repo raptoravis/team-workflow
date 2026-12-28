@@ -5,6 +5,7 @@ import re
 import subprocess
 
 import general_control
+import rsi_queue
 from general_quality import labels, time_of
 from issue_workspace import validate_record, workspace_policy
 from multica_api import uncached_reads
@@ -72,7 +73,8 @@ def candidate(state, item):
     names, m = labels(item), item["metadata"]
     claim = obj(m.get("mtw_native_claim"))
     cand = parse_candidate(m.get("mtw_candidate"))
-    require(scoped(item, state) and item["status"] == "in_review" and HUMAN in names
+    require(scoped(item, state) and item["status"] == "in_review" and rsi_queue.held(item)
+            and not (HUMAN in names and rsi_queue.PENDING in m)
             and {n for n in names if n.startswith("mtw:type:")} == {TESTCASE_LABEL}
             and names.intersection(POLICY["stage_roles"]) == {STAGE} and "mtw:regression" not in names
             and not PROTECTED.intersection(m) and m.get("mtw_result") == str(m.get("mtw_ticket")) + ":human"
@@ -111,7 +113,7 @@ def verify_handoff(state, api, item, run_id, proof):
 
 
 def handoff(state, binding, api, item, case, now, authorize, persist):
-    """Keep the human flag through all intermediate states and spend one normal rejection."""
+    """Keep the original dispatch hold through all writes and spend one normal rejection."""
     from project_rsi_cases import fingerprint
     iid, proof = item["id"], case["report"]["rework"]
     validate_evidence(proof)
@@ -152,7 +154,7 @@ def handoff(state, binding, api, item, case, now, authorize, persist):
             return fresh
 
     with uncached_reads():
-        plan = general_control.unblock_plan(state, api, probe(full=True), dispatcher, None)
+        plan = general_control.unblock_plan(state, api, probe(full=True), dispatcher, None, rsi=True)
     require(plan["run"] == original["run_id"] and plan["stage"] == STAGE and plan["lane"] == "verify"
             and plan["revision"] == item["revision"], "原单解阻条件变化")
     case["resume_intent"] = dict(at=now.isoformat(), original_run=plan["run"], tree=cand["tree"])
@@ -168,12 +170,19 @@ def handoff(state, binding, api, item, case, now, authorize, persist):
     probe()
     api("issue", "label", "add", iid, new_id)
     ids[next_label] = new_id
-    for name in (attempts[0], STAGE, HUMAN):
-        probe(full=name == HUMAN)
+    for name in (attempts[0], STAGE):
+        probe()
         api("issue", "label", "remove", iid, ids.pop(name))
+    probe(full=True)
+    expected = dict(item["metadata"])
+    if plan.get("rsi_pending"):
+        api("issue", "metadata", "delete", iid, "--key", rsi_queue.PENDING)
+        del expected[rsi_queue.PENDING]
+    else:
+        api("issue", "label", "remove", iid, ids.pop(HUMAN))
     with uncached_reads():
         final = api("issue", "get", iid)
     require(scoped(final, state) and final["status"] == "todo" and not final.get("assignee_id")
-            and labels(final) == set(ids) and final["metadata"] == item["metadata"], "测试返工队列未确认")
+            and labels(final) == set(ids) and final["metadata"] == expected, "测试返工队列未确认")
     case.update(status="applied", application="testcase_requeued", resumed=True, applied_at=now.isoformat())
     persist()
