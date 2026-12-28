@@ -1,3 +1,4 @@
+import copy
 import json
 import io
 import argparse
@@ -3545,8 +3546,11 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         first = api.load(path)
         self.assertTrue(first["signature"])
         self.assertEqual(self.platform.agents["other-rsi"], other)
-        self.assertEqual(self.platform.agents[first["agent"]]["name"], "mtw:RSI-" + first["scope"])
-        self.assertEqual(self.platform.agents[first["engineer"]["agent"]]["name"], "mtw:RSI-修复-" + first["scope"])
+        state = api.load(self.admin_home / "native.json")
+        self.assertEqual(self.platform.agents[first["agent"]]["name"], rsi.desired_agent_name(state, "python"))
+        runtime = self.platform.agents[first["engineer"]["agent"]]["runtime_id"]
+        provider = next(row["provider"] for row in self.platform.runtimes if row["id"] == runtime)
+        self.assertEqual(self.platform.agents[first["engineer"]["agent"]]["name"], rsi.desired_agent_name(state, provider, repair=True))
         self.assertEqual(self.platform.autopilots[first["autopilot"]]["status"], "active")
         del self.platform.autopilots[first["autopilot"]]
         self._run_wizard(force)
@@ -3555,6 +3559,71 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.assertNotEqual(current["trigger"], first["trigger"])
         self.assertEqual(current["engineer"]["rule"], first["engineer"]["rule"])
         self.assertEqual(current["agent"], first["agent"])
+
+    def test_project_rsi_sync_migrates_both_legacy_names_preserving_ids_and_pauses(self):
+        import project_rsi_setup as rsi
+        from project_rsi_runtime import agent_name, check_grant
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        path = self.admin_home / rsi.BINDING
+        state = api.load(self.admin_home / "native.json")
+        initial = api.load(path)
+        ids = [initial["agent"], initial["engineer"]["agent"]]
+        rules = copy.deepcopy(self.platform.autopilots)
+        rules[initial["autopilot"]]["status"] = "paused"
+        rules[initial["engineer"]["rule"]]["status"] = "paused"
+        self.platform.autopilots = copy.deepcopy(rules)
+        for legacy in ("short", "scoped", "unified"):
+            with self.subTest(legacy=legacy):
+                binding = api.load(path)
+                binding.pop("agent_name", None)
+                binding["engineer"].pop("agent_name", None)
+                binding["scoped_names"] = legacy == "scoped"
+                if legacy == "unified":
+                    binding["agent_name"] = "mtw:RSI-alex-desk-python"
+                    binding["engineer"]["agent_name"] = "mtw:RSI-修复-alex-desk-cd"
+                self.platform.agents[ids[0]]["name"] = agent_name(binding)
+                self.platform.agents[ids[1]]["name"] = agent_name(binding, repair=True)
+                w.write_json(path, binding)
+                before = copy.deepcopy(self.platform.agents)
+                rsi.configure(self.admin_home, "sync", apply=True, cli=self.platform.cli)
+                updated = api.load(path)
+                self.assertEqual([updated["agent"], updated["engineer"]["agent"]], ids)
+                for aid, expected in zip(ids, ("mtw:RSI-alex-desk-python", "mtw:RSIFix-alex-desk-cd")):
+                    self.assertEqual(self.platform.agents[aid], dict(before[aid], name=expected))
+                self.assertEqual(self.platform.autopilots, rules)
+                check_grant(state, updated, self.platform.cli)
+                writes = self.platform.writes
+                rsi.sync_agent_names(self.admin_home, state, updated, self.platform.cli)
+                self.assertEqual(writes, self.platform.writes)
+        self._run_wizard(["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home),
+                          "--reuse", "--postfix=-{machine}", "--apply"])
+        self.assertEqual(self.platform.agents[ids[0]]["name"], "mtw:RSI-alex-desk")
+        self.assertEqual(self.platform.agents[ids[1]]["name"], "mtw:RSIFix-alex-desk")
+
+    def test_project_rsi_rename_checks_both_nodes_before_mutation(self):
+        import project_rsi_setup as rsi
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        path = self.admin_home / rsi.BINDING
+        state = api.load(self.admin_home / "native.json")
+        binding = api.load(path)
+        binding.pop("agent_name")
+        binding["engineer"].pop("agent_name")
+        scanner = self.platform.agents[binding["agent"]]
+        engineer = self.platform.agents[binding["engineer"]["agent"]]
+        scanner["name"], engineer["name"] = "mtw:RSI", "mtw:RSI-修复"
+        w.write_json(path, binding)
+        scenarios = [patch.dict(engineer, status="working"), patch.dict(scanner, owner_id="foreign"),
+                     patch.dict(engineer, name="unmanaged-name"),
+                     patch.dict(self.platform.agents, occupied=dict(id="occupied", name="MTW:RSIFIX-ALEX-DESK-CD", archived_at="date"))]
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), scenario:
+                before = copy.deepcopy(self.platform.agents)
+                writes, cache = self.platform.writes, path.read_bytes()
+                with self.assertRaises(ValueError):
+                    rsi.sync_agent_names(self.admin_home, state, binding, self.platform.cli)
+                self.assertEqual(self.platform.writes, writes)
+                self.assertEqual(self.platform.agents, before)
+                self.assertEqual(path.read_bytes(), cache)
 
     def test_project_rsi_waits_for_initial_password_and_retries_on_full_update(self):
         import project_rsi_setup as rsi

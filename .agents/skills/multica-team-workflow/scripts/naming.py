@@ -14,7 +14,8 @@ ROLE_ALIASES = {
 
 
 def bot_name(role, member, machine, engine, postfix=None, set_id="default"):
-    prefix = {"qa": "QA", "test": "Testcase", "testcase": "Testcase", "scan": "Feature", "feature": "Feature"}.get(role, role.capitalize())
+    prefix = {"qa": "QA", "test": "Testcase", "testcase": "Testcase", "scan": "Feature", "feature": "Feature",
+              "rsi": "RSI", "rsi-repair": "RSIFix"}.get(role, role.capitalize())
     suffix = DEFAULT_POSTFIX if postfix is None else postfix
     for key, value in dict(machine=machine, engine=ALIASES.get(engine,engine), provider=engine, set=set_id).items():
         suffix = suffix.replace("{" + key + "}", value)
@@ -39,7 +40,7 @@ def naming_options(args, old):
     for value in getattr(args,"node_postfix",None) or []:
         key,sep,suffix = value.partition("=")
         key = key.lower()
-        if not sep or not re.fullmatch(r"(?:qa|dev|review|verify|dispatch|explore|issue|scan|feature|test|testcase|general)\.[a-z0-9_-]+",key):
+        if not sep or not re.fullmatch(r"(?:qa|dev|review|verify|dispatch|explore|issue|scan|feature|test|testcase|general|rsi|rsi-repair)\.[a-z0-9_-]+",key):
             raise ValueError("Use --node-postfix role.provider=SUFFIX once per node; an empty suffix is allowed")
         role_part, eng_part = key.split(".", 1)
         if any(r + "." + eng_part in supplied for r in ROLE_ALIASES.get(role_part, (role_part,))):

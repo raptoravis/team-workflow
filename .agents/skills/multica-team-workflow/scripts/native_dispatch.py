@@ -57,6 +57,7 @@ from native_contract import (
     CI_REPAIR_LABEL,
     CONTROL_LABEL,
     CREATOR_ROUTE_LABEL,
+    MANUAL_INTAKE_KEY,
     DELIVERY_MARKER,
     DISPATCH_TRIGGERS,
     EXPLORE_LABEL,
@@ -764,7 +765,17 @@ class NativeDispatcher:
         if CREATOR_ROUTE_LABEL not in issue_labels(item):
             return True
         creator = item.get("creator_id")
-        if item.get("creator_type") == "member":
+        meta = issue_meta(item)
+        if MANUAL_INTAKE_KEY in meta:
+            origin = parse_json_str(meta[MANUAL_INTAKE_KEY])
+            if (not isinstance(origin, dict) or origin.get("version") != 1
+                    or origin.get("scope") != self.scope or origin.get("agent") != creator
+                    or item.get("creator_type") != "agent" or not origin.get("run")):
+                return False
+            owner = origin.get("owner")
+            if not isinstance(owner, str):
+                return False
+        elif item.get("creator_type") == "member":
             owner = creator
         elif item.get("creator_type") == "agent":
             owner = self._agent_owner_id(creator)
@@ -3306,6 +3317,10 @@ class NativeDispatcher:
                                 or issue_meta(fresh).get("mtw_native_scope") != issue_meta(item).get("mtw_native_scope")):
             return False
         if NEED_HUMAN_LABEL in issue_labels(fresh) or fresh.get("blocked_count"):
+            return False
+        from project_rsi_project import pending as project_repair_pending
+        if project_repair_pending(fresh, self.scope):
+            self.report["waiting"] += 1
             return False
         # An RSI repair may have reserved this ticket after we built the ready queue.
         if role == "qa" and self._qa_repair_pending(fresh):

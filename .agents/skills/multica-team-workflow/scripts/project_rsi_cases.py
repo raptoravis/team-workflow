@@ -16,6 +16,8 @@ from project_rsi_runtime import agent_name
 from resources import admin_owned, save
 from worker_context import preview
 import qa_paths
+import project_rsi_worktrees as repair_git
+import project_rsi_project as project_repair
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
@@ -33,7 +35,7 @@ EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "script
 
 def validate_report(report):
     require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes"}
-            and report.get("action") in {"diagnosed", "wait", "handoff", "retry_guard", "patch", "needs_human"}
+            and report.get("action") in {"diagnosed", "wait", "handoff", "retry_guard", "patch", "project_patch", "needs_human"}
             and all(isinstance(report.get(k), str) and 10 <= len(report[k]) <= 3000 for k in ("diagnosis", "resolution"))
             and isinstance(report.get("evidence"), list) and 1 <= len(report["evidence"]) <= 12
             and all(isinstance(e, str) and 5 <= len(e) <= 1000 for e in report["evidence"]), "报告缺少具体诊断或证据")
@@ -175,7 +177,7 @@ def packet(state, item, api):
                 comments=[dict(id=c["id"], created=c["created_at"], text=preview(c.get("content"), 1800)) for c in selected],
                 facts={k: obj(meta.get(k)) if k in {"mtw_qa_retry", "mtw_native_claim"} else meta.get(k)
                        for k in ("mtw_qa_retry", "mtw_native_claim", "mtw_result", "mtw_consumed",
-                                 "mtw_ticket", "mtw_human_action", "mtw_qa_action", "mtw_pr") if k in meta},
+                                 "mtw_ticket", "mtw_human_action", "mtw_qa_action", "mtw_pr", "mtw_issue_workspace") if k in meta},
                 usage=api("issue", "usage", iid), repository=state["repository"], branch=state["branch"])
 
 
@@ -267,10 +269,15 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
     receipt_path = case_dir(home, key) / "patch-receipt.json"
     already_published = action == "patch" and receipt_path.exists() and json.loads(
         receipt_path.read_text(encoding="utf8")).get("status") in {"published_local", "deployed"}
-    if fingerprint(item) != case["fingerprint"] and not already_published:
+    if fingerprint(item) != case["fingerprint"] and not already_published and not case.get("project_resume_intent") and not case.get("project_retest_queued"):
         case.update(status="diagnosed", application="原单已变化，保留诊断供复查")
         return
-    if action == "patch":
+    if action == "project_patch":
+        if report.get("hold"):
+            case.update(status="waiting", application=report["hold"])
+            return
+        project_repair.handoff(home, state, b, case, key, api, authorize)
+    elif action == "patch":
         if report.get("hold"):
             case.update(status="waiting", application=report["hold"])
             return
@@ -288,6 +295,8 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
             case["verified_release"] = checked["verified_release"]
             receipt["verified_release"] = checked["verified_release"]
             save(receipt_path, receipt)
+        if (root / repair_git.RECORD).is_file():
+            refresh_integrated_main(root, case, authorize)
         case["status"] = "patch_pending"
         save(home / JOURNAL, journal_with_case(home, state, key, case))
         case["application"] = deploy_patch(home, state, b, root, api, authorize,
@@ -299,6 +308,8 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
             restore_repaired_issue(home, state, api, key, case, now, authorize)
         if case["application"] == "deployed":
             case.update(status="applied", applied_at=now.isoformat())
+            if (root / repair_git.RECORD).is_file():
+                repair_git.cleanup(root)
     elif action == "retry_guard":
         if report.get("hold"):
             case.update(status="waiting", application=report["hold"])
@@ -323,6 +334,8 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
         case.update(status="waiting", application=report.get("hold") or "由原调度器核实交接")
     else:
         case.update(status="diagnosed", application="requires_decision" if action == "needs_human" else "diagnosis_recorded")
+    if action != "patch":
+        repair_git.cleanup_unused(case_dir(home, key))
     if not case.get("comment") and case.get("status") != "waiting":
         text = (f"[RSI {key}]\n根因分析\n{answer['diagnosis']}\n\n证据\n"
                 + "\n".join("- " + e for e in answer["evidence"]) + f"\n\n处理与复查\n{answer['resolution']}"
@@ -438,8 +451,8 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
         key = digest([previous_key, now.isoformat()])[:32]
         root = case_dir(home, key)
         root.mkdir(parents=True, exist_ok=False)
-        base = snapshot(Path(binding["source"]), root / "candidate")
-        older = case_dir(home, previous_key) / "candidate"
+        base = prepare_candidate(binding, root, authorize)
+        older = repair_git.candidate(case_dir(home, previous_key))
         review_tests = {}
         # Warm-start the permitted changes and newly added regression tests.
         # Protected files and existing baseline tests always come from source.
@@ -455,13 +468,13 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
                 # Never overwrite a source edit made while the previous model ran.
                 if before and base.get(rel) != before:
                     continue
-                target = root / "candidate" / rel
+                target = repair_git.candidate(root) / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(body)
                 if re.fullmatch(r"tests/test_rsi_[a-z0-9_]+_review\.(?:py|mjs)", rel):
                     review_tests[rel] = hashlib.sha256(body).hexdigest()
         body = packet(state, item, api)
-        body.update(case=key, source=binding["source"], candidate=str(root / "candidate"),
+        body.update(case=key, source=binding["source"], candidate=str(repair_git.candidate(root)),
                     cause="verifier_rejected_patch", feedback=previous["feedback"])
         if budget_kind(data, previous_key) == "operator":
             body["objective"] = previous["packet"].get("objective", "管理员指定案例的修订")
@@ -476,6 +489,7 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
         authorize()
         save(home / JOURNAL, data)
         reserve_qa_repair(state, api, key, current, item)
+        prepare_project_case(home, state, binding, data, key, item, api, authorize)
         api("autopilot", "trigger", binding["engineer"]["rule"])
         return dict(created=item["identifier"], case=key, revision=current["attempt"])
     return None
@@ -575,19 +589,27 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
             case.update(status="submitted", report=answer, analysis_run=envelope["analysis_run"], finished=envelope["finished"])
     if scheduled:
         for key, case in data["cases"].items():
+            if (binding.get("repair_worktrees") and case.get("report", {}).get("action") == "patch"
+                    and case.get("status") in {"submitted", "waiting", "patch_pending"}
+                    and not (case_dir(home, key) / repair_git.RECORD).exists()):
+                case.update(status="needs_revision", application="migrate_case_worktree",
+                            feedback="已改为按案例创建 team-workflow Git worktree；保留旧候选，基于当前 main 重新验证。")
+                continue
             if case.get("status") in {"submitted", "waiting", "patch_pending"}:
                 try:
                     apply_report(home, state, binding, api, key, case, report, now, authorize)
                 except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                     receipt = case_dir(home, key) / "patch-receipt.json"
                     published = receipt.is_file() and json.loads(receipt.read_text(encoding="utf8")).get("status") in {"published_local", "deployed"}
-                    retry_patch = not published and case.get("report", {}).get("action") == "patch" and case.get("attempt", 0) < 2
-                    case.update(status="patch_pending" if published else "needs_revision" if retry_patch else "diagnosed",
-                                application="deployment_pending" if published else "verification_failed", error=type(error).__name__,
+                    retry_patch = not published and case.get("report", {}).get("action") in {"patch", "project_patch"} and case.get("attempt", 0) < 2
+                    project_ready = case.get("project_patch_ready") and case.get("report", {}).get("action") == "project_patch"
+                    case.update(status="waiting" if project_ready else "patch_pending" if published else "needs_revision" if retry_patch else "diagnosed",
+                                application="project_retest_pending" if project_ready else "deployment_pending" if published else "verification_failed", error=type(error).__name__,
                                 feedback=verifier_feedback(case_dir(home, key), error))
                 save(home / JOURNAL, data)
     followup(home, state, api, data, now)
     if scheduled:
+        project_repair.release(state, data, runs, api, authorize, binding=binding)
         release_qa_repairs(state, api, data, authorize)
         wake_repaired(home, state, data, api, now, authorize)
     active = [r for r in runs if r["status"] not in RUN_TERMINAL]
@@ -635,9 +657,9 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     root = case_dir(home, key)
     root.mkdir(parents=True, exist_ok=False)
     # Snapshots are evidence directories under the existing project cache.
-    candidate = root / "candidate"
+    base = prepare_candidate(binding, root, authorize)
+    candidate = repair_git.candidate(root)
     source = Path(binding["source"])
-    base = snapshot(source, candidate)
     body = packet(state, item, api)
     body.update(cause=detail["cause"], case=key, candidate=str(candidate), source=str(source))
     if evidence and evidence.get("pin", {}).get("fingerprint") == fingerprint(item):
@@ -657,9 +679,34 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     require(api("issue", "get", item["id"])["revision"] == item["revision"], "分析派发前工单已变化")
     save(home / JOURNAL, data)
     reserve_qa_repair(state, api, key, case, item)
+    prepare_project_case(home, state, binding, data, key, item, api, authorize)
     api("autopilot", "trigger", e["rule"])
     summary.update(created=item["identifier"], case=key)
     return summary
+
+
+def prepare_project_case(home, state, binding, data, key, item, api, authorize):
+    if not binding.get("project_repairs"):
+        return
+    case = data["cases"][key]
+    def persist(before):
+        case["project_reservation"] = before
+        save(home / JOURNAL, data)
+    try:
+        case["packet"]["project_worktree"] = project_repair.reserve(state, binding, item, key, api, authorize, persist)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        case["packet"]["project_repair_unavailable"] = preview(str(error), 240)
+    save(case_dir(home, key) / "context.json", case["packet"])
+    save(home / JOURNAL, data)
+
+
+def prepare_candidate(binding, root, authorize=None):
+    if binding.get("repair_worktrees"):
+        require(authorize is not None, "创建修复 worktree 需要实时授权")
+        authorize()
+        path = repair_git.prepare(binding, root)
+        return snapshot(path, path)
+    return snapshot(Path(binding["source"]), root / "candidate")
 
 
 def patch_hashes(changed):
@@ -668,7 +715,7 @@ def patch_hashes(changed):
 
 def validate_patch(root, case):
     from runtime_bundle import _files, _version
-    candidate = root / "candidate"
+    candidate = repair_git.candidate(root)
     runtime_before = _files(candidate, use_cache=False)
     for rel, expected in case.get("review_tests", {}).items():
         path = candidate / rel
@@ -723,6 +770,51 @@ def validate_patch(root, case):
     return changed
 
 
+def refresh_integrated_main(root, case, authorize):
+    """A concurrent main advance is revalidated, never overwritten or deployed backwards."""
+    from runtime_bundle import _files, _version
+    record, repo, path = repair_git.inspect(root)
+    receipt_file = root / "patch-receipt.json"
+    receipt = json.loads(receipt_file.read_text())
+    if receipt["status"] == "deployed":
+        return
+    tip = repair_git.git(repo, "rev-parse", "main")
+    if tip == receipt.get("git_commit"):
+        return
+    require(not repair_git.git(repo, "status", "--porcelain")
+            and not repair_git.git(path, "status", "--porcelain"), "并发修改尚未提交，等待 main 稳定")
+    repair_git.git(repo, "merge-base", "--is-ancestor", receipt["git_commit"], tip)
+    authorize()
+    repair_git.git(path, "merge", "--ff-only", "main")
+    candidate = repair_git.candidate(root)
+    files = _files(candidate, use_cache=False)
+    verified = root / ("main-recheck-" + tip[:12]) / "multica-team-workflow"
+    snapshot(candidate, verified)
+    with (root / "main-recheck.log").open("wb") as output:
+        result = subprocess.run([sys.executable, "-B", str(verified / "tests/contracts.py"), "all"],
+                                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=1200)
+    require(result.returncode == 0, "最新 main 未通过独立契约复验")
+    with (root / "main-node-recheck.log").open("wb") as output:
+        tests = [verified / "tests/doki_qa.test.mjs", *sorted((verified / "tests").glob("test_rsi_*.mjs"))]
+        if tests[0].is_file():
+            result = subprocess.run(["node", "--test", *map(str, tests)], stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.STDOUT, timeout=180)
+            require(result.returncode == 0, "最新 main 未通过 Node 回归复验")
+    require(_files(candidate, use_cache=False) == files == _files(verified, use_cache=False)
+            and repair_git.git(repo, "rev-parse", "main") == tip, "复验期间 main 又变化，等待下一轮自动复验")
+    for rel in receipt["files"]:
+        require((candidate / rel).is_file(), "修复文件已被 main 的其它变更替代，需重新诊断")
+    release = _version(files)
+    publication = json.loads((root / "git-publication.json").read_text())
+    publication.setdefault("original_commit", publication["commit"])
+    publication.update(commit=tip, revalidated_main=tip)
+    save(root / "git-publication.json", publication)
+    receipt.update(git_commit=tip, verified_release=release, release=release,
+                   files={rel: hashlib.sha256((candidate / rel).read_bytes()).hexdigest() for rel in receipt["files"]})
+    case["verified_release"] = release
+    save(receipt_file, receipt)
+
+
 def replace_bytes(target, body):
     """Keep the original source intact if writing the replacement fails."""
     require(target.resolve() == target, "源码路径发生重定向")
@@ -749,7 +841,7 @@ def refresh_controller_baseline(home, binding, case, root):
     for rel, before in list(case["base"].items()):
         if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed)?\.py", rel):
             continue
-        candidate = root / "candidate" / rel
+        candidate = repair_git.candidate(root) / rel
         current = source / rel
         pinned = signed / rel
         if (pinned.is_file() and candidate.is_file() and current.is_file()
@@ -764,7 +856,7 @@ def refresh_controller_baseline(home, binding, case, root):
     for rel, expected in binding.get("controller_tests", {}).items():
         require(re.fullmatch(r"tests/test_project_rsi[a-z0-9_]*\.py", rel), "控制器测试路径异常")
         original = source / rel
-        candidate = root / "candidate" / rel
+        candidate = repair_git.candidate(root) / rel
         before = case["base"].get(rel)
         untouched = (candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == before) if before else not candidate.exists()
         if untouched and original.is_file() and hashlib.sha256(original.read_bytes()).hexdigest() == expected:
@@ -780,6 +872,17 @@ def install_patch(home, state, binding, case, root, authorize):
     """Publish a tested MTW change locally; node installation is recorded separately."""
     from installation_lock import installation_lock
     source = Path(binding["source"])
+    if (root / repair_git.RECORD).is_file():
+        require(binding.get("repair_worktrees") is True, "工作流本地提交合并授权已撤销")
+        changed = validate_patch(root, case)
+        from installation_lock import installation_lock
+        with installation_lock(repair_git.primary(source), "RSI Git publication"):
+            publication = repair_git.publish(root, changed, case.get("identifier", "RSI"), authorize)
+        receipt = dict(files=patch_hashes(changed), status="published_local",
+                       verified_release=case["verified_release"], git_commit=publication["commit"])
+        save(root / "patch-receipt.json", receipt)
+        return receipt
+    require(not binding.get("repair_worktrees"), "旧案例须在新的 Git worktree 中重新验证")
     refresh_controller_baseline(home, binding, case, root)
     changed = validate_patch(root, case)
     with installation_lock(source, "RSI verified code repair"):
@@ -833,7 +936,11 @@ def deploy_patch(home, state, binding, root, api, authorize, *, verified_release
         return "deployed"
     require(receipt["status"] == "published_local", "本地代码发布未完成")
     source = Path(binding["source"])
-    candidate = root / "candidate"
+    if (root / repair_git.RECORD).is_file():
+        require(repair_git.git(repair_git.primary(source), "rev-parse", "main") == receipt.get("git_commit"),
+                "合并后 main 已推进，保留案例待重新验证，不回退运行版本")
+        source = repair_git.primary(source) / repair_git.SKILL
+    candidate = repair_git.candidate(root)
     # Deploy exactly the verified candidate. Unrelated work in the shared source
     # tree is preserved and must not accidentally enter this repair's runtime.
     for rel, expected in receipt["files"].items():
