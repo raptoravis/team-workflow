@@ -1,17 +1,20 @@
 """Issuebot's only creation operation, using its current task identity."""
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 
 import multica_api
-from native_contract import ISSUE_PRIORITY_CLI_CHOICES, clarify_performance_hint, resolve_issue_priority
+from native_contract import (CREATOR_ROUTE_LABEL, MANUAL_INTAKE_KEY, ISSUE_PRIORITY_CLI_CHOICES,
+                             clarify_performance_hint, issue_labels, issue_meta, resolve_issue_priority)
 from queue_drain import IntakeClosed, reserve_intake, marked_body
 from workflow_admin import project_issues
 
 
 def create(cli, project, scope, title, body, *, followup_issue=None, priority=None):
+    """Low-level creation for workflow handoffs; no creator-only routing is implied."""
     match = re.fullmatch(r"mtw:\[(bug|feature|opt|refactor|testcase|catalog|explore)\] \S.*", title)
     if not match or not body.strip():
         raise ValueError("Invalid issue title or description")
@@ -62,12 +65,83 @@ def create(cli, project, scope, title, body, *, followup_issue=None, priority=No
         return {"status": "draining"}
 
 
+def manual_origin(cli, workspace, scope):
+    """Use this exact chat Run's server attribution, never the bot/runtime owner."""
+    agent, task = os.getenv("MULTICA_AGENT_ID"), os.getenv("MULTICA_TASK_ID")
+    if not agent or not task or os.getenv("MULTICA_WORKSPACE_ID", workspace) != workspace:
+        raise ValueError("无法确认当前聊天 Run 和提单用户")
+    rows = cli("agent", "tasks", agent, "--limit", "100")
+    if isinstance(rows, dict):
+        rows = rows.get("tasks")
+    if not isinstance(rows, list):
+        raise ValueError("无法读取当前聊天 Run")
+    matches = [r for r in rows if isinstance(r, dict) and r.get("id") == task]
+    if len(matches) != 1:
+        raise ValueError("找不到唯一的当前聊天 Run")
+    run = matches[0]
+    attr = run.get("attribution")
+    attr = attr if isinstance(attr, dict) else {}
+    originator = attr.get("originator")
+    originator = originator if isinstance(originator, dict) else {}
+    initiator = attr.get("initiator")
+    initiator = initiator if isinstance(initiator, dict) else {}
+    owner = originator.get("id")
+    if (run.get("workspace_id") != workspace or run.get("agent_id") != agent
+            or run.get("status") != "running" or run.get("kind") != "chat"
+            or not run.get("chat_session_id") or run.get("issue_id") or run.get("autopilot_run_id")
+            or attr.get("source") != "direct_human" or attr.get("precise") is not True
+            or not isinstance(owner, str) or not owner.strip() or initiator.get("id") != owner):
+        raise ValueError("无法确认实际提单用户，请先核对聊天用户的 Multica 身份；不会使用其他用户的 bot")
+    return dict(version=1, scope=scope, agent=agent, run=task, owner=owner)
+
+
+def create_manual(cli, workspace, project, scope, title, body, *, priority=None, resume_issue=None):
+    """Publish manual chat requests with their frozen human owner before source admission."""
+    from intake_handoff import KIND_TO_LABEL, publish_issuebot, resolve_label_ids
+
+    origin = manual_origin(cli, workspace, scope)
+    kind = re.fullmatch(r"mtw:\[(bug|feature|opt|refactor|testcase|catalog|explore)\] \S.*", title)
+    if not kind or not body.strip():
+        raise ValueError("Invalid issue title or description")
+    names = ["mtw:attempt:0", KIND_TO_LABEL[kind.group(1)], CREATOR_ROUTE_LABEL, "mtw:source:issuebot"]
+    labels = resolve_label_ids(cli, names)
+    record = json.dumps(origin, sort_keys=True, separators=(",", ":"))
+    stamp = "MTW_MANUAL " + record
+    body = clarify_performance_hint("opt" if kind.group(1) == "refactor" else kind.group(1), body)
+    item = (cli("issue", "get", resume_issue) if resume_issue else
+            create(cli, project, scope, title, body.rstrip() + "\n\n" + stamp, priority=priority))
+    if item.get("status") == "draining":
+        return item
+    iid = item.get("id")
+    fresh = cli("issue", "get", iid)
+    expected_title = title.replace("mtw:[refactor] ", "mtw:[opt] ", 1)
+    if (not iid or (resume_issue and iid != resume_issue) or fresh.get("id") != iid
+            or fresh.get("workspace_id") != workspace or fresh.get("project_id") != project
+            or fresh.get("creator_type") != "agent" or fresh.get("creator_id") != origin["agent"]
+            or fresh.get("title") != expected_title or fresh.get("assignee_id") or fresh.get("status") != "backlog"
+            or issue_meta(fresh).get("mtw_native_scope", scope) != scope
+            or issue_meta(fresh).get(MANUAL_INTAKE_KEY, record) != record
+            or stamp not in (fresh.get("description") or "").splitlines()):
+        raise ValueError("手工提单回查不符，只能恢复当前 Run 创建的同一工单")
+    try:
+        cli("issue", "metadata", "set", iid, "--key", MANUAL_INTAKE_KEY, "--type", "string", "--value", record)
+        publish_issuebot(cli, iid, scope, labels, initial=fresh)
+        fresh = cli("issue", "get", iid)
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+        raise RuntimeError(f"手工提单尚未完成，请先回查并使用 --resume-issue {iid} 恢复") from None
+    if (issue_meta(fresh).get(MANUAL_INTAKE_KEY) != record
+            or issue_meta(fresh).get("mtw_native_scope") != scope or not set(names) <= issue_labels(fresh)):
+        raise RuntimeError(f"手工提单尚未完成，请使用 --resume-issue {iid} 恢复")
+    return fresh
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace-id", "--workspace", dest="workspace_id", required=True)
     for field in ("project", "scope", "title"):
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--profile")
+    parser.add_argument("--resume-issue", help="恢复当前聊天 Run 已创建但尚未完成入队的工单 UUID")
     parser.add_argument(
         "--priority",
         choices=ISSUE_PRIORITY_CLI_CHOICES,
@@ -77,13 +151,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     multica_api.workspace_id.set(args.workspace_id)
     multica_api.profile.set(args.profile or None)
-    result = create(
+    result = create_manual(
         multica_api.cli,
+        args.workspace_id,
         args.project,
         args.scope,
         args.title,
         sys.stdin.buffer.read().decode("utf-8-sig"),
         priority=args.priority,
+        resume_issue=args.resume_issue,
     )
     print(json.dumps(result))
 

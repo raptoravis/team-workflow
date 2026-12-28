@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import native_dispatch as nd
-from native_contract import CREATOR_ROUTE_LABEL, MERGE_SLOT_KEY, WORKFLOW_LABELS
+from native_contract import CREATOR_ROUTE_LABEL, MANUAL_INTAKE_KEY, MERGE_SLOT_KEY, WORKFLOW_LABELS
 import test_native_dispatch as fixtures
 
 
@@ -64,6 +64,29 @@ class CreatorRoutingTests(unittest.TestCase):
         report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(report["dispatched"], 1, report)
         self.assertEqual(item["assignee_id"], "agent-dev")
+
+    def test_manual_sender_overrides_shared_issuebot_owner_and_stays_frozen(self):
+        cfg, io, item = self.setup_issue()
+        next(a for a in io.agents if a["id"] == "agent-issue")["owner_id"] = "admin"
+        item["metadata"][MANUAL_INTAKE_KEY] = json.dumps(dict(
+            version=1, scope=cfg["native_scope"], agent="agent-issue", run="chat-run", owner="user-1"))
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["dispatched"], 1, report)
+        self.assertEqual(item["assignee_id"], "agent-dev-user")
+
+    def test_invalid_or_unavailable_manual_owner_never_falls_back_to_bot_owner(self):
+        for changes in (dict(owner=None), dict(owner="unknown"), dict(scope="other"), dict(agent="other"),
+                        dict(version=2), dict(run=None), None):
+            with self.subTest(changes=changes):
+                cfg, io, item = self.setup_issue()
+                origin = dict(version=1, scope=cfg["native_scope"], agent="agent-issue", run="chat", owner="user-1")
+                item["metadata"][MANUAL_INTAKE_KEY] = "bad-json" if changes is None else json.dumps(dict(origin, **changes))
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(report["dispatched"], 0, report)
+                self.assertIsNone(item["assignee_id"])
+                item["labels"] = [l for l in item["labels"] if l["name"] != CREATOR_ROUTE_LABEL]
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(report["dispatched"], 1, report)
 
     def test_missing_busy_paused_offline_and_unknown_owner_never_fall_back(self):
         for condition in ("busy", "paused", "offline", "cooldown", "unknown_creator", "unknown_worker",

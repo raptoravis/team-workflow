@@ -269,6 +269,7 @@ BRANCH_CI_GRANT = "MTW_VERIFY_BRANCH_CI "
 CI_DELIVERY = ("deny", "manual", "auto")
 CONTROL_LABEL = "mtw:type:dispatch-control"
 CREATOR_ROUTE_LABEL = "mtw:route:creator"
+MANUAL_INTAKE_KEY = "mtw_manual_intake"
 PR_MERGE_LABEL = "mtw:type:pr"
 PR_MERGE_MARKER = "MTW_PR_REQUEST "
 PR_MERGE_STAGE = "mtw:merge:pending"

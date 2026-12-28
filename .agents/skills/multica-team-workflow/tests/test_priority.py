@@ -233,18 +233,16 @@ class IntakePriorityTests(unittest.TestCase):
 
         # CLI --priority flag passes through cleanly
         out = io.StringIO()
-        with patch.object(issue_intake.multica_api, "cli", side_effect=cli), \
-                patch.object(issue_intake, "reserve_intake") as reserve, \
+        with patch.object(issue_intake, "create_manual", return_value={"priority": "high"}) as manual, \
                 patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO("详细验收".encode("utf-8")))), \
                 contextlib.redirect_stdout(out):
-            reserve.return_value.__enter__.return_value = "nonce2"
-            reserve.return_value.__exit__.return_value = False
             issue_intake.main([
                 "--workspace-id", "ws-1", "--project", "proj", "--scope", "scope",
                 "--title", "mtw:[opt] 核心查询提速 100x", "--priority", "high", "--description-stdin",
             ])
         parsed = json.loads(out.getvalue())
         self.assertEqual(parsed["priority"], "high")
+        self.assertEqual(manual.call_args.kwargs["priority"], "high")
 
     def test_intake_handoff_preserves_and_overrides_priority_end_to_end(self):
         cfg = {"workspace": "ws-1", "project": "proj-1", "repository": "github.com/org/repo", "branch": "main"}
