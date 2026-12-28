@@ -599,7 +599,8 @@ class ZeroTokenGeneralPatrolTests(unittest.TestCase):
 
             # extra_agents recognizes patrol agent and preserves it when in keep_ids.
             self.assertEqual(fr.extra_agents(home, updated_state, {"ag-patrol"}, list(agents.values())), [])
-            self.assertEqual([a["id"] for a in fr.extra_agents(home, updated_state, set(), list(agents.values()))], ["ag-patrol"])
+            # A missing keep-list entry is not a retirement record.
+            self.assertEqual(fr.extra_agents(home, updated_state, set(), list(agents.values())), [])
 
             # cleanup.safe_home accepts general-patrol-binding.json and general-patrol-run.json,
             # and _plan_general_patrol plans archiving the agent and disabling the profile.

@@ -18,6 +18,53 @@ from resources import save
 
 
 class ForceReconcileTests(unittest.TestCase):
+    def test_creator_evidence_overrides_cached_ownership(self):
+        from resources import admin_owned, check_trigger_owners
+        for row in (dict(owner_id="me", creator_id="teammate"),
+                    dict(owner_id="me", created_by_id="teammate"),
+                    dict(owner_id=None), dict(created_by_type="agent", created_by_id="me"),
+                    dict(owner_id="me", workspace_id="foreign")):
+            self.assertFalse(admin_owned(row, "me", workspace="ws", recorded=True))
+        self.assertFalse(admin_owned({}, "me"))
+        for extra in (dict(id="extra"), dict(id="extra", created_by_id="other"),
+                      dict(id="extra", created_by_id="me", autopilot_id="elsewhere")):
+            with self.assertRaises(ValueError):
+                check_trigger_owners([dict(id="ours"), extra], "me", "rule", pinned="ours")
+
+    def test_no_deletion_after_automation_ownership_changes(self):
+        from unittest.mock import Mock
+        row = dict(id="old", title="mtw:旧规则", project_id="p", workspace_id="w",
+                   created_by_type="member", created_by_id="admin")
+        cfg = dict(project="p", workspace="w", owner="admin")
+        for change in (dict(created_by_id="other"), dict(project_id="other"), dict(owner_id="other"),
+                       dict(subscribers=["other"])):
+            api = Mock(return_value=dict(autopilot=dict(row, **change), triggers=[]))
+            with self.assertRaises(ValueError):
+                na._delete_extra_autopilot(row, cfg, api)
+            api.assert_called_once_with("autopilot", "get", "old")
+
+    def test_archive_checks_creator_again_and_keeps_retirement_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = dict(owner="admin", workspace="ws", project="proj", repository="r", branch="dev")
+            save(home / "native.json", dict(cfg, retired_agents=[dict(agent_id="old")]))
+            agent = dict(id="old", name="mtw:Old", owner_id="admin", workspace_id="ws",
+                         instructions="Project `proj`")
+            def api(*args):
+                self.assertEqual(args, ("agent", "get", "old"))
+                return dict(agent, owner_id="someone-else")
+            with self.assertRaises(ValueError):
+                fr.prune_extra_agents(home, cfg, set(), api, apply=True, agents=[agent])
+            self.assertEqual(json.loads((home / "native.json").read_text())["retired_agents"], [dict(agent_id="old")])
+
+    def test_active_or_foreign_labels_are_never_removable(self):
+        entry = dict(id="old", name="mtw:旧标签")
+        label = dict(entry, usage_count=0)
+        self.assertTrue(provision._unused_managed_label(label, entry, "admin", "ws"))
+        for change in (dict(usage_count=1), dict(usage_count=None), dict(name="renamed"),
+                       dict(creator_id="other"), dict(workspace_id="elsewhere")):
+            self.assertFalse(provision._unused_managed_label(dict(label, **change), entry, "admin", "ws"))
+
     def test_projectless_account_check_requires_pinned_agent_and_live_manual_history(self):
         cfg = dict(workspace="ws", project="p", owner="admin", agents=[dict(agent_id="general", engine="codex")])
         rule = dict(id="check", title="Codex account verification 2026-12-19", project_id=None,
@@ -75,7 +122,8 @@ class ForceReconcileTests(unittest.TestCase):
             path = home / "rsi-promote-binding.json"
             for row in (binding, dict(binding, signature="signed")):
                 save(path, row)
-                self.assertEqual(na.extra_autopilots(home, cfg, cfg, {}, api), rows[1:])
+                # An unregistered lookalike is not proof of an MTW creation.
+                self.assertEqual(na.extra_autopilots(home, cfg, cfg, {}, api), [])
             save(path, dict(binding, project="other"))
             with self.assertRaises(ValueError):
                 na.extra_autopilots(home, cfg, cfg, {}, api)
@@ -237,6 +285,8 @@ class ForceReconcileTests(unittest.TestCase):
             self.assertEqual(reconciled[0]["timezone"], "Asia/Shanghai")
             self.assertTrue(reconciled[0]["enabled"])
 
+            self.assertEqual(na.extra_autopilots(home, cfg, {}, {"dev": {"id": "ap-keep"}}, api, watchdog_id="ap-wd"), [])
+            save(home / "resources.json", dict(cfg, created=[dict(kind="autopilot", id="ap-extra", name="mtw:旧规则")]))
             extras = na.extra_autopilots(home, cfg, {}, {"dev": {"id": "ap-keep"}}, api, watchdog_id="ap-wd")
             self.assertEqual([e["id"] for e in extras], ["ap-extra"])
 
@@ -272,7 +322,8 @@ class ForceReconcileTests(unittest.TestCase):
                       created_by_id="me", assignee_id="ag-wd", execution_mode="run_only", description="drifted")
             triggers = [
                 dict(id="tr-wd", kind="schedule", cron_expression="* * * * *", timezone="UTC", enabled=False),
-                dict(id="tr-extra", kind="schedule", cron_expression="*/5 * * * *", timezone="Asia/Shanghai", enabled=True),
+                dict(id="tr-extra", kind="schedule", cron_expression="*/5 * * * *", timezone="Asia/Shanghai",
+                     enabled=True, created_by_type="member", created_by_id="me"),
             ]
 
             def api(*args):
@@ -321,6 +372,7 @@ class ForceReconcileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
             cfg = dict(owner="me", workspace="ws", project="proj", repository="r", branch="dev")
+            save(home / "native.json", dict(cfg, retired_agents=[dict(agent_id="a-extra"), dict(agent_id="a-other-user")]))
             agents = {
                 "a-keep": dict(id="a-keep", name="mtw:Dev-me", owner_id="me", workspace_id="ws",
                                instructions="Project `proj`", archived_at=None),
@@ -474,6 +526,7 @@ class ForceReconcileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             cfg = {"workspace": "ws", "project": "p", "owner": "me", "repository": "r", "branch": "main"}
+            save(home / "native.json", dict(cfg, retired_agents=[dict(agent_id="a-extra")]))
             agents = {
                 "a-keep": {"id": "a-keep", "name": "mtw:QA-alice", "owner_id": "me", "workspace_id": "ws",
                            "status": "idle", "archived_at": None, "instructions": "Project `p`"},
@@ -622,6 +675,7 @@ class ForceReconcileTests(unittest.TestCase):
 
             path = home / "project-rsi-binding.json"
             save(path, binding)
+            save(home / "resources.json", dict(cfg, created=[dict(kind="autopilot", id="ap-stale", name="mtw:旧规则")]))
             self.assertEqual(
                 [row["id"] for row in na.extra_autopilots(home, cfg, cfg, {"dev": {"id": "ap-dev"}}, api)],
                 ["ap-stale"],

@@ -14,7 +14,7 @@ from native import native_state
 from native_contract import scope_digest
 from project_rsi import require, scan, HISTORY
 from project_rsi_runtime import BINDING, ENTRY, KEYS, TITLE, agent_name, check_grant, signing_input
-from resources import save
+from resources import admin_owned, check_trigger_owners, save
 from runtime_bundle import runtime_scripts
 from workflow_admin import check_project
 import workflow_access
@@ -156,9 +156,11 @@ def rule_info(b, cli, *, allow_missing_trigger=False):
     expected = dict(title=TITLE, id=b["autopilot"], project_id=b["project"], workspace_id=b["workspace"],
                     created_by_type="member", created_by_id=b["owner"], description=b["prompt"],
                     execution_mode="run_only", assignee_id=b["agent"], assignee_type="agent")
-    require(not detail.get("collaborators") and all(rule.get(k) == v for k, v in expected.items()),
+    require(admin_owned(rule, b["owner"]) and not detail.get("collaborators")
+            and all(rule.get(k) == v for k, v in expected.items()),
             "RSI 规则身份变化")
     triggers = detail.get("triggers") or []
+    check_trigger_owners(triggers, b["owner"], b["autopilot"], pinned=b.get("trigger"))
     if not triggers and (allow_missing_trigger or not b.get("trigger")):
         return rule, None
     require(len(triggers) == 1, "RSI 触发器数量异常")
@@ -199,7 +201,8 @@ def provision(home, state, binding, scripts, cli):
         b.update(runtime_profile=profile.get("profile", profile)["id"], fixed_args=fixed)
         save(path, b)
     profile, = [p for p in cli("runtime", "profile", "list") if p["id"] == b["runtime_profile"]]
-    require(profile["command_name"] == sys.executable and profile["protocol_family"] == "claude"
+    require(admin_owned(profile, state["owner"], workspace=state["workspace"], recorded=True)
+            and profile["command_name"] == sys.executable and profile["protocol_family"] == "claude"
             and profile["enabled"] and profile["daemon_id"] == daemon
             and profile["fixed_args"] in (b["fixed_args"], fixed), "RSI 运行配置已变化")
     if profile["fixed_args"] != fixed:
@@ -218,7 +221,8 @@ def provision(home, state, binding, scripts, cli):
         b["agent"] = created.get("agent", created)["id"]
         save(path, b)
     agent = cli("agent", "get", b["agent"])
-    require(agent["name"] == name and agent["owner_id"] == state["owner"] and not agent.get("archived_at")
+    require(admin_owned(agent, state["owner"]) and agent["name"] == name
+            and agent["owner_id"] == state["owner"] and not agent.get("archived_at")
             and agent["workspace_id"] == state["workspace"] and agent["permission_mode"] == "private"
             and agent["runtime_id"] == rt["id"] and agent["max_concurrent_tasks"] == 1
             and agent["instructions"] == b["instructions"] and not agent.get("custom_args"), "RSI 节点身份变化")

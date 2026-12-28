@@ -41,7 +41,7 @@ class Prefix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             home = Path(d).resolve()
             c = dict(owner="o", workspace="w", project="p", repository="r", branch="dev")
-            origins = dict(qa_origin_agent_ids=["qa"], issue_origin_agent_ids=["issue"], test_origin_agent_ids=["test"])
+            origins = dict(qa_origin_agent_ids=["qa", "teammate"], issue_origin_agent_ids=["issue"], test_origin_agent_ids=["test"])
             save(home / "native.json", dict(c, agents=[dict(agent_id="disp")], embedded=origins))
             def row(key, agent="qa", **changes):
                 item = dict(id=key, title="标题", project_id="p", creator_type="agent", creator_id=agent,
@@ -55,11 +55,14 @@ class Prefix(unittest.TestCase):
                     row("feature", "issue", labels=[dict(name="mtw:source:issuebot"), dict(name="mtw:type:feature")]),
                     row("ci", "disp", title="[CI Repair] dev", labels=[dict(name="mtw:type:ci-repair")]),
                     row("user", creator_type="user"), row("unknown", creator_id="other"),
+                    row("shared-qa", creator_id="teammate"),
                     row("wrong-role", creator_id="test"), row("wrong-project", project_id="x"),
                     row("wrong-scope", metadata={}), row("active"), row("done", title="mtw:[bug] 已有")]
             by_id = {x["id"]: x for x in rows}
             updates = []
             def api(_, action, key, *args):
+                if _ == "agent" and action == "get":
+                    return dict(id=key, owner_id="someone" if key == "teammate" else "o", workspace_id="w")
                 if action == "list":
                     return dict(issues=rows, has_more=False)
                 if action == "runs":
@@ -137,7 +140,7 @@ class Prefix(unittest.TestCase):
                 r.migrate_resources(d, dict(owner="me"), True)
             api.assert_not_called()
 
-    def test_legacy_autopilots_are_left_for_native_autopilots_and_workflow_without_owner_id_migrates(self):
+    def test_legacy_workflow_requires_confirmed_owner_before_rename(self):
         with tempfile.TemporaryDirectory() as d:
             home = Path(d).resolve()
             c = dict(owner="o", workspace="w", project="p", repository="r", repo_dir="repo")
@@ -156,6 +159,10 @@ class Prefix(unittest.TestCase):
                 row["name"] = args[-1]
                 return row.copy()
             with patch.object(r, "cli", side_effect=api):
+                with self.assertRaisesRegex(ValueError, "ownership"):
+                    r.migrate_resources(home, c, True)
+                self.assertFalse(any(a[1] == "update" for a in calls))
+                row["owner_id"] = "o"
                 r.migrate_resources(home, c, True)
             self.assertFalse(any(a[0] == "autopilot" for a in calls))
             saved = r.load(home / "resources.json")["created"]
@@ -177,6 +184,8 @@ class Prefix(unittest.TestCase):
             calls = []
             def api(*args):
                 calls.append(args)
+                if args[:2] == ("agent", "get"):
+                    return dict(id="disp", owner_id="o", workspace_id="w")
                 if args[:2] == ("issue", "list"):
                     self.assertIn("--include-closed", args)
                     return dict(issues=[item.copy()], has_more=False)

@@ -314,7 +314,7 @@ def sync_runner_binding(
     """Keep an installed zero-token runner pinned to the latest release and exact settings."""
     from multica_api import parallel_calls, parallel_reads
     from naming import bot_name
-    from resources import save
+    from resources import admin_owned, check_trigger_owners, save
 
     if not binding:
         return None
@@ -332,15 +332,16 @@ def sync_runner_binding(
         "autopilot": lambda: cli("autopilot", "get", binding["autopilot"]),
     })
     profile = next((p for p in initial["profiles"] if p["id"] == binding["runtime_profile"]), None)
-    if not profile or profile.get("daemon_id") != binding.get("daemon"):
+    if (not profile or profile.get("daemon_id") != binding.get("daemon")
+            or not admin_owned(profile, binding["owner"], workspace=binding["workspace"], recorded=True)):
         raise ValueError(f"{title} runtime profile missing or moved")
     agent = initial["agent"]
-    if (agent.get("id") != binding["agent"] or agent.get("archived_at")
+    if (agent.get("id") != binding["agent"] or agent.get("archived_at") or not admin_owned(agent, binding["owner"])
             or agent.get("owner_id") != binding["owner"] or agent.get("workspace_id") != binding["workspace"]):
         raise ValueError(f"{title} agent identity changed")
     detail = initial["autopilot"]
     rule = detail["autopilot"]
-    if (rule.get("id") != binding["autopilot"] or rule.get("project_id") != binding["project"]
+    if (rule.get("id") != binding["autopilot"] or not admin_owned(rule, binding["owner"]) or rule.get("project_id") != binding["project"]
             or rule.get("workspace_id") != binding["workspace"] or rule.get("created_by_id") != binding["owner"]
             or rule.get("created_by_type") != "member"):
         raise ValueError(f"{title} autopilot identity changed")
@@ -358,6 +359,7 @@ def sync_runner_binding(
         or rule.get("execution_mode") != "run_only"
     )
     triggers = detail.get("triggers") or []
+    check_trigger_owners(triggers, binding["owner"], binding["autopilot"], pinned=binding["trigger"])
     trigger_legacy_migration = bool(legacy_cron_set) and len(triggers) == 1 and _schedule_trigger_matches(
         triggers[0], trigger_id=binding["trigger"], crons=legacy_cron_set, default_kind="schedule",
     )

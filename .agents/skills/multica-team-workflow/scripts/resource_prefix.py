@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from multica_api import cli, issue_title, load, tags
-from resources import save
+from resources import admin_owned, save
 
 
 def prefixed(name):
@@ -37,11 +37,15 @@ def migrate_resources(home, config, apply=False):
             if kind == "workflow":
                 rows = cli("workflow", "list")
                 row = next((r for r in rows if r["id"] == id_), None)
-                if not row or row.get("owner_id", config["owner"]) != config["owner"] or set(row.get("project_ids", [])) - {config["project"]}:
+                if (not admin_owned(row, config["owner"], workspace=config["workspace"])
+                        or row.get("owner_id") != config["owner"]
+                        or set(row.get("project_ids", [])) - {config["project"]}):
                     raise ValueError("Managed workflow ownership changed")
                 return row, "name"
             row = cli("issue", "get", id_)
-            if row.get("project_id") != config["project"] or canonical_text(row.get("description")) != canonical_text(entry["details"]["description"]):
+            if (not admin_owned(row, config["owner"], workspace=config["workspace"], recorded=True)
+                    or row.get("project_id") != config["project"]
+                    or canonical_text(row.get("description")) != canonical_text(entry["details"]["description"])):
                 raise ValueError("Managed control issue changed")
             return row, "title"
         row, key = read()
@@ -119,6 +123,7 @@ def migrate_sessions(home, config, apply=False):
             if item.get("creator_id") == dispatcher and title.startswith(("[CI Repair]", "[ci]")) and CI_REPAIR_LABEL in tags(item):
                 return "ci"
 
+    creators = {}
     for item in rows:
         kind = managed_kind(item)
         if not kind:
@@ -126,10 +131,22 @@ def migrate_sessions(home, config, apply=False):
         target = issue_title(item["title"], kind)
         if target == item["title"]:
             continue
+        # A team member's node may take part in dispatch without giving the
+        # administrator permission to rename issues it created.
+        aid = item.get("creator_id")
+        if not aid or item.get("creator_type") != "agent":
+            continue
+        if aid not in creators:
+            agent = cli("agent", "get", aid)
+            creators[aid] = (agent.get("id") == aid and agent.get("owner_id") == config["owner"]
+                             and agent.get("workspace_id") == config["workspace"] and admin_owned(agent, config["owner"]))
+        if not creators[aid]:
+            continue
         print("Prefix MTW issue", item["id"], target)
         if apply:
             fresh = cli("issue", "get", item["id"])
-            if fresh["id"] != item["id"] or managed_kind(fresh) != kind or fresh["title"] != item["title"]:
+            if (fresh["id"] != item["id"] or fresh.get("creator_id") != aid
+                    or managed_kind(fresh) != kind or fresh["title"] != item["title"]):
                 raise ValueError("MTW issue changed; preserve for review")
             if cli("issue", "runs", item["id"], "--active"):
                 print("Defer active MTW issue until next update", item["id"])

@@ -10,7 +10,7 @@ import threading
 import multica_api
 from multica_api import current_session, hydrate_instructions, load, parallel_calls, parallel_reads
 from native_contract import LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, scope_digest
-from resources import SCOPE, save
+from resources import SCOPE, admin_owned, check_trigger_owners, save
 from setup_workflow import matches_scope
 
 
@@ -587,7 +587,7 @@ def _finished_account_check(rule, config, native, api):
     live = detail["autopilot"]
     fields = ("id", "workspace_id", "project_id", "created_by_type", "created_by_id", "title", "description",
               "assignee_type", "assignee_id", "execution_mode", "status", "updated_at", "last_run_at")
-    if (any(k not in live or live[k] != rule.get(k) for k in fields)
+    if (not admin_owned(live, config["owner"]) or any(k not in live or live[k] != rule.get(k) for k in fields)
             or detail.get("triggers") != [] or detail.get("collaborators") != [] or live.get("subscribers") != []):
         return False
     runs = execution_history(api, rule["id"])
@@ -596,17 +596,31 @@ def _finished_account_check(rule, config, native, api):
 
 
 def _delete_extra_autopilot(extra, state, api):
-    if extra.get("project_id") != state["project"]:
-        with multica_api.uncached_reads():
+    with multica_api.uncached_reads():
+        if extra.get("project_id") != state["project"]:
             if not _finished_account_check(extra, state, state, api):
                 raise ValueError("账户验证自动化已变化，取消删除：" + extra["id"])
+        else:
+            detail = api("autopilot", "get", extra["id"])
+            live = detail["autopilot"]
+            if (not admin_owned(live, state["owner"]) or live.get("created_by_type") != "member"
+                    or live.get("created_by_id") != state["owner"] or live.get("project_id") != state["project"]
+                    or live.get("workspace_id") != state["workspace"] or detail.get("collaborators")
+                    or live.get("subscribers") or any(live.get(k) != extra.get(k)
+                        for k in ("id", "title", "description", "assignee_id", "updated_at"))):
+                raise ValueError("自动化归属或共享设置已变化，取消删除")
+            check_trigger_owners(detail.get("triggers") or [], state["owner"], extra["id"])
     api("autopilot", "delete", extra["id"], json_output=False)
 
 
 def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
     """Find this installation's extra project rules and retired workspace account checks."""
     path = Path(home) / "resources.json"
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError("Redirected resource ledger")
     ledger = load(path) if path.is_file() else {}
+    if ledger and (ledger.get("pending") or any(ledger.get(k) != config.get(k) for k in SCOPE)):
+        raise ValueError("自动化创建记录与本套管理员不符，取消清理")
     recorded_ids = {e["id"] for e in ledger.get("created", []) if e.get("kind") == "autopilot" and e.get("id")}
     for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
               "retired_qa_handoff_autopilot_id"):
@@ -637,10 +651,6 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
     listed = listing["autopilots"]
     if listing.get("total", len(listed)) != len(listed):
         raise ValueError("Incomplete Autopilot inventory")
-    markers = tuple(p + " " for p in (
-        *DISPATCH_TRIGGERS.values(), LEGACY_CI_TRIGGER, "MTW_NATIVE_SCAN", "MTW_NATIVE_TEST", "MTW_WATCHDOG",
-        *(f"MTW_NATIVE_{k.upper()}" for k in GENERAL_RULES),
-    ))
     extras = []
     from project_rsi_cases import TITLE as repair_title
     from project_rsi_runtime import TITLE as rsi_title
@@ -650,7 +660,8 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
             continue
         if ap.get("workspace_id") != config["workspace"]:
             continue
-        if ap.get("created_by_type") != "member" or ap.get("created_by_id") != config["owner"]:
+        if (ap.get("created_by_type") != "member" or ap.get("created_by_id") != config["owner"]
+                or not admin_owned(ap, config["owner"])):
             continue
         if ap.get("project_id") != config["project"]:
             if _finished_account_check(ap, config, old, api):
@@ -660,7 +671,7 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
         desc = ap.get("description") or ""
         if title in (rsi_title, repair_title) or desc.startswith(("MTW_PROJECT_RSI ", "MTW_PROJECT_RSI_REPAIR ")):
             raise ValueError("存在未绑定的 RSI 规则，请先核对本项目的管理员缓存")
-        if aid in recorded_ids or title.startswith(("mtw:", "mtw-")) or desc.startswith(markers):
+        if aid in recorded_ids and not ap.get("subscribers") and not ap.get("collaborators"):
             extras.append(ap)
     return sorted(extras, key=lambda a: (a.get("title") or "", a["id"]))
 
@@ -734,8 +745,10 @@ def plan_rules(home, config, old, api, *, force=False):
         if (ap.get("id") != pinned or ap.get("project_id") != config["project"]
                 or ap.get("execution_mode") != "run_only" or ap.get("status") not in {"active", "paused"}):
             raise ValueError("Native Autopilot identity changed")
-        if ap.get("created_by_type") != "member" or ap.get("created_by_id") != config["owner"]:
+        if (ap.get("created_by_type") != "member" or ap.get("created_by_id") != config["owner"]
+                or not admin_owned(ap, config["owner"])):
             raise ValueError("Native Autopilot owner changed; only the original administrator may update")
+        check_trigger_owners(data.get("triggers") or [], config["owner"], pinned)
         prompts = known_prompts(lane, config)
         same_target = (ap.get("description") in prompts and bool(accepted_assignees)
                        and ap.get("assignee_id") in accepted_assignees and ap.get("assignee_type", "agent") == "agent")
@@ -898,6 +911,11 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         else:
             ap_id = plan["id"]
         ap = data["autopilot"]
+        if (ap.get("id") != ap_id or ap.get("project_id") != state["project"]
+                or ap.get("created_by_type") != "member" or ap.get("created_by_id") != state["owner"]
+                or not admin_owned(ap, state["owner"], workspace=state["workspace"])):
+            raise ValueError("Native Autopilot owner changed")
+        check_trigger_owners(data["triggers"], state["owner"], ap_id)
         target_changed = any(ap.get(k) != v for k, v in desired.items())
         changed = ap.get("title") != spec["title"] or target_changed
         triggers = data["triggers"]
@@ -927,6 +945,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         if not triggers:
             if ap.get("status") != "paused":
                 raise ValueError("Autopilot pause was not confirmed before scheduling")
+        check_trigger_owners(triggers, state["owner"], ap_id)
         triggers = reconcile_triggers(api, ap_id, spec, triggers, force=force)
         enable = initial in (None, "active") or ap_id in update_pauses
         if lane not in PROJECT_REPORTS:

@@ -3427,6 +3427,35 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
             "--verify-ci-branch", "manual",
         ]
 
+    def test_regular_and_force_updates_preserve_team_settings_and_unregistered_lookalikes(self):
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        state = self._native.native_state(self.admin_home)
+        platform = self.platform
+        resources = (platform.agents, platform.autopilots, platform.views, platform.workflows, platform.labels)
+        for owner in (_PROV_MEMBER_ID, _PROV_ADMIN_ID):
+            key = "personal-" + owner
+            name = "mtw:" + key
+            platform.agents[key] = dict(next(iter(platform.agents.values())), id=key, owner_id=owner,
+                                        name=name, instructions=f"Project `{state['project']}`")
+            platform.autopilots[key] = dict(id=key, title=name, workspace_id=state["workspace"],
+                                            created_by_type="member", created_by_id=owner,
+                                            project_id=state["project"], description="team settings")
+            platform.views[key] = dict(id=key, name=name, owner_id=owner, workspace_id=state["workspace"],
+                                       scope_type="project", scope_id=state["project"], query={})
+            platform.workflows[key] = dict(id=key, name=name, owner_id=owner, project_ids=[], steps=[])
+            platform.labels[key] = dict(id=key, name=name, created_by_id=owner, resource_type="issue", usage_count=0)
+        def personal():
+            return [{k: v for k, v in rows.items() if k.startswith("personal-")} for rows in resources]
+        before = platform._copy.deepcopy(personal())
+        args = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home), "--reuse"]
+        for flags in ([], ["--force"]):
+            with self.subTest(flags=flags):
+                writes = platform.writes
+                self._run_wizard(args + flags)
+                self.assertEqual(writes, platform.writes)
+                self._run_wizard(args + flags + ["--apply"])
+                self.assertEqual(personal(), before)
+
     def test_full_force_prunes_only_finished_projectless_account_checks(self):
         self._run_wizard(self._admin_base_args() + ["--generalbot", "--apply"])
         state = self._native.native_state(self.admin_home)

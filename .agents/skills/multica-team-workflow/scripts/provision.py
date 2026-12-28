@@ -10,8 +10,9 @@ import threading
 
 import multica_api
 from setup_workflow import INACTIVE, matches_scope
-from multica_api import check_command_length, check_scope, cli, cli_command, current_session, hydrate_instructions, issues, labels, load, parallel_calls, parallel_reads, profile
-from native_contract import LEGACY_EXPLORE_LABEL, WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
+from multica_api import check_command_length, check_scope, cli, cli_command, hydrate_instructions, issues, labels, load, parallel_calls, parallel_reads, profile
+from native_contract import WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
+from resources import SCOPE, admin_owned
 from task_environment import configure_environment, environment_matches, selected_defaults
 from codex_binding import check_account
 
@@ -88,7 +89,8 @@ def refresh_agent(snapshot):
     fresh = cli("agent", "get", snapshot["id"])
     if fresh.get("archived_at") or fresh.get("status") == "archived":
         raise ValueError("Agent archived: " + snapshot["name"])
-    if (any(fresh.get(k) != snapshot.get(k) for k in ("id", "name", "runtime_id", "owner_id"))
+    if ((snapshot.get("owner_id") and not admin_owned(fresh, snapshot["owner_id"]))
+            or any(fresh.get(k) != snapshot.get(k) for k in ("id", "name", "runtime_id", "owner_id"))
             or ("workspace_id" in snapshot and fresh.get("workspace_id") != snapshot["workspace_id"])):
         raise ValueError("Agent identity changed before updating custom_args")
     if "custom_args" not in fresh:
@@ -319,7 +321,7 @@ def register(
                 raise ValueError(f"{name} 已绑定其他设备，请使用 --machine 指定其他机器名")
             previous_text = current.get("instructions") or ""
             if owner and (
-                current["owner_id"] != owner
+                current["owner_id"] != owner or not admin_owned(current, owner, workspace=config.get("workspace"))
                 or f"节点 `{current['name']}`" not in previous_text
                 or f"Project `{config['project']}`" not in previous_text
             ):
@@ -393,7 +395,6 @@ def register(
     ids = {}
     ckpt_lock = threading.Lock()
     existing_jobs = {}
-    in_session = multica_api.is_real_cli(cli) and current_session() is not None
     for (node, name, concurrency, runtime, instructions, desired_permissions,
          general, verify_text, current, environment_ready, desired_args,
          settings, flags, needs_update) in planned:
@@ -422,7 +423,7 @@ def register(
                         _flags=flags, _needs=needs_update,
                     ):
                         if apply and _needs:
-                            if not in_session:
+                            with multica_api.uncached_reads():
                                 _cur = refresh_agent(_cur)
                             if not force and _cur["status"] != "idle":
                                 raise ValueError(f"{_name} became busy before update")
@@ -502,7 +503,7 @@ def retire(names, config, owner, apply, *, local_ids=None, force=False):
             continue
         previous = agent.get("instructions") or ""
         if (
-            agent["owner_id"] != owner
+            agent["owner_id"] != owner or not admin_owned(agent, owner, workspace=config.get("workspace"))
             or (local_ids is not None and agent["runtime_id"] not in local_ids)
             or f"节点 `{name}`" not in previous
             or f"Project `{config['project']}`" not in previous
@@ -514,7 +515,7 @@ def retire(names, config, owner, apply, *, local_ids=None, force=False):
         if not inactive or permissions_need_update(agent, [], exact=force):
             print("Pause", name)
             if apply:
-                if force:
+                with multica_api.uncached_reads():
                     refresh_agent(agent)
                 target = previous if inactive else INACTIVE + "\n" + previous
                 cli(
@@ -558,7 +559,7 @@ def workflow_steps_exact(steps):
 def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=None, force=False, home=None):
     name = "mtw:QA-Dev-Verify " + project
     current = cli("project", "workflow", "get", project)
-    if not force and not current["uses_default"] and current["workflow"]["name"] != name:
+    if not current["uses_default"] and current["workflow"]["name"] != name:
         # Reuse a compatible custom workflow without replacing or renaming it.
         if not current["workflow"].get("id"):
             raise ValueError("Cannot validate existing custom workflow")
@@ -591,8 +592,9 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=N
             if resource_log:
                 resource_log("workflow", item.get("id"), name, restore="default")
     detail = cli("workflow", "get", item["id"])
-    if (detail.get("owner_id") != caller or not caller or detail.get("id") != item["id"]
-            or (not force and not current["uses_default"] and current["workflow"].get("id") != item["id"])):
+    if (detail.get("owner_id") != caller or not admin_owned(detail, caller) or detail.get("id") != item["id"]
+            or set(detail.get("project_ids") or []) - {project}
+            or (not current["uses_default"] and current["workflow"].get("id") != item["id"])):
         raise ValueError("托管工作流归属或绑定不符，禁止覆盖")
     steps = detail["steps"]
     if force and (not workflow_steps_exact(steps) or (detail.get("description") or "")):
@@ -613,25 +615,37 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=N
         {s["status_key"] for s in steps}
     ) or any((s.get("handler") or {}).get("type", "none") != "none" for s in steps):
         raise ValueError("Workflow steps conflict with dispatcher")
-    if current["uses_default"] or (force and (current.get("workflow") or {}).get("id") != item["id"]):
+    if current["uses_default"]:
         print("Bind workflow", name)
         cmd = ("project", "workflow", "set", project, item["id"])
         if apply:
             cli(*cmd)
         else:
             cli(*cmd, "--dry-run")
-    if force:
+    if force and home:
+        path = Path(home) / "resources.json"
+        if not path.is_file() or path.resolve() != path:
+            return
+        ledger = load(path)
+        if ledger.get("project") != project or ledger.get("owner") != caller or ledger.get("pending"):
+            return
+        known = {e["id"]: e["name"] for e in ledger.get("created", []) if e["kind"] == "workflow"}
         extra_ids = []
         for other in all_workflows:
             oid = other.get("id")
-            if not oid or oid == item["id"] or other.get("owner_id") != caller:
+            if (not oid or oid == item["id"] or oid not in known or other.get("name") != known[oid]
+                    or other.get("owner_id") != caller or other.get("is_default")
+                    or not admin_owned(other, caller, workspace=ledger["workspace"])):
                 continue
-            if not (other.get("name") or "").startswith("mtw:"):
-                continue
-            pids = set(other.get("project_ids") or [])
-            if pids <= {project}:
+            if other.get("project_ids") == []:
                 print("Delete extra workflow", other["name"], oid)
                 if apply:
+                    with multica_api.uncached_reads():
+                        live = cli("workflow", "get", oid)
+                    if (not admin_owned(live, caller, workspace=ledger["workspace"])
+                            or live.get("owner_id") != caller or live.get("is_default")
+                            or live.get("id") != oid or live.get("name") != known[oid] or live.get("project_ids") != []):
+                        raise ValueError("工作流归属或使用范围已变化，保留线上设置")
                     cli("workflow", "delete", oid)
                     extra_ids.append(oid)
         if apply and extra_ids and home:
@@ -683,8 +697,12 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
     if force and home:
         ledger_path = Path(home) / "resources.json"
         if ledger_path.is_file() and not ledger_path.is_symlink() and ledger_path.resolve() == ledger_path:
+            record = load(ledger_path)
+            if (record.get("pending") or record.get("owner") != caller
+                    or any(record.get(k) != config.get(k) for k in SCOPE if k != "owner")):
+                raise ValueError("标签创建记录不属于当前管理员套件，取消清理")
             created_labels = [
-                e for e in load(ledger_path).get("created", [])
+                e for e in record.get("created", [])
                 if e.get("kind") == "label" and e.get("name") not in LABELS
             ]
             raw_label_rows = {
@@ -692,41 +710,28 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
                 for row in (cli("label", "list") or ())
                 if isinstance(row, dict) and row.get("id") and row.get("resource_type", "issue") == "issue"
             } if created_labels else {}
-            checked_project_issues = None
             deleted = []
             for entry in created_labels:
-                if entry["id"] in set(live_labels.values()):
-                    if entry.get("name") == LEGACY_EXPLORE_LABEL:
-                        row = raw_label_rows.get(entry["id"]) or {}
-                        usage = row.get("usage_count")
-                        in_use = isinstance(usage, int) and usage > 0
-                        if not in_use and usage is None:
-                            if checked_project_issues is None:
-                                try:
-                                    from workflow_admin import project_issues
-                                    checked_project_issues = list(project_issues(config, cli, fields="id,labels"))
-                                except Exception:
-                                    checked_project_issues = None
-                            if checked_project_issues is None:
-                                in_use = True
-                            else:
-                                in_use = any(
-                                    isinstance(lbl, dict)
-                                    and (lbl.get("id") == entry["id"] or lbl.get("name") == LEGACY_EXPLORE_LABEL)
-                                    for it in checked_project_issues
-                                    for lbl in (it.get("labels") or ())
-                                )
-                        if in_use:
-                            continue
-                    print("Delete extra label", entry["name"], entry["id"])
-                    if apply:
-                        cli("label", "delete", entry["id"])
-                        deleted.append(entry["id"])
-                elif apply:
+                row = raw_label_rows.get(entry["id"])
+                if not _unused_managed_label(row, entry, caller, config["workspace"]):
+                    continue
+                print("Delete extra label", entry["name"], entry["id"])
+                if apply:
+                    with multica_api.uncached_reads():
+                        fresh = [v for v in cli("label", "list") if v.get("id") == entry["id"]]
+                    if len(fresh) != 1 or not _unused_managed_label(fresh[0], entry, caller, config["workspace"]):
+                        raise ValueError("标签归属或使用情况已变化，保留原标签")
+                    cli("label", "delete", entry["id"])
                     deleted.append(entry["id"])
             if apply and deleted:
                 from force_reconcile import prune_ledger
                 prune_ledger(home, "label", deleted)
+
+
+def _unused_managed_label(row, entry, owner, workspace):
+    return (admin_owned(row, owner, workspace=workspace, recorded=True)
+            and row.get("resource_type", "issue") == "issue" and row.get("name") == entry["name"]
+            and type(row.get("usage_count")) is int and row["usage_count"] == 0)
 
 
 @multica_api.restore_api_context

@@ -3,6 +3,7 @@ import copy
 import os
 
 import multica_api
+from resources import admin_owned
 from native_contract import LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS
 from native_autopilots import known_titles, TITLES
 
@@ -35,7 +36,8 @@ def project_rules(api, project):
 
 
 def require_creator(rule, owner):
-    if rule.get("created_by_type") != "member" or rule.get("created_by_id") != owner:
+    if (rule.get("created_by_type") != "member" or rule.get("created_by_id") != owner
+            or not admin_owned(rule, owner)):
         raise ValueError("仅原安装管理员可以更新既有流程，禁止其他账号接管")
 
 
@@ -55,6 +57,7 @@ def verify_workflow(api, config, ledger, *, resuming=False):
     live = api("workflow", "get", entry["id"])
     if (live.get("id") != entry["id"] or live.get("name") != entry["name"]
             or live.get("owner_id") != config["owner"] or live.get("workspace_id") != config["workspace"]
+            or not admin_owned(live, config["owner"])
             or set(live.get("project_ids", [])) != {config["project"]}):
         raise ValueError("工作流归属或绑定项目变化，禁止覆盖或删除")
 
@@ -109,7 +112,7 @@ def check_project_binding(api, config, state, actor):
         raise ValueError("原管理员派单规则缺失或身份变化")
     if dispatcher:
         agent = api("agent", "get", dispatcher)
-        if (agent.get("id") != dispatcher or agent.get("owner_id") != actor
+        if (agent.get("id") != dispatcher or agent.get("owner_id") != actor or not admin_owned(agent, actor)
                 or agent.get("archived_at") or agent.get("workspace_id") != config["workspace"]):
             raise ValueError("原 Dispatch 归属或工作区不符")
     found = False

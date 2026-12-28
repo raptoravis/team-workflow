@@ -17,6 +17,7 @@ from naming import local_name
 from native_autopilots import GENERAL_RULES, general_rule_assignee, plan_rules, validate_schedule
 from native_contract import MERGE_SLOT_KEY, matches_control, scope_digest, valid_concurrency
 from runtime_bundle import runtime_scripts
+from resources import admin_owned
 from setup_workflow import ROLES, WORKFLOW_VERSION, matches_scope, render_worker, repository_id, worktree
 from shared_cleanup import idle
 from task_environment import configure_environment, environment_matches, selected_defaults
@@ -113,6 +114,7 @@ def control(state):
     item = api.cli("issue", "get", iid)
     meta = item.get("metadata") or {}
     require(matches_control(item, iid, state["project"], scope_digest(state))
+            and admin_owned(item, state["owner"], recorded=True)
             and item.get("workspace_id") == state["workspace"]
             and meta.get("mtw_native_scope") == scope_digest(state)
             and meta.get("mtw_dispatcher_id") == state["embedded"]["dispatcher_agent"]
@@ -211,7 +213,8 @@ def plan_changes(home, state, workers, roles, scripts, *, force, render_node, au
                 and (runtime.get("daemon_id") == daemon if daemon else
                      (runtime.get("device_info") or "").split(" · ")[0].strip().lower() in {host, host_name()})
                 and agent["id"] == aid and agent["name"] == name and agent["workspace_id"] == state["workspace"]
-                and agent["owner_id"] == state["owner"] and agent["runtime_id"] == runtime["id"]
+                and admin_owned(agent, state["owner"]) and agent["owner_id"] == state["owner"]
+                and agent["runtime_id"] == runtime["id"]
                 and not agent.get("archived_at") and agent["status"] != "archived" and matches_scope(state, agent, role)
                 and (role not in ROLES or aid in state[role]),
                 "Node binding changed: " + name)

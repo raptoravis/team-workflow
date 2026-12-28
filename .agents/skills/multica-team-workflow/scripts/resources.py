@@ -10,6 +10,28 @@ from multica_api import load
 SCOPE = ("workspace", "project", "repository", "repo_dir", "owner")
 
 
+def admin_owned(row, owner, *, workspace=None, recorded=False):
+    """Never let an owner or a local binding override contrary live creator evidence."""
+    if not owner or not isinstance(row, dict):
+        return False
+    if workspace and row.get("workspace_id", workspace) != workspace:
+        return False
+    if any(row[k] not in ("member", "user") for k in ("creator_type", "created_by_type") if k in row):
+        return False
+    ids = [row[k] for k in ("owner_id", "created_by_id", "creator_id") if k in row]
+    # Some APIs (notably labels) omit creator fields. Only scoped creation records
+    # can supply that missing evidence. A null or conflicting field is never trusted.
+    return all(value == owner for value in ids) if ids else recorded
+
+
+def check_trigger_owners(triggers, owner, rule_id, *, pinned=None):
+    """A single schedule can inherit its managed parent's provenance, never a surplus one."""
+    for t in triggers:
+        if (t.get("autopilot_id", rule_id) != rule_id
+                or not admin_owned(t, owner, recorded=(t.get("id") == pinned if pinned else len(triggers) == 1))):
+            raise ValueError("自动化触发器不属于本套管理员或创建人不明，保留原配置")
+
+
 def save(path, data):
     path = Path(path)
     if path.is_symlink() or path.resolve() != path:

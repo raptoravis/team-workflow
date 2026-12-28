@@ -1851,7 +1851,7 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
                 ticket=qa_tk, agent="qa-1", kind="bug", title="迟到草稿", description="已结票",
             )
 
-    def test_provision_legacy_explore_label_checks_closed_issues_and_fails_closed(self):
+    def test_provision_legacy_label_requires_verified_workspace_usage(self):
         import provision
         import workflow_admin
 
@@ -1873,17 +1873,19 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
                 for r in ("qa", "dev", "review", "verify")
             ]
             (home / "resources.json").write_text(json.dumps({
+                **cfg, "owner": "owner",
                 "created": [{"kind": "label", "id": "lbl-legacy", "name": contract.LEGACY_EXPLORE_LABEL}],
             }), encoding="utf-8")
             deleted_labels = []
+            usage = None
 
             def fake_cli(*args, **kw):
                 if args == ("workspace", "member", "list"):
                     return [{"user_id": "lead-1", "role": "admin"}]
                 if args[:2] == ("label", "list"):
                     base = [{"id": f"id-{n}", "name": n, "resource_type": "issue"} for n in sorted(provision.LABELS)]
-                    # usage_count omitted (None)
-                    base.append({"id": "lbl-legacy", "name": contract.LEGACY_EXPLORE_LABEL, "resource_type": "issue"})
+                    base.append({"id": "lbl-legacy", "name": contract.LEGACY_EXPLORE_LABEL,
+                                 "resource_type": "issue", "usage_count": usage})
                     return base
                 if args[:2] == ("label", "delete"):
                     deleted_labels.append(args[2])
@@ -1910,13 +1912,16 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
                 provision.team(cfg, True, caller="owner", agents=agents, force=True, home=home)
             self.assertEqual(deleted_labels, [])
 
-            # 3) Zero issues carrying mtw:type:qa-session -> safe to delete under --force
+            # The current project's empty issue list cannot prove workspace-wide non-use.
             with patch.object(provision, "cli", side_effect=fake_cli), \
                     patch.object(provision, "labels", return_value=live_labels_map), \
                     patch.object(provision, "workflow"), \
                     patch.object(workflow_admin, "check_project"), \
                     patch.object(workflow_admin, "project_issues", return_value=[]), \
                     patch("force_reconcile.prune_ledger"):
+                provision.team(cfg, True, caller="owner", agents=agents, force=True, home=home)
+                self.assertEqual(deleted_labels, [])
+                usage = 0
                 provision.team(cfg, True, caller="owner", agents=agents, force=True, home=home)
             self.assertEqual(deleted_labels, ["lbl-legacy"])
 

@@ -1,8 +1,8 @@
 """Install business and internal orchestration views without changing issues."""
 
 from pathlib import Path
-from multica_api import cli, load, parallel_reads
-from resources import Ledger, save
+from multica_api import cli, load, parallel_reads, uncached_reads
+from resources import Ledger, admin_owned, save
 from native_contract import INTERNAL_ISSUE_LABELS, LEGACY_EXPLORE_LABEL
 
 VIEW_LABELS = {
@@ -53,7 +53,7 @@ def rename_view(home, config, entry, name, apply, inventory):
 
 
 def validate_view(view, entry, config):
-    if any(view.get(k) != v for k, v in {
+    if not admin_owned(view, config["owner"]) or any(view.get(k) != v for k, v in {
         "id": entry["id"], "name": entry["name"],
         "workspace_id": config["workspace"], "owner_id": config["owner"],
         "scope_type": "project", "scope_id": config["project"],
@@ -66,7 +66,7 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
     home = Path(home).resolve()
     path = home / "resources.json"
     saved = load(path) if path.exists() else {}
-    if any(k in saved and saved[k] != config.get(k) for k in ("owner", "workspace", "project", "repository", "repo_dir")):
+    if saved and any(saved.get(k) != config.get(k) for k in ("owner", "workspace", "project", "repository", "repo_dir")):
         raise ValueError("Issue view ledger belongs to another installation")
     entries = saved.get("created", [])
     initial = parallel_reads({
@@ -90,6 +90,8 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
         if not apply:
             continue
         if present:
+            with uncached_reads():
+                validate_view(cli("view", "get", entry["id"]), entry, config)
             cli("view", "delete", entry["id"])
         remaining = cli("view", "list")
         if not isinstance(remaining, list) or any(v["id"] == entry["id"] for v in remaining):
@@ -141,7 +143,8 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
                 if any(n in duplicate_labels for n in names):
                     raise ValueError("Ambiguous workflow label for issue views")
             else:
-                if (view.get("id") != tracked_entry["id"] or view.get("workspace_id") != config["workspace"]
+                if (not admin_owned(view, config["owner"]) or view.get("id") != tracked_entry["id"]
+                        or view.get("workspace_id") != config["workspace"]
                         or view.get("owner_id") != config["owner"] or view.get("scope_type") != "project"
                         or view.get("scope_id") != config["project"]):
                     raise ValueError("Managed issue view changed ownership or project; preserve it for review")
@@ -213,20 +216,26 @@ def ensure_issue_views(home, config, apply=False, *, force=False):
         validate_view(cli("view", "get", view["id"]), entry, config)
         keep_ids.add(view["id"])
     if force:
-        recorded_view_ids = {e["id"] for e in entries if e.get("kind") == "issue_view"}
+        recorded = {e["id"]: e for e in entries if e.get("kind") == "issue_view"
+                    and e.get("name") not in ("QA 探索", "mtw:QA 探索")}
         deleted = []
         for v in existing:
             vid = v.get("id")
-            if not vid or vid in keep_ids:
+            if not vid or vid in keep_ids or vid not in recorded:
                 continue
             if (v.get("scope_type") != "project" or v.get("scope_id") != config["project"]
-                    or v.get("owner_id") != config["owner"]):
+                    or v.get("owner_id") != config["owner"] or not admin_owned(v, config["owner"])
+                    or v.get("workspace_id") != config["workspace"] or v.get("name") != recorded[vid]["name"]):
                 continue
-            if (v.get("name") or "").startswith("mtw:") or vid in recorded_view_ids:
-                print("Delete extra view", v.get("name", ""), vid)
-                if apply:
-                    cli("view", "delete", vid)
-                    deleted.append(vid)
+            print("Delete extra view", v.get("name", ""), vid)
+            if apply:
+                with uncached_reads():
+                    live = cli("view", "get", vid)
+                if (not admin_owned(live, config["owner"]) or any(live.get(k) != v[k]
+                        for k in ("id", "name", "owner_id", "workspace_id", "scope_id", "scope_type"))):
+                    raise ValueError("视图归属已变化，保留线上设置")
+                cli("view", "delete", vid)
+                deleted.append(vid)
         if apply and deleted:
             remaining = {v["id"] for v in cli("view", "list")}
             if any(vid in remaining for vid in deleted):

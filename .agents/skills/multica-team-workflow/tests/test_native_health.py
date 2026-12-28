@@ -705,7 +705,7 @@ class NativeHealth(unittest.TestCase):
                 with self.subTest(triggers=triggers):
                     case.triggers["qa-ap"] = triggers
                     case.calls.clear()
-                    with self.assertRaisesRegex(ValueError, "trigger changed"):
+                    with self.assertRaisesRegex(ValueError, "trigger changed|触发器不属于"):
                         health.inspect(case.home, unhold=True, resume=True, apply=True)
                     self.assertFalse(any(a[:2] == ("autopilot", "update") for a in case.calls))
                     self.assertIn("mtw_native_operator_hold", case.issues["control"]["metadata"])

@@ -19,7 +19,7 @@ from multica_api import (
 from naming import bot_name
 from native import native_state
 from native_contract import scope_digest
-from resources import save
+from resources import admin_owned, check_trigger_owners, save
 from runtime_bundle import runtime_scripts
 from watchdog_identity import pinned_rules
 from watchdog_verify import confirm as verify_watchdog
@@ -222,6 +222,13 @@ def _ensure_watchdog_autopilot(state, agent_id, prompt, api, *, existing_autopil
         existing = find_adoptable_watchdog_autopilot(state, listed, rules_in_state=rules_in_state)
     if existing is not None:
         ap_id = existing["id"]
+        detail = api("autopilot", "get", ap_id)
+        existing = detail["autopilot"]
+        if (existing.get("id") != ap_id or existing.get("created_by_type") != "member"
+                or existing.get("created_by_id") != state["owner"] or existing.get("project_id") != state["project"]
+                or not admin_owned(existing, state["owner"], workspace=state["workspace"])):
+            raise ValueError("Watchdog autopilot identity changed")
+        check_trigger_owners(detail.get("triggers") or [], state["owner"], ap_id)
         if (existing.get("title") != WATCHDOG_TITLE
                 or existing.get("description") != prompt
                 or existing.get("assignee_id") != agent_id
@@ -248,6 +255,7 @@ def _ensure_watchdog_autopilot(state, agent_id, prompt, api, *, existing_autopil
 
     detail = api("autopilot", "get", ap_id)
     rule = detail["autopilot"]
+    check_trigger_owners(detail.get("triggers") or [], state["owner"], ap_id)
     if rule.get("status") != "active":
         api("autopilot", "update", ap_id, "--status", "active")
     triggers = detail.get("triggers") or []

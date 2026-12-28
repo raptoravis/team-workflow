@@ -5,10 +5,10 @@ from pathlib import Path
 
 from multica_api import load, paginate_issues
 from native_contract import LABEL_PREFIX, WORKFLOW_LABELS, scope_digest
-from resources import SCOPE, save
+from resources import SCOPE, admin_owned, save
 
 
-def _catalog(api, plan):
+def _catalog(api, plan, config):
     rows = [row for row in api("label", "list") if row.get("resource_type", "issue") == "issue"]
     by_id = {row["id"]: row for row in rows}
     if len(by_id) != len(rows):
@@ -16,6 +16,8 @@ def _catalog(api, plan):
     for key, (old, new) in plan.items():
         if key not in by_id or by_id[key]["name"] not in (old, new):
             raise ValueError(f"旧标签 ID 或名称发生变化，停止迁移 {old}")
+        if not admin_owned(by_id[key], config["owner"], workspace=config["workspace"], recorded=True):
+            raise ValueError("旧标签的创建人或工作区不符，保留原标签")
         if any(row["id"] != key and row["name"].casefold() == new.casefold() for row in rows):
             raise ValueError(f"目标标签已被其他 ID 占用 {new}")
     return by_id
@@ -72,13 +74,13 @@ def migrate_labels(home, config, api, *, expected_plan=None):
         return plan
     if data.get("pending") or any(data.get(key) != config[key] for key in SCOPE):
         raise ValueError("标签账本归属不符或有未确认资源")
-    catalog = _catalog(api, plan)
+    catalog = _catalog(api, plan, config)
     attachments = _check_usage(api, config, plan, catalog)
     for key, (old, new) in plan.items():
         print("Rename label", key, old, "->", new)
     if expected_plan is not None:
         # Lost responses and failed ledger writes are recoverable by the same exact IDs.
-        live_catalog = _catalog(api, plan)
+        live_catalog = _catalog(api, plan, config)
         for key, (old, new) in plan.items():
             current = live_catalog[key]
             if current.get("usage_count") != catalog[key].get("usage_count"):
@@ -87,7 +89,7 @@ def migrate_labels(home, config, api, *, expected_plan=None):
                 if load(path) != data:
                     raise ValueError("迁移期间资源账本有变化")
                 api("label", "update", key, "--name", new)
-        confirmed = _catalog(api, plan)
+        confirmed = _catalog(api, plan, config)
         if any(confirmed[k]["name"] != new for k, (_, new) in plan.items()):
             raise ValueError("标签改名回读失败")
         if _check_usage(api, config, plan, confirmed) != attachments:

@@ -59,7 +59,7 @@ from native_autopilots import (
 from issue_workspace import MARKER as ISSUE_WORKSPACE_MARKER
 from naming import chosen_name, local_name, naming_options
 from provision import WORKSPACE_ACCESS, can_invoke, permissions_need_update, register
-from resources import Ledger, save
+from resources import Ledger, admin_owned, save
 from setup_workflow import ROOT, ROLES, common, fetch_branch, git, machine_name, matches_scope, scope_marker, valid, worktree
 
 
@@ -1103,7 +1103,8 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
     created_control = False
     if control:
         item = cli("issue", "get", control)
-        if not matches_control(item, control, scope["project"], scope_digest(scope)):
+        if (not matches_control(item, control, scope["project"], scope_digest(scope))
+                or not admin_owned(item, scope["owner"], workspace=scope["workspace"], recorded=True)):
             raise ValueError("Native control Issue identity changed")
         metadata = item.get("metadata") or {}
         if MERGE_SLOT_KEY in metadata:

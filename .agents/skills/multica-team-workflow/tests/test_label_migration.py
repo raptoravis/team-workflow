@@ -39,6 +39,17 @@ class LabelMigration(unittest.TestCase):
         self.updates.append(args[2])
         self.catalog[args[2]] = args[4]
 
+    def test_foreign_creator_blocks_legacy_label_rename(self):
+        def api(*args):
+            rows = self.api(*args)
+            if args[:2] == ("label", "list"):
+                rows[0]["created_by_id"] = "someone-else"
+            return rows
+        for expected in (None, self.plan):
+            with self.assertRaisesRegex(ValueError, "创建人"):
+                migrate_labels(self.home, self.cfg, api, expected_plan=expected)
+        self.assertFalse(self.updates)
+
     def test_exact_catalog_and_result_protocol(self):
         names = {"source:qabot", "source:issuebot", "source:testbot", "source:verifybot",
                  "type:bug", "type:feature", "type:optimization", "type:testcase", "type:catalog",

@@ -2,9 +2,8 @@
 
 from pathlib import Path
 
-from multica_api import hydrate_instructions, load
-from native_contract import scope_digest
-from resources import save
+from multica_api import hydrate_instructions, load, uncached_reads
+from resources import admin_owned, save
 from watchdog_identity import pinned_rules
 from zero_token_runner import load_runner_binding, sync_runner_binding
 
@@ -95,12 +94,12 @@ def sync_general_patrol(home, state, scripts_dir, cli, *, apply=False, force=Fal
 def extra_agents(home, config, keep_ids, agents):
     """Find non-archived agents owned by this admin and scoped to this project that are not in keep_ids."""
     project_marker = f"Project `{config['project']}`"
-    watchdog_marker = f"MTW_WATCHDOG {scope_digest(config)}"
-    patrol_marker = f"MTW_GENERAL_PATROL {scope_digest(config)}"
     retired_ids = set()
     for path in [Path(home) / "native.json", *Path(home).glob("local-node-*.json")]:
         if path.is_file() and not path.is_symlink() and path.resolve() == path:
             doc = load(path)
+            if any(doc.get(k) != config.get(k) for k in ("owner", "workspace", "project", "repository", "branch")):
+                continue
             for row in doc.get("retired_agents", []):
                 if row.get("agent_id"):
                     retired_ids.add(row["agent_id"])
@@ -109,10 +108,11 @@ def extra_agents(home, config, keep_ids, agents):
         aid = agent.get("id")
         if not aid or aid in keep_ids or agent.get("archived_at") or agent.get("status") == "archived":
             continue
-        if agent.get("owner_id") != config["owner"] or agent.get("workspace_id") != config["workspace"]:
+        if (agent.get("owner_id") != config["owner"] or agent.get("workspace_id") != config["workspace"]
+                or not admin_owned(agent, config["owner"])):
             continue
         text = agent.get("instructions") or ""
-        if aid in retired_ids or project_marker in text or watchdog_marker in text or patrol_marker in text:
+        if aid in retired_ids and project_marker in text:
             extras.append(agent)
     return sorted(extras, key=lambda a: (a.get("name") or "", a["id"]))
 
@@ -138,6 +138,11 @@ def prune_extra_agents(home, config, keep_ids, cli, *, apply=False, agents=None)
         if not apply:
             archived.append(agent["id"])
             continue
+        with uncached_reads():
+            fresh = cli("agent", "get", agent["id"])
+        if (fresh.get("id") != agent["id"] or fresh.get("name") != agent["name"]
+                or not extra_agents(home, config, set(keep_ids), [fresh])):
+            raise ValueError("节点归属或退役记录已变化，取消归档")
         cli("agent", "update", agent["id"], "--permission-mode", "private")
         cli("agent", "archive", agent["id"])
         saved = cli("agent", "get", agent["id"])
@@ -149,6 +154,8 @@ def prune_extra_agents(home, config, keep_ids, cli, *, apply=False, agents=None)
         for path in [Path(home) / "native.json", *Path(home).glob("local-node-*.json")]:
             if path.is_file() and not path.is_symlink() and path.resolve() == path:
                 doc = load(path)
+                if any(doc.get(k) != config.get(k) for k in ("owner", "workspace", "project", "repository", "branch")):
+                    continue
                 before = doc.get("retired_agents", [])
                 after = [r for r in before if r.get("agent_id") not in removed]
                 if len(after) != len(before):

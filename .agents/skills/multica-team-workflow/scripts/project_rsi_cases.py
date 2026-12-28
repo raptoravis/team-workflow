@@ -13,7 +13,7 @@ from general_quality import labels, time_of
 from native_contract import HUMAN_RECOVERY_KEY, RUN_TERMINAL, scope_digest
 from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, require, scoped
 from project_rsi_runtime import agent_name
-from resources import save
+from resources import admin_owned, save
 from worker_context import preview
 import qa_paths
 
@@ -138,7 +138,7 @@ def release_qa_repairs(state, api, data, authorize):
 def check_engineer(b, state, api):
     e = b["engineer"]
     agent = api("agent", "get", e["agent"])
-    require(agent["workspace_id"] == state["workspace"] and agent["owner_id"] == state["owner"]
+    require(admin_owned(agent, state["owner"]) and agent["workspace_id"] == state["workspace"] and agent["owner_id"] == state["owner"]
             and agent["runtime_id"] == e["runtime"] and agent["name"] == agent_name(b, repair=True)
             and agent["instructions"] == e["instructions"] and not agent.get("archived_at")
             and agent["permission_mode"] == "private" and agent["max_concurrent_tasks"] == 1
@@ -146,7 +146,7 @@ def check_engineer(b, state, api):
             and (agent.get("custom_args") or []) == e["custom_args"], "RSI 分析节点身份发生变化")
     doc = api("autopilot", "get", e["rule"])
     rule = doc["autopilot"]
-    require(not doc.get("triggers") and not doc.get("collaborators") and rule["id"] == e["rule"]
+    require(admin_owned(rule, state["owner"]) and not doc.get("triggers") and not doc.get("collaborators") and rule["id"] == e["rule"]
             and rule["title"] == TITLE and rule["description"] == e["prompt"]
             and rule["project_id"] == state["project"] and rule["workspace_id"] == state["workspace"]
             and rule["created_by_type"] == "member" and rule["created_by_id"] == state["owner"]
