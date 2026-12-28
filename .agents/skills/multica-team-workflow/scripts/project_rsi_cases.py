@@ -344,7 +344,13 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
         root = receipt_path.parent
         gated = bool(b.get("repair_push") or case.get("push_grant") or case.get("push"))
         if gated:
-            # Do not retroactively publish old jobs or silently fall back to local deployment.
+            # A pre-opt-in draft needs a new case, worker review and full verification.
+            # Never adopt a previous publication or renew a revoked case's grant.
+            if (repair_push.enabled(b) and "push_grant" not in case and "push" not in case
+                    and not receipt_path.exists() and not (root / "git-publication.json").exists()):
+                case.update(status="needs_revision", application="migrate_push_worktree",
+                            feedback="自动推送已启用。请在本次新工作树重新审查旧候选和回归测试，并基于当前 main 验证。")
+                return
             if (not repair_push.enabled(b) or not b.get("repair_push_epoch")
                     or case.get("push_grant", {}).get("epoch") != b["repair_push_epoch"]):
                 case.update(status="patch_pending", application="push_authorization_required")
