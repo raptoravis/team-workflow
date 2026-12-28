@@ -14,7 +14,7 @@ from engine_switch import switch_target
 from feature_catalog import catalog_needs_bootstrap, catalog_path, legacy_catalog_path, part_patterns, parts_root
 from verify_skill import verify_skill_needs_bootstrap
 from issue_workspace import installation_root, workspace_policy
-from runtime_auth import auth_context_message, saved_auth_context, quota_block_message
+from runtime_auth import report_codex_accounts, saved_auth_context, quota_block_message
 import multica_api
 from multica_api import cli, current_session, hydrate_instructions, issue_title, load, parallel_calls, parallel_reads
 from native_contract import CONTROL_LABEL, CONTROL_STATUS, DELIVERY_MARKER, ISSUE_BUG_SOURCE_LABEL, PROTOCOL, QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, normalize_audit_modules, normalize_qa_surface, scope_digest
@@ -724,7 +724,6 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
             if auth_context.get("expected_runtime", pinned) != pinned:
                 raise ValueError("本机固定的 Codex 账户与套件期望账户不符")
             auth_context["expected_runtime"] = pinned
-        print(auth_context_message(auth_context))
     naming_cache=old if old.get("agents") else team
     selector = getattr(args, "postfix_selector", None)
     if selector:
@@ -884,6 +883,10 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         node_runtimes[general["agent_name"]] = general_rt_id
         print("Generalbot", general["agent_name"], "只读", "工作区可调用" if scope["general_workspace"] else "仅本人",
               "飞书推送" if scope["general_notify"] else "不推送")
+    selected_ids = set(node_runtimes.values()) | getattr(args, "worker_codex_ids", set())
+    reported = getattr(args, "reported_codex_ids", set())
+    report_codex_accounts(home, all_rows, selected_ids - reported, cli, contexts={runtime["id"]: auth_context})
+    reported.update(selected_ids)
     name, issue_name, scan_name, explore_name = node["agent_name"], intake["agent_name"], scanner["agent_name"], explore["agent_name"]
     test_name = test_node["agent_name"] if test_node else None
     from model_settings import assignments

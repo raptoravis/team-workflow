@@ -3428,6 +3428,42 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
             "--verify-ci-branch", "manual",
         ]
 
+    def test_shared_codex_profile_reports_verified_history_once_on_update(self):
+        first = self._run_wizard(self._admin_base_args() + ["--apply"])
+        self.assertIn("Runtime 账户尚未核对", first)
+        runtime = self.platform.runtimes[0]
+        runtime["profile_id"] = "managed"
+        root = self.admin_home / "account-runtime"
+        root.mkdir()
+        runner = root / "codex_account.py"
+        runner.touch()
+        self.platform.runtime_profiles.append(dict(id="managed", fixed_args=[str(runner)]))
+        state = self._native.native_state(self.admin_home)
+        agent = state["agents"][0]["agent_id"]
+        source = self.root / "selected"
+        fingerprint = "1234567890abcdef"
+        w.write_json(root / "binding.json", dict(workspace=state["workspace"], owner=state["owner"],
+                     agent_ids=[agent], codex_home=str(source), account_fingerprint=fingerprint))
+        proof = dict(runtime_id=runtime["id"], run_id="run", agent_id=agent, status="completed",
+                     runtime_run_verified=True, account_fingerprint=fingerprint,
+                     auth_resolved_path=str(source / "auth.json"))
+        args = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home), "--reuse"]
+        with patch.dict(w.os.environ, {"CODEX_HOME": str(source)}):
+            w.write_json(root / "real-run-verification.json", dict(proof, actual_account_api_verified=True))
+            preview = self._run_wizard(args)
+            w.write_json(root / "restart-verification.json", dict(proof, auth_link_verified_at_launch=True,
+                         launch_account_source_api_verified=True))
+            applied = self._run_wizard(args + ["--force", "--apply"])
+        for output in (preview, applied):
+            self.assertEqual(output.count("历史 Run 已核对 Runtime 账户"), 1)
+            self.assertIn("本次未实时复核", output)
+            self.assertIn("历史认证目录与安装会话一致", output)
+            self.assertNotIn("尚未核对", output)
+            self.assertNotIn(fingerprint, output)
+        context = self._native.native_state(self.admin_home)["auth_context"]
+        self.assertFalse(context["runtime_account_verified"])
+        self.assertNotIn("expected_runtime", context)
+
     def test_regular_and_force_updates_preserve_team_settings_and_unregistered_lookalikes(self):
         self._run_wizard(self._admin_base_args() + ["--apply"])
         state = self._native.native_state(self.admin_home)

@@ -21,7 +21,7 @@ from naming import naming_options
 from resources import Ledger
 from label_migration import migrate_labels
 from task_environment import selected_defaults
-from runtime_auth import saved_auth_context
+from runtime_auth import report_codex_accounts, saved_auth_context
 from codex_binding import device_binding
 from local_tools import ensure_local_tools
 from feature_catalog import part_patterns
@@ -1327,6 +1327,12 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
             print("未发现可确认的原生派单入口，新节点仅本人可调用。")
     codex_ids = {engines["codex"] for engines in roles.values() if "codex" in engines}
     pins = [pin for r in rows if r["id"] in codex_ids and (pin := device_binding(r))]
+    if args.team:
+        # Report shared worker and administrator runtimes together after selection.
+        args.worker_codex_ids = codex_ids
+        args.reported_codex_ids = set()
+    else:
+        report_codex_accounts(home, rows, codex_ids, cli)
     extra_model_targets = (
         tuple(
             f"{role}{suffix}"

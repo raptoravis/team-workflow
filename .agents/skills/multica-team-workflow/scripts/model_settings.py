@@ -5,7 +5,6 @@ import os
 import shlex
 import shutil
 import subprocess
-from runtime_auth import auth_context_message, codex_auth_context
 
 CODEX_DISPATCH_MODEL = "gpt-6.2-sol"
 CODEX_FAST_MODELS = ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol")
@@ -232,7 +231,6 @@ def select_settings(nodes, previous, models=None, efforts=None, *, codex_home=No
                     print("使用本机固定账户读取 Codex 模型目录", codex_home)
                     codex_models = codex_catalog(codex_home)
                 else:
-                    print(auth_context_message(codex_auth_context()))
                     codex_models = codex_catalog()
             available = [m for m in codex_models if m.get("visibility") != "hide"]
             if not available:

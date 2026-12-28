@@ -1,4 +1,6 @@
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -7,7 +9,8 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from runtime_auth import auth_context_message, codex_auth_context, persistent_auth_context, quota_block_message
+from runtime_auth import (auth_context_message, codex_auth_context, persistent_auth_context,
+                          quota_block_message, report_codex_accounts)
 
 
 class RuntimeAuth(unittest.TestCase):
@@ -33,6 +36,46 @@ class RuntimeAuth(unittest.TestCase):
         self.assertIn("不代表当前所选账户没有额度", message)
         self.assertIn("--resume-native", message)
 
+    def test_profile_history_must_match_the_selected_runtime_and_account(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name).resolve()
+        root = home / "account-runtime"
+        root.mkdir()
+        runner = root / "codex_account.py"
+        runner.touch()
+        runtime = dict(id="rt", profile_id="profile", workspace_id="ws", owner_id="owner", provider="codex")
+        pin = dict(owner="owner", workspace="ws", agent_ids=["agent"], codex_home=str(home),
+                   account_fingerprint="1234567890abcdef")
+        (root / "binding.json").write_text(json.dumps(pin), encoding="utf-8")
+        proof = dict(agent_id="agent", runtime_id="rt", run_id="run", status="completed",
+                     account_fingerprint=pin["account_fingerprint"], auth_resolved_path=str(home / "auth.json"),
+                     runtime_run_verified=True, actual_account_api_verified=True)
+        (root / "real-run-verification.json").write_text(json.dumps(proof), encoding="utf-8")
+
+        def message(row=runtime):
+            def cli(*args):
+                self.assertEqual(args, ("runtime", "profile", "list"))
+                return [dict(id="profile", fixed_args=[str(runner)])]
+            with patch("builtins.print") as output:
+                report_codex_accounts(home, [row], {"rt"}, cli)
+            return output.call_args.args[-1]
+
+        self.assertIn("历史认证目录与安装会话不同", message())
+        for change in (dict(profile_id="other"), dict(owner_id="other"), dict(workspace_id="other")):
+            with self.subTest(change=change):
+                self.assertIn("尚未核对", message(dict(runtime, **change)))
+        # Never fall back to an older success after a conflicting restart check.
+        latest = root / "restart-verification.json"
+        for change in (dict(runtime_id="other"), dict(agent_id="other"), dict(status="failed"),
+                       dict(account_fingerprint="0000000000000000"), dict(auth_resolved_path="other"),
+                       dict(actual_account_api_verified=False), dict(runtime_run_verified=False)):
+            with self.subTest(change=change):
+                latest.write_text(json.dumps(dict(proof, **change)), encoding="utf-8")
+                self.assertIn("尚未核对", message())
+        latest.write_text("{", encoding="utf-8")
+        self.assertIn("尚未核对", message())
+
     def test_authorized_run_binding_survives_a_different_installer_account(self):
         selected = str(Path.home() / "account-selected")
         record = dict(runtime_id="runtime", selected_home=selected, selected_account_fingerprint="fp",
@@ -46,6 +89,9 @@ class RuntimeAuth(unittest.TestCase):
         self.assertEqual(again["last_verified_run"]["run_id"], "run")
         self.assertFalse(again["runtime_account_verified"])
         self.assertIn("期望目录不同", auth_context_message(again))
+        self.assertIn("历史 Run 已核对", auth_context_message(again))
+        self.assertNotIn("尚未核对", auth_context_message(again))
+        self.assertIn("尚未核对", auth_context_message(dict(again, last_verified_run={})))
         self.assertNotIn("expected_runtime", persistent_auth_context(first, "different-runtime", record, environ={}))
         for change in ({"user_authorized":False}, {"runtime_run_verified":False}, {"selected_account_fingerprint":"other"}):
             self.assertNotIn("expected_runtime", persistent_auth_context({}, "runtime", dict(record, **change), environ={}))
