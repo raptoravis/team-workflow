@@ -2296,3 +2296,175 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     await client?.dispose()
   }
 }
+
+export const DOKI_330_PINNED = Object.freeze({
+  issue: '01a2bc00-7d3a-71b4-99e4-d44625256c72',
+  slot: 1,
+  packId: 'proj_dbf8560c00d89294',
+  versionId: 'pv_566deca815bd47a7a736d2e45660d28a',
+  baseSha: '75cdc85b27d87e172c103c340d1198c30a7fc1e5',
+  tree: 'dd33ad550c698fc467d50189423e61e08ea007a8',
+})
+
+export function validatePinnedDraftMetadata({ summary, versions, preview, framework }) {
+  const { packId, versionId } = DOKI_330_PINNED
+  const summaries = (summary?.packs ?? summary)
+  const matchedSummary = Array.isArray(summaries) ? summaries.filter(row => row?.packId === packId) : []
+  if (matchedSummary.length !== 1 || matchedSummary[0].visibility !== 'private' ||
+      matchedSummary[0].published !== false || matchedSummary[0].versionKind !== 'draft' ||
+      (matchedSummary[0].draftVersionId ?? matchedSummary[0].versionId) !== versionId) {
+    throw Error('DOKI-330 summary does not match pinned private draft')
+  }
+  const matchedVersion = Array.isArray(versions)
+    ? versions.filter(row => row?.id === versionId)
+    : []
+  if (matchedVersion.length !== 1 || matchedVersion[0].status !== 'draft' ||
+      matchedVersion[0].isDraft !== true || matchedVersion[0].actionRulesVersion !== 3) {
+    throw Error('DOKI-330 version list does not confirm pinned draft version')
+  }
+  if (preview?.packId !== packId || preview.versionId !== versionId ||
+      preview.visibility !== 'private' || preview.published !== false ||
+      preview.canEdit !== true || preview.versionKind !== 'draft' ||
+      preview.actionRulesVersion !== 3 || !/^[0-9a-f]{64}$/.test(preview.contentHash ?? '')) {
+    throw Error('DOKI-330 deck preview does not match pinned private draft')
+  }
+  if (framework?.editable !== true || framework.actionRulesVersion !== 3 ||
+      framework.questDesignVersion !== 3 || !/^[0-9a-f]{64}$/.test(framework.baseline ?? '') ||
+      !Array.isArray(framework.toolFramework?.tools) ||
+      !framework.toolFramework.tools.some(t => t?.id === 'inspect_lantern')) {
+    throw Error('DOKI-330 v3-framework does not match editable pinned draft')
+  }
+  return { baseline: framework.baseline, contentHash: preview.contentHash }
+}
+
+// Single-issue read-only snapshot verification for DOKI-330's pinned private draft version.
+// Never exposes session credentials, never proxies arbitrary endpoints, never writes the live draft.
+export async function verifyDoki330PinnedDraft(repo, runId, sha, overrides) {
+  if (overrides !== undefined) throw Error('DOKI-330 pinned verification does not accept custom targets')
+  requireRun(runId)
+  if (typeof sha !== 'string' || !sandboxCliSha.test(sha)) throw Error('Invalid QA deployment SHA')
+  if (process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR) {
+    throw Error('DOKI-330 pinned verification requires the default managed local server')
+  }
+  const { issue, slot: pinnedSlot, packId, versionId, baseSha, tree } = DOKI_330_PINNED
+  const server = ensureLocalServer(repo, sha)
+  const targetOrigin = server.origin
+  let client, browser, account
+  try {
+    if (!server.active?.() || !/^[a-f0-9]{32}$/.test(server.leaseId) ||
+        !server.backendPython || !isLoopbackHttp(targetOrigin) || !new URL(targetOrigin).port) {
+      throw Error('Managed local server lease unavailable for DOKI-330 pinned verification')
+    }
+    const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+    const code = fixedCode(repo)
+    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin) } })
+    verifyDeployment(await json(client, '/api/deploy-info', {}, targetOrigin), sha)
+    account = await acquireAccount({ slot: pinnedSlot, waitMs: 180000, pollMs: 2000, runId, issue })
+    if (account.slot !== pinnedSlot) throw Error('Expected exclusive QA slot 1')
+    const { email } = account
+    await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, targetOrigin)
+    const session = await json(client, '/api/auth/email/verify', {
+      method: 'POST', headers: { 'X-Doki-Session-Mode': 'cookie' }, data: { email, code },
+    }, targetOrigin)
+    if (!/^[0-9a-f]{32}$/.test(session.session_id) || session.user?.email !== email) {
+      throw Error('Invalid dev browser login')
+    }
+    await checkAccount(client, session, email, undefined, targetOrigin)
+    const state = await client.storageState()
+    state.origins = [{ origin: targetOrigin, localStorage: [
+      { name: 'dokiworlds:session-id', value: session.session_id },
+      { name: 'dokiworlds:user', value: JSON.stringify(session.user) },
+    ] }]
+    browser = await chromium.launch()
+    const context = await browser.newContext({ storageState: state, locale: 'en', serviceWorkers: 'block' })
+    await context.route('**/*', route =>
+      ['GET', 'HEAD', 'OPTIONS'].includes(route.request().method()) ? route.continue() : route.abort('blockedbyclient'))
+    const readApi = path => json(context.request, path, {
+      headers: { Authorization: 'DokiSession ' + session.session_id },
+    }, targetOrigin)
+
+    const summary = await readApi('/api/creator/packs/summary')
+    const versions = await readApi('/api/creator/packs/' + packId + '/versions')
+    const preview = await readApi('/api/creator/packs/' + packId + '/deck-preview')
+    const framework = await readApi('/api/creator/packs/' + packId + '/v3-framework')
+    const { baseline, contentHash } = validatePinnedDraftMetadata({ summary, versions, preview, framework })
+
+    // Observe the formal logged-in UI issuing its own authenticated read-only deck-preview request.
+    const page = await context.newPage()
+    let uiObserved = null
+    page.on('response', async res => {
+      try {
+        const u = new URL(res.url())
+        if (u.origin !== targetOrigin || res.request().method() !== 'GET' ||
+            u.pathname !== '/api/creator/packs/' + packId + '/deck-preview') return
+        if (res.status() === 200) {
+          const body = await res.json().catch(() => null)
+          if (body?.packId === packId && body.versionId === versionId && body.contentHash === contentHash) {
+            uiObserved = { status: 200, versionId: body.versionId, contentHash: body.contentHash }
+          }
+        }
+      } catch {}
+    })
+    const nav = await page.goto(targetOrigin + '/create/deck/' + packId, { waitUntil: 'domcontentloaded', timeout: 90000 })
+    if (!nav?.ok() || new URL(page.url()).origin !== targetOrigin) throw Error('Formal Creator UI unavailable')
+    const deadline = Date.now() + 30000
+    while (!uiObserved && Date.now() < deadline) {
+      await page.waitForTimeout(250)
+    }
+    if (!uiObserved) throw Error('Formal Creator UI did not observe authenticated pinned deck-preview 200')
+
+    const operation = {
+      action: 'pinned_replay',
+      issue,
+      run: runId,
+      repo: resolve(repo),
+      sha,
+      slot: pinnedSlot,
+      user: String(session.user.id),
+      origin: targetOrigin,
+      lease: server.leaseId,
+      pid: process.pid,
+      packId,
+      versionId,
+      baseSha,
+      tree,
+      baseline,
+      contentHash,
+    }
+    let replay
+    try {
+      const output = await account.withStoryRequest(operation, input => new Promise((resolveOut, rejectOut) => {
+        const child = execFile(server.backendPython, ['-I', '-B', '-X', 'utf8', ISOLATED_SCRIPT, '--doki-330-pinned-replay'], {
+          encoding: 'utf8', windowsHide: true, timeout: 420000,
+        }, (error, stdout) => error ? rejectOut(error) : resolveOut(stdout))
+        child.stdin.on('error', rejectOut)
+        child.stdin.end(input)
+      }))
+      replay = JSON.parse(output)
+    } catch {
+      throw Error('DOKI-330 isolated pinned replay failed')
+    }
+
+    // Confirm the live shared private draft remained completely untouched.
+    const after = await readApi('/api/creator/packs/' + packId + '/deck-preview')
+    if (after?.packId !== packId || after.versionId !== versionId || after.contentHash !== contentHash) {
+      throw Error('Live private draft changed during isolated replay')
+    }
+    return {
+      ...replay,
+      liveUiReadOnly: {
+        route: '/create/deck/' + packId,
+        deckPreviewStatus: uiObserved.status,
+        versionId: uiObserved.versionId,
+        contentHash: uiObserved.contentHash,
+        unchangedAfterReplay: true,
+      },
+    }
+  } finally {
+    try { await browser?.close() } finally {
+      try { await client?.dispose() } finally {
+        try { account?.release() } finally { server.release() }
+      }
+    }
+  }
+}

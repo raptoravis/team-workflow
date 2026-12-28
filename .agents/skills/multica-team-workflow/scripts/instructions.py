@@ -151,7 +151,13 @@ def template(name: str) -> str:
             "记录 await qa.check() 的候选树、媒体响应和异常，单列统计。"
             "finally 关闭 qa.browser 并清理隔离栈。"
             "不得将账号凭据交给候选服务，不得用其他草稿或仅单测替代。"
-            "\n")
+            "\n"
+            "仅 DOKI-330（私有草稿 proj_dbf8560c00d89294 固定版本 pv_566deca815bd47a7a736d2e45660d28a，已审树 dd33ad550c698fc467d50189423e61e08ea007a8）一阶段复验："
+            "完成标准预检与门禁后，用当前 Run UUID 与 testbot_deploy.py --qa-repo 返回的完整本地部署 SHA，"
+            "通过 __SCRIPTS__/doki_qa.mjs 导入 verifyDoki330PinnedDraft，执行 const proof=await verifyDoki330PinnedDraft(仓库路径, runId, sha)。"
+            "入口独占锁定 QA 槽位 1，以受管只读方式通过真实后端与正式 UI 核验所有权、版本清单与 baseline/contentHash 哈希，"
+            "在一次性隔离目录对照复现基线 422 并在已审候选树完成工具文案保存、NPC/场景/关系/标题保留、NPC 字段省略与显式清空、409/422 守卫及四类读回面验证，最后复核真实私稿未变。"
+            "勿用 reconnect、doki_candidate.mjs 或手写无鉴权 fetch，不得输出凭据或私稿原文。\n")
     if name == "multica-qabot-runner":
         content = (
             f"接单时及每轮探索、提单前回读 mtw_native_claim.control_issue 对应 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，"

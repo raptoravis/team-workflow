@@ -2,12 +2,16 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,12 +19,14 @@ import time
 import zipfile
 from xml.etree import ElementTree
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 import isolated_web
 from setup_workflow import git, repository_id
 from testbot_deploy import DOKI, qa_versions
 from resources import save
-
-HERE = Path(__file__).resolve().parent
 LEGACY_NAME = "legacy-name"
 SCOPE = {
     LEGACY_NAME: ("character-creation-avatar-upgrade", LEGACY_NAME),
@@ -1401,6 +1407,666 @@ DOKI_315_CASE = "doki-315-creator-recovery"
 DOKI_315_TREE = "7fdb5c319ff35275c5917623be3c00848c2b1516"
 DOKI_315_TEST = "test_creator_recovery_over_loopback"
 
+DOKI_330_CASE = "doki-330-pinned-draft-replay"
+DOKI_330_ISSUE = "01a2bc00-7d3a-71b4-99e4-d44625256c72"
+DOKI_330_IDENTIFIER = "DOKI-330"
+DOKI_330_SLOT = 1
+DOKI_330_PACK_ID = "proj_dbf8560c00d89294"
+DOKI_330_VERSION_ID = "pv_566deca815bd47a7a736d2e45660d28a"
+DOKI_330_BASE = "75cdc85b27d87e172c103c340d1198c30a7fc1e5"
+DOKI_330_TREE = "dd33ad550c698fc467d50189423e61e08ea007a8"
+DOKI_330_REVEAL_BEAT = "The lantern mark confirms the route during the night watch."
+DOKI_330_TEST = "test_doki_330_pinned_draft_replay"
+_RELEASE_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+DOKI_330_REPLAY_TEST = r"""
+from copy import deepcopy
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from zipfile import ZipFile
+
+from fastapi.testclient import TestClient
+
+from app.creator.library import local_release_cache
+from app.main import create_app
+from app.storage import Pack, PackVersion
+from tests.creator.auth import creator_auth_headers
+from tests.creator.test_v3_framework_deck_preview_swr import _install_memory_oss
+
+
+def _error_code(resp):
+    body = resp.json()
+    detail = body.get("detail")
+    if isinstance(detail, dict):
+        return detail.get("code")
+    return body.get("code")
+
+
+def _by_kind(payload, kind):
+    return {
+        row["id"]: row
+        for row in (payload.get("entities") or [])
+        if isinstance(row, dict) and row.get("kind") == kind and isinstance(row.get("id"), str)
+    }
+
+
+def _npc_snapshot(entities):
+    fields = ("name", "role", "dialogue", "boundary", "pronouns", "player_relationship", "persona", "attributes")
+    return {nid: {k: row.get(k) for k in fields if k in row} for nid, row in entities.items()}
+
+
+def _room_snapshot(entities):
+    return {rid: {k: row.get(k) for k in ("name", "description") if k in row} for rid, row in entities.items()}
+
+
+def _bond_snapshot(entities):
+    fields = ("a", "b", "bond_kind", "label", "spread_bp", "public_label", "private_label")
+    return {bid: {k: row.get(k) for k in fields if k in row} for bid, row in entities.items()}
+
+
+def _seed_pinned(app, objects, snapshot_dir: Path, meta: dict, user_id: int):
+    pack_id = meta["packId"]
+    version_id = meta["versionId"]
+    pack_bytes = (snapshot_dir / "pack.json").read_bytes()
+    source_bytes = (snapshot_dir / "source.zip").read_bytes()
+    assets_bytes = (snapshot_dir / "assets.json").read_bytes()
+    compiled = json.loads(pack_bytes)
+    with ZipFile(BytesIO(source_bytes)) as zf:
+        ckpt_bytes = zf.read("authoring-checkpoint.json")
+    assert compiled["packId"] == pack_id
+    assert compiled["contentHash"] == meta["expectedContentHash"]
+
+    compiled_key = f"packs/{pack_id}/releases/{version_id}/pack.json"
+    source_key = f"packs/{pack_id}/releases/{version_id}/source.zip"
+    manifest_key = f"packs/{pack_id}/releases/{version_id}/assets.json"
+    ckpt_key = f"packs/{pack_id}/releases/{version_id}/authoring-checkpoint.json"
+    objects[compiled_key] = pack_bytes
+    objects[source_key] = source_bytes
+    objects[manifest_key] = assets_bytes
+    objects[ckpt_key] = ckpt_bytes
+
+    title = ((compiled.get("manifest") or {}).get("presentation") or {}).get("campaign_title") or pack_id
+    with app.state.sessions.begin() as db:
+        db.add(Pack(
+            id=pack_id,
+            title=title,
+            description="Isolated pinned snapshot",
+            visibility="private",
+            owner_user_id=user_id,
+            draft_version_id=version_id,
+        ))
+        db.flush()
+        db.add(PackVersion(
+            id=version_id,
+            pack_id=pack_id,
+            content_version=compiled.get("contentVersion") or "1.0.0",
+            status="draft",
+            source_object_key=source_key,
+            compiled_object_key=compiled_key,
+            manifest_object_key=manifest_key,
+            content_hash=compiled["contentHash"],
+            release_hash="mtw-isolated-pinned-release",
+            created_by=user_id,
+            metadata_json=json.dumps({
+                "revision": 1,
+                "actionRulesVersion": 3,
+                "authoringCheckpointObjectKey": ckpt_key,
+                "presentation": (compiled.get("manifest") or {}).get("presentation") or {},
+            }, ensure_ascii=False),
+        ))
+
+
+def test_doki_330_pinned_draft_replay(tmp_path, monkeypatch):
+    mode = os.environ["MTW_DOKI_330_MODE"]
+    snapshot_dir = Path(os.environ["MTW_DOKI_330_SNAPSHOT"])
+    proof_path = Path(os.environ["MTW_DOKI_330_PROOF"])
+    meta = json.loads((snapshot_dir / "meta.json").read_text(encoding="utf-8"))
+    pack_id = meta["packId"]
+    version_id = meta["versionId"]
+    reveal_beat = meta["revealBeat"]
+
+    monkeypatch.setattr(local_release_cache, "load", lambda *_a, **_kw: None)
+    monkeypatch.setattr(local_release_cache, "store", lambda *_a, **_kw: None)
+    objects = _install_memory_oss(monkeypatch)
+    app = create_app(f"sqlite:///{(tmp_path / f'{mode}.db').as_posix()}")
+    user_id = 330_000_001
+    _seed_pinned(app, objects, snapshot_dir, meta, user_id)
+    headers = creator_auth_headers(app, user_id=user_id)
+
+    with TestClient(app, headers=headers) as client:
+        before_preview_resp = client.get(f"/api/creator/packs/{pack_id}/deck-preview")
+        assert before_preview_resp.status_code == 200
+        before_preview = before_preview_resp.json()
+        assert before_preview["versionId"] == version_id
+        assert before_preview["contentHash"] == meta["expectedContentHash"]
+
+        before_full_resp = client.get(f"/api/creator/packs/{pack_id}")
+        assert before_full_resp.status_code == 200
+        before_full = before_full_resp.json()
+        assert before_full["versionId"] == version_id
+
+        fw_resp = client.get(f"/api/creator/packs/{pack_id}/v3-framework")
+        assert fw_resp.status_code == 200
+        fw = fw_resp.json()
+        assert fw["editable"] is True
+        assert fw["baseline"] == meta["expectedBaseline"]
+        qts = fw["toolFramework"].get("questTransitions") or []
+        room_visited_indices = [i for i, row in enumerate(qts) if row.get("conditionKind") == "room_visited"]
+        assert len(room_visited_indices) >= 1
+
+        edited_fw = deepcopy(fw["toolFramework"])
+        tools = edited_fw["tools"]
+        lantern = next(t for t in tools if t.get("id") == "inspect_lantern")
+        lantern["revealBeat"] = reveal_beat
+
+        put_resp = client.put(f"/api/creator/packs/{pack_id}/v3-framework", json={
+            "baseline": fw["baseline"],
+            "toolFramework": edited_fw,
+        })
+
+        if mode == "base":
+            assert put_resp.status_code == 422
+            code = _error_code(put_resp)
+            assert code == "creator_v3_framework_invalid"
+            with proof_path.open("x", encoding="utf-8") as stream:
+                json.dump({
+                    "mode": "base",
+                    "putStatus": put_resp.status_code,
+                    "errorCode": code,
+                    "roomVisitedTransitions": len(room_visited_indices),
+                    "toolCount": len(tools),
+                }, stream)
+            return
+
+        assert mode == "candidate"
+        assert put_resp.status_code == 200
+        put_data = put_resp.json()
+        new_vid = put_data["versionId"]
+        assert new_vid and new_vid != version_id
+        assert put_data.get("requiresValidation") is False
+
+        # Verify all 4 readback surfaces preserve NPCs, rooms, relationships, title, and all other tools.
+        after_preview = client.get(f"/api/creator/packs/{pack_id}/deck-preview")
+        assert after_preview.status_code == 200
+        p_after = after_preview.json()
+        assert p_after["versionId"] == new_vid
+
+        after_full = client.get(f"/api/creator/packs/{pack_id}")
+        assert after_full.status_code == 200
+        f_after = after_full.json()
+        assert f_after["versionId"] == new_vid
+
+        for before_doc, after_doc in ((before_preview, p_after), (before_full, f_after)):
+            assert _npc_snapshot(_by_kind(after_doc, "npc")) == _npc_snapshot(_by_kind(before_doc, "npc"))
+            assert _room_snapshot(_by_kind(after_doc, "room")) == _room_snapshot(_by_kind(before_doc, "room"))
+            assert _bond_snapshot(_by_kind(after_doc, "npc_bond")) == _bond_snapshot(_by_kind(before_doc, "npc_bond"))
+            assert (after_doc["manifest"]["presentation"]["campaign_title"]
+                    == before_doc["manifest"]["presentation"]["campaign_title"])
+            before_tools = {t["id"]: t for t in before_doc["manifest"]["tools"]}
+            after_tools = {t["id"]: t for t in after_doc["manifest"]["tools"]}
+            assert set(after_tools) == set(before_tools)
+            for tid, b_tool in before_tools.items():
+                a_tool = after_tools[tid]
+                if tid == "inspect_lantern":
+                    assert a_tool.get("revealBeat") == reveal_beat
+                    assert {k: v for k, v in a_tool.items() if k != "revealBeat"} == {
+                        k: v for k, v in b_tool.items() if k != "revealBeat"
+                    }
+                else:
+                    assert a_tool == b_tool
+
+        gf_story = client.get(f"/api/creator/packs/{pack_id}/generated-fields/story")
+        gf_chars = client.get(f"/api/creator/packs/{pack_id}/generated-fields/characters")
+        gf_locs = client.get(f"/api/creator/packs/{pack_id}/generated-fields/locations")
+        assert gf_story.status_code == 200 and gf_chars.status_code == 200 and gf_locs.status_code == 200
+        assert gf_story.json()["fields"]["toolFramework"] == edited_fw
+
+        with app.state.sessions() as db:
+            final_ver = db.get(PackVersion, db.get(Pack, pack_id).draft_version_id)
+            assert final_ver.id == new_vid
+            final_meta = json.loads(final_ver.metadata_json or "{}")
+            with ZipFile(BytesIO(objects[final_ver.source_object_key])) as zf:
+                zip_ckpt = json.loads(zf.read("authoring-checkpoint.json"))
+            oss_ckpt = json.loads(objects[final_meta["authoringCheckpointObjectKey"]])
+        assert zip_ckpt == oss_ckpt
+        assert zip_ckpt["stages"]["toolFramework"] == edited_fw
+        assert any(r.get("conditionKind") == "room_visited" for r in zip_ckpt["stages"]["toolFramework"]["questTransitions"])
+
+        # Negative guards: stale baseline -> 409; mutated room_visited transition -> 422.
+        stale_resp = client.put(f"/api/creator/packs/{pack_id}/v3-framework", json={
+            "baseline": fw["baseline"],
+            "toolFramework": edited_fw,
+        })
+        assert stale_resp.status_code == 409 and _error_code(stale_resp) == "creator_fields_stale"
+
+        fw_fresh = client.get(f"/api/creator/packs/{pack_id}/v3-framework").json()
+        mutated_fw = deepcopy(fw_fresh["toolFramework"])
+        mutated_fw["questTransitions"][room_visited_indices[0]]["target"] = "room_mutated_invalid"
+        bad_tr_resp = client.put(f"/api/creator/packs/{pack_id}/v3-framework", json={
+            "baseline": fw_fresh["baseline"],
+            "toolFramework": mutated_fw,
+        })
+        assert bad_tr_resp.status_code == 422 and _error_code(bad_tr_resp) == "creator_v3_framework_invalid"
+
+        # NPC identity omission & explicit clear across V3 recompile on the original sample.
+        npc_map = _by_kind(f_after, "npc")
+        assert npc_map
+        target_id = next(
+            (nid for nid, row in npc_map.items()
+             if any(row.get(k) for k in ("pronouns", "player_relationship", "persona"))),
+            next(iter(npc_map)),
+        )
+        target_row = npc_map[target_id]
+        raw_attrs = target_row.get("attributes") if isinstance(target_row.get("attributes"), dict) else {}
+        attrs = {
+            k: raw_attrs[k] if type(raw_attrs.get(k)) is int and 1 <= raw_attrs[k] <= 10 else 2
+            for k in ("STR", "DEX", "INT", "CHA")
+        }
+        seed_patch = {"id": target_id, "attributes": attrs}
+        if not target_row.get("pronouns"):
+            seed_patch["pronouns"] = "they/them"
+        if not target_row.get("player_relationship"):
+            seed_patch["player_relationship"] = "Night watch ally"
+        if not target_row.get("persona"):
+            seed_patch["persona"] = "Careful archivist keeping watch."
+        if len(seed_patch) > 2:
+            assert client.patch(f"/api/creator/packs/{pack_id}/npcs", json={"npcs": [seed_patch]}).status_code == 200
+            target_row = _by_kind(client.get(f"/api/creator/packs/{pack_id}").json(), "npc")[target_id]
+        exp_pronouns = target_row["pronouns"]
+        exp_rel = target_row["player_relationship"]
+        exp_persona = target_row["persona"]
+
+        # 1) Omit identity fields in PATCH /npcs, then recompile via PUT /v3-framework (with quests).
+        omit_patch = client.patch(f"/api/creator/packs/{pack_id}/npcs", json={
+            "npcs": [{"id": target_id, "attributes": attrs, "role": "Night watch archivist"}],
+        })
+        assert omit_patch.status_code == 200
+        fw_omit = client.get(f"/api/creator/packs/{pack_id}/v3-framework").json()
+        edited_omit = deepcopy(fw_omit["toolFramework"])
+        next(t for t in edited_omit["tools"] if t.get("id") == "inspect_lantern")["revealBeat"] = (
+            "The lantern mark confirms the side route at dusk."
+        )
+        omit_body = {"baseline": fw_omit["baseline"], "toolFramework": edited_omit}
+        if "quests" in fw_omit:
+            omit_body["quests"] = fw_omit["quests"]
+        put_omit = client.put(f"/api/creator/packs/{pack_id}/v3-framework", json=omit_body)
+        assert put_omit.status_code == 200
+
+        for url in (f"/api/creator/packs/{pack_id}/deck-preview", f"/api/creator/packs/{pack_id}"):
+            row = _by_kind(client.get(url).json(), "npc")[target_id]
+            assert row.get("pronouns") == exp_pronouns
+            assert row.get("player_relationship") == exp_rel
+            assert row.get("persona") == exp_persona
+        npc_ids_order = list(_by_kind(client.get(f"/api/creator/packs/{pack_id}").json(), "npc"))
+        target_idx = npc_ids_order.index(target_id)
+        gf_c_omit = client.get(f"/api/creator/packs/{pack_id}/generated-fields/characters").json()["fields"]["characters"]["npcs"][target_idx]
+        assert gf_c_omit.get("pronouns") == exp_pronouns
+        assert gf_c_omit.get("playerRelationship") == exp_rel
+        assert gf_c_omit.get("persona") == exp_persona
+
+        # 2) Explicitly clear player_relationship & persona, then recompile via PUT /v3-framework.
+        clear_patch = client.patch(f"/api/creator/packs/{pack_id}/npcs", json={
+            "npcs": [{"id": target_id, "attributes": attrs, "player_relationship": "", "persona": ""}],
+        })
+        assert clear_patch.status_code == 200
+        fw_clear = client.get(f"/api/creator/packs/{pack_id}/v3-framework").json()
+        edited_clear = deepcopy(fw_clear["toolFramework"])
+        next(t for t in edited_clear["tools"] if t.get("id") == "inspect_lantern")["revealBeat"] = (
+            "The lantern mark confirms the watch route at dawn."
+        )
+        clear_body = {"baseline": fw_clear["baseline"], "toolFramework": edited_clear}
+        if "quests" in fw_clear:
+            clear_body["quests"] = fw_clear["quests"]
+        put_clear = client.put(f"/api/creator/packs/{pack_id}/v3-framework", json=clear_body)
+        assert put_clear.status_code == 200
+
+        for url in (f"/api/creator/packs/{pack_id}/deck-preview", f"/api/creator/packs/{pack_id}"):
+            row = _by_kind(client.get(url).json(), "npc")[target_id]
+            assert row.get("pronouns") == exp_pronouns
+            assert "player_relationship" not in row
+            assert "persona" not in row
+        gf_c_clear = client.get(f"/api/creator/packs/{pack_id}/generated-fields/characters").json()["fields"]["characters"]["npcs"][target_idx]
+        assert gf_c_clear.get("pronouns") == exp_pronouns
+        assert "playerRelationship" not in gf_c_clear
+        assert "persona" not in gf_c_clear
+
+        with app.state.sessions() as db:
+            clear_ver = db.get(PackVersion, db.get(Pack, pack_id).draft_version_id)
+            with ZipFile(BytesIO(objects[clear_ver.source_object_key])) as zf:
+                clear_ckpt = json.loads(zf.read("authoring-checkpoint.json"))
+        ckpt_npc = clear_ckpt["stages"]["characters"]["npcs"][target_idx]
+        assert ckpt_npc.get("pronouns") == exp_pronouns
+        assert "playerRelationship" not in ckpt_npc
+        assert "persona" not in ckpt_npc
+
+        with proof_path.open("x", encoding="utf-8") as stream:
+            json.dump({
+                "mode": "candidate",
+                "putStatus": put_resp.status_code,
+                "newVersionId": new_vid,
+                "toolCount": len(tools),
+                "onlyInspectLanternRevealBeatChanged": True,
+                "preservedEntities": {"npcs": True, "rooms": True, "relationships": True, "title": True},
+                "readbacksMatched": ["deck_preview", "full_pack", "generated_fields", "exported_checkpoint"],
+                "modifiedTransitionRejected422": True,
+                "staleBaselineRejected409": True,
+                "npcOmitPreservedAfterRecompile": True,
+                "npcExplicitClearPersistedAfterRecompile": True,
+            }, stream)
+"""
+
+
+def _release_cache_path(snapshot_dir: Path, key: str, *, local_app_data: str | None = None) -> Path:
+    workspace_root = Path(snapshot_dir).resolve()
+    identity = hashlib.sha256(f"{workspace_root}\0{key}".encode()).hexdigest()
+    lad = os.getenv("LOCALAPPDATA") if local_app_data is None else local_app_data
+    if os.name == "nt" and lad:
+        return Path(lad) / "DokiWorlds" / "release-cache-v1" / f"{identity}.bin"
+    return workspace_root / ".local" / "release-cache-v1" / f"{identity}.bin"
+
+
+def _read_verified_cache_entry(path: Path) -> tuple[bytes, str]:
+    require(path.is_file() and not path.is_symlink() and not getattr(path, "is_junction", lambda: False)(),
+            "pinned release cache entry missing or redirected")
+    st = os.lstat(path)
+    require(stat.S_ISREG(st.st_mode) and 32 < st.st_size <= _RELEASE_CACHE_MAX_BYTES + 32,
+            "pinned release cache entry size invalid")
+    raw = path.read_bytes()
+    digest, data = raw[:32], raw[32:]
+    actual = hashlib.sha256(data)
+    require(secrets.compare_digest(actual.digest(), digest), "pinned release cache digest mismatch")
+    return data, actual.hexdigest()
+
+
+def load_pinned_release_snapshot(
+    snapshot_dir: Path,
+    *,
+    pack_id: str,
+    version_id: str,
+    expected_baseline: str,
+    expected_content_hash: str,
+    local_app_data: str | None = None,
+) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Load the exact pinned version blobs from local_release_cache and verify hashes against live backend."""
+    require(pack_id == DOKI_330_PACK_ID and version_id == DOKI_330_VERSION_ID,
+            "unsupported pack or version for pinned snapshot")
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_baseline)
+            and re.fullmatch(r"[0-9a-f]{64}", expected_content_hash),
+            "invalid expected hashes")
+    blobs: dict[str, bytes] = {}
+    digests: dict[str, str] = {}
+    for name in ("pack.json", "source.zip", "assets.json"):
+        key = f"packs/{pack_id}/releases/{version_id}/{name}"
+        data, sha = _read_verified_cache_entry(
+            _release_cache_path(snapshot_dir, key, local_app_data=local_app_data)
+        )
+        blobs[name] = data
+        digests[name] = sha
+
+    canonical = json.dumps(
+        [version_id, digests["source.zip"], digests["pack.json"], digests["assets.json"]],
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    computed_baseline = hashlib.sha256(canonical).hexdigest()
+    require(secrets.compare_digest(computed_baseline, expected_baseline), "pinned snapshot baseline hash mismatch")
+
+    compiled = json.loads(blobs["pack.json"])
+    require(isinstance(compiled, dict) and compiled.get("packId") == pack_id
+            and secrets.compare_digest(str(compiled.get("contentHash") or ""), expected_content_hash),
+            "pinned compiled pack identity or content hash mismatch")
+    assets = json.loads(blobs["assets.json"])
+    require(isinstance(assets, dict) and assets.get("packId") in (None, pack_id),
+            "pinned assets manifest identity mismatch")
+
+    with zipfile.ZipFile(io.BytesIO(blobs["source.zip"])) as zf:
+        for entry in zf.infolist():
+            epath = Path(entry.filename)
+            require(not epath.is_absolute() and ".." not in epath.parts
+                    and not (entry.external_attr >> 16) & 0o170000 == 0o120000,
+                    "unsafe source archive entry")
+        require("authoring-checkpoint.json" in zf.namelist(), "missing authoring-checkpoint.json in pinned source")
+        ckpt_bytes = zf.read("authoring-checkpoint.json")
+    checkpoint = json.loads(ckpt_bytes)
+    require(isinstance(checkpoint, dict) and checkpoint.get("packId") == pack_id,
+            "pinned authoring checkpoint identity mismatch")
+
+    hashes = {
+        "baseline": computed_baseline,
+        "contentHash": expected_content_hash,
+        "packSha256": digests["pack.json"],
+        "sourceSha256": digests["source.zip"],
+        "assetsSha256": digests["assets.json"],
+        "checkpointSha256": hashlib.sha256(ckpt_bytes).hexdigest(),
+    }
+    return blobs, hashes
+
+
+def authorize_doki_330_pinned(request: dict):
+    """Bind DOKI-330 pinned snapshot replay strictly to its ticket, active Verify Run, slot 1, lease, and reviewed tree."""
+    import doki_local_server as server
+    import doki_story
+    from dispatch_runtime import verify_worker_claim
+    from issue_workspace import validate_record, workspace_policy
+    import multica_api as api
+    from native_contract import parse_candidate, scope_digest
+    from project_rsi import obj, scoped
+
+    allowed_keys = {
+        "action", "issue", "run", "repo", "sha", "slot", "user", "origin", "lease", "pid",
+        "packId", "versionId", "baseSha", "tree", "baseline", "contentHash", "nonce",
+    }
+    require(isinstance(request, dict) and set(request) == allowed_keys, "invalid pinned replay request fields")
+    require(request["action"] == "pinned_replay"
+            and request["issue"] == DOKI_330_ISSUE
+            and type(request["slot"]) is int and request["slot"] == DOKI_330_SLOT
+            and request["packId"] == DOKI_330_PACK_ID
+            and request["versionId"] == DOKI_330_VERSION_ID
+            and request["baseSha"] == DOKI_330_BASE
+            and request["tree"] == DOKI_330_TREE
+            and re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", str(request["run"]))
+            and re.fullmatch(r"[0-9a-f]{40}", str(request["sha"]))
+            and re.fullmatch(r"[0-9a-f]{32}", str(request["lease"]))
+            and type(request["pid"]) is int and request["pid"] > 0
+            and isinstance(request["user"], str) and request["user"].isdigit()
+            and re.fullmatch(r"[0-9a-f]{64}", str(request["baseline"]))
+            and re.fullmatch(r"[0-9a-f]{64}", str(request["contentHash"]))
+            and re.fullmatch(r"[0-9a-f]{64}", str(request["nonce"])),
+            "pinned replay scope mismatch")
+
+    home = server.installed_home(__file__)
+    state = server._home_state()
+    require(home and state and (state["repository"], state["branch"]) == (DOKI, "dev")
+            and not os.getenv("MTW_DOKI_QA_ORIGIN") and not os.getenv("MTW_DOKI_LOCAL_SERVER_DIR"),
+            "managed local dev environment required")
+    repo = Path(state["repo_dir"]).resolve()
+    require(Path(request["repo"]).resolve() == repo and repository_id(repo) == DOKI, "repository mismatch")
+    require(os.getenv("MULTICA_WORKSPACE_ID", state["workspace"]) == state["workspace"]
+            and os.getenv("MULTICA_TASK_ID", request["run"]) == request["run"],
+            "task or workspace identity mismatch")
+
+    @api.restore_api_context
+    def verify_claim_and_worktree():
+        api.workspace_id.set(state["workspace"])
+        api.profile.set(state.get("profile") or None)
+        with api.uncached_reads():
+            item, meta, claim, _, run = verify_worker_claim(
+                api.cli, DOKI_330_ISSUE, roles=("verify",), stage="mtw:verify:stage-1",
+                workspace=state["workspace"], project=state["project"],
+                scope=scope_digest(state), forbid_result=True, expected_run_id=request["run"],
+            )
+            require(scoped(item, state) and item.get("identifier") == DOKI_330_IDENTIFIER
+                    and claim.get("agent") in state["verify"] and claim.get("run_id") == run,
+                    "DOKI-330 verify ownership mismatch")
+            pf = obj(meta.get("mtw_native_preflight"))
+            require(pf.get("ticket") == claim["ticket"] and pf.get("status") == "ready"
+                    and pf.get("agent") == claim["agent"], "verify preflight not ready")
+            active = api.cli("issue", "runs", DOKI_330_ISSUE, "--active")
+            require(len(active) == 1 and active[0].get("id") == run and active[0].get("status") == "running"
+                    and active[0].get("agent_id") == claim["agent"] and active[0].get("issue_id") == DOKI_330_ISSUE
+                    and active[0].get("workspace_id") == state["workspace"], "active verify run mismatch")
+            cand = parse_candidate(meta.get("mtw_candidate"))
+            files = obj(meta.get("mtw_candidate_files"))
+            require(cand and cand["tree"] == DOKI_330_TREE and cand["base"] == cand["head"] == DOKI_330_BASE
+                    and cand["merge"] == cand["remote"] == "-" and files.get("candidate") == cand["raw"]
+                    and meta.get("mtw_review_input") == meta.get("mtw_reviewed") == claim.get("input")
+                    and str(claim.get("input")).endswith(":" + cand["raw"])
+                    and not any(k in meta for k in ("mtw_pr", "mtw_merged", "mtw_published", "mtw_delivery",
+                                                    "mtw_merge_request", "mtw_human_action", "mtw_native_handoff")),
+                    "reviewed candidate metadata mismatch")
+            binding_path = home / "project-rsi-binding.json"
+            daemon_id = (api.load(binding_path).get("daemon") if binding_path.is_file()
+                         else api.cli("daemon", "status").get("daemon_id"))
+            common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            record = obj(meta.get("mtw_issue_workspace"))
+            worktree = validate_record(record, workspace_policy(repo, state, common), DOKI_330_ISSUE,
+                                       daemon_id, identifier=DOKI_330_IDENTIFIER)
+            require(worktree.resolve() == worktree and record["state"] == "ready"
+                    and record["base_sha"] == DOKI_330_BASE and repository_id(worktree) == DOKI
+                    and Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+                    == Path(common).resolve()
+                    and git(worktree, "branch", "--show-current") == record["branch"]
+                    and git(worktree, "rev-parse", "HEAD") == DOKI_330_BASE
+                    and git(worktree, "cat-file", "-t", DOKI_330_TREE) == "tree"
+                    and not git(worktree, "diff", "--cached", "--name-only", DOKI_330_TREE, "--")
+                    and not git(worktree, "diff", "--name-only", "--")
+                    and not git(worktree, "ls-files", "--others", "--exclude-standard"),
+                    "issue worktree does not match reviewed candidate tree")
+            changed = git(worktree, "diff", "--name-only", "--no-renames",
+                          DOKI_330_BASE, DOKI_330_TREE, "--").splitlines()
+            require(sorted(changed) == sorted(files["files"]), "candidate file list mismatch")
+            return worktree, changed
+
+    worktree, changed = verify_claim_and_worktree()
+    sha = request["sha"]
+    require(git(repo, "merge-base", DOKI_330_BASE, sha) == DOKI_330_BASE
+            and not git(repo, "diff", "--name-only", DOKI_330_BASE, sha, "--", *changed),
+            "candidate files drifted on dev")
+
+    root = server.server_root()
+    inst = (server._read_state_checked(root) or {}).get("instances", {}).get(sha)
+    require(isinstance(inst, dict), "managed local server instance unavailable")
+    lease = server._active_leases(inst, time.time()).get(request["lease"])
+    require(lease and lease.get("holder_pid") == request["pid"] and inst.get("sha") == sha
+            and server._instance_alive(inst, sha)
+            and request["origin"] == f"http://127.0.0.1:{inst['frontend_port']}",
+            "managed local server lease invalid")
+    snapshot = root / "snapshots" / sha
+    require(snapshot.resolve() == snapshot == Path(inst["snapshot_dir"]).resolve()
+            and (snapshot / ".mtw-snapshot-ready").read_text(encoding="ascii").strip() == sha,
+            "managed local server snapshot invalid")
+    version = qa_versions(repo)
+    require(version.get("mode") == "local" and version["deployed_sha"] == version["catalog_sha"] == sha,
+            "local dev deployment SHA mismatch")
+    doki_story.verify_slot(request)
+    return repo, worktree, snapshot
+
+
+def run_doki_330_pinned_replay(
+    worktree: Path,
+    repo: Path,
+    blobs: dict[str, bytes],
+    hashes: dict[str, str],
+    *,
+    expected_baseline: str,
+    expected_content_hash: str,
+) -> dict:
+    """Replay the verified pinned snapshot in an ephemeral isolated directory on BASE and candidate TREE."""
+    python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    require(python.is_file(), "backend test interpreter missing")
+    with tempfile.TemporaryDirectory(prefix="mtw-doki330-pinned-") as tmp:
+        root = Path(tmp).resolve()
+        snap_dir = root / "snapshot"
+        snap_dir.mkdir(mode=0o700)
+        for name in ("pack.json", "source.zip", "assets.json"):
+            (snap_dir / name).write_bytes(blobs[name])
+        (snap_dir / "meta.json").write_text(json.dumps({
+            "packId": DOKI_330_PACK_ID,
+            "versionId": DOKI_330_VERSION_ID,
+            "expectedBaseline": expected_baseline,
+            "expectedContentHash": expected_content_hash,
+            "revealBeat": DOKI_330_REVEAL_BEAT,
+        }), encoding="utf-8")
+
+        results = {}
+        for mode, tree_ref in (("base", DOKI_330_BASE), ("candidate", DOKI_330_TREE)):
+            src = root / f"src-{mode}"
+            extract(worktree, src, tree_ref, False)
+            backend = src / "backend"
+            fixture = backend / "tests/test_mtw_doki_330_pinned.py"
+            with fixture.open("x", encoding="utf-8") as stream:
+                stream.write(DOKI_330_REPLAY_TEST)
+            report = root / f"{mode}.xml"
+            proof = root / f"{mode}-proof.json"
+            env = dict(
+                clean_env(root),
+                APP_ENV="test",
+                PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+                DATABASE_URL="sqlite:///:memory:",
+                PYTHON_DOTENV_DISABLED="1",
+                HOME=str(root),
+                USERPROFILE=str(root),
+                MTW_DOKI_330_MODE=mode,
+                MTW_DOKI_330_SNAPSHOT=str(snap_dir),
+                MTW_DOKI_330_PROOF=str(proof),
+            )
+            args = [python, "-I", "-B", "-X", "utf8", HERE / "isolated_guard.py", root,
+                    "-q", "--tb=no", "--disable-warnings", "--junitxml", report, str(fixture)]
+            proc = run(args, backend, env, timeout=180)
+            tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
+            require(proc.returncode == 0 and len(tests) == 1 and tests[0].get("name") == DOKI_330_TEST
+                    and not any(tests[0].find(tag) is not None for tag in ("failure", "error", "skipped"))
+                    and proof.is_file(),
+                    f"isolated pinned replay failed in {mode} phase")
+            results[mode] = json.loads(proof.read_text(encoding="utf-8"))
+
+    require(results["base"].get("putStatus") == 422
+            and results["base"].get("errorCode") == "creator_v3_framework_invalid"
+            and results["candidate"].get("putStatus") == 200
+            and results["candidate"].get("onlyInspectLanternRevealBeatChanged") is True
+            and results["candidate"].get("modifiedTransitionRejected422") is True
+            and results["candidate"].get("staleBaselineRejected409") is True
+            and results["candidate"].get("npcOmitPreservedAfterRecompile") is True
+            and results["candidate"].get("npcExplicitClearPersistedAfterRecompile") is True,
+            "incomplete DOKI-330 replay verification evidence")
+    return {
+        "passed": True,
+        "case": DOKI_330_CASE,
+        "issue": DOKI_330_IDENTIFIER,
+        "slot": DOKI_330_SLOT,
+        "packId": DOKI_330_PACK_ID,
+        "pinnedVersionId": DOKI_330_VERSION_ID,
+        "baseSha": DOKI_330_BASE,
+        "candidateTree": DOKI_330_TREE,
+        "snapshotHashes": hashes,
+        "isolation": {
+            "network": "denied",
+            "subprocess": "denied",
+            "sqlite": "sandbox_only",
+            "sharedDraftMutated": False,
+            "credentialFilesRead": False,
+        },
+        "baseReproduction": results["base"],
+        "candidateVerification": results["candidate"],
+    }
+
+
+def execute_doki_330_pinned(request: dict) -> dict:
+    repo, worktree, snapshot = authorize_doki_330_pinned(request)
+    blobs, hashes = load_pinned_release_snapshot(
+        snapshot,
+        pack_id=request["packId"],
+        version_id=request["versionId"],
+        expected_baseline=request["baseline"],
+        expected_content_hash=request["contentHash"],
+    )
+    return run_doki_330_pinned_replay(
+        worktree, repo, blobs, hashes,
+        expected_baseline=request["baseline"],
+        expected_content_hash=request["contentHash"],
+    )
+
 
 def creator_recovery(repo):
     """Run only the reviewed DOKI-315 tree with synthetic identities and loopback."""
@@ -1467,5 +2133,11 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--serve-guest-preview":
         serve_guest_preview(Path(sys.argv[2]).resolve())
+    elif len(sys.argv) == 2 and sys.argv[1] == "--doki-330-pinned-replay":
+        try:
+            print(json.dumps(execute_doki_330_pinned(json.load(sys.stdin)), ensure_ascii=False))
+        except Exception as exc:
+            print("Isolated pinned replay unavailable", type(exc).__name__, file=sys.stderr)
+            raise SystemExit(1)
     else:
         raise SystemExit(main())
