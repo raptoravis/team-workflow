@@ -1,7 +1,7 @@
 // DokiWorlds QA browser helper backed by the SHA-shared local server (or an explicit test origin).
 import { execFile, execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { createConnection, createServer } from 'node:net'
 import { hostname, tmpdir } from 'node:os'
@@ -2466,5 +2466,520 @@ export async function verifyDoki330PinnedDraft(repo, runId, sha, overrides) {
         try { account?.release() } finally { server.release() }
       }
     }
+  }
+}
+
+export const DOKI_321_ORIGINAL_PLAY = Object.freeze({
+  issue: '01a2bbdd-69fb-7701-a431-fc5adbc60525',
+  identifier: 'DOKI-321',
+  slot: 2,
+  saveSlot: 2,
+  title: '退票單上的妹妹',
+  baseSha: '07aab06e836486a7c588051617b9f89eb364da0b',
+  tree: 'ec7402d51601924fd755185388606af52171b6c8',
+})
+
+const DOKI_321_PACK_ID_PATTERN = /^[a-zA-Z0-9_-]{1,100}$/
+const DOKI_321_SAFE_HEADERS = [
+  'accept', 'accept-language', 'x-doki-content-language', 'content-type',
+  'x-doki-state-mode', 'x-doki-ambient-npc-actions',
+]
+const DOKI_321_READ_PATHS = new Set([
+  '/api/auth/me', '/api/billing/me', '/api/billing/subscription-catalog/v2', '/api/billing/play-chat/quote',
+  '/api/settlements/me', '/api/deploy-info', '/api/health', '/api/public-runtime-config.js',
+  '/api/home', '/api/home/character-access', '/api/home/genre-counts', '/api/home/interests',
+  '/api/home/recommendations', '/api/cabinet/cards', '/api/plaza', '/api/worlds/catalog',
+  '/api/world/recommendations', '/api/game/packs', '/api/game/slots', '/api/game/library',
+  '/api/community/works/script', '/api/community/works/script/likes',
+])
+const DOKI_321_PACK_READ_PATHS = new Set([
+  '/api/game/pack', '/api/game/pack-opening', '/api/game/pack-preview',
+  '/api/game/bootstrap', '/api/game/save', '/api/game/journal', '/api/game/backup',
+  '/api/game/step-presentation', '/api/game/content-version',
+  '/api/game/operation-view', '/api/game/ordinary-content', '/api/game/battle/narration/log',
+])
+const DOKI_321_AUX_PLAY_POST_PATHS = new Set([
+  '/api/game/chapter-openings', '/api/game/chapter-openings/refresh',
+  '/api/game/scene-agent', '/api/game/quest-agent', '/api/game/quest-accept-speech',
+  '/api/game/interaction-consent', '/api/game/ordinary-content', '/api/game/ordinary-content/records',
+  '/api/game/random-events/presentation', '/api/game/random-events/dismiss',
+  '/api/game/scene-object/narration', '/api/game/battle/moves', '/api/game/battle/narration',
+  '/api/director/warm', '/api/director/turn/stream', '/api/director/settle',
+  '/api/director/intent', '/api/director/template', '/api/director/recommendations/retry', '/api/director/retry',
+])
+const DOKI_321_ACTION_KEYS = new Set([
+  'actionId', 'targetId', 'clientStateVersion', 'idempotencyKey', 'input',
+  'capability', 'approach', 'itemInstanceId',
+])
+const DOKI_321_JOURNAL_KEYS = new Set(['journal', 'stateRevision', 'expectedJournalVersion'])
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function doki321CandidateHeaders(headers = {}) {
+  const normalized = Object.fromEntries(
+    Object.entries(headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
+  )
+  return Object.fromEntries(
+    DOKI_321_SAFE_HEADERS.filter(k => typeof normalized[k] === 'string' && normalized[k]).map(k => [k, normalized[k]]),
+  )
+}
+
+export function permittedDoki321Api(url, method, packId, data, dialogues = new Set()) {
+  if (typeof packId !== 'string' || !DOKI_321_PACK_ID_PATTERN.test(packId) ||
+      packId.startsWith('playtest_') || packId.startsWith('lab_')) {
+    return false
+  }
+  const path = url.pathname
+  if (/%|\\|\/\//.test(path)) return false
+  const packIds = url.searchParams.getAll('packId')
+  const saveSlots = url.searchParams.getAll('saveSlot')
+  if (packIds.length && (packIds.length !== 1 || packIds[0] !== packId)) return false
+  if (saveSlots.length && (saveSlots.length !== 1 || saveSlots[0] !== String(DOKI_321_ORIGINAL_PLAY.saveSlot))) {
+    return false
+  }
+  if (method === 'GET' || method === 'HEAD') {
+    if (DOKI_321_READ_PATHS.has(path)) return true
+    if (/^\/api\/plaza\/covers\/[\w-]+$/.test(path)) return true
+    if (/^\/api\/home\/avatars\/[\w-]+\/soul-portrait$/.test(path)) return true
+    return packIds.length === 1 && DOKI_321_PACK_READ_PATHS.has(path)
+  }
+  if (method !== 'POST') return false
+
+  if (path === '/api/game/action') {
+    if (packIds.length !== 1 || saveSlots.length !== 1 || !isPlainObject(data)) return false
+    const keys = Object.keys(data)
+    if (!keys.every(key => DOKI_321_ACTION_KEYS.has(key))) return false
+    if (typeof data.actionId !== 'string' || !data.actionId || data.actionId.length > 200 ||
+        data.actionId === 'action_system_debug_console_framework') return false
+    if (typeof data.targetId !== 'string' || !data.targetId || data.targetId.length > 200) return false
+    if (!Number.isSafeInteger(data.clientStateVersion) || data.clientStateVersion < 0) return false
+    if (typeof data.idempotencyKey !== 'string' || !data.idempotencyKey || data.idempotencyKey.length > 512) {
+      return false
+    }
+    if (data.input !== undefined && data.input !== null && !isPlainObject(data.input)) return false
+    for (const opt of ['capability', 'approach', 'itemInstanceId']) {
+      if (data[opt] !== undefined && (typeof data[opt] !== 'string' || data[opt].length > 200)) return false
+    }
+    return true
+  }
+  if (path === '/api/game/journal') {
+    if (packIds.length !== 1 || saveSlots.length !== 1 || !isPlainObject(data)) return false
+    const keys = Object.keys(data)
+    if (!keys.every(key => DOKI_321_JOURNAL_KEYS.has(key))) return false
+    return isPlainObject(data.journal) &&
+      Number.isSafeInteger(data.stateRevision) && data.stateRevision >= 0 &&
+      Number.isSafeInteger(data.expectedJournalVersion) && data.expectedJournalVersion >= 0
+  }
+  if (DOKI_321_AUX_PLAY_POST_PATHS.has(path)) {
+    return packIds.length === 1 && saveSlots.length === 1 && (data === undefined || isPlainObject(data))
+  }
+  if (path === '/api/billing/play-chat/quote') {
+    return data === undefined || (isPlainObject(data) && (data.packId === undefined || data.packId === packId))
+  }
+  if (path === '/api/billing/play-chat/reserve') {
+    return isPlainObject(data) && data.packId === packId &&
+      data.amountMax === 0 && !data.paidConfirmed && ['free', 'launch', 'video'].includes(data.feeSource)
+  }
+  const charge = /^\/api\/billing\/charges\/(ch_[a-f0-9]{24})\/(?:settle|release)$/.exec(path)
+  return Boolean(charge && dialogues.has(charge[1]))
+}
+
+export function extractDoki321ActionRevision(parsed, beforeRevision) {
+  if (!Number.isSafeInteger(beforeRevision) || beforeRevision < 0) {
+    throw Error('Invalid DOKI-321 beforeRevision')
+  }
+  let next
+  if (Number.isSafeInteger(parsed?.state?.revision)) {
+    next = parsed.state.revision
+  } else if (Array.isArray(parsed?.resolution?.patch)) {
+    const revPatch = parsed.resolution.patch.find(entry => entry?.path === '/revision' && Number.isSafeInteger(entry.after))
+    if (revPatch) next = revPatch.after
+  }
+  if (next === undefined) return beforeRevision
+  if (!Number.isSafeInteger(next) || next < beforeRevision) {
+    throw Error('Unexpected DOKI-321 save revision regression')
+  }
+  return next
+}
+
+export function validateOriginalSaveSnapshot({ listing, contentVersion, pinned = null }) {
+  const rows = Array.isArray(listing) ? listing : listing?.slots
+  if (!Array.isArray(rows)) throw Error('Unknown original save listing format')
+  const matches = rows.filter(row =>
+    row?.slot === DOKI_321_ORIGINAL_PLAY.saveSlot && row.packTitle === DOKI_321_ORIGINAL_PLAY.title,
+  )
+  if (matches.length !== 1) throw Error('Expected unique original world and save slot 2')
+  const [row] = matches
+  if (row.status !== 'ready' || typeof row.packId !== 'string' ||
+      !DOKI_321_PACK_ID_PATTERN.test(row.packId) || row.packId.startsWith('playtest_') ||
+      row.packId.startsWith('lab_') || !Number.isSafeInteger(row.revision) || row.revision < 0) {
+    throw Error('Original save slot 2 is not in a ready playable state')
+  }
+  const contentHash = typeof contentVersion?.contentHash === 'string' ? contentVersion.contentHash.trim() : ''
+  if (!contentHash || contentHash.length > 128) throw Error('Original content version hash unavailable')
+  const versionId = typeof contentVersion?.versionId === 'string' && contentVersion.versionId
+    ? contentVersion.versionId : null
+  const packContentVersion = typeof row.contentVersion === 'string' && row.contentVersion
+    ? row.contentVersion : null
+  if (pinned) {
+    if (row.packId !== pinned.packId || contentHash !== pinned.contentHash ||
+        versionId !== pinned.versionId || packContentVersion !== pinned.contentVersion) {
+      throw Error('Original work or content version changed during candidate play')
+    }
+    if (row.revision < pinned.minRevision) {
+      throw Error('Original save revision regressed during candidate play')
+    }
+  }
+  const packHash = createHash('sha256').update(row.packId).digest('hex')
+  const summaryHash = createHash('sha256').update(JSON.stringify(row)).digest('hex')
+  return {
+    packId: row.packId,
+    packHash,
+    title: DOKI_321_ORIGINAL_PLAY.title,
+    slot: DOKI_321_ORIGINAL_PLAY.slot,
+    saveSlot: DOKI_321_ORIGINAL_PLAY.saveSlot,
+    revision: row.revision,
+    contentVersion: packContentVersion,
+    contentHash,
+    versionId,
+    summaryHash,
+    hasBackup: row.hasBackup === true,
+    currentObjective: typeof row.currentObjective === 'string' ? row.currentObjective : null,
+    currentObjectiveDetail: typeof row.currentObjectiveDetail === 'string' ? row.currentObjectiveDetail : null,
+    chapterTitle: typeof row.chapterTitle === 'string' ? row.chapterTitle : null,
+    roomName: typeof row.roomName === 'string' ? row.roomName : null,
+  }
+}
+
+// Managed candidate-frontend bridge for DOKI-321 original-save gameplay verification.
+// Real QA slot 2 credentials stay solely inside the managed APIRequestContext; the candidate
+// loopback frontend receives only a random placeholder session and whitelisted same-origin proxying.
+export async function openDoki321CandidatePlay(repo, runId, sha, stateDir, overrides) {
+  if (overrides !== undefined) throw Error('DOKI-321 candidate play does not accept custom targets')
+  requireRun(runId)
+  if (typeof sha !== 'string' || !sandboxCliSha.test(sha)) throw Error('Invalid QA deployment SHA')
+  if (typeof stateDir !== 'string' || !stateDir.trim()) throw Error('Candidate isolated stack stateDir required')
+  if (process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR) {
+    throw Error('DOKI-321 candidate play requires the default managed local server')
+  }
+  const { issue, slot: pinnedSlot, saveSlot, baseSha, tree } = DOKI_321_ORIGINAL_PLAY
+  const resolvedRepo = resolve(repo)
+  const resolvedStateDir = resolve(stateDir)
+  const server = ensureLocalServer(resolvedRepo, sha)
+  const managedOrigin = server.origin
+  let client, browser, account
+  try {
+    if (!server.active?.() || !/^[a-f0-9]{32}$/.test(server.leaseId) ||
+        !server.backendPython || !isLoopbackHttp(managedOrigin) || !new URL(managedOrigin).port) {
+      throw Error('Managed local server lease unavailable for DOKI-321 candidate play')
+    }
+    const { chromium, request } = createRequire(resolve(resolvedRepo, 'frontend/package.json'))('playwright')
+    const code = fixedCode(resolvedRepo)
+    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(managedOrigin) } })
+    verifyDeployment(await json(client, '/api/deploy-info', {}, managedOrigin), sha)
+    account = await acquireAccount({ slot: pinnedSlot, waitMs: 180000, pollMs: 2000, runId, issue })
+    if (account.slot !== pinnedSlot) throw Error('Expected exclusive QA slot 2')
+    const { email } = account
+    await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, managedOrigin)
+    const session = await json(client, '/api/auth/email/verify', {
+      method: 'POST', headers: { 'X-Doki-Session-Mode': 'cookie' }, data: { email, code },
+    }, managedOrigin)
+    if (!/^[0-9a-f]{32}$/.test(session.session_id) || session.user?.email !== email) {
+      throw Error('Invalid dev browser login')
+    }
+    await checkAccount(client, session, email, undefined, managedOrigin)
+
+    const managedApi = (path, options = {}) => json(client, path, {
+      ...options,
+      headers: {
+        'X-Doki-Content-Language': 'zh-TW',
+        ...options.headers,
+        Authorization: 'DokiSession ' + session.session_id,
+      },
+    }, managedOrigin)
+
+    let pendingAuth
+    const authorizeLive = () => {
+      if (!pendingAuth) {
+        pendingAuth = (async () => {
+          if (!server.active?.() || !account.active() || (browser && !browser.isConnected())) {
+            throw Error('DOKI-321 candidate play lease or slot lock expired')
+          }
+          const operation = {
+            action: 'doki_321_candidate_play',
+            issue,
+            run: runId,
+            repo: resolvedRepo,
+            sha,
+            slot: pinnedSlot,
+            saveSlot,
+            user: String(session.user.id),
+            origin: managedOrigin,
+            lease: server.leaseId,
+            pid: process.pid,
+            stateDir: resolvedStateDir,
+            baseSha,
+            tree,
+          }
+          const output = await account.withStoryRequest(operation, input => new Promise((resolveOut, rejectOut) => {
+            const child = execFile(server.backendPython, ['-I', '-B', '-X', 'utf8', ISOLATED_SCRIPT, '--doki-321-candidate-play'], {
+              encoding: 'utf8', windowsHide: true, timeout: 90000,
+            }, (error, stdout) => error ? rejectOut(error) : resolveOut(stdout))
+            child.stdin.on('error', rejectOut)
+            child.stdin.end(input)
+          }))
+          return JSON.parse(output)
+        })().finally(() => { pendingAuth = undefined })
+      }
+      return pendingAuth
+    }
+
+    const authorized = await authorizeLive()
+    const candidateOrigin = authorized.origin
+    if (managedOrigin === candidateOrigin ||
+        ![managedOrigin, candidateOrigin].every(u => /^http:\/\/127\.0\.0\.1:\d+$/.test(u))) {
+      throw Error('Separate loopback services required for DOKI-321 candidate play')
+    }
+
+    const readManagedOriginalSave = async (pinned = null) => {
+      const listing = await managedApi('/api/game/slots?allWorlds=true&currentJourney=true&includeOtherLanguageSaves=true&includeQuestHint=true')
+      const rows = Array.isArray(listing) ? listing : listing?.slots
+      const match = Array.isArray(rows)
+        ? rows.find(row => row?.slot === saveSlot && row.packTitle === DOKI_321_ORIGINAL_PLAY.title)
+        : null
+      if (!match?.packId || !DOKI_321_PACK_ID_PATTERN.test(match.packId)) {
+        throw Error('Expected unique original world and save slot 2')
+      }
+      const cv = await managedApi(
+        '/api/game/content-version?packId=' + encodeURIComponent(match.packId) + '&saveSlot=' + saveSlot,
+      )
+      return validateOriginalSaveSnapshot({ listing, contentVersion: cv, pinned })
+    }
+
+    const initialSnapshot = await readManagedOriginalSave()
+    const originalPackId = initialSnapshot.packId
+    let lastConfirmedRevision = initialSnapshot.revision
+    const pinnedState = {
+      packId: originalPackId,
+      contentHash: initialSnapshot.contentHash,
+      versionId: initialSnapshot.versionId,
+      contentVersion: initialSnapshot.contentVersion,
+      get minRevision() { return lastConfirmedRevision },
+    }
+
+    const check = async () => {
+      verifyDeployment(await json(client, '/api/deploy-info', {}, managedOrigin), sha)
+      await checkAccount(client, session, email, undefined, managedOrigin)
+      const freshAuth = await authorizeLive()
+      if (freshAuth.origin !== candidateOrigin || freshAuth.tree !== tree ||
+          freshAuth.stackRunId !== authorized.stackRunId) {
+        throw Error('DOKI-321 candidate stack identity changed')
+      }
+      const snapshot = await readManagedOriginalSave(pinnedState)
+      if (snapshot.revision > lastConfirmedRevision) lastConfirmedRevision = snapshot.revision
+      return {
+        issue: DOKI_321_ORIGINAL_PLAY.identifier,
+        slot: pinnedSlot,
+        saveSlot,
+        tree,
+        stackRunId: authorized.stackRunId,
+        packHash: snapshot.packHash,
+        revision: snapshot.revision,
+        contentVersion: snapshot.contentVersion,
+        contentHash: snapshot.contentHash,
+        doctor: freshAuth.doctor,
+      }
+    }
+
+    const readOriginalSaveSummary = async () => {
+      await check()
+      const snapshot = await readManagedOriginalSave(pinnedState)
+      const { packId: _hiddenPackId, ...sanitized } = snapshot
+      return sanitized
+    }
+
+    browser = await chromium.launch()
+    const releaseAll = () => {
+      try { account?.release() } finally { server.release() }
+    }
+    const rawClose = browser.close.bind(browser)
+    let closed = false
+    const cleanup = async () => {
+      if (closed) return
+      closed = true
+      try { await client?.dispose() } finally { releaseAll() }
+    }
+    browser.close = async (...args) => {
+      try { return await rawClose(...args) } finally { await cleanup() }
+    }
+    browser.once('disconnected', () => { void cleanup().catch(() => {}) })
+
+    const context = await browser.newContext({
+      storageState: {
+        cookies: [{
+          name: 'NEXT_LOCALE', value: 'zh-TW', domain: '127.0.0.1', path: '/',
+          secure: false, httpOnly: false, sameSite: 'Lax', expires: -1,
+        }],
+        origins: [{
+          origin: candidateOrigin,
+          localStorage: [
+            { name: 'dokiworlds:session-id', value: randomUUID().replaceAll('-', '') },
+            { name: 'dokiworlds:user', value: JSON.stringify(session.user) },
+          ],
+        }],
+      },
+      locale: 'zh-TW',
+      extraHTTPHeaders: { 'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8' },
+      serviceWorkers: 'block',
+    })
+
+    const page = await context.newPage()
+    page.setDefaultTimeout(90000)
+    const blocked = []
+    const blockedCounts = new Map()
+    const dialogues = new Set()
+    const receipts = []
+    const recordBlock = (method, url, reason) => {
+      const safePath = url.pathname.replace(/\/(ch_|qt_|ord_)[^/]+/g, '/:id')
+        .replace(/[^/]*(?:@|%40)[^/]*/gi, ':email').replace(/[a-f0-9-]{20,}/gi, ':id')
+      const message = method + ' ' + (url.origin === candidateOrigin ? '' : url.origin) + safePath + ' — ' + reason
+      blocked.push(message)
+      blockedCounts.set(message, (blockedCounts.get(message) ?? 0) + 1)
+    }
+
+    await context.route('**/*', async route => {
+      const req = route.request()
+      const method = req.method()
+      let url
+      try { url = new URL(req.url()) } catch { return route.abort('blockedbyclient') }
+      if (url.origin !== candidateOrigin) {
+        if (['GET', 'HEAD'].includes(method) && ['image', 'media', 'font'].includes(req.resourceType())) {
+          return route.continue()
+        }
+        if (method !== 'GET' && method !== 'HEAD') recordBlock(method, url, 'Outside candidate origin')
+        return route.abort('blockedbyclient')
+      }
+      if (!url.pathname.startsWith('/api/')) {
+        if (['GET', 'HEAD'].includes(method)) return route.continue()
+        recordBlock(method, url, 'Candidate non-API write denied')
+        return route.abort('blockedbyclient')
+      }
+      let data
+      try {
+        if (method === 'POST') {
+          const raw = req.postData()
+          data = raw ? req.postDataJSON() : undefined
+        }
+      } catch {
+        recordBlock(method, url, 'Invalid JSON body')
+        return route.abort('blockedbyclient')
+      }
+      if (!permittedDoki321Api(url, method, originalPackId, data, dialogues)) {
+        recordBlock(method, url, 'Outside DOKI-321 original-save play scope')
+        return route.abort('blockedbyclient')
+      }
+      try {
+        if (method === 'POST' && (url.pathname.startsWith('/api/game/') || url.pathname.startsWith('/api/director/'))) {
+          const pageUrl = new URL(page.url())
+          const expectedPaths = ['/scripts/' + originalPackId, '/scripts/' + encodeURIComponent(originalPackId)]
+          if (pageUrl.origin !== candidateOrigin || !expectedPaths.includes(pageUrl.pathname)) {
+            recordBlock(method, url, 'Play mutation requires original script page')
+            return route.abort('blockedbyclient')
+          }
+        }
+        if (method === 'POST' && url.pathname === '/api/game/action') {
+          await check()
+          if (data.clientStateVersion !== lastConfirmedRevision) {
+            recordBlock(method, url, 'Action clientStateVersion does not match confirmed save revision')
+            return route.abort('blockedbyclient')
+          }
+        }
+        const headers = {
+          ...doki321CandidateHeaders(req.headers()),
+          Origin: managedOrigin,
+          'Sec-Fetch-Site': 'same-origin',
+          Authorization: 'DokiSession ' + session.session_id,
+        }
+        const cookie = await loopbackCookieHeader(client, managedOrigin, url.pathname + url.search, headers)
+        if (cookie) headers.Cookie = cookie
+        const response = await client.fetch(managedOrigin + url.pathname + url.search, {
+          method, headers, ...(data !== undefined ? { data } : {}), timeout: 60000, maxRedirects: 0,
+        })
+        if (response.status() >= 300 && response.status() < 400) {
+          recordBlock(method, url, 'Managed backend redirect refused')
+          return route.abort('blockedbyclient')
+        }
+        const reply = { ...response.headers() }
+        delete reply['set-cookie']
+        const rawBody = await response.body()
+        if (method === 'POST' && url.pathname === '/api/billing/play-chat/reserve' && response.ok()) {
+          const receipt = JSON.parse(rawBody.toString('utf8'))
+          if (!freeDialogue(receipt, data)) {
+            recordBlock(method, url, 'Unverified free play-chat receipt')
+            return route.abort('blockedbyclient')
+          }
+          dialogues.add(receipt.chargeId)
+        }
+        if (method === 'POST' && url.pathname === '/api/game/action') {
+          let parsed = null
+          try { parsed = JSON.parse(rawBody.toString('utf8')) } catch { parsed = null }
+          const nextRevision = response.ok() && parsed
+            ? extractDoki321ActionRevision(parsed, data.clientStateVersion)
+            : data.clientStateVersion
+          if (nextRevision > lastConfirmedRevision) lastConfirmedRevision = nextRevision
+          receipts.push({
+            status: response.status(),
+            ok: response.ok() && parsed?.resolution?.ok === true,
+            actionId: data.actionId,
+            targetId: data.targetId,
+            beforeRevision: data.clientStateVersion,
+            afterRevision: nextRevision,
+            revisionAdvanced: response.ok() && parsed?.resolution?.ok === true && nextRevision > data.clientStateVersion,
+          })
+        }
+        if (method === 'GET' && response.ok() &&
+            (url.pathname === '/api/game/save' || url.pathname === '/api/game/bootstrap')) {
+          try {
+            const parsed = JSON.parse(rawBody.toString('utf8'))
+            const rev = url.pathname === '/api/game/bootstrap' ? parsed?.save?.state?.revision : parsed?.state?.revision
+            if (Number.isSafeInteger(rev) && rev > lastConfirmedRevision) lastConfirmedRevision = rev
+          } catch {}
+        }
+        await route.fulfill({ status: response.status(), headers: reply, body: rawBody })
+      } catch (error) {
+        recordBlock(method, url, error?.message?.split('\n')[0] || 'Bridge request failed')
+        await route.abort('failed').catch(() => {})
+      }
+    })
+
+    return {
+      slot: pinnedSlot,
+      saveSlot,
+      origin: candidateOrigin,
+      browser,
+      context,
+      page,
+      tree,
+      title: DOKI_321_ORIGINAL_PLAY.title,
+      packHash: initialSnapshot.packHash,
+      contentVersion: initialSnapshot.contentVersion,
+      contentHash: initialSnapshot.contentHash,
+      stackRunId: authorized.stackRunId,
+      check,
+      readOriginalSaveSummary,
+      actionReceipts: () => receipts.map(row => ({ ...row })),
+      blocked,
+      blockedCounts,
+    }
+  } catch (error) {
+    if (browser) await browser.close()
+    else {
+      try { await client?.dispose() } finally {
+        try { account?.release() } finally { server.release() }
+      }
+    }
+    throw error
   }
 }

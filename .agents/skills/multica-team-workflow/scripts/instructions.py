@@ -157,7 +157,16 @@ def template(name: str) -> str:
             "通过 __SCRIPTS__/doki_qa.mjs 导入 verifyDoki330PinnedDraft，执行 const proof=await verifyDoki330PinnedDraft(仓库路径, runId, sha)。"
             "入口独占锁定 QA 槽位 1，以受管只读方式通过真实后端与正式 UI 核验所有权、版本清单与 baseline/contentHash 哈希，"
             "在一次性隔离目录对照复现基线 422 并在已审候选树完成工具文案保存、NPC/场景/关系/标题保留、NPC 字段省略与显式清空、409/422 守卫及四类读回面验证，最后复核真实私稿未变。"
-            "勿用 reconnect、doki_candidate.mjs 或手写无鉴权 fetch，不得输出凭据或私稿原文。\n")
+            "勿用 reconnect、doki_candidate.mjs 或手写无鉴权 fetch，不得输出凭据或私稿原文。\n"
+            "仅 DOKI-321（原审查树 ec7402d51601924fd755185388606af52171b6c8，独占 QA 槽位 2《退票單上的妹妹》存档 2）一阶段复验："
+            "保留原只读入口 originalSaveIssue/inspectOriginalSave，完成标准预检与门禁后，在原登记工作树启动 Verify Skill 隔离栈并核实 Doctor，"
+            "用当前 Run UUID、testbot_deploy.py --qa-repo 返回的完整本地部署 SHA 与隔离栈绝对 state-dir，"
+            "通过 __SCRIPTS__/doki_qa.mjs 导入 openDoki321CandidatePlay，执行 const qa=await openDoki321CandidatePlay(仓库路径, runId, sha, stateDir)。"
+            "入口仅对白名单同源业务请求代发真实 QA 槽位 2 凭据，候选前端仅持随机占位 session；先记录 await qa.readOriginalSaveSummary()，"
+            "在 qa.page 访问 `${qa.origin}/home` 选回《退票單上的妹妹》存档 2 进入游戏，在既有正常 QA 游戏范围内执行真实 POST /api/game/action 推进至下一条目标，"
+            "使用浏览器返回 `/home` 并重选同一存档 2，确认旅程卡无需手动刷新即显示新目标且无横向溢出，"
+            "再核对 await qa.readOriginalSaveSummary()、qa.actionReceipts() 与 qa.blocked 统计，finally 关闭 qa.browser 并清理隔离栈。"
+            "禁止删档、恢复或覆盖备份、私稿编辑、发布、付费、换合成存档或以静态单测替代实玩目标推进，不得输出凭据。\n")
     if name == "multica-qabot-runner":
         content = (
             f"接单时及每轮探索、提单前回读 mtw_native_claim.control_issue 对应 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，"

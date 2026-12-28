@@ -1852,6 +1852,18 @@ DOKI_330_REVEAL_BEAT = "The lantern mark confirms the route during the night wat
 DOKI_330_TEST = "test_doki_330_pinned_draft_replay"
 _RELEASE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
+DOKI_321_ISSUE = "01a2bbdd-69fb-7701-a431-fc5adbc60525"
+DOKI_321_IDENTIFIER = "DOKI-321"
+DOKI_321_SLOT = 2
+DOKI_321_SAVE_SLOT = 2
+DOKI_321_TITLE = "退票單上的妹妹"
+DOKI_321_BASE = "07aab06e836486a7c588051617b9f89eb364da0b"
+DOKI_321_TREE = "ec7402d51601924fd755185388606af52171b6c8"
+DOKI_321_CHANGED_FILES = (
+    "frontend/src/free-roam/hooks/useDispatchAction.ts",
+    "frontend/tests/unit/components/HomeTab.test.tsx",
+)
+
 DOKI_330_REPLAY_TEST = r"""
 from copy import deepcopy
 from io import BytesIO
@@ -2501,6 +2513,227 @@ def execute_doki_330_pinned(request: dict) -> dict:
     )
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
+
+
+def _loopback_get_json(port: int, path: str, *, timeout: float = 5.0) -> tuple[int, dict]:
+    from http.client import HTTPConnection
+
+    require(type(port) is int and 1 <= port <= 65535 and path.startswith("/"),
+            "invalid candidate doctor target")
+    conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Accept": "application/json", "Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        raw = resp.read(65536)
+        status = int(resp.status)
+    finally:
+        conn.close()
+    require(status == 200, f"candidate doctor HTTP {status}")
+    data = json.loads(raw.decode("utf-8"))
+    require(isinstance(data, dict), "invalid candidate doctor JSON payload")
+    return status, data
+
+
+def _probe_verify_stack_doctor(stack: dict, expected_head_sha: str) -> dict:
+    """Verify the candidate Verify Skill isolated stack passes live loopback Doctor checks."""
+    be_port = stack["backend_port"]
+    fe_port = stack["frontend_port"]
+    run_id = stack["run_id"]
+    be_status, be_health = _loopback_get_json(be_port, "/api/health", timeout=5.0)
+    require(be_status == 200 and be_health.get("ok") is True, "candidate isolated backend unhealthy")
+    be_meta_status, be_meta = _loopback_get_json(be_port, "/api/_verify/meta", timeout=5.0)
+    require(be_meta_status == 200 and be_meta.get("run_id") == run_id
+            and be_meta.get("head_sha") == expected_head_sha,
+            "candidate isolated backend ownership mismatch")
+    fe_status, fe_health = _loopback_get_json(fe_port, "/api/health", timeout=8.0)
+    require(fe_status == 200 and fe_health.get("ok") is True, "candidate isolated frontend proxy unhealthy")
+    fe_meta_status, fe_meta = _loopback_get_json(fe_port, "/api/_verify/meta", timeout=8.0)
+    require(fe_meta_status == 200 and fe_meta.get("run_id") == run_id
+            and fe_meta.get("head_sha") == expected_head_sha,
+            "candidate isolated frontend ownership mismatch")
+    return {
+        "healthy": True,
+        "runId": run_id,
+        "headSha": expected_head_sha,
+        "frontendPort": fe_port,
+        "backendPort": be_port,
+    }
+
+
+def authorize_doki_321_candidate_play(request: dict) -> dict:
+    """Bind DOKI-321 candidate frontend original-save play to its live Verify Run, slot 2, lease, worktree, and stack."""
+    import doki_local_server as server
+    import doki_story
+    from dispatch_runtime import verify_worker_claim
+    from issue_workspace import validate_record, workspace_policy
+    import multica_api as api
+    from native_contract import parse_candidate, scope_digest
+    from project_rsi import obj, scoped
+
+    allowed_keys = {
+        "action", "issue", "run", "repo", "sha", "slot", "saveSlot", "user",
+        "origin", "lease", "pid", "stateDir", "baseSha", "tree", "nonce",
+    }
+    require(isinstance(request, dict) and set(request) == allowed_keys,
+            "invalid DOKI-321 candidate play request fields")
+    require(request["action"] == "doki_321_candidate_play"
+            and request["issue"] == DOKI_321_ISSUE
+            and type(request["slot"]) is int and request["slot"] == DOKI_321_SLOT
+            and type(request["saveSlot"]) is int and request["saveSlot"] == DOKI_321_SAVE_SLOT
+            and request["baseSha"] == DOKI_321_BASE
+            and request["tree"] == DOKI_321_TREE
+            and re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", str(request["run"]))
+            and re.fullmatch(r"[0-9a-f]{40}", str(request["sha"]))
+            and re.fullmatch(r"[0-9a-f]{32}", str(request["lease"]))
+            and type(request["pid"]) is int and request["pid"] > 0
+            and isinstance(request["user"], str) and request["user"].isdigit()
+            and isinstance(request["stateDir"], str) and bool(request["stateDir"].strip())
+            and re.fullmatch(r"[0-9a-f]{64}", str(request["nonce"])),
+            "DOKI-321 candidate play scope mismatch")
+
+    home = server.installed_home(__file__)
+    state = server._home_state()
+    require(home and state and (state["repository"], state["branch"]) == (DOKI, "dev")
+            and not os.getenv("MTW_DOKI_QA_ORIGIN") and not os.getenv("MTW_DOKI_LOCAL_SERVER_DIR"),
+            "managed local dev environment required")
+    repo = Path(state["repo_dir"]).resolve()
+    require(Path(request["repo"]).resolve() == repo and repository_id(repo) == DOKI, "repository mismatch")
+    require(os.getenv("MULTICA_WORKSPACE_ID", state["workspace"]) == state["workspace"]
+            and os.getenv("MULTICA_TASK_ID", request["run"]) == request["run"],
+            "task or workspace identity mismatch")
+
+    @api.restore_api_context
+    def verify_claim_and_worktree():
+        api.workspace_id.set(state["workspace"])
+        api.profile.set(state.get("profile") or None)
+        with api.uncached_reads():
+            item, meta, claim, _, run = verify_worker_claim(
+                api.cli, DOKI_321_ISSUE, roles=("verify",), stage="mtw:verify:stage-1",
+                workspace=state["workspace"], project=state["project"],
+                scope=scope_digest(state), forbid_result=True, expected_run_id=request["run"],
+            )
+            require(scoped(item, state) and item.get("identifier") == DOKI_321_IDENTIFIER
+                    and claim.get("agent") in state["verify"] and claim.get("run_id") == run,
+                    "DOKI-321 verify ownership mismatch")
+            pf = obj(meta.get("mtw_native_preflight"))
+            require(pf.get("ticket") == claim["ticket"] and pf.get("status") == "ready"
+                    and pf.get("agent") == claim["agent"], "verify preflight not ready")
+            active = api.cli("issue", "runs", DOKI_321_ISSUE, "--active")
+            require(len(active) == 1 and active[0].get("id") == run and active[0].get("status") == "running"
+                    and active[0].get("agent_id") == claim["agent"] and active[0].get("issue_id") == DOKI_321_ISSUE
+                    and active[0].get("workspace_id") == state["workspace"], "active verify run mismatch")
+            cand = parse_candidate(meta.get("mtw_candidate"))
+            files = obj(meta.get("mtw_candidate_files"))
+            require(cand and cand["tree"] == DOKI_321_TREE and cand["base"] == cand["head"] == DOKI_321_BASE
+                    and cand["merge"] == cand["remote"] == "-" and files.get("candidate") == cand["raw"]
+                    and meta.get("mtw_review_input") == meta.get("mtw_reviewed") == claim.get("input")
+                    and str(claim.get("input")).endswith(":" + cand["raw"])
+                    and not any(k in meta for k in ("mtw_pr", "mtw_merged", "mtw_published", "mtw_delivery",
+                                                    "mtw_merge_request", "mtw_human_action", "mtw_native_handoff")),
+                    "reviewed candidate metadata mismatch")
+            binding_path = home / "project-rsi-binding.json"
+            daemon_id = (api.load(binding_path).get("daemon") if binding_path.is_file()
+                         else api.cli("daemon", "status").get("daemon_id"))
+            common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            record = obj(meta.get("mtw_issue_workspace"))
+            worktree = validate_record(record, workspace_policy(repo, state, common), DOKI_321_ISSUE,
+                                       daemon_id, identifier=DOKI_321_IDENTIFIER)
+            require(worktree.resolve() == worktree and record["state"] == "ready"
+                    and record["base_sha"] == DOKI_321_BASE and repository_id(worktree) == DOKI
+                    and Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+                    == Path(common).resolve()
+                    and git(worktree, "branch", "--show-current") == record["branch"]
+                    and git(worktree, "rev-parse", "HEAD") == DOKI_321_BASE
+                    and git(worktree, "cat-file", "-t", DOKI_321_TREE) == "tree"
+                    and not git(worktree, "diff", "--cached", "--name-only", DOKI_321_TREE, "--")
+                    and not git(worktree, "diff", "--name-only", "--")
+                    and not git(worktree, "ls-files", "--others", "--exclude-standard"),
+                    "issue worktree does not match reviewed candidate tree")
+            changed = git(worktree, "diff", "--name-only", "--no-renames",
+                          DOKI_321_BASE, DOKI_321_TREE, "--").splitlines()
+            require(sorted(changed) == sorted(files["files"])
+                    and sorted(changed) == sorted(DOKI_321_CHANGED_FILES),
+                    "candidate file list mismatch")
+            return worktree, changed
+
+    worktree, changed = verify_claim_and_worktree()
+    sha = request["sha"]
+    require(git(repo, "merge-base", DOKI_321_BASE, sha) == DOKI_321_BASE
+            and not git(repo, "diff", "--name-only", DOKI_321_BASE, sha, "--", *changed),
+            "candidate files drifted on dev")
+
+    root = server.server_root()
+    inst = (server._read_state_checked(root) or {}).get("instances", {}).get(sha)
+    require(isinstance(inst, dict), "managed local server instance unavailable")
+    lease = server._active_leases(inst, time.time()).get(request["lease"])
+    require(lease and lease.get("holder_pid") == request["pid"] and inst.get("sha") == sha
+            and server._instance_alive(inst, sha)
+            and request["origin"] == f"http://127.0.0.1:{inst['frontend_port']}",
+            "managed local server lease invalid")
+    snapshot = root / "snapshots" / sha
+    require(snapshot.resolve() == snapshot == Path(inst["snapshot_dir"]).resolve()
+            and (snapshot / ".mtw-snapshot-ready").read_text(encoding="ascii").strip() == sha,
+            "managed local server snapshot invalid")
+    version = qa_versions(repo)
+    require(version.get("mode") == "local" and version["deployed_sha"] == version["catalog_sha"] == sha,
+            "local dev deployment SHA mismatch")
+    doki_story.verify_slot(request)
+
+    raw_state_dir = Path(request["stateDir"])
+    require(not _is_link_or_junction(raw_state_dir), "candidate state dir redirected")
+    state_dir = raw_state_dir.resolve()
+    require(state_dir.is_dir()
+            and state_dir != worktree and not state_dir.is_relative_to(worktree)
+            and state_dir != repo and not state_dir.is_relative_to(repo),
+            "candidate state dir must be outside repository and worktree")
+    stack_file = state_dir / "stack.json"
+    require(stack_file.is_file() and not _is_link_or_junction(stack_file), "candidate stack metadata missing")
+    stack = json.loads(stack_file.read_text(encoding="utf-8"))
+    require(isinstance(stack, dict)
+            and stack.get("format") == "dokiworlds-verify-stack-v1"
+            and isinstance(stack.get("run_id"), str) and re.fullmatch(r"verify-[0-9a-f]{10}", stack["run_id"])
+            and Path(stack["repo_dir"]).resolve() == worktree
+            and Path(stack["state_dir"]).resolve() == state_dir
+            and stack.get("head_sha") == DOKI_321_BASE,
+            "candidate isolated stack identity mismatch")
+    fe_port = stack.get("frontend_port")
+    be_port = stack.get("backend_port")
+    fe_pid = stack.get("frontend_pid")
+    be_pid = stack.get("backend_pid")
+    managed_ports = {p for p in (inst.get("frontend_port"), inst.get("backend_port")) if type(p) is int}
+    require(type(fe_port) is int and 1 <= fe_port <= 65535
+            and type(be_port) is int and 1 <= be_port <= 65535
+            and fe_port != be_port and fe_port not in managed_ports and be_port not in managed_ports
+            and stack.get("frontend_url") == f"http://127.0.0.1:{fe_port}"
+            and stack.get("backend_url") == f"http://127.0.0.1:{be_port}"
+            and type(fe_pid) is int and fe_pid > 0 and server._pid_alive(fe_pid)
+            and type(be_pid) is int and be_pid > 0 and server._pid_alive(be_pid),
+            "candidate isolated stack ports or processes invalid")
+    next_dist = stack.get("next_dist_dir")
+    fe_root = (worktree / "frontend").resolve()
+    require(isinstance(next_dist, str) and next_dist == f".next-{stack['run_id']}",
+            "candidate isolated next dist dir invalid")
+    dist_path = fe_root / next_dist
+    require(dist_path.is_dir() and not _is_link_or_junction(dist_path)
+            and dist_path.resolve().parent == fe_root,
+            "candidate isolated next build directory missing")
+    doctor = _probe_verify_stack_doctor(stack, DOKI_321_BASE)
+    return {
+        "issue": DOKI_321_ISSUE,
+        "identifier": DOKI_321_IDENTIFIER,
+        "slot": DOKI_321_SLOT,
+        "saveSlot": DOKI_321_SAVE_SLOT,
+        "title": DOKI_321_TITLE,
+        "baseSha": DOKI_321_BASE,
+        "tree": DOKI_321_TREE,
+        "origin": stack["frontend_url"],
+        "stackRunId": stack["run_id"],
+        "doctor": doctor,
+    }
+
+
 def creator_recovery(repo):
     """Run only the reviewed DOKI-315 tree with synthetic identities and loopback."""
     python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -2571,6 +2804,12 @@ if __name__ == "__main__":
             print(json.dumps(execute_doki_330_pinned(json.load(sys.stdin)), ensure_ascii=False))
         except Exception as exc:
             print("Isolated pinned replay unavailable", type(exc).__name__, file=sys.stderr)
+            raise SystemExit(1)
+    elif len(sys.argv) == 2 and sys.argv[1] == "--doki-321-candidate-play":
+        try:
+            print(json.dumps(authorize_doki_321_candidate_play(json.load(sys.stdin)), ensure_ascii=False))
+        except Exception as exc:
+            print("Candidate original-save play unavailable", type(exc).__name__, file=sys.stderr)
             raise SystemExit(1)
     else:
         raise SystemExit(main())
