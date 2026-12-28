@@ -150,13 +150,53 @@ class RealPush(unittest.TestCase):
         work.git(self.peer, "push", "origin", "main")
         return self.tip()
 
-    def test_controller_waits_for_green_after_restart_and_checks_the_live_grant(self):
-        self.start()
+    def issue_context(self):
         state = dict(workspace="ws", project="p", repository="github.com/owner/app", branch="dev",
                      control_issue="ctrl", embedded=dict(dispatcher_agent="dp"))
         item = dict(id="i", identifier="T-1", status="blocked", labels=[], workspace_id="ws",
                     project_id="p", metadata=dict(mtw_native_scope=scope_digest(state)))
         self.case.update(fingerprint=cases.fingerprint(item), packet=dict(runs=[], facts={}), comment=True)
+        return state, item
+
+    def test_activation_requires_a_fresh_review_for_an_unpublished_legacy_draft(self):
+        self.start()
+        state, item = self.issue_context()
+        now = datetime.now(timezone.utc)
+        self.case.pop("push_grant")
+        def api(*args):
+            return item
+        def apply():
+            cases.apply_report(self.home, state, self.binding, api, self.key, self.case, {}, now, lambda: None)
+
+        publication = self.root / "git-publication.json"
+        publication.write_text("{}")
+        apply()
+        self.assertEqual(self.case["application"], "push_authorization_required")
+        publication.unlink()
+        self.case["push_grant"] = dict(epoch="revoked", base=self.base)
+        apply()
+        self.assertEqual(self.case["application"], "push_authorization_required")
+        self.case.pop("push_grant")
+        apply()
+        self.assertEqual(self.case["status"], "needs_revision")
+        data = dict(scope=scope_digest(state), cases={self.key: self.case})
+        self.binding["engineer"] = dict(rule="analysis")
+        with patch.object(cases, "packet", return_value={}), patch.object(cases, "reserve_qa_repair"):
+            revision = cases.revision_candidate(self.home, state, self.binding, data, api, {}, now, lambda: None)
+        key = revision["case"]
+        new = cases.journal(self.home, state)["cases"][key]
+        self.assertEqual(new["previous"], self.key)
+        self.assertEqual(new["status"], "reserved")
+        self.assertEqual(new["push_grant"], dict(epoch="active", base=self.base))
+        fresh = work.candidate(cases.case_dir(self.home, key))
+        self.assertNotEqual(fresh, self.path)
+        self.assertEqual((fresh / "scripts/native_dispatch.py").read_text(), "VALUE = 2\n")
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertFalse(self.sent)
+
+    def test_controller_waits_for_green_after_restart_and_checks_the_live_grant(self):
+        self.start()
+        state, item = self.issue_context()
         cases.save(self.home / cases.JOURNAL, dict(scope=scope_digest(state), cases={self.key: self.case}))
         self.enterContext(patch("project_rsi.control", return_value=({}, None)))
         self.enterContext(patch("project_rsi.dispatch_state", return_value=(None, False)))
