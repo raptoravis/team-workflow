@@ -422,6 +422,12 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         f'执行 node "{Path(scripts_dir) / "doki_save_probe.mjs"}" "{repo}" DEPLOYED_SHA 对应名称，核实 passed 和英繁两种语言。'
         "前者核实免费满档自动弹窗、最旧档保护清理及返回原剧本开档；后者只覆盖真实首页可接任务，"
         "另用正常 QA 实玩完成目标回首页核实实时更新、布局，并执行原 journey。勿在共享账号删档。\n"
+        "仅 DOKI-343 fallback-action：用同 SHA 的本地独占 creator QA 会话依次调用 "
+        "await qa.fallbackDraft(scenario)，scenario 为 explicit、derived、quoted、name、period、exclamation、ellipsis。"
+        "每组返回独立私有草稿 title、toolId、预期规则 flag 和完整 revealBeat。"
+        "按 title 从作品卡试玩，跳过序章，在初始场景观察并执行对应兜底卡。"
+        "逐组保留草稿原文、卡面、实际规则效果、完整 NPC 输入和 HTTP / 控制台证据。"
+        "缺模板、保存失败或未出现可执行卡时记录具体阶段与实测结果。\n"
         "仅 creator-english-copy-punctuation-closure / rule-review：每组保存后先从作品卡试玩，"
         "调用 await qa.skipPrologue() 处理跳過序章、跳过序章或 Skip prologue，再打开 HUD 规则面板。"
         "按繁中界面英文、英文界面简中、英文界面繁中逐组核对五字段全文和末尾后果，核完再改下一组。勿重复等待菜单。\n"

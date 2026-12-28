@@ -697,6 +697,80 @@ export async function ensureReviewDraft(language, owner, api, check) {
   throw writeError ?? Error('QA chain not found after save')
 }
 
+const fallbackAction = (
+  'Inspect the archive records and compare every date with the official passenger list before asking ' +
+  'the station clerk whether the last rescue boat left the harbor'
+)
+const fallbackChecks = new Map([
+  ['explicit', { fallbackText: fallbackAction }],
+  ['derived', { label: fallbackAction }],
+  ['quoted', { label: 'Read the warning aloud.', shortLabel: 'Read Warning',
+    fallbackText: 'Read the warning "Do not light the beacon. Wait for the third bell." aloud to the keeper before asking her to identify the handwriting on the last page of her notes.' }],
+  ['name', { label: 'Ask 老秦 to ' + fallbackAction.toLowerCase(), shortLabel: undefined }],
+  ['period', { fallbackText: fallbackAction + '.' }],
+  ['exclamation', { fallbackText: fallbackAction + '!' }],
+  ['ellipsis', { fallbackText: fallbackAction + '...' }],
+])
+
+export async function ensureFallbackDraft(scenario, owner, api, check) {
+  const copy = fallbackChecks.get(scenario)
+  if (!copy || !owner || typeof check !== 'function') throw Error('Unknown fallback QA scenario or owner')
+  await check()
+  const draft = await privateFork('en', owner, api, reviewSources.get('en'), 'QA DOKI-343 ' + scenario + ' · ', check)
+  if (!/^proj_[a-f0-9]{16}$/.test(draft.packId)) throw Error('Unexpected fallback QA fork ID')
+
+  const path = '/api/creator/packs/' + draft.packId
+  const id = 'qa_343_fallback'
+  const flag = 'qa_343_records_checked'
+  const tool = {
+    id, isFallback: true, label: 'Inspect the archive records.', shortLabel: 'Inspect Records',
+    llmDescription: 'Compare the archived records with the passenger list.',
+    revealBeat: 'The keeper confirms every missing name and hands you the complete departure ledger.',
+    allowedRiskTiers: ['steady'], budgetClass: 'low', costAtoms: [], failureAtoms: [],
+    successAtoms: [{ kind: 'fact.set', target: flag, value: true }],
+    ...copy,
+  }
+  const read = async () => {
+    const preview = await api(path + '/deck-preview')
+    if (preview.packId !== draft.packId || preview.visibility !== 'private' || preview.published !== false ||
+        preview.canEdit !== true || preview.versionKind !== 'draft' || preview.actionRulesVersion !== 3 ||
+        preview.manifest?.language !== 'en' || !Array.isArray(preview.manifest.tools)) {
+      throw Error('Unsafe English fallback QA preview')
+    }
+    const frame = await api(path + '/v3-framework')
+    const tools = frame.toolFramework?.tools
+    if (frame.editable !== true || frame.actionRulesVersion !== 3 || !frame.baseline ||
+        !Array.isArray(tools) || !tools.length) throw Error('No editable fallback QA framework')
+    return { frame, tools, compiled: preview.manifest.tools }
+  }
+  const ready = ({ tools, compiled }) => {
+    const matches = rows => rows.filter(row => row.id === id)
+    const [stored] = matches(tools)
+    const [playable] = matches(compiled)
+    return [tools, compiled].every(rows => matches(rows).length === 1 &&
+      !rows.some(row => row.isFallback === true && row.id !== id)) &&
+      (tool.fallbackText === undefined ? !stored?.fallbackText || stored.fallbackText === tool.label :
+        stored?.fallbackText === tool.fallbackText) &&
+      [stored, playable].every(row => row.isFallback === true && row.label === tool.label &&
+        row.revealBeat === tool.revealBeat && (tool.shortLabel || !row.shortLabel) &&
+        (row.fallbackText || row.label) === (tool.fallbackText || tool.label) &&
+        row.successAtoms?.some(atom => atom.kind === 'fact.set' && atom.target === flag && atom.value === true))
+  }
+  const before = await read()
+  if (!ready(before)) {
+    if ([...before.tools, ...before.compiled].some(row => row.id === id || row.isFallback === true)) {
+      throw Error('Unexpected existing fallback tool in dedicated QA draft')
+    }
+    await check()
+    const { frame } = before
+    const data = { baseline: frame.baseline, toolFramework: { ...frame.toolFramework, tools: [...before.tools, tool] } }
+    let writeError
+    try { await api(path + '/v3-framework', { method: 'PUT', data }) } catch (error) { writeError = error }
+    if (!ready(await read())) throw writeError ?? Error('Fallback QA tool missing after save')
+  }
+  return { ...draft, scenario, toolId: id, flag, revealBeat: tool.revealBeat }
+}
+
 async function privateFork(language, owner, api, [source, name], prefix, check) {
   const title = prefix + name
   const lookup = async () => {
@@ -2156,6 +2230,23 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       }
       return reviews.get(language)
     }
+    let fallbackPending
+    const fallbackDraft = async scenario => {
+      if (!creator || reviewed || reconnect || publishedStory || freeStoryIssue || sandboxReload ||
+          process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR ||
+          !sandboxCliSha.test(sha) || !isLoopbackHttp(targetOrigin)) {
+        throw Error('Fallback draft requires the managed local creator QA lease')
+      }
+      if (fallbackPending) throw Error('Fallback QA draft preparation already in progress')
+      const checkLease = async () => {
+        if (!server.active?.() || !account.active() || !browser.isConnected()) {
+          throw Error('Fallback QA lease is no longer active')
+        }
+        await check()
+      }
+      fallbackPending = ensureFallbackDraft(scenario, session.user.id, accountApi, checkLease)
+      try { return await fallbackPending } finally { fallbackPending = undefined }
+    }
     const routeRecap = language => ensureRouteRecap(language, session.user.id, accountApi, check)
     const skipPrologue = async () => {
       if (!creator || !new URL(page.url()).pathname.startsWith('/create/playtest/') ||
@@ -2164,7 +2255,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       await button.click({ timeout: 30000 })
       await button.waitFor({ state: 'hidden', timeout: 15000 })
     }
-    return { slot, origin: targetOrigin, browser, context, page, check, story, routeRecap, reviewDraft, ensureSaveSpace, confirmFree, skipPrologue, recovery, generationEvidence,
+    return { slot, origin: targetOrigin, browser, context, page, check, story, routeRecap, reviewDraft, fallbackDraft, ensureSaveSpace, confirmFree, skipPrologue, recovery, generationEvidence,
       firstStory, storyEvidence, blocked, blockedCounts, ...(sandbox && { runSandboxReload: sandbox.run, sandboxReloadEvidence: sandbox.evidence, runtimeEvidence }) }
   } catch (error) {
     if (browser) await browser.close()
