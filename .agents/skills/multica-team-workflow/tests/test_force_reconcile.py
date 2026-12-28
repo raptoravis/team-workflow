@@ -18,6 +18,48 @@ from resources import save
 
 
 class ForceReconcileTests(unittest.TestCase):
+    def test_projectless_account_check_requires_pinned_agent_and_live_manual_history(self):
+        cfg = dict(workspace="ws", project="p", owner="admin", agents=[dict(agent_id="general", engine="codex")])
+        rule = dict(id="check", title="Codex account verification 2026-12-19", project_id=None,
+                    workspace_id="ws", created_by_type="member", created_by_id="admin",
+                    assignee_type="agent", assignee_id="general", status="paused", execution_mode="run_only",
+                    description="账户连通性测试，要求只需文本回答，不要使用任何工具。",
+                    updated_at="2026-12-19T01:00:00Z", last_run_at="2026-12-19T00:59:00Z", subscribers=[])
+        agent = dict(id="general", owner_id="admin", workspace_id="ws")
+        live = dict(rule)
+        detail = dict(autopilot=live, triggers=[], collaborators=[])
+        run = dict(id="r", autopilot_id="check", source="manual", status="completed")
+        runs = [run]
+        deleted = []
+
+        def api(*args, json_output=True):
+            if args == ("agent", "get", "general"):
+                return agent
+            if args == ("autopilot", "get", "check"):
+                return detail
+            if args[:3] == ("autopilot", "runs", "check"):
+                return dict(total=len(runs), runs=runs)
+            if args[:2] == ("autopilot", "delete"):
+                deleted.append(args[2])
+                return
+            raise AssertionError(args)
+
+        self.assertTrue(na._finished_account_check(rule, cfg, cfg, api))
+        for change in (dict(project_id="other"), dict(status="active"), dict(assignee_id="other"),
+                       dict(created_by_id="other"), dict(workspace_id="other"), dict(execution_mode="create_issue"),
+                       dict(title="Codex account verification ongoing"), dict(description="custom")):
+            with self.subTest(change=change), patch.dict(live, change):
+                self.assertFalse(na._finished_account_check(dict(rule, **change), cfg, cfg, api))
+        for target, change in ((agent, dict(owner_id="other")), (agent, dict(archived_at="yesterday")),
+                               (live, dict(updated_at="changed")), (live, dict(subscribers=["subscriber"])),
+                               (detail, dict(collaborators=["other"])), (detail, dict(triggers=[dict(enabled=False)])),
+                               (run, dict(source="schedule")), (run, dict(status="running"))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                na._delete_extra_autopilot(rule, cfg, api)
+        runs.clear()
+        self.assertFalse(na._finished_account_check(rule, cfg, cfg, api))
+        self.assertFalse(deleted)
+
     def test_force_preserves_only_the_bound_rsi_promotion_rule_even_when_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()

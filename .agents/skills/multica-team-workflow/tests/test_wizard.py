@@ -3146,7 +3146,7 @@ class _InMemoryProvisioningPlatform:
             apid = cmd[2]
             if apid not in self.autopilots:
                 raise RuntimeError(f"autopilot not found: {apid}")
-            return dict(autopilot=cp(self.autopilots[apid]), triggers=cp(self.triggers.get(apid, [])))
+            return dict(autopilot=cp(self.autopilots[apid]), triggers=cp(self.triggers.get(apid, [])), collaborators=[])
         if cmd[:2] == ("autopilot", "create"):
             self.writes += 1
             apid = self._next_id("ap")
@@ -3208,6 +3208,8 @@ class _InMemoryProvisioningPlatform:
             self.writes += 1
             return dict(run_id=self._next_id("run"))
         if cmd[:2] == ("autopilot", "delete"):
+            if json_output:
+                raise AssertionError("autopilot delete does not accept --output json")
             self.writes += 1
             self.autopilots.pop(cmd[2], None)
             self.triggers.pop(cmd[2], None)
@@ -3424,6 +3426,31 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
             "--verify-merge", "deny",
             "--verify-ci-branch", "manual",
         ]
+
+    def test_full_force_prunes_only_finished_projectless_account_checks(self):
+        self._run_wizard(self._admin_base_args() + ["--generalbot", "--apply"])
+        state = self._native.native_state(self.admin_home)
+        aid = next(n["agent_id"] for n in state["agents"] if n["role"] == "Generalbot")
+        platform = self.platform
+        check = dict(id="probe", title="Codex account verification 2026-12-27", project_id=None,
+                     workspace_id=state["workspace"], created_by_type="member", created_by_id=state["owner"],
+                     assignee_type="agent", assignee_id=aid, execution_mode="run_only", status="paused",
+                     description="账户连通性测试。只需文本回答，不要使用任何工具。",
+                     updated_at="2026-12-27T09:19:51Z", last_run_at="2026-12-27T09:18:09Z", subscribers=[])
+        platform.autopilots["probe"] = check
+        platform.autopilots["custom"] = dict(check, id="custom", description="保留此人工任务")
+        platform.autopilot_runs["probe"] = [dict(id="run", autopilot_id="probe", source="manual", status="completed")]
+        platform.autopilot_runs["custom"] = [dict(id="custom-run", autopilot_id="custom", source="manual", status="completed")]
+        before = set(platform.autopilots)
+        args = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home), "--reuse"]
+        self._run_wizard(args + ["--apply"])
+        self.assertEqual(set(platform.autopilots), before)
+        writes = platform.writes
+        self.assertIn("Delete extra autopilot " + check["title"] + " probe", self._run_wizard(args + ["--force"]))
+        self.assertEqual(platform.writes, writes)
+        self._run_wizard(args + ["--force", "--apply"])
+        self.assertEqual(set(platform.autopilots), before - {"probe"})
+        self.assertNotIn(check["title"], self._run_wizard(args + ["--force"]))
 
     def test_project_rsi_bootstrap_force_repair_and_explicit_disable(self):
         import project_rsi_setup as rsi

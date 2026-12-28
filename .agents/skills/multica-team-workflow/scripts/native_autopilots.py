@@ -1,6 +1,7 @@
 """Install native dispatch and feature scan schedules. Never run a scheduler here."""
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
@@ -561,8 +562,49 @@ def _load_rsi_binding(home, filename, config, old, *, label, require_self_hostin
     return binding
 
 
+def _finished_account_check(rule, config, native, api):
+    """Recognize the legacy, projectless Codex connectivity check on a pinned MTW agent."""
+    if ("project_id" not in rule or rule["project_id"] is not None or not rule.get("id")
+            or not re.fullmatch(r"Codex account verification [0-9]{4}-[0-9]{2}-[0-9]{2}", rule.get("title") or "")
+            or rule.get("status") != "paused" or rule.get("execution_mode") != "run_only"
+            or rule.get("workspace_id") != config["workspace"] or rule.get("created_by_type") != "member"
+            or rule.get("created_by_id") != config["owner"] or rule.get("assignee_type") != "agent"
+            or any(native.get(k) != config[k] for k in ("workspace", "project", "owner"))
+            or not rule.get("updated_at")):
+        return False
+    description = rule.get("description") or ""
+    if not all(marker in description for marker in ("账户连通性测试", "只需文本回答", "不要使用任何工具")):
+        return False
+    aid = rule.get("assignee_id")
+    if not aid or not any(n.get("agent_id") == aid and n.get("engine") == "codex"
+                          for n in native.get("agents", [])):
+        return False
+    agent = api("agent", "get", aid)
+    if (agent.get("id") != aid or agent.get("workspace_id") != config["workspace"]
+            or agent.get("owner_id") != config["owner"] or agent.get("archived_at")):
+        return False
+    detail = api("autopilot", "get", rule["id"])
+    live = detail["autopilot"]
+    fields = ("id", "workspace_id", "project_id", "created_by_type", "created_by_id", "title", "description",
+              "assignee_type", "assignee_id", "execution_mode", "status", "updated_at", "last_run_at")
+    if (any(k not in live or live[k] != rule.get(k) for k in fields)
+            or detail.get("triggers") != [] or detail.get("collaborators") != [] or live.get("subscribers") != []):
+        return False
+    runs = execution_history(api, rule["id"])
+    return bool(runs) and all(r.get("source") == "manual" and not r.get("trigger_id")
+                              and r.get("status") in TERMINAL for r in runs)
+
+
+def _delete_extra_autopilot(extra, state, api):
+    if extra.get("project_id") != state["project"]:
+        with multica_api.uncached_reads():
+            if not _finished_account_check(extra, state, state, api):
+                raise ValueError("账户验证自动化已变化，取消删除：" + extra["id"])
+    api("autopilot", "delete", extra["id"], json_output=False)
+
+
 def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
-    """Find extra online MTW-managed autopilots in this project owned by this admin."""
+    """Find this installation's extra project rules and retired workspace account checks."""
     path = Path(home) / "resources.json"
     ledger = load(path) if path.is_file() else {}
     recorded_ids = {e["id"] for e in ledger.get("created", []) if e.get("kind") == "autopilot" and e.get("id")}
@@ -604,11 +646,15 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
     from project_rsi_runtime import TITLE as rsi_title
     for ap in listed:
         aid = ap.get("id")
-        if not aid or aid in keep_ids or ap.get("project_id") != config["project"]:
+        if not aid or aid in keep_ids:
             continue
         if ap.get("workspace_id") != config["workspace"]:
             continue
         if ap.get("created_by_type") != "member" or ap.get("created_by_id") != config["owner"]:
+            continue
+        if ap.get("project_id") != config["project"]:
+            if _finished_account_check(ap, config, old, api):
+                extras.append(ap)
             continue
         title = ap.get("title") or ""
         desc = ap.get("description") or ""
@@ -979,7 +1025,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             eid = extra["id"]
             print("Delete extra autopilot", extra.get("title", ""), eid)
             deleted.append(eid)
-            del_jobs[eid] = lambda _id=eid: api("autopilot", "delete", _id)
+            del_jobs[eid] = lambda row=extra: _delete_extra_autopilot(row, state, api)
         parallel_calls(del_jobs)
         remaining = {a["id"] for a in api("autopilot", "list")["autopilots"]}
         if any(eid in remaining for eid in deleted):
