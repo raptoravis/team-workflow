@@ -3318,6 +3318,10 @@ class NativeDispatcher:
             return False
         if NEED_HUMAN_LABEL in issue_labels(fresh) or fresh.get("blocked_count"):
             return False
+        from project_rsi_project import pending as project_repair_pending
+        if project_repair_pending(fresh, self.scope):
+            self.report["waiting"] += 1
+            return False
         # An RSI repair may have reserved this ticket after we built the ready queue.
         if role == "qa" and self._qa_repair_pending(fresh):
             self.report["waiting"] += 1

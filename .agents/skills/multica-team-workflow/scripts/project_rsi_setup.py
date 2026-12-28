@@ -121,6 +121,9 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
         cli("autopilot", "update", e["rule"], "--status", "active")
         require(check_engineer(b, state, cli)[1]["status"] == "active", "RSI 修复规则未启用")
     b["source"] = str(Path(__file__).resolve().parents[1])
+    if b.get("repair_worktrees"):
+        from project_rsi_worktrees import primary, SKILL
+        b["source"] = str(primary(b["source"]) / SKILL)
     require(Path(b["source"]).is_dir(), "缺少 MTW 源码")
     import hashlib
     b["controller_tests"] = {
@@ -268,7 +271,7 @@ def reconcile_rules(state, binding, cli, *, force):
 
 
 def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objective_file=None, unattended_validation=False,
-              requested=None, force=False):
+              requested=None, force=False, repair_worktrees=None, project_repairs=None):
     # A processing pass acquires the installation lock only around deployment.
     # Holding it here would make the same pass's non-reentrant deploy lock fail.
     lock_target = home / "project-rsi-admin" if operation == "run" else home
@@ -335,7 +338,9 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                 save(home / HISTORY, log)
                 return report
         result = dict(title=TITLE, project=state["project"], scope=scope, operation=operation, apply=apply,
-                      cron=CRON, enabled=False, candidate=runtime_scripts(home, apply=False).parent.name)
+                      cron=CRON, enabled=False, candidate=runtime_scripts(home, apply=False).parent.name,
+                      repair_worktrees=binding.get("repair_worktrees", False) if repair_worktrees is None else repair_worktrees,
+                      project_repairs=binding.get("project_repairs", False) if project_repairs is None else project_repairs)
         if apply:
             from password_gate import require_update_authorization
             require(operation in ("enable", "disable", "sync"), "只读命令不能应用")
@@ -353,6 +358,10 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                     activate_scan = operation == "enable" or not binding.get("autopilot")
                     activate_repair = operation == "enable" or not binding.get("engineer", {}).get("rule")
                     binding.pop("signature", None)
+                    if repair_worktrees is not None:
+                        binding["repair_worktrees"] = repair_worktrees
+                    if project_repairs is not None:
+                        binding["project_repairs"] = project_repairs
                     provision(home, state, binding, scripts, cli)
                     provision_engineer(home, state, binding, scripts, cli, activate=activate_repair, force=force)
                     binding.pop("setup_pending", None)
@@ -406,10 +415,16 @@ def main(argv=None):
     p.add_argument("operation", choices=("preview", "status", "enable", "disable", "run"), default="status", nargs="?")
     p.add_argument("--state-dir", type=Path, required=True)
     p.add_argument("--apply", action="store_true")
+    p.add_argument("--project-repairs", action=argparse.BooleanOptionalAction, default=None,
+                   help="授权 RSI 在原工单登记的本机 worktree 修复业务代码，保留原交付流水线与 Git 授权")
+    p.add_argument("--repair-worktrees", action=argparse.BooleanOptionalAction, default=None,
+                   help="显式授权 RSI 按案例创建 team-workflow worktree，独立验证后本地提交、合并 main 并清理；不含推送")
     p.add_argument("--issue", help="管理员明确要求立即验证的本项目工单")
     p.add_argument("--objective-file", type=Path, help="重点案例的 UTF-8 验证目标")
     p.add_argument("--unattended-validation", action="store_true", help="单独资助普通筛选的一个案例及有限修订，不指定目标或增加权限")
     args = p.parse_args(argv)
+    if (args.repair_worktrees is not None or args.project_repairs is not None) and args.operation != "enable":
+        p.error("修复权限参数仅配合 enable；可先预览，--apply 须管理员验密授权")
     if args.unattended_validation and (args.operation != "run" or not args.apply or args.issue or args.objective_file):
         p.error("--unattended-validation 仅配合 run --apply，不能指定工单或目标")
     if args.apply and args.operation not in ("enable", "disable", "run"):
@@ -419,7 +434,7 @@ def main(argv=None):
     try:
         result = configure(args.state_dir.resolve(), args.operation, args.apply, issue=args.issue,
                            objective_file=args.objective_file.absolute() if args.objective_file else None,
-                           unattended_validation=args.unattended_validation)
+                           unattended_validation=args.unattended_validation, repair_worktrees=args.repair_worktrees, project_repairs=args.project_repairs)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as exc:
         if isinstance(exc, ValueError):
