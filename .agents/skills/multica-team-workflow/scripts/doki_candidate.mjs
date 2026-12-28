@@ -114,17 +114,36 @@ export async function returnToEditor(page, origin, pack, version) {
       current.searchParams.get('packId') !== pack) throw Error('Not on the original playtest')
   // Scope both controls to the toolbar. A nested "details a" filter searches
   // for a second details element and cannot find the menu it is filtering.
-  const toolbar = page.getByRole('complementary', { name: /^(Playtest|試玩|试玩)$/i })
-  const menu = toolbar.locator('details')
-  await menu.waitFor({ state: 'visible', timeout: 30000 })
-  if (!await menu.evaluate(el => el.open)) await menu.locator('summary').click({ timeout: 15000 })
-  const path = '/create/deck/' + encodeURIComponent(pack)
-  const back = menu.locator('a[href="' + path + '"]')
-  await back.waitFor({ state: 'visible', timeout: 15000 })
-  await back.click({ timeout: 15000 })
-  await page.waitForURL(url => url.origin === origin && url.pathname === path,
-    { waitUntil: 'domcontentloaded', timeout: 90000 })
-  return true
+  let step = 'opening'
+  try {
+    const frame = page.getByTestId('conversation-frame').first()
+    if (await frame.isVisible()) {
+      const next = frame.getByTestId('opening-arrival-continue')
+      const close = frame.getByRole('button', { name: /^(Close conversation|Back to scene|End conversation|Leave conversation|關閉對話|結束對話)$/i }).first()
+      if (await next.isVisible()) await next.click({ timeout: 10000 })
+      else if (await close.isVisible()) await close.click({ timeout: 10000 })
+      else await page.keyboard.press('Escape')
+      await frame.waitFor({ state: 'hidden', timeout: 12000 })
+    }
+    step = 'toolbar'
+    const toolbar = page.getByRole('complementary', { name: /^(Playtest|試玩|试玩)$/i })
+    const menu = toolbar.locator('details')
+    await menu.waitFor({ state: 'visible', timeout: 30000 })
+    if (!await menu.evaluate(el => el.open)) await menu.locator('summary').click({ timeout: 15000 })
+    step = 'return-link'
+    const path = '/create/deck/' + encodeURIComponent(pack)
+    const back = menu.getByRole('link', { name: /^(Back to editor|返回編輯器|回到編輯器|返回编辑器)$/i })
+    await back.waitFor({ state: 'visible', timeout: 15000 })
+    const href = new URL(await back.getAttribute('href'), origin)
+    if (href.origin !== origin || href.pathname !== path) throw Error('Editor target mismatch')
+    await back.click({ timeout: 15000 })
+    step = 'editor-navigation'
+    await page.waitForURL(url => url.origin === origin && url.pathname === path,
+      { waitUntil: 'domcontentloaded', timeout: 90000 })
+    return true
+  } catch {
+    throw Error('Candidate return failed: ' + step)
+  }
 }
 
 export async function playOriginal(page, card, origin, pack, title, version) {

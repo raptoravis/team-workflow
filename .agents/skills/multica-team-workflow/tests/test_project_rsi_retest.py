@@ -174,7 +174,8 @@ class TechnicalHandoff(unittest.TestCase):
         self.assertTrue(retest.changed_transport(previous, item))
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-direct"), item))
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-play"), item))
-        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-editor"), dict(status="verified")):
+        self.assertTrue(retest.changed_transport(dict(previous, case="candidate-editor"), item))
+        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-opening"), dict(status="verified")):
             self.assertFalse(retest.changed_transport(dict(previous, **change), item))
 
     def test_other_ticket_backoff_allows_queue_only_and_is_never_modified(self):

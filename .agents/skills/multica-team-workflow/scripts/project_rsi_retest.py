@@ -70,6 +70,8 @@ def classify(state, item, run):
                 return "candidate-play"
             if "原稿素材复验通过" in text and "返回原稿编辑器" in text and "超时" in text:
                 return "candidate-editor"
+            if "新版返回编辑器入口仍超时" in text and "素材加载失败和 CORS 错误均为 0" in text:
+                return "candidate-opening"
         return None
     if (c.get("role") != "qa" or c.get("stage") or c.get("qa_paths") != 1
             or c.get("control_issue") != state["control_issue"] or item["status"] not in ("todo", "in_progress")
@@ -115,7 +117,7 @@ def prerequisite(repo, case, sha):
         return verify(repo, case, sha)
     # Only the new, authorized worker may touch a private account. The proof
     # here is readiness of a dedicated entry point, never private QA success.
-    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "rule-review", "story-reconcile"), "未知技术补验")
+    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "rule-review", "story-reconcile"), "未知技术补验")
     return 0
 
 
@@ -152,7 +154,7 @@ def changed_transport(prior, item):
     meta = item["metadata"]
     claim = obj(meta.get("mtw_native_claim"))
     cand = parse_candidate(meta.get("mtw_candidate"))
-    return bool(prior.get("case") in ("candidate-media", "candidate-direct", "candidate-play") and prior.get("status") == "requeued"
+    return bool(prior.get("case") in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor") and prior.get("status") == "requeued"
                 and cand and cand["tree"] == prior.get("tree") and claim.get("run_id") != prior.get("run")
                 and claim.get("role") == "verify" and claim.get("stage") == "mtw:verify:stage-1")
 
@@ -179,7 +181,8 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
         if (not case or original["revision"] != item["revision"]
                 or (transport and case != {"candidate-media": "candidate-direct",
                                           "candidate-direct": "candidate-play",
-                                          "candidate-play": "candidate-editor"}[prior["case"]])):
+                                          "candidate-play": "candidate-editor",
+                                          "candidate-editor": "candidate-opening"}[prior["case"]])):
             return False
         binding = json.loads((home / BINDING).read_text(encoding="utf8"))
         release = binding["release"]
@@ -218,7 +221,7 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
                             and qa_paths.RETEST_MARKER in node["instructions"].splitlines(), "缺少补验入口")
             plan = general_control.unblock_plan(state, api, fresh, dispatcher, None, rsi=True)
             require(plan["run"] == run["id"] and plan["lane"] == worker["role"], "原执行记录变化")
-            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor"):
+            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening"):
                 if transport:
                     require(prior["release"] != release, "需更新候选页面传输入口")
                 from doki_candidate import candidate
