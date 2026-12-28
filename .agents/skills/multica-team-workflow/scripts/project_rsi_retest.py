@@ -74,6 +74,8 @@ def classify(state, item, run):
                 return "candidate-opening"
             if "桌面试玩工具栏步骤失败" in text and "素材复验通过" in text and "CORS 错误均为 0" in text:
                 return "candidate-toolbar"
+            if "通过工具栏和返回链接" in text and "未能确认导航到原稿编辑器" in text and "CORS 错误均为 0" in text:
+                return "candidate-navigation"
         return None
     if (c.get("role") != "qa" or c.get("stage") or c.get("qa_paths") != 1
             or c.get("control_issue") != state["control_issue"] or item["status"] not in ("todo", "in_progress")
@@ -119,7 +121,7 @@ def prerequisite(repo, case, sha):
         return verify(repo, case, sha)
     # Only the new, authorized worker may touch a private account. The proof
     # here is readiness of a dedicated entry point, never private QA success.
-    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "rule-review", "story-reconcile"), "未知技术补验")
+    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation", "rule-review", "story-reconcile"), "未知技术补验")
     return 0
 
 
@@ -156,6 +158,7 @@ NEXT_TRANSPORT = {
     "candidate-play": "candidate-editor",
     "candidate-editor": "candidate-opening",
     "candidate-opening": "candidate-toolbar",
+    "candidate-toolbar": "candidate-navigation",
 }
 
 
@@ -253,7 +256,7 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
                             and qa_paths.RETEST_MARKER in node["instructions"].splitlines(), "缺少补验入口")
             plan = general_control.unblock_plan(state, api, fresh, dispatcher, None, rsi=True)
             require(plan["run"] == run["id"] and plan["lane"] == worker["role"], "原执行记录变化")
-            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar"):
+            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation"):
                 if transport:
                     require(prior["release"] != release, "需更新候选页面传输入口")
                 from doki_candidate import candidate

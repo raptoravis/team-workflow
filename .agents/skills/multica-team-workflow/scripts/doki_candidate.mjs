@@ -170,10 +170,21 @@ export async function returnToEditor(page, origin, pack, version) {
     await back.waitFor({ state: 'visible', timeout: 15000 })
     const href = new URL(await back.getAttribute('href'), origin)
     if (href.origin !== origin || href.pathname !== path) throw Error('Editor target mismatch')
-    await back.press('Enter', { timeout: 15000 })
+    // Listen before activating the verified link. Game keyboard handlers can
+    // consume Enter even when a link has focus. Never navigate around the link.
     step = 'editor-navigation'
-    await page.waitForURL(url => url.origin === origin && url.pathname === path,
-      { waitUntil: 'domcontentloaded', timeout: 90000 })
+    await Promise.all([
+      page.waitForURL(url => url.origin === origin && url.pathname === path,
+        { waitUntil: 'commit', timeout: 90000 }),
+      back.click({ timeout: 20000 }),
+    ])
+    step = 'editor-ready'
+    const editor = page.getByRole('navigation').filter({
+      has: page.getByRole('button', { name: /^(Story|故事)$/i }),
+    })
+    await editor.first().waitFor({ state: 'visible', timeout: 30000 })
+    const loaded = new URL(page.url())
+    if (loaded.origin !== origin || loaded.pathname !== path) throw Error('Editor changed')
     return true
   } catch {
     throw Error('Candidate return failed: ' + step)

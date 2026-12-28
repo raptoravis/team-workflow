@@ -67,11 +67,11 @@ test('candidate API stays scoped to the reviewed pack without creation, replacem
 test('uses the actual toolbar menu and returns only to the bound editor', async () => {
   const origin = 'http://127.0.0.1:7360'
   const actions = []
-  let open = false, interactive = false, overlay = ''
+  let open = false, interactive = false, overlay = '', listening = false, atEditor = false
   const menu = { isVisible: async () => true, evaluate: async () => open,
     locator: s => ({ press: async key => { assert.equal(key, 'Enter'); actions.push(s); open = true } }),
     getByRole: role => ({ waitFor: async () => {}, getAttribute: async () => '/create/deck/mine',
-      press: async key => { assert.equal(key, 'Enter'); actions.push(role) } }) }
+      click: async () => { assert.ok(listening); actions.push(role); atEditor = true } }) }
   const mask = name => ({
     isVisible: async () => overlay === name, getByTestId: () => ({ isVisible: async () => false }),
     getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
@@ -89,11 +89,15 @@ test('uses the actual toolbar menu and returns only to the bound editor', async 
     locator: selector => ({ first: () => mask(selector.includes('conversation-frame') ? 'frame' : 'panel') }),
     waitForTimeout: async () => { overlay = 'frame' },
     keyboard: { press: async key => actions.push(key) },
-    url: () => origin + '/create/playtest/v1?packId=mine',
-    getByRole: role => { assert.equal(role, 'complementary'); return {
+    url: () => origin + (atEditor ? '/create/deck/mine' : '/create/playtest/v1?packId=mine'),
+    getByRole: role => {
+      if (role === 'button') return {}
+      if (role === 'navigation') return { filter: () => ({ first: () => ({ waitFor: async () => assert.ok(atEditor) }) }) }
+      assert.equal(role, 'complementary'); return {
       locator: s => { assert.equal(s, 'details'); return menu }, evaluate: async () => interactive,
     } },
     waitForURL: async f => {
+      listening = true
       assert.ok(f(new URL(origin + '/create/deck/mine')))
       assert.ok(!f(new URL(origin + '/create/deck/other')))
     },
@@ -102,6 +106,7 @@ test('uses the actual toolbar menu and returns only to the bound editor', async 
   await assert.rejects(returnToEditor(page, origin, 'other', 'v1'), /original/)
   assert.deepEqual(actions, ['Escape', 'Escape', 'summary', 'link'])
   open = false
+  atEditor = false
   menu.getByRole = () => ({waitFor: async () => {}, getAttribute: async () => '/create/deck/wrong'})
   await assert.rejects(returnToEditor(page, origin, 'mine', 'v1'), /return-link/)
   assert.deepEqual(actions, ['Escape', 'Escape', 'summary', 'link', 'summary'])
