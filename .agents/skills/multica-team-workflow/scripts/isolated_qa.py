@@ -36,6 +36,15 @@ SCOPE = {
 # Supplemental checks never replace a live browser path or confer a worker capability.
 TIME_BINDING = "time-binding"
 ENCOUNTER = "encounter"
+HANDOVER = "handover-with-cards"
+QUEST_GATES = "quest-gates-without-cards"
+GUEST_PREVIEW = "guest-readonly-preview"
+GUEST_PREVIEW_TESTS = {
+    "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
+    "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
+}
+QUEST_GATE_SCENARIOS = ("current", "wrong-node")
+HANDOVER_CASES = tuple(f"test_handover[{scenario}]" for scenario in ("current", "node", "status", "exit", "failure"))
 TIME_CASES = (
     "test_fixed_recovery_time_verb_accepts_op_time_and_op_rest[op.time]",
     "test_fixed_recovery_time_verb_accepts_op_time_and_op_rest[op.rest]",
@@ -75,10 +84,17 @@ GUEST_ACTION_CASES = (
     "test_greystone_unconfirmed_commit_recovers_once_and_replays[rolled-back]",
     "test_greystone_unconfirmed_commit_recovers_once_and_replays[lost-ack]",
 )
-FIXED_CASES = {"guest-action-save": GUEST_ACTION_CASES, "chapter-travel": CHAPTER_CASES,
+FIXED_CASES = {
+    GUEST_PREVIEW: tuple(f"{name}[{variant}]" for name, variants in GUEST_PREVIEW_TESTS.items()
+                         for variant in variants),
+    HANDOVER: HANDOVER_CASES,
+    QUEST_GATES: tuple(f"test_quest_gate[{scenario}]" for scenario in QUEST_GATE_SCENARIOS), "guest-action-save": GUEST_ACTION_CASES, "chapter-travel": CHAPTER_CASES,
                "legacy-sqlite-migration": MIGRATION_CASES,
                "loopback-assets": ("test_pull_draft_loopback_forwarded_host_origin",)}
 PYTEST = {
+    GUEST_PREVIEW: ["test_operation_view.py::" + name for name in GUEST_PREVIEW_TESTS],
+    HANDOVER: ["test_mtw_synthetic_handover.py"],
+    QUEST_GATES: ["test_mtw_synthetic_quest_gates.py"],
     "guest-action-save": ["test_action_active_save.py", "test_mtw_guest_action.py"],
     "chapter-travel": ["test_chapter_slice.py::" + name for name in CHAPTER_CASES],
     "legacy-sqlite-migration": ["test_account_scoped_saves_migration.py"],
@@ -110,6 +126,169 @@ VITEST = {
     "transfer": ["lib/post-login-home.test.ts", "components/LoginDialogRecovery.test.tsx",
                  "components/GuestWorldHeader.test.tsx", "components/GameSaveNavigation.test.tsx"],
 }
+
+
+HANDOVER_TEST = '''
+# MTW synthetic delivery fixture. Uses the real action endpoint and SQLite.
+from copy import deepcopy
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app.main as main
+from app.rules import Registry, fresh_state
+from app.rules.continuous_cards import card_for_action, gate_reasons
+from app.storage import SaveOwner, write
+from tests.test_continuous_cards import _pack
+from tests.test_quest_contract_runtime import compiled, contract, game_goal, play
+
+
+@pytest.mark.parametrize("scenario", ("current", "node", "status", "exit", "failure"))
+def test_handover(tmp_path, monkeypatch, scenario):
+    pack = compiled(tmp_path / "synthetic-delivery", contract(game_goal("delivery")))
+    aid = "action_quest_1_goal_1_deliver"
+    config = _pack()["manifest"]["continuous_cards"]
+    card = config["cards"][0]
+    card.update(actions=[aid], copies=0)
+    config.update(cards=[card], npcs=[])
+    pack["manifest"]["continuous_cards"] = config
+
+    state = fresh_state(pack)
+    state["inventory"]["stacks"]["item_1"] = 1
+    state = play(pack, state, "action_accept_quest_1", "quest_1")
+    quest = next(entity for entity in pack["entities"] if entity["id"] == "quest_1")
+    node = next(entry for entry in quest["nodes"] if entry["id"] == state["quests"]["quest_1"]["node"])
+    # Reuse the compiler's completion destination and conditions. An active-to-active
+    # self-loop generates an advance operation, which the v2 lifecycle rejects.
+    completion = next(edge for edge in node["automatic_transitions"] if edge["status"] == "completed")
+    transition = dict(deepcopy(completion), id="mtw_synthetic_delivery", action_id=aid,
+                      from_statuses=["active"], outcome="success", gates_action=False)
+    node.setdefault("transitions", []).append(transition)
+    if scenario == "node":
+        state["quests"]["quest_1"]["node"] = quest["initial_node_id"]
+        assert quest["initial_node_id"] != node["id"]
+    elif scenario == "status":
+        state["quests"]["quest_1"]["status"] = "abandoned"
+    elif scenario == "exit":
+        transition["exit_verb"] = "abandon"
+    elif scenario == "failure":
+        transition["outcome"] = "failure"
+
+    registry = Registry(pack, state)
+    action = registry.actions[aid]
+    assert card_for_action(action, registry)["id"] == card["id"]
+    assert state["continuousCards"]["enabled"]
+    assert card["id"] not in {entry["cardId"] for entry in state["continuousCards"]["hand"]}
+    succeeds = scenario == "current"
+    assert bool(gate_reasons(action, state, registry)) is not succeeds
+
+    monkeypatch.setenv("LLM_QUOTA_BACKEND", "memory")
+    monkeypatch.setattr(main, "pack_data", lambda *args, **kwargs: deepcopy(pack))
+    app = main.create_app(f"sqlite:///{(tmp_path / 'synthetic.db').as_posix()}")
+    guest = str(uuid4())
+    with app.state.sessions.begin() as session:
+        write(session, SaveOwner(guest_key=guest), pack["packId"],
+              {"state": state, "journal": main.empty_journal(), "paused": None})
+    with TestClient(app, headers={"X-Guest-Key": guest, "X-Doki-State-Mode": "full"}) as client:
+        response = client.post("/api/game/action", params={"packId": pack["packId"]}, json={
+            "actionId": aid, "targetId": "npc_1", "clientStateVersion": state["revision"],
+            "idempotencyKey": "mtw-synthetic-delivery", "input": {},
+        })
+        assert response.status_code == 200, response.text
+        resolution = response.json()["resolution"]
+        assert resolution["ok"] is succeeds, resolution.get("lockedReasons")
+        saved = client.get("/api/game/save", params={"packId": pack["packId"]})
+        assert saved.status_code == 200, saved.text
+    after = saved.json()["state"]
+    assert after["inventory"]["stacks"].get("item_1", 0) == int(not succeeds)
+    assert after["quests"]["quest_1"]["status"] == (
+        "completed" if succeeds else state["quests"]["quest_1"]["status"]
+    )
+'''
+
+
+
+QUEST_GATES_TEST = '''
+# MTW synthetic delivery fixture. The save endpoint and rules use real backend code.
+from copy import deepcopy
+import json
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app.main as main
+from app.rules import Registry, available_actions, fresh_state
+from app.rules.continuous_cards import config
+from app.storage import SaveOwner, read, write
+from tests.test_quest_contract_runtime import compiled, contract, game_goal, play
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_quest_gate(tmp_path, monkeypatch, scenario):
+    pack = compiled(tmp_path / "synthetic-quest-gates", contract(game_goal("delivery")))
+    pack["manifest"].pop("continuous_cards", None)
+    aid = "action_quest_1_goal_1_deliver"
+    quest = next(row for row in pack["entities"] if row["id"] == "quest_1")
+
+    # Include the synthetic action in the same batch used by receipt-backed deliveries.
+    quest["task_contract"]["goals"][0]["target"]["receiptListener"] = True
+
+    state = fresh_state(pack)
+    state["inventory"]["stacks"]["item_1"] = 1
+    state = play(pack, state, "action_accept_quest_1", "quest_1")
+    progress = state["quests"]["quest_1"]
+    assert progress["status"] == "active"
+    node = next(row for row in quest["nodes"] if row["id"] == progress["node"])
+    completion = next(edge for edge in node["automatic_transitions"] if edge["status"] == "completed")
+    node.setdefault("transitions", []).append(dict(
+        deepcopy(completion), id="mtw_synthetic_gate", action_id=aid,
+        from_statuses=["active"], conditions=[], outcome="success", gates_action=True,
+    ))
+    assert progress["node"] != quest["initial_node_id"]
+    available = scenario == "current"
+    if not available:
+        progress["node"] = quest["initial_node_id"]
+
+    registry = Registry(pack, state)
+    assert not config(registry)
+    assert not state.get("continuousCards", {}).get("enabled")
+    before = deepcopy(state)
+    rows = available_actions(state, pack, "npc_1", action_ids={aid})
+    assert len(rows) == 1 and rows[0]["id"] == aid
+    independent = rows[0]
+    assert independent["available"] is available
+    assert not independent.get("continuous")
+    from app.rules.runtime import action_copy
+    assert independent["lockedReasons"] == (
+        [] if available else [action_copy(registry, "this_action_is_not_available_at_the")]
+    )
+    assert state == before
+
+    monkeypatch.setenv("LLM_QUOTA_BACKEND", "memory")
+    monkeypatch.setattr(main, "pack_data", lambda *args, **kwargs: deepcopy(pack))
+    app = main.create_app(f"sqlite:///{(tmp_path / 'synthetic.db').as_posix()}")
+    guest = str(uuid4())
+    owner = SaveOwner(guest_key=guest)
+    with app.state.sessions.begin() as session:
+        write(session, owner, pack["packId"], {"state": state, "journal": main.empty_journal(), "paused": None})
+    with app.state.sessions() as session:
+        persisted = read(session, owner, pack["packId"])
+    with TestClient(app, headers={"X-Guest-Key": guest, "X-Doki-State-Mode": "full"}) as client:
+        response = client.get("/api/game/save", params={"packId": pack["packId"]})
+        assert response.status_code == 200, response.text
+    projected = response.json()["state"]
+    batch = projected["npcActionAvailability"][aid]
+    assert {key: batch[key] for key in ("available", "lockedReasons")} == {
+        key: independent[key] for key in ("available", "lockedReasons")
+    }
+    assert projected["quests"]["quest_1"] == before["quests"]["quest_1"]
+    with app.state.sessions() as session:
+        assert read(session, owner, pack["packId"]) == persisted
+    with (tmp_path.parent / f"mtw-quest-gate-{scenario}.json").open("x", encoding="utf8") as output:
+        json.dump(dict(pack=pack, state=projected, expected=independent["lockedReasons"]), output)
+'''.replace("SCENARIOS", repr(QUEST_GATE_SCENARIOS))
 
 
 def require(condition, reason):
@@ -190,6 +369,12 @@ def dependencies(frontend, modules, env):
 
 
 def run_backend(case, backend, python, env):
+    if case == HANDOVER:
+        with (backend / "tests/test_mtw_synthetic_handover.py").open("x", encoding="utf8") as fixture:
+            fixture.write(HANDOVER_TEST)
+    if case == QUEST_GATES:
+        with (backend / "tests/test_mtw_synthetic_quest_gates.py").open("x", encoding="utf8") as fixture:
+            fixture.write(QUEST_GATES_TEST)
     if case == "guest-action-save":
         target = backend / "tests/test_mtw_guest_action.py"
         require(not target.exists(), "guest acceptance module conflicts with snapshot")
@@ -204,6 +389,8 @@ def run_backend(case, backend, python, env):
                    MTW_PUBLISH_PROOF=str(backend.parent / "publish-proof.ndjson"))
         if case == "publish-diagnostics":
             args.extend(["-p", "isolated_publish"])
+        if case == QUEST_GATES:
+            args.extend(["--basetemp", backend.parent / "quest-gate-data"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -454,7 +641,7 @@ def versions(repo):
 
 
 def execute(repo, cases, *, expected_sha=None):
-    supplement = cases in ([TIME_BINDING], [ENCOUNTER])
+    supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW])
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
@@ -476,21 +663,34 @@ def execute(repo, cases, *, expected_sha=None):
         root = Path(tmp)
         env = clean_env(root)
         src = root / "src"
-        extract(repo, src, before["deployed_sha"], bool(web) or "loopback-assets" in cases)
+        extract(repo, src, before["deployed_sha"],
+                bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, "loopback-assets"} & set(cases)))
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
+            phase = "backend"
             try:
                 row.update(run_backend(case, src / "backend", python, env))
                 if case == "loopback-assets":
                     with dependencies(src / "frontend", repo / "frontend/node_modules", env):
                         row.update(run_loopback(src, python, env))
+                if case == GUEST_PREVIEW:
+                    phase = "guest-preview-dependencies"
+                    modules = repo / "frontend/node_modules"
+                    require((modules / "@playwright/test/package.json").is_file(),
+                            "Greystone browser dependency missing")
+                    phase = "guest-preview-backend-startup"
+                    row.update(run_guest_preview(src, python, env, modules, row))
+                if case == QUEST_GATES:
+                    phase = "browser"
+                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                        row.update(run_quest_gate_browser(src, env, evidence))
                 if case not in web:
                     row["passed"] = True
             except Exception as exc:
-                code = "backend:" + type(exc).__name__
+                code = row.get("phase", phase) + ":" + type(exc).__name__
                 row.setdefault("failure", code)
                 row.setdefault("failures", []).append(code)
-            print(case, "backend", row.get("pytest", row.get("failure")), flush=True)
+            print(case, "backend", row.get("failure", row.get("pytest")), flush=True)
         if web:
             frontend = src / "frontend"
             with dependencies(frontend, repo / "frontend/node_modules", env):
@@ -538,11 +738,296 @@ def run_loopback(src, python, env):
     return dict(integration=proof)
 
 
+QUEST_GATE_PAGE = r"""
+import {useState} from 'react'
+import {createRoot} from 'react-dom/client'
+import {NextIntlClientProvider} from 'next-intl'
+import messages from '@/../messages/zh-CN.json'
+import {createContentRegistry} from '@/free-roam/registry'
+import {getAvailableActions} from '@/free-roam/runtime'
+import {TargetActionCards} from '@/free-roam/ui/extensions/cards/TargetActionCards'
+import current from './current.json'
+import wrongNode from './wrong-node.json'
+
+const fixture = new URLSearchParams(location.search).get('node') === 'current' ? current : wrongNode
+const aid = 'action_quest_1_goal_1_deliver'
+const target = 'npc_1'
+const registry = createContentRegistry(fixture.pack as Parameters<typeof createContentRegistry>[0])
+const state = fixture.state as Parameters<typeof getAvailableActions>[0]
+const action = getAvailableActions(state, registry, target).find(row => row.id === aid)
+if (!action || action.available !== (fixture.expected.length === 0) ||
+    JSON.stringify(action.lockedReasons) !== JSON.stringify(fixture.expected) ||
+    state.continuousCards?.enabled) throw Error('Quest gate disagrees with the isolated backend')
+
+function QuestGate() {
+  const [open, setOpen] = useState(false)
+  return <NextIntlClientProvider locale="zh-CN" messages={messages}>
+    <h1>MTW synthetic no-card quest</h1>
+    <button type="button" onClick={() => setOpen(true)}>Open NPC actions</button>
+    {open && <TargetActionCards targetId={target} state={state} registry={registry}
+      actionId={aid} presentation="scene-conversation"
+      onPerform={() => { throw Error('Read-only fixture') }} />}
+  </NextIntlClientProvider>
+}
+createRoot(document.getElementById('root')!).render(<QuestGate />)
+"""
+
+
+QUEST_GATE_BROWSER = r"""
+const {chromium, expect} = require('@playwright/test');
+const {resolve} = require('node:path');
+const evidence = process.argv[1];
+(async () => {
+  const {createServer} = await import('vite');
+  const server = await createServer({
+    configFile: false, resolve: {alias: {'@': resolve('src')}},
+    esbuild: {jsx: 'automatic'},
+    server: {host: '127.0.0.1', port: 0, hmr: false, fs: {allow: [process.cwd()]}},
+    cacheDir: './.mtw-quest-gate-cache',
+  });
+  try {
+    await server.listen();
+    const origin = new URL(server.resolvedUrls.local[0]).origin;
+    const browser = await chromium.launch({headless: true});
+    try {
+      const context = await browser.newContext({serviceWorkers: 'block'});
+      await context.route('**/*', route => new URL(route.request().url()).origin === origin
+        && route.request().method() === 'GET' ? route.continue() : route.abort());
+      const page = await context.newPage();
+      page.setDefaultTimeout(15000);
+      const failures = [];
+      page.on('pageerror', () => failures.push('pageerror'));
+      page.on('console', msg => { if (msg.type() === 'error') failures.push('console'); });
+      page.on('response', res => { if (res.status() >= 400) failures.push(res.status()); });
+      for (const node of ['current', 'wrong-node']) {
+        expect((await page.goto(origin + '/mtw-quest-gates/index.html?node=' + node)).status()).toBe(200);
+        await page.getByRole('button', {name: 'Open NPC actions'}).click();
+        await expect(page.getByTestId('target-action-cards')).toBeVisible();
+        const action = page.getByTestId('target-action-action_quest_1_goal_1_deliver');
+        if (node === 'current') await expect(action).toBeEnabled();
+        else await expect(action).toHaveCount(0);
+        await page.screenshot({path: resolve(evidence, 'quest-gate-' + node + '.png')});
+      }
+      expect(failures).toEqual([]);
+      console.log(JSON.stringify({surface: 'isolated_npc_action_cards', current: 'enabled',
+        wrong_node: 'hidden', lock_reason_parity: true, console_errors: [], unexpected_http: []}));
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await server.close();
+  }
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+"""
+
+
+def run_quest_gate_browser(src, env, evidence):
+    frontend = src / "frontend"
+    page = frontend / "mtw-quest-gates"
+    page.mkdir()
+    for scenario in QUEST_GATE_SCENARIOS:
+        projection = src / "quest-gate-data" / f"mtw-quest-gate-{scenario}.json"
+        shutil.copyfile(projection, page / f"{scenario}.json")
+    (page / "index.html").write_text(
+        '<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">'
+        '<title>MTW synthetic no-card quest</title><div id="root"></div>'
+        '<script type="module" src="./preview.tsx"></script>', encoding="utf8")
+    (page / "preview.tsx").write_text(QUEST_GATE_PAGE, encoding="utf8")
+    proof = run(["node", "-e", QUEST_GATE_BROWSER, evidence], frontend, env, timeout=120)
+    require(proof.returncode == 0, "no-card quest browser check failed")
+    browser = json.loads(proof.stdout.splitlines()[-1])
+    require(browser.get("current") == "enabled" and browser.get("wrong_node") == "hidden"
+            and browser.get("lock_reason_parity") is True
+            and browser.get("console_errors") == [] and browser.get("unexpected_http") == []
+            and all((evidence / f"quest-gate-{node}.png").is_file() for node in QUEST_GATE_SCENARIOS),
+            "incomplete no-card quest browser evidence")
+    return dict(browser=browser)
+
+
+GUEST_PREVIEW_BROWSER = r"""
+let step = 'playwright-import';
+const assert = require('node:assert/strict');
+
+(async () => {
+  const {chromium} = require('@playwright/test');
+  step = 'chromium-launch';
+  const origin = process.argv[1];
+  const targetId = process.argv[2];
+  const browser = await chromium.launch({headless: true});
+  try {
+    step = 'browser-context';
+    const context = await browser.newContext({serviceWorkers: 'block'});
+    await context.route('**/*', route => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort());
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', () => errors.push('pageerror'));
+    page.on('console', message => { if (message.type() === 'error') errors.push('console'); });
+    const statuses = [];
+    page.on('response', response => statuses.push(response.status()));
+    step = 'fixture-navigation';
+    assert.equal((await page.goto(origin + '/__mtw_guest_preview')).status(), 200);
+    await page.getByRole('heading', {name: 'MTW synthetic Greystone preview'}).waitFor();
+    step = 'preview-requests';
+    const proof = await page.evaluate(async targetId => {
+      const key = crypto.randomUUID();
+      const request = (route, params = {}, method = 'GET') => fetch(
+        '/api/game/' + route + '?' + new URLSearchParams({packId: 'greystone', ...params}),
+        {method, headers: {'X-Guest-Key': key, 'Content-Type': 'application/json'},
+          ...(method === 'POST' ? {body: '{}'} : {})});
+      const created = await request('new', {}, 'POST');
+      if (created.status !== 200) throw Error('Guest new failed');
+      const {state} = await created.json();
+      const params = {targetId, stateRevision: state.revision};
+      const view = await request('operation-view', {...params, actionId: 'action_basic_request__' + targetId});
+      const ordinary = await request('ordinary-content', params);
+      if (view.status !== 200 || ordinary.status !== 200) throw Error('Preview failed');
+      return {
+        sameRevision: (await view.json()).stateRevision === state.revision &&
+          (await ordinary.json()).stateRevision === state.revision,
+        timing: (ordinary.headers.get('server-timing') || '').split(',').map(s => s.trim().split(';')[0]),
+      };
+    }, targetId);
+    step = 'preview-assertions';
+    assert.equal(proof.sameRevision, true);
+    for (const metric of ['save_attach', 'registry', 'lock']) assert.ok(proof.timing.includes(metric));
+    assert.deepEqual(errors, []);
+    assert.ok(statuses.every(status => status < 400));
+    console.log(JSON.stringify({same_revision: true, timings: ['save_attach', 'registry', 'lock'],
+      console_errors: [], surface: 'synthetic_greystone_browser_http'}));
+  } finally {
+    await browser.close();
+  }
+})().catch(() => {
+  console.log('MTW_GREYSTONE_FAILURE ' + step);
+  process.exitCode = 1;
+});
+"""
+
+
+def serve_guest_preview(src):
+    import isolated_guard
+
+    root = src.parent
+    require(src.name == "src" and root.name.startswith("run-")
+            and root.parent.name == "evaluate-scenario", "invalid Greystone snapshot")
+    sys.path.insert(0, str(src / "backend"))
+    sys.dont_write_bytecode = True
+    fixture_dir = src / "backend/tests/fixtures/content"
+    require(fixture_dir.is_dir() and fixture_dir.resolve() == fixture_dir,
+            "Greystone test fixture directory missing or redirected")
+    os.environ.update(DATABASE_URL="sqlite:///:memory:", APP_ENV="dev",
+                      PACK_FIXTURE_DIR=str(fixture_dir))
+    isolated_guard.install(root, loopback=True)
+
+    from copy import deepcopy
+    import uvicorn
+    from fastapi.responses import HTMLResponse
+    from app import main, world_character
+    from tests.four_attribute_helpers import current_test_avatar
+    from tests.test_universal_authority import consent_setup
+
+    pack, state, npc = consent_setup()
+    initial = next(entity for entity in pack["entities"] if entity["kind"] == "initial_state")
+    initial["relationships"][npc] = state["relationships"][npc]
+    initial["npc_inventories"] = state["npcInventories"]
+    original_pack_data = main.pack_data
+
+    def fixture_pack(pack_id=None, *args, **kwargs):
+        if pack_id == "greystone":
+            return deepcopy(pack)
+        return original_pack_data(pack_id, *args, **kwargs)
+
+    # The exact pack and current-avatar seams used by test_operation_view.py.
+    main.pack_data = fixture_pack
+    world_character.platform_avatar = lambda *_: current_test_avatar()
+    app = main.create_app("sqlite:///" + (root / "synthetic-greystone.db").as_posix())
+
+    @app.get("/__mtw_guest_preview", response_class=HTMLResponse)
+    def fixture_page():
+        return ('<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">'
+                '<title>MTW synthetic Greystone preview</title><h1>MTW synthetic Greystone preview</h1>')
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+        print("MTW_GREYSTONE " + json.dumps([sock.getsockname()[1], npc]), flush=True)
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False,
+                                               log_level="critical", http="h11", loop="asyncio"))
+        server.run(sockets=[sock])
+
+
+def guest_preview_command(python, src):
+    # Isolated mode omits the script directory from sys.path.
+    bootstrap = (
+        "import runpy, sys; from pathlib import Path; "
+        "sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent)); "
+        "runpy.run_path(sys.argv.pop(1), run_name='__main__')"
+    )
+    return [python, "-I", "-X", "utf8", "-c", bootstrap,
+            str(HERE / "isolated_qa.py"), "--serve-guest-preview", src]
+
+
+def run_guest_preview(src, python, env, modules, row):
+    import threading
+
+    root = src.parent
+    env = dict(env, HOME=str(root), USERPROFILE=str(root), XDG_CONFIG_HOME=str(root / "config"))
+    backend = subprocess.Popen(
+        guest_preview_command(python, src),
+        cwd=src / "backend", env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, start_new_session=os.name != "nt",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        ready = []
+        def read_ready():
+            for line in backend.stdout:
+                if line.startswith(b"MTW_GREYSTONE "):
+                    ready.append(line.removeprefix(b"MTW_GREYSTONE "))
+                    return
+
+        reader = threading.Thread(target=read_ready, daemon=True)
+        reader.start()
+        reader.join(30)
+        if not ready or not ready[0]:
+            row["reason"] = "backend-ready-timeout" if reader.is_alive() else "backend-exited-before-ready"
+            raise ValueError("isolated Greystone backend unavailable")
+        port, npc = json.loads(ready[0])
+        origin = f"http://127.0.0.1:{port}"
+        for _ in range(100):
+            require(backend.poll() is None, "isolated Greystone backend exited")
+            with socket.socket() as probe:
+                probe.settimeout(.2)
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            time.sleep(.1)
+        else:
+            raise TimeoutError("isolated Greystone backend startup")
+        row["phase"] = "guest-preview-browser-http"
+        # This inline CommonJS probe needs module resolution only. Windows QA
+        # runners may deny junction creation even for ephemeral snapshots.
+        browser_env = dict(env, NODE_PATH=str(modules.resolve()))
+        proof = run(["node", "-e", GUEST_PREVIEW_BROWSER, origin, npc],
+                    src / "frontend", browser_env, timeout=90)
+        if proof.returncode:
+            marker = re.search(
+                rb"(?m)^MTW_GREYSTONE_FAILURE (playwright-import|chromium-launch|browser-context|"
+                rb"fixture-navigation|preview-requests|preview-assertions)\r?$", proof.stdout
+            )
+            row["reason"] = marker[1].decode("ascii") if marker else "browser-process-failed"
+            raise ValueError("Greystone browser HTTP check failed")
+        return dict(browser=json.loads(proof.stdout.splitlines()[-1]))
+    finally:
+        _stop_process_tree(backend)
+        backend.stdout.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", choices=sorted(PYTEST), action="append", required=True)
-    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter 必填")
+    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview 必填")
     args = parser.parse_args()
     try:
         result = execute(args.repo_dir.resolve(), args.case, expected_sha=args.expected_sha)
@@ -554,4 +1039,7 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == "--serve-guest-preview":
+        serve_guest_preview(Path(sys.argv[2]).resolve())
+    else:
+        raise SystemExit(main())
