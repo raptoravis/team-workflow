@@ -459,7 +459,7 @@ def wake_repaired(home, state, data, api, now, authorize):
 
 
 def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
-    """One analysis in flight, six per day, with deduplication and durable write intents."""
+    """One analysis in flight, with deduplication and durable write intents."""
     if not binding.get("engineer"):
         return {}
     data = journal(home, state)
@@ -569,6 +569,12 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
         return summary
     items = [r for r in open_issues(state, api) if scoped(r, state)]
     selected = choose(items, report, data, now)
+    from project_rsi_regression import review
+    evidence = review(home, state, binding, data, items, report, api, now, authorize,
+                      priority=selected[0]["id"] if selected else None)
+    if evidence:
+        summary["regression"] = evidence
+        save(home / JOURNAL, data)
     if not selected:
         return summary
     item, detail = selected
@@ -585,6 +591,8 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     base = snapshot(source, candidate)
     body = packet(state, item, api)
     body.update(cause=detail["cause"], case=key, candidate=str(candidate), source=str(source))
+    if evidence and evidence.get("pin", {}).get("fingerprint") == fingerprint(item):
+        body["regression"] = evidence
     focus = data.get("focus")
     if focus and not focus.get("case") and focus["issue"] == item["id"] and focus["until"] > now.timestamp():
         body["objective"] = focus["objective"]
@@ -689,7 +697,7 @@ def refresh_controller_baseline(home, binding, case, root):
     signed = home / "releases" / binding["release"]
     changed = False
     for rel, before in list(case["base"].items()):
-        if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker)?\.py", rel):
+        if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker|_regression)?\.py", rel):
             continue
         candidate = root / "candidate" / rel
         current = source / rel

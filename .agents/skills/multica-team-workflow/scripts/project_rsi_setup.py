@@ -127,6 +127,12 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
         "tests/" + path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted((Path(b["source"]) / "tests").glob("test_project_rsi*.py"))
     }
+    from project_rsi_regression import GUEST_TEST
+    test = Path(b["source"]) / GUEST_TEST
+    if test.is_file() and test.resolve() == test:
+        b["guest_test_digest"] = hashlib.sha256(test.read_text(encoding="utf8").strip().encode()).hexdigest()
+    else:
+        b.pop("guest_test_digest", None)
     if b.get("worker_registration") == e["agent"] and (home / "project-rsi-cases.json").exists():
         from project_rsi_cases import journal, JOURNAL
         from general_quality import time_of
@@ -379,6 +385,9 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                 result["reasoning"] = dict(agent=agent["name"], status=repair["status"], model=agent["model"])
             if result["enabled"] and operation == "status":
                 check_grant(state, binding, cli)
+                from project_rsi_cases import journal
+                records = journal(home, state).get("regressions", {})
+                result["regressions"] = sorted(records.values(), key=lambda row: row["at"], reverse=True)[:20]
             history = home / HISTORY
             if history.exists() and history.resolve() == history:
                 result["last"] = api.load(history).get("last")

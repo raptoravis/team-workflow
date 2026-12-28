@@ -105,10 +105,14 @@ def run(args, cwd, env, timeout=240):
 
 
 def extract(repo, dest, sha, web):
+    paths = ["backend", "packages", "scripts", "frontend" if web else "frontend/messages"]
+    extract_paths(repo, dest, sha, paths)
+
+
+def extract_paths(repo, dest, sha, paths):
     require(re.fullmatch("[0-9a-f]{40}", sha) and not dest.exists(), "invalid snapshot")
     archive = dest.parent / "code.zip"
-    paths = ["backend", "packages", "scripts", "frontend" if web else "frontend/messages"]
-    subprocess.run(["git", "-C", repo, "archive", "--format=zip", "-o", archive, sha, *paths,
+    subprocess.run(["git", "-C", repo, "--no-replace-objects", "archive", "--format=zip", "-o", archive, sha, *paths,
                     ":(exclude,glob)**/.env*", ":(exclude,glob)**/*.pem", ":(exclude,glob)**/*.key"],
                    check=True, timeout=150, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with zipfile.ZipFile(archive) as data:
@@ -209,20 +213,25 @@ def run_backend(case, backend, python, env):
 def run_unit(case, frontend, env):
     path = frontend.parent / (case + ".json")
     files = ["tests/unit/" + f for f in VITEST[case]]
-    result = run(["node", "node_modules/vitest/vitest.mjs", "run", *files, "--maxWorkers=2",
-                  "--reporter=json", "--outputFile", path], frontend, env)
-    require(not result.returncode and path.is_file(), "frontend tests failed")
-    data = json.loads(path.read_text(encoding="utf8"))
-    require(data["success"] is True and data["numTotalTests"] == data["numPassedTests"] > 0
-            and all(any(Path(t["name"]).as_posix().endswith(f) for t in data["testResults"]) for f in files),
-            "incomplete frontend tests")
+    count = run_vitest(frontend, env, files, path)
     if case == "journey":
         labels = set()
         for lang in ("zh-CN", "zh-TW", "en"):
             messages = json.loads((frontend / "messages" / (lang + ".json")).read_text(encoding="utf8"))["hub"]
             labels.update(messages[key].strip() for key in ("homeJourneyGoal", "homeJourneyOffered"))
         require(len(labels) == 6 and "" not in labels, "missing or conflated quest labels")
-    return {"vitest": data["numPassedTests"]}
+    return {"vitest": count}
+
+
+def run_vitest(frontend, env, files, path, *, timeout=240):
+    result = run(["node", "node_modules/vitest/vitest.mjs", "run", *files, "--maxWorkers=2",
+                  "--reporter=json", "--outputFile", path], frontend, env, timeout=timeout)
+    require(not result.returncode and path.is_file(), "frontend tests failed")
+    data = json.loads(path.read_text(encoding="utf8"))
+    require(data["success"] is True and data["numTotalTests"] == data["numPassedTests"] > 0
+            and all(any(Path(t["name"]).as_posix().endswith(f) for t in data["testResults"]) for f in files),
+            "incomplete frontend tests")
+    return data["numPassedTests"]
 
 
 def _stop_process_tree(proc):

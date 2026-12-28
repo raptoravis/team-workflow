@@ -1,0 +1,261 @@
+"""Correlate landed fixes and run bounded regression checks, without changing a ticket."""
+import hashlib
+import re
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import isolated_qa
+from general_delivery import github
+from project_rsi import HUMAN, human_decision, require, scoped
+from general_quality import labels
+from qa_paths import DOKI
+from setup_workflow import git, repository_id
+
+
+WORKFLOW = "github.com/raptoravis/team-workflow"
+SKILL = ".agents/skills/multica-team-workflow"
+GUEST = "scripts/doki_qa.mjs"
+GUEST_TEST = "tests/doki_qa.test.mjs"
+AUTH_TESTS = (
+    "tests/unit/auth/qa-credentials.test.ts", "tests/unit/auth/google.test.ts",
+    "tests/unit/components/GuestWorldHeader.test.tsx", "tests/unit/components/LoginDialogRecovery.test.tsx",
+)
+ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+def head(repo, expected, branch):
+    require(repo.is_absolute() and repo.resolve() == repo and repository_id(repo) == expected, "仓库身份不符")
+    ref = "refs/heads/" + branch
+    git(repo, "check-ref-format", ref, timeout=5)
+    sha, found = git(repo, "ls-remote", "--exit-code", "origin", ref, timeout=15).split()
+    require(found == ref and re.fullmatch("[0-9a-f]{40}", sha), "远端分支身份不符")
+    return sha
+
+
+def history(repo, sha):
+    # Read the actual branch tip even if the local checkout is behind. Never switch branches.
+    try:
+        git(repo, "--no-replace-objects", "cat-file", "-e", sha + "^{commit}", timeout=5)
+    except RuntimeError:
+        git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+            "origin", sha, timeout=25)
+    rows = git(repo, "--no-replace-objects", "log", "-512", "--format=%H%x09%P%x09%s", sha, "--", timeout=15)
+    return [line.split("\t", 2) for line in rows.splitlines() if line.count("\t") >= 2]
+
+
+def linked(repo, tip, rows, identifier):
+    """Subjects are untrusted. Retain only hashes and changed path names, never commands or text."""
+    require(re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", identifier), "工单编号无效")
+    key = re.compile(r"(?<![A-Z0-9_])" + re.escape(identifier) + r"(?![A-Z0-9_])", re.I)
+    matches, paths = [], set()
+    candidates = 0
+    for sha, parents, subject in rows:
+        if not parents or not key.search(subject):
+            continue
+        if re.match(r"^(revert\b|回滚|撤销)", subject, re.I) or candidates == 4:
+            break
+        candidates += 1
+        parent = parents.split()[0]
+        require(all(re.fullmatch("[0-9a-f]{40}", v) for v in (sha, parent)), "提交身份无效")
+        def changed(end):
+            return set(git(repo, "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv",
+                           "--name-only", "--no-renames", "-z", parent, end, "--", timeout=10).split("\0")) - {""}
+        retained = changed(sha).intersection(changed(tip))
+        if retained:
+            matches.append(sha)
+            paths.update(retained)
+    return matches, paths
+
+
+def guest_suite(root, workflow, tip, installed, env, test_digest):
+    # Test the installed helper with the matching target branch test, outside both checkouts.
+    helper = installed / GUEST
+    require(helper.is_file() and helper.resolve() == helper, "缺少已部署的 QA 入口")
+    expected = git(workflow, "--no-replace-objects", "show", f"{tip}:{SKILL}/{GUEST}", timeout=10)
+    require(helper.read_text(encoding="utf8").strip() == expected.strip(), "QA 入口与合并版本不一致")
+    test = git(workflow, "--no-replace-objects", "show", f"{tip}:{SKILL}/{GUEST_TEST}", timeout=10)
+    require(hashlib.sha256(test.encode()).hexdigest() == test_digest, "QA 测试与管理员安装版本不一致")
+    for rel, body in ((GUEST, helper.read_bytes()), (GUEST_TEST, test.encode())):
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(body)
+    result = isolated_qa.run(["node", "--test", "--test-reporter=tap",
+                              "--test-name-pattern=guest QA isolates only the local Google SDK", GUEST_TEST],
+                             root, env, timeout=30)
+    require(result.returncode == 0 and re.search(rb"(?m)^# pass 1\s*$", result.stdout)
+            and b"guest QA isolates only the local Google SDK" in result.stdout, "游客 QA 回归未通过")
+    return 1
+
+
+def frontend_suite(root, repo, tip, env, files):
+    src = root / "src"
+    isolated_qa.extract_paths(repo, src, tip, [
+        "frontend/src", "frontend/tests", "frontend/messages", "frontend/package.json",
+        "frontend/tsconfig.json", "frontend/vitest.config.ts", ":(glob)frontend/public/doki-*.js",
+        "scripts/qa-credentials.mjs"])
+    frontend = src / "frontend"
+    with isolated_qa.dependencies(frontend, repo / "frontend/node_modules", env):
+        return isolated_qa.run_vitest(frontend, env, files, root / "result.json", timeout=60)
+
+
+def suites(state, paths, workflow_paths):
+    if (state["repository"], state["branch"]) != DOKI:
+        return []
+    selected = []
+    if paths.intersection({"scripts/qa-credentials.mjs", "frontend/tests/playwright/playwright.config.ts",
+                           *("frontend/" + path for path in AUTH_TESTS)}):
+        selected.append("frontend_auth")
+    for suite, tests in isolated_qa.VITEST.items():
+        if any("frontend/tests/unit/" + path in paths and "tests/unit/" + path not in AUTH_TESTS
+               for path in tests):
+            selected.append(suite)
+    if f"{SKILL}/{GUEST}" in workflow_paths and f"{SKILL}/{GUEST_TEST}" in workflow_paths:
+        selected.append("guest_sdk")
+    return selected
+
+
+def verify(home, binding, repos, tips, selected):
+    repo, workflow = repos
+    installed = home / "releases" / binding["release"]
+    checks = {}
+    with tempfile.TemporaryDirectory(prefix="mtw-regression-") as tmp:
+        root = Path(tmp).resolve()
+        env = isolated_qa.clean_env(root)
+        for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+            env[name] = str(root)
+        if "guest_sdk" in selected:
+            try:
+                count = guest_suite(root, workflow, tips[1], installed, env, binding.get("guest_test_digest"))
+                checks["guest_sdk"] = dict(status="passed", tests=count)
+            except ERRORS as exc:
+                checks["guest_sdk"] = dict(status="failed", error=type(exc).__name__)
+        files = set(AUTH_TESTS if "frontend_auth" in selected else ())
+        for name in selected:
+            files.update("tests/unit/" + path for path in isolated_qa.VITEST.get(name, ()))
+        if files:
+            try:
+                count = frontend_suite(root, repo, tips[0], env, sorted(files))
+                checks["vitest"] = dict(status="passed", tests=count, files=len(files))
+            except ERRORS as exc:
+                checks["vitest"] = dict(status="failed", error=type(exc).__name__)
+    return checks
+
+
+def ci_evidence(state, tip):
+    """Only count completed, successful configured checks on this exact SHA as CI evidence."""
+    required = set(state.get("ci_checks") or [])
+    if not required:
+        return "not_configured"
+    page = github(state, f"commits/{tip}/check-runs?filter=latest&per_page=100")
+    rows = page["check_runs"]
+    if page["total_count"] != len(rows):
+        return "incomplete"
+    relevant = [r for r in rows if r["name"] in required and r["head_sha"] == tip]
+    if {r["name"] for r in relevant} != required:
+        return "incomplete"
+    return "passed" if all(r["status"] == "completed" and r["conclusion"] == "success"
+                           for r in relevant) else "not_green"
+
+
+def tips_for(state, repos):
+    return (head(repos[0], state["repository"], state["branch"]), head(repos[1], WORKFLOW, "main"))
+
+
+def qa_versions(home, state, binding, api):
+    """Pin the actual deployed QA helper, even if only the RSI controller was updated."""
+    releases = home / "releases"
+    expected = releases / binding["release"] / GUEST
+    require(expected.is_file() and expected.resolve() == expected, "缺少已安装的 QA 入口")
+    pattern = re.escape(releases.as_uri()) + r"/([a-f0-9]{24})/" + re.escape(GUEST)
+    versions = set()
+    for worker in state["embedded"]["pools"]["qa"]:
+        agent = api("agent", "get", worker["id"])
+        require(agent["id"] == worker["id"] and agent["workspace_id"] == state["workspace"]
+                and not agent.get("archived_at"), "QA 身份不符")
+        version, = set(re.findall(pattern, agent["instructions"]))
+        deployed = releases / version / GUEST
+        require(deployed.resolve() == deployed and deployed.read_bytes() == expected.read_bytes(),
+                "QA 运行版本尚未同步")
+        versions.add(version)
+    require(versions, "没有 QA 节点")
+    return sorted(versions)
+
+
+def check_one(home, state, binding, item, api, previous, authorize):
+    from project_rsi_cases import fingerprint
+
+    identifier = item["identifier"]
+    source = Path(binding["source"])
+    require(source.as_posix().endswith("/" + SKILL), "未找到 MTW 源仓库")
+    repos = Path(state["repo_dir"]), source.parents[2]
+    tips = tips_for(state, repos)
+    pin = dict(identifier=identifier, fingerprint=fingerprint(item), release=binding["release"],
+               guest_test_digest=binding.get("guest_test_digest"),
+               project_sha=tips[0], workflow_sha=tips[1], repository=state["repository"], branch=state["branch"])
+
+    def validate_live(selected):
+        authorize()
+        fresh = api("issue", "get", item["id"])
+        require(scoped(fresh, state) and fresh["id"] == item["id"] and fresh["identifier"] == identifier
+                and fingerprint(fresh) == pin["fingerprint"], "工单已变化")
+        return qa_versions(home, state, binding, api) if "guest_sdk" in selected else []
+
+    if previous.get("pin") == pin:
+        if previous.get("status") == "no_match":
+            return previous
+        if previous.get("status") in ("passed", "partial"):
+            if validate_live(previous["suites"]) == previous["qa_releases"]:
+                return previous
+    result = dict(pin=pin, status="no_match", human_decision=human_decision(item.get("metadata") or {}),
+                  checked_at=datetime.now(timezone.utc).isoformat())
+    project, workflow = [linked(repo, tip, history(repo, tip), identifier) for repo, tip in zip(repos, tips)]
+    result.update(project_commits=project[0], workflow_commits=workflow[0])
+    if not project[0] or not workflow[0]:
+        return result
+    selected = suites(state, project[1], workflow[1])
+    result["suites"] = selected
+    if not selected:
+        result["status"] = "uncovered"
+        try:
+            result["project_ci"] = ci_evidence(state, tips[0])
+        except ERRORS:
+            result["project_ci"] = "unavailable"
+        return result
+
+    result["qa_releases"] = validate_live(selected)
+    result["environment"] = "local_snapshot"
+    result["checks"] = verify(home, binding, repos, tips, selected)
+    if validate_live(selected) != result["qa_releases"] or tips_for(state, repos) != tips:
+        result["status"] = "stale"
+    elif not result["checks"] or any(row["status"] != "passed" for row in result["checks"].values()):
+        result["status"] = "failed"
+    elif set(result["checks"]) == {"guest_sdk", "vitest"}:
+        result["status"] = "passed"
+    else:
+        result["status"] = "partial"
+    result["finished_at"] = datetime.now(timezone.utc).isoformat()
+    return result
+
+
+def review(home, state, binding, data, items, report, api, now, authorize, *, priority=None):
+    """Rotate one eligible issue per scan, independently of the model's retry cooldown."""
+    if (report.get("hold") or not binding.get("release") or not state.get("repo_dir")
+            or state["repository"] == WORKFLOW):
+        return None
+    scanned = {r["issue"] for r in report["issues"]}
+    tracked = {case["issue"] for case in data["cases"].values()}
+    candidates = [i for i in items if scoped(i, state) and (i["id"] == priority or i["id"] in tracked
+                  or i["identifier"] in scanned and (HUMAN in labels(i) or i["status"] == "blocked"))]
+    if not candidates:
+        return None
+    records = data.setdefault("regressions", {})
+    item = min(candidates, key=lambda i: (i["id"] != priority, records.get(i["id"], {}).get("at", 0), i["id"]))
+    try:
+        result = check_one(home, state, binding, item, api, records.get(item["id"], {}), authorize)
+    except ERRORS as exc:
+        # Never include Git/CLI output, test logs or sensitive ticket text.
+        result = dict(identifier=item["identifier"], status="unavailable", error=type(exc).__name__)
+    records[item["id"]] = dict(result, at=int(now.timestamp()))
+    return records[item["id"]]
