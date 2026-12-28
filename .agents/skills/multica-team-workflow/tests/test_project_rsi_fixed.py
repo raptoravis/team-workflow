@@ -62,7 +62,7 @@ class FixedRecovery(unittest.TestCase):
                                     mtw_native_claim=json.dumps(dict(role="qa", agent="qa", ticket=fx.ticket,
                                                                      control_issue="ctrl", run_id="run")))
         m = fx.issue["metadata"]
-        if case == "chapter-travel":
+        if case in {"chapter-travel", "guest-action-save"}:
             m["mtw_result"] = fx.ticket + ":wait_fixture"
         else:
             m.update(mtw_result=fx.ticket + ":human", mtw_qa_action=fx.ticket + ":access")
@@ -78,7 +78,7 @@ class FixedRecovery(unittest.TestCase):
 
         old = release({"scripts/qa_paths.py": b"# legacy"})
         root = release({"scripts/" + name: (scripts / name).read_bytes() for name in (
-            "isolated_qa.py", "isolated_guard.py", "isolated_loopback.py", "isolated_loopback.mjs", "qa_paths.py")})
+            "isolated_qa.py", "isolated_guard.py", "isolated_loopback.py", "isolated_loopback.mjs", "isolated_guest_action.py", "qa_paths.py")})
         (fx.home / "project-rsi-binding.json").write_text(json.dumps(dict(release=root.name, scope=scope)))
         fx.agent["instructions"] = "\n".join([qa_paths.ISOLATED_MARKER, qa_paths.FIXED_MARKER,
                                                str(root / "scripts/worker.py")])
@@ -121,7 +121,7 @@ class FixedRecovery(unittest.TestCase):
                 self.assertEqual(result["fixed_qa"]["case"], case)
                 self.assertEqual([x[1] for x in fx.writes], ["status", "assign", "label"])
                 self.assertEqual(fx.issue["metadata"]["mtw_consumed"], fx.ticket)
-                if case != "chapter-travel":
+                if case not in {"chapter-travel", "guest-action-save"}:
                     self.assertEqual(fx.issue["metadata"]["mtw_qa_action"], fx.ticket + ":access")
                 self.assertFalse(fx.scan()["actions"])
                 self.execute.assert_called_once()

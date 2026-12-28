@@ -237,6 +237,8 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 手动触发巡检规则只读。管理员可先运行 `run --state-dir "<缓存目录>"` 预览，再加 `--apply` 立即处理一次。定时扫描优先检查人工单和超过 30 分钟的单，每轮最多详查 20 张，轮换覆盖。结构化扫描和复杂根因分析分开计量。最新报告在 `project-rsi-history.json`，逐案例的诊断、修复和效果跟踪在 `project-rsi-cases.json`。
 
+`guest-action-save` 使用同 SHA 的固定隔离后端执行器，核验 8 项原有存档事务测试和 3 项 Greystone 专项测试。该路径不要求 V3 公开试玩入口或英文开场页面；这些由独立页面路径验收。旧版节点因通用页面条件转人工时，RSI 核验新执行器与完整测试证据后恢复原 QA 队列，显式权限和业务决策保护仍保留。复验仍等待或转人工记为 `reblocked`，不计为已推进。
+
 **跨仓库回归。** 工作窗口内，RSI 每轮最多核对一张待分析、转人工、阻塞或已有 RSI 案例的未结工单。它以完整工单号匹配业务目标分支和 `team-workflow/main` 各最近 512 个提交的标题，逐库最多检查 4 个关联提交。仅计算已进入远端分支历史且仍有文件差异的提交。未合并分支、标题没写工单号或超出历史范围的修复可能查不到。这个检查独立于模型的重复分析冷却期。
 
 在 DokiWorlds 的 `dev` 分支上，RSI 根据改动路径选择已登记的前端单测和 MTW 游客登录隔离测试。它在临时目录中使用指定提交的源码，核对 QA 节点使用的脚本与已安装版本、MTW 主线是否一致。测试期间若分支、工单或运行版本变化，结果不能作为通过证据。相同版本和工单状态可复用已验证结果。未登记本地测试的项目仅核对目标提交的已配置 CI 检查，不执行工单提供的命令。
@@ -245,13 +247,13 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 ### 固定隔离测试与原单恢复
 
-Doki dev 的 `chapter-travel-scope`、`legacy-sqlite-migration` 和 `loopback-asset-origin` 使用固定隔离执行器。
-派单要求节点声明 `MTW_NATIVE_QA_FIXED_PATHS 1`，旧节点会记录能力缺口，不转交普通网页 QA。
+Doki dev 的 `chapter-travel-scope`、`legacy-sqlite-migration`、`guest-action-save` 和 `loopback-asset-origin` 使用固定隔离执行器。
+派单要求节点声明 `MTW_NATIVE_QA_FIXED_PATHS 2`，旧节点会记录能力缺口，不转交普通网页 QA。
 前两条路径分别核验章节 7 例和迁移 8 例，不附加页面验收。CLI 路径使用同 SHA 的真实 Next.js/FastAPI、
 临时 SQLite 合成账号及私有草稿、内存素材存储；拉取后核对素材摘要与令牌撤销，不需要真实账号授权。
 RSI 有匹配的活动修复时，Dispatch 最多等待 20 分钟，再按原有重试预算处理；不会凭修复预约解除权限保护。
 
-这三条路径补齐执行器后，未转人工的旧票可以提前结束夹具退避。已经转人工的旧票由 RSI 每轮最多复验一张。它会核实 QA 运行记录、原始票据、本套旧版本确实缺少入口，以及 QA、Dispatch、RSI 当前使用同一版本。仅处理受管 Doki dev 会话中尚未运行固定用例的 `wait_fixture`，或旧 QA 票据标记为 `access` 且可完全由上述本地隔离测试替代的情况。不会授予真实账号、设备或远端权限。
+这些路径补齐执行器后，未转人工的旧票可以提前结束夹具退避。已经转人工的旧票由 RSI 每轮最多复验一张。它会核实 QA 运行记录、原始票据、本套旧版本确实缺少入口，以及 QA、Dispatch、RSI 当前使用同一版本。仅处理受管 Doki dev 会话中尚未运行固定用例的 `wait_fixture`，或旧 QA 票据标记为 `access` 且可完全由上述本地隔离测试替代的情况。不会授予真实账号、设备或远端权限。
 
 复验期间目标提交、票据和人工决定必须保持不变。通过后 RSI 将原单恢复到 Todo、清空负责人，回读确认后最后移除人工标签。原始处理记录保留，Dispatch 签发新票，QA 重新验收。显式人工决定、额外权限要求、已有交付、在途任务、测试不完整或版本不符都会阻止恢复。固定用例执行未通过时保留人工状态，至少 30 分钟后再检查。用 `project_rsi_setup.py status --state-dir "<缓存目录>"` 的 `fixed_qa` 核对版本、用例、测试数量和重排状态。
 

@@ -214,8 +214,15 @@ def followup(home, state, api, data, now):
             runs = api("issue", "runs", item["id"])
             cutoff = time_of(case.get("applied_at") or case.get("finished") or now.isoformat()).timestamp()
             newer = [r for r in runs if r["id"] not in original and time_of(r["created_at"]).timestamp() >= cutoff]
-            case["outcome"] = dict(status="advanced" if newer else "awaiting_dispatch", runs=len(newer),
-                                   succeeded=sum(r["status"] == "completed" for r in newer), at=now.isoformat(),
+            meta = item.get("metadata") or {}
+            value = str(meta.get("mtw_result", ""))
+            prefix = str(meta.get("mtw_ticket") or "") + ":"
+            result = value[len(prefix):] if meta.get("mtw_ticket") and value.startswith(prefix) else ""
+            reblocked = HUMAN in labels(item) or result in {"human", *qa_paths.WAIT_SECONDS}
+            status = ("reblocked" if reblocked else "advanced") if newer else "awaiting_dispatch"
+            case["outcome"] = dict(status=status, runs=len(newer),
+                                   succeeded=sum(r["status"] == "completed" for r in newer) if not reblocked else 0,
+                                   at=now.isoformat(),
                                    attributed=bool(case.get("applied_at")))
 
 

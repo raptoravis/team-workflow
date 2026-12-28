@@ -17,6 +17,7 @@ from test_qa_paths import catalog, dispatch, path, sessions, nd
 
 
 PATHS = (
+    ("v3-post-action-npc-reaction-english-opening", "guest-action-save", "guest-action-save"),
     ("v3-objective-route-recap", "chapter-travel-scope", "chapter-travel"),
     ("guest-trial-save-transfer", "legacy-sqlite-migration", "legacy-sqlite-migration"),
     ("doki-cli-sdk-authoring", "loopback-asset-origin", "loopback-assets"),
@@ -77,10 +78,10 @@ class FixedRunners(unittest.TestCase):
         self.assertFalse(dispatcher._qa_repair_pending(item))
 
     def test_incomplete_backend_evidence_is_rejected(self):
-        for case in ("chapter-travel", "legacy-sqlite-migration", "loopback-assets"):
+        for case in ("chapter-travel", "legacy-sqlite-migration", "loopback-assets", "guest-action-save"):
             with tempfile.TemporaryDirectory() as directory:
                 backend = Path(directory) / "src/backend"
-                backend.mkdir(parents=True)
+                (backend / "tests").mkdir(parents=True)
                 name = runner.FIXED_CASES[case][0]
                 (backend.parent / (case + ".xml")).write_text(
                     '<testsuite><testcase name="' + name + '"/></testsuite>', encoding="utf8")

@@ -310,8 +310,8 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         f"{qa_paths.ISOLATED_MARKER}\n"
         f"{qa_paths.FIXED_MARKER}\n"
         "除下述 time-binding 和 encounter 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
-        "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration 或 loopback-assets。只运行所选一项。\n"
-        f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE\n'
+        "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save 或 loopback-assets。只运行所选一项。\n"
+        f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
         "此命令是本票唯一隔离测试入口，允许它在目标仓库忽略目录 .yunxing/validation/evaluate-scenario "
         "创建临时副本、运行测试及保存脱敏证据。等待命令结束，保留 result.json 及截图。禁止改动工作树或手动运行副本。"
         "支付、登录、存档、事件采集均用隔离夹具，DSH 用独立临时 MySQL。不得发起真实支付、操作共享库、"
@@ -319,10 +319,10 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "原先记录的 paid、login_flow、advanced_mode 和 remote_read_cache 缺口仅允许用本次隔离环境补验。"
         "隔离结果不得表述为线上实测。脚本通过且版本一致、原验收项均有证据时才按原流程完成。"
         "版本漂移走 awaiting_deploy，临时故障复查后 retry，其他未通过保留证据转人工，不得另建单。\n"
-        "chapter-travel、legacy-sqlite-migration、loopback-assets 均须增加 --expected-sha DEPLOYED_SHA，"
+        "固定路径均须用完整部署 SHA 替换 DEPLOYED_SHA，"
         "分别只对应 chapter-travel-scope、legacy-sqlite-migration、loopback-asset-origin。前两项是纯后端路径，"
         "固定入口直接运行同 SHA 章节7例与迁移8例，包括金币条件、跨批次、冲突回滚、清理及恢复；不要求额外页面或HTTP证据。"
-        "此专项验收范围适用于上述路径的已有工单，替代其通用页面条款，不减少路径行为断言。"
+        "guest-action-save 只对应同名 guest 路径，固定入口运行原有8例及Greystone连续动作、回滚和提交确认丢失3例，核对禁网、禁子进程和临时SQLite证据；这是旧版游客事务协议，不要求V3公开剧本、英文开场或浏览器。此专项验收范围适用于上述纯后端路径的已有工单，替代其通用页面条款，不减少路径行为断言。"
         "loopback-assets 使用一次性 SQLite 合成账号、私有草稿和内存素材存储，运行真实 Next.js → FastAPI → CLI "
         "pull --assets、转发来源回退及恢复、匿名拒绝和凭据撤销。无需共享账号或 DOKI-207 授权，禁止自行批准设备或放开 auth 守卫。"
         "此 CLI 路径只核对接口文档的浏览器异常，不要求创作页面交互。"
