@@ -47,13 +47,13 @@
       "priority": "P1",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
       "change": "Explorebot 先执行零 Token 本地/远端探针（功能清单新鲜度、按 P0>P1>P2 排序的缺测功能推荐、验证技能漂移），再按空闲 QA 槽位轮转派发单功能单路径探索、每 4 轮一次的单模块单视角重构审计及每 48 小时一次的大模块全清单维护（sweep），并支持 `audit_modules` 白名单与 CLI 提示词净化第 5 视角。统一草案和直接派单入口共用会话选择器，依次尝试 sweep、refactor、功能路径。",
-      "focus": "验证 QA 功能路径优先级轮转、暂缓状态冷却、`audit_modules` 白名单模块发现与重构/维护会话生成。 在 test_qa_snapshot.py 模拟引导树落后、缺少目标对象和源分支在准备期间移动。 在 test_native_dispatch.py 模拟普通 QA、维护审计和 sweep 混排，含同时间戳记录与超过 30 项的候选集。",
+      "focus": "验证 QA 功能路径优先级轮转、暂缓状态冷却、`audit_modules` 白名单模块发现与重构/维护会话生成。 在 test_qa_snapshot.py 模拟引导树落后、缺少目标对象和源分支在准备期间移动。 在 test_native_dispatch.py 模拟普通 QA、维护审计和 sweep 混排，含同时间戳记录与超过 30 项的候选集。 运行 sandbox_harness.py 的 explore-audit，预置 tools 常规审计视角的已完成记录。",
       "regression": {
         "id": "reg-explore-audit-whitelist",
         "priority": "P1",
         "precondition": "配置 `qa_surface=cli` 与 `audit_modules` 白名单（含 `.agents/skills/multica-team-workflow/*` 与 `tools`），在离线树桩下运行模块发现与重构选点。",
         "expected": "仅白名单内实际存在的模块被纳入审计，排除非目标技能目录，首轮点前缀目录生成的重构目标 slug 合法且核心模块标为 P0，常规未配置项目仍自动忽略 `.agents`。",
-        "evidence": "sandbox_harness.py journey-explore-audit.json 与 test_rsi_surface.py 覆盖白名单；test_unified_intake.py 覆盖两种入口的路径去重与部署门禁。 test_qa_snapshot.py 与 test_native_dispatch.py 覆盖固定提交快照和维护目标轮转。"
+        "evidence": "sandbox_harness.py journey-explore-audit.json 与 test_rsi_surface.py 覆盖白名单；test_unified_intake.py 覆盖两种入口的路径去重与部署门禁。 test_qa_snapshot.py 与 test_native_dispatch.py 覆盖固定提交快照和维护目标轮转。 journey-explore-audit.json 返回 workflow-prompt-efficiency 视角及 cli_refactor_target。"
       },
       "paths": [
         {
@@ -83,6 +83,13 @@
           "requires": [],
           "focus": "在 test_native_dispatch.py 模拟普通 QA、维护审计和 sweep 混排，含同时间戳记录与超过 30 项的候选集。",
           "expected": "维护审计轮转模块和检查角度，先筛选再取最近记录，同时间戳的记录均计入；sweep 不改变维护节拍。"
+        },
+        {
+          "id": "cli-lens-rotation",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 sandbox_harness.py 的 explore-audit，预置 tools 常规审计视角的已完成记录。",
+          "expected": "journey-explore-audit.json 返回 workflow-prompt-efficiency 视角及 cli_refactor_target。"
         }
       ]
     },
@@ -116,7 +123,7 @@
       "priority": "P2",
       "commit": "c2311ad87dab49bf10409f48560475cf5f15d5ef",
       "change": "针对 `dokiworlds@dev` 项目提供按 SHA 复用的 `doki_local_server.py` 生命周期管理、跨 Windows/POSIX 的 `doki_qa.mjs` 固定测试号文件锁与免费复核保护，以及 `isolated_qa.py` 本地隔离支付/过户/DSH 验证入口。",
-      "focus": "验证本地服务生命周期回收、POSIX/Windows 账号位互斥锁、创作检查点重试门禁及非 Doki 仓库完全不激活该分支的隔离性。",
+      "focus": "验证本地服务生命周期回收、POSIX/Windows 账号位互斥锁、创作检查点重试门禁及非 Doki 仓库完全不激活该分支的隔离性。 运行 test_doki_local_server.py 的已租用服务探针失败用例。 用 test_doki_story.py 离线验证故事任务的派单范围与部署、账号位、票据守卫。 运行 test_doki_story.py 的证据包绑定及续领用例。",
       "paths": [
         {
           "id": "doki-helper-contracts",
@@ -131,6 +138,34 @@
           "requires": [],
           "focus": "在 `team-workflow@rsi` 等非 Doki 作用域调用 `doki_qa_instructions` 与 `qa_paths.paths_for`。",
           "expected": "`doki_qa_instructions` 返回空串，Doki 专属隐式 requires 规则对其他仓库完全休眠。"
+        },
+        {
+          "id": "leased-server-probe",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 test_doki_local_server.py 的已租用服务探针失败用例。",
+          "expected": "探针短暂失败时保留活动租约和原服务。"
+        },
+        {
+          "id": "story-assignment-guards",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 test_doki_story.py::StoryTests.test_only_assigned_regular_free_story_paths，使用离线任务与票据夹具核对故事准备入口。",
+          "expected": "仅受管来源、当前作用域、已派发的 creator/free_story 路径通过；guest、普通 gameplay、越权 requires、旧票及隔离任务被拒绝。不发起真实故事生成。"
+        },
+        {
+          "id": "story-deployment-guards",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 test_doki_story.py::StoryTests.test_live_deployment_slot_and_ticket_are_required，以离线服务与运行夹具检查部署、账号位及票据绑定。",
+          "expected": "仅同 SHA 本地部署、活动租约、独占账号位与当前 Run 通过；仓库、分支、部署漂移、过期 Run 及环境覆盖被拒绝。不使用跨项目账号或服务。"
+        },
+        {
+          "id": "story-evidence-ticket",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 test_doki_story.py 的证据包绑定及续领用例。",
+          "expected": "新扣费也必须匹配本次证据包，只有已关闭且此前豁免的故事可以续领，缺少样本与执行覆盖分别记录。"
         }
       ]
     }

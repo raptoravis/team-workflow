@@ -9,13 +9,13 @@
       "priority": "P0",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
       "change": "tools/rsi.py 将自举环境隔离在工作检出目录之外（默认 `<parent>/mtw-rsi`），首次安装全部 Git 交付授权默认 `deny`，提供 `status` 混合版本检测、临时工作树三阶段 `promote` 预检升级与基于 `promotion-ledger.json` 的一键 `rollback`。候选 Wizard 同步并核验节点后才快进引导仓并记账，支持补全中断的发布。 支持回执的候选复用完整契约套件的隔离运行时校验，其他门禁完成后比对候选发布标识。旧候选继续执行独立隔离校验。",
-      "focus": "验证树内路径拒绝、默认全 `deny` 授权、`status` 混合快照检测、`promote` 预检失败零破坏及 `rollback` 版本恢复。在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。 验证候选运行时回执复用与旧候选兼容。",
+      "focus": "验证树内路径拒绝、默认全 `deny` 授权、`status` 混合快照检测、`promote` 预检失败零破坏及 `rollback` 版本恢复。在隔离引导仓模拟节点同步失败、本地分支分叉或工作树有改动，以及节点已更新但引导仓首次快进失败后再次执行 promote。 验证候选运行时回执复用与旧候选兼容。 用 tools/test_rsi.py 模拟预览、回滚、目标变化及 drain 中 tip 漂移。 运行 tools/test_rsi_autopilot.py 的触发器形态、跨午夜间隔、分钟变更中断与撤权用例。 运行 tools/test_rsi_autopilot.py 的巡检发布预览、完整性检查与升级用例。 运行 tools/test_rsi_autopilot.py 的交接、超时、写响应丢失和并发人工变更用例。",
       "regression": {
         "id": "reg-rsi-isolation-and-canary-promote",
         "priority": "P0",
         "precondition": "在临时目录构造模拟开发检出仓与独立 `mtw-rsi` 根目录，准备两版不同快照哈希的候选提交。",
         "expected": "将 `--root` 指入开发检出目录内立即拒绝；预览模式不改动引导仓当前 HEAD 与台账；仅预检全绿且全部注册节点快照版本统一后才原子更新 `promotion-ledger.json`，`rollback` 精确回退到上一版提交与快照。节点同步失败时保留原 HEAD 和台账，分叉或脏树在运行 Wizard 前被拒绝。再次执行时核验节点版本、快进引导仓并补记台账，保留上一次确认发布作为回滚基线。 回执缺失、无效或与当前候选不符时在运行 Wizard 前停止。",
-        "evidence": "tools/test_rsi.py 的 test_promote_rejects_clean_divergent_seed_before_wizard_then_retries 覆盖干净工作树分叉后修正分支并重试。 tools/test_rsi.py 覆盖完整套件成功才签发回执、匹配回执复用、候选漂移拒绝和旧候选独立校验。"
+        "evidence": "tools/test_rsi.py 的 test_promote_rejects_clean_divergent_seed_before_wizard_then_retries 覆盖干净工作树分叉后修正分支并重试。 tools/test_rsi.py 覆盖完整套件成功才签发回执、匹配回执复用、候选漂移拒绝和旧候选独立校验。 定时预览要求匹配发布回执，手动回滚与定时发布共享写锁，tip 漂移在同一暂停窗口内重验。 单一定时触发器按两小时节奏运行，分钟变更可续跑，撤权后写入被拒绝。 预览拒绝旧巡检 cron，只发布已预检指令和两个注册 profile，入口只接受固定且完整的发布版本。 发布前等待工单交接和合并，失败恢复本流程持有的限制，保留其他操作者的暂停。"
       },
       "paths": [
         {
@@ -45,6 +45,34 @@
           "requires": [],
           "focus": "在隔离候选中分别验证匹配、缺失和过期的运行时回执、契约失败以及旧候选兼容。",
           "expected": "匹配回执跳过重复隔离校验。声明回执支持的候选在缺失或不匹配时停止，契约失败也停止。旧候选执行独立隔离校验，成功后才进入兼容性预演。"
+        },
+        {
+          "id": "scheduled-verified-promotion",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 tools/test_rsi.py 模拟预览、回滚、目标变化及 drain 中 tip 漂移。",
+          "expected": "定时预览要求匹配发布回执，手动回滚与定时发布共享写锁，tip 漂移在同一暂停窗口内重验。"
+        },
+        {
+          "id": "autopilot-reconcile",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 tools/test_rsi_autopilot.py 的触发器形态、跨午夜间隔、分钟变更中断与撤权用例。",
+          "expected": "单一定时触发器按两小时节奏运行，分钟变更可续跑，撤权后写入被拒绝。"
+        },
+        {
+          "id": "inspection-release",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 tools/test_rsi_autopilot.py 的巡检发布预览、完整性检查与升级用例。",
+          "expected": "预览拒绝旧巡检 cron，只发布已预检指令和两个注册 profile，入口只接受固定且完整的发布版本。"
+        },
+        {
+          "id": "promotion-drain-restoration",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 tools/test_rsi_autopilot.py 的交接、超时、写响应丢失和并发人工变更用例。",
+          "expected": "发布前等待工单交接和合并，失败恢复本流程持有的限制，保留其他操作者的暂停。"
         }
       ]
     },
@@ -54,13 +82,13 @@
       "priority": "P1",
       "commit": "eab0055568a4ad9b931d00c9e15cd3bc64970544",
       "change": "`.mtw/verify/scripts/sandbox_harness.py` 提供 `launch`、`doctor`、`drive`、`cleanup` 四阶段离线端到端 CLI 验证闭环，清洗环境变量并拦截所有非种子仓只读 Git 子进程与平台调用，保证在清理沙盒后树外独立证据依然完整留存。",
-      "focus": "在树外独立临时目录完整运行 `launch -> doctor -> drive --journey all -> cleanup` 并核验退出码、子进程拦截与留存证据文件。",
+      "focus": "在树外独立临时目录完整运行 `launch -> doctor -> drive --journey all -> cleanup` 并核验退出码、子进程拦截与留存证据文件。 运行离线沙盒的 explore-audit 并读取 journey-explore-audit.json。",
       "regression": {
         "id": "reg-hermetic-sandbox-lifecycle",
         "priority": "P1",
         "precondition": "在仓库目录之外创建两个互不嵌套的临时目录 `SANDBOX_DIR` 与 `EVIDENCE_DIR`。",
         "expected": "`launch`、`doctor`、`drive --journey all`（wizard-preview、explore-audit、work-window）与 `cleanup` 全部退出码为 0；沙盒目录被彻底销毁且 `$EVIDENCE_DIR/verify-summary.json` 中 `ok=true`；传入树内或互嵌目录立即拒绝。",
-        "evidence": "tools/test_sandbox_harness.py 与 verify-summary.json 结构化回执。"
+        "evidence": "tools/test_sandbox_harness.py 与 verify-summary.json 结构化回执。 结果包含 CLI 维护视角目标并验证 workflow-prompt-efficiency 轮转。"
       },
       "paths": [
         {
@@ -76,6 +104,13 @@
           "requires": [],
           "focus": "测试将 `--sandbox-dir` 或 `--evidence-dir` 指向仓库内部、两者相互嵌套或重定向目录时的防御行为。",
           "expected": "在触碰文件系统破坏前抛出明确的目录隔离校验错误。"
+        },
+        {
+          "id": "explore-audit-evidence",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行离线沙盒的 explore-audit 并读取 journey-explore-audit.json。",
+          "expected": "结果包含 CLI 维护视角目标并验证 workflow-prompt-efficiency 轮转。"
         }
       ]
     },

@@ -99,7 +99,7 @@
       "priority": "P0",
       "commit": "7af4cb2cafa821a59101563ff67ca8d7b361d4b3",
       "change": "runtime_bundle.py 按源码内容哈希生成 24 位不可变 `releases/<hash>/scripts` 快照，发布前执行全量 AST 语法编译、未定义全局符号检查与核心模块隔离进程导入验证，使运行态节点与源码工作树解耦。",
-      "focus": "验证快照哈希确定性、注入未定义符号或语法错误时的发布阻断，以及隔离进程全模块导入自检。",
+      "focus": "验证快照哈希确定性、注入未定义符号或语法错误时的发布阻断，以及隔离进程全模块导入自检。 运行 test_runtime_bundle.py 的 staging 导入用例与 test_runtime_release.py 的角色编码用例。",
       "paths": [
         {
           "id": "snapshot-ast-and-import-gate",
@@ -114,6 +114,13 @@
           "requires": [],
           "focus": "在临时技能副本中注入未定义全局变量引用，测试快照构建门禁。",
           "expected": "构建立即失败且不落盘残缺快照目录，不影响已安装旧版快照运行。"
+        },
+        {
+          "id": "staging-import-context",
+          "profile": "creator",
+          "requires": [],
+          "focus": "运行 test_runtime_bundle.py 的 staging 导入用例与 test_runtime_release.py 的角色编码用例。",
+          "expected": "导入探针使用指定环境和 staging 目录，UTF-8 安全配置仅传给 Dev 和 Verify。"
         }
       ]
     },

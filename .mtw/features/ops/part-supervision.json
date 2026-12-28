@@ -9,13 +9,13 @@
       "priority": "P1",
       "commit": "7af4cb2cafa821a59101563ff67ca8d7b361d4b3",
       "change": "管理员套件默认启用工作日 09:00–17:00（Asia/Shanghai）循环排班：窗口外自动进入 `drain` 模式停找新活、做完在途工单后暂停托管自动化，并在下个工作日开窗时由本机零 Token Watchdog 自动恢复；支持 `work_window.py` 加班覆盖、立即收尾与手动急停。",
-      "focus": "验证循环排班时段开闭判定、到期进入 drain 在途放行与新单拦截、收尾完成自动暂停及 `--pause-now` 抑制自动恢复契约。 在收尾窗口中仅保留在途 Dev 任务，触发 QA 调度。",
+      "focus": "验证循环排班时段开闭判定、到期进入 drain 在途放行与新单拦截、收尾完成自动暂停及 `--pause-now` 抑制自动恢复契约。 在收尾窗口中仅保留在途 Dev 任务，触发 QA 调度。 用 test_work_window.py 跑关窗后已确认权益等待、过期记录、人工覆盖与开窗恢复用例。 用 test_work_window.py 模拟 QA 收尾时仅有 intake 草案、旧票结果及本票结果。",
       "regression": {
         "id": "reg-work-window-schedule-and-drain",
         "priority": "P1",
         "precondition": "构造工作日 09:00-17:00（Asia/Shanghai）排班记录，分别注入窗口内时间、窗口外含在途工单与窗口外无在途工单状态。",
         "expected": "窗口内正常派发探索与新单；窗口外停止新探索与收单但继续推进已有未结工单至完成，全部收尾后自动暂停；手动 `--pause-now` 后次日不自动恢复。",
-        "evidence": "sandbox_harness.py journey-work-window.json 与 test_work_window.py 断言结果。 test_work_window.py 覆盖收尾窗口只剩 Dev 任务时的 QA 调度。"
+        "evidence": "sandbox_harness.py journey-work-window.json 与 test_work_window.py 断言结果。 test_work_window.py 覆盖收尾窗口只剩 Dev 任务时的 QA 调度。 有效等待延期并在开窗后恢复，过期记录跳过，人工覆盖生效。 只有当前票据结果满足结单门禁。"
       },
       "paths": [
         {
@@ -38,6 +38,20 @@
           "requires": [],
           "focus": "在收尾窗口中仅保留在途 Dev 任务，触发 QA 调度。",
           "expected": "已有 Dev 任务继续收尾，空闲 QA 跳过部署与清单探测。"
+        },
+        {
+          "id": "off-hours-benefit-wait",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_work_window.py 跑关窗后已确认权益等待、过期记录、人工覆盖与开窗恢复用例。",
+          "expected": "有效等待延期并在开窗后恢复，过期记录跳过，人工覆盖生效。"
+        },
+        {
+          "id": "qa-drain-current-ticket",
+          "profile": "creator",
+          "requires": [],
+          "focus": "用 test_work_window.py 模拟 QA 收尾时仅有 intake 草案、旧票结果及本票结果。",
+          "expected": "只有当前票据结果满足结单门禁。"
         }
       ]
     },
