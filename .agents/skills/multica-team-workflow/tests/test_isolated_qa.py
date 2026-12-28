@@ -149,6 +149,7 @@ class Sandbox(unittest.TestCase):
                 meta["mtw_consumed"] = ticket
                 io.runs[item["id"]][0]["status"] = "completed"
                 io.agents[0]["instructions"] += "\n" + qa_paths.ISOLATED_MARKER
+                io.agents[0]["instructions"] += "\n" + qa_paths.FIXED_MARKER
                 io.issues["ctrl-1"]["metadata"][nd.WORK_WINDOW_KEY] = nd.encode_work_window(
                     dict(mode="drain", state="armed", timezone="UTC", issue_ids=[item["id"]]))
                 result = f.dispatch(io)

@@ -243,6 +243,18 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 运行 `project_rsi_setup.py status --state-dir "<缓存目录>"` 查看 `regressions` 中最近 20 条记录。每条记录包含工单号、两个仓库的版本和关联提交。双侧测试通过记为 `passed`，仅一侧测试通过记为 `partial`。未找到双侧提交为 `no_match`，没有适用的本地测试为 `uncovered`。测试失败、证据过期或无法核实分别显示 `failed`、`stale` 或 `unavailable`。结果仅覆盖列出的测试，不能证明真实第三方登录、凭据轮换或历史日志清理完成。回归检查不会自动关闭工单或撤销人工保护。
 
+### 固定隔离测试与原单恢复
+
+Doki dev 的 `chapter-travel-scope`、`legacy-sqlite-migration` 和 `loopback-asset-origin` 使用固定隔离执行器。
+派单要求节点声明 `MTW_NATIVE_QA_FIXED_PATHS 1`，旧节点会记录能力缺口，不转交普通网页 QA。
+前两条路径分别核验章节 7 例和迁移 8 例，不附加页面验收。CLI 路径使用同 SHA 的真实 Next.js/FastAPI、
+临时 SQLite 合成账号及私有草稿、内存素材存储；拉取后核对素材摘要与令牌撤销，不需要真实账号授权。
+RSI 有匹配的活动修复时，Dispatch 最多等待 20 分钟，再按原有重试预算处理；不会凭修复预约解除权限保护。
+
+这三条路径补齐执行器后，未转人工的旧票可以提前结束夹具退避。已经转人工的旧票由 RSI 每轮最多复验一张。它会核实 QA 运行记录、原始票据、本套旧版本确实缺少入口，以及 QA、Dispatch、RSI 当前使用同一版本。仅处理受管 Doki dev 会话中尚未运行固定用例的 `wait_fixture`，或旧 QA 票据标记为 `access` 且可完全由上述本地隔离测试替代的情况。不会授予真实账号、设备或远端权限。
+
+复验期间目标提交、票据和人工决定必须保持不变。通过后 RSI 将原单恢复到 Todo、清空负责人，回读确认后最后移除人工标签。原始处理记录保留，Dispatch 签发新票，QA 重新验收。显式人工决定、额外权限要求、已有交付、在途任务、测试不完整或版本不符都会阻止恢复。固定用例执行未通过时保留人工状态，至少 30 分钟后再检查。用 `project_rsi_setup.py status --state-dir "<缓存目录>"` 的 `fixed_qa` 核对版本、用例、测试数量和重排状态。
+
 无人干预试验可在启动前运行 `project_rsi_setup.py run --state-dir "<缓存目录>" --apply --unattended-validation`，单独资助普通筛选选出的一个案例及有限修订。该入口不能指定工单或补充目标，不增加处理权限，也不能清除人工决策保护；额度一小时失效且不可重复扩展。诊断完成或请求人工不算闭环，必须核对原单由原流水线完成。
 
 项目 RSI 的自动分析和修订不设每日总量上限，同时仅运行 1 个案例。报告按滚动 24 小时统计，`daily` 为自动用量，`operator_daily` 为管理员验证用量，`total_daily` 为合计，`daily_limit` 为 `null`。修订沿用原案例的计量类别。

@@ -390,7 +390,10 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                 result["regressions"] = sorted(records.values(), key=lambda row: row["at"], reverse=True)[:20]
             history = home / HISTORY
             if history.exists() and history.resolve() == history:
-                result["last"] = api.load(history).get("last")
+                log = api.load(history)
+                result["last"] = log.get("last")
+                result["fixed_qa"] = sorted(log.get("fixed_qa", {}).values(),
+                                            key=lambda row: row["at"], reverse=True)[:20]
         return result
 
 

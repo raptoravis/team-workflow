@@ -15,6 +15,7 @@ from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, r
 from project_rsi_runtime import agent_name
 from resources import save
 from worker_context import preview
+import qa_paths
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
@@ -24,6 +25,7 @@ EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "script
             "scripts/intake_handoff.py", "scripts/general_followup.py", "scripts/general_metrics.py",
             "scripts/issue_workspace.py", "scripts/instructions.py",
             "scripts/doki_qa.mjs", "scripts/doki_local_server.py",
+            "scripts/qa_paths.py", "scripts/isolated_qa.py",
             *{"templates/" + name + ".tmpl" for name in ("multica-dispatchbot-coordinator",
                 "multica-explorebot-coordinator", "multica-devbot-fixer", "multica-reviewbot-reviewer",
                 "multica-issuebot-intake", "multica-qabot-runner")}}
@@ -93,6 +95,44 @@ def case_dir(home, key):
     path = home / "project-rsi-cases" / key
     require(path.resolve() == path, "RSI 案例路径重定向")
     return path
+
+
+def reserve_qa_repair(state, api, key, case, item):
+    """Expose only a bounded scheduling hold on the Issue, shared by every dispatcher."""
+    m = item.get("metadata") or {}
+    claim = obj(m.get("mtw_native_claim"))
+    if claim.get("role") != "qa" or not claim.get("run_id"):
+        return
+    require(scoped(item, state) and fingerprint(item) == case["fingerprint"]
+            and claim.get("ticket") == m.get("mtw_ticket"), "修复预约的原票已变化")
+    record = dict(scope=scope_digest(state), case=key, ticket=m["mtw_ticket"], run=claim["run_id"],
+                  since=case["at"], until=case["at"] + MAX_MINUTES * 60)
+    fresh = api("issue", "get", item["id"])
+    existing = obj(fresh["metadata"].get(qa_paths.REPAIR_KEY))
+    require(scoped(fresh, state) and fingerprint(fresh) == case["fingerprint"]
+            and (not qa_paths.repair_pending(fresh, record["scope"], case["at"])
+                 or existing.get("case") in (key, case.get("previous"))), "原票已变化或存在其他 QA 修复预约")
+    value = json.dumps(record, separators=(",", ":"))
+    api("issue", "metadata", "set", item["id"], "--key", qa_paths.REPAIR_KEY, "--type", "string", "--value", value)
+    saved = api("issue", "get", item["id"])
+    require(saved["metadata"].get(qa_paths.REPAIR_KEY) == value and fingerprint(saved) == case["fingerprint"],
+            "修复预约回读失败")
+
+
+def release_qa_repairs(state, api, data, authorize):
+    pending = {"reserved", "running", "submitted", "waiting", "patch_pending", "needs_revision"}
+    for key, case in data["cases"].items():
+        if case.get("status") in pending or case.get("repair_released"):
+            continue
+        item = api("issue", "get", case["issue"])
+        record = obj((item.get("metadata") or {}).get(qa_paths.REPAIR_KEY))
+        if record.get("case") == key and record.get("scope") == scope_digest(state):
+            authorize()
+            fresh = api("issue", "get", item["id"])
+            require(scoped(fresh, state), "修复预约工单范围变化")
+            if obj((fresh.get("metadata") or {}).get(qa_paths.REPAIR_KEY)) == record:
+                api("issue", "metadata", "delete", item["id"], "--key", qa_paths.REPAIR_KEY)
+        case["repair_released"] = True
 
 
 def check_engineer(b, state, api):
@@ -428,6 +468,7 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
         data["cases"][key] = current
         authorize()
         save(home / JOURNAL, data)
+        reserve_qa_repair(state, api, key, current, item)
         api("autopilot", "trigger", binding["engineer"]["rule"])
         return dict(created=item["identifier"], case=key, revision=current["attempt"])
     return None
@@ -540,6 +581,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
                 save(home / JOURNAL, data)
     followup(home, state, api, data, now)
     if scheduled:
+        release_qa_repairs(state, api, data, authorize)
         wake_repaired(home, state, data, api, now, authorize)
     active = [r for r in runs if r["status"] not in RUN_TERMINAL]
     usage = budget_usage(data, now)
@@ -560,7 +602,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     # Paused Dispatch is observed but RSI still diagnoses the queue. Explicit
     # operator holds, quota failures or a paused reasoning rule block new model work.
     stopped = report.get("hold") not in (None, "派单规则已暂停")
-    if (not scheduled or stopped or rule["status"] != "active" or agent["status"] != "idle"
+    if (not scheduled or stopped or report.get("fixed_qa") or rule["status"] != "active" or agent["status"] != "idle"
             or active
             or any(c.get("status") in {"reserved", "running"} for c in data["cases"].values())):
         return summary
@@ -607,6 +649,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     authorize()
     require(api("issue", "get", item["id"])["revision"] == item["revision"], "分析派发前工单已变化")
     save(home / JOURNAL, data)
+    reserve_qa_repair(state, api, key, case, item)
     api("autopilot", "trigger", e["rule"])
     summary.update(created=item["identifier"], case=key)
     return summary
@@ -697,7 +740,7 @@ def refresh_controller_baseline(home, binding, case, root):
     signed = home / "releases" / binding["release"]
     changed = False
     for rel, before in list(case["base"].items()):
-        if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker|_regression)?\.py", rel):
+        if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed)?\.py", rel):
             continue
         candidate = root / "candidate" / rel
         current = source / rel

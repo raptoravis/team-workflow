@@ -321,6 +321,8 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     recent_ids = {k: v for k, v in log.get("seen", {}).items() if v > now_ts - 7 * 86400}
     recent_ids.update({r["id"]: now_ts for r in items})
     guards = {k: v for k, v in log.get("guards", {}).items() if k in recent_ids}
+    if "fixed_qa" in log:
+        log["fixed_qa"] = {k: v for k, v in log["fixed_qa"].items() if k in recent_ids}
     log.update(events=events, seen=recent_ids, guards=guards)
     report = dict(scope=scope, observed_at=now.isoformat(), scanned=len(items), hold=held, issues=[],
                   actions=[], outcomes=[], unattended=0, preview=not scheduled)
@@ -394,6 +396,11 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
         detail["role"] = workers[aid]["role"]
         if human:
             key = "recover/" + iid
+            if workers[aid]["role"] == "qa" and detail["cause"] in ("manual", "qa_reported_human", "qa_exhausted_wait_fixture"):
+                from project_rsi_fixed import recover
+                recover(home, state, api, item, workers[aid], meta, log, report, detail, now,
+                        scheduled=scheduled, fresh_control=fresh_control)
+                continue
             if detail["cause"] == "qa_exhausted_wait_guard" and workers[aid]["role"] == "qa":
                 if guards.get(iid, {}).get("run") != claim.get("run_id"):
                     guards[iid] = dict(run=claim.get("run_id"), release=worker_release(api("agent", "get", aid)))

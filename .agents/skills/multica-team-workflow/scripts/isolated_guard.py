@@ -6,7 +6,7 @@ import sys
 import threading
 
 
-def install(root):
+def install(root, *, loopback=False):
     root = Path(root).resolve(strict=True)
     readers = (root, Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), Path(__file__).resolve().parent)
     local = threading.local()
@@ -29,6 +29,11 @@ def install(root):
     def audit(event, args):
         if event.startswith("socket.") and event not in {
                 "socket.__new__", "socket.gethostname", "socket.getservbyname", "socket.getservbyport"}:
+            if loopback and event in {"socket.bind", "socket.connect", "socket.getaddrinfo"}:
+                address = args[0] if event == "socket.getaddrinfo" else args[1]
+                host = address[0] if isinstance(address, tuple) else address
+                if host in {"127.0.0.1", "::1", "localhost"}:
+                    return
             if (getattr(local, "pair", False) and event in {"socket.bind", "socket.connect", "socket.getaddrinfo"}
                     and isinstance(args[1] if event != "socket.getaddrinfo" else args[0], (tuple, str))):
                 address = args[1] if event != "socket.getaddrinfo" else args[0]

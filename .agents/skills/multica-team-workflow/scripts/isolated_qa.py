@@ -22,6 +22,9 @@ from resources import save
 
 HERE = Path(__file__).resolve().parent
 SCOPE = {
+    "chapter-travel": ("v3-objective-route-recap", "chapter-travel-scope"),
+    "legacy-sqlite-migration": ("guest-trial-save-transfer", "legacy-sqlite-migration"),
+    "loopback-assets": ("doki-cli-sdk-authoring", "loopback-asset-origin"),
     "publish-diagnostics": ("creator-auto-publish-playability-gate", "creator-publish-diagnostics"),
     "billing": ("billing-membership-checkout-ledger", None),
     "campaign": ("ad-landing-launch-promo", None),
@@ -39,7 +42,31 @@ TIME_CASES = (
     "test_mismatched_executor_still_raises_interaction_without_shared_executor[op.observe]",
     "test_mismatched_executor_still_raises_interaction_without_shared_executor[op.move]",
 )
+CHAPTER_CASES = (
+    "test_shared_room_does_not_unlock_later_only_rooms_or_quests[room_start]",
+    "test_shared_room_does_not_unlock_later_only_rooms_or_quests[room_vault]",
+    "test_closed_chapter_is_unreachable_in_authoritative_play",
+    "test_clearing_the_first_chapter_opens_the_next_one",
+    "test_an_early_offer_waits_until_its_chapter_opens",
+    "test_a_playable_cap_ends_the_slice_and_keeps_later_chapters_closed",
+    "test_map_checkpoints_record_blocked_and_opened_routes",
+)
+MIGRATION_CASES = (
+    "test_empty_saves_still_migrate_clocks_and_reset_operations",
+    "test_save_order_and_skips_across_batches",
+    "test_second_batch_conflict_rolls_back_without_reading_the_rest",
+    "test_alembic_upgrade_0004_conflict_rolls_back_temp_table_and_retries",
+    "test_alembic_upgrade_0004_cleans_leftover_empty_temp_table",
+    "test_alembic_upgrade_0004_preserves_populated_temp_table",
+    "test_non_transactional_ddl_conflict_drops_temp_table_and_retries",
+    "test_legacy_sqlite_direct_upgrade_starts_transaction_for_ddl",
+)
+FIXED_CASES = {"chapter-travel": CHAPTER_CASES, "legacy-sqlite-migration": MIGRATION_CASES,
+               "loopback-assets": ("test_pull_draft_loopback_forwarded_host_origin",)}
 PYTEST = {
+    "chapter-travel": ["test_chapter_slice.py::" + name for name in CHAPTER_CASES],
+    "legacy-sqlite-migration": ["test_account_scoped_saves_migration.py"],
+    "loopback-assets": ["test_authoring_cli.py::test_pull_draft_loopback_forwarded_host_origin"],
     "publish-diagnostics": ["creator/test_auto_publish_playability_gate.py::TestTrilingualPublishGateAndDiagnostics::" + name
         for name in ("test_publish_endpoint_localizes_gate_rejections_in_all_locales",
                      "test_publish_endpoint_rejects_unmaterialized_oss_content_with_coded_409_in_all_locales")],
@@ -84,20 +111,20 @@ def clean_env(root):
                 LP_BACKEND_URL="http://127.0.0.1:1", E2E_POSTHOG_ACCEPTANCE="0")
 
 
-def run(args, cwd, env, timeout=240):
+def run(args, cwd, env, timeout=240, *, input=None):
     str_args = [os.fspath(a) for a in args]
     with subprocess.Popen(
         str_args,
         cwd=cwd,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         start_new_session=(os.name != "nt"),
     ) as proc:
         try:
-            stdout, _ = proc.communicate(timeout=timeout)
+            stdout, _ = proc.communicate(input=input, timeout=timeout)
         except subprocess.TimeoutExpired:
             _stop_process_tree(proc)
             raise
@@ -149,13 +176,14 @@ def dependencies(frontend, modules, env):
 def run_backend(case, backend, python, env):
     report = backend.parent / (case + ".xml")
     args = [python, "-m", "pytest", "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
-    if case == "publish-diagnostics":
-        args = [python, "-I", HERE / "isolated_guard.py", backend.parent.parent,
+    if case == "publish-diagnostics" or case in FIXED_CASES:
+        args = [python, "-I", "-X", "utf8", HERE / "isolated_guard.py", backend.parent.parent,
                 "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
         env = dict(env, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", DATABASE_URL="sqlite:///:memory:", APP_ENV="dev",
                    HOME=str(backend.parent.parent), USERPROFILE=str(backend.parent.parent),
                    MTW_PUBLISH_PROOF=str(backend.parent / "publish-proof.ndjson"))
-        args.extend(["-p", "isolated_publish"])
+        if case == "publish-diagnostics":
+            args.extend(["-p", "isolated_publish"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -169,6 +197,10 @@ def run_backend(case, backend, python, env):
     names = [t.get("name", "") for t in tests]
     require(result.returncode == 0 and tests and not any(t.find(k) is not None for t in tests
             for k in ("failure", "error", "skipped")), "backend tests failed or skipped")
+    if case in FIXED_CASES:
+        require(sorted(names) == sorted(FIXED_CASES[case]), "incomplete isolated path evidence")
+        return dict(pytest=len(tests), cases=names, evidence="isolated_backend_contracts",
+                    network="denied", subprocess="denied", sqlite="sandbox_only")
     if case == TIME_BINDING:
         require(sorted(names) == sorted(TIME_CASES), "missing or duplicate time binding evidence")
         return dict(pytest=len(tests), cases=names, evidence="isolated_executor_only")
@@ -407,8 +439,9 @@ def execute(repo, cases, *, expected_sha=None):
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
     require(expected_sha is None or before["deployed_sha"] == expected_sha, "version changed before isolated checks")
-    require("publish-diagnostics" not in cases or (cases == ["publish-diagnostics"] and expected_sha),
-            "publish diagnostics requires one case and the tested deployment SHA")
+    fixed = set(cases) & (set(FIXED_CASES) | {"publish-diagnostics"})
+    require(not fixed or (len(cases) == 1 and expected_sha and before.get("mode") == "local"),
+            "fixed paths require one case and the verified managed local deployment SHA")
     python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     require(python.is_file(), "backend test interpreter missing")
     base = repo / ".yunxing/validation/evaluate-scenario"
@@ -423,11 +456,14 @@ def execute(repo, cases, *, expected_sha=None):
         root = Path(tmp)
         env = clean_env(root)
         src = root / "src"
-        extract(repo, src, before["deployed_sha"], bool(web))
+        extract(repo, src, before["deployed_sha"], bool(web) or "loopback-assets" in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
             try:
                 row.update(run_backend(case, src / "backend", python, env))
+                if case == "loopback-assets":
+                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                        row.update(run_loopback(src, python, env))
                 if case not in web:
                     row["passed"] = True
             except Exception as exc:
@@ -467,6 +503,19 @@ def execute(repo, cases, *, expected_sha=None):
                   finished_at=datetime.now(timezone.utc).isoformat())
     save(evidence / "result.json", result)
     return result
+
+
+def run_loopback(src, python, env):
+    """Real Next -> FastAPI -> CLI pull, using only disposable synthetic identities."""
+    result = run([python, "-I", "-X", "utf8", HERE / "isolated_loopback.py", src], src / "backend", env, timeout=420)
+    require(result.returncode == 0, "isolated Next/FastAPI/CLI integration failed")
+    proof = json.loads(result.stdout.splitlines()[-1])
+    require(proof.get("passed") is True and proof.get("downloaded") == 1
+            and proof.get("revoked") is True and proof.get("console_errors") == []
+            and proof.get("origin_refusal") is True
+            and proof.get("fallbacks") == 3 and proof.get("recovered") is True,
+            "incomplete loopback integration evidence")
+    return dict(integration=proof)
 
 
 def main():

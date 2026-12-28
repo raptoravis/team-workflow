@@ -7,6 +7,9 @@ import re
 PATH_MARKER = "MTW_NATIVE_QA_PATHS 1"
 DOKI_MARKER = "MTW_NATIVE_QA_DOKI 1"
 ISOLATED_MARKER = "MTW_NATIVE_QA_ISOLATED 1"
+FIXED_MARKER = "MTW_NATIVE_QA_FIXED_PATHS 1"
+FIXED_RUNNERS = {"chapter-travel", "legacy-sqlite-migration", "loopback-assets"}
+REPAIR_KEY = "mtw_qa_repair"
 DOKI = ("github.com/raptoravis/dokiworlds", "dev")
 CAPABILITIES = {"story_en", "story_zh", "free_story", "free_call"}
 UNAVAILABLE = {"ops_write", "paid", "advanced_mode", "remote_read_cache", "admin", "fresh_account", "login_flow"}
@@ -273,6 +276,8 @@ def read_marker(issue):
 
 
 _ISOLATED = {
+    "v3-objective-route-recap": ("chapter-travel", {"chapter-travel-scope"}, set()),
+    "doki-cli-sdk-authoring": ("loopback-assets", {"loopback-asset-origin"}, set()),
     "creator-auto-publish-playability-gate": ("publish-diagnostics", {"creator-publish-diagnostics"}, set()),
     "billing-membership-checkout-ledger": ("billing", {None, "legacy", "checkout"}, {"paid"}),
     "ad-landing-launch-promo": ("campaign", {None, "legacy"}, {"login_flow"}),
@@ -284,6 +289,8 @@ _ISOLATED = {
 
 def isolated_case(fid, path, requirements):
     """Select a fixed local suite, never advertise payment or other live access."""
+    if fid == _TRIAL and path and path["id"] == "legacy-sqlite-migration" and not requirements:
+        return "legacy-sqlite-migration"
     entry = _ISOLATED.get(fid)
     if not entry:
         return None
@@ -291,6 +298,33 @@ def isolated_case(fid, path, requirements):
     if (path["id"] if path else None) not in paths or set(requirements) - allowed:
         return None
     return case
+
+
+def execution_gap(fid, path, requirements, capable):
+    """Known fixed-runner paths must not fall through to a read-only browser."""
+    case = isolated_case(fid, path, requirements)
+    return ["isolated_qa:" + case] if case in FIXED_RUNNERS and not capable else []
+
+
+def runner_supported(worker, case):
+    return bool(worker.get("isolated_qa") and (case not in FIXED_RUNNERS or worker.get("fixed_qa")))
+
+
+def repair_pending(item, scope, now):
+    meta = item.get("metadata") or {}
+    try:
+        record = json.loads(meta.get(REPAIR_KEY) or "{}")
+        claim = json.loads(meta.get("mtw_native_claim") or "{}")
+        return bool(isinstance(record, dict) and isinstance(claim, dict)
+                    and record.get("scope") == meta.get("mtw_native_scope") == scope
+                    and re.fullmatch("[0-9a-f]{32}", record.get("case", ""))
+                    and claim.get("role") == "qa" and claim.get("run_id")
+                    and record.get("run") == claim["run_id"]
+                    and record.get("ticket") == claim.get("ticket") == meta.get("mtw_ticket")
+                    and type(record.get("since")) is int and type(record.get("until")) is int
+                    and record["since"] <= now < record["until"] <= record["since"] + 1200)
+    except (ValueError, TypeError):
+        return False
 
 
 def supports(worker, path):

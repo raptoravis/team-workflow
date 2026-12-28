@@ -1665,11 +1665,12 @@ class NativeDispatcher:
         path = qa_paths.read_marker(item)
         focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
         req = qa_paths.requirements(features[0], path, focus, True)
-        return qa_paths.isolated_case(features[0], path, req)
+        case = qa_paths.isolated_case(features[0], path, req)
+        return case if case and any(qa_paths.runner_supported(w, case) for w in self._pool_status.get("qa", [])) else None
 
     def _qa_predicate(self, item):
-        if self._isolated_case(item):
-            return lambda w: w.get("isolated_qa", False)
+        if case := self._isolated_case(item):
+            return lambda w: qa_paths.runner_supported(w, case)
         return _qa_eligibility(item)
 
     def _qa_environment_gap(self, item):
@@ -1683,12 +1684,19 @@ class NativeDispatcher:
         focus = (item.get("description") or "").partition("**实测路径**：")[2].partition("## 通过条件")[0]
         req = qa_paths.requirements(fid, path, focus, (self.repository, self.branch) == qa_paths.DOKI)
         missing = [r for r in req if r in qa_paths.UNAVAILABLE]
+        missing += qa_paths.execution_gap(fid, path, req, any(
+            qa_paths.runner_supported(w, qa_paths.isolated_case(fid, path, req))
+            for w in self._pool_status.get("qa", [])))
         if not missing or self._isolated_case(item):
             return False
         key = fid + "/" + (path["id"] if path else "legacy")
         self.report.setdefault("qa_gaps", {})[key] = missing
         self._drain_stalled[item["id"]] = (item.get("updated_at"), "qa_gap:" + ",".join(missing))
         return True
+
+    def _qa_repair_pending(self, item):
+        """A scoped, bounded Issue reservation defers retries without granting access."""
+        return qa_paths.repair_pending(item, self.scope, int(self.io.now().timestamp()))
 
     def _check_drain_qa_pool(self, items):
         # Dev owns merge/CI decisions. It must also be able to finish a mixed
@@ -2454,6 +2462,7 @@ class NativeDispatcher:
                         has_qa_refactor=(QA_REFACTOR_LINE in lines),
                         has_qa_sweep=(QA_SWEEP_LINE in lines),
                         qa_paths=qa_paths.PATH_MARKER in lines,
+                        fixed_qa=qa_paths.FIXED_MARKER in lines,
                         isolated_qa=(qa_paths.ISOLATED_MARKER in lines and qa_paths.PATH_MARKER in lines
                                      and qa_paths.DOKI_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         qa_capabilities=(qa_paths.CAPABILITIES if qa_paths.DOKI_MARKER in lines and
@@ -3270,6 +3279,10 @@ class NativeDispatcher:
             return False
         if NEED_HUMAN_LABEL in issue_labels(fresh) or fresh.get("blocked_count"):
             return False
+        # An RSI repair may have reserved this ticket after we built the ready queue.
+        if role == "qa" and self._qa_repair_pending(fresh):
+            self.report["waiting"] += 1
+            return False
         # The deadline can pass before the drain snapshot is ready or while a pass is running.
         if (role == "qa" and queue_drain.defer_benefit_retry(fresh, self._control_meta, self.io.now())
                 and self._intake_closed()):
@@ -3277,7 +3290,7 @@ class NativeDispatcher:
             return False
 
         isolated = self._isolated_case(fresh) if role == "qa" else None
-        if isolated and not worker.get("isolated_qa"):
+        if isolated and not qa_paths.runner_supported(worker, isolated):
             return False
         now_ts = int(self.io.now().timestamp())
         ticket = f"{now_ts}.{uuid.uuid4().hex}.{role}.{worker['id']}"
@@ -5908,15 +5921,20 @@ class NativeDispatcher:
                     continue
                 for path in paths:
                     key = (fid, path["id"] if path else None)
-                    isolated = (qa_paths.isolated_case(fid, path, path["requires"] if path else [])
-                                if doki and any(w.get("isolated_qa") for w in self._pool_status.get("qa", [])) else None)
+                    requested = qa_paths.isolated_case(fid, path, path["requires"] if path else []) if doki else None
+                    capable = any(qa_paths.runner_supported(w, requested) for w in self._pool_status.get("qa", []))
+                    if requested in qa_paths.FIXED_RUNNERS and not capable:
+                        missing = ["isolated_qa:" + requested]
+                        gaps[f"{fid}/{path['id']}"] = missing
+                        continue
+                    isolated = requested if capable else None
                     if not isolated and path and (missing := [r for r in path["requires"] if r in qa_paths.UNAVAILABLE]):
                         gaps[f"{fid}/{path['id']}"] = missing
                         continue
                     if key in occupied:
                         continue
                     worker = self._select_worker("qa", predicate=lambda w: (
-                        w.get("isolated_qa", False) if isolated else qa_paths.supports(w, path)))
+                        qa_paths.runner_supported(w, isolated) if isolated else qa_paths.supports(w, path)))
                     if not worker:
                         if path and not any(qa_paths.supports(w, path) for w in self._pool_status.get("qa", [])):
                             gaps[f"{fid}/{path['id']}"] = path["requires"] or ["qa_paths"]
@@ -5946,7 +5964,10 @@ class NativeDispatcher:
         prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要边缘模块"}.get(prio, "重要业务模块")
         reg = feat.get("regression")
         reg_line = f"- **回归用例 ID**：`{reg['id']}`（优先级 {reg['priority']}）\n" if isinstance(reg, dict) else ""
-        is_cli_surface = self.config.get("qa_surface") == "cli"
+        fixed_case = qa_paths.isolated_case(fid, target.get("path"),
+                                           (target.get("path") or {}).get("requires", []))
+        is_backend_path = fixed_case in {"chapter-travel", "legacy-sqlite-migration"}
+        is_cli_surface = self.config.get("qa_surface") == "cli" or is_backend_path
         default_expected = (
             "实测命令行路径核心契约正常完成，退出码、标准输出/错误流与状态回执准确，无未捕获异常或状态污染。"
             if is_cli_surface
@@ -5959,6 +5980,10 @@ class NativeDispatcher:
         if isinstance(reg, dict):
             reg_line += f"- 前置条件：{reg.get('precondition', '')}，证据：{reg.get('evidence', '')}\n"
         second_criterion = (
+            "2. 使用同 SHA 固定隔离入口核对真实后端行为与失败恢复，报告 SQLite 隔离、禁网与禁子进程证据。此纯后端路径无页面，不附加浏览器或 HTTP 验收。"
+            if is_backend_path else
+            "2. 在同 SHA 一次性合成私有草稿中，通过真实 Next.js/FastAPI 双端口及 CLI 拉取素材，核对字节、来源回退与恢复、HTTP 状态、匿名拒绝及令牌撤销；此 CLI 路径不要求创作页面交互。"
+            if fixed_case == "loopback-assets" else
             "2. 在树外隔离临时沙盒中实测（若仓库存在 `.mtw/verify/SKILL.md` 优先遵循其配方），无未捕获异常、凭据泄露或真实线上状态改动；故障注入须单列证据与恢复结果。"
             if is_cli_surface
             else "2. 页面与接口无未捕获控制台错误或非预期 4xx/5xx 异常。故障注入须单列证据与恢复结果。"
@@ -6780,6 +6805,9 @@ class NativeDispatcher:
                         record = qa_paths.retry_record(previous, result,
                                                        ticket, int(self.io.now().timestamp()),
                                                        release=release_id)
+                        if self._qa_repair_pending(item):
+                            self.report["waiting"] += 1
+                            continue
                         if qa_paths.retry_exhausted(record, int(self.io.now().timestamp())):
                             self._escalate_human(item, "qa_exhausted_" + result, ticket=ticket, consume=True)
                             continue
@@ -6847,6 +6875,9 @@ class NativeDispatcher:
                     or (item.get("status") == "backlog" and ISSUE_BUG_SOURCE_LABEL in item_labels_set)
                 )
                 if not item.get("assignee_id") and is_ready_explore and INTAKE_STAGE not in item_labels_set:
+                    if self._qa_repair_pending(item):
+                        self.report["waiting"] += 1
+                        continue
                     if not creation_clear and isinstance(pending, dict) and (
                             pending.get("issue_id") == item["id"] or (item.get("description") or "").splitlines()[:1]
                             == [f"MTW_QA_SESSION {self.scope} {pending.get('nonce')}"]):
@@ -6871,11 +6902,14 @@ class NativeDispatcher:
                         and current_release and retry.get("release")
                         and retry["release"] != current_release
                     )
-                    replacement = (retry and retry["reason"] == "wait_guard"
-                                   and isinstance(prior, dict) and prior.get("role") == "qa"
-                                   and prior.get("ticket") == meta.get("mtw_ticket") == retry["ticket"]
-                                   and not prior.get("isolated_case") and self._isolated_case(item)
-                                   in ("billing", "campaign", "transfer"))
+                    replacement = False
+                    if (retry and retry["reason"] in ("wait_guard", "wait_fixture")
+                            and isinstance(prior, dict) and prior.get("role") == "qa"
+                            and prior.get("ticket") == meta.get("mtw_ticket") == retry["ticket"]
+                            and not prior.get("isolated_case")):
+                        runner = self._isolated_case(item)
+                        replacement = (runner in qa_paths.FIXED_RUNNERS or (
+                            retry["reason"] == "wait_guard" and runner in ("billing", "campaign", "transfer")))
                     if (retry and retry["ticket"] == meta.get("mtw_consumed")
                             and retry["retry_at"] > self.io.now().timestamp()
                             and not replacement and not guard_upgraded):
