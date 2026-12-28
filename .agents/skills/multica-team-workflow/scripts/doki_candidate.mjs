@@ -133,6 +133,7 @@ async function clearPlaytestOverlay(page) {
 export async function returnToEditor(page, origin, pack, version) {
   const current = new URL(page.url())
   if (current.origin !== origin || current.pathname !== '/create/playtest/' + encodeURIComponent(version) ||
+      current.searchParams.getAll('packId').length !== 1 ||
       current.searchParams.get('packId') !== pack) throw Error('Not on the original playtest')
   // Scope both controls to the toolbar. A nested "details a" filter searches
   // for a second details element and cannot find the menu it is filtering.
@@ -169,20 +170,22 @@ export async function returnToEditor(page, origin, pack, version) {
     const back = menu.getByRole('link', { name: /^(Back to editor|返回編輯器|回到編輯器|返回编辑器)$/i })
     await back.waitFor({ state: 'visible', timeout: 15000 })
     const href = new URL(await back.getAttribute('href'), origin)
-    if (href.origin !== origin || href.pathname !== path) throw Error('Editor target mismatch')
-    // Listen before activating the verified link. Game keyboard handlers can
-    // consume Enter even when a link has focus. Never navigate around the link.
-    step = 'editor-navigation'
+    if (page.url() !== current.href || href.origin !== origin || href.pathname !== path ||
+        href.username || href.password || href.search || href.hash) throw Error('Editor target mismatch')
+    // A cold editor route may compile for longer than the click's actionability
+    // deadline. Observe the one real click separately from the navigation it starts.
+    step = 'editor-activation'
+    const committed = page.waitForURL(url => url.origin === origin && url.pathname === path,
+      { waitUntil: 'commit', timeout: 150000 })
     await Promise.all([
-      page.waitForURL(url => url.origin === origin && url.pathname === path,
-        { waitUntil: 'commit', timeout: 90000 }),
-      back.click({ timeout: 20000 }),
+      committed,
+      back.click({ noWaitAfter: true, timeout: 20000 }).then(() => { step = 'editor-navigation' }),
     ])
     step = 'editor-ready'
-    const editor = page.getByRole('navigation').filter({
+    const editor = page.getByRole('navigation', { name: /^(Workbench modules|工作台模块|工作臺模組)$/i }).filter({
       has: page.getByRole('button', { name: /^(Story|故事)$/i }),
     })
-    await editor.first().waitFor({ state: 'visible', timeout: 30000 })
+    await editor.first().waitFor({ state: 'visible', timeout: 60000 })
     const loaded = new URL(page.url())
     if (loaded.origin !== origin || loaded.pathname !== path) throw Error('Editor changed')
     return true

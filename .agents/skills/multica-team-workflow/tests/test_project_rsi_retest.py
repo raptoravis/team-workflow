@@ -177,8 +177,55 @@ class TechnicalHandoff(unittest.TestCase):
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-editor"), item))
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-opening"), item))
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-toolbar"), item))
-        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-navigation"), dict(status="verified")):
+        self.assertTrue(retest.changed_transport(dict(previous, case="candidate-navigation"), item))
+        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-editor-load"), dict(status="verified")):
             self.assertFalse(retest.changed_transport(dict(previous, **change), item))
+
+    def test_slow_editor_requires_a_new_ticket_after_confirmed_navigation_and_a_new_release(self):
+        fx = self.fx
+        tree = "b"*40
+        old = int(fx.now.timestamp()) - 3600
+        fx.issue.update(status="in_review", description="CORS 390×844 1440×900")
+        fx.issue["labels"][0]["name"] = "mtw:type:bug"
+        fx.issue["labels"].append(dict(name="mtw:verify:stage-1"))
+        fx.issue["metadata"].update(
+            mtw_candidate=":".join(["1.n.dev.worker", "a"*40, "a"*40, "-", "-", tree]),
+            mtw_native_claim=json.dumps(dict(role="verify", state="assigned", stage="mtw:verify:stage-1",
+                                            ticket=fx.ticket, agent="qa", run_id="run")))
+        summary = "T-1 的双布局素材复验通过。素材加载失败和 CORS 错误均为 0。新版脚本仍在返回原稿编辑器的导航阶段失败。"
+        fx.run.update(created_at=(fx.now-timedelta(minutes=15)).isoformat(), result={"output": summary})
+        prior = dict(issue="T-1", case="candidate-navigation", run="old", status="requeued",
+                     release="a"*24, tree=tree, at=old)
+        event = dict(status="confirmed", at=old, case="candidate-navigation", run="old", tree=tree)
+        worker = dict(id="qa", runtime_id="rt", role="verify")
+        plan = dict(target="i", run="run", lane="verify", stage="mtw:verify:stage-1")
+        self.enterContext(patch.object(retest.general_control, "unblock_plan", return_value=plan))
+        self.enterContext(patch("doki_candidate.candidate", return_value={"tree": tree}))
+        reopen = self.enterContext(patch.object(retest, "reopen"))
+
+        def attempt(log):
+            report = dict(actions=[])
+            retest.recover_technical(fx.home, fx.state, fx.api, fx.issue, worker, [fx.run], log, report, {},
+                                     fx.now, scheduled=True, fresh_control=lambda: {})
+            return report["actions"]
+
+        def history(entry=event, **updates):
+            return dict(events={"retest/i": entry} if entry else {}, fixed_qa={"i": dict(prior, **updates)})
+
+        self.assertEqual(retest.classify(fx.state, fx.issue, fx.run), "candidate-editor-load")
+        for wrong in (None, dict(event, run="other"), dict(event, status="pending"), dict(event, tree="d"*40)):
+            self.assertFalse(attempt(history(wrong)))
+        for changes in (dict(release="b"*24), dict(tree="e"*40), dict(run="run"), dict(case="candidate-toolbar")):
+            self.assertFalse(attempt(history(**changes)))
+        with patch.dict(fx.run["result"], output=summary.replace("错误均为 0", "错误均为 1")):
+            self.assertFalse(attempt(history()))
+        with patch.dict(fx.issue["metadata"], mtw_human_action="decision"):
+            self.assertFalse(attempt(history()))
+        reopen.assert_not_called()
+        log = history()
+        self.assertEqual(attempt(log)[0]["reason"], "candidate-editor-load")
+        self.assertFalse(attempt(log))
+        reopen.assert_called_once()
 
     def test_previous_step_event_does_not_starve_a_retry_after_merge_hold(self):
         fx = self.fx

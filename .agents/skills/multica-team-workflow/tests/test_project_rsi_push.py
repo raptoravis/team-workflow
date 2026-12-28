@@ -297,6 +297,38 @@ class RealPush(unittest.TestCase):
         self.assertEqual(self.sent, [new])
         self.assertEqual((self.repo / "other.txt").read_text(), "other\n")
 
+    def test_idle_node_pending_after_main_and_origin_advance_rechecks_without_republishing(self):
+        original = self.publish()
+        self.green()
+        self.assertTrue(self.tick())
+        next_tip = self.advance_peer()
+        self.git("fetch", str(self.remote), "main")
+        self.git("merge", "--ff-only", next_tip)
+        with self.assertRaises(ValueError):
+            push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        self.ci.return_value = None
+        with patch.object(cases, "recheck_snapshot", wraps=cases.recheck_snapshot) as verify:
+            self.assertFalse(self.tick())
+            self.assertEqual(self.case["application"], "awaiting_ci")
+            verify.assert_called_once()
+        self.ci.assert_called_with(next_tip)
+        self.green()
+        self.assertTrue(self.tick())
+        push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        self.assertEqual(self.case["push"]["original_commit"], original)
+        self.assertEqual(self.case["push"]["commit"], next_tip)
+        self.assertEqual(self.sent, [original])
+
+    def test_local_only_advance_after_push_cannot_deploy_or_publish(self):
+        original = self.publish()
+        self.green()
+        self.assertTrue(self.tick())
+        self.git("commit", "--allow-empty", "-m", "local only")
+        self.assertFalse(self.tick())
+        self.assertEqual(self.case["application"], "publication_blocked")
+        self.assertEqual(self.sent, [original])
+        self.assertEqual(self.tip(), original)
+
     def test_conflicting_remote_never_overwritten(self):
         sha = self.publish()
         peer = self.advance_peer(overlap=True)

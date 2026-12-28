@@ -71,7 +71,12 @@ test('uses the actual toolbar menu and returns only to the bound editor', async 
   const menu = { isVisible: async () => true, evaluate: async () => open,
     locator: s => ({ press: async key => { assert.equal(key, 'Enter'); actions.push(s); open = true } }),
     getByRole: role => ({ waitFor: async () => {}, getAttribute: async () => '/create/deck/mine',
-      click: async () => { assert.ok(listening); actions.push(role); atEditor = true } }) }
+      click: async opts => {
+        assert.ok(listening)
+        assert.deepEqual(opts, { noWaitAfter: true, timeout: 20000 })
+        actions.push(role)
+        atEditor = true
+      } }) }
   const mask = name => ({
     isVisible: async () => overlay === name, getByTestId: () => ({ isVisible: async () => false }),
     getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
@@ -96,7 +101,9 @@ test('uses the actual toolbar menu and returns only to the bound editor', async 
       assert.equal(role, 'complementary'); return {
       locator: s => { assert.equal(s, 'details'); return menu }, evaluate: async () => interactive,
     } },
-    waitForURL: async f => {
+    waitForURL: async (f, opts) => {
+      assert.equal(opts.waitUntil, 'commit')
+      assert.ok(opts.timeout >= 120000)
       listening = true
       assert.ok(f(new URL(origin + '/create/deck/mine')))
       assert.ok(!f(new URL(origin + '/create/deck/other')))
@@ -104,6 +111,9 @@ test('uses the actual toolbar menu and returns only to the bound editor', async 
   }
   await returnToEditor(page, origin, 'mine', 'v1')
   await assert.rejects(returnToEditor(page, origin, 'other', 'v1'), /original/)
+  page.url = () => origin + '/create/playtest/v1?packId=mine&packId=other'
+  await assert.rejects(returnToEditor(page, origin, 'mine', 'v1'), /original/)
+  page.url = () => origin + '/create/playtest/v1?packId=mine'
   assert.deepEqual(actions, ['Escape', 'Escape', 'summary', 'link'])
   open = false
   atEditor = false

@@ -136,15 +136,21 @@ def check_ci(progress, authorize, persist):
     return "awaiting_ci_retry"
 
 
-def local_pin(binding, root, case):
+def local_pin(binding, root, case, *, synced_main=None):
     """Trust only the controller's verification record, never a worker-supplied receipt alone."""
     authorized(binding, case)
     pin = case["push"]
     record, repo, path = work.inspect(root)
     commit = pin["commit"]
+    local = work.git(repo, "rev-parse", "main")
+    if local != commit:
+        # A previously pushed repair can be pending idle nodes while an administrator
+        # advances both branches. Only follow a confirmed descendant, never roll back.
+        require(local == synced_main and pin.get("pushed") == commit
+                and work.git(repo, "merge-base", commit, local) == commit, "未确认的本地主线变更")
     require(work.primary(binding["source"]) == repo and record["base"] == case["push_grant"]["base"]
             and work.git(repo, "branch", "--show-current") == "main"
-            and work.git(repo, "rev-parse", "main") == commit == work.git(path, "rev-parse", "HEAD")
+            and commit == work.git(path, "rev-parse", "HEAD")
             and not work.git(repo, "status", "--porcelain") and not work.git(path, "status", "--porcelain"),
             "本地 main 或案例提交发生变化")
     receipt = json.loads((root / "patch-receipt.json").read_text(encoding="utf8"))
@@ -172,6 +178,9 @@ def integrate(root, case, repo, path, remote, authorize):
                          *((work.SKILL / rel).as_posix() for rel in case["push_files"])),
             "远端改动涉及本次修复，保留候选待重新审查")
     landed = base == current
+    local = work.git(repo, "rev-parse", "main")
+    require(local == current or (landed and local == remote and progress.get("pushed") == current),
+            "本地主线不是已核对的远端后继提交")
     require(landed or not progress.get("pushed"), "远端已撤回修复，不自动重新推送")
     if landed:
         tree = work.git(repo, "rev-parse", remote + "^{tree}")
@@ -188,7 +197,7 @@ def integrate(root, case, repo, path, remote, authorize):
     require(work.git(path, "write-tree") == tree, "整合后的候选树不符")
     release = recheck_snapshot(root, tree)
     authorize()
-    require(work.git(repo, "rev-parse", "main") == current and not work.git(repo, "status", "--porcelain")
+    require(work.git(repo, "rev-parse", "main") == local and not work.git(repo, "status", "--porcelain")
             and work.git(path, "write-tree") == tree and not work.git(path, "diff", "--name-only")
             and not work.git(path, "ls-files", "--others", "--exclude-standard"), "整合验证期间出现并发改动")
     if not landed:
@@ -198,9 +207,10 @@ def integrate(root, case, repo, path, remote, authorize):
             and (tip == remote if landed else work.git(path, "rev-list", "--parents", "-1", tip).split()
                  == [tip, current, remote]), "整合提交不符合预期")
     authorize()
-    require(work.git(repo, "branch", "--show-current") == "main" and work.git(repo, "rev-parse", "main") == current
+    require(work.git(repo, "branch", "--show-current") == "main" and work.git(repo, "rev-parse", "main") == local
             and not work.git(repo, "status", "--porcelain"), "main 已推进")
-    work.git(repo, "merge", "--ff-only", tip)
+    if local != tip:
+        work.git(repo, "merge", "--ff-only", tip)
     require(work.git(repo, "rev-parse", "main") == tip, "整合后 main 回读失败")
     publication_file = root / "git-publication.json"
     publication = json.loads(publication_file.read_text())
@@ -214,6 +224,9 @@ def integrate(root, case, repo, path, remote, authorize):
     case["verified_release"] = release
     case["push"] = dict(base=remote, commit=tip, updates=progress.get("updates", 0) + 1,
                         status="revalidated", attempts=0)
+    if landed:
+        case["push"].update(pushed=tip, original_commit=progress.get("original_commit", current),
+                            attempts=progress["attempts"])
 
 
 def advance(binding, root, case, authorize, persist):
@@ -222,9 +235,9 @@ def advance(binding, root, case, authorize, persist):
     require(case.get("push") and case.get("push_files"), "缺少控制器验证记录")
     with installation_lock(work.primary(binding["source"]), "RSI remote publication"):
         authorize()
-        repo, path = local_pin(binding, root, case)
+        remote = remote_head(work.primary(binding["source"]))
+        repo, path = local_pin(binding, root, case, synced_main=remote)
         progress = case["push"]
-        remote = remote_head(repo)
         if remote not in (progress["base"], progress["commit"]):
             integrate(root, case, repo, path, remote, authorize)
             persist()

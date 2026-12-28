@@ -76,6 +76,9 @@ def classify(state, item, run):
                 return "candidate-toolbar"
             if "通过工具栏和返回链接" in text and "未能确认导航到原稿编辑器" in text and "CORS 错误均为 0" in text:
                 return "candidate-navigation"
+            if ("双布局素材复验通过" in text and "素材加载失败和 CORS 错误均为 0" in text
+                    and "新版脚本仍在返回原稿编辑器的导航阶段失败" in text):
+                return "candidate-editor-load"
         return None
     if (c.get("role") != "qa" or c.get("stage") or c.get("qa_paths") != 1
             or c.get("control_issue") != state["control_issue"] or item["status"] not in ("todo", "in_progress")
@@ -121,7 +124,7 @@ def prerequisite(repo, case, sha):
         return verify(repo, case, sha)
     # Only the new, authorized worker may touch a private account. The proof
     # here is readiness of a dedicated entry point, never private QA success.
-    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation", "rule-review", "story-reconcile"), "未知技术补验")
+    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation", "candidate-editor-load", "rule-review", "story-reconcile"), "未知技术补验")
     return 0
 
 
@@ -159,6 +162,7 @@ NEXT_TRANSPORT = {
     "candidate-editor": "candidate-opening",
     "candidate-opening": "candidate-toolbar",
     "candidate-toolbar": "candidate-navigation",
+    "candidate-navigation": "candidate-editor-load",
 }
 
 
@@ -219,6 +223,16 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
         if (event and not continuing and not transport
                 and not previous_step_confirmed(log, event, prior, original, run, case)):
             return False
+        if case == "candidate-editor-load" and not continuing:
+            # Only an actual failed run after the confirmed navigation handoff can
+            # use the new load deadline. A summary alone is not a retry grant.
+            if transport:
+                if not (event and event.get("status") == "confirmed" and event.get("case") == prior["case"]
+                        and event.get("run") == prior.get("run") and event.get("tree") == prior.get("tree")
+                        and prior.get("at", ts) < time_of(run["created_at"]).timestamp()):
+                    return False
+            elif not event:
+                return False
         binding = json.loads((home / BINDING).read_text(encoding="utf8"))
         release = binding["release"]
         require(re.fullmatch("[0-9a-f]{24}", release) and binding["scope"] == scope_digest(state), "安装范围变化")
@@ -256,7 +270,7 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
                             and qa_paths.RETEST_MARKER in node["instructions"].splitlines(), "缺少补验入口")
             plan = general_control.unblock_plan(state, api, fresh, dispatcher, None, rsi=True)
             require(plan["run"] == run["id"] and plan["lane"] == worker["role"], "原执行记录变化")
-            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation"):
+            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation", "candidate-editor-load"):
                 if transport:
                     require(prior["release"] != release, "需更新候选页面传输入口")
                 from doki_candidate import candidate
