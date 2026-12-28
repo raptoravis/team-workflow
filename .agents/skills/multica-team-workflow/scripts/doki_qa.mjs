@@ -1725,8 +1725,33 @@ export function sandboxReloadSession({
   }
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture } = {}) {
+function storyRecheck(issue) {
+  if (!issue) return undefined
+  const release = dirname(dirname(STORY_SCRIPT))
+  const releases = dirname(release)
+  if (!existsSync(join(release, '.mtw-release'))) return undefined
+  const path = join(dirname(releases), 'project-rsi-history.json')
+  if (!existsSync(path)) return undefined
+  const entry = JSON.parse(readFileSync(path, 'utf8')).fixed_qa?.[issue]
+  if (entry?.case !== 'story-reconcile') return undefined
+  if (entry.status !== 'requeued') throw Error('Story recovery still pending')
+  return requireSlot(entry.slot)
+}
+
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate } = {}) {
   requireRun(runId)
+  let reviewed, verifyTree
+  if (candidate) {
+    if (repo || sha || reconnect || publishedStory || freeStoryIssue || sandboxReload || fixture || creator) {
+      throw Error('Candidate session cannot mix QA privileges')
+    }
+    requireRun(candidate.issue)
+    const args = [candidate.issue, runId, resolve(candidate.stateDir)]
+    verifyTree = () => JSON.parse(runLocalServerCli(args, 90000, join(dirname(LOCAL_SERVER_SCRIPT), 'doki_candidate.py')))
+    reviewed = verifyTree()
+    repo = reviewed.repo
+    sha = reviewed.sha
+  }
   if (fixture !== undefined) {
     if (reconnect || publishedStory || freeStoryIssue || sandboxReload || process.env.MTW_DOKI_QA_ORIGIN) {
       throw Error('Prepared fixtures require their own isolated environment')
@@ -1736,7 +1761,8 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
   }
   // Snapshot both identifiers before the first await. Never fall back to a fresh account.
   const packId = reconnect?.packId
-  const requestedSlot = publishedStory?.slot ?? reconnect?.slot
+  const priorSlot = storyRecheck(freeStoryIssue)
+  const requestedSlot = reviewed?.slot ?? publishedStory?.slot ?? reconnect?.slot ?? priorSlot
   const packHash = publishedStory?.packHash
   if (publishedStory !== undefined) {
     if (creator !== false || reconnect !== undefined || freeStoryIssue !== undefined ||
@@ -1782,7 +1808,8 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     const code = fixedCode(repo)
     client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin) } })
     verifyDeployment(await json(client, '/api/deploy-info', {}, targetOrigin), sha)
-    account = await acquireAccount({ slot: requestedSlot, waitMs: 30000, pollMs: 2000, runId, issue: freeStoryIssue })
+    account = await acquireAccount({ slot: requestedSlot, waitMs: reviewed ? 180000 : 30000,
+      pollMs: 2000, runId, issue: freeStoryIssue })
     const { email, slot } = account
     await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, targetOrigin)
     const session = await json(client, '/api/auth/email/verify', {
@@ -1814,7 +1841,9 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
         throw Error('Managed QA story check failed; do not generate or retry payment')
       }
     }
-    const firstStory = freeStoryIssue
+    const recovery = priorSlot ? await storyOperation('reconcile') : undefined
+    if (priorSlot && !['clear', 'resume', 'pending'].includes(recovery?.status)) throw Error('Unknown prior story')
+    const firstStory = recovery ? (recovery.status === 'clear' ? 'available' : recovery.status) : freeStoryIssue
       ? await prepareFreeStory(() => checkAccount(client, session, email, true, targetOrigin), storyOperation)
       : undefined
     const state = await client.storageState()
@@ -1901,6 +1930,15 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       return result
     }
     const review = freeReviewGuard(session.user.id, verifyAccount, accountApi)
+    const stream = { status: null, failure: null }
+    let ephemeralId
+    let creationRequest
+    const generationEvidence = async () => {
+      if (!ephemeralId) throw Error('No submitted private playtest')
+      const waiver = await verifyAccount(true)
+      const bound = waiver?.packId === ephemeralId && ['held','used'].includes(waiver.status)
+      return { ...stream, slot, bound, ...(bound ? { packId: ephemeralId } : {}) }
+    }
     let submitted = false
     let submitting = false
     let confirmation
@@ -1969,7 +2007,15 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
               confirmation?.resolve()
               return
             }
-            if (req.postDataJSON().ephemeralPlaytest === true) review.arm(req.headers()['idempotency-key'])
+            if (recovery && (recovery.status !== 'clear' || req.postDataJSON().ephemeralPlaytest !== true)) {
+              throw Error('Only a cleared private generation may proceed')
+            }
+            if (req.postDataJSON().ephemeralPlaytest === true) {
+              const key = req.headers()['idempotency-key']
+              review.arm(key)
+              creationRequest = req
+              ephemeralId = 'creator_playtest_' + createHash('sha256').update(session.user.id + ':' + key).digest('hex').slice(0, 32)
+            }
             else if (freeStoryIssue) {
               const key = req.headers()['idempotency-key']
               requireRun(key)
@@ -2016,10 +2062,42 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       return route.continue()
     })
     const page = await context.newPage()
+    if (freeStoryIssue) {
+      const creation = req => req === creationRequest
+      page.on('response', response => {
+        if (creation(response.request())) stream.status = response.status()
+      })
+      page.on('requestfailed', req => {
+        if (creation(req)) stream.failure = /^net::ERR_[A-Z_]+$/.test(req.failure()?.errorText)
+          ? req.failure().errorText : 'transport'
+      })
+    }
     const runtimeEvidence = sandbox && sandboxRuntimeEvidence(page, targetOrigin, sandbox.boundPlayUrl)
     const home = await page.goto(targetOrigin, { waitUntil: 'domcontentloaded' })
     if (!home?.ok() || new URL(page.url()).origin !== targetOrigin || page.url().includes('/gate.html')) {
       throw Error('dev homepage gate failed')
+    }
+    if (reviewed) {
+      let pinnedVersion
+      const checkCandidate = async () => {
+        await check()
+        const { projects } = await accountApi('/api/studio/projects')
+        const drafts = projects.filter(p => p.title === reviewed.title && p.visibility === 'private' &&
+          String(p.ownerUserId) === String(session.user.id) && p.currentVersion?.status === 'draft' &&
+          createHash('sha256').update(p.packId).digest('hex').slice(0, 10) === reviewed.packHash)
+        if (drafts.length !== 1) throw Error('Original draft identity not confirmed')
+        const version = drafts[0].currentVersion.id ?? drafts[0].currentVersion.versionId
+        if (!version || (pinnedVersion && pinnedVersion !== version)) throw Error('Original draft revision changed')
+        pinnedVersion = version
+        const fresh = verifyTree()
+        // The verifier independently checks ancestry and affected files each time.
+        // An unrelated tip change must not replace the exact reviewed base.
+        if (Object.keys(reviewed).some(k => k !== 'tip' && fresh[k] !== reviewed[k])) throw Error('Candidate tree changed')
+        return drafts[0].packId
+      }
+      const original = await checkCandidate()
+      const { attachFrontend } = await import('./doki_candidate.mjs')
+      return await attachFrontend(browser, context.request, session, targetOrigin, reviewed, original, pinnedVersion, checkCandidate, slot)
     }
     if (publishedStory) {
       await check()
@@ -2033,6 +2111,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     await check()
     // Only the visible, zero-diamond confirmation can arm the generation request.
     const confirmFree = async ({ preview = false } = {}) => {
+      if (recovery && recovery.status !== 'clear') throw Error('No new generation during reconciliation')
       if (!creator || submitted || confirmation || new URL(page.url()).origin !== targetOrigin) {
         throw Error('QA generation not permitted')
       }
@@ -2078,7 +2157,14 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       return reviews.get(language)
     }
     const routeRecap = language => ensureRouteRecap(language, session.user.id, accountApi, check)
-    return { slot, origin: targetOrigin, browser, context, page, check, story, routeRecap, reviewDraft, ensureSaveSpace, confirmFree,
+    const skipPrologue = async () => {
+      if (!creator || !new URL(page.url()).pathname.startsWith('/create/playtest/') ||
+          new URL(page.url()).origin !== targetOrigin) throw Error('Expected private playtest')
+      const button = page.getByRole('button', { name: /^(Skip prologue|跳過序章|跳过序章)$/i })
+      await button.click({ timeout: 30000 })
+      await button.waitFor({ state: 'hidden', timeout: 15000 })
+    }
+    return { slot, origin: targetOrigin, browser, context, page, check, story, routeRecap, reviewDraft, ensureSaveSpace, confirmFree, skipPrologue, recovery, generationEvidence,
       firstStory, storyEvidence, blocked, blockedCounts, ...(sandbox && { runSandboxReload: sandbox.run, sandboxReloadEvidence: sandbox.evidence, runtimeEvidence }) }
   } catch (error) {
     if (browser) await browser.close()

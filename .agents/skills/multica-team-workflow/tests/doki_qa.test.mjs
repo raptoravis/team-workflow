@@ -1377,6 +1377,7 @@ function creatorFixture(t, slot = 1) {
           request: makeApiClient(structuredClone(storageState?.cookies ?? [])),
           route: async (_pattern, handler) => { routeHandler = handler },
           newPage: async () => ({
+            on: (event, handler) => { (fixture.listeners ??= {})[event] = handler },
             getByRole: () => fixture.dialog,
             url: () => localOrigin + '/',
             goto: async () => ({ ok: () => true }),
@@ -1418,6 +1419,9 @@ print(json.dumps(dict(status="pending")))
   const helper = await import(pathToFileURL(module).href)
   const qa = await helper.openQA(f.repo, f.run, f.sha, { creator: true, freeStoryIssue: f.run })
   t.after(() => qa.browser.close())
+  assert.equal(typeof f.listeners.response, 'function')
+  assert.equal(typeof f.listeners.requestfailed, 'function')
+  await assert.rejects(qa.generationEvidence(), /No submitted private playtest/)
   let key
   f.dialog = {
     waitFor: async () => {},

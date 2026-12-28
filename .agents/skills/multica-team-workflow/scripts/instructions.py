@@ -142,6 +142,16 @@ def template(name: str) -> str:
                     "且目标工作树存在 .mtw/verify/SKILL.md（preflight/stage2-plan 返回 verify_skill 时）按其 Launch → Doctor → Drive → Evidence → Cleanup 契约执行，"
                     "证据写仓库外并确认清理后仍保留；若确认是 .mtw/verify/ 配方或文档漂移（非业务回归），在验收评论中以【Verify Skill 漂移】记录失效步骤、实际变化与建议更新范围，"
                     "严禁私自改写目标分支或弱化验证路径（若因此无法完成必测验收再报 human）。\n")
+        content += (
+            "仅 DokiWorlds dev 一阶段私有草稿素材 CORS 候选，标准检查照常执行。"
+            "在原登记工作树启动 Verify Skill 隔离栈，核实 Doctor，使用已启动的前端回环地址。"
+            "通过 __SCRIPTS__/doki_candidate.mjs 导入 openCandidateQA，执行 const qa=await openCandidateQA(工单UUID,本次Run的UUID,隔离栈的绝对 state-dir)。"
+            "先设定 qa.page 的竖屏尺寸，执行 const card=await qa.openWorks()。入口按原稿指纹和编辑链接唯一匹配作品卡。执行 await qa.playOriginal(card) 点击作品卡的 Play 按钮并核对目标稿件，勿自行等待旧版链接或重放点击。"
+            "390×844 Continue 后同页切到 1440×900，检查素材渲染、播放与控制台，先记录 await qa.check() 媒体证据，再执行 await qa.returnToEditor() 经 Playtest 工具栏回到原稿，核对编辑器。勿手拼嵌套 details 选择器。"
+            "记录 await qa.check() 的候选树、媒体响应和异常，单列统计。"
+            "finally 关闭 qa.browser 并清理隔离栈。"
+            "不得将账号凭据交给候选服务，不得用其他草稿或仅单测替代。"
+            "\n")
     if name == "multica-qabot-runner":
         content = (
             f"接单时及每轮探索、提单前回读 mtw_native_claim.control_issue 对应 CONTROL 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}，"
@@ -312,11 +322,11 @@ def doki_qa_instructions(scope, repo, scripts_dir):
     return (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
         "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save 或 loopback-assets。只运行所选一项。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
-        "此命令是本票唯一隔离测试入口，允许它在目标仓库忽略目录 .yunxing/validation/evaluate-scenario "
+        "除下述专用合成网页补验外，此命令是本票唯一隔离测试入口，允许它在目标仓库忽略目录 .yunxing/validation/evaluate-scenario "
         "创建临时副本、运行测试及保存脱敏证据。等待命令结束，保留 result.json 及截图。禁止改动工作树或手动运行副本。"
         "支付、登录、存档、事件采集均用隔离夹具，DSH 用独立临时 MySQL。不得发起真实支付、操作共享库、"
         "修改共享开关或重放旧票。对照原单已有 dev 实测，报告提交版本、通过数、故障注入和仍未覆盖的条件。"
@@ -406,6 +416,13 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "此专项独立于 claim.isolated_case；只用同 SHA、凭据排除的临时 SQLite 合成夹具。"
         "回读 result.json，核对 SHA、passed 和当前节点、错节点、错状态、退出、失败五例。"
         "记录行动与读档接口证据；页面交互与控制台仍按原单验收。页面缺夹具时保留已取得的后端证据，按 wait_fixture 记录页面缺口。\n"
+        "full-slot-signin-save-manager 和 home-available-quests-vs-goals 优先补验专用临时 SQLite 真实页面。分别对应 full-slots 和 offered-quests。"
+        f'执行 node "{Path(scripts_dir) / "doki_save_probe.mjs"}" "{repo}" DEPLOYED_SHA 对应名称，核实 passed 和英繁两种语言。'
+        "前者核实免费满档自动弹窗、最旧档保护清理及返回原剧本开档；后者只覆盖真实首页可接任务，"
+        "另用正常 QA 实玩完成目标回首页核实实时更新、布局，并执行原 journey。勿在共享账号删档。\n"
+        "仅 creator-english-copy-punctuation-closure / rule-review：每组保存后先从作品卡试玩，"
+        "调用 await qa.skipPrologue() 处理跳過序章、跳过序章或 Skip prologue，再打开 HUD 规则面板。"
+        "按繁中界面英文、英文界面简中、英文界面繁中逐组核对五字段全文和末尾后果，核完再改下一组。勿重复等待菜单。\n"
         "仅 v3-objective-route-recap / quest-gates-without-cards：核对本票和完整部署 SHA，先用固定隔离入口核验无卡交付。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case quest-gates-without-cards --expected-sha DEPLOYED_SHA\n'
         "回读 result.json，核对 SHA、passed、current 与 wrong-node 两例。该补验使用合成剧本和临时 SQLite，"
@@ -430,6 +447,9 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "记录账号位、稿名、工具 ID、实际修改与保存后编译及试玩结果。工作台保存重编译、生成复核弹窗、"
         "原始 pressChain 归一化分开取证，禁止互相代替。已有样本而缺控件或保存失败按产品问题查重交接，"
         "不报 wait_fixture。仅自助准备仍缺数据时报告步骤和缺口，保护拦截或权益不足分别报 wait_guard 或 wait_benefit。\n"
+        "english-generation 的中断补验必须先走 freeStoryIssue 入口，自动绑定原槽位只读核账。"
+        "qa.recovery?.status 为 pending 时停止生成并暂缓，resume 时按 qa.recovery.packId 只接续原稿。仅 clear 时可在新票用手动复核流程首次确认。"
+        "中断只读 await qa.generationEvidence() 核对脱敏请求状态、失败类别、原稿和权益，不重放旧请求。\n"
         "仅当前常规票的 creator 路径明确 requires=[free_story] 且确需新生成时，在 openQA 传 "
         "{creator:true, freeStoryIssue:本单UUID}。由助手锁定本机专用位，按需恢复已用完且零扣费结清的首篇权益，"
         "记录 qa.slot 和 qa.firstStory。pending/held 先查同一次生成，禁止重放，仍占用或无权益走 wait_benefit。"
@@ -583,6 +603,7 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
     if role == "verify":
         from baseline_regression import POLICY as baseline_policy
         parts.append(baseline_policy)
+        parts.append(qa_paths.RETEST_MARKER)
         parts.extend([contract.VERIFY_PY_MARKER, contract.CI_MARKER, contract.MERGE_SLOT_MARKER])
     if role == "qa":
         parts.append(qa_paths.worker_policy())

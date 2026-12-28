@@ -193,7 +193,7 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
         for case in data["cases"].values():
             if case.get("status") not in {"reserved", "running", "failed"} or case.get("report"):
                 continue
-            matching = [r for r in runs if abs(time_of(r["created_at"]).timestamp() - case["at"]) < 120]
+            matching = [r for r in runs if abs(time_of(r["created_at"]).timestamp() - case.get("trigger_at", case["at"])) < 120]
             if matching and all(r["status"] == "failed"
                                 and "Codex account runtime refused launch" in str(r.get("failure_reason"))
                                 and r.get("completed_at") and (time_of(r["completed_at"])-time_of(r["created_at"])).total_seconds() <= 1

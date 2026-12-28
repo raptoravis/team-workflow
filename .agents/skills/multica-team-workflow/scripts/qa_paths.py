@@ -8,6 +8,7 @@ PATH_MARKER = "MTW_NATIVE_QA_PATHS 1"
 DOKI_MARKER = "MTW_NATIVE_QA_DOKI 1"
 ISOLATED_MARKER = "MTW_NATIVE_QA_ISOLATED 1"
 FIXED_MARKER = "MTW_NATIVE_QA_FIXED_PATHS 2"
+RETEST_MARKER = "MTW_DOKI_TECHNICAL_RETEST 1"
 FIXED_RUNNERS = {"chapter-travel", "legacy-sqlite-migration", "loopback-assets", "guest-action-save"}
 REPAIR_KEY = "mtw_qa_repair"
 DOKI = ("github.com/raptoravis/dokiworlds", "dev")

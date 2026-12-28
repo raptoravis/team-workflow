@@ -8,10 +8,11 @@ import uuid
 from pathlib import Path, PureWindowsPath
 
 from multica_api import ISSUE_PREFIX
-from native_contract import scope_digest
+from native_contract import CATALOG_LABEL, issue_labels, scope_digest, valid_sha
 
 MARKER = "MTW_NATIVE_ISSUE_WORKTREE 1"
 MAX_BRANCH = 80
+PREDECESSOR = "mtw_delivery_predecessor"
 PREFIX_LEN = 4  # len("mtw/") == len("fix/") == 4
 MAX_NAME = MAX_BRANCH - PREFIX_LEN
 LEGACY_MAX_NAME = 44
@@ -167,7 +168,26 @@ def workspace_names(item, record=None, *, after_pr=None, slug=None):
             stem = branch.removeprefix("mtw/")
     if after_pr is not None:
         stem += f"-after-{after_pr}"
-    return dict(directory=name, branch="mtw/" + stem, remote="fix/" + stem)
+    remote = "fix/" + stem
+    meta = item.get("metadata") or {}
+    if record and PREDECESSOR in meta and after_pr is None and not re.search(r"-after-[1-9][0-9]*$", stem):
+        old = meta[PREDECESSOR]
+        if (not valid_sha(old) or old != meta.get("mtw_delivery_resumed")
+                or not record.get("scope") or record["scope"] != meta.get("mtw_native_scope")
+                or CATALOG_LABEL not in issue_labels(item)):
+            raise ValueError("Invalid replacement delivery proof")
+        # Never accept a branch name from metadata. Keep the registered local branch.
+        remote = replacement_remote(item["id"], old)
+    return dict(directory=name, branch="mtw/" + stem, remote=remote)
+
+
+def replacement_remote(iid, sha):
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", iid) or not valid_sha(sha):
+        raise ValueError("Invalid replacement branch identity")
+    name = f"fix/issue-{iid}-retry-{sha[:12]}"
+    if len(name) > MAX_BRANCH:
+        raise ValueError("Replacement branch too long")
+    return name
 
 
 def issue_path(policy, issue_id, *, name=None, identifier=None, allow_legacy_cjk=False):

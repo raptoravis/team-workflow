@@ -52,7 +52,7 @@ def context(cli, args):
                 raise ValueError("Invalid Issue workspace record")
         after_pr = regression_pr(labels, meta, record)
         result["workspace_names"] = workspace_names(
-            dict(id=iid, identifier=result["identifier"], title=result["title"]), record,
+            dict(id=iid, identifier=result["identifier"], title=result["title"], metadata=meta, labels=item["labels"]), record,
             after_pr=after_pr)
         if record is None and needs_english_slug(result["title"]):
             result["needs_english_slug"] = True

@@ -934,7 +934,8 @@ class NativeVerifier:
         fresh = self.io.cli("issue", "get", self.issue_id)
         current = issue_meta(fresh)
         fields = ("mtw_native_claim", "mtw_issue_workspace", "mtw_ci_origin", "mtw_candidate",
-                  "mtw_reviewed", "mtw_review_input", "mtw_tested", "mtw_published", "mtw_pr", "mtw_remote")
+                  "mtw_reviewed", "mtw_review_input", "mtw_tested", "mtw_published", "mtw_pr", "mtw_remote",
+                  "mtw_delivery_predecessor", "mtw_delivery_resumed")
         if (fresh.get("id") != self.issue_id or fresh.get("assignee_id") != self.agent_id
                 or fresh.get("project_id") != self.project or fresh.get("status") != "in_review"
                 or fresh.get("blocked_count") or issue_labels(fresh) != ctx["labels"]
@@ -1769,6 +1770,16 @@ class NativeVerifier:
 
             remote_branch = names["remote"]
             remote_ref = f"refs/heads/{remote_branch}"
+            if meta.get("mtw_delivery_predecessor") and not meta.get("mtw_published"):
+                # A PR could have appeared after RSI checked the timed-out create.
+                old = "fix/" + expected_branch.removeprefix("mtw/")
+                old_ref = "refs/heads/" + old
+                _, prior, _ = self.io.git(worktree, "ls-remote", "--heads", "origin", old_ref)
+                previous = self.io.gh("pr", "list", "--repo", self.repo, "--head", old,
+                                      "--state", "all", "--json", "number")
+                if prior.split() != [meta["mtw_delivery_predecessor"], old_ref] or previous != []:
+                    self._report_result(ticket, "human", action="pr")
+                    return dict(action="deliver", outcome="human", reasons=["predecessor_changed"])
             _, ls_out, _ = self.io.git(worktree, "ls-remote", "--heads", "origin", remote_ref)
             remote_sha = ls_out.split()[0] if ls_out.strip() else "-"
             if ls_out.strip() and (not valid_sha(remote_sha) or ls_out.split() != [remote_sha, remote_ref]):

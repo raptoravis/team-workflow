@@ -150,7 +150,7 @@ def recovery_plan(state, api, dispatch, lane, now):
                 next_run_at=next_run, trigger=trigger)
 
 
-def unblock_plan(state, api, item, dispatcher, evidence):
+def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
     """A completed, consumed handoff stays guarded by need-human until the last write."""
     meta, names = item["metadata"], labels(item)
     scope, tech = scope_digest(state), state["tech_lead"]
@@ -162,7 +162,10 @@ def unblock_plan(state, api, item, dispatcher, evidence):
             and (not item.get("assignee_id") or (item["assignee_type"] == "member" and item["assignee_id"] == tech)),
             "非当前可解阻工单，或仍有依赖、交接、PR、他人认领")
     flags = [lab["id"] for lab in item["labels"] if lab["name"] == "mtw:need-human"]
-    require(len(flags) == 1 and flags[0], "需要唯一的人工介入标签")
+    from rsi_queue import PENDING, pending
+    queued = pending(item) if rsi and not evidence else None
+    if not queued:
+        require(len(flags) == 1 and flags[0], "需要唯一的人工介入标签")
     ticket = meta.get("mtw_ticket")
     claim = json.loads(meta.get("mtw_native_claim") or "{}")
     parts = parse_ticket(ticket)
@@ -275,9 +278,11 @@ def unblock_plan(state, api, item, dispatcher, evidence):
     require(last["id"] == claim["run_id"] and last["agent_id"] == claim["agent"] and (last["status"] == "completed" or exhausted),
             "最近 Run 与原人工交接不符")
     plan = dict(action="unblock", target=item["id"], identifier=item["identifier"], revision=item["revision"],
-                label=flags[0], run=last["id"], lane=lane, status=item["status"], owner=item.get("assignee_id"),
+                label=flags[0] if not queued else None, run=last["id"], lane=lane, status=item["status"], owner=item.get("assignee_id"),
                 ticket=digest(ticket), evidence=evidence, resume_status="in_review" if stage else "todo",
                 stage=stage)
+    if queued:
+        plan["rsi_pending"] = meta[PENDING]
     if reverify:
         plan["reverify_tree"] = candidate["tree"]
     if lane == "qa":

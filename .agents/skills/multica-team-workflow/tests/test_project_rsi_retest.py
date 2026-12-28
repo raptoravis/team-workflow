@@ -1,0 +1,217 @@
+"""Technical handoff recovery tests. No live services or project credentials."""
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import env_isolation  # noqa: F401
+import test_project_rsi
+import doki_story
+from native_contract import scope_digest
+import project_rsi as rsi
+import project_rsi_cases as cases
+import project_rsi_retest as retest
+import qa_paths
+
+
+class RepairClock(unittest.TestCase):
+    def test_trigger_persists_fresh_clock_after_preparation(self):
+        with tempfile.TemporaryDirectory() as root:
+            now = datetime.now(timezone.utc)
+            case = dict(at=int(now.timestamp()) - 122)
+            def dispatch(*args):
+                saved = json.loads((Path(root) / cases.JOURNAL).read_text())["cases"]["k"]
+                self.assertGreaterEqual(saved["trigger_at"] - saved["at"], 122)
+                self.assertEqual(args, ("autopilot", "trigger", "rule"))
+            cases.trigger_analysis(Path(root), dict(cases={"k": case}), case, dispatch, "rule")
+
+    def test_failed_start_cooldown_and_bounded_retry(self):
+        now = datetime.now(timezone.utc)
+        item = dict(id="i", identifier="X-1", created_at=now.isoformat(), status="in_progress",
+                    metadata={}, labels=[dict(name=rsi.HUMAN)])
+        report = dict(issues=[dict(issue="X-1", cause="manual")])
+        old = dict(issue="i", at=int(now.timestamp()) - 1000, fingerprint="old", resumed=True)
+        lost = dict(old, status="failed", fingerprint=cases.fingerprint(item), application="start_mismatch")
+        data = dict(cases={"a": old, "b": old, "c": lost})
+        self.assertIsNotNone(cases.choose([item], report, data, now))
+        self.assertEqual(cases.budget_usage(data, now)["automatic"], 2)
+        self.assertIsNone(cases.choose([item], report, data, now - timedelta(minutes=5)))
+        data["cases"].update(d=lost, e=lost)
+        self.assertIsNone(cases.choose([item], report, data, now))
+        for change in (dict(report_rejected=True), dict(report={"action": "needs_human"}), dict(application="other")):
+            self.assertFalse(cases.missed_start(dict(lost, **change)))
+
+    def test_delayed_final_rollout_does_not_hide_reblocked_run(self):
+        now = datetime.now(timezone.utc)
+        case = dict(status="applied", issue="i", applied_at=now.isoformat(), packet=dict(runs=[]),
+                    resume_intent=dict(at=(now-timedelta(minutes=10)).isoformat()))
+        def api(*args):
+            if args[1] == "get":
+                return dict(id="i", status="in_progress", workspace_id="ws", project_id="p", labels=[dict(name=rsi.HUMAN)])
+            return [dict(id="new", created_at=(now-timedelta(minutes=4)).isoformat(), status="completed")]
+        cases.followup(None, dict(workspace="ws", project="p"), api, {"cases": {"one": case}}, now)
+        self.assertEqual(case["outcome"]["status"], "reblocked")
+
+
+class TechnicalHandoff(unittest.TestCase):
+    def setUp(self):
+        self.fx = fx = test_project_rsi.ProjectRSI()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        fx.state.update(repository=qa_paths.DOKI[0], repo_dir=str(fx.home))
+        scope = scope_digest(fx.state)
+        fx.control["description"] = test_project_rsi.control_description(scope)
+        fx.control["metadata"]["mtw_native_scope"] = scope
+        self.scope = scope
+        self.configure("rule-review")
+        root = fx.home / "releases" / ("b"*24)
+        (root / "scripts").mkdir(parents=True)
+        (fx.home / retest.BINDING).write_text(json.dumps(dict(release=root.name, scope=scope)))
+        fx.agent["instructions"] += "\n" + qa_paths.RETEST_MARKER
+        original = fx.api
+        def api(*args):
+            if args[:3] == ("issue", "comment", "list"):
+                return []
+            if args == ("agent", "get", "dispatch"):
+                return dict(fx.agent, id="dispatch")
+            return original(*args)
+        fx.api = api
+        self.enterContext(patch.object(retest, "_release_files", return_value={}))
+        self.enterContext(patch.object(retest, "_version", return_value=root.name))
+        self.enterContext(patch.object(retest.isolated_qa, "HERE", root / "scripts"))
+        self.versions = self.enterContext(patch.object(retest.isolated_qa, "versions",
+                                                      return_value=dict(mode="local", deployed_sha="a"*40)))
+
+    def configure(self, case):
+        fx = self.fx
+        (fid, pid, profile), (_, result, suite, symptoms) = next(
+            (k, v) for k, v in retest._PATHS.items() if v[0] == case)
+        req = ["free_story"] if case == "story-reconcile" else []
+        marker = qa_paths.marker(dict(id=pid, profile=profile, requires=req)) if pid else ""
+        fx.issue["description"] = (f"MTW_QA_SESSION {self.scope} session\n{marker}\n- 功能 ID：`{fid}`\n"
+                                   "**实测路径**：test\n## 通过条件\nqa_mode=standard")
+        claim = dict(role="qa", state="assigned", qa_paths=1, control_issue="ctrl", agent="qa",
+                     ticket=fx.ticket, run_id="run", isolated_case=suite)
+        fx.issue["metadata"] = dict(mtw_native_scope=self.scope, mtw_ticket=fx.ticket, mtw_consumed=fx.ticket,
+                                    mtw_native_claim=json.dumps(claim), mtw_result=fx.ticket + ":" + result,
+                                    mtw_qa_retry=json.dumps(dict(reason="wait_fixture")))
+        fx.run.update(status="completed", result={"output": "T-1 " + " ".join(symptoms)})
+
+    def test_classification_requires_exact_path_claim_and_terminal_source(self):
+        fx = self.fx
+        for case, *_ in retest._PATHS.values():
+            self.configure(case)
+            self.assertEqual(retest.classify(fx.state, fx.issue, fx.run), case)
+            self.assertIsNone(retest.classify(fx.state, fx.issue, dict(fx.run, status="failed")))
+            self.assertIsNone(retest.classify(fx.state, fx.issue, dict(fx.run, result={})))
+            for key in ("mtw_human_action", "mtw_qa_action", "mtw_delivery", "mtw_candidate", "mtw_qa_repair"):
+                with patch.dict(fx.issue["metadata"], {key: "protected"}):
+                    self.assertIsNone(retest.classify(fx.state, fx.issue, fx.run))
+
+    def test_requeue_original_lane_once_no_completion(self):
+        fx = self.fx
+        fx.scan(False)
+        self.assertFalse(fx.writes)
+        result = fx.scan()
+        self.assertEqual(result["fixed_qa"]["status"], "requeued", result)
+        self.assertEqual([w[1] for w in fx.writes], ["status", "assign", "label"])
+        self.assertEqual(fx.issue["metadata"]["mtw_consumed"], fx.ticket)
+        self.assertFalse(fx.scan()["actions"])
+
+    def test_drift_only_shortens_cooldown_for_a_new_build_after_valid_tests(self):
+        previous = dict(status="unverified", at=10, tests=2, sha="a"*40)
+        updated = dict(deployed_sha="b"*40)
+        self.assertTrue(retest.retry_after_drift(previous, updated, 310))
+        self.assertFalse(retest.retry_after_drift(previous, updated, 309))
+        self.assertFalse(retest.retry_after_drift(previous, dict(deployed_sha="a"*40), 310))
+        self.assertFalse(retest.retry_after_drift(dict(previous, tests=None), updated, 310))
+        self.assertFalse(retest.retry_after_drift(dict(previous, status="requeued"), updated, 310))
+
+    def test_lost_dispatch_window_rechecks_after_short_delay_and_yields_to_untouched_tickets(self):
+        old = dict(status="unverified", at=10, tests=2, sha="a"*40, phase="handoff")
+        self.assertTrue(retest.retry_after_drift(old, dict(deployed_sha=old["sha"]), 310))
+        attempts = {"i": old}
+        self.assertLess(rsi.retest_order(dict(self.fx.issue, id="new"), attempts),
+                        rsi.retest_order(self.fx.issue, attempts))
+
+    def test_interrupted_retest_only_finishes_outstanding_writes(self):
+        fx = self.fx
+        with patch.object(retest, "reopen", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                fx.scan()
+        fx.issue.update(status="todo", assignee_id=None, revision=3)
+        result = fx.scan()
+        self.assertEqual(result["fixed_qa"]["status"], "requeued")
+        self.assertEqual([w[1] for w in fx.writes], ["label"])
+
+    def test_candidate_base_allows_unrelated_dev_changes_only(self):
+        import doki_candidate
+        info = dict(repo="repo", sha="a"*40)
+        with patch.object(doki_candidate, "git", side_effect=[info["sha"], "", info["sha"], "media.ts"]):
+            doki_candidate.check_tip(info, "b"*40, ["media.ts"])
+            with self.assertRaises(ValueError):
+                doki_candidate.check_tip(info, "c"*40, ["media.ts"])
+
+    def test_late_decision_or_deployment_change_keeps_label(self):
+        self.configure("offered-quests")
+        fx = self.fx
+        def change(*args):
+            fx.issue["metadata"]["mtw_human_action"] = "decision"
+            return 2
+        with patch.object(retest, "save_probe", side_effect=change):
+            result = fx.scan()
+        self.assertEqual(result["fixed_qa"]["status"], "unverified")
+        self.assertFalse(fx.writes)
+
+    def test_new_candidate_transport_does_not_loop_or_switch_trees(self):
+        item = self.fx.issue
+        tree = "b" * 40
+        item["metadata"].update(mtw_candidate=":".join(["1.n.dev.worker", "a"*40, "a"*40, "-", "-", tree]),
+                                mtw_native_claim=json.dumps(dict(role="verify", stage="mtw:verify:stage-1", run_id="new")))
+        previous = dict(case="candidate-media", status="requeued", tree=tree, run="old")
+        self.assertTrue(retest.changed_transport(previous, item))
+        self.assertTrue(retest.changed_transport(dict(previous, case="candidate-direct"), item))
+        self.assertTrue(retest.changed_transport(dict(previous, case="candidate-play"), item))
+        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-editor"), dict(status="verified")):
+            self.assertFalse(retest.changed_transport(dict(previous, **change), item))
+
+    def test_other_ticket_backoff_allows_queue_only_and_is_never_modified(self):
+        worker = dict(id="qa", runtime_id="runtime")
+        backoff = dict(reason="infrastructure_retry", issue="other", runtime_id="runtime", run_id="r", until=60)
+        def allowed(**change):
+            meta = {"mtw_cooldown.qa": json.dumps(dict(backoff, **change))}
+            before = dict(meta)
+            ok = retest.queue_allowed(meta, worker, "i", 30)
+            self.assertEqual(meta, before)
+            return ok
+        self.assertTrue(allowed())
+        self.assertFalse(allowed(issue="i"))
+        self.assertFalse(allowed(reason="quota"))
+        self.assertFalse(allowed(runtime_id="different"))
+        self.assertFalse(allowed(run_id=None))
+        self.assertFalse(retest.queue_allowed({retest.BOT_PAUSE_PREFIX + "qa": "1"}, worker, "i", 30))
+
+    def test_verify_preserves_stage(self):
+        fx = self.fx
+        fx.issue.update(status="in_review")
+        plan = dict(target="i", label="human", owner="lead", revision=1, status="in_review",
+                    resume_status="in_review", stage="mtw:verify:stage-1")
+        def probe():
+            return dict(plan, owner=fx.issue["assignee_id"], revision=fx.issue["revision"])
+        rsi.reopen(fx.state, fx.api, plan, probe)
+        self.assertEqual([w[1] for w in fx.writes], ["assign", "label"])
+        self.assertEqual(fx.issue["status"], "in_review")
+
+    def test_ambiguous_or_charged_story_never_renews(self):
+        available = dict(status="available")
+        pack = "creator_playtest_" + "a"*32
+        check = doki_story.reconcile_story
+        self.assertEqual(check(available, [], [], False)["status"], "clear")
+        for drafts, charges, busy in (([], [(1,"settled")], False), ([], [], True), ([pack], [], False),
+                                      ([], [(0,"reserved")], False), ([], [(0,"settled")], False)):
+            self.assertEqual(check(available, drafts, charges, busy)["status"], "pending")
+        state = dict(status="used", packId=pack)
+        self.assertEqual(check(state, [pack], [(0, "settled")], False), dict(status="resume", packId=pack))
+        self.assertEqual(check(state, [pack, pack], [], False)["status"], "pending")

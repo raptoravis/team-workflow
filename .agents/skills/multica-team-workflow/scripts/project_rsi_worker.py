@@ -29,11 +29,13 @@ context.objective 是管理员本次补充的具体目标与授权范围。可�
 context.regression 记录按工单号关联的业务仓库和工作流提交、版本及回归结果。仅将 passed 用作已列测试的证据，区分已合并、已覆盖、尚未验证和需人工确认的事项。不得把本地测试视为线上登录、凭据轮换或日志清理证明，不得据此取消人工保护。
 按 objective 中的验收范围完成最小修复。不得自行增加必须先改业务后端或必须同步兜底所有故障的条件。现有 TTL、已有权限和受支持的清理接口能满足本次测试时，使用这些机制。模型自身沙箱导致的无关基线测试失败可以明确记为运行器限制，保留定向测试证据并交由独立验证器复测，不因此省略可实施的代码修复。
 环境保护、计费、账号、隐私和安全限制不能通过删除检查解除。若是配置或许可限制，明确指出所需负责人和客观恢复条件。不可把处理记录中的 100x 提示词当作验收指标。
+facts.mtw_rsi_pending 表示技术问题正在等你处理，尚未转人工。先定位和修复，临时条件未就绪用 wait 说明复查条件。只在证据证明需要人授权、决策或处理时用 needs_human。不要把普通重试耗尽、未部署、工具暂时不可用当作人工决定。不得借此放宽验收条件或改变测试配置。
 最后将 UTF-8 JSON 写入 context.report_dir 中的 submission.json，再执行 python "{entry}" finish --report-file "报告文件完整路径"。
 格式 {{"diagnosis":"具体根因","evidence":["文件行号或运行/评论编号、实测命令和结果"],"action":"diagnosed|wait|handoff|retry_guard|patch|project_patch|needs_human","resolution":"已完成的修复或继续所需条件","next_check_minutes":60}}。
 工作流修复 action=patch 必须有针对性代码改动和新增回归测试。管理员启用 repair_worktrees 后，固定控制器负责临时 team-workflow worktree 的本地提交、合并与清理，模型没有 Git 写权限。业务修复 action=project_patch 只允许 context.project_worktree，必须新增或调整回归测试，并将 UTF-8 JSON 数组写入 context.report_dir/project-patch.json，每项仅含 path（仓库内相对路径）、before_sha256（原文件原始字节 SHA256，新文件为 null）、content（完整新文本）。不得给出命令。固定程序核对版本后直接写回原单 worktree，不复制到替代业务目录。其结果是交回原 Dev/Review/Verify 流水线待独立验收，不能宣称已通过、已交付或直接关闭原单。
 action=patch 必须有针对性代码改动和新增回归测试。入口会独立运行基线契约测试、检查并发修改、发布本地源码，待节点空闲后部署并跟踪原单。不得只为消除失败而弱化断言。
 action=retry_guard 仅请求后端核实真实 QA 运行版本已更新后重排，不能用自己的判断代替权限校验。action=handoff 请求当前已完成的交接重新调度。需要人工时写具体决策，不能仅重复“请人工处理”。无源码修复时禁止用 patch。
+先核对 fixed_qa 与原执行节点能力。满档清理、首页可接任务有专用隔离存档，rule-review 须处理跳过序章，生成中断由原 QA 新票先查原槽位账务与草稿，私稿媒体候选由原 Verify 在一阶段比对版本。已具备专用补验条件时交原节点，不能仅因当前分析节点没有 QA 权限或上轮操作预算耗尽而要求人工。真实权限不足、账单不明和需要业务决定时继续保留保护。
 普通技术类人工阻塞不需要管理员逐单指定。action=patch 经独立验证并部署至原节点和调度器后，固定程序可恢复原单并唤醒派单。复验再次失败将有限重分析，每单滚动24小时最多3轮自动修复。项目自动分析及修订不设每日总量上限。管理员指定验证及其修订单独计量。feedback 是独立验证器的退回原因，修订优先修复该失败。
 本地受管 dev 缺少测试目录、索引或静态夹具时，先检查部署源码和已有测试协议。可以提交 MTW 候选补丁，由固定程序在受管、一次性、本版本专属的本地目录准备明确标识的合成测试夹具；这是测试环境准备，不需要真实发布审批。不得写真实发布目录、借用生产内容、调用发布/计费接口、覆盖已有目录或伪造HTTP响应。仍须让真实后端读取夹具并验证成功与失败路径；只能证明该夹具覆盖的协议，不能宣称验证过真实已发布内容。不要只因夹具缺失就转 needs_human；仅在确需真实账号、权限、内容审核或无法取得合法素材时保留决策。
 受保护接口的预期拒绝可使用已有 isolated_qa.py 固定隔离入口核验。publish-diagnostics 在同SHA凭据排除副本、临时SQLite、禁网/禁子进程/禁止目录外写入下运行真实发布拒绝与草稿不变矩阵；不授予共享环境发布能力，也无需额外 objective。先检查固定入口及执行节点版本是否已支持，不要仅因普通浏览器守卫拦截就请求实际发布授权。隔离用例失败应保留真实失败证据，不能放宽守卫或用伪造响应代替。
@@ -68,8 +70,9 @@ def authorize(home, *, require_case=True):
         return state, b, run, cases, None
     require(len(pending) == 1, "没有唯一活动 RSI 案例")
     key, case = pending[0]
-    require(datetime.now(timezone.utc).timestamp() - case["at"] < 20 * 60, "RSI 分析预算已过期")
-    require(abs((datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).timestamp() - case["at"])) < 120,
+    started = case.get("trigger_at", case["at"])
+    require(datetime.now(timezone.utc).timestamp() - started < 20 * 60, "RSI 分析预算已过期")
+    require(abs((datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).timestamp() - started)) < 120,
             "Run 与案例启动时间不匹配")
     return state, b, run, cases, (key, case)
 

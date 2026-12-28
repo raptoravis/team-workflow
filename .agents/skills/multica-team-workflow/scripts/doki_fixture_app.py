@@ -137,6 +137,23 @@ def handover_state(pack, avatar=None):
     return state
 
 
+@lru_cache(maxsize=4)
+def save_pack(language, target):
+    """Distinct V3 worlds for the two language filters and the empty destination."""
+    from app.content import compile_pack
+    from app.creator.generation.persistence import write_sources
+    pack = handover_pack("current")
+    name = "mtw_" + ("destination_" if target else "journey_") + language[:2]
+    pack["packId"] = name
+    manifest = pack["manifest"]
+    manifest.update(pack_id=name, language=language)
+    manifest.pop("progressive_guidance", None)
+    manifest["presentation"].update(campaign_title=name, save_title=name)
+    with tempfile.TemporaryDirectory(prefix="mtw-save-compile-") as directory:
+        write_sources(Path(directory), pack)
+        return compile_pack(Path(directory))
+
+
 def prepare(root, packs):
     """Install a file-backed object transport before constructing the real application."""
     from app import oss_client, read_swr
@@ -165,8 +182,8 @@ def prepare(root, packs):
     read_swr.http_read_swr_enabled = lambda _remote: True
     os.environ["DSH_AUTHORING_ROOT"] = str(Path(root) / "dsh")
     routes._authoring_enabled = lambda: True
-    for case in CASES:
-        pack = handover_pack(case)
+    scenarios = [save_pack(lang, target) for lang in ("en", "zh-TW") for target in (False, True)]
+    for pack in scenarios + [handover_pack(case) for case in CASES]:
         (Path(packs) / (pack["packId"] + ".pack.json")).write_text(
             json.dumps(pack, ensure_ascii=False), encoding="utf-8")
     return objects
@@ -220,18 +237,43 @@ def install(app, root, worker, issue_user, objects):
         return response
 
     @app.post("/api/_verify/fixture-session")
-    def login(response: Response):
+    def login(response: Response, scenario: str = ""):
+        if scenario not in ("", "full-slots", "offered-quests"):
+            raise HTTPException(404)
         token, user = issue_user()
         uid = int(user["id"])
         pack_id = "proj_" + hashlib.sha256((str(root) + str(uid)).encode()).hexdigest()[:16]
         with app.state.sessions() as db:
             present = db.get(Pack, pack_id) is not None
-        if not present:
+        if scenario:
+            # Only the newly issued synthetic user, never reset a save or grant a benefit.
+            import time
+            owner = SaveOwner(user_id=uid)
+            with app.state.sessions.begin() as db:
+                if db.get_bind().dialect.name != "sqlite" or db.scalar(
+                        select(Save.id).where(Save.owner_user_id == uid).limit(1)) is not None:
+                    raise HTTPException(409)
+                avatar = platform_avatar(db, uid, None)
+                avatar.pop("defaultLevelMode", None)
+                for language in ("en", "zh-TW"):
+                    pack = deepcopy(save_pack(language, False))
+                    state = handover_state(pack, avatar)
+                    if scenario == "offered-quests":
+                        for record in state["quests"].values():
+                            record["status"] = "offered"
+                    memory = uuid.uuid4().hex
+                    data = dict(state=state, journal=empty_journal(), paused=None,
+                                memoryScopeId=memory, productRunId=memory)
+                    new_game_copy(data, pack)
+                    write(db, owner, pack["packId"], data)
+                    db.flush()
+                    time.sleep(.02)  # Separate millisecond save stamps for the guarded oldest-only cleanup.
+        elif not present:
             seed_creator(app, root, objects, pack_id, uid)
         selector = set_session_cookie(response, token, 86400)
         response.headers["Cache-Control"] = "no-store"
         return dict(session_id=selector, user=user, creator_pack=pack_id,
-                    handover_cases=list(CASES), isolated=True)
+                    handover_cases=list(CASES), isolated=True, scenario=scenario)
 
     @app.post("/api/_verify/handover/{case}")
     def reset(case: str, user=Depends(get_current_user)):

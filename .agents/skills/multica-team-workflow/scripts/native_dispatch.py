@@ -21,6 +21,7 @@ from contextlib import contextmanager
 
 import dispatch_recovery
 import technical_handoff
+import rsi_queue
 import external_intake
 from dispatch_recovery import GitHubReadUnavailable, issue_labels, issue_meta, parse_iso, parse_json_str
 from datetime import datetime, timedelta, timezone
@@ -2537,7 +2538,7 @@ class NativeDispatcher:
                     w["cooldown_until"] = until_ts
         self._note("worker_backoff", agent=agent_id, until=until_ts, issue=issue_id, reason=reason)
 
-    def _escalate_human(self, item, reason, *, ticket=None, consume=False):
+    def _escalate_human(self, item, reason, *, ticket=None, consume=False, from_rsi=False):
         iid = item["id"]
         labels_set = issue_labels(item)
         meta = issue_meta(item)
@@ -2561,6 +2562,9 @@ class NativeDispatcher:
         notice = dict(id=uuid.uuid4().hex, reason=reason, ticket=meta.get("mtw_ticket"),
                       owner=item.get("assignee_id"), consume=bool(consume and ticket),
                       status=item.get("status"), at=int(self.io.now().timestamp()))
+        if (not from_rsi and ticket == notice["ticket"] and not self.dry_run
+                and rsi_queue.enqueue(self, item, notice)):
+            return
         if deploy:
             self._set_meta(iid, "mtw_auto_deploy_ticket", deploy)
         if observe_merge:
@@ -3227,7 +3231,8 @@ class NativeDispatcher:
                                 or issue_meta(fresh).get("mtw_ticket") != issue_meta(item).get("mtw_ticket")
                                 or issue_meta(fresh).get("mtw_native_scope") != issue_meta(item).get("mtw_native_scope")):
             return False
-        if NEED_HUMAN_LABEL in issue_labels(fresh) or fresh.get("blocked_count"):
+        if (NEED_HUMAN_LABEL in issue_labels(fresh) or fresh.get("blocked_count")
+                or rsi_queue.PENDING in issue_meta(fresh)):
             return False
         if role == "testcase" and not technical_handoff.ready(self, fresh):
             self._note("wait_testcase_dependencies", issue=item["id"])
@@ -3805,6 +3810,7 @@ class NativeDispatcher:
                                 "mtw_native_retry_run": run["id"], "mtw_native_retry_until": str(until_ts)})
             self._set_meta(iid, "mtw_native_retries", str(retries))
             self._set_meta(iid, "mtw_native_retry_run", run["id"])
+            item = dict(item, metadata=dict(meta, mtw_native_retries=str(retries), mtw_native_retry_run=run["id"]))
             self._escalate_human(item, f"infrastructure_retry_exhausted:{run['id']}", ticket=ticket, consume=True)
             return
         self._complete_handoff(
@@ -4028,7 +4034,7 @@ class NativeDispatcher:
         labels_set = issue_labels(item)
         if CONTROL_LABEL in labels_set or is_explore_labels(labels_set):
             return False
-        if NEED_HUMAN_LABEL in labels_set or item.get("blocked_count"):
+        if NEED_HUMAN_LABEL in labels_set or item.get("blocked_count") or rsi_queue.PENDING in issue_meta(item):
             return False
         if item.get("assignee_id") is None and (labels_set & self.excluded_labels):
             return False
@@ -7066,7 +7072,7 @@ class NativeDispatcher:
                 if i.get("status") in OPEN_STATUSES.split(",")
                 and is_explore_labels(issue_labels(i))
                 and CONTROL_LABEL not in issue_labels(i)
-                and NEED_HUMAN_LABEL not in issue_labels(i)
+                and NEED_HUMAN_LABEL not in issue_labels(i) and rsi_queue.PENDING not in issue_meta(i)
                 and not i.get("blocked_count")
                 and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)
             ],
@@ -7091,7 +7097,7 @@ class NativeDispatcher:
                 if i.get("status") in OPEN_STATUSES.split(",")
                 and is_explore_labels(issue_labels(i))
                 and CONTROL_LABEL not in issue_labels(i)
-                and NEED_HUMAN_LABEL not in issue_labels(i)
+                and NEED_HUMAN_LABEL not in issue_labels(i) and rsi_queue.PENDING not in issue_meta(i)
                 and not i.get("blocked_count")
                 and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)
             ],
@@ -7654,6 +7660,8 @@ class NativeDispatcher:
                 if self.mode == "dev" or self._autopilots["dev"]["status"] == "paused":
                     self._retry_interventions(open_issues)
                 if not drain:
+                    if self.mode == "dev":
+                        rsi_queue.reconcile(self, open_issues)
                     technical_handoff.reconcile(self, open_issues)
                 if drain:
                     open_issues = [i for i in open_issues

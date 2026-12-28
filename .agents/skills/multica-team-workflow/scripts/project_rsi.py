@@ -4,9 +4,12 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
 import re
+import subprocess
 from statistics import median
 
 import general_control
+import rsi_queue
+import qa_paths
 from general_capacity import MARKER, PREFIX
 from general_metrics import metering
 from general_quality import labels, time_of
@@ -52,6 +55,8 @@ def pool(state):
 
 
 def human_notice(meta):
+    if rsi_queue.PENDING in meta:
+        return obj(meta.get(rsi_queue.PENDING))
     pending = meta.get("mtw_pending_human_notice")
     if pending is not None:
         return obj(pending)
@@ -193,12 +198,12 @@ def inspect_issue(item, runs, now):
     duration = max((elapsed(r.get("started_at") or r["created_at"], now) for r in active), default=0)
     report = dict(issue=item["identifier"], minutes=issue_age // 60, run_minutes=duration // 60,
                   runs=len(runs), repeats=max(0, len(runs) - len({r.get("agent_id") for r in runs})))
-    if HUMAN in labels(item):
+    if rsi_queue.held(item):
         reason = str(human_notice(m).get("reason", "")).split(":")[0]
         reason = reason if reason in {"infrastructure_retry_exhausted", "qa_exhausted_wait_guard",
                                       "qa_exhausted_wait_fixture", "ci_origin_now_green",
                                       "worker_reported_human", "qa_reported_human"} else "manual"
-        report.update(cause=reason, action="保留人工确认")
+        report.update(cause=reason, action="等待 RSI 诊断和复验" if rsi_queue.pending(item) else "保留人工确认")
     elif item.get("blocked_count") or item.get("status") == "blocked":
         report.update(cause="dependency", action="等待依赖")
     elif active:
@@ -275,7 +280,7 @@ def recovery(state, item, api, workers, recent, meta, now, observed=None):
         proof = "QA 运行版本已更新，重新验证环境"
     else:
         return None
-    plan = general_control.unblock_plan(state, api, item, state["embedded"]["dispatcher_agent"], None)
+    plan = general_control.unblock_plan(state, api, item, state["embedded"]["dispatcher_agent"], None, rsi=True)
     return dict(plan, proof=proof)
 
 
@@ -283,7 +288,10 @@ def reopen(state, api, plan, recheck):
     """Keep the human flag until status and assignment have both been read back."""
     iid = plan["target"]
     current = plan
-    for field, value, command in (("status", "todo", ("issue", "status", iid, "todo", "--no-start")),
+    resume = plan.get("resume_status", "todo")
+    require(resume == ("in_review" if plan.get("stage") == "mtw:verify:stage-1" else "todo"),
+            "恢复阶段不匹配")
+    for field, value, command in (("status", resume, ("issue", "status", iid, resume, "--no-start")),
                                   ("owner", None, ("issue", "assign", iid, "--unassign"))):
         if current[field] == value:
             continue
@@ -293,11 +301,24 @@ def reopen(state, api, plan, recheck):
         require(fresh and fresh == dict(current, revision=fresh["revision"], **{field: value}), "解阻回读不一致")
         current = fresh
     require(recheck() == current, "人工标记移除前状态变化")
-    api("issue", "label", "remove", iid, current["label"])
+    if current.get("rsi_pending"):
+        api("issue", "metadata", "delete", iid, "--key", rsi_queue.PENDING)
+    else:
+        api("issue", "label", "remove", iid, current["label"])
     final = api("issue", "get", iid)
     require(scoped(final, state) and HUMAN not in labels(final) and not final.get("assignee_id")
-            and final.get("status") == "todo", "解阻结果未确认")
+            and rsi_queue.PENDING not in final["metadata"]
+            and final.get("status") == resume, "解阻结果未确认")
 
+
+
+def retest_order(row, attempts):
+    if not rsi_queue.held(row):
+        return (2, 0)
+    previous = attempts.get(row["id"]) or {}
+    if previous.get("status") in ("checking", "unverified", "verified"):
+        return (1, previous.get("at", 0))
+    return (0, int(str((row.get("metadata") or {}).get("mtw_result", "")).endswith(":wait_fixture")))
 
 
 def scan(home, state, api, now, *, scheduled=False, authorize=None):
@@ -317,7 +338,7 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
         can_wake = False
     items = open_issues(state, api)
     items = [r for r in items if scoped(r, state)]
-    candidates = sorted(items, key=lambda x: (HUMAN not in labels(x), x["updated_at"], x["id"]))
+    candidates = sorted(items, key=lambda x: (not rsi_queue.pending(x), HUMAN not in labels(x), x["updated_at"], x["id"]))
     recent_ids = {k: v for k, v in log.get("seen", {}).items() if v > now_ts - 7 * 86400}
     recent_ids.update({r["id"]: now_ts for r in items})
     guards = {k: v for k, v in log.get("guards", {}).items() if k in recent_ids}
@@ -330,6 +351,10 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     offset = log.get("offset", 0) % max(1, len(candidates))
     log["offset"] = offset + MAX_DETAILS if len(candidates) > MAX_DETAILS else 0
     selected = (candidates[offset:] + candidates[:offset])[:MAX_DETAILS]
+    # Preserve rotation and the one-recheck bound. A slow fixture that lost
+    # its version/dispatch window must not starve untouched technical tickets.
+    if (state["repository"], state["branch"]) == qa_paths.DOKI:
+        selected.sort(key=lambda row: retest_order(row, log.get("fixed_qa", {})))
     report["unattended"] = len(items) - len(selected)
     histories = {}
 
@@ -368,7 +393,9 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
         m = item["metadata"]
         claim = obj(m.get("mtw_native_claim"))
         aid = claim.get("agent")
-        human = HUMAN in labels(item)
+        human = rsi_queue.held(item)
+        if rsi_queue.PENDING in m and not human:
+            continue
         if not human and elapsed(item["created_at"], now) < SLOW and not (
                 m.get("mtw_result") and m.get("mtw_ticket") != m.get("mtw_consumed")):
             continue
@@ -385,17 +412,40 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
                     and all(r.get("status") in RUN_TERMINAL for r in runs)):
                 detail["tokens"] = cached["tokens"]
             else:
-                usage = api("issue", "usage", iid)
-                detail["tokens"] = {k: usage[k] for k in ("total_input_tokens", "total_output_tokens",
-                                    "total_cache_read_tokens", "unreported_task_count") if type(usage.get(k)) is int}
-                usage_cache[iid] = dict(at=now_ts, stamp=stamp, tokens=detail["tokens"])
+                try:
+                    usage = api("issue", "usage", iid)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    # Optional metering must not prevent RSI from applying a verified repair.
+                    detail["usage_unavailable"] = True
+                else:
+                    detail["tokens"] = {k: usage[k] for k in ("total_input_tokens", "total_output_tokens",
+                                        "total_cache_read_tokens", "unreported_task_count") if type(usage.get(k)) is int}
+                    usage_cache[iid] = dict(at=now_ts, stamp=stamp, tokens=detail["tokens"])
             detail["work_minutes"] = sum(elapsed(r["started_at"], time_of(r["completed_at"]))
                                          for r in runs if r.get("started_at") and r.get("completed_at")) // 60
         if aid not in workers:
             continue
         detail["role"] = workers[aid]["role"]
         if human:
+            if workers[aid]["role"] == "scan" and not held and not report["actions"]:
+                from rsi_catalog import candidate as catalog_stop, recover as recover_catalog
+                if catalog_stop(item):
+                    try:
+                        if recover_catalog(home, state, api, item, runs, now,
+                                           scheduled=scheduled, fresh_control=fresh_control):
+                            detail["action"] = "旧分支保留，清单重新排队" if scheduled else "可用独立交付分支重排清单"
+                            report["actions"].append(dict(kind="catalog_requeue", issue=item["identifier"]))
+                    except (KeyError, ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError):
+                        detail["action"] = "待核实交付记录、分支或运行版本，保留保护"
+                    continue
             key = "recover/" + iid
+            if (workers[aid]["role"] in ("qa", "verify") and not held and not report["actions"]
+                    and not report.get("fixed_qa") and detail["cause"] in (
+                        "manual", "qa_reported_human", "worker_reported_human", "qa_exhausted_wait_fixture")):
+                from project_rsi_retest import recover_technical
+                if recover_technical(home, state, api, item, workers[aid], runs, log, report, detail, now,
+                                     scheduled=scheduled, fresh_control=fresh_control):
+                    continue
             if workers[aid]["role"] == "qa" and detail["cause"] in ("manual", "qa_reported_human", "qa_exhausted_wait_fixture"):
                 from project_rsi_fixed import recover
                 recover(home, state, api, item, workers[aid], meta, log, report, detail, now,

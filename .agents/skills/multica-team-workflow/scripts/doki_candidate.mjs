@@ -1,0 +1,164 @@
+// Load the real loopback document and chunks directly. Only the original
+// browser context has QA cookies. Never forward its credentials to the frontend.
+import { randomUUID } from 'node:crypto'
+import { openQA, loopbackCookieHeader } from './doki_qa.mjs'
+
+export function candidateHeaders(headers) {
+  const allowed = ['accept', 'accept-language', 'x-doki-content-language', 'content-type']
+  return Object.fromEntries(allowed.filter(k => headers[k]).map(k => [k, headers[k]]))
+}
+
+export function permittedApi(url, method, pack, version, data) {
+  if (/%|\\|\/\//.test(url.pathname)) return false
+  const ids = url.searchParams.getAll('packId')
+  // The editor uses the project ID. The game uses the owner's pinned draft version.
+  const game = url.pathname.startsWith('/api/game/')
+  if (!version || (ids.length && (ids.length !== 1 || ids[0] !== (game ? 'playtest_' + version : pack)))) return false
+  if (method === 'POST') {
+    return url.pathname === '/api/game/new' && ids.length === 1 &&
+      data?.confirm === false && [undefined, true].includes(data.includeBootstrap) &&
+      ['undefined', 'string'].includes(typeof data.avatarId) &&
+      Object.keys(data).every(key => ['confirm', 'avatarId', 'includeBootstrap'].includes(key))
+  }
+  if (!['HEAD', 'GET'].includes(method)) return false
+  const path = url.pathname
+  if (['/api/auth/me', '/api/billing/me', '/api/home', '/api/studio/invites', '/api/studio/projects',
+    '/api/creator/settings', '/api/creator/missing-media', '/api/creator/packs',
+    '/api/creator/packs/generations', '/api/creator/packs/summary', '/api/creator/packs/upgrade-alerts',
+    '/api/game/packs', '/api/game/slots', '/api/cabinet/cards', '/api/deploy-info'].includes(path)) return true
+  if (path.startsWith('/api/creator/packs/' + pack + '/')) return true
+  if (/^\/api\/creator\/packs\/[\w-]+\/versions$/.test(path)) return true
+  return ids.length === 1 && /^\/api\/game\/(playtest-entry|playtest-content|bootstrap|save|pack)$/.test(path)
+}
+
+export async function attachFrontend(browser, client, session, managed, candidate, pack, version, check, slot) {
+  const origin = candidate.origin
+  if (managed === origin || ![managed, origin].every(url => /^http:\/\/127\.0\.0\.1:\d+$/.test(url))) {
+    throw Error('Separate loopback services required')
+  }
+  const context = await browser.newContext({
+    storageState: { cookies: [], origins: [{ origin, localStorage: [
+      { name: 'dokiworlds:session-id', value: randomUUID().replaceAll('-', '') },
+      { name: 'dokiworlds:user', value: JSON.stringify(session.user) },
+    ] }] },
+    locale: 'en', serviceWorkers: 'block',
+  })
+  const page = await context.newPage()
+  page.setDefaultTimeout(90000)
+  const media = { images: 0, videos: 0, failed: 0, cors: 0, analytics: 0 }
+  page.on('console', msg => {
+    if (msg.type() === 'error' && /CORS/i.test(msg.text()) && /playtest-media|static-doki/.test(msg.text())) media.cors++
+  })
+  page.on('response', response => {
+    const url = new URL(response.url())
+    if (url.origin !== origin || url.pathname !== '/ui/playtest-media' || response.request().method() !== 'GET') return
+    const type = response.headers()['content-type'] || ''
+    if (!response.ok()) media.failed++
+    else if (type.startsWith('image/')) media.images++
+    else if (type.startsWith('video/')) media.videos++
+    else media.failed++
+  })
+  let opened = false
+  await context.route('**/*', async route => {
+    const req = route.request()
+    const url = new URL(req.url())
+    if (url.origin !== origin) {
+      if (req.method() === 'POST') media.analytics++
+      return route.abort('blockedbyclient')
+    }
+    if (!url.pathname.startsWith('/api/')) {
+      return ['GET', 'HEAD'].includes(req.method()) ? route.continue() : route.abort('blockedbyclient')
+    }
+    try {
+      const data = req.method() === 'POST' ? req.postDataJSON() : undefined
+      if (!permittedApi(url, req.method(), pack, version, data)) return route.abort('blockedbyclient')
+      if (req.method() === 'POST') {
+        if (opened || new URL(page.url()).pathname !== '/create/playtest/' + encodeURIComponent(version)) return route.abort('blockedbyclient')
+        opened = true
+        await check()
+      }
+      const headers = { ...candidateHeaders(req.headers()), Origin: managed, 'Sec-Fetch-Site': 'same-origin',
+        Authorization: 'DokiSession ' + session.session_id }
+      const cookie = await loopbackCookieHeader(client, managed, url.pathname, headers)
+      if (cookie) headers.Cookie = cookie
+      const response = await client.fetch(managed + url.pathname + url.search, {
+        method: req.method(), headers, data, timeout: 60000, maxRedirects: 0,
+      })
+      if (response.status() >= 300 && response.status() < 400) return route.abort('blockedbyclient')
+      const reply = response.headers()
+      delete reply['set-cookie']
+      await route.fulfill({ response, headers: reply })
+    } catch {
+      await route.abort('failed').catch(() => {})
+    }
+  })
+  return { origin, page, browser, title: candidate.title, slot,
+    openWorks: async () => {
+      await openWorks(page, origin, candidate.title)
+      const card = page.locator('article').filter({has: page.locator('a[href="/create/deck/' + pack + '"]')})
+      await card.waitFor({ state: 'visible', timeout: 30000 })
+      return card
+    },
+    playOriginal: card => playOriginal(page, card, origin, pack, candidate.title, version),
+    returnToEditor: () => returnToEditor(page, origin, pack, version),
+    check: async () => {
+      await check()
+      if (!media.images || !media.videos || media.failed || media.cors) throw Error('Candidate media evidence incomplete')
+      return { tree: candidate.tree, ...media }
+    } }
+}
+
+export async function returnToEditor(page, origin, pack, version) {
+  const current = new URL(page.url())
+  if (current.origin !== origin || current.pathname !== '/create/playtest/' + encodeURIComponent(version) ||
+      current.searchParams.get('packId') !== pack) throw Error('Not on the original playtest')
+  // Scope both controls to the toolbar. A nested "details a" filter searches
+  // for a second details element and cannot find the menu it is filtering.
+  const toolbar = page.getByRole('complementary', { name: /^(Playtest|試玩|试玩)$/i })
+  const menu = toolbar.locator('details')
+  await menu.waitFor({ state: 'visible', timeout: 30000 })
+  if (!await menu.evaluate(el => el.open)) await menu.locator('summary').click({ timeout: 15000 })
+  const path = '/create/deck/' + encodeURIComponent(pack)
+  const back = menu.locator('a[href="' + path + '"]')
+  await back.waitFor({ state: 'visible', timeout: 15000 })
+  await back.click({ timeout: 15000 })
+  await page.waitForURL(url => url.origin === origin && url.pathname === path,
+    { waitUntil: 'domcontentloaded', timeout: 90000 })
+  return true
+}
+
+export async function playOriginal(page, card, origin, pack, title, version) {
+  // Newer works cards use a button and onPlay, older builds used a link.
+  // Pick a single control in the fingerprint-matched card. Never replay a click.
+  const button = card.getByRole('button', { name: 'Play ' + title, exact: true })
+  const link = card.locator('a[href^="/create/playtest/"]')
+  const control = await button.count() === 1 ? button : link
+  if (await control.count() !== 1) throw Error('Original draft play control missing or ambiguous')
+  await control.click({ timeout: 30000 })
+  await page.waitForURL(url => url.origin === origin && url.pathname === '/create/playtest/' + encodeURIComponent(version) &&
+    url.searchParams.getAll('packId').length === 1 && url.searchParams.get('packId') === pack,
+  { waitUntil: 'domcontentloaded', timeout: 120000 })
+}
+
+export async function openCandidateQA(issue, run, stateDir) {
+  return openQA(undefined, run, undefined, { candidate: { issue, stateDir } })
+}
+
+export async function openWorks(page, origin, title) {
+  // A cold Next compilation can outlive the default navigation deadline.
+  // Replay only a safe document GET, never a playtest creation or editor write.
+  const url = origin + '/create/works'
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 120000 })
+      if (!response?.ok() || new URL(page.url()).origin !== origin) throw Error('Candidate works document unavailable')
+      break
+    } catch (error) {
+      if (attempt || error.name !== 'TimeoutError') throw Error('Candidate works document failed')
+    }
+  }
+  const card = page.getByText(title, { exact: true })
+  await card.first().waitFor({ state: 'visible', timeout: 60000 }).catch(() => {
+    throw Error('Candidate works document loaded but original draft not visible')
+  })
+}

@@ -8,7 +8,8 @@ from pathlib import Path
 
 import isolated_qa
 from general_delivery import github
-from project_rsi import HUMAN, human_decision, require, scoped
+from project_rsi import human_decision, require, scoped
+from rsi_queue import held
 from general_quality import labels
 from qa_paths import DOKI
 from setup_workflow import git, repository_id
@@ -247,7 +248,7 @@ def review(home, state, binding, data, items, report, api, now, authorize, *, pr
     scanned = {r["issue"] for r in report["issues"]}
     tracked = {case["issue"] for case in data["cases"].values()}
     candidates = [i for i in items if scoped(i, state) and (i["id"] == priority or i["id"] in tracked
-                  or i["identifier"] in scanned and (HUMAN in labels(i) or i["status"] == "blocked"))]
+                  or i["identifier"] in scanned and (held(i) or i["status"] == "blocked"))]
     if not candidates:
         return None
     records = data.setdefault("regressions", {})
