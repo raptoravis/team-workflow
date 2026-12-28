@@ -45,7 +45,7 @@ export async function attachFrontend(browser, client, session, managed, candidat
   })
   const page = await context.newPage()
   page.setDefaultTimeout(90000)
-  const media = { images: 0, videos: 0, failed: 0, cors: 0, analytics: 0 }
+  const media = { images: 0, videos: 0, failed: 0, cors: 0, analytics: 0, journalDenied: 0 }
   page.on('console', msg => {
     if (msg.type() === 'error' && /CORS/i.test(msg.text()) && /playtest-media|static-doki/.test(msg.text())) media.cors++
   })
@@ -70,6 +70,16 @@ export async function attachFrontend(browser, client, session, managed, candidat
       return ['GET', 'HEAD'].includes(req.method()) ? route.continue() : route.abort('blockedbyclient')
     }
     try {
+      // The read-only bridge must not upload a playtest journal. An aborted
+      // fetch looks like an AI network outage to the game and opens a modal.
+      // Report the guard's own denial explicitly. Do not claim a backend save.
+      if (req.method() === 'POST' && url.pathname === '/api/game/journal' &&
+          url.searchParams.getAll('packId').length === 1 && url.searchParams.get('packId') === 'playtest_' + version) {
+        media.journalDenied++
+        return route.fulfill({ status: 403, contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store', 'X-MTW-QA-Policy': 'read-only' },
+          body: JSON.stringify({ detail: { code: 'mtw_qa_journal_denied' } }) })
+      }
       const data = req.method() === 'POST' ? req.postDataJSON() : undefined
       if (!permittedApi(url, req.method(), pack, version, data)) return route.abort('blockedbyclient')
       if (req.method() === 'POST') {

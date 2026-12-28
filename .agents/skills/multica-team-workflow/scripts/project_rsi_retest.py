@@ -41,7 +41,44 @@ EXTRA = {"mtw_qa_action", "mtw_pending_manual_merge", "mtw_native_wait",
          "mtw_native_deploy_wait", "mtw_rsi_project_repair", qa_paths.REPAIR_KEY}
 
 
-def classify(state, item, run):
+def service_pause_evidence(api, item, run):
+    """Verify the same-tree browser evidence, never infer an outage from a comment."""
+    from native_contract import parse_candidate
+    candidate = parse_candidate(item["metadata"].get("mtw_candidate"))
+    if not candidate or not valid_sha(candidate.get("tree")):
+        return False
+    messages = api("issue", "run-messages", run["id"])
+    if isinstance(messages, dict):
+        messages = messages.get("messages", [])
+    for row in reversed(messages):
+        if (row.get("type") != "tool_result" or row.get("tool") != "run_command"
+                or row.get("output_truncated") is not False or row.get("task_id") != run["id"]
+                or row.get("issue_id") != item["id"]):
+            continue
+        output = str(row.get("output", ""))
+        _, marker, tail = output.partition("=== [3/4] CANDIDATE QA ===")
+        if not marker:
+            continue
+        sample, end, _ = tail.partition("=== [4/4] CLEANUP ===")
+        if not end:
+            return False
+        try:
+            data = json.loads(sample)
+            media = data["checkBeforeReturn"]
+            return (data["ok"] is False and data["failedStage"] == "returnToEditor"
+                    and data["error"]["message"] == "Candidate return failed: editor-activation"
+                    and data["desktop"]["servicePauseVisible"] is True and data["desktop"]["inertCount"] > 0
+                    and data["failurePageState"]["servicePauseVisible"] is True
+                    and media["tree"] == candidate["tree"] and media["images"] > 0 and media["videos"] > 0
+                    and media["failed"] == media["cors"] == data["pageErrorCount"] == 0
+                    and all(data[size]["failedImageCount"] == 0 and data[size]["playingVideoCount"] > 0
+                            and data[size]["proxyDecodedImageCount"] > 0 for size in ("portrait", "desktop")))
+        except (ValueError, TypeError, KeyError):
+            return False
+    return False
+
+
+def classify(state, item, run, *, pause_api=None):
     m = item["metadata"]
     c = obj(m.get("mtw_native_claim"))
     ticket = m.get("mtw_ticket")
@@ -55,9 +92,15 @@ def classify(state, item, run):
             or run.get("issue_id") != item["id"] or run.get("workspace_id") != state["workspace"]):
         return None
     text = (run.get("result") or {}).get("output") or ""
+    desc = item.get("description") or ""
+    if (pause_api and verify and c.get("stage") == "mtw:verify:stage-1"
+            and item["status"] == "in_review" and "mtw:type:bug" in labels(item)
+            and m.get("mtw_result") == ticket + ":human"
+            and "CORS" in desc and "390×844" in desc and "1440×900" in desc
+            and service_pause_evidence(pause_api, item, run)):
+        return "candidate-journal-guard"
     if not isinstance(text, str) or not text.startswith(item["identifier"] + " "):
         return None
-    desc = item.get("description") or ""
     if verify:
         if (c.get("stage") == "mtw:verify:stage-1" and item["status"] == "in_review"
                 and "mtw:type:bug" in labels(item) and m.get("mtw_result") == ticket + ":human"
@@ -124,7 +167,7 @@ def prerequisite(repo, case, sha):
         return verify(repo, case, sha)
     # Only the new, authorized worker may touch a private account. The proof
     # here is readiness of a dedicated entry point, never private QA success.
-    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation", "candidate-editor-load", "rule-review", "story-reconcile"), "未知技术补验")
+    require(case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation", "candidate-editor-load", "candidate-journal-guard", "rule-review", "story-reconcile"), "未知技术补验")
     return 0
 
 
@@ -163,6 +206,7 @@ NEXT_TRANSPORT = {
     "candidate-opening": "candidate-toolbar",
     "candidate-toolbar": "candidate-navigation",
     "candidate-navigation": "candidate-editor-load",
+    "candidate-editor-load": "candidate-journal-guard",
 }
 
 
@@ -240,14 +284,15 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
     try:
         original = api("issue", "get", iid)
         run = max(runs, key=lambda r: r["created_at"])
-        case = classify(state, original, run)
+        pause_api = api if prior.get("case") in {"candidate-editor-load", "candidate-journal-guard"} else None
+        case = classify(state, original, run, pause_api=pause_api)
         if (not case or original["revision"] != item["revision"]
                 or (transport and case != NEXT_TRANSPORT[prior["case"]])):
             return False
         if (event and not continuing and not transport
                 and not previous_step_confirmed(log, event, prior, original, run, case)):
             return False
-        if case == "candidate-editor-load" and not continuing:
+        if case in {"candidate-editor-load", "candidate-journal-guard"} and not continuing:
             # Only an actual failed run after the confirmed navigation handoff can
             # use the new load deadline. A summary alone is not a retry grant.
             if transport:
@@ -277,7 +322,7 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
             fresh = api("issue", "get", iid)
             require(fresh.get("description") == original.get("description")
                     and fresh["metadata"] == original["metadata"] and labels(fresh) == labels(original)
-                    and classify(state, fresh, run) == case and run["agent_id"] == aid
+                    and classify(state, fresh, run, pause_api=pause_api) == case and run["agent_id"] == aid
                     and same_verify_installation(state, binding, api, worker, run, case)
                     and queue_allowed(meta, worker, iid, datetime.now(timezone.utc).timestamp()),
                     "原单、运行身份或调度条件变化")
@@ -294,7 +339,7 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
                             and qa_paths.RETEST_MARKER in node["instructions"].splitlines(), "缺少补验入口")
             plan = general_control.unblock_plan(state, api, fresh, dispatcher, None, rsi=True)
             require(plan["run"] == run["id"] and plan["lane"] == worker["role"], "原执行记录变化")
-            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation", "candidate-editor-load"):
+            if case in ("candidate-media", "candidate-direct", "candidate-play", "candidate-editor", "candidate-opening", "candidate-toolbar", "candidate-navigation", "candidate-editor-load", "candidate-journal-guard"):
                 if transport:
                     require(prior["release"] != release, "需更新候选页面传输入口")
                 from doki_candidate import candidate

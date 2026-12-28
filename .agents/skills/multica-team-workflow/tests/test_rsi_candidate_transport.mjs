@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { candidateHeaders, openWorks, permittedApi, playOriginal, returnToEditor } from '../scripts/doki_candidate.mjs'
+import { attachFrontend, candidateHeaders, openWorks, permittedApi, playOriginal, returnToEditor } from '../scripts/doki_candidate.mjs'
 import { fixtureMutationAllowed } from '../scripts/doki_fixture_qa.mjs'
 
 test('QA reads keep only request representation headers', () => {
@@ -62,6 +62,36 @@ test('candidate API stays scoped to the reviewed pack without creation, replacem
   assert.ok(!allow('/api/creator/packs/other/deck-preview'))
   assert.ok(!allow('/api/billing/checkout', 'POST'))
   assert.ok(!allow('/api/game/bootstrap?packId=draft&packId=other'))
+})
+
+test('the read-only bridge explicitly refuses the bound playtest journal without a backend request', async () => {
+  const origin = 'http://127.0.0.1:7560'
+  const handlers = {}
+  const page = { on: (name, handler) => { handlers[name] = handler }, setDefaultTimeout: () => {} }
+  const context = { newPage: async () => page, route: async (_, handler) => { handlers.request = handler } }
+  let forwarded = 0
+  const qa = await attachFrontend({ newContext: async () => context }, { fetch() { forwarded++ } }, {},
+    'http://127.0.0.1:7559', { origin, tree: 'a'.repeat(40) }, 'mine', 'v1', async () => {}, 1)
+  const send = (path, method = 'POST') => handlers.request({
+    request: () => ({ url: () => origin + path, method: () => method, postDataJSON: () => ({}) }),
+    fulfill: result => result, abort: reason => reason,
+  })
+  const result = await send('/api/game/journal?packId=playtest_v1')
+  assert.equal(result.status, 403)
+  assert.equal(result.headers['X-MTW-QA-Policy'], 'read-only')
+  assert.deepEqual(JSON.parse(result.body), { detail: { code: 'mtw_qa_journal_denied' } })
+  for (const path of ['journal?packId=playtest_other', 'journal?packId=playtest_v1&packId=other',
+    'save?packId=playtest_v1', 'journal', 'action?packId=playtest_v1']) {
+    assert.equal(await send('/api/game/' + path), 'blockedbyclient')
+  }
+  assert.equal(await send('/api/game/journal?packId=playtest_v1', 'DELETE'), 'blockedbyclient')
+  assert.equal(forwarded, 0)
+  await assert.rejects(qa.check(), /evidence incomplete/)
+  for (const kind of ['image', 'video']) handlers.response({
+    url: () => origin + '/ui/playtest-media', request: () => ({ method: () => 'GET' }),
+    ok: () => true, headers: () => ({ 'content-type': kind + '/test' }),
+  })
+  assert.equal((await qa.check()).journalDenied, 1)
 })
 
 test('uses the actual toolbar menu and returns only to the bound editor', async () => {

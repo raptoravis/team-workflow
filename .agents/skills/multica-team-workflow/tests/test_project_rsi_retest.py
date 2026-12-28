@@ -178,8 +178,42 @@ class TechnicalHandoff(unittest.TestCase):
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-opening"), item))
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-toolbar"), item))
         self.assertTrue(retest.changed_transport(dict(previous, case="candidate-navigation"), item))
-        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-editor-load"), dict(status="verified")):
+        self.assertTrue(retest.changed_transport(dict(previous, case="candidate-editor-load"), item))
+        for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-journal-guard"), dict(status="verified")):
             self.assertFalse(retest.changed_transport(dict(previous, **change), item))
+
+    def test_journal_guard_needs_the_exact_failed_browser_run_and_clean_media(self):
+        fx = self.fx
+        tree = "b"*40
+        fx.issue.update(status="in_review", description="CORS 390×844 1440×900")
+        fx.issue["labels"][0]["name"] = "mtw:type:bug"
+        fx.issue["labels"].append(dict(name="mtw:verify:stage-1"))
+        fx.issue["metadata"].update(
+            mtw_candidate=":".join(["1.n.dev.worker", "a"*40, "a"*40, "-", "-", tree]),
+            mtw_native_claim=json.dumps(dict(role="verify", state="assigned", stage="mtw:verify:stage-1",
+                                            ticket=fx.ticket, agent="qa", run_id="run")))
+        layout = dict(playingVideoCount=1, failedImageCount=0, proxyDecodedImageCount=2)
+        media = dict(images=12, videos=2, tree=tree, cors=0, failed=0)
+        proof = dict(ok=False, failedStage="returnToEditor", pageErrorCount=0,
+                     error=dict(message="Candidate return failed: editor-activation"), portrait=layout,
+                     desktop=dict(layout, servicePauseVisible=True, inertCount=1),
+                     failurePageState=dict(servicePauseVisible=True), checkBeforeReturn=media)
+        row = dict(type="tool_result", tool="run_command", task_id="run", issue_id="i", output_truncated=False)
+        def classify(data=proof, **change):
+            def messages(*args):
+                self.assertEqual(args, ("issue", "run-messages", "run"))
+                output = "=== [3/4] CANDIDATE QA ===\n" + json.dumps(data) + "\n=== [4/4] CLEANUP ==="
+                return [dict(row, output=output, **change)]
+            return retest.classify(fx.state, fx.issue, fx.run, pause_api=messages)
+        self.assertEqual(classify(), "candidate-journal-guard")
+        for change in (dict(issue_id="other"), dict(task_id="older"), dict(output_truncated=True), dict(type="text")):
+            self.assertIsNone(classify(**change))
+        for bad in (dict(proof, ok=True), dict(proof, desktop=layout), dict(proof, checkBeforeReturn=None),
+                    dict(proof, checkBeforeReturn=dict(media, tree="d"*40)), dict(proof, pageErrorCount=1),
+                    dict(proof, checkBeforeReturn=dict(media, cors=1))):
+            self.assertIsNone(classify(bad))
+        with patch.dict(fx.issue["metadata"], mtw_human_action="decision"):
+            self.assertIsNone(classify())
 
     def test_verify_runtime_switch_is_confined_to_the_same_signed_worker_and_machine(self):
         state = dict(workspace="ws", owner="owner")
