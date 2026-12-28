@@ -123,7 +123,7 @@
       "priority": "P2",
       "commit": "c2311ad87dab49bf10409f48560475cf5f15d5ef",
       "change": "针对 `dokiworlds@dev` 项目提供按 SHA 复用的 `doki_local_server.py` 生命周期管理、跨 Windows/POSIX 的 `doki_qa.mjs` 固定测试号文件锁与免费复核保护，以及 `isolated_qa.py` 本地隔离支付/过户/DSH 验证入口。",
-      "focus": "验证本地服务生命周期回收、POSIX/Windows 账号位互斥锁、创作检查点重试门禁及非 Doki 仓库完全不激活该分支的隔离性。 运行 test_doki_local_server.py 的已租用服务探针失败用例。 以 Doki dev 已派发的英文免费故事路径验证真实生成及证据提交。 以 Doki dev 已派发的中文免费故事路径验证真实生成及证据提交。 运行 test_doki_story.py 的证据包绑定及续领用例。",
+      "focus": "验证本地服务生命周期回收、POSIX/Windows 账号位互斥锁、创作检查点重试门禁及非 Doki 仓库完全不激活该分支的隔离性。 运行 test_doki_local_server.py 的已租用服务探针失败用例。 用 test_doki_story.py 离线验证故事任务的派单范围与部署、账号位、票据守卫。 运行 test_doki_story.py 的证据包绑定及续领用例。",
       "paths": [
         {
           "id": "doki-helper-contracts",
@@ -147,18 +147,18 @@
           "expected": "探针短暂失败时保留活动租约和原服务。"
         },
         {
-          "id": "story-english",
-          "profile": "gameplay",
+          "id": "story-assignment-guards",
+          "profile": "creator",
           "requires": [],
-          "focus": "以 Doki dev 已派发的英文免费故事路径验证真实生成及证据提交。",
-          "expected": "部署、账号位与票据均匹配，提交包含本次执行的精确证据包。"
+          "focus": "运行 test_doki_story.py::StoryTests.test_only_assigned_regular_free_story_paths，使用离线任务与票据夹具核对故事准备入口。",
+          "expected": "仅受管来源、当前作用域、已派发的 creator/free_story 路径通过；guest、普通 gameplay、越权 requires、旧票及隔离任务被拒绝。不发起真实故事生成。"
         },
         {
-          "id": "story-chinese",
-          "profile": "gameplay",
+          "id": "story-deployment-guards",
+          "profile": "creator",
           "requires": [],
-          "focus": "以 Doki dev 已派发的中文免费故事路径验证真实生成及证据提交。",
-          "expected": "部署、账号位与票据均匹配，提交包含本次执行的精确证据包。"
+          "focus": "运行 test_doki_story.py::StoryTests.test_live_deployment_slot_and_ticket_are_required，以离线服务与运行夹具检查部署、账号位及票据绑定。",
+          "expected": "仅同 SHA 本地部署、活动租约、独占账号位与当前 Run 通过；仓库、分支、部署漂移、过期 Run 及环境覆盖被拒绝。不使用跨项目账号或服务。"
         },
         {
           "id": "story-evidence-ticket",

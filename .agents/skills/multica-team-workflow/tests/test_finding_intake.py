@@ -464,6 +464,9 @@ class FindingTests(unittest.TestCase):
         issue_values["NODE"] = "agent"
         issue_rendered = instructions.render(issue_body, issue_values)
         self.assertIn("intake_handoff.py", issue_rendered)
+        self.assertIn("inspect --issue ISSUE_UUID --agent", issue_rendered)
+        self.assertIn("顶层 ticket", issue_rendered)
+        self.assertIn("MTW_INTAKE", issue_rendered)
         self.assertIn("mtw:type:testcase", issue_rendered)
         self.assertIn("mtw:type:catalog", issue_rendered)
         self.assertIn("mtw:source:issuebot", issue_rendered)

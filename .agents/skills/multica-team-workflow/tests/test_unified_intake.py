@@ -413,10 +413,30 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
         })
         self.cli.runs["qa-sess-1"].append({"id": "run-iss-1", "issue_id": "qa-sess-1", "agent_id": "issue-1", "status": "running"})
 
+        # The description digest and the QA ticket are not the current Issuebot ticket.
+        digest = "a" * 64
+        sess["description"] = f"MTW_INTAKE {self.scope} {digest}"
+        args = ["--workspace-id", "ws-1", "--project", "proj-1", "--scope", self.scope,
+                "inspect", "--issue", "qa-sess-1", "--agent", "issue-1"]
+        with patch.object(intake_handoff.multica_api, "cli", self.cli), patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(copy_context().run(intake_handoff.main, args), 0)
+            self.assertEqual(json.loads(out.getvalue())["ticket"], issue_ticket)
+            for invalid in (digest, qa_ticket, ""):
+                with self.assertRaisesRegex(ValueError, "ownership mismatch"):
+                    copy_context().run(intake_handoff.main, args + ["--ticket", invalid])
+            with patch.dict(sess["metadata"], mtw_consumed=issue_ticket), self.assertRaises(ValueError):
+                copy_context().run(intake_handoff.main, args)
+            with patch.dict(sess["metadata"], mtw_ticket=digest), self.assertRaises(ValueError):
+                copy_context().run(intake_handoff.main, args)
+            with patch.dict(self.cli.runs, {"qa-sess-1": []}), self.assertRaisesRegex(ValueError, "run changed"):
+                copy_context().run(intake_handoff.main, args)
+            with patch.dict(sess, assignee_id="other"), self.assertRaises(ValueError):
+                copy_context().run(intake_handoff.main, args)
         inspected = intake_handoff.inspect_handoff(
             self.cli, project="proj-1", scope=self.scope, issue_id="qa-sess-1",
             ticket=issue_ticket, agent="issue-1",
         )
+        self.assertEqual(inspected["ticket"], issue_ticket)
         items = inspected["items"]
         self.assertEqual([item["kind"] for item in items], ["testcase", "catalog", "bug", "opt"])
         self.assertEqual(items[0]["feature_id"], "auth-login")
