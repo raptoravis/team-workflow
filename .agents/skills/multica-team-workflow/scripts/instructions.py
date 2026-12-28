@@ -132,7 +132,9 @@ def template(name: str) -> str:
                     "Windows 下 run-checks 若生成 frontend/.next/BUILD_ID，在 WSL 跑跨 OS 测试前留意仅由 Windows 构建产物触发的 Linux 依赖差异。"
                     "性能优化单如 Dev 已给出只读可审计基准脚本或复现命令，优先核验逻辑后独立复跑，避免从零重复写大型基准脚本。"
                     "遇扩展测试失败先单次复跑并在树外用 git archive 导出完整 BASE 仓库树（含前后端与配置目录）对照，避免缺目录导致跨目录校验误报并重复复跑："
-                    "BASE 通过而候选失败报 reject/regression，BASE 同特征失败走 --baseline-report 自动建跟踪单，勿未经对照直接报 human；"
+                    "BASE 通过而候选失败报 reject/regression。mtw:type:testcase 一阶段若确认是测试脚本自身缺陷，"
+                    "包括基线同样失败的手机/桌面选择器或等待条件错误，保留失败断言和复现证据，报 reject 退回原测试队列修正。"
+                    "缺真实权限、环境或产品决策时仍停下，不能用退回测试代替授权。二阶段 BASE 同特征失败走 --baseline-report；"
                     "多文件独立 pytest 扩展回归可按文件并行（如 -n auto）缩短耗时，等待后台命令时禁止输出多余中间回合。"
                     "遇到异常先自行排查日志、只读状态与可安全复试项；仅临时网络或服务故障未恢复时报 retry，"
                     "权限、身份异常、写入结果不明或重试耗尽确需人工介入时才报 human，并在原单评论原因、已尝试步骤、处理人和恢复条件。"
@@ -167,6 +169,8 @@ def template(name: str) -> str:
         content += (
             "\n独立 worktree 就绪后须写回读 mtw_issue_workspace JSON（含 version=1、issue、scope、path、branch、common_dir、base_sha、dev_runtime_id、daemon_id、state=\"ready\"）；"
             '若发现真实产品缺陷并已通过 dev_checks.py，在 worktree 内执行 `python "__SCRIPTS__/intake_handoff.py" --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ handoff --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --after review --base BASE` 自动记录候选快照并交 Issuebot 建 bug 单（若被缺陷阻塞无法通过则用 `--after human`）；登记 bug 草案调 `stage` 时附 `--priority urgent|high|medium|low`（阻断/崩溃/数据/安全标 `urgent`，核心功能受损标 `high`，一般缺陷标 `medium`，轻微瑕疵标 `low`）。'
+            "被产品缺陷阻塞时，由调度器按有效回执等待关联单完成。收到复测票先确认修复已进入基线，再复跑完整受影响测试，勿重复提单。"
+            "若为测试返修，核对上轮 Verify 失败点，修正用例自身的过场、选择器和等待条件，按实际设备路径断言，禁止跳过、降低断言或改业务代码。"
             "自测优先运行本次新增及直接受影响的单元测试、集成测试或 Playwright E2E；"
             "前端若由 npm ci / package-lock.json 托管，跑 vitest 用 npm --prefix frontend exec -- vitest 或 ./node_modules/.bin/vitest，"
             "禁止混跑 pnpm 覆盖 node_modules。Windows 工作树的 git 命令在 Windows 侧执行。"
