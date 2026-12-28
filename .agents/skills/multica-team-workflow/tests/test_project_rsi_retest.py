@@ -181,6 +181,32 @@ class TechnicalHandoff(unittest.TestCase):
         for change in (dict(run="new"), dict(tree="c"*40), dict(case="candidate-editor-load"), dict(status="verified")):
             self.assertFalse(retest.changed_transport(dict(previous, **change), item))
 
+    def test_verify_runtime_switch_is_confined_to_the_same_signed_worker_and_machine(self):
+        state = dict(workspace="ws", owner="owner")
+        worker = dict(id="v", runtime_id="now", role="verify")
+        binding = dict(daemon="machine", workers={"verify": [dict(worker)]})
+        run = dict(status="completed", agent_id="v", workspace_id="ws", completed_at="done", runtime_id="old")
+        old = dict(id="old", daemon_id="machine", workspace_id="ws", owner_id="owner",
+                   runtime_mode="local", status="offline")
+        current = dict(old, id="now", status="online")
+        def allowed(rows, who=worker, source=run, case="candidate-editor-load", grant=binding):
+            def api(*args):
+                self.assertEqual(args, ("runtime", "list"))
+                return rows
+            return retest.same_verify_installation(state, grant, api, who, source, case)
+        self.assertTrue(allowed([old, current]))
+        for row in (dict(old, daemon_id="elsewhere"), dict(old, owner_id="other"),
+                    dict(old, workspace_id="another"), dict(old, runtime_mode="remote")):
+            self.assertFalse(allowed([row, current]))
+        for rows in ([current], [old, old], [old, current, current], [old, dict(current, status="offline")],
+                     [old, dict(current, daemon_id="other")]):
+            self.assertFalse(allowed(rows))
+        for change in (dict(who=dict(worker, id="other")), dict(who=dict(worker, role="qa")),
+                       dict(source=dict(run, status="failed")), dict(source=dict(run, agent_id="other")),
+                       dict(source=dict(run, runtime_id="")), dict(grant=dict(binding, workers={})),
+                       dict(case="story-reconcile")):
+            self.assertFalse(allowed([old, current], **change))
+
     def test_slow_editor_requires_a_new_ticket_after_confirmed_navigation_and_a_new_release(self):
         fx = self.fx
         tree = "b"*40

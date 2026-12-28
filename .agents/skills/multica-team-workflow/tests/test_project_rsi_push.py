@@ -319,6 +319,25 @@ class RealPush(unittest.TestCase):
         self.assertEqual(self.case["push"]["commit"], next_tip)
         self.assertEqual(self.sent, [original])
 
+    def test_interrupted_published_fast_forward_revalidates_again_before_deployment(self):
+        original = self.publish()
+        self.green()
+        self.assertTrue(self.tick())
+        tip = self.advance_peer()
+        self.git("fetch", str(self.remote), "main")
+        self.git("merge", "--ff-only", tip)
+        with patch.object(cases, "recheck_snapshot", side_effect=ValueError("hold")):
+            self.assertFalse(self.tick())
+        self.assertEqual(work.git(self.path, "rev-parse", "HEAD"), tip)
+        self.assertEqual(self.case["push"]["commit"], original)
+        with self.assertRaises(ValueError):
+            push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        with patch.object(cases, "recheck_snapshot", wraps=cases.recheck_snapshot) as verify:
+            self.assertTrue(self.tick())
+            verify.assert_called_once()
+        self.ci.assert_called_with(tip)
+        self.assertEqual(self.sent, [original])
+
     def test_local_only_advance_after_push_cannot_deploy_or_publish(self):
         original = self.publish()
         self.green()

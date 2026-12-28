@@ -148,15 +148,24 @@ def local_pin(binding, root, case, *, synced_main=None):
         # advances both branches. Only follow a confirmed descendant, never roll back.
         require(local == synced_main and pin.get("pushed") == commit
                 and work.git(repo, "merge-base", commit, local) == commit, "未确认的本地主线变更")
+    checkout = work.git(path, "rev-parse", "HEAD")
+    if checkout != commit:
+        # A hold can interrupt revalidation after the case fast-forward but
+        # before receipt publication. Resume only on the already published
+        # ancestry, and only through integrate(), which tests the new tree again.
+        require(synced_main and pin.get("pushed") == commit and synced_main != commit
+                and work.git(repo, "merge-base", commit, checkout) == commit
+                and work.git(repo, "merge-base", checkout, synced_main) == checkout,
+                "案例工作树不在已发布的快进路径上")
     require(work.primary(binding["source"]) == repo and record["base"] == case["push_grant"]["base"]
             and work.git(repo, "branch", "--show-current") == "main"
-            and commit == work.git(path, "rev-parse", "HEAD")
             and not work.git(repo, "status", "--porcelain") and not work.git(path, "status", "--porcelain"),
             "本地 main 或案例提交发生变化")
     receipt = json.loads((root / "patch-receipt.json").read_text(encoding="utf8"))
     require(receipt["files"] == case["push_files"] and receipt["git_commit"] == commit
-            and receipt["verified_release"] == case["verified_release"] ==
-            _version(_files(work.candidate(root), use_cache=False)), "已验证发布内容变化")
+            and receipt["verified_release"] == case["verified_release"]
+            and (checkout != commit or case["verified_release"] ==
+                 _version(_files(work.candidate(root), use_cache=False))), "已验证发布内容变化")
     return repo, path
 
 

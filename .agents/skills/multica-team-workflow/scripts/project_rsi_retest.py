@@ -198,6 +198,30 @@ def changed_transport(prior, item):
                 and claim.get("role") == "verify" and claim.get("stage") == "mtw:verify:stage-1")
 
 
+def same_verify_installation(state, binding, api, worker, run, case):
+    """A finished Verify run is historical evidence, never authority to use its previous account."""
+    old, current = run.get("runtime_id"), worker.get("runtime_id")
+    if not old or not current:
+        return False
+    if old == current:
+        return True
+    if (not case.startswith("candidate-") or worker.get("role") != "verify"
+            or run.get("status") != "completed" or not run.get("completed_at")
+            or run.get("agent_id") != worker["id"] or run.get("workspace_id") != state["workspace"]
+            or not binding.get("daemon") or not state.get("owner")):
+        return False
+    signed = [node for node in binding.get("workers", {}).get("verify", []) if node.get("id") == worker["id"]]
+    if len(signed) != 1 or signed[0].get("runtime_id") != current:
+        return False
+    # Check both identities with the service on every probe. No profile, session
+    # or credentials are transferred. Only a new ticket on the active node may run.
+    runtimes = [rt for rt in api("runtime", "list") if rt.get("id") in (old, current)]
+    return (len(runtimes) == 2 and {rt["id"] for rt in runtimes} == {old, current}
+            and all(rt.get("workspace_id") == state["workspace"] and rt.get("owner_id") == state["owner"]
+                    and rt.get("daemon_id") == binding["daemon"] and rt.get("runtime_mode") == "local"
+                    and (rt["id"] == old or rt.get("status") == "online") for rt in runtimes))
+
+
 def recover_technical(home, state, api, item, worker, runs, log, report, detail, now, *, scheduled, fresh_control):
     if (not runs or report.get("hold") or report.get("actions") or report.get("fixed_qa")
             or (state["repository"], state["branch"]) != qa_paths.DOKI):
@@ -254,7 +278,7 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
             require(fresh.get("description") == original.get("description")
                     and fresh["metadata"] == original["metadata"] and labels(fresh) == labels(original)
                     and classify(state, fresh, run) == case and run["agent_id"] == aid
-                    and worker["runtime_id"] == run["runtime_id"]
+                    and same_verify_installation(state, binding, api, worker, run, case)
                     and queue_allowed(meta, worker, iid, datetime.now(timezone.utc).timestamp()),
                     "原单、运行身份或调度条件变化")
             discussion = api("issue", "comment", "list", iid, "--since", run["completed_at"])
