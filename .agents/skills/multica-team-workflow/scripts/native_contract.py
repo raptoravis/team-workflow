@@ -268,6 +268,7 @@ BRANCH_CI_MARKER = "MTW_NATIVE_BRANCH_CI 1"
 BRANCH_CI_GRANT = "MTW_VERIFY_BRANCH_CI "
 CI_DELIVERY = ("deny", "manual", "auto")
 CONTROL_LABEL = "mtw:type:dispatch-control"
+CREATOR_ROUTE_LABEL = "mtw:route:creator"
 PR_MERGE_LABEL = "mtw:type:pr"
 PR_MERGE_MARKER = "MTW_PR_REQUEST "
 PR_MERGE_STAGE = "mtw:merge:pending"
@@ -284,6 +285,7 @@ CATALOG_FORMAT = {"allow": "mtw-features-v1", "split": "mtw-features-v2"}
 CONTROL_STATUS = "cancelled"
 CONTROL_ALLOWED_STATUSES = frozenset({CONTROL_STATUS, "blocked"})
 WORKFLOW_LABELS = frozenset({
+    CREATOR_ROUTE_LABEL,
     QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL, FEATURE_LABEL, QA_OPTIMIZATION_LABEL, TESTCASE_LABEL, CATALOG_LABEL, CONTROL_LABEL, CI_REPAIR_LABEL, "mtw:type:bug", EXPLORE_LABEL, PR_MERGE_LABEL,
     "mtw:regression", "mtw:need-human", "mtw:quota-retry", INTAKE_STAGE, "mtw:review:pending",
     "mtw:verify:stage-1", "mtw:verify:deliver", "mtw:verify:ci", "mtw:verify:stage-2", PR_MERGE_STAGE,
