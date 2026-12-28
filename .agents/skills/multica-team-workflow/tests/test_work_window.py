@@ -1331,6 +1331,52 @@ class RecurringWorkScheduleTests(unittest.TestCase):
         nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(parse_work_window(meta[WORK_WINDOW_KEY])["mode"], "drain")
 
+    def test_overdue_temporary_drain_yields_to_next_shift_with_pending_human_issue(self):
+        now = datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc)
+        for mode in ("run_for", "pause_at"):
+            with self.subTest(mode=mode):
+                cfg, io = self._make_io(now)
+                meta = io.issues[cfg["control_issue"]]["metadata"]
+                meta[WORK_SCHEDULE_KEY] = encode_work_schedule(build_work_schedule("09:00-19:00"))
+                meta[WORK_WINDOW_KEY] = encode_work_window(dict(
+                    version=1, state="armed", mode="drain", window_mode=mode, timezone="Asia/Shanghai",
+                    armed_at="2026-12-27T12:45:31Z", intake_until="2026-12-27T11:17:31Z", issue_ids=["human"]))
+                notice = nd.compact_json(dict(id="f"*32, ticket=None, reason="worker_reported_human"))
+                io.add_issue("human", status="in_progress", labels=("mtw:type:bug", "mtw:need-human"),
+                             metadata={"mtw_native_scope": io.scope, "mtw_human_action": "decision",
+                                       nd.NOTICE_KEY: notice})
+                io.add_issue("new", status="todo", labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                             metadata={"mtw_native_scope": io.scope})
+                notifier = SimpleNamespace(notify=lambda **kw: dict(status="unmapped"))
+                result = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+                window = parse_work_window(meta[WORK_WINDOW_KEY])
+                self.assertEqual(window["mode"], "schedule")
+                self.assertEqual(window["pause_at"], "2026-12-28T11:00:00Z")
+                self.assertEqual(result["dispatched"], 1)
+                self.assertEqual(result["notifications"]["unmapped"], 1)
+                self.assertEqual(io.issues["human"]["metadata"][nd.NOTICE_KEY], notice)
+                self.assertEqual(io.issues["human"]["metadata"]["mtw_human_action"], "decision")
+                self.assertFalse(queue_drain.intake_closed(meta, now))
+
+    def test_late_timed_deadline_rolls_into_correct_slot_without_overriding_manual_drain(self):
+        now = datetime(2026, 12, 22, 5, 5, tzinfo=timezone.utc)
+        schedule = build_work_schedule(["09:00-12:00=explore", "13:00-17:00=existing-only"])
+        drain = dict(mode="drain", window_mode="pause_at", armed_at="2026-12-22T05:01:00Z",
+                     intake_until="2026-12-22T04:00:00Z", issue_ids=[])
+        for record in (drain, dict(mode="run_for", pause_at="2026-12-22T04:00:00Z")):
+            with self.subTest(record=record):
+                cfg, io = self._make_io(now)
+                meta = io.issues[cfg["control_issue"]]["metadata"]
+                meta[WORK_SCHEDULE_KEY] = encode_work_schedule(schedule)
+                meta[WORK_WINDOW_KEY] = encode_work_window(dict(record, version=1, state="armed", timezone="Asia/Shanghai"))
+                result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(parse_work_window(meta[WORK_WINDOW_KEY])["mode"], "schedule")
+                self.assertEqual(result["work_mode"], "existing-only")
+        period = work_schedule_state(schedule, now=now)
+        for override in (dict(origin="manual"), dict(intake_until="2026-12-22T05:02:00Z"),
+                         dict(state="paused"), dict(intake_until="invalid")):
+            self.assertFalse(nd._previous_timed_window({**drain, "state": "armed", **override}, period))
+
     def test_malformed_work_schedule_fails_closed(self):
         cfg, io = self._make_io(datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc))
         io.issues[cfg["control_issue"]]["metadata"][WORK_SCHEDULE_KEY] = "{broken"

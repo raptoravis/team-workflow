@@ -18,7 +18,6 @@ from worker_context import preview
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
-MAX_DAILY = 6
 MAX_MINUTES = 20
 MAX_AUTO_ROUNDS = 3
 EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "scripts/worker_context.py",
@@ -382,8 +381,6 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
     """A verifier rejection returns the existing candidate to the model with concrete failures."""
     revisions = [(key, c) for key, c in data["cases"].items() if c.get("status") == "needs_revision"]
     for previous_key, previous in revisions:
-        if budget_kind(data, previous_key) != "operator" and budget_usage(data, now)["automatic"] >= MAX_DAILY:
-            continue
         if previous.get("attempt", 0) >= 2:
             previous.update(status="diagnosed", application="revision_budget_exhausted")
             continue
@@ -546,15 +543,12 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
         wake_repaired(home, state, data, api, now, authorize)
     active = [r for r in runs if r["status"] not in RUN_TERMINAL]
     usage = budget_usage(data, now)
-    spent = usage["automatic"]
     focus = data.get("focus") or {}
     explicit = bool(focus.get("issue") and not focus.get("case") and focus.get("until", 0) > now.timestamp())
     validation = data.get("validation", {})
     untargeted = bool(not validation.get("case") and validation.get("until", 0) > now.timestamp())
-    focused_revision = any(c.get("status") == "needs_revision" and budget_kind(data, k) == "operator"
-                           for k, c in data["cases"].items())
-    summary = dict(cases=len(data["cases"]), daily=spent, operator_daily=usage["operator"],
-                   total_daily=sum(usage.values()), daily_limit=MAX_DAILY, active=len(active),
+    summary = dict(cases=len(data["cases"]), daily=usage["automatic"], operator_daily=usage["operator"],
+                   total_daily=sum(usage.values()), daily_limit=None, active=len(active),
                    diagnoses=sum(bool(c.get("report")) for c in data["cases"].values()),
                    applied=sum(bool(c.get("applied_at")) for c in data["cases"].values()),
                    advanced=sum(c.get("outcome", {}).get("status") == "advanced" and c["outcome"].get("attributed")
@@ -567,7 +561,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     # operator holds, quota failures or a paused reasoning rule block new model work.
     stopped = report.get("hold") not in (None, "派单规则已暂停")
     if (not scheduled or stopped or rule["status"] != "active" or agent["status"] != "idle"
-            or active or (spent >= MAX_DAILY and not explicit and not focused_revision and not untargeted)
+            or active
             or any(c.get("status") in {"reserved", "running"} for c in data["cases"].values())):
         return summary
     if (revision := revision_candidate(home, state, binding, data, api, report, now, authorize)):
@@ -579,8 +573,6 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
         return summary
     item, detail = selected
     is_operator = (explicit and focus["issue"] == item["id"]) or untargeted
-    if spent >= MAX_DAILY and not is_operator:
-        return summary
     latest = api("issue", "get", item["id"])
     require(scoped(latest, state) and fingerprint(latest) == fingerprint(item), "分析前工单状态已变化")
     item = latest

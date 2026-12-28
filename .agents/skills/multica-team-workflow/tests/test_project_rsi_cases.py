@@ -26,7 +26,7 @@ class CaseContracts(unittest.TestCase):
         source.mkdir()
         binding = dict(source=str(source), engineer=dict(rule="repair"))
         data = dict(scope=scope_digest(state), validation=dict(until=self.now.timestamp()+600), cases={})
-        for i in range(cases.MAX_DAILY):
+        for i in range(6):
             data["cases"][f"{i:032x}"] = dict(issue="other", at=int(self.now.timestamp()), status="archived", packet={})
         path = self.root/cases.JOURNAL
         path.write_text(json.dumps(data), encoding="utf8")
@@ -56,7 +56,7 @@ class CaseContracts(unittest.TestCase):
             cases.reconcile(self.root, state, binding, api, report, self.now, scheduled=True, authorize=lambda: None)
         self.assertEqual(writes, [("autopilot", "trigger", "repair")])
 
-    def test_automatic_dispatch_enforces_its_own_budget_after_manual_verifications(self):
+    def test_automatic_dispatch_and_revision_continue_after_six_cases(self):
         state = dict(workspace="ws", project="p", repository="a/b", branch="dev", control_issue="ctrl")
         self.item["metadata"]["mtw_native_scope"] = scope_digest(state)
         report = dict(issues=[dict(issue="P-1", cause="manual")], hold=None)
@@ -86,13 +86,20 @@ class CaseContracts(unittest.TestCase):
                 patch.object(cases, "packet", return_value=dict(runs=[])):
             result = cases.reconcile(self.root, state, binding, api, report, self.now, scheduled=True, authorize=lambda: None)
             self.assertEqual((result["daily"], result["operator_daily"], result["total_daily"]), (6, 15, 21))
-            self.assertFalse(writes)
-            del data["cases"][f"{5:032x}"]
-            path.write_text(json.dumps(data), encoding="utf8")
-            result = cases.reconcile(self.root, state, binding, api, report, self.now, scheduled=True, authorize=lambda: None)
-        self.assertEqual(writes, [("autopilot", "trigger", "repair")])
-        saved = json.loads(path.read_text(encoding="utf8"))
-        self.assertEqual(saved["cases"][result["case"]]["budget"], "automatic")
+            self.assertIsNone(result["daily_limit"])
+            self.assertEqual(writes, [("autopilot", "trigger", "repair")])
+            saved = json.loads(path.read_text(encoding="utf8"))
+            previous = saved["cases"][result["case"]]
+            self.assertEqual(previous["budget"], "automatic")
+            previous.update(status="needs_revision", feedback="regression test failed")
+            path.write_text(json.dumps(saved), encoding="utf8")
+            later = self.now + timedelta(minutes=1)
+            revision = cases.reconcile(self.root, state, binding, api, report, later, scheduled=True, authorize=lambda: None)
+            self.assertEqual(revision["daily"], 7)
+            self.assertEqual(revision["revision"], 1)
+            self.assertEqual(writes, [("autopilot", "trigger", "repair")] * 2)
+            saved = json.loads(path.read_text(encoding="utf8"))
+            self.assertEqual(saved["cases"][revision["case"]]["previous"], result["case"])
 
     def test_rejected_worker_report_does_not_block_other_pages_or_future_scans(self):
         state = dict(workspace="ws", project="p", repository="a/b", branch="dev", control_issue="ctrl")

@@ -499,6 +499,24 @@ def qa_deploy_record(meta, tip, now, run_id=None):
     return old
 
 
+def _previous_timed_window(window, period):
+    """A temporary deadline yields to the next slot, even if its automatic drain never paused."""
+    if (not period["in_window"] or window.get("state") != "armed"
+            or window.get("origin") not in (None, "schedule")):
+        return False
+    draining = window.get("mode") == "drain"
+    mode = window.get("window_mode") if draining else window.get("mode")
+    if mode not in ("run_for", "pause_at"):
+        return False
+    # The drain can be recorded late. Prefer the deadline over the first dispatch poll.
+    deadline = window.get("intake_until") if draining else window.get("pause_at")
+    if draining and not deadline:
+        armed = parse_iso(window.get("armed_at"))
+        return armed is not None and armed < period["period_start"]
+    cutoff = parse_iso(deadline)
+    return cutoff is not None and cutoff <= period["period_start"]
+
+
 def compact_json(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -1550,25 +1568,25 @@ class NativeDispatcher:
                 self._drain_started_in_pass = True
                 self._note("work_window_drain", origin="schedule", total=len(record["issue_ids"]))
                 return record, None
-            # If a previous schedule-triggered drain is still running when the next workday opens, roll into today's window.
-            if (window.get("mode") == "drain" and window.get("origin") == "schedule"
-                    and st["in_window"] and window.get("armed_at")):
-                armed_at = parse_iso(window["armed_at"])
-                if armed_at is not None and armed_at < st["period_start"]:
-                    record = schedule_window_record(schedule, now=now)
-                    if self._maintenance or self.dry_run:
-                        self.report["work_window"] = work_window_summary(record, now=now)
-                        return record, None
-                    guard = self._check_control_safe_for_write()
-                    if (guard or self._maintenance
-                            or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) != window
-                            or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
-                        return None, guard or "drain_changed"
-                    self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
-                    queue_drain.clear_report_parts(self.io.cli, self.control_id, self._control_meta)
+            armed_at = parse_iso(window.get("armed_at"))
+            prior_schedule = (window.get("mode") == "drain" and window.get("origin") == "schedule"
+                              and st["in_window"] and armed_at is not None and armed_at < st["period_start"])
+            if prior_schedule or _previous_timed_window(window, st):
+                record = schedule_window_record(schedule, now=now)
+                if self._maintenance or self.dry_run:
                     self.report["work_window"] = work_window_summary(record, now=now)
-                    self._note("work_window_schedule_rollover", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
                     return record, None
+                guard = self._check_control_safe_for_write()
+                if (guard or self._maintenance
+                        or parse_work_window(self._control_meta.get(WORK_WINDOW_KEY)) != window
+                        or parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY)) != schedule):
+                    return None, guard or "drain_changed"
+                self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
+                queue_drain.clear_report_parts(self.io.cli, self.control_id, self._control_meta)
+                self.report["work_window"] = work_window_summary(record, now=now)
+                self.report["work_mode"] = effective_work_mode(self._control_meta, now)
+                self._note("work_window_schedule_rollover", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
+                return record, None
             return window, None
 
     def _start_timed_drain(self, window, cutoff, open_issues):
@@ -2111,8 +2129,9 @@ class NativeDispatcher:
                 return  # An operator may have just made a deferred ticket runnable.
             now = self.io.now()
             schedule = parse_work_schedule(self._control_meta.get(WORK_SCHEDULE_KEY))
-            if (window.get("origin") == "schedule" and schedule and schedule.get("enabled")
-                    and work_schedule_state(schedule, now=now)["in_window"]):
+            period = work_schedule_state(schedule, now=now) if schedule and schedule.get("enabled") else None
+            if (period and period["in_window"]
+                    and (window.get("origin") == "schedule" or _previous_timed_window(window, period))):
                 record = schedule_window_record(schedule, now=now)
                 if not self.dry_run:
                     self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(record), count_budget=False)
