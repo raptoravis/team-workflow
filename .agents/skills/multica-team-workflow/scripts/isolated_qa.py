@@ -1961,6 +1961,32 @@ def test_mtw_unmatched_history_preserves_authored_pack(tmp_path, reads):
 """
 
 
+class BackendCheckError(ValueError):
+    def __init__(self, diagnostics):
+        super().__init__("backend tests failed or skipped")
+        self.diagnostics = diagnostics
+
+
+def backend_diagnostics(case, result, tests):
+    allowed = set(FIXED_CASES.get(case, ()))
+    safe_name = lambda row: row.get("name") if row.get("name") in allowed else "unlisted-test"
+    raw_output = getattr(result, "stdout", None)
+    output = raw_output.decode("utf8", errors="replace") if isinstance(raw_output, bytes) else ""
+    failure_text = [node.text or "" for t in tests for kind in ("failure", "error")
+                    if (node := t.find(kind)) is not None]
+    output += "\n" + "\n".join(failure_text)
+    denials = ("network access denied", "child process denied", "database outside sandbox",
+               "credential file denied", "file access outside sandbox", "mutation outside sandbox",
+               "relocation outside sandbox")
+    return dict(exit_code=result.returncode, collected=len(tests),
+                failed_cases=[dict(name=safe_name(t), kind=k) for t in tests
+                              for k in ("failure", "error") if t.find(k) is not None],
+                skipped_cases=[safe_name(t) for t in tests if t.find("skipped") is not None],
+                error_types=sorted(set(re.findall(r"\b(?:PermissionError|ImportError|ModuleNotFoundError|AssertionError|KeyError|ValueError|RuntimeError|OSError)\b", output))),
+                frames=sorted(set(re.findall(r"(?:app|tests)/[A-Za-z0-9_./-]+\.py:[0-9]+", output)))[:12],
+                guard_denials=[reason for reason in denials if "isolated QA " + reason in output])
+
+
 def run_backend(case, backend, python, env):
     if case == HISTORICAL_REVIEW:
         (backend / "tests/test_mtw_reviewed_history.py").write_text(HISTORICAL_REVIEW_TEST, encoding="utf8")
@@ -2015,8 +2041,9 @@ def run_backend(case, backend, python, env):
     result = run(args, backend, env)
     tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
     names = [t.get("name", "") for t in tests]
-    require(result.returncode == 0 and tests and not any(t.find(k) is not None for t in tests
-            for k in ("failure", "error", "skipped")), "backend tests failed or skipped")
+    if not (result.returncode == 0 and tests and not any(t.find(k) is not None for t in tests
+            for k in ("failure", "error", "skipped"))):
+        raise BackendCheckError(backend_diagnostics(case, result, tests))
     if case in FIXED_CASES:
         require(sorted(names) == sorted(FIXED_CASES[case]), "incomplete isolated path evidence")
         details = dict(pytest=len(tests), cases=names, evidence="isolated_backend_contracts",
@@ -2572,6 +2599,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     row["passed"] = True
             except Exception as exc:
                 code = row.get("phase", phase) + ":" + type(exc).__name__
+                if isinstance(exc, BackendCheckError):
+                    row["backend_diagnostics"] = exc.diagnostics
                 row.setdefault("failure", code)
                 row.setdefault("failures", []).append(code)
             print(case, "backend", row.get("failure", row.get("pytest")), flush=True)
