@@ -2458,6 +2458,10 @@ class NativeDispatcher:
                         d20_qa=(qa_paths.D20_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         private_backend_qa=(qa_paths.MATRIX_DEPS_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         capacity_qa=(qa_paths.CAPACITY_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
+                        interaction_consent_qa=(qa_paths.CONSENT_MARKER in lines
+                                                and qa_paths.PATH_MARKER in lines
+                                                and qa_paths.DOKI_MARKER in lines
+                                                and (self.repository, self.branch) == qa_paths.DOKI),
                         npc_payoff_refresh_qa=(qa_paths.NPC_PAYOFF_REFRESH_MARKER in lines
                                                and qa_paths.FIXED_MARKER in lines
                                                and qa_paths.ISOLATED_MARKER in lines

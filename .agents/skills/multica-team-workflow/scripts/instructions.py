@@ -332,7 +332,12 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         f"{qa_paths.ISOLATED_MARKER}\n"
         f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
-        "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
+        f"\n{qa_paths.CONSENT_MARKER}\n"
+        "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、interaction-consent、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
+        "interaction-consent 仅限 v3-post-action-npc-reaction-english-opening 的 interaction-consent 路径。使用下方固定入口，"
+        "以临时 SQLite 的合成 NPC 和真实授权接口、规则及 Chromium 操作窗口验证拒绝、获准、变更对象或物品失效和单次结算。"
+        "必须核对 result.json 的 passed、cases、browser、隔离标志及版本。说明合成样本和接口回放范围，"
+        "不登录、不改写 story_zh，不把该路径缺少交易剧本报为 wait_fixture，不代签其他路径或真实账户场景。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
         "除下述专用合成网页补验外，此命令是本票唯一隔离测试入口，允许它在目标仓库忽略目录 .yunxing/validation/evaluate-scenario "
         "创建临时副本、运行测试及保存脱敏证据。等待命令结束，保留 result.json 及截图。禁止改动工作树或手动运行副本。"

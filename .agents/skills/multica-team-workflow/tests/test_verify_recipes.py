@@ -16,6 +16,43 @@ import test_native_verify as vf
 
 
 class RecipeContracts(unittest.TestCase):
+    def test_portrait_recipe_requires_exact_review_and_no_extra_paths(self):
+        item = dict(id=recipes.PORTRAIT_ISSUE, identifier="DOKI-521")
+        cand = dict(base=recipes.PORTRAIT_BASE, tree=recipes.PORTRAIT_TREE)
+        def select(issue=item, stage="mtw:verify:stage-1", candidate=cand, paths=recipes.PORTRAIT_FILES):
+            return recipes.select(iq.DOKI, "dev", issue, stage, candidate, paths=paths)
+        recipe, = select()
+        self.assertIn("capturePortrait", recipe["instructions"])
+        self.assertIn("320×568", recipe["instructions"])
+        self.assertNotIn("__SCRIPTS__", recipe["instructions"])
+        self.assertFalse(select(issue=dict(item, id="other")))
+        self.assertFalse(select(candidate=dict(cand, tree="c"*40)))
+        self.assertFalse(select(candidate=dict(cand, base="d"*40)))
+        self.assertFalse(select(stage="mtw:verify:stage-2"))
+        self.assertFalse(select(paths=(*recipes.PORTRAIT_FILES, "backend/app/main.py")))
+
+    def test_portrait_member_verifier_is_bound_to_the_installation(self):
+        import json
+        import os
+        import doki_candidate
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, MULTICA_AGENT_ID="verify"):
+            root = Path(tmp).resolve()
+            base = dict(workspace="ws", project="p", owner="user", set_id="s",
+                        installation_mode="member", repo_dir=str(root))
+            (root / "set.json").write_text(json.dumps(base))
+            state = dict(base, repository=iq.DOKI, branch="dev",
+                         agents=[dict(role="Verifybot", agent_id="verify")])
+            manifest = root / "local-node-test.json"
+            manifest.write_text(json.dumps(state))
+            self.assertEqual(doki_candidate.member_state(root)["verify"], ["verify"])
+            with patch.dict(os.environ, MULTICA_AGENT_ID="dev"):
+                with self.assertRaises(ValueError):
+                    doki_candidate.member_state(root)
+            for change in (dict(project="foreign"), dict(installation_mode="admin"), dict(branch="main")):
+                manifest.write_text(json.dumps(dict(state, **change)))
+                with self.assertRaises(ValueError):
+                    doki_candidate.member_state(root)
+
     def test_generic_worker_has_no_specific_cases_and_keeps_native_gates(self):
         text = instructions.template("multica-verifybot-gatekeeper")
         for specific in ("DOKI-330", "DOKI-321", "openCandidateQA", "openDoki321CandidatePlay", "verifyDoki330PinnedDraft"):

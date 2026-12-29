@@ -1,4 +1,4 @@
-"""Bind a reviewed media-only stage-one worktree to a disposable Verify frontend."""
+"""Bind a reviewed media or portrait stage-one worktree to a disposable Verify frontend."""
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,7 @@ from project_rsi_worktrees import git
 import qa_paths
 from setup_workflow import repository_id
 from isolated_qa import versions
+from verify_recipes import PORTRAIT_ISSUE, portrait_candidate
 
 
 def candidate(state, binding, item):
@@ -33,8 +34,13 @@ def candidate(state, binding, item):
             "只接受一阶段已审查的本地媒体候选")
     matches = re.findall(r"私有草稿「(QA · [^」\r\n]{1,80})」（槽位 ([123])，稿件指纹前十位 \x60([a-f0-9]{10})\x60）",
                          item["description"])
-    require(len(matches) == 1, "需要唯一的原草稿、槽位和指纹")
-    title, slot, pack = matches[0]
+    portrait = item["id"] == PORTRAIT_ISSUE
+    if portrait:
+        require(portrait_candidate(item, cand, files.get("files", [])), "立绘复验候选已变化")
+        title, slot, pack = "QA · Escape from Manhattan", 1, None
+    else:
+        require(len(matches) == 1, "需要唯一的原草稿、槽位和指纹")
+        title, slot, pack = matches[0]
     repo = Path(state["repo_dir"]).resolve()
     common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     record = obj(m.get("mtw_issue_workspace"))
@@ -50,6 +56,10 @@ def candidate(state, binding, item):
             and not git(path, "diff", "--name-only", "--")
             and not git(path, "ls-files", "--others", "--exclude-standard"), "工作树与候选不一致")
     changed = git(path, "diff", "--name-only", "--no-renames", cand["base"], cand["tree"], "--").splitlines()
+    if portrait:
+        require(portrait_candidate(item, cand, changed), "候选立绘文件与原审查不一致")
+        return dict(path=str(path), repo=str(repo), sha=cand["base"], tree=cand["tree"],
+                    slot=slot, title=title, portrait=PORTRAIT_ISSUE)
     require(sorted(changed) == sorted(files["files"])
             and {"frontend/src/app/ui/playtest-media/route.ts", "frontend/src/lib/playtest-media.ts"} <= set(changed)
             and all(p == "frontend/src/app/ui/playtest-media/route.ts"
@@ -66,12 +76,29 @@ def check_tip(info, tip, paths):
             "候选涉及的文件已发生变化，须重新审查")
 
 
+def member_state(home):
+    """A member has a local worker manifest, not the administrator's RSI binding."""
+    files = list(home.glob("local-node-*.json"))
+    require(len(files) == 1 and all(p.is_file() and p.resolve() == p for p in [*files, home / "set.json"]),
+            "成员安装信息不唯一")
+    config, state = api.load(home / "set.json"), api.load(files[0])
+    require(config.get("installation_mode") == state.get("installation_mode") == "member"
+            and not config.get("provisioning") and (state["repository"], state["branch"]) == qa_paths.DOKI
+            and all(config[k] == state[k] for k in ("owner", "workspace", "project", "set_id"))
+            and Path(config["repo_dir"]).resolve() == Path(state["repo_dir"]).resolve(), "成员安装不匹配")
+    verify = [a["agent_id"] for a in state["agents"] if a["role"] == "Verifybot"]
+    require(os.getenv("MULTICA_AGENT_ID") in verify, "不是本机验收节点")
+    return dict(state, verify=verify)
+
+
 def authorize(iid, run, directory):
     home = server.installed_home(__file__)
     state = server._home_state()
-    require(home and state and not os.getenv("MTW_DOKI_QA_ORIGIN") and not os.getenv("MTW_DOKI_LOCAL_SERVER_DIR"),
+    require(home and not os.getenv("MTW_DOKI_QA_ORIGIN") and not os.getenv("MTW_DOKI_LOCAL_SERVER_DIR"),
             "需要本机受管部署")
-    binding = api.load(home / "project-rsi-binding.json")
+    if not state:
+        require(iid == PORTRAIT_ISSUE and not (home / "native.json").exists(), "需要有效的管理员安装")
+        state = member_state(home)
     api.workspace_id.set(state["workspace"])
     api.profile.set(state.get("profile") or None)
     item, m, claim, _, _ = verify_worker_claim(
@@ -81,6 +108,16 @@ def authorize(iid, run, directory):
     require(claim["agent"] in state["verify"] and os.getenv("MULTICA_TASK_ID", run) == run
             and pf.get("ticket") == claim["ticket"] and pf.get("status") == "ready"
             and pf.get("agent") == claim["agent"], "验收预检未就绪")
+    if iid == PORTRAIT_ISSUE:
+        agent = api.cli("agent", "get", claim["agent"])
+        runtime, = [rt for rt in api.cli("runtime", "list") if rt["id"] == agent["runtime_id"]]
+        require(runtime["workspace_id"] == agent["workspace_id"] == state["workspace"]
+                and runtime["owner_id"] == agent["owner_id"] == state["owner"]
+                and agent["id"] == os.getenv("MULTICA_AGENT_ID") == claim["agent"]
+                and runtime.get("daemon_id") and claim.get("run_id") == run, "验收运行设备不匹配")
+        binding = dict(daemon=runtime["daemon_id"])
+    else:
+        binding = api.load(home / "project-rsi-binding.json")
     info = candidate(state, binding, item)
     version = versions(Path(info["repo"]))
     require(version.get("mode") == "local", "仅允许本机 QA")
@@ -90,12 +127,21 @@ def authorize(iid, run, directory):
     check_tip(info, tip, obj(m["mtw_candidate_files"])["files"])
     info["tip"] = tip
     root = Path(directory).resolve()
+    require(not root.is_relative_to(Path(info["path"])) and not root.is_relative_to(Path(info["repo"]))
+            and (root / "stack.json").resolve() == root / "stack.json", "需要独立验收目录")
     stack = json.loads((root / "stack.json").read_text(encoding="utf-8"))
     require(stack["format"] == "dokiworlds-verify-stack-v1" and Path(stack["repo_dir"]).resolve() == Path(info["path"])
             and Path(stack["state_dir"]).resolve() == root and stack["head_sha"] == info["sha"]
             and all(server._pid_alive(stack[k + "_pid"]) for k in ("frontend", "backend"))
             and stack["frontend_url"] == f"http://127.0.0.1:{int(stack['frontend_port'])}"
             and stack["frontend_port"] != stack["backend_port"], "候选服务身份变化")
+    if iid == PORTRAIT_ISSUE:
+        from isolated_qa import _probe_verify_stack_doctor
+        require(all(type(stack[k + "_port"]) is int and 0 < stack[k + "_port"] <= 65535
+                    for k in ("frontend", "backend"))
+                and stack.get("backend_url") == f"http://127.0.0.1:{stack['backend_port']}"
+                and re.fullmatch(r"verify-[0-9a-f]{10}", stack["run_id"]), "隔离栈标识无效")
+        _probe_verify_stack_doctor(stack, info["sha"])
     return dict(info, origin=stack["frontend_url"], stack=stack["run_id"])
 
 

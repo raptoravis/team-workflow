@@ -1,7 +1,33 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { attachFrontend, candidateHeaders, openWorks, permittedApi, playOriginal, returnToEditor } from '../scripts/doki_candidate.mjs'
+import { attachFrontend, candidateHeaders, openWorks, permittedApi, playOriginal, portraitEvidence, returnToEditor, selectDraft } from '../scripts/doki_candidate.mjs'
 import { fixtureMutationAllowed } from '../scripts/doki_fixture_qa.mjs'
+
+test('portrait selection only accepts the unique private English QA original in slot one', () => {
+  const pin = {portrait:'01a2c15d-8663-7663-865a-ab804be54ab1', title:'QA · Escape from Manhattan', slot:1}
+  const row = {ownerUserId:7, title:pin.title, packId:'proj_0123456789abcdef',
+    visibility:'private',currentVersion:{status:'draft'}}
+  assert.equal(selectDraft([row],pin,7,1),row)
+  for (const rows of [[], [row,row], [{...row,visibility:'public'}], [{...row,title:'other'}],
+    [{...row,ownerUserId:42}], [{...row,currentVersion:{status:'published'}}]]) {
+    assert.throws(()=>selectDraft(rows,pin,7,1))
+  }
+  assert.throws(()=>selectDraft([row],pin,7,2))
+  assert.throws(()=>selectDraft([row],{...pin,portrait:'other'},7,1))
+})
+
+test('portrait evidence rejects old head crop, overlap, wrong language, paused and stale frames', () => {
+  const sample = {width:390,height:844,lang:'en',frame:{top:190,width:390,height:365},
+    clip:{top:190,bottom:555},controls:555,maskTop:0.04,loaded:true,current:2,documentId:100}
+  const scene = portraitEvidence(sample,'scene')
+  const zh = portraitEvidence({...sample,lang:'zh-CN'},'zh',scene)
+  assert.throws(()=>portraitEvidence({...sample,lang:'zh-CN'},'reload',zh))
+  assert.ok(portraitEvidence({...sample,lang:'zh-CN',documentId:120},'reload',zh))
+  for (const change of [{width:375},{lang:'zh-CN'},{loaded:false},{controls:490},{maskTop:-1},
+    {frame:{...sample.frame,top:-120,height:677}}]) {
+    assert.throws(()=>portraitEvidence({...sample,...change},'scene'))
+  }
+})
 
 test('QA reads keep only request representation headers', () => {
   const safe = { accept: 'application/json', 'x-doki-content-language': 'en' }

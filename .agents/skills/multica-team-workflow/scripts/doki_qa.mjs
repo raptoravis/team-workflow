@@ -2218,22 +2218,23 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       return { slot, origin: targetOrigin, browser, context, page, inspectOriginalSave: inspect, blocked, blockedCounts }
     }
     if (reviewed) {
-      let pinnedVersion
+      let pinnedVersion, pinnedPack
       const checkCandidate = async () => {
+        if (!server.active?.() || !account.active() || !browser.isConnected()) throw Error('Candidate lease expired')
         await check()
         const { projects } = await accountApi('/api/studio/projects')
-        const drafts = projects.filter(p => p.title === reviewed.title && p.visibility === 'private' &&
-          String(p.ownerUserId) === String(session.user.id) && p.currentVersion?.status === 'draft' &&
-          createHash('sha256').update(p.packId).digest('hex').slice(0, 10) === reviewed.packHash)
-        if (drafts.length !== 1) throw Error('Original draft identity not confirmed')
-        const version = drafts[0].currentVersion.id ?? drafts[0].currentVersion.versionId
-        if (!version || (pinnedVersion && pinnedVersion !== version)) throw Error('Original draft revision changed')
+        const { selectDraft } = await import('./doki_candidate.mjs')
+        const original = selectDraft(projects, reviewed, session.user.id, slot)
+        const version = original.currentVersion.id ?? original.currentVersion.versionId
+        if (!version || (pinnedVersion && (pinnedVersion !== version || pinnedPack !== original.packId)))
+          throw Error('Original draft revision changed')
         pinnedVersion = version
+        pinnedPack = original.packId
         const fresh = verifyTree()
         // The verifier independently checks ancestry and affected files each time.
         // An unrelated tip change must not replace the exact reviewed base.
         if (Object.keys(reviewed).some(k => k !== 'tip' && fresh[k] !== reviewed[k])) throw Error('Candidate tree changed')
-        return drafts[0].packId
+        return pinnedPack
       }
       const original = await checkCandidate()
       const { attachFrontend } = await import('./doki_candidate.mjs')

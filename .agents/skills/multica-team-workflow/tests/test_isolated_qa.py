@@ -245,6 +245,9 @@ class Sandbox(unittest.TestCase):
                 if case == "sessions":
                     item["description"] = item["description"].replace('"requires":[]',
                         '"requires":["advanced_mode","remote_read_cache"]')
+                if case == "interaction-consent":
+                    item["description"] = item["description"].replace('"requires":[]', '"requires":["story_zh"]')
+                    io.agents[0]["instructions"] += "\n" + qa_paths.CONSENT_MARKER
                 item.update(status="todo", assignee_id=None)
                 meta = item["metadata"]
                 ticket = meta["mtw_ticket"]

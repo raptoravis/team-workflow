@@ -5,6 +5,31 @@ import re
 import qa_paths
 from native_contract import valid_sha
 
+PORTRAIT_ISSUE = "01a2c15d-8663-7663-865a-ab804be54ab1"
+PORTRAIT_BASE = "ce8450cc91293e773ec56c4893e931e76ff5ef49"
+PORTRAIT_TREE = "e2885d0cb6ccbde65d26f5ae6aa3d9c21887dde1"
+PORTRAIT_FILES = ("frontend/src/free-roam/mobile/MobilePortrait.tsx",
+                  "frontend/tests/unit/components/SceneCharacterVideo.test.tsx")
+PORTRAIT = (
+    "仅 DOKI-521 一阶段原作品复验。先完成标准检查，在登记候选工作树启动 Verify Skill 隔离栈并核对 Doctor。"
+    "从 __SCRIPTS__/doki_candidate.mjs 导入 openCandidateQA，执行 "
+    "const qa=await openCandidateQA(工单UUID,本次Run的UUID,隔离栈的绝对stateDir)。"
+    "入口独占原 QA 槽位 1。使用 qa.page，设置 390×844，const card=await qa.openWorks()，"
+    "执行 await qa.playOriginal(card) 进入 QA · Escape from Manhattan，跳过序章，进入 Floor 81。"
+    "在 Richard Vance 的对话画面记录头脸参照，点 Scene 回到舞台。"
+    "待画面稳定后调用 await qa.capturePortrait('scene')，切换简中并关闭设置后调用 'zh'，刷新并恢复舞台后调用 'reload'。"
+    "同一浏览器调整到 320×568，恢复英文，重新打开对话返回 Scene，重复上述三步。"
+    "每步保存返回的测量值和当前页面截图，对照对话逐图独立审查头顶、眼口及操作区，"
+    "用 await qa.check() 复核六组证据和候选身份。任一缺证不得通过。"
+    "禁止改稿、发布、改存档或改用其他作品和模拟立绘。finally 关闭 qa.browser 并清理隔离栈。"
+)
+
+
+def portrait_candidate(issue, candidate, paths):
+    return (issue.get("id") == PORTRAIT_ISSUE and issue.get("identifier") == "DOKI-521"
+            and candidate.get("base") == PORTRAIT_BASE and candidate.get("tree") == PORTRAIT_TREE
+            and sorted(paths) == sorted(PORTRAIT_FILES))
+
 MEDIA = (
     '仅 DokiWorlds dev 一阶段私有草稿素材 CORS 候选，标准检查照常执行。'
     '在原登记工作树启动 Verify Skill 隔离栈，核实 Doctor，使用已启动的前端回环地址。'
@@ -45,7 +70,10 @@ def select(repository, branch, issue, stage, candidate, *, paths=()):
 
     identity = (issue.get("id"), candidate["base"], candidate["tree"])
     chosen = None
-    if issue.get("id") == DOKI_330_ISSUE:
+    if issue.get("id") == PORTRAIT_ISSUE:
+        if stage == "mtw:verify:stage-1" and portrait_candidate(issue, candidate, paths):
+            chosen = ("doki-mobile-portrait", PORTRAIT)
+    elif issue.get("id") == DOKI_330_ISSUE:
         if (identity == (DOKI_330_ISSUE, DOKI_330_BASE, DOKI_330_TREE)
                 and stage in ("mtw:verify:stage-1", "mtw:verify:stage-2")):
             chosen = (DOKI_330_CASE, PINNED)

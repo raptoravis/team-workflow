@@ -263,6 +263,12 @@ Bot 分两类：
 | **Reviewbot** 审查员 | 第二双眼睛 | 只读审查改动，关注需求、边界、安全、兼容和回归，只跑相关测试，把全量检查留给 Verifybot |
 | **Verifybot** 守门员 | 最后一道关 | 跑完整检查，按授权提交、推送、开 PR、跟 CI、合并，合并后再复验。每一步都要有证据，否则不放行 |
 
+### 专项验收
+
+**DOKI-521 手机立绘**仅在已审查的原候选通过一阶段预检后下发 `doki-mobile-portrait` 配方。Verify 在原设备使用隔离前端，锁定 QA 槽位 1 的英文私稿 `QA · Escape from Manhattan`。入口核对项目、活动票据、设备、工作树、文件范围和 Doctor，按所有者与唯一标题查找私稿，首次匹配后固定作品和版本。候选前端只收到占位会话。逐一检查 390×844、320×568 的对话返回、切简中、刷新三种画面，记录播放进度、有效画面上沿和操作区边界。还须结合截图独立判断头脸完整性。缺少原稿、视频无法读取、证据不齐或候选变化时保留阻塞。
+
+**交易授权**仅向声明 `MTW_NATIVE_QA_INTERACTION_CONSENT 1` 能力的 QA 派发 `v3-post-action-npc-reaction-english-opening` 的 `interaction-consent` 路径。仅在本票 `isolated_case` 匹配时执行 `isolated_qa.py --repo-dir <仓库> --case interaction-consent --expected-sha <完整部署SHA>`。入口按该提交的锁文件创建临时依赖，使用合成 NPC、临时 SQLite 和真实授权接口验证同意、拒绝、变更对象或物品及重复请求。Chromium 在产品 OperationWindow 中回放本次 HTTP 结果，检查申请和确认操作。回读 `result.json` 和两张截图，标注隔离范围，不使用共享账号或改写私稿，不替代其他玩法的验收。
+
 ### 巡检与流水线改进
 
 Watchdog、General 项目巡检和 RSI 的常规扫描执行固定 Python 脚本。RSI 遇到复杂卡单时按需调用模型，各节点独立授权。

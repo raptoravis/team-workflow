@@ -30,6 +30,7 @@ from resources import save
 LEGACY_NAME = "legacy-name"
 MOBILE_PKCE_OAUTH = "mobile-pkce-oauth"
 SCOPE = {
+    "interaction-consent": ("v3-post-action-npc-reaction-english-opening", "interaction-consent"),
     LEGACY_NAME: ("character-creation-avatar-upgrade", LEGACY_NAME),
     MOBILE_PKCE_OAUTH: ("expo-mobile-app-webview-bridge", "pkce-google-oauth"),
     "guest-action-save": ("v3-post-action-npc-reaction-english-opening", "guest-action-save"),
@@ -126,6 +127,10 @@ CAPACITY_CASES = ("test_capacity_and_avatar_use_three_round_trips", "test_capaci
 HISTORY_CASES = tuple(f"test_bootstrap_pins_historical_non_host_and_host_without_rewriting[{slot}-{hash_only}-{host}]" for slot in (1, 2) for hash_only in (False, True) for host in (False, True)) + ("test_mtw_historical_reviewed_tools_and_rewards", "test_mtw_unmatched_history_preserves_authored_pack")
 ROOM_CASES = ("test_patch_world_start_room_and_new_room_survive_put_v3_framework", "test_delete_non_trailing_positional_room_survives_put_v3_framework_without_duplicates_or_ghosts")
 FIXED_CASES = {
+    "interaction-consent": ("test_consent_flow[refuse]", "test_consent_flow[agree]",
+                            "test_consent_controls_real_delivery_and_replay_cannot_duplicate",
+                            "test_consent_http_owner_replay_and_untrusted_response_rejection",
+                            "test_stale_consent_request_cannot_apply_after_revision_changes"),
     ROOM_IDENTITY: ROOM_CASES,
     HISTORICAL_REVIEW: HISTORY_CASES,
     CAPACITY_MIGRATION: CAPACITY_CASES,
@@ -147,6 +152,12 @@ PYTEST = {
     MOBILE_PKCE_OAUTH: ["test_mobile_oauth.py::" + name for name in MOBILE_PKCE_OAUTH_CASES],
     BROWSER_SESSION_EXCHANGE: ["test_mtw_browser_session_exchange.py"],
     NPC_PAYOFF_REFRESH: ["test_mtw_npc_payoff_refresh.py"],
+    "interaction-consent": [
+        "test_mtw_interaction_consent.py",
+        "test_universal_authority.py::test_consent_controls_real_delivery_and_replay_cannot_duplicate",
+        "test_universal_authority.py::test_consent_http_owner_replay_and_untrusted_response_rejection",
+        "test_universal_authority.py::test_stale_consent_request_cannot_apply_after_revision_changes",
+    ],
     GUEST_PREVIEW: ["test_operation_view.py::" + name for name in GUEST_PREVIEW_TESTS],
     HANDOVER: ["test_mtw_synthetic_handover.py"],
     QUEST_GATES: ["test_mtw_synthetic_quest_gates.py"],
@@ -2032,6 +2043,9 @@ def run_backend(case, backend, python, env):
         target = backend / "tests/test_mtw_guest_action.py"
         require(not target.exists(), "guest acceptance module conflicts with snapshot")
         target.write_bytes((HERE / "isolated_guest_action.py").read_bytes())
+    if case == "interaction-consent":
+        with (backend / "tests/test_mtw_interaction_consent.py").open("xb") as fixture:
+            fixture.write((HERE / "isolated_consent.py").read_bytes())
     report = backend.parent / (case + ".xml")
     args = [python, "-m", "pytest", "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
     if case == "publish-diagnostics" or case in FIXED_CASES:
@@ -2052,6 +2066,8 @@ def run_backend(case, backend, python, env):
             args.extend(["-p", "isolated_publish"])
         if case == QUEST_GATES:
             args.extend(["--basetemp", backend.parent / "quest-gate-data"])
+        if case == "interaction-consent":
+            args.extend(["--basetemp", backend.parent / "consent-data"])
         if case == LEGACY_NAME:
             args.extend(["--basetemp", backend.parent / "legacy-name-data"])
     if case == "journey":
@@ -2565,7 +2581,7 @@ def execute(repo, cases, *, expected_sha=None):
     fixed = set(cases) & (set(FIXED_CASES) | {"publish-diagnostics", LOCKED_APP_CLI})
     require(not fixed or (len(cases) == 1 and expected_sha and before.get("mode") == "local"),
             "fixed paths require one case and the verified managed local deployment SHA")
-    if cases == [LOCKED_APP_CLI] or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES):
+    if cases in ([LOCKED_APP_CLI], ["interaction-consent"]) or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES):
         return _execute(repo, cases, expected_sha=expected_sha, before=before)
     with test_dependencies(repo, before) as (python, modules):
         return _execute(repo, cases, expected_sha=expected_sha, before=before, python=python, modules=modules)
@@ -2573,7 +2589,7 @@ def execute(repo, cases, *, expected_sha=None):
 
 def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=None):
     needs_python = cases != [LOCKED_APP_CLI]
-    private_python = len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES
+    private_python = cases == ["interaction-consent"] or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES)
     require(not needs_python or private_python or python.is_file(), "backend test interpreter missing")
     base = repo / ".yunxing/validation/evaluate-scenario"
     require(base.resolve() == base, "redirected evidence directory")
@@ -2593,7 +2609,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
         else:
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
-                                       BROWSER_SESSION_EXCHANGE, NPC_PAYOFF_REFRESH, "loopback-assets"} & set(cases)),
+                                       BROWSER_SESSION_EXCHANGE, NPC_PAYOFF_REFRESH, "interaction-consent", "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
@@ -2645,6 +2661,17 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     with dependencies(src / "frontend", modules, env):
                         phase = "quest-browser"
                         row.update(run_quest_gate_browser(src, env, evidence, row))
+                if case == "interaction-consent":
+                    phase = "consent-dependencies"
+                    frontend = src / "frontend"
+                    lock = _file_sha256(frontend / "package-lock.json")
+                    setup = run([_npm_command(), "ci", "--prefer-offline", "--no-audit", "--no-fund",
+                                 "--ignore-scripts"], frontend, env, timeout=240)
+                    require(setup.returncode == 0 and lock == _file_sha256(frontend / "package-lock.json"),
+                            "isolated UI dependencies unavailable or changed")
+                    phase = "consent-browser"
+                    row["browser"] = run_consent_browser(src, env, evidence)
+                    row["evidence"] = "isolated_http_and_browser_replay"
                 if case not in web:
                     row["passed"] = True
             except Exception as exc:
@@ -2706,6 +2733,59 @@ def run_loopback(src, python, env):
             and proof.get("fallbacks") == 3 and proof.get("recovered") is True,
             "incomplete loopback integration evidence")
     return dict(integration=proof)
+
+
+def run_consent_browser(src, env, evidence):
+    frontend = src / "frontend"
+    page = frontend / "mtw-consent"
+    page.mkdir()
+    for decision in ("agree", "refuse"):
+        shutil.copyfile(src / "consent-data" / (decision + ".json"), page / (decision + ".json"))
+    (page / "index.html").write_text(
+        '<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">'
+        '<div id="root"></div><script type="module" src="./preview.tsx"></script>', encoding="utf8")
+    (page / "preview.tsx").write_text(CONSENT_PAGE, encoding="utf8")
+    script = frontend / "mtw-consent.mjs"
+    with script.open("xb") as output:
+        output.write((HERE / "isolated_consent.mjs").read_bytes())
+    proc = run(["node", script, evidence], frontend, env, timeout=150)
+    if proc.returncode:
+        raise ValueError("isolated consent UI did not match server decisions")
+    result = json.loads(proc.stdout.splitlines()[-1])
+    require(result == dict(surface="OperationWindow", transport="isolated_http_replay", agree="confirmed",
+                           refuse="blocked", console_errors=[], unexpected_http=[]), "incomplete consent UI evidence")
+    return result
+
+
+CONSENT_PAGE = r"""
+import {useState} from 'react'
+import {createRoot} from 'react-dom/client'
+import {NextIntlClientProvider} from 'next-intl'
+import messages from '@/../messages/en.json'
+import {createContentRegistry} from '@/free-roam/registry'
+import {OperationWindow} from '@/free-roam/ui/extensions/operations/OperationWindow'
+import {setActivePackId, setActiveSaveSlot} from '@/lib/game-api'
+import agree from './agree.json'
+import refuse from './refuse.json'
+
+const f = location.search === '?agree' ? agree : refuse
+const registry = createContentRegistry(f.pack)
+setActivePackId(f.pack.packId)
+setActiveSaveSlot(1)
+const action = {id:f.aid, targetId:f.npc, label:f.initial.action.label,
+  payload:{kind:'operation',version:1,verb:'request'}, conditions:[], effects:[], failure_effects:[]}
+function Scenario() {
+  const [state, setState] = useState(f.before)
+  const [commands, setCommands] = useState([])
+  return <NextIntlClientProvider locale="en" messages={messages}>
+    <output data-testid="commands">{JSON.stringify(commands)}</output>
+    <OperationWindow action={action} registry={registry} state={state}
+      onCommand={async cmd => setCommands(old => [...old,cmd])}
+      onRefresh={async () => setState(f.after)} onClose={()=>{}} onOption={()=>{}} />
+  </NextIntlClientProvider>
+}
+createRoot(document.getElementById('root')).render(<Scenario/>)
+"""
 
 
 QUEST_GATE_PAGE = r"""

@@ -18,7 +18,9 @@ HISTORY_MARKER = "MTW_NATIVE_QA_REVIEWED_HISTORY 1"
 ROOM_MARKER = "MTW_NATIVE_QA_ROOM_IDENTITY 1"
 D20_MARKER = "MTW_NATIVE_QA_D20_FORMULA 1"
 MATRIX_DEPS_MARKER = "MTW_NATIVE_QA_PRIVATE_BACKEND 1"
+CONSENT_MARKER = "MTW_NATIVE_QA_INTERACTION_CONSENT 1"
 FIXED_RUNNERS = {
+    "interaction-consent",
     "chapter-travel", "legacy-sqlite-migration", "loopback-assets",
     "guest-action-save", "legacy-name", "mobile-pkce-oauth",
 }
@@ -308,6 +310,10 @@ _ISOLATED = {
 
 def isolated_case(fid, path, requirements):
     """Select a fixed local suite, never advertise payment or other live access."""
+    if (fid == "v3-post-action-npc-reaction-english-opening" and path
+            and path["id"] == "interaction-consent" and path.get("profile") == "gameplay"
+            and set(path.get("requires", ())) == set(requirements) == {"story_zh"}):
+        return "interaction-consent"
     if fid == _TRIAL and path and path["id"] == "legacy-sqlite-migration" and not requirements:
         return "legacy-sqlite-migration"
     entry = _ISOLATED.get(fid)
@@ -326,6 +332,8 @@ def execution_gap(fid, path, requirements, capable):
 
 
 def runner_supported(worker, case):
+    if case == "interaction-consent" and not worker.get("interaction_consent_qa"):
+        return False
     return bool(worker.get("isolated_qa") and (case not in FIXED_RUNNERS or worker.get("fixed_qa")))
 
 

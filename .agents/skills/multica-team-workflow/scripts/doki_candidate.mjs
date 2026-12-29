@@ -1,7 +1,92 @@
 // Load the real loopback document and chunks directly. Only the original
 // browser context has QA cookies. Never forward its credentials to the frontend.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { openQA, loopbackCookieHeader } from './doki_qa.mjs'
+
+const portraitIssue = '01a2c15d-8663-7663-865a-ab804be54ab1'
+
+export function selectDraft(projects, reviewed, owner, slot) {
+  const portrait = reviewed.portrait === portraitIssue
+  const named = projects.filter(p => p.title === reviewed.title)
+  const drafts = named.filter(p => p.visibility === 'private' && owner &&
+    String(p.ownerUserId) === String(owner) && p.currentVersion?.status === 'draft' &&
+    (portrait ? named.length === 1 && slot === 1 && reviewed.slot === 1 &&
+      reviewed.title === 'QA · Escape from Manhattan' && /^proj_[a-f0-9]{16}$/.test(p.packId)
+      : createHash('sha256').update(p.packId).digest('hex').slice(0, 10) === reviewed.packHash))
+  if (drafts.length !== 1) throw Error('Original draft identity not confirmed')
+  return drafts[0]
+}
+
+// The right half of the packed video is the matte. Project its top into the
+// object-contain box, not the CSS frame, which can be taller than the video.
+export function portraitEvidence(sample, step, previous) {
+  const {width, height, lang, frame, clip, controls, maskTop, current, loaded, documentId} = sample
+  if (!['390x844','320x568'].includes(width+'x'+height) ||
+      !['scene','zh','reload'].includes(step) || (step === 'scene' ? lang !== 'en' : lang !== 'zh-CN') ||
+      (step !== 'scene' && (!previous || previous.width !== width ||
+        (step === 'reload' && previous.documentId === documentId))) ||
+      !loaded || ![width,height,frame.top,frame.width,frame.height,clip.top,clip.bottom,
+        controls,maskTop,current,documentId].every(Number.isFinite) ||
+      frame.width <= 0 || frame.height <= 0 || clip.bottom <= clip.top || maskTop < 0 || maskTop >= 1)
+    throw Error('Original portrait evidence incomplete')
+  const contentHeight = Math.min(frame.height, frame.width * 1920 / 1072)
+  const top = frame.top + contentHeight * maskTop
+  if (top < Math.max(clip.top, 0) - 2 || top >= clip.bottom || clip.bottom > Math.min(controls, height) + 2)
+    throw Error('Portrait clipped or overlapping controls')
+  return {width,height,step,lang,documentId,top,clip,controls,current}
+}
+
+function portraitChecks(page, origin, version, check) {
+  const samples = new Map()
+  async function capturePortrait(step) {
+    const url = new URL(page.url())
+    if (url.origin !== origin || url.pathname !== '/create/playtest/' + encodeURIComponent(version))
+      throw Error('Unexpected portrait playtest')
+    const npc = page.getByTestId('mobile-npc')
+    await npc.locator('[data-stage-portrait] canvas[data-ready="true"]').waitFor({state:'visible',timeout:30000})
+    const sample = await npc.evaluate(async el => {
+      const root = el.querySelector('[data-stage-portrait]')
+      const source = root.querySelector('video')
+      const canvas = root.querySelector('canvas[data-ready="true"]')
+      const footer = document.querySelector('footer[data-toast-avoid="bottom"]')
+      const initial = source.currentTime
+      await new Promise(resolve => setTimeout(resolve, 500))
+      const mask = document.createElement('canvas')
+      mask.width = 144
+      mask.height = 256
+      const ctx = mask.getContext('2d')
+      ctx.drawImage(source,1072,0,1072,1920,0,0,144,256)
+      const pixels = ctx.getImageData(0,0,144,256).data
+      let first = -1
+      for (let y=0; y<256; y++) {
+        let count = 0
+        for (let x=0; x<144; x++) if (pixels[(y*144+x)*4] >= 128) count++
+        if (count >= 3) { first = y; break }
+      }
+      const {top,width,height} = canvas.getBoundingClientRect()
+      const clip = root.getBoundingClientRect()
+      // V3 applies the story language before publishing a site-wide locale.
+      const lang = el.closest('[lang]')?.lang
+      return {width:innerWidth, height:innerHeight, lang,
+        frame:{top,width,height},clip:{top:clip.top,bottom:clip.bottom},controls:footer.getBoundingClientRect().top,
+        documentId:performance.timeOrigin, maskTop:first/256, current:source.currentTime,
+        loaded:source.videoWidth===2144 && source.videoHeight===1920 && source.readyState>=2 &&
+          !source.paused && source.currentTime!==initial && canvas.width===1072 && canvas.height===1920 &&
+          Number(getComputedStyle(canvas).opacity)>0 && el.isConnected &&
+          (lang !== 'en' || el.getAttribute('aria-label')?.includes('Richard Vance'))}
+    })
+    const proof = portraitEvidence(sample, step, samples.get(sample.width + (step === 'reload' ? 'zh' : 'scene')))
+    if (step === 'scene') samples.delete(sample.width+'zh')
+    if (step !== 'reload') samples.delete(sample.width+'reload')
+    samples.set(sample.width+step, proof)
+    return proof
+  }
+  return {capturePortrait, async check() {
+    await check()
+    if (samples.size !== 6) throw Error('Both portrait viewport sequences required')
+    return {samples:[...samples.values()]}
+  }}
+}
 
 export function candidateHeaders(headers) {
   const allowed = ['accept', 'accept-language', 'x-doki-content-language', 'content-type']
@@ -59,6 +144,8 @@ export async function attachFrontend(browser, client, session, managed, candidat
     else media.failed++
   })
   let opened = false
+  const portrait = candidate.portrait === portraitIssue
+  const checks = portrait && portraitChecks(page, origin, version, check)
   await context.route('**/*', async route => {
     const req = route.request()
     const url = new URL(req.url())
@@ -103,6 +190,7 @@ export async function attachFrontend(browser, client, session, managed, candidat
     }
   })
   return { origin, page, browser, title: candidate.title, slot,
+    ...(portrait ? {capturePortrait: checks.capturePortrait} : {}),
     openWorks: async () => {
       await openWorks(page, origin, candidate.title)
       const card = page.locator('article').filter({has: page.locator('a[href="/create/deck/' + pack + '"]')})
@@ -112,9 +200,10 @@ export async function attachFrontend(browser, client, session, managed, candidat
     playOriginal: card => playOriginal(page, card, origin, pack, candidate.title, version),
     returnToEditor: () => returnToEditor(page, origin, pack, version),
     check: async () => {
-      await check()
-      if (!media.images || !media.videos || media.failed || media.cors) throw Error('Candidate media evidence incomplete')
-      return { tree: candidate.tree, ...media }
+      const proof = portrait ? await checks.check() : await check()
+      if ((!portrait && (!media.images || !media.videos)) || media.failed || media.cors)
+        throw Error('Candidate media evidence incomplete')
+      return { tree: candidate.tree, ...media, ...(portrait ? proof : {}) }
     } }
 }
 

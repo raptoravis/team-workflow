@@ -55,6 +55,28 @@ def sessions(io):
 
 
 class QAPathTests(unittest.TestCase):
+    def test_interaction_consent_routes_only_the_gameplay_path_to_equipped_qa(self):
+        import isolated_qa
+        feature, key = isolated_qa.SCOPE["interaction-consent"]
+        selected = path(key, ["story_zh"])
+        self.assertEqual(qa_paths.isolated_case(feature, selected, ["story_zh"]), key)
+        for other in (dict(selected, profile="guest"), dict(selected, id="another")):
+            self.assertIsNone(qa_paths.isolated_case(feature, other, ["story_zh"]))
+        self.assertIsNone(qa_paths.isolated_case(feature, selected, ["story_zh", "paid"]))
+        self.assertEqual(len(isolated_qa.FIXED_CASES[key]), 5)
+        for equipped in (False, True):
+            io = catalog([selected], fid=feature)
+            io.agents[0]["instructions"] += "\n" + qa_paths.ISOLATED_MARKER + "\n" + qa_paths.FIXED_MARKER
+            if equipped:
+                io.agents[0]["instructions"] += "\n" + qa_paths.CONSENT_MARKER
+            result = dispatch(io)
+            self.assertEqual(result["dispatched"], int(equipped), result)
+            if equipped:
+                item, = sessions(io)
+                self.assertEqual(json.loads(item["metadata"]["mtw_native_claim"])["isolated_case"], key)
+            else:
+                self.assertEqual(result["qa_gaps"][feature + "/" + key], ["isolated_qa:" + key])
+
     def test_doki_dsh_disabled_checks_still_run_and_remote_checks_are_gaps(self):
         fid = "dsh-advanced-mode-authoring"
         for version in (1, 2):
