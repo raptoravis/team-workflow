@@ -54,6 +54,7 @@ LOCKED_APP_CLI = "locked-app-cli-entry"
 NPC_PAYOFF_REFRESH = "npc-payoff-refresh"
 CAPACITY_MIGRATION = "capacity-migration"
 HISTORICAL_REVIEW = "historical-reviewed-release"
+ROOM_IDENTITY = "v3-room-identity"
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -122,7 +123,9 @@ NPC_PAYOFF_REFRESH_CASES = (
 )
 CAPACITY_CASES = ("test_capacity_and_avatar_use_three_round_trips", "test_capacity_missing_grants_table_preserves_transaction", "test_capacity_without_subscription_table_keeps_other_sources[True]", "test_capacity_without_subscription_table_keeps_other_sources[False]")
 HISTORY_CASES = tuple(f"test_bootstrap_pins_historical_non_host_and_host_without_rewriting[{slot}-{hash_only}-{host}]" for slot in (1, 2) for hash_only in (False, True) for host in (False, True)) + ("test_mtw_historical_reviewed_tools_and_rewards", "test_mtw_unmatched_history_preserves_authored_pack")
+ROOM_CASES = ("test_patch_world_start_room_and_new_room_survive_put_v3_framework", "test_delete_non_trailing_positional_room_survives_put_v3_framework_without_duplicates_or_ghosts")
 FIXED_CASES = {
+    ROOM_IDENTITY: ROOM_CASES,
     HISTORICAL_REVIEW: HISTORY_CASES,
     CAPACITY_MIGRATION: CAPACITY_CASES,
     LEGACY_NAME: ("test_legacy_avatar_home",),
@@ -136,6 +139,7 @@ FIXED_CASES = {
                "legacy-sqlite-migration": MIGRATION_CASES,
                "loopback-assets": ("test_pull_draft_loopback_forwarded_host_origin",)}
 PYTEST = {
+    ROOM_IDENTITY: ["creator/test_v3_framework_preserves_draft_edits.py::" + name for name in ROOM_CASES],
     HISTORICAL_REVIEW: ["test_historical_save_api_pinning.py::test_bootstrap_pins_historical_non_host_and_host_without_rewriting", "test_mtw_reviewed_history.py"],
     CAPACITY_MIGRATION: ["test_save_listing_performance.py::" + name.split("[")[0] for name in dict.fromkeys(n.split("[")[0] for n in CAPACITY_CASES)],
     LEGACY_NAME: ["test_mtw_legacy_avatar_home.py"],
@@ -2465,9 +2469,27 @@ def run_locked_app_cli(src, env):
     }
 
 
+@contextmanager
+def test_dependencies(repo, info):
+    """Keep the SHA server lease while borrowing its managed test dependencies."""
+    if info.get("mode") != "local":
+        yield repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"), repo / "frontend/node_modules"
+        return
+    import doki_local_server as server
+    live = server.ensure(repo, info["deployed_sha"])
+    try:
+        require(live.get("sha") == info["deployed_sha"], "managed test dependency SHA mismatch")
+        python = Path(live["backend_python"])
+        package = Path(live["frontend_package"])
+        require(python.is_file() and package.is_file(), "managed test dependencies missing")
+        yield python, package.parent / "node_modules"
+    finally:
+        server.release(live["lease_id"])
+
+
 def execute(repo, cases, *, expected_sha=None):
     supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW],
-                           [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI], [NPC_PAYOFF_REFRESH], [CAPACITY_MIGRATION], [HISTORICAL_REVIEW])
+                           [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI], [NPC_PAYOFF_REFRESH], [CAPACITY_MIGRATION], [HISTORICAL_REVIEW], [ROOM_IDENTITY])
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
@@ -2475,8 +2497,14 @@ def execute(repo, cases, *, expected_sha=None):
     fixed = set(cases) & (set(FIXED_CASES) | {"publish-diagnostics", LOCKED_APP_CLI})
     require(not fixed or (len(cases) == 1 and expected_sha and before.get("mode") == "local"),
             "fixed paths require one case and the verified managed local deployment SHA")
+    if cases == [LOCKED_APP_CLI]:
+        return _execute(repo, cases, expected_sha=expected_sha, before=before)
+    with test_dependencies(repo, before) as (python, modules):
+        return _execute(repo, cases, expected_sha=expected_sha, before=before, python=python, modules=modules)
+
+
+def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=None):
     needs_python = cases != [LOCKED_APP_CLI]
-    python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     require(not needs_python or python.is_file(), "backend test interpreter missing")
     base = repo / ".yunxing/validation/evaluate-scenario"
     require(base.resolve() == base, "redirected evidence directory")
@@ -2509,35 +2537,35 @@ def execute(repo, cases, *, expected_sha=None):
                 row.update(run_backend(case, src / "backend", python, env))
                 if case == LEGACY_NAME:
                     phase = "legacy-name-components"
-                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                    with dependencies(src / "frontend", modules, env):
                         row.update(run_legacy_name_components(src / "frontend", env))
                 if case == MOBILE_PKCE_OAUTH:
                     phase = "mobile-pkce-frontend"
-                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                    with dependencies(src / "frontend", modules, env):
                         row.update(run_mobile_pkce_frontend(src / "frontend", env))
                     phase = "mobile-pkce-client"
                     row.update(run_mobile_pkce_client(src / "mobile", env))
                 if case == BROWSER_SESSION_EXCHANGE:
                     phase = "browser-session-frontend"
-                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                    with dependencies(src / "frontend", modules, env):
                         row.update(run_browser_session_frontend(src / "frontend", env))
                 if case == NPC_PAYOFF_REFRESH:
                     phase = "npc-payoff-refresh-frontend"
-                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                    with dependencies(src / "frontend", modules, env):
                         row.update(run_npc_payoff_refresh_frontend(src / "frontend", env))
                 if case == "loopback-assets":
-                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                    with dependencies(src / "frontend", modules, env):
                         row.update(run_loopback(src, python, env))
                 if case == GUEST_PREVIEW:
                     phase = "guest-preview-dependencies"
-                    modules = repo / "frontend/node_modules"
+                    modules = modules
                     require((modules / "@playwright/test/package.json").is_file(),
                             "Greystone browser dependency missing")
                     phase = "guest-preview-backend-startup"
                     row.update(run_guest_preview(src, python, env, modules, row))
                 if case == QUEST_GATES:
                     phase = "quest-dependencies"
-                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                    with dependencies(src / "frontend", modules, env):
                         phase = "quest-browser"
                         row.update(run_quest_gate_browser(src, env, evidence, row))
                 if case not in web:
@@ -2549,7 +2577,7 @@ def execute(repo, cases, *, expected_sha=None):
             print(case, "backend", row.get("failure", row.get("pytest")), flush=True)
         if web:
             frontend = src / "frontend"
-            with dependencies(frontend, repo / "frontend/node_modules", env):
+            with dependencies(frontend, modules, env):
                 if cases == [ENCOUNTER]:
                     isolated_web.prepare_encounter(frontend)
                 else:

@@ -342,7 +342,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
     return (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
         "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
@@ -417,12 +417,17 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "回读 result.json 核对 passed=true、pytest=6、payoff_proof、frontend_vitest、card_detail_parity=true、console_errors=[] "
         "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 英文 V3 剧本页面实测或健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
         "报告须区分隔离合成边界夹具与真实试玩范围；入口就绪且票据匹配时勿再报 wait_fixture。\n"
+        "仅 creator-deck-editor-draft-recovery / v3-recompile-room-identity：保留原 UI 实测要求，删除边界使用专门的同 SHA 隔离夹具补验，禁止删除真实被引用房间来凑测试：\n"
+        f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case v3-room-identity --expected-sha DEPLOYED_SHA\n'
+        "入口执行两项原有真实 HTTP V3 框架回归，第一项验证起点、新增房间及主角位置在保存/重编译后一致；第二项生成三间按位置分配 ID 的草稿，仅删除无引用的中间房间，检查剩余 ID、通路、导出、重编译和后续编辑无幽灵或重复房间。核对 passed=true、pytest=2、cases 与隔离边界，完成同 SHA 页面健康检查，区分合成删除矩阵与真实私稿实测。\n"
         "仅 v3-official-reviewed-pack-actions / historical-release：先运行受管历史版本隔离夹具，不修改真实官方数据或存档：\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case historical-reviewed-release --expected-sha DEPLOYED_SHA\n'
         "核对 passed=true、pytest=10、network=denied、subprocess=denied、sqlite=sandbox_only。它覆盖两档位、hash-only/完整 pin、host/非 host 的八项真实 bootstrap 历史存档恢复，及临时审核目录中严格匹配版本/哈希的动作和奖励投影、错哈希保留原内容两项矩阵。原有同 SHA 本地页面健康检查仍须完成，明确说明合成审核绑定与真实历史素材展示的边界；不能声称真实官方账号或远端媒体已被验证。\n"
         "仅 save-manager-resume-layout / capacity-migration：使用同 SHA 固定隔离入口，不能因缺容量迁移数据反复等待，也不能在真实数据库删除表：\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case capacity-migration --expected-sha DEPLOYED_SHA\n'
         "入口在禁网、禁子进程和临时 SQLite 中执行原有四项容量/头像夹具：完整架构严格三次查询、缺礼包表时带锁读取与事务恢复、缺订阅表保留礼包来源、两表均缺失仍保留头像。回读 passed=true、pytest=4、cases 与隔离边界，再用同 SHA 本地页面确认无异常，注明合成迁移矩阵边界。\n"
+        "creator-no-placeholder-art-gate / multimedia-asset-gate 可使用 openQA(...,{creator:true}) 返回的 qa.validateImport(manifest, assets)，assets 为 [{name,mimeType,buffer:Buffer}] 的合成媒体；仅允许本地已认证专用位提交固定 POST /api/creator/imports/validate，返回 status 与 assetsStatus。不得从页面取令牌、借用真实作品或开放其他请求；合法包 ready、损坏媒体 incomplete 及恢复分别核对真实 HTTP 200。\n"
+        "同 SHA 隔离入口自动借用受管服务的锁定后端解释器和前端依赖，并在结束释放租约；只读仓库不需要 backend/.venv 或 frontend/node_modules，不要自行安装或改仓库。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"

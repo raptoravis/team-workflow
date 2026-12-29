@@ -321,6 +321,10 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 本地浏览器入口从当前 SHA 的受管源码快照加载 Playwright。冷启动和复用服务均返回 `frontend_package`，只读业务仓库无需安装浏览器依赖。遇到缺包时应核对本次服务快照及其锁定依赖，避免从其他 SHA 或全局包临时拼接依赖。
 
+本地隔离测试也借用同 SHA 受管服务的后端解释器与前端依赖，测试期间保留租约并在结束或失败后释放。只读业务仓库无需预装 `.venv`。`v3-room-identity` 执行两项真实 HTTP 回归，覆盖起点、新增房间与无引用中间房间删除后的稳定 ID、导出及后续编辑；报告须区分合成删除夹具与真实私稿操作。
+
+多媒体导入预检可使用本地 Creator 专用会话的 `qa.validateImport(manifest, assets)`，每个合成素材为 `{name, mimeType, buffer: Buffer}`。该入口只向固定的 `/api/creator/imports/validate` 提交有大小上限的 multipart 文件，保留认证、版本与账号租约核对，返回 HTTP 状态和 `assetsStatus`。它不开放其他写请求，也不向调用方返回认证信息。
+
 `capacity-migration` 为容量和头像的迁移兼容检查提供四项隔离矩阵，覆盖完整架构的三次查询、缺少订阅表、缺少礼包表、两表均缺失及事务恢复。`historical-reviewed-release` 提供八组历史存档 HTTP 恢复和两组审核动作/奖励精确投影检查。两套入口均要求完整实测 SHA，在禁网、禁子进程和临时 SQLite 中运行，并与同 SHA 页面健康检查结合。报告须明确合成审核绑定与真实官方账号、远端素材展示的边界。
 
 `editor-account-switch` 可通过 `openQA(repo, runId, sha, {fixture: "editor-account-switch"})` 使用同 SHA 的本机回环夹具。先在 `/home` 的角色管理页打开编辑器并延迟按需模块，再调用 `qa.fixture.switchAccount()`，最后放行模块并核对旧弹层关闭、第二账号默认化身未变与零化身写请求。该 helper 只创建两个临时 SQLite 合成账号，通过第二标签页触发产品原生 storage 身份变更；不返回会话凭据，也不授权普通 QA 登录、退出或化身写入。报告须注明合成账号与本地环境边界，不能据此宣称验证真实第三方登录。

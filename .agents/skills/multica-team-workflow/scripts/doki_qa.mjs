@@ -427,6 +427,28 @@ async function json(client, path, options = {}, targetOrigin = DEFAULT_REMOTE_OR
   return response.json().catch(() => { throw Error('Invalid dev response at ' + path) })
 }
 
+export function importValidationBody(manifest, assets) {
+  const content = JSON.stringify(manifest)
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) ||
+      Buffer.byteLength(content) > 1024 * 1024 || !Array.isArray(assets) || assets.length > 32) {
+    throw Error('Invalid synthetic import fixture')
+  }
+  const boundary = 'mtw-' + randomBytes(24).toString('hex')
+  const parts = []
+  const append = (field, name, mimeType, buffer) => {
+    if (!/^[A-Za-z0-9_.-]{1,160}$/.test(name) || name === '.' || name === '..' ||
+        !/^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(mimeType) || !Buffer.isBuffer(buffer)) {
+      throw Error('Invalid synthetic asset')
+    }
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${field}"; filename="${name}"\r\nContent-Type: ${mimeType}\r\n\r\n`), buffer, Buffer.from('\r\n'))
+  }
+  append('manifest', 'game.json', 'application/json', Buffer.from(content))
+  for (const asset of assets) append('assets', asset.name, asset.mimeType, asset.buffer)
+  parts.push(Buffer.from(`--${boundary}--\r\n`))
+  if (parts.reduce((size, part) => size + part.length, 0) > 32 * 1024 * 1024) throw Error('Synthetic import fixture too large')
+  return { data: Buffer.concat(parts), headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary } }
+}
+
 export function verifyDeployment(deploy, sha) {
   if (deploy.branch !== 'dev' || !/^[0-9a-f]{40}$/.test(sha) ||
       !/^[0-9a-f]{12,40}$/.test(deploy.commit) || !sha.startsWith(deploy.commit)) {
@@ -2019,6 +2041,15 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     const accountApi = (path, options = {}) => json(context.request, path, { ...options, headers: {
       ...options.headers, Authorization: 'DokiSession ' + session.session_id,
     } }, targetOrigin)
+    const validateImport = async (manifest, assets) => {
+      if (!creator || !/^http:\/\/127\.0\.0\.1:\d+$/.test(targetOrigin) || candidate || fixture) {
+        throw Error('Import validation requires a managed local Creator session')
+      }
+      const body = importValidationBody(manifest, assets)
+      await check()
+      const data = await accountApi('/api/creator/imports/validate', { method: 'POST', ...body })
+      return { status: 200, ...data }
+    }
     const generationStatus = async () => {
       const waiver = await verifyAccount(true)
       if (waiver?.packId !== packId || !['held', 'used'].includes(waiver.status)) {
@@ -2290,7 +2321,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       await button.click({ timeout: 30000 })
       await button.waitFor({ state: 'hidden', timeout: 15000 })
     }
-    return { slot, origin: targetOrigin, browser, context, page, check, story, routeRecap, reviewDraft, fallbackDraft, ensureSaveSpace, confirmFree, skipPrologue, recovery, generationEvidence,
+    return { slot, origin: targetOrigin, browser, context, page, check, story, routeRecap, reviewDraft, fallbackDraft, ensureSaveSpace, confirmFree, skipPrologue, recovery, generationEvidence, validateImport,
       firstStory, storyEvidence, blocked, blockedCounts, ...(sandbox && { runSandboxReload: sandbox.run, sandboxReloadEvidence: sandbox.evidence, runtimeEvidence }) }
   } catch (error) {
     if (browser) await browser.close()

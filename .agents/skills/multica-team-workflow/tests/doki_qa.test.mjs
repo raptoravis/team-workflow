@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import {
   qaPlaywright,
+  importValidationBody,
   acquireAccount,
   ensureLocalServer,
   ensureReviewDraft,
@@ -37,6 +38,24 @@ import {
   verifyDeployment,
   verifyHeaderCreateLogin,
 } from '../scripts/doki_qa.mjs'
+
+test('import validation creates repeated file parts and rejects path/header injection', async () => {
+  const manifest = { id: 'isolated', scenes: [] }
+  const body = importValidationBody(manifest, [
+    {name:'cover.png',mimeType:'image/png',buffer:Buffer.from('first')},
+    {name:'room.webm',mimeType:'video/webm',buffer:Buffer.from('second')},
+  ])
+  const response = new Response(body.data, {headers:body.headers})
+  const form = await response.formData()
+  assert.deepEqual(JSON.parse(await form.get('manifest').text()), manifest)
+  assert.deepEqual(form.getAll('assets').map(file => file.name), ['cover.png', 'room.webm'])
+  assert.equal(await form.getAll('assets')[1].text(), 'second')
+  for (const name of ['../bad','bad"\r\nX-Injected: yes','..']) {
+    assert.throws(() => importValidationBody(manifest,[{name,mimeType:'image/png',buffer:Buffer.from('x')}]), /Invalid synthetic asset/)
+  }
+  assert.throws(() => importValidationBody(manifest,[{name:'ok',mimeType:'image/png\r\nX:yes',buffer:Buffer.from('x')}]), /Invalid synthetic asset/)
+  assert.throws(() => importValidationBody(manifest,[{name:'ok',mimeType:'image/png',buffer:Buffer.alloc(33*1024*1024)}]), /too large/)
+})
 
 test('account switch fixture denies all UI writes without broadening ordinary guards', () => {
   for (const path of ['/api/auth/logout', '/api/auth/email/verify', '/api/home/avatars',
@@ -1367,6 +1386,15 @@ function creatorFixture(t, slot = 1) {
       if (parsed.pathname === '/api/billing/me') {
         return { ok: () => true, status: () => 200, json: async () => ({ creatorFirstStory: fixture.waiver, liveChat: { trial: { remaining: 0 } } }) }
       }
+      if (parsed.pathname === '/api/creator/imports/validate') {
+        assert.equal(opts.method, 'POST')
+        assert.equal(opts.headers.Authorization, 'DokiSession ' + sessionId)
+        assert.equal(opts.headers['Sec-Fetch-Site'], 'same-origin')
+        assert.equal(opts.maxRedirects, 0)
+        const form = await new Response(opts.data, {headers:opts.headers}).formData()
+        fixture.importNames = form.getAll('assets').map(file => file.name)
+        return {ok:()=>true,status:()=>200,json:async()=>({assetsStatus:{state:'ready',complete:true,missing:[]}})}
+      }
       if (fixture.publicReads?.has(parsed.pathname)) {
         assert.equal(opts.method ?? 'GET', 'GET')
         assert.equal(opts.headers.Authorization, 'DokiSession ' + sessionId)
@@ -1417,6 +1445,20 @@ function creatorFixture(t, slot = 1) {
   fixture.route = request => routeHandler(request)
   return fixture
 }
+
+test('local Creator import validation retains authentication and refuses gameplay sessions', async t => {
+  const f = creatorFixture(t)
+  const qa = await openQA(f.repo,f.run,f.sha,{creator:true})
+  try {
+    const result = await qa.validateImport({id:'synthetic'},[{name:'cover.png',mimeType:'image/png',buffer:Buffer.from('cover')}])
+    assert.equal(result.status,200)
+    assert.equal(result.assetsStatus.state,'ready')
+    assert.deepEqual(f.importNames,['cover.png'])
+  } finally {await qa.browser.close()}
+  const game = await openQA(f.repo,f.run,f.sha,{creator:false})
+  try {await assert.rejects(game.validateImport({},[]),/managed local Creator/)}
+  finally {await game.browser.close()}
+})
 
 test('only a confirmed non-preview creation supplies the idempotency key for new story evidence', async t => {
   const f = creatorFixture(t)

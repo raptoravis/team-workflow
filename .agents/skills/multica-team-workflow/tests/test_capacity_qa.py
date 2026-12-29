@@ -30,6 +30,16 @@ class CapacityQA(unittest.TestCase):
         self.assertEqual(len(set(isolated_qa.HISTORY_CASES)), 10)
         self.assertIsNone(qa_paths.supplemental_case(fid, path('historical-release'), ['admin']))
 
+    def test_room_identity_matrix_is_scoped_and_upgrade_gated(self):
+        fid = 'creator-deck-editor-draft-recovery'
+        io = catalog([path('v3-recompile-room-identity')], version=2, fid=fid)
+        io.agents[0]['instructions'] += '\n' + qa_paths.ISOLATED_MARKER + '\n' + qa_paths.FIXED_MARKER
+        self.assertEqual(dispatch(io)['dispatched'], 0)
+        io.agents[0]['instructions'] += '\n' + qa_paths.ROOM_MARKER
+        self.assertGreater(dispatch(io)['dispatched'], 0)
+        self.assertEqual(len(isolated_qa.ROOM_CASES), 2)
+        self.assertIsNone(qa_paths.supplemental_case(fid, path('v3-recompile-room-identity'), ['admin']))
+
     def test_matrix_is_exact_and_does_not_grant_other_paths(self):
         self.assertEqual(len(isolated_qa.CAPACITY_CASES), 4)
         self.assertEqual(len(set(isolated_qa.CAPACITY_CASES)), 4)
