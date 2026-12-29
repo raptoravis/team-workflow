@@ -302,6 +302,7 @@ def check_live(selected, changes, tracked, root=ROOT):
     for path, change in changes.items():
         assert path in selected or path in {
             ".agents/skills/multica-team-workflow/README.md",
+            ".agents/skills/multica-team-workflow/avatars/README.md",
             ".mtw/verify/SKILL.md",
             "docs/rsi-guide.md",
             "docs/yunxing-onboarding.md",
