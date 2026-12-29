@@ -928,6 +928,16 @@ class NativeVerifier:
     # ------------------------------------------------------------------
     # Action: preflight
     # ------------------------------------------------------------------
+    def _task_recipes(self, ctx, candidate, target):
+        from qa_paths import DOKI
+        from verify_recipes import select
+        if (self.repository, self.branch) != DOKI or not candidate:
+            return []
+        paths = self._stage2_paths(ctx["worktree"], candidate["base"], candidate["tree"]) if ctx["stage"] == "mtw:verify:stage-1" else ()
+        return [dict(recipe, ticket=ctx["ticket"], candidate=candidate["raw"],
+                     target=target["head"], tree=target["tree"])
+                for recipe in select(self.repository, self.branch, ctx["issue"], ctx["stage"], candidate, paths=paths)]
+
     def preflight(self, *, auto_report=False):
         ctx = self._load_context()
         reasons = list(ctx["reasons"])
@@ -1065,7 +1075,9 @@ class NativeVerifier:
         threads = None
         older_threads = None
         verify_skill = None
+        task_recipes = None
         if stage == "mtw:verify:stage-1" and pf_status == "ready" and outcome == "ready":
+            task_recipes = self._task_recipes(ctx, parse_candidate(meta.get("mtw_candidate")), snapshot)
             verify_skill = discover_for_verify(ctx["worktree"]) if ctx.get("worktree") else None
             try:
                 from worker_context import preview as _preview
@@ -1100,6 +1112,7 @@ class NativeVerifier:
             drift=drift,
             grants=ctx["grants"],
             reasons=pf_reasons,
+            **(dict(task_recipes=task_recipes) if task_recipes is not None else {}),
             **(dict(threads=threads, older_threads=older_threads) if threads is not None else {}),
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             **(dict(error=transient_error) if transient_error else {}),
@@ -2442,6 +2455,7 @@ class NativeVerifier:
                     reviewed_tree=pub["tested"]["candidate"]["tree"], merged=pub["merged"],
                     tip=pf["tip"], targets=pf["targets"], target=target["head"], tree=target["tree"],
                     index=len(rows), replay=stage2.replay_key(self, target),
+                    task_recipes=self._task_recipes(ctx, pub["tested"]["candidate"], target),
                     **(dict(verify_skill=skill) if skill is not None else {}))
 
     def stage2_plan(self):

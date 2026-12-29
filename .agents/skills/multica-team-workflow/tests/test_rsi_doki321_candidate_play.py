@@ -307,9 +307,14 @@ class Doki321CandidatePlayAuthorizationTests(unittest.TestCase):
             fe_thread.join(timeout=5)
 
     def test_verify_instructions_document_doki_321_candidate_play_and_preserve_doki_330(self):
-        text = instructions.template("multica-verifybot-gatekeeper")
+        from verify_recipes import select
+        generic = instructions.template("multica-verifybot-gatekeeper")
+        self.assertNotIn("openDoki321CandidatePlay", generic)
+        recipe, = select(iq.DOKI, "dev", dict(id=iq.DOKI_321_ISSUE), "mtw:verify:stage-1",
+                         dict(base=iq.DOKI_321_BASE, tree=iq.DOKI_321_TREE))
+        text = recipe["instructions"]
+        self.assertNotIn("verifyDoki330PinnedDraft", text)
         for token in (
-            "verifyDoki330PinnedDraft",
             "openDoki321CandidatePlay",
             iq.DOKI_321_TREE,
             iq.DOKI_321_TITLE,
