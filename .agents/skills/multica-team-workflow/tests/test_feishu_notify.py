@@ -206,6 +206,7 @@ class FeishuNotifyUnitTests(unittest.TestCase):
                              ("system_block", "auxiliary_stalled"), ("system_block", "qa_precheck_timeout"),
                              ("system_block", "github_check_pending"), ("system_block", "github_read_unavailable"),
                              ("system_block", "github_checks_unavailable"), ("system_block", "ci_infrastructure"),
+                             ("system_block", "dispatch_failure"),
                              ("system_block", "mergeability_pending"), ("system_block", "unknown")):
             with self.subTest(reason=reason):
                 result = sender.notify(event_type=kind, repository="r", branch="dev", reason=reason)

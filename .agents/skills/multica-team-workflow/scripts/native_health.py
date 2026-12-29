@@ -110,13 +110,38 @@ def _completed_timestamp(row):
     return row["created_at"], run_time(row)
 
 
+def dispatch_error_hint(output):
+    """An agent Run can be completed even when its dispatch command exited 1."""
+    if not isinstance(output, str):
+        return None
+    match = re.search(r"\bMTW_DISPATCH_ERROR\b[^\r\n]{0,400}?\breason=([a-z_]+)\b", output)
+    if not match:
+        return None
+    code = match[1]
+    if code in {"server_unreachable", "connection_eof", "connection_reset", "tls_handshake_timeout",
+                "timeout", "upstream_server_error"}:
+        return "dispatch_network"
+    if code in {"unauthorized", "permission_denied"}:
+        return "dispatch_access_denied"
+    if code in {"identity_mismatch", "ownership_mismatch"}:
+        return "dispatch_binding_mismatch"
+    if code in {"issue_metadata_capacity", "rate_limited", "write_not_confirmed", "command_timeout",
+                "missing_file_or_executable"}:
+        return code
+    return None
+
+
 def _classify_completed_run_hint(lane, row):
     """Map a completed Run's output to a closed-set safe hint without retaining raw text."""
-    if lane not in ("test", "scan") or not isinstance(row, dict):
+    if not isinstance(row, dict):
         return None
     result = row.get("result")
     output = result.get("output") if isinstance(result, dict) else None
     if not isinstance(output, str) or not output.strip():
+        return None
+    if lane in ("dev", "qa", "qa_handoff"):
+        return dispatch_error_hint(output)
+    if lane not in ("test", "scan"):
         return None
     if _WAIT_DEPLOYMENT_RE.search(output):
         return "wait_deployment"

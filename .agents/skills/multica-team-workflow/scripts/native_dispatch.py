@@ -523,6 +523,11 @@ def compact_json(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def _intake_evidence(raw):
+    # The full request remains in mtw_intake_requests and Issuebot's claim.
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def parse_attempt(labels_set):
     nums = []
     for name in labels_set:
@@ -573,7 +578,12 @@ class IssueReadError(RuntimeError):
 
 
 class IssueMetadataCapacityError(RuntimeError):
-    """A handoff marker was rejected before any handoff changes were made."""
+    """One specific write was rejected. Earlier handoff writes may have succeeded."""
+
+    def __init__(self, issue_id, key):
+        super().__init__("Issue metadata exceeds the 8KB size limit")
+        self.issue_id = issue_id
+        self.key = key
 
 
 class DispatcherIO:
@@ -697,6 +707,7 @@ class NativeDispatcher:
         self._maintenance = ""
         self._drain_stalled = {}
         self._system_blocked = {}
+        self._capacity_blocks = {}
         self._gh_cache = {}
         self._inactive_notices = set()
         self._failed_alerts = set()
@@ -1089,6 +1100,8 @@ class NativeDispatcher:
                 reply = self.io.cli("issue", "metadata", "set", issue_id, "--key", key, "--type", "string", "--value", value)
                 break
             except RuntimeError as exc:
+                if self._is_metadata_capacity_error(exc):
+                    raise IssueMetadataCapacityError(issue_id, key) from exc
                 if not multica_api.is_transient_transport_error(str(exc)):
                     raise
                 if attempt < len(_TRANSIENT_META_WRITE_BACKOFF):
@@ -2888,7 +2901,7 @@ class NativeDispatcher:
             self._note("notice_retry_pending", issue=iid, status="ack_pending")
 
     def _is_metadata_capacity_error(self, exc):
-        return "metadata exceeds the 8kb size limit" in str(exc).lower()
+        return isinstance(exc, IssueMetadataCapacityError) or "metadata exceeds the 8kb size limit" in str(exc).lower()
 
     @staticmethod
     def _candidate_files_stale(meta):
@@ -2932,6 +2945,14 @@ class NativeDispatcher:
             for k in ("mtw_review_input", "mtw_delivery", "mtw_tested", "mtw_reviewed"):
                 if k in meta and k not in keep:
                     keys.append(k)
+        # Legacy QA handoffs copied the entire batch into mtw_next. Only retire
+        # that exact duplicate on closure, never the requests, claim or receipt.
+        if next_status == "done" and "mtw_next" not in keep and meta.get("mtw_next"):
+            raw = meta.get("mtw_intake_requests")
+            reqs = parse_intake_requests(raw)
+            if (reqs and (parse_ticket(reqs.get("ticket")) or {}).get("role") == "qa"
+                    and meta["mtw_next"] == f"{reqs['ticket']}|{INTAKE_STAGE}|{raw}"):
+                keys.append("mtw_next")
         if INTAKE_STAGE not in cur_labels and INTAKE_STAGE not in add_labels:
             unconsumed_active = bool(meta.get("mtw_ticket") and meta.get("mtw_ticket") != meta.get("mtw_consumed"))
             if not unconsumed_active:
@@ -2941,8 +2962,7 @@ class NativeDispatcher:
         return list(dict.fromkeys(keys))
 
     def _set_issue_meta_resilient(self, item, key, value, *, cur_labels=None, next_status=None,
-                                  add_labels=(), extra_meta=None, clear_meta=(),
-                                  convert_capacity_error=True):
+                                  add_labels=(), extra_meta=None, clear_meta=()):
         """Write an issue metadata key, reclaiming stale/advisory keys once on 8 KB limit."""
         iid = item["id"]
         meta = issue_meta(item)
@@ -2969,9 +2989,9 @@ class NativeDispatcher:
                     if not self._is_metadata_capacity_error(retry_exc):
                         raise
                     exc = retry_exc
-            if convert_capacity_error:
-                raise IssueMetadataCapacityError(f"{key} metadata capacity exceeded") from exc
-            raise
+            if isinstance(exc, IssueMetadataCapacityError):
+                raise exc
+            raise IssueMetadataCapacityError(iid, key) from exc
 
     def _complete_handoff(self, item, *, ticket, next_status, add_labels=(), remove_labels=(),
                           next_key=None, unassign=False, extra_meta=None, clear_meta=()):
@@ -3043,7 +3063,6 @@ class NativeDispatcher:
             add_labels=add_labels,
             extra_meta=extra_meta,
             clear_meta=clear_meta,
-            convert_capacity_error=True,
         )
         for k, v in (extra_meta or {}).items():
             self._set_meta(iid, k, v)
@@ -3159,6 +3178,9 @@ class NativeDispatcher:
         if not stage:
             return evidence == (meta.get("mtw_published") or meta.get("mtw_candidate") or "")
         field = POLICY["stage_inputs"].get(stage)
+        if stage == INTAKE_STAGE and evidence.startswith("sha256:"):
+            raw = meta.get(field)
+            return isinstance(raw, str) and bool(raw) and _intake_evidence(raw) == evidence
         return bool(field and evidence and meta.get(field) == evidence)
 
     @staticmethod
@@ -5073,12 +5095,10 @@ class NativeDispatcher:
             yield
         except IssueReadError:
             self._wait_for_evidence(item, "issue_io_unavailable", persist=False)
-        except IssueMetadataCapacityError:
-            if self._check_control_safe_for_write():
+        except IssueMetadataCapacityError as exc:
+            if exc.issue_id != item["id"] or exc.issue_id == self.control_id or self._check_control_safe_for_write():
                 raise
-            self._block(item["id"], "issue_metadata_capacity")
-            self._notify_system_block(item["id"], "issue_metadata_capacity", issue=item,
-                                      details=["工单元数据已达容量上限，交接尚未写入，请归档历史记录后恢复。"])
+            self._record_capacity_block(item, exc.key)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, IndexError) as exc:
             # Never hide a failure to verify the shared control plane or workspace label catalog.
             if self._check_control_safe_for_write() or str(exc).startswith(("Missing workflow label:", "Ambiguous label name:")):
@@ -6882,7 +6902,7 @@ class NativeDispatcher:
                                 next_status="in_review",
                                 add_labels=[INTAKE_STAGE],
                                 remove_labels=[s for s in STAGE_LABELS if s != INTAKE_STAGE],
-                                next_key=f"{ticket}|{INTAKE_STAGE}|{raw_reqs}",
+                                next_key=f"{ticket}|{INTAKE_STAGE}|{_intake_evidence(raw_reqs)}",
                                 unassign=True,
                                 extra_meta={"mtw_native_retries": "0"},
                                 clear_meta=("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"),
@@ -7600,6 +7620,37 @@ class NativeDispatcher:
             return "mtw_native_qa_health", "mtw_native_qa_heartbeat"
         return "mtw_native_health", "mtw_native_heartbeat"
 
+    def _record_capacity_block(self, item, key):
+        """Allow a full schedule interval for the ordinary recovery path."""
+        iid = item["id"]
+        reason = "issue_metadata_capacity"
+        self._block(iid, reason)
+        ticket = issue_meta(item).get("mtw_ticket")
+        fingerprint = hashlib.sha256(compact_json([ticket, key]).encode()).hexdigest()[:16]
+        now = int(self.io.now().timestamp())
+        previous = parse_json_str(self._control_meta.get(self._health_keys()[0]))
+        rows = previous.get("blocked") if isinstance(previous, dict) else None
+        prior = next((r for r in rows if isinstance(r, dict) and r.get("id") == iid
+                      and r.get("reason") == reason and r.get("fingerprint") == fingerprint), {}) if isinstance(rows, list) else {}
+        since = prior.get("since")
+        if type(since) is not int or not 0 < since <= now:
+            since = now
+        self._capacity_blocks[iid] = dict(since=since, fingerprint=fingerprint)
+        if now - since < DEV_INTERVAL_MINUTES * 60:
+            return
+        with multica_api.uncached_reads():
+            try:
+                fresh = self._get_issue(iid)
+            except IssueReadError:
+                return
+        if (fresh.get("id") != iid or fresh.get("project_id") != self.project
+                or fresh.get("status") not in OPEN_STATUSES.split(",")
+                or issue_meta(fresh).get("mtw_ticket") != ticket):
+            return
+        self._system_blocked[iid] = reason
+        self._notify_system_block(iid, reason, issue=fresh,
+                                  details=[f"调度已连续受阻 {(now - since) // 60} 分钟。"])
+
     def _restore_dispatch_order(self):
         h_key, _ = self._health_keys()
         previous = parse_json_str(self._control_meta.get(h_key))
@@ -7627,7 +7678,9 @@ class NativeDispatcher:
             dispatched=self.report["dispatched"],
             handoffs=self.report["handoffs"],
             waiting=self.report["waiting"],
-            blocked=self.report["blocked"][:20],
+            blocked=[dict(row, **self._capacity_blocks.get(row["id"], {}))
+                     if row["reason"] == "issue_metadata_capacity" else row
+                     for row in self.report["blocked"][:20]],
             native=True,
             autopilot_status=self.report["autopilot_status"],
             latest_run_status=self.report["latest_run_status"],
@@ -7906,6 +7959,8 @@ _CLI_ERROR_PREFIX_RE = re.compile(r"^\('([a-z][a-z0-9_-]{0,24})',\s*'([a-z][a-z0
 
 def _failure_command(exc):
     """Extract only an allowlisted 2-token CLI verb from multica_api RuntimeError."""
+    if isinstance(exc, IssueMetadataCapacityError):
+        return "issue.metadata"
     if not isinstance(exc, RuntimeError):
         return None
     match = _CLI_ERROR_PREFIX_RE.match(str(exc))
@@ -8054,9 +8109,20 @@ def _run_dispatch(args):
             result = run_exclusive(dispatcher)
         else:
             result = dispatcher.run()
-    except Exception:
+    except Exception as exc:
         if dispatcher._control_meta and args.trigger and not args.dry_run and args.mode != "audit":
-            dispatcher._notify_system_block(dispatcher.control_id, "dispatch_failure")
+            # A failed pass alone is not a call for intervention. Watchdog
+            # already monitors persistent failures and missed heartbeats.
+            code = _failure_reason(exc)
+            reason = {
+                "unauthorized": "dispatch_access_denied",
+                "permission_denied": "dispatch_access_denied",
+                "identity_mismatch": "dispatch_binding_mismatch",
+                "ownership_mismatch": "dispatch_binding_mismatch",
+            }.get(code)
+            if reason:
+                dispatcher._notify_system_block(dispatcher.control_id, reason,
+                                                details=[f"调度模式 {args.mode}，诊断代码 {code}"])
         raise
     if args.trigger and not args.dry_run and args.mode != "audit":
         result = {key: result.get(key) for key in ("mode", "drain", "deployment_wait", "exit_reason", "scanned", "dispatched",

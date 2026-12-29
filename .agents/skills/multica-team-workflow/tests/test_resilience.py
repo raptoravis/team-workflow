@@ -36,6 +36,39 @@ class Resilience(unittest.TestCase):
         io.now_dt += timedelta(minutes=minutes)
         io.issues["ctrl-1"]["metadata"]["mtw_native_ci_heartbeat"] = io.now().isoformat()
 
+    def test_trigger_failure_logs_safely_and_only_pages_for_operator_actions(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        cfg = fixtures.make_config()
+        for message, code, notice in (
+                ("metadata exceeds the 8KB size limit", "issue_metadata_capacity", None),
+                ("could not reach the Multica server", "server_unreachable", None),
+                ("502 Bad Gateway", "upstream_server_error", None),
+                ("unexpected failure", "unclassified", None),
+                ("permission denied", "permission_denied", "dispatch_access_denied"),
+                ("Autopilot dev identity mismatch", "identity_mismatch", "dispatch_binding_mismatch")):
+            with self.subTest(code=code):
+                self.alerts.reset_mock()
+                def fail(dispatcher):
+                    dispatcher._control_meta = {"mtw_native_scope": cfg["native_scope"]}
+                    raise RuntimeError("('issue', 'metadata'): " + message + "\nsecret-canary")
+                err = StringIO()
+                with (patch.object(nd, "load_dispatch_config", return_value=cfg),
+                      patch.object(nd.FeishuNotifier, "from_cache_dir", return_value=self.alerts),
+                      patch.object(nd.NativeDispatcher, "run", fail),
+                      patch("runtime_bundle.installed_home", return_value=self.home), redirect_stderr(err)):
+                    self.assertEqual(nd.main(["--trigger", "MTW_NATIVE_DISPATCH", cfg["native_scope"]]), 1)
+                self.assertIn("reason=" + code, err.getvalue())
+                self.assertNotIn("secret-canary", err.getvalue())
+                if notice:
+                    self.alerts.notify.assert_called_once()
+                    data = self.alerts.notify.call_args.kwargs
+                    self.assertEqual(data["reason"], notice)
+                    self.assertIn(code, str(data["details"]))
+                    self.assertNotIn("secret-canary", str(data))
+                else:
+                    self.alerts.notify.assert_not_called()
+
     def test_interrupted_merge_retires_only_unstarted_ticket(self):
         for step in (nd.MERGE_SLOT_KEY, "mtw_native_claim", "mtw_ticket"):
             with self.subTest(step=step):
@@ -104,7 +137,123 @@ class Resilience(unittest.TestCase):
         self.assertNotEqual(item["metadata"].get("mtw_consumed"), ticket)
         self.assertNotIn("mtw_native_handoff", item["metadata"])
         self.assertEqual(dispatcher.report["blocked"], [{"id": item["id"], "reason": "issue_metadata_capacity"}])
-        self.assertTrue(self.alerts.notify.called)
+        self.alerts.notify.assert_not_called()
+
+    def test_full_intake_closes_without_replaying_drafts_or_losing_receipt(self):
+        cfg = dict(fixtures.make_config(), unified_intake=True)
+        io = fixtures.FakeIO(cfg)
+        previous, ticket = "100.n.qa.agent-qa", "200.n.issue.agent-issue"
+        drafts = nd.compact_json(dict(version=1, ticket=previous, source="qabot", items=[
+            dict(id=str(i), comment_id=str(i), kind="opt", title="批量提单" * 10) for i in range(7)]))
+        receipt = nd.compact_json(dict(version=1, ticket=ticket, results=[
+            dict(draft_id=str(i), status="created", issue_id=f"bug-{i}") for i in range(7)]))
+        claim = nd.compact_json(dict(ticket=ticket, previous_ticket=previous, role="issue", agent="agent-issue",
+                                     run_id="issue-run", stage=nd.INTAKE_STAGE, input=drafts, state="assigned"))
+        item = io.add_issue("batch", status="in_review", assignee="agent-issue",
+                            labels=("mtw:type:explore", "mtw:source:issuebot", "mtw:attempt:0", nd.INTAKE_STAGE),
+                            metadata=dict(mtw_ticket=ticket, mtw_result=ticket + ":done", mtw_consumed=previous,
+                                          mtw_native_scope=io.scope, mtw_native_claim=claim,
+                                          mtw_intake_requests=drafts, mtw_intake_receipt=receipt,
+                                          mtw_next=f"{previous}|{nd.INTAKE_STAGE}|{drafts}", mtw_native_retries="0"))
+        io.runs["batch"].append(dict(id="issue-run", agent_id="agent-issue", status="completed"))
+        meta = item["metadata"]
+        meta["other"] = ""
+        meta["other"] = "x" * (8150 - len(nd.compact_json(meta).encode()))
+        self.assertEqual(len(nd.compact_json(meta).encode()), 8150)
+        original = io.cli
+
+        def limited(*args, **kwargs):
+            if args[:4] == ("issue", "metadata", "set", "batch"):
+                trial = dict(meta, **{args[5]: args[-1]})
+                if len(nd.compact_json(trial).encode()) > 8192:
+                    raise RuntimeError("Invalid request: metadata exceeds the 8KB size limit")
+            return original(*args, **kwargs)
+
+        io.cli = limited
+        report = self.runner(io).run()
+        self.assertEqual(report["blocked"], [])
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(meta["mtw_consumed"], ticket)
+        self.assertEqual(meta["mtw_intake_requests"], drafts)
+        self.assertEqual(meta["mtw_intake_receipt"], receipt)
+        self.assertEqual(meta["mtw_native_claim"], claim)
+        self.assertNotIn("mtw_native_handoff", meta)
+        self.assertEqual(len(io.runs["batch"]), 1)
+        self.alerts.notify.assert_not_called()
+
+    def test_late_capacity_error_is_local_and_a_recovered_handoff_is_silent(self):
+        _, io, item = self.fixture._finished_dev()
+        ticket = item["metadata"]["mtw_ticket"]
+        original = io.cli
+
+        def reject_consumption(*args, **kwargs):
+            if args[:6] == ("issue", "metadata", "set", "feature", "--key", "mtw_consumed"):
+                raise RuntimeError("('issue', 'metadata'): metadata exceeds the 8KB size limit")
+            return original(*args, **kwargs)
+
+        with patch.object(io, "cli", side_effect=reject_consumption):
+            report = self.runner(io).run()
+        self.assertEqual(report["blocked"], [dict(id="feature", reason="issue_metadata_capacity")])
+        self.assertNotEqual(item["metadata"].get("mtw_consumed"), ticket)
+        self.assertIn("mtw_native_handoff", item["metadata"])
+        self.advance(io)
+        self.runner(io).run()
+        self.assertEqual(item["metadata"]["mtw_consumed"], ticket)
+        self.assertNotIn("mtw_native_handoff", item["metadata"])
+        self.alerts.notify.assert_not_called()
+
+    def test_persistent_capacity_requires_same_ticket_and_a_full_interval(self):
+        _, io, item = self.fixture._finished_dev()
+        original = io.cli
+
+        def reject(*args, **kwargs):
+            if args[:6] == ("issue", "metadata", "set", "feature", "--key", "mtw_native_handoff"):
+                raise RuntimeError("metadata exceeds the 8KB size limit secret-canary")
+            return original(*args, **kwargs)
+
+        with patch.object(io, "cli", side_effect=reject):
+            self.runner(io).run()
+            self.advance(io, 1)
+            self.runner(io).run()
+            self.alerts.notify.assert_not_called()
+            self.advance(io, 4)
+            self.runner(io).run()
+        self.alerts.notify.assert_called_once()
+        notice = self.alerts.notify.call_args.kwargs
+        self.assertEqual(notice["issue"]["id"], item["id"])
+        self.assertEqual(notice["reason"], "issue_metadata_capacity")
+        self.assertNotIn("secret-canary", str(notice))
+        card = feishu.fn.build_card(event_type="system_block", repository="r", branch="dev",
+                                    reason=notice["reason"], issue=notice["issue"], mentions=[], unmapped_names=[])
+        self.assertIn("8 KB", str(card))
+        self.assertIn("FEATURE", str(card))
+        self.assertIn("勿重复建单", str(card))
+
+    def test_capacity_never_alerts_for_a_changed_ticket_or_a_closed_issue(self):
+        _, io, item = self.fixture._finished_dev()
+        dispatcher = self.runner(io)
+        dispatcher._record_capacity_block(item, "mtw_consumed")
+        dispatcher._write_health()
+        self.advance(io)
+        snapshot = dict(item, metadata=dict(item["metadata"]))
+        for change in (dict(status="done"), dict(metadata=dict(item["metadata"], mtw_ticket="new"))):
+            runner = self.runner(io)
+            runner._verify_control()
+            with patch.object(runner, "_get_issue", return_value=dict(item, **change)):
+                runner._record_capacity_block(snapshot, "mtw_consumed")
+        self.alerts.notify.assert_not_called()
+
+    def test_control_capacity_during_issue_processing_still_aborts(self):
+        _, io, item = self.fixture._finished_dev()
+        d = self.runner(io)
+        with patch.object(io, "cli", side_effect=RuntimeError("metadata exceeds the 8KB size limit")):
+            with self.assertRaises(nd.IssueMetadataCapacityError) as ctx:
+                with d._isolate_issue(item):
+                    d._set_meta(d.control_id, "mtw_native_health", "{}")
+        self.assertEqual(nd._failure_command(ctx.exception), "issue.metadata")
+        self.assertEqual(nd._failure_reason(ctx.exception), "issue_metadata_capacity")
+        self.assertFalse(d.report["blocked"])
+        self.alerts.notify.assert_not_called()
 
     def test_unrelated_handoff_write_failure_still_aborts(self):
         _, io, item = self.fixture._finished_dev()

@@ -83,7 +83,9 @@ REASON_HINTS = {
     "issue_io_unavailable": "请管理员核对工单访问权限和最近一次写入，恢复后调度器会复查，不要重放写入。",
     "merge_slot_uncertain": "请技术负责人核对该 PR、合并票据、Verify Run 和目标分支。结果确认前请勿重发合并请求或清锁。",
     "intake_uncertain": "请管理员按 CONTROL 保留键及工单标记核对提单 Run 和唯一原单，避免重复创建。核对完成后复查来源与类型。",
-    "dispatch_failure": "请安装管理员检查调度 Run 中的 MTW_DISPATCH_ERROR、运行环境和工作区连接。恢复前勿重放写入。",
+    "issue_metadata_capacity": "请管理员核对原单的交接记录，归档过期元数据。保留当前票据、提单请求和回执，勿重复建单或重跑旧票。",
+    "dispatch_access_denied": "请管理员核对调度节点的登录状态和访问权限。恢复权限后等待下一轮调度。",
+    "dispatch_binding_mismatch": "请管理员核对 CONTROL、工作区和自动化的归属与安装配置，确认绑定正确后再恢复调度。",
     "dispatch_stalled": "请按下方各项现象逐一核查；恢复后等待巡检复查。不要仅凭告警重跑旧任务。",
     "auxiliary_stalled": "主开发/派单链路未受影响；请按下方各项现象逐一核查，恢复后等待巡检复查。不要仅凭告警重跑旧任务。",
     "dispatch_recovered": "此前巡检告警的异常项已恢复正常，无需再人工介入。",
@@ -754,7 +756,7 @@ ISSUE_ACTION_TITLES = {
 ACTIONABLE_SYSTEM_BLOCKS = frozenset({
     "ci_approval_required", "merge_slot_uncertain", "intake_uncertain",
     "provider_quota", "protection_paused", "native_health_protection_pause",
-    "dispatch_failure", "dispatch_stalled", "required_worker_unavailable",
+    "dispatch_access_denied", "dispatch_binding_mismatch", "dispatch_stalled", "required_worker_unavailable",
     "invalid_work_schedule", "invalid_work_window", "invalid_ci_repair_origin",
     "issue_data_invalid", "issue_metadata_capacity", "invalid_qa_path", "invalid_qa_retry",
     "invalid_qa_session_creation_record", "duplicate_qa_session_creation",
@@ -1002,6 +1004,9 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
             display_reason = "执行节点单次 Run 持续运行时间较长（调度正常等待中）"
         else:
             display_reason = {
+                "issue_metadata_capacity": "工单元数据持续超出 Multica 的 8 KB 上限，自动恢复未成功",
+                "dispatch_access_denied": "调度节点认证失败或访问被拒绝",
+                "dispatch_binding_mismatch": "调度资源与安装记录不匹配",
                 "dispatch_stalled": "健康检查发现待核实的问题",
                 "auxiliary_stalled": "辅助自动化健康检查发现待核实的问题（主派单正常）",
                 "dispatch_recovered": "健康检查告警项已恢复正常",

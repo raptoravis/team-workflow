@@ -60,6 +60,29 @@ class WatchdogMonitor(unittest.TestCase):
         self.assertIn("scheduled_run_unverified:dev", detail)
         self.assertIn("未识别", watch.describe_blocker("new_blocker:dev"))
 
+    def test_completed_dispatch_error_only_informs_existing_heartbeat_alert(self):
+        from datetime import datetime, timezone
+        from native_health import health_summary
+        now = datetime(2026, 12, 29, 10, 40, tzinfo=timezone.utc)
+        state = dict(fixtures.make_config(), owner="admin-1")
+        plans = {"dev": dict(id="dev-ap", data=dict(autopilot=dict(status="active")))}
+        row = dict(id="dispatch", status="completed", created_at="2026-12-29T10:35:00Z",
+                   completed_at="2026-12-29T10:36:00Z")
+        for code, hint in (("issue_metadata_capacity", "8 KB"), ("server_unreachable", "网络"),
+                           ("write_not_confirmed", "回读结果不一致"), ("unauthorized", "访问被拒绝")):
+            error = f"MTW_DISPATCH_ERROR mode=dev exit=1 reason={code}\nsecret-canary"
+            row["result"] = {"output": error}
+            healthy = health_summary(state, plans, {"dev": [row]}, {"mtw_native_heartbeat": row["created_at"]}, now)
+            self.assertFalse(healthy["blockers"])
+            stale = health_summary(state, plans, {"dev": [row]}, {}, now)
+            detail = watch.describe_blocker("missing_or_stale_heartbeat:dev", stale["lanes"]["dev"])
+            self.assertIn(hint, detail)
+            self.assertNotIn("secret-canary", str(stale))
+            self.assertNotIn("secret-canary", detail)
+            self.assertIn(hint, watch.classify_failure_reason(error))
+            self.assertEqual(watch.is_transient_network_blocker("missing_or_stale_heartbeat:dev", stale),
+                             code == "server_unreachable")
+
 
     def test_quota_not_deduplicated_by_heartbeat_warning(self):
         import os

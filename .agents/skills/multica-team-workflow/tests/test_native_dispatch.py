@@ -519,7 +519,15 @@ class NativeDispatchTests(unittest.TestCase):
         nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(item["status"], "in_review")
         self.assertIn("mtw:intake:pending", nd.issue_labels(item))
-        self.assertEqual(item["metadata"]["mtw_next"], ticket + "|mtw:intake:pending|" + drafts)
+        key = item["metadata"]["mtw_next"]
+        self.assertTrue(key.startswith(ticket + "|mtw:intake:pending|sha256:"))
+        self.assertNotIn(drafts, key)
+        self.assertTrue(nd.NativeDispatcher._matches_next(item, ticket, key))
+        item["metadata"]["mtw_intake_requests"] = drafts.replace("draft", "changed")
+        self.assertFalse(nd.NativeDispatcher._matches_next(item, ticket, key))
+        item["metadata"]["mtw_intake_requests"] = drafts
+        legacy = item["metadata"]["mtw_next"] = ticket + "|mtw:intake:pending|" + drafts
+        self.assertTrue(nd.NativeDispatcher._matches_next(item, ticket, legacy))
         self.assertEqual(item["metadata"]["mtw_native_retries"], "0")
         self.assertNotIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
 

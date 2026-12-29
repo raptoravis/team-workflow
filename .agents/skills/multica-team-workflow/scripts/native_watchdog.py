@@ -15,7 +15,7 @@ from installation_lock import installation_lock
 from multica_api import cli, load
 from native import native_state
 from native_contract import MERGE_SLOT_KEY, WORK_WINDOW_KEY, scope_digest
-from native_health import inspect
+from native_health import dispatch_error_hint, inspect
 from native_autopilots import TITLES
 from queue_drain import inventory, closed
 from resources import save
@@ -26,6 +26,16 @@ TRANSIENT_NETWORK_GRACE_SECONDS = 30 * 60
 _TRANSIENT_NETWORK_CODES = frozenset({"latest_run_failed", "missing_or_stale_heartbeat"})
 HIGH_FREQ_LANES = frozenset({"dev", "qa_handoff", "qa", "ci"})
 
+_DISPATCH_GUIDANCE = {
+    "issue_metadata_capacity": "写入工单元数据超出 Multica 的 8 KB 上限，请核对工单与 CONTROL 的交接记录，勿重放写入",
+    "dispatch_network": "调度命令连接上游服务失败，请核对调度节点的网络和服务状态",
+    "dispatch_access_denied": "调度节点认证失败或访问被拒绝，请核对登录状态和访问权限",
+    "dispatch_binding_mismatch": "调度资源与安装记录不匹配，请核对 CONTROL 和自动化的归属",
+    "rate_limited": "上游服务限流，请核对请求频率和额度",
+    "write_not_confirmed": "调度写入与回读结果不一致，请核对原单和最近 Run，勿重放写入",
+    "command_timeout": "调度命令执行超时，请检查节点负载和服务响应",
+    "missing_file_or_executable": "调度所需的文件或命令缺失，请检查节点安装与运行环境",
+}
 _COMPLETED_NO_HEARTBEAT_GUIDANCE = {
     "wait_deployment": "线上环境尚未部署到目标提交（wait_deployment），按规则跳过发布与心跳；请检查目标分支部署流水线是否延迟或失败，部署对齐后下轮会自动恢复",
     "tip_changed": "运行期间目标分支有新提交（tip_changed）而主动退出，等待下轮基于最新提交重跑",
@@ -125,6 +135,8 @@ def _describe_heartbeat_blocker(lane_info):
         cat = classify_failure_reason(lane_info.get("latest_error"))
         cat_note = f"（错误归类：{cat}）" if cat else ""
         body = f"最近 Run{run_ref} 执行失败{cat_note}，请打开该 Run 查看错误详情并检查 Runtime。"
+    elif lane_info.get("latest_completed_hint") in _DISPATCH_GUIDANCE:
+        body = f"{comp_ref} 的调度脚本报错，{_DISPATCH_GUIDANCE[lane_info['latest_completed_hint']]}。"
     elif (comp_local is not None and isinstance(comp_age, (int, float))
           and isinstance(stale_after, (int, float)) and 0 <= comp_age <= stale_after):
         hint = lane_info.get("latest_completed_hint")
@@ -172,6 +184,9 @@ def classify_failure_reason(reason):
     """Map raw failure text to a safe category without leaking credentials or account details."""
     if not isinstance(reason, str) or not reason.strip():
         return None
+    hint = dispatch_error_hint(reason)
+    if hint:
+        return _DISPATCH_GUIDANCE[hint]
     lower = reason.lower()
     is_network = bool(_NETWORK_FAILURE_RE.search(lower))
     if "eligibility check" in lower and is_network:
@@ -213,7 +228,12 @@ def is_transient_network_blocker(blocker, health):
     lanes = health.get("lanes")
     info = lanes.get(lane) if isinstance(lanes, dict) else None
     error = info.get("latest_error") if isinstance(info, dict) else None
-    return isinstance(error, str) and bool(_NETWORK_FAILURE_RE.search(error.lower()))
+    if (code == "missing_or_stale_heartbeat" and isinstance(info, dict) and not error
+            and info.get("latest_terminal_status") == "completed"
+            and info.get("latest_completed_hint") == "dispatch_network"):
+        return True
+    return isinstance(error, str) and (dispatch_error_hint(error) == "dispatch_network"
+                                      or bool(_NETWORK_FAILURE_RE.search(error.lower())))
 
 
 def describe_recovered_blocker(blocker):
