@@ -337,7 +337,7 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 本地浏览器入口从当前 SHA 的受管源码快照加载 Playwright。冷启动和复用服务均返回 `frontend_package`，只读业务仓库无需安装浏览器依赖。遇到缺包时应核对本次服务快照及其锁定依赖，避免从其他 SHA 或全局包临时拼接依赖。
 
-本地隔离测试也借用同 SHA 受管服务的后端解释器与前端依赖，测试期间保留租约并在结束或失败后释放。只读业务仓库无需预装 `.venv`。`v3-room-identity` 执行两项真实 HTTP 回归，覆盖起点、新增房间与无引用中间房间删除后的稳定 ID、导出及后续编辑；报告须区分合成删除夹具与真实私稿操作。
+带前端的本地隔离测试借用同 SHA 受管服务的依赖，测试期间保留租约并在结束或失败后释放。容量、房间和历史审核三套纯后端矩阵在临时目录提取同 SHA，用 `uv sync --frozen --python 3.12` 准备私有解释器，避免等待前端服务；准备最多240秒，无非锁定重试或仓库环境回退。测试仍禁网、禁子进程，只用临时 SQLite。只读业务仓库无需预装 `.venv`。`v3-room-identity` 执行两项真实 HTTP 回归，覆盖起点、新增房间与无引用中间房间删除后的稳定 ID、导出及后续编辑；报告须区分合成删除夹具与真实私稿操作。
 
 多媒体导入预检可使用本地 Creator 专用会话的 `qa.validateImport(manifest, assets)`，每个合成素材为 `{name, mimeType, buffer: Buffer}`。该入口只向固定的 `/api/creator/imports/validate` 提交有大小上限的 multipart 文件，保留认证、版本与账号租约核对，返回 HTTP 状态和 `assetsStatus`。它不开放其他写请求，也不向调用方返回认证信息。
 

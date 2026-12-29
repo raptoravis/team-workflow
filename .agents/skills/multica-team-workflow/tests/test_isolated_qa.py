@@ -16,6 +16,35 @@ import isolated_qa as runner
 
 
 class Sandbox(unittest.TestCase):
+    def test_backend_matrices_never_wait_for_managed_frontend(self):
+        sha='a'*40
+        with (patch.object(runner,'versions',return_value=dict(mode='local',deployed_sha=sha)),
+              patch.object(runner,'test_dependencies') as dependencies,
+              patch.object(runner,'_execute',return_value={'passed':True}) as execute):
+            for case in runner.BACKEND_ONLY_MATRICES:
+                self.assertTrue(runner.execute(Path('.'),[case],expected_sha=sha)['passed'])
+            dependencies.assert_not_called()
+            self.assertEqual(execute.call_count,3)
+
+    def test_private_matrix_installer_is_frozen_bounded_and_does_not_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);backend=root/'src/backend';backend.mkdir(parents=True)
+            lock=backend/'uv.lock';lock.write_bytes(b'locked')
+            python=root/'matrix-venv'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
+            def install(args,cwd,env,timeout):
+                self.assertEqual(cwd,backend);self.assertEqual(timeout,240)
+                self.assertEqual(args[1:],['sync','--frozen','--python','3.12','--link-mode=copy'])
+                self.assertEqual(env['UV_PROJECT_ENVIRONMENT'],str(root/'matrix-venv'))
+                python.parent.mkdir(parents=True);python.touch()
+                return type('Result',(),dict(returncode=0))()
+            with patch.object(runner.shutil,'which',return_value='uv'),patch.object(runner,'run',side_effect=install):
+                self.assertEqual(runner.prepare_matrix_python(backend,root,{}),python)
+            with patch.object(runner.shutil,'which',return_value='uv'),patch.object(runner,'run') as run:
+                run.return_value.returncode=1
+                with self.assertRaisesRegex(ValueError,'interpreter preparation failed'):
+                    runner.prepare_matrix_python(backend,root,{})
+                self.assertEqual(run.call_count,1)
+
     def test_backend_diagnostics_preserve_only_known_names_and_error_categories(self):
         from subprocess import CompletedProcess
         from xml.etree.ElementTree import fromstring

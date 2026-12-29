@@ -24,7 +24,11 @@ class DispatchCatalogReconcile(unittest.TestCase):
                 self.assertIsNone(qa_paths.supplemental_case(fid, path, ["paid"]))
                 worker = dict(isolated_qa=True, fixed_qa=True)
                 self.assertFalse(qa_paths.supplemental_supported(worker, case))
-                self.assertTrue(qa_paths.supplemental_supported(dict(worker, **{capability: True}), case))
+                upgraded = dict(worker, **{capability: True})
+                if case in {'capacity-migration', 'historical-reviewed-release', 'v3-room-identity'}:
+                    self.assertFalse(qa_paths.supplemental_supported(upgraded, case))
+                    upgraded['private_backend_qa'] = True
+                self.assertTrue(qa_paths.supplemental_supported(upgraded, case))
 
     def test_qa_instructions_and_featurebot_guard_coexist(self):
         scope = dict(repository=qa_paths.DOKI[0], branch=qa_paths.DOKI[1])

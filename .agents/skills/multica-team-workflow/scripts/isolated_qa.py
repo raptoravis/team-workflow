@@ -55,6 +55,7 @@ NPC_PAYOFF_REFRESH = "npc-payoff-refresh"
 CAPACITY_MIGRATION = "capacity-migration"
 HISTORICAL_REVIEW = "historical-reviewed-release"
 ROOM_IDENTITY = "v3-room-identity"
+BACKEND_ONLY_MATRICES = frozenset({CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY})
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -2514,6 +2515,23 @@ def test_dependencies(repo, info):
         server.release(live["lease_id"])
 
 
+def prepare_matrix_python(backend, root, env):
+    """Install the exact extracted lock in this disposable run, without a web stack."""
+    uv = shutil.which("uv")
+    require(uv is not None, "uv required for isolated matrix dependencies")
+    venv = root / "matrix-venv"
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    before = (backend / "uv.lock").read_bytes()
+    tool_env = dict(env, UV_PROJECT_ENVIRONMENT=str(venv), UV_LINK_MODE="copy",
+                    PYTHON_DOTENV_DISABLED="1")
+    print("MTW_ISOLATED_PHASE backend-dependencies", flush=True)
+    result = run([uv, "sync", "--frozen", "--python", "3.12", "--link-mode=copy"],
+                 backend, tool_env, timeout=240)
+    require(result.returncode == 0 and python.is_file(), "locked matrix interpreter preparation failed")
+    require((backend / "uv.lock").read_bytes() == before, "matrix lock changed during setup")
+    return python
+
+
 def execute(repo, cases, *, expected_sha=None):
     supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW],
                            [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI], [NPC_PAYOFF_REFRESH], [CAPACITY_MIGRATION], [HISTORICAL_REVIEW], [ROOM_IDENTITY])
@@ -2524,7 +2542,7 @@ def execute(repo, cases, *, expected_sha=None):
     fixed = set(cases) & (set(FIXED_CASES) | {"publish-diagnostics", LOCKED_APP_CLI})
     require(not fixed or (len(cases) == 1 and expected_sha and before.get("mode") == "local"),
             "fixed paths require one case and the verified managed local deployment SHA")
-    if cases == [LOCKED_APP_CLI]:
+    if cases == [LOCKED_APP_CLI] or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES):
         return _execute(repo, cases, expected_sha=expected_sha, before=before)
     with test_dependencies(repo, before) as (python, modules):
         return _execute(repo, cases, expected_sha=expected_sha, before=before, python=python, modules=modules)
@@ -2532,7 +2550,8 @@ def execute(repo, cases, *, expected_sha=None):
 
 def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=None):
     needs_python = cases != [LOCKED_APP_CLI]
-    require(not needs_python or python.is_file(), "backend test interpreter missing")
+    private_python = len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES
+    require(not needs_python or private_python or python.is_file(), "backend test interpreter missing")
     base = repo / ".yunxing/validation/evaluate-scenario"
     require(base.resolve() == base, "redirected evidence directory")
     base.mkdir(parents=True, exist_ok=True)
@@ -2545,6 +2564,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
         root = Path(tmp)
         env = clean_env(root)
         src = root / "src"
+        print("MTW_ISOLATED_PHASE extract", flush=True)
         if cases == [LOCKED_APP_CLI]:
             extract_paths(repo, src, before["deployed_sha"], ["packages/doki-app-cli", "packages/doki-cli"])
         else:
@@ -2561,6 +2581,12 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     row["passed"] = True
                     print(case, "cli", "passed", flush=True)
                     continue
+                if private_python:
+                    phase = "backend-dependencies"
+                    python = prepare_matrix_python(src / "backend", root, env)
+                    row["backend_environment"] = dict(python="3.12", installer="uv_frozen", scope="ephemeral", frontend_started=False)
+                    phase = "backend"
+                print("MTW_ISOLATED_PHASE backend-tests", flush=True)
                 row.update(run_backend(case, src / "backend", python, env))
                 if case == LEGACY_NAME:
                     phase = "legacy-name-components"

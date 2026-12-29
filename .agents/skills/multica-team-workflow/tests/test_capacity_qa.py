@@ -25,6 +25,8 @@ class CapacityQA(unittest.TestCase):
         io.agents[0]['instructions'] += '\n' + qa_paths.ISOLATED_MARKER + '\n' + qa_paths.FIXED_MARKER
         self.assertEqual(dispatch(io)['dispatched'], 0)
         io.agents[0]['instructions'] += '\n' + qa_paths.CAPACITY_MARKER
+        self.assertEqual(dispatch(io)['dispatched'], 0)
+        io.agents[0]['instructions'] += '\n' + qa_paths.MATRIX_DEPS_MARKER
         self.assertGreater(dispatch(io)['dispatched'], 0)
 
     def test_historical_suite_requires_scoped_upgrade(self):
@@ -34,6 +36,8 @@ class CapacityQA(unittest.TestCase):
         io.agents[0]['instructions'] += '\n' + qa_paths.ISOLATED_MARKER + '\n' + qa_paths.FIXED_MARKER
         self.assertEqual(dispatch(io)['dispatched'], 0)
         io.agents[0]['instructions'] += '\n' + qa_paths.HISTORY_MARKER
+        self.assertEqual(dispatch(io)['dispatched'], 0)
+        io.agents[0]['instructions'] += '\n' + qa_paths.MATRIX_DEPS_MARKER
         self.assertGreater(dispatch(io)['dispatched'], 0)
         self.assertEqual(len(set(isolated_qa.HISTORY_CASES)), 10)
         self.assertIsNone(qa_paths.supplemental_case(fid, path('historical-release'), ['admin']))
@@ -44,6 +48,8 @@ class CapacityQA(unittest.TestCase):
         io.agents[0]['instructions'] += '\n' + qa_paths.ISOLATED_MARKER + '\n' + qa_paths.FIXED_MARKER
         self.assertEqual(dispatch(io)['dispatched'], 0)
         io.agents[0]['instructions'] += '\n' + qa_paths.ROOM_MARKER
+        self.assertEqual(dispatch(io)['dispatched'], 0)
+        io.agents[0]['instructions'] += '\n' + qa_paths.MATRIX_DEPS_MARKER
         self.assertGreater(dispatch(io)['dispatched'], 0)
         self.assertEqual(len(isolated_qa.ROOM_CASES), 2)
         self.assertIsNone(qa_paths.supplemental_case(fid, path('v3-recompile-room-identity'), ['admin']))

@@ -17,6 +17,7 @@ CAPACITY_MARKER = "MTW_NATIVE_QA_CAPACITY_MIGRATION 1"
 HISTORY_MARKER = "MTW_NATIVE_QA_REVIEWED_HISTORY 1"
 ROOM_MARKER = "MTW_NATIVE_QA_ROOM_IDENTITY 1"
 D20_MARKER = "MTW_NATIVE_QA_D20_FORMULA 1"
+MATRIX_DEPS_MARKER = "MTW_NATIVE_QA_PRIVATE_BACKEND 1"
 FIXED_RUNNERS = {
     "chapter-travel", "legacy-sqlite-migration", "loopback-assets",
     "guest-action-save", "legacy-name", "mobile-pkce-oauth",
@@ -349,6 +350,8 @@ def supplemental_case(fid, path, requirements):
 
 
 def supplemental_supported(worker, case):
+    if case in {"v3-room-identity", "historical-reviewed-release", "capacity-migration"} and not worker.get("private_backend_qa"):
+        return False
     if case == "d20-formula":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("d20_qa"))
     if case == "v3-room-identity":
