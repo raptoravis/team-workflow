@@ -16,7 +16,7 @@ import runtime_bundle as bundle  # noqa: E402
 
 
 def _copy_skill_tree(source: Path, dest: Path) -> Path:
-    for folder, pattern in (("scripts", "*.py"), ("scripts", "*.mjs"), ("templates", "*.tmpl")):
+    for folder, pattern in (("scripts", "*.py"), ("scripts", "*.mjs"), ("templates", "*.tmpl"), ("avatars", "*.png")):
         out_dir = dest / folder
         out_dir.mkdir(parents=True, exist_ok=True)
         for item in sorted((source / folder).glob(pattern)):

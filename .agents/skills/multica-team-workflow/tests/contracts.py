@@ -40,6 +40,7 @@ ADMIN_MODULES = {
 }
 
 INSTALL_MODULES = {
+    "test_bot_avatars",
     "test_wizard",
     "test_password_gate",
     "test_cleanup",

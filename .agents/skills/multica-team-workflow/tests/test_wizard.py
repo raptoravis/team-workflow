@@ -907,6 +907,11 @@ class Installation(unittest.TestCase):
         if a[:2] == ("autopilot", "get"):
             rule = next(r for r in self.autopilots if r["id"] == a[2])
             return dict(autopilot=rule, triggers=[dict(kind="schedule", id="schedule-" + a[2])])
+        if a[:2] == ("agent", "avatar"):
+            agent = next(agent for agent in self.agents if agent["id"] == a[2])
+            upload_id = "portrait-" + a[2]
+            agent["avatar_url"] = "/api/avatars/signature/" + upload_id + ".png"
+            return dict(agent_id=a[2], id=upload_id, avatar_url=agent["avatar_url"])
         if a[:2] == ("agent", "create"):
             self.writes.append("create")
             self.agents.append(
@@ -3257,6 +3262,12 @@ class _InMemoryProvisioningPlatform:
                     cur[k] = val
             ag["custom_env"] = cur
             return {}
+        if cmd[:2] == ("agent", "avatar"):
+            self.writes += 1
+            agent = self.agents[cmd[2]]
+            upload_id = self._next_id("portrait")
+            agent["avatar_url"] = "/api/avatars/signature/" + upload_id + ".png"
+            return dict(agent_id=cmd[2], id=upload_id, avatar_url=agent["avatar_url"])
         if cmd[:2] == ("agent", "create"):
             self.writes += 1
             aid = self._next_id("ag")

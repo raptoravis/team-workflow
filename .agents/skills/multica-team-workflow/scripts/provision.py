@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import threading
 
 import multica_api
+from bot_avatars import apply_avatar, planned_avatar
 from setup_workflow import INACTIVE, matches_scope
 from multica_api import check_command_length, check_scope, cli, cli_command, hydrate_instructions, issues, labels, load, parallel_calls, parallel_reads, profile
 from native_contract import WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
@@ -339,6 +340,7 @@ def register(
     })
     pending_release = set()
     planned = []
+    avatars = []
     for index, node in enumerate(config["agents"]):
         name = node["agent_name"]
         concurrency = node.get("max_concurrent_tasks", 1)
@@ -360,6 +362,9 @@ def register(
         ):
             raise ValueError(f"节点 {name} 的注册信息与清单不匹配")
         current, environment_ready = snapshots[index]
+        portrait = planned_avatar(node, current)
+        if portrait:
+            avatars.append((node, runtime["id"], portrait))
         saved = cached.get(node.get("agent_id"), {})
         if force and current and (not owner or current.get("archived_at") or current.get("status") == "archived"):
             raise ValueError("Cannot force update an archived or unmanaged node: " + name)
@@ -483,6 +488,16 @@ def register(
                 configure_environment(config, node, ids[name], runtime["id"], owner, True, cli, force=force)
     if existing_jobs:
         parallel_calls(existing_jobs)
+    for node, runtime_id, portrait in avatars:
+        print("Default avatar", node["agent_name"], portrait.name)
+        if apply:
+            agent_id = ids.get(node["agent_name"])
+            if not agent_id:
+                raise ValueError("Cannot confirm BOT identity for avatar: " + node["agent_name"])
+            with multica_api.uncached_reads():
+                saved = apply_avatar(cli, node, agent_id, runtime_id, owner, portrait)
+            if out_agents is not None:
+                out_agents[agent_id] = saved
     if not apply and pending_release:
         ensure_released(config["project"], pending_release)
     return ids
