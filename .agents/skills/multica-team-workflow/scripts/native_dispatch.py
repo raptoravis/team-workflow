@@ -2806,6 +2806,22 @@ class NativeDispatcher:
             details.append(qa_paths.QA_RESUME)
         else:
             details.append("请管理员核对原单处理记录后执行受控解阻。勿重跑旧票或重复发布。")
+        if not self.dry_run:
+            # The issue may have completed or changed tickets while building the card.
+            with multica_api.uncached_reads():
+                fresh = self._get_issue(iid)
+            fresh_meta = issue_meta(fresh)
+            fresh_action = intervention_action(
+                reason, fresh_meta, ticket,
+                qa_handoff=reason == "qa_reported_human" and is_explore_labels(issue_labels(fresh)),
+                merge_pending=self._has_inflight_merge_request(fresh_meta, ticket),
+            )
+            if (fresh.get("id") != iid or fresh.get("project_id") != self.project
+                    or self._pending_notice(fresh) != notice or fresh_action != action
+                    or notice.get("consume") and fresh_meta.get("mtw_consumed") != ticket):
+                self._inactive_notices.add(iid)
+                self._note("notice_suppressed", issue=iid, reason="intervention_changed")
+                return
         response = self._notify(
             event_type="need_human", route=route,
             reason=reason,

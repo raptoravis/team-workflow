@@ -37,7 +37,7 @@ from native_contract import (
 from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt, qa_handoff_prompt
 
 _HUMAN_ACTION_CODES = ("access", "decision", "workspace", "environment")
-_QA_ACTION_CODES = ("model", "art", "identity", "billing", "decision", "access", "scope")
+_QA_ACTION_CODES = ("environment", "model", "art", "identity", "billing", "decision", "access", "scope")
 _DEV_OUTCOMES = ("review", "fail", "retry", "human", "quota", "provider_limit")
 _TESTCASE_OUTCOMES = ("review", "intake", "fail", "retry", "human", "quota", "provider_limit")
 _SCAN_OUTCOMES = ("verify", "fail", "retry", "human", "quota", "provider_limit")

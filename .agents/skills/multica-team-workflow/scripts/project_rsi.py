@@ -74,6 +74,8 @@ def human_decision(meta):
     if not isinstance(action, str):
         return True
     ticket, _, code = action.partition(":")
+    if ticket == meta.get("mtw_ticket") and parse_ticket(ticket) and code == "environment":
+        return False
     return not code or not parse_ticket(ticket) or ticket == meta.get("mtw_ticket")
 
 
