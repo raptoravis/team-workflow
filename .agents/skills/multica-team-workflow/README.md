@@ -509,7 +509,11 @@ Verify 发布 PR 并回读成功后，在本机安装缓存写入 `dispatch-work
 
 只有已完成、可核实合并、票据已消费、交接已结束、无活动 Run 的工单才可回收。脚本复核仓库、本机运行环境、工单登记、交付摘要、分支和文件，再调用 Git 删除工作树和对应本地分支。锁定、未合入、归属不明或含未知文件的目录保留。DokiWorlds 测试产生的 `pytest-import-gw数字.db` 及 SQLite 辅助文件、指定格式的 Verify 构建目录和 Playwright 的单独运行标记可随工作树清理。其他数据库和测试证据继续保护。
 
-查看接单或验收结果中的 `local_cleanup`，以及 Dispatch 的 `post_merge_cleanup` 和 `local_cleanup` 记录。历史目录在各自机器上运行 `python scripts/cleanup_worktrees.py --state-dir <缓存目录> --include-caches` 只预览。人工执行 `--apply` 还会处理对应的远端分支，应先核实目标并用 `--issue` 限定工单。
+查看接单或验收结果中的 `local_cleanup`，以及 Dispatch 的 `post_merge_cleanup` 和 `local_cleanup` 记录。
+
+在各自机器上清理已合并的历史工作树，先运行 `python scripts/cleanup_worktrees.py --state-dir <缓存目录> --include-caches --local-only` 预览。复核后保留这些参数，追加 `--issue <工单号> --apply`，多张单重复指定 `--issue`。脚本核实合并提交位于目标分支后，只删除本机工作树和对应本地分支。结果中的 `disk.free_before` 和 `disk.free_after` 是所在卷的可用字节数，`disk.delta_bytes` 是净变化，其他程序同时写盘也会影响数值。
+
+未指定 `--local-only` 时，`--apply` 还会处理对应的远端交付分支。
 
 ---
 

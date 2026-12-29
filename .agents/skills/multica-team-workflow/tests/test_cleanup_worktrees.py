@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -285,6 +286,37 @@ class WorktreeCleanup(unittest.TestCase):
 
     def retry_local(self, **kwargs):
         return recovery.sweep(self.home, self.cli, self.policy["scope"], **kwargs)
+
+    def test_local_only_requires_selected_merged_issues_and_leaves_origin(self):
+        other = self.create(80)
+        args = ("--local-only", "--include-caches")
+        self.assertEqual(self.run_cli(*args)["eligible"], [])
+        self.assertTrue(self.path.exists())
+        meta = self.publication()
+        self.assertEqual([r["issue"] for r in self.run_cli(*args)["eligible"]], ["BMTX-79"])
+        for selection in ([], [" "], ["BMTX-79", ""]):
+            with self.assertRaisesRegex(ValueError, "--issue"):
+                sweep.cleanup(self.home, local_only=True, apply=True, issues=selection)
+        with patch.dict(meta, mtw_merged={"unexpected": True}):
+            self.assertFalse(self.run_cli(*args, "--apply", "--issue", "BMTX-79")["removed"])
+        with patch.dict(meta, mtw_merged="80:" + meta["mtw_merged"].split(":")[1]):
+            self.assertFalse(self.run_cli(*args, "--apply", "--issue", "BMTX-79")["removed"])
+        with patch.dict(meta, mtw_merged="79:" + "f" * 40):
+            self.assertFalse(self.run_cli(*args, "--apply", "--issue", "BMTX-79")["removed"])
+        remote = meta["mtw_remote"]
+        head = git(self.origin, "rev-parse", remote)
+        self.active = [dict(id="busy")]
+        self.assertFalse(self.run_cli(*args, "--apply", "--issue", "BMTX-79")["removed"])
+        self.active = []
+        with patch("cleanup_worktrees.shutil.disk_usage") as usage:
+            usage.side_effect = [SimpleNamespace(free=123), SimpleNamespace(free=987)]
+            result = self.run_cli(*args, "--apply", "--issue", "BMTX-79")
+        self.assertEqual(result["disk"], dict(free_before=123, free_after=987, delta_bytes=864))
+        self.assertEqual(result["removed"][0]["completed"], ["worktree", "local"])
+        self.assertEqual(git(self.origin, "rev-parse", remote), head)
+        self.assertFalse(self.path.exists())
+        self.assertTrue(other.is_dir())
+        self.assertEqual(self.run_cli(*args, "--apply", "--issue", "BMTX-79")["removed"], [])
 
     def test_member_retry_only_registered_and_never_pushes(self):
         old = self.create(80)

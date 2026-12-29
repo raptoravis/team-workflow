@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 import time
 from urllib.parse import quote
@@ -13,7 +14,7 @@ import multica_api as api
 from cleanup import inventory
 from installation_lock import installation_lock
 from issue_workspace import validate_record, workspace_names, workspace_policy
-from native_contract import valid_sha
+from native_contract import parse_published, valid_sha
 from publisher_check import check_origin
 from setup_workflow import common, git
 from workflow_admin import project_issues
@@ -219,10 +220,12 @@ def _is_merged_sha(repo, sha, target_sha, item, *, allow_open_merged=False):
     except RuntimeError:
         pass
     meta = item.get("metadata") or {}
-    merged = meta.get("mtw_merged") or ""
+    merged = meta.get("mtw_merged")
+    if not isinstance(merged, str) or not isinstance(meta.get("mtw_published"), str):
+        return False
     pr_num, sep, merge_sha = merged.partition(":")
     if (allow_open_merged or item.get("status") == "done") and sep and pr_num.isdigit() and valid_sha(merge_sha):
-        pub_parts = (meta.get("mtw_published") or "").split(":", 3)
+        pub_parts = meta["mtw_published"].split(":", 3)
         if len(pub_parts) == 4 and pub_parts[1] == pr_num and valid_sha(pub_parts[2]) and sha == pub_parts[2]:
             try:
                 git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", merge_sha, target_sha)
@@ -597,11 +600,38 @@ def local_installation(home):
     return config, repo, policy, dev_ids
 
 
-def cleanup(home, *, issues=(), apply=False, include_caches=False):
+def merged_history_guard(repo, item, row):
+    """For a local backlog sweep require both the recorded PR and its merge on target."""
+    meta = item["metadata"]
+    published = parse_published(meta.get("mtw_published"), allow_skip_review=True)
+    merged = meta.get("mtw_merged")
+    number, _, merge = merged.partition(":") if isinstance(merged, str) else ("", "", "")
+    if (item.get("status") != "done" or not published or number != str(published["pr"])
+            or meta.get("mtw_pr") != number or meta.get("mtw_remote") != row["remote"]
+            or not valid_sha(merge)):
+        return "缺少匹配的已完成交付和合并记录"
+    try:
+        git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", merge, row["target_sha"])
+    except RuntimeError:
+        return "无法核实合并提交在目标分支上"
+    return None
+
+
+def cleanup(home, *, issues=(), apply=False, include_caches=False, local_only=False):
+    selected = {key.strip().casefold() for key in issues}
+    if "" in selected:
+        raise ValueError("--issue 不能为空")
+    if local_only and apply and not selected:
+        raise ValueError("本机历史清理需先预览，再用 --issue 指定工单")
     config, repo, policy, dev_ids = local_installation(home)
     root = Path(policy["root"])
     output = dict(mode="apply" if apply else "preview", root=str(root), target=config["branch"],
                   eligible=[], removed=[], kept=[], failed=[])
+    if local_only:
+        output["local_only"] = True
+        volume = root if root.is_dir() else root.parent
+        free = shutil.disk_usage(volume).free
+        output["disk"] = dict(free_before=free, free_after=free, delta_bytes=0)
     paths = sorted(root.iterdir()) if root.exists() else []
     if not paths:
         return output
@@ -621,7 +651,6 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
         if isinstance(record, dict) and isinstance(record.get("path"), str):
             by_path.setdefault(Path(record["path"]), []).append((item, record))
 
-    selected = {key.casefold() for key in issues}
     candidate_remotes = []
     for path in paths:
         matches = by_path.get(path, [])
@@ -651,6 +680,8 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
         reason = check_issue(item, record, path, config, policy, daemons)
         if not reason:
             reason = plan_branches(repo, config, item, record, path, row, include_caches, cached_refs=cached_refs)
+        if not reason and local_only:
+            reason = merged_history_guard(repo, item, row)
         if not reason and apply:
             fresh = api.cli("issue", "get", iid)
             if (fresh["id"] != iid or fresh.get("workspace_id") != workspace
@@ -668,7 +699,7 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
         elif apply:
             row["completed"] = []
             try:
-                remove_group(repo, config, path, row, include_caches,
+                remove_group(repo, config, path, row, include_caches, local_only=local_only,
                              before_remove=lambda: confirm_closed(api.cli, config, item))
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
                 output["failed"].append(dict(row, reason="清理中断，请核实已完成步骤及远端状态后重新预览"))
@@ -676,6 +707,9 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
             output["removed"].append(row)
         else:
             output["eligible"].append(row)
+    if local_only and apply:
+        after = shutil.disk_usage(volume).free
+        output["disk"].update(free_after=after, delta_bytes=after - free)
     return output
 
 
@@ -684,11 +718,14 @@ def main(argv=None):
     parser.add_argument("--state-dir", required=True, help="本机管理员或成员套件缓存目录")
     parser.add_argument("--issue", action="append", default=[], help="只处理指定工单号或 UUID，可重复")
     parser.add_argument("--include-caches", action="store_true", help="额外允许移除被 Git 忽略的 node_modules 和 .venv 目录")
-    parser.add_argument("--apply", action="store_true", help="删除工作树及对应本地和远端分支，默认只预览")
+    parser.add_argument("--local-only", action="store_true",
+                        help="仅处理已合并结单的工作树和本地分支，保留远端分支，报告磁盘可用字节变化。执行时须指定 --issue")
+    parser.add_argument("--apply", action="store_true", help="执行删除，未选 --local-only 时还会删除远端交付分支。默认预览")
     args = parser.parse_args(argv)
     try:
         with installation_lock(args.state_dir) if args.apply else nullcontext():
-            result = cleanup(args.state_dir, issues=args.issue, apply=args.apply, include_caches=args.include_caches)
+            result = cleanup(args.state_dir, issues=args.issue, apply=args.apply, include_caches=args.include_caches,
+                             local_only=args.local_only)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result["failed"]:
             parser.exit(1)
