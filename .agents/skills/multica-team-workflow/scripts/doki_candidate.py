@@ -9,7 +9,7 @@ from dispatch_runtime import verify_worker_claim
 import doki_local_server as server
 from issue_workspace import validate_record, workspace_policy
 import multica_api as api
-from native_contract import parse_candidate, scope_digest
+from native_contract import matches_control, parse_candidate, scope_digest
 from project_rsi import obj, require, scoped
 from project_rsi_worktrees import git
 import qa_paths
@@ -91,6 +91,22 @@ def member_state(home):
     return dict(state, verify=verify)
 
 
+def bind_member_control(state, claim, cli):
+    # Local worker manifests have no control_issue. The active signed-off
+    # assignment carries the dispatcher wake target. Re-read its live identity.
+    wake = claim.get("dispatch_wake")
+    require(isinstance(wake, dict) and wake.get("lane") == "dev" and wake.get("agent")
+            and isinstance(wake.get("control"), str) and wake["control"], "缺少当前调度身份")
+    control = cli("issue", "get", wake["control"])
+    scope = scope_digest(state)
+    meta = control.get("metadata") or {}
+    require(matches_control(control, wake["control"], state["project"], scope)
+            and control.get("workspace_id") == state["workspace"]
+            and meta.get("mtw_native_scope") == scope and meta.get("mtw_dispatcher_id") == wake["agent"],
+            "控制单与验收票据不匹配")
+    return dict(state, control_issue=wake["control"])
+
+
 def authorize(iid, run, directory):
     home = server.installed_home(__file__)
     state = server._home_state()
@@ -109,6 +125,8 @@ def authorize(iid, run, directory):
             and pf.get("ticket") == claim["ticket"] and pf.get("status") == "ready"
             and pf.get("agent") == claim["agent"], "验收预检未就绪")
     if iid == PORTRAIT_ISSUE:
+        if state.get("installation_mode") == "member":
+            state = bind_member_control(state, claim, api.cli)
         agent = api.cli("agent", "get", claim["agent"])
         runtime, = [rt for rt in api.cli("runtime", "list") if rt["id"] == agent["runtime_id"]]
         require(runtime["workspace_id"] == agent["workspace_id"] == state["workspace"]
@@ -145,8 +163,23 @@ def authorize(iid, run, directory):
     return dict(info, origin=stack["frontend_url"], stack=stack["run_id"])
 
 
+def diagnostic(error):
+    """Return only a fixed category and local line number, never task or server values."""
+    tb = error.__traceback__
+    location = 0
+    while tb:
+        if tb.tb_frame.f_code.co_filename == __file__:
+            location = tb.tb_lineno
+        tb = tb.tb_next
+    kind = type(error).__name__
+    if kind not in {"ValueError", "RuntimeError", "KeyError", "TypeError", "FileNotFoundError",
+                    "PermissionError", "TimeoutError", "CalledProcessError"}:
+        kind = "Unconfirmed"
+    return f"Local server error: candidate_check_{kind}_L{location}"
+
+
 if __name__ == "__main__":
     try:
         print(json.dumps(authorize(*sys.argv[1:])))
-    except Exception:
-        sys.exit("候选或验收身份不能确认")
+    except Exception as exc:
+        sys.exit(diagnostic(exc))

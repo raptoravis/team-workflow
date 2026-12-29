@@ -44,7 +44,26 @@ class RecipeContracts(unittest.TestCase):
                          agents=[dict(role="Verifybot", agent_id="verify")])
             manifest = root / "local-node-test.json"
             manifest.write_text(json.dumps(state))
-            self.assertEqual(doki_candidate.member_state(root)["verify"], ["verify"])
+            saved = doki_candidate.member_state(root)
+            self.assertEqual(saved["verify"], ["verify"])
+            self.assertNotIn("control_issue", saved)
+            from native_contract import control_description, scope_digest
+            from project_rsi import scoped
+            scope = scope_digest(saved)
+            ctrl = dict(workspace_id="ws", project_id="p", id="ctrl", status="cancelled",
+                        description=control_description(scope),
+                        metadata=dict(mtw_native_scope=scope, mtw_dispatcher_id="dispatcher"))
+            claim = dict(dispatch_wake=dict(control="ctrl", agent="dispatcher", lane="dev"))
+            bound = doki_candidate.bind_member_control(saved, claim, lambda *args: ctrl)
+            self.assertTrue(scoped(dict(id=recipes.PORTRAIT_ISSUE, workspace_id="ws", project_id="p",
+                                        metadata=dict(mtw_native_scope=scope)), bound))
+            for bad in (dict(id="other"), dict(workspace_id="other"), dict(project_id="other"),
+                        dict(metadata=dict(ctrl["metadata"], mtw_dispatcher_id="other"))):
+                with self.assertRaises(ValueError):
+                    doki_candidate.bind_member_control(saved, claim, lambda *args: dict(ctrl, **bad))
+            with self.assertRaises(ValueError):
+                doki_candidate.bind_member_control(saved, {}, lambda *args: ctrl)
+            self.assertNotIn("private detail", doki_candidate.diagnostic(KeyError("private detail")))
             with patch.dict(os.environ, MULTICA_AGENT_ID="dev"):
                 with self.assertRaises(ValueError):
                     doki_candidate.member_state(root)
