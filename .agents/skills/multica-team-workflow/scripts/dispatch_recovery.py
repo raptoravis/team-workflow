@@ -83,7 +83,7 @@ def reconcile_merge(d, items):
         # successful result: the ordinary poll must still verify CI and trees.
         released = dict(item, labels=[lab for lab in item["labels"] if lab["name"] != "mtw:need-human"])
         stage = claim.get("stage")
-        if (not d._is_dev_lane_issue(released) or item.get("status") != "in_review"
+        if (not d._is_dev_lane_issue(released) or item.get("status") not in ("in_review", "blocked")
                 or item.get("assignee_id") not in (None, d.tech_lead)
                 or claim.get("agent") != slot["verify"] or not claim.get("run_id")
                 or stage not in ("mtw:verify:ci", PR_MERGE_STAGE)
@@ -109,7 +109,12 @@ def reconcile_merge(d, items):
         def current(owner):
             return (not d._check_control_safe_for_write() and not d._maintenance
                     and d._control_meta.get(MERGE_SLOT_KEY) == raw and not d._issue_runs(iid, active=True)
-                    and d._issue_runs(iid) == history and d._handoff_current(item, "in_review", owner))
+                    and d._issue_runs(iid) == history and d._handoff_current(item, item["status"], owner))
+        if item["status"] == "blocked":
+            if not current(item.get("assignee_id")):
+                return
+            d._set_status(iid, "in_review")
+            item = dict(item, status="in_review")
         if item.get("assignee_id") and current(d.tech_lead):
             d._assign(iid, unassign=True)
         if current(None):

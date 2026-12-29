@@ -197,7 +197,7 @@ class Control(unittest.TestCase):
         tree = "b" * 40
         candidate = ":".join(("2.n.dev.dev", "a"*40, "a"*40, "-", "-", tree))
         reviewed = "3.n.review.review:" + candidate
-        self.item.update(status="in_review", creator_id="issue")
+        self.item.update(status="blocked", creator_id="issue")
         self.item["labels"] = [self.item["labels"][1], *[dict(name=s) for s in
                                ("mtw:source:issuebot", "mtw:type:feature", "mtw:verify:stage-1", "mtw:attempt:2")]]
         meta = self.item["metadata"]
@@ -225,6 +225,7 @@ class Control(unittest.TestCase):
         self.assertEqual(meta["mtw_result"], ticket+":reject")
 
     def test_unblock_rechecks_and_releases_label_last(self):
+        self.item["status"] = "blocked"
         self.args.unblock = "P-1"
         self.assertIsNone(self.preview()["confirm"])
         self.args.evidence = "e"

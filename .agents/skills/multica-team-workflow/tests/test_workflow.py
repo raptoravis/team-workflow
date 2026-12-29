@@ -244,6 +244,7 @@ class Policy(unittest.TestCase):
             ("verify", "regression"),
         ]:
             self.assertIn("mtw:need-human", d.transition(issue(count=2), role, reason)["add"])
+            self.assertEqual(d.transition(issue(count=2), role, reason)["status"], "blocked")
             plan = d.transition(issue(count=1), role, reason)
             self.assertIn("mtw:attempt:2", plan["add"])
             self.assertEqual(plan["status"], "todo")

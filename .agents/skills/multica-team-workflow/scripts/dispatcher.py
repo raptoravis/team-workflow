@@ -114,7 +114,7 @@ def transition(item, role, result):
     elif result == "quota":
         add.add("mtw:quota-retry")
     if count >= 3 or result == "human":
-        status = "in_progress"
+        status = "blocked"
         add.add("mtw:need-human")
     if role != "qa":
         add.add(f"mtw:attempt:{min(count, 3)}")
