@@ -568,7 +568,7 @@ class NativeInstallation(unittest.TestCase):
         self.assertIn("清单模式=deny", self.remote("agent", "get", "scanbot")["instructions"])
         self.assertEqual(native.native_state(self.home)["embedded"]["scan_publish"], "deny")
 
-    def test_reuse_keeps_authorized_legacy_catalog_and_parts_until_explicit_change(self):
+    def test_reuse_migrates_authorized_legacy_writes_to_the_canonical_index(self):
         self.install()
         legacy = ".mtw/features/" + scope_digest(self.team)
         self.args.scan_publish = None
@@ -583,14 +583,15 @@ class NativeInstallation(unittest.TestCase):
             save(self.home / "native.json", state)
             wizard.select_admin_options(self.args, self.team, "owner", state)
             self.install()
-            self.assertEqual(native.native_state(self.home)["scan_git_authorization"], grant)
+            migrated = native.native_state(self.home)["scan_git_authorization"]
+            self.assertEqual(migrated["publish"], decision)
+            self.assertEqual(migrated["scope"]["path"], ".mtw/features/index.json")
+            if decision == "split":
+                self.assertEqual(migrated["scope"]["parts_dir"], ".mtw/features")
             text = self.remote("agent", "get", "scanbot")["instructions"]
-            self.assertIn(legacy + ".json", text)
-            from feature_catalog import part_path
-            self.assertIn(legacy + "/", text)
-            self.assertEqual(part_path(grant["scope"]["path"], "gameplay/part-dialogue"),
-                             legacy + "/gameplay/part-dialogue.json")
-            self.assertNotIn(".mtw/features/index.json", text)
+            self.assertNotIn(legacy + ".json", text)
+            self.assertNotIn(legacy + "/", text)
+            self.assertIn(".mtw/features/index.json", text)
             self.assertIsNone(native.scan_authorization(self.team, "other", state, None)["publish"])
         self.args.scan_publish = "split"
         self.install()

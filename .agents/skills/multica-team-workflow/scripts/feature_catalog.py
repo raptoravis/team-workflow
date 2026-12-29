@@ -430,9 +430,55 @@ def validate_features(repo, rev, path, data):
     return len(groups), len(ids)
 
 
+def catalog_tree_paths(repo, revision):
+    raw = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", "-z", revision, "--", ".mtw/features"],
+        cwd=repo, timeout=15,
+    ).decode("utf-8")
+    return set(raw.split("\0")) - {""}
+
+
+def validate_publication_layout(repo, revision, path, data):
+    """Publication owns one complete catalog, not just the files changed this round."""
+    expected = {path}
+    if data["format"] == CATALOG_FORMAT["split"]:
+        expected.update(part_path(path, key) for key in data["parts"])
+    extra = catalog_tree_paths(repo, revision) - expected
+    if extra:
+        raise ValueError("Unreferenced catalog files: " + ", ".join(sorted(extra)))
+
+
+def legacy_cleanup_paths(repo, config, base):
+    """Allow removing existing, same-repository/branch legacy catalogs during migration."""
+    allowed = set()
+    existing = catalog_tree_paths(repo, base)
+    placeholder = ".mtw/features/.gitkeep"
+    if (placeholder in existing and git(repo, "ls-tree", base, "--", placeholder).startswith("100644 blob ")
+            and not git(repo, "show", f"{base}:{placeholder}").strip()):
+        allowed.add(placeholder)
+    for name in existing:
+        match = re.fullmatch(r"\.mtw/features/([0-9a-f]{16})\.json", name)
+        if not match:
+            continue
+        try:
+            data = read_catalog_file(repo, base, name)
+            if (not isinstance(data, dict) or data.get("format") not in CATALOG_FORMAT.values()
+                    or data.get("repository") != config["repository"] or data.get("branch") != config["branch"]
+                    or data.get("scope") != match[1]):
+                continue
+            paths = {name}
+            if data["format"] == CATALOG_FORMAT["split"]:
+                split_categories(repo, base, name, data)
+                paths.update(part_path(name, key) for key in data["parts"])
+            allowed.update(paths)
+        except (ValueError, RuntimeError):
+            continue
+    return allowed
+
+
 def check_publication(repo, config, path, mode, base, *, committed=False):
     """Validate the staged tree or the single child commit before publishing a catalog."""
-    if mode not in CATALOG_FORMAT or path not in (catalog_path(config), legacy_catalog_path(config)):
+    if mode not in CATALOG_FORMAT or path != catalog_path(config):
         raise ValueError("Invalid catalog publication grant")
     if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base) or repository_id(repo) != config["repository"]:
         raise ValueError("Invalid catalog base or repository")
@@ -475,22 +521,26 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
     if not count or diff.pop() or not diff or len(diff) % 2:
         raise ValueError("Empty or incomplete catalog publication")
     part_prefix = parts_root(path) + "/"
+    cleanup = legacy_cleanup_paths(repo, config, base)
     for status, name in zip(diff[::2], diff[1::2]):
         if status in ("A", "M") and name in allowed:
             continue
-        if (mode == "split" and status == "D" and name not in allowed
+        if status == "D" and name in cleanup:
+            continue
+        if (status == "D" and name not in allowed
                 and name.startswith(part_prefix) and name.endswith(".json")):
             rel_key = name[len(part_prefix):-5]
             match = PART_KEY.fullmatch(rel_key)
             if match and not RESERVED_AREA.fullmatch(match["area"] or ""):
                 continue
         raise ValueError(f"Outside Scanbot publication scope: {name!r}")
+    validate_publication_layout(repo, revision, path, data)
     return {"revision": revision, "features": count}
 
 
 def validate_head_catalog(repo, config, path, mode):
     """Validate the committed catalog tree at HEAD (used in post-merge stage-2 verification)."""
-    if mode not in CATALOG_FORMAT or path not in (catalog_path(config), legacy_catalog_path(config)):
+    if mode not in CATALOG_FORMAT or path != catalog_path(config):
         raise ValueError("Invalid catalog publication grant")
     if repository_id(repo) != config["repository"]:
         raise ValueError("Invalid catalog base or repository")
@@ -510,6 +560,7 @@ def validate_head_catalog(repo, config, path, mode):
     _, count = validate_features(repo, revision, path, data)
     if not count:
         raise ValueError("Empty or incomplete catalog publication")
+    validate_publication_layout(repo, revision, path, data)
     return {"revision": revision, "features": count}
 
 

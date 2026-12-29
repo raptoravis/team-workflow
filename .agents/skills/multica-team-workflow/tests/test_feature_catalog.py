@@ -168,6 +168,26 @@ class FeatureCatalog(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity mismatch"):
             catalog_summary(self.config)
 
+    def test_legacy_catalog_is_read_only_even_with_an_old_publication_grant(self):
+        legacy = ".mtw/features/" + scope_digest(self.config) + ".json"
+        self.path = legacy
+        for mode in ("allow", "split"):
+            with self.subTest(mode=mode):
+                if mode == "split":
+                    self.stage_split_catalog(self.split_parts())
+                else:
+                    target = self.scan / legacy
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(json.dumps(self.data), encoding="utf-8")
+                    git(self.scan, "add", "--", legacy)
+                with self.assertRaisesRegex(ValueError, "publication grant"):
+                    check_publication(self.scan, self.config, legacy, mode, self.base)
+                git(self.scan, "commit", "-m", "legacy publication fixture")
+                with self.assertRaisesRegex(ValueError, "publication grant"):
+                    check_publication(self.scan, self.config, legacy, mode, self.base, committed=True)
+                with self.assertRaisesRegex(ValueError, "publication grant"):
+                    validate_head_catalog(self.scan, self.config, legacy, mode)
+
     def test_publication_reaches_other_qa_without_contaminating_history(self):
         (self.repo / "login.txt").write_text("unrelated local edits", encoding="utf-8")
         published = self.commit_catalog()
@@ -393,6 +413,108 @@ class FeatureCatalog(unittest.TestCase):
         git(self.scan, "add", "--", orphan)
         with self.assertRaisesRegex(ValueError, "Outside Scanbot publication scope"):
             check()
+
+    def test_inherited_orphans_are_rejected_before_and_after_publication(self):
+        parts = self.split_parts()
+        self.stage_split_catalog(parts)
+        orphan = self.scan / part_path(self.path, "billing/part-orphan")
+        orphan.write_text(json.dumps(parts["billing/part-pay"]), encoding="utf-8")
+        git(self.scan, "add", "--", str(orphan))
+        git(self.scan, "commit", "-m", "existing unindexed shard")
+        self.base = git(self.scan, "rev-parse", "HEAD")
+        self.data["head"] = self.base
+        self.stage_split_catalog(parts)
+        with self.assertRaisesRegex(ValueError, "Unreferenced catalog"):
+            check_publication(self.scan, self.config, self.path, "split", self.base)
+        git(self.scan, "commit", "-m", "index update retaining orphan")
+        with self.assertRaisesRegex(ValueError, "Unreferenced catalog"):
+            check_publication(self.scan, self.config, self.path, "split", self.base, committed=True)
+        with self.assertRaisesRegex(ValueError, "Unreferenced catalog"):
+            validate_head_catalog(self.scan, self.config, self.path, "split")
+
+    def test_removing_category_requires_removing_its_previous_shard(self):
+        parts = self.split_parts()
+        self.stage_split_catalog(parts)
+        git(self.scan, "commit", "-m", "two categories")
+        self.base = git(self.scan, "rev-parse", "HEAD")
+        self.data["head"] = self.base
+        parts.pop("billing/part-pay")
+        self.stage_split_catalog(parts)
+        with self.assertRaisesRegex(ValueError, "Unreferenced catalog"):
+            check_publication(self.scan, self.config, self.path, "split", self.base)
+        git(self.scan, "rm", "--", part_path(self.path, "billing/part-pay"))
+        self.assertEqual(check_publication(self.scan, self.config, self.path, "split", self.base)["features"], 1)
+
+    def test_inherited_non_catalog_files_cannot_hide_in_the_publication_tree(self):
+        extra = self.scan / ".mtw/features/scan-report.md"
+        extra.parent.mkdir(parents=True)
+        extra.write_text("Old scan report", encoding="utf-8")
+        git(self.scan, "add", "--", str(extra))
+        git(self.scan, "commit", "-m", "old report")
+        self.base = git(self.scan, "rev-parse", "HEAD")
+        self.data["head"] = self.base
+        (self.scan / self.path).write_text(json.dumps(self.data), encoding="utf-8")
+        git(self.scan, "add", "--", self.path)
+        with self.assertRaisesRegex(ValueError, "Unreferenced catalog.*scan-report"):
+            check_publication(self.scan, self.config, self.path, "allow", self.base)
+
+    def test_first_publication_can_remove_an_empty_placeholder(self):
+        placeholder = self.scan / ".mtw/features/.gitkeep"
+        placeholder.parent.mkdir(parents=True)
+        placeholder.write_text("", encoding="utf-8")
+        git(self.scan, "add", "--", str(placeholder))
+        git(self.scan, "commit", "-m", "empty catalog directory")
+        self.base = git(self.scan, "rev-parse", "HEAD")
+        self.data["head"] = self.base
+        (self.scan / self.path).write_text(json.dumps(self.data), encoding="utf-8")
+        git(self.scan, "add", "--", self.path)
+        git(self.scan, "rm", "--", str(placeholder))
+        self.assertEqual(check_publication(self.scan, self.config, self.path, "allow", self.base)["features"], 1)
+
+    def test_single_file_publication_requires_removing_old_parts(self):
+        parts = self.split_parts()
+        self.stage_split_catalog(parts)
+        git(self.scan, "commit", "-m", "split catalog")
+        self.base = git(self.scan, "rev-parse", "HEAD")
+        self.data["head"] = self.base
+        (self.scan / self.path).write_text(json.dumps(self.data), encoding="utf-8")
+        git(self.scan, "add", "--", self.path)
+        with self.assertRaisesRegex(ValueError, "Unreferenced catalog"):
+            check_publication(self.scan, self.config, self.path, "allow", self.base)
+        git(self.scan, "rm", "--", *(part_path(self.path, key) for key in parts))
+        self.assertEqual(check_publication(self.scan, self.config, self.path, "allow", self.base)["features"], 1)
+
+    def test_legacy_split_migration_can_delete_only_matching_legacy_files(self):
+        canonical = self.path
+        self.path = ".mtw/features/" + scope_digest(self.config) + ".json"
+        legacy = self.path
+        parts = self.split_parts()
+        self.stage_split_catalog(parts)
+        git(self.scan, "commit", "-m", "legacy split catalog")
+        self.base = git(self.scan, "rev-parse", "HEAD")
+        self.data["head"] = self.base
+        self.path = canonical
+        self.stage_split_catalog(parts)
+        with self.assertRaisesRegex(ValueError, "Unreferenced catalog"):
+            check_publication(self.scan, self.config, self.path, "split", self.base)
+        git(self.scan, "rm", "--", legacy, *(part_path(legacy, key) for key in parts))
+        self.assertEqual(check_publication(self.scan, self.config, self.path, "split", self.base)["features"], 2)
+
+    def test_legacy_cleanup_does_not_authorize_deleting_another_branch_catalog(self):
+        legacy = ".mtw/features/" + scope_digest(self.config) + ".json"
+        document = dict(self.data, branch="another-branch")
+        target = self.scan / legacy
+        target.parent.mkdir(parents=True)
+        target.write_text(json.dumps(document), encoding="utf-8")
+        git(self.scan, "add", "--", legacy)
+        git(self.scan, "commit", "-m", "another installation catalog")
+        self.base = git(self.scan, "rev-parse", "HEAD")
+        self.data["head"] = self.base
+        (self.scan / self.path).write_text(json.dumps(self.data), encoding="utf-8")
+        git(self.scan, "add", "--", self.path)
+        git(self.scan, "rm", "--", legacy)
+        with self.assertRaisesRegex(ValueError, "Outside Scanbot publication scope"):
+            check_publication(self.scan, self.config, self.path, "allow", self.base)
 
     def test_split_scope_migration_requires_all_shards_to_match_index_scope(self):
         parts = self.split_parts()
