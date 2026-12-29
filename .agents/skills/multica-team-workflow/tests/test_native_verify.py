@@ -1698,6 +1698,24 @@ class NativeVerifyTests(unittest.TestCase):
             )
             self.assertEqual(rewritten["action"], "human")
 
+    def test_published_delivery_registers_local_cleanup_before_dispatch(self):
+        import worktree_recovery
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"940.n1.verify.{VER_ID}"
+            _, meta = self._seed_issue(io, stage="mtw:verify:deliver", ticket=ticket)
+            ws = dict(json.loads(meta["mtw_issue_workspace"]), scope=io.scope, state="ready")
+            meta["mtw_issue_workspace"] = json.dumps(ws)
+            verifier = self._make_verifier(io)
+            verifier.runtime_home = Path(tmp).resolve()
+            result = verifier.deliver()
+            self.assertEqual(result["outcome"], "published")
+            self.assertEqual(result["local_cleanup"], "pending")
+            queue = list(verifier.runtime_home.glob(worktree_recovery.PREFIX + "*.json"))
+            self.assertEqual(len(queue), 1)
+            self.assertEqual(json.loads(queue[0].read_bytes()), worktree_recovery._receipt(io.issues[ISSUE_ID]))
+            self.assertTrue(Path(io.worktree).is_dir())
+
     def test_deliver_retries_transient_push_and_pr_create_with_readback_and_skips_duplicate_fetch(self):
         with tempfile.TemporaryDirectory() as tmp:
             io = FakeVerifyIO(tmp)

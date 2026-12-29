@@ -1938,7 +1938,13 @@ class NativeVerifier:
         published_val = f"{ticket}:{pr_num}:{commit_sha}:{tested['raw']}"
         self._set_meta(self.issue_id, "mtw_pr", str(pr_num), ticket=ticket)
         self._set_meta(self.issue_id, "mtw_remote", remote_branch, ticket=ticket)
-        self._set_meta(self.issue_id, "mtw_published", published_val, ticket=ticket)
+        published_item = self._set_meta(self.issue_id, "mtw_published", published_val, ticket=ticket)
+        # Only this installation can access a member's checkout. Record the exact
+        # publication before waking Dispatch, never delete on an open PR.
+        cleanup_status = None
+        if self.runtime_home:
+            from worktree_recovery import register
+            cleanup_status = register(self.runtime_home, published_item)
         comment_posted = False
         if auto_comment:
             pr_ref = f"[#{pr_num}]({pr.get('url')})" if pr.get("url") else f"`#{pr_num}`"
@@ -1960,6 +1966,7 @@ class NativeVerifier:
             commit=commit_sha,
             remote=remote_branch,
             published=published_val,
+            **(dict(local_cleanup=cleanup_status) if cleanup_status else {}),
             **(dict(comment_posted=comment_posted) if auto_comment else {}),
         )
 
@@ -2757,6 +2764,12 @@ def main(argv=None):
             baseline_report=args.baseline_report,
             comment_file=args.comment_file,
         )
+    if (verifier.runtime_home and args.action in ("preflight", "stage2-plan")
+            and result.get("outcome") == "ready"):
+        from worktree_recovery import sweep
+        recovered = sweep(verifier.runtime_home, verifier.io.cli, verifier.scope, exclude=args.issue)
+        if recovered:
+            result["local_cleanup"] = recovered
     if args.action == "run-checks" and "results" in result:
         rows = result.pop("results")
         result.pop("changed_paths", None)

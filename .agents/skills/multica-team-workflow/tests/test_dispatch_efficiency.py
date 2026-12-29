@@ -220,6 +220,12 @@ class DispatchRegression(unittest.TestCase):
         self.assertNotIn("threads", result)
         self.assertEqual(self.io.calls, [("issue", "get", "bug"), ("issue", "runs", "bug", "--active")])
 
+        with patch("runtime_bundle.installed_home", return_value=self.home), \
+                patch("worktree_recovery.sweep", return_value={"removed": 1}) as sweep:
+            deployed = worker_context.context(self.io.cli, args)
+            self.assertEqual(deployed["local_cleanup"], {"removed": 1})
+            sweep.assert_called_once_with(self.home, self.io.cli, args.scope, exclude=args.issue)
+
         meta["mtw_result"] = meta["mtw_ticket"] + ":retry"
         self.io.calls.clear()
 

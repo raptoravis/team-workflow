@@ -13,6 +13,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cleanup_worktrees as sweep
+import worktree_recovery as recovery
 from repo_fixture import clone_fixture
 from setup_workflow import git, install
 
@@ -225,6 +226,8 @@ class WorktreeCleanup(unittest.TestCase):
             stream.write("\nbackend/data/\nbackend/.venv/\nfrontend/.next/\nfrontend/node_modules/\n"
                          "frontend/tsconfig.tsbuildinfo\nfrontend/next-env.d.ts\n.yunxing/validation/\n")
         for name in ("backend/data/pytest-import.db", "backend/data/pytest-import.db-wal",
+                     "backend/data/pytest-import-gw0.db", "backend/data/pytest-import-gw27.db-wal",
+                     "backend/data/pytest-import-gw27.db-shm", "backend/data/pytest-import-gw6.db-journal",
                      "backend/data/bmtx79-e2e-6.db-shm", "backend/.venv/pyvenv.cfg", "frontend/.next/build",
                      "frontend/node_modules/pkg", "frontend/tsconfig.tsbuildinfo", "frontend/next-env.d.ts",
                      "backend/.pytest_cache/.gitignore", "backend/.pytest_cache/v/cache/nodeids"):
@@ -233,7 +236,8 @@ class WorktreeCleanup(unittest.TestCase):
             file.write_text("*" if name.endswith(".gitignore") else "generated")
         self.assertTrue(self.run_cli()["kept"])
         with patch.object(sweep, "DOKI_REPO", self.repository):
-            for name in ("backend/data/app.db", "backend/data/bmtx80-e2e-6.db", ".yunxing/validation/notes"):
+            for name in ("backend/data/app.db", "backend/data/bmtx80-e2e-6.db", ".yunxing/validation/notes",
+                         "backend/data/pytest-import-gw.db", "backend/data/pytest-import-gw1.db.backup"):
                 other = self.path / name
                 other.parent.mkdir(exist_ok=True, parents=True)
                 other.write_text("keep")
@@ -246,6 +250,155 @@ class WorktreeCleanup(unittest.TestCase):
             self.assertIn("backend/data/", preview["eligible"][0]["outputs"])
             self.assertTrue(file.exists())
             self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
+
+    def test_temporary_verify_outputs_do_not_allow_unrelated_evidence(self):
+        with (Path(self.policy["common_dir"]) / "info" / "exclude").open("a", encoding="utf8") as stream:
+            stream.write("\nfrontend/.next-*/\nfrontend/test-results/\n.yunxing/validation/\n")
+        for name in ("frontend/.next-verify-ab12345678/dev/output", "frontend/test-results/.last-run.json"):
+            file = self.path / name
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_text("generated")
+        (self.path / ".yunxing/validation").mkdir(parents=True)
+        with patch.object(sweep, "DOKI_REPO", self.repository):
+            for name in ("frontend/.next-verify-personal/file", "frontend/test-results/report",
+                         ".yunxing/validation/notes"):
+                private = self.path / name
+                private.parent.mkdir(parents=True, exist_ok=True)
+                private.write_text("keep")
+                self.assertTrue(self.run_cli("--apply")["kept"])
+                self.assertTrue(private.exists())
+                private.unlink()
+                if "personal" in name:
+                    private.parent.rmdir()
+            self.assertEqual(len(self.run_cli()["eligible"]), 1)
+            self.assertTrue(self.path.exists())
+
+    def publication(self):
+        sha = git(self.path, "rev-parse", "HEAD")
+        tree = git(self.path, "rev-parse", "HEAD^{tree}")
+        candidate = f"1.a.dev.dev:{sha}:{sha}:-:-:{tree}"
+        self.item["metadata"].update(
+            mtw_pr="79", mtw_merged="79:" + sha,
+            mtw_published=f"4.d.verify.verify:79:{sha}:3.c.verify.verify:2.b.review.review:{candidate}",
+        )
+        return self.item["metadata"]
+
+    def retry_local(self, **kwargs):
+        return recovery.sweep(self.home, self.cli, self.policy["scope"], **kwargs)
+
+    def test_member_retry_only_registered_and_never_pushes(self):
+        old = self.create(80)
+        meta = self.publication()
+        self.assertEqual(self.retry_local(), {})
+        self.assertTrue(self.path.exists())
+        self.item["status"] = "in_review"
+        self.assertEqual(recovery.register(self.home, self.item), "pending")
+        self.assertEqual(recovery.register(self.home, self.item), "pending")
+        self.assertEqual(self.retry_local(), {"pending": 1})
+        self.item["status"] = "done"
+        self.assertEqual(self.retry_local(exclude=self.item["id"]), {"current": 1})
+        self.assertTrue(self.path.exists())
+        self.assertEqual(self.retry_local(), {"removed": 1})
+        self.assertFalse(self.path.exists())
+        self.assertTrue(old.exists())
+        self.assertFalse(git(self.repo, "branch", "--list", "mtw/bmtx-79-登录"))
+        self.assertTrue(git(self.origin, "branch", "--list", meta["mtw_remote"]))
+        self.assertEqual(self.retry_local(), {})
+
+    def test_member_queue_protects_foreign_busy_dirty_reopened_and_recovers(self):
+        meta = self.publication()
+        recovery.register(self.home, self.item)
+        self.assertEqual(recovery.sweep(self.home, self.cli, "other"), {"scope_mismatch": 1})
+        for keys in (dict(mtw_native_handoff="pending"), dict(mtw_consumed="other"),
+                     dict(mtw_merged=""), dict(mtw_merged="80:" + "a" * 40)):
+            with patch.dict(meta, keys):
+                self.assertEqual(self.retry_local(), {"pending": 1})
+        git(self.repo, "worktree", "lock", str(self.path))
+        self.assertEqual(self.retry_local(), {"protected": 1})
+        git(self.repo, "worktree", "unlock", str(self.path))
+        private = self.path / "not-managed"
+        private.write_text("keep")
+        self.assertEqual(self.retry_local(), {"protected": 1})
+        private.unlink()
+        self.active = [{"id": "active"}]
+        self.assertEqual(self.retry_local(), {"ValueError": 1})
+        self.active = []
+        original = sweep.plan_branches
+
+        def reopen(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.item["status"] = "in_progress"
+            return result
+
+        with patch.object(sweep, "plan_branches", side_effect=reopen):
+            self.assertEqual(self.retry_local(), {"ValueError": 1})
+        self.assertTrue(self.path.exists())
+        self.item["status"] = "done"
+        self.assertEqual(self.retry_local(), {"removed": 1})
+
+    def test_changed_publication_or_machine_cannot_inherit_registration(self):
+        meta = self.publication()
+        recovery.register(self.home, self.item)
+        prior = meta["mtw_issue_workspace"]
+        meta["mtw_issue_workspace"] = json.dumps(dict(json.loads(prior), daemon_id="foreign"))
+        self.assertEqual(self.retry_local(), {"superseded": 1})
+        self.assertTrue(self.path.exists())
+        recovery.register(self.home, self.item)
+        self.assertEqual(self.retry_local(), {"pending": 1})
+        self.assertTrue(self.path.exists())
+        meta["mtw_issue_workspace"] = prior
+        self.assertEqual(self.retry_local(), {"superseded": 1})
+        self.assertTrue(self.path.exists())
+
+    def test_remote_fallback_is_not_local_cleanup_success(self):
+        self.publication()
+        result = sweep.cleanup_merged_issue(self.home, self.item, runtimes_by_id={}, cli_fn=self.cli)
+        self.assertTrue(result["remote_ok"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["local"], "deferred")
+        self.assertTrue(self.path.is_dir())
+        recovery.register(self.home, self.item)
+        self.assertEqual(self.retry_local(), {"removed": 1})
+
+    def test_partial_cleanup_branch_only_and_no_missing_installation_mutation(self):
+        self.publication()
+        self.assertIsNone(recovery.register(None, self.item))
+        self.assertEqual(recovery.sweep(None, self.cli, self.policy["scope"]), {})
+        recovery.register(self.home, self.item)
+        git(self.repo, "worktree", "remove", "--", str(self.path))
+        self.assertEqual(self.retry_local(), {"removed": 1})
+        self.assertFalse(git(self.repo, "branch", "--list", "mtw/bmtx-79-登录"))
+        recovery.register(self.home, self.item)
+        self.assertEqual(self.retry_local(), {"already_clean": 1})
+
+    def test_matching_local_history_does_not_allow_a_moved_delivery_ref(self):
+        meta = self.publication()
+        recovery.register(self.home, self.item)
+        branch = "refs/heads/" + meta["mtw_remote"]
+        old = git(self.origin, "rev-parse", branch)
+        changed = git(self.origin, "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+                      "commit-tree", old + "^{tree}", "-p", old, "-m", "newer delivery")
+        git(self.origin, "update-ref", branch, changed)
+        git(self.origin, "update-ref", "HEAD", changed)
+        self.assertEqual(self.retry_local(), {"protected": 1})
+        self.assertTrue(self.path.exists())
+        self.assertEqual(git(self.origin, "rev-parse", branch), changed)
+
+    def test_unrelated_receipt_does_not_block_the_next_local_checkout(self):
+        self.publication()
+        recovery.register(self.home, self.item)
+        self.fresh = {"status": "in_review"}
+        self.assertEqual(self.retry_local(), {"pending": 1})
+        second = self.create(80)
+        self.item, self.path = list(self.items.values())[-1], second
+        self.publication()
+        recovery.register(self.home, self.item)
+        self.fresh = {}
+        with patch.object(recovery, "BATCH", 1):
+            first = next(iter(self.items))
+            self.assertEqual(self.retry_local(exclude=first), {"current": 1})
+            self.assertEqual(self.retry_local(exclude=first), {"removed": 1})
+        self.assertFalse(second.exists())
 
     def test_doki_generated_worktree_edits_only_and_preview_is_read_only(self):
         name = "frontend/src/i18n/gameplay-slice.generated.json"

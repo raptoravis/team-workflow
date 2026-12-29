@@ -28,6 +28,18 @@ DOKI_OUTPUTS = {"backend/.venv/", "frontend/node_modules/", "frontend/.next/", "
                 "frontend/.next-run-all/", "frontend/next-env.d.ts", "frontend/tsconfig.tsbuildinfo"}
 OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-apply",
               "rebase-merge", "sequencer", "BISECT_START", "index.lock")
+WORKTREE_ROLES = {"Devbot", "Featurebot", "Scanbot", "Testcasebot", "Testbot", "Reviewbot", "Verifybot"}
+
+
+def workspace_runtimes(nodes, policy):
+    return {n["runtime_id"] for n in nodes if n["role"] in WORKTREE_ROLES
+            and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
+
+
+def workspace_daemons(config, runtimes, ids):
+    return {r["id"]: r["daemon_id"] for r in runtimes
+            if isinstance(r, dict) and r.get("id") in ids and r.get("owner_id") == config["owner"]
+            and r.get("workspace_id") == config["workspace"] and r.get("daemon_id")}
 
 
 def registered(repo):
@@ -96,7 +108,7 @@ def only_test_databases(directory, issue, tracked=()):
     if directory.is_symlink() or directory.resolve() != directory or not directory.is_dir():
         return False
     prefix = re.escape(issue.lower().replace("-", ""))
-    pattern = re.compile(r"(?:pytest-import|" + prefix + r"-e2e-[0-9]+)\.db(?:-shm|-wal|-journal)?")
+    pattern = re.compile(r"(?:pytest-import(?:-gw[0-9]+)?|" + prefix + r"-e2e-[0-9]+)\.db(?:-shm|-wal|-journal)?")
     return all(child.is_file() and not child.is_symlink()
                and (child.name in tracked or pattern.fullmatch(child.name))
                for child in directory.iterdir())
@@ -124,7 +136,7 @@ def check_files(path, row, include_caches, *, doki, snapshot):
         dirs = ignored.parts if name.endswith("/") else ignored.parts[:-1]
         if TEST_CACHES.intersection(dirs):
             continue
-        if doki and name in DOKI_OUTPUTS:
+        if doki and (name in DOKI_OUTPUTS or re.fullmatch(r"frontend/\.next-verify-[0-9a-f]{10}/", name)):
             outputs.add(name)
         elif doki and (name == "backend/data/" or (not name.endswith("/") and ignored.parts[:-1] == ("backend", "data"))):
             if data_checked is None:
@@ -136,6 +148,13 @@ def check_files(path, row, include_caches, *, doki, snapshot):
             if not data_checked:
                 return "有其他 Git 忽略的文件 " + name
             outputs.add("backend/data/")
+        elif doki and name in (".yunxing/validation/", "frontend/test-results/"):
+            directory = path / name
+            if (directory.is_symlink() or directory.resolve() != directory or not directory.is_dir()
+                    or any(name != "frontend/test-results/" or f.name != ".last-run.json"
+                           or f.is_symlink() or not f.is_file() for f in directory.iterdir())):
+                return "有其他 Git 忽略的文件 " + name
+            outputs.add(name)
         elif name.endswith("/") and ignored.name in DEPENDENCIES:
             dependencies.append(name)
         else:
@@ -249,6 +268,9 @@ def plan_branches(repo, config, item, record, path, row, include_caches, *, cach
         return "禁止删除默认分支"
     if row["remote_sha"] and item["metadata"].get("mtw_remote") != remote:
         return "远端分支缺少匹配的工单交付登记"
+    published = _extract_published_commit(item["metadata"])
+    if row["remote_sha"] and published and row["remote_sha"] != published:
+        return "远端分支已离开交付提交"
     shas = {row["head"], row["local_sha"], row["remote_sha"]} - {None}
     if shas:
         _ensure_target_object(repo, target, row["target_sha"])
@@ -258,14 +280,22 @@ def plan_branches(repo, config, item, record, path, row, include_caches, *, cach
     return None
 
 
-def remove_group(repo, config, path, row, include_caches):
+def remove_group(repo, config, path, row, include_caches, *, local_only=False, before_remove=None):
     """Use exact old object IDs for both deletions. A rejected push leaves the checkout intact."""
     target, remote = config["branch"], row["remote"]
     doki = config["repository"] == DOKI_REPO
     check_origin(repo, config["repository"])
-    state_check = (lambda: local_check(repo, path, row, include_caches, doki=doki)) if path.exists() else (lambda: _check_branch_only(repo, row))
-    if row["remote_sha"]:
+    def state_check():
+        if path.exists() != (row["head"] is not None):
+            return "工作树登记已变化"
+        if path.exists():
+            return local_check(repo, path, row, include_caches, doki=doki)
+        return _check_branch_only(repo, row)
+
+    if row["remote_sha"] and not local_only:
         default, target_sha, remote_sha = remote_heads(repo, target, remote)
+        if before_remove:
+            before_remove()
         if (target_sha != row["target_sha"] or remote_sha != row["remote_sha"]
                 or default in (remote, row["branch"]) or state_check()):
             raise ValueError("清理前分支或工作树已变化")
@@ -274,8 +304,11 @@ def remove_group(repo, config, path, row, include_caches):
             f"--force-with-lease={ref}:{row['remote_sha']}", "origin", ":" + ref, timeout=90)
         row["completed"].append("remote")
     default, target_sha, remote_sha = remote_heads(repo, target, remote)
-    if remote_sha or target_sha != row["target_sha"] or default in (row["branch"], remote):
+    if (remote_sha != (row["remote_sha"] if local_only else None)
+            or target_sha != row["target_sha"] or default in (row["branch"], remote)):
         raise ValueError("远端分支状态变化")
+    if before_remove:
+        before_remove()
     if state_check():
         raise ValueError("本地工作树状态变化")
     if path.exists():
@@ -290,6 +323,10 @@ def remove_group(repo, config, path, row, include_caches):
             except (RuntimeError, OSError):
                 if attempt == 0 and path.exists():
                     time.sleep(0.5)
+                    if before_remove:
+                        before_remove()
+                    if row["generated"] or state_check():
+                        raise ValueError("重试前工作树已变化")
                     continue
                 raise
         row["completed"].append("worktree")
@@ -362,6 +399,21 @@ def _extract_published_commit(meta):
     if len(pub_parts) == 4 and valid_sha(pub_parts[2]):
         return pub_parts[2]
     return None
+
+
+def confirm_closed(cli_fn, config, item):
+    """Recheck immediately before deleting: Git and origin inspection may take minutes."""
+    iid = item["id"]
+    with api.uncached_reads():
+        fresh = cli_fn("issue", "get", iid)
+        fields = ("mtw_native_scope", "mtw_issue_workspace", "mtw_remote", "mtw_ticket", "mtw_consumed",
+                  "mtw_native_handoff", "mtw_merged", "mtw_published", "mtw_pr")
+        if (fresh.get("id") != iid or fresh.get("project_id") != config["project"]
+                or fresh.get("workspace_id", config["workspace"]) != config["workspace"]
+                or fresh.get("status") != item.get("status")
+                or any((fresh.get("metadata") or {}).get(k) != item["metadata"].get(k) for k in fields)
+                or cli_fn("issue", "runs", iid, "--active") != []):
+            raise ValueError("工单、交接或活动 Run 已变化")
 
 
 def cleanup_merged_issue(
@@ -450,9 +502,7 @@ def cleanup_merged_issue(
         except (ValueError, TypeError):
             record = None
         if isinstance(record, dict) and isinstance(record.get("path"), str):
-            worktree_roles = ("Devbot", "Featurebot", "Scanbot", "Testcasebot", "Testbot", "Reviewbot", "Verifybot")
-            dev_ids = {n["runtime_id"] for n in nodes if n["role"] in worktree_roles
-                       and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
+            dev_ids = workspace_runtimes(nodes, policy)
             rt_rows = None
             if isinstance(runtimes_by_id, dict):
                 rt_rows = list(runtimes_by_id.values())
@@ -461,19 +511,13 @@ def cleanup_merged_issue(
                     rt_rows = cli_fn("runtime", "list")
                 except Exception:
                     rt_rows = []
-            daemons = {
-                r["id"]: r["daemon_id"]
-                for r in (rt_rows or ())
-                if isinstance(r, dict)
-                and r.get("id") in dev_ids
-                and r.get("owner_id") == config["owner"]
-                and r.get("workspace_id") == config["workspace"]
-                and r.get("daemon_id")
-            }
+            daemons = workspace_daemons(config, rt_rows or (), dev_ids)
             path = Path(record["path"])
             row = dict(path=str(path), issue=ident, branch=record.get("branch"), completed=[])
             reason = check_issue(item, record, path, config, policy, daemons)
-            if not reason and cli_fn is not None:
+            if not reason and cli_fn is None:
+                reason = "无法核实活动 Run"
+            if not reason:
                 try:
                     active_runs = cli_fn("issue", "runs", iid, "--active")
                 except Exception:
@@ -484,7 +528,8 @@ def cleanup_merged_issue(
                 has_local = path.exists() or bool(record.get("branch") and local_tip(repo, record["branch"]))
                 reason = plan_branches(repo, config, item, record, path, row, include_caches)
                 if not reason and (has_local or row.get("remote_sha")):
-                    remove_group(repo, config, path, row, include_caches)
+                    remove_group(repo, config, path, row, include_caches,
+                                 before_remove=lambda: confirm_closed(cli_fn, config, item))
                     return dict(
                         ok=True,
                         mode="local_and_remote",
@@ -498,8 +543,10 @@ def cleanup_merged_issue(
     rem_res = _cleanup_remote()
     completed = ["remote"] if rem_res.get("deleted") else []
     return dict(
-        ok=bool(rem_res.get("deleted") or rem_res.get("already_deleted")),
+        ok=not raw_ws and bool(rem_res.get("deleted") or rem_res.get("already_deleted")),
         mode="remote_fallback",
+        local="deferred" if raw_ws else "not_registered",
+        remote_ok=bool(rem_res.get("deleted") or rem_res.get("already_deleted")),
         issue=ident,
         completed=completed,
         remote=rem_res,
@@ -522,14 +569,16 @@ def check_issue(item, record, path, config, policy, daemons):
         return "登记路径不符"
     if item.get("status") not in ("done", "cancelled", "canceled"):
         return "工单尚未关闭"
-    if meta.get("mtw_native_handoff") or meta.get("mtw_ticket") != meta.get("mtw_consumed"):
+    if (meta.get("mtw_native_handoff") or not meta.get("mtw_ticket")
+            or meta.get("mtw_ticket") != meta.get("mtw_consumed")):
         return "仍有交接或未消费的票据"
     return None
 
 
-def cleanup(home, *, issues=(), apply=False, include_caches=False):
+def local_installation(home):
     home = Path(home).absolute()
-    if home.resolve() != home or any(home.glob("local-node-*.json.new")):
+    if (home.resolve() != home or any(home.glob("local-node-*.json.new"))
+            or any((home / flag).exists() for flag in ("cleanup-state.json", "admin-switch.json"))):
         raise ValueError("请使用原安装目录，先完成未结束的节点更新")
     if any(p.is_symlink() or p.resolve() != p for p in home.glob("*.json")):
         raise ValueError("安装记录发生重定向")
@@ -542,11 +591,15 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
     root = Path(policy["root"])
     if root.resolve() != root or root.is_symlink():
         raise ValueError("工单工作树根目录发生重定向")
-    worktree_roles = ("Devbot", "Featurebot", "Scanbot", "Testcasebot", "Testbot", "Reviewbot", "Verifybot")
-    dev_ids = {n["runtime_id"] for n in nodes if n["role"] in worktree_roles
-               and n.get("issue_workspace_policy") == policy and n.get("runtime_id")}
+    dev_ids = workspace_runtimes(nodes, policy)
     if not dev_ids:
         raise ValueError("未找到本套登记的 Dev 工单工作树策略")
+    return config, repo, policy, dev_ids
+
+
+def cleanup(home, *, issues=(), apply=False, include_caches=False):
+    config, repo, policy, dev_ids = local_installation(home)
+    root = Path(policy["root"])
     output = dict(mode="apply" if apply else "preview", root=str(root), target=config["branch"],
                   eligible=[], removed=[], kept=[], failed=[])
     paths = sorted(root.iterdir()) if root.exists() else []
@@ -555,8 +608,7 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
     workspace = api.check_scope(config)
     if api.cli("user", "profile", "get")["id"] != config["owner"]:
         raise ValueError("当前账号与本机安装账号不符")
-    daemons = {r["id"]: r["daemon_id"] for r in api.cli("runtime", "list")
-               if r["id"] in dev_ids and r["owner_id"] == config["owner"] and r["workspace_id"] == workspace}
+    daemons = workspace_daemons(config, api.cli("runtime", "list"), dev_ids)
     by_path = {}
     for item in project_issues(config, api.cli, fields="id,identifier,project_id,status,metadata"):
         raw = (item.get("metadata") or {}).get("mtw_issue_workspace")
@@ -616,7 +668,8 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False):
         elif apply:
             row["completed"] = []
             try:
-                remove_group(repo, config, path, row, include_caches)
+                remove_group(repo, config, path, row, include_caches,
+                             before_remove=lambda: confirm_closed(api.cli, config, item))
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
                 output["failed"].append(dict(row, reason="清理中断，请核实已完成步骤及远端状态后重新预览"))
                 break

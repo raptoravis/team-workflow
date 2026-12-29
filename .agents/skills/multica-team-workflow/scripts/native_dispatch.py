@@ -3158,6 +3158,9 @@ class NativeDispatcher:
                 mode=res.get("mode"),
                 completed=res.get("completed", []),
                 ok=bool(res.get("ok")),
+                local=res.get("local"),
+                remote_ok=res.get("remote_ok"),
+                kept_reason=(res.get("kept_reason") or "").split("文件 ")[0] or None,
             )
             return res
         except Exception as exc:
@@ -7866,6 +7869,11 @@ class NativeDispatcher:
                     if drain:
                         self._check_drain_qa_pool(open_issues)
                     self._run_dev_lane(open_issues)
+                    if self.runtime_home and not self.dry_run:
+                        from worktree_recovery import sweep
+                        recovered = sweep(self.runtime_home, self.io.cli, self.scope)
+                        if recovered:
+                            self._note("local_cleanup", outcomes=recovered)
                 elif self.mode in ("qa", "qa_handoff"):
                     self._run_qa_lane(open_issues)
                 if drain:

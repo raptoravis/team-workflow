@@ -106,6 +106,12 @@ def context(cli, args):
             for idx, r in enumerate(tail)
         ]
         result["older_threads"] = max(0, len(rows)-4)
+    if args.role in ("dev", "review", "testcase", "scan"):
+        from runtime_bundle import installed_home
+        from worktree_recovery import sweep
+        recovered = sweep(installed_home(__file__), cli, args.scope, exclude=iid)
+        if recovered:
+            result["local_cleanup"] = recovered
     return result
 
 
