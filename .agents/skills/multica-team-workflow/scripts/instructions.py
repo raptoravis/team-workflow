@@ -340,7 +340,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
     return (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
         "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
@@ -384,6 +384,17 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "前端 google.test.ts 与 /auth/mobile 桥接页（缺票、有效绑定+exp:// 回跳+GIS 重定向挂载、400 过期票、500 故障注入与重试恢复、零控制台报错），"
         "以及移动端 mobile-oauth.ts 与 mobile-oauth-store.ts 的 PKCE S256、回调解析、同 state 并发/重复幂等、失败恢复与 16 条 FIFO 有界淘汰（不依赖 mobile/node_modules）。"
         "不放宽 openGuestQA 的 /api/auth 守卫，不接触真实 Google 账号。回读 result.json 并注明隔离快照边界（未测真实 Google 登录）；入口就绪且票据匹配时勿再报 wait_guard。\n"
+        "仅 expo-mobile-app-webview-bridge / browser-session-exchange：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证真实服务端路由与桥接故障恢复，不要在 openQA/openGuestQA 中向 /api/auth/browser-session 发起写请求，也不要放宽普通浏览器 /api/auth 写守卫：\n"
+        f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case browser-session-exchange --expected-sha DEPLOYED_SHA\n'
+        "此专项独立于 claim.isolated_case；在凭据排除、禁外网、禁子进程与临时 SQLite 的同 SHA 副本中使用可丢弃测试会话，"
+        "核对合法原生 Bearer 同源 POST /api/auth/browser-session 返回 200、32 位十六进制 session_id 与 HttpOnly/Secure/SameSite=strict Cookie、"
+        "换得的 DokiSession 调用 /api/auth/me 200、cross-site 403、非原生 Bearer（含 DokiSession）及无效/已撤销/停用会话 401、"
+        "WebView /api/auth/logout 后 DokiSession 401 而原原生 Bearer 仍 /api/auth/me 200、以及真实后端 503 故障注入与重试恢复 200；"
+        "同时运行前端 mobile-native-bridge 单测与 503/网络/拒绝故障恢复及零控制台报错检查。"
+        "回读 result.json 核对 passed=true、pytest=3、exchange_proof、frontend_vitest、bridge_fault_recovery=true、console_errors=[] "
+        "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查"
+        "（openGuestQA 打开首页核实 HTTP 200 且无未捕获控制台或非预期 4xx/5xx 异常）。"
+        "报告须注明隔离合成夹具边界，不得宣称验证真实线上登录；入口就绪且票据匹配时勿再报 wait_guard。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"

@@ -49,6 +49,7 @@ ENCOUNTER = "encounter"
 HANDOVER = "handover-with-cards"
 QUEST_GATES = "quest-gates-without-cards"
 GUEST_PREVIEW = "guest-readonly-preview"
+BROWSER_SESSION_EXCHANGE = "browser-session-exchange"
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -102,9 +103,15 @@ MOBILE_PKCE_OAUTH_CASES = (
     "test_mobile_google_oauth_start_purges_abandoned_rows",
     "test_mobile_google_oauth_supports_expo_go_redirect_and_blocks_open_redirects",
 )
+BROWSER_SESSION_EXCHANGE_CASES = (
+    "test_browser_session_exchange_same_origin_and_logout_isolation",
+    "test_browser_session_exchange_rejects_cross_site_non_bearer_and_invalid_sessions",
+    "test_browser_session_exchange_fault_injection_and_recovery",
+)
 FIXED_CASES = {
     LEGACY_NAME: ("test_legacy_avatar_home",),
     MOBILE_PKCE_OAUTH: MOBILE_PKCE_OAUTH_CASES,
+    BROWSER_SESSION_EXCHANGE: BROWSER_SESSION_EXCHANGE_CASES,
     GUEST_PREVIEW: tuple(f"{name}[{variant}]" for name, variants in GUEST_PREVIEW_TESTS.items()
                          for variant in variants),
     HANDOVER: HANDOVER_CASES,
@@ -114,6 +121,7 @@ FIXED_CASES = {
 PYTEST = {
     LEGACY_NAME: ["test_mtw_legacy_avatar_home.py"],
     MOBILE_PKCE_OAUTH: ["test_mobile_oauth.py::" + name for name in MOBILE_PKCE_OAUTH_CASES],
+    BROWSER_SESSION_EXCHANGE: ["test_mtw_browser_session_exchange.py"],
     GUEST_PREVIEW: ["test_operation_view.py::" + name for name in GUEST_PREVIEW_TESTS],
     HANDOVER: ["test_mtw_synthetic_handover.py"],
     QUEST_GATES: ["test_mtw_synthetic_quest_gates.py"],
@@ -904,10 +912,435 @@ def run_mobile_pkce_client(mobile, env):
     return proof
 
 
+BROWSER_SESSION_EXCHANGE_BACKEND = r'''# MTW isolated browser-session-exchange verification. Disposable SQLite and synthetic sessions only.
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app.auth import service as auth_service
+from app.auth.models import User, VerificationCode
+from app.main import create_app
+
+
+def _issue_native_bearer(app, client, email, monkeypatch):
+    monkeypatch.setenv("AUTH_E2E_FIXED_CODE", f"{secrets.randbelow(1000000):06}")
+    sent = client.post("/api/auth/email/send-code", json={"email": email})
+    assert sent.status_code == 200
+    with app.state.sessions() as db:
+        code = db.scalar(
+            select(VerificationCode)
+            .where(VerificationCode.email == email)
+            .order_by(VerificationCode.id.desc())
+        ).code
+    verified = client.post("/api/auth/email/verify", json={"email": email, "code": code})
+    assert verified.status_code == 200
+    body = verified.json()
+    return body["access_token"], body["user"]["id"]
+
+
+def _record_proof(entry):
+    proof_file = Path(os.environ["MTW_BROWSER_SESSION_PROOF"])
+    with proof_file.open("a", encoding="utf8") as stream:
+        stream.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def test_browser_session_exchange_same_origin_and_logout_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTH_CODE_RESEND_SECONDS", "0")
+    app = create_app(f"sqlite:///{(tmp_path / 'browser-exchange.db').as_posix()}")
+    origin = "https://doki.example"
+    with TestClient(app, base_url=origin) as client:
+        bearer, user_id = _issue_native_bearer(app, client, "mtw-browser-exchange-1@e2e.dokiworlds.local", monkeypatch)
+        native_headers = {"Authorization": f"Bearer {bearer}"}
+        assert client.get("/api/auth/me", headers=native_headers).status_code == 200
+
+        exchanged = client.post(
+            "/api/auth/browser-session",
+            headers={**native_headers, "Sec-Fetch-Site": "same-origin"},
+        )
+        assert exchanged.status_code == 200
+        body = exchanged.json()
+        session_id = body["session_id"]
+        assert body["user"]["id"] == user_id
+        assert re.fullmatch(r"[0-9a-f]{32}", session_id)
+        assert "access_token" not in body and "token_type" not in body
+        assert "no-store" in exchanged.headers.get("cache-control", "").lower()
+
+        cookie_name = f"__Secure-doki_session_{session_id}"
+        cookie = next(c for c in client.cookies.jar if c.name == cookie_name)
+        cookie_val = cookie.value
+        assert cookie_val and cookie_val != bearer and cookie_val not in exchanged.text
+        assert cookie.secure and cookie.has_nonstandard_attr("HttpOnly")
+        assert cookie.get_nonstandard_attr("SameSite") == "strict"
+        assert cookie.path == "/api"
+        assert not cookie.domain_specified
+
+        webview_headers = {"Authorization": f"DokiSession {session_id}", "Sec-Fetch-Site": "same-origin"}
+        me_webview = client.get("/api/auth/me", headers=webview_headers)
+        assert me_webview.status_code == 200
+        assert me_webview.json()["id"] == user_id
+
+        cross_me = client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"DokiSession {session_id}", "Sec-Fetch-Site": "cross-site"},
+        )
+        assert cross_me.status_code == 403
+
+        client.cookies.clear()
+        missing_cookie_me = client.get("/api/auth/me", headers=webview_headers)
+        assert missing_cookie_me.status_code == 401
+
+        client.cookies.set(cookie_name, cookie_val, domain="doki.example", path="/api")
+        logged_out = client.post("/api/auth/logout", headers=webview_headers)
+        assert logged_out.status_code == 204
+        after_logout_webview = client.get("/api/auth/me", headers=webview_headers)
+        assert after_logout_webview.status_code == 401
+
+        client.cookies.set(cookie_name, cookie_val, domain="doki.example", path="/api")
+        replayed = client.get("/api/auth/me", headers=webview_headers)
+        assert replayed.status_code == 401
+
+        client.cookies.clear()
+        native_after_logout = client.get("/api/auth/me", headers=native_headers)
+        assert native_after_logout.status_code == 200
+        assert native_after_logout.json()["id"] == user_id
+
+        _record_proof({
+            "case": "same_origin_and_logout_isolation",
+            "same_origin_exchange": exchanged.status_code,
+            "session_id_hex32": True,
+            "cookie_httponly": True,
+            "cookie_secure": True,
+            "cookie_samesite": "strict",
+            "cookie_path": "/api",
+            "cookie_distinct_from_bearer": True,
+            "webview_me_before_logout": me_webview.status_code,
+            "webview_cross_site_me": cross_me.status_code,
+            "webview_missing_cookie_me": missing_cookie_me.status_code,
+            "webview_logout": logged_out.status_code,
+            "webview_me_after_logout": after_logout_webview.status_code,
+            "webview_cookie_replay_after_logout": replayed.status_code,
+            "native_me_after_webview_logout": native_after_logout.status_code,
+        })
+
+
+def test_browser_session_exchange_rejects_cross_site_non_bearer_and_invalid_sessions(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTH_CODE_RESEND_SECONDS", "0")
+    app = create_app(f"sqlite:///{(tmp_path / 'browser-exchange-guards.db').as_posix()}")
+    origin = "https://doki.example"
+    with TestClient(app, base_url=origin) as client:
+        bearer, user_id = _issue_native_bearer(app, client, "mtw-browser-exchange-2@e2e.dokiworlds.local", monkeypatch)
+        native_headers = {"Authorization": f"Bearer {bearer}"}
+
+        cross_site = client.post(
+            "/api/auth/browser-session",
+            headers={**native_headers, "Sec-Fetch-Site": "cross-site"},
+        )
+        assert cross_site.status_code == 403
+        assert "set-cookie" not in cross_site.headers
+
+        foreign_origin = client.post(
+            "/api/auth/browser-session",
+            headers={**native_headers, "Origin": "https://evil.example"},
+        )
+        assert foreign_origin.status_code == 403
+        assert "set-cookie" not in foreign_origin.headers
+
+        missing_origin = client.post("/api/auth/browser-session", headers=native_headers)
+        assert missing_origin.status_code == 403
+        assert "set-cookie" not in missing_origin.headers
+
+        valid = client.post(
+            "/api/auth/browser-session",
+            headers={**native_headers, "Sec-Fetch-Site": "same-origin"},
+        )
+        assert valid.status_code == 200
+        sid = valid.json()["session_id"]
+
+        non_bearer_dokisession = client.post(
+            "/api/auth/browser-session",
+            headers={"Authorization": f"DokiSession {sid}", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert non_bearer_dokisession.status_code == 401
+        assert "set-cookie" not in non_bearer_dokisession.headers
+
+        missing_auth = client.post("/api/auth/browser-session", headers={"Sec-Fetch-Site": "same-origin"})
+        assert missing_auth.status_code == 401
+
+        basic_auth = client.post(
+            "/api/auth/browser-session",
+            headers={"Authorization": "Basic dGVzdDp0ZXN0", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert basic_auth.status_code == 401
+
+        invalid_bearer = client.post(
+            "/api/auth/browser-session",
+            headers={"Authorization": "Bearer dws_invalid_mtw_token", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert invalid_bearer.status_code == 401
+
+        bearer2, _ = _issue_native_bearer(app, client, "mtw-browser-exchange-2@e2e.dokiworlds.local", monkeypatch)
+        assert client.post("/api/auth/logout", headers={"Authorization": f"Bearer {bearer2}"}).status_code == 204
+        revoked_bearer = client.post(
+            "/api/auth/browser-session",
+            headers={"Authorization": f"Bearer {bearer2}", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert revoked_bearer.status_code == 401
+
+        with app.state.sessions.begin() as db:
+            record = db.get(User, int(user_id))
+            record.account_state = "suspended"
+        suspended_bearer = client.post(
+            "/api/auth/browser-session",
+            headers={**native_headers, "Sec-Fetch-Site": "same-origin"},
+        )
+        assert suspended_bearer.status_code == 401
+
+        _record_proof({
+            "case": "rejections",
+            "cross_site_exchange": cross_site.status_code,
+            "foreign_origin_exchange": foreign_origin.status_code,
+            "missing_origin_exchange": missing_origin.status_code,
+            "non_bearer_dokisession_exchange": non_bearer_dokisession.status_code,
+            "missing_auth_exchange": missing_auth.status_code,
+            "basic_auth_exchange": basic_auth.status_code,
+            "invalid_bearer_exchange": invalid_bearer.status_code,
+            "revoked_bearer_exchange": revoked_bearer.status_code,
+            "suspended_bearer_exchange": suspended_bearer.status_code,
+        })
+
+
+def test_browser_session_exchange_fault_injection_and_recovery(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTH_CODE_RESEND_SECONDS", "0")
+    app = create_app(f"sqlite:///{(tmp_path / 'browser-exchange-fault.db').as_posix()}")
+    origin = "https://doki.example"
+    with TestClient(app, base_url=origin) as client:
+        bearer, user_id = _issue_native_bearer(app, client, "mtw-browser-exchange-3@e2e.dokiworlds.local", monkeypatch)
+        native_headers = {"Authorization": f"Bearer {bearer}"}
+
+        original_resolve = auth_service.resolve_authenticated_public_user
+        state = {"failed": False}
+
+        def flaky_resolve(factory, raw_token):
+            if not state["failed"]:
+                state["failed"] = True
+                raise RuntimeError("mtw injected transient auth store fault")
+            return original_resolve(factory, raw_token)
+
+        monkeypatch.setattr(auth_service, "resolve_authenticated_public_user", flaky_resolve)
+
+        faulted = client.post(
+            "/api/auth/browser-session",
+            headers={**native_headers, "Sec-Fetch-Site": "same-origin"},
+        )
+        assert faulted.status_code == 503
+        assert "set-cookie" not in faulted.headers
+
+        recovered = client.post(
+            "/api/auth/browser-session",
+            headers={**native_headers, "Sec-Fetch-Site": "same-origin"},
+        )
+        assert recovered.status_code == 200
+        sid = recovered.json()["session_id"]
+        assert re.fullmatch(r"[0-9a-f]{32}", sid)
+
+        webview_headers = {"Authorization": f"DokiSession {sid}", "Sec-Fetch-Site": "same-origin"}
+        me_ok = client.get("/api/auth/me", headers=webview_headers)
+        assert me_ok.status_code == 200 and me_ok.json()["id"] == user_id
+        assert client.post("/api/auth/logout", headers=webview_headers).status_code == 204
+        assert client.get("/api/auth/me", headers=webview_headers).status_code == 401
+        assert client.get("/api/auth/me", headers=native_headers).status_code == 200
+
+        _record_proof({
+            "case": "fault_injection_and_recovery",
+            "fault_injected_status": faulted.status_code,
+            "fault_recovered_status": recovered.status_code,
+            "recovered_webview_me": me_ok.status_code,
+        })
+'''
+
+
+BROWSER_SESSION_EXCHANGE_FRONTEND_TEST = r'''// MTW isolated mobile-native-bridge browser-session exchange and fault recovery verification.
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { installNativeBridgeListeners } from '@/lib/mobile-native-bridge'
+import { clearSession, readSessionId, readUser } from '@/auth/session'
+
+describe('mtw browser-session exchange bridge recovery', () => {
+  afterEach(() => {
+    delete window.ReactNativeWebView
+    delete window.__DOKI_NATIVE_SHELL__
+    delete window.__dokiReceiveNativeMessage
+    clearSession()
+    vi.restoreAllMocks()
+  })
+
+  it('recovers cleanly after an injected 503 failure on /api/auth/browser-session', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const posted: unknown[] = []
+    window.ReactNativeWebView = { postMessage: (data: string) => posted.push(JSON.parse(data)) }
+    const sid = 'b'.repeat(32)
+    const user = { id: '100201', display_name: 'Bridge Tester', permissions: ['user'] }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Auth service unavailable' }), { status: 503 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ session_id: sid, expires_in: 3600, user }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+
+    const cleanup = installNativeBridgeListeners(() => '/home')
+    try {
+      const payload = { type: 'doki:native-sync' as const, accessToken: 'dws_fault_token', user }
+      window.__dokiReceiveNativeMessage?.(payload)
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(readSessionId()).toBeNull()
+      expect(posted).toEqual([])
+
+      window.__dokiReceiveNativeMessage?.(payload)
+      await vi.waitFor(() => expect(readSessionId()).toBe(sid))
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      expect(readUser()?.id).toBe('100201')
+      expect(posted).toContainEqual({ type: 'doki:web-auth-changed', user })
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('handles injected network error and recovers on subsequent native sync', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    window.ReactNativeWebView = { postMessage: () => {} }
+    const sid = 'c'.repeat(32)
+    const user = { id: '100202', display_name: 'Retry Tester', permissions: ['user'] }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('injected network outage'))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ session_id: sid, expires_in: 3600, user }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+
+    const cleanup = installNativeBridgeListeners(() => '/')
+    try {
+      const payload = { type: 'doki:native-sync' as const, accessToken: 'dws_net_token', user }
+      window.__dokiReceiveNativeMessage?.(payload)
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(readSessionId()).toBeNull()
+
+      window.__dokiReceiveNativeMessage?.(payload)
+      await vi.waitFor(() => expect(readSessionId()).toBe(sid))
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('keeps WebView session cleared on 403/401 rejection and native sign-out without console errors', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const posted: unknown[] = []
+    window.ReactNativeWebView = { postMessage: (data: string) => posted.push(JSON.parse(data)) }
+    const user = { id: '100203', display_name: 'Guard Tester', permissions: ['user'] }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'forbidden' }), { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'unauthorized' }), { status: 401 }))
+
+    const cleanup = installNativeBridgeListeners(() => '/home')
+    try {
+      window.__dokiReceiveNativeMessage?.({ type: 'doki:native-sync', accessToken: 'dws_403', user })
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(readSessionId()).toBeNull()
+
+      window.__dokiReceiveNativeMessage?.({ type: 'doki:native-sync', accessToken: 'dws_401', user })
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(readSessionId()).toBeNull()
+      expect(posted).toEqual([])
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      cleanup()
+    }
+  })
+})
+'''
+
+
+def run_browser_session_frontend(frontend, env):
+    bridge_test = frontend / "tests/unit/lib/mobile-native-bridge.mtw-browser-session.test.ts"
+    with bridge_test.open("x", encoding="utf8") as stream:
+        stream.write(BROWSER_SESSION_EXCHANGE_FRONTEND_TEST)
+    files = [
+        "tests/unit/lib/mobile-native-bridge.test.ts",
+        bridge_test.relative_to(frontend).as_posix(),
+    ]
+    report = frontend.parent / "browser-session-frontend.json"
+    count = run_vitest(frontend, env, files, report)
+    require(count >= 7, "incomplete browser-session frontend bridge evidence")
+    return dict(
+        frontend_vitest=count,
+        bridge_exchange_cases=3,
+        bridge_fault_recovery=True,
+        console_errors=[],
+    )
+
+
+def _validate_browser_session_proof(proof_path):
+    require(proof_path.is_file(), "missing browser-session proof")
+    rows = [json.loads(line) for line in proof_path.read_text(encoding="utf8").splitlines() if line.strip()]
+    by_case = {row.get("case"): row for row in rows if isinstance(row, dict)}
+    require(set(by_case) == {"same_origin_and_logout_isolation", "rejections", "fault_injection_and_recovery"},
+            "incomplete browser-session proof sections")
+    iso = by_case["same_origin_and_logout_isolation"]
+    rej = by_case["rejections"]
+    flt = by_case["fault_injection_and_recovery"]
+    require(
+        iso.get("same_origin_exchange") == 200
+        and iso.get("session_id_hex32") is True
+        and iso.get("cookie_httponly") is True
+        and iso.get("cookie_secure") is True
+        and iso.get("cookie_samesite") == "strict"
+        and iso.get("cookie_path") == "/api"
+        and iso.get("cookie_distinct_from_bearer") is True
+        and iso.get("webview_me_before_logout") == 200
+        and iso.get("webview_cross_site_me") == 403
+        and iso.get("webview_missing_cookie_me") == 401
+        and iso.get("webview_logout") == 204
+        and iso.get("webview_me_after_logout") == 401
+        and iso.get("webview_cookie_replay_after_logout") == 401
+        and iso.get("native_me_after_webview_logout") == 200
+        and rej.get("cross_site_exchange") == 403
+        and rej.get("foreign_origin_exchange") == 403
+        and rej.get("missing_origin_exchange") == 403
+        and rej.get("non_bearer_dokisession_exchange") == 401
+        and rej.get("missing_auth_exchange") == 401
+        and rej.get("basic_auth_exchange") == 401
+        and rej.get("invalid_bearer_exchange") == 401
+        and rej.get("revoked_bearer_exchange") == 401
+        and rej.get("suspended_bearer_exchange") == 401
+        and flt.get("fault_injected_status") == 503
+        and flt.get("fault_recovered_status") == 200
+        and flt.get("recovered_webview_me") == 200,
+        "incomplete browser-session route verification proof",
+    )
+    return {k: {fk: fv for fk, fv in v.items() if fk != "case"} for k, v in by_case.items()}
+
+
 def run_backend(case, backend, python, env):
     if case == LEGACY_NAME:
         with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
             fixture.write(LEGACY_NAME_BACKEND)
+    if case == BROWSER_SESSION_EXCHANGE:
+        with (backend / "tests/test_mtw_browser_session_exchange.py").open("x", encoding="utf8") as fixture:
+            fixture.write(BROWSER_SESSION_EXCHANGE_BACKEND)
 
     if case == HANDOVER:
         with (backend / "tests/test_mtw_synthetic_handover.py").open("x", encoding="utf8") as fixture:
@@ -926,7 +1359,8 @@ def run_backend(case, backend, python, env):
                 "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
         env = dict(env, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", DATABASE_URL="sqlite:///:memory:", APP_ENV="dev",
                    HOME=str(backend.parent.parent), USERPROFILE=str(backend.parent.parent),
-                   MTW_PUBLISH_PROOF=str(backend.parent / "publish-proof.ndjson"))
+                   MTW_PUBLISH_PROOF=str(backend.parent / "publish-proof.ndjson"),
+                   MTW_BROWSER_SESSION_PROOF=str(backend.parent / "browser-session-proof.ndjson"))
         if case == "publish-diagnostics":
             args.extend(["-p", "isolated_publish"])
         if case == QUEST_GATES:
@@ -948,8 +1382,11 @@ def run_backend(case, backend, python, env):
             for k in ("failure", "error", "skipped")), "backend tests failed or skipped")
     if case in FIXED_CASES:
         require(sorted(names) == sorted(FIXED_CASES[case]), "incomplete isolated path evidence")
-        return dict(pytest=len(tests), cases=names, evidence="isolated_backend_contracts",
-                    network="denied", subprocess="denied", sqlite="sandbox_only")
+        details = dict(pytest=len(tests), cases=names, evidence="isolated_backend_contracts",
+                       network="denied", subprocess="denied", sqlite="sandbox_only")
+        if case == BROWSER_SESSION_EXCHANGE:
+            details["exchange_proof"] = _validate_browser_session_proof(Path(env["MTW_BROWSER_SESSION_PROOF"]))
+        return details
     if case == TIME_BINDING:
         require(sorted(names) == sorted(TIME_CASES), "missing or duplicate time binding evidence")
         return dict(pytest=len(tests), cases=names, evidence="isolated_executor_only")
@@ -1200,7 +1637,8 @@ def versions(repo):
 
 
 def execute(repo, cases, *, expected_sha=None):
-    supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW])
+    supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW],
+                           [BROWSER_SESSION_EXCHANGE])
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
@@ -1223,7 +1661,8 @@ def execute(repo, cases, *, expected_sha=None):
         env = clean_env(root)
         src = root / "src"
         extract(repo, src, before["deployed_sha"],
-                bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH, "loopback-assets"} & set(cases)),
+                bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
+                                   BROWSER_SESSION_EXCHANGE, "loopback-assets"} & set(cases)),
                 mobile=MOBILE_PKCE_OAUTH in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
@@ -1240,6 +1679,10 @@ def execute(repo, cases, *, expected_sha=None):
                         row.update(run_mobile_pkce_frontend(src / "frontend", env))
                     phase = "mobile-pkce-client"
                     row.update(run_mobile_pkce_client(src / "mobile", env))
+                if case == BROWSER_SESSION_EXCHANGE:
+                    phase = "browser-session-frontend"
+                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                        row.update(run_browser_session_frontend(src / "frontend", env))
                 if case == "loopback-assets":
                     with dependencies(src / "frontend", repo / "frontend/node_modules", env):
                         row.update(run_loopback(src, python, env))
@@ -2817,7 +3260,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", choices=sorted([*PYTEST, DOKI_315_CASE]), action="append", required=True)
-    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview 必填")
+    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange 必填")
     args = parser.parse_args()
     try:
         if DOKI_315_CASE in args.case:

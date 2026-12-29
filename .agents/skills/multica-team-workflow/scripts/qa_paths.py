@@ -9,6 +9,7 @@ DOKI_MARKER = "MTW_NATIVE_QA_DOKI 1"
 ISOLATED_MARKER = "MTW_NATIVE_QA_ISOLATED 1"
 FIXED_MARKER = "MTW_NATIVE_QA_FIXED_PATHS 2"
 RETEST_MARKER = "MTW_DOKI_TECHNICAL_RETEST 1"
+BROWSER_SESSION_MARKER = "MTW_NATIVE_QA_BROWSER_SESSION 1"
 FIXED_RUNNERS = {
     "chapter-travel", "legacy-sqlite-migration", "loopback-assets",
     "guest-action-save", "legacy-name", "mobile-pkce-oauth",
@@ -315,6 +316,33 @@ def execution_gap(fid, path, requirements, capable):
 
 def runner_supported(worker, case):
     return bool(worker.get("isolated_qa") and (case not in FIXED_RUNNERS or worker.get("fixed_qa")))
+
+
+_SUPPLEMENTAL = {
+    ("expo-mobile-app-webview-bridge", "browser-session-exchange"): ("browser-session-exchange", set()),
+}
+
+
+def supplemental_case(fid, path, requirements):
+    """Select a scoped supplemental local suite without altering isolated_case bindings."""
+    entry = _SUPPLEMENTAL.get((fid, path["id"] if path else None))
+    if not entry:
+        return None
+    case, allowed = entry
+    if set(requirements) - allowed:
+        return None
+    return case
+
+
+def supplemental_supported(worker, case):
+    if case == "browser-session-exchange":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("browser_session_qa"))
+    return False
+
+
+def supplemental_gap(fid, path, requirements, capable):
+    case = supplemental_case(fid, path, requirements)
+    return ["isolated_qa:" + case] if case and not capable else []
 
 
 def repair_pending(item, scope, now):

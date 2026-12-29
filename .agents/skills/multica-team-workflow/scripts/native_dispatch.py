@@ -1601,9 +1601,28 @@ class NativeDispatcher:
         case = qa_paths.isolated_case(features[0], path, req)
         return case if case and any(qa_paths.runner_supported(w, case) for w in self._pool_status.get("qa", [])) else None
 
+    def _supplemental_case(self, item):
+        allowed_creators = {self.dispatcher_id, self.explore_agent_id} | set(self.issue_origin_ids)
+        if ((self.repository, self.branch) != qa_paths.DOKI or _is_refactor_qa_session(item)
+                or item.get("creator_type") != "agent" or item.get("creator_id") not in allowed_creators
+                or issue_meta(item).get("mtw_native_scope") != self.scope):
+            return None
+        description = item.get("description") or ""
+        marker = QA_SESSION_MARKER_RE.match(description)
+        features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", description, re.M)
+        if not marker or marker[1] != self.scope or len(features) != 1:
+            return None
+        path = qa_paths.read_marker(item)
+        focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
+        req = qa_paths.requirements(features[0], path, focus, True)
+        return qa_paths.supplemental_case(features[0], path, req)
+
     def _qa_predicate(self, item):
         if case := self._isolated_case(item):
             return lambda w: qa_paths.runner_supported(w, case)
+        if sup := self._supplemental_case(item):
+            base = _qa_eligibility(item)
+            return lambda w: qa_paths.supplemental_supported(w, sup) and (base(w) if base else True)
         return _qa_eligibility(item)
 
     def _qa_environment_gap(self, item):
@@ -1620,6 +1639,11 @@ class NativeDispatcher:
         missing += qa_paths.execution_gap(fid, path, req, any(
             qa_paths.runner_supported(w, qa_paths.isolated_case(fid, path, req))
             for w in self._pool_status.get("qa", [])))
+        if (self.repository, self.branch) == qa_paths.DOKI:
+            sup = qa_paths.supplemental_case(fid, path, req)
+            missing += qa_paths.supplemental_gap(fid, path, req, any(
+                qa_paths.supplemental_supported(w, sup)
+                for w in self._pool_status.get("qa", [])))
         if not missing or self._isolated_case(item):
             return False
         key = fid + "/" + (path["id"] if path else "legacy")
@@ -2396,6 +2420,12 @@ class NativeDispatcher:
                         has_qa_sweep=(QA_SWEEP_LINE in lines),
                         qa_paths=qa_paths.PATH_MARKER in lines,
                         fixed_qa=qa_paths.FIXED_MARKER in lines,
+                        browser_session_qa=(qa_paths.BROWSER_SESSION_MARKER in lines
+                                            and qa_paths.FIXED_MARKER in lines
+                                            and qa_paths.ISOLATED_MARKER in lines
+                                            and qa_paths.PATH_MARKER in lines
+                                            and qa_paths.DOKI_MARKER in lines
+                                            and (self.repository, self.branch) == qa_paths.DOKI),
                         isolated_qa=(qa_paths.ISOLATED_MARKER in lines and qa_paths.PATH_MARKER in lines
                                      and qa_paths.DOKI_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         qa_capabilities=(qa_paths.CAPABILITIES if qa_paths.DOKI_MARKER in lines and
@@ -5910,6 +5940,11 @@ class NativeDispatcher:
                         missing = ["isolated_qa:" + requested]
                         gaps[f"{fid}/{path['id']}"] = missing
                         continue
+                    sup = qa_paths.supplemental_case(fid, path, path["requires"] if path else []) if doki else None
+                    sup_capable = any(qa_paths.supplemental_supported(w, sup) for w in self._pool_status.get("qa", [])) if sup else False
+                    if sup and not sup_capable:
+                        gaps[f"{fid}/{path['id']}"] = ["isolated_qa:" + sup]
+                        continue
                     isolated = requested if capable else None
                     if not isolated and path and (missing := [r for r in path["requires"] if r in qa_paths.UNAVAILABLE]):
                         gaps[f"{fid}/{path['id']}"] = missing
@@ -5917,7 +5952,9 @@ class NativeDispatcher:
                     if key in occupied:
                         continue
                     worker = self._select_worker("qa", predicate=lambda w: (
-                        qa_paths.runner_supported(w, isolated) if isolated else qa_paths.supports(w, path)))
+                        qa_paths.runner_supported(w, isolated) if isolated
+                        else (qa_paths.supplemental_supported(w, sup) and qa_paths.supports(w, path)) if sup
+                        else qa_paths.supports(w, path)))
                     if not worker:
                         if path and not any(qa_paths.supports(w, path) for w in self._pool_status.get("qa", [])):
                             gaps[f"{fid}/{path['id']}"] = path["requires"] or ["qa_paths"]
@@ -6891,7 +6928,12 @@ class NativeDispatcher:
                             and prior.get("ticket") == meta.get("mtw_ticket") == retry["ticket"]
                             and not prior.get("isolated_case")):
                         runner = self._isolated_case(item)
-                        replacement = (runner in qa_paths.FIXED_RUNNERS or (
+                        sup = self._supplemental_case(item)
+                        sup_ready = bool(
+                            retry["reason"] == "wait_guard" and sup
+                            and any(qa_paths.supplemental_supported(w, sup) for w in self._pool_status.get("qa", []))
+                        )
+                        replacement = (runner in qa_paths.FIXED_RUNNERS or sup_ready or (
                             retry["reason"] == "wait_guard" and runner in ("billing", "campaign", "transfer")))
                     if (retry and retry["ticket"] == meta.get("mtw_consumed")
                             and retry["retry_at"] > self.io.now().timestamp()
