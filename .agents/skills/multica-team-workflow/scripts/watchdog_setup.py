@@ -387,6 +387,8 @@ def finalize_watchdog_binding(home, state, runner, api, *, existing_autopilot_id
         "command_name": runner["command_name"],
     }
     save(Path(home) / "watchdog-binding.json", binding)
+    from bot_avatars import sync_bound_avatar
+    sync_bound_avatar(api, "Watchdogbot", binding, state["owner"], apply=True)
     return binding
 
 

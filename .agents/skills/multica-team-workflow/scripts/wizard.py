@@ -810,7 +810,7 @@ def roster(config, agents, previous):
         data["repo_dir"] = config["repo_dir"]
     if config.get("installation_mode"):
         data["installation_mode"] = config["installation_mode"]
-    for field in ("postfix","node_postfix","set_id","machine","member","managed_task_environment","worktree_root"):
+    for field in ("postfix","node_postfix","set_id","machine","member","managed_task_environment","worktree_root","avatar_palettes"):
         if field in config:
             data[field] = config[field]
     data["excluded_labels"] = previous.get("excluded_labels", ["ai-fix"])
@@ -1440,6 +1440,13 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
     )
     options.installation_mode = "admin" if args.team else "member"
     options.previous = old
+    from avatar_palettes import assign_palettes
+    avatar_assignments = dict(previous.get("avatar_palettes") or {})
+    for account, preset in (old.get("avatar_palettes") or {}).items():
+        if account in avatar_assignments and avatar_assignments[account] != preset:
+            raise ValueError("当前用户的头像色系与共享配置不一致，请先核对 avatar_palettes")
+        avatar_assignments[account] = preset
+    options.avatar_palettes = assign_palettes((), avatar_assignments)
     member_scope = dict(workspace=space["id"], project=project["id"], owner=user["id"],
                         repository=project_scope["repository"], branch=branch, member=member,
                         set_id=args.set_id, profile=profile.get())
