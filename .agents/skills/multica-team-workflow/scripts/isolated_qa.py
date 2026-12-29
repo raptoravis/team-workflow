@@ -2657,7 +2657,14 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                             row.setdefault("failure", code)
                             row.setdefault("failures", []).append(code)
                         print(case, row.get("failure", "passed"), flush=True)
-    require(versions(repo) == before, "version changed during isolated checks")
+    try:
+        after = versions(repo)
+        require(after == before, "version changed during isolated checks")
+    except Exception as exc:
+        result.update(passed=False, eligible_for_acceptance=False, verification_failure=type(exc).__name__,
+                      finished_at=datetime.now(timezone.utc).isoformat())
+        save(evidence / "failure.json", result)
+        raise
     result.update(passed=all(row["passed"] for row in result["cases"].values()),
                   finished_at=datetime.now(timezone.utc).isoformat())
     save(evidence / "result.json", result)

@@ -16,6 +16,26 @@ import isolated_qa as runner
 
 
 class Sandbox(unittest.TestCase):
+    def test_version_drift_keeps_failed_test_diagnostics_without_passing_the_run(self):
+        sha='a'*40
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            diag=dict(exit_code=1,collected=4,failed_cases=[{'name':runner.CAPACITY_CASES[0],'kind':'failure'}])
+            with (patch.object(runner,'extract'),patch.object(runner,'prepare_matrix_python',return_value=Path(sys.executable)),
+                  patch.object(runner,'run_backend',side_effect=runner.BackendCheckError(diag)),
+                  patch.object(runner,'versions',return_value=dict(deployed_sha='b'*40))):
+                with self.assertRaisesRegex(ValueError,'version changed during'):
+                    runner._execute(root,[runner.CAPACITY_MIGRATION],expected_sha=sha,before=dict(mode='local',deployed_sha=sha))
+            records=list((root/'.yunxing/validation/evaluate-scenario').glob('*/failure.json'))
+            self.assertEqual(len(records),1)
+            result=json.loads(records[0].read_text(encoding='utf8'))
+            self.assertFalse(result['passed'])
+            self.assertFalse(result['eligible_for_acceptance'])
+            self.assertFalse(list(root.rglob('result.json')))
+            self.assertEqual(result['version']['deployed_sha'],sha)
+            self.assertEqual(result['cases'][runner.CAPACITY_MIGRATION]['backend_diagnostics'],diag)
+            self.assertEqual(result['verification_failure'],'ValueError')
+
     def test_backend_matrices_never_wait_for_managed_frontend(self):
         sha='a'*40
         with (patch.object(runner,'versions',return_value=dict(mode='local',deployed_sha=sha)),
