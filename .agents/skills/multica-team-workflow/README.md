@@ -141,9 +141,23 @@ stateDiagram-v2
 
 ### BOT 默认头像
 
-管理员和普通用户安装节点时，Devbot、Reviewbot、Verifybot、QAbot 分别使用技能包内置的战斗猫、防御猫、野兽猫、侦察猫头像。预览会列出待设置的头像，执行安装后自动上传至当前工作区。完整更新时也会为仍使用系统自动生成机器人头像或空头像的这四类托管节点补齐角色头像；已有自定义图片和 emoji 会保留，`--force` 也不会覆盖。其他角色沿用 Multica 默认头像。
+管理员和普通用户通过技能包创建节点时，会按角色自动上传内置头像至当前工作区，包括通过独立入口创建的 Watchdog、项目巡检、RSI 和 RSI 修复节点。
+
+| 角色 | 默认形象 |
+| --- | --- |
+| Dev / Review / Verify / QA | 战斗猫 / 防御猫 / 野兽猫 / 侦察猫 |
+| Dispatch / Issue / Feature | 边牧 / 鹈鹕 / 海狸 |
+| Explore / Testcase / General | 狐狸 / 浣熊 / 海豚 |
+| Patrol / Watchdog | 猫头鹰 / 杜宾犬 |
+| RSI / RSIFix | 章鱼 / 啄木鸟 |
+
+完整更新时也会为仍使用系统自动生成机器人头像或空头像的托管节点补齐角色头像；已有自定义图片和 emoji 会保留，`--force` 也不会覆盖。Scanbot 和 Testbot 的旧角色名分别沿用 Featurebot 和 Testcasebot 的头像。全部 14 张 PNG 均保存在技能包的 `avatars/` 中，十张动物头像的生成提示词与文件摘要见 `avatars/prompts.json`。
 
 头像上传中断时，已创建的 BOT ID 会保留，下次更新继续补齐，不重复创建 BOT。头像文件随 runtime release 分发，安装时无需访问来源工作区。
+
+Dev、Review、Verify 和 QA 另内置 12 套用户色系，共 48 张 PNG：保留四个角色原图，只添加用户专属色环和浅色底色。同一 Multica 用户 ID 的四个 BOT 使用同一套，改昵称不变色；不同用户分配不同的可用色系。分配记录保存在本套配置的 `avatar_palettes`，共享配置和本机已有记录优先沿用。新用户按已安装执行节点的创建先后分配空闲色系；迁移到其他机器时保留这份配置，可保持原分配。
+
+安装只选择和上传预生成 PNG，不调用生图服务、不处理图片，也不依赖 Pillow。全部 12 套已占用时会在写入前停止，需维护者先增加色系并离线预生成，不会与其他用户复用。已有自定义头像继续保留。维护者可按 `requirements-avatar-build.txt` 安装构建依赖，再运行 `python scripts/build_avatar_palettes.py` 重建内置版本。
 
 ### 仅使用创建人名下的 BOT
 

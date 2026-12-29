@@ -1,0 +1,437 @@
+{
+  "format": "mtw-user-avatar-palettes-v1",
+  "files": [
+    {
+      "file": "dev-blue.png",
+      "role": "dev",
+      "palette": "blue",
+      "label": "海蓝",
+      "accent": "#2563EB",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "39c597dfebacbda4d2f02e09a17ff6d984ff5aef469563f77ffd8063f6e26169"
+    },
+    {
+      "file": "dev-teal.png",
+      "role": "dev",
+      "palette": "teal",
+      "label": "青绿",
+      "accent": "#0F766E",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "3668e6f44deb430d18707d3bff29f4000e4daf6b0dbfbc398c305dc4178cc166"
+    },
+    {
+      "file": "dev-violet.png",
+      "role": "dev",
+      "palette": "violet",
+      "label": "紫罗兰",
+      "accent": "#7C3AED",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "66fea193f21a2d8196dadb6161a10298768378c06d49bce75df977c496705688"
+    },
+    {
+      "file": "dev-rose.png",
+      "role": "dev",
+      "palette": "rose",
+      "label": "玫红",
+      "accent": "#E11D48",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "15de5f27dc2dbac5a5e0f049d4c55e35d81b96d7989f9c19d7d660b94748e921"
+    },
+    {
+      "file": "dev-amber.png",
+      "role": "dev",
+      "palette": "amber",
+      "label": "琥珀",
+      "accent": "#B45309",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "b974f52b106bbbd282eaafede007fc0adf03f3444b1d3529557b0068f0705f2b"
+    },
+    {
+      "file": "dev-green.png",
+      "role": "dev",
+      "palette": "green",
+      "label": "森林绿",
+      "accent": "#15803D",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "3f40b1441dafbc1ddce12697f522c77adc15412a2eee4ab9f30373da396008ad"
+    },
+    {
+      "file": "dev-cyan.png",
+      "role": "dev",
+      "palette": "cyan",
+      "label": "湖青",
+      "accent": "#0891B2",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "1e09ff66d587d410543ed96bd20b295c3d7455e2eb2901a05d0c89567304ae0b"
+    },
+    {
+      "file": "dev-orange.png",
+      "role": "dev",
+      "palette": "orange",
+      "label": "橙色",
+      "accent": "#EA580C",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "cd16accaa0f7687a81f4767950995106d714b16600c23696573629b1367e161a"
+    },
+    {
+      "file": "dev-indigo.png",
+      "role": "dev",
+      "palette": "indigo",
+      "label": "靛蓝",
+      "accent": "#4338CA",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "b74533840e2314007c469f1acbaaf9cfbaf2cf351c6aef5c36d6924d33645e63"
+    },
+    {
+      "file": "dev-magenta.png",
+      "role": "dev",
+      "palette": "magenta",
+      "label": "洋红",
+      "accent": "#A21CAF",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "05b19ee5446279fcb4e2baeb9eba98da90b877d3b7bcd2c96901b84cf08b48c2"
+    },
+    {
+      "file": "dev-olive.png",
+      "role": "dev",
+      "palette": "olive",
+      "label": "橄榄绿",
+      "accent": "#657A18",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "657905033df9bc17dbb39e5fa6e0c57135bead388b83aec5985297db6170e7e8"
+    },
+    {
+      "file": "dev-slate.png",
+      "role": "dev",
+      "palette": "slate",
+      "label": "岩灰蓝",
+      "accent": "#475569",
+      "source_sha256": "16ecb8804ca5a0a58e729d66e8310d8ec5dec126c504cd87066f69e19570779b",
+      "sha256": "17497eb3579b3ba36ffd883e44b8ed62e21d53c0ac8cccd4cca00f7d49a93b3e"
+    },
+    {
+      "file": "review-blue.png",
+      "role": "review",
+      "palette": "blue",
+      "label": "海蓝",
+      "accent": "#2563EB",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "470894fbb60d44c5b8fcdc5ced96c4c9a87edfe4bc5e272757389026b712779f"
+    },
+    {
+      "file": "review-teal.png",
+      "role": "review",
+      "palette": "teal",
+      "label": "青绿",
+      "accent": "#0F766E",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "05c71b8f2ae4238deb5c39b979bb2483f7c8ba4b59008411e1b6399775fc117a"
+    },
+    {
+      "file": "review-violet.png",
+      "role": "review",
+      "palette": "violet",
+      "label": "紫罗兰",
+      "accent": "#7C3AED",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "eed6acc4a5efe4d304f258ad7ebf7189afdee3522cc1821e3d7710a518156e54"
+    },
+    {
+      "file": "review-rose.png",
+      "role": "review",
+      "palette": "rose",
+      "label": "玫红",
+      "accent": "#E11D48",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "424a5a1617cafbe5a5431948d3553c1002610ccc8a63ffdfd4d9e35049790c64"
+    },
+    {
+      "file": "review-amber.png",
+      "role": "review",
+      "palette": "amber",
+      "label": "琥珀",
+      "accent": "#B45309",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "c486b5c8302cb99f62cf3c58d37f42b3767d976d6b0ca088cdbf7b2fbb54d910"
+    },
+    {
+      "file": "review-green.png",
+      "role": "review",
+      "palette": "green",
+      "label": "森林绿",
+      "accent": "#15803D",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "8bc208093b81e5d78e0c224901bd4a8ba2a6e182fd09a19afd46ea4fa6dc94b3"
+    },
+    {
+      "file": "review-cyan.png",
+      "role": "review",
+      "palette": "cyan",
+      "label": "湖青",
+      "accent": "#0891B2",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "7672961a67f69f8e044fb153e0507a975065b8596172582dfe157ed8e4926fab"
+    },
+    {
+      "file": "review-orange.png",
+      "role": "review",
+      "palette": "orange",
+      "label": "橙色",
+      "accent": "#EA580C",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "50903a8cd6baf6e087bce76143562cb8e98a1314cf487e61b688655c98d3ca6e"
+    },
+    {
+      "file": "review-indigo.png",
+      "role": "review",
+      "palette": "indigo",
+      "label": "靛蓝",
+      "accent": "#4338CA",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "26eafad325f482c501c8020437bb2cd49ed9b3e94d09141fedbeadb7965066e9"
+    },
+    {
+      "file": "review-magenta.png",
+      "role": "review",
+      "palette": "magenta",
+      "label": "洋红",
+      "accent": "#A21CAF",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "3510e4f2f6d9570c6865f44a149ed4f99d6a17d9c0f41292add0c92e834d07e8"
+    },
+    {
+      "file": "review-olive.png",
+      "role": "review",
+      "palette": "olive",
+      "label": "橄榄绿",
+      "accent": "#657A18",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "70775e5ad1ff1bcfdf6e27b9f44057f8a06323f1e1f44f7223b924c1bf8dda41"
+    },
+    {
+      "file": "review-slate.png",
+      "role": "review",
+      "palette": "slate",
+      "label": "岩灰蓝",
+      "accent": "#475569",
+      "source_sha256": "1d1c2c02d54ab83bec89836b7f4614f03c2052bfbf36468a0af122a1db437690",
+      "sha256": "a224db1910479ccdca58e66464c4e309ad38718efe1e71fd36ec67550194663f"
+    },
+    {
+      "file": "verify-blue.png",
+      "role": "verify",
+      "palette": "blue",
+      "label": "海蓝",
+      "accent": "#2563EB",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "6826fd24516d9d35a70fb184cee5f8ec9f60325f0b7b917d43882e74e9ef0b6d"
+    },
+    {
+      "file": "verify-teal.png",
+      "role": "verify",
+      "palette": "teal",
+      "label": "青绿",
+      "accent": "#0F766E",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "dd15def4ed0cd53b985861c3d0a7e4e8a299784a56700f877049142e6763c390"
+    },
+    {
+      "file": "verify-violet.png",
+      "role": "verify",
+      "palette": "violet",
+      "label": "紫罗兰",
+      "accent": "#7C3AED",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "60a27e23dc172ceda7bb955d5b0663fdb97ce2b029259273fa93416e216715c5"
+    },
+    {
+      "file": "verify-rose.png",
+      "role": "verify",
+      "palette": "rose",
+      "label": "玫红",
+      "accent": "#E11D48",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "7bd86fcfb1cde45e5d2368441e55b0f8ae35096e99df3320edb59611e7997c7a"
+    },
+    {
+      "file": "verify-amber.png",
+      "role": "verify",
+      "palette": "amber",
+      "label": "琥珀",
+      "accent": "#B45309",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "03baa04a091a818a12c573bdb0aea179c4f9cb734718ccab85dba10bfbb20590"
+    },
+    {
+      "file": "verify-green.png",
+      "role": "verify",
+      "palette": "green",
+      "label": "森林绿",
+      "accent": "#15803D",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "ceafa8d839234dacb1b3a1c1b8d9b6f97bdd4edab29e821913f5819260b464aa"
+    },
+    {
+      "file": "verify-cyan.png",
+      "role": "verify",
+      "palette": "cyan",
+      "label": "湖青",
+      "accent": "#0891B2",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "ca2fe7213fbeddaf700451d88798e0b6e8e3c4012a5644b4c76314e23b784cfd"
+    },
+    {
+      "file": "verify-orange.png",
+      "role": "verify",
+      "palette": "orange",
+      "label": "橙色",
+      "accent": "#EA580C",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "bb38a059de3ab0d217ef2e54d2ec266c2e753f3ed762a6cc1323292580efad52"
+    },
+    {
+      "file": "verify-indigo.png",
+      "role": "verify",
+      "palette": "indigo",
+      "label": "靛蓝",
+      "accent": "#4338CA",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "d6e64ce5322fd478a927983a2b540a10d80595e0970018d20c854baa9355a061"
+    },
+    {
+      "file": "verify-magenta.png",
+      "role": "verify",
+      "palette": "magenta",
+      "label": "洋红",
+      "accent": "#A21CAF",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "e0742cd1d912d26948941bbe10378b800c5c4dda3c30bd84aa957d4b2729dc48"
+    },
+    {
+      "file": "verify-olive.png",
+      "role": "verify",
+      "palette": "olive",
+      "label": "橄榄绿",
+      "accent": "#657A18",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "d190d818466373b6607628d485407eee08cb9e14db6b5b43fb8b55002a068135"
+    },
+    {
+      "file": "verify-slate.png",
+      "role": "verify",
+      "palette": "slate",
+      "label": "岩灰蓝",
+      "accent": "#475569",
+      "source_sha256": "6aae8dd8acd42271ed01ff3eaa47d05b1d8ea6f69bdeab6bbd23e1158befe1c8",
+      "sha256": "ba7c82dfbb6a61d8820a2633d33c573370a25cc05eaf02730de16d5e2d677e54"
+    },
+    {
+      "file": "qa-blue.png",
+      "role": "qa",
+      "palette": "blue",
+      "label": "海蓝",
+      "accent": "#2563EB",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "aaffec015e5a881f672717285021549d7e2e7225122193782d4f0da53f18deb0"
+    },
+    {
+      "file": "qa-teal.png",
+      "role": "qa",
+      "palette": "teal",
+      "label": "青绿",
+      "accent": "#0F766E",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "a2be032d5cf5da5f391274cda86ee15df98bc73dfddeb13360ca34ae9b0d532f"
+    },
+    {
+      "file": "qa-violet.png",
+      "role": "qa",
+      "palette": "violet",
+      "label": "紫罗兰",
+      "accent": "#7C3AED",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "5f28b2a33c7069d12fcfe2595afd878935b061b346a5ab4cb0be54a369724b1c"
+    },
+    {
+      "file": "qa-rose.png",
+      "role": "qa",
+      "palette": "rose",
+      "label": "玫红",
+      "accent": "#E11D48",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "32218d1a8043e9b4b7d916a97b1cfb702fafcc2f3cc14703de955e918560000b"
+    },
+    {
+      "file": "qa-amber.png",
+      "role": "qa",
+      "palette": "amber",
+      "label": "琥珀",
+      "accent": "#B45309",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "34f5a888dbf5eb0c3df54be9d054834746ae9cd42f649fd895af438c786fb14e"
+    },
+    {
+      "file": "qa-green.png",
+      "role": "qa",
+      "palette": "green",
+      "label": "森林绿",
+      "accent": "#15803D",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "770ae73d1e2c4cc6ae47783be8a241e02b3356025ddc2ec3b07cefeede2e6c82"
+    },
+    {
+      "file": "qa-cyan.png",
+      "role": "qa",
+      "palette": "cyan",
+      "label": "湖青",
+      "accent": "#0891B2",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "6758de4e453be700f519349ad0498285904f6a1066b6242e26da35dda7b98bae"
+    },
+    {
+      "file": "qa-orange.png",
+      "role": "qa",
+      "palette": "orange",
+      "label": "橙色",
+      "accent": "#EA580C",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "7f6cfe1c4d84e24eac9d62b3f1bc91e4f884797e2942dfc435f8a284f4160c02"
+    },
+    {
+      "file": "qa-indigo.png",
+      "role": "qa",
+      "palette": "indigo",
+      "label": "靛蓝",
+      "accent": "#4338CA",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "6d5e072daa73576dc5ae58121bbe5489f22f417d9a1b31b148f397e5b2d02725"
+    },
+    {
+      "file": "qa-magenta.png",
+      "role": "qa",
+      "palette": "magenta",
+      "label": "洋红",
+      "accent": "#A21CAF",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "52f9fc60d5af5e33054a6d50b59442feecd7fdda0ebb8c1584e19aa15a5ea69d"
+    },
+    {
+      "file": "qa-olive.png",
+      "role": "qa",
+      "palette": "olive",
+      "label": "橄榄绿",
+      "accent": "#657A18",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "ff68b6e6a86a17bb3397935f164b68d82bb7d003c58e91e4c9ffed29c428851a"
+    },
+    {
+      "file": "qa-slate.png",
+      "role": "qa",
+      "palette": "slate",
+      "label": "岩灰蓝",
+      "accent": "#475569",
+      "source_sha256": "b6332fcb818b3d8db0852472f4477fe7c5b8ed2310c4a3a1131a78f9a6789162",
+      "sha256": "d758de1e234c51d64adcb983505eeb98fec151f13f8be78595320f78b8ca64f0"
+    }
+  ]
+}

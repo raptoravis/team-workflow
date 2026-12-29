@@ -10,6 +10,7 @@ import threading
 
 import multica_api
 from bot_avatars import apply_avatar, planned_avatar
+from avatar_palettes import WORKER_ROLES, worker_palette
 from setup_workflow import INACTIVE, matches_scope
 from multica_api import check_command_length, check_scope, cli, cli_command, hydrate_instructions, issues, labels, load, parallel_calls, parallel_reads, profile
 from native_contract import WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
@@ -341,6 +342,7 @@ def register(
     pending_release = set()
     planned = []
     avatars = []
+    palette = worker_palette(config, existing, owner)
     for index, node in enumerate(config["agents"]):
         name = node["agent_name"]
         concurrency = node.get("max_concurrent_tasks", 1)
@@ -362,6 +364,8 @@ def register(
         ):
             raise ValueError(f"节点 {name} 的注册信息与清单不匹配")
         current, environment_ready = snapshots[index]
+        if node.get("role") in WORKER_ROLES and palette:
+            node["avatar_palette"] = palette
         portrait = planned_avatar(node, current)
         if portrait:
             avatars.append((node, runtime["id"], portrait))
