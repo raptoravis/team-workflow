@@ -65,6 +65,7 @@ from native_contract import (
     DISPATCH_TRIGGERS,
     EXPLORE_LABEL,
     EXPLORE_LABELS,
+    EXPLORE_PERCENT_KEY,
     INTAKE_STAGE,
     is_explore_labels,
     dispatch_mode,
@@ -110,6 +111,7 @@ from native_contract import (
     needs_claim_history,
     optimization_grant,
     parse_candidate,
+    parse_explore_percent,
     parse_ticket,
     resolve_claim_run_chain,
     resolve_issue_priority,
@@ -6742,6 +6744,8 @@ class NativeDispatcher:
             return
         tip = self._gh_branch_tip()
         drafts = self._collect_probe_drafts(tip, open_issues, qa_items)
+        probe_count = len(drafts)
+        percent = parse_explore_percent(self._control_meta.get(EXPLORE_PERCENT_KEY))
 
         # Also plan an AI exploration (`mtw:type:explore`) draft if QA capacity is open and findings < 15.
         open_findings = sum(
@@ -6759,7 +6763,7 @@ class NativeDispatcher:
         ]
         qa_capacity = sum(max(0, int(w.get("limit", 1))) for w in qa_pool)
         explore_slots = min(max(0, qa_capacity - len(open_explore_work)), 6)
-        if open_findings < 15 and explore_slots > 0:
+        if open_findings < 15 and explore_slots > 0 and percent:
             all_issues = [
                 i for i in self._list_issues(include_closed=True)
                 if is_explore_labels(issue_labels(i))
@@ -6798,6 +6802,12 @@ class NativeDispatcher:
         elif open_findings >= 15:
             self._note("qa_paused_findings_cap", open_findings=open_findings)
 
+        # Round each batch independently, leaving probe drafts and target order intact.
+        eligible = len(drafts) - probe_count
+        if eligible and percent < 100:
+            keep = (eligible * percent + 50) // 100
+            del drafts[probe_count + keep:]
+            self._note("explore_scaled", percent=percent, eligible=eligible, kept=keep)
         if drafts:
             self._create_explore_intake_carrier(drafts=drafts, tip=tip)
 
