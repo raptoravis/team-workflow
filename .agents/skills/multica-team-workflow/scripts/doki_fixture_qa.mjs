@@ -6,7 +6,23 @@ import { createRequire } from 'node:module'
 import { acquireAccount, loopbackCookieHeader, saveSpaceGuard } from './doki_qa.mjs'
 
 const saves = new Set(['offered-quests', 'full-slots'])
-const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness', ...saves])
+const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness', 'editor-account-switch', ...saves])
+
+export function accountSwitchStorage(session) {
+  if (!/^[0-9a-f]{32}$/.test(session?.session_id) || !session.user?.id || session.isolated !== true) {
+    throw Error('Invalid synthetic account')
+  }
+  return [
+    ['dokiworlds:session-snapshot', JSON.stringify({ sessionId: session.session_id, user: session.user })],
+    ['dokiworlds:session-id', session.session_id],
+    ['dokiworlds:user', JSON.stringify(session.user)],
+  ]
+}
+
+export function preparedMutationAllowed(fixture, path, method, packId) {
+  // Account switching uses synthetic sessions through its private helper. The UI remains read-only.
+  return fixture !== 'editor-account-switch' && fixtureMutationAllowed(path, method, packId)
+}
 
 export function fixtureMutationAllowed(path, method, packId) {
   if (!['POST', 'PUT', 'PATCH'].includes(method)) return false
@@ -38,7 +54,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
     const scenario = saves.has(fixture) ? fixture : ''
     const login = await loginClient.post(server.origin + '/api/_verify/fixture-session?scenario=' + scenario)
     if (!login.ok()) throw Error('Prepared fixture login failed')
-    const session = await login.json()
+    let session = await login.json()
     if (session.scenario !== scenario || session.isolated !== true || !session.user?.id || !/^[0-9a-f]{32}$/.test(session.session_id)) {
       throw Error('Prepared QA identity mismatch')
     }
@@ -52,14 +68,15 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
     const origin = server.origin
     const endpoints = { A: server.backend_a, B: server.backend_b }
     const packId = session.creator_pack
-    const allowed = path => path.startsWith('/api/game/') || path.startsWith('/api/director/') || path === '/api/auth/me' ||
+    const allowed = path => (fixture === 'editor-account-switch' && path === '/api/home') ||
+      path.startsWith('/api/game/') || path.startsWith('/api/director/') || path === '/api/auth/me' ||
       /^\/api\/_verify\/handover\/(current|wrong-node|wrong-status|exit|failure)$/.test(path) ||
       path.startsWith('/api/creator/packs/' + packId + '/') ||
       path.startsWith('/api/dsh/authoring/packs/' + packId + '/')
     const requestFixture = async (path, options = {}, worker = 'A', cleanup = false) => {
       if (!endpoints[worker] || !allowed(path.split('?')[0])) throw Error('Outside prepared fixture scope')
       const method = (options.method || 'GET').toUpperCase()
-      if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !fixtureMutationAllowed(path.split('?')[0], method, packId) &&
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !preparedMutationAllowed(fixture, path.split('?')[0], method, packId) &&
         !(cleanup && fixture === 'full-slots' && method === 'DELETE' && path.startsWith('/api/game/save?'))) {
         throw Error('Outside prepared fixture write scope')
       }
@@ -82,13 +99,14 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       }
       if (new Set(pids).size !== 2) throw Error('Separate backend processes required')
       const me = await api('/api/auth/me')
-      if (!me.ok() || (await me.json()).id !== session.user.id) throw Error('Prepared fixture owner changed')
+      const identity = me.ok() ? await me.json() : {}
+      if (!me.ok() || identity.id !== session.user.id) throw Error('Prepared fixture owner changed (HTTP ' + me.status() + ')')
       return { sha, workers: pids.length, ownerVerified: true }
     }
     await context.route('**/*', async route => {
       const req = route.request(), url = new URL(req.url())
       if (url.origin !== origin) return route.abort('blockedbyclient')
-      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method()) && !fixtureMutationAllowed(url.pathname, req.method(), packId)) {
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method()) && !preparedMutationAllowed(fixture, url.pathname, req.method(), packId)) {
         return route.abort('blockedbyclient')
       }
       if (fixture === 'deck-preview-cache-freshness' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method()) &&
@@ -104,6 +122,52 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       return route.continue()
     })
     const page = await context.newPage()
+    let switched = false
+    const switchAccount = fixture !== 'editor-account-switch' ? undefined : async () => {
+      if (switched) throw Error('Synthetic account switch already used')
+      await check()
+      const previous = session.user.id
+      // Both identities are disposable SQLite users on the SHA-pinned loopback stack.
+      const preparation = await request.newContext()
+      const other = await context.newPage()
+      try {
+        const response = await preparation.post(origin + '/api/_verify/fixture-session')
+        if (!response.ok()) throw Error('Synthetic account preparation failed')
+        const next = await response.json()
+        const entries = accountSwitchStorage(next)
+        if (next.user.id === previous) throw Error('Distinct synthetic accounts required')
+        // Finish first-login role initialization before the UI starts parallel reads.
+        const headers = { Authorization: 'DokiSession ' + next.session_id, Origin: origin, 'Sec-Fetch-Site': 'same-origin' }
+        const cookie = await loopbackCookieHeader(preparation, origin, '/api/auth/me', headers)
+        if (cookie) headers.Cookie = cookie
+        const identity = await preparation.get(origin + '/api/auth/me', { headers })
+        if (!identity.ok() || (await identity.json()).id !== next.user.id) throw Error('Second synthetic identity unavailable')
+        await other.goto(origin + '/api/deploy-info')
+        // Queue reads across the short cookie/storage transition; old-account reads
+        // are cancelled rather than sent with the second identity's cookies.
+        let unlock
+        const gate = new Promise(resolve => { unlock = resolve })
+        const holdReads = async route => {
+          await gate
+          const authorization = route.request().headers().authorization
+          if (authorization && authorization !== 'DokiSession ' + next.session_id) return route.abort('aborted')
+          return route.fallback()
+        }
+        await context.route(origin + '/api/**', holdReads)
+        try {
+          switched = true
+          await context.addCookies((await preparation.storageState()).cookies)
+          // Cross-tab storage events exercise the product's real account-change cleanup.
+          await other.evaluate(rows => { for (const [key, value] of rows) localStorage.setItem(key, value) }, entries)
+          session = next
+        } finally { unlock(); await context.unroute(origin + '/api/**', holdReads) }
+      } finally { await other.close(); await preparation.dispose() }
+      await check()
+      const home = await api('/api/home')
+      if (!home.ok()) throw Error('Second synthetic account home unavailable')
+      const snapshot = await home.json()
+      return { distinct: true, userId: session.user.id, home: snapshot }
+    }
     const handover = async name => {
       await check()
       await context.addCookies([{ name: 'NEXT_LOCALE', value: 'zh-TW', url: origin }])
@@ -121,7 +185,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       return response.json()
     }) : undefined
     return { slot: account.slot, origin, browser, context, page, check, ensureSaveSpace,
-      fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover }, fixtureApi: api }
+      fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover, switchAccount }, fixtureApi: api }
   } catch (error) {
     if (browser) await browser.close()
     account.release()

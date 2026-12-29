@@ -340,7 +340,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
     return (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
         "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
@@ -395,6 +395,11 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查"
         "（openGuestQA 打开首页核实 HTTP 200 且无未捕获控制台或非预期 4xx/5xx 异常）。"
         "报告须注明隔离合成夹具边界，不得宣称验证真实线上登录；入口就绪且票据匹配时勿再报 wait_guard。\n"
+        "仅 character-creation-avatar-upgrade / editor-account-switch：使用下方 openQA(repo, runId, sha, {fixture: 'editor-account-switch'}) 专用回环隔离入口。"
+        "先打开 /home 及已有化身编辑器并延迟编辑器模块响应，再调用 qa.fixture.switchAccount()；该辅助入口只在同 SHA 临时 SQLite 中创建第二个合成账号，"
+        "通过同一浏览器上下文的另一个标签页触发真实 storage 身份变更事件，返回第二账号的 userId 与 home 快照，不返回会话凭据。"
+        "切换后放行模块，核对旧弹层关闭、旧化身未保存或选中、第二账号默认化身不变及零化身写请求，并核实 qa.check()。"
+        "普通 openQA 的 auth 写保护保持不变；不得自行放开 logout 或登录接口。报告注明隔离合成双账号边界，不宣称第三方登录验证。\n"
         "仅 doki-cli-sdk-authoring / locked-app-cli-entry：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证锁定 CLI 依赖与故障恢复，不要在只读仓库内执行 npm install/ci，也不要使用全局 @doki-app/cli：\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case locked-app-cli-entry --expected-sha DEPLOYED_SHA\n'
         "此专项独立于 claim.isolated_case；入口在凭据排除的同 SHA 一次性临时副本中核对 packages/doki-cli/package.json 的 private=true、"
@@ -404,6 +409,12 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "entry_tests（total=3、passed=3、failed=0）与 cli_proof，并结合一次同 SHA 本地网页只读健康检查"
         "（openGuestQA 打开 /create/cli 核实 HTTP 200 且无未捕获控制台或非预期 4xx/5xx 异常）。"
         "报告须注明隔离临时目录边界；入口就绪且票据匹配时勿再报 wait_fixture 或因缺本地依赖转人工。\n"
+        "仅 creator-english-copy-punctuation-closure / npc-payoff-refresh：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口确定性验证五类英文 NPC 临时行动卡收益提示（240 字符完整保留、超 240 字符提取末尾完整后果、超 240 字符不可分时依次回退作者 futurePayoffHint / 有规则依据的后果 / 无可用内容时省略）、卡片刷新保留、卡面与详情一致及模型异常故障恢复：\n"
+        f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case npc-payoff-refresh --expected-sha DEPLOYED_SHA\n'
+        "此专项独立于 claim.isolated_case；在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中通过真实 generate_live_causal_actions、merge_dynamic、refresh_ambient_proposals 与 GET /api/game/save 核对五类边界提示及故障恢复，并将真实后端投影出的刷新前后卡片交给前端 english-proposal-copy 与 ConversationActionCards 渲染验证卡面与详情一致及零控制台报错。"
+        "回读 result.json 核对 passed=true、pytest=6、payoff_proof、frontend_vitest、card_detail_parity=true、console_errors=[] "
+        "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 英文 V3 剧本页面实测或健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
+        "报告须区分隔离合成边界夹具与真实试玩范围；入口就绪且票据匹配时勿再报 wait_fixture。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"

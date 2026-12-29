@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { fixtureMutationAllowed } from '../scripts/doki_fixture_qa.mjs'
+import { fixtureMutationAllowed, preparedMutationAllowed, accountSwitchStorage } from '../scripts/doki_fixture_qa.mjs'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
@@ -36,6 +36,28 @@ import {
   verifyDeployment,
   verifyHeaderCreateLogin,
 } from '../scripts/doki_qa.mjs'
+
+test('account switch fixture denies all UI writes without broadening ordinary guards', () => {
+  for (const path of ['/api/auth/logout', '/api/auth/email/verify', '/api/home/avatars',
+    '/api/game/action', '/api/director/turn/stream', '/api/creator/packs/proj_fixture_owner/v3-framework']) {
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      assert.equal(preparedMutationAllowed('editor-account-switch', path, method, 'proj_fixture_owner'), false)
+    }
+  }
+  assert.equal(fixtureMutationAllowed('/api/auth/logout', 'POST', 'proj_fixture_owner'), false)
+  assert.equal(preparedMutationAllowed('handover-with-cards', '/api/game/action', 'POST', 'proj_fixture_owner'), true)
+})
+
+test('account switch accepts only isolated identities and stores an atomic product snapshot first', () => {
+  for (const session of [null, {}, { session_id: 'a'.repeat(32), user: { id: 1 } },
+    { session_id: 'bad', user: { id: 1 }, isolated: true }]) {
+    assert.throws(() => accountSwitchStorage(session), /Invalid synthetic account/)
+  }
+  const session = { session_id: 'a'.repeat(32), user: { id: 1 }, isolated: true }
+  const rows = accountSwitchStorage(session)
+  assert.equal(rows[0][0], 'dokiworlds:session-snapshot')
+  assert.deepEqual(JSON.parse(rows[0][1]), { sessionId: session.session_id, user: session.user })
+})
 
 test('prepared fixture writes stay on synthetic game state and the owned draft, excluding publication and billing', () => {
   const pack = 'proj_fixture_owner'

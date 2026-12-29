@@ -309,6 +309,8 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 ### 固定隔离测试与原单恢复
 
+`editor-account-switch` 可通过 `openQA(repo, runId, sha, {fixture: "editor-account-switch"})` 使用同 SHA 的本机回环夹具。先在 `/home` 的角色管理页打开编辑器并延迟按需模块，再调用 `qa.fixture.switchAccount()`，最后放行模块并核对旧弹层关闭、第二账号默认化身未变与零化身写请求。该 helper 只创建两个临时 SQLite 合成账号，通过第二标签页触发产品原生 storage 身份变更；不返回会话凭据，也不授权普通 QA 登录、退出或化身写入。报告须注明合成账号与本地环境边界，不能据此宣称验证真实第三方登录。
+
 DOKI-321 的活动一阶段 Verify 可使用 `openQA(repo, runId, sha, {locale: 'zh-TW', originalSaveIssue: '01a2bbdd-69fb-7701-a431-fc5adbc60525'})`，再调用 `qa.inspectOriginalSave()`。入口绑定原审查树、受管本机部署和 QA 位 2，只读核对《退票單上的妹妹》存档 2 的摘要与备份起点标记；仅返回摘要哈希及布尔证据，不输出完整存档。原存档变化或身份不符时停止。此入口不恢复备份、不写进度，也不替代候选浏览器验收。结束后须关闭 `qa.browser` 释放租约。
 
 需要补齐网页 QA 前提时，可用 `openQA(repo, runId, sha, {fixture: "handover-with-cards"})` 或 `fixture: "deck-preview-cache-freshness"`。该入口使用同 SHA 的无凭据源码快照、临时 SQLite 和合成私有草稿，只监听本机回环地址。`qa.fixture.handover(case)` 提供当前节点、错节点、错状态、退出和失败五组起点；每次切换只重置本合成用户的矩阵存档，不增加真实账号权益。所有剧本经过实际 V3 编译器校验，业务行动仍走真实 HTTP 路由。

@@ -51,6 +51,7 @@ QUEST_GATES = "quest-gates-without-cards"
 GUEST_PREVIEW = "guest-readonly-preview"
 BROWSER_SESSION_EXCHANGE = "browser-session-exchange"
 LOCKED_APP_CLI = "locked-app-cli-entry"
+NPC_PAYOFF_REFRESH = "npc-payoff-refresh"
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -109,10 +110,19 @@ BROWSER_SESSION_EXCHANGE_CASES = (
     "test_browser_session_exchange_rejects_cross_site_non_bearer_and_invalid_sessions",
     "test_browser_session_exchange_fault_injection_and_recovery",
 )
+NPC_PAYOFF_REFRESH_CASES = (
+    "test_npc_payoff_exact_240_retained_after_refresh",
+    "test_npc_payoff_over_240_extracts_complete_ending_after_refresh",
+    "test_npc_payoff_indivisible_falls_back_to_authored_hint",
+    "test_npc_payoff_indivisible_falls_back_to_rule_grounded_hint",
+    "test_npc_payoff_indivisible_omits_hint_when_unavailable",
+    "test_npc_payoff_fault_injection_preserves_cards_and_recovers",
+)
 FIXED_CASES = {
     LEGACY_NAME: ("test_legacy_avatar_home",),
     MOBILE_PKCE_OAUTH: MOBILE_PKCE_OAUTH_CASES,
     BROWSER_SESSION_EXCHANGE: BROWSER_SESSION_EXCHANGE_CASES,
+    NPC_PAYOFF_REFRESH: NPC_PAYOFF_REFRESH_CASES,
     GUEST_PREVIEW: tuple(f"{name}[{variant}]" for name, variants in GUEST_PREVIEW_TESTS.items()
                          for variant in variants),
     HANDOVER: HANDOVER_CASES,
@@ -123,6 +133,7 @@ PYTEST = {
     LEGACY_NAME: ["test_mtw_legacy_avatar_home.py"],
     MOBILE_PKCE_OAUTH: ["test_mobile_oauth.py::" + name for name in MOBILE_PKCE_OAUTH_CASES],
     BROWSER_SESSION_EXCHANGE: ["test_mtw_browser_session_exchange.py"],
+    NPC_PAYOFF_REFRESH: ["test_mtw_npc_payoff_refresh.py"],
     GUEST_PREVIEW: ["test_operation_view.py::" + name for name in GUEST_PREVIEW_TESTS],
     HANDOVER: ["test_mtw_synthetic_handover.py"],
     QUEST_GATES: ["test_mtw_synthetic_quest_gates.py"],
@@ -1335,6 +1346,569 @@ def _validate_browser_session_proof(proof_path):
     return {k: {fk: fv for fk, fv in v.items() if fk != "case"} for k, v in by_case.items()}
 
 
+
+NPC_PAYOFF_REFRESH_BACKEND = r"""# MTW isolated npc-payoff-refresh verification. Disposable SQLite and synthetic English V3 pack only.
+import asyncio
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+import app.main as main
+from app.ai_director.live_npc_actions import generate_live_causal_actions
+from app.rules import Registry, fresh_state, tool_runtime
+from app.content_text_limits import english_card_text
+from app.rules.tool_runtime.npc_actions import merge_dynamic
+from app.storage import SaveOwner, write
+from tests.fixtures_v3 import waterworld_pack
+
+ACTION = (
+    "Inspect the primary harbor records with the station clerk before the night tide rises "
+    "and compare every missing entry against the dock log"
+)
+PAYOFF = "You can then tell the coast guard where the lost boat was last seen and organize a search."
+EXACT_240_HINT = (
+    "You will learn whether the boat turned back after a flare or could still "
+    "have reached the outer harbor before the eastern gates closed for the night. "
+    + PAYOFF
+)
+LONG_HINT = (
+    "You will learn whether the missing boat turned back after the red signal flare or could still "
+    "have reached the outer harbor before the eastern gates closed for the night. "
+    + PAYOFF
+)
+INDIVISIBLE_HINT = (
+    'Read "Wait. Don\'t leave." aloud to the harbor keeper and ask the other witnesses to confirm '
+    "every single entry in the coastal dispatch ledger before anyone moves the spare lantern "
+    "across the lower stone pier while the winter tide is still rising against the outer sea wall"
+)
+AUTHORED_HINT = "She may later open the locked harbor dispatch room for you."
+NPC_ID = "npc_su"
+
+
+def _record_proof(entry):
+    path = Path(os.environ["MTW_NPC_PAYOFF_PROOF"])
+    with path.open("a", encoding="utf8") as stream:
+        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _record_cards(scenario, before_card, after_card, expected):
+    path = Path(os.environ["MTW_NPC_PAYOFF_CARDS"])
+    payload = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+    payload[scenario] = {
+        "before": before_card,
+        "after": after_card,
+        "expected": expected,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf8")
+
+
+def _english_pack():
+    pack = waterworld_pack()
+    pack["manifest"]["language"] = "en"
+    return pack
+
+
+def _find_tool(pack, tool_id):
+    return next(t for t in pack["manifest"]["tools"] if t["id"] == tool_id)
+
+
+def _run_save_and_refresh(tmp_path, monkeypatch, pack, state, registry, *, tool_id, raw_hint, scenario):
+    async def model(instruction, context, schema):
+        return {"actions": [{
+            "toolId": tool_id,
+            "riskTier": "steady",
+            "intentTone": "friendly",
+            "dcOffset": 0,
+            "shortTitle": "Inspect Records",
+            "displayText": ACTION,
+            "futureHint": raw_hint,
+        }]}
+
+    rows = asyncio.run(generate_live_causal_actions(
+        state, registry, NPC_ID, just_executed={}, recent_dialogue=[], call_model=model,
+    ))
+    assert len(rows) == 1
+    merge_dynamic(state, registry, NPC_ID, rows)
+    tool_runtime.refresh_ambient_proposals(state, registry)
+
+    orig_pack_data = main.pack_data
+    monkeypatch.setenv("LLM_QUOTA_BACKEND", "memory")
+    monkeypatch.setattr(
+        main,
+        "pack_data",
+        lambda pid=None, *args, **kwargs: deepcopy(pack) if pid == pack["packId"] else orig_pack_data(pid, *args, **kwargs),
+    )
+    app = main.create_app(f"sqlite:///{(tmp_path / f'{scenario}.db').as_posix()}")
+    guest = str(uuid4())
+    owner = SaveOwner(guest_key=guest)
+    with app.state.sessions.begin() as session:
+        write(session, owner, pack["packId"], {"state": state, "journal": main.empty_journal(), "paused": None})
+
+    with TestClient(app, headers={"X-Guest-Key": guest, "X-Doki-State-Mode": "full"}) as client:
+        before_resp = client.get("/api/game/save", params={"packId": pack["packId"]})
+        assert before_resp.status_code == 200, before_resp.text
+        before_state = before_resp.json()["state"]
+        before_card = next(row for row in before_state["v3NpcActionProposals"][NPC_ID] if row.get("dynamicId"))
+
+        refreshed = deepcopy(before_state)
+        tool_runtime.refresh_ambient_proposals(refreshed, Registry(pack, refreshed))
+        with app.state.sessions.begin() as session:
+            write(session, owner, pack["packId"], {"state": refreshed, "journal": main.empty_journal(), "paused": None})
+
+        after_resp = client.get("/api/game/save", params={"packId": pack["packId"]})
+        assert after_resp.status_code == 200, after_resp.text
+        after_state = after_resp.json()["state"]
+        after_card = next(row for row in after_state["v3NpcActionProposals"][NPC_ID] if row.get("dynamicId"))
+
+    return rows[0], before_card, after_card
+
+
+def test_npc_payoff_exact_240_retained_after_refresh(tmp_path, monkeypatch):
+    assert len(EXACT_240_HINT) == 240
+    pack = _english_pack()
+    state = fresh_state(pack, seed=101)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=EXACT_240_HINT, scenario="exact_240",
+    )
+    assert row["futureHint"] == EXACT_240_HINT
+    assert before_card["futureHint"] == before_card["detail"]["futureHint"] == EXACT_240_HINT
+    assert after_card["futureHint"] == after_card["detail"]["futureHint"] == EXACT_240_HINT
+    assert len(after_card["futureHint"]) == 240
+    _record_cards("exact_240", before_card, after_card, EXACT_240_HINT)
+    _record_proof({
+        "case": "exact_240",
+        "raw_len": len(EXACT_240_HINT),
+        "approved_len": len(after_card["futureHint"]),
+        "retained_verbatim": after_card["futureHint"] == EXACT_240_HINT,
+        "face_detail_match_before": before_card["futureHint"] == before_card["detail"]["futureHint"],
+        "face_detail_match_after": after_card["futureHint"] == after_card["detail"]["futureHint"],
+        "preserved_after_refresh": before_card["futureHint"] == after_card["futureHint"],
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_over_240_extracts_complete_ending_after_refresh(tmp_path, monkeypatch):
+    assert len(LONG_HINT) > 240
+    pack = _english_pack()
+    state = fresh_state(pack, seed=102)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=LONG_HINT, scenario="over_240_payoff",
+    )
+    assert row["futureHint"] == PAYOFF
+    assert before_card["futureHint"] == before_card["detail"]["futureHint"] == PAYOFF
+    assert after_card["futureHint"] == after_card["detail"]["futureHint"] == PAYOFF
+    assert 0 < len(after_card["futureHint"]) <= 240
+    _record_cards("over_240_payoff", before_card, after_card, PAYOFF)
+    _record_proof({
+        "case": "over_240_payoff",
+        "raw_len": len(LONG_HINT),
+        "approved_len": len(after_card["futureHint"]),
+        "extracted_payoff": after_card["futureHint"] == PAYOFF,
+        "face_detail_match_before": before_card["futureHint"] == before_card["detail"]["futureHint"],
+        "face_detail_match_after": after_card["futureHint"] == after_card["detail"]["futureHint"],
+        "preserved_after_refresh": before_card["futureHint"] == after_card["futureHint"],
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_indivisible_falls_back_to_authored_hint(tmp_path, monkeypatch):
+    assert len(INDIVISIBLE_HINT) > 240 and english_card_text(INDIVISIBLE_HINT, "futureHint") == ""
+    import app.rules.tool_runtime.proposal_governor as governor
+
+    orig_eligible = governor.eligible_tools
+
+    def eligible_with_authored(*args, **kwargs):
+        rows = [deepcopy(row) for row in orig_eligible(*args, **kwargs)]
+        for row in rows:
+            if row.get("id") == "improv_social":
+                row["futurePayoffHint"] = AUTHORED_HINT
+        return rows
+
+    monkeypatch.setattr(governor, "eligible_tools", eligible_with_authored)
+
+    pack = _english_pack()
+    state = fresh_state(pack, seed=103)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=INDIVISIBLE_HINT, scenario="indivisible_authored",
+    )
+    assert row["futureHint"] == AUTHORED_HINT
+    assert before_card["futureHint"] == before_card["detail"]["futureHint"] == AUTHORED_HINT
+    assert after_card["futureHint"] == after_card["detail"]["futureHint"] == AUTHORED_HINT
+    _record_cards("indivisible_authored", before_card, after_card, AUTHORED_HINT)
+    _record_proof({
+        "case": "indivisible_authored",
+        "raw_len": len(INDIVISIBLE_HINT),
+        "raw_indivisible": True,
+        "used_authored_hint": after_card["futureHint"] == AUTHORED_HINT,
+        "face_detail_match_before": before_card["futureHint"] == before_card["detail"]["futureHint"],
+        "face_detail_match_after": after_card["futureHint"] == after_card["detail"]["futureHint"],
+        "preserved_after_refresh": before_card["futureHint"] == after_card["futureHint"],
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_indivisible_falls_back_to_rule_grounded_hint(tmp_path, monkeypatch):
+    assert len(INDIVISIBLE_HINT) > 240 and english_card_text(INDIVISIBLE_HINT, "futureHint") == ""
+    pack = _english_pack()
+    state = fresh_state(pack, seed=104)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=INDIVISIBLE_HINT, scenario="indivisible_rule_grounded",
+    )
+    grounded = row.get("futureHint")
+    assert isinstance(grounded, str) and bool(grounded.strip()) and len(grounded) <= 240
+    assert grounded != INDIVISIBLE_HINT and grounded != AUTHORED_HINT
+    assert before_card["futureHint"] == before_card["detail"]["futureHint"] == grounded
+    assert after_card["futureHint"] == after_card["detail"]["futureHint"] == grounded
+    _record_cards("indivisible_rule_grounded", before_card, after_card, grounded)
+    _record_proof({
+        "case": "indivisible_rule_grounded",
+        "raw_len": len(INDIVISIBLE_HINT),
+        "raw_indivisible": True,
+        "grounded_non_empty": True,
+        "grounded_len": len(grounded),
+        "face_detail_match_before": before_card["futureHint"] == before_card["detail"]["futureHint"],
+        "face_detail_match_after": after_card["futureHint"] == after_card["detail"]["futureHint"],
+        "preserved_after_refresh": before_card["futureHint"] == after_card["futureHint"],
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_indivisible_omits_hint_when_unavailable(tmp_path, monkeypatch):
+    assert len(INDIVISIBLE_HINT) > 240 and english_card_text(INDIVISIBLE_HINT, "futureHint") == ""
+    pack = _english_pack()
+    for other in pack["manifest"]["tools"]:
+        mr = other.get("minRelationship")
+        if isinstance(mr, dict) and mr.get("npcId") == NPC_ID:
+            other.pop("minRelationship", None)
+        if other.get("relationshipBonuses"):
+            other["relationshipBonuses"] = [
+                rb for rb in other["relationshipBonuses"] if rb.get("npcId") != NPC_ID
+            ]
+    state = fresh_state(pack, seed=105)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=INDIVISIBLE_HINT, scenario="indivisible_omit",
+    )
+    assert not row.get("futureHint")
+    assert not before_card.get("futureHint") and not before_card["detail"].get("futureHint")
+    assert not after_card.get("futureHint") and not after_card["detail"].get("futureHint")
+    _record_cards("indivisible_omit", before_card, after_card, None)
+    _record_proof({
+        "case": "indivisible_omit",
+        "raw_len": len(INDIVISIBLE_HINT),
+        "raw_indivisible": True,
+        "omitted_before": not before_card.get("futureHint") and not before_card["detail"].get("futureHint"),
+        "omitted_after": not after_card.get("futureHint") and not after_card["detail"].get("futureHint"),
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_fault_injection_preserves_cards_and_recovers(tmp_path, monkeypatch):
+    pack = _english_pack()
+    state = fresh_state(pack, seed=106)
+    registry = Registry(pack, state)
+
+    async def failing_model(instruction, context, schema):
+        raise RuntimeError("injected_live_npc_timeout")
+
+    failed_rows = asyncio.run(generate_live_causal_actions(
+        state, registry, NPC_ID, just_executed={}, recent_dialogue=[], call_model=failing_model,
+    ))
+    assert failed_rows == []
+
+    async def recovered_model(instruction, context, schema):
+        return {"actions": [{
+            "toolId": "improv_social",
+            "riskTier": "steady",
+            "intentTone": "friendly",
+            "dcOffset": 0,
+            "shortTitle": "Inspect Records",
+            "displayText": ACTION,
+            "futureHint": LONG_HINT,
+        }]}
+
+    recovered_rows = asyncio.run(generate_live_causal_actions(
+        state, registry, NPC_ID, just_executed={}, recent_dialogue=[], call_model=recovered_model,
+    ))
+    assert len(recovered_rows) == 1 and recovered_rows[0]["futureHint"] == PAYOFF
+    merge_dynamic(state, registry, NPC_ID, recovered_rows)
+    tool_runtime.refresh_ambient_proposals(state, registry)
+    card = next(row for row in state["v3NpcActionProposals"][NPC_ID] if row.get("dynamicId"))
+    assert card["futureHint"] == card["detail"]["futureHint"] == PAYOFF
+
+    orig_pack_data = main.pack_data
+    monkeypatch.setenv("LLM_QUOTA_BACKEND", "memory")
+    monkeypatch.setattr(
+        main,
+        "pack_data",
+        lambda pid=None, *args, **kwargs: deepcopy(pack) if pid == pack["packId"] else orig_pack_data(pid, *args, **kwargs),
+    )
+    app = main.create_app(f"sqlite:///{(tmp_path / 'fault.db').as_posix()}")
+    guest = str(uuid4())
+    with app.state.sessions.begin() as session:
+        write(session, SaveOwner(guest_key=guest), pack["packId"],
+              {"state": state, "journal": main.empty_journal(), "paused": None})
+    with TestClient(app, headers={"X-Guest-Key": guest, "X-Doki-State-Mode": "full"}) as client:
+        missing = client.get("/api/game/save", params={"packId": "mtw_nonexistent_pack"})
+        assert missing.status_code == 404
+        ok = client.get("/api/game/save", params={"packId": pack["packId"]})
+        assert ok.status_code == 200
+        saved_card = next(row for row in ok.json()["state"]["v3NpcActionProposals"][NPC_ID] if row.get("dynamicId"))
+        assert saved_card["futureHint"] == saved_card["detail"]["futureHint"] == PAYOFF
+
+    _record_proof({
+        "case": "fault_injection_and_recovery",
+        "model_fault_returned_empty": True,
+        "recovered_after_model_fault": True,
+        "invalid_pack_status": missing.status_code,
+        "recovered_save_status": ok.status_code,
+    })
+"""
+
+
+NPC_PAYOFF_REFRESH_FRONTEND_TEST = r"""// MTW isolated npc-payoff-refresh card face, drawer, detail panel, and refresh parity verification.
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { NextIntlClientProvider } from 'next-intl'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import english from '../../../../messages/en.json'
+import rawPack from '../../../fixtures/content/greystone.pack.json'
+import { createContentRegistry, createInitialFreeRoamState, createPlayerFromProfession } from '@/free-roam'
+import type { CompiledContentPack, ContentAction, ToolProposalOption } from '@/free-roam/types'
+import { actionDisplayCopy } from '@/free-roam/ui/extensions/conversation/english-proposal-copy'
+import { ConversationActionCards } from '@/free-roam/ui/extensions/conversation/ConversationActionCards'
+import { NpcActionColumn } from '@/free-roam/ui/extensions/conversation/NpcActionColumn'
+import { resolveHudTheme } from '@/free-roam/ui/hud-themes'
+
+type ScenarioRecord = {
+  before: ToolProposalOption
+  after: ToolProposalOption
+  expected: string | null
+}
+
+const cardsPath = resolve(__dirname, '../../../../../npc-payoff-refresh-cards.json')
+const scenarios: Record<string, ScenarioRecord> = JSON.parse(readFileSync(cardsPath, 'utf8'))
+
+function buildFixture() {
+  const pack = structuredClone(rawPack) as unknown as CompiledContentPack
+  pack.manifest.language = 'en'
+  const registry = createContentRegistry(pack)
+  const state = createInitialFreeRoamState(registry, createPlayerFromProfession(registry, 'profession_scout'), 7)
+  const npc = registry.all('npc')[0]
+  return { registry, state, npc }
+}
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('mtw npc-payoff-refresh card face and detail parity', () => {
+  const names = [
+    'exact_240',
+    'over_240_payoff',
+    'indivisible_authored',
+    'indivisible_rule_grounded',
+    'indivisible_omit',
+  ] as const
+
+  for (const name of names) {
+    it(`renders consistent card face, drawer, and detail hint before and after refresh (${name})`, () => {
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const record = scenarios[name]
+      expect(record).toBeDefined()
+      const { registry, state, npc } = buildFixture()
+
+      for (const phase of ['before', 'after'] as const) {
+        cleanup()
+        const card = record[phase]
+        const resolved = actionDisplayCopy(card, card, 'en', [])
+        if (record.expected === null) {
+          expect(card.futureHint ?? null).toBeNull()
+          expect(card.detail?.futureHint ?? null).toBeNull()
+          expect(resolved.futureHint ?? null).toBeNull()
+        } else {
+          expect(card.futureHint).toBe(record.expected)
+          expect(card.detail?.futureHint).toBe(record.expected)
+          expect(resolved.futureHint).toBe(record.expected)
+        }
+
+        // 1. Verify NPC card face and expanded drawer via NpcActionColumn.
+        render(
+          <NextIntlClientProvider locale="en" timeZone="UTC" messages={english}>
+            <NpcActionColumn
+              entity={npc}
+              registry={registry}
+              state={state}
+              hudTheme={resolveHudTheme('obsidian_gold')}
+              busy={false}
+              reducedMotion
+              relationshipScore={0}
+              questCuePhase="idle"
+              questSweep={0}
+              activeSides={[]}
+              matchingEncounter={null}
+              handoffChoices={[]}
+              npcQuests={[]}
+              npcDeliveries={[]}
+              offeredCommissions={[]}
+              trackedQuests={[]}
+              questPreview={null}
+              onSelectQuestPreview={vi.fn()}
+              onPerformCommission={vi.fn()}
+              onExecuteHandoff={vi.fn()}
+              onExecuteProposal={vi.fn()}
+              proposals={[card]}
+              lockedActions={[{ toolId: 'mtw_locked_placeholder', shortTitle: 'Locked', unlockHint: 'Locked', costLabel: '', payoffLabel: '' }]}
+            />
+          </NextIntlClientProvider>,
+        )
+        expect(screen.getByTestId('conversation-option-0')).toBeTruthy()
+        fireEvent.click(screen.getByTestId('npc-actions-expand-all'))
+        const drawerCard = screen.getByTestId('npc-drawer-action-0')
+        expect(drawerCard).toBeTruthy()
+        if (record.expected === null) {
+          expect(drawerCard.textContent).not.toContain('Aftermath')
+        } else {
+          expect(drawerCard.textContent).toContain(resolved.title)
+        }
+
+        // 2. Verify conversation card face and detail panel parity via ConversationActionCards.
+        cleanup()
+        const choiceAction = {
+          id: 'action_tool_proposal',
+          label: card.displayText,
+          target_id: npc.id,
+        } as unknown as ContentAction
+        render(
+          <NextIntlClientProvider locale="en" timeZone="UTC" messages={english}>
+            <ConversationActionCards
+              choices={[{
+                action: choiceAction,
+                text: card.displayText,
+                option: { id: `opt-${name}-${phase}`, label: card.displayText, toolProposal: card },
+              }]}
+              state={state}
+              registry={registry}
+              targetId={npc.id}
+              onChoose={vi.fn()}
+              busy={false}
+            />
+          </NextIntlClientProvider>,
+        )
+
+        const option = screen.getByTestId('conversation-option-0')
+        expect(option.textContent).toContain(resolved.title)
+        fireEvent.pointerMove(option, { pointerType: 'mouse', buttons: 0, clientX: 50, clientY: 80 })
+        const panel = screen.getByTestId('tool-proposal-detail-panel')
+        const aftermathBox = panel.querySelector('.border-l-2')
+        if (record.expected === null) {
+          expect(aftermathBox).toBeNull()
+        } else {
+          expect(aftermathBox).not.toBeNull()
+          expect(aftermathBox?.textContent).toContain(record.expected)
+          expect(panel.textContent).toContain(record.expected)
+        }
+      }
+
+      expect(consoleError).not.toHaveBeenCalled()
+    })
+  }
+})
+"""
+
+
+def run_npc_payoff_refresh_frontend(frontend, env):
+    test_path = frontend / "tests/unit/free-roam/ui/npc-payoff-refresh.mtw-isolated.test.tsx"
+    with test_path.open("x", encoding="utf8") as stream:
+        stream.write(NPC_PAYOFF_REFRESH_FRONTEND_TEST)
+    files = [
+        "tests/unit/free-roam/ui/english-proposal-copy.test.ts",
+        test_path.relative_to(frontend).as_posix(),
+    ]
+    report = frontend.parent / "npc-payoff-refresh-frontend.json"
+    count = run_vitest(frontend, env, files, report)
+    require(count >= 10, "incomplete npc-payoff-refresh frontend evidence")
+    return dict(
+        frontend_vitest=count,
+        card_detail_parity=True,
+        scenarios_rendered=5,
+        console_errors=[],
+    )
+
+
+def _validate_npc_payoff_refresh_proof(proof_path):
+    require(proof_path.is_file(), "missing npc-payoff-refresh proof")
+    rows = [json.loads(line) for line in proof_path.read_text(encoding="utf8").splitlines() if line.strip()]
+    by_case = {row.get("case"): row for row in rows if isinstance(row, dict)}
+    expected_keys = {
+        "exact_240",
+        "over_240_payoff",
+        "indivisible_authored",
+        "indivisible_rule_grounded",
+        "indivisible_omit",
+        "fault_injection_and_recovery",
+    }
+    require(set(by_case) == expected_keys, "incomplete npc-payoff-refresh proof sections")
+    e240 = by_case["exact_240"]
+    over = by_case["over_240_payoff"]
+    auth = by_case["indivisible_authored"]
+    rule = by_case["indivisible_rule_grounded"]
+    omit = by_case["indivisible_omit"]
+    flt = by_case["fault_injection_and_recovery"]
+    require(
+        e240.get("raw_len") == 240 and e240.get("approved_len") == 240
+        and e240.get("retained_verbatim") is True
+        and e240.get("face_detail_match_before") is True
+        and e240.get("face_detail_match_after") is True
+        and e240.get("preserved_after_refresh") is True
+        and e240.get("save_http") == 200
+        and (over.get("raw_len") or 0) > 240 and 0 < (over.get("approved_len") or 0) <= 240
+        and over.get("extracted_payoff") is True
+        and over.get("face_detail_match_before") is True
+        and over.get("face_detail_match_after") is True
+        and over.get("preserved_after_refresh") is True
+        and over.get("save_http") == 200
+        and auth.get("raw_indivisible") is True
+        and auth.get("used_authored_hint") is True
+        and auth.get("face_detail_match_before") is True
+        and auth.get("face_detail_match_after") is True
+        and auth.get("preserved_after_refresh") is True
+        and auth.get("save_http") == 200
+        and rule.get("raw_indivisible") is True
+        and rule.get("grounded_non_empty") is True
+        and 0 < (rule.get("grounded_len") or 0) <= 240
+        and rule.get("face_detail_match_before") is True
+        and rule.get("face_detail_match_after") is True
+        and rule.get("preserved_after_refresh") is True
+        and rule.get("save_http") == 200
+        and omit.get("raw_indivisible") is True
+        and omit.get("omitted_before") is True
+        and omit.get("omitted_after") is True
+        and omit.get("save_http") == 200
+        and flt.get("model_fault_returned_empty") is True
+        and flt.get("recovered_after_model_fault") is True
+        and flt.get("invalid_pack_status") == 404
+        and flt.get("recovered_save_status") == 200,
+        "incomplete npc-payoff-refresh route verification proof",
+    )
+    return {k: {fk: fv for fk, fv in v.items() if fk != "case"} for k, v in by_case.items()}
+
+
 def run_backend(case, backend, python, env):
     if case == LEGACY_NAME:
         with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
@@ -1342,6 +1916,9 @@ def run_backend(case, backend, python, env):
     if case == BROWSER_SESSION_EXCHANGE:
         with (backend / "tests/test_mtw_browser_session_exchange.py").open("x", encoding="utf8") as fixture:
             fixture.write(BROWSER_SESSION_EXCHANGE_BACKEND)
+    if case == NPC_PAYOFF_REFRESH:
+        with (backend / "tests/test_mtw_npc_payoff_refresh.py").open("x", encoding="utf8") as fixture:
+            fixture.write(NPC_PAYOFF_REFRESH_BACKEND)
 
     if case == HANDOVER:
         with (backend / "tests/test_mtw_synthetic_handover.py").open("x", encoding="utf8") as fixture:
@@ -1361,7 +1938,9 @@ def run_backend(case, backend, python, env):
         env = dict(env, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", DATABASE_URL="sqlite:///:memory:", APP_ENV="dev",
                    HOME=str(backend.parent.parent), USERPROFILE=str(backend.parent.parent),
                    MTW_PUBLISH_PROOF=str(backend.parent / "publish-proof.ndjson"),
-                   MTW_BROWSER_SESSION_PROOF=str(backend.parent / "browser-session-proof.ndjson"))
+                   MTW_BROWSER_SESSION_PROOF=str(backend.parent / "browser-session-proof.ndjson"),
+                   MTW_NPC_PAYOFF_PROOF=str(backend.parent / "npc-payoff-refresh-proof.ndjson"),
+                   MTW_NPC_PAYOFF_CARDS=str(backend.parent / "npc-payoff-refresh-cards.json"))
         if case == "publish-diagnostics":
             args.extend(["-p", "isolated_publish"])
         if case == QUEST_GATES:
@@ -1387,6 +1966,8 @@ def run_backend(case, backend, python, env):
                        network="denied", subprocess="denied", sqlite="sandbox_only")
         if case == BROWSER_SESSION_EXCHANGE:
             details["exchange_proof"] = _validate_browser_session_proof(Path(env["MTW_BROWSER_SESSION_PROOF"]))
+        if case == NPC_PAYOFF_REFRESH:
+            details["payoff_proof"] = _validate_npc_payoff_refresh_proof(Path(env["MTW_NPC_PAYOFF_PROOF"]))
         return details
     if case == TIME_BINDING:
         require(sorted(names) == sorted(TIME_CASES), "missing or duplicate time binding evidence")
@@ -1833,7 +2414,7 @@ def run_locked_app_cli(src, env):
 
 def execute(repo, cases, *, expected_sha=None):
     supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW],
-                           [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI])
+                           [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI], [NPC_PAYOFF_REFRESH])
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
@@ -1861,7 +2442,7 @@ def execute(repo, cases, *, expected_sha=None):
         else:
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
-                                       BROWSER_SESSION_EXCHANGE, "loopback-assets"} & set(cases)),
+                                       BROWSER_SESSION_EXCHANGE, NPC_PAYOFF_REFRESH, "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
@@ -1887,6 +2468,10 @@ def execute(repo, cases, *, expected_sha=None):
                     phase = "browser-session-frontend"
                     with dependencies(src / "frontend", repo / "frontend/node_modules", env):
                         row.update(run_browser_session_frontend(src / "frontend", env))
+                if case == NPC_PAYOFF_REFRESH:
+                    phase = "npc-payoff-refresh-frontend"
+                    with dependencies(src / "frontend", repo / "frontend/node_modules", env):
+                        row.update(run_npc_payoff_refresh_frontend(src / "frontend", env))
                 if case == "loopback-assets":
                     with dependencies(src / "frontend", repo / "frontend/node_modules", env):
                         row.update(run_loopback(src, python, env))

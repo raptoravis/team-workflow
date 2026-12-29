@@ -11,6 +11,8 @@ FIXED_MARKER = "MTW_NATIVE_QA_FIXED_PATHS 2"
 RETEST_MARKER = "MTW_DOKI_TECHNICAL_RETEST 1"
 BROWSER_SESSION_MARKER = "MTW_NATIVE_QA_BROWSER_SESSION 1"
 LOCKED_APP_CLI_MARKER = "MTW_NATIVE_QA_LOCKED_APP_CLI 1"
+ACCOUNT_SWITCH_MARKER = "MTW_NATIVE_QA_ACCOUNT_SWITCH 1"
+NPC_PAYOFF_REFRESH_MARKER = "MTW_NATIVE_QA_NPC_PAYOFF_REFRESH 1"
 FIXED_RUNNERS = {
     "chapter-travel", "legacy-sqlite-migration", "loopback-assets",
     "guest-action-save", "legacy-name", "mobile-pkce-oauth",
@@ -320,6 +322,8 @@ def runner_supported(worker, case):
 
 
 _SUPPLEMENTAL = {
+    ("creator-english-copy-punctuation-closure", "npc-payoff-refresh"): ("npc-payoff-refresh", {"story_en"}),
+    ("character-creation-avatar-upgrade", "editor-account-switch"): ("editor-account-switch", set()),
     ("expo-mobile-app-webview-bridge", "browser-session-exchange"): ("browser-session-exchange", set()),
     ("doki-cli-sdk-authoring", "locked-app-cli-entry"): ("locked-app-cli-entry", set()),
 }
@@ -337,6 +341,10 @@ def supplemental_case(fid, path, requirements):
 
 
 def supplemental_supported(worker, case):
+    if case == "npc-payoff-refresh":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("npc_payoff_refresh_qa"))
+    if case == "editor-account-switch":
+        return bool(worker.get("isolated_qa") and worker.get("account_switch_qa"))
     if case == "browser-session-exchange":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("browser_session_qa"))
     if case == "locked-app-cli-entry":

@@ -2426,6 +2426,17 @@ class NativeDispatcher:
                                             and qa_paths.PATH_MARKER in lines
                                             and qa_paths.DOKI_MARKER in lines
                                             and (self.repository, self.branch) == qa_paths.DOKI),
+                        npc_payoff_refresh_qa=(qa_paths.NPC_PAYOFF_REFRESH_MARKER in lines
+                                               and qa_paths.FIXED_MARKER in lines
+                                               and qa_paths.ISOLATED_MARKER in lines
+                                               and qa_paths.PATH_MARKER in lines
+                                               and qa_paths.DOKI_MARKER in lines
+                                               and (self.repository, self.branch) == qa_paths.DOKI),
+                        account_switch_qa=(qa_paths.ACCOUNT_SWITCH_MARKER in lines
+                                           and qa_paths.ISOLATED_MARKER in lines
+                                           and qa_paths.PATH_MARKER in lines
+                                           and qa_paths.DOKI_MARKER in lines
+                                           and (self.repository, self.branch) == qa_paths.DOKI),
                         locked_app_cli_qa=(qa_paths.LOCKED_APP_CLI_MARKER in lines
                                            and qa_paths.FIXED_MARKER in lines
                                            and qa_paths.ISOLATED_MARKER in lines
@@ -6937,7 +6948,7 @@ class NativeDispatcher:
                         sup = self._supplemental_case(item)
                         sup_ready = bool(
                             (retry["reason"] == "wait_guard" or (
-                                retry["reason"] == "wait_fixture" and sup == "locked-app-cli-entry"
+                                retry["reason"] == "wait_fixture" and sup in ("locked-app-cli-entry", "npc-payoff-refresh")
                             )) and sup
                             and any(qa_paths.supplemental_supported(w, sup) for w in self._pool_status.get("qa", []))
                         )
