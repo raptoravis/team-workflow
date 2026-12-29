@@ -17,7 +17,8 @@ import general_control as ops
 import general_metrics as metrics
 from general_capacity import capacity, MARKER, PREFIX
 from native_autopilots import legacy_specs, rule_specs
-from native_contract import CONTROL_STATUS, MERGE_SLOT_KEY, control_description, scope_digest
+from native_contract import (CONTROL_STATUS, CREATOR_ROUTE_LABEL, MANUAL_INTAKE_KEY, MERGE_SLOT_KEY,
+                             control_description, scope_digest)
 from native_dispatch import NativeDispatcher
 from setup_workflow import scope_marker, WORKFLOW_VERSION
 from test_native_dispatch import FakeIO, make_config
@@ -161,6 +162,29 @@ class Control(unittest.TestCase):
         self.assertEqual(ops.manage(self.home, self.args, api)["result"], "awaiting_dispatch")
         self.assertEqual(self.item["status"], "in_review")
         self.assertIn("mtw:review:pending", ops.labels(self.item))
+
+    def test_creator_handoff_accepts_original_sender_assignment_and_evidence(self):
+        self.item["labels"].append(dict(name=CREATOR_ROUTE_LABEL))
+        self.item["metadata"][MANUAL_INTAKE_KEY] = json.dumps(dict(
+            version=1, scope=self.scope, agent="dispatch", run="chat", owner="sender"))
+        self.item["assignee_id"] = self.evidence["author_id"] = "sender"
+        plan = ops.unblock_plan(self.state, self.api, self.item, "dispatch", "e")
+        self.assertEqual(plan["owner"], "sender")
+        for change in ("label", "owner", "evidence", "origin"):
+            with self.subTest(change=change):
+                item, evidence = copy.deepcopy(self.item), copy.deepcopy(self.evidence)
+                if change == "label":
+                    self.item["labels"].pop()
+                elif change == "owner":
+                    self.item["assignee_id"] = "someone-else"
+                elif change == "evidence":
+                    self.evidence["author_id"] = "someone-else"
+                else:
+                    self.item["metadata"][MANUAL_INTAKE_KEY] = "invalid"
+                with self.assertRaises(ValueError):
+                    ops.unblock_plan(self.state, self.api, self.item, "dispatch", "e")
+                self.item, self.evidence = item, evidence
+        self.assertFalse(self.writes)
 
     def test_escalated_verify_reject_requires_reviewed_tree_and_specific_approval(self):
         self.args.unblock, self.args.evidence = "P-1", "e"

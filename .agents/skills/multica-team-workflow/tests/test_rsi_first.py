@@ -102,6 +102,19 @@ class RsiFirst(unittest.TestCase):
             queue.reconcile(self.d, [self.item])
             self.assertEqual(sum(cmd[:2] == ("issue", "assign") for cmd in self.io.calls), 2)
 
+    def test_rsi_promotion_to_human_uses_creator_and_retires_pending(self):
+        self.item["labels"].append(dict(name=nd.CREATOR_ROUTE_LABEL))
+        self.meta["mtw_manual_intake"] = json.dumps(dict(
+            version=1, scope=self.d.scope, agent=self.item["creator_id"], run="chat", owner="sender"))
+        self.stop()
+        report = dict(issue="feature", at=10, status="diagnosed", application="requires_decision",
+                      report=dict(action="needs_human"), fingerprint=cases.fingerprint(self.item), analysis_run="rsi-1")
+        with patch.object(cases, "journal", return_value=dict(cases={"case": report})):
+            queue.reconcile(self.d, [self.item])
+        self.assertEqual(self.item["assignee_id"], "sender")
+        self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertNotIn(queue.PENDING, self.meta)
+
     def test_interrupted_ticket_is_consumed_once_and_cannot_steal_a_new_owner(self):
         original = self.d._set_meta
         def fail(iid, key, value):

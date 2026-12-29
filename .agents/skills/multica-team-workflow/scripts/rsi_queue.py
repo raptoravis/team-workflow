@@ -198,7 +198,8 @@ def reconcile(d, items):
                     continue
                 d._escalate_human(item, entry["reason"], ticket=entry["ticket"], consume=True, from_rsi=True)
                 fresh = d._get_issue(item["id"])
-                if (HUMAN in issue_labels(fresh) and fresh.get("assignee_id") == d.tech_lead
+                human = d._human_assignee(fresh)
+                if (human and HUMAN in issue_labels(fresh) and fresh.get("assignee_id") == human
                         and fresh["metadata"].get(PENDING) == item["metadata"][PENDING]):
                     d._delete_meta(item["id"], PENDING)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):

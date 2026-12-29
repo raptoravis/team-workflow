@@ -15,6 +15,7 @@ from multica_api import check_scope, cli, load
 from native import native_agents, native_state
 from native_autopilots import TERMINAL, legacy_specs, rule_specs, validate_schedule
 from native_contract import (valid_sha, parse_candidate, POLICY, PR_MERGE_STAGE, pr_merge_request_valid, BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY,
+                             CREATOR_ROUTE_LABEL, issue_creator_owner,
                              parse_ticket, scope_digest, work_schedule_summary, work_window_summary, work_item_source_valid)
 from native_health import check_admin_cache_locks, load_admin_control_context, quota_failure
 from resources import save
@@ -154,12 +155,20 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
     """A completed, consumed handoff stays guarded by need-human until the last write."""
     meta, names = item["metadata"], labels(item)
     scope, tech = scope_digest(state), state["tech_lead"]
+    creator = None
+    if CREATOR_ROUTE_LABEL in names:
+        def agent_owner(aid):
+            agent = api("agent", "get", aid)
+            return agent.get("owner_id") or next((rt.get("owner_id") for rt in api("runtime", "list")
+                                                 if rt["id"] == agent.get("runtime_id")), None)
+        creator = issue_creator_owner(item, scope, agent_owner)
     require(item["workspace_id"] == state["workspace"] and item["project_id"] == state["project"]
             and meta.get("mtw_native_scope") == scope and item["status"] in ("in_progress", "in_review", "todo", "blocked")
             and item.get("blocked_count") == 0 and not item.get("duplicate_of")
             and not names.intersection(state.get("excluded_labels", ["ai-fix"]))
             and "mtw_native_handoff" not in meta
-            and (not item.get("assignee_id") or (item["assignee_type"] == "member" and item["assignee_id"] == tech)),
+            and (not item.get("assignee_id") or (item["assignee_type"] == "member"
+                                                and item["assignee_id"] in {tech, creator})),
             "非当前可解阻工单，或仍有依赖、交接、PR、他人认领")
     flags = [lab["id"] for lab in item["labels"] if lab["name"] == "mtw:need-human"]
     from rsi_queue import PENDING, pending
@@ -295,12 +304,13 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
         require(len(matches) == 1, "未找到指定的原单处理记录")
         comment = matches[0]
         finished_at = last.get("completed_at") or last["created_at"]
-        require(comment["author_type"] in ("member", "user") and comment["author_id"] in {state["owner"], tech}
+        require(comment["author_type"] in ("member", "user") and comment["author_id"] in {state["owner"], tech, creator}
                 and not comment.get("parent_id")
                 and not comment.get("source_task_id") and time_of(comment["created_at"]) >= time_of(finished_at)
-                and comment["content"].strip(), "需要管理员或技术负责人在原 Run 结束后记录处理结果")
+                and comment["content"].strip(), "需要管理员、技术负责人或原始提单人在原 Run 结束后记录处理结果")
         if reverify:
-            require(f"MTW_REVERIFY {candidate['tree']}" in comment["content"].splitlines(),
+            require(comment["author_id"] in {state["owner"], tech}
+                    and f"MTW_REVERIFY {candidate['tree']}" in comment["content"].splitlines(),
                     "需要管理员明确确认原候选树的复验范围")
         plan["evidence_revision"] = digest([comment["revision"], comment["content"]])
     return plan

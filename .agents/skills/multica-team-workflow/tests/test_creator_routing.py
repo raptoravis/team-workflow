@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
@@ -39,6 +39,128 @@ class CreatorRoutingTests(unittest.TestCase):
         item = io.add_issue("feature", creator_id="agent-issue", labels=labels,
                             metadata={"mtw_native_scope": cfg["native_scope"]})
         return cfg, io, item
+
+    def human_issue(self, *, routed=True):
+        cfg, io, item = self.setup_issue(routed=routed)
+        ticket = "100.nonce.dev.agent-dev"
+        # A historical worker may belong to somebody other than the requester.
+        item.update(status="in_progress", assignee_id="agent-dev", assignee_type="agent")
+        item["metadata"].update(mtw_ticket=ticket, mtw_result=ticket + ":human",
+                                mtw_human_action=ticket + ":decision",
+                                mtw_native_claim=json.dumps(dict(ticket=ticket, agent="agent-dev", role="dev",
+                                                                 run_id="human-run", state="assigned")))
+        io.runs[item["id"]] = [dict(id="human-run", agent_id="agent-dev", status="completed")]
+        return cfg, io, item
+
+    def test_human_handoff_uses_original_sender_and_mentions_them(self):
+        for routed, frozen, expected in ((False, False, "lead-1"), (True, False, "user-1"),
+                                         (True, True, "sender-2")):
+            with self.subTest(routed=routed, frozen=frozen):
+                cfg, io, item = self.human_issue(routed=routed)
+                if frozen:
+                    item["metadata"][MANUAL_INTAKE_KEY] = json.dumps(dict(
+                        version=1, scope=cfg["native_scope"], agent="agent-issue", run="chat", owner=expected))
+                notifier = Mock()
+                notifier.notify.return_value = dict(status="sent")
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+                self.assertEqual(report["handoffs"], 1, report)
+                self.assertEqual(item["assignee_id"], expected)
+                self.assertEqual(item["status"], "blocked")
+                self.assertEqual(item["metadata"]["mtw_consumed"], item["metadata"]["mtw_ticket"])
+                self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                self.assertIn(expected, notifier.notify.call_args.kwargs["target_user_ids"])
+                self.assertEqual(len(io.runs[item["id"]]), 1)
+
+    def test_human_owner_resolution_matches_bot_routing(self):
+        for source in ("member", "requester", "agent", "runtime"):
+            with self.subTest(source=source):
+                cfg, io, item = self.human_issue()
+                if source == "member":
+                    item.update(creator_type="member", creator_id="user-1")
+                elif source == "requester":
+                    item["requester_id"] = "requester-2"
+                    item["metadata"]["mtw_external_intake"] = "{}"
+                elif source == "runtime":
+                    next(a for a in io.agents if a["id"] == "agent-issue").pop("owner_id")
+                dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io)
+                dispatcher._inspect_pools()
+                dispatcher._escalate_human(item, "worker_reported_human:dev",
+                                           ticket=item["metadata"]["mtw_ticket"], consume=True)
+                self.assertEqual(item["assignee_id"], "requester-2" if source == "requester" else "user-1")
+
+    def test_unknown_manual_sender_keeps_handoff_pending_until_corrected(self):
+        for changes in (dict(owner=None), dict(owner=""), dict(owner="agent-dev"), dict(scope="other"),
+                        dict(agent="other"), dict(version=2), dict(run=None), None):
+            with self.subTest(changes=changes):
+                cfg, io, item = self.human_issue()
+                origin = dict(version=1, scope=cfg["native_scope"], agent="agent-issue", run="chat", owner="user-1")
+                item["metadata"][MANUAL_INTAKE_KEY] = "bad-json" if changes is None else json.dumps(dict(origin, **changes))
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(item["assignee_id"], "agent-dev")
+                self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                self.assertIn(nd.NOTICE_KEY, item["metadata"])
+                self.assertEqual(item["status"], "blocked")
+                self.assertIn(dict(id=item["id"], reason="creator_owner_unknown"), report["blocked"])
+                item["metadata"][MANUAL_INTAKE_KEY] = json.dumps(origin)
+                nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(item["assignee_id"], "user-1")
+                self.assertEqual(item["status"], "blocked")
+
+    def test_interrupted_human_assignment_resumes_with_creator(self):
+        for applied in (False, True):
+            with self.subTest(applied=applied):
+                cfg, io, item = self.human_issue()
+                dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io)
+                dispatcher._inspect_pools()
+                original = io.cli
+                def interrupted(*args, **kwargs):
+                    if args[:2] == ("issue", "assign"):
+                        if applied:
+                            original(*args, **kwargs)
+                        raise RuntimeError("lost response")
+                    return original(*args, **kwargs)
+                with patch.object(io, "cli", side_effect=interrupted), self.assertRaises(RuntimeError):
+                    dispatcher._escalate_human(item, "worker_reported_human:dev",
+                                               ticket=item["metadata"]["mtw_ticket"], consume=True)
+                nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(item["assignee_id"], "user-1")
+                self.assertEqual(item["status"], "blocked")
+                self.assertEqual(len(io.runs[item["id"]]), 1)
+                self.assertEqual(item["metadata"]["mtw_consumed"], item["metadata"]["mtw_ticket"])
+
+    def test_legacy_human_assignment_is_corrected_once_and_respects_manual_takeover(self):
+        for condition in ("ready", "other_member", "active", "blocked", "unconsumed", "wrong_scope",
+                          "closed", "excluded", "dry_run"):
+            with self.subTest(condition=condition):
+                cfg, io, item = self.human_issue()
+                item.update(assignee_id=cfg["tech_lead"], assignee_type="member")
+                item["labels"].append(dict(name=nd.NEED_HUMAN_LABEL, id="human"))
+                item["metadata"]["mtw_consumed"] = item["metadata"]["mtw_ticket"]
+                if condition == "other_member":
+                    item["assignee_id"] = "another-member"
+                elif condition == "active":
+                    io.runs[item["id"]][0]["status"] = "running"
+                elif condition == "blocked":
+                    item["blocked_count"] = 1
+                elif condition == "unconsumed":
+                    item["metadata"].pop("mtw_consumed")
+                elif condition == "wrong_scope":
+                    item["metadata"]["mtw_native_scope"] = "other"
+                elif condition == "closed":
+                    item["status"] = "done"
+                elif condition == "excluded":
+                    item["labels"].append(dict(name="ai-fix", id="excluded"))
+                before = copy.deepcopy(item)
+                for _ in range(2):
+                    nd.NativeDispatcher(cfg, mode="dev", io=io, dry_run=condition == "dry_run").run()
+                if condition == "ready":
+                    self.assertEqual(item["assignee_id"], "user-1")
+                    expected = copy.deepcopy(before)
+                    expected["assignee_id"] = "user-1"
+                    self.assertEqual(item, expected)
+                    self.assertEqual(sum(c[:2] == ("issue", "assign") for c in io.calls), 1)
+                else:
+                    self.assertEqual(item, before)
 
     def test_unlabelled_uses_shared_pool_and_labelled_uses_creators_pool(self):
         self.assertIn(CREATOR_ROUTE_LABEL, WORKFLOW_LABELS)

@@ -24,7 +24,7 @@ from resources import save
 
 HUMAN = "mtw:need-human"
 FIELDS = ("id,identifier,workspace_id,project_id,status,created_at,updated_at,assignee_id,"
-          "assignee_type,blocked_count,duplicate_of,labels,metadata,revision")
+          "assignee_type,creator_id,creator_type,requester_id,blocked_count,duplicate_of,labels,metadata,revision")
 TRANSIENT = {"agent_error.provider_network", "environment_prepare_failed"}
 SENSITIVE = {"mtw_pr", "mtw_remote", "mtw_merged", "mtw_published", "mtw_delivery",
              "mtw_merge_request", "mtw_native_handoff", "mtw_ci_origin", "mtw_human_action",
