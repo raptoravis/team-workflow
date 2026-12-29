@@ -5,8 +5,8 @@ description: 安装、更新、清理 Multica 团队工作流，配置飞书通�
 
 未指定目标先查 `.multica/cache/*/set.json` 的 repo_dir，问复用或全新安装。
 
-目录与 worktree 见 AGENTS.md；流程、飞书见 [README](README.md)，发送须授权。验证见 verify_skill.py。
+目录见 AGENTS.md；验证见 verify_skill.py；流程、飞书及 Playwright 安装见 [README](README.md)，发送须授权。使用前检查依赖，缺失先提示安装。
 
-预览 python "<技能目录>/scripts/wizard.py" --non-interactive --repo-dir "<目标仓库>" --state-dir "<项目>/.multica/cache/<仓库代号>"。加 `--apply` 写入；含强制更新，仅改本套管理员创建的资源。
+预览 python "<技能目录>/scripts/wizard.py" --non-interactive --repo-dir "<目标仓库>" --state-dir "<项目>/.multica/cache/<仓库代号>"。加 `--apply` 写入，仅改本套管理员资源。
 
-首次设密，线上验密。遇 `MTW_ACTION_REQUIRED workflow-password` 停下请本人终端执行，禁代输或索取。
+首次设密、线上验密。遇 `MTW_ACTION_REQUIRED workflow-password` 请本人终端执行，禁代输索取。

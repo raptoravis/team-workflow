@@ -20,7 +20,7 @@ ROOT_BUDGET = 1200
 SKILL_BODY_BUDGET = 600
 DESCRIPTION_LIMIT = 1024
 # Flags that belong to other tools, not to this package's scripts.
-EXTERNAL_FLAGS = {"--workflow-access", "--help"}
+EXTERNAL_FLAGS = {"--workflow-access", "--help", "--with-deps"}  # Playwright browser installation
 
 FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 SCRIPT = re.compile(r"(?<![\w/.-])(?:scripts/)?([a-z][a-z0-9_]*\.(?:py|mjs))\b")

@@ -343,6 +343,26 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 分析节点忙时，管理员可用 `python scripts/project_rsi_setup.py run --state-dir "<缓存目录>" --apply --issue <工单号> --objective-file "<UTF-8 目标文件>" --queue` 登记一次指定复查。它沿用四小时有效期，等待巡检空闲，不打断当前分析，也不覆盖尚未执行的指定任务。返回 `queued` 表示已登记。
 
+### Playwright 依赖
+
+使用本技能安装或更新带浏览器验证的执行节点时，先检查每台执行机器上的 Node.js、npm、项目锁定版本的 Playwright npm 包，以及该版本所需的 Chromium。首次使用、换机或依赖版本更新后都要复查；缺失时在继续浏览器验证前明确提示安装位置、缺失项和安装命令。纯 CLI 项目无需安装浏览器依赖。提示示例：
+
+> 当前执行机器缺少 Playwright 的 Chromium，请使用运行该节点的系统账号，在本次验证的依赖目录执行 `npx --no-install playwright install chromium`，完成后重试浏览器启动检查。
+
+npm 包和浏览器二进制分别安装；仅有 `node_modules` 不表示 Chromium 已就绪。每台机器、每个运行节点的系统账号分别核对，不能用管理员电脑上的安装代替 smudge 等远端节点。若设置了 `PLAYWRIGHT_BROWSERS_PATH`，安装与节点运行时须使用同一位置。
+
+普通项目先在本任务独立 worktree 的实际前端包目录按项目锁文件准备依赖；使用 npm 且有 `package-lock.json` 的项目运行 `npm ci`，其他包管理器遵循项目的锁定安装方式。项目未声明 Playwright 时，先按项目依赖管理流程补齐并审查版本，不用全局安装或临时下载最新版替代锁定版本。
+
+DokiWorlds 由受管服务准备对应 SHA 的快照和 npm 依赖，从服务返回的 `frontend_package` 定位依赖目录。在该文件所在目录执行下列检查和浏览器安装；不要求在只读业务主检出安装 npm 包，也不改快照的包清单或锁文件。快照缺包时先修复受管依赖准备，再重试。
+
+```sh
+node -e "console.log(require.resolve('playwright'))"
+npx --no-install playwright install chromium
+node -e "const {chromium}=require('playwright'); (async()=>{const browser=await chromium.launch({headless:true}); await browser.close(); console.log('Playwright Chromium ready')})().catch(()=>{console.error('Playwright Chromium unavailable; check installation and system dependencies'); process.exitCode=1})"
+```
+
+安装命令使用该目录已安装的 CLI；包缺失时先处理包依赖。Linux 若缺共享库，在具备系统安装权限时改用 `npx --no-install playwright install --with-deps chromium`；无权限时将该命令交给机器维护者。安装选项见 [Playwright 官方浏览器文档](https://playwright.dev/docs/browsers)。浏览器能实际启动并关闭才算检查通过；下载失败或缺库属于环境阻塞，记录后进入原有技术修复流程。
+
 ### 固定隔离测试与原单恢复
 
 本地浏览器入口从当前 SHA 的受管源码快照加载 Playwright。冷启动和复用服务均返回 `frontend_package`，只读业务仓库无需安装浏览器依赖。遇到缺包时应核对本次服务快照及其锁定依赖，避免从其他 SHA 或全局包临时拼接依赖。
