@@ -95,6 +95,7 @@ export function ensureLocalServer(repo, sha, { sandboxReload = false, mobileFeed
     origin: parsed.origin,
     leaseId,
     backendPython: info.backend_python,
+    frontendPackage: info.frontend_package,
     active: () => !released && Boolean(leaseId) && Date.now() - leaseStarted < 3600000,
     release: () => {
       if (released || !leaseId) return
@@ -106,6 +107,11 @@ export function ensureLocalServer(repo, sha, { sandboxReload = false, mobileFeed
       }
     },
   }
+}
+
+export function qaPlaywright(repo, server) {
+  // The prepared snapshot owns lock-pinned dev dependencies; the read-only checkout need not install them.
+  return createRequire(server?.frontendPackage || resolve(repo, 'frontend/package.json'))('playwright')
 }
 
 export function freeReceipt(receipt) {
@@ -909,7 +915,7 @@ async function guestBrowser(repo, runId, sha, { mobileFeedFixture } = {}) {
   const targetOrigin = server.origin
   let browser
   try {
-    const { chromium } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+    const { chromium } = qaPlaywright(repo, server)
     browser = await chromium.launch()
     const rawClose = browser.close.bind(browser)
     browser.close = async (...args) => {
@@ -1898,7 +1904,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
         !isLoopbackHttp(targetOrigin) || !new URL(targetOrigin).port)) {
       throw Error('Managed QA sandbox lease unavailable')
     }
-    const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+    const { chromium, request } = qaPlaywright(repo, server)
     const code = fixedCode(repo)
     client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin) } })
     verifyDeployment(await json(client, '/api/deploy-info', {}, targetOrigin), sha)
@@ -2355,7 +2361,7 @@ export async function verifyDoki330PinnedDraft(repo, runId, sha, overrides) {
         !server.backendPython || !isLoopbackHttp(targetOrigin) || !new URL(targetOrigin).port) {
       throw Error('Managed local server lease unavailable for DOKI-330 pinned verification')
     }
-    const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+    const { chromium, request } = qaPlaywright(repo, server)
     const code = fixedCode(repo)
     client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin) } })
     verifyDeployment(await json(client, '/api/deploy-info', {}, targetOrigin), sha)
@@ -2679,7 +2685,7 @@ export async function openDoki321CandidatePlay(repo, runId, sha, stateDir, overr
         !server.backendPython || !isLoopbackHttp(managedOrigin) || !new URL(managedOrigin).port) {
       throw Error('Managed local server lease unavailable for DOKI-321 candidate play')
     }
-    const { chromium, request } = createRequire(resolve(resolvedRepo, 'frontend/package.json'))('playwright')
+    const { chromium, request } = qaPlaywright(resolvedRepo, server)
     const code = fixedCode(resolvedRepo)
     client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(managedOrigin) } })
     verifyDeployment(await json(client, '/api/deploy-info', {}, managedOrigin), sha)

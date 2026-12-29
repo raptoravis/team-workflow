@@ -1367,6 +1367,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
                     backend_port=existing["backend_port"],
                     backend_url=f"http://{HOST}:{existing['backend_port']}",
                     backend_python=existing.get("python_exe"),
+                    frontend_package=str(root / "snapshots" / sha / "frontend" / "package.json"),
                     lease_id=lease_id,
                     reused=True,
                 )
@@ -1491,6 +1492,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
             backend_port=backend_port,
             backend_url=f"http://{HOST}:{backend_port}",
             backend_python=str(python_exe),
+            frontend_package=str(snapshot / "frontend" / "package.json"),
             lease_id=lease_id,
             reused=False,
         )

@@ -78,10 +78,12 @@ class DokiLocalServerTests(unittest.TestCase):
 
     def test_same_sha_is_shared_and_reused_across_concurrent_leases(self):
         first = self._run_ensure(self.sha1, holder_pid=50001, now=1000.0)
+        self.assertEqual(first["frontend_package"], str(self.root / "snapshots" / self.sha1 / "frontend/package.json"))
         self.assertFalse(first["reused"])
         self.assertEqual(len(self.started), 1)
 
         second = self._run_ensure(self.sha1, holder_pid=50002, now=1005.0)
+        self.assertEqual(second["frontend_package"], first["frontend_package"])
         self.assertTrue(second["reused"])
         self.assertEqual(second["origin"], first["origin"])
         self.assertEqual(second["backend_url"], first["backend_url"])

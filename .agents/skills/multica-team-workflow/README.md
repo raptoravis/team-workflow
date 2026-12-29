@@ -319,6 +319,10 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 ### 固定隔离测试与原单恢复
 
+本地浏览器入口从当前 SHA 的受管源码快照加载 Playwright。冷启动和复用服务均返回 `frontend_package`，只读业务仓库无需安装浏览器依赖。遇到缺包时应核对本次服务快照及其锁定依赖，避免从其他 SHA 或全局包临时拼接依赖。
+
+`capacity-migration` 为容量和头像的迁移兼容检查提供四项隔离矩阵，覆盖完整架构的三次查询、缺少订阅表、缺少礼包表、两表均缺失及事务恢复。`historical-reviewed-release` 提供八组历史存档 HTTP 恢复和两组审核动作/奖励精确投影检查。两套入口均要求完整实测 SHA，在禁网、禁子进程和临时 SQLite 中运行，并与同 SHA 页面健康检查结合。报告须明确合成审核绑定与真实官方账号、远端素材展示的边界。
+
 `editor-account-switch` 可通过 `openQA(repo, runId, sha, {fixture: "editor-account-switch"})` 使用同 SHA 的本机回环夹具。先在 `/home` 的角色管理页打开编辑器并延迟按需模块，再调用 `qa.fixture.switchAccount()`，最后放行模块并核对旧弹层关闭、第二账号默认化身未变与零化身写请求。该 helper 只创建两个临时 SQLite 合成账号，通过第二标签页触发产品原生 storage 身份变更；不返回会话凭据，也不授权普通 QA 登录、退出或化身写入。报告须注明合成账号与本地环境边界，不能据此宣称验证真实第三方登录。
 
 DOKI-321 的活动一阶段 Verify 可使用 `openQA(repo, runId, sha, {locale: 'zh-TW', originalSaveIssue: '01a2bbdd-69fb-7701-a431-fc5adbc60525'})`，再调用 `qa.inspectOriginalSave()`。入口绑定原审查树、受管本机部署和 QA 位 2，只读核对《退票單上的妹妹》存档 2 的摘要与备份起点标记；仅返回摘要哈希及布尔证据，不输出完整存档。原存档变化或身份不符时停止。此入口不恢复备份、不写进度，也不替代候选浏览器验收。结束后须关闭 `qa.browser` 释放租约。

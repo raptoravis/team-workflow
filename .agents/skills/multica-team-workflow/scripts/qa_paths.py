@@ -13,6 +13,8 @@ BROWSER_SESSION_MARKER = "MTW_NATIVE_QA_BROWSER_SESSION 1"
 LOCKED_APP_CLI_MARKER = "MTW_NATIVE_QA_LOCKED_APP_CLI 1"
 ACCOUNT_SWITCH_MARKER = "MTW_NATIVE_QA_ACCOUNT_SWITCH 1"
 NPC_PAYOFF_REFRESH_MARKER = "MTW_NATIVE_QA_NPC_PAYOFF_REFRESH 1"
+CAPACITY_MARKER = "MTW_NATIVE_QA_CAPACITY_MIGRATION 1"
+HISTORY_MARKER = "MTW_NATIVE_QA_REVIEWED_HISTORY 1"
 FIXED_RUNNERS = {
     "chapter-travel", "legacy-sqlite-migration", "loopback-assets",
     "guest-action-save", "legacy-name", "mobile-pkce-oauth",
@@ -322,6 +324,8 @@ def runner_supported(worker, case):
 
 
 _SUPPLEMENTAL = {
+    ("v3-official-reviewed-pack-actions", "historical-release"): ("historical-reviewed-release", set()),
+    ("save-manager-resume-layout", "capacity-migration"): ("capacity-migration", set()),
     ("creator-english-copy-punctuation-closure", "npc-payoff-refresh"): ("npc-payoff-refresh", {"story_en"}),
     ("character-creation-avatar-upgrade", "editor-account-switch"): ("editor-account-switch", set()),
     ("expo-mobile-app-webview-bridge", "browser-session-exchange"): ("browser-session-exchange", set()),
@@ -341,6 +345,10 @@ def supplemental_case(fid, path, requirements):
 
 
 def supplemental_supported(worker, case):
+    if case == "historical-reviewed-release":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("reviewed_history_qa"))
+    if case == "capacity-migration":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("capacity_qa"))
     if case == "npc-payoff-refresh":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("npc_payoff_refresh_qa"))
     if case == "editor-account-switch":

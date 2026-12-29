@@ -2,8 +2,7 @@
 import { execFileSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createRequire } from 'node:module'
-import { acquireAccount, loopbackCookieHeader, saveSpaceGuard } from './doki_qa.mjs'
+import { acquireAccount, loopbackCookieHeader, saveSpaceGuard, qaPlaywright } from './doki_qa.mjs'
 
 const saves = new Set(['offered-quests', 'full-slots'])
 const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness', 'editor-account-switch', ...saves])
@@ -46,7 +45,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       throw Error('Prepared fixtures require SHA-pinned loopback workers')
     }
   }
-  const { chromium, request } = createRequire(resolve(repo, 'frontend/package.json'))('playwright')
+  const { chromium, request } = qaPlaywright(repo, {frontendPackage: resolve(server.root, 'snapshot/frontend/package.json')})
   const account = await acquireAccount({ runId, waitMs: 30000, pollMs: 2000 })
   let browser, loginClient
   try {

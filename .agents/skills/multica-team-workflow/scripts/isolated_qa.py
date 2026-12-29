@@ -52,6 +52,8 @@ GUEST_PREVIEW = "guest-readonly-preview"
 BROWSER_SESSION_EXCHANGE = "browser-session-exchange"
 LOCKED_APP_CLI = "locked-app-cli-entry"
 NPC_PAYOFF_REFRESH = "npc-payoff-refresh"
+CAPACITY_MIGRATION = "capacity-migration"
+HISTORICAL_REVIEW = "historical-reviewed-release"
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -118,7 +120,11 @@ NPC_PAYOFF_REFRESH_CASES = (
     "test_npc_payoff_indivisible_omits_hint_when_unavailable",
     "test_npc_payoff_fault_injection_preserves_cards_and_recovers",
 )
+CAPACITY_CASES = ("test_capacity_and_avatar_use_three_round_trips", "test_capacity_missing_grants_table_preserves_transaction", "test_capacity_without_subscription_table_keeps_other_sources[True]", "test_capacity_without_subscription_table_keeps_other_sources[False]")
+HISTORY_CASES = tuple(f"test_bootstrap_pins_historical_non_host_and_host_without_rewriting[{slot}-{hash_only}-{host}]" for slot in (1, 2) for hash_only in (False, True) for host in (False, True)) + ("test_mtw_historical_reviewed_tools_and_rewards", "test_mtw_unmatched_history_preserves_authored_pack")
 FIXED_CASES = {
+    HISTORICAL_REVIEW: HISTORY_CASES,
+    CAPACITY_MIGRATION: CAPACITY_CASES,
     LEGACY_NAME: ("test_legacy_avatar_home",),
     MOBILE_PKCE_OAUTH: MOBILE_PKCE_OAUTH_CASES,
     BROWSER_SESSION_EXCHANGE: BROWSER_SESSION_EXCHANGE_CASES,
@@ -130,6 +136,8 @@ FIXED_CASES = {
                "legacy-sqlite-migration": MIGRATION_CASES,
                "loopback-assets": ("test_pull_draft_loopback_forwarded_host_origin",)}
 PYTEST = {
+    HISTORICAL_REVIEW: ["test_historical_save_api_pinning.py::test_bootstrap_pins_historical_non_host_and_host_without_rewriting", "test_mtw_reviewed_history.py"],
+    CAPACITY_MIGRATION: ["test_save_listing_performance.py::" + name.split("[")[0] for name in dict.fromkeys(n.split("[")[0] for n in CAPACITY_CASES)],
     LEGACY_NAME: ["test_mtw_legacy_avatar_home.py"],
     MOBILE_PKCE_OAUTH: ["test_mobile_oauth.py::" + name for name in MOBILE_PKCE_OAUTH_CASES],
     BROWSER_SESSION_EXCHANGE: ["test_mtw_browser_session_exchange.py"],
@@ -1909,7 +1917,49 @@ def _validate_npc_payoff_refresh_proof(proof_path):
     return {k: {fk: fv for fk, fv in v.items() if fk != "case"} for k, v in by_case.items()}
 
 
+HISTORICAL_REVIEW_TEST = r"""
+from copy import deepcopy
+import json
+from app import reviewed_pack_tools as reviewed
+from tests.test_reviewed_pack_tools import reads, pack, release, write_release
+
+
+def _historical_fixture(tmp_path):
+    spec = release('mtw_qa_history')
+    spec['visualPlan'] = {'npcId': 'npc_qa', 'states': [{'id': 'reviewed_reward', 'label': 'Reviewed reward', 'flag': 'earned'}], 'transitions': [{'id': 'reviewed_video', 'title': 'Reviewed video', 'flag': 'earned'}]}
+    write_release(tmp_path, 'mtw_qa_history', spec)
+    source = pack('mtw_qa_history')
+    source.update(contentVersion='v1', contentHash='old')
+    source['entities'] = [{'kind': 'world', 'id': 'world'}, {'kind': 'npc', 'id': 'npc_qa', 'portrait': '/assets/qa.webp', 'panorama_idle_video': '/assets/qa.mp4'}]
+    return source
+
+
+def test_mtw_historical_reviewed_tools_and_rewards(tmp_path, reads):
+    source = _historical_fixture(tmp_path)
+    original = deepcopy(source)
+    projected = reviewed.project(source)
+    reviewed.attach_reviewed_visuals(projected, {'/assets/qa.webp': {}, '/assets/qa.mp4': {}})
+    assert projected['manifest']['tools'][0]['id'] == 'added'
+    media = next(e for e in projected['entities'] if e['kind'] == 'world')['campaign_media']
+    assert media['npc_visual_states'][0]['panorama_idle_video'] == '/assets/qa.mp4'
+    assert media['npc_visual_states'][0]['conditions'][0]['target'] == 'earned'
+    assert any(c['id'] for c in media['cues'])
+    assert source == original
+
+
+def test_mtw_unmatched_history_preserves_authored_pack(tmp_path, reads):
+    source = _historical_fixture(tmp_path)
+    source['contentHash'] = 'unmatched'
+    original = deepcopy(source)
+    assert reviewed.project(source) is source
+    reviewed.attach_reviewed_visuals(source, {'/assets/qa.webp': {}, '/assets/qa.mp4': {}})
+    assert source == original
+"""
+
+
 def run_backend(case, backend, python, env):
+    if case == HISTORICAL_REVIEW:
+        (backend / "tests/test_mtw_reviewed_history.py").write_text(HISTORICAL_REVIEW_TEST, encoding="utf8")
     if case == LEGACY_NAME:
         with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
             fixture.write(LEGACY_NAME_BACKEND)
@@ -1941,6 +1991,9 @@ def run_backend(case, backend, python, env):
                    MTW_BROWSER_SESSION_PROOF=str(backend.parent / "browser-session-proof.ndjson"),
                    MTW_NPC_PAYOFF_PROOF=str(backend.parent / "npc-payoff-refresh-proof.ndjson"),
                    MTW_NPC_PAYOFF_CARDS=str(backend.parent / "npc-payoff-refresh-cards.json"))
+        if case == HISTORICAL_REVIEW:
+            # The disposable HTTP fixture uses normal email auth without any SMTP network.
+            env["AUTH_LOCAL_CODE_ECHO"] = "1"
         if case == "publish-diagnostics":
             args.extend(["-p", "isolated_publish"])
         if case == QUEST_GATES:
@@ -2414,7 +2467,7 @@ def run_locked_app_cli(src, env):
 
 def execute(repo, cases, *, expected_sha=None):
     supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW],
-                           [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI], [NPC_PAYOFF_REFRESH])
+                           [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI], [NPC_PAYOFF_REFRESH], [CAPACITY_MIGRATION], [HISTORICAL_REVIEW])
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)

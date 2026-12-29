@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import {
+  qaPlaywright,
   acquireAccount,
   ensureLocalServer,
   ensureReviewDraft,
@@ -256,7 +257,10 @@ test('ensureLocalServer CLI bridge reuses live instance, releases on browser dis
   mkdirSync(srvRoot, { recursive: true })
   mkdirSync(join(repo, 'frontend', 'node_modules'), { recursive: true })
   writeFileSync(join(repo, 'frontend', 'node_modules', 'playwright.js'), 'module.exports = {}')
-  const stub = createRequire(join(repo, 'frontend', 'package.json'))('playwright')
+  const managedFrontend = join(srvRoot, 'snapshots', 'e'.repeat(40), 'frontend')
+  mkdirSync(join(managedFrontend, 'node_modules'), {recursive: true})
+  writeFileSync(join(managedFrontend, 'node_modules', 'playwright.js'), 'module.exports = {}')
+  const stub = createRequire(join(managedFrontend, 'package.json'))('playwright')
   const sha = 'e'.repeat(40)
 
   // Run the HTTP stub in a child process because ensureLocalServer uses synchronous execFileSync.
@@ -1580,4 +1584,22 @@ test('openQA checkpoint route releases approval on 4xx validation errors but kee
   } finally {
     await qa.browser.close()
   }
+})
+
+
+test('browser dependencies resolve from the prepared snapshot when the checkout has no Playwright', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mtw-browser-resolution-'))
+  t.after(() => rmSync(root, {recursive: true, force: true}))
+  const repo = join(root, 'readonly-repo')
+  const snapshot = join(root, 'snapshots', 'a'.repeat(40), 'frontend')
+  mkdirSync(join(repo, 'frontend'), {recursive: true})
+  mkdirSync(join(snapshot, 'node_modules', 'playwright'), {recursive: true})
+  writeFileSync(join(snapshot, 'package.json'), '{}')
+  writeFileSync(join(snapshot, 'node_modules', 'playwright', 'index.js'), 'module.exports = {source: "pinned-snapshot"}')
+  assert.throws(() => qaPlaywright(repo, {}), /Cannot find module/)
+  assert.equal(qaPlaywright(repo, {frontendPackage: join(snapshot, 'package.json')}).source, 'pinned-snapshot')
+  // An incomplete prepared snapshot must not silently load a checkout/global package.
+  mkdirSync(join(repo, 'frontend', 'node_modules', 'playwright'), {recursive: true})
+  writeFileSync(join(repo, 'frontend', 'node_modules', 'playwright', 'index.js'), 'module.exports = {source: "wrong-checkout"}')
+  assert.throws(() => qaPlaywright(repo, {frontendPackage: join(root, 'missing', 'package.json')}), /Cannot find module/)
 })
