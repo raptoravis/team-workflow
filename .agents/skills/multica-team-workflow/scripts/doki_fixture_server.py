@@ -71,7 +71,7 @@ def load_verify(repo):
 def root_for(sha):
     if not local.SHA_RE.fullmatch(sha):
         raise ValueError("Invalid fixture SHA")
-    return local.server_root() / "prepared-qa-v2" / sha
+    return local.server_root() / "prepared-qa-v3" / sha
 
 
 def get(url):

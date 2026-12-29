@@ -10,6 +10,14 @@ from test_qa_paths import catalog, dispatch, path
 
 
 class CapacityQA(unittest.TestCase):
+    def test_d20_browser_fixture_is_scoped_and_upgrade_gated(self):
+        io = catalog([path('d20-formula-check')], version=2, fid='v3-opening-setup-d20-worldbook')
+        io.agents[0]['instructions'] += '\n' + qa_paths.ISOLATED_MARKER + '\n' + qa_paths.FIXED_MARKER
+        self.assertEqual(dispatch(io)['dispatched'], 0)
+        io.agents[0]['instructions'] += '\n' + qa_paths.D20_MARKER
+        self.assertGreater(dispatch(io)['dispatched'], 0)
+        self.assertIsNone(qa_paths.supplemental_case('v3-opening-setup-d20-worldbook', path('d20-formula-check'), ['paid']))
+
     def test_capacity_suite_requires_upgraded_worker(self):
         fid = 'save-manager-resume-layout'
         focus = path('capacity-migration')

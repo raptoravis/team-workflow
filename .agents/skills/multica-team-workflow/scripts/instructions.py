@@ -342,7 +342,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
     return (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
         "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
@@ -428,6 +428,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "入口在禁网、禁子进程和临时 SQLite 中执行原有四项容量/头像夹具：完整架构严格三次查询、缺礼包表时带锁读取与事务恢复、缺订阅表保留礼包来源、两表均缺失仍保留头像。回读 passed=true、pytest=4、cases 与隔离边界，再用同 SHA 本地页面确认无异常，注明合成迁移矩阵边界。\n"
         "creator-no-placeholder-art-gate / multimedia-asset-gate 可使用 openQA(...,{creator:true}) 返回的 qa.validateImport(manifest, assets)，assets 为 [{name,mimeType,buffer:Buffer}] 的合成媒体；仅允许本地已认证专用位提交固定 POST /api/creator/imports/validate，返回 status 与 assetsStatus。不得从页面取令牌、借用真实作品或开放其他请求；合法包 ready、损坏媒体 incomplete 及恢复分别核对真实 HTTP 200。\n"
         "同 SHA 隔离入口自动借用受管服务的锁定后端解释器和前端依赖，并在结束释放租约；只读仓库不需要 backend/.venv 或 frontend/node_modules，不要自行安装或改仓库。\n"
+        "仅 v3-opening-setup-d20-worldbook / d20-formula-check 使用 openQA(repo,runId,sha,{fixture:'d20-formula'})；调用 qa.fixture.d20Formula('pass'|'fail') 得到专用合成剧本的 path、tool_id 与 expected，再打开 qa.origin+path，在 390×844 和宽屏实点该工具。样本经真实产品编译，默认属性6、技能1、修正-1、DC15，成功率60%；用普通确定性种子准备成功与失败开局，未强制结算或伪造 API 响应。核对真实结算为 D20+6+1-1≥15、skill/mods 标签、公式条、3D 骰子及失败后无旧重投/教训加成，检查幂等重放和页面异常。两后端为同 SHA 独立进程、临时 SQLite 合成账号与素材，报告明确合成剧本边界，不声称真实官方样本覆盖。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"

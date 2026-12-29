@@ -80,6 +80,10 @@ test('account switch accepts only isolated identities and stores an atomic produ
 })
 
 test('prepared fixture writes stay on synthetic game state and the owned draft, excluding publication and billing', () => {
+  assert.equal(fixtureMutationAllowed('/api/_verify/d20-formula/pass','POST','fixture'),true)
+  assert.equal(fixtureMutationAllowed('/api/_verify/d20-formula/fail','POST','fixture'),true)
+  assert.equal(fixtureMutationAllowed('/api/_verify/d20-formula/pass','PUT','fixture'),false)
+  assert.equal(fixtureMutationAllowed('/api/_verify/d20-formula/unknown','POST','fixture'),false)
   const pack = 'proj_fixture_owner'
   assert.equal(fixtureMutationAllowed('/api/creator/packs/' + pack + '/generated-fields/chapters', 'PUT', pack), true)
   assert.equal(fixtureMutationAllowed('/api/dsh/authoring/packs/' + pack + '/sync-content', 'POST', pack), true)

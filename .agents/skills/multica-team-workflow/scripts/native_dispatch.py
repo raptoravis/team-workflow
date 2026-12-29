@@ -2428,6 +2428,7 @@ class NativeDispatcher:
                                             and (self.repository, self.branch) == qa_paths.DOKI),
                         reviewed_history_qa=(qa_paths.HISTORY_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         room_identity_qa=(qa_paths.ROOM_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
+                        d20_qa=(qa_paths.D20_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         capacity_qa=(qa_paths.CAPACITY_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         npc_payoff_refresh_qa=(qa_paths.NPC_PAYOFF_REFRESH_MARKER in lines
                                                and qa_paths.FIXED_MARKER in lines
