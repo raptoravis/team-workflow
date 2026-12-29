@@ -1985,7 +1985,8 @@ def backend_diagnostics(case, result, tests):
                 skipped_cases=[safe_name(t) for t in tests if t.find("skipped") is not None],
                 error_types=sorted(set(re.findall(r"\b(?:PermissionError|ImportError|ModuleNotFoundError|AssertionError|KeyError|ValueError|RuntimeError|OSError)\b", output))),
                 frames=sorted(set(re.findall(r"(?:app|tests)/[A-Za-z0-9_./-]+\.py:[0-9]+", output)))[:12],
-                guard_denials=[reason for reason in denials if "isolated QA " + reason in output])
+                guard_denials=[reason for reason in denials if "isolated QA " + reason in output],
+                guard_sources=sorted(set(re.findall(r"guard_source=([a-z_]+)", output))))
 
 
 def run_backend(case, backend, python, env):
@@ -2584,7 +2585,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                 if private_python:
                     phase = "backend-dependencies"
                     python = prepare_matrix_python(src / "backend", root, env)
-                    row["backend_environment"] = dict(python="3.12", installer="uv_frozen", scope="ephemeral", frontend_started=False)
+                    row["backend_environment"] = dict(python="3.12", installer="uv_frozen", scope="ephemeral", frontend_started=False,
+                                                      timezone_source="packaged_tzdata")
                     phase = "backend"
                 print("MTW_ISOLATED_PHASE backend-tests", flush=True)
                 row.update(run_backend(case, src / "backend", python, env))

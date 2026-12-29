@@ -11,6 +11,43 @@ import env_isolation  # noqa: E402,F401
 
 
 class Guard(unittest.TestCase):
+    def test_timezone_uses_packaged_data_and_discards_host_cache_without_external_read_grants(self):
+        script=Path(__file__).resolve().parents[1]/'scripts'
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/'root';root.mkdir()
+            outside=Path(tmp)/'host-zoneinfo';outside.mkdir()
+            package=root/'tzdata/zoneinfo';package.mkdir(parents=True)
+            (root/'tzdata/__init__.py').write_text('')
+            (package/'__init__.py').write_text('')
+            import struct
+            def tzif(offset,label):
+                return b'TZif\0'+b'\0'*15+struct.pack('>6l',0,0,0,0,1,4)+struct.pack('>lbb',offset,0,0)+label+b'\0'
+            (package/'UTC').write_bytes(tzif(0,b'UTC'))
+            (outside/'UTC').write_bytes(tzif(3600,b'BAD'))
+            code='''
+import sys,json,zoneinfo
+from datetime import datetime
+from pathlib import Path
+sys.path[:0]=[sys.argv[1],sys.argv[2]]
+from isolated_guard import install
+root=Path(sys.argv[2]);outside=Path(sys.argv[3])
+zoneinfo.reset_tzpath([str(outside)]);zoneinfo.ZoneInfo.clear_cache()
+if sys.argv[4]=='1':
+    assert datetime(2026,1,1,tzinfo=zoneinfo.ZoneInfo('UTC')).utcoffset().total_seconds()==3600
+install(root)
+offset=datetime(2026,1,1,tzinfo=zoneinfo.ZoneInfo('UTC')).utcoffset().total_seconds()
+assert offset==0
+try: (outside/'UTC').read_bytes()
+except PermissionError: pass
+else: raise AssertionError('external time zone read allowed')
+print(json.dumps(dict(tzpath=list(zoneinfo.TZPATH),offset=offset,external_read_denied=True)))
+'''
+            for preload in ('0','1'):
+                with self.subTest(preload=preload):
+                    result=subprocess.run([sys.executable,'-I','-B','-c',code,str(script),str(root),str(outside),preload],capture_output=True,text=True,timeout=30)
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertEqual(json.loads(result.stdout),dict(tzpath=[],offset=0,external_read_denied=True))
+
     def test_real_child_denies_network_children_external_files_and_databases(self):
         script = Path(__file__).resolve().parents[1]/"scripts"
         with tempfile.TemporaryDirectory() as tmp:

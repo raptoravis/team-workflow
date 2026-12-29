@@ -4,10 +4,14 @@ from pathlib import Path
 import socket
 import sys
 import threading
+import zoneinfo
 
 
 def install(root, *, loopback=False):
     root = Path(root).resolve(strict=True)
+    # Use dependency-managed tzdata in this isolated process on every platform.
+    zoneinfo.reset_tzpath(())
+    zoneinfo.ZoneInfo.clear_cache()
     readers = (root, Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), Path(__file__).resolve().parent)
     local = threading.local()
     pair = socket.socketpair
@@ -57,7 +61,12 @@ def install(root, *, loopback=False):
             writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
                 isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
             if not within(path, (root,) if writing else readers):
-                raise PermissionError("isolated QA file access outside sandbox")
+                value = path.as_posix()
+                source = ("system_timezone" if "/zoneinfo/" in value and value.startswith(("/usr/", "/var/", "/private/var/"))
+                          else "macos_metadata" if value == "/System/Library/CoreServices/SystemVersion.plist"
+                          else "python_resource" if "site-packages" in path.parts or path.suffix in {".py", ".pyc"}
+                          else "external")
+                raise PermissionError("isolated QA file access outside sandbox; guard_source=" + source)
         if event in {"os.remove", "os.rmdir", "os.mkdir", "os.chmod", "os.utime", "os.truncate"}:
             if not isinstance(args[0], int) and not within(Path(os.fsdecode(args[0])).resolve(), (root,)):
                 raise PermissionError("isolated QA mutation outside sandbox")

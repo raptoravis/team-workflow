@@ -71,13 +71,14 @@ class Sandbox(unittest.TestCase):
         known = runner.CAPACITY_CASES[0]
         rows = [fromstring('<testcase name="'+known+'"><failure message="private-value"/></testcase>'),
                 fromstring('<testcase name="private-value"><error message="private-value"/></testcase>')]
-        result = CompletedProcess([], 1, b'PermissionError: isolated QA file access outside sandbox private-value')
+        result = CompletedProcess([], 1, b'PermissionError: isolated QA file access outside sandbox guard_source=system_timezone private-value')
         report = runner.backend_diagnostics(runner.CAPACITY_MIGRATION,result,rows)
         self.assertNotIn('private-value', json.dumps(report))
         self.assertEqual(report['failed_cases'][0]['name'],known)
         self.assertEqual(report['failed_cases'][1]['name'],'unlisted-test')
         self.assertEqual(report['error_types'],['PermissionError'])
         self.assertEqual(report['guard_denials'],['file access outside sandbox'])
+        self.assertEqual(report['guard_sources'],['system_timezone'])
 
     def test_local_dependencies_use_the_sha_server_and_release_on_failure(self):
         import doki_local_server as server

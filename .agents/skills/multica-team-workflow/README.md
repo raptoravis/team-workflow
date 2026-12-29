@@ -341,6 +341,8 @@ python .agents/skills/multica-team-workflow/scripts/project_rsi_setup.py status 
 
 结束时版本漂移或核验失败仍禁止验收，不生成 `result.json`。本轮诊断保存在独立的 `failure.json`，显式标记 `passed=false` 和 `eligible_for_acceptance=false`，便于调查原 SHA 的失败原因；它不替代新版本复验。
 
+后端守卫清空宿主时区搜索路径和缓存，统一从环境中的 `tzdata` 包读取时区，避免 macOS 收集用例时访问沙箱外的系统时区文件。私有环境按业务锁文件安装该依赖，文件权限边界保持原样；失败诊断只补充 `guard_sources` 分类，不输出外部路径或原始异常内容。
+
 多媒体导入预检可使用本地 Creator 专用会话的 `qa.validateImport(manifest, assets)`，每个合成素材为 `{name, mimeType, buffer: Buffer}`。该入口只向固定的 `/api/creator/imports/validate` 提交有大小上限的 multipart 文件，保留认证、版本与账号租约核对，返回 HTTP 状态和 `assetsStatus`。它不开放其他写请求，也不向调用方返回认证信息。
 
 `d20-formula-check` 可用 `openQA(repo, runId, sha, {fixture: 'd20-formula'})`，再调用 `qa.fixture.d20Formula('pass'|'fail')`，打开返回的本地 `path`。夹具由产品编译器生成独立剧本，以属性 6、技能 1、修正 -1、DC 15 和普通确定性种子准备成功、失败样本，真实结算及幂等重放保持产品行为。验收仍须实点工具并检查窄屏骰子、公式条、标签和失败后的重试行为；合成剧本不能作为真实官方作品的覆盖证明。只向声明新能力的 QA 节点派发此路径。
