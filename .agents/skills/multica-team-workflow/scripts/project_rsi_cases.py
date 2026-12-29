@@ -20,6 +20,7 @@ import qa_paths
 import project_rsi_worktrees as repair_git
 import project_rsi_project as project_repair
 import project_rsi_push as repair_push
+import project_rsi_learning as learning
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
@@ -27,7 +28,7 @@ MAX_MINUTES = 20
 MAX_AUTO_ROUNDS = 3
 EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "scripts/worker_context.py",
             "scripts/intake_handoff.py", "scripts/general_followup.py", "scripts/general_metrics.py",
-            "scripts/issue_workspace.py", "scripts/instructions.py",
+            "scripts/issue_workspace.py", "scripts/instructions.py", "scripts/verify_recipes.py",
             "scripts/doki_qa.mjs", "scripts/doki_local_server.py",
             "scripts/qa_paths.py", "scripts/isolated_qa.py",
             *{"templates/" + name + ".tmpl" for name in ("multica-dispatchbot-coordinator",
@@ -36,7 +37,7 @@ EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "script
 
 
 def validate_report(report):
-    require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes", "rework"}
+    require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes", "rework", "learning"}
             and report.get("action") in {"diagnosed", "wait", "handoff", "retry_guard", "patch", "project_patch", "needs_human", "testcase_rework"}
             and ("rework" in report) == (report["action"] == "testcase_rework")
             and all(isinstance(report.get(k), str) and 10 <= len(report[k]) <= 3000 for k in ("diagnosis", "resolution"))
@@ -47,6 +48,8 @@ def validate_report(report):
         validate_evidence(report["rework"])
     value = report.get("next_check_minutes", 60)
     require(type(value) is int and 15 <= value <= 1440, "复查时间不合法")
+    if "learning" in report:
+        report = dict(report, learning=learning.validate_learning(report["learning"]))
     return {**report, "diagnosis": preview(report["diagnosis"], 3000),
             "resolution": preview(report["resolution"], 3000), "evidence": [preview(e, 1000) for e in report["evidence"]]}
 
@@ -449,6 +452,10 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
         text = (f"[RSI {key}]\n根因分析\n{answer['diagnosis']}\n\n证据\n"
                 + "\n".join("- " + e for e in answer["evidence"]) + f"\n\n处理与复查\n{answer['resolution']}"
                 + f"\n\nRSI 实际结果 {case.get('application')}。原单是否完成以原流程结果为准。")
+        if "learning" in answer:
+            note = learning.validate_learning(answer["learning"])
+            text += (f"\n\n防复发建议（仍需独立验证）\n{note['root_cause']} / {note['prevention']}"
+                     f"\n{note['proposal']}\n验证方法：{note['validation']}")
         # This marker is persisted before sending; uncertain comments are read
         # back by marker, never blindly repeated.
         case["comment"] = "pending"
@@ -745,6 +752,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
                    observed_progress=sum(c.get("outcome", {}).get("status") in {"advanced", "closed"}
                                          for c in data["cases"].values()))
     summary["pushes"] = repair_push.summaries(data)
+    summary["recurring_roots"] = learning.summarize(data, now)
     if scheduled:
         save(home / JOURNAL, data)
     # Paused Dispatch is observed but RSI still diagnoses the queue. Explicit
@@ -967,14 +975,17 @@ def refresh_controller_baseline(home, binding, case, root):
     # then include them in the independent verification. Model edits cannot do this.
     signed = home / "releases" / binding["release"]
     changed = False
-    for rel, before in list(case["base"].items()):
-        if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed)?\.py", rel):
+    controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py"}
+    for rel in sorted(controller_paths):
+        before = case["base"].get(rel)
+        if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?\.py", rel):
             continue
         candidate = repair_git.candidate(root) / rel
         current = source / rel
         pinned = signed / rel
-        if (pinned.is_file() and candidate.is_file() and current.is_file()
-                and hashlib.sha256(candidate.read_bytes()).hexdigest() == before
+        untouched = (candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == before) if before else not candidate.exists()
+        if (all(path.resolve() == path for path in (candidate, pinned, current))
+                and pinned.is_file() and untouched and current.is_file()
                 and current.read_bytes() == pinned.read_bytes()):
             body = pinned.read_bytes()
             changed = changed or hashlib.sha256(body).hexdigest() != before

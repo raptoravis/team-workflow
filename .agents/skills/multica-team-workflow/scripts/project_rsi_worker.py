@@ -32,6 +32,8 @@ context.regression 记录按工单号关联的业务仓库和工作流提交、�
 facts.mtw_rsi_pending 表示技术问题正在等你处理，尚未转人工。先定位和修复，临时条件未就绪用 wait 说明复查条件。只在证据证明需要人授权、决策或处理时用 needs_human。不要把普通重试耗尽、未部署、工具暂时不可用当作人工决定。不得借此放宽验收条件或改变测试配置。
 最后将 UTF-8 JSON 写入 context.report_dir 中的 submission.json，再执行 python "{entry}" finish --report-file "报告文件完整路径"。
 格式 {{"diagnosis":"具体根因","evidence":["文件行号或运行/评论编号、实测命令和结果"],"action":"diagnosed|wait|handoff|retry_guard|patch|project_patch|testcase_rework|needs_human","resolution":"已完成的修复或继续所需条件","next_check_minutes":60}}。
+新报告同时附 learning={{"root_cause":"稳定的英文小写连字符根因名","mechanism":"造成失败的具体机制","prevention":"code|check|guidance|none","proposal":"防止复发的最小方案","validation":"如何证伪并验证该方案"}}，后三项说明均至少10字。优先通过代码结构消除错误路径，其次增加 schema、静态检查或回归测试；仅需人工判断的内容才写文字规则，无法预防时用 none 说明原因。
+context.root_cause_history 仅为同触发原因、角色和阶段的历史线索，分组来自模型提出的根因名，不证明本次同源或已解决。先核对当前证据，再决定是否复用根因名；根因未证实时用 unconfirmed，不纳入重复统计。防复发建议不新增执行权限，不自动修改全局提示词、保护或验收标准；实施仍走本次允许的补丁及独立验证。
 仅当 mtw:type:testcase 在一阶段 Verify 进入 RSI 队列或已转人工，已审查候选未交付，且验收记录与候选源码共同证明失败源于测试自身、无需产品或权限决策时，优先 action=testcase_rework。只读核对候选树，额外提供 "rework":{{"path":"已修改的测试文件相对路径","line":正整数,"code":"该行完整代码","failure":"逐字摘录 runs[0].verify_summary 中同时含测试框架名和失败或超时的连续原文"}}。在 diagnosis 开头写明修复点，resolution 说明保留哪些断言、如何复验。由固定程序核实后限次退回原 Testcasebot，再走 Review 和 Verify，不要求 project_worktree。环境、真实产品缺陷及原因不明时禁止使用此动作。
 工作流修复 action=patch 必须有针对性代码改动和新增回归测试。管理员启用 repair_worktrees 后，固定控制器负责临时 team-workflow worktree 的本地提交、合并与清理，模型没有 Git 写权限。另行开启 repair_push 时，推送、CI 重试与部署均由固定控制器执行，模型不得操作远端或代报 CI 结果。业务修复 action=project_patch 只允许 context.project_worktree，必须新增或调整回归测试，并将 UTF-8 JSON 数组写入 context.report_dir/project-patch.json，每项仅含 path（仓库内相对路径）、before_sha256（原文件原始字节 SHA256，新文件为 null）、content（完整新文本）。不得给出命令。固定程序核对版本后直接写回原单 worktree，不复制到替代业务目录。其结果是交回原 Dev/Review/Verify 流水线待独立验收，不能宣称已通过、已交付或直接关闭原单。
 action=patch 必须有针对性代码改动和新增回归测试。入口会独立运行基线契约测试、检查并发修改、发布本地源码，待节点空闲后部署并跟踪原单。不得只为消除失败而弱化断言。
@@ -148,6 +150,8 @@ def main(argv=None):
             result = dict(case["packet"], budget_minutes=15 if focused else 12, max_tool_calls=48 if focused else 24,
                           role="diagnose_and_repair", paused_project=paused, read_only_project=state.get("repo_dir"), report_dir=str(case_dir(home, key)),
                           allowed_files=sorted(__import__("project_rsi_cases").EDITABLE))
+            from project_rsi_learning import summarize
+            result["root_cause_history"] = summarize(data, datetime.now(timezone.utc), current=case)
         else:
             require(args.report_file, "需要报告文件")
             result = finish(home, args.report_file.absolute())
