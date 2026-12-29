@@ -1989,6 +1989,26 @@ def backend_diagnostics(case, result, tests):
                 guard_sources=sorted(set(re.findall(r"guard_source=([a-z_]+)", output))))
 
 
+ISOLATED_STDLIB_PLUGIN = "mtw_isolated_stdlib"
+ISOLATED_STDLIB_SOURCE = (
+    "import mimetypes\n"
+    "import zoneinfo\n"
+    "\n"
+    "zoneinfo.reset_tzpath(())\n"
+    "zoneinfo.ZoneInfo.clear_cache()\n"
+    "mimetypes.knownfiles = []\n"
+    "mimetypes._db = None\n"
+    "mimetypes.inited = False\n"
+    "mimetypes.init([])\n"
+)
+
+
+def _write_isolated_stdlib_plugin(backend):
+    target = Path(backend) / f"{ISOLATED_STDLIB_PLUGIN}.py"
+    target.write_text(ISOLATED_STDLIB_SOURCE, encoding="utf8")
+    return ISOLATED_STDLIB_PLUGIN
+
+
 def run_backend(case, backend, python, env):
     if case == HISTORICAL_REVIEW:
         (backend / "tests/test_mtw_reviewed_history.py").write_text(HISTORICAL_REVIEW_TEST, encoding="utf8")
@@ -2015,7 +2035,9 @@ def run_backend(case, backend, python, env):
     report = backend.parent / (case + ".xml")
     args = [python, "-m", "pytest", "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
     if case == "publish-diagnostics" or case in FIXED_CASES:
+        stdlib_plugin = _write_isolated_stdlib_plugin(backend)
         args = [python, "-I", "-X", "utf8", HERE / "isolated_guard.py", backend.parent.parent,
+                "-p", stdlib_plugin,
                 "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
         env = dict(env, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", DATABASE_URL="sqlite:///:memory:", APP_ENV="dev",
                    HOME=str(backend.parent.parent), USERPROFILE=str(backend.parent.parent),
