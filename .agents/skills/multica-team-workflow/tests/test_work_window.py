@@ -768,6 +768,40 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
 
 
 class WorkWindowManagementCLITests(unittest.TestCase):
+    def test_explore_percent_is_project_scoped_and_preserves_full_window(self):
+        case = self.fixture()
+        self.make_api(case)
+        ww.configure(case.home, schedule="09:00-19:00", apply=True)
+        live = case.issues["control"]["metadata"]
+        before = copy.deepcopy(live)
+        self.assertEqual(ww.configure(case.home)["explore_percent"], 100)
+        preview = ww.configure(case.home, explore_percent=60)
+        self.assertEqual(preview["planned_explore_percent"], 60)
+        self.assertFalse(preview["upgrade_required"])
+        self.assertEqual(live, before)
+        ww.configure(case.home, explore_percent=60, apply=True)
+        self.assertEqual(live, {**before, ww.EXPLORE_PERCENT_KEY: "60"})
+        self.assertEqual(ww.configure(case.home)["explore_percent"], 60)
+        case.install()
+        self.assertEqual(live[ww.EXPLORE_PERCENT_KEY], "60")
+        ww.configure(case.home, explore_percent=100, apply=True)
+        self.assertEqual(live[ww.EXPLORE_PERCENT_KEY], "100")
+
+    def test_explore_percent_rejects_invalid_settings_and_legacy_explorer(self):
+        case = self.fixture()
+        self.make_api(case)
+        for invalid in (-1, 101, True, 1.5, "bad"):
+            with self.assertRaises(ValueError):
+                ww.configure(case.home, explore_percent=invalid, apply=True)
+        with self.assertRaises(ValueError):
+            ww.configure(case.home, explore_percent=60, schedule="off", apply=True)
+        explorer = next(a for a in case.agents if a["id"] == "explorebot")
+        explorer["instructions"] = explorer["instructions"].replace(ww.EXPLORE_PERCENT_MARKER, "")
+        self.assertTrue(ww.configure(case.home, explore_percent=60)["upgrade_required"])
+        with self.assertRaisesRegex(ValueError, "Refresh Explorebot"):
+            ww.configure(case.home, explore_percent=60, apply=True)
+        self.assertNotIn(ww.EXPLORE_PERCENT_KEY, case.issues["control"]["metadata"])
+
     def test_mode_preview_apply_resume_and_install_preserve_operator_choice(self):
         case = self.fixture()
         self.make_api(case)

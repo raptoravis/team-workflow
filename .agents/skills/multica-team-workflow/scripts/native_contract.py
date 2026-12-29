@@ -322,6 +322,18 @@ WORK_MODE_KEY = "mtw_native_work_mode"
 WORK_MODES = ("explore", "existing-only")
 WORK_MODE_MARKER = "MTW_NATIVE_WORK_MODE 1"
 WORK_SCHEDULE_WINDOWS_MARKER = "MTW_NATIVE_WORK_SCHEDULE 2"
+EXPLORE_PERCENT_KEY = "mtw_native_explore_percent"
+EXPLORE_PERCENT_MARKER = "MTW_NATIVE_EXPLORE_PERCENT 1"
+
+
+def parse_explore_percent(raw):
+    if raw is None:
+        return 100
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,3}", raw):
+        raw = int(raw)
+    if type(raw) is not int or not 0 <= raw <= 100:
+        raise ValueError("Expected an exploration percentage from 0 to 100")
+    return raw
 
 
 def parse_work_mode(raw):

@@ -15,6 +15,8 @@ from native import native_agents, native_state
 from native_autopilots import PROJECT_REPORTS, plan_rules, validate_schedule
 from native_contract import (
     DRAIN_MARKER,
+    EXPLORE_PERCENT_KEY,
+    EXPLORE_PERCENT_MARKER,
     WORK_MODE_KEY,
     WORK_MODE_MARKER,
     WORK_MODES,
@@ -31,6 +33,7 @@ from native_contract import (
     effective_work_mode,
     format_utc,
     parse_duration_seconds,
+    parse_explore_percent,
     parse_pause_at,
     parse_work_mode,
     parse_work_schedule,
@@ -103,6 +106,7 @@ def configure(
     resume=False,
     resume_all=False,
     mode=None,
+    explore_percent=None,
     schedule=None,
     days=None,
     timezone_name=None,
@@ -125,6 +129,11 @@ def configure(
     if len(actions) > 1:
         raise ValueError("Specify at most one of --run-for, --pause-at, --drain, --pause-now, --clear, or --schedule/--days")
     resume = resume or resume_all
+    if explore_percent is not None:
+        if actions or resume or mode is not None:
+            raise ValueError("Set --explore-percent separately from schedule or mode changes")
+        explore_percent = parse_explore_percent(explore_percent)
+        actions.append("explore_percent")
     if resume and pause_now:
         raise ValueError("--resume cannot be combined with --pause-now")
     explicit_tz = timezone_name
@@ -153,6 +162,29 @@ def configure(
     scan, test_node = ctx["scan"], ctx["test_node"]
     identity, metadata, dispatch = ctx["identity"], ctx["metadata"], ctx["dispatch"]
     support = _runtime_support(dispatch.get("instructions"))
+    current_percent = metadata.get(EXPLORE_PERCENT_KEY)
+    if explore_percent is not None:
+        embedded = state.get("embedded") or {}
+        explorer = embedded.get("explore_agent")
+        if not explorer or not embedded.get("unified_intake"):
+            raise ValueError("Exploration percentage requires unified Explorebot intake")
+        agent = cli("agent", "get", explorer)
+        supported = EXPLORE_PERCENT_MARKER in (agent.get("instructions") or "").splitlines()
+        result = dict(action=action, apply=apply, observed_at=now_utc.isoformat(),
+                      current_explore_percent=parse_explore_percent(current_percent),
+                      planned_explore_percent=explore_percent, upgrade_required=not supported)
+        if not apply:
+            return result
+        if not supported:
+            raise ValueError("Refresh Explorebot before setting --explore-percent")
+        if identity().get(EXPLORE_PERCENT_KEY) != current_percent:
+            raise ValueError("Exploration percentage changed; re-inspect before applying")
+        cli("issue", "metadata", "set", state["control_issue"], "--key", EXPLORE_PERCENT_KEY,
+            "--type", "string", "--value", str(explore_percent))
+        if identity().get(EXPLORE_PERCENT_KEY) != str(explore_percent):
+            raise ValueError("Exploration percentage write was not confirmed on CONTROL")
+        result["explore_percent"] = explore_percent
+        return result
     # CONTROL is authoritative across machines; never restore a stale local mode.
     current_mode_raw = metadata.get(WORK_MODE_KEY)
     try:
@@ -331,6 +363,7 @@ def configure(
         lanes={lane: data["status"] for lane, data in summary["lanes"].items()},
         current_work_window=current_window,
         current_work_mode=current_mode,
+        explore_percent=parse_explore_percent(current_percent),
         planned_work_mode=mode,
         work_mode=effective_mode,
         mode_upgrade_required=mode_upgrade_required,
@@ -523,6 +556,8 @@ def configure(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, help="Selected administrator set's exact cache directory")
+    parser.add_argument("--explore-percent", type=int, metavar="N",
+                        help="每轮保留的自动探索单百分比（0–100，默认 100），不改变排班、探针补单或 QA 并发")
     parser.add_argument("--mode", choices=WORK_MODES, help="缺省工作模式：explore 自动探索提单；existing-only 仅处理已有及 Issuebot 手工工单。窗口显式 =MODE 优先；临时窗口使用此缺省值")
     parser.add_argument("--schedule", action="append", help="可重复，整组替换排班：[DAYS@]HH:MM-HH:MM[=explore|existing-only]。default 恢复缺省多窗口（工作日 09:00-18:00 探索，其余时间仅处理工单），off 关闭排班；窗口不得重叠")
     parser.add_argument("--days", help="配合 --schedule 设置生效星期（如 mon-fri、weekdays、daily 或 mon,tue,wed,thu,fri）")
@@ -552,6 +587,7 @@ def main(argv=None):
                 resume=args.resume,
                 resume_all=args.resume_all,
                 mode=args.mode,
+                explore_percent=args.explore_percent,
                 schedule=args.schedule,
                 days=args.days,
                 timezone_name=args.timezone,

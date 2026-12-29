@@ -708,6 +708,51 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
             self.assertEqual(draft["priority"], "P1")
             self.assertIn("MTW_QA_PATH", draft["body"])
 
+    def test_explore_percent_rounds_each_batch_independently(self):
+        exp, cli, cfg = self._make_dispatcher("qa")
+        meta = cli.issues[cfg["control_issue"]]["metadata"]
+        meta[contract.EXPLORE_PERCENT_KEY] = "60"
+        exp._pool_status["qa"][0]["limit"] = 6
+        exp._gh_branch_tip = lambda: "a" * 40
+        exp._collect_probe_drafts = lambda *_: []
+        exp._create_explore_intake_carrier = MagicMock(return_value=True)
+        expected = [0, 1, 1, 2, 2, 3, 4]
+        for count in [6, 6, 1, 1, 0, 2, 3, 4, 5, 6]:
+            exp.writes = 0
+            exp._verify_control()
+            exp._create_explore_intake_carrier.reset_mock()
+            targets = [dict(nonce=f"session-{i}", title=str(i), priority="P1", feature_id=str(i), body="body")
+                       for i in range(count)]
+            exp._next_qa_session = MagicMock(side_effect=targets + [None])
+            exp._run_qa_lane([])
+            call = exp._create_explore_intake_carrier.call_args
+            drafts = call.kwargs["drafts"] if call else []
+            self.assertEqual(bool(call), bool(drafts))
+            self.assertEqual([d["title"] for d in drafts], [str(i) for i in range(expected[count])])
+            self.assertEqual(exp.writes, 0)
+
+    def test_explore_percent_rounds_half_up_and_leaves_probes_alone(self):
+        exp, cli, cfg = self._make_dispatcher("qa")
+        meta = cli.issues[cfg["control_issue"]]["metadata"]
+        exp._gh_branch_tip = lambda: "a" * 40
+        probes = [dict(kind=kind) for kind in ("catalog", "testcase")]
+        exp._collect_probe_drafts = lambda *_: list(probes)
+        exp._create_explore_intake_carrier = MagicMock(return_value=True)
+        exp._next_qa_session = MagicMock(return_value=dict(
+            nonce="n", title="explore", priority="P1", feature_id="x", body="body"))
+        meta[contract.EXPLORE_PERCENT_KEY] = "0"
+        exp._verify_control()
+        exp._run_qa_lane([])
+        exp._next_qa_session.assert_not_called()
+        self.assertEqual(exp._create_explore_intake_carrier.call_args.kwargs["drafts"], probes)
+        for percent, expected in [(49, 0), (50, 1), (60, 1), (100, 1)]:
+            meta[contract.EXPLORE_PERCENT_KEY] = str(percent)
+            exp._verify_control()
+            exp._run_qa_lane([])
+            drafts = exp._create_explore_intake_carrier.call_args.kwargs["drafts"]
+            self.assertEqual(drafts[:2], probes)
+            self.assertEqual(len(drafts), 2 + expected)
+
     def test_direct_deploy_wait_allows_refactor_after_missing_sweep_target(self):
         exp, _, _ = self._make_dispatcher("qa")
         exp.unified_intake = False
