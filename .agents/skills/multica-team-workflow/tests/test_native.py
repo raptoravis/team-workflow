@@ -701,8 +701,8 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(agent["custom_args"], expected)
         self.assertEqual(intake["custom_args"], expected)
         self.assertEqual(agent["model"], state["agents"][0]["model"])
-        self.assertEqual(agent["max_concurrent_tasks"], 3)
-        self.assertEqual(state["issue_concurrency"], 3)
+        self.assertEqual(agent["max_concurrent_tasks"], 2)
+        self.assertEqual(state["issue_concurrency"], 2)
         self.assertFalse(state["issue_public_to_workspace"])
         self.assertNotIn(team["issuebot"], state["embedded"]["qa_origin_agent_ids"])
         self.assertEqual(state["embedded"]["issue_origin_agent_ids"], [team["issuebot"]])
@@ -761,7 +761,7 @@ class NativeInstallation(unittest.TestCase):
         self.install()
         issue = next(a for a in self.agents if a["id"]=="issuebot")
         self.assertEqual(provision.permission_targets(issue), {("workspace",None)})
-        self.assertEqual(issue["max_concurrent_tasks"],3)
+        self.assertEqual(issue["max_concurrent_tasks"],2)
         self.args.issue_workspace = False
         issue.update(permission_mode="private", public_to_workspace=False)
         self.args.issue_concurrency = 2
@@ -1668,8 +1668,8 @@ class NativeInstallation(unittest.TestCase):
 
         self.install(True)
         issuebot_agent = self.remote("agent", "get", "issuebot")
-        self.assertEqual(issuebot_agent["max_concurrent_tasks"], 3)
-        self.assertIn("MTW_NATIVE_CONCURRENCY 3", issuebot_agent["instructions"].splitlines())
+        self.assertEqual(issuebot_agent["max_concurrent_tasks"], 2)
+        self.assertIn("MTW_NATIVE_CONCURRENCY 2", issuebot_agent["instructions"].splitlines())
         self.assertTrue(worker_concurrency_matches("issue", issuebot_agent))
 
         # Verify NativeDispatcher._inspect_pools() accepts real provision_native Issuebot instructions
@@ -1683,7 +1683,7 @@ class NativeInstallation(unittest.TestCase):
         disp._control_meta = dict(self.issues["control"]["metadata"])
         pool_status = disp._inspect_pools()
         self.assertEqual(pool_status["issue"][0]["reasons"], [])
-        self.assertEqual(pool_status["issue"][0]["limit"], 3)
+        self.assertEqual(pool_status["issue"][0]["limit"], 2)
 
         # Simulate legacy Scanbot with saved custom model -> upgrade preserves custom model on Featurebot
         state = native.native_state(self.home)

@@ -48,6 +48,21 @@ class Isolation(unittest.TestCase):
             verify_engines="codex",
         )
 
+    def test_owner_concurrency_defaults_preserve_saved_and_explicit_choices(self):
+        for mode, expected in (("admin", 2), ("member", 4)):
+            with self.subTest(mode=mode):
+                self.args.installation_mode = mode
+                choices, limits = setup.worker_limits(self.args, {})
+                self.assertEqual(choices, dict(qa=expected, dev=expected, review="dev", verify="dev"))
+                self.assertEqual(limits, dict.fromkeys(setup.ROLES, expected))
+                old = dict(worker_concurrency=dict(qa=3, dev=5, review=1, verify="dev"))
+                self.assertEqual(setup.worker_limits(self.args, old)[1], dict(qa=3, dev=5, review=1, verify=5))
+                self.args.dev_concurrency = 6
+                self.assertEqual(setup.worker_limits(self.args, old)[1], dict(qa=3, dev=6, review=1, verify=6))
+                del self.args.dev_concurrency
+        del self.args.installation_mode
+        self.assertEqual(setup.worker_limits(self.args, dict(installation_mode="admin"))[1], dict.fromkeys(setup.ROLES, 2))
+
     def test_install_and_resume(self):
         preflight = patch.object(setup, "load_checks")
         preflight.start()

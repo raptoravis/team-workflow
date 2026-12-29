@@ -190,6 +190,8 @@ Dispatchbot 先推进在途阶段（`verify:ci` → `merge:pending` → `verify:
 
 ### 多节点负载均衡
 
+新安装时，管理员套件的 QA、Dev、Review、Verify 和 Issuebot 默认并发为 **2**，普通成员的 QA、Dev、Review、Verify 默认并发为 **4**。Review 和 Verify 默认跟随本套 Dev；显式参数优先，更新沿用已保存的选择，成员更新也会同步原节点的线上并发。Dispatch、Explore、Feature、Testcase、General、Watchdog、Patrol 和 RSI 等原有串行节点仍为 1。
+
 Dispatchbot 按角色挑选节点。它先检查创建人限制、节点健康、可用名额、权限和工单工作区，再优先选择并发占用率最低的节点。占用率按 `（运行中和排队中占用的名额 + 本轮新派名额）÷ 当前有效并发上限` 计算，临时降额也会生效。
 
 占用率相同时，从该角色上次接单节点的下一个开始轮选。统一派发把每个多节点角色上次接单的 BOT ID 保存在 CONTROL 的 `mtw_native_health.last_assigned` 中。空跑、预览和未成功的派单不会推进轮次。

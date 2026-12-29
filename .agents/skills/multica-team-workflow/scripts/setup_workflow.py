@@ -13,7 +13,7 @@ from checks import load_checks
 from instructions import cli_qa_instructions, doki_qa_instructions, qa_catalog_identity, render, worker_template
 from native_contract import normalize_qa_surface, scope_digest, QA_BUG_SOURCE_LABEL, VERIFY_MERGE
 from native_contract import BRANCH_CI_GRANT, CI_DELIVERY
-from native_contract import DEV_FOLLOWERS, PARALLEL_ROLES, DEFAULT_CONCURRENCY, MAX_CONCURRENCY, CONCURRENCY_MARKER, valid_concurrency
+from native_contract import DEV_FOLLOWERS, PARALLEL_ROLES, DEFAULT_CONCURRENCY, ADMIN_CONCURRENCY, MAX_CONCURRENCY, CONCURRENCY_MARKER, valid_concurrency
 from naming import ALIASES as ALIASES, bot_name as bot_name, chosen_name, local_name, naming_options
 from issue_workspace import installation_root, workspace_policy
 
@@ -39,7 +39,7 @@ def parse_follower_concurrency(value):
 def add_concurrency_options(parser):
     for role in PARALLEL_ROLES:
         follows = role in DEV_FOLLOWERS
-        default = "跟随 Dev，传 dev 可恢复跟随" if follows else str(DEFAULT_CONCURRENCY)
+        default = "跟随 Dev，传 dev 可恢复跟随" if follows else f"管理员 {ADMIN_CONCURRENCY}、成员 {DEFAULT_CONCURRENCY}"
         parser.add_argument(f"--{role}-concurrency", type=parse_follower_concurrency if follows else parse_concurrency,
                             metavar="N|dev" if follows else "N",
                             help=f"每个 {role} 节点的并行上限（1–{MAX_CONCURRENCY}，默认{default}，更新沿用）")
@@ -47,11 +47,13 @@ def add_concurrency_options(parser):
 
 def worker_limits(args, old):
     choices = {}
+    mode = getattr(args, "installation_mode", None) or old.get("installation_mode", "member")
+    base_limit = ADMIN_CONCURRENCY if mode == "admin" else DEFAULT_CONCURRENCY
     for role in PARALLEL_ROLES:
         requested = getattr(args, role + "_concurrency", None)
         if requested is not None and not engines(getattr(args, role + "_engines", "")):
             raise ValueError(f"--{role}-concurrency 仅适用于所选的 {role} 节点")
-        default = "dev" if role in DEV_FOLLOWERS else DEFAULT_CONCURRENCY
+        default = "dev" if role in DEV_FOLLOWERS else base_limit
         limit = requested if requested is not None else old.get("worker_concurrency", {}).get(role, default)
         if not (role in DEV_FOLLOWERS and limit == "dev") and not valid_concurrency(role, limit):
             raise ValueError(f"Invalid {role} concurrency (1–{MAX_CONCURRENCY})")

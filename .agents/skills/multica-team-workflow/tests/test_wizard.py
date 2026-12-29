@@ -998,7 +998,7 @@ class Installation(unittest.TestCase):
                 self.assertEqual(agent["max_concurrent_tasks"], limit)
                 self.assertIn(f"MTW_NATIVE_CONCURRENCY {limit}", agent["instructions"].splitlines())
             return saved
-        before = check(3, 3)
+        before = check(4, 4)
         reuse = ["--repo-dir", str(self.repo), "--reuse", "--non-interactive", "--apply"]
         run_wizard(reuse + ["--qa-concurrency", "1", "--dev-concurrency", "5"])
         check(1, 5)
@@ -1021,7 +1021,7 @@ class Installation(unittest.TestCase):
         def check(dev, review, verify):
             saved = api.load(manifest)
             self.assertEqual([a["id"] for a in self.agents], ids)
-            expected = dict(qa=3,dev=dev,review=review,verify=verify)
+            expected = dict(qa=4,dev=dev,review=review,verify=verify)
             for saved_node in saved["agents"]:
                 role = saved_node["role"][:-3].lower()
                 a = next(a for a in self.agents if a["id"] == saved_node["agent_id"])
@@ -1029,7 +1029,7 @@ class Installation(unittest.TestCase):
                 self.assertEqual(a["max_concurrent_tasks"], expected[role])
                 self.assertIn(f"MTW_NATIVE_CONCURRENCY {expected[role]}", a["instructions"].splitlines())
             return saved["worker_concurrency"]
-        self.assertEqual(check(3,3,3)["verify"], "dev")
+        self.assertEqual(check(4,4,4)["verify"], "dev")
         reuse = ["--repo-dir", str(self.repo), "--reuse", "--non-interactive", "--apply"]
         run_wizard(reuse + ["--dev-concurrency", "5", "--review-concurrency", "5"])
         self.assertEqual(check(5,5,5)["review"], 5)
@@ -1401,7 +1401,7 @@ class Installation(unittest.TestCase):
         verify["instructions"] = verify["instructions"].replace("MTW_VERIFY_BRANCH_CI deny", "MTW_VERIFY_BRANCH_CI auto")
         for agent in (qa, dev, verify):
             agent["max_concurrent_tasks"] = 1
-            agent["instructions"] = agent["instructions"].replace("MTW_NATIVE_CONCURRENCY 3", "MTW_NATIVE_CONCURRENCY 1")
+            agent["instructions"] = agent["instructions"].replace("MTW_NATIVE_CONCURRENCY 4", "MTW_NATIVE_CONCURRENCY 1")
         w.main(reuse)
         self.assertEqual(api.load(manifest)["verify_git_authorization"]["merge"], "allow")
         self.assertEqual(api.load(manifest)["verify_git_authorization"]["ci_branch"], "auto")

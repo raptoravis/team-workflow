@@ -1438,6 +1438,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         **concurrency,
         **{role + "_engines": ",".join(roles.get(role, {})) for role in ROLES},
     )
+    options.installation_mode = "admin" if args.team else "member"
     options.previous = old
     member_scope = dict(workspace=space["id"], project=project["id"], owner=user["id"],
                         repository=project_scope["repository"], branch=branch, member=member,
@@ -1908,7 +1909,7 @@ def main(argv=None):
     parser.add_argument("--audit-module", dest="audit_modules", action="append", metavar="PATH",
                         help="管理员可选：显式指定 Explorebot refactor/sweep 只读审计的代码模块相对路径（可重复传入；传 off 恢复自动目录发现）")
     parser.add_argument("--issue-concurrency", type=parse_concurrency, metavar="N",
-                        help="管理员设置 Issuebot 独立并行上限（1–50，默认 3，更新沿用）")
+                        help="管理员设置 Issuebot 独立并行上限（1–50，默认 2，更新沿用）")
     intake = parser.add_mutually_exclusive_group()
     intake.add_argument("--issue-workspace", "--allow-issue-workspace", action="store_true",
                         help="仅向当前工作区全体成员开放 Issuebot 的调用权限")
