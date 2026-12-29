@@ -38,7 +38,7 @@ class TestcaseReturn(unittest.TestCase):
         self.claim = dict(ticket=self.ticket, role="verify", agent="verify", state="assigned",
                           stage=tc.STAGE, input=reviewed, run_id="run")
         self.names = ["mtw:type:testcase", "mtw:source:issuebot", "mtw:attempt:1", tc.STAGE, rsi.HUMAN]
-        fx.issue.update(status="in_review", creator_id="issuer", description="补充测试",
+        fx.issue.update(status="blocked", creator_id="issuer", description="补充测试",
                         labels=[dict(name=n, id=n + "-id") for n in self.names],
                         metadata=dict(mtw_native_scope=fx.scope, mtw_ticket=self.ticket, mtw_consumed=self.ticket,
                                       mtw_result=self.ticket + ":human", mtw_native_claim=json.dumps(self.claim),
@@ -109,7 +109,7 @@ class TestcaseReturn(unittest.TestCase):
 
     def test_pending_testcase_returns_without_human_handoff_or_comment(self):
         fx = self.fx
-        fx.issue.update(assignee_id=None, assignee_type=None)
+        fx.issue.update(status="in_review", assignee_id=None, assignee_type=None)
         fx.issue["labels"] = [lab for lab in fx.issue["labels"] if lab["name"] != rsi.HUMAN]
         before = dict(fx.issue["metadata"])
         fx.issue["metadata"][rsi_queue.PENDING] = json.dumps(dict(

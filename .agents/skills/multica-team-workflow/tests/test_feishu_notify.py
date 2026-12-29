@@ -457,6 +457,41 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
         self.assertIn("关闭", action("ci_origin_now_green")[1])
         self.assertIn("授权", action("catalog_publish_denied")[1])
 
+    def test_intervention_changed_before_delivery_does_not_send_or_change_issue(self):
+        for change in ("done", "closed", "ticket", "notice", "label", "action", "unconsumed"):
+            with self.subTest(change=change):
+                cfg = make_config()
+                io = FakeIO(cfg)
+                ticket = "1700000000.abcdef.qa.agent-qa"
+                notice = dict(id="a" * 32, reason="qa_reported_human", ticket=ticket, consume=True)
+                item = io.add_issue(
+                    "stale", status="in_progress", assignee="lead-1",
+                    labels=[nd.EXPLORE_LABEL, nd.NEED_HUMAN_LABEL],
+                    metadata=dict(mtw_native_scope=cfg["native_scope"], mtw_ticket=ticket,
+                                  mtw_consumed=ticket, mtw_qa_action=ticket + ":access",
+                                  **{nd.NOTICE_KEY: nd.compact_json(notice)}),
+                )
+                stale = copy.deepcopy(item)
+                if change in ("done", "closed"):
+                    item["status"] = change
+                elif change == "ticket":
+                    item["metadata"]["mtw_ticket"] = "new-ticket"
+                elif change == "notice":
+                    item["metadata"][nd.NOTICE_KEY] = nd.compact_json(dict(notice, id="b" * 32))
+                elif change == "label":
+                    item["labels"] = [lab for lab in item["labels"] if lab["name"] != nd.NEED_HUMAN_LABEL]
+                elif change == "action":
+                    item["metadata"]["mtw_qa_action"] = ticket + ":environment"
+                else:
+                    item["metadata"].pop("mtw_consumed")
+                before = copy.deepcopy(item)
+                notifier = mock.Mock()
+                dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier)
+                dispatcher._send_intervention(stale, notice)
+                notifier.notify.assert_not_called()
+                self.assertEqual(item, before)
+                self.assertEqual(dispatcher.writes, 0)
+
     def test_need_human_mentions_tech_lead_and_worker_owner_and_is_fault_tolerant(self):
         cfg = make_config()
         io = FakeIO(cfg)
@@ -505,8 +540,9 @@ class NativeDispatchFeishuIntegrationTests(unittest.TestCase):
             self.assertNotIn("worker_reported_human", md_bug)
             self.assertEqual(server.requests[0]["payload"]["card"]["header"]["title"]["content"], "[MTW] 请确认授权范围")
             dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier)
-            dispatcher._send_intervention(io.issues["iss-conflict"],
-                                          dict(reason="pr_identity_mismatch", ticket=None, id="b" * 32))
+            notice = dict(reason="pr_identity_mismatch", ticket=None, id="b" * 32)
+            io.issues["iss-conflict"]["metadata"][nd.NOTICE_KEY] = nd.compact_json(notice)
+            dispatcher._send_intervention(io.issues["iss-conflict"], notice)
             card_conflict = server.requests[1]["payload"]["card"]
             md_conflict = card_conflict["elements"][0]["content"]
             self.assertIn('<at id="ou_lead"></at>', md_conflict)

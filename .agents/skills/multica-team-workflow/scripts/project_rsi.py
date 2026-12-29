@@ -24,7 +24,7 @@ from resources import save
 
 HUMAN = "mtw:need-human"
 FIELDS = ("id,identifier,workspace_id,project_id,status,created_at,updated_at,assignee_id,"
-          "assignee_type,blocked_count,duplicate_of,labels,metadata,revision")
+          "assignee_type,creator_id,creator_type,requester_id,blocked_count,duplicate_of,labels,metadata,revision")
 TRANSIENT = {"agent_error.provider_network", "environment_prepare_failed"}
 SENSITIVE = {"mtw_pr", "mtw_remote", "mtw_merged", "mtw_published", "mtw_delivery",
              "mtw_merge_request", "mtw_native_handoff", "mtw_ci_origin", "mtw_human_action",
@@ -74,6 +74,8 @@ def human_decision(meta):
     if not isinstance(action, str):
         return True
     ticket, _, code = action.partition(":")
+    if ticket == meta.get("mtw_ticket") and parse_ticket(ticket) and code == "environment":
+        return False
     return not code or not parse_ticket(ticket) or ticket == meta.get("mtw_ticket")
 
 
@@ -244,7 +246,7 @@ def recovery(state, item, api, workers, recent, meta, now, observed=None):
             or claim.get("role") != worker["role"] or claim.get("stage") or not ticket
             or ticket != m.get("mtw_consumed") or ticket != notice.get("ticket")
             or notice.get("owner") != aid or notice.get("consume") is not True
-            or item["status"] not in ("in_progress", "todo") or not scoped(item, state)
+            or item["status"] not in ("in_progress", "todo", "blocked") or not scoped(item, state)
             or human_decision(m) or SENSITIVE.intersection(m) or BOT_PAUSE_PREFIX + aid in meta
             or (obj(meta.get("mtw_cooldown." + aid)).get("until") or 0) > now.timestamp()):
         return None

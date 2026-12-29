@@ -45,6 +45,7 @@ class RsiFirst(unittest.TestCase):
         self.stop()
         self.assertIsNone(self.item["assignee_id"])
         self.assertNotIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertEqual(self.item["status"], "in_progress")
         self.assertNotIn(nd.NOTICE_KEY, self.meta)
         self.assertEqual(queue.pending(self.item)["run"], "dev-run")
         self.assertFalse(self.d._is_dev_lane_issue(self.item))
@@ -62,7 +63,39 @@ class RsiFirst(unittest.TestCase):
         self.stop()
         self.assertNotIn(queue.PENDING, self.meta)
         self.assertEqual(self.item["assignee_id"], self.d.tech_lead)
+        self.assertEqual(self.item["status"], "blocked")
         self.assertEqual(self.alert.notify.call_args.kwargs["route"], "decision")
+
+    def test_qa_environment_routes_to_rsi_while_access_still_requests_consent(self):
+        import test_qa_paths as qa
+        for action in ("environment", "access"):
+            with self.subTest(action=action):
+                io = qa.catalog([qa.path()])
+                qa.dispatch(io)
+                item, = qa.sessions(io)
+                meta = item["metadata"]
+                ticket = meta["mtw_ticket"]
+                meta.update(mtw_result=ticket + ":human", mtw_qa_action=ticket + ":" + action)
+                io.runs[item["id"]][0].update(status="completed", created_at=io.now().isoformat(),
+                                             issue_id=item["id"], workspace_id=io.config["workspace"])
+                alert = Mock()
+                alert.notify.return_value = dict(status="sent")
+                d = nd.NativeDispatcher(io.config, mode="qa", io=io, notifier=alert)
+                d.require_live_trigger = True
+                d.runtime_home = self.home
+                d._rsi_available = True
+                d._escalate_human(item, "qa_reported_human", ticket=ticket, consume=True)
+                if action == "environment":
+                    self.assertTrue(queue.pending(item))
+                    self.assertFalse(rsi.human_decision(meta))
+                    self.assertNotIn(queue.HUMAN, nd.issue_labels(item))
+                    self.assertIsNone(item["assignee_id"])
+                    alert.notify.assert_not_called()
+                else:
+                    self.assertNotIn(queue.PENDING, meta)
+                    self.assertTrue(rsi.human_decision(meta))
+                    self.assertIn(queue.HUMAN, nd.issue_labels(item))
+                    self.assertEqual(alert.notify.call_args.kwargs["route"], "access")
 
     def test_no_binding_does_not_strand_issue(self):
         del self.d._rsi_available
@@ -95,9 +128,23 @@ class RsiFirst(unittest.TestCase):
             queue.reconcile(self.d, [self.item])
             self.assertEqual(self.item["assignee_id"], self.d.tech_lead)
             self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
+            self.assertEqual(self.item["status"], "blocked")
             self.assertNotIn(queue.PENDING, self.meta)
             queue.reconcile(self.d, [self.item])
             self.assertEqual(sum(cmd[:2] == ("issue", "assign") for cmd in self.io.calls), 2)
+
+    def test_rsi_promotion_to_human_uses_creator_and_retires_pending(self):
+        self.item["labels"].append(dict(name=nd.CREATOR_ROUTE_LABEL))
+        self.meta["mtw_manual_intake"] = json.dumps(dict(
+            version=1, scope=self.d.scope, agent=self.item["creator_id"], run="chat", owner="sender"))
+        self.stop()
+        report = dict(issue="feature", at=10, status="diagnosed", application="requires_decision",
+                      report=dict(action="needs_human"), fingerprint=cases.fingerprint(self.item), analysis_run="rsi-1")
+        with patch.object(cases, "journal", return_value=dict(cases={"case": report})):
+            queue.reconcile(self.d, [self.item])
+        self.assertEqual(self.item["assignee_id"], "sender")
+        self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertNotIn(queue.PENDING, self.meta)
 
     def test_interrupted_ticket_is_consumed_once_and_cannot_steal_a_new_owner(self):
         original = self.d._set_meta

@@ -73,7 +73,7 @@ def candidate(state, item):
     names, m = labels(item), item["metadata"]
     claim = obj(m.get("mtw_native_claim"))
     cand = parse_candidate(m.get("mtw_candidate"))
-    require(scoped(item, state) and item["status"] == "in_review" and rsi_queue.held(item)
+    require(scoped(item, state) and item["status"] in ("in_review", "blocked") and rsi_queue.held(item)
             and not (HUMAN in names and rsi_queue.PENDING in m)
             and {n for n in names if n.startswith("mtw:type:")} == {TESTCASE_LABEL}
             and names.intersection(POLICY["stage_roles"]) == {STAGE} and "mtw:regression" not in names

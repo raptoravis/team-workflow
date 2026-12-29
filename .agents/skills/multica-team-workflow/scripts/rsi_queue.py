@@ -100,7 +100,7 @@ def eligible(d, item, notice):
     if m.get("mtw_human_action") not in (None, ticket + ":environment", ticket + ":workspace"):
         return False
     qa = m.get("mtw_qa_action")
-    if qa and (not isinstance(qa, str) or qa not in (ticket + ":art", ticket + ":model")
+    if qa and (not isinstance(qa, str) or qa not in (ticket + ":art", ticket + ":model", ticket + ":environment")
                and (not parse_ticket(qa.partition(":")[0]) or qa.startswith(ticket + ":"))):
         return False
     return (reason == "worker_reported_human:" + role or reason == "qa_reported_human" and role == "qa"
@@ -198,7 +198,8 @@ def reconcile(d, items):
                     continue
                 d._escalate_human(item, entry["reason"], ticket=entry["ticket"], consume=True, from_rsi=True)
                 fresh = d._get_issue(item["id"])
-                if (HUMAN in issue_labels(fresh) and fresh.get("assignee_id") == d.tech_lead
+                human = d._human_assignee(fresh)
+                if (human and HUMAN in issue_labels(fresh) and fresh.get("assignee_id") == human
                         and fresh["metadata"].get(PENDING) == item["metadata"][PENDING]):
                     d._delete_meta(item["id"], PENDING)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):
