@@ -11,6 +11,8 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import env_isolation  # noqa: E402,F401
 import test_native_verify as fx
 import baseline_regression as baseline
+import differential
+import dispatch_runtime
 
 
 LABEL_CATALOG = [
@@ -47,6 +49,186 @@ class BaselineRegression(unittest.TestCase):
 
     def checks(self):
         return self.worker.run_checks(checks_file=self.spec, evidence_dir=self.spec.parent / "logs")
+
+    def _differential(self, *, stage2=False):
+        issue = self.io.issues[fx.ISSUE_ID]
+        issue["labels"][0]["name"] = "mtw:type:optimization"
+        issue["description"] = "回归测试 pytest tests/test_old.py"
+        cand = baseline.parse_candidate(self.meta["mtw_candidate"])
+        failure = dict(failure="AssertionError at create_game", expected="200", actual="409", http="POST /new 409")
+        cases = {"tests/test_old.py::test_ok": "pass", next(iter(self.cases)): failure}
+        run = dict(baseline=cases, targets={fx.SHA_TREE: cases})
+        report = dict(ticket=cand["dev_ticket"], base=fx.SHA_BASE, command=self.data["command"],
+                      environment="sqlite", rounds=[run, run])
+        self.report.write_text(json.dumps(report))
+        self.meta[differential.KEY] = baseline.dev_evidence(
+            self.report, issue, cand["dev_ticket"], cand, self.work)
+        self.comment = self.spec.parent / "reply.md"
+        self.comment.write_text("Full comparison. {{MTW_BASELINE_ISSUE}}")
+        report["ticket"] = self.ticket
+        self.report.write_text(json.dumps(report))
+        if not stage2:
+            self.meta.pop("mtw_tested", None)
+            pf = self.worker.preflight(auto_report=True)
+            self.assertTrue(pf["differential_required"])
+            self.assertEqual(pf["differential_cases"], 2)
+            self.assertIn("禁止复制 Dev", pf["differential_instructions"])
+            self.assertIn("rounds", pf["differential_instructions"])
+        return report
+
+    def test_differential_stable_failures_tracked_before_result(self):
+        report = self._differential()
+        self.assertTrue(self.checks()["ok"])
+        tracking, _ = self._wire_live_intake_cli()
+        cli = self.io.cli
+        posted = []
+
+        def capture(*args, **kw):
+            if args[:3] == ("issue", "comment", "add"):
+                self.assertNotIn("mtw_result", self.meta)
+                posted.append(kw["stdin"])
+                return {}
+            return cli(*args, **kw)
+
+        self.io.cli = capture
+        result = self.worker.finalize(baseline_report=self.report, comment_file=self.comment)
+        self.assertEqual(result["outcome"], "tested")
+        self.assertEqual(result["baseline_issue"], "TRACK-1")
+        self.assertIn("TRACK-1", posted[0])
+        self.assertEqual(len(tracking), 1)
+        self.assertEqual(baseline._required_test_cases(tracking[0]), set(self.cases))
+        self.assertIn('POST /new 409', tracking[0]["description"])
+        summary = json.loads(self.meta["mtw_baseline_regression"])
+        self.assertEqual(summary["count"], 1)
+        self.assertEqual(summary["evidence"], baseline.digest(report))
+
+    def test_differential_cannot_omit_report_or_shrink_inventory(self):
+        report = self._differential()
+        self.assertTrue(self.checks()["ok"])
+        self.assertEqual(self.worker.finalize()["reasons"], ["missing_differential_report"])
+        self.assertEqual(self.worker.finalize(baseline_report=self.report)["reasons"], ["missing_differential_comment"])
+        smaller = json.loads(json.dumps(report))
+        for run in smaller["rounds"]:
+            for cases in [run["baseline"], *run["targets"].values()]:
+                del cases["tests/test_old.py::test_ok"]
+        for raw, reason in [
+                (self.data, "missing_differential_report"),
+                (dict(report, ticket="expired"), "stale_baseline_report"),
+                (dict(report, base=fx.SHA_TIP), "stale_baseline_report"),
+                (dict(report, rounds=report["rounds"][:1]), "missing_differential_repeats"),
+                (dict(report, rounds=report["rounds"] + [{}]), "unstable_differential_runs"),
+                (smaller, "differential_handoff_mismatch")]:
+            with self.subTest(reason=reason):
+                self.report.write_text(json.dumps(raw))
+                result = self.worker.finalize(baseline_report=self.report, comment_file=self.comment)
+                self.assertEqual(result["reasons"], [reason])
+                self.assertFalse(result["reported"])
+                self.assertNotIn("mtw_tested", self.meta)
+                self.assertNotIn("mtw_result", self.meta)
+
+    def test_differential_protects_required_cases_and_complete_results(self):
+        data = self._differential()
+        self.assertTrue(self.checks()["ok"])
+        item = self.io.issues[fx.ISSUE_ID]
+        name = next(iter(self.cases))
+        original = data["rounds"][0]["baseline"]
+        for change, reason in [
+                ({name: original[name]}, "differential_coverage_changed"),
+                ({**original, name: "skipped"}, "invalid_differential_result"),
+                ({**original, name: dict(original[name], actual="404")}, "new_or_changed_failure"),
+                ({**original, name: dict(original[name], http="POST /new 500")}, "new_or_changed_failure"),
+                (dict.fromkeys(original, original[name]), "new_or_changed_failure")]:
+            with self.subTest(reason=reason):
+                run = dict(baseline=original, targets={fx.SHA_TREE: change})
+                self.report.write_text(json.dumps(dict(data, rounds=[run, run])))
+                res = self.worker.finalize(baseline_report=self.report, comment_file=self.comment)
+                self.assertEqual(res["reasons"], [reason])
+        item["description"] += "\nMTW_TEST " + name.split("[")[0]
+        self.report.write_text(json.dumps(data))
+        self.assertEqual(self.worker.finalize(baseline_report=self.report, comment_file=self.comment)["reasons"],
+                         ["required_case_excused_as_baseline"])
+        self.assertNotIn("mtw_result", self.meta)
+        self.assertNotIn("mtw_baseline_regression", self.meta)
+
+    def test_differential_candidate_guard_and_non_optimization(self):
+        data = self._differential()
+        cand = baseline.parse_candidate(self.meta["mtw_candidate"])
+        self.assertIsNone(differential.marker(self.meta, dict(cand, raw="a different ticket")))
+        for label in ("mtw:type:bug", "mtw:type:ci-repair", "mtw:type:testcase", "mtw:type:feature"):
+            with self.assertRaisesRegex(ValueError, "ineligible_differential_issue"):
+                differential.compare(data, {"labels": [dict(name=label)]}, self.ticket, cand, [fx.SHA_TREE])
+        self.io.cmd_results[("pytest",)] = 1
+        self.assertFalse(self.checks()["ok"])
+        res = self.worker.finalize(baseline_report=self.report, comment_file=self.comment)
+        self.assertIn("missing_or_stale_check_receipt", res["reasons"])
+
+    def test_full_suite_matching_counts_do_not_hide_different_failures(self):
+        report = self._differential()
+        issue = self.io.issues[fx.ISSUE_ID]
+        cand = baseline.parse_candidate(self.meta["mtw_candidate"])
+        err = dict(failure="AssertionError", expected="ok", actual="conflict", http="POST /new 409")
+        ok = {"pass": True, "http": "POST /new 200"}
+        cases = {f"tests/test_example.py::test_read[{k}]": err if k < 30 else ok for k in range(60)}
+        run = dict(baseline=cases, targets={fx.SHA_TREE: cases.copy()})
+        report["rounds"] = [run, run]
+        stamp, failures = differential.compare(report, issue, self.ticket, cand, [fx.SHA_TREE])
+        self.assertEqual((stamp["count"], stamp["total"], len(failures)), (30, 60, 30))
+        target = run["targets"][fx.SHA_TREE]
+        target["tests/test_example.py::test_read[0]"] = ok
+        target["tests/test_example.py::test_read[30]"] = err
+        with self.assertRaisesRegex(ValueError, "new_or_changed_failure"):
+            differential.compare(report, issue, self.ticket, cand, [fx.SHA_TREE])
+
+    def test_stale_stage1_tracking_reference_is_not_posted_for_new_ticket(self):
+        self.meta["mtw_baseline_regression"] = json.dumps(dict(ticket="prior", identifier="TRACK-OLD"))
+        self.assertIsNone(self.worker._baseline_for_ticket(self.ticket))
+
+    def test_dev_differential_handoff_checks_before_writing(self):
+        report = self._differential()
+        item = self.io.issues[fx.ISSUE_ID]
+        cand = baseline.parse_candidate(self.meta.pop("mtw_candidate"))
+        self.meta.pop(differential.KEY)
+        snap = dict(head=fx.SHA_BASE, tree=fx.SHA_TREE, merge="-")
+        with patch.object(dispatch_runtime, "verify_registered_worktree", return_value=({"path": self.work}, self.work)), \
+                patch.object(dispatch_runtime, "snapshot_staged_tree", return_value=snap), \
+                patch.object(dispatch_runtime, "_delivery_remote", return_value="-"):
+            def submit():
+                return dispatch_runtime._record_dev_candidate(
+                    self.io.cli, item, self.meta, cand["dev_ticket"], fx.SHA_BASE, baseline_report=self.report)
+
+            with self.assertRaisesRegex(ValueError, "stale_baseline_report"):
+                submit()
+            self.assertNotIn("mtw_candidate", self.meta)
+            self.assertNotIn(differential.KEY, self.meta)
+            report["ticket"] = cand["dev_ticket"]
+            self.report.write_text(json.dumps(report))
+            self.assertEqual(submit()[0], cand["raw"])
+            self.assertEqual(differential.marker(self.meta, cand)["count"], 1)
+
+    def test_differential_stage2_checks_parent_and_all_targets(self):
+        report = self._differential(stage2=True)
+        ctx = self.worker._load_context()
+        ctx["stage"] = "mtw:verify:stage-2"
+        ctx["meta"]["mtw_native_preflight"] = json.dumps({"parent": fx.SHA_TIP})
+        proof = [dict(tree=t) for t in (fx.SHA_TREE, fx.SHA_MERGED_TREE)]
+
+        def record():
+            self.report.write_text(json.dumps(report))
+            return baseline.record(self.worker, ctx, proof, self.report, merge=(910, fx.SHA_MERGED), comment="x")
+
+        self.assertEqual(record()["reasons"], ["stale_baseline_report"])
+        report["base"] = fx.SHA_TIP
+        self.assertEqual(record()["reasons"], ["incomplete_differential_report"])
+        run = report["rounds"][0]
+        changed = dict(run["baseline"])
+        changed["tests/test_old.py::test_ok"] = changed[next(iter(self.cases))]
+        run["targets"][fx.SHA_MERGED_TREE] = changed
+        self.assertEqual(record()["outcome"], "regression")
+        run["targets"][fx.SHA_MERGED_TREE] = run["baseline"]
+        with patch.object(self.worker, "_current_assignment", return_value=True), \
+                patch.object(baseline, "tracking_issue", return_value=dict(id="tid", identifier="TRACK-1")):
+            self.assertIsNone(record())
+        self.assertEqual(json.loads(self.meta["mtw_baseline_regression"])["base"], fx.SHA_TIP)
 
     def _wire_live_intake_cli(self, *, label_catalog=None):
         tracking = []

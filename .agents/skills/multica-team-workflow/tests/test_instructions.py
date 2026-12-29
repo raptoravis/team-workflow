@@ -23,6 +23,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstructionContracts(unittest.TestCase):
+    def test_optimization_differential_handoff(self):
+        roles = {role: instructions.worker_template("multica-" + ROLES[role], role)
+                 for role in ("dev", "review", "verify", "qa")}
+        for role in ("dev", "review", "verify"):
+            text = roles[role]
+            self.assertIn("MTW_DIFFERENTIAL 1", text)
+            self.assertIn("逐项差分验收", text)
+            self.assertIn("明确要求全绿", text)
+        self.assertNotIn("MTW_DIFFERENTIAL", roles["qa"])
+        self.assertIn("--baseline-report", roles["dev"])
+        self.assertIn("mtw_differential", roles["review"])
+        self.assertIn("differential_required", roles["verify"])
+        self.assertNotIn("仅限额外扩展回归", roles["verify"])
+
     def test_featurebot_only_writes_one_catalog_and_removes_obsolete_shards(self):
         text = instructions.template("multica-scanbot-catalog")
         for policy in ("唯一写入入口 `.mtw/features/index.json`", "旧 scope 索引只读迁移",

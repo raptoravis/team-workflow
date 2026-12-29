@@ -82,7 +82,7 @@ def context(cli, args):
             except Exception:
                 pass
     result["metadata"] = {k: meta[k] for k in (
-        "mtw_candidate", "mtw_issue_workspace", "mtw_review_input", "mtw_reviewed", "mtw_next",
+        "mtw_candidate", "mtw_issue_workspace", "mtw_review_input", "mtw_reviewed", "mtw_next", "mtw_differential",
         "mtw_ci_origin", "mtw_result", "mtw_tested", "mtw_published", "mtw_native_retries") if k in meta}
     paths = sorted(_paths(item))
     if paths:

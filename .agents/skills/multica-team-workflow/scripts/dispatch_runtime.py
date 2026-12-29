@@ -624,13 +624,19 @@ def _delivery_remote(item, ws, head):
     return remote
 
 
-def _record_dev_candidate(cli, item, meta, ticket, base, expected_tree=None):
+def _record_dev_candidate(cli, item, meta, ticket, base, expected_tree=None, *, baseline_report=None):
     if not valid_sha(base):
         raise ValueError("BASE must be a full commit ID")
     ws, _ = verify_registered_worktree(item, meta, check_git=True, git_fn=_git_output)
     snap = snapshot_staged_tree(base, expected_tree=expected_tree, include_merge=True, git_fn=_git_output)
     remote = _delivery_remote(item, ws, snap["head"])
     candidate = f"{ticket}:{base}:{snap['head']}:{snap['merge']}:{remote}:{snap['tree']}"
+    if baseline_report is not None:
+        from baseline_regression import dev_evidence
+        from differential import KEY
+        # Bind the comparison before exposing this candidate to downstream workers.
+        stamp = dev_evidence(baseline_report, item, ticket, parse_candidate(candidate), ws["path"])
+        _set_and_verify_meta(cli, item["id"], KEY, stamp)
     fresh = _set_and_verify_meta(cli, item["id"], "mtw_candidate", candidate)
     return candidate, fresh
 
@@ -760,6 +766,7 @@ def worker_submit(
     human_action=None,
     qa_action=None,
     comment_file=None,
+    baseline_report=None,
     now=None,
     home=None,
 ):
@@ -775,6 +782,8 @@ def worker_submit(
     allowed = outcomes_by_role.get(role, ())
     if outcome not in allowed:
         raise ValueError(f"Invalid {role} outcome: {outcome}")
+    if baseline_report is not None and (role != "dev" or outcome != "review" or not comment_file):
+        raise ValueError("--baseline-report requires Dev review and --comment-file")
     if human_action is not None and human_action not in _HUMAN_ACTION_CODES:
         raise ValueError(f"Invalid human_action code: {human_action}")
     if qa_action is not None and qa_action not in _QA_ACTION_CODES:
@@ -802,7 +811,8 @@ def worker_submit(
         if needs_base and not base:
             raise ValueError(f"--base is required when submitting {role} outcome={outcome}")
         if base:
-            candidate_val, _ = _record_dev_candidate(cli, item, meta, ticket, base, expected_tree)
+            candidate_val, _ = _record_dev_candidate(cli, item, meta, ticket, base, expected_tree,
+                                                     baseline_report=baseline_report)
     elif role == "review" and outcome == "approved":
         expected_input = f"{ticket}:{claim.get('input')}"
         if (not claim.get("input") or meta.get("mtw_candidate") != claim.get("input")
@@ -913,7 +923,10 @@ if __name__ == "__main__":
     parser.add_argument("--human-action", choices=_HUMAN_ACTION_CODES)
     parser.add_argument("--qa-action", choices=_QA_ACTION_CODES)
     parser.add_argument("--comment-file")
+    parser.add_argument("--baseline-report", help="Repeated differential suite results for Dev review")
     args = parser.parse_args()
+    if args.baseline_report is not None and args.action != "submit":
+        parser.error("--baseline-report requires --action submit")
     multica_api.workspace_id.set(args.workspace)
     multica_api.profile.set(args.profile)
     if args.action == "wake":
@@ -932,4 +945,5 @@ if __name__ == "__main__":
             multica_api.cli, args.issue, args.ticket, args.role, args.agent, args.outcome,
             base=args.base, expected_tree=args.expected_tree,
             human_action=args.human_action, qa_action=args.qa_action, comment_file=args.comment_file,
+            baseline_report=args.baseline_report,
         ), ensure_ascii=False))

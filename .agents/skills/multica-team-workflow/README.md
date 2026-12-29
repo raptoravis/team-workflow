@@ -187,6 +187,16 @@ Dev、Review、Verify 和 QA 另内置 12 套用户色系，共 48 张 PNG：保
 
 仅在评论中 @、讨论方案、询问进度，或工单已阻塞、带排除标签、已由 MTW 管理时，不启动新的签收。收尾或暂停期间停止受理。调度和验收各自回查 Multica 签收评论的作者、来源 Run、工单和内容摘要。签收记录被修改、删除或原需求变更时暂停推进，需核对后重新受理。只补标签不能通过来源检查。
 
+### 优化单的差分验收
+
+优化单（含重构）在验证方式中列出的回归套件出现失败时，Dev 和 Verify 分别在隔离基线与当前目标上完整执行至少两轮。命令、依赖、数据和环境要一致。逐项比较用例 ID、结果、失败语句、异常、预期和实际值，以及相关 HTTP 请求和响应状态。记录未覆盖的断言。只有可稳定复现且与本单目标无关的既有失败才可分单跟踪，无需另请负责人改验收口径。
+
+明确要求全绿的套件、必过或待修复项、`MTW_TEST`、业务与性能验收、标准检查、CI、安全和数据完整性仍须通过。漏测、跳过、削弱测试、波动、新增或恶化均不能通过。缺证据先补测，实际回归走返工，确有验收争议才转人工。
+
+1. Dev 在 `dispatch_runtime.py --action submit --role dev --outcome review` 附 `--base`、`--expected-tree`、`--baseline-report` 和 `--comment-file`。评论保留逐项明细，报告按本轮票据与实际候选生成。Review 核实差异、断言、覆盖范围和逐项证据。
+2. Verify 独立复跑。`preflight` 或 `stage2-plan` 返回 `differential_required` 时，`native_verify.py --action finalize` 必须附本轮 `--baseline-report` 和 `--comment-file`。二阶段使用合并第一父提交和全部实测目标。既有失败自动创建或复用基线回归跟踪单，单号回填原单。
+3. 两个文件均放在工作树外。差分 JSON 顶层为 `ticket`、`base`、`command`、`environment`、`rounds`。每轮包含 `baseline` 和按完整树哈希分组的 `targets`，均须记录全部用例。通过填 `"pass"`，失败填含 `failure`、`expected`、`actual` 的对象。涉及 HTTP 时加 `http`，通过项用 `{"pass":true,"http":"GET /example 200"}`。用例 ID 与各字符串均为不超过 500 字的单行脱敏文本。额外扩展回归仍可用原有的顶层 `baseline` 和 `targets` 失败清单。
+
 ### 性能和内存优化如何验收
 
 新旧工单里的 `make this 100x faster`（提速 100 倍）仅为优化方向。Dev、Review 和 Verify 按工单明确的验收条件判断，不会仅因未达 100 倍而退回、判回归或转人工。

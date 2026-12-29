@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 import multica_api
 import baseline_regression
+import differential
 import stage2_acceptance as stage2
 from check_runtime import check_environment
 from issue_workspace import regression_pr, workspace_names
@@ -898,7 +899,7 @@ class NativeVerifier:
         current = issue_meta(fresh)
         fields = ("mtw_native_claim", "mtw_issue_workspace", "mtw_ci_origin", "mtw_candidate",
                   "mtw_reviewed", "mtw_review_input", "mtw_tested", "mtw_published", "mtw_pr", "mtw_remote",
-                  "mtw_delivery_predecessor", "mtw_delivery_resumed")
+                  "mtw_delivery_predecessor", "mtw_delivery_resumed", "mtw_differential")
         if ctx["stage"] == stage2.STAGE:
             fields += ("mtw_merged", "mtw_native_preflight", "mtw_human_action", "mtw_native_handoff")
         if (fresh.get("id") != self.issue_id or fresh.get("assignee_id") != self.agent_id
@@ -1112,6 +1113,8 @@ class NativeVerifier:
             drift=drift,
             grants=ctx["grants"],
             reasons=pf_reasons,
+            **(differential.hint(ctx, parse_candidate(meta.get("mtw_candidate")))
+               if stage == "mtw:verify:stage-1" and pf_status == "ready" else {}),
             **(dict(task_recipes=task_recipes) if task_recipes is not None else {}),
             **(dict(threads=threads, older_threads=older_threads) if threads is not None else {}),
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
@@ -1477,6 +1480,11 @@ class NativeVerifier:
         if not body:
             raise ValueError("empty_comment_file")
         return body
+
+    def _baseline_for_ticket(self, ticket):
+        refreshed = self.io.cli("issue", "get", self.issue_id)
+        row = parse_json_str(issue_meta(refreshed).get("mtw_baseline_regression"))
+        return row if isinstance(row, dict) and row.get("ticket") == ticket else None
 
     def _post_comment(self, body, baseline_meta=None):
         if not body:
@@ -2516,6 +2524,7 @@ class NativeVerifier:
             merged=merged_oid,
             tip=tip_sha,
             merged_tree=merged_tree,
+            **differential.hint(ctx, pub["tested"]["candidate"]),
             **(dict(parent=parent_sha) if parent_sha else {}),
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             metadata_only_drift=drift == "metadata",
@@ -2573,16 +2582,13 @@ class NativeVerifier:
                 return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"])
             if any(r.get("upstream_failed") for r in proof) and baseline_report is None:
                 return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"])
-            blocked = baseline_regression.record(self, ctx, proof, baseline_report)
+            blocked = baseline_regression.record(self, ctx, proof, baseline_report, comment=comment_body)
             if blocked:
                 return blocked
             tested_val = f"{ticket}:{reviewed}"
             if meta.get("mtw_tested") != tested_val:
                 self._set_meta(self.issue_id, "mtw_tested", tested_val, ticket=ticket)
-            baseline_meta = None
-            if baseline_report is not None:
-                refreshed = self.io.cli("issue", "get", self.issue_id)
-                baseline_meta = parse_json_str(issue_meta(refreshed).get("mtw_baseline_regression"))
+            baseline_meta = self._baseline_for_ticket(ticket) if baseline_report is not None else None
             comment_posted = self._post_comment(comment_body, baseline_meta) if comment_body else False
             self._report_result(ticket, "tested")
             res = dict(action="finalize", outcome="tested", mtw_tested=tested_val)
@@ -2634,7 +2640,7 @@ class NativeVerifier:
             if any(r.get("upstream_failed") for r in proof) and baseline_report is None:
                 return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"])
             blocked = baseline_regression.record(
-                self, ctx, proof, baseline_report, merge=(pr_num, merged_oid),
+                self, ctx, proof, baseline_report, merge=(pr_num, merged_oid), comment=comment_body,
             )
             if blocked:
                 return blocked
@@ -2644,10 +2650,7 @@ class NativeVerifier:
                 return dict(action="finalize", outcome="human", reasons=["ownership_changed"])
             if meta.get("mtw_verified") != verified_val:
                 self._set_meta(self.issue_id, "mtw_verified", verified_val, ticket=ticket)
-            baseline_meta = None
-            if baseline_report is not None:
-                refreshed = self.io.cli("issue", "get", self.issue_id)
-                baseline_meta = parse_json_str(issue_meta(refreshed).get("mtw_baseline_regression"))
+            baseline_meta = self._baseline_for_ticket(ticket) if baseline_report is not None else None
             comment_posted = self._post_comment(comment_body, baseline_meta) if comment_body else False
             self._report_result(ticket, "passed")
             res = dict(action="finalize", outcome="passed", mtw_verified=verified_val)
@@ -2685,7 +2688,7 @@ def main(argv=None):
     parser.add_argument("--pr-body-file")
     parser.add_argument("--pr-attribution", help="Attribution line supplied by Multica for this run")
     parser.add_argument("--tested-shas")
-    parser.add_argument("--baseline-report", help="Supplemental baseline comparison JSON for finalize")
+    parser.add_argument("--baseline-report", help="Supplemental or repeated differential comparison JSON for finalize")
     parser.add_argument("--comment-file", help="UTF-8 markdown comment file outside worktree to post before waking Dispatch")
     parser.add_argument("--auto-report", action="store_true")
     parser.add_argument("--auto-comment", action="store_true",

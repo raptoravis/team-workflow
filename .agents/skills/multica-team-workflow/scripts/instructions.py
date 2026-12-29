@@ -37,6 +37,10 @@ def template(name: str) -> str:
     if name in ("multica-issuebot-intake", "multica-qabot-runner"):
         content += contract.PERFORMANCE_INTAKE + "\n"
     if name in ("multica-devbot-fixer", "multica-reviewbot-reviewer", "multica-verifybot-gatekeeper"):
+        import differential
+        content += "\n" + differential.POLICY + "\n"
+        if name == "multica-devbot-fixer":
+            content += differential.FORMAT + "\n"
         content += (
             f"\n性能与内存优化按工单明确的验收条件核对。{contract.PERFORMANCE_HINT}"
             "旧工单和历史退回意见同样适用。不得仅因未达 100 倍而扩大范围、退回、判回归或转人工。"
@@ -79,6 +83,10 @@ def template(name: str) -> str:
                     "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n")
     if name == "multica-devbot-fixer":
         content += (
+            "优化单按上述差分规则验收指定回归套件。标准检查 ok=true、其余必测和逐项差分均通过时直接报 review，"
+            "有既有失败时在 --action submit 加 --baseline-report 和 --expected-tree TREE，"
+            "用本轮 Dev 票据。列出完整用例明细供复审，评论过长则分组列出并附可复核的树外证据位置。"
+            "新增或恶化先修复，未解决报 fail。证据不足先补测，不得删除报告重试。\n"
             "\n自测优先定向运行本次修改及直接受影响用例（多文件 pytest 可用 -n auto 加速），"
             "避免单次命令串行堆砌十几分钟无关扩展大套件；标准门禁统一由 dev_checks.py 执行。"
             "修改共享工具函数或处理 [基线回归] 单时，提审前先 git grep 同仓调用方并定向复测关联用例，减少返工轮次。"
@@ -91,6 +99,8 @@ def template(name: str) -> str:
         )
     if name == "multica-reviewbot-reviewer":
         content += (
+            "优化单指定套件有失败时，核对 mtw_differential、候选和 Dev 两轮逐项明细，检查原始断言、未执行路径和覆盖范围。"
+            "不因无关且稳定的既有失败退回。漏项、弱化、新增、恶化或证据不足报 reject，独立复测交 Verify。\n"
             "\n审查以静态读 diff 为主；如确需复现疑点，仅跑极小定向单测（单次不超 60 秒、"
             "不串行堆砌整套扩展回归或重型集成文件），扩展回归与性能对照统一留给 Verify，禁止与 Dev/Verify 重复跑慢速大套件。"
             "Windows 工作树的 git 命令在 Windows 侧执行（勿在 WSL 内对 Windows 路径 worktree 调 git）。"

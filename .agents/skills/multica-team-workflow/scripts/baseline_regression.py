@@ -1,9 +1,10 @@
-"""Additional regression evidence. This never replaces a required check receipt."""
+"""Regression evidence and follow-ups. Never replaces required check receipts."""
 
 import json
 from pathlib import Path
 import subprocess
 
+import differential
 from check_runtime import digest
 from multica_api import hydrate_descriptions, issue_title
 from native_contract import VERIFY_BUG_SOURCE_LABEL, parse_candidate
@@ -14,13 +15,15 @@ from workflow_admin import project_issues
 FOLLOWUP_LABELS = ("mtw:type:bug", "mtw:attempt:0", VERIFY_BUG_SOURCE_LABEL)
 
 POLICY = (
-    "MTW_BASELINE_REGRESSION 1 仅限额外扩展回归。标准 run-checks、原单验收、原单要求修复的失败项、CI、安全及数据完整性必过。"
+    "MTW_BASELINE_REGRESSION 1 额外扩展回归用下述失败清单。优化单指定套件按 preflight 或 stage2-plan 返回的 differential_instructions，"
+    "differential_required=true 必须提交独立的 rounds 全量记录。"
+    "标准 run-checks、原单明确必过项、原单要求修复的失败项、CI、安全及数据完整性必过。"
     "先读原单最新验收和处理记录，复跑先前失败项。扩展失败在树外隔离导出候选 BASE，"
     "用相同命令、依赖、数据和环境对照本轮各目标，核对测试未被削弱。"
     "新增或恶化按阶段报 reject/regression。缺证据、波动或无法判断报 human。"
     "仅原有且不影响本单验收的稳定失败，在原单记录对照、命令、环境和日志位置，"
     "用 --action finalize --baseline-report 树外JSON，脚本会复用或创建带 mtw:[bug] 前缀的 todo 跟踪单。"
-    "JSON 包含 ticket、base（完整 BASE）、command、environment、baseline 和 targets。"
+    "额外回归 JSON 包含 ticket、base（完整 BASE）、command、environment、baseline 和 targets。"
     "baseline 为 {用例ID:脱敏失败特征}，targets 为 {完整TREE:{用例ID:脱敏失败特征}}，"
     "包含每个已验目标树。pytest 用 tests/文件.py::函数[参数]，特征保留断言、期望和实际值，"
     "仅消除行号、临时路径等无关差异。用例ID和特征均须单行且不超过 500 字符，"
@@ -119,6 +122,16 @@ def _required_test_cases(issue):
         for line in body.splitlines()
         if line.startswith("MTW_TEST ") and line.removeprefix("MTW_TEST ").strip()
     }
+
+
+def _required_failure(issue, failures):
+    # An explicitly required pytest file or unparameterized case also covers its children.
+    def normalized(name):
+        return name.replace("\\", "/").removeprefix("./")
+
+    required = {normalized(name) for name in _required_test_cases(issue)}
+    return any(normalized(name) == key or normalized(name).startswith((key + "::", key + "["))
+               for key in required for name in failures)
 
 
 def compare(report, ticket, candidate, trees, *, allowed_bases=None):
@@ -235,7 +248,7 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
         title = issue_title(f"[基线回归] 修复 {ref} 验收发现的既有测试失败", "bug")
         sections = [
             f"来源 [{ref}](mention://issue/{worker.issue_id})，基线 {base}。"
-            "核实以下扩展用例的预期，修复原有失败并在相同环境复测，对照日志见原单验收记录。",
+            "核实以下回归用例的预期，修复原有失败并在相同环境复测，对照日志见原单验收记录。",
         ]
         details = []
         if merge is not None:
@@ -293,27 +306,49 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
         return confirmed
 
 
-def record(worker, ctx, proof, path, *, merge=None):
-    if path is None:
-        return None
+def load_report(path, worktree):
     try:
-        try:
-            source = Path(path).resolve(strict=True)
-        except OSError as err:
-            raise BaselineReportError("missing_baseline_report", "missing report") from err
-        if source.is_relative_to(Path(ctx["worktree"]).resolve()) or source.stat().st_size > 131072:
-            raise BaselineReportError("unsafe_baseline_report", "unsafe report")
-        try:
-            report = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
-        except ValueError as err:
-            raise BaselineReportError("invalid_baseline_report_json", "invalid report json") from err
+        source = Path(path).resolve(strict=True)
+    except OSError as err:
+        raise BaselineReportError("missing_baseline_report", "missing report") from err
+    if (source.is_relative_to(Path(worktree).resolve()) or not source.is_file()
+            or source.stat().st_size > 4 * 1024 * 1024):
+        raise BaselineReportError("unsafe_baseline_report", "unsafe report")
+    try:
+        report = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as err:
+        raise BaselineReportError("invalid_baseline_report_json", "invalid report json") from err
+    if not isinstance(report, dict) or ("rounds" not in report and source.stat().st_size > 131072):
+        raise BaselineReportError("unsafe_baseline_report", "unsafe report")
+    return report
+
+
+def dev_evidence(path, issue, ticket, candidate, worktree):
+    report = load_report(path, worktree)
+    if "baseline" in report or "targets" in report:
+        raise ValueError("Use rounds only for the Dev comparison")
+    stamp, failures = differential.compare(report, issue, ticket, candidate, [candidate["tree"]])
+    if not failures or _required_failure(issue, failures):
+        raise ValueError("Dev differential requires non-mandatory baseline failures")
+    return json.dumps(stamp, separators=(",", ":"))
+
+
+def record(worker, ctx, proof, path, *, merge=None, comment=None):
+    try:
         is_stage2 = (ctx["stage"] == "mtw:verify:stage-2")
         candidate = parse_candidate(ctx["meta"].get("mtw_candidate"), allow_legacy=is_stage2)
         if not candidate and is_stage2:
             from native_verify import parse_published
             pub = parse_published(ctx["meta"].get("mtw_published", ""), allow_legacy=True)
             candidate = pub["tested"]["candidate"] if pub else None
+        expected = differential.marker(ctx["meta"], candidate)
+        if path is None and not expected:
+            return None
+        report = load_report(path, ctx["worktree"]) if path is not None else {}
+        if expected and "rounds" not in report:
+            raise differential.EvidenceError("missing_differential_report")
         trees = [r["tree"] for r in proof]
+        parent = None
         allowed_bases = None
         if is_stage2:
             from native_verify import parse_json_str
@@ -321,12 +356,28 @@ def record(worker, ctx, proof, path, *, merge=None):
             parent = pf.get("parent") if isinstance(pf, dict) else None
             if isinstance(parent, str) and parent:
                 allowed_bases = {parent}
-        failures = compare(report, ctx["ticket"], candidate, trees, allowed_bases=allowed_bases)
+        if "rounds" in report:
+            if not comment:
+                raise differential.EvidenceError("missing_differential_comment")
+            if is_stage2 and not parent:
+                raise differential.EvidenceError("missing_differential_parent")
+            _, failures = differential.compare(
+                report, ctx["issue"], ctx["ticket"], candidate, trees, parent=parent, expected=expected,
+            )
+            # Upstream check receipts and supplemental failures retain their own evidence.
+            if "targets" in report or "baseline" in report or any(r.get("upstream_failed") for r in proof):
+                extra = compare(report, ctx["ticket"], candidate, trees, allowed_bases=allowed_bases)
+                if extra is None or failures.keys() & extra.keys():
+                    raise differential.EvidenceError("new_or_changed_failure", regression=True)
+                failures.update(extra)
+            if not failures:
+                return None
+        else:
+            failures = compare(report, ctx["ticket"], candidate, trees, allowed_bases=allowed_bases)
         if failures is None:
             outcome = "reject" if ctx["stage"] == "mtw:verify:stage-1" else "regression"
             return dict(action="finalize", outcome=outcome, reasons=["new_or_changed_failure"], reported=False)
-        required_cases = _required_test_cases(ctx.get("issue"))
-        if required_cases and any(name in required_cases for name in failures):
+        if _required_failure(ctx.get("issue"), failures):
             outcome = "reject" if ctx["stage"] == "mtw:verify:stage-1" else "regression"
             return dict(action="finalize", outcome=outcome, reasons=["required_case_excused_as_baseline"], reported=False)
         baseline_sha = report["base"]
@@ -338,9 +389,13 @@ def record(worker, ctx, proof, path, *, merge=None):
             raise ValueError("ownership changed")
         summary = dict(ticket=ctx["ticket"], base=baseline_sha, trees=trees, issue=tracking["id"],
                        identifier=tracking["identifier"], count=len(failures), evidence=digest(report))
-        worker._set_meta(worker.issue_id, "mtw_baseline_regression", json.dumps(summary, separators=(",", ":")))
+        worker._set_meta(worker.issue_id, "mtw_baseline_regression", json.dumps(summary, separators=(",", ":")),
+                         ticket=ctx["ticket"])
         if not worker._current_assignment(ctx, require_active=True):
             raise ValueError("ownership changed")
+    except differential.EvidenceError as exc:
+        outcome = ("regression" if merge else "reject") if exc.regression else "human"
+        return dict(action="finalize", outcome=outcome, reasons=[exc.reason], reported=False)
     except Exception as exc:
         from queue_drain import IntakeClosed
         from multica_api import is_transient_transport_error
