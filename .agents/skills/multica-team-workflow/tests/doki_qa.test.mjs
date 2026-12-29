@@ -273,14 +273,15 @@ test('ensureLocalServer CLI bridge reuses live instance, releases on browser dis
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const srvRoot = join(dir, 'srv-root')
   const repo = join(dir, 'repo')
-  mkdirSync(srvRoot, { recursive: true })
-  mkdirSync(join(repo, 'frontend', 'node_modules'), { recursive: true })
-  writeFileSync(join(repo, 'frontend', 'node_modules', 'playwright.js'), 'module.exports = {}')
-  const managedFrontend = join(srvRoot, 'snapshots', 'e'.repeat(40), 'frontend')
-  mkdirSync(join(managedFrontend, 'node_modules'), {recursive: true})
-  writeFileSync(join(managedFrontend, 'node_modules', 'playwright.js'), 'module.exports = {}')
-  const stub = createRequire(join(managedFrontend, 'package.json'))('playwright')
   const sha = 'e'.repeat(40)
+  const snapshotFrontend = join(srvRoot, 'snapshots', sha, 'frontend')
+  mkdirSync(srvRoot, { recursive: true })
+  mkdirSync(join(repo, 'frontend'), { recursive: true })
+  // Only the managed snapshot has dependencies; the read-only checkout must not need them.
+  mkdirSync(join(snapshotFrontend, 'node_modules'), { recursive: true })
+  writeFileSync(join(snapshotFrontend, 'package.json'), '{}')
+  writeFileSync(join(snapshotFrontend, 'node_modules', 'playwright.js'), 'module.exports = {}')
+  const stub = createRequire(join(snapshotFrontend, 'package.json'))('playwright')
 
   // Run the HTTP stub in a child process because ensureLocalServer uses synchronous execFileSync.
   const httpChild = spawn(
