@@ -50,6 +50,7 @@ HANDOVER = "handover-with-cards"
 QUEST_GATES = "quest-gates-without-cards"
 GUEST_PREVIEW = "guest-readonly-preview"
 BROWSER_SESSION_EXCHANGE = "browser-session-exchange"
+LOCKED_APP_CLI = "locked-app-cli-entry"
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -1636,18 +1637,213 @@ def versions(repo):
     return info
 
 
+
+
+def _npm_command():
+    candidates = ("npm.cmd", "npm") if os.name == "nt" else ("npm",)
+    for name in candidates:
+        found = shutil.which(name)
+        if found:
+            return found
+    raise FileNotFoundError("npm executable unavailable")
+
+
+def _file_sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_locked_app_cli(src, env):
+    """Verify locked @doki-app/cli entry in an ephemeral snapshot without touching the repo."""
+    root = src.parent
+    app_cli = src / "packages/doki-app-cli"
+    legacy_cli = src / "packages/doki-cli"
+    pkg_path = app_cli / "package.json"
+    lock_path = app_cli / "package-lock.json"
+    entry_path = app_cli / "doki-app.mjs"
+    test_path = app_cli / "entry.test.mjs"
+    legacy_pkg_path = legacy_cli / "package.json"
+    for req_file in (pkg_path, lock_path, entry_path, test_path, legacy_pkg_path):
+        require(req_file.is_file(), f"missing required CLI file: {req_file.name}")
+
+    legacy_pkg = json.loads(legacy_pkg_path.read_text(encoding="utf8"))
+    require(legacy_pkg.get("name") == "@dokiworlds/cli" and legacy_pkg.get("private") is True,
+            "legacy @dokiworlds/cli must be marked private: true")
+
+    app_pkg = json.loads(pkg_path.read_text(encoding="utf8"))
+    locked_version = (app_pkg.get("dependencies") or {}).get("@doki-app/cli")
+    require(app_pkg.get("private") is True
+            and isinstance(locked_version, str)
+            and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", locked_version)
+            and (app_pkg.get("scripts") or {}).get("doki-app") == "node doki-app.mjs"
+            and (app_pkg.get("scripts") or {}).get("test") == "node --test entry.test.mjs",
+            "locked doki-app-cli package manifest mismatch")
+
+    lock_doc = json.loads(lock_path.read_text(encoding="utf8"))
+    locked_entry = (lock_doc.get("packages") or {}).get("node_modules/@doki-app/cli")
+    require(isinstance(locked_entry, dict)
+            and locked_entry.get("version") == locked_version
+            and isinstance(locked_entry.get("integrity"), str)
+            and locked_entry["integrity"].startswith("sha512-"),
+            "locked doki-app-cli lockfile mismatch")
+
+    pkg_sha_before = _file_sha256(pkg_path)
+    lock_sha_before = _file_sha256(lock_path)
+    require(not (app_cli / "node_modules").exists(), "unexpected pre-existing node_modules in snapshot")
+
+    # Fault injection: decoy global `doki-app` on PATH while local node_modules is absent.
+    decoy_bin = root / "decoy-global-bin"
+    decoy_bin.mkdir(mode=0o700)
+    decoy_hit = root / "decoy-global-hit.txt"
+    (decoy_bin / "doki-app").write_text(
+        f"#!/bin/sh\necho GLOBAL_FALLBACK > \"{decoy_hit.as_posix()}\"\necho GLOBAL_FALLBACK\nexit 0\n",
+        encoding="utf8",
+    )
+    if os.name != "nt":
+        os.chmod(decoy_bin / "doki-app", 0o755)
+    (decoy_bin / "doki-app.cmd").write_text(
+        f"@echo off\r\necho GLOBAL_FALLBACK>\"{decoy_hit}\"\r\necho GLOBAL_FALLBACK\r\nexit /b 0\r\n",
+        encoding="utf8",
+    )
+
+    isolated_home = root / "cli-home"
+    isolated_home.mkdir(mode=0o700)
+    xdg_dir = root / "cli-xdg"
+    xdg_dir.mkdir(mode=0o700)
+    decoy_path = f"{decoy_bin}{os.pathsep}{env.get('PATH', '')}"
+    offline_env = dict(
+        env,
+        PATH=decoy_path,
+        HOME=str(isolated_home),
+        USERPROFILE=str(isolated_home),
+        XDG_CONFIG_HOME=str(xdg_dir),
+        npm_config_offline="true",
+    )
+    fault_proc = run(["node", str(entry_path), "--version"], isolated_home, offline_env, timeout=30)
+    fault_out = (fault_proc.stdout or b"").decode("utf8", errors="replace")
+    require(fault_proc.returncode != 0
+            and "ERR_MODULE_NOT_FOUND" in fault_out
+            and "GLOBAL_FALLBACK" not in fault_out
+            and locked_version not in fault_out
+            and not decoy_hit.exists(),
+            "missing local dependency did not fail closed without global fallback")
+
+    # Recovery: install exact locked dependency into ephemeral snapshot with scripts disabled.
+    npm_cmd = _npm_command()
+    install_env = dict(env, npm_config_audit="false", npm_config_fund="false")
+    offline_ci = run([npm_cmd, "ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"],
+                     app_cli, install_env, timeout=90)
+    if offline_ci.returncode == 0:
+        install_mode = "offline_cache"
+    else:
+        online_ci = run([npm_cmd, "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+                        app_cli, install_env, timeout=180)
+        require(online_ci.returncode == 0, "isolated npm ci for @doki-app/cli failed")
+        install_mode = "lockfile_integrity_ci"
+
+    require(_file_sha256(pkg_path) == pkg_sha_before and _file_sha256(lock_path) == lock_sha_before,
+            "package manifest or lockfile mutated during isolated install")
+    installed_pkg_path = app_cli / "node_modules/@doki-app/cli/package.json"
+    installed_bin_path = app_cli / "node_modules/@doki-app/cli/bin/doki-app"
+    require(installed_pkg_path.is_file() and installed_bin_path.is_file(),
+            "installed locked @doki-app/cli entrypoint missing")
+    installed_pkg = json.loads(installed_pkg_path.read_text(encoding="utf8"))
+    require(installed_pkg.get("name") == "@doki-app/cli" and installed_pkg.get("version") == locked_version,
+            "installed @doki-app/cli version mismatch")
+
+    # Execute the repository's own entry.test.mjs suite via npm test (sets npm_execpath on Windows/POSIX).
+    suite_proc = run([npm_cmd, "test", "--silent"], app_cli, offline_env, timeout=60)
+    suite_out = (suite_proc.stdout or b"").decode("utf8", errors="replace")
+    expected_tests = (
+        "entry runs the exact dependency version",
+        "npm --prefix preserves caller paths and produces clean offline JSON",
+        "invalid input keeps the CLI failure status and JSON error",
+    )
+    require(suite_proc.returncode == 0
+            and all(name in suite_out for name in expected_tests)
+            and re.search(r"\btests\s+3\b", suite_out)
+            and re.search(r"\bpass\s+3\b", suite_out)
+            and re.search(r"\bfail\s+0\b", suite_out)
+            and not decoy_hit.exists(),
+            "packages/doki-app-cli/entry.test.mjs failed or incomplete")
+
+    # Direct offline contract checks with decoy global binary still on PATH.
+    caller_dir = root / "caller-cwd"
+    caller_dir.mkdir(mode=0o700)
+    version_proc = run(["node", str(entry_path), "--version"], caller_dir, offline_env, timeout=30)
+    version_out = (version_proc.stdout or b"").decode("utf8", errors="replace").strip()
+    require(version_proc.returncode == 0 and version_out == locked_version,
+            "locked entry --version mismatch")
+
+    sample_name = "sample 1.html"
+    sample_html = "<html><head></head><body>你好</body></html>"
+    (caller_dir / sample_name).write_text(sample_html, encoding="utf8")
+    prefix_proc = run(
+        [npm_cmd, "--prefix", str(app_cli), "run", "--silent", "doki-app", "--",
+         "h5", "check", sample_name, "--json"],
+        caller_dir, offline_env, timeout=30,
+    )
+    require(prefix_proc.returncode == 0, "npm --prefix offline h5 check failed")
+    prefix_report = json.loads((prefix_proc.stdout or b"").decode("utf8", errors="replace"))
+    sample_bytes = len(sample_html.encode("utf8"))
+    require(prefix_report.get("ok") is True and prefix_report.get("localOnly") is True
+            and prefix_report.get("bytes") == sample_bytes,
+            "npm --prefix offline h5 check report mismatch")
+
+    (caller_dir / "bad.html").write_text("<head>", encoding="utf8")
+    bad_proc = run(["node", str(entry_path), "h5", "check", "bad.html", "--json"],
+                   caller_dir, offline_env, timeout=30)
+    require(bad_proc.returncode != 0, "invalid HTML unexpectedly succeeded")
+    bad_report = json.loads((bad_proc.stdout or b"").decode("utf8", errors="replace"))
+    require(bad_report.get("ok") is False and bool(bad_report.get("error")),
+            "invalid HTML JSON error missing")
+    require(not decoy_hit.exists(), "global decoy doki-app was executed")
+
+    return {
+        "evidence": "isolated_locked_app_cli",
+        "locked_package": "@doki-app/cli",
+        "locked_version": locked_version,
+        "legacy_cli_private": True,
+        "install_mode": install_mode,
+        "lockfile_unchanged": True,
+        "fault_injection": {
+            "missing_local_dep_exit": fault_proc.returncode,
+            "missing_local_dep_error": "ERR_MODULE_NOT_FOUND",
+            "global_fallback_blocked": True,
+            "recovered_after_install": True,
+        },
+        "entry_tests": {
+            "total": 3,
+            "passed": 3,
+            "failed": 0,
+        },
+        "cli_proof": {
+            "version": version_out,
+            "prefix_h5_check": {"ok": True, "localOnly": True, "bytes": sample_bytes},
+            "invalid_html": {"exit_code": bad_proc.returncode, "ok": False, "has_error": True},
+            "global_decoy_untouched": True,
+        },
+        "isolation": {
+            "repo_mutated": False,
+            "install_scripts": "ignored",
+            "offline_test_execution": True,
+            "ephemeral_workspace": True,
+        },
+    }
+
+
 def execute(repo, cases, *, expected_sha=None):
     supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW],
-                           [BROWSER_SESSION_EXCHANGE])
+                           [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI])
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
     require(expected_sha is None or before["deployed_sha"] == expected_sha, "version changed before isolated checks")
-    fixed = set(cases) & (set(FIXED_CASES) | {"publish-diagnostics"})
+    fixed = set(cases) & (set(FIXED_CASES) | {"publish-diagnostics", LOCKED_APP_CLI})
     require(not fixed or (len(cases) == 1 and expected_sha and before.get("mode") == "local"),
             "fixed paths require one case and the verified managed local deployment SHA")
+    needs_python = cases != [LOCKED_APP_CLI]
     python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    require(python.is_file(), "backend test interpreter missing")
+    require(not needs_python or python.is_file(), "backend test interpreter missing")
     base = repo / ".yunxing/validation/evaluate-scenario"
     require(base.resolve() == base, "redirected evidence directory")
     base.mkdir(parents=True, exist_ok=True)
@@ -1660,14 +1856,22 @@ def execute(repo, cases, *, expected_sha=None):
         root = Path(tmp)
         env = clean_env(root)
         src = root / "src"
-        extract(repo, src, before["deployed_sha"],
-                bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
-                                   BROWSER_SESSION_EXCHANGE, "loopback-assets"} & set(cases)),
-                mobile=MOBILE_PKCE_OAUTH in cases)
+        if cases == [LOCKED_APP_CLI]:
+            extract_paths(repo, src, before["deployed_sha"], ["packages/doki-app-cli", "packages/doki-cli"])
+        else:
+            extract(repo, src, before["deployed_sha"],
+                    bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
+                                       BROWSER_SESSION_EXCHANGE, "loopback-assets"} & set(cases)),
+                    mobile=MOBILE_PKCE_OAUTH in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
-            phase = "backend"
+            phase = "locked-app-cli" if case == LOCKED_APP_CLI else "backend"
             try:
+                if case == LOCKED_APP_CLI:
+                    row.update(run_locked_app_cli(src, env))
+                    row["passed"] = True
+                    print(case, "cli", "passed", flush=True)
+                    continue
                 row.update(run_backend(case, src / "backend", python, env))
                 if case == LEGACY_NAME:
                     phase = "legacy-name-components"
@@ -3259,7 +3463,7 @@ def creator_recovery_child(root, report, fixture):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
-    parser.add_argument("--case", choices=sorted([*PYTEST, DOKI_315_CASE]), action="append", required=True)
+    parser.add_argument("--case", choices=sorted([*PYTEST, LOCKED_APP_CLI, DOKI_315_CASE]), action="append", required=True)
     parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange 必填")
     args = parser.parse_args()
     try:

@@ -10,6 +10,7 @@ ISOLATED_MARKER = "MTW_NATIVE_QA_ISOLATED 1"
 FIXED_MARKER = "MTW_NATIVE_QA_FIXED_PATHS 2"
 RETEST_MARKER = "MTW_DOKI_TECHNICAL_RETEST 1"
 BROWSER_SESSION_MARKER = "MTW_NATIVE_QA_BROWSER_SESSION 1"
+LOCKED_APP_CLI_MARKER = "MTW_NATIVE_QA_LOCKED_APP_CLI 1"
 FIXED_RUNNERS = {
     "chapter-travel", "legacy-sqlite-migration", "loopback-assets",
     "guest-action-save", "legacy-name", "mobile-pkce-oauth",
@@ -320,6 +321,7 @@ def runner_supported(worker, case):
 
 _SUPPLEMENTAL = {
     ("expo-mobile-app-webview-bridge", "browser-session-exchange"): ("browser-session-exchange", set()),
+    ("doki-cli-sdk-authoring", "locked-app-cli-entry"): ("locked-app-cli-entry", set()),
 }
 
 
@@ -337,6 +339,8 @@ def supplemental_case(fid, path, requirements):
 def supplemental_supported(worker, case):
     if case == "browser-session-exchange":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("browser_session_qa"))
+    if case == "locked-app-cli-entry":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("locked_app_cli_qa"))
     return False
 
 

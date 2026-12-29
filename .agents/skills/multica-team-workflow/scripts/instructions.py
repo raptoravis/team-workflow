@@ -340,7 +340,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
     return (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
         "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
         f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
@@ -395,6 +395,15 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查"
         "（openGuestQA 打开首页核实 HTTP 200 且无未捕获控制台或非预期 4xx/5xx 异常）。"
         "报告须注明隔离合成夹具边界，不得宣称验证真实线上登录；入口就绪且票据匹配时勿再报 wait_guard。\n"
+        "仅 doki-cli-sdk-authoring / locked-app-cli-entry：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证锁定 CLI 依赖与故障恢复，不要在只读仓库内执行 npm install/ci，也不要使用全局 @doki-app/cli：\n"
+        f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case locked-app-cli-entry --expected-sha DEPLOYED_SHA\n'
+        "此专项独立于 claim.isolated_case；入口在凭据排除的同 SHA 一次性临时副本中核对 packages/doki-cli/package.json 的 private=true、"
+        "注入缺依赖与同名全局探针确认 ERR_MODULE_NOT_FOUND 且不回退全局命令，再按 package-lock.json 校验值执行 --ignore-scripts 隔离恢复"
+        "并离线运行完整 packages/doki-app-cli/entry.test.mjs（--version、npm --prefix 调用方相对路径离线 h5 check --json、非法 HTML 非零退出与 JSON 错误）。"
+        "回读 result.json 核对 passed=true、locked_version、legacy_cli_private=true、fault_injection（global_fallback_blocked=true、recovered_after_install=true）、"
+        "entry_tests（total=3、passed=3、failed=0）与 cli_proof，并结合一次同 SHA 本地网页只读健康检查"
+        "（openGuestQA 打开 /create/cli 核实 HTTP 200 且无未捕获控制台或非预期 4xx/5xx 异常）。"
+        "报告须注明隔离临时目录边界；入口就绪且票据匹配时勿再报 wait_fixture 或因缺本地依赖转人工。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         "记录 catalog_sha 与 deployed_sha（本地模式下一致，均为目标 SHA）并在报告中注明本地实测。"
