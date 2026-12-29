@@ -270,6 +270,28 @@ CI_DELIVERY = ("deny", "manual", "auto")
 CONTROL_LABEL = "mtw:type:dispatch-control"
 CREATOR_ROUTE_LABEL = "mtw:route:creator"
 MANUAL_INTAKE_KEY = "mtw_manual_intake"
+
+
+def issue_creator_owner(item, scope, agent_owner):
+    """Resolve the original human intake owner, never the current assignee."""
+    creator, meta = item.get("creator_id"), issue_meta(item)
+    if MANUAL_INTAKE_KEY in meta:
+        origin = parse_json_str(meta[MANUAL_INTAKE_KEY])
+        if (not isinstance(origin, dict) or origin.get("version") != 1
+                or origin.get("scope") != scope or origin.get("agent") != creator
+                or item.get("creator_type") != "agent" or not origin.get("run")):
+            return None
+        owner = origin.get("owner")
+    elif item.get("creator_type") == "member":
+        owner = creator
+    elif item.get("creator_type") == "agent":
+        requester = item.get("requester_id") if "mtw_external_intake" in meta else None
+        owner = requester if requester is not None else agent_owner(creator)
+    else:
+        owner = None
+    return owner if isinstance(owner, str) and owner.strip() else None
+
+
 PR_MERGE_LABEL = "mtw:type:pr"
 PR_MERGE_MARKER = "MTW_PR_REQUEST "
 PR_MERGE_STAGE = "mtw:merge:pending"
