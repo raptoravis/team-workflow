@@ -2580,6 +2580,8 @@ class NativeDispatcher:
         self._note("worker_backoff", agent=agent_id, until=until_ts, issue=issue_id, reason=reason)
 
     def _escalate_human(self, item, reason, *, ticket=None, consume=False, from_rsi=False):
+        if item.get("status") not in OPEN_STATUSES.split(","):
+            return
         iid = item["id"]
         labels_set = issue_labels(item)
         meta = issue_meta(item)
@@ -2591,6 +2593,7 @@ class NativeDispatcher:
         ci_origin = parse_json_str(meta.get("mtw_ci_origin")) if CI_REPAIR_LABEL in labels_set else None
         mark_ci_escalated = isinstance(ci_origin, dict) and not ci_origin.get("escalated")
         required = (2 + int(NEED_HUMAN_LABEL not in labels_set) + int(bool(consume and ticket))
+                    + int(item["status"] != "blocked")
                     + int(bool(deploy)) + int(bool(observe_merge)) + int(mark_ci_escalated))
         if not self.dry_run and self.writes + required > self.write_limit:
             raise WriteBudgetExhausted("Insufficient write budget for human handoff")
@@ -2618,6 +2621,8 @@ class NativeDispatcher:
             self._add_label(iid, NEED_HUMAN_LABEL)
         if consume and ticket:
             self._set_meta(iid, "mtw_consumed", ticket)
+        if item["status"] != "blocked":
+            self._set_status(iid, "blocked")
         human = self._human_assignee(item)
         if not human:
             self._block(iid, "creator_owner_unknown")
@@ -2625,7 +2630,8 @@ class NativeDispatcher:
         self._assign(iid, human, no_start=True)
         if not self.dry_run:
             assigned = self._get_issue(iid)
-            if (assigned.get("assignee_id") != human or NEED_HUMAN_LABEL not in issue_labels(assigned)
+            if (assigned.get("status") != "blocked" or assigned.get("assignee_id") != human
+                    or NEED_HUMAN_LABEL not in issue_labels(assigned)
                     or issue_meta(assigned).get(NOTICE_KEY) != compact_json(notice)
                     or (consume and ticket and issue_meta(assigned).get("mtw_consumed") != ticket)):
                 self._blocked_handoff(item, "handoff_incomplete")
@@ -2700,7 +2706,8 @@ class NativeDispatcher:
                     if notice.get("consume") and fresh.get("assignee_id") == human and current.get("mtw_consumed") != notice["ticket"]:
                         self._blocked_handoff(fresh, "handoff_incomplete")
                         continue
-                    if "owner" in notice and fresh.get("assignee_id") != human:
+                    if "owner" in notice and (fresh.get("assignee_id") != human
+                                              or fresh.get("status") != "blocked"):
                         if not self._resume_intervention(fresh, notice):
                             self._blocked_handoff(fresh, "handoff_incomplete")
                             continue
@@ -2713,7 +2720,10 @@ class NativeDispatcher:
         iid, ticket = item["id"], notice["ticket"]
         owner = notice["owner"]
         human = self._human_assignee(item)
-        if (not human or owner != item.get("assignee_id") or item.get("status") != notice.get("status")
+        current_owner = item.get("assignee_id")
+        if (not human or current_owner not in (owner, human)
+                or item.get("status") not in (notice.get("status"), "blocked")
+                or item.get("status") not in OPEN_STATUSES.split(",")
                 or item.get("blocked_count") or self._issue_runs(iid, active=True)
                 or self._check_control_safe_for_write() or self._maintenance):
             return False
@@ -2728,12 +2738,19 @@ class NativeDispatcher:
             if meta.get("mtw_consumed") != ticket:
                 self._set_meta(iid, "mtw_consumed", ticket)
                 item = dict(item, metadata=dict(meta, mtw_consumed=ticket))
-        elif owner:
+        elif owner and current_owner != human:
             return False
-        if not self._handoff_current(item, notice["status"], owner):
+        if not self._handoff_current(item, item["status"], current_owner):
             return False
-        self._assign(iid, human, no_start=True)
-        confirmed = self._get_issue(iid).get("assignee_id") == human
+        if item["status"] != "blocked":
+            self._set_status(iid, "blocked")
+            item = dict(item, status="blocked")
+        if not self._handoff_current(item, "blocked", current_owner):
+            return False
+        if current_owner != human:
+            self._assign(iid, human, no_start=True)
+        fresh = self._get_issue(iid)
+        confirmed = fresh.get("status") == "blocked" and fresh.get("assignee_id") == human
         if confirmed:
             self._note("intervention_recovered", issue=iid)
         return confirmed
@@ -6284,7 +6301,7 @@ class NativeDispatcher:
                 or not claim.get("run_id") or item.get("creator_type") != "agent"
                 or item.get("creator_id") not in ({self.dispatcher_id, self.explore_agent_id} | set(self.issue_origin_ids))
                 or item.get("blocked_count")
-                or item.get("status") not in ("todo", "in_progress")
+                or item.get("status") not in ("todo", "in_progress", "blocked")
                 or item.get("assignee_id") not in (None, self.tech_lead)
                 or not (is_explore_labels(issue_labels(item)) and NEED_HUMAN_LABEL in issue_labels(item)
                         and issue_labels(item) <= (EXPLORE_LABELS | {NEED_HUMAN_LABEL, "mtw:attempt:0", ISSUE_BUG_SOURCE_LABEL}))

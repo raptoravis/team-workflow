@@ -94,7 +94,7 @@ def classify(state, item, run, *, pause_api=None):
     text = (run.get("result") or {}).get("output") or ""
     desc = item.get("description") or ""
     if (pause_api and verify and c.get("stage") == "mtw:verify:stage-1"
-            and item["status"] == "in_review" and "mtw:type:bug" in labels(item)
+            and item["status"] in ("in_review", "blocked") and "mtw:type:bug" in labels(item)
             and m.get("mtw_result") == ticket + ":human"
             and "CORS" in desc and "390×844" in desc and "1440×900" in desc
             and service_pause_evidence(pause_api, item, run)):
@@ -102,7 +102,7 @@ def classify(state, item, run, *, pause_api=None):
     if not isinstance(text, str) or not text.startswith(item["identifier"] + " "):
         return None
     if verify:
-        if (c.get("stage") == "mtw:verify:stage-1" and item["status"] == "in_review"
+        if (c.get("stage") == "mtw:verify:stage-1" and item["status"] in ("in_review", "blocked")
                 and "mtw:type:bug" in labels(item) and m.get("mtw_result") == ticket + ":human"
                 and "CORS" in desc and "390×844" in desc and "1440×900" in desc):
             if "原 QA 私有草稿" in text and "尚未绑定待验收的候选树" in text:
@@ -124,7 +124,7 @@ def classify(state, item, run, *, pause_api=None):
                 return "candidate-editor-load"
         return None
     if (c.get("role") != "qa" or c.get("stage") or c.get("qa_paths") != 1
-            or c.get("control_issue") != state["control_issue"] or item["status"] not in ("todo", "in_progress")
+            or c.get("control_issue") != state["control_issue"] or item["status"] not in ("todo", "in_progress", "blocked")
             or not desc.startswith(f"MTW_QA_SESSION {scope_digest(state)} ")
             or re.findall(r"qa_mode=(\w+)", desc) != ["standard"]):
         return None

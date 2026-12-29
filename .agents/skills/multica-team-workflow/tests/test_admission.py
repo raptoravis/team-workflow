@@ -336,10 +336,11 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(rep1["blocked"], [dict(id="ci-todo", reason="ci_origin_now_green")])
         self.assertIn("mtw:need-human", dispatch.nd.issue_labels(item))
         self.assertTrue(json.loads(item["metadata"]["mtw_ci_origin"]).get("escalated"))
+        self.assertEqual(item["status"], "blocked")
 
-        # 2) Human clears mtw:need-human and unassigns -> Dispatch marks human_resumed and dispatches Dev.
+        # 2) Restore Todo, unassign, then remove the flag -> dispatch Dev with a fresh ticket.
+        item.update(status="todo", assignee_id=None)
         item["labels"] = [l for l in item["labels"] if l["name"] != "mtw:need-human"]
-        item["assignee_id"] = None
         rep2 = dispatch.nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(rep2["dispatched"], 1)
         self.assertEqual(item["assignee_id"], "agent-dev")
@@ -363,6 +364,13 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(rep3["dispatched"], 0)
         self.assertIn(dict(id="ci-rev", reason="ci_origin_now_green"), rep3["blocked"])
         self.assertIn("mtw:need-human", dispatch.nd.issue_labels(rev_item))
+        self.assertEqual(rev_item["status"], "blocked")
+        rev_item.update(status="in_review", assignee_id=None)
+        rev_item["labels"] = [l for l in rev_item["labels"] if l["name"] != "mtw:need-human"]
+        rep4 = dispatch.nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(rep4["dispatched"], 1)
+        self.assertEqual(rev_item["assignee_id"], "agent-review")
+        self.assertIn("mtw:review:pending", dispatch.nd.issue_labels(rev_item))
 
     def test_legacy_human_escalated_ci_repair_marks_human_resumed_on_resume(self):
         cfg = dispatch.make_config()

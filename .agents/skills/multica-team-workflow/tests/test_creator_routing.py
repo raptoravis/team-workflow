@@ -65,6 +65,7 @@ class CreatorRoutingTests(unittest.TestCase):
                 report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
                 self.assertEqual(report["handoffs"], 1, report)
                 self.assertEqual(item["assignee_id"], expected)
+                self.assertEqual(item["status"], "blocked")
                 self.assertEqual(item["metadata"]["mtw_consumed"], item["metadata"]["mtw_ticket"])
                 self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
                 self.assertIn(expected, notifier.notify.call_args.kwargs["target_user_ids"])
@@ -98,10 +99,12 @@ class CreatorRoutingTests(unittest.TestCase):
                 self.assertEqual(item["assignee_id"], "agent-dev")
                 self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
                 self.assertIn(nd.NOTICE_KEY, item["metadata"])
+                self.assertEqual(item["status"], "blocked")
                 self.assertIn(dict(id=item["id"], reason="creator_owner_unknown"), report["blocked"])
                 item["metadata"][MANUAL_INTAKE_KEY] = json.dumps(origin)
                 nd.NativeDispatcher(cfg, mode="dev", io=io).run()
                 self.assertEqual(item["assignee_id"], "user-1")
+                self.assertEqual(item["status"], "blocked")
 
     def test_interrupted_human_assignment_resumes_with_creator(self):
         for applied in (False, True):
@@ -121,6 +124,7 @@ class CreatorRoutingTests(unittest.TestCase):
                                                ticket=item["metadata"]["mtw_ticket"], consume=True)
                 nd.NativeDispatcher(cfg, mode="dev", io=io).run()
                 self.assertEqual(item["assignee_id"], "user-1")
+                self.assertEqual(item["status"], "blocked")
                 self.assertEqual(len(io.runs[item["id"]]), 1)
                 self.assertEqual(item["metadata"]["mtw_consumed"], item["metadata"]["mtw_ticket"])
 

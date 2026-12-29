@@ -49,7 +49,7 @@ class ProjectRSI(unittest.TestCase):
                                           mtw_native_activation="active"))
         self.ticket = "1.nonce.qa.qa"
         self.issue = dict(id="i", identifier="T-1", workspace_id="ws", project_id="p", revision=1,
-                          blocked_count=0, status="in_progress", assignee_id="lead", assignee_type="member",
+                          blocked_count=0, status="blocked", assignee_id="lead", assignee_type="member",
                           creator_type="agent", creator_id="dispatch", description=f"MTW_QA_SESSION {self.scope} n",
                           created_at=self.at(-80), updated_at=self.at(-40),
                           labels=[dict(name="mtw:type:qa-session"), dict(name=rsi.HUMAN, id="human")],
@@ -98,7 +98,7 @@ class ProjectRSI(unittest.TestCase):
         self.writes.append(args)
         if args[:2] == ("issue", "status"):
             self.assertIn("--no-start", args)
-            self.issue.update(status="todo", revision=2)
+            self.issue.update(status=args[3], revision=2)
         elif args[:2] == ("issue", "assign"):
             self.issue.update(assignee_id=None, revision=3)
         elif args[:3] == ("issue", "label", "remove"):
@@ -128,6 +128,13 @@ class ProjectRSI(unittest.TestCase):
         self.assertEqual([x[1] for x in self.writes], ["status", "assign", "label"])
         self.assertFalse(self.scan()["actions"])
         self.assertNotIn(self.ticket, (self.home/rsi.HISTORY).read_text(encoding="utf8"))
+
+    def test_legacy_human_handoff_still_recovers(self):
+        self.issue["status"] = "in_progress"
+        self.items.append(dict(self.issue, id="other", identifier="T-2", labels=[], metadata=dict(mtw_native_scope=self.scope)))
+        self.assertEqual(self.scan()["actions"][0]["kind"], "reopen")
+        self.assertEqual(self.issue["status"], "todo")
+        self.assertEqual([x[1] for x in self.writes], ["status", "assign", "label"])
 
     def test_failed_run_after_execution_or_changed_owner_never_replayed(self):
         self.items.append(dict(self.issue, id="other", identifier="T-2", labels=[], metadata=dict(mtw_native_scope=self.scope)))
@@ -165,7 +172,7 @@ class ProjectRSI(unittest.TestCase):
         self.assertEqual(self.scan()["actions"][0]["kind"], "reopen")
 
     def test_never_nudge_quota_busy_or_held(self):
-        self.issue.update(assignee_id="qa", labels=[])
+        self.issue.update(status="in_progress", assignee_id="qa", labels=[])
         self.issue["metadata"].update(mtw_consumed="old", mtw_result=self.ticket+":done")
         self.run.update(status="completed")
         with patch.dict(self.rule, status="failed", failure_reason="usage limit"):
@@ -208,7 +215,7 @@ class ProjectRSI(unittest.TestCase):
     def test_temporary_limit_and_restore_never_replace_administrator_value(self):
         self.agent.update(status="working")
         self.run.update(status="running", started_at=self.at(-39), completed_at=None)
-        self.items = [dict(self.issue, id=str(i), assignee_id="qa", labels=[]) for i in range(3)]
+        self.items = [dict(self.issue, id=str(i), status="in_progress", assignee_id="qa", labels=[]) for i in range(3)]
         key = rsi.PREFIX + "qa"
         data = [(self.now, 2100, 75000)]*3 + [(self.now, 300, 10000)]*5
         with patch.object(rsi, "samples", return_value=data):

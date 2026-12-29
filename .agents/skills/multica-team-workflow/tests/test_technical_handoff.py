@@ -193,12 +193,12 @@ class TechnicalHandoff(unittest.TestCase):
             comments.append(dict(author_type="member", created_at=self.run["completed_at"]))
             self.assertIsNone(plan())
 
-    def test_legacy_release_requires_live_pass_and_removes_label_last(self):
+    def test_blocked_release_requires_live_pass_and_restores_review_before_label_removal(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.d.runtime_home = Path(tmp)
         (Path(tmp) / "native.json").write_text(json.dumps(dict(
             embedded=self.cfg, control_issue=self.d.control_id, workflow_version=self.d.config["workflow_version"])))
-        self.item.update(assignee_id=self.d.tech_lead, assignee_type="member", revision=1)
+        self.item.update(status="blocked", assignee_id=self.d.tech_lead, assignee_type="member", revision=1)
         self.item["labels"].append(dict(id="lbl-mtw:need-human", name=nd.NEED_HUMAN_LABEL))
         self.meta.update(mtw_consumed=self.ticket, mtw_native_retry_run="final", mtw_native_retries="3",
                          mtw_human_recovery=json.dumps(dict(ticket=self.ticket, consume=True,
@@ -220,8 +220,40 @@ class TechnicalHandoff(unittest.TestCase):
             reconcile()
             self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
             self.assertIsNone(self.item["assignee_id"])
+            self.assertEqual(self.item["status"], "in_review")
             self.assertEqual(self.meta[th.RESUMED], fx.SHA_COMMIT)
             reconcile()
-            self.assertEqual(self.d.writes, 5)
+            self.assertEqual(self.d.writes, 6)
             self.assertNotIn(th.INTENT, self.meta)
             self.assertFalse(any(c[:2] == ("issue", "comment") for c in self.io.calls))
+
+    def test_blocked_testcase_dependency_handoff_returns_to_todo_before_release(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.d.runtime_home = tmp
+        self.d.require_live_trigger = True
+        (tmp / "native.json").write_text(json.dumps(dict(
+            embedded=self.cfg, control_issue=self.d.control_id, workflow_version=self.d.config["workflow_version"])))
+        self.item.update(status="blocked", assignee_id=self.d.tech_lead, assignee_type="member", revision=1)
+        self.item["labels"] = [dict(id="lbl-" + name, name=name) for name in
+                               ("mtw:type:testcase", "mtw:source:issuebot", nd.NEED_HUMAN_LABEL)]
+        for key in ("mtw_tested", "mtw_delivery", "mtw_candidate"):
+            self.meta.pop(key)
+        self.meta["mtw_consumed"] = self.ticket
+        record = th.compact(dict(ticket=self.ticket, bugs=["case-1"]))
+        self.assertEqual(th._kind(self.d, self.item), th.WAIT)
+        original = self.io.cli
+
+        def cli(*args, **kwargs):
+            if args[:3] == ("issue", "label", "remove"):
+                self.assertEqual(self.item["status"], "todo")
+                self.assertIsNone(self.item["assignee_id"])
+            return original(*args, **kwargs)
+
+        with (patch.object(th, "automatic_plan", return_value=(th.WAIT, record)),
+              patch("project_rsi.control", return_value=({}, None)),
+              patch.object(self.io, "cli", side_effect=cli)):
+            th.reconcile(self.d, [copy.deepcopy(self.item)])
+        self.assertEqual(self.item["status"], "todo")
+        self.assertIsNone(self.item["assignee_id"])
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
+        self.assertEqual(self.meta[th.WAIT], record)

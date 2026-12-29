@@ -54,7 +54,7 @@ def eligible(item):
     m = item.get("metadata") or {}
     claim = obj(m.get("mtw_native_claim"))
     ticket = m.get("mtw_ticket")
-    if (not held(item) or item["status"] not in ("todo", "in_progress")
+    if (not held(item) or item["status"] not in ("todo", "in_progress", "blocked")
             or claim.get("role") != "qa" or claim.get("stage") or claim.get("isolated_case")
             or not ticket or ticket != claim.get("ticket") or ticket != m.get("mtw_consumed")
             or SENSITIVE.intersection(m)

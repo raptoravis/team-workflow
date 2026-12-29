@@ -445,15 +445,18 @@ def main():
     updated = (LAB / "plan.json").read_text(encoding="utf8").replace("3 isolated codex", "5 isolated codex")
     assert hashlib.sha256(updated.encode()).hexdigest().upper() == hashes["plan.json"]
     baseline = original["audit"]["dispatch_quota_replay"]
+    # Frozen measurements retain the old stage; current human handoffs use Blocked.
+    expected = {key: dict(value, status="blocked") if value["human"] else value
+                for key, value in baseline.items()}
     for outcome in ("quota", "human", "blocked"):
-        assert handoff(outcome) == baseline[outcome]
+        assert handoff(outcome) == expected[outcome]
     # Preserve historical measurements while exercising the new dispatcher.
     assert handoff("usage_limit") == baseline["quota"]
     for outcome in baseline:
         assert handoff(outcome, failure_reason="provider usage limit") == baseline["quota"]
     # A silent stop consumes the infrastructure retry budget. Provider limits do not.
     last_retry = dispatch.nd.POLICY["infrastructure_retry_budget"] - 1
-    assert handoff(None, retries=last_retry) == baseline["human"]
+    assert handoff(None, retries=last_retry) == expected["human"]
     assert handoff(None, retries=last_retry, failure_reason="usage limit") == baseline["quota"]
     for name, trial in (("original", original), ("rerun", rerun)):
         print(name)
