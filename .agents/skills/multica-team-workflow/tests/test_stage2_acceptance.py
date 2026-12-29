@@ -218,7 +218,10 @@ class StageTwo(unittest.TestCase):
         self.assertTrue(self.check()["ok"])
         self.assertEqual(self.worker.stage2_target()["index"], 2)
         self.assertEqual(self.worker.stage2_target()["target"], vf.SHA_TIP)
-        self.assertEqual(self.worker.finalize(tested_shas=vf.SHA_MERGED)["outcome"], "human")
+        incomplete = self.worker.finalize(tested_shas=vf.SHA_MERGED)
+        self.assertEqual(incomplete["outcome"], "human")
+        self.assertIs(incomplete["reported"], False)
+        self.assertNotIn("mtw_result", self.meta)
         self.assertEqual(self.worker.finalize(tested_shas=vf.SHA_MERGED+","+vf.SHA_TIP)["outcome"], "passed")
 
     def test_required_replay_cannot_skip_the_first_target_or_reuse_its_proof(self):
@@ -246,7 +249,9 @@ class StageTwo(unittest.TestCase):
             mark(first)
         mark(second)
         shas = vf.SHA_MERGED + "," + vf.SHA_TIP
-        self.assertIn("missing_stage2_replay", self.worker.finalize(tested_shas=shas)["reasons"])
+        incomplete = self.worker.finalize(tested_shas=shas)
+        self.assertIn("missing_stage2_replay", incomplete["reasons"])
+        self.assertIs(incomplete["reported"], False)
         receipt.update_replay(second, phase="confirm", binding=proof)
         self.assertTrue(self.check()["ok"])  # retrying TIP drops only that target's supplemental proof
         self.assertIn("missing_stage2_replay", self.worker.finalize(tested_shas=shas)["reasons"])

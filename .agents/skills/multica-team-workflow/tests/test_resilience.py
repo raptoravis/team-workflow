@@ -110,6 +110,34 @@ class Resilience(unittest.TestCase):
             self.assertEqual(control[nd.MERGE_SLOT_KEY], slot)
             self.assertTrue(self.alerts.notify.called)
 
+    def test_verify_only_never_depends_on_github_checks(self):
+        for merged in (False, True):
+            with self.subTest(merged=merged):
+                cfg, io = self.fixture._merged_issue() if merged else self.fixture._merge_ready()
+                cfg.update(ci_mode="verify-only", ci_checks=[])
+                result = self.runner(io).run()
+                self.assertEqual(result["closed" if merged else "dispatched"], 1)
+                self.assertTrue(any(call[:2] == ("pr", "view") for call in io.gh_calls))
+                self.assertFalse(any(call[:2] == ("pr", "checks") for call in io.gh_calls))
+
+    def test_check_registration_grace_starts_at_first_empty_read_and_expires(self):
+        # A slow delivery may have started long before the PR was opened.
+        for recovered in (False, True):
+            with self.subTest(recovered=recovered):
+                _, io = self.fixture._merge_ready()
+                item = io.issues["bug-ci"]
+                checks = io.gh_responses["pr", "checks"]
+                io.gh_responses["pr", "checks"] = []
+                for _ in range(2):
+                    self.assertEqual(self.runner(io).run()["dispatched"], 0)
+                    self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                    self.advance(io, minutes=1)
+                if recovered:
+                    io.gh_responses["pr", "checks"] = checks
+                report = self.runner(io).run()
+                self.assertEqual(report["dispatched"], int(recovered))
+                self.assertEqual(nd.NEED_HUMAN_LABEL in nd.issue_labels(item), not recovered)
+
     def test_one_corrupt_item_does_not_starve_queue(self):
         _, io = self.fixture._merge_ready()
         io.issues["bug-ci"]["metadata"]["mtw_native_retry_until"] = "bad"
@@ -476,10 +504,25 @@ class Resilience(unittest.TestCase):
                                title=title, status="backlog" if issuer else "todo",
                                description=body.replace("steps", "edited") if changed else body)
             self.runner(io).run()
-            self.runner(io).run()
             self.assertEqual(row["assignee_id"], None if changed else "agent-dev")
             self.assertNotIn(key, ctrl)
             self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_active_intake_does_not_fetch_all_historical_descriptions(self):
+        io = fixtures.FakeIO(fixtures.make_config())
+        ctrl = io.issues["ctrl-1"]["metadata"]
+        for i in range(25):
+            io.add_issue(f"past-{i}", status="done", description="historical")
+        io.agent_tasks["agent-issue"] = [dict(id="active", status="running")]
+        key = "mtw_intake." + "1" * 32
+        ctrl[key] = io.scope
+        io.add_issue("other", labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                     metadata=dict(mtw_native_scope=io.scope))
+        self.assertEqual(self.runner(io).run()["dispatched"], 1)
+        self.assertIn(key, ctrl)
+        self.assertFalse(any(c[:2] == ("issue", "list") and "--include-closed" in c for c in io.calls))
+        self.assertFalse(any(c[:2] == ("issue", "get") and c[2].startswith("past-") for c in io.calls))
+        self.alerts.notify.assert_not_called()
 
     def test_protection_retry_and_strict_backlog_release(self):
         cfg = fixtures.make_config()
@@ -507,7 +550,7 @@ class Resilience(unittest.TestCase):
         ctrl["mtw_native_operator_hold"] = "optimization"
         self.assertFalse(eligible())
 
-    def test_post_request_failure_rechecks_merged_head_without_second_merge(self):
+    def _interrupted_merge(self):
         _, io = self.fixture._merged_issue()
         item = io.issues["bug-same-tree"]
         iid, meta = item["id"], item["metadata"]
@@ -515,15 +558,113 @@ class Resilience(unittest.TestCase):
         item["assignee_id"] = "agent-verify"
         meta.update(mtw_merge_request=f"{ticket}|905|{fixtures.SHA_COMMIT}|{fixtures.SHA_BASE}",
                     mtw_native_claim=json.dumps(dict(ticket=ticket, agent="agent-verify", role="verify",
-                        stage="mtw:verify:ci", state="assigned", run_id="r", prior_run_ids=[])))
+                        stage="mtw:verify:ci", state="assigned", run_id="r", prior_run_ids=[],
+                        input=meta["mtw_published"])))
         io.runs[iid].append(dict(id="r", agent_id="agent-verify", status="failed"))
         control = io.issues["ctrl-1"]["metadata"]
         control[nd.MERGE_SLOT_KEY] = json.dumps(dict(scope=io.scope, issue=iid, pr=905,
             commit=fixtures.SHA_COMMIT, base=fixtures.SHA_BASE, ticket=ticket, verify="agent-verify"))
+        pr = io.gh_responses["pr", "view", "905"]
+        return io, item, control, pr
+
+    def test_confirmed_merge_without_worker_success_goes_directly_to_verification(self):
+        for outcome in (None, "human", "quota", "retry"):
+            with self.subTest(outcome=outcome):
+                io, item, control, _ = self._interrupted_merge()
+                meta = item["metadata"]
+                if outcome:
+                    meta["mtw_result"] = meta["mtw_ticket"] + ":" + outcome
+                if outcome == "human":
+                    meta["mtw_human_action"] = meta["mtw_ticket"] + ":merge"
+                report = self.runner(io).run()
+                self.assertEqual(item["status"], "done")
+                self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                self.assertNotIn(nd.MERGE_SLOT_KEY, control)
+                self.assertEqual(len(io.runs[item["id"]]), 1)
+                self.assertEqual("mtw_cooldown.agent-verify" in control, outcome == "quota")
+                self.assertFalse(any(args[:2] == ("pr", "merge") for args in io.gh_calls))
+                self.assertNotIn("escalate_human", [a["kind"] for a in report["actions"]])
+                self.alerts.notify.assert_not_called()
+
+    def test_interrupted_merge_still_requires_ci_and_current_ownership(self):
+        for change in ("ci", "control", "head", "input", "run", "access"):
+            with self.subTest(change=change):
+                io, item, control, pr = self._interrupted_merge()
+                d = self.runner(io)
+                meta = item["metadata"]
+                if change == "ci":
+                    io.gh_responses["pr", "checks", "905"][0]["state"] = "PENDING"
+                elif change == "head":
+                    pr["headRefOid"] = fixtures.SHA_TREE
+                elif change == "input":
+                    meta["mtw_pr"] = "906"
+                elif change == "run":
+                    io.runs[item["id"]].append(dict(id="other", agent_id="agent-verify", status="completed"))
+                elif change == "access":
+                    meta["mtw_result"] = meta["mtw_ticket"] + ":human"
+                    meta["mtw_human_action"] = meta["mtw_ticket"] + ":access"
+                else:
+                    def hold(*args):
+                        control["mtw_native_operator_hold"] = "manual"
+                        return pr
+                    d._gh_pr_view = hold
+                d.run()
+                self.assertNotEqual(item["status"], "done")
+                self.assertIn(nd.MERGE_SLOT_KEY, control)
+                self.assertFalse(any(args[:2] == ("pr", "merge") for args in io.gh_calls))
+                if change in ("ci", "control"):
+                    self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                    if change == "control":
+                        self.assertNotIn("mtw_consumed", meta)
+                    else:
+                        self.assertIsNone(item["assignee_id"])
+                        self.assertEqual(meta["mtw_consumed"], meta["mtw_ticket"])
+                else:
+                    self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                    self.runner(io).run()
+                    self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+
+    def test_lost_merge_readback_observes_with_a_bound_and_respects_the_requester(self):
+        io, item, control, _ = self._interrupted_merge()
+        item["labels"].append(dict(id="lbl-" + nd.CREATOR_ROUTE_LABEL, name=nd.CREATOR_ROUTE_LABEL))
+        item["metadata"]["mtw_manual_intake"] = json.dumps(dict(
+            version=1, agent=item["creator_id"], owner="requester", scope=io.scope, run="created"))
+        with patch.object(nd.NativeDispatcher, "_gh_pr_view", side_effect=nd.GitHubReadUnavailable()):
+            self.runner(io).run()
+            self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+            self.assertIn(nd.MERGE_SLOT_KEY, control)
+            self.advance(io, minutes=15)
+            self.runner(io).run()
+            self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+            self.assertEqual(item["assignee_id"], "requester")
+        item["assignee_id"] = "someone-else"
         self.runner(io).run()
         self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
-        pr = io.gh_responses["pr", "view", "905"]
+        item["assignee_id"] = "requester"
+        self.runner(io).run()
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.runner(io).run()
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(len(io.runs[item["id"]]), 1)
+
+    def test_merge_result_lost_before_run_binding_recovers_without_escalating(self):
+        io, item, _, _ = self._interrupted_merge()
+        meta = item["metadata"]
+        claim = json.loads(meta["mtw_native_claim"])
+        meta["mtw_native_claim"] = json.dumps(dict(claim, state="prepared", run_id=None))
+        report = self.runner(io).run()
+        self.assertEqual(report["closed"], 1)
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.alerts.notify.assert_not_called()
+
+    def test_post_request_failure_rechecks_merged_head_without_second_merge(self):
+        io, item, control, pr = self._interrupted_merge()
+        iid = item["id"]
         pr["state"] = "OPEN"
+        self.runner(io).run()
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.assertIn(nd.MERGE_SLOT_KEY, control)
+        self.advance(io, minutes=16)
         self.runner(io).run()
         self.assertIn(nd.MERGE_SLOT_KEY, control)
         self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
@@ -534,6 +675,32 @@ class Resilience(unittest.TestCase):
         self.assertEqual(item["status"], "done")
         self.assertNotIn(nd.MERGE_SLOT_KEY, control)
         self.assertEqual(len(io.runs[iid]), 1)
+        self.assertFalse(any(args[:2] == ("pr", "merge") for args in io.gh_calls))
+
+    def test_pr_ticket_lost_merge_result_requires_original_request_and_ci(self):
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        iid = "pr-request"
+        item = io.add_issue(iid, creator_type="member", creator_id=cfg["tech_lead"],
+                            labels=("mtw:type:pr",), metadata={"mtw_native_scope": io.scope},
+                            description=f"MTW_PR_REQUEST org/repo#950 dev {fixtures.SHA_COMMIT} nonce-pr1")
+        pr = dict(number=950, state="OPEN", isDraft=False, isCrossRepository=False, baseRefName="dev",
+                  headRefOid=fixtures.SHA_COMMIT, mergeable="MERGEABLE", mergeStateStatus="CLEAN")
+        io.gh_responses = {
+            "git/ref/heads/dev": {"object": {"sha": fixtures.SHA_BASE}},
+            ("pr", "view", "950"): pr,
+            ("pr", "checks", "950"): [{"name": "Skill validation", "state": "SUCCESS"}],
+        }
+        self.assertEqual(self.runner(io).run()["dispatched"], 1)
+        meta = item["metadata"]
+        meta["mtw_merge_request"] = f"{meta['mtw_ticket']}|950|{fixtures.SHA_COMMIT}|dev"
+        io.runs[iid][-1]["status"] = "failed"
+        pr.update(state="MERGED", mergeCommit=dict(oid=fixtures.SHA_MERGED))
+        io.gh_responses["git/ref/heads/dev"]["object"]["sha"] = fixtures.SHA_MERGED
+        self.assertEqual(self.runner(io).run()["closed"], 1)
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(len(io.runs[iid]), 1)
+        self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
         self.assertFalse(any(args[:2] == ("pr", "merge") for args in io.gh_calls))
 
     def test_intake_without_proof_is_never_unlocked(self):

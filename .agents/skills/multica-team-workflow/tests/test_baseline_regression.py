@@ -161,6 +161,7 @@ class BaselineRegression(unittest.TestCase):
         self.assertFalse(self.checks()["ok"])
         res = self.worker.finalize(baseline_report=self.report, comment_file=self.comment)
         self.assertIn("missing_or_stale_check_receipt", res["reasons"])
+        self.assertIs(res["reported"], False)
 
     def test_full_suite_matching_counts_do_not_hide_different_failures(self):
         report = self._differential()

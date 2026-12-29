@@ -1,4 +1,4 @@
-"""Bounded issue context for Dev and Review. Never echo raw Run output or other metadata."""
+"""Bounded worker context. Never echo raw Run output or other metadata."""
 import argparse
 import json
 import re
@@ -9,6 +9,7 @@ import multica_api as api
 import queue_drain
 from issue_workspace import needs_english_slug, regression_pr, workspace_names
 from native_contract import (
+    MANUAL_INTAKE_KEY,
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_KEY,
     parse_candidate,
@@ -92,7 +93,11 @@ def context(cli, args):
             result.update(rework_paths=delta[:24], rework_count=len(delta))
         else:
             result.update(paths=paths[:24])
-    if parse_candidate(meta.get("mtw_candidate", "")) or meta.get("mtw_result"):
+    # Human requests can already carry clarifications on the first ticket.
+    # A crashed Run may also have left evidence but no mtw_result.
+    if (MANUAL_INTAKE_KEY in meta or "mtw_external_intake" in meta
+            or meta.get("mtw_native_retry_run") or meta.get("mtw_result")
+            or parse_candidate(meta.get("mtw_candidate", ""))):
         rows = cli("issue", "comment", "list", iid, "--roots-only", "--summary", "--compact")
         if isinstance(rows, dict):
             rows = rows["comments"]

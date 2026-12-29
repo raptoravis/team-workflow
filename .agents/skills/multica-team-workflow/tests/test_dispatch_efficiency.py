@@ -71,6 +71,26 @@ class DispatchRegression(unittest.TestCase):
         self.dispatch()
         self.assertFalse(any(c[0] in ("agent", "runtime") for c in self.io.calls))
 
+    def test_worker_occupancy_respects_page_cursor_and_rejects_cycles(self):
+        runner = NativeDispatcher(self.io.config, mode="dev", io=self.io)
+        active = {"id": "live", "status": "running"}
+        first = {"tasks": [{"id": "old", "status": "completed"}], "next_cursor": "next", "has_more": True}
+        with patch.object(self.io, "cli", side_effect=[first, {"tasks": [active], "has_more": False}]) as cli:
+            self.assertEqual(runner._agent_active_tasks("agent"), [active])
+            self.assertEqual(cli.call_args.args[-2:], ("--before", "next"))
+        with patch.object(self.io, "cli", side_effect=[first, first]):
+            with self.assertRaisesRegex(RuntimeError, "cursor"):
+                runner._agent_active_tasks("agent")
+        with patch.object(self.io, "cli", return_value=dict(first, tasks=[active])) as cli:
+            self.assertFalse(runner._agent_idle("agent"))
+            self.assertEqual(cli.call_count, 1)
+        with patch.object(self.io, "cli", return_value=first):
+            self.assertFalse(runner._agent_idle("agent"))
+        page = [dict(id=str(i), status="completed", created_at="date") for i in range(200)]
+        with patch.object(self.io, "cli", side_effect=[page, [active]]) as cli:
+            self.assertEqual(runner._agent_active_tasks("agent"), [active])
+            self.assertEqual(cli.call_args.args[-2:], ("--before", "date|199"))
+
     def interrupt(self, mode):
         real = self.io.cli
         def fail(*args, **kwargs):
@@ -309,6 +329,24 @@ class DispatchRegression(unittest.TestCase):
                 result = worker_context.preview(text, limit)
                 self.assertLessEqual(len(result), limit)
                 self.assertEqual(result, expected[:limit])
+
+    def test_first_human_request_and_interrupted_run_include_clarifications(self):
+        self.bug()
+        self.dispatch()
+        item = self.io.issues["bug"]
+        item["workspace_id"] = self.io.config["workspace"]
+        args = SimpleNamespace(issue="bug", project=item["project_id"], workspace=item["workspace_id"],
+                               scope=self.io.scope, agent="agent-dev", role="dev")
+        def cli(*command):
+            if command[:3] == ("issue", "comment", "list"):
+                return [dict(id="latest", content="Acceptance details\ntoken=private")]
+            return self.io.cli(*command)
+        for key in ("mtw_manual_intake", "mtw_external_intake", "mtw_native_retry_run"):
+            with self.subTest(key=key), patch.dict(item["metadata"], {key: "marker"}):
+                result = worker_context.context(cli, args)
+                self.assertIn("Acceptance details", result["threads"][0]["preview"])
+                self.assertNotIn("private", json.dumps(result))
+                self.assertNotIn(key, result["metadata"])
 
     def test_recent_rework_and_redacted_comment_previews(self):
         import dispatch_runtime

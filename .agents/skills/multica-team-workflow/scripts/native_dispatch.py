@@ -85,7 +85,6 @@ from native_contract import (
     SOURCE_LABELS as CONTRACT_SOURCE_LABELS,
     TEST_BUG_SOURCE_LABEL,
     TESTCASE_LABEL,
-    UNIFIED_INTAKE_MARKER,
     VERIFY_BUG_SOURCE_LABEL,
     WORK_MODE_KEY,
     HUMAN_RECOVERY_KEY,
@@ -148,6 +147,8 @@ ISSUE_LIST_FIELDS = (
 STALE_LIMIT_SECONDS = {"dev": 2 * DEV_INTERVAL_MINUTES * 60, "qa": 3600, "qa_handoff": 2 * DEV_INTERVAL_MINUTES * 60}
 _TRANSIENT_META_WRITE_BACKOFF = (0.5, 1.5)
 CI_INTERVAL_MINUTES = 20
+MERGE_OBSERVATION_SECONDS = 15 * 60
+CHECK_REGISTRATION_SECONDS = 120
 ATTEMPT_RE = re.compile(r"^mtw:attempt:([0-9]+)$")
 NON_CODE_INFRA_CI_FAIL_RE = re.compile(
     r"cancel|timeout|timed out|quota|429|resource_exhausted|rate limit|"
@@ -1211,8 +1212,10 @@ class NativeDispatcher:
         return self.io.cli(*args)
 
     def _list_issues(self, *, include_closed=False):
+        cli = getattr(self.io, "_cli", None)
         return multica_api.paginate_issues(
-            self.io.cli, project=self.project, include_closed=include_closed,
+            cli if multica_api.is_real_cli(cli) else self.io.cli,
+            project=self.project, include_closed=include_closed, parallel_pages=True,
             statuses=None if include_closed else OPEN_STATUSES, fields=ISSUE_LIST_FIELDS,
         )
 
@@ -1228,31 +1231,32 @@ class NativeDispatcher:
             raise IssueReadError(f"Invalid issue runs response for {issue_id}")
         return runs
 
-    def _agent_active_tasks(self, agent_id):
+    def _agent_active_tasks(self, agent_id, *, first_only=False):
         tasks = []
-        seen = set()
-        before = None
-        while True:
-            args = ["agent", "tasks", agent_id, "--limit", "200"]
-            if before:
-                args.extend(["--before", before])
-            page = self.io.cli(*args)
-            rows = page.get("tasks") if isinstance(page, dict) else page
-            if not isinstance(rows, list):
-                raise RuntimeError(f"Invalid agent tasks response for {agent_id}")
+        for rows in multica_api.agent_task_pages(self.io.cli, agent_id):
             for row in rows:
-                tid = row.get("id")
-                if tid in seen:
-                    continue
-                seen.add(tid)
+                if not isinstance(row, dict) or not row.get("id"):
+                    raise RuntimeError("Invalid agent task")
                 if row.get("status") not in TERMINAL:
                     tasks.append(row)
-            has_more = bool(page.get("has_more")) if isinstance(page, dict) else False
-            if not has_more or not rows:
-                return tasks
-            before = rows[-1].get("id")
-            if not before:
-                return tasks
+                    if first_only:
+                        return tasks
+        return tasks
+
+    def _worker_load(self, agent_id):
+        try:
+            return self._agent_active_tasks(agent_id)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            # Unknown capacity is never a free slot. Other workers can still run.
+            return None
+
+    def _agent_idle(self, agent_id):
+        """Only a complete read can prove idleness, one active task disproves it."""
+        try:
+            return not self._agent_active_tasks(agent_id, first_only=True)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            self._block(agent_id, "worker_tasks_unavailable")
+            return False
 
     def _verify_control(self):
         item = self._get_issue(self.control_id)
@@ -2287,7 +2291,7 @@ class NativeDispatcher:
                    or (self.mode == "dev" and self.unified_intake)
                    or (role in ("qa", "issue")) == (self.mode in ("qa", "qa_handoff"))}
             occupied_by_agent = parallel_reads({
-                a["id"]: lambda aid=a["id"]: self._agent_active_tasks(aid)
+                a["id"]: lambda aid=a["id"]: self._worker_load(aid)
                 for a in agents if a["id"] in ids
             })
         else:
@@ -2392,13 +2396,17 @@ class NativeDispatcher:
 
                 occupied = 0
                 active_keys = set()
+                active_tasks = []
                 if agent and not reasons:
-                    active_tasks = occupied_by_agent.get(aid, []) if self.runtime_home else self._agent_active_tasks(aid)
-                    active_keys = {t.get("issue_id") or t.get("id") for t in active_tasks if t.get("issue_id") or t.get("id")}
+                    active_tasks = occupied_by_agent.get(aid, []) if self.runtime_home else self._worker_load(aid)
+                    active_keys = {t.get("issue_id") or t["id"] for t in active_tasks or ()}
                     occupied = len(active_keys)
 
                 maximum = entry.get("max_concurrent_tasks", 1)
                 limit, expiry = capacity(self._control_meta, self.scope, self.dispatcher_id, aid, maximum, now_ts)
+                if active_tasks is None:
+                    limit = 0
+                    self._block(aid, "worker_tasks_unavailable")
                 if expiry == "invalid":
                     reasons.append("invalid_general_capacity")
                 ws_policy = parse_issue_workspace_marker(lines) if agent else None
@@ -2631,6 +2639,7 @@ class NativeDispatcher:
         deploy = (reason in ("deploy_workflow_failed", "qa_deploy_wait_exceeded")
                   and is_explore_labels(labels_set) and meta.get("mtw_ticket"))
         observe_merge = (consume and ticket and self._has_inflight_merge_request(meta, ticket)
+                         and meta.get("mtw_human_action") in (None, ticket + ":merge")
                          and (reason.startswith("merge_request_outcome_unknown:")
                               or reason == "worker_reported_human:verify"))
         ci_origin = parse_json_str(meta.get("mtw_ci_origin")) if CI_REPAIR_LABEL in labels_set else None
@@ -3135,13 +3144,24 @@ class NativeDispatcher:
 
         # Reuse the final read-back, never the pre-handoff list snapshot. A wait,
         # retry, quota cooldown or closed issue must not start another run here.
-        if self.mode != "dev" or not fresh or not unassign or not next_key:
+        if self.mode != "dev" or not fresh or not unassign:
             return None
         current = issue_meta(fresh)
+        # A recovered merge returns only to the ordinary read-only poll. Keep the
+        # serial slot and request marker until that poll verifies CI and ancestry.
+        merge_poll = (not next_key and next_status == "in_review"
+                      and current.get("mtw_native_wait") == "merge"
+                      and self._has_inflight_merge_request(current, ticket)
+                      and all(current.get(k) == issue_meta(item).get(k) for k in
+                              ("mtw_native_claim", "mtw_merge_request", "mtw_published", "mtw_pr", "mtw_candidate", "mtw_remote"))
+                      and issue_labels(fresh) == issue_labels(item)
+                      and (issue_labels(fresh) & STAGE_LABELS) in ({"mtw:verify:ci"}, {PR_MERGE_STAGE}))
+        if not next_key and not merge_poll:
+            return None
         if (
             not ticket or fresh.get("assignee_id") or fresh.get("status") != next_status
             or current.get("mtw_ticket") != ticket or current.get("mtw_consumed") != ticket
-            or not self._is_dev_lane_issue(fresh) or not self._matches_next(fresh, ticket, next_key)
+            or not self._is_dev_lane_issue(fresh) or (not merge_poll and not self._matches_next(fresh, ticket, next_key))
         ):
             return None
         return fresh
@@ -3230,6 +3250,9 @@ class NativeDispatcher:
         fresh = self._get_issue(item["id"])
         if (fresh.get("status") != status or fresh.get("assignee_id") != owner
                 or fresh.get("project_id") != self.project or fresh.get("blocked_count")
+                or any(fresh.get(k) != item.get(k) for k in ("creator_id", "creator_type", "requester_id"))
+                or (PR_MERGE_LABEL in issue_labels(item)
+                    and parse_pr_request(fresh.get("description")) != parse_pr_request(self._ensure_description(item)))
                 or issue_labels(fresh) != issue_labels(item) or issue_meta(fresh) != issue_meta(item)):
             self._block(item["id"], "handoff_state_changed")
             return False
@@ -3727,7 +3750,7 @@ class NativeDispatcher:
                     self._blocked_handoff(item, "claim_ticket_mismatch")
                     return "uncertain", None
                 updated_prior = list(dict.fromkeys([*prior_list, *earlier]))
-                claim = dict(claim, run_id=tip["id"], state="assigned")
+                claim.update(run_id=tip["id"], state="assigned")
                 if updated_prior != prior_list:
                     claim["prior_run_ids"] = updated_prior
                 self._set_issue_meta_resilient(item, "mtw_native_claim", compact_json(claim))
@@ -3800,6 +3823,23 @@ class NativeDispatcher:
         req = meta.get("mtw_merge_request", "")
         return bool(ticket and isinstance(req, str) and req.startswith(ticket + "|"))
 
+    def _resolve_interrupted_merge(self, item, claim, run, reason):
+        state = dispatch_recovery.observe_requested_merge(self, item, claim, run)
+        ticket = claim["ticket"]
+        if state == "changed":
+            self.report["waiting"] += 1
+            return
+        if state in ("open", "unavailable"):
+            now = int(self.io.now().timestamp())
+            since = self._observation_since(item, "merge_slot_uncertain", ticket, now)
+            if since is None or now - since < MERGE_OBSERVATION_SECONDS:
+                return self._wait_for_evidence(item, "merge_slot_uncertain", scope=ticket)
+        if state != "merged":
+            return self._escalate_human(item, reason, ticket=ticket, consume=True)
+        self._note("observed_completed_merge", issue=item["id"])
+        return self._complete_handoff(item, ticket=ticket, next_status="in_review", unassign=True,
+                                      extra_meta={"mtw_native_wait": "merge", "mtw_native_retries": "0"})
+
     def _handle_quota(self, item, claim, run):
         ticket = claim["ticket"]
         agent_id = claim["agent"]
@@ -3821,8 +3861,7 @@ class NativeDispatcher:
                 run_id=run["id"], issue_id=item["id"], runtime_id=current_runtime or run_runtime or "",
             )
         if self._has_inflight_merge_request(issue_meta(item), ticket):
-            self._escalate_human(item, f"merge_request_outcome_unknown:{run['id']}", ticket=ticket, consume=True)
-            return
+            return self._resolve_interrupted_merge(item, claim, run, f"merge_request_outcome_unknown:{run['id']}")
         self._release_merge_slot_if_held(ticket)
         retry = self.runtime_home and self.mode == "dev"
         stage = claim.get("stage")
@@ -3896,10 +3935,7 @@ class NativeDispatcher:
         now = self.io.now()
         ticket = claim["ticket"]
         if self._has_inflight_merge_request(meta, ticket):
-            # A merge request was recorded under this ticket and the run ended without reporting;
-            # never blindly retry or drop the serial merge slot until a human verifies GitHub state.
-            self._escalate_human(item, f"merge_request_outcome_unknown:{run['id']}", ticket=ticket, consume=True)
-            return
+            return self._resolve_interrupted_merge(item, claim, run, f"merge_request_outcome_unknown:{run['id']}")
 
         if run.get("status") == "completed" and not str(meta.get("mtw_result", "")).startswith(ticket + ":"):
             done_at = parse_iso(run.get("completed_at"))
@@ -4037,6 +4073,8 @@ class NativeDispatcher:
         )
 
     def _gh_pr_checks(self, pr_num):
+        if self.ci_policy["ci_mode"] == "verify-only":
+            return []
         args = ["pr", "checks", str(pr_num), "--repo", self.repo, "--json", "name,state,workflow,event,link"]
         if self.ci_policy["ci_mode"] == "strict":
             args.append("--required")
@@ -4437,9 +4475,9 @@ class NativeDispatcher:
             return self._handle_quota(item, claim, run)
 
         if result == "human":
-            # Preserve the serial merge slot if Verify actually sent a merge request with uncertain outcome.
-            if not self._has_inflight_merge_request(meta, ticket):
-                self._release_merge_slot_if_held(ticket)
+            if self._has_inflight_merge_request(meta, ticket):
+                return self._resolve_interrupted_merge(item, claim, run, f"worker_reported_human:{role}")
+            self._release_merge_slot_if_held(ticket)
             self._escalate_human(item, f"worker_reported_human:{role}", ticket=ticket, consume=True)
             return
 
@@ -4608,6 +4646,27 @@ class NativeDispatcher:
                   else "github_check_pending")
         return self._wait_for_evidence(item, reason)
 
+    def _observation_since(self, item, reason, scope, now):
+        meta = issue_meta(item)
+        mark = parse_json_str(meta.get("mtw_observation_wait"))
+        if (isinstance(mark, dict) and mark.get("ticket") == meta.get("mtw_ticket")
+                and mark.get("reason") == reason and mark.get("scope") == scope
+                and type(mark.get("since")) is int and 0 < mark["since"] <= now):
+            return mark["since"]
+
+    def _checks_registering(self, item, rows, pr_num, head, protected):
+        # The delivery ticket predates both the push and PR creation. Start the
+        # grace period at the first empty snapshot for this specific PR head.
+        if rows != [] or (self.ci_policy["ci_mode"] == "strict" and not protected):
+            return False
+        scope = f"{pr_num}:{head}"
+        now = int(self.io.now().timestamp())
+        since = self._observation_since(item, "github_check_pending", scope, now)
+        if since is not None and now - since >= CHECK_REGISTRATION_SECONDS:
+            return False
+        self._wait_for_evidence(item, "github_check_pending", scope=scope)
+        return True
+
     def _wait_for_evidence(self, item, reason, *, persist=True, scope=None):
         """Keep polling without releasing an uncertain merge or replaying a write.
 
@@ -4620,11 +4679,9 @@ class NativeDispatcher:
         meta = issue_meta(item)
         now = int(self.io.now().timestamp())
         key = "mtw_observation_wait"
-        mark = parse_json_str(meta.get(key))
         ticket = meta.get("mtw_ticket")
-        if (not isinstance(mark, dict) or mark.get("ticket") != ticket or mark.get("reason") != reason
-                or mark.get("scope") != scope
-                or type(mark.get("since")) is not int or not 0 < mark["since"] <= now):
+        since = self._observation_since(item, reason, scope, now)
+        if since is None:
             if persist and not self.dry_run and self.writes < self.write_limit:
                 record = dict(ticket=ticket, reason=reason, since=now)
                 if scope is not None:
@@ -4633,8 +4690,9 @@ class NativeDispatcher:
                     self._set_meta(item["id"], key, compact_json(record))
                 except (IssueReadError, RuntimeError, OSError, subprocess.SubprocessError):
                     pass
-            mark = {"since": now}
-        if reason == "ci_approval_required" or (reason == "merge_slot_uncertain" and now - mark["since"] >= 900):
+            since = now
+        if (reason == "ci_approval_required"
+                or (reason == "merge_slot_uncertain" and now - since >= MERGE_OBSERVATION_SECONDS)):
             self._notify_system_block(item["id"], reason, issue=item)
 
     def _poll_ci_or_merge_wait(self, item):
@@ -4666,6 +4724,7 @@ class NativeDispatcher:
         pr = self._gh_pr_view(pr_num)
         if (
             not isinstance(pr, dict)
+            or pr.get("number", pr_num) != pr_num
             or pr.get("isCrossRepository")
             or pr.get("isDraft")
             or pr.get("baseRefName") != self.branch
@@ -4678,7 +4737,7 @@ class NativeDispatcher:
         pr_state = pr.get("state")
         is_protected = self._gh_strict_branch_protected()
         prefetched_checks = None
-        if self.runtime_home and pr_state == "MERGED":
+        if self.runtime_home and pr_state == "MERGED" and self.ci_policy["ci_mode"] != "verify-only":
             fetched = multica_api.parallel_reads({
                 "tip": self._gh_branch_tip,
                 "checks": lambda: self._gh_pr_checks(pr_num),
@@ -4862,16 +4921,8 @@ class NativeDispatcher:
                 )
             return
         if ci_res == "human":
-            # Newly opened PRs often take 5-30s for GitHub Actions to register check runs (`rows == []`).
-            pub_ticket_info = parse_ticket(parts[0])
-            pub_since = pub_ticket_info.get("since") if isinstance(pub_ticket_info, dict) else None
-            if (
-                rows == []
-                and self.ci_policy["ci_mode"] in ("configured", "strict")
-                and isinstance(pub_since, int)
-                and 0 <= (int(self.io.now().timestamp()) - pub_since) < 120
-            ):
-                return self._wait_for_evidence(item, "github_check_pending")
+            if self._checks_registering(item, rows, pr_num, commit, is_protected):
+                return
             if not self._has_inflight_merge_request(meta, meta.get("mtw_ticket", "")):
                 self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
             self._escalate_human(item, "ci_check_policy_human")
@@ -5546,6 +5597,7 @@ class NativeDispatcher:
         pr = self._gh_pr_view(pr_num)
         if (
             not isinstance(pr, dict)
+            or pr.get("number", pr_num) != pr_num
             or pr.get("isCrossRepository")
             or pr.get("isDraft")
             or pr.get("baseRefName") != self.branch
@@ -5610,6 +5662,8 @@ class NativeDispatcher:
         if ci_res == "awaiting_ci":
             return self._wait_checks(item, rows)
         if ci_res in ("reject", "human"):
+            if ci_res == "human" and self._checks_registering(item, rows, pr_num, req["head"], is_protected):
+                return
             self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
             self._escalate_human(item, f"pr_request_ci_{ci_res}")
             return
@@ -6051,7 +6105,7 @@ class NativeDispatcher:
             last[key] = s.get("created_at") or ""
             desc_text = s.get("description") or ""
             for cat, _, _ in groups:
-                if f"- **功能分类**：{cat}（" in desc_text or (f"- **功能分类**：" not in desc_text and cat in text):
+                if f"- **功能分类**：{cat}（" in desc_text or ("- **功能分类**：" not in desc_text and cat in text):
                     categories[cat] = last[key]
 
         candidates = []
@@ -6507,7 +6561,7 @@ class NativeDispatcher:
         sections = [
             f"MTW_QA_SESSION {self.scope} {nonce}",
             f"- 仓库：`{self.repository}`（目标分支 `{self.branch}`，HEAD：`{tip or '-'}`）",
-            f"- 探索模式：`qa_mode=unified_intake`（Explorebot 第一步统一提单请求，由 Dispatchbot 派给 Issuebot 查重并正式建单）",
+            "- 探索模式：`qa_mode=unified_intake`（Explorebot 第一步统一提单请求，由 Dispatchbot 派给 Issuebot 查重并正式建单）",
             f"- 草案数量：{len(drafts)}（类型：{kinds_summary}）",
             "",
         ]
@@ -6668,7 +6722,7 @@ class NativeDispatcher:
                         "",
                         "### 目标与范围",
                         f"- 目标分支：`{self.branch}` ｜ 目标提交：`{tip}`",
-                        f"- 当前状态：`missing`（目标仓库尚无 `.mtw/verify/SKILL.md`，缺省执行首次初始化创建）",
+                        "- 当前状态：`missing`（目标仓库尚无 `.mtw/verify/SKILL.md`，缺省执行首次初始化创建）",
                         f"- 功能清单 `.mtw/features/index.json`：{'已存在（优先引用，勿另建重复功能清单）' if probe.get('feature_catalog_present') else '不存在（可在 `.mtw/verify/features/` 补充核心 P0 旅程）'}",
                         "",
                         "### 验收标准",

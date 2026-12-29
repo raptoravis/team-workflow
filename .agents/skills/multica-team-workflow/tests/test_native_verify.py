@@ -1131,6 +1131,29 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(second["pr"], 910)
             self.assertEqual(second["remote"], "fix/bmtx-99-登录-after-120")
 
+    def test_verify_only_does_not_query_checks_but_still_validates_head(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
+                io, _ = self._seed_ci_merge(tmp)
+                meta = io.issues[ISSUE_ID]["metadata"]
+                claim = json.loads(meta["mtw_native_claim"])
+                meta["mtw_native_claim"] = json.dumps(dict(claim, ci_mode="verify-only", ci_checks=[]))
+                ctrl = io.issues[CTRL_ID]["metadata"]
+                policy = json.loads(ctrl["mtw_native_merge_policy"])
+                ctrl["mtw_native_merge_policy"] = json.dumps(dict(policy, ci_mode="verify-only", ci_checks=[]))
+                if changed:
+                    io.gh_state["pr_view"]["910"]["headRefOid"] = SHA_BASE
+                original = io.gh
+
+                def no_checks(*args, **kwargs):
+                    self.assertNotEqual(args[:2], ("pr", "checks"))
+                    return original(*args, **kwargs)
+
+                io.gh = no_checks
+                result = self._make_verifier(io).ci()
+                self.assertEqual(result["outcome"], "outdated" if changed else "awaiting_merge")
+                self.assertEqual(len(io.gh_state["merged_calls"]), int(not changed))
+
     def test_ci_no_checks_reported_retries_instead_of_escalating_human(self):
         with tempfile.TemporaryDirectory() as tmp:
             io = FakeVerifyIO(tmp)

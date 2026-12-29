@@ -165,12 +165,13 @@ def parallel_calls(jobs, *, max_workers=8):
     pool = ThreadPoolExecutor(max_workers=min(len(jobs), max_workers))
     try:
         pending = {key: pool.submit(copy_context().run, job) for key, job in jobs.items()}
-        return {key: future.result() for key, future in pending.items()}
+        results = {key: future.result() for key, future in pending.items()}
     except BaseException:
         pool.shutdown(wait=True, cancel_futures=True)
         raise
     else:
         pool.shutdown(wait=True)
+        return results
 
 
 def parallel_reads(jobs, *, max_workers=8):
@@ -411,6 +412,34 @@ def check_scope(config):
     ):
         raise ValueError("Expected active project UUID in current workspace")
     return workspace["id"]
+
+
+def agent_task_pages(api, agent_id):
+    """Read both paged and bare-list CLI responses without looping on a stale cursor."""
+    before = ()
+    cursors = set()
+    limit = 200
+    while True:
+        page = api("agent", "tasks", agent_id, "--limit", str(limit), *before)
+        wrapped = isinstance(page, dict)
+        rows = page.get("tasks") if wrapped else page
+        more = page.get("has_more") if wrapped else None
+        cursor = page.get("next_cursor") if wrapped else None
+        if (not isinstance(rows, list) or (more is not None and type(more) is not bool)
+                or (not rows and (more or cursor))):
+            raise RuntimeError("Incomplete agent task history")
+        yield rows
+        if more is False or (more is None and not cursor and len(rows) < limit):
+            return
+        if not cursor:
+            tail = rows[-1]
+            if not isinstance(tail, dict) or not tail.get("created_at") or not tail.get("id"):
+                raise RuntimeError("Missing agent task cursor")
+            cursor = f"{tail['created_at']}|{tail['id']}"
+        if not isinstance(cursor, str) or not cursor.strip() or cursor in cursors:
+            raise RuntimeError("Invalid agent task cursor")
+        cursors.add(cursor)
+        before = ("--before", cursor)
 
 
 def paginate_issues(

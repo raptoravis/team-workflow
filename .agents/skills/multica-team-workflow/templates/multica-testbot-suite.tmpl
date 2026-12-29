@@ -12,4 +12,4 @@ __PLAYWRIGHT_LOOP_GUIDE__
 逐项 `git add --` 白名单与账本，校验（非空 `__PROFILE__` 加 `--profile`）：
 python "__SCRIPTS__/dev_checks.py" --workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__" --issue ISSUE_UUID --ticket TICKET --base BASE --evidence-dir "EVIDENCE"
 真缺陷禁改源码：写树外文件，调 `intake_handoff.py --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ stage --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --kind bug --title "标题" --description-file "文件"` 后 handoff（`--after review` 或 `--after human`）。
-全绿调 `python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --action submit --role testcase --outcome review --base BASE`；失败 `fail`，阻塞 `human`。
+全绿调 `python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --action submit --role testcase --outcome review --base BASE`。

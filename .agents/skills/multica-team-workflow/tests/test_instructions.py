@@ -23,6 +23,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstructionContracts(unittest.TestCase):
+    def test_workers_investigate_before_requesting_help(self):
+        workers = [instructions.worker_template("multica-" + ROLES[role], role)
+                   for role in ("dev", "review", "qa", "verify")]
+        workers.extend(instructions.template(name) for name in ("multica-scanbot-catalog", "multica-testbot-suite"))
+        for body in workers:
+            self.assertEqual(body.count(instructions.RECOVERY_POLICY), 1)
+            for rule in ("先查原单", "角色权限内", "可安全重复", "仍未恢复报 retry", "禁止盲目重放", "建议方案"):
+                self.assertIn(rule, body)
+            for obsolete in ("权限或证据不足报 human", "环境问题报 human", "阻塞 `human`", "不确定用 human"):
+                self.assertNotIn(obsolete, body)
+        self.assertIn("reported=false", workers[3])
+        self.assertIn("无必测失败", workers[3])
+        self.assertIn("再 finalize 一次", workers[3])
+        issue = instructions.template("multica-issuebot-intake")
+        self.assertIn("issue list --include-closed", issue)
+        self.assertIn("不得推测授权", issue)
+        self.assertNotIn("歧义先问", issue)
+
     def test_optimization_differential_handoff(self):
         roles = {role: instructions.worker_template("multica-" + ROLES[role], role)
                  for role in ("dev", "review", "verify", "qa")}

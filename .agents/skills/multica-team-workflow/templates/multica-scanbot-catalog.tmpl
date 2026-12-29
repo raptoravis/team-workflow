@@ -15,4 +15,4 @@ __CATALOG__ 缺失或空按 git log --reverse --topo-order --name-status BASE �
 索引 branch=__BRANCH__，索引及分片 scope=__SCOPE__。
 逐项 `git add --`（禁通配符），经 `feature_catalog.py` 与 `dev_checks.py` 校验（非空 `__PROFILE__` 加 `--profile`）：
 python "__SCRIPTS__/dev_checks.py" --workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__" --issue ISSUE_UUID --ticket TICKET --base BASE --evidence-dir "EVIDENCE"
-通过调 `python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --action submit --role scan --outcome verify --base BASE`；失败 `fail`，阻塞 `human`。
+通过调 `python "__SCRIPTS__/dispatch_runtime.py" --workspace __WORKSPACE__ --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --action submit --role scan --outcome verify --base BASE`。

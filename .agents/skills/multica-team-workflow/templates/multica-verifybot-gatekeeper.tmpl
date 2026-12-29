@@ -7,6 +7,6 @@ python "__SCRIPTS__/native_verify.py" --issue ISSUE_UUID --workspace __WORKSPACE
 - mtw:verify:ci 或 mtw:merge:pending 仅 --action ci。
 - mtw:verify:stage-2 先 --action stage2-plan，按 targets 依次在干净 detached HEAD 执行 run-checks、--action stage2-target 和专项验收。全过才 --action finalize --tested-shas 实测SHA逗号串。
 --action run-checks --checks-file "__CHECKS_FILE__" --evidence-dir 独立目录，stage-1 加 --scope-by-diff。须 ok=true 且独立补测验收和 CI 原失败步骤。仅原工作树，记录版本、命令、结果和日志。
-失败核实原版本和票据，一次 --action report-failure --ticket TICKET --outcome RESULT。新增失败 stage-1 用 reject、stage-2 用 regression，不确定用 human。必测失败不 finalize，身份变化即停。
+失败核实原版本和票据，一次 --action report-failure --ticket TICKET --outcome RESULT。新增失败 stage-1 用 reject、stage-2 用 regression。必测失败不 finalize，身份变化即停。
 性能/内存复测用可比基线、负载和采样。代码质量优化核实精简、等价、去重及引用。
 __VERIFY_GIT_AUTHORIZATION__

@@ -4,8 +4,8 @@ import json
 import re
 from datetime import datetime, timezone
 
-from native_contract import (MERGE_SLOT_KEY, PR_MERGE_STAGE, RUN_TERMINAL, POLICY,
-                             parse_ticket, parse_pr_request, valid_sha, merge_slot_action,
+from native_contract import (CATALOG_LABEL, CREATOR_ROUTE_LABEL, MERGE_SLOT_KEY, PR_MERGE_STAGE, RUN_TERMINAL, POLICY,
+                             parse_ticket, parse_pr_request, parse_published, valid_sha, merge_slot_action,
                              QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL,
                              VERIFY_BUG_SOURCE_LABEL, SOURCE_LABELS, TESTCASE_LABEL,
                              verifybot_source_valid, issuebot_source_valid)
@@ -42,6 +42,78 @@ def issue_meta(item):
 
 class GitHubReadUnavailable(RuntimeError):
     """One item's read-only evidence is temporarily unavailable."""
+
+
+def _merge_history(d, iid, claim):
+    history = d._issue_runs(iid)
+    expected = set(claim.get("prior_run_ids", [])) | {claim["run_id"]}
+    if (len(history) != len(expected) or {r.get("id") for r in history} != expected
+            or not any(r.get("id") == claim["run_id"] and r.get("agent_id") == claim["agent"] for r in history)
+            or any(r.get("status") not in RUN_TERMINAL or r.get("issue_id", iid) != iid
+                   or r.get("workspace_id", d.workspace) != d.workspace for r in history)):
+        return None
+    return history
+
+
+def _requested_pr_state(d, slot, meta):
+    pr = d._gh_pr_view(slot["pr"])
+    if (not isinstance(pr, dict) or pr.get("number") != slot["pr"] or pr.get("headRefOid") != slot["commit"]
+            or pr.get("baseRefName") != d.branch or pr.get("isCrossRepository") or pr.get("isDraft")
+            or (meta.get("mtw_remote") and pr.get("headRefName") != meta["mtw_remote"])):
+        return "uncertain"
+    if pr.get("state") == "OPEN":
+        return "open"
+    commit = pr.get("mergeCommit")
+    merged = commit.get("oid") if isinstance(commit, dict) else None
+    if (pr.get("state") == "MERGED" and valid_sha(merged)
+            and meta.get("mtw_merged") in (None, f"{slot['pr']}:{merged}")
+            and d._gh_is_ancestor(merged, d._gh_branch_tip())):
+        return "merged"
+    return "uncertain"
+
+
+def _merge_input_matches(d, item, claim, slot):
+    meta = issue_meta(item)
+    if claim.get("stage") == PR_MERGE_STAGE:
+        req = parse_pr_request(d._ensure_description(item))
+        return bool(req and parse_pr_request(claim.get("input")) == req
+                    and (int(req["number"]), req["head"], req["base"]) == (slot["pr"], slot["commit"], slot["base"]))
+    pub = parse_published(meta.get("mtw_published"), allow_skip_review=CATALOG_LABEL in issue_labels(item))
+    return bool(pub and claim.get("input") == pub["raw"] and meta.get("mtw_pr") == str(slot["pr"])
+                and pub["pr"] == slot["pr"] and pub["commit"] == slot["commit"]
+                and pub["tested"]["candidate"]["base"] == slot["base"]
+                and pub["tested"]["candidate"]["raw"] == meta.get("mtw_candidate"))
+
+
+def observe_requested_merge(d, item, claim, run):
+    """Classify a lost merge acknowledgement. Never release the slot or issue a Git write."""
+    raw = d._control_meta.get(MERGE_SLOT_KEY)
+    slot = parse_json_str(raw)
+    meta, labels = issue_meta(item), issue_labels(item)
+    iid, ticket, stage = item["id"], claim["ticket"], claim.get("stage")
+    parsed = parse_ticket(ticket)
+    if d._maintenance or labels & d.excluded_labels or item.get("status") != "in_review":
+        return "changed"
+    if (d.dry_run or merge_slot_action(d._control_meta, slot, ready=True) != "resume"
+            or not parsed or parsed["role"] != "verify" or parsed["agent"] != slot["verify"]
+            or slot["scope"] != d.scope or slot["issue"] != iid or slot["ticket"] != ticket
+            or claim.get("agent") != slot["verify"] or item.get("assignee_id") != slot["verify"]
+            or claim.get("role") != "verify" or claim.get("run_id") != run["id"]
+            or stage not in ("mtw:verify:ci", PR_MERGE_STAGE) or labels & set(POLICY["stage_roles"]) != {stage}
+            or meta.get("mtw_human_action") not in (None, ticket + ":merge")
+            or meta.get("mtw_merge_request") != f"{ticket}|{slot['pr']}|{slot['commit']}|{slot['base']}"
+            or not _merge_input_matches(d, item, claim, slot)):
+        return "uncertain"
+    try:
+        state = _requested_pr_state(d, slot, meta)
+    except GitHubReadUnavailable:
+        state = "unavailable"
+    if (d._check_control_safe_for_write() or d._maintenance or d._control_meta.get(MERGE_SLOT_KEY) != raw
+            or d._issue_runs(iid, active=True) or not d._handoff_current(item, "in_review", claim["agent"])):
+        return "changed"
+    if not _merge_history(d, iid, claim):
+        return "uncertain"
+    return state
 
 
 def reconcile_merge(d, items):
@@ -84,26 +156,24 @@ def reconcile_merge(d, items):
         # successful result: the ordinary poll must still verify CI and trees.
         released = dict(item, labels=[lab for lab in item["labels"] if lab["name"] != "mtw:need-human"])
         stage = claim.get("stage")
+        if CREATOR_ROUTE_LABEL in issue_labels(item) and not d._pool_status:
+            d._inspect_pools()
+        human = d._human_assignee(item)
         if (not d._is_dev_lane_issue(released) or item.get("status") not in ("in_review", "blocked")
-                or item.get("assignee_id") not in (None, d.tech_lead)
+                or not human or item.get("assignee_id") not in (None, human)
+                or meta.get("mtw_human_action") not in (None, ticket + ":merge")
                 or claim.get("agent") != slot["verify"] or not claim.get("run_id")
                 or stage not in ("mtw:verify:ci", PR_MERGE_STAGE)
                 or issue_labels(item) & set(POLICY["stage_roles"]) != {stage}
                 or issue_labels(item) & d.excluded_labels
+                or ("input" in claim and not _merge_input_matches(d, item, claim, slot))
                 or meta.get("mtw_merge_request") != f"{ticket}|{slot['pr']}|{slot['commit']}|{slot['base']}"):
             return alert()
-        history = d._issue_runs(iid)
-        if (not any(r.get("id") == claim["run_id"] and r.get("agent_id") == claim["agent"] for r in history)
-                or {r.get("id") for r in history} != set(claim.get("prior_run_ids", [])) | {claim["run_id"]}
-                or any(r.get("status") not in RUN_TERMINAL for r in history)):
+        history = _merge_history(d, iid, claim)
+        if not history:
             return alert()
         try:
-            pr = d._gh_pr_view(slot["pr"])
-            merged = (pr.get("mergeCommit") or {}).get("oid")
-            if (pr.get("number") != slot["pr"] or pr.get("headRefOid") != slot["commit"]
-                    or pr.get("baseRefName") != d.branch or pr.get("isCrossRepository")
-                    or pr.get("state") != "MERGED" or not valid_sha(merged)
-                    or not d._gh_is_ancestor(merged, d._gh_branch_tip())):
+            if _requested_pr_state(d, slot, meta) != "merged":
                 return alert()
         except GitHubReadUnavailable:
             return d._wait_for_evidence(item, "github_read_unavailable")
@@ -116,7 +186,7 @@ def reconcile_merge(d, items):
                 return
             d._set_status(iid, "in_review")
             item = dict(item, status="in_review")
-        if item.get("assignee_id") and current(d.tech_lead):
+        if item.get("assignee_id") and current(human):
             d._assign(iid, unassign=True)
         if current(None):
             d._remove_label(iid, "mtw:need-human")
@@ -290,6 +360,13 @@ def unfinished_intake(d, row):
             and body == marked_body(body[:match.start()], match[1], d.scope, row.get("title") or ""))
 
 
+def _unchanged_intake(row, current, labels, meta):
+    fields = ("id", "project_id", "creator_type", "creator_id", "requester_id", "title",
+              "description", "status", "assignee_id", "blocked_count")
+    return (all(current.get(k) == row.get(k) for k in fields)
+            and issue_labels(current) == labels and issue_meta(current) == meta)
+
+
 def reconcile_intake(d, items, *, draining=False):
     """Only repair untouched rows carrying an exact tool-generated trailing marker."""
     if d.dry_run or d._maintenance:
@@ -298,6 +375,24 @@ def reconcile_intake(d, items, *, draining=False):
                     if k.startswith(("mtw_finding.", RESERVATION_PREFIX))}
     verify_ids = _verify_origin_ids(d)
     all_allowed = verify_ids | d.issue_origin_ids | d.qa_origin_ids | d.test_origin_ids
+    # A live writer owns its reservation. Avoid fetching every closed issue's
+    # description just to discover that recovery cannot act on that reservation.
+    busy = {}
+    deferred = set()
+    for key, owner in reservations.items():
+        if not isinstance(owner, str):
+            continue
+        if key.startswith(RESERVATION_PREFIX) and owner in (d.scope, f"followup:{d.scope}"):
+            writers = d.issue_origin_ids
+        else:
+            writers = {owner.removeprefix("followup:")} & all_allowed
+        for aid in writers:
+            if aid not in busy:
+                busy[aid] = not d._agent_idle(aid)
+        if writers and all(busy[aid] for aid in writers):
+            deferred.add(key)
+    for key in deferred:
+        del reservations[key]
     if hasattr(d, "_ensure_descriptions"):
         d._ensure_descriptions(
             items,
@@ -322,7 +417,7 @@ def reconcile_intake(d, items, *, draining=False):
             continue
         body, match = marker
         key = (RESERVATION_PREFIX if match[2] in ("ISSUE", "FOLLOWUP") else "mtw_finding.") + match[3]
-        if draining and key not in reservations:
+        if key in deferred or (draining and key not in reservations):
             continue
         if key not in reservations and (issue_labels(row) & SOURCE_LABELS):
             continue
@@ -351,7 +446,7 @@ def reconcile_intake(d, items, *, draining=False):
         known = [r for r in all_rows if marker in (r.get("description") or "").splitlines()]
         allowed = verify_ids if followup else d.issue_origin_ids if issuer else d.qa_origin_ids | d.test_origin_ids
 
-        def unresolved():
+        def unresolved(key=key):
             d._block(d.control_id, "intake_uncertain")
             d._notify_system_block(d.control_id, "intake_uncertain",
                                    details=[f"请核对 {key}"] if re.fullmatch(r"mtw_\w+\.[a-f0-9]{32}", key) else [])
@@ -360,13 +455,13 @@ def reconcile_intake(d, items, *, draining=False):
             if (len(known) != 1 or known[0].get("creator_type") != "agent"
                     or known[0].get("creator_id") not in allowed
                     or (agent != d.scope if (issuer and not followup) else known[0].get("creator_id") != agent)):
-                if issuer and not followup and agent == d.scope and any(d._agent_active_tasks(uid) for uid in allowed):
+                if issuer and not followup and agent == d.scope and any(not d._agent_idle(uid) for uid in allowed):
                     continue
-                if (followup or not issuer) and agent in allowed and d._agent_active_tasks(agent):
+                if (followup or not issuer) and agent in allowed and not d._agent_idle(agent):
                     continue
                 unresolved()
                 continue
-            if (d._agent_active_tasks(known[0]["creator_id"]) or d._check_control_safe_for_write()
+            if (not d._agent_idle(known[0]["creator_id"]) or d._check_control_safe_for_write()
                     or d._maintenance or d._control_meta.get(key) != raw_owner):
                 continue
             d._delete_meta(d.control_id, key)
@@ -402,17 +497,14 @@ def reconcile_intake(d, items, *, draining=False):
                 or (source in (TEST_BUG_SOURCE_LABEL, VERIFY_BUG_SOURCE_LABEL) and kind[1] != "bug")):
             unresolved()
             continue
-        if d._agent_active_tasks(creator) or d._issue_runs(row["id"]):
+        if not d._agent_idle(creator) or d._issue_runs(row["id"]):
             continue
         labels = issue_labels(row)
         for name in [None, *expected]:
             if (not name and meta) or name in labels:
                 continue
             current = d._get_issue(row["id"])
-            if (any(current.get(k) != row.get(k) for k in ("id", "project_id", "creator_type", "creator_id",
-                    "title", "description", "status", "assignee_id", "blocked_count"))
-                    or issue_labels(current) != labels or issue_meta(current) != meta
-                    or d._check_control_safe_for_write() or d._maintenance):
+            if not _unchanged_intake(row, current, labels, meta) or d._check_control_safe_for_write() or d._maintenance:
                 break
             if name:
                 d._add_label(row["id"], name)
@@ -420,3 +512,8 @@ def reconcile_intake(d, items, *, draining=False):
             else:
                 meta = {"mtw_native_scope": d.scope}
                 d._set_meta(row["id"], "mtw_native_scope", d.scope)
+        else:
+            # Only the final platform read-back can enter this pass's normal queue.
+            fresh = d._get_issue(row["id"])
+            if _unchanged_intake(row, fresh, labels, meta):
+                row.update(fresh)

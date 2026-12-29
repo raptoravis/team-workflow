@@ -8,7 +8,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from multica_api import check_scope, cli, parallel_reads
+from multica_api import agent_task_pages, check_scope, cli, parallel_reads
 from native import native_agents, native_state, retire_resumed_protection
 from feature_catalog import catalog_summary
 from native_autopilots import (DEV_INTERVAL_MINUTES, PROJECT_REPORTS, TERMINAL, execution_history,
@@ -830,33 +830,15 @@ def read_histories(plans, api, *, state=None):
 def _quota_tasks(api, aid, wanted):
     """Read newest-first until the failed runs' tasks are found or history ends."""
     by_id = {}
-    seen_cursors = set()
-    before = ()
-    limit = 200
-    while True:
-        page = api("agent", "tasks", aid, "--limit", str(limit), *before)
-        tasks = page.get("tasks") if isinstance(page, dict) else page
-        if not isinstance(tasks, list):
-            raise ValueError("Invalid agent task history")
+    for tasks in agent_task_pages(api, aid):
         for task in tasks:
             if isinstance(task, dict) and task.get("id") in wanted:
                 tid = task["id"]
                 # A duplicate, even across pages, cannot prove the runtime.
                 by_id[tid] = task if tid not in by_id else {}
-        if not tasks or len(by_id) == len(wanted):
-            return by_id
-        cursor = page.get("next_cursor") if isinstance(page, dict) else None
-        more = page.get("has_more") if isinstance(page, dict) else None
-        if more is False or (more is None and not cursor and len(tasks) < limit):
-            return by_id
-        if not cursor:
-            # The CLI's bare list uses the same composite cursor as general_metrics.history.
-            tail = tasks[-1]
-            cursor = tail["created_at"] + "|" + tail["id"]
-        if not isinstance(cursor, str) or not cursor.strip() or cursor in seen_cursors:
-            raise ValueError("Invalid agent task cursor")
-        seen_cursors.add(cursor)
-        before = ("--before", cursor)
+        if len(by_id) == len(wanted):
+            break
+    return by_id
 
 
 def identify_previous_runtime_failures(state, autopilots, histories, api):

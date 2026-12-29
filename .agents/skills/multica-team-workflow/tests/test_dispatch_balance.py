@@ -40,6 +40,21 @@ class DispatchBalanceTests(unittest.TestCase):
         self.assertEqual([i["assignee_id"] for i in items],
                          ["agent-dev", "agent-dev-user", "agent-dev", "agent-dev", None])
 
+    def test_unreadable_worker_history_never_takes_a_slot_or_blocks_other_workers(self):
+        d = self.dispatcher()
+        item = self.feature("other")
+        read = d._agent_active_tasks
+
+        def load(aid):
+            if aid == "agent-dev":
+                raise RuntimeError("Invalid agent task cursor")
+            return read(aid)
+
+        with patch.object(d, "_agent_active_tasks", side_effect=load):
+            result = d.run()
+        self.assertEqual(item["assignee_id"], "agent-dev-user")
+        self.assertIn({"id": "agent-dev", "reason": "worker_tasks_unavailable"}, result["blocked"])
+
     def test_uses_active_share_of_effective_limit_and_ignores_zero_capacity(self):
         now = int(self.io.now().timestamp())
         for slots, expected in ((2, "agent-dev-user"), (0, "agent-dev-user")):

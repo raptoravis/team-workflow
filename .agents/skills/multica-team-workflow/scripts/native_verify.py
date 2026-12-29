@@ -382,7 +382,6 @@ class NativeVerifier:
         )
 
     def _read_issue_retry(self, issue_id, *, delay_base=0.0):
-        last_exc = None
         for read_attempt in range(2):
             if delay_base > 0 or read_attempt > 0:
                 time.sleep(min(delay_base + read_attempt, 3.0))
@@ -391,7 +390,6 @@ class NativeVerifier:
             except RuntimeError as exc:
                 if not self._is_transient_multica_error(exc):
                     raise
-                last_exc = exc
         return None
 
     def _set_meta(self, issue_id, key, value, *, ticket=None, max_retries=2):
@@ -2096,6 +2094,8 @@ class NativeVerifier:
             return isinstance(cmp_data, dict) and cmp_data.get("status") in ("ahead", "identical")
 
         def fetch_checks():
+            if ci_policy["ci_mode"] == "verify-only":
+                return []
             args = ["pr", "checks", str(pr_num), "--repo", self.repo, "--json", "name,state,workflow,event,link"]
             if ci_policy["ci_mode"] == "strict":
                 args.append("--required")
@@ -2120,7 +2120,7 @@ class NativeVerifier:
                 self._report_result(ticket, "outdated")
                 return dict(action="ci", outcome="outdated", reasons=["pr_head_changed"])
 
-            if self.runtime_home:
+            if self.runtime_home and ci_policy["ci_mode"] != "verify-only":
                 jobs = {
                     "ref": lambda: self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}"),
                     "checks": fetch_checks,
@@ -2586,9 +2586,9 @@ class NativeVerifier:
                     or pf.get("status") != "ready" or pf.get("ticket") != ticket or pf.get("agent") != self.agent_id
                     or not reviewed or not reviewed.endswith(":" + cand["raw"])
                     or not self._current_assignment(ctx, require_active=True)):
-                return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"])
+                return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"], reported=False)
             if any(r.get("upstream_failed") for r in proof) and baseline_report is None:
-                return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"])
+                return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"], reported=False)
             blocked = baseline_regression.record(self, ctx, proof, baseline_report, comment=comment_body)
             if blocked:
                 return blocked
@@ -2637,15 +2637,15 @@ class NativeVerifier:
             proof = self._stage2_proof(ctx, pf)
             if (not proof or shas_list != pf["targets"] or len(proof) != len(shas_list)
                     or proof[0]["tree"] != merged_tree):
-                return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"])
+                return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"], reported=False)
             if not stage2.replays_complete(self, proof):
-                return dict(action="finalize", outcome="human", reasons=["missing_stage2_replay"])
+                return dict(action="finalize", outcome="human", reasons=["missing_stage2_replay"], reported=False)
             if self._stage2_drift(worktree, pub, shas_list[-1], live_tip) == "overlap":
                 self._report_result(ticket, "reverify")
                 return dict(action="finalize", outcome="reverify", live_tip=live_tip, tested_shas=shas_list)
 
             if any(r.get("upstream_failed") for r in proof) and baseline_report is None:
-                return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"])
+                return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"], reported=False)
             blocked = baseline_regression.record(
                 self, ctx, proof, baseline_report, merge=(pr_num, merged_oid), comment=comment_body,
             )
