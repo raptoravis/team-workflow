@@ -65,4 +65,3 @@ def select(repository, branch, issue, stage, candidate, *, paths=()):
         return []
     name, content = chosen
     return [dict(name=name, version=1, instructions=content.replace("__SCRIPTS__", Path(__file__).resolve().parent.as_posix()))]
-
