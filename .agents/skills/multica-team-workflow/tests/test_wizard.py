@@ -118,6 +118,42 @@ class Discovery(unittest.TestCase):
         self.assertIsNone(w.member_online_ci_branch(old, dict(scope, branch="other"), lambda *a: agent))
         self.assertEqual(w.member_online_concurrency(old, dict(scope, branch="other"), {"verify": {"codex": "rt"}}, {"verify": None}, lambda *a: agent), {})
 
+    def test_member_optimization_sync_honors_scope_and_per_action_consensus(self):
+        from native_contract import OPTIMIZATION_GRANT
+        scope = dict(owner="me", member="alex", set_id="default", workspace="ws", project="p",
+                     profile=None, repository="github.com/example/app", branch="main")
+        old = dict(scope, verify_git_authorization=dict(scope=scope), agents=[], bindings={})
+        granted = dict(commit="allow", push="allow", merge="allow")
+        actions = tuple(granted)
+        agents = {}
+        for aid in ("a", "b"):
+            name = "mtw:Verify-" + aid
+            marker = scope_marker(dict(scope, workflow_version=WORKFLOW_VERSION), name, "verify")
+            old["agents"].append(dict(role="Verifybot", agent_id=aid, agent_name=name))
+            old["bindings"][name] = "rt"
+            agents[aid] = dict(id=aid, name=name, owner_id="me", runtime_id="rt", workspace_id="ws",
+                               instructions=marker + "\n" + OPTIMIZATION_GRANT + json.dumps(granted))
+        def live(*args):
+            return agents[args[-1]]
+        self.assertEqual(w.member_online_optimization(old, scope, live, actions), granted)
+        self.assertIsNone(w.member_online_optimization(old, dict(scope, branch="other"), live, actions))
+        self.assertIsNone(w.member_online_optimization(old, scope, live, ()))
+        b = agents["b"]
+        line = b["instructions"].splitlines()[0]
+        for change in (dict(owner_id="other"), dict(workspace_id="other"), dict(archived_at="yesterday"),
+                       dict(runtime_id="other"), dict(instructions=b["instructions"] + "\n" + OPTIMIZATION_GRANT + "{}"),
+                       dict(instructions=line + "\n" + OPTIMIZATION_GRANT + '{"merge":"allow"}')):
+            with self.subTest(change=change), patch.dict(b, change), self.assertRaises(ValueError):
+                w.member_online_optimization(old, scope, live, actions)
+        b["instructions"] = line + "\n" + OPTIMIZATION_GRANT + json.dumps(dict(granted, merge="deny"))
+        with self.assertRaisesRegex(ValueError, "--verify-optimization-merge"):
+            w.member_online_optimization(old, scope, live, actions)
+        self.assertEqual(w.member_online_optimization(old, scope, live, ("commit", "push")),
+                         dict(commit="allow", push="allow"))
+        for agent in agents.values():
+            agent["instructions"] = agent["instructions"].splitlines()[0]
+        self.assertEqual(w.member_online_optimization(old, scope, live, actions), dict.fromkeys(actions, "deny"))
+
     def test_admin_merge_choice_and_upgrade_defaults(self):
         team = dict(repository="github.com/example/app", branch="main", workspace="ws", project="p")
         def select(old, answer=None, requested=None, transfer=None):
@@ -1385,6 +1421,44 @@ class Installation(unittest.TestCase):
         with patch.object(w, "member_online_concurrency", side_effect=[{"qa": 1, "dev": 1, "verify": 1}, {"qa": 3, "dev": 3, "verify": 3}]), self.assertRaises(SystemExit):
             w.main(reuse)
         self.assertEqual(self.writes, [])
+
+    def test_member_update_persists_online_optimization_and_detects_revocation(self):
+        from native_contract import OPTIMIZATION_GRANT, optimization_grant
+        base = ["--repo-dir", str(self.repo), "--non-interactive", "--mode", "member",
+                "--workspace", "ws", "--project", "p", "--apply"]
+        w.write_json(self.repo / ".multica/checks.json", dict(executor="host", commands=[["pytest"]]))
+        w.main(base + ["--roles", "qa=codex dev=codex verify=codex", "--postfix=",
+                       "--verify-commit", "allow", "--verify-push", "allow", "--verify-merge", "allow"])
+        verify = next(a for a in self.agents if a["name"] == "mtw:Verify-alex")
+        manifest = self.repo / ".multica/local-node-alex.json"
+        original = api.load(manifest)["verify_git_authorization"]
+        granted = dict(commit="allow", push="allow", merge="allow")
+        denied = dict.fromkeys(granted, "deny")
+        self.assertEqual(original["optimization"], denied)
+        def marker(values):
+            return OPTIMIZATION_GRANT + json.dumps(values, separators=(",", ":"))
+        verify["instructions"] = verify["instructions"].replace(marker(denied), marker(granted))
+        reuse = base + ["--reuse", "--set", "default"]
+        self.writes.clear()
+        w.main([arg for arg in reuse if arg != "--apply"])
+        self.assertEqual(api.load(manifest)["verify_git_authorization"], original)
+        self.assertFalse(self.writes)
+        w.main(reuse)
+        self.assertEqual(api.load(manifest)["verify_git_authorization"], dict(original, optimization=granted))
+        self.assertEqual(optimization_grant(verify["instructions"].splitlines()), granted)
+        self.assertFalse(self.writes)
+        with patch.object(w, "member_online_optimization", side_effect=[granted, denied]), self.assertRaises(SystemExit):
+            w.main(reuse)
+        self.assertFalse(self.writes)
+        self.assertEqual(api.load(manifest)["verify_git_authorization"]["optimization"], granted)
+        w.main(reuse + ["--verify-optimization-merge", "deny"])
+        partial = dict(granted, merge="deny")
+        self.assertEqual(api.load(manifest)["verify_git_authorization"], dict(original, optimization=partial))
+        self.assertEqual(optimization_grant(verify["instructions"].splitlines()), partial)
+        verify["instructions"] = verify["instructions"].replace(marker(partial), marker(denied))
+        w.main(reuse)
+        self.assertEqual(api.load(manifest)["verify_git_authorization"], original)
+        self.assertEqual(optimization_grant(verify["instructions"].splitlines()), denied)
 
     def test_new_set_requires_its_own_postfix_choice(self):
         common = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p"]

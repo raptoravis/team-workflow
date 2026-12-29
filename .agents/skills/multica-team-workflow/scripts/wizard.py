@@ -634,6 +634,34 @@ def member_online_ci_branch(old, scope, api):
     return values[0]
 
 
+def member_online_optimization(old, scope, api, actions):
+    """Inherit only unspecified optimization grants from this member's existing Verify nodes."""
+    from native_contract import optimization_grant
+    saved = old.get("verify_git_authorization")
+    if not actions or not isinstance(saved, dict) or saved.get("scope") != scope:
+        return None
+    hint = "、".join("--verify-optimization-" + key for key in actions)
+    agents = _member_online_role_agents(old, scope, api, "verify", hint)
+    if not agents:
+        return None
+    grants = []
+    for agent in agents:
+        if agent.get("archived_at") or agent.get("workspace_id", scope["workspace"]) != scope["workspace"]:
+            raise ValueError("无法核实原 Verify 节点的优化单授权，请核对节点归属和状态")
+        try:
+            # Use the dispatcher's parser, including its default deny for missing markers.
+            grants.append(optimization_grant((agent.get("instructions") or "").splitlines()))
+        except ValueError:
+            raise ValueError("原 Verify 节点的优化单授权无效，请明确指定优化单的三项授权") from None
+    result = {}
+    for key in actions:
+        values = {grant[key] for grant in grants}
+        if len(values) != 1:
+            raise ValueError(f"本套 Verify 节点的优化单授权不一致，请明确指定 --verify-optimization-{key}")
+        result[key] = grants[0][key]
+    return result
+
+
 def member_online_concurrency(old, scope, roles, requested, api, *, remote_ids=None):
     """Read verified online concurrency for reused member roles not overridden on CLI."""
     if (not isinstance(old, dict) or old.get("_recovered")
@@ -1416,6 +1444,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                         set_id=args.set_id, profile=profile.get())
     online_merge = None
     online_ci_branch = None
+    online_optimization = None
     online_concurrency = {}
     remote_ids = {a.get("id") for a in remote if a.get("id")}
     if (not args.team and old and not args.engine_switches
@@ -1474,6 +1503,14 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                 grant_source = copy.deepcopy(grant_source)
                 grant_source["verify_git_authorization"]["ci_branch"] = online_ci_branch
                 print("同步原 Verify 节点的线上 CI 修复授权：", online_ci_branch)
+        if not args.team and old:
+            inherited = tuple(key for key in ("commit", "push", "merge")
+                              if getattr(args, "verify_optimization_" + key, None) is None)
+            online_optimization = member_online_optimization(old, verify_scope, cli, inherited)
+            if online_optimization is not None:
+                grant_source = copy.deepcopy(grant_source)
+                grant_source["verify_git_authorization"]["optimization"] = online_optimization
+                print("同步原 Verify 节点的线上优化单授权", online_optimization)
         options.verify_git_authorization = select_verify_git(
             args, grant_source, verify_scope, interactive,
             default_merge=default_merge, default_ci_branch=default_ci_branch)
@@ -1664,13 +1701,18 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                                      profile=profile.get() or "", expected_actor=user["id"])
     from installation_lock import installation_lock
     with installation_lock(home, "wizard apply"):
-        if online_merge is not None and member_online_merge(old, verify_scope, cli) != online_merge:
-            raise ValueError("Verify 线上合并授权在预览后发生变化，请重新预览")
-        if online_ci_branch is not None and member_online_ci_branch(old, verify_scope, cli) != online_ci_branch:
-            raise ValueError("Verify 线上 CI 修复授权在预览后发生变化，请重新预览")
-        if online_concurrency and member_online_concurrency(
-                selected_manifest, member_scope, roles, concurrency, cli, remote_ids=remote_ids) != online_concurrency:
-            raise ValueError("节点线上并行上限在预览后发生变化，请重新预览")
+        # A fresh session must not serve the preview's cached agent details at apply time.
+        with multica_api.uncached_reads(), api_session():
+            if online_merge is not None and member_online_merge(old, verify_scope, cli) != online_merge:
+                raise ValueError("Verify 线上合并授权在预览后发生变化，请重新预览")
+            if online_ci_branch is not None and member_online_ci_branch(old, verify_scope, cli) != online_ci_branch:
+                raise ValueError("Verify 线上 CI 修复授权在预览后发生变化，请重新预览")
+            if online_optimization is not None and member_online_optimization(
+                    old, verify_scope, cli, tuple(online_optimization)) != online_optimization:
+                raise ValueError("Verify 线上优化单授权在预览后发生变化，请重新预览")
+            if online_concurrency and member_online_concurrency(
+                    selected_manifest, member_scope, roles, concurrency, cli, remote_ids=remote_ids) != online_concurrency:
+                raise ValueError("节点线上并行上限在预览后发生变化，请重新预览")
         stored_host = descriptor(home).get("hostname")
         if stored_host and stored_host != host_name():
             raise ValueError("Cached set belongs to another computer; use --new-set with another --set ID")
@@ -1919,7 +1961,7 @@ def main(argv=None):
     parser.add_argument("--verify-commit", choices=("allow", "deny"), help="Authorize Verify commits on this set's Issue branches")
     for action in ("commit", "push", "merge"):
         parser.add_argument("--verify-optimization-" + action, choices=("allow", "deny"),
-                            help="Independent authorization for optimization (performance, memory, and code quality/simplification) delivery; defaults to deny")
+                            help="优化单独立 Git 授权。首次安装默认 deny，成员更新未指定的项沿用已核实的线上设置")
     parser.add_argument("--verify-ci-branch", choices=CI_DELIVERY,
                         help="目标分支 push 失败的独立交付授权。deny 禁止，manual 提交推送并提 PR，auto 还允许按策略合并")
     parser.add_argument("--verify-merge", choices=("allow", "deny"),

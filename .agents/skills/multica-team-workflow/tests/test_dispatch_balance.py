@@ -142,6 +142,16 @@ class DispatchBalanceTests(unittest.TestCase):
         self.assertEqual(bug_item["assignee_id"], "agent-dev-user")
         self.assertIsNone(opt_item["assignee_id"])
 
+    def test_member_verify_optimization_grant_admits_same_machine_development(self):
+        self.io.agent_tasks["agent-dev"] = [dict(id=f"busy-{n}", status="running") for n in range(3)]
+        item = self.io.add_issue(
+            "opt-member", creator_id="agent-issue",
+            labels=["mtw:type:optimization", "mtw:source:issuebot", "mtw:attempt:0"],
+            metadata={"mtw_native_scope": self.io.scope})
+        report = self.dispatcher().run()
+        self.assertEqual(report["dispatched"], 1, report)
+        self.assertEqual(item["assignee_id"], "agent-dev-user")
+
     def test_lower_load_does_not_override_workspace_or_preferred_verifier(self):
         for role in ("dev", "review", "verify"):
             self.io.agent_tasks[f"agent-{role}"] = [dict(id="busy", status="running")]
