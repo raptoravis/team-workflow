@@ -246,6 +246,48 @@ class CaseContracts(unittest.TestCase):
             execute.return_value.returncode = 0
             self.assertEqual(len(cases.validate_patch(root, dict(base=base))), 2)
 
+    def test_runtime_images_are_pinned_in_git_candidates_and_verification_snapshots(self):
+        import runtime_bundle
+        source = self.root / "source"
+        files = {"scripts/native_dispatch.py": b"x=1\n", "tests/contracts.py": b"pass\n",
+                 "avatars/qa.png": b"\x89PNG\r\n\x1a\noriginal",
+                 "avatars/qa-blue.png": b"\x89PNG\r\n\x1a\npalette"}
+        for rel, body in files.items():
+            target = source / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body)
+        root = self.root / "case"
+        # Git worktrees already contain all tracked runtime assets before snapshot().
+        candidate = root / "candidate"
+        import shutil
+        shutil.copytree(source, candidate)
+        case = dict(base=cases.snapshot(candidate, candidate))
+        for rel in ("avatars/qa.png", "avatars/qa-blue.png"):
+            self.assertEqual(case["base"].get(rel), hashlib.sha256(files[rel]).hexdigest())
+        (candidate / "scripts/native_dispatch.py").write_bytes(b"x=2\n")
+        (candidate / "tests/test_rsi_image_snapshot.py").write_bytes(b"assert True\n")
+        with patch.object(cases.subprocess, "run") as execute:
+            execute.return_value.returncode = 0
+            changed = cases.validate_patch(root, case)
+        self.assertEqual(set(changed), {"scripts/native_dispatch.py", "tests/test_rsi_image_snapshot.py"})
+        verified = root / "verification/multica-team-workflow"
+        self.assertEqual(runtime_bundle._files(candidate), runtime_bundle._files(verified))
+        (candidate / "avatars/qa.png").write_bytes(b"changed image")
+        with self.assertRaisesRegex(ValueError, "超出允许"):
+            cases.validate_patch(root, case)
+        (candidate / "avatars/qa.png").unlink()
+        with self.assertRaisesRegex(ValueError, "删除或重定向"):
+            cases.validate_patch(root, case)
+
+    def test_snapshot_does_not_include_arbitrary_binary_images(self):
+        source = self.root / "source"
+        for rel in ("avatars/qa.png", "avatars/nested/private.png", "other/private.png", "private.bin"):
+            target = source / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"opaque binary")
+        manifest = cases.snapshot(source, self.root / "candidate")
+        self.assertEqual(set(manifest), {"avatars/qa.png"})
+
     def test_local_server_repair_requires_regression_and_cannot_change_controller(self):
         source = self.root / "source"
         for name in ("scripts/doki_local_server.py", "scripts/project_rsi_cases.py", "tests/contracts.py"):

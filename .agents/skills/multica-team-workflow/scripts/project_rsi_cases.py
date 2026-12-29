@@ -203,7 +203,7 @@ def packet(state, item, api):
 
 
 def snapshot(source, target):
-    """A repair candidate contains workflow code only, excluding caches and local credentials."""
+    """Pin workflow code and runtime images, excluding caches and local credentials."""
     require(source.is_dir() and source.resolve() == source, "MTW 源码路径无效")
     manifest = {}
     for path in sorted(source.rglob("*")):
@@ -211,7 +211,8 @@ def snapshot(source, target):
         if any(x.startswith(".") or x in {"__pycache__", "node_modules"} for x in rel.parts):
             continue
         require(not path.is_symlink() and path.resolve() == path, "源码重定向")
-        if not path.is_file() or path.suffix not in {".py", ".mjs", ".tmpl", ".md", ".txt", ".json"}:
+        runtime_image = rel.parent == Path("avatars") and path.suffix == ".png"
+        if not path.is_file() or not (runtime_image or path.suffix in {".py", ".mjs", ".tmpl", ".md", ".txt", ".json"}):
             continue
         body = path.read_bytes()
         dest = target / rel
