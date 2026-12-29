@@ -55,6 +55,20 @@ class StageTwo(unittest.TestCase):
         })
         self.assertEqual(self.worker.stage2_plan()["targets"], [vf.SHA_MERGED, vf.SHA_TIP])
 
+    def test_task_recipes_require_current_target_check_receipt(self):
+        self.worker.stage2_plan()
+        with patch.object(self.worker, "_task_recipes", return_value=[dict(name="test")]) as loader:
+            self.assertNotIn("task_recipes", self.worker.stage2_target())
+            loader.assert_not_called()
+            self.assertTrue(self.check()["ok"])
+            result = self.worker.stage2_target()
+            self.assertEqual(result["task_recipes"], [dict(name="test")])
+            self.assertEqual(loader.call_args.args[2]["head"], vf.SHA_MERGED)
+            self.meta["mtw_consumed"] = self.ticket
+            loader.reset_mock()
+            self.assertNotIn("task_recipes", self.worker.stage2_target())
+            loader.assert_not_called()
+
     def test_real_dispatch_handoff_with_reclaimed_metadata_to_finalization(self):
         cfg, io = di.NativeDispatchTests()._merged_issue()
         item = io.issues["bug-same-tree"]

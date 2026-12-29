@@ -363,7 +363,12 @@ class Doki330PinnedReplayTests(unittest.TestCase):
                 self.assertEqual(refs, [iq.DOKI_330_BASE, merged, iq.DOKI_330_BASE, tip])
 
     def test_verify_instructions_document_doki_330_pinned_replay(self):
-        text = instructions.template("multica-verifybot-gatekeeper")
+        from verify_recipes import select
+        generic = instructions.template("multica-verifybot-gatekeeper")
+        self.assertNotIn("verifyDoki330PinnedDraft", generic)
+        recipe, = select(iq.DOKI, "dev", dict(id=iq.DOKI_330_ISSUE), "mtw:verify:stage-2",
+                         dict(base=iq.DOKI_330_BASE, tree=iq.DOKI_330_TREE))
+        text = generic + recipe["instructions"]
         for token in (
             "verifyDoki330PinnedDraft",
             iq.DOKI_330_PACK_ID,
