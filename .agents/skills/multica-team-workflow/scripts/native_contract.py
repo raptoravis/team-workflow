@@ -625,6 +625,46 @@ def parse_candidate(raw: object, *, allow_legacy: bool = False) -> Candidate | N
     )
 
 
+def parse_tested(raw, *, allow_legacy=False, allow_skip_review=False):
+    """Parse mtw_tested: V_TICKET:R_TICKET:C using the stage's candidate format."""
+    if not isinstance(raw, str):
+        return None
+    parts = raw.split(":", 2)
+    if len(parts) != 3:
+        return None
+    v_ticket, r_ticket, cand_raw = parts
+    review_ok = bool(parse_ticket(r_ticket)) or (allow_skip_review and r_ticket == "skip-review")
+    if not parse_ticket(v_ticket) or not review_ok:
+        return None
+    cand = parse_candidate(cand_raw, allow_legacy=allow_legacy)
+    if not cand:
+        return None
+    return dict(raw=raw, verify_ticket=v_ticket, review_ticket=r_ticket, review_chain=f"{r_ticket}:{cand_raw}", candidate=cand)
+
+
+def parse_published(raw, *, allow_legacy=False, allow_skip_review=False):
+    """Parse mtw_published: P:PR:COMMIT:V:R:C."""
+    if not isinstance(raw, str):
+        return None
+    parts = raw.split(":", 3)
+    if len(parts) != 4:
+        return None
+    p_ticket, pr_str, commit, tested_raw = parts
+    if not parse_ticket(p_ticket) or not pr_str.isdigit() or int(pr_str) < 1 or not valid_sha(commit):
+        return None
+    tested = parse_tested(tested_raw, allow_legacy=allow_legacy, allow_skip_review=allow_skip_review)
+    if not tested:
+        return None
+    return dict(
+        raw=raw,
+        deliver_ticket=p_ticket,
+        pr=int(pr_str),
+        commit=commit,
+        tested_raw=tested_raw,
+        tested=tested,
+    )
+
+
 def scope_digest(config):
     values = [config[k] for k in ("workspace", "project", "repository", "branch")]
     return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()[:16]

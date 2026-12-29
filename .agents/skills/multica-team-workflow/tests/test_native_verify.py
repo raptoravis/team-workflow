@@ -270,7 +270,7 @@ class FakeVerifyIO:
             sep = "\0" if "-z" in args else "\n"
             return 0, sep.join(st["diff_names"].get("staged", [])), ""
         if args[:2] == ("diff", "--name-only"):
-            return 0, "\n".join(st["diff_names"].get(args[2], [])), ""
+            return 0, ("\0" if "-z" in args else "\n").join(st["diff_names"].get(args[2], [])), ""
         raise AssertionError(f"Unexpected git call: {args}")
 
     def gh(self, *args, parse_json=True):
@@ -297,7 +297,12 @@ class FakeVerifyIO:
         if args[:2] == ("pr", "edit"):
             return ""
         if args[:2] == ("pr", "view"):
-            return copy.deepcopy(gh["pr_view"][args[2]])
+            view = copy.deepcopy(gh["pr_view"][args[2]])
+            if view.get("state") == "MERGED" and args[-1] == nv.stage2.PR_FIELDS:
+                view.setdefault("number", int(args[2]))
+                view.setdefault("isCrossRepository", False)
+                view.setdefault("headRefName", f"fix/issue-{ISSUE_ID}")
+            return view
         if args[:2] == ("pr", "checks"):
             return copy.deepcopy(gh["pr_checks"])
         if args[:2] == ("pr", "merge"):
@@ -402,6 +407,8 @@ class NativeVerifyTests(unittest.TestCase):
             "mtw_remote": f"fix/issue-{ISSUE_ID}",
             "mtw_published": pub,
         }
+        if stage == "mtw:verify:stage-2":
+            meta["mtw_merged"] = f"910:{SHA_MERGED}"
         if extra_meta:
             meta.update(extra_meta)
         io.issues[ISSUE_ID] = {

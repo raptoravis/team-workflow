@@ -2288,6 +2288,11 @@ def load_pinned_release_snapshot(
     return blobs, hashes
 
 
+def stage2_replay_for(repository, branch, issue):
+    """Explicit adapter registration. An issue cannot select a different runner or private resource."""
+    return {(DOKI, "dev", DOKI_330_ISSUE): DOKI_330_CASE}.get((repository, branch, issue))
+
+
 def authorize_doki_330_pinned(request: dict):
     """Bind DOKI-330 pinned snapshot replay strictly to its ticket, active Verify Run, slot 1, lease, and reviewed tree."""
     import doki_local_server as server
@@ -2303,7 +2308,7 @@ def authorize_doki_330_pinned(request: dict):
         "packId", "versionId", "baseSha", "tree", "baseline", "contentHash", "nonce",
     }
     require(isinstance(request, dict) and set(request) == allowed_keys, "invalid pinned replay request fields")
-    require(request["action"] == "pinned_replay"
+    require(request["action"] in ("pinned_replay", "confirm_pinned_replay")
             and request["issue"] == DOKI_330_ISSUE
             and type(request["slot"]) is int and request["slot"] == DOKI_330_SLOT
             and request["packId"] == DOKI_330_PACK_ID
@@ -2336,12 +2341,18 @@ def authorize_doki_330_pinned(request: dict):
         api.workspace_id.set(state["workspace"])
         api.profile.set(state.get("profile") or None)
         with api.uncached_reads():
-            item, meta, claim, _, run = verify_worker_claim(
-                api.cli, DOKI_330_ISSUE, roles=("verify",), stage="mtw:verify:stage-1",
+            from native_verify import VERIFY_STAGES
+            import stage2_acceptance as stage2
+            original = api.cli("issue", "get", DOKI_330_ISSUE)
+            stage = obj(original.get("metadata", {}).get("mtw_native_claim")).get("stage")
+            require(stage in ("mtw:verify:stage-1", stage2.STAGE), "acceptance ticket required")
+            item, meta, claim, labels, run = verify_worker_claim(
+                api.cli, DOKI_330_ISSUE, roles=("verify",), stage=stage, issue=original,
                 workspace=state["workspace"], project=state["project"],
                 scope=scope_digest(state), forbid_result=True, expected_run_id=request["run"],
             )
-            require(scoped(item, state) and item.get("identifier") == DOKI_330_IDENTIFIER
+            require(labels & VERIFY_STAGES == {stage} and claim["stage"] == stage
+                    and scoped(item, state) and item.get("identifier") == DOKI_330_IDENTIFIER
                     and claim.get("agent") in state["verify"] and claim.get("run_id") == run,
                     "DOKI-330 verify ownership mismatch")
             pf = obj(meta.get("mtw_native_preflight"))
@@ -2351,15 +2362,6 @@ def authorize_doki_330_pinned(request: dict):
             require(len(active) == 1 and active[0].get("id") == run and active[0].get("status") == "running"
                     and active[0].get("agent_id") == claim["agent"] and active[0].get("issue_id") == DOKI_330_ISSUE
                     and active[0].get("workspace_id") == state["workspace"], "active verify run mismatch")
-            cand = parse_candidate(meta.get("mtw_candidate"))
-            files = obj(meta.get("mtw_candidate_files"))
-            require(cand and cand["tree"] == DOKI_330_TREE and cand["base"] == cand["head"] == DOKI_330_BASE
-                    and cand["merge"] == cand["remote"] == "-" and files.get("candidate") == cand["raw"]
-                    and meta.get("mtw_review_input") == meta.get("mtw_reviewed") == claim.get("input")
-                    and str(claim.get("input")).endswith(":" + cand["raw"])
-                    and not any(k in meta for k in ("mtw_pr", "mtw_merged", "mtw_published", "mtw_delivery",
-                                                    "mtw_merge_request", "mtw_human_action", "mtw_native_handoff")),
-                    "reviewed candidate metadata mismatch")
             binding_path = home / "project-rsi-binding.json"
             daemon_id = (api.load(binding_path).get("daemon") if binding_path.is_file()
                          else api.cli("daemon", "status").get("daemon_id"))
@@ -2370,8 +2372,24 @@ def authorize_doki_330_pinned(request: dict):
             require(worktree.resolve() == worktree and record["state"] == "ready"
                     and record["base_sha"] == DOKI_330_BASE and repository_id(worktree) == DOKI
                     and Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
-                    == Path(common).resolve()
-                    and git(worktree, "branch", "--show-current") == record["branch"]
+                    == Path(common).resolve(), "issue worktree identity mismatch")
+            if stage == stage2.STAGE:
+                target, receipt = stage2.authorize_replay(home, state, item, claim, worktree, DOKI_330_CASE)
+                require(target["base"] == DOKI_330_BASE and target["reviewed_tree"] == DOKI_330_TREE
+                        and target["tip"] == request["sha"], "pinned review or deployment changed")
+                return worktree, (target, receipt)
+
+            require(request["action"] == "pinned_replay", "unexpected first-stage confirmation")
+            cand = parse_candidate(meta.get("mtw_candidate"))
+            files = obj(meta.get("mtw_candidate_files"))
+            require(cand and cand["tree"] == DOKI_330_TREE and cand["base"] == cand["head"] == DOKI_330_BASE
+                    and cand["merge"] == cand["remote"] == "-" and files.get("candidate") == cand["raw"]
+                    and meta.get("mtw_review_input") == meta.get("mtw_reviewed") == claim.get("input")
+                    and str(claim.get("input")).endswith(":" + cand["raw"])
+                    and not any(k in meta for k in ("mtw_pr", "mtw_merged", "mtw_published", "mtw_delivery",
+                                                    "mtw_merge_request", "mtw_human_action", "mtw_native_handoff")),
+                    "reviewed candidate metadata mismatch")
+            require(git(worktree, "branch", "--show-current") == record["branch"]
                     and git(worktree, "rev-parse", "HEAD") == DOKI_330_BASE
                     and git(worktree, "cat-file", "-t", DOKI_330_TREE) == "tree"
                     and not git(worktree, "diff", "--cached", "--name-only", DOKI_330_TREE, "--")
@@ -2381,14 +2399,13 @@ def authorize_doki_330_pinned(request: dict):
             changed = git(worktree, "diff", "--name-only", "--no-renames",
                           DOKI_330_BASE, DOKI_330_TREE, "--").splitlines()
             require(sorted(changed) == sorted(files["files"]), "candidate file list mismatch")
-            return worktree, changed
+            require(git(repo, "merge-base", DOKI_330_BASE, request["sha"]) == DOKI_330_BASE
+                    and not git(repo, "diff", "--name-only", DOKI_330_BASE, request["sha"], "--", *changed),
+                    "candidate files drifted on dev")
+            return worktree, None
 
-    worktree, changed = verify_claim_and_worktree()
+    worktree, replay = verify_claim_and_worktree()
     sha = request["sha"]
-    require(git(repo, "merge-base", DOKI_330_BASE, sha) == DOKI_330_BASE
-            and not git(repo, "diff", "--name-only", DOKI_330_BASE, sha, "--", *changed),
-            "candidate files drifted on dev")
-
     root = server.server_root()
     inst = (server._read_state_checked(root) or {}).get("instances", {}).get(sha)
     require(isinstance(inst, dict), "managed local server instance unavailable")
@@ -2405,7 +2422,7 @@ def authorize_doki_330_pinned(request: dict):
     require(version.get("mode") == "local" and version["deployed_sha"] == version["catalog_sha"] == sha,
             "local dev deployment SHA mismatch")
     doki_story.verify_slot(request)
-    return repo, worktree, snapshot
+    return repo, worktree, snapshot, replay
 
 
 def run_doki_330_pinned_replay(
@@ -2416,8 +2433,10 @@ def run_doki_330_pinned_replay(
     *,
     expected_baseline: str,
     expected_content_hash: str,
+    target=None,
 ) -> dict:
-    """Replay the verified pinned snapshot in an ephemeral isolated directory on BASE and candidate TREE."""
+    """The review tree is never used as an executable stage-two target."""
+    ref = target["target"] if target else DOKI_330_TREE
     python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     require(python.is_file(), "backend test interpreter missing")
     with tempfile.TemporaryDirectory(prefix="mtw-doki330-pinned-") as tmp:
@@ -2435,7 +2454,7 @@ def run_doki_330_pinned_replay(
         }), encoding="utf-8")
 
         results = {}
-        for mode, tree_ref in (("base", DOKI_330_BASE), ("candidate", DOKI_330_TREE)):
+        for mode, tree_ref in (("base", DOKI_330_BASE), ("candidate", ref)):
             src = root / f"src-{mode}"
             extract(worktree, src, tree_ref, False)
             backend = src / "backend"
@@ -2483,7 +2502,9 @@ def run_doki_330_pinned_replay(
         "packId": DOKI_330_PACK_ID,
         "pinnedVersionId": DOKI_330_VERSION_ID,
         "baseSha": DOKI_330_BASE,
-        "candidateTree": DOKI_330_TREE,
+        "candidateTree": target["tree"] if target else DOKI_330_TREE,
+        **({"reviewedCandidateTree": DOKI_330_TREE, "verifiedMergedCommit": target["merged"],
+            "verifiedTarget": ref, "verifiedTree": target["tree"]} if target else {}),
         "snapshotHashes": hashes,
         "isolation": {
             "network": "denied",
@@ -2498,7 +2519,18 @@ def run_doki_330_pinned_replay(
 
 
 def execute_doki_330_pinned(request: dict) -> dict:
-    repo, worktree, snapshot = authorize_doki_330_pinned(request)
+    repo, worktree, snapshot, replay = authorize_doki_330_pinned(request)
+    target = None
+    if replay:
+        target, receipt = replay
+        key = target["replay"]
+        # The slot proof is fresh for each call. The confirmation must still
+        # belong to the same live browser, server lease, draft and run.
+        binding = {k: v for k, v in request.items() if k not in ("action", "nonce")}
+        if request["action"] == "confirm_pinned_replay":
+            receipt.update_replay(key, phase="confirm", binding=binding)
+            return dict(confirmed=target["target"], tree=target["tree"])
+        stamp = receipt.update_replay(key, phase="begin", binding=binding)
     blobs, hashes = load_pinned_release_snapshot(
         snapshot,
         pack_id=request["packId"],
@@ -2506,11 +2538,16 @@ def execute_doki_330_pinned(request: dict) -> dict:
         expected_baseline=request["baseline"],
         expected_content_hash=request["contentHash"],
     )
-    return run_doki_330_pinned_replay(
+    result = run_doki_330_pinned_replay(
         worktree, repo, blobs, hashes,
         expected_baseline=request["baseline"],
         expected_content_hash=request["contentHash"],
+        target=target,
     )
+    if replay:
+        # Not a pass yet: the browser must also read back the live draft.
+        receipt.update_replay(key, phase="tested", binding=binding, expected=stamp)
+    return result
 
 
 def _is_link_or_junction(path: Path) -> bool:

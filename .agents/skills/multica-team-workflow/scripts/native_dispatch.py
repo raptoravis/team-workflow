@@ -51,6 +51,7 @@ from feishu_notify import FeishuNotifier, actionable_system_block, intervention_
 from native import native_state
 from native_autopilots import DEV_INTERVAL_MINUTES, GENERAL_RULES, PROJECT_REPORTS, TERMINAL, execution_history, general_rule_matches, legacy_specs, rule_specs
 from intake_handoff import parse_intake_receipt, parse_intake_requests
+import stage2_acceptance as stage2
 from native_contract import (
     BOT_PAUSE_PREFIX,
     BRANCH_CI_MARKER,
@@ -4191,10 +4192,12 @@ class NativeDispatcher:
             if merged_meta != f"{pr_str}:{merged_sha}" or not all(valid_sha(s) for s in (merged_sha, tip_sha, tree_sha)):
                 return None, "invalid_merged_or_sha"
             tested_list = tested_shas.split(",")
-            pub_parts = meta.get("mtw_published", "").split(":")
-            pr_commit = pub_parts[2] if len(pub_parts) >= 4 and valid_sha(pub_parts[2]) else None
-            cand_parts = meta.get("mtw_candidate", "").split(":")
-            pr_base = cand_parts[1] if len(cand_parts) >= 2 and valid_sha(cand_parts[1]) else None
+            pub = stage2.publication(dict(meta=meta, claim=claim or {}, stage=stage,
+                                          work_type=CATALOG_LABEL if CATALOG_LABEL in labels_set else None))
+            if not pub or len(tested_list) != len(set(tested_list)):
+                return None, "invalid_verified_evidence"
+            pr_commit = pub["commit"]
+            pr_base = pub["tested"]["candidate"]["base"]
             expected_shas = list(dict.fromkeys([merged_sha, tip_sha]))
             if tested_list != expected_shas:
                 safe_single = (

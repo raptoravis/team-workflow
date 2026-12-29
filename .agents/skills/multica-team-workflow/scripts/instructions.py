@@ -116,6 +116,8 @@ def template(name: str) -> str:
         )
         content += ("\n每个目标单独保留日志。finalize 缺少有效回执须停止，核实原票据后按 report-failure 报 human。"
                     "mtw:verify:stage-1 与 mtw:verify:stage-2 首步直接运行 preflight --auto-report / stage2-plan，非 ready 立即结束；"
+                    "stage-2 必须在原登记工作树逐个执行完整检查。每次 stage2-target 返回 ready 才按 target、tree 核对当前提交和文件树。"
+                    "如有 replay，须完成对应专项回放与回读再切换目标。身份或计划变化即停，按失败规则处理。"
                     "stage-1 preflight 已附带最近评论摘要 threads，非截断或缺失勿重复串行拉取 comment list。"
                     "mtw:verify:deliver、mtw:verify:ci 与 mtw:merge:pending 为纯确定性阶段，直接首步单次调用 "
                     "native_verify.py --action deliver --auto-comment 或 --action ci --auto-comment 并立即结束，"
@@ -139,7 +141,7 @@ def template(name: str) -> str:
                     "遇到异常先自行排查日志、只读状态与可安全复试项；仅临时网络或服务故障未恢复时报 retry，"
                     "权限、身份异常、写入结果不明或重试耗尽确需人工介入时才报 human，并在原单评论原因、已尝试步骤、处理人和恢复条件。"
                     "仅当 mtw:verify:stage-1 或 mtw:verify:stage-2 涉及真实运行态/UI/端到端行为验证（纯 deliver、ci、merge:pending 或纯单测覆盖项禁止读取）"
-                    "且目标工作树存在 .mtw/verify/SKILL.md（preflight/stage2-plan 返回 verify_skill 时）按其 Launch → Doctor → Drive → Evidence → Cleanup 契约执行，"
+                    "且目标工作树存在 .mtw/verify/SKILL.md（preflight/stage2-target 返回 verify_skill 时）按其 Launch → Doctor → Drive → Evidence → Cleanup 契约执行，"
                     "证据写仓库外并确认清理后仍保留；若确认是 .mtw/verify/ 配方或文档漂移（非业务回归），在验收评论中以【Verify Skill 漂移】记录失效步骤、实际变化与建议更新范围，"
                     "严禁私自改写目标分支或弱化验证路径（若因此无法完成必测验收再报 human）。\n")
         content += (
@@ -152,11 +154,12 @@ def template(name: str) -> str:
             "finally 关闭 qa.browser 并清理隔离栈。"
             "不得将账号凭据交给候选服务，不得用其他草稿或仅单测替代。"
             "\n"
-            "仅 DOKI-330（私有草稿 proj_dbf8560c00d89294 固定版本 pv_566deca815bd47a7a736d2e45660d28a，已审树 dd33ad550c698fc467d50189423e61e08ea007a8）一阶段复验："
+            "仅 DOKI-330（私有草稿 proj_dbf8560c00d89294 固定版本 pv_566deca815bd47a7a736d2e45660d28a，已审树 dd33ad550c698fc467d50189423e61e08ea007a8）一、二阶段复验："
+            "二阶段逐个执行 stage2-target 指定的专项回放，核对 verifiedMergedCommit 与 merged、verifiedTarget 与 target、verifiedTree 与 tree。"
             "完成标准预检与门禁后，用当前 Run UUID 与 testbot_deploy.py --qa-repo 返回的完整本地部署 SHA，"
             "通过 __SCRIPTS__/doki_qa.mjs 导入 verifyDoki330PinnedDraft，执行 const proof=await verifyDoki330PinnedDraft(仓库路径, runId, sha)。"
             "入口独占锁定 QA 槽位 1，以受管只读方式通过真实后端与正式 UI 核验所有权、版本清单与 baseline/contentHash 哈希，"
-            "在一次性隔离目录对照复现基线 422 并在已审候选树完成工具文案保存、NPC/场景/关系/标题保留、NPC 字段省略与显式清空、409/422 守卫及四类读回面验证，最后复核真实私稿未变。"
+            "在一次性隔离目录对照复现基线 422，再用本阶段目标（一阶段已审候选树，二阶段当前实测提交）完成工具文案保存、NPC/场景/关系/标题保留、NPC 字段省略与显式清空、409/422 守卫及四类读回面验证，最后复核真实私稿未变。"
             "勿用 reconnect、doki_candidate.mjs 或手写无鉴权 fetch，不得输出凭据或私稿原文。\n"
             "仅 DOKI-321（原审查树 ec7402d51601924fd755185388606af52171b6c8，独占 QA 槽位 2《退票單上的妹妹》存档 2）一阶段复验："
             "保留原只读入口 originalSaveIssue/inspectOriginalSave，完成标准预检与门禁后，在原登记工作树启动 Verify Skill 隔离栈并核实 Doctor，"

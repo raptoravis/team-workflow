@@ -1879,6 +1879,7 @@ class NativeDispatchTests(unittest.TestCase):
                     "role": "verify",
                     "stage": "mtw:verify:stage-2",
                     "run_id": "run-s2",
+                    "input": pub,
                     "state": "assigned",
                 }),
                 "mtw_pr": "907",
@@ -2966,7 +2967,8 @@ class NativeDispatchTests(unittest.TestCase):
             item2["metadata"]["mtw_ticket"] = t_s2
             item2["metadata"]["mtw_result"] = f"{t_s2}:passed"
             item2["metadata"]["mtw_verified"] = f"{t_s2}:89:{merge_sha2}:{merge_sha2}:{tree_sha2}:2:{merge_sha2}"
-            claim2 = dict(ticket=t_s2, agent="agent-verify", role="verify", stage="mtw:verify:stage-2", run_id="r-s2")
+            claim2 = dict(ticket=t_s2, agent="agent-verify", role="verify", stage="mtw:verify:stage-2",
+                          run_id="r-s2", input=pub2)
             d2._process_dev_handoff(item2, claim2, {"id": "r-s2", "agent_id": "agent-verify", "status": "completed"})
 
             self.assertEqual(item2["status"], "done")

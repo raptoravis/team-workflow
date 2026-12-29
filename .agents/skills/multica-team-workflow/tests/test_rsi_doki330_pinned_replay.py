@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -255,11 +255,13 @@ class Doki330PinnedReplayTests(unittest.TestCase):
                 patch.object(iq, "git", side_effect=fake_git),
                 patch.object(iq, "qa_versions", return_value=version_info),
                 patch.object(doki_story, "verify_slot") as slot_mock,
-                patch.object(api, "cli", return_value=[active_run]),
+                patch.object(api, "cli", side_effect=lambda *a: item if a[:2] == ("issue", "get") else [active_run]),
                 patch("dispatch_runtime.verify_worker_claim",
                       return_value=(item, meta, claim, {"mtw:verify:stage-1"}, run_id)) as claim_mock,
             ):
-                got_repo, got_wt, got_snap = iq.authorize_doki_330_pinned(request)
+                meta["mtw_native_claim"] = json.dumps(claim)
+                got_repo, got_wt, got_snap, replay = iq.authorize_doki_330_pinned(request)
+                self.assertIsNone(replay)
                 self.assertEqual((got_repo, got_wt, got_snap), (repo, wt, snap))
                 slot_mock.assert_called_once_with(request)
                 self.assertEqual(claim_mock.call_args.kwargs["roles"], ("verify",))
@@ -270,6 +272,7 @@ class Doki330PinnedReplayTests(unittest.TestCase):
                 # Reject every out-of-scope mutation.
                 for mutation in (
                     {"action": "other"},
+                    {"action": "confirm_pinned_replay"},
                     {"issue": "00000000-0000-0000-0000-000000000000"},
                     {"slot": 2},
                     {"slot": True},
@@ -299,6 +302,66 @@ class Doki330PinnedReplayTests(unittest.TestCase):
                 with patch.dict(meta, {"mtw_native_preflight": json.dumps({"ticket": ticket, "status": "blocked", "agent": "verify-agent"})}), self.assertRaises(ValueError):
                     iq.authorize_doki_330_pinned(request)
 
+                # Use the same active slot but only the retained post-delivery metadata.
+                for name in ("mtw_candidate", "mtw_review_input", "mtw_reviewed", "mtw_candidate_files"):
+                    meta.pop(name)
+                claim["stage"] = "mtw:verify:stage-2"
+                meta["mtw_native_claim"] = json.dumps(claim)
+                claim_mock.return_value = (item, meta, claim, {claim["stage"]}, run_id)
+                key = dict(name=iq.DOKI_330_CASE, head=sha, tree="b"*40)
+                target = dict(target=sha, tip=sha, merged="e"*40, base=iq.DOKI_330_BASE, tree=key["tree"],
+                              reviewed_tree=iq.DOKI_330_TREE, replay=key)
+                receipt = Mock()
+                with patch("stage2_acceptance.authorize_replay", return_value=(target, receipt)), \
+                        patch.object(iq, "load_pinned_release_snapshot", return_value=({}, {})), \
+                        patch.object(iq, "run_doki_330_pinned_replay", return_value={"passed": True}) as run:
+                    iq.execute_doki_330_pinned(request)
+                    self.assertEqual(run.call_args.kwargs["target"], target)
+                    self.assertEqual(receipt.update_replay.call_args.kwargs["phase"], "tested")
+                    confirmed = iq.execute_doki_330_pinned(dict(request, action="confirm_pinned_replay"))
+                    self.assertEqual(confirmed, dict(confirmed=sha, tree=key["tree"]))
+                    self.assertEqual(receipt.update_replay.call_args.kwargs["phase"], "confirm")
+                    for field in ("tip", "reviewed_tree", "base"):
+                        with patch.dict(target, {field: "f"*40}), self.assertRaises(ValueError):
+                            iq.execute_doki_330_pinned(request)
+                    run.assert_called_once()
+                with patch("stage2_acceptance.authorize_replay", side_effect=ValueError("stale")):
+                    with self.assertRaises(ValueError):
+                        iq.execute_doki_330_pinned(request)
+
+    def test_replay_extracts_each_authorized_commit_and_reports_its_actual_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            python.parent.mkdir(parents=True)
+            python.touch()
+            blobs = {f: b"test" for f in ("pack.json", "source.zip", "assets.json")}
+            refs = []
+            def extract(worktree, path, ref, web):
+                refs.append(ref)
+                (path / "backend/tests").mkdir(parents=True)
+            def run(args, cwd, env, **kwargs):
+                report = Path(args[args.index("--junitxml") + 1])
+                report.write_text(f'<testsuite><testcase name="{iq.DOKI_330_TEST}"/></testsuite>')
+                base = env["MTW_DOKI_330_MODE"] == "base"
+                result = dict(putStatus=422 if base else 200, errorCode="creator_v3_framework_invalid",
+                              onlyInspectLanternRevealBeatChanged=True, modifiedTransitionRejected422=True,
+                              staleBaselineRejected409=True, npcOmitPreservedAfterRecompile=True,
+                              npcExplicitClearPersistedAfterRecompile=True)
+                Path(env["MTW_DOKI_330_PROOF"]).write_text(json.dumps(result))
+                return Mock(returncode=0)
+            with patch.object(iq, "extract", side_effect=extract), patch.object(iq, "run", side_effect=run):
+                merged, tip = "a"*40, "b"*40
+                for sha, tree in ((merged, "c"*40), (tip, "d"*40)):
+                    result = iq.run_doki_330_pinned_replay(
+                        repo, repo, blobs, {}, expected_baseline="baseline", expected_content_hash="hash",
+                        target=dict(target=sha, tree=tree, merged=merged))
+                    self.assertEqual(result["verifiedMergedCommit"], merged)
+                    self.assertEqual(result["verifiedTarget"], sha)
+                    self.assertEqual(result["verifiedTree"], tree)
+                    self.assertEqual(result["reviewedCandidateTree"], iq.DOKI_330_TREE)
+                self.assertEqual(refs, [iq.DOKI_330_BASE, merged, iq.DOKI_330_BASE, tip])
+
     def test_verify_instructions_document_doki_330_pinned_replay(self):
         text = instructions.template("multica-verifybot-gatekeeper")
         for token in (
@@ -308,6 +371,10 @@ class Doki330PinnedReplayTests(unittest.TestCase):
             iq.DOKI_330_TREE,
             "槽位 1",
             "勿用 reconnect",
+            "--action stage2-target",
+            "verifiedMergedCommit",
+            "verifiedTarget",
+            "verifiedTree",
         ):
             self.assertIn(token, text)
 

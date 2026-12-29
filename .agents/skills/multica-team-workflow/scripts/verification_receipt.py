@@ -18,34 +18,65 @@ class Receipt:
         self.identity = digest([key, ctx["ticket"], ctx["stage"], ctx["claim"], ctx["worktree"],
                                 ctx["meta"].get("mtw_candidate"), ctx["meta"].get("mtw_native_preflight"),
                                 Path(__file__).resolve().parents[1].name])
+        if ctx["stage"] == "mtw:verify:stage-2":
+            publication = [ctx["meta"].get(k) for k in ("mtw_pr", "mtw_published", "mtw_remote", "mtw_merged")]
+            self.identity = digest([self.identity, publication])
 
     def read(self, *, expected_spec=None, expected_hash=None):
+        data = self._validated(expected_spec=expected_spec, expected_hash=expected_hash)
+        return data["rows"] if data else []
+
+    def _validated(self, *, expected_spec=None, expected_hash=None):
         try:
             data = json.loads(self.path.read_text(encoding="utf8"))
             if not isinstance(data, dict) or data.get("identity") != self.identity:
-                return []
+                return None
             spec = Path(data["spec"])
             if ((self.trusted and spec != self.trusted) or spec.is_symlink() or spec.resolve() != spec
                     or _file_hash(spec) != data["hash"]):
-                return []
+                return None
             if expected_spec is not None and spec != Path(expected_spec).absolute():
-                return []
+                return None
             if expected_hash is not None and data["hash"] != expected_hash:
-                return []
+                return None
             rows = data["rows"]
             if not isinstance(rows, list) or len(rows) > 2:
-                return []
+                return None
             for row in rows:
                 if not row["logs"] or not row["commands"] or not row["head"] or not row["tree"]:
-                    return []
+                    return None
                 for path, expected in row["logs"]:
                     log_path = Path(path)
                     if (log_path.is_symlink() or not log_path.is_file()
                             or _file_hash(log_path) != expected):
-                        return []
-            return rows
+                        return None
+            return data
         except (KeyError, OSError, TypeError, ValueError):
-            return []
+            return None
+
+    def update_replay(self, key, *, phase, binding, expected=None):
+        """Only the installed adapter may advance the last checked target's replay."""
+        stamp = _file_hash(self.path)
+        data = self._validated()
+        if not data or not data["rows"] or (expected is not None and stamp != expected):
+            raise ValueError("Stale replay receipt")
+        row = data["rows"][-1]
+        if not key or (row["head"], row["tree"]) != (key["head"], key["tree"]):
+            raise ValueError("Replay target changed")
+        marker = digest([key, binding])
+        if phase == "begin":
+            row.pop("replay", None)
+            row.pop("pending_replay", None)
+        elif phase == "tested" and expected is not None:
+            row["pending_replay"] = marker
+        elif phase == "confirm" and row.pop("pending_replay", None) == marker:
+            row["replay"] = key
+        else:
+            raise ValueError("Missing or stale replay result")
+        if _file_hash(self.path) != stamp:
+            raise ValueError("Concurrent check changed receipt")
+        _atomic(self.path, data)
+        return _file_hash(self.path)
 
     def reset(self):
         self.path.unlink(missing_ok=True)

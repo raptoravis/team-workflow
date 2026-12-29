@@ -2431,24 +2431,28 @@ export async function verifyDoki330PinnedDraft(repo, runId, sha, overrides) {
       baseline,
       contentHash,
     }
-    let replay
-    try {
-      const output = await account.withStoryRequest(operation, input => new Promise((resolveOut, rejectOut) => {
+    const invoke = async request => {
+      const output = await account.withStoryRequest(request, input => new Promise((resolveOut, rejectOut) => {
         const child = execFile(server.backendPython, ['-I', '-B', '-X', 'utf8', ISOLATED_SCRIPT, '--doki-330-pinned-replay'], {
           encoding: 'utf8', windowsHide: true, timeout: 420000,
         }, (error, stdout) => error ? rejectOut(error) : resolveOut(stdout))
         child.stdin.on('error', rejectOut)
         child.stdin.end(input)
       }))
-      replay = JSON.parse(output)
-    } catch {
-      throw Error('DOKI-330 isolated pinned replay failed')
+      return JSON.parse(output)
     }
+    const replay = await invoke(operation).catch(() => { throw Error('DOKI-330 isolated pinned replay failed') })
 
     // Confirm the live shared private draft remained completely untouched.
     const after = await readApi('/api/creator/packs/' + packId + '/deck-preview')
     if (after?.packId !== packId || after.versionId !== versionId || after.contentHash !== contentHash) {
       throw Error('Live private draft changed during isolated replay')
+    }
+    if (replay.verifiedTarget) {
+      const confirmation = await invoke({ ...operation, action: 'confirm_pinned_replay' })
+      if (confirmation.confirmed !== replay.verifiedTarget || confirmation.tree !== replay.verifiedTree) {
+        throw Error('Stage-two replay receipt mismatch')
+      }
     }
     return {
       ...replay,

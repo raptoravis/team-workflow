@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 import multica_api
 import baseline_regression
+import stage2_acceptance as stage2
 from check_runtime import check_environment
 from issue_workspace import regression_pr, workspace_names
 from verification_receipt import Receipt, _file_hash
@@ -53,6 +54,8 @@ from native_contract import (
     needs_claim_history,
     optimization_grant,
     parse_candidate,
+    parse_tested,
+    parse_published,
     parse_ticket,
     run_retry_parent,
     valid_sha,
@@ -224,46 +227,6 @@ def issue_labels(item):
 def issue_meta(item):
     meta = item.get("metadata")
     return meta if isinstance(meta, dict) else {}
-
-
-def parse_tested(raw, *, allow_legacy=False, allow_skip_review=False):
-    """Parse mtw_tested: V_TICKET:R_TICKET:C using the stage's candidate format."""
-    if not isinstance(raw, str):
-        return None
-    parts = raw.split(":", 2)
-    if len(parts) != 3:
-        return None
-    v_ticket, r_ticket, cand_raw = parts
-    review_ok = bool(parse_ticket(r_ticket)) or (allow_skip_review and r_ticket == "skip-review")
-    if not parse_ticket(v_ticket) or not review_ok:
-        return None
-    cand = parse_candidate(cand_raw, allow_legacy=allow_legacy)
-    if not cand:
-        return None
-    return dict(raw=raw, verify_ticket=v_ticket, review_ticket=r_ticket, review_chain=f"{r_ticket}:{cand_raw}", candidate=cand)
-
-
-def parse_published(raw, *, allow_legacy=False, allow_skip_review=False):
-    """Parse mtw_published: P:PR:COMMIT:V:R:C."""
-    if not isinstance(raw, str):
-        return None
-    parts = raw.split(":", 3)
-    if len(parts) != 4:
-        return None
-    p_ticket, pr_str, commit, tested_raw = parts
-    if not parse_ticket(p_ticket) or not pr_str.isdigit() or int(pr_str) < 1 or not valid_sha(commit):
-        return None
-    tested = parse_tested(tested_raw, allow_legacy=allow_legacy, allow_skip_review=allow_skip_review)
-    if not tested:
-        return None
-    return dict(
-        raw=raw,
-        deliver_ticket=p_ticket,
-        pr=int(pr_str),
-        commit=commit,
-        tested_raw=tested_raw,
-        tested=tested,
-    )
 
 
 def published_branch_matches(item, branch, sha):
@@ -936,6 +899,8 @@ class NativeVerifier:
         fields = ("mtw_native_claim", "mtw_issue_workspace", "mtw_ci_origin", "mtw_candidate",
                   "mtw_reviewed", "mtw_review_input", "mtw_tested", "mtw_published", "mtw_pr", "mtw_remote",
                   "mtw_delivery_predecessor", "mtw_delivery_resumed")
+        if ctx["stage"] == stage2.STAGE:
+            fields += ("mtw_merged", "mtw_native_preflight", "mtw_human_action", "mtw_native_handoff")
         if (fresh.get("id") != self.issue_id or fresh.get("assignee_id") != self.agent_id
                 or fresh.get("project_id") != self.project or fresh.get("status") != "in_review"
                 or fresh.get("blocked_count") or issue_labels(fresh) != ctx["labels"]
@@ -1361,8 +1326,8 @@ class NativeVerifier:
                 return dict(action="run-checks", ok=False, reasons=["worktree_snapshot_mismatch"])
             targets = []
         else:
-            preflight = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
-            targets = preflight.get("targets", []) if isinstance(preflight, dict) else []
+            preflight = self._checked_stage2_plan(ctx, stage2.publication(ctx))
+            targets = preflight["targets"] if preflight else []
             if before_errors:
                 if (before and len(targets) == 2 and before["head"] == targets[1]
                         and previous and previous[0]["head"] == targets[0]):
@@ -1371,10 +1336,8 @@ class NativeVerifier:
                 else:
                     receipt.reset()
                 return dict(action="run-checks", ok=False, reasons=before_errors)
-            if (not isinstance(targets, list) or not 1 <= len(targets) <= 2 or not before
-                    or preflight.get("ticket") != ctx["ticket"] or preflight.get("status") != "ready"
-                    or preflight.get("agent") != self.agent_id or before["branch"] or before["merge"] != "-"
-                    or before["tree"] != self.io.git(worktree, "rev-parse", "HEAD^{tree}")[1]):
+            if (not targets or not stage2.clean_target(
+                    before, targets, self.io.git(worktree, "rev-parse", "HEAD^{tree}")[1])):
                 return dict(action="run-checks", ok=False, reasons=["invalid_stage2_checkout"])
             try:
                 ev_dir = resolve_evidence_dir(ev_base / before["head"], worktree)
@@ -1389,6 +1352,8 @@ class NativeVerifier:
                     previous = previous[:1]
                 if [r["head"] for r in previous] + [before["head"]] != targets[:len(previous)+1]:
                     return dict(action="run-checks", ok=False, reasons=["unexpected_stage2_target"])
+                if not stage2.replays_complete(self, previous):
+                    return dict(action="run-checks", ok=False, reasons=["missing_stage2_replay"])
                 receipt.retain(path, fingerprint, previous)
         try:
             ev_dir.mkdir(parents=True, exist_ok=True)
@@ -1442,7 +1407,7 @@ class NativeVerifier:
         all_passed = all(row["passed"] for row in results)
         after, after_errs = self._inspect_worktree(worktree, expect_clean_unstaged=True)
         tree_unchanged = bool(before and after and before["tree"] == after["tree"] and before["head"] == after["head"])
-        if self.runtime_home and (not after or not before or before["branch"] != after["branch"]
+        if (self.runtime_home or not stage_one) and (not after or not before or before["branch"] != after["branch"]
                                   or before["merge"] != after["merge"]):
             tree_unchanged = False
         upstream_failed = None
@@ -2397,16 +2362,87 @@ class NativeVerifier:
     # ------------------------------------------------------------------
     # Action: stage2-plan (avoids double-running when TIP drift is .mtw/-only or disjoint)
     # ------------------------------------------------------------------
-    def _stage2_drift_disjoint(self, worktree, *, base_sha, commit_sha, drift_files):
-        if is_metadata_only_paths(drift_files):
-            return True
-        if not valid_sha(base_sha) or not valid_sha(commit_sha) or not drift_files:
-            return False
-        rc, pr_diff, _ = self.io.git(worktree, "diff", "--name-only", f"{base_sha}..{commit_sha}", check=False)
-        if rc != 0:
-            return False
-        pr_files = [p.strip() for p in pr_diff.splitlines() if p.strip()]
-        return is_disjoint_drift_paths(pr_files, drift_files)
+    def _stage2_paths(self, worktree, start, end):
+        # Treat both sides of a rename as changes. Preserve newlines and whitespace in paths.
+        _, output, _ = self.io.git(worktree, "diff", "--name-only", f"{start}..{end}", "--no-renames", "-z", "--")
+        return [name for name in output.split("\0") if name]
+
+    def _stage2_drift(self, worktree, pub, start, end):
+        if start == end:
+            return "same"
+        changed = self._stage2_paths(worktree, start, end)
+        if is_metadata_only_paths(changed):
+            return "metadata"
+        try:
+            paths = self._stage2_paths(worktree, pub["tested"]["candidate"]["base"], pub["commit"])
+        except RuntimeError:
+            return "overlap"  # Cannot prove independence, so test both commits.
+        return "disjoint" if is_disjoint_drift_paths(paths, changed) else "overlap"
+
+    def _checked_stage2_plan(self, ctx, pub):
+        pf = stage2.plan(ctx, pub)
+        if not pf or not ctx["worktree"]:
+            return None
+        merged, tip = pub["merged"], pf["tip"]
+        rc, _, _ = self.io.git(ctx["worktree"], "merge-base", "--is-ancestor", merged, tip, check=False)
+        if rc:
+            return None
+        drift = self._stage2_drift(ctx["worktree"], pub, merged, tip)
+        expected = [merged, tip] if drift == "overlap" else [merged]
+        return pf if pf["targets"] == expected else None
+
+    def _stage2_pr(self, pub, meta):
+        pr = self.io.gh("pr", "view", str(pub["pr"]), "--repo", self.repo, "--json", stage2.PR_FIELDS)
+        return stage2.matching_pr(pub, meta, self.branch, pr)
+
+    def _stage2_proof(self, ctx, pf):
+        """Check the current detached target and its complete, ordered receipt prefix."""
+        worktree = ctx["worktree"]
+        if not pf or not worktree:
+            return None
+        before, errors = self._inspect_worktree(worktree)
+        if errors or not stage2.clean_target(before, pf["targets"], self.io.git(worktree, "rev-parse", "HEAD^{tree}")[1]):
+            return None
+        receipt = Receipt(self, ctx)
+        rows = receipt.read()
+        index = pf["targets"].index(before["head"])
+        if (not rows or [r["head"] for r in rows] != pf["targets"][:index+1]
+                or rows[-1]["tree"] != before["tree"] or not stage2.replays_complete(self, rows[:-1])
+                or not self._current_assignment(ctx, require_active=True)):
+            return None
+        return rows
+
+    def stage2_target(self):
+        """Read-only handoff for an installed acceptance adapter after run-checks."""
+        return self._stage2_target(self._load_context())
+
+    def _stage2_target(self, ctx):
+        def stop(reason):
+            return dict(action="stage2-target", outcome="human", reasons=[reason])
+        if ctx["reasons"]:
+            return stop(ctx["reasons"][0])
+        pub = stage2.publication(ctx)
+        pf = self._checked_stage2_plan(ctx, pub)
+        if not pf:
+            return stop("invalid_stage2_plan")
+        try:
+            if not self._stage2_pr(pub, ctx["meta"]):
+                return stop("stage2_pr_mismatch")
+        except RuntimeError as exc:
+            if not _is_transient_network_error(exc):
+                raise
+            return dict(action="stage2-target", outcome="retry", reasons=["transient_network_error"])
+        rows = self._stage2_proof(ctx, pf)
+        if not rows:
+            return stop("missing_or_stale_check_receipt")
+        target = rows[-1]
+        skill = discover_for_verify(ctx["worktree"], rev=target["head"])
+        return dict(action="stage2-target", outcome="ready", pr=pub["pr"], commit=pub["commit"],
+                    base=pub["tested"]["candidate"]["base"],
+                    reviewed_tree=pub["tested"]["candidate"]["tree"], merged=pub["merged"],
+                    tip=pf["tip"], targets=pf["targets"], target=target["head"], tree=target["tree"],
+                    index=len(rows), replay=stage2.replay_key(self, target),
+                    **(dict(verify_skill=skill) if skill is not None else {}))
 
     def stage2_plan(self):
         ctx = self._load_context()
@@ -2414,36 +2450,22 @@ class NativeVerifier:
             reasons = ctx["reasons"] + [f"stage={ctx['stage']}"]
             return dict(action="stage2-plan", outcome="human", reasons=reasons, **_stale_ownership_extra(reasons))
         meta = ctx["meta"]
-        claim = ctx["claim"]
-        pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True, allow_skip_review=(ctx["work_type"] == CATALOG_LABEL))
-        if not pub or pub["raw"] != claim.get("input"):
+        pub = stage2.publication(ctx)
+        if not pub:
             return dict(action="stage2-plan", outcome="human", reasons=["published_chain_mismatch"])
-        pr_num = pub["pr"]
-        commit_sha = pub["commit"]
+        pr_num, commit_sha, merged_oid = pub["pr"], pub["commit"], pub["merged"]
         try:
-            pr = self.io.gh(
-                "pr", "view", str(pr_num), "--repo", self.repo,
-                "--json", "number,state,headRefOid,mergeCommit,baseRefName,isCrossRepository",
-            )
+            matches = self._stage2_pr(pub, meta)
         except RuntimeError as exc:
             if not _is_transient_network_error(exc):
                 raise
             self._report_result(ctx["ticket"], "retry")
             return dict(action="stage2-plan", outcome="retry", reasons=["transient_network_error", str(exc)[:240]])
-        merged_oid = (pr.get("mergeCommit") or {}).get("oid") or ""
-        if (
-            not isinstance(pr, dict)
-            or pr.get("isCrossRepository")
-            or pr.get("baseRefName") != self.branch
-            or pr.get("state") != "MERGED"
-            or pr.get("headRefOid") != commit_sha
-            or not valid_sha(merged_oid)
-        ):
+        if not matches:
             return dict(action="stage2-plan", outcome="human", reasons=["stage2_pr_not_merged"])
-        if merged_oid == commit_sha:
-            return dict(action="stage2-plan", outcome="human", reasons=["stage2_unexpected_fast_forward"])
-
         worktree = ctx["worktree"]
+        if not worktree or not Path(worktree).is_dir():
+            return dict(action="stage2-plan", outcome="human", reasons=["missing_worktree"])
         try:
             self._fetch_branch(worktree, self.branch)
         except RuntimeError as exc:
@@ -2459,28 +2481,13 @@ class NativeVerifier:
         if rc_anc != 0:
             return dict(action="stage2-plan", outcome="human", reasons=["merged_not_ancestor_of_tip"])
 
-        metadata_only_drift = False
-        disjoint_drift = False
-        if tip_sha == merged_oid:
-            targets = [merged_oid]
-        else:
-            _, diff_files, _ = self.io.git(worktree, "diff", "--name-only", f"{merged_oid}..{tip_sha}")
-            changed = [path.strip() for path in diff_files.splitlines() if path.strip()]
-            if is_metadata_only_paths(changed):
-                metadata_only_drift = True
-                targets = [merged_oid]
-            elif self._stage2_drift_disjoint(
-                worktree,
-                base_sha=pub["tested"]["candidate"]["base"],
-                commit_sha=commit_sha,
-                drift_files=changed,
-            ):
-                disjoint_drift = True
-                targets = [merged_oid]
-            else:
-                targets = [merged_oid, tip_sha]
-
-        pf_extra = dict(targets=targets)
+        reviewed = pub["tested"]["candidate"]["tree"]
+        if (not valid_sha(tip_sha) or not valid_sha(merged_tree)
+                or (reviewed and self.io.git(worktree, "rev-parse", f"{commit_sha}^{{tree}}")[1] != reviewed)):
+            return dict(action="stage2-plan", outcome="human", reasons=["published_tree_mismatch"])
+        drift = self._stage2_drift(worktree, pub, merged_oid, tip_sha)
+        targets = [merged_oid, tip_sha] if drift == "overlap" else [merged_oid]
+        pf_extra = dict(targets=targets, tip=tip_sha, commit=commit_sha)
         if parent_sha:
             pf_extra["parent"] = parent_sha
         if not self._write_preflight(ctx, "ready", [], **pf_extra):
@@ -2497,8 +2504,8 @@ class NativeVerifier:
             merged_tree=merged_tree,
             **(dict(parent=parent_sha) if parent_sha else {}),
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
-            metadata_only_drift=metadata_only_drift,
-            disjoint_drift=disjoint_drift,
+            metadata_only_drift=drift == "metadata",
+            disjoint_drift=drift == "disjoint",
             targets=targets,
         )
 
@@ -2572,28 +2579,15 @@ class NativeVerifier:
             return res
 
         if stage == "mtw:verify:stage-2":
-            pub = parse_published(meta.get("mtw_published", ""), allow_legacy=True, allow_skip_review=(ctx["work_type"] == CATALOG_LABEL))
-            if not pub or pub["raw"] != claim.get("input"):
+            pub = stage2.publication(ctx)
+            if not pub:
                 self._report_result(ticket, "human")
                 return dict(action="finalize", outcome="human", reasons=["published_chain_mismatch"])
-            pr_num = pub["pr"]
-            pr = self.io.gh(
-                "pr", "view", str(pr_num), "--repo", self.repo,
-                "--json", "state,headRefOid,mergeCommit,baseRefName,isCrossRepository",
-            )
-            merged_oid = (pr.get("mergeCommit") or {}).get("oid") or ""
-            if (
-                not isinstance(pr, dict)
-                or pr.get("isCrossRepository")
-                or pr.get("baseRefName") != self.branch
-                or pr.get("state") != "MERGED"
-                or pr.get("headRefOid") != pub["commit"]
-                or not valid_sha(merged_oid)
-            ):
-                self._report_result(ticket, "human")
-                return dict(action="finalize", outcome="human", reasons=["stage2_pr_mismatch"])
-
+            pr_num, merged_oid = pub["pr"], pub["merged"]
             try:
+                if not self._stage2_pr(pub, meta):
+                    self._report_result(ticket, "human")
+                    return dict(action="finalize", outcome="human", reasons=["stage2_pr_mismatch"])
                 self._fetch_branch(worktree, self.branch)
             except RuntimeError as exc:
                 if not _is_transient_network_error(exc):
@@ -2602,11 +2596,6 @@ class NativeVerifier:
                 return dict(action="finalize", outcome="retry", reasons=["transient_network_error"])
             _, live_tip, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
             _, merged_tree, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^{{tree}}")
-            checkout, wt_errs = self._inspect_worktree(worktree, expect_clean_unstaged=True)
-            if wt_errs:
-                self._report_result(ticket, "human")
-                return dict(action="finalize", outcome="human", reasons=wt_errs)
-
             shas_list = [s.strip() for s in (tested_shas or "").split(",") if s.strip()]
             if not shas_list or not all(valid_sha(s) for s in shas_list) or shas_list[0] != merged_oid:
                 return dict(action="finalize", outcome="human", reasons=["invalid_tested_shas"])
@@ -2617,24 +2606,16 @@ class NativeVerifier:
                 self._report_result(ticket, "human")
                 return dict(action="finalize", outcome="human", reasons=["target_history_rewritten"])
 
-            proof = Receipt(self, ctx).read()
-            pf = parse_json_str(meta.get("mtw_native_preflight")) or {}
-            if (not isinstance(pf, dict) or shas_list != pf.get("targets") or [r["head"] for r in proof] != shas_list
-                    or proof[0]["tree"] != merged_tree or checkout["head"] != shas_list[-1]
-                    or checkout["tree"] != proof[-1]["tree"] or checkout["branch"] or checkout["merge"] != "-"
-                    or not self._current_assignment(ctx, require_active=True)):
+            pf = self._checked_stage2_plan(ctx, pub)
+            proof = self._stage2_proof(ctx, pf)
+            if (not proof or shas_list != pf["targets"] or len(proof) != len(shas_list)
+                    or proof[0]["tree"] != merged_tree):
                 return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"])
-            if live_tip != shas_list[-1]:
-                _, diff_files, _ = self.io.git(worktree, "diff", "--name-only", f"{shas_list[-1]}..{live_tip}")
-                changed = [path.strip() for path in diff_files.splitlines() if path.strip()]
-                if not is_metadata_only_paths(changed) and not self._stage2_drift_disjoint(
-                    worktree,
-                    base_sha=pub["tested"]["candidate"]["base"],
-                    commit_sha=pub["commit"],
-                    drift_files=changed,
-                ):
-                    self._report_result(ticket, "reverify")
-                    return dict(action="finalize", outcome="reverify", live_tip=live_tip, tested_shas=shas_list)
+            if not stage2.replays_complete(self, proof):
+                return dict(action="finalize", outcome="human", reasons=["missing_stage2_replay"])
+            if self._stage2_drift(worktree, pub, shas_list[-1], live_tip) == "overlap":
+                self._report_result(ticket, "reverify")
+                return dict(action="finalize", outcome="reverify", live_tip=live_tip, tested_shas=shas_list)
 
             if any(r.get("upstream_failed") for r in proof) and baseline_report is None:
                 return dict(action="finalize", outcome="human", reasons=["missing_upstream_baseline_report"])
@@ -2645,9 +2626,8 @@ class NativeVerifier:
                 return blocked
             dedup = list(dict.fromkeys(shas_list))
             verified_val = f"{ticket}:{pr_num}:{merged_oid}:{live_tip}:{merged_tree}:2:{','.join(dedup)}"
-            merged_val = f"{pr_num}:{merged_oid}"
-            if meta.get("mtw_merged") != merged_val:
-                self._set_meta(self.issue_id, "mtw_merged", merged_val, ticket=ticket)
+            if not self._current_assignment(ctx, require_active=True):
+                return dict(action="finalize", outcome="human", reasons=["ownership_changed"])
             if meta.get("mtw_verified") != verified_val:
                 self._set_meta(self.issue_id, "mtw_verified", verified_val, ticket=ticket)
             baseline_meta = None
@@ -2671,7 +2651,7 @@ def main(argv=None):
         os.environ.setdefault("GODEBUG", "tlsmlkem=0")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--action", required=True, choices=("preflight", "run-checks", "report-failure",
-                                                           "deliver", "ci", "stage2-plan", "finalize"))
+                                                           "deliver", "ci", "stage2-plan", "stage2-target", "finalize"))
     parser.add_argument("--ticket")
     parser.add_argument("--outcome", choices=("reject", "regression", "retry", "human"))
     parser.add_argument("--issue", required=True)
@@ -2752,6 +2732,8 @@ def main(argv=None):
         result = verifier.ci(auto_comment=args.auto_comment)
     elif args.action == "stage2-plan":
         result = verifier.stage2_plan()
+    elif args.action == "stage2-target":
+        result = verifier.stage2_target()
     else:
         result = verifier.finalize(
             tested_shas=args.tested_shas,
