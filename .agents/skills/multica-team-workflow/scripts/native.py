@@ -188,7 +188,7 @@ def render_admin_node(config, node, *, scripts_dir=None, **extra):
 
 
 def render_publisher(scope, node, scripts_dir, control, grant, test_grant, *, wt_root=None):
-    catalog = grant["scope"]["path"]
+    catalog = catalog_path(scope)
     repo = Path(scope["repo_dir"])
     policy = workspace_policy(repo, scope, common(repo), worktree_root=wt_root)
     policy_json = json.dumps(policy, ensure_ascii=False, separators=(",", ":"))
@@ -566,7 +566,9 @@ def scan_authorization(team, owner, old, decision):
             if saved == "split":
                 expected["parts_dir"] = parts_root(path)
             if previous.get("scope") == expected:
-                return dict(scope=expected, publish=saved)
+                if saved == "split":
+                    scope["parts_dir"] = parts_root(scope["path"])
+                return dict(scope=scope, publish=saved)
     if decision == "split":
         scope["parts_dir"] = parts_root(scope["path"])
     return dict(scope=scope, publish=decision)

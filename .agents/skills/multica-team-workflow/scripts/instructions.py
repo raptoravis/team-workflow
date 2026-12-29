@@ -188,6 +188,8 @@ def template(name: str) -> str:
         ) + content
     if name == "multica-scanbot-catalog":
         content += (
+            "\n唯一写入入口 `.mtw/features/index.json`；旧 scope 索引只读迁移，保留有效功能与 regression ID 后移除同仓库同分支旧文件，禁止生成第二套清单。"
+            "发布目录仅保留索引与其引用的分片，改名、删分类或切换 v1 时同步删除旧分片；不放备份、报告或临时文件。"
             "\n独立 worktree 就绪后须写回读 mtw_issue_workspace JSON（含 version=1、issue、scope、path、branch、common_dir、base_sha、dev_runtime_id、daemon_id、state=\"ready\"），并在该 worktree 内执行 dev_checks.py 与 dispatch_runtime.py --action submit。"
             "完整核实增量后，更新受影响的回归步骤和证据。即使功能条目未变，已核实的新提交也要推进索引 head。"
             "仅目录自身变更不推进，禁止未扫描就推进 head 或虚构功能变化。\n"

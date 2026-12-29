@@ -23,6 +23,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstructionContracts(unittest.TestCase):
+    def test_featurebot_only_writes_one_catalog_and_removes_obsolete_shards(self):
+        text = instructions.template("multica-scanbot-catalog")
+        for policy in ("唯一写入入口 `.mtw/features/index.json`", "旧 scope 索引只读迁移",
+                       "索引与其引用的分片", "同步删除旧分片", "不放备份、报告或临时文件"):
+            self.assertIn(policy, text)
+
     def test_runtime_templates_are_not_discoverable_skills(self):
         self.assertEqual(list(ROOT.rglob("SKILL.md")), [ROOT / "SKILL.md"])
         discovery = (ROOT / "SKILL.md").read_text(encoding="utf8").splitlines()

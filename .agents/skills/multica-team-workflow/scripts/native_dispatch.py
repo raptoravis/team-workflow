@@ -6466,13 +6466,14 @@ class NativeDispatcher:
                         "### 目标与范围",
                         f"- 目标分支：`{self.branch}`",
                         f"- 目标提交：`{tip}`（上一清单基线：`{old_head}`，当前状态：`{summary.get('status')}`）",
-                        f"- 清单路径：`{summary.get('path') or '.mtw/features/index.json'}`",
+                        "- 写入清单路径：`.mtw/features/index.json`（旧 scope 索引仅供迁移读取，禁止继续写入）。",
                         f"- 发布模式：`{self.scan_publish}`",
                         *extra_scope_line,
                         "",
                         "### 验收标准",
                         "- 仅修改 `.mtw/features/**`（严禁改动业务源码或测试代码），排除 `.mtw/features/**` 与 `.mtw/tests/**` 自身提交。",
                         "- 标注每个功能的 `priority`（P0/P1/P2）及稳定 feature ID，通过 `feature_catalog.py` 确定性校验。",
+                        "- 发布目录只保留 index.json 与它引用的分片；删分类或改名时同步删除失去引用的旧分片，迁移已核对的同仓库同分支旧索引和分片后移除旧文件。",
                         "- 通过后直接进入 Verifybot 确定性校验与 PR/合并交付（跳过代码 Review）。",
                     ])
                     drafts.append({"id": draft_id, "kind": "catalog", "title": draft_title, "priority": "P0", "body": body})

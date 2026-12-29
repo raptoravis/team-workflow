@@ -143,6 +143,7 @@ class PublisherChecks(unittest.TestCase):
         }
         with patch.object(feature_catalog, "repository_id", return_value="org/repo"), \
                 patch.object(feature_catalog, "git", side_effect=[tip, ""]), \
+                patch.object(feature_catalog, "catalog_tree_paths", return_value={".mtw/features/index.json"}), \
                 patch.object(feature_catalog, "read_catalog_file", return_value=cat_doc):
             res = feature_catalog.validate_head_catalog(".", config, ".mtw/features/index.json", "allow")
         self.assertEqual(res, {"revision": tip, "features": 1})
