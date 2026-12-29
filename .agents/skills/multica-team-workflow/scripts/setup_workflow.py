@@ -506,6 +506,9 @@ def install(args, *, preview=False, write_manifest=True):
         retired_agents=list(prior.values()),
         managed_task_environment=dict(getattr(args, "managed_task_environment", old.get("managed_task_environment", {}))),
     )
+    palettes = getattr(args, "avatar_palettes", old.get("avatar_palettes"))
+    if palettes is not None:
+        data["avatar_palettes"] = dict(palettes)
     if requested_root or old.get("worktree_root"):
         data["worktree_root"] = str(wt_root)
     if decision:

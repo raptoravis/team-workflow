@@ -1,6 +1,8 @@
 """Role portraits use bundled files and the same guarded registration path for both installers."""
 
 import copy
+import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -24,7 +26,7 @@ class BotAvatars(unittest.TestCase):
         self.config = dict(project="p", owner="me", agents=[
             dict(role=role, agent_name="mtw:" + role, engine="claude",
                  preview_instructions="节点 `mtw:" + role + "` Project `p`")
-            for role in bot_avatars.PORTRAITS
+            for role in ("Devbot", "Reviewbot", "Verifybot", "QAbot")
         ])
         self.bindings = {n["agent_name"]: "r" for n in self.config["agents"]}
         self.enterContext(patch.object(provision, "cli", side_effect=self.remote))
@@ -45,6 +47,7 @@ class BotAvatars(unittest.TestCase):
                 status="idle", instructions=args[args.index("--instructions") + 1],
                 max_concurrent_tasks=int(args[args.index("--max-concurrent-tasks") + 1]),
                 custom_args=[], avatar_url="/api/agent-avatars/v1/10.png",
+                permission_mode=args[args.index("--permission-mode") + 1] if "--permission-mode" in args else "private",
             )
             return copy.deepcopy(self.agents[agent_id])
         if args[:2] == ("agent", "avatar"):
@@ -83,7 +86,9 @@ class BotAvatars(unittest.TestCase):
                     node.pop("agent_id", None)
                 saved = {}
                 self.register(out_agents=saved)
-                self.assertEqual([Path(c[4]).name for c in self.uploads()], list(bot_avatars.PORTRAITS.values()))
+                self.assertEqual([Path(c[4]).name for c in self.uploads()],
+                                 [f"{bot_avatars.PORTRAITS[n['role']][:-4]}-{n['avatar_palette']}.png"
+                                  for n in self.config["agents"]])
                 self.assertTrue(all("/api/avatars/" in a["avatar_url"] for a in saved.values()))
                 self.calls.clear()
                 self.register()
@@ -94,6 +99,45 @@ class BotAvatars(unittest.TestCase):
         self.register(apply=False)
         self.assertEqual(set(c[:2] for c in self.calls), {("agent", "list"), ("runtime", "list")})
         self.assertFalse(self.agents)
+
+    def test_admin_creates_all_six_role_portraits(self):
+        roles = ("Dispatchbot", "Issuebot", "Featurebot", "Explorebot", "Testcasebot", "Generalbot")
+        self.config.update(installation_mode="admin", agents=[
+            dict(role=role, agent_name="mtw:" + role, engine="claude",
+                 preview_instructions="节点 `mtw:" + role + "` Project `p`") for role in roles
+        ])
+        self.bindings = {n["agent_name"]: "r" for n in self.config["agents"]}
+        self.register()
+        self.assertEqual([Path(call[4]).name for call in self.uploads()],
+                         [bot_avatars.PORTRAITS[role] for role in roles])
+
+    def test_all_four_bound_runner_roles_preview_apply_and_preserve_custom_avatars(self):
+        self.register()
+        agent = next(iter(self.agents.values()))
+        binding = dict(agent=agent["id"], agent_name=agent["name"], runtime=agent["runtime_id"])
+        for role in ("Patrolbot", "Watchdogbot", "RSIbot", "RSIFixbot"):
+            with self.subTest(role=role):
+                agent["avatar_url"] = "/api/agent-avatars/v1/5.png"
+                self.calls.clear()
+                bot_avatars.sync_bound_avatar(self.remote, role, binding, "me", agent=agent)
+                self.assertFalse(self.calls)
+                bot_avatars.sync_bound_avatar(self.remote, role, binding, "me", apply=True)
+                self.assertEqual(Path(self.uploads()[0][4]).name, bot_avatars.PORTRAITS[role])
+                self.calls.clear()
+                bot_avatars.sync_bound_avatar(self.remote, role, binding, "me", apply=True)
+                self.assertFalse(self.uploads())
+
+    def test_ten_animal_files_match_their_portable_provenance_manifest(self):
+        document = json.loads((bot_avatars.ROOT / "prompts.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(document["roles"]), 10)
+        self.assertEqual(len(bot_avatars.PORTRAITS), 14)
+        for entry in document["roles"]:
+            body = (bot_avatars.ROOT / entry["file"]).read_bytes()
+            self.assertEqual(hashlib.sha256(body).hexdigest(), entry["sha256"])
+            self.assertNotIn("saved_path", entry)
+        for legacy, canonical in bot_avatars.ROLE_ALIASES.items():
+            self.assertEqual(bot_avatars.planned_avatar(dict(role=legacy), None),
+                             bot_avatars.planned_avatar(dict(role=canonical), None))
 
     def test_failed_upload_keeps_ids_and_retry_completes_without_recreating(self):
         self.fail_upload = True
@@ -181,7 +225,7 @@ class BotAvatars(unittest.TestCase):
         self.assertNotEqual(runtime_bundle._version(files), runtime_bundle._version(modified))
 
     def test_only_known_roles_and_explicit_generated_existing_avatars_are_planned(self):
-        for role in ("Issuebot", "Generalbot", "Dispatchbot", "Explorebot", "Featurebot", "Testcasebot"):
+        for role in ("Unknownbot", "", None):
             self.assertIsNone(bot_avatars.planned_avatar(dict(role=role), None))
         node = self.config["agents"][0]
         self.assertIsNone(bot_avatars.planned_avatar(node, {}))

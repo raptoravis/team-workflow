@@ -280,6 +280,8 @@ def save_general_patrol_binding(home, state, runner, api):
     if runner.get("command_name"):
         binding["command_name"] = runner["command_name"]
     save(Path(home) / "general-patrol-binding.json", binding)
+    from bot_avatars import sync_bound_avatar
+    sync_bound_avatar(api, "Patrolbot", binding, state["owner"], apply=True)
     return binding
 
 

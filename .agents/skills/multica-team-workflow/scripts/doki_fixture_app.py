@@ -137,6 +137,52 @@ def handover_state(pack, avatar=None):
     return state
 
 
+@lru_cache(maxsize=1)
+def d20_pack():
+    """An authored formula in a disposable world; compiled by the product compiler."""
+    from app.content import compile_pack
+    from app.creator.generation.persistence import write_sources
+    from tests.test_v3_opening import fixture
+    pack = handover_pack("current")
+    pack_id = "mtw_d20_formula"
+    pack["packId"] = pack_id
+    manifest = pack["manifest"]
+    manifest.update(pack_id=pack_id, character_setup={"pointBuy": fixture()["manifest"]["character_setup"]["pointBuy"]})
+    manifest["presentation"].update(campaign_title="QA D20 formula", save_title="QA D20 formula")
+    manifest["tools"] = [dict(
+        id="qa_d20_formula", label="檢查 D20 公式", shortLabel="檢查 D20 公式",
+        llmDescription="Exercise the authored formula without model calls.",
+        allowedRiskTiers=["risky"], budgetClass="low", roomIds=[manifest["start_room_id"]],
+        checkFormula=dict(attr="field1", skill="field7", mods=-1, dc=15),
+        costAtoms=[], failureAtoms=[dict(kind="fact.set", target="qa_d20_failed", value=True)],
+        successAtoms=[dict(kind="fact.set", target="qa_d20_passed", value=True)])]
+    with tempfile.TemporaryDirectory(prefix="mtw-d20-compile-") as directory:
+        write_sources(Path(directory), pack)
+        return compile_pack(Path(directory))
+
+
+def d20_state(pack, outcome, avatar=None):
+    from app.rules import Registry, fresh_state
+    from app.rules.runtime import dispatch
+    from app.rules import tool_runtime
+    from app.rules.tool_runtime.opening import proof_start
+    if outcome not in ("pass", "fail"):
+        raise ValueError("Unknown D20 outcome")
+    # Select fixture input with a normal deterministic roll; never force the executor.
+    for seed in range(100):
+        state = proof_start(pack, fresh_state(pack, seed=seed, avatar=avatar))
+        tool_runtime.refresh_ambient_proposals(state, Registry(pack, state))
+        proposal = next(row for row in state["v3SceneProposals"] if row["toolId"] == "qa_d20_formula")
+        command = dict(actionId=tool_runtime.TOOL_PROPOSAL_ACTION_ID, targetId=pack["manifest"]["world_id"],
+                       clientStateVersion=state["revision"], idempotencyKey="fixture-preview",
+                       input={"proposalToken":proposal["proposalToken"]})
+        trial = dispatch(deepcopy(state), command, pack)["resolution"]
+        check = trial["check"]
+        if check["passed"] == (outcome == "pass"):
+            return state, proposal, check
+    raise ValueError("No normal deterministic seed for the D20 fixture")
+
+
 @lru_cache(maxsize=4)
 def save_pack(language, target):
     """Distinct V3 worlds for the two language filters and the empty destination."""
@@ -183,7 +229,7 @@ def prepare(root, packs):
     os.environ["DSH_AUTHORING_ROOT"] = str(Path(root) / "dsh")
     routes._authoring_enabled = lambda: True
     scenarios = [save_pack(lang, target) for lang in ("en", "zh-TW") for target in (False, True)]
-    for pack in scenarios + [handover_pack(case) for case in CASES]:
+    for pack in scenarios + [handover_pack(case) for case in CASES] + [d20_pack()]:
         (Path(packs) / (pack["packId"] + ".pack.json")).write_text(
             json.dumps(pack, ensure_ascii=False), encoding="utf-8")
     return objects
@@ -303,3 +349,24 @@ def install(app, root, worker, issue_user, objects):
                     quest_id="quest_qa_handover",
                     bound_card="card_open_1", hand=[c["cardId"] for c in state["continuousCards"]["hand"]],
                     path="/scripts/" + pack["packId"] + "?saveSlot=1&resume=1", state=state)
+
+    @app.post("/api/_verify/d20-formula/{outcome}")
+    def reset_d20(outcome: str, user=Depends(get_current_user)):
+        if outcome not in ("pass", "fail"):
+            raise HTTPException(404)
+        pack = d20_pack()
+        owner = SaveOwner(user_id=int(user["id"]))
+        with app.state.sessions.begin() as db:
+            if db.get_bind().dialect.name != "sqlite":
+                raise HTTPException(403)
+            avatar = platform_avatar(db, owner.user_id, None)
+            avatar.pop("defaultLevelMode", None)
+            state, proposal, expected = d20_state(pack, outcome, avatar)
+            app.state.active_save_cache.invalidate(owner.user_id, None, pack["packId"])
+            memory = uuid.uuid4().hex
+            data = dict(state=state, journal=empty_journal(), paused=None, memoryScopeId=memory, productRunId=memory)
+            new_game_copy(data, pack)
+            write(db, owner, pack["packId"], data)
+        return dict(pack_id=pack["packId"], tool_id="qa_d20_formula", outcome=outcome,
+                    expected=expected, proposal=proposal,
+                    path="/scripts/" + pack["packId"] + "?saveSlot=1&resume=1")

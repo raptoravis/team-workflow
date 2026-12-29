@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { acquireAccount, loopbackCookieHeader, saveSpaceGuard, qaPlaywright } from './doki_qa.mjs'
 
 const saves = new Set(['offered-quests', 'full-slots'])
-const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness', 'editor-account-switch', ...saves])
+const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness', 'editor-account-switch', 'd20-formula', ...saves])
 
 export function accountSwitchStorage(session) {
   if (!/^[0-9a-f]{32}$/.test(session?.session_id) || !session.user?.id || session.isolated !== true) {
@@ -26,6 +26,7 @@ export function preparedMutationAllowed(fixture, path, method, packId) {
 export function fixtureMutationAllowed(path, method, packId) {
   if (!['POST', 'PUT', 'PATCH'].includes(method)) return false
   if (path.startsWith('/api/game/') || path.startsWith('/api/director/')) return true
+  if (/^\/api\/_verify\/d20-formula\/(pass|fail)$/.test(path)) return method === 'POST'
   if (/^\/api\/_verify\/handover\/(current|wrong-node|wrong-status|exit|failure)$/.test(path)) return method === 'POST'
   const prefix = '/api/creator/packs/' + packId + '/'
   if (path.startsWith(prefix)) return method === 'PUT' &&
@@ -70,6 +71,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
     const allowed = path => (fixture === 'editor-account-switch' && path === '/api/home') ||
       path.startsWith('/api/game/') || path.startsWith('/api/director/') || path === '/api/auth/me' ||
       /^\/api\/_verify\/handover\/(current|wrong-node|wrong-status|exit|failure)$/.test(path) ||
+      (fixture === 'd20-formula' && /^\/api\/_verify\/d20-formula\/(pass|fail)$/.test(path)) ||
       path.startsWith('/api/creator/packs/' + packId + '/') ||
       path.startsWith('/api/dsh/authoring/packs/' + packId + '/')
     const requestFixture = async (path, options = {}, worker = 'A', cleanup = false) => {
@@ -174,6 +176,14 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       if (!response.ok()) throw Error('Handover fixture unavailable (HTTP ' + response.status() + ')')
       return response.json()
     }
+    const d20Formula = fixture !== 'd20-formula' ? undefined : async outcome => {
+      if (!['pass','fail'].includes(outcome)) throw Error('Unknown D20 fixture outcome')
+      await check()
+      await context.addCookies([{name:'NEXT_LOCALE',value:'zh-TW',url:origin}])
+      const response = await api('/api/_verify/d20-formula/' + outcome, {method:'POST'})
+      if (!response.ok()) throw Error('D20 fixture unavailable (HTTP ' + response.status() + ')')
+      return response.json()
+    }
     const close = browser.close.bind(browser)
     browser.close = async (...args) => { try { return await close(...args) } finally { account.release() } }
     browser.once('disconnected', () => account.release())
@@ -184,7 +194,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       return response.json()
     }) : undefined
     return { slot: account.slot, origin, browser, context, page, check, ensureSaveSpace,
-      fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover, switchAccount }, fixtureApi: api }
+      fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover, switchAccount, d20Formula }, fixtureApi: api }
   } catch (error) {
     if (browser) await browser.close()
     account.release()

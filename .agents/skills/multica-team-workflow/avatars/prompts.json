@@ -1,0 +1,96 @@
+{
+  "generator": "built-in image_gen",
+  "style": "soft 3D plush animal mascots",
+  "roles": [
+    {
+      "key": "dispatch",
+      "animal": "边牧",
+      "species": "Border Collie dog",
+      "purpose": "workflow dispatcher who allocates tasks",
+      "file": "dispatch.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute Border Collie dog portraying a workflow dispatcher who allocates tasks. Details: navy air traffic controller jacket, small headset microphone, two short signal batons at chest level. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "da4ac0ddfc2162dc14b72de8d8643ddb4042572bcbbfebc04de580848a269e05"
+    },
+    {
+      "key": "issue",
+      "animal": "鹈鹕",
+      "species": "pelican",
+      "purpose": "intake clerk who receives requests and creates tickets",
+      "file": "issue.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute pelican portraying a intake clerk who receives requests and creates tickets. Details: teal postal clerk waistcoat, large friendly bill with an ivory envelope held gently at its tip, a small mail satchel. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "4a19b7b994cdb3e32a1aea2dba7c0d170699850dce32d5cdb7688068b9fa09d0"
+    },
+    {
+      "key": "feature",
+      "animal": "海狸",
+      "species": "beaver",
+      "purpose": "catalog keeper who organizes product features",
+      "file": "feature.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute beaver portraying a catalog keeper who organizes product features. Details: brown archivist waistcoat, a neatly stacked set of three colorful index cards held in front, small green book tucked under one arm, broad flat tail visible. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "ca81ef41d4ece2803296b3df24a4294b32b52f1a246d14b2a65f63e30da085f2"
+    },
+    {
+      "key": "explore",
+      "animal": "狐狸",
+      "species": "red fox",
+      "purpose": "explorer who seeks out untested areas",
+      "file": "explore.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute red fox portraying a explorer who seeks out untested areas. Details: sage-green explorer vest, small brass binoculars held at chest level, alert curious expression, bushy tail visible. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "f10a89b4eb316d7bb415175b93cdb02b0050b0af54c7876312d587dbbff95330"
+    },
+    {
+      "key": "testcase",
+      "animal": "浣熊",
+      "species": "raccoon",
+      "purpose": "test engineer who writes automated tests",
+      "file": "testcase.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute raccoon portraying a test engineer who writes automated tests. Details: violet lab coat, small safety glasses on forehead, holding a clipboard bearing three simple green check symbols and a little test tube. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "debd428b7dacded1190cf0620522c94518d869171e44c8f7f450a2ef1364ee9a"
+    },
+    {
+      "key": "general",
+      "animal": "海豚",
+      "species": "dolphin",
+      "purpose": "helpful project assistant who explains progress",
+      "file": "general.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute dolphin portraying a helpful project assistant who explains progress. Details: light blue project assistant scarf, friendly upright rounded dolphin with two little flippers, one flipper supporting a small open notebook with blank pages. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "39410b21204fc741785f1faeea6f859c7fc32c0381af0c39fec97a0fd1dcb6c5"
+    },
+    {
+      "key": "patrol",
+      "animal": "猫头鹰",
+      "species": "barn owl",
+      "purpose": "read-only project patrol officer who spots risks",
+      "file": "patrol.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute barn owl portraying a read-only project patrol officer who spots risks. Details: olive park-ranger vest, large round feathered face, a small round magnifying glass held with a wing, friendly vigilant expression. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "d51873cf304a07cd1d4b1fb8c8b44d606f5eb5679d8c208de5c5fa82b226471d"
+    },
+    {
+      "key": "watchdog",
+      "animal": "杜宾犬",
+      "species": "Doberman dog",
+      "purpose": "health watchdog who monitors failures and alerts",
+      "file": "watchdog.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute Doberman dog portraying a health watchdog who monitors failures and alerts. Details: dark maroon security vest, upright ears, small plain gold shield badge, tiny amber signal beacon beside one front paw, alert friendly expression. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "3be05af1c1d5fef892f342d1ed4324baafeb0b579ddd6d751e501824308da190"
+    },
+    {
+      "key": "rsi",
+      "animal": "章鱼",
+      "species": "purple octopus",
+      "purpose": "workflow improvement analyst who diagnoses bottlenecks",
+      "file": "rsi.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute purple octopus portraying a workflow improvement analyst who diagnoses bottlenecks. Details: friendly round head, five visibly separated short rounded tentacles holding a small magnifying glass, a simple rising bar chart card and two small gears; remaining tentacles curled neatly. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "733d7dc7b1ec9bc90511478e791fdf5205241f6eeab9c1584e60b8219a5c174d"
+    },
+    {
+      "key": "rsi-fix",
+      "animal": "啄木鸟",
+      "species": "woodpecker bird",
+      "purpose": "repair engineer who fixes workflow defects",
+      "file": "rsi-fix.png",
+      "prompt": "Use case: stylized-concept. Asset type: ONE square 1:1 individual bot avatar, polished professional mascot. Primary request: an ORIGINAL cute woodpecker bird portraying a repair engineer who fixes workflow defects. Details: red feather crest, slate-blue repair apron, holding a small orange-handled screwdriver and a gray wrench at chest height with wings, friendly clever expression. Style: cohesive premium soft 3D plush-toy render, velvety subtle fabric, oversized head, short rounded body, expressive glossy dark eyes, small charming face, soft studio lighting, warm white or very pale ivory background. Centered standalone animal, frontal three-quarter view, ears and whole body inside frame with generous margins and an imaginary circular crop safe area. Animal fills about 80% of frame; clear species silhouette and role prop readable at 32px. Minimal clutter. All anatomy must remain appropriate for the species. NO cat, NO feline, NO humans, NO words, NO letters, NO numerals, NO watermark, NO grids, NO collage, only one avatar. For this role use a distinct but muted accent color. Render an appealing finished ready-to-use portrait.",
+      "sha256": "64b1521c27bac1057d0259f814f84f5d52a670520b061339fb3eb3c22b7fa285"
+    }
+  ]
+}

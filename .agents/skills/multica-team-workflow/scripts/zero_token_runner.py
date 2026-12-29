@@ -315,6 +315,7 @@ def sync_runner_binding(
     from multica_api import parallel_calls, parallel_reads
     from naming import bot_name
     from resources import admin_owned, check_trigger_owners, save
+    from bot_avatars import sync_bound_avatar
 
     if not binding:
         return None
@@ -373,12 +374,14 @@ def sync_runner_binding(
     )
     if not any((profile_changed, agent_changed, rule_changed, trigger_changed, binding_changed)):
         print(f"Unchanged {label}", desired_name, release)
+        sync_bound_avatar(cli, bot_role.capitalize() + "bot", binding, state["owner"], apply=apply, agent=agent)
         return binding
     if not force and (agent_changed or rule_changed or (trigger_changed and not trigger_legacy_migration)):
         raise ValueError(f"{title} remote settings drifted; run with --force to reconcile")
 
     print(f"Update {label}", desired_name, f"{binding.get('release')} -> {release}")
     if not apply:
+        sync_bound_avatar(cli, bot_role.capitalize() + "bot", binding, state["owner"], agent=agent)
         preview_binding = dict(binding, release=release, agent_name=desired_name, **extra_updates)
         if include_preview_command and (pinned_cmd or "command_name" in binding):
             preview_binding["command_name"] = target_cmd
@@ -445,5 +448,6 @@ def sync_runner_binding(
     updated = dict(binding, release=release, agent_name=desired_name, trigger=new_trigger_id,
                    command_name=target_cmd, **extra_updates)
     save(Path(home) / binding_filename, updated)
+    sync_bound_avatar(cli, bot_role.capitalize() + "bot", updated, state["owner"], apply=True, agent=agent)
     print(f"Verified {label}", desired_name, release)
     return updated

@@ -2973,6 +2973,7 @@ class _InMemoryProvisioningPlatform:
         self.host_device = host_device
         self.writes = 0
         self._seq = 0
+        self.avatar_uploads = []
         self.workspaces = [
             dict(id=_PROV_WS_ID, name="MTW Provisioning WS", slug="mtw-prov-ws", role="owner"),
         ]
@@ -3265,6 +3266,7 @@ class _InMemoryProvisioningPlatform:
         if cmd[:2] == ("agent", "avatar"):
             self.writes += 1
             agent = self.agents[cmd[2]]
+            self.avatar_uploads.append((agent["name"], Path(_prov_flag(cmd, "--file")).name))
             upload_id = self._next_id("portrait")
             agent["avatar_url"] = "/api/avatars/signature/" + upload_id + ".png"
             return dict(agent_id=cmd[2], id=upload_id, avatar_url=agent["avatar_url"])
@@ -3279,6 +3281,7 @@ class _InMemoryProvisioningPlatform:
                 runtime_id=_prov_flag(cmd, "--runtime-id"),
                 status="idle",
                 archived_at=None,
+                avatar_url="/api/agent-avatars/v1/1.png",
                 max_concurrent_tasks=int(_prov_flag(cmd, "--max-concurrent-tasks", "1")),
                 instructions=_prov_flag(cmd, "--instructions", ""),
                 custom_args=json.loads(_prov_flag(cmd, "--custom-args", "[]")),
@@ -3607,6 +3610,42 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
             "--verify-merge", "deny",
             "--verify-ci-branch", "manual",
         ]
+
+    def test_fresh_admin_install_uploads_all_fourteen_portraits_and_reuse_preserves_them(self):
+        self._run_wizard(self._admin_base_args() + ["--generalbot", "--apply"])
+        preset = api.load(self.admin_home / "local-node-alex.json")["avatar_palettes"][_PROV_ADMIN_ID]
+        expected = dict(Dev=f"dev-{preset}.png", Review=f"review-{preset}.png", Verify=f"verify-{preset}.png", QA=f"qa-{preset}.png",
+                        Dispatch="dispatch.png", Issue="issue.png", Feature="feature.png", Explore="explore.png",
+                        Testcase="testcase.png", General="general.png", Patrol="patrol.png", Watchdog="watchdog.png",
+                        RSI="rsi.png", RSIFix="rsi-fix.png")
+        observed = {name.removeprefix("mtw:").split("-", 1)[0]: filename
+                    for name, filename in self.platform.avatar_uploads}
+        self.assertEqual(observed, expected)
+        self.assertEqual(len(self.platform.avatar_uploads), 14)
+        self.assertTrue(all("/api/avatars/" in agent["avatar_url"] for agent in self.platform.agents.values()))
+        self._run_wizard(["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home),
+                          "--reuse", "--apply"])
+        self.assertEqual(len(self.platform.avatar_uploads), 14)
+
+    def test_patrol_portrait_failure_keeps_the_binding_for_a_retry_without_duplicate_agents(self):
+        import bot_avatars
+        original = bot_avatars.apply_avatar
+
+        def fail_patrol(*args, **kwargs):
+            if args[-1].name == "patrol.png":
+                raise RuntimeError("portrait upload interrupted")
+            return original(*args, **kwargs)
+
+        with patch.object(bot_avatars, "apply_avatar", side_effect=fail_patrol):
+            with self.assertRaises(SystemExit):
+                self._run_wizard(self._admin_base_args() + ["--generalbot", "--apply"])
+        binding = api.load(self.admin_home / "general-patrol-binding.json")
+        self.assertIn(binding["agent"], self.platform.agents)
+        self._run_wizard(["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home),
+                          "--reuse", "--apply"])
+        patrols = [agent for agent in self.platform.agents.values() if agent["name"].startswith("mtw:Patrol-")]
+        self.assertEqual([agent["id"] for agent in patrols], [binding["agent"]])
+        self.assertIn("/api/avatars/", patrols[0]["avatar_url"])
 
     def test_shared_codex_profile_reports_verified_history_once_on_update(self):
         first = self._run_wizard(self._admin_base_args() + ["--apply"])

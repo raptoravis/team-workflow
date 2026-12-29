@@ -1,0 +1,2 @@
+# Offline asset build only; installation and runtime do not import Pillow.
+Pillow>=10.0

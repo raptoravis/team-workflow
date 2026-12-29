@@ -16,6 +16,29 @@ import isolated_qa as runner
 
 
 class Sandbox(unittest.TestCase):
+    def test_local_dependencies_use_the_sha_server_and_release_on_failure(self):
+        import doki_local_server as server
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            python = root / 'python'
+            python.touch()
+            package = root / 'snapshot/frontend/package.json'
+            package.parent.mkdir(parents=True)
+            package.touch()
+            live = dict(sha='a'*40, backend_python=str(python), frontend_package=str(package), lease_id='lease')
+            with patch.object(server, 'ensure', return_value=live) as ensure, patch.object(server, 'release') as release:
+                with self.assertRaisesRegex(RuntimeError, 'test failure'):
+                    with runner.test_dependencies(root, dict(mode='local', deployed_sha='a'*40)) as found:
+                        self.assertEqual(found, (python, package.parent/'node_modules'))
+                        raise RuntimeError('test failure')
+                ensure.assert_called_once_with(root, 'a'*40)
+                release.assert_called_once_with('lease')
+            with patch.object(server, 'ensure', return_value={**live, 'sha':'b'*40}), patch.object(server,'release') as release:
+                with self.assertRaisesRegex(ValueError, 'SHA mismatch'):
+                    with runner.test_dependencies(root, dict(mode='local', deployed_sha='a'*40)):
+                        self.fail('wrong SHA accepted')
+                release.assert_called_once_with('lease')
+
     def test_publish_diagnostics_requires_pinned_version_and_complete_unskipped_matrix(self):
         sha = "a"*40
         with tempfile.TemporaryDirectory() as tmp:

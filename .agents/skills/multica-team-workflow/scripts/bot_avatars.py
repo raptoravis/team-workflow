@@ -3,9 +3,16 @@
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
+from avatar_palettes import PALETTES, WORKER_ROLES
 
 
-PORTRAITS = {"Devbot": "dev.png", "Reviewbot": "review.png", "Verifybot": "verify.png", "QAbot": "qa.png"}
+PORTRAITS = {
+    "Devbot": "dev.png", "Reviewbot": "review.png", "Verifybot": "verify.png", "QAbot": "qa.png",
+    "Dispatchbot": "dispatch.png", "Issuebot": "issue.png", "Featurebot": "feature.png",
+    "Explorebot": "explore.png", "Testcasebot": "testcase.png", "Generalbot": "general.png",
+    "Patrolbot": "patrol.png", "Watchdogbot": "watchdog.png", "RSIbot": "rsi.png", "RSIFixbot": "rsi-fix.png",
+}
+ROLE_ALIASES = {"Scanbot": "Featurebot", "Testbot": "Testcasebot"}
 ROOT = Path(__file__).resolve().parents[1] / "avatars"
 
 
@@ -14,7 +21,13 @@ def generated_avatar(value):
 
 
 def planned_avatar(node, current):
-    filename = PORTRAITS.get(node.get("role"))
+    role = node.get("role")
+    filename = PORTRAITS.get(ROLE_ALIASES.get(role, role))
+    if filename and role in WORKER_ROLES and node.get("avatar_palette") is not None:
+        palette = node["avatar_palette"]
+        if palette not in PALETTES:
+            raise ValueError("Invalid user avatar palette")
+        filename = filename.removesuffix(".png") + "-" + palette + ".png"
     if not filename or (current is not None and (
         "avatar_url" not in current or not generated_avatar(current["avatar_url"])
     )):
@@ -47,3 +60,17 @@ def apply_avatar(api, node, agent_id, runtime_id, owner, path):
             or filename != str(result["id"]) + path.suffix):
         raise ValueError("BOT avatar read-back failed: " + node["agent_name"])
     return saved
+
+
+def sync_bound_avatar(api, role, binding, owner, *, apply=False, agent=None):
+    """Set a runner's portrait after its ID is durably pinned by its installer."""
+    current = agent if agent is not None else api("agent", "get", binding["agent"])
+    node = dict(role=role, agent_name=binding.get("agent_name") or current["name"])
+    portrait = planned_avatar(node, current)
+    if portrait:
+        print("Default avatar", node["agent_name"], portrait.name)
+        if apply:
+            from multica_api import uncached_reads
+            with uncached_reads():
+                return apply_avatar(api, node, binding["agent"], binding["runtime"], owner, portrait)
+    return current

@@ -376,6 +376,11 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             return copy.deepcopy(self.agents)
         if a[:2] == ("runtime", "list"):
             return self.rows
+        if a[:2] == ("agent", "avatar"):
+            agent = next(x for x in self.agents if x["id"] == a[2])
+            upload_id = "portrait-" + a[2]
+            agent["avatar_url"] = "/api/avatars/signature/" + upload_id + ".png"
+            return dict(agent_id=a[2], id=upload_id, avatar_url=agent["avatar_url"])
         if a[:2] == ("agent", "get"):
             return copy.deepcopy(next(x for x in self.agents if x["id"] == a[2]))
         if a[:2] == ("agent", "create"):

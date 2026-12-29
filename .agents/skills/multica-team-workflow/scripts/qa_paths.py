@@ -15,6 +15,8 @@ ACCOUNT_SWITCH_MARKER = "MTW_NATIVE_QA_ACCOUNT_SWITCH 1"
 NPC_PAYOFF_REFRESH_MARKER = "MTW_NATIVE_QA_NPC_PAYOFF_REFRESH 1"
 CAPACITY_MARKER = "MTW_NATIVE_QA_CAPACITY_MIGRATION 1"
 HISTORY_MARKER = "MTW_NATIVE_QA_REVIEWED_HISTORY 1"
+ROOM_MARKER = "MTW_NATIVE_QA_ROOM_IDENTITY 1"
+D20_MARKER = "MTW_NATIVE_QA_D20_FORMULA 1"
 FIXED_RUNNERS = {
     "chapter-travel", "legacy-sqlite-migration", "loopback-assets",
     "guest-action-save", "legacy-name", "mobile-pkce-oauth",
@@ -324,6 +326,8 @@ def runner_supported(worker, case):
 
 
 _SUPPLEMENTAL = {
+    ("v3-opening-setup-d20-worldbook", "d20-formula-check"): ("d20-formula", set()),
+    ("creator-deck-editor-draft-recovery", "v3-recompile-room-identity"): ("v3-room-identity", set()),
     ("v3-official-reviewed-pack-actions", "historical-release"): ("historical-reviewed-release", set()),
     ("save-manager-resume-layout", "capacity-migration"): ("capacity-migration", set()),
     ("creator-english-copy-punctuation-closure", "npc-payoff-refresh"): ("npc-payoff-refresh", {"story_en"}),
@@ -345,6 +349,10 @@ def supplemental_case(fid, path, requirements):
 
 
 def supplemental_supported(worker, case):
+    if case == "d20-formula":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("d20_qa"))
+    if case == "v3-room-identity":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("room_identity_qa"))
     if case == "historical-reviewed-release":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("reviewed_history_qa"))
     if case == "capacity-migration":

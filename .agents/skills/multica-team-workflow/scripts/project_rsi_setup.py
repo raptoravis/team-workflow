@@ -23,6 +23,7 @@ import workflow_access
 from zero_token_runner import load_runner_binding, runner_fixed_args
 from project_rsi_cases import TITLE as REPAIR_TITLE, check_engineer, reconcile
 from project_rsi_worker import instructions as repair_instructions
+from bot_avatars import sync_bound_avatar
 
 CRON = "2,7,12,17,22,27,32,37,42,47,52,57 * * * *"
 
@@ -149,7 +150,8 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
         cli("agent", "update", e["agent"], "--custom-args", json.dumps(args))
         e["custom_args"] = args
         save(home / BINDING, b)
-    check_engineer(b, state, cli)
+    saved_engineer, _ = check_engineer(b, state, cli)
+    sync_bound_avatar(cli, "RSIFixbot", e, state["owner"], apply=True, agent=saved_engineer)
     # Managed Codex account profiles have an explicit per-installation agent
     # allow-list. Register the new worker without changing its account or model.
     runtime, = [r for r in cli("runtime", "list") if r["id"] == e["runtime"]]
@@ -276,6 +278,7 @@ def provision(home, state, binding, scripts, cli):
             and agent["workspace_id"] == state["workspace"] and agent["permission_mode"] == "private"
             and agent["runtime_id"] == rt["id"] and agent["max_concurrent_tasks"] == 1
             and agent["instructions"] == b["instructions"] and not agent.get("custom_args"), "RSI 节点身份变化")
+    sync_bound_avatar(cli, "RSIbot", b, state["owner"], apply=True, agent=agent)
     if not b.get("autopilot"):
         result = cli("autopilot", "create", "--title", TITLE, "--project", b["project"], "--mode", "run_only",
                      "--agent", b["agent"], "--description", b["prompt"])
