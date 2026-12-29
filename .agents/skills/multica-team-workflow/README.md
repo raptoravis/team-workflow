@@ -550,6 +550,68 @@ Watchdog 在本地记录扫描、测试和 Generalbot 等辅助自动化的异�
 
 配置入口是 `feishu_notify.py`，可以用 `--setup-guide` 走交互式引导。密钥请用 `--app-secret-stdin` 输入或用 `env:变量名` 引用，**不要写在命令行或聊天里**。
 
+### 成员绑定和测试
+
+卡片中的 `@用户名（未绑定飞书ID）` 是普通文字，表示通知程序未解析出该用户在当前发送应用下的飞书 ID，不会真正 @ 到本人。这是工作流的成员映射，需要把 Multica 工作区用户与飞书群成员对应起来。
+
+以下命令在本技能目录执行，`<缓存目录>` 使用目标安装缓存的绝对路径。先核实 `native.json` 中的工作区与 CLI profile，避免给另一套安装绑定成员；示例中的用户 UUID、邮箱和 `ou_...` 均须替换为核实后的值。
+
+**确认发送应用并查询群成员。** 先查看当前有效通道：
+
+```powershell
+python scripts/feishu_notify.py --state-dir "<缓存目录>"
+```
+
+查看输出的 `sender_source` 和 `effective_mode`；查询群成员要求 `effective_mode=app`。`sender_source=general` 时，查询 Generalbot 可见的群和成员：
+
+```powershell
+python scripts/feishu_notify.py --state-dir "<缓存目录>" --general --discover-chats
+```
+
+使用普通通道（`sender_source=feishu`）时，去掉 `--general` 查询。`--discover-chats` 本身查询普通配置中的应用，不会因当前通知优先走 Generalbot 而自动切换应用。核对 `discovered_chats` 中目标群的 `chat_id`、成员 `name` 和 `open_id`；若有 `members_error`，先处理该错误，不能把查询失败当成群内无人。
+
+按本套配置查询 Multica 工作区成员，取得目标用户的 UUID；未设置 profile 时省略 `--profile`：
+
+```powershell
+multica --profile "<native.json 中的 profile>" --workspace-id "<native.json 中的 workspace>" workspace member list --output json
+```
+
+两边名称不一致时，核对真实身份后再绑定；无法唯一确认本人时向用户确认。**同一人在 Issuebot 与 Generalbot 下的 `open_id` 不同，不得把前者查出的 ID 绑定为后者的 ID。** 成员绑定命令会按实际发送应用保存映射，不要为绑定或测试额外传入 `--app-id`、`--mode` 等通道参数。
+
+**缺权限时先开通应用身份权限。** 若查询群成员返回 `99991672`，在实际发送应用的飞书开发者后台进入「权限管理 / Permissions & Scopes」，添加「应用身份 / Tenant token scopes」下的「查看群成员」`im:chat.members:read`。不要选成同名的「用户身份 / User token scopes」。按平台提示完成发布或审批后，重新查询群成员，接口成功才算权限已生效。操作入口可用 `https://open.feishu.cn/app/<应用ID>/auth?q=im:chat.members:read`；需要登录或管理员审批时交由对应人员完成。
+
+只有采用邮箱或手机号解析 ID 时，才另行检查 `contact:user.id:readonly` 及应用的通讯录可见范围。已有正确应用下的群成员 `open_id` 时，可直接绑定，无需为此增加通讯录权限。
+
+**保存成员映射。** 名称一致且群内唯一时，可先预览，再执行工作区成员同步；实际远程解析只在 `--apply` 时进行，预览中的 `unresolved` 不能代表真实查询已失败：
+
+```powershell
+python scripts/feishu_notify.py --state-dir "<缓存目录>" --sync-members
+python scripts/feishu_notify.py --state-dir "<缓存目录>" --sync-members --apply
+```
+
+名称不一致时，优先用 Multica 用户 UUID 和已核对的群成员 `open_id` 明确绑定：
+
+```powershell
+python scripts/feishu_notify.py --state-dir "<缓存目录>" --bind-member "<Multica用户UUID>=ou_目标成员ID"
+python scripts/feishu_notify.py --state-dir "<缓存目录>" --bind-member "<Multica用户UUID>=ou_目标成员ID" --apply
+```
+
+也支持 `--bind-member "<Multica用户UUID>=email:本人飞书邮箱"` 或 `mobile:本人飞书手机号`，绑定后通过 `--sync-members --apply` 尝试解析。普通成员映射仍保存在 `feishu-notify.json`，并区分应用；**绑定、同步和测试不加 `--general`**，该选项仅管理 Generalbot 专用通道配置。修改后影响后续新通知，旧卡片不会自动更新。
+
+**预览并发送测试。** 先生成本地卡片，检查 `test.status=dry_run`、`test.mentions` 含目标 ID 且 `test.unmapped_mentions` 为空：
+
+```powershell
+python scripts/feishu_notify.py --state-dir "<缓存目录>" --test --test-member "<Multica用户UUID>"
+```
+
+用户已明确要求发送测试消息时，再执行以下命令；每次执行都会真实发送一条测试卡片到有效通道配置的群，不要在结果未知时盲目重发：
+
+```powershell
+python scripts/feishu_notify.py --state-dir "<缓存目录>" --test --test-member "<Multica用户UUID>" --apply
+```
+
+`test.status=sent` 表示飞书发送接口返回成功；同时检查目标仍在 `test.mentions` 中且没有未映射成员。CLI 的 `test.mentions` 是程序提交的提醒对象，不是飞书解析后的回执。要进一步确认真正 @ 到本人，可核对群内卡片的实际 @，或在发送调用中捕获原始响应，核对 `data.mentions` 中的目标 ID、`name` 以及 `data.message_id`。这些证据不能证明本人已读或设备弹出了通知。若需检查卡片中的 `<at>` 标签，先解析 JSON 后检查文本，避免转义引号造成误判。
+
 ---
 
 ## 十、常用操作速查
