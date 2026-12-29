@@ -7,8 +7,9 @@ from datetime import datetime, timezone
 from native_contract import (MERGE_SLOT_KEY, PR_MERGE_STAGE, RUN_TERMINAL, POLICY,
                              parse_ticket, parse_pr_request, valid_sha, merge_slot_action,
                              QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL,
-                             VERIFY_BUG_SOURCE_LABEL, SOURCE_LABELS)
-from queue_drain import marked_body, RESERVATION_PREFIX
+                             VERIFY_BUG_SOURCE_LABEL, SOURCE_LABELS, TESTCASE_LABEL,
+                             verifybot_source_valid, issuebot_source_valid)
+from queue_drain import automatic, closed, marked_body, RESERVATION_PREFIX
 
 
 def parse_iso(value):
@@ -202,6 +203,69 @@ def intake_marker(d, row):
     if not match or body.splitlines()[-1].split()[1] != d.scope:
         return None
     return body, match
+
+
+def drain_followups(d, window, rows):
+    """Use both ends of the recorded relationship, including after the parent closed."""
+    if not automatic(window):
+        return set()
+    cutoff = parse_iso(window.get("intake_until") or window.get("armed_at"))
+    if not cutoff:
+        return set()
+    original = set(window["issue_ids"])
+    additions = set()
+
+    def candidate(iid):
+        if not isinstance(iid, str) or iid in original or iid not in rows or closed(rows[iid]):
+            return None
+        created = parse_iso(rows[iid].get("created_at"))
+        if not created or created < cutoff or "mtw:type:bug" not in issue_labels(rows[iid]):
+            return None
+        row = d._get_issue(iid)
+        if (row.get("id") != iid or row.get("workspace_id", d.workspace) != d.workspace or closed(row)
+                or row.get("created_at") != rows[iid].get("created_at")
+                or "mtw:type:bug" not in issue_labels(row) or issue_labels(row) & d.excluded_labels):
+            return None
+        marker = intake_marker(d, row)
+        if not marker:
+            return None
+        body, match = marker
+        if body != marked_body(body[:match.start()], match[1], d.scope, row.get("title") or ""):
+            return None
+        return row, match[2], body[:match.start()]
+
+    for iid in window["issue_ids"]:
+        parent = rows.get(iid)
+        if not parent or parent.get("project_id") != d.project:
+            continue
+        meta = issue_meta(parent)
+        if meta.get("mtw_native_scope") != d.scope:
+            continue
+        receipt = parse_json_str(meta.get("mtw_baseline_regression"))
+        if isinstance(receipt, dict) and valid_sha(receipt.get("base")):
+            ticket = parse_ticket(receipt.get("ticket"))
+            child = candidate(receipt.get("issue"))
+            if ticket and ticket["role"] == "verify" and child:
+                row, kind, body = child
+                marker = f"MTW_BASELINE {iid} {receipt['base']}"
+                if (kind == "FOLLOWUP" and body and row.get("creator_id") == ticket["agent"]
+                        and row.get("identifier") == receipt.get("identifier")
+                        and verifybot_source_valid(row, d.verify_origin_ids, d.scope, d.project)
+                        and re.fullmatch(re.escape(marker) + r"(?: [0-9a-f]{12})?", body.splitlines()[-1])):
+                    additions.add(row["id"])
+        # Testcasebot waits for the product bugs confirmed by its Issuebot receipt.
+        deps = parse_json_str(meta.get("mtw_testcase_dependencies"))
+        if TESTCASE_LABEL not in issue_labels(parent) or not isinstance(deps, dict):
+            continue
+        ticket = parse_ticket(deps.get("ticket"))
+        if (not ticket or ticket["role"] != "issue" or not isinstance(deps.get("bugs"), list)
+                or deps["ticket"] != meta.get("mtw_ticket") or deps["ticket"] != meta.get("mtw_consumed")):
+            continue
+        for ref in deps["bugs"]:
+            child = candidate(ref)
+            if child and child[1] == "ISSUE" and issuebot_source_valid(child[0], d.issue_origin_ids, d.scope, d.project):
+                additions.add(ref)
+    return additions
 
 
 def unfinished_intake(d, row):

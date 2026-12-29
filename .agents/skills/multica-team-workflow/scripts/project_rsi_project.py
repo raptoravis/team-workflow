@@ -198,11 +198,11 @@ def handoff(home, state, binding, case, key, api, authorize):
     git(path, 'diff', '--check')
     case['project_patch_ready'] = True
     save(home / JOURNAL, journal_with_case(home, state, key, case))
-    require(not control(state, api, datetime.now(timezone.utc))[1], '项目仍在暂停或保护中')
+    require(not control(state, api, datetime.now(timezone.utc), drain_ids=[item["id"]])[1], '项目仍在暂停或保护中')
     if held(item):
         def probe():
             authorize()
-            require(not control(state, api, datetime.now(timezone.utc))[1], '恢复期间项目保护状态变化')
+            require(not control(state, api, datetime.now(timezone.utc), drain_ids=[item["id"]])[1], '恢复期间项目保护状态变化')
             fresh, _, _ = inspect(state, binding, case, key, api)
             return unblock_plan(state, api, fresh, state['embedded']['dispatcher_agent'], None, rsi=True)
         plan = probe()

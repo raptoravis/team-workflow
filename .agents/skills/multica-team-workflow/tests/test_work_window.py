@@ -238,6 +238,80 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         self.assertFalse(io.gh_calls)
         self.assertFalse(test_qa_paths.sessions(io))
 
+    def test_scheduled_drain_adopts_exact_regression_of_closed_parent_once(self):
+        cfg, io = self.make_io()
+        ctrl = self.drain(io, "parent")
+        window = dict(parse_work_window(ctrl[WORK_WINDOW_KEY]), origin="schedule",
+                      intake_until="2026-12-18T09:59:00Z", armed_at="2026-12-18T10:00:00Z")
+        ctrl[WORK_WINDOW_KEY] = encode_work_window(window)
+        base = "b" * 40
+        title = "mtw:[bug] [基线回归] 修复 PARENT 验收发现的既有测试失败"
+        body = queue_drain.marked_body(f"MTW_TEST example\n  failure\n\nMTW_BASELINE parent {base}",
+                                      "MTW_FOLLOWUP " + "a" * 32, io.scope, title)
+        child = io.add_issue("child", creator_id="agent-verify", description=body, title=title,
+                             labels=("mtw:type:bug", "mtw:attempt:0", "mtw:source:verifybot"),
+                             metadata=dict(mtw_native_scope=io.scope))
+        parent = io.add_issue("parent", status="done", labels=("mtw:type:optimization",),
+                              metadata=dict(mtw_native_scope=io.scope, mtw_baseline_regression=json.dumps(dict(
+                                  ticket="101.test.verify.agent-verify", base=base, issue="child", identifier="CHILD"))))
+        late = io.add_issue("late", creator_id="agent-issue", labels=("mtw:type:bug", "mtw:source:issuebot"),
+                            metadata=dict(mtw_native_scope=io.scope))
+        d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        def additions(batch=window):
+            return nd.dispatch_recovery.drain_followups(d, batch, io.issues)
+        self.assertEqual(additions(), {"child"})
+        self.assertFalse(additions(dict(window, origin="manual")))
+        self.assertFalse(additions(dict(window, state="paused")))
+        self.assertFalse(additions(dict(window, issue_ids=["late"])))
+        for row, change in ((parent["metadata"], dict(mtw_baseline_regression="{}")),
+                            (child, dict(description=body.replace("example", "tampered"))),
+                            (child, dict(creator_id="agent-issue")), (child, dict(labels=[])),
+                            (child, dict(created_at="2026-12-18T09:00:00Z")),
+                            (child["metadata"], dict(mtw_native_scope="foreign"))):
+            with self.subTest(change=change), patch.dict(row, change):
+                self.assertFalse(additions())
+        # A worker can publish the receipt after the first inventory but before pause.
+        original = queue_drain.inventory
+        def before_receipt(*args):
+            rows = original(*args)
+            rows["parent"]["metadata"].pop("mtw_baseline_regression")
+            return rows
+        with patch.object(queue_drain, "inventory", side_effect=[
+                before_receipt(cfg["project"], io.cli), original(cfg["project"], io.cli)]):
+            raced = nd.NativeDispatcher(cfg, mode="qa", io=io).run()
+        self.assertFalse(raced["drain"]["ready"])
+        self.assertTrue(raced["drain"]["pending"])
+        self.assertEqual(parse_work_window(ctrl[WORK_WINDOW_KEY])["state"], "armed")
+        result = d.run()
+        self.assertEqual(result["drain"]["remaining"], ["CHILD"])
+        self.assertFalse(result["drain"]["ready"])
+        self.assertEqual(parse_work_window(ctrl[WORK_WINDOW_KEY]), dict(window, issue_ids=["child", "parent"]))
+        for _ in range(2):
+            nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(child["assignee_id"], "agent-dev")
+        self.assertEqual(len(io.runs["child"]), 1)
+        self.assertIsNone(late["assignee_id"])
+        self.assertTrue(queue_drain.intake_closed(ctrl))
+
+    def test_testcase_dependencies_only_import_confirmed_issuebot_bugs(self):
+        cfg, io = self.make_io()
+        ticket = "100.test.issue.agent-issue"
+        window = dict(state="armed", mode="drain", origin="schedule", issue_ids=["parent"],
+                      intake_until="2026-12-18T09:00:00Z")
+        parent = io.add_issue("parent", labels=("mtw:type:testcase",), metadata=dict(
+            mtw_native_scope=io.scope, mtw_ticket=ticket, mtw_consumed=ticket,
+            mtw_testcase_dependencies=json.dumps(dict(ticket=ticket, bugs=["child"]))))
+        title = "mtw:[bug] 业务回归"
+        child = io.add_issue("child", creator_id="agent-issue", title=title, status="backlog",
+                             description=queue_drain.marked_body("details", "MTW_ISSUE " + "f"*32, io.scope, title),
+                             labels=("mtw:type:bug", "mtw:source:issuebot"), metadata=dict(mtw_native_scope=io.scope))
+        d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        self.assertEqual(nd.dispatch_recovery.drain_followups(d, window, io.issues), {"child"})
+        with patch.dict(parent["metadata"], mtw_consumed="old"):
+            self.assertFalse(nd.dispatch_recovery.drain_followups(d, window, io.issues))
+        with patch.dict(child, creator_id="other"):
+            self.assertFalse(nd.dispatch_recovery.drain_followups(d, window, io.issues))
+
     def test_drain_finishes_handoff_and_reports_without_touching_blocked_or_human(self):
         cfg, io = self.make_io()
         meta = self.drain(io, "human", "dep", "blocked", "tested")
@@ -375,6 +449,42 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
             self.assertEqual(result["dispatched"], 0)
             self.assertFalse(result["drain"]["ready"])
             self.assertNotIn("mtw_native_operator_hold", ctrl)
+
+    def test_overnight_qa_wait_does_not_hold_drain_or_lose_retry(self):
+        now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+        opening = datetime(2026, 12, 30, 1, 0, tzinfo=timezone.utc)
+        for lane in ("dev", "qa"):
+            cfg, io = self.make_io(now=now)
+            ctrl = self.drain(io, "guard")
+            ctrl[WORK_SCHEDULE_KEY] = encode_work_schedule(legacy_work_schedule())
+            window = dict(parse_work_window(ctrl[WORK_WINDOW_KEY]), origin="schedule",
+                          armed_at="2026-12-29T09:00:11Z")
+            ctrl[WORK_WINDOW_KEY] = encode_work_window(window)
+            record = dict(ticket="t", reason="wait_guard", count=7, retry_at=int(opening.timestamp()) + 36000)
+            item = io.add_issue("guard", labels=("mtw:type:explore", "mtw:source:issuebot"),
+                                metadata=dict(mtw_native_scope=io.scope, mtw_ticket="t", mtw_consumed="t",
+                                              mtw_result="t:wait_guard", mtw_qa_retry=json.dumps(record)))
+            before = copy.deepcopy(item)
+            with patch.dict(item["metadata"], mtw_qa_retry=json.dumps(dict(record, retry_at=int(opening.timestamp())-1))):
+                self.assertIsNone(queue_drain.deferred_retry(item, ctrl, now))
+            with patch.dict(item["metadata"], mtw_consumed="old"):
+                self.assertIsNone(queue_drain.deferred_retry(item, ctrl, now))
+            with patch.dict(item, assignee_id="busy"):
+                self.assertIsNone(queue_drain.deferred_retry(item, ctrl, now))
+            ts = int(now.timestamp())
+            claim = json.dumps(dict(ticket="t", run_id="run", role="qa"))
+            repair = dict(scope=io.scope, case="a"*32, ticket="t", run="run", since=ts, until=ts+1200)
+            with patch.dict(item["metadata"], mtw_native_claim=claim, mtw_qa_repair=json.dumps(repair)):
+                self.assertFalse(queue_drain.progress(window, io.issues, ctrl, set(), now)["ready"])
+                self.assertTrue(queue_drain.progress(window, io.issues, ctrl, set(), now+timedelta(minutes=20))["ready"])
+            with patch.dict(ctrl, {WORK_WINDOW_KEY: encode_work_window(dict(window, origin="manual"))}):
+                self.assertIsNone(queue_drain.deferred_retry(item, ctrl, now))
+            self.assertIsNone(queue_drain.deferred_retry(item, ctrl, opening))
+            report = nd.NativeDispatcher(cfg, mode=lane, io=io).run()
+            self.assertEqual(report["exit_reason"], "work_window_paused")
+            self.assertEqual(report["drain"]["deferred"], {"GUARD": "qa_retry_next_window"})
+            self.assertEqual(item, before)
+            self.assertFalse(io.runs["guard"])
 
     def test_off_hours_drain_defers_confirmed_benefit_wait_and_resumes_on_open(self):
         # DOKI-134: the second benefit check backed off 12h, expiring on Sunday.

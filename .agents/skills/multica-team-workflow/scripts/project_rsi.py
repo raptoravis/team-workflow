@@ -8,6 +8,7 @@ import subprocess
 from statistics import median
 
 import general_control
+import queue_drain
 import rsi_queue
 import qa_paths
 from general_capacity import MARKER, PREFIX
@@ -83,7 +84,8 @@ def open_issues(state, api, fields=FIELDS):
     return paginate_issues(api, project=state["project"], statuses=OPEN_STATUSES, fields=fields, strict_page=True)
 
 
-def control(state, api, now):
+def control(state, api, now, *, drain_ids=()):
+    """Only the initial scan (None) or work bound to this automatic batch may run after hours."""
     row = api("issue", "get", state["control_issue"])
     meta = row.get("metadata") or {}
     scope = scope_digest(state)
@@ -93,15 +95,20 @@ def control(state, api, now):
             and meta.get("mtw_dispatcher_id") == state["embedded"]["dispatcher_agent"], "CONTROL 身份变化")
     window = work_window_summary(meta.get(WORK_WINDOW_KEY), now=now)
     schedule = work_schedule_summary(meta.get(WORK_SCHEDULE_KEY), now=now)
-    if (any(meta.get(k) for k in CONTROL_HOLDS) or state.get("operator_hold")
+    if (any(meta.get(k) for k in CONTROL_HOLDS) or queue_drain.CLOSING_KEY in meta or state.get("operator_hold")
             or state.get("pending_registration") or state.get("paused_for_update_ids")
             or meta.get("mtw_native_activation") != "active" or meta.get(MERGE_SLOT_KEY)
             or state.get("activation", {}).get("status") == "quota_blocked"):
         return meta, "暂停、维护、额度保护或合并中"
-    if (window and (window["state"] != "armed" or window.get("expired") or window.get("mode") == "drain")
+    if (window and (window["state"] != "armed" or window.get("expired"))
             or schedule and (schedule.get("state") == "invalid"
                              or not window and schedule.get("enabled") and not schedule.get("in_window"))):
         return meta, "非工作时段或正在收尾"
+    if window and window.get("mode") == "drain":
+        batch = queue_drain.current(meta)
+        if (not queue_drain.automatic(batch) or not batch["issue_ids"]
+                or drain_ids is not None and (not drain_ids or not set(drain_ids).issubset(batch["issue_ids"]))):
+            return meta, "非工作时段或正在收尾"
     return meta, None
 
 
@@ -333,13 +340,16 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     now_ts = int(now.timestamp())
     events = {key: value for key, value in log.get("events", {}).items() if value["at"] > now_ts - 7 * 86400}
     workers = pool(state)
-    meta, held = control(state, api, now)
+    meta, held = control(state, api, now, drain_ids=None)
+    window = (queue_drain.current(meta)
+              if (work_window_summary(meta.get(WORK_WINDOW_KEY), now=now) or {}).get("mode") == "drain" else None)
+    batch = set(window["issue_ids"]) if queue_drain.automatic(window) else None
     if not held:
         held, can_wake = dispatch_state(state, api, now)
     else:
         can_wake = False
     items = open_issues(state, api)
-    items = [r for r in items if scoped(r, state)]
+    items = [r for r in items if scoped(r, state) and (batch is None or r["id"] in batch)]
     candidates = sorted(items, key=lambda x: (not rsi_queue.pending(x), HUMAN not in labels(x), x["updated_at"], x["id"]))
     recent_ids = {k: v for k, v in log.get("seen", {}).items() if v > now_ts - 7 * 86400}
     recent_ids.update({r["id"]: now_ts for r in items})
@@ -349,6 +359,8 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     log.update(events=events, seen=recent_ids, guards=guards)
     report = dict(scope=scope, observed_at=now.isoformat(), scanned=len(items), hold=held, issues=[],
                   actions=[], outcomes=[], unattended=0, preview=not scheduled)
+    if batch is not None:
+        report["drain_ids"] = sorted(batch)
     # Rotate the detail budget, including in a large queue with many human tickets.
     offset = log.get("offset", 0) % max(1, len(candidates))
     log["offset"] = offset + MAX_DETAILS if len(candidates) > MAX_DETAILS else 0
@@ -370,7 +382,7 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     def fresh_control():
         authorize()
         stamp = datetime.now(timezone.utc)
-        current, stopped = control(state, api, stamp)
+        current, stopped = control(state, api, stamp, drain_ids=batch or ())
         require(not stopped and not dispatch_state(state, api, stamp)[0], "保护或额度状态已变化")
         return current
 
@@ -501,7 +513,7 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     for aid, ages in slow.items():
         worker = workers[aid]
         maximum = worker.get("max_concurrent_tasks", 1)
-        if (held or report["actions"] or min(ages) < 600 or len(ages) < maximum
+        if (held or batch is not None or report["actions"] or min(ages) < 600 or len(ages) < maximum
                 or worker["role"] not in {"dev", "review", "verify", "qa"}
                 or BOT_PAUSE_PREFIX + aid in meta or PREFIX + aid in meta):
             continue

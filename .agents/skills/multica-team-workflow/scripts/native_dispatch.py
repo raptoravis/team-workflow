@@ -1771,6 +1771,8 @@ class NativeDispatcher:
         return {
             "need_human": "需要人工介入",
             "qa_wait_benefit": "免费权益不足，排班恢复后按原重试时间复查",
+            "qa_retry_next_window": "QA 重试时间在下一工作窗口开始后，保留原重试时间",
+            "rsi_pending": "RSI 暂无可执行的修复，保留原单待复查",
             "blocked": "存在阻塞/依赖未解",
             "excluded": "已标记排除标签",
             "backlog": "处于 Backlog",
@@ -2034,6 +2036,23 @@ class NativeDispatcher:
             return
         now = self.io.now()
         rows = queue_drain.inventory(self.project, self.io.cli)
+        if dispatch_recovery.drain_followups(self, window, rows):
+            # A worker can finish between issue listing and the final Run checks.
+            # Only Dispatch changes membership, under the same lock as pause/rollover.
+            with self._control_lifecycle_lock() as locked:
+                if not locked:
+                    return
+                rows = queue_drain.inventory(self.project, self.io.cli)
+                additions = dispatch_recovery.drain_followups(self, window, rows)
+                if (self._check_control_safe_for_write() or self._maintenance
+                        or queue_drain.current(self._control_meta) != window
+                        or queue_drain.CLOSING_KEY in self._control_meta):
+                    return
+                if additions:
+                    window = dict(window, issue_ids=sorted(set(window["issue_ids"]) | additions))
+                    self._set_meta(self.control_id, WORK_WINDOW_KEY, encode_work_window(window), count_budget=False)
+                    self.report["work_window"] = work_window_summary(window, now=self.io.now())
+                    self._note("drain_followups", issues=sorted(additions))
         paused = {lane for lane, rule in self._autopilots.items() if rule.get("status") == "paused"}
 
         def progress(inventory):
@@ -2045,6 +2064,7 @@ class NativeDispatcher:
                            and issue_labels(inventory[i]) & {PR_MERGE_LABEL, "mtw:verify:ci"})
             return queue_drain.progress(window, inventory, self._control_meta, self.excluded_labels, self.io.now(),
                                         stalled=self._drain_stalled, paused_lanes=paused, pending_notices=notices,
+                                        rsi_waiting=rsi_queue.drain_waiting(self, window, inventory),
                                         system_blocked=self._system_blocked)
 
         result = progress(rows)
@@ -2074,6 +2094,9 @@ class NativeDispatcher:
                 return
             # A dependency may have cleared or a ticket reopened during the Run checks.
             refreshed_rows = queue_drain.inventory(self.project, self.io.cli)
+            if dispatch_recovery.drain_followups(self, window, refreshed_rows):
+                result.update(ready=False, pending=True)
+                return  # Reconcile the late receipt under a fresh lifecycle lock next pass.
             refreshed = progress(refreshed_rows)
             if refreshed != {k: v for k, v in result.items() if k != "active"}:
                 self.report["drain"] = refreshed
@@ -3388,7 +3411,7 @@ class NativeDispatcher:
             self.report["waiting"] += 1
             return False
         # The deadline can pass before the drain snapshot is ready or while a pass is running.
-        if (role == "qa" and queue_drain.defer_benefit_retry(fresh, self._control_meta, self.io.now())
+        if (role == "qa" and queue_drain.deferred_retry(fresh, self._control_meta, self.io.now())
                 and self._intake_closed()):
             self.report["waiting"] += 1
             return False
@@ -7857,9 +7880,9 @@ class NativeDispatcher:
                     self._inspect_pools()
                 if self.mode == "dev" or self._autopilots["dev"]["status"] == "paused":
                     self._retry_interventions(open_issues)
+                if self.mode == "dev":
+                    rsi_queue.reconcile(self, open_issues)
                 if not drain:
-                    if self.mode == "dev":
-                        rsi_queue.reconcile(self, open_issues)
                     technical_handoff.reconcile(self, open_issues)
                 if drain:
                     open_issues = [i for i in open_issues

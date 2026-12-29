@@ -138,7 +138,7 @@ def handoff(state, binding, api, item, case, now, authorize, persist):
         with uncached_reads():
             authorize()
             stamp = datetime.now(timezone.utc)
-            meta, hold = control(state, api, stamp)
+            meta, hold = control(state, api, stamp, drain_ids=[iid])
             require(not hold and not dispatch_state(state, api, stamp)[0]
                     and all(BOT_PAUSE_PREFIX + a not in meta for a in (agent, original["agent"])),
                     "项目或节点暂停")

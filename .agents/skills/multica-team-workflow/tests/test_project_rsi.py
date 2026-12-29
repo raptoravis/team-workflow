@@ -121,6 +121,37 @@ class ProjectRSI(unittest.TestCase):
         self.assertFalse(self.writes)
         self.assertFalse(list(self.home.iterdir()))
 
+    def test_scheduled_drain_only_recovers_in_batch_and_rechecks_control(self):
+        window = dict(state="armed", mode="drain", origin="schedule", issue_ids=["i", "other"])
+        meta = self.control["metadata"]
+        meta[rsi.WORK_WINDOW_KEY] = json.dumps(window)
+        self.items.extend(dict(self.issue, id=i, identifier=i, labels=[], metadata=dict(mtw_native_scope=self.scope))
+                          for i in ("other", "late"))
+        self.assertTrue(rsi.control(self.state, self.api, self.now, drain_ids=["late"])[1])
+        self.assertTrue(rsi.control(self.state, self.api, self.now)[1])
+        for change in (dict(origin="manual"), dict(state="paused"), dict(issue_ids=[])):
+            with patch.dict(meta, {rsi.WORK_WINDOW_KEY: json.dumps(dict(window, **change))}):
+                self.assertTrue(self.scan(False)["hold"])
+        for key in ("mtw_native_maintenance", "mtw_native_operator_hold", "mtw_native_drain_closing"):
+            with patch.dict(meta, {key:"stop"}):
+                self.assertTrue(self.scan(False)["hold"])
+        report = self.scan()
+        self.assertEqual(report["scanned"], 2)
+        self.assertEqual(report["drain_ids"], ["i", "other"])
+        self.assertIsNone(report["hold"])
+        self.assertEqual(report["actions"][0]["kind"], "reopen")
+        self.assertEqual(self.issue["status"], "todo")
+
+    def test_drain_membership_changed_before_recovery_blocks_writes(self):
+        window = dict(state="armed", mode="drain", origin="schedule", issue_ids=["i", "other"])
+        self.control["metadata"][rsi.WORK_WINDOW_KEY] = json.dumps(window)
+        self.items.append(dict(self.issue, id="other", identifier="T-2", labels=[], metadata=dict(mtw_native_scope=self.scope)))
+        def change():
+            self.control["metadata"][rsi.WORK_WINDOW_KEY] = json.dumps(dict(window, issue_ids=["other"]))
+        with self.assertRaisesRegex(ValueError, "保护"):
+            rsi.scan(self.home, self.state, self.api, self.now, scheduled=True, authorize=change)
+        self.assertFalse(self.writes)
+
     def test_recover_only_after_later_healthy_same_worker_and_consume_once(self):
         self.assertFalse(self.scan()["actions"])
         self.items.append(dict(self.issue, id="other", identifier="T-2", labels=[], metadata=dict(mtw_native_scope=self.scope)))

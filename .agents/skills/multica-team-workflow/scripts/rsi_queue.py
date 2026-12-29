@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 
+import queue_drain
 from native_contract import (RUN_TERMINAL, issue_labels,
                              parse_json_str, parse_ticket, scope_digest)
 
@@ -43,6 +44,43 @@ def pending(item, *, prepared=False):
 
 def held(item):
     return HUMAN in issue_labels(item) or bool(pending(item))
+
+
+def allowed(d, iid):
+    if not d._intake_closed():
+        return True
+    window = queue_drain.current(d._control_meta)
+    return (queue_drain.automatic(window) and queue_drain.CLOSING_KEY not in d._control_meta
+            and iid in window["issue_ids"])
+
+
+def drain_waiting(d, window, rows):
+    """Wait for actionable cases, not for a disabled suite or a completed diagnosis."""
+    if not queue_drain.automatic(window):
+        return set()
+    candidates = [rows[i] for i in window["issue_ids"] if i in rows
+                  and not queue_drain.closed(rows[i]) and pending(rows[i], prepared=True)
+                  and not rows[i].get("blocked_count") and not issue_labels(rows[i]) & d.excluded_labels]
+    if not candidates or d.dry_run:
+        return {r["id"] for r in candidates}
+    if not available(d):
+        return set()
+    from multica_api import load
+    from project_rsi_cases import fingerprint, journal
+    state = load(d.runtime_home / "native.json")
+    if scope_digest(state) != d.scope:
+        return set()
+    cases = journal(d.runtime_home, state)["cases"].values()
+    waiting = set()
+    for item in candidates:
+        fp = fingerprint(item)
+        case = max((c for c in cases if c["issue"] == item["id"] and c["fingerprint"] == fp),
+                   key=lambda c: c["at"], default=None)
+        if (not case or case["status"] in {"reserved", "running", "submitted", "needs_revision", "patch_pending"}
+                or (case["status"] == "waiting" and case.get("report", {}).get("action") != "handoff")
+                or case.get("application") == "requires_decision"):
+            waiting.add(item["id"])
+    return waiting
 
 
 def available(d):
@@ -110,7 +148,7 @@ def eligible(d, item, notice):
 
 
 def enqueue(d, item, notice):
-    if not eligible(d, item, notice) or d._intake_closed() or d._maintenance or not available(d):
+    if not eligible(d, item, notice) or not allowed(d, item["id"]) or d._maintenance or not available(d):
         return False
     iid = item["id"]
     m = item["metadata"]
@@ -127,7 +165,7 @@ def enqueue(d, item, notice):
 
 
 def current(d, item, entry):
-    if (d._check_control_safe_for_write() or d._maintenance or d._intake_closed()
+    if (d._check_control_safe_for_write() or d._maintenance or not allowed(d, item["id"])
             or item.get("status") != entry["status"] or item.get("assignee_id") not in (None, entry["owner"])
             or item.get("project_id") != d.project or item.get("blocked_count") or item.get("duplicate_of")
             or issue_labels(item) & (d.excluded_labels | {HUMAN})):
@@ -161,14 +199,15 @@ def finish(d, item, entry):
 
 def reconcile(d, items):
     """Complete interrupted intake. Only a verified RSI decision may promote a queued ticket."""
-    if d.dry_run or not d.runtime_home or not d.require_live_trigger or d._maintenance or d._intake_closed():
+    if d.dry_run or not d.runtime_home or not d.require_live_trigger or d._maintenance:
         return
     from multica_api import load, uncached_reads
     from project_rsi_cases import fingerprint, journal
     from rsi_catalog import candidate as catalog_stop
     data = None
     for row in items:
-        if PENDING not in (row.get("metadata") or {}) or d.writes + 6 > d.write_limit:
+        if (PENDING not in (row.get("metadata") or {}) or d.writes + 6 > d.write_limit
+                or not allowed(d, row["id"])):
             continue
         try:
             item = d._get_issue(row["id"])

@@ -103,6 +103,44 @@ class RsiFirst(unittest.TestCase):
         self.assertNotIn(queue.PENDING, self.meta)
         self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
 
+    def test_drain_keeps_technical_stop_until_rsi_can_finish(self):
+        ctrl = self.io.issues["ctrl-1"]["metadata"]
+        window = dict(state="armed", mode="drain", origin="schedule", issue_ids=["feature"])
+        ctrl[nd.WORK_WINDOW_KEY] = nd.encode_work_window(window)
+        self.d._verify_control()
+        self.stop()
+        self.assertTrue(queue.pending(self.item))
+        self.alert.notify.assert_not_called()
+        self.assertTrue(self.d._intake_closed())
+        self.assertFalse(queue.allowed(self.d, "outside"))
+        self.assertFalse(self.d._is_dev_lane_issue(self.item))
+        def progress():
+            return queue_drain.progress(window, self.io.issues, ctrl, set(), self.io.now(),
+                                        rsi_waiting=queue.drain_waiting(self.d, window, self.io.issues))
+        self.assertEqual(progress()["remaining"], [self.item["identifier"]])
+        with patch.object(self.d, "_rsi_available", False):
+            self.assertTrue(progress()["ready"])
+        case = dict(issue="feature", fingerprint=cases.fingerprint(self.item), at=1, status="waiting",
+                    report=dict(action="patch"), analysis_run="rsi")
+        with patch.object(cases, "journal", return_value=dict(cases={"k": case})):
+            self.assertFalse(progress()["ready"])
+            case.update(status="diagnosed", application="diagnosis_recorded", report=dict(action="wait"))
+            self.assertTrue(progress()["ready"])
+            case.update(application="requires_decision", report=dict(action="needs_human"))
+            self.assertFalse(progress()["ready"])
+            queue.reconcile(self.d, [self.item])
+        self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertEqual(progress()["deferred"], {self.item["identifier"]: "need_human"})
+
+    def test_manual_drain_and_snapshot_fence_do_not_admit_rsi(self):
+        for change in (dict(origin="manual"), dict(state="paused"), dict(issue_ids=["other"])):
+            window = dict(state="armed", mode="drain", origin="schedule", issue_ids=["feature"])
+            window.update(change)
+            self.d._control_meta[nd.WORK_WINDOW_KEY] = nd.encode_work_window(window)
+            self.assertFalse(queue.allowed(self.d, "feature"))
+        self.d._control_meta[queue_drain.CLOSING_KEY] = "closing"
+        self.assertFalse(queue.allowed(self.d, "feature"))
+
     def test_exhaustion_passes_post_write_snapshot_to_queue(self):
         self.meta.update(mtw_native_retries="2", mtw_result=self.ticket + ":retry")
         self.d._handle_terminal_without_result(copy.deepcopy(self.item), json.loads(self.meta["mtw_native_claim"]),

@@ -1,4 +1,4 @@
-"""A frozen set of managed issues, shared by the admin preview and both dispatch lanes."""
+"""Managed drain batches shared by the admin preview and both dispatch lanes."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -144,6 +144,14 @@ def current(meta):
     return window if window and window.get("mode") == "drain" else None
 
 
+def automatic(window):
+    """Explicit --drain always keeps its original snapshot, even after a timed window."""
+    return bool(window and window.get("state") == "armed" and window.get("mode") == "drain"
+                and window.get("origin") != "manual"
+                and (window.get("origin") == "schedule"
+                     or window.get("window_mode") in ("schedule", "run_for", "pause_at")))
+
+
 def intake_pending(meta):
     return any(meta.get(k) for k in ("mtw_native_qa_session", "mtw_native_ci_intake")) or any(
         k.startswith(("mtw_finding.", RESERVATION_PREFIX)) for k in meta)
@@ -220,20 +228,31 @@ def arm(rows, scope, control, now, timezone_name, prior, *, origin=None, cutoff_
     return record
 
 
-def defer_benefit_retry(row, control, now):
-    """A benefit recheck can wait for staffed hours. Never interrupt a live handoff."""
+def deferred_retry(row, control, now):
+    """Only a consumed QA wait can yield to the next scheduled window."""
     meta = issue_meta(row)
     if (not meta.get("mtw_qa_retry") or row.get("assignee_id") or row.get("status") != "todo"
             or meta.get("mtw_native_handoff") or meta.get("mtw_native_wait") == "deploy"):
-        return False
+        return None
     labels = issue_labels(row)
     retry = parse_json_str(meta["mtw_qa_retry"])
     if (not labels & EXPLORE_LABELS or INTAKE_STAGE in labels
-            or not qa_paths.valid_retry(retry) or retry["reason"] != "wait_benefit"
+            or not qa_paths.valid_retry(retry)
             or not retry["ticket"] == meta.get("mtw_consumed") == meta.get("mtw_ticket")):
-        return False
+        return None
     schedule = parse_work_schedule(control.get(WORK_SCHEDULE_KEY))
-    return bool(schedule and schedule["enabled"] and not work_schedule_state(schedule, now)["in_window"])
+    if not schedule or not schedule["enabled"]:
+        return None
+    period = work_schedule_state(schedule, now)
+    if period["in_window"]:
+        return None
+    if retry["reason"] == "wait_benefit":
+        return "qa_wait_benefit"
+    next_open = period["next_open_at"]
+    if (next_open and retry["retry_at"] >= next_open.timestamp()
+            and automatic(current(control))):
+        return "qa_retry_next_window"
+    return None
 
 
 def reason(row, excluded, now, *, control):
@@ -249,14 +268,11 @@ def reason(row, excluded, now, *, control):
     if row["status"] == "backlog":
         if ISSUE_BUG_SOURCE_LABEL not in labels or (labels & set(POLICY["stage_roles"])):
             return "backlog"
-    if defer_benefit_retry(row, control, now):
-        return "qa_wait_benefit"
-    # Other future retries still need their scheduler until they run or a real blocker is found.
-    return None
+    return deferred_retry(row, control, now)
 
 
 def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=(), pending_notices=(),
-             system_blocked=None):
+             system_blocked=None, rsi_waiting=None):
     remaining, deferred, missing = [], {}, []
     for iid in window["issue_ids"]:
         row = rows.get(iid)
@@ -272,7 +288,19 @@ def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=()
         elif fields.get("mtw_native_handoff"):
             remaining.append(key)
         elif not closed(row):
+            if (automatic(window) and meta.get("mtw_native_scope")
+                    and qa_paths.repair_pending(row, meta["mtw_native_scope"], int(now.timestamp()))):
+                # An RSI Run uses its own rule, so the issue's active Run list can be empty.
+                remaining.append(key)
+                continue
             why = reason(row, excluded, now, control=meta)
+            if why == "rsi_pending" and automatic(window):
+                # Keep the scheduler alive, but never make the same ticket assignable.
+                from rsi_queue import pending as rsi_pending
+                if ((rsi_waiting is None and rsi_pending(row, prepared=True))
+                        or (rsi_waiting is not None and iid in rsi_waiting)):
+                    remaining.append(key)
+                    continue
             lane = "qa_handoff" if (
                 any(l["name"] in EXPLORE_LABELS for l in row.get("labels") or [])
                 and "qa_handoff" in paused_lanes

@@ -390,7 +390,8 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
                 from project_rsi import control, dispatch_state
                 authorize()
                 current = datetime.now(timezone.utc)
-                require(not control(state, api, current)[1] and not dispatch_state(state, api, current)[0],
+                require(not control(state, api, current, drain_ids=[item["id"]])[1]
+                        and not dispatch_state(state, api, current)[0],
                         "发布期间调度保护已变化")
 
             if not repair_push.gate(b, root, case, authorize_publication, persist):
@@ -419,7 +420,7 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
         from project_rsi_worker import retry_plan
         from project_rsi import control
         authorize()
-        require(not control(state, api, now)[1], "项目保护状态已变化")
+        require(not control(state, api, now, drain_ids=[item["id"]])[1], "项目保护状态已变化")
         fresh = retry_plan(state, case, api)
         value = fresh["metadata"]["mtw_qa_retry"]
         retry = obj(value)
@@ -527,7 +528,7 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize):
 
     def probe():
         authorize()
-        require(not control(state, api, datetime.now(timezone.utc))[1],
+        require(not control(state, api, datetime.now(timezone.utc), drain_ids=[case["issue"]])[1],
                 "恢复期间工作窗口或保护状态变化")
         fresh = api("issue", "get", case["issue"])
         fm = fresh.get("metadata") or {}
@@ -558,6 +559,8 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
     """A verifier rejection returns the existing candidate to the model with concrete failures."""
     revisions = [(key, c) for key, c in data["cases"].items() if c.get("status") == "needs_revision"]
     for previous_key, previous in revisions:
+        if "drain_ids" in report and previous["issue"] not in report["drain_ids"]:
+            continue
         if previous.get("attempt", 0) >= 2:
             previous.update(status="diagnosed", application="revision_budget_exhausted")
             continue
@@ -612,12 +615,13 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
     return None
 
 
-def wake_repaired(home, state, data, api, now, authorize):
+def wake_repaired(home, state, data, api, now, authorize, *, batch=None):
     """Coalesce repaired handoffs into one wake; persist intent before the request."""
     from project_rsi import control, dispatch_state
     ready = [(key, c) for key, c in data["cases"].items() if c.get("resumed") and not c.get("wake_intent")
-             and c.get("outcome", {}).get("status") == "awaiting_dispatch"]
-    if not ready or control(state, api, now)[1] or not dispatch_state(state, api, now)[1]:
+             and c.get("outcome", {}).get("status") == "awaiting_dispatch"
+             and (batch is None or c["issue"] in batch)]
+    if not ready or control(state, api, now, drain_ids=batch or ())[1] or not dispatch_state(state, api, now)[1]:
         return
     eligible = []
     for key, case in ready:
@@ -630,7 +634,8 @@ def wake_repaired(home, state, data, api, now, authorize):
         return
     authorize()
     stamp = datetime.now(timezone.utc)
-    require(not control(state, api, stamp)[1] and dispatch_state(state, api, stamp)[1], "派单或工作窗口已变化")
+    require(not control(state, api, stamp, drain_ids=batch or ())[1] and dispatch_state(state, api, stamp)[1],
+            "派单或工作窗口已变化")
     for case in eligible:
         case["wake_intent"] = stamp.isoformat()
     save(home / JOURNAL, data)
@@ -641,6 +646,15 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     """One analysis in flight, with deduplication and durable write intents."""
     if not binding.get("engineer"):
         return {}
+    batch = set(report["drain_ids"]) if "drain_ids" in report else None
+    if scheduled and batch is not None:
+        from project_rsi import control
+        check_grant = authorize
+
+        def authorize():
+            check_grant()
+            require(not control(state, api, datetime.now(timezone.utc), drain_ids=batch)[1],
+                    "收尾批次或项目保护状态已变化")
     data = journal(home, state)
     e = binding["engineer"]
     agent, rule = check_engineer(binding, state, api)
@@ -715,6 +729,8 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
             case.update(status="submitted", report=answer, analysis_run=envelope["analysis_run"], finished=envelope["finished"])
     if scheduled:
         for key, case in data["cases"].items():
+            if batch is not None and (case["issue"] not in batch or report.get("hold")):
+                continue
             if (binding.get("repair_worktrees") and case.get("report", {}).get("action") == "patch"
                     and case.get("status") in {"submitted", "waiting", "patch_pending"}
                     and not (case_dir(home, key) / repair_git.RECORD).exists()):
@@ -735,9 +751,13 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
                 save(home / JOURNAL, data)
     followup(home, state, api, data, now)
     if scheduled:
-        project_repair.release(state, data, runs, api, authorize, binding=binding)
-        release_qa_repairs(state, api, data, authorize)
-        wake_repaired(home, state, data, api, now, authorize)
+        releases = data if batch is None else dict(data, cases={
+            k: c for k, c in data["cases"].items() if c["issue"] in batch
+        })
+        if batch is None or not report.get("hold"):
+            project_repair.release(state, releases, runs, api, authorize, binding=binding)
+            release_qa_repairs(state, api, releases, authorize)
+        wake_repaired(home, state, data, api, now, authorize, batch=batch)
     active = [r for r in runs if r["status"] not in RUN_TERMINAL]
     usage = budget_usage(data, now)
     focus = data.get("focus") or {}
@@ -766,7 +786,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     if (revision := revision_candidate(home, state, binding, data, api, report, now, authorize)):
         summary.update(revision)
         return summary
-    items = [r for r in open_issues(state, api) if scoped(r, state)]
+    items = [r for r in open_issues(state, api) if scoped(r, state) and (batch is None or r["id"] in batch)]
     selected = choose(items, report, data, now)
     from project_rsi_regression import review
     evidence = review(home, state, binding, data, items, report, api, now, authorize,

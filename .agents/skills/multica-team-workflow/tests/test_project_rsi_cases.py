@@ -19,6 +19,39 @@ from test_project_rsi import ProjectRSI
 
 
 class CaseContracts(unittest.TestCase):
+    def test_drain_limits_old_reports_revisions_focus_and_new_analysis_to_batch(self):
+        from project_rsi import WORK_WINDOW_KEY
+        state = dict(workspace="ws", project="p", repository="a/b", branch="dev", control_issue="ctrl")
+        self.item["metadata"]["mtw_native_scope"] = scope_digest(state)
+        late = dict(self.item, id="late", identifier="P-2")
+        source = self.root / "source"
+        source.mkdir()
+        binding = dict(source=str(source), engineer=dict(rule="repair"))
+        data = dict(scope=scope_digest(state), focus=dict(issue="late", until=self.now.timestamp()+600),
+                    cases={"a"*32: dict(issue="late", at=1, status="needs_revision", packet={}),
+                           "b"*32: dict(issue="late", at=2, status="waiting", packet={}, report=dict(action="patch"))})
+        (self.root/cases.JOURNAL).write_text(json.dumps(data), encoding="utf8")
+        writes = []
+        def api(*args):
+            if args[:2] == ("autopilot", "runs"):
+                return dict(runs=[])
+            if args[:2] == ("issue", "list"):
+                return dict(issues=[late, self.item], has_more=False)
+            if args[:2] == ("issue", "get"):
+                return self.item if args[2] == "i" else late
+            writes.append(args)
+        report = dict(issues=[dict(issue=i, cause="manual") for i in ("P-1", "P-2")], drain_ids=["i"])
+        with patch.object(cases, "check_engineer", return_value=(dict(status="idle"), dict(status="active"))), \
+                patch.object(cases, "packet", return_value=dict(runs=[])), \
+                patch.object(cases, "apply_report") as apply, \
+                patch("project_rsi.control", return_value=({WORK_WINDOW_KEY: "batch"}, None)) as check:
+            result = cases.reconcile(self.root, state, binding, api, report, self.now, scheduled=True, authorize=lambda: None)
+            apply.assert_not_called()
+            self.assertEqual(check.call_args.kwargs["drain_ids"], {"i"})
+        self.assertEqual(result["created"], "P-1")
+        self.assertEqual(writes, [("autopilot", "trigger", "repair")])
+        self.assertNotIn("repair_released", json.loads((self.root/cases.JOURNAL).read_text())["cases"]["a"*32])
+
     def test_untargeted_validation_funds_one_ordinary_case_without_objective(self):
         state = dict(workspace="ws", project="p", repository="a/b", branch="dev", control_issue="ctrl")
         self.item["metadata"]["mtw_native_scope"] = scope_digest(state)
