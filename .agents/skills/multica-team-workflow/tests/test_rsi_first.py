@@ -66,6 +66,37 @@ class RsiFirst(unittest.TestCase):
         self.assertEqual(self.item["status"], "blocked")
         self.assertEqual(self.alert.notify.call_args.kwargs["route"], "decision")
 
+    def test_qa_environment_routes_to_rsi_while_access_still_requests_consent(self):
+        import test_qa_paths as qa
+        for action in ("environment", "access"):
+            with self.subTest(action=action):
+                io = qa.catalog([qa.path()])
+                qa.dispatch(io)
+                item, = qa.sessions(io)
+                meta = item["metadata"]
+                ticket = meta["mtw_ticket"]
+                meta.update(mtw_result=ticket + ":human", mtw_qa_action=ticket + ":" + action)
+                io.runs[item["id"]][0].update(status="completed", created_at=io.now().isoformat(),
+                                             issue_id=item["id"], workspace_id=io.config["workspace"])
+                alert = Mock()
+                alert.notify.return_value = dict(status="sent")
+                d = nd.NativeDispatcher(io.config, mode="qa", io=io, notifier=alert)
+                d.require_live_trigger = True
+                d.runtime_home = self.home
+                d._rsi_available = True
+                d._escalate_human(item, "qa_reported_human", ticket=ticket, consume=True)
+                if action == "environment":
+                    self.assertTrue(queue.pending(item))
+                    self.assertFalse(rsi.human_decision(meta))
+                    self.assertNotIn(queue.HUMAN, nd.issue_labels(item))
+                    self.assertIsNone(item["assignee_id"])
+                    alert.notify.assert_not_called()
+                else:
+                    self.assertNotIn(queue.PENDING, meta)
+                    self.assertTrue(rsi.human_decision(meta))
+                    self.assertIn(queue.HUMAN, nd.issue_labels(item))
+                    self.assertEqual(alert.notify.call_args.kwargs["route"], "access")
+
     def test_no_binding_does_not_strand_issue(self):
         del self.d._rsi_available
         self.stop()

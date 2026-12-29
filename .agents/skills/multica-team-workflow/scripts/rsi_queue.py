@@ -100,7 +100,7 @@ def eligible(d, item, notice):
     if m.get("mtw_human_action") not in (None, ticket + ":environment", ticket + ":workspace"):
         return False
     qa = m.get("mtw_qa_action")
-    if qa and (not isinstance(qa, str) or qa not in (ticket + ":art", ticket + ":model")
+    if qa and (not isinstance(qa, str) or qa not in (ticket + ":art", ticket + ":model", ticket + ":environment")
                and (not parse_ticket(qa.partition(":")[0]) or qa.startswith(ticket + ":"))):
         return False
     return (reason == "worker_reported_human:" + role or reason == "qa_reported_human" and role == "qa"

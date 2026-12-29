@@ -33,6 +33,7 @@ PROFILES = ("guest", "gameplay", "creator")
 # Forward only a predefined action to a group notification. The full evidence
 # and the concrete decision belong on the issue, never in the notification.
 HUMAN_ACTIONS = {
+    "environment": "受管运行包、依赖或验证入口缺失。请先由技术修复流程核对节点版本与既有授权，不扩大测试权限。",
     "model": "请测试环境负责人仅对测试账号禁用默认模型，列出可用模型顺序，提供实际使用的模型和零扣费明细的只读查询入口。不要更改共享配置。",
     "art": "请创作测试负责人准备独立可编辑短篇，仅缺封面或核心图，其他发布条件均满足。确认缺图页可选，提供免费恢复原图的办法。不要改基准草稿。",
     "identity": "请账号管理员核对测试账号归属与权限，确认仅使用独占的非管理员测试身份，不要提供个人凭据。",
@@ -64,7 +65,9 @@ def worker_policy():
         "「如何恢复」。写明操作入口、作用范围、要提供的测试数据或要决定的选项、如何验证及回填哪些非敏感信息。"
         "不要只说请排查。恢复步骤如下。" + QA_RESUME +
         "仅在适用时，写结果前写并回读 mtw_qa_action=TICKET:CODE，CODE 选 "
-        "model 模型配置、art 缺图草稿、identity 身份、billing 账单、decision 验收决策、access 授权、scope 拆分范围。"
+        "environment 运行环境、model 模型配置、art 缺图草稿、identity 身份、billing 账单、decision 验收决策、access 授权、scope 拆分范围。"
+        "受管运行包未同步、依赖缺失或已授权验证入口在本节点不可用，使用 environment，附节点与版本证据，先交技术修复流程。"
+        "access 仅用于确实需要新增授权或改变权限范围的决定，不能用来表示运行包或依赖问题。"
         "缺测试数据可自动暂缓时仍优先 wait_fixture，勿为通知升级人工。"
     )
 

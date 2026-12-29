@@ -412,6 +412,10 @@ class QAPathTests(unittest.TestCase):
 
     def test_policy_and_runtime_agree(self):
         worker = instructions.worker_template("multica-qabot-runner", "qa")
+        import dispatch_runtime
+        self.assertEqual(set(dispatch_runtime._QA_ACTION_CODES), set(qa_paths.HUMAN_ACTIONS))
+        self.assertIn("受管运行包未同步", worker)
+        self.assertIn("access 仅用于确实需要新增授权", worker)
         for prompt in ("请谁做什么", "完成标准", "如何恢复", "mtw_qa_action=TICKET:CODE", qa_paths.QA_RESUME):
             self.assertIn(prompt, worker)
         for result in qa_paths.WAIT_SECONDS:
