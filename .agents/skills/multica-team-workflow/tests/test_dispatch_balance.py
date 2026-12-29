@@ -109,6 +109,39 @@ class DispatchBalanceTests(unittest.TestCase):
         self.assertEqual(self.dispatcher().run()["dispatched"], 1)
         self.assertEqual(item["assignee_id"], "agent-dev")
 
+    def test_member_workers_with_ci_auto_and_opt_deny_take_ci_repair_and_regular_unrouted_issues(self):
+        cfg, io = fixtures.NativeDispatchTests()._failed_branch_ci()
+        add_user_workers(cfg, io)
+        io.runtimes[-1]["daemon_id"] = "daemon-2"
+        verifier = next(a for a in io.agents if a["id"] == "agent-verify-user")
+        verifier["instructions"] = verifier["instructions"].replace(
+            'MTW_VERIFY_OPTIMIZATION {"commit":"allow","push":"allow","merge":"allow"}',
+            'MTW_VERIFY_OPTIMIZATION {"commit":"deny","push":"deny","merge":"deny"}',
+        )
+        cfg["ci_workers"].update({
+            "agent-dev-user": "dev",
+            "agent-review-user": "review",
+            "agent-verify-user": "auto",
+        })
+        io.agent_tasks["agent-dev"] = [dict(id=f"busy-{n}", status="running") for n in range(3)]
+        bug_item = io.add_issue(
+            "bug-unrouted", creator_id="agent-issue",
+            labels=["mtw:type:bug", "mtw:source:issuebot", "mtw:attempt:0"],
+            metadata={"mtw_native_scope": io.scope},
+        )
+        opt_item = io.add_issue(
+            "opt-unrouted", creator_id="agent-issue",
+            labels=["mtw:type:optimization", "mtw:source:issuebot", "mtw:attempt:0"],
+            metadata={"mtw_native_scope": io.scope},
+        )
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        ci_id = report["ci"].get("created_issue")
+        self.assertTrue(ci_id, report)
+        self.assertEqual(report["dispatched"], 2, report)
+        self.assertEqual(io.issues[ci_id]["assignee_id"], "agent-dev-user")
+        self.assertEqual(bug_item["assignee_id"], "agent-dev-user")
+        self.assertIsNone(opt_item["assignee_id"])
+
     def test_lower_load_does_not_override_workspace_or_preferred_verifier(self):
         for role in ("dev", "review", "verify"):
             self.io.agent_tasks[f"agent-{role}"] = [dict(id="busy", status="running")]

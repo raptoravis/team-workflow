@@ -543,7 +543,7 @@ def select_admin_options(args, team, owner, old, interactive=False, transfer=Non
     args.ci_mode, args.ci_checks = ci["ci_mode"], ci["ci_checks"]
 
 
-def member_auto_merge_default(scope, agents, api):
+def member_control_merge_policy(scope, agents, api):
     """Use only a uniquely identified live CONTROL for this repository and branch."""
     from native_contract import matches_control, scope_digest
     from workflow_admin import project_issues
@@ -552,42 +552,59 @@ def member_auto_merge_default(scope, agents, api):
     candidates = [r for r in rows if (r.get("metadata") or {}).get("mtw_native_scope") == digest
                   and (r.get("metadata") or {}).get("mtw_native_merge_policy")]
     if len(candidates) != 1:
-        return False
+        return None
     item = api("issue", "get", candidates[0]["id"])
     meta = item.get("metadata") or {}
     dispatch = next((a for a in agents if a.get("id") == meta.get("mtw_dispatcher_id")), None)
     if (not matches_control(item, candidates[0]["id"], scope["project"], digest)
             or meta.get("mtw_native_scope") != digest or item.get("creator_type") != "member"
             or not dispatch or dispatch.get("owner_id") != item.get("creator_id")):
-        return False
+        return None
     try:
         policy = json.loads(meta["mtw_native_merge_policy"])
     except (KeyError, TypeError, ValueError):
-        return False
-    return isinstance(policy, dict) and policy.get("merge_policy") == "auto"
+        return None
+    value = policy.get("merge_policy") if isinstance(policy, dict) else None
+    return value if value in ("auto", "manual") else None
+
+
+def member_auto_merge_default(scope, agents, api):
+    return member_control_merge_policy(scope, agents, api) == "auto"
+
+
+def _member_online_role_agents(old, scope, api, role, flag_hint):
+    """Verify existing remote worker identities before syncing online settings."""
+    from setup_workflow import WORKFLOW_VERSION
+    nodes = [n for n in old.get("agents", []) if n.get("role", "")[:-3].lower() == role]
+    if not nodes:
+        return []
+    label = "Verify" if role == "verify" else role
+    verified = []
+    for node in nodes:
+        aid, name = node.get("agent_id"), node.get("agent_name")
+        runtime = old.get("bindings", {}).get(name)
+        if not aid or not name or not runtime:
+            raise ValueError(f"无法核实原 {label} 节点身份，请明确指定 {flag_hint}")
+        agent = api("agent", "get", aid)
+        if (agent.get("id") != aid or agent.get("name") != name
+                or agent.get("owner_id") != scope["owner"] or agent.get("runtime_id") != runtime
+                or not matches_scope(dict(scope, workflow_version=WORKFLOW_VERSION), agent, role)):
+            raise ValueError(f"原 {label} 节点身份或项目范围不匹配，请核实后明确指定 {flag_hint}")
+        verified.append(agent)
+    return verified
 
 
 def member_online_merge(old, scope, api):
     """Read the existing owner's Verify grants without guessing at identities."""
     from native_contract import verify_merge_grant
-    from setup_workflow import WORKFLOW_VERSION
     saved = old.get("verify_git_authorization")
     if not isinstance(saved, dict) or saved.get("scope") != scope:
         return None
-    nodes = [n for n in old.get("agents", []) if n.get("role", "").lower() == "verifybot"]
-    if not nodes:
+    agents = _member_online_role_agents(old, scope, api, "verify", "--verify-merge")
+    if not agents:
         return None
     values = []
-    for node in nodes:
-        aid, name = node.get("agent_id"), node.get("agent_name")
-        runtime = old.get("bindings", {}).get(name)
-        if not aid or not name or not runtime:
-            raise ValueError("无法核实原 Verify 节点身份，请明确指定 --verify-merge")
-        agent = api("agent", "get", aid)
-        if (agent.get("id") != aid or agent.get("name") != name
-                or agent.get("owner_id") != scope["owner"] or agent.get("runtime_id") != runtime
-                or not matches_scope(dict(scope, workflow_version=WORKFLOW_VERSION), agent, "verify")):
-            raise ValueError("原 Verify 节点身份或项目范围不匹配，请核实后明确指定 --verify-merge")
+    for agent in agents:
         try:
             values.append("allow" if verify_merge_grant((agent.get("instructions") or "").splitlines()) else "deny")
         except ValueError:
@@ -597,7 +614,56 @@ def member_online_merge(old, scope, api):
     return values[0]
 
 
-def select_verify_git(args, old, scope, interactive=False, default_merge=False):
+def member_online_ci_branch(old, scope, api):
+    """Read the existing owner's Verify branch-CI repair grant without guessing at identities."""
+    from native_contract import branch_ci_grant
+    saved = old.get("verify_git_authorization")
+    if not isinstance(saved, dict) or saved.get("scope") != scope:
+        return None
+    agents = _member_online_role_agents(old, scope, api, "verify", "--verify-ci-branch")
+    if not agents:
+        return None
+    values = []
+    for agent in agents:
+        try:
+            values.append(branch_ci_grant((agent.get("instructions") or "").splitlines()))
+        except ValueError:
+            raise ValueError("原 Verify 节点 CI 修复授权无效，请核实后明确指定 --verify-ci-branch") from None
+    if len(set(values)) != 1:
+        raise ValueError("本套 Verify 节点的 CI 修复授权不一致，请明确指定 --verify-ci-branch")
+    return values[0]
+
+
+def member_online_concurrency(old, scope, roles, requested, api, *, remote_ids=None):
+    """Read verified online concurrency for reused member roles not overridden on CLI."""
+    if (not isinstance(old, dict) or old.get("_recovered")
+            or any(old.get(k) != scope[k] for k in scope)):
+        return {}
+    synced = {}
+    for role in PARALLEL_ROLES:
+        if not roles.get(role) or requested.get(role) is not None:
+            continue
+        nodes = [n for n in old.get("agents", []) if n.get("role", "")[:-3].lower() == role]
+        if not nodes:
+            continue
+        if any(not n.get("agent_id") or (remote_ids is not None and n["agent_id"] not in remote_ids) for n in nodes):
+            continue
+        flag = f"--{role}-concurrency"
+        agents = _member_online_role_agents(old, scope, api, role, flag)
+        if not agents:
+            continue
+        values = []
+        for agent in agents:
+            if not worker_concurrency_matches(role, agent):
+                raise ValueError(f"原 {role} 节点并行上限与指令不匹配，请核实后明确指定 {flag}")
+            values.append(agent["max_concurrent_tasks"])
+        if len(set(values)) != 1:
+            raise ValueError(f"本套 {role} 节点的线上并行上限不一致，请明确指定 {flag}")
+        synced[role] = values[0]
+    return synced
+
+
+def select_verify_git(args, old, scope, interactive=False, default_merge=False, default_ci_branch=None):
     """Only an explicit decision by this installation's owner can authorize delivery."""
     saved = old.get("verify_git_authorization")
     if not isinstance(saved, dict) or saved.get("scope") != scope:
@@ -630,7 +696,14 @@ def select_verify_git(args, old, scope, interactive=False, default_merge=False):
         print("Verify 自动交付需要提交和推送两项授权，缺项时将在开工检查转人工。")
     if result["merge"] == "deny":
         print("本套 Verify 不自动合并 PR，提交和推送选择不受影响。")
-    grant = getattr(args, "verify_ci_branch", None) or saved.get("ci_branch", "deny")
+    grant = getattr(args, "verify_ci_branch", None) or saved.get("ci_branch")
+    if not grant:
+        if (not old and default_ci_branch in ("auto", "manual")
+                and result["commit"] == "allow" and result["push"] == "allow"):
+            grant = "auto" if default_ci_branch == "auto" and result["merge"] == "allow" else "manual"
+            print(f"项目目标分支 CI 修复默认授权：{grant}；可用 --verify-ci-branch 覆盖。")
+        else:
+            grant = "deny"
     if grant not in CI_DELIVERY:
         raise ValueError("Invalid CI repair authorization")
     result["ci_branch"] = grant
@@ -1338,26 +1411,72 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         **{role + "_engines": ",".join(roles.get(role, {})) for role in ROLES},
     )
     options.previous = old
+    member_scope = dict(workspace=space["id"], project=project["id"], owner=user["id"],
+                        repository=project_scope["repository"], branch=branch, member=member,
+                        set_id=args.set_id, profile=profile.get())
     online_merge = None
+    online_ci_branch = None
+    online_concurrency = {}
+    remote_ids = {a.get("id") for a in remote if a.get("id")}
+    if (not args.team and old and not args.engine_switches
+            and not descriptor(home).get("provisioning") and not any(home.glob("*.new"))):
+        online_concurrency = member_online_concurrency(
+            selected_manifest, member_scope, roles, concurrency, cli, remote_ids=remote_ids)
+        if online_concurrency:
+            from native_contract import DEFAULT_CONCURRENCY, DEV_FOLLOWERS
+            prev_copy = copy.deepcopy(old)
+            saved_wc = dict(prev_copy.get("worker_concurrency") or {})
+            changed_wc = {}
+            for role in PARALLEL_ROLES:
+                if role not in online_concurrency or role in DEV_FOLLOWERS:
+                    continue
+                if saved_wc.get(role, DEFAULT_CONCURRENCY) != online_concurrency[role]:
+                    changed_wc[role] = online_concurrency[role]
+                saved_wc[role] = online_concurrency[role]
+            effective_dev = (concurrency["dev"] if concurrency.get("dev") is not None
+                             else saved_wc.get("dev", DEFAULT_CONCURRENCY))
+            for role in DEV_FOLLOWERS:
+                if role not in online_concurrency:
+                    continue
+                prior_choice = saved_wc.get(role, "dev")
+                if prior_choice == "dev" and online_concurrency[role] == effective_dev:
+                    saved_wc[role] = "dev"
+                else:
+                    prior_resolved = effective_dev if prior_choice == "dev" else prior_choice
+                    if prior_resolved != online_concurrency[role]:
+                        changed_wc[role] = online_concurrency[role]
+                    saved_wc[role] = online_concurrency[role]
+            prev_copy["worker_concurrency"] = saved_wc
+            options.previous = prev_copy
+            if changed_wc:
+                print("同步原节点的线上并行上限：", json.dumps(changed_wc, ensure_ascii=False))
     if roles.get("verify"):
-        verify_scope = dict(workspace=space["id"], project=project["id"], owner=user["id"],
-                            repository=project_scope["repository"], branch=branch, member=member,
-                            set_id=args.set_id, profile=profile.get())
+        verify_scope = member_scope
         default_merge = False
-        if not args.team and not old and not args.verify_merge:
+        default_ci_branch = None
+        if not args.team and not old and (not args.verify_merge or not args.verify_ci_branch):
             try:
-                default_merge = member_auto_merge_default(verify_scope, remote, cli)
+                control_policy = member_control_merge_policy(verify_scope, remote, cli)
+                default_merge = control_policy == "auto"
+                default_ci_branch = control_policy
             except (RuntimeError, ValueError, KeyError, TypeError):
-                print("无法核实项目合并策略，请明确选择 Verify 合并授权。")
+                print("无法核实项目合并策略，请明确选择 Verify 合并与 CI 修复授权。")
         grant_source = old
         if not args.team and old and not args.verify_merge:
             online_merge = member_online_merge(old, verify_scope, cli)
             if online_merge is not None:
-                grant_source = copy.deepcopy(old)
+                grant_source = copy.deepcopy(grant_source)
                 grant_source["verify_git_authorization"]["merge"] = online_merge
                 print("同步原 Verify 节点的线上合并授权：", online_merge)
+        if not args.team and old and not args.verify_ci_branch:
+            online_ci_branch = member_online_ci_branch(old, verify_scope, cli)
+            if online_ci_branch is not None:
+                grant_source = copy.deepcopy(grant_source)
+                grant_source["verify_git_authorization"]["ci_branch"] = online_ci_branch
+                print("同步原 Verify 节点的线上 CI 修复授权：", online_ci_branch)
         options.verify_git_authorization = select_verify_git(
-            args, grant_source, verify_scope, interactive, default_merge=default_merge)
+            args, grant_source, verify_scope, interactive,
+            default_merge=default_merge, default_ci_branch=default_ci_branch)
     elif args.verify_commit or args.verify_push or args.verify_merge or args.verify_ci_branch or any(getattr(args, "verify_optimization_" + k, None) for k in ("commit", "push", "merge")):
         raise ValueError("Git 授权只适用于本套已选择的 Verify 节点")
     options.managed_task_environment = selected_defaults(old)
@@ -1547,6 +1666,11 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
     with installation_lock(home, "wizard apply"):
         if online_merge is not None and member_online_merge(old, verify_scope, cli) != online_merge:
             raise ValueError("Verify 线上合并授权在预览后发生变化，请重新预览")
+        if online_ci_branch is not None and member_online_ci_branch(old, verify_scope, cli) != online_ci_branch:
+            raise ValueError("Verify 线上 CI 修复授权在预览后发生变化，请重新预览")
+        if online_concurrency and member_online_concurrency(
+                selected_manifest, member_scope, roles, concurrency, cli, remote_ids=remote_ids) != online_concurrency:
+            raise ValueError("节点线上并行上限在预览后发生变化，请重新预览")
         stored_host = descriptor(home).get("hostname")
         if stored_host and stored_host != host_name():
             raise ValueError("Cached set belongs to another computer; use --new-set with another --set ID")

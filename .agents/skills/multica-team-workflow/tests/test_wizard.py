@@ -61,35 +61,62 @@ class Discovery(unittest.TestCase):
             self.assertEqual(args, ("issue", "get", "control"))
             return item
         with patch("workflow_admin.project_issues", return_value=[item]):
+            self.assertEqual(w.member_control_merge_policy(scope, agents, read), "auto")
             self.assertTrue(w.member_auto_merge_default(scope, agents, read))
             self.assertFalse(w.member_auto_merge_default(scope, [dict(id="dispatch", owner_id="other")], read))
             item["metadata"]["mtw_native_merge_policy"] = json.dumps({"merge_policy": "manual"})
+            self.assertEqual(w.member_control_merge_policy(scope, agents, read), "manual")
             self.assertFalse(w.member_auto_merge_default(scope, agents, read))
         args = argparse.Namespace(verify_commit="allow", verify_push="allow", verify_merge=None)
-        fresh = w.select_verify_git(args, {}, scope, default_merge=True)
+        fresh = w.select_verify_git(args, {}, scope, default_merge=True, default_ci_branch="auto")
         self.assertEqual(fresh["merge"], "allow")
+        self.assertEqual(fresh["ci_branch"], "auto")
+        self.assertEqual(fresh["optimization"], {"commit": "deny", "push": "deny", "merge": "deny"})
         args.verify_merge = "deny"
-        self.assertEqual(w.select_verify_git(args, {}, scope, default_merge=True)["merge"], "deny")
+        manual_merge = w.select_verify_git(args, {}, scope, default_merge=True, default_ci_branch="auto")
+        self.assertEqual((manual_merge["merge"], manual_merge["ci_branch"]), ("deny", "manual"))
+        args.verify_ci_branch = "deny"
+        self.assertEqual(w.select_verify_git(args, {}, scope, default_merge=True, default_ci_branch="auto")["ci_branch"], "deny")
+        args.verify_ci_branch = None
+        args.verify_push = "deny"
+        self.assertEqual(w.select_verify_git(args, {}, scope, default_merge=True, default_ci_branch="auto")["ci_branch"], "deny")
+        args.verify_push = "allow"
         args.verify_merge = None
-        saved = dict(fresh, merge="deny")
-        self.assertEqual(w.select_verify_git(args, {"verify_git_authorization": saved}, scope,
-                                             default_merge=True)["merge"], "deny")
+        saved = dict(fresh, merge="deny", ci_branch="deny")
+        preserved = w.select_verify_git(args, {"verify_git_authorization": saved}, scope,
+                                        default_merge=True, default_ci_branch="auto")
+        self.assertEqual((preserved["merge"], preserved["ci_branch"]), ("deny", "deny"))
 
     def test_member_online_merge_checks_scope_identity_and_consistency(self):
         from setup_workflow import WORKFLOW_VERSION, scope_marker
         scope = dict(owner="me", member="alex", set_id="default", workspace="ws", project="p",
                      profile=None, repository="github.com/example/app", branch="main")
-        agent = dict(id="a", name="mtw:Verify-alex", owner_id="me", runtime_id="rt")
-        agent["instructions"] = scope_marker(dict(scope, workflow_version=WORKFLOW_VERSION), agent["name"], "verify") + "\nMTW_VERIFY_MERGE allow"
-        old = dict(verify_git_authorization=dict(scope=scope, merge="deny"),
+        agent = dict(id="a", name="mtw:Verify-alex", owner_id="me", runtime_id="rt", max_concurrent_tasks=3)
+        agent["instructions"] = (
+            scope_marker(dict(scope, workflow_version=WORKFLOW_VERSION), agent["name"], "verify")
+            + "\nMTW_VERIFY_MERGE allow\nMTW_VERIFY_BRANCH_CI auto\nMTW_NATIVE_CONCURRENCY 3"
+        )
+        old = dict(scope, verify_git_authorization=dict(scope=scope, merge="deny", ci_branch="deny"),
                    bindings={agent["name"]: "rt"},
                    agents=[dict(role="Verifybot", agent_id="a", agent_name=agent["name"])])
         self.assertEqual(w.member_online_merge(old, scope, lambda *a: agent), "allow")
+        self.assertEqual(w.member_online_ci_branch(old, scope, lambda *a: agent), "auto")
+        self.assertEqual(w.member_online_concurrency(old, scope, {"verify": {"codex": "rt"}}, {"verify": None}, lambda *a: agent),
+                         {"verify": 3})
         for change in ({"owner_id": "other"}, {"runtime_id": "other"},
                        {"instructions": agent["instructions"] + "\nMTW_VERIFY_MERGE deny"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 w.member_online_merge(old, scope, lambda *a: dict(agent, **change))
+        for change in ({"owner_id": "other"}, {"runtime_id": "other"},
+                       {"instructions": agent["instructions"] + "\nMTW_VERIFY_BRANCH_CI deny"}):
+            with self.subTest(ci_change=change), self.assertRaises(ValueError):
+                w.member_online_ci_branch(old, scope, lambda *a: dict(agent, **change))
+        with self.assertRaises(ValueError):
+            w.member_online_concurrency(old, scope, {"verify": {"codex": "rt"}}, {"verify": None},
+                                        lambda *a: dict(agent, max_concurrent_tasks=1))
         self.assertIsNone(w.member_online_merge(old, dict(scope, branch="other"), lambda *a: agent))
+        self.assertIsNone(w.member_online_ci_branch(old, dict(scope, branch="other"), lambda *a: agent))
+        self.assertEqual(w.member_online_concurrency(old, dict(scope, branch="other"), {"verify": {"codex": "rt"}}, {"verify": None}, lambda *a: agent), {})
 
     def test_admin_merge_choice_and_upgrade_defaults(self):
         team = dict(repository="github.com/example/app", branch="main", workspace="ws", project="p")
@@ -1335,11 +1362,27 @@ class Installation(unittest.TestCase):
         w.main(reuse)
         self.assertFalse(self.writes)
         verify["instructions"] = verify["instructions"].replace("MTW_VERIFY_MERGE deny", "MTW_VERIFY_MERGE allow")
+        verify["instructions"] = verify["instructions"].replace("MTW_VERIFY_BRANCH_CI deny", "MTW_VERIFY_BRANCH_CI auto")
+        for agent in (qa, dev, verify):
+            agent["max_concurrent_tasks"] = 1
+            agent["instructions"] = agent["instructions"].replace("MTW_NATIVE_CONCURRENCY 3", "MTW_NATIVE_CONCURRENCY 1")
         w.main(reuse)
         self.assertEqual(api.load(manifest)["verify_git_authorization"]["merge"], "allow")
+        self.assertEqual(api.load(manifest)["verify_git_authorization"]["ci_branch"], "auto")
+        self.assertEqual(api.load(manifest)["worker_concurrency"], {"qa": 1, "dev": 1, "review": "dev", "verify": "dev"})
         self.assertIn("MTW_VERIFY_MERGE allow", verify["instructions"])
+        self.assertIn("MTW_VERIFY_BRANCH_CI auto", verify["instructions"])
+        for agent in (qa, dev, verify):
+            self.assertEqual(agent["max_concurrent_tasks"], 1)
+            self.assertIn("MTW_NATIVE_CONCURRENCY 1", agent["instructions"].splitlines())
         self.writes.clear()
         with patch.object(w, "member_online_merge", side_effect=["allow", "deny"]), self.assertRaises(SystemExit):
+            w.main(reuse)
+        self.assertEqual(self.writes, [])
+        with patch.object(w, "member_online_ci_branch", side_effect=["auto", "deny"]), self.assertRaises(SystemExit):
+            w.main(reuse)
+        self.assertEqual(self.writes, [])
+        with patch.object(w, "member_online_concurrency", side_effect=[{"qa": 1, "dev": 1, "verify": 1}, {"qa": 3, "dev": 3, "verify": 3}]), self.assertRaises(SystemExit):
             w.main(reuse)
         self.assertEqual(self.writes, [])
 
