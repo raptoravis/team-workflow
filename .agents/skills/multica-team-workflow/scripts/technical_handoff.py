@@ -170,7 +170,7 @@ def _kind(d, item):
             or not m.get("mtw_ticket") or m.get("mtw_ticket") != m.get("mtw_consumed")):
         return None
     stages = names.intersection(POLICY["stage_roles"])
-    if stages == {DELIVER} and item.get("status") == "in_review":
+    if stages == {DELIVER} and item.get("status") in ("in_review", "blocked"):
         reason = parse_json_str(m.get("mtw_human_recovery"))
         if (isinstance(reason, dict) and reason.get("ticket") == m["mtw_ticket"]
                 and reason.get("consume") is True and m.get("mtw_native_retry_run")
@@ -178,7 +178,7 @@ def _kind(d, item):
                 and m.get("mtw_result") == m["mtw_ticket"] + ":retry"):
             return RESUMED
     if TESTCASE_LABEL in names and d.test_publish == "allow" and not ({"mtw_tested", "mtw_delivery"} & m.keys()):
-        if not stages and item.get("status") == "todo" and not m.get("mtw_candidate"):
+        if not stages and item.get("status") in ("todo", "blocked") and not m.get("mtw_candidate"):
             return WAIT
     return None
 
@@ -239,7 +239,7 @@ def reconcile(d, items):
     import multica_api
     from project_rsi import control
     if (not d.runtime_home or not d.require_live_trigger or d.mode != "dev" or d.dry_run
-            or d._maintenance or d._intake_closed() or d.writes + 5 > d.write_limit):
+            or d._maintenance or d._intake_closed() or d.writes + 6 > d.write_limit):
         return
     state = None
     for row in items:
@@ -264,7 +264,7 @@ def reconcile(d, items):
                     meta, held = control(state, d.io.cli, d.io.now())
                     return (not held and not meta.get(MERGE_SLOT_KEY) and not d._check_control_safe_for_write()
                             and not d._maintenance and not d._issue_runs(iid, active=True)
-                            and d._handoff_current(expected, item["status"], owner))
+                            and d._handoff_current(expected, expected["status"], owner))
 
             owner = item.get("assignee_id")
             expected = dict(item, metadata=dict(issue_meta(item)))
@@ -281,6 +281,12 @@ def reconcile(d, items):
                     expected["metadata"][field] = data
                     if not current(expected, owner):
                         return
+            if expected["status"] == "blocked":
+                resume = "in_review" if key == RESUMED else "todo"
+                d._set_status(iid, resume)
+                expected = dict(expected, status=resume)
+                if not current(expected, owner):
+                    return
             if owner:
                 d._assign(iid, unassign=True)
             if not current(expected, None):
@@ -288,7 +294,7 @@ def reconcile(d, items):
             d._remove_label(iid, NEED_HUMAN_LABEL)
             final = d._get_issue(iid)
             if (NEED_HUMAN_LABEL in issue_labels(final) or final.get("assignee_id")
-                    or final.get("status") != item["status"] or issue_meta(final) != issue_meta(expected)):
+                    or final.get("status") != expected["status"] or issue_meta(final) != issue_meta(expected)):
                 d._note("technical_resume_unconfirmed", issue=item["identifier"])
                 return
             d._delete_meta(iid, INTENT)
@@ -296,5 +302,5 @@ def reconcile(d, items):
             return
         except (ValueError, TypeError, KeyError, OSError, RuntimeError, AttributeError, subprocess.SubprocessError):
             d._note("technical_resume_deferred", issue=row.get("identifier"))
-            if d.writes + 5 > d.write_limit:
+            if d.writes + 6 > d.write_limit:
                 return

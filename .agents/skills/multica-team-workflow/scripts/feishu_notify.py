@@ -110,7 +110,7 @@ REASON_HINTS = {
     "required_worker_unavailable": "当前阶段找不到满足同机、工作树或授权要求的节点。请管理员核对该角色的 Runtime、工作树和交付授权。",
     "uncertain_claim_budget_exceeded": "派单确认连续超时，已达最大重试次数，请核查工单负责人与在途 Run。",
     "ci_reject_budget_exhausted": "CI 失败修复已达最大重试次数，请人工排查失败用例或环境问题。",
-    "ci_origin_now_green": "目标分支对应失败工作流已转绿，已暂停自动派发。若原 CI 问题已修复请直接关闭本单；若因 diff 范围检查未覆盖原文件等假绿情况仍需落地修复，请移除 mtw:need-human 并留空负责人恢复派发。",
+    "ci_origin_now_green": "目标分支对应失败工作流已转绿，已暂停自动派发。若原 CI 问题已修复请直接关闭本单；若因 diff 范围检查未覆盖原文件等假绿情况仍需落地修复，请恢复 Todo、清空负责人，最后移除 mtw:need-human 恢复派发。",
     "ci_origin_superseded": "原失败提交的 CI Run 已被新的运行或重试记录取代，已暂停自动派发，请人工核对最新 GitHub Actions 状态后决定关闭或恢复。",
     "ci_origin_unverified": "暂无法从 GitHub Actions 核实原始失败提交记录，巡检将保持只读等待并在恢复后自动重查。",
     "invalid_ci_repair_origin": "CI 修复单的原始失败元数据（mtw_ci_origin）缺失或与当前仓库/分支不匹配，已阻止自动派发，请人工核查。",

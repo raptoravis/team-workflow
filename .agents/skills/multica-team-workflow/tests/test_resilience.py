@@ -289,9 +289,11 @@ class Resilience(unittest.TestCase):
         io.gh_responses["actions/runs"] = {"workflow_runs": [run]}
         self.runner(io, "qa").run()
         self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(issue))
+        self.assertEqual(issue["status"], "blocked")
         run["conclusion"] = "success"
         self.runner(io, "qa").run()
         self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(issue))
+        self.assertEqual(issue["status"], "todo")
         self.runner(io, "qa").run()
         self.assertNotEqual(meta["mtw_ticket"], old)
 

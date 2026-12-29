@@ -185,7 +185,7 @@ class TechnicalHandoff(unittest.TestCase):
     def test_journal_guard_needs_the_exact_failed_browser_run_and_clean_media(self):
         fx = self.fx
         tree = "b"*40
-        fx.issue.update(status="in_review", description="CORS 390×844 1440×900")
+        fx.issue.update(status="blocked", description="CORS 390×844 1440×900")
         fx.issue["labels"][0]["name"] = "mtw:type:bug"
         fx.issue["labels"].append(dict(name="mtw:verify:stage-1"))
         fx.issue["metadata"].update(
@@ -361,13 +361,13 @@ class TechnicalHandoff(unittest.TestCase):
 
     def test_verify_preserves_stage(self):
         fx = self.fx
-        fx.issue.update(status="in_review")
-        plan = dict(target="i", label="human", owner="lead", revision=1, status="in_review",
+        fx.issue.update(status="blocked")
+        plan = dict(target="i", label="human", owner="lead", revision=1, status="blocked",
                     resume_status="in_review", stage="mtw:verify:stage-1")
         def probe():
-            return dict(plan, owner=fx.issue["assignee_id"], revision=fx.issue["revision"])
+            return dict(plan, owner=fx.issue["assignee_id"], status=fx.issue["status"], revision=fx.issue["revision"])
         rsi.reopen(fx.state, fx.api, plan, probe)
-        self.assertEqual([w[1] for w in fx.writes], ["assign", "label"])
+        self.assertEqual([w[1] for w in fx.writes], ["status", "assign", "label"])
         self.assertEqual(fx.issue["status"], "in_review")
 
     def test_ambiguous_or_charged_story_never_renews(self):

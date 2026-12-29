@@ -244,7 +244,7 @@ def recovery(state, item, api, workers, recent, meta, now, observed=None):
             or claim.get("role") != worker["role"] or claim.get("stage") or not ticket
             or ticket != m.get("mtw_consumed") or ticket != notice.get("ticket")
             or notice.get("owner") != aid or notice.get("consume") is not True
-            or item["status"] not in ("in_progress", "todo") or not scoped(item, state)
+            or item["status"] not in ("in_progress", "todo", "blocked") or not scoped(item, state)
             or human_decision(m) or SENSITIVE.intersection(m) or BOT_PAUSE_PREFIX + aid in meta
             or (obj(meta.get("mtw_cooldown." + aid)).get("until") or 0) > now.timestamp()):
         return None

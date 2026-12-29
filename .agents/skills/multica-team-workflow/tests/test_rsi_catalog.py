@@ -39,7 +39,7 @@ class CatalogRecovery(unittest.TestCase):
                          mtw_native_claim=json.dumps(dict(role="scan", agent="feature", state="assigned",
                                                          ticket=ticket, input=original, previous_ticket=prev)))
         self.item = dict(id="abc-def", identifier="PRJ-11", workspace_id=cfg["workspace"],
-                         project_id=cfg["project"], metadata=self.meta, status="in_progress",
+                         project_id=cfg["project"], metadata=self.meta, status="blocked",
                          creator_id="agent-issue", creator_type="agent",
                          labels=[dict(name=n) for n in (CATALOG_LABEL, "mtw:need-human", "mtw:source:issuebot")])
         self.ref = dict(ref="refs/heads/fix/prj-11-catalog", object=dict(sha=self.commit))

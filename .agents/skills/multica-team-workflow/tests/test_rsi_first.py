@@ -45,6 +45,7 @@ class RsiFirst(unittest.TestCase):
         self.stop()
         self.assertIsNone(self.item["assignee_id"])
         self.assertNotIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertEqual(self.item["status"], "in_progress")
         self.assertNotIn(nd.NOTICE_KEY, self.meta)
         self.assertEqual(queue.pending(self.item)["run"], "dev-run")
         self.assertFalse(self.d._is_dev_lane_issue(self.item))
@@ -62,6 +63,7 @@ class RsiFirst(unittest.TestCase):
         self.stop()
         self.assertNotIn(queue.PENDING, self.meta)
         self.assertEqual(self.item["assignee_id"], self.d.tech_lead)
+        self.assertEqual(self.item["status"], "blocked")
         self.assertEqual(self.alert.notify.call_args.kwargs["route"], "decision")
 
     def test_no_binding_does_not_strand_issue(self):
@@ -95,6 +97,7 @@ class RsiFirst(unittest.TestCase):
             queue.reconcile(self.d, [self.item])
             self.assertEqual(self.item["assignee_id"], self.d.tech_lead)
             self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
+            self.assertEqual(self.item["status"], "blocked")
             self.assertNotIn(queue.PENDING, self.meta)
             queue.reconcile(self.d, [self.item])
             self.assertEqual(sum(cmd[:2] == ("issue", "assign") for cmd in self.io.calls), 2)
