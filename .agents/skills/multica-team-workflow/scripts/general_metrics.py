@@ -12,6 +12,7 @@ from model_trial import summarize
 from multica_api import agent_task_pages, load, parallel_reads
 from native_contract import BOT_PAUSE_PREFIX, RUN_TERMINAL, scope_digest
 from native_health import quota_failure
+import run_metrics
 from setup_workflow import matches_scope
 
 ADMIN_ROLES = {"issue": ("issue",), "testcase": ("testcase", "test"), "scan": ("scan", "feature")}
@@ -36,7 +37,9 @@ def history(api, state, aid, issue_ids, start):
         tail = batch[-1]
         if time_of(tail["created_at"]) < start - timedelta(hours=24):
             return rows, False
-        if number >= 5:
+        # The busiest Verify pools can exceed 1,000 executions in a week.
+        # Keep an explicit cap for a drifting or unbounded cursor.
+        if number >= 16:
             return rows, True
     return rows, True
 
@@ -246,14 +249,17 @@ def progress_summary(stats):
 def metrics(home, state, data, api, start, end, now):
     if end <= start:
         raise ValueError("统计周期必须大于零")
-    issue_ids = {r["id"] for r in data["issues"] if r["id"] != state["control_issue"]}
+    scope = scope_digest(state)
+    issue_ids = {r["id"] for r in data["issues"] if r["id"] != state["control_issue"]
+                 and r.get("project_id", state["project"]) == state["project"]
+                 and r.get("workspace_id", state["workspace"]) == state["workspace"]
+                 and (r.get("metadata") or {}).get("mtw_native_scope") == scope}
     agents = {a["id"]: a for a in data["agents"]}
     online = {r["id"] for r in data["runtimes"] if r["status"] == "online"}
     control = data["control"].get("metadata") or {}
     embedded = state.get("embedded", {})
     dispatcher = embedded.get("dispatcher_agent") or next(
         (n["agent_id"] for n in state.get("agents", []) if n.get("role") == "Dispatchbot"), None)
-    scope = scope_digest(state)
     pools = dict(embedded.get("pools", {}))
     if "issue" not in pools and embedded.get("issuebot_agent"):
         pools["issue"] = [embedded["issuebot_agent"]]
@@ -272,10 +278,11 @@ def metrics(home, state, data, api, start, end, now):
                     or agent["runtime_id"] != entry["runtime_id"] or type(maximum) is not int or maximum < 1
                     or agent["max_concurrent_tasks"] != maximum):
                 raise ValueError("Worker drift")
-            rows, truncated = history(api, state, aid, issue_ids, start)
             installed = time_of(agent["created_at"]) if agent.get("created_at") else start
             if installed >= end:
-                return dict(node, unavailable=True, reason="outside_window"), {}
+                return dict(node, unavailable=True, reason="outside_window"), {}, []
+            rows, truncated = history(api, state, aid, issue_ids, max(start, installed))
+            rows = [row for row in rows if row.get("runtime_id", entry["runtime_id"]) == entry["runtime_id"]]
             stats, groups = summarize_runs(rows, max(start, installed), end, maximum)
             stats["observed_from"] = max(start, installed).isoformat()
             slots, expiry = capacity(control, scope, dispatcher, aid, maximum, now.timestamp())
@@ -286,16 +293,19 @@ def metrics(home, state, data, api, start, end, now):
             return dict(node, **stats, slots=slots, maximum=maximum, capacity_until=expiry,
                         online=agent["runtime_id"] in online, paused=BOT_PAUSE_PREFIX + aid in control,
                         cooling=cooling, configured_model=agent.get("model"),
-                        partial=truncated or bool(stats["missing_times"])), groups
+                        history_truncated=truncated, partial=truncated or bool(stats["missing_times"])), groups, \
+                run_metrics.role_samples(rows, max(start, installed), end)
         except ERRORS:
-            return dict(node, unavailable=True), {}
+            return dict(node, unavailable=True), {}, []
 
     runs = parallel_reads({entry["id"]: lambda r=role, e=entry: read(r, e)
                            for role in ROLES for entry in pools.get(role, [])})
     groups = defaultdict(list)
+    role_runs = defaultdict(list)
     nodes = []
-    for node, models in runs.values():
+    for node, models, samples_for_role in runs.values():
         nodes.append(node)
+        role_runs[node["role"]].extend(samples_for_role)
         for model, samples in models.items():
             groups[node["role"], model].extend(samples)
     trial = None
@@ -316,6 +326,7 @@ def metrics(home, state, data, api, start, end, now):
                      partial=any(n.get("partial") or n.get("unavailable") for n in nodes))
     return dict(start=start.isoformat(), end=end.isoformat(), workers=nodes,
                 progress=progress(home, scope, state["control_issue"], end), resources=resources,
+                bottlenecks=run_metrics.bottlenecks(role_runs, partial=resources["partial"]),
                 models=models, comparisons=compare_models(models),
                 trial_cumulative=trial, suggestions=recommendations(nodes))
 
