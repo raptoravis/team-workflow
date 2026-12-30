@@ -1,5 +1,6 @@
 """Signed, single-repository publication gate for verified RSI workflow repairs."""
 import hashlib
+import io
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from installation_lock import installation_lock
 from project_rsi import require
 import project_rsi_worktrees as work
 from resources import save
-from runtime_bundle import _files, _version
+from runtime_bundle import _files, _manifest_version, _version
 
 REPO = "raptoravis/team-workflow"
 REF = "refs/heads/main"
@@ -330,6 +331,68 @@ def retire_landed(binding, root, case, authorize):
                 and not work.git(repo, "status", "--porcelain"), "核验期间主线发生变化")
         return dict(original_commit=original, previous_commit=pushed, verified_commit=remote,
                     run_id=run["id"], run_attempt=run["run_attempt"])
+
+
+def _runtime_versions(repo, tree, cache):
+    """Reconstruct installed versions from Git blobs, including LF member bundles without avatars."""
+    entries = {name: oid for name, oid in tree.items()
+               if re.fullmatch(r"scripts/[^/]+\.(?:py|mjs)|templates/[^/]+\.tmpl|avatars/[^/]+\.png", name)}
+    missing = sorted(set(entries.values()) - cache.keys())
+    if missing:
+        data = io.BytesIO(subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", str(repo), "cat-file", "--batch"],
+            input="".join(oid + "\n" for oid in missing).encode(), stderr=subprocess.PIPE, timeout=30))
+        for oid in missing:
+            actual, kind, size = data.readline().decode("ascii").split()
+            require(actual == oid and kind == "blob", "运行包 Git 对象不符")
+            body = data.read(int(size))
+            require(data.read(1) == b"\n", "运行包 Git 对象不完整")
+            raw = hashlib.sha256(body).hexdigest()
+            cache[oid] = (raw, raw if b"\0" in body else hashlib.sha256(body.replace(b"\n", b"\r\n")).hexdigest())
+    versions = set()
+    for mode in (0, 1):
+        manifest = {name: cache[oid][mode] for name, oid in entries.items()}
+        versions.add(_manifest_version(manifest))
+        versions.add(_manifest_version({k: v for k, v in manifest.items() if not k.startswith("avatars/")}))
+    return versions
+
+
+def landed_releases(binding, case, releases):
+    """Bind both live releases to main commits preserving the green retirement's repaired files."""
+    authorized(binding, case)
+    proof, push = case["retirement"], case["push"]
+    original, verified = proof["original_commit"], proof["verified_commit"]
+    require(all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (original, verified, proof["previous_commit"]))
+            and original == push["original_commit"] and proof["previous_commit"] == push["pushed"] == push["commit"]
+            and proof["run_id"] and proof["run_attempt"] and push["status"] == "publication_blocked"
+            and case["push_files"] and set(case["push_contents"]) == set(case["push_files"]),
+            "主线退役记录不完整")
+    repo = work.primary(binding["source"])
+    head = remote_head(repo)
+    require(work.git(repo, "merge-base", original, verified) == original
+            and work.git(repo, "merge-base", verified, head) == verified, "退役修复已不在主线")
+
+    def tree(sha):
+        rows = work.git(repo, "ls-tree", "-r", sha + ":" + work.SKILL.as_posix()).splitlines()
+        return {name: meta.split()[2] for meta, name in (row.split("\t", 1) for row in rows)
+                if meta.startswith("100644 blob ")}
+
+    baseline = tree(verified)
+    fixed = {name: baseline[name] for name in case["push_files"]}
+    require(any(name.startswith(("scripts/", "templates/")) for name in fixed), "修复缺少运行文件")
+    # Bound work on each pass. Never infer deployment from a later SHA alone.
+    history = work.git(repo, "rev-list", "--first-parent", "--max-count=32", head, "^" + original + "^")
+    matches, cache = {}, {}
+    for sha in dict.fromkeys([verified, *history.splitlines()]):
+        files = baseline if sha == verified else tree(sha)
+        if not all(files.get(name) == oid for name, oid in fixed.items()):
+            continue
+        found = set(releases.values()) & _runtime_versions(repo, files, cache)
+        if found and work.git(repo, "merge-base", original, sha) == original:
+            matches.update({version: sha for version in found})
+        if set(releases.values()) <= matches.keys():
+            return {aid: dict(release=version, commit=matches[version]) for aid, version in releases.items()}
+    return None
 
 
 def gate(binding, root, case, authorize, persist):

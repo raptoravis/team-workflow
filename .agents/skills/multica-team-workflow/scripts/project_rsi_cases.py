@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from general_quality import labels, time_of
-from native_contract import HUMAN_RECOVERY_KEY, RUN_TERMINAL, scope_digest
+from native_contract import HUMAN_RECOVERY_KEY, RUN_TERMINAL, parse_ticket, scope_digest
 from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, require, scoped
 import rsi_queue
 from project_rsi_runtime import agent_name
@@ -223,10 +223,16 @@ def snapshot(source, target):
     return manifest
 
 
+def retired_patch(case):
+    return (case.get("status") == "superseded" and case.get("application") == "landed_publication_retired"
+            and case.get("report", {}).get("action") == "patch" and bool(case.get("retirement")))
+
+
 def followup(home, state, api, data, now):
     """Reopen is not completion. Compare actual later runs, stages and final state."""
     for key, case in data["cases"].items():
-        if case.get("status") not in {"submitted", "applied", "diagnosed", "waiting", "failed", "patch_pending"}:
+        if (case.get("status") not in {"submitted", "applied", "diagnosed", "waiting", "failed", "patch_pending"}
+                and not (retired_patch(case) and case.get("resumed"))):
             continue
         item = api("issue", "get", case["issue"])
         require(item["workspace_id"] == state["workspace"] and item["project_id"] == state["project"], "工单范围改变")
@@ -288,7 +294,9 @@ def choose(items, report, data, now):
         if len(missed) >= 3 or any(c["at"] > now.timestamp() - 900 for c in missed):
             continue
         old = [c for c in old if not missed_start(c)]
-        if any(c["fingerprint"] == fp and now.timestamp() - c["at"] < (
+        # Give a verified retirement the same bounded rollout window as a new
+        # repair, even when its original analysis started more than a day ago.
+        if any(c["fingerprint"] == fp and now.timestamp() - c.get("retired_at", c["at"]) < (
                 max(60, c["report"].get("next_check_minutes", 60)) * 60
                 if c.get("report", {}).get("action") in {"wait", "handoff"} else 86400) for c in old):
             continue
@@ -400,7 +408,8 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
             except (ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError, subprocess.SubprocessError):
                 retirement = None
             if retirement:
-                case.update(status="superseded", application="landed_publication_retired", retirement=retirement)
+                case.update(status="superseded", application="landed_publication_retired",
+                            retirement=retirement, retired_at=int(now.timestamp()))
                 persist()
                 return
             if not repair_push.gate(b, root, case, authorize_publication, persist):
@@ -482,41 +491,86 @@ def journal_with_case(home, state, key, case):
     return data
 
 
-def restore_repaired_issue(home, state, api, key, case, now, authorize):
+def _old_qa_draft(meta, claim):
+    from intake_handoff import parse_intake_requests
+    draft = parse_intake_requests(meta.get("mtw_intake_requests"))
+    prior = parse_ticket(draft.get("ticket")) if draft and draft.get("source") == "qabot" else None
+    current = parse_ticket(meta.get("mtw_ticket"))
+    return bool(prior and current and prior["role"] == current["role"] == claim.get("role") == "qa"
+                and prior["agent"] == current["agent"] and prior["since"] < current["since"])
+
+
+def _live_releases(state, api, claim):
+    from project_rsi import worker_release
+    agent = claim["agent"]
+    dispatcher = state["embedded"]["dispatcher_agent"]
+    workers = state["embedded"]["pools"].get(claim["role"], [])
+    worker = next((w for w in workers if w["id"] == agent), None)
+    require(worker and agent != dispatcher, "原执行节点未登记")
+    releases = {}
+    for aid in (agent, dispatcher):
+        node = api("agent", "get", aid)
+        bound = (node.get("runtime_id") == worker["runtime_id"] if aid == agent
+                 else node.get("owner_id") == state["owner"])
+        require(bound and node.get("id") == aid and node.get("workspace_id") == state["workspace"]
+                and not node.get("archived_at"), "退役修复的节点身份变化")
+        releases[aid] = worker_release(node)
+        require(releases[aid], "无法确认节点运行版本")
+    return releases
+
+
+def restore_repaired_issue(home, state, api, key, case, now, authorize, *, binding=None):
     """Requeue only a verified, deployed repair of the unchanged completed human handoff."""
     from project_rsi import control, reopen
     import general_control
-    data = journal(home, state)
-    if case.get("resumed") or case.get("report", {}).get("action") != "patch" or not case.get("applied_at"):
+    from multica_api import uncached_reads
+    retired = retired_patch(case)
+    if (case.get("resumed") or case.get("report", {}).get("action") != "patch"
+            or not (retired or case.get("applied_at"))):
         return
-    receipt = json.loads((case_dir(home, key) / "patch-receipt.json").read_text(encoding="utf8"))
     original = obj(case["packet"].get("facts", {}).get("mtw_native_claim"))
     agent = original.get("agent")
-    if (not agent or agent in receipt.get("pending", [])
-            or state["embedded"]["dispatcher_agent"] in receipt.get("pending", [])
-            or receipt.get("status") not in {"published_local", "deployed"} or not receipt.get("release")
-            or receipt["release"] != case.get("verified_release")):
+    if not agent or not original.get("run_id"):
         return
+    if not retired:
+        receipt = json.loads((case_dir(home, key) / "patch-receipt.json").read_text(encoding="utf8"))
+        if (agent in receipt.get("pending", []) or state["embedded"]["dispatcher_agent"] in receipt.get("pending", [])
+                or receipt.get("status") not in {"published_local", "deployed"} or not receipt.get("release")
+                or receipt["release"] != case.get("verified_release")):
+            return
     item = api("issue", "get", case["issue"])
     m = item.get("metadata") or {}
     claim = obj(m.get("mtw_native_claim"))
     intent = case.get("resume_intent")
-    if not intent and fingerprint(item) != case["fingerprint"]:
+    if retired and (not scoped(item, state) or item.get("id") != case["issue"]):
         return
-    if claim.get("run_id") != original.get("run_id") or claim.get("agent") != agent:
+    if retired and (item["status"] in {"done", "cancelled", "canceled"}
+                    or (claim.get("run_id") and claim["run_id"] != original["run_id"])):
+        case["restore_obsolete"] = True
+        return
+    if claim.get("run_id") != original["run_id"] or claim.get("agent") != agent or (retired and original != claim):
         return
     if intent and intent.get("original_run") != claim.get("run_id"):
         return  # A fresh owner or Run is already responsible for this ticket.
     if intent and not rsi_queue.held(item) and item["status"] == "todo" and not item.get("assignee_id"):
         case["resumed"] = True
         return
-    protected = ("mtw_pr", "mtw_remote", "mtw_published", "mtw_merged", "mtw_delivery", "mtw_native_handoff",
-                 "mtw_candidate", "mtw_merge_request", "mtw_ci_origin", "mtw_intake_requests")
+    if not intent and fingerprint(item) != case["fingerprint"]:
+        return
+    if retired and intent and fingerprint(dict(item, status=intent["status"],
+                                               assignee_id=intent["owner"])) != case["fingerprint"]:
+        return
+    protected = {"mtw_pr", "mtw_remote", "mtw_published", "mtw_merged", "mtw_delivery", "mtw_native_handoff",
+                 "mtw_candidate", "mtw_merge_request", "mtw_ci_origin", "mtw_intake_requests", "mtw_intake_receipt",
+                 "mtw_intake_after", "mtw_pending_manual_merge", "mtw_pr_request"}
+    if retired and _old_qa_draft(m, claim):
+        protected.remove("mtw_intake_requests")
     if (not rsi_queue.held(item) or claim.get("role") not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")
             or m.get("mtw_result") not in {str(m.get("mtw_ticket")) + ":" + code for code in
                 (("human", "wait_guard", "wait_fixture") if claim.get("role") == "qa" else ("human",))}
             or human_decision(m) or any(k in m for k in protected)):
         return
+    data = journal(home, state)
     focus = data.get("focus", {})
     ancestor = key
     for _ in range(4):
@@ -530,17 +584,33 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize):
     if not reviewed and any(c.get("issue") == case["issue"] and c.get("fingerprint") == case["fingerprint"]
                             and c.get("report", {}).get("action") == "needs_human" for c in data["cases"].values()):
         return
-    from project_rsi import worker_release
-    for aid in (agent, state["embedded"]["dispatcher_agent"]):
-        require(worker_release(api("agent", "get", aid)) == receipt["release"], "原执行节点或调度器未运行已验证修复版本")
+    if retired:
+        if not binding or any(c["issue"] == case["issue"] and c["at"] > case["at"]
+                              and c.get("report", {}).get("action") == "patch" for c in data["cases"].values()):
+            return
+        releases = _live_releases(state, api, claim)
+        nodes = repair_push.landed_releases(binding, case, releases)
+        if not nodes:
+            return
+    else:
+        from project_rsi import worker_release
+        for aid in (agent, state["embedded"]["dispatcher_agent"]):
+            require(worker_release(api("agent", "get", aid)) == receipt["release"], "原执行节点或调度器未运行已验证修复版本")
     proof = "RSI 技术修复已通过独立验证并更新原执行节点和调度器"
 
     def probe():
+        with uncached_reads():
+            return inspect_current()
+
+    def inspect_current():
         authorize()
         require(not control(state, api, datetime.now(timezone.utc), drain_ids=[case["issue"]])[1],
                 "恢复期间工作窗口或保护状态变化")
         fresh = api("issue", "get", case["issue"])
         fm = fresh.get("metadata") or {}
+        if retired:
+            require(fm == m and labels(fresh) == labels(item) and _live_releases(state, api, claim) == releases,
+                    "恢复期间原单或运行版本变化")
         require(not human_decision(fm) and not any(k in fm for k in protected)
                 and fingerprint(dict(fresh, status=item["status"], assignee_id=item.get("assignee_id"),
                                      labels=item["labels"])) == fingerprint(item), "恢复期间原单决策或票据变化")
@@ -548,7 +618,11 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize):
         return dict(plan, proof=proof)
 
     plan = probe()
-    case.setdefault("resume_intent", dict(at=now.isoformat(), original_run=plan["run"]))
+    if not intent:
+        case["resume_intent"] = dict(at=now.isoformat(), original_run=plan["run"],
+                                     status=item["status"], owner=item.get("assignee_id"))
+    if retired:
+        case["resume_intent"]["nodes"] = nodes
     save(home / JOURNAL, journal_with_case(home, state, key, case))
     reopen(state, api, plan, probe)
     case["resumed"] = True
@@ -757,6 +831,21 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
                     case.update(status="waiting" if project_ready else "patch_pending" if published else "needs_revision" if retry_patch else "diagnosed",
                                 application="project_retest_pending" if project_ready else "deployment_pending" if published else "verification_failed", error=type(error).__name__,
                                 feedback=verifier_feedback(case_dir(home, key), error))
+                save(home / JOURNAL, data)
+        # Retirement is final for publication. A late node rollout or failed read
+        # can only retry the handoff, never put the patch back in the push queue.
+        if not report.get("hold") and repair_push.enabled(binding):
+            for key, case in data["cases"].items():
+                if (not retired_patch(case) or case.get("resumed") or case.get("restore_obsolete")
+                        or (batch is not None and case["issue"] not in batch)):
+                    continue
+                try:
+                    restore_repaired_issue(home, state, api, key, case, now, authorize, binding=binding)
+                    case.pop("restore_error", None)
+                    if case.get("resumed"):
+                        case.setdefault("applied_at", now.isoformat())
+                except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    case["restore_error"] = type(error).__name__
                 save(home / JOURNAL, data)
     followup(home, state, api, data, now)
     if scheduled:

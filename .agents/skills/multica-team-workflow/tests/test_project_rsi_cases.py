@@ -207,6 +207,16 @@ class CaseContracts(unittest.TestCase):
             data["cases"][str(i)] = dict(issue="i", at=at, fingerprint="old-ticket", packet={})
         self.assertIsNone(cases.choose([self.item], report, data, self.now))
 
+    def test_delayed_retirement_prevents_duplicate_diagnosis_only_during_rollout(self):
+        report = dict(issues=[dict(issue="P-1", cause="qa_reported_human")])
+        old = dict(issue="i", at=int(self.now.timestamp()) - 90000, fingerprint=cases.fingerprint(self.item),
+                   status="superseded", retired_at=int(self.now.timestamp()))
+        data = dict(cases={"old": old})
+        self.assertIsNone(cases.choose([self.item], report, data, self.now))
+        self.assertIsNotNone(cases.choose([self.item], report, data, self.now + timedelta(days=1)))
+        self.item["metadata"]["mtw_ticket"] = "2.n.qa.a"
+        self.assertIsNotNone(cases.choose([self.item], report, data, self.now))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -429,6 +439,46 @@ class CaseContracts(unittest.TestCase):
         self.assertEqual(file.read_bytes(), b"original")
         self.assertEqual(list(self.root.iterdir()), [file])
 
+    def test_journal_retries_windows_sharing_conflict_without_replaying_work(self):
+        import resources
+        path = self.root / cases.JOURNAL
+        cases.save(path, {"generation": 1})
+        busy = PermissionError("sharing violation")
+        busy.winerror = 32
+        original = resources.os.replace
+        attempts = []
+
+        def swap(tmp, dest):
+            attempts.append(tmp)
+            if len(attempts) < 3:
+                raise busy
+            original(tmp, dest)
+
+        with patch.object(resources.os, "replace", side_effect=swap), patch.object(resources.time, "sleep"):
+            cases.save(path, {"generation": 2})
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertEqual(json.loads(path.read_text())["generation"], 2)
+
+    def test_journal_never_overwrites_changed_record_or_discards_it_on_permanent_denial(self):
+        import resources
+        path = self.root / cases.JOURNAL
+        for error_code, concurrent, expected in ((5, False, 4), (32, True, 1), (1, False, 1)):
+            busy = PermissionError("access denied")
+            busy.winerror = error_code
+            path.write_text("original")
+
+            def wait(delay):
+                if concurrent:
+                    path.write_text("newer concurrent update")
+
+            with patch.object(resources.os, "replace", side_effect=busy) as swap, patch.object(resources.time, "sleep", wait):
+                with self.assertRaises(PermissionError):
+                    cases.save(path, {"candidate": True})
+            self.assertEqual(swap.call_count, expected)
+            self.assertEqual(path.read_text(), "newer concurrent update" if concurrent else "original")
+            self.assertEqual(list(self.root.iterdir()), [path])
+
     def test_completed_issue_is_not_attributed_to_diagnosis(self):
         state = dict(workspace="ws", project="p")
         case = dict(issue="i", status="diagnosed", at=self.now.timestamp())
@@ -509,6 +559,148 @@ class CaseContracts(unittest.TestCase):
 
 
 class RetryProofs(ProjectRSI):
+    def retired_fixture(self):
+        self.rule["id"] = "dispatch-run"
+        self.run["status"] = "completed"
+        meta = self.issue["metadata"]
+        meta["mtw_result"] = self.ticket + ":human"
+        meta["mtw_intake_requests"] = json.dumps(dict(
+            version=1, ticket="0.older.qa.qa", source="qabot",
+            items=[dict(id="draft", kind="bug", title="Preview 404", comment_id="comment")]))
+        self.key = "f" * 32
+        root = cases.case_dir(self.home, self.key)
+        root.mkdir(parents=True)
+        cases.save(root / cases.repair_git.RECORD, {})
+        cases.save(root / "patch-receipt.json", dict(status="published_local", release="a"*24, pending=["qa"]))
+        case = dict(issue="i", identifier="T-1", at=1, status="patch_pending", report=dict(action="patch"),
+                    fingerprint=cases.fingerprint(self.issue), push=dict(status="publication_blocked"),
+                    push_grant=dict(epoch="active"), verified_release="a"*24, repair_released=True,
+                    packet=dict(runs=[self.run], facts=dict(mtw_native_claim=json.loads(meta["mtw_native_claim"]))))
+        cases.save(self.home / cases.JOURNAL, dict(scope=self.scope, cases={self.key: case}))
+        self.binding = dict(engineer=dict(rule="repair"), repair_worktrees=True, repair_push=True,
+                            repair_push_epoch="active")
+        self.enterContext(patch.object(cases, "check_engineer", return_value=({"status": "working"}, {"status": "active"})))
+        self.retire = self.enterContext(patch.object(cases.repair_push, "retire_landed",
+                                                    return_value=dict(verified_commit="c"*40)))
+        self.manifests = self.enterContext(patch.object(cases.repair_push, "landed_releases",
+            return_value=dict(qa=dict(commit="c"*40, release="b"*24), dispatch=dict(commit="d"*40, release="e"*24))))
+        self.publish = self.enterContext(patch.object(cases.repair_push, "gate"))
+        self.dispatch = dict(self.agent, id="dispatch", instructions="/releases/" + "e"*24 + "/scripts/dispatch.py")
+
+    def retired_pass(self, *, scheduled=True, **report):
+        def api(*args):
+            if args == ("agent", "get", "dispatch"):
+                return dict(self.dispatch)
+            if args == ("issue", "metadata", "delete", "i", "--key", "mtw_rsi_pending"):
+                self.writes.append(args)
+                del self.issue["metadata"]["mtw_rsi_pending"]
+                return
+            return self.api(*args)
+        cases.reconcile(self.home, self.state, self.binding, api, report, self.now,
+                        scheduled=scheduled, authorize=lambda: None)
+        self.publish.assert_not_called()
+        return cases.journal(self.home, self.state)["cases"][self.key]
+
+    def test_retirement_requeues_with_newer_versions_preserves_draft_and_wakes_once(self):
+        self.retired_fixture()
+        old = self.issue["metadata"].copy()
+        result = self.retired_pass()
+        self.assertEqual(result["status"], "superseded")
+        self.assertEqual(result["application"], "landed_publication_retired")
+        self.assertTrue(result["resumed"])
+        self.assertEqual(result["resume_intent"]["nodes"], self.manifests.return_value)
+        self.assertEqual(result["outcome"]["status"], "awaiting_dispatch")
+        self.assertEqual(self.issue["metadata"], old)
+        self.assertEqual(self.issue["status"], "todo")
+        self.assertIsNone(self.issue["assignee_id"])
+        self.retired_pass()
+        self.retire.assert_called_once()
+        self.manifests.assert_called_once()
+        self.assertEqual(self.manifests.call_args.args[-1], {"qa": "b"*24, "dispatch": "e"*24})
+        self.assertEqual(self.writes, [("issue", "status", "i", "todo", "--no-start"),
+                                      ("issue", "assign", "i", "--unassign"),
+                                      ("issue", "label", "remove", "i", "human"),
+                                      ("autopilot", "trigger", "rule")])
+
+    def test_retired_handoff_retries_after_rollout_without_republishing(self):
+        self.retired_fixture()
+        self.manifests.side_effect = [OSError("read interrupted"), None, self.manifests.return_value]
+        self.assertEqual(self.retired_pass()["restore_error"], "OSError")
+        self.assertFalse(self.retired_pass().get("resumed"))
+        self.retired_pass(scheduled=False)
+        self.retired_pass(hold="paused")
+        self.retired_pass(drain_ids=["other"])
+        self.assertFalse(self.writes)
+        self.assertTrue(self.retired_pass()["resumed"])
+        self.retire.assert_called_once()
+
+    def test_retirement_releases_original_pending_ticket_before_human_escalation(self):
+        self.retired_fixture()
+        self.issue.update(status="in_progress", assignee_id=None, labels=self.issue["labels"][:-1])
+        meta = self.issue["metadata"]
+        meta.pop("mtw_pending_human_notice")
+        meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), state="assigned"))
+        meta["mtw_rsi_pending"] = json.dumps(dict(issue="i", ticket=self.ticket, scope=self.scope, consume=True,
+            run="run", owner="qa", reason="qa_reported_human", status="in_progress", id="a"*32))
+        data = cases.journal(self.home, self.state)
+        case = data["cases"][self.key]
+        case["fingerprint"] = cases.fingerprint(self.issue)
+        case["packet"]["facts"].update(mtw_native_claim=json.loads(meta["mtw_native_claim"]),
+                                       mtw_rsi_pending=meta["mtw_rsi_pending"])
+        cases.save(self.home / cases.JOURNAL, data)
+        self.assertTrue(self.retired_pass()["resumed"])
+        self.assertNotIn("mtw_rsi_pending", meta)
+        self.assertIn("mtw_intake_requests", meta)
+        self.assertEqual([w[1] for w in self.writes], ["status", "metadata", "trigger"])
+
+    def test_retired_patch_leaves_decisions_active_runs_and_current_intake_alone(self):
+        self.retired_fixture()
+        original = self.issue["metadata"].copy()
+        for mutation in (dict(mtw_intake_requests=original["mtw_intake_requests"].replace("0.older.qa.qa", self.ticket)),
+                         dict(mtw_intake_requests="invalid"), dict(mtw_intake_after="done"),
+                         dict(mtw_pr="12"), dict(mtw_delivery="published"), dict(mtw_human_action="billing"),
+                         dict(mtw_ticket="2.next.qa.qa"), dict(mtw_qa_action=self.ticket + ":access")):
+            with self.subTest(mutation=mutation):
+                self.issue["metadata"] = dict(original, **mutation)
+                self.assertFalse(self.retired_pass().get("resumed"))
+        self.issue["metadata"] = original
+        self.run["status"] = "running"
+        self.assertFalse(self.retired_pass().get("resumed"))
+        self.run["status"] = "completed"
+        self.dispatch["workspace_id"] = "other"
+        self.assertFalse(self.retired_pass().get("resumed"))
+        self.assertFalse(self.writes)
+
+    def test_retired_patch_stops_on_version_change_and_resumes_only_remaining_steps(self):
+        self.retired_fixture()
+        def change(*args):
+            if self.issue["status"] == "todo":
+                self.agent["instructions"] = "/releases/" + "a"*24 + "/scripts/worker.py"
+        original = self.api
+        def api(*args):
+            change()
+            return original(*args)
+        with patch.object(self, "api", side_effect=api):
+            case = self.retired_pass()
+        self.assertIn("resume_intent", case)
+        self.assertFalse(case.get("resumed"))
+        self.assertEqual(self.writes, [("issue", "status", "i", "todo", "--no-start")])
+        self.agent["instructions"] = "/releases/" + "b"*24 + "/scripts/worker.py"
+        self.assertTrue(self.retired_pass()["resumed"])
+        self.assertEqual([w[1] for w in self.writes], ["status", "assign", "label", "trigger"])
+
+    def test_retired_patch_stops_polling_after_fresh_run_or_closure(self):
+        self.retired_fixture()
+        self.manifests.return_value = None
+        self.retired_pass()
+        meta = self.issue["metadata"]
+        meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), run_id="next-run"))
+        self.assertTrue(self.retired_pass()["restore_obsolete"])
+        with patch.object(cases, "restore_repaired_issue") as restore:
+            self.retired_pass()
+            restore.assert_not_called()
+        self.assertFalse(self.writes)
+
     def test_targeted_owner_review_can_resolve_a_model_decision_request(self):
         self.run["status"] = "completed"
         self.issue["metadata"]["mtw_result"] = self.ticket + ":human"

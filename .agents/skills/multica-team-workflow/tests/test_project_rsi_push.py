@@ -179,6 +179,40 @@ class RealPush(unittest.TestCase):
         with self.assertRaises(ValueError):
             push.retire_landed(self.binding, self.root, self.case, lambda: None)
 
+    def test_retired_release_proof_checks_both_live_manifests_and_rejects_reverts(self):
+        original = self.publish()
+        self.assertFalse(self.tick())
+        self.case["push"].update(original_commit=original, status="publication_blocked")
+        self.case["status"] = "patch_pending"
+        self.green()
+        self.case["retirement"] = push.retire_landed(self.binding, self.root, self.case, lambda: None)
+        self.case.update(status="superseded", application="landed_publication_retired")
+        worker = push._version({"scripts/native_dispatch.py": b"VALUE = 2\n"})
+        stale = push._version({"scripts/native_dispatch.py": b"VALUE = 1\n"})
+
+        def advance():
+            self.git("add", ".")
+            self.git("commit", "-m", "later release")
+            self.git("push", str(self.remote), "main")
+            return push._version(push._files(self.source, use_cache=False))
+
+        (self.source / "avatars").mkdir()
+        (self.source / "avatars/qa.png").write_bytes(b"\x89PNG\0\r\n")
+        (self.source / "scripts/another.py").write_bytes(b"X = 3\r\n")
+        dispatch = advance()
+        versions = dict(worker=worker, dispatch=dispatch)
+        proof = push.landed_releases(self.binding, self.case, versions)
+        self.assertEqual(proof["worker"], dict(release=worker, commit=original))
+        self.assertEqual(proof["dispatch"], dict(release=dispatch, commit=self.tip()))
+        for nodes in (dict(versions, worker=stale), dict(versions, dispatch="e"*24)):
+            self.assertIsNone(push.landed_releases(self.binding, self.case, nodes))
+        (self.source / "scripts/native_dispatch.py").write_text("VALUE = 1\n")
+        self.assertIsNone(push.landed_releases(self.binding, self.case, dict(versions, worker=advance())))
+        self.binding["repair_push_epoch"] = "revoked"
+        with self.assertRaises(ValueError):
+            push.landed_releases(self.binding, self.case, versions)
+        self.assertEqual(self.sent, [original])
+
     def test_activation_requires_a_fresh_review_for_an_unpublished_legacy_draft(self):
         self.start()
         state, item = self.issue_context()
