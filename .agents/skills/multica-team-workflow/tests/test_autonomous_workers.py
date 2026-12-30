@@ -67,6 +67,40 @@ class WorkerContinuity(unittest.TestCase):
         self.assertEqual(self.runner(io).run()["dispatched"], 0)
         self.assertEqual(holds["mtw_cooldown.agent-dev"], prior)
 
+    def test_late_cooldown_or_repair_and_late_finished_run_stop_a_prepared_ticket(self):
+        for change in ("cooldown", "retired", "expired", "repair", "queue", "workspace", "late_run"):
+            with self.subTest(change=change):
+                cfg, io, item = fx.NativeDispatchTests()._finished_dev()
+                meta = item["metadata"]
+                control = io.issues[cfg["control_issue"]]["metadata"]
+                runner = self.runner(io)
+                original = runner._set_meta
+
+                def intervene(iid, name, value, **kwargs):
+                    result = original(iid, name, value, **kwargs)
+                    if iid == "feature" and name == "mtw_ticket":
+                        if change == "repair":
+                            meta["mtw_rsi_project_repair"] = "new"
+                        elif change == "queue":
+                            meta["mtw_rsi_pending"] = "new"
+                        elif change == "workspace":
+                            meta["mtw_issue_workspace"] = "new"
+                        elif change == "late_run":
+                            io.runs[iid].append(dict(id="late", status="completed", agent_id="agent-dev"))
+                        else:
+                            delay = -60 if change == "expired" else 3600
+                            hold = dict(until=int(io.now().timestamp()) + delay,
+                                        runtime_id="old-node" if change == "retired" else "rt-1")
+                            control["mtw_cooldown.agent-review"] = json.dumps(hold)
+                    return result
+
+                with patch.object(runner, "_set_meta", side_effect=intervene):
+                    report = runner.run()
+                expected = change in ("retired", "expired")
+                self.assertEqual(report["dispatched"], int(expected))
+                self.assertEqual(item["assignee_id"], "agent-review" if expected else None)
+                self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+
     def test_explicit_provider_limit_is_quota_even_without_an_error_log(self):
         _, io, item = fx.NativeDispatchTests()._finished_dev()
         meta = item["metadata"]

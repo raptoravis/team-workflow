@@ -34,6 +34,36 @@ class AutonomousCI(unittest.TestCase):
         runner.runtime_home = self.home
         return runner.run()
 
+    def test_merge_preview_does_not_require_a_written_slot(self):
+        cfg, io = self.fixture._merge_ready()
+        result = nd.NativeDispatcher(cfg, mode="dev", io=io, dry_run=True).run()
+        self.assertEqual(result["dispatched"], 1)
+        self.assertEqual(result["writes"], 0)
+        self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+        self.assertIsNone(io.issues["bug-ci"]["assignee_id"])
+
+    def test_changed_merge_slot_never_starts_verify_or_releases_the_new_slot(self):
+        for key in ("pr", "commit", "base", "scope", "ticket", "issue", "verify"):
+            with self.subTest(key=key):
+                cfg, io = self.fixture._merge_ready()
+                runner = nd.NativeDispatcher(cfg, mode="dev", io=io)
+                original = runner._set_meta
+                control = io.issues["ctrl-1"]["metadata"]
+                changed = 910 if key == "pr" else "f" * 40
+
+                def replace(iid, name, value, **kwargs):
+                    result = original(iid, name, value, **kwargs)
+                    if iid == "bug-ci" and name == "mtw_ticket":
+                        slot = json.loads(control[nd.MERGE_SLOT_KEY])
+                        slot[key] = changed
+                        control[nd.MERGE_SLOT_KEY] = json.dumps(slot)
+                    return result
+
+                with patch.object(runner, "_set_meta", side_effect=replace):
+                    self.assertEqual(runner.run()["dispatched"], 0)
+                self.assertEqual(json.loads(control[nd.MERGE_SLOT_KEY])[key], changed)
+                self.assertIsNone(io.issues["bug-ci"]["assignee_id"])
+
     def test_branch_repair_rechecks_attempt_and_tip_before_creating(self):
         for change in ("tip", "green", "attempt", "job", "stale_view"):
             with self.subTest(change=change):

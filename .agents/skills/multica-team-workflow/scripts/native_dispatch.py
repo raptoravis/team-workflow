@@ -2454,6 +2454,13 @@ class NativeDispatcher:
                 return "superseded_run"
         return None
 
+    def _cooldown_until(self, agent_id, runtime_id, now_ts):
+        cd = parse_json_str(self._control_meta.get("mtw_cooldown." + agent_id))
+        if (isinstance(cd, dict) and type(cd.get("until")) in (int, float) and cd["until"] > now_ts
+                and not (cd.get("runtime_id") and runtime_id and cd["runtime_id"] != runtime_id)):
+            return int(cd["until"])
+        return 0
+
     def _inspect_pools(self):
         occupied_by_agent = {}
         if self.runtime_home:
@@ -2561,15 +2568,8 @@ class NativeDispatcher:
                     if pause_val != "paused":
                         reasons.append(f"invalid_pause_value:{pause_val}")
 
-                cooldown_until = 0
-                cd_raw = self._control_meta.get("mtw_cooldown." + aid)
-                cd = parse_json_str(cd_raw)
                 current_rt_id = (rt or {}).get("id") or (agent or {}).get("runtime_id")
-                cd_runtime = cd.get("runtime_id") if isinstance(cd, dict) else None
-                if (isinstance(cd, dict) and isinstance(cd.get("until"), (int, float))
-                        and cd["until"] > now_ts
-                        and not (cd_runtime and current_rt_id and cd_runtime != current_rt_id)):
-                    cooldown_until = int(cd["until"])
+                cooldown_until = self._cooldown_until(aid, current_rt_id, now_ts)
 
                 occupied = 0
                 active_keys = set()
@@ -2706,13 +2706,23 @@ class NativeDispatcher:
             and (w["occupied"] + w["reserved"]) < w["limit"]
         )
 
-    def _transition_current(self, item, owner, status, ticket, expected, *, add=(), remove=(), worker=None):
+    def _transition_current(self, item, owner, status, ticket, expected, *, add=(), remove=(), worker=None,
+                            prior_runs=None):
         """Recheck the transition after status/metadata writes, before replacing an assignee."""
         if self.dry_run:
             return True
         iid = item["id"]
+        def runs_changed():
+            if prior_runs is None:
+                return bool(self._issue_runs(iid, active=True))
+            # Also catch a late Run that already finished while the claim was written.
+            history = self._issue_runs(iid)
+            return (len(history) != len(prior_runs)
+                    or any(not run.get("id") or run.get("status") not in RUN_TERMINAL for run in history)
+                    or {run["id"] for run in history} != set(prior_runs))
+
         reads = dict(issue=lambda: self._get_issue(iid),
-                     active=lambda: self._issue_runs(iid, active=True),
+                     changed=runs_changed,
                      allowed=lambda: self._admit_claim(item, worker) if worker else not self._check_control_safe_for_write())
         with multica_api.uncached_reads():
             if self.runtime_home and multica_api.is_real_cli(getattr(self.io, "_cli", None)):
@@ -2722,7 +2732,7 @@ class NativeDispatcher:
         fresh = snapshot["issue"]
         current, original = issue_meta(fresh), issue_meta(item)
         labels = (issue_labels(item) - set(remove)) | set(add)
-        if (not snapshot["allowed"] or snapshot["active"] or fresh.get("id") != iid
+        if (not snapshot["allowed"] or snapshot["changed"] or fresh.get("id") != iid
                 or fresh.get("project_id") != self.project or fresh.get("status") != status
                 or fresh.get("blocked_count") or fresh.get("assignee_id") != owner
                 or issue_labels(fresh) != labels or current.get("mtw_ticket") != ticket
@@ -2737,22 +2747,26 @@ class NativeDispatcher:
             return False
         return True
 
-    def _assign_worker(self, item, worker, claim):
+    def _assign_worker(self, item, worker, claim, *, merge_slot=None):
         """Assign once and bind only the unique new Run chain, even after a lost response."""
+        from project_rsi_project import HOLD as project_repair_key
         issue_id = item["id"]
         stage = claim.get("stage")
         fields = dict(mtw_native_claim=compact_json(claim), mtw_native_handoff=None)
+        fields.update({key: issue_meta(item).get(key) for key in (
+            "mtw_consumed", "mtw_issue_workspace", "mtw_result", project_repair_key,
+            qa_paths.REPAIR_KEY, qa_paths.RESUME_KEY, rsi_queue.PENDING,
+        )})
         if stage and stage != PR_MERGE_STAGE:
             fields[POLICY["stage_inputs"][stage]] = claim["input"]
         if not self._transition_current(item, None, "in_review" if stage else "in_progress",
-                                        claim["ticket"], fields, add=[stage] if stage else [], worker=worker):
+                                        claim["ticket"], fields, add=[stage] if stage else [], worker=worker,
+                                        prior_runs=claim["prior_run_ids"]):
             return False
-        if stage in ("mtw:verify:ci", PR_MERGE_STAGE):
-            slot = parse_json_str(self._control_meta.get(MERGE_SLOT_KEY))
-            if (not isinstance(slot, dict) or slot.get("ticket") != claim["ticket"]
-                    or slot.get("issue") != issue_id or slot.get("verify") != worker["id"]):
-                self._blocked_handoff(item, "merge_slot_uncertain")
-                return False
+        if (not self.dry_run and stage in ("mtw:verify:ci", PR_MERGE_STAGE)
+                and merge_slot_action(self._control_meta, merge_slot, ready=True) != "resume"):
+            self._blocked_handoff(item, "merge_slot_uncertain")
+            return False
         lost = None
         try:
             self._assign(issue_id, worker["id"])
@@ -3852,8 +3866,12 @@ class NativeDispatcher:
                 return False
         if self._control_meta.get(BOT_PAUSE_PREFIX + worker["id"]) is not None:
             return False
+        now_ts = int(self.io.now().timestamp())
+        runtime_id = (worker.get("runtime") or {}).get("id") or (worker.get("agent") or {}).get("runtime_id")
+        if self._cooldown_until(worker["id"], runtime_id, now_ts):
+            return False
         limit, _ = capacity(self._control_meta, self.scope, self.dispatcher_id, worker["id"],
-                            worker.get("maximum", worker.get("limit", 1)), int(self.io.now().timestamp()))
+                            worker.get("maximum", worker.get("limit", 1)), now_ts)
         if worker.get("occupied", 0) + worker.get("reserved", 0) >= limit:
             self._note("wait_capacity", issue=item["id"], agent=worker["id"])
             return False
@@ -4017,7 +4035,7 @@ class NativeDispatcher:
         self._set_meta(item["id"], "mtw_ticket", ticket)
         if fresh.get("status") != target_status:
             self._set_status(item["id"], target_status)
-        if not self._assign_worker(item, worker, claim):
+        if not self._assign_worker(fresh, worker, claim):
             return False
         if self.runtime_home and stage in OVERLAP_STAGES:
             # A confirmed assignment is fresh even if its pre-dispatch hint had expired.
@@ -5683,7 +5701,7 @@ class NativeDispatcher:
             self._release_merge_slot_if_held(ticket)
             raise
         self._set_meta(iid, "mtw_ticket", ticket)
-        if self._assign_worker(item, verify_w, claim):
+        if self._assign_worker(item, verify_w, claim, merge_slot=slot_obj):
             self._note("dispatched_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
         return
 
@@ -6368,7 +6386,7 @@ class NativeDispatcher:
         self._set_meta(iid, "mtw_ticket", ticket)
         if item.get("status") != "in_review":
             self._set_status(iid, "in_review")
-        if self._assign_worker(item, verify_w, claim):
+        if self._assign_worker(item, verify_w, claim, merge_slot=slot_obj):
             self._note("dispatched_pr_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
 
     def _manual_pr_notice(self, item, request, reason):
