@@ -462,7 +462,11 @@ def choose(items, report, data, now):
         detail = candidates.get(row["identifier"])
         if not detail or ("revision" in detail and detail["revision"] != row.get("revision")):
             return False
-        if operator or rsi_queue.pending(row) or row["id"] in rechecks:
+        if operator or rsi_queue.pending(row):
+            return True
+        if detail.get("analysis_deferred") == "worker_capacity":
+            return False
+        if row["id"] in rechecks:
             return True
         if detail.get("analysis_deferred") == "recent_handoff":
             return False
@@ -491,6 +495,16 @@ def choose(items, report, data, now):
         prior = history[item["id"]]
         old = [c for _, c in prior if c.get("status") != "installation_failed"]
         fp = fingerprint(item)
+        if (not operator and candidates[item["identifier"]]["cause"] == "queue" and not rsi_queue.held(item)
+                and not item.get("assignee_id") and not item.get("blocked_count")):
+            m = item.get("metadata") or {}
+            claim = obj(m.get("mtw_native_claim"))
+            if any(c.get("resumed") and (intent := obj(c.get("resume_intent"))).get("restart")
+                   and intent.get("original_run") == claim.get("run_id")
+                   and intent.get("ticket") == m.get("mtw_ticket") == m.get("mtw_consumed")
+                   and (resumed := run_metrics.timestamp(c.get("resumed_at") or intent.get("at")))
+                   and 0 <= stamp - resumed < 600 for c in old):
+                continue  # Give Dispatch two passes to observe the new local destination.
         missed = [c for c in old if missed_start(c) and c["fingerprint"] == fp
                   and c["at"] > stamp - 86400]
         if len(missed) >= 3 or any(c["at"] > stamp - 900 for c in missed):
@@ -945,10 +959,11 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
     return None
 
 
-def wake_repaired(home, state, data, api, now, authorize, *, batch=None):
+def wake_repaired(home, state, data, api, now, authorize, *, batch=None, at_capacity=()):
     """Coalesce repaired handoffs into one wake; persist intent before the request."""
     from project_rsi import control, dispatch_state
     ready = [(key, c) for key, c in data["cases"].items() if c.get("resumed") and not c.get("wake_intent")
+             and c.get("identifier") not in at_capacity
              and not c.get("observation_pending")
              and c.get("outcome", {}).get("status") == "awaiting_dispatch"
              and (batch is None or c["issue"] in batch)]
@@ -1115,7 +1130,8 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
         if batch is None or not report.get("hold"):
             project_repair.release(state, releases, runs, api, authorize, binding=binding)
             release_qa_repairs(state, api, releases, authorize)
-        wake_repaired(home, state, data, api, now, authorize, batch=batch)
+        busy = {row["issue"] for row in report.get("issues", []) if row.get("analysis_deferred") == "worker_capacity"}
+        wake_repaired(home, state, data, api, now, authorize, batch=batch, at_capacity=busy)
     active = [r for r in runs if r["status"] not in RUN_TERMINAL]
     usage = budget_usage(data, now)
     focus = data.get("focus") or {}

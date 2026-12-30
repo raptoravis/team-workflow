@@ -10,6 +10,7 @@ from multica_api import load, parallel_reads
 from native_contract import (BOT_PAUSE_PREFIX, CONTROL_HOLDS, CONTROL_LABEL, EXPLORE_LABELS, INTAKE_STAGE,
                              POLICY, issue_meta, parse_json_str, parse_ticket, scope_digest)
 import qa_paths
+import dispatch_capacity
 import run_activity
 from queue_drain import intake_closed
 from resources import save
@@ -92,11 +93,12 @@ def scheduled_wait(row, scope, now, control=None):
     return None
 
 
-def retry_waits_only(data, health, scope, now):
+def retry_waits_only(data, health, scope, now, capacity=()):
     """Require a complete, current explanation for every eligible item on this pass."""
-    waits = health.get("retry_cooldowns")
-    if (health.get("blocked") or not isinstance(waits, dict) or not waits
-            or health.get("eligible") != len(waits) or health.get("mode") != "dev"):
+    waits = health.get("retry_cooldowns", {})
+    if (health.get("blocked") or not isinstance(waits, dict) or not (waits or capacity)
+            or health.get("eligible") != len(set(waits).union(capacity))
+            or (waits and health.get("mode") != "dev")):
         return False
     control = issue_meta(data["control"])
     rows = {r["id"]: r for r in data["issues"] if r["id"] in waits}
@@ -183,6 +185,7 @@ def diagnose(state, data, history, now, *, check_rules=True):
         workers.add(embedded["issuebot_agent"]["id"])
     scope = scope_digest(state)
     automatic = Counter()
+    at_capacity = set()
 
     def warn(key, code):
         alerts.append(dict(target=key, code=code, action=ALERTS[code]))
@@ -217,9 +220,13 @@ def diagnose(state, data, history, now, *, check_rules=True):
                 health = json.loads(health)
             except ValueError:
                 health = {}
-        if (isinstance(health, dict) and health.get("eligible") and not health.get("dispatched") and health.get("waiting")
-                and not (lane == "dev" and retry_waits_only(data, health, scope, now))):
-            warn(lane, "no_dispatch")
+        if isinstance(health, dict) and health.get("eligible") and not health.get("dispatched") and health.get("waiting"):
+            busy = (dispatch_capacity.confirmed(state, control, health, data["issues"], runs, now,
+                                                agents=data["agents"], runtimes=data["runtimes"])
+                    if health.get("mode") == lane else set())
+            at_capacity.update(busy)
+            if not retry_waits_only(data, health, scope, now, busy):
+                warn(lane, "no_dispatch")
 
     pending = set()
     for row in data["issues"]:
@@ -264,6 +271,8 @@ def diagnose(state, data, history, now, *, check_rules=True):
         wait = scheduled_wait(row, scope, now, control)
         if not wait and iid in data.get("deferred_intake", {}):
             wait = "issuebot_next_window"
+        if not wait and iid in at_capacity:
+            wait = "worker_capacity"
         if wait and not active:
             automatic[wait] += 1
             continue

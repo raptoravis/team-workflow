@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import dispatch_metrics
+import dispatch_capacity
 import dispatch_feedback
 import run_activity
 from run_metrics import controller_history
@@ -1188,6 +1189,7 @@ class NativeDispatcher:
             # A fast retry can use a spare immediately. Record a cooldown only when
             # every eligible healthy worker is actually cooling down.
             ready = [w for w in active if not w["reasons"]]
+            dispatch_capacity.report_busy(self, item, ready)
             now = int(self.io.now().timestamp())
             if (item and self.mode == "dev" and all(now < w.get("cooldown_until", 0) for w in ready)):
                 claim = parse_json_str(issue_meta(item).get("mtw_native_claim"))
@@ -9033,6 +9035,8 @@ class NativeDispatcher:
             kind = action["kind"]
             if kind == "worker_retry_wait" and len(health.get("retry_cooldowns", {})) < 20:
                 health.setdefault("retry_cooldowns", {})[action["issue"]] = action["until"]
+            if kind == "wait_capacity_confirmed" and len(health.get("capacity_waits", {})) < dispatch_capacity.MAX_WAIT_RECORDS:
+                health.setdefault("capacity_waits", {})[action["issue"]] = [action["revision"], action["worker"]]
             if kind.startswith(("recovered_", "resume_")) or kind in {
                     "intervention_recovered", "intake_reconciled", "retired_unstarted_merge",
                     "observed_completed_merge", "deployment_recovered", "infrastructure_requeue", "quota_requeue"}:

@@ -347,7 +347,7 @@ class VerifyIO:
             proc = subprocess.run(
                 command,
                 cwd=cwd,
-                env=check_environment(command),
+                env=check_environment(command, cwd),
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
