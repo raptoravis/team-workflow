@@ -11,7 +11,7 @@ from zero_token_runner import load_runner_binding
 
 
 CASES = "project-rsi-cases"
-CACHE = {BINDING, HISTORY, JOURNAL, CASES}
+CACHE = {BINDING, HISTORY, JOURNAL, CASES, "member-sync"}
 
 
 def validate_cache(home):
@@ -22,6 +22,15 @@ def validate_cache(home):
     state = load(home / "native.json")
     binding = load_runner_binding(home, state, filename=BINDING, title=TITLE, state_keys=KEYS)
     require(binding and binding.get("runtime_profile") and binding.get("daemon"), "RSI 绑定不完整")
+    sync = home / "member-sync"
+    if sync.exists():
+        require(sync.is_dir() and sync.resolve() == sync, "成员同步回执目录异常")
+        for entry in sync.iterdir():
+            require(entry.is_file() and entry.resolve() == entry
+                    and re.fullmatch(r"[0-9a-f]{64}\.json", entry.name), "未知成员同步回执")
+            data = load(entry)
+            require(data.get("scope") == scope_digest(state)
+                    and re.fullmatch(r"[a-f0-9]{24}", data.get("release", "")), "成员同步回执归属不符")
     records = {}
     for name in (JOURNAL, HISTORY):
         path = home / name

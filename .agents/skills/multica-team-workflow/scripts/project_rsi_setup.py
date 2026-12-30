@@ -330,7 +330,7 @@ def repair_permissions(binding, worktrees, push):
 
 
 def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objective_file=None, unattended_validation=False, queue=False,
-              requested=None, force=False, repair_worktrees=None, project_repairs=None, repair_push=None):
+              requested=None, force=False, repair_worktrees=None, project_repairs=None, repair_push=None, sync_members=None):
     # A processing pass acquires the installation lock only around deployment.
     # Holding it here would make the same pass's non-reentrant deploy lock fail.
     lock_target = home / "project-rsi-admin" if operation == "run" else home
@@ -340,6 +340,7 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
         check_project(cli, state, state, state["owner"])
         scope = scope_digest(state)
         binding = load_runner_binding(home, state, filename=BINDING, title=TITLE, state_keys=KEYS) or {}
+        require(sync_members is None or operation == "sync", "成员同步授权仅支持 sync")
         if operation == "wizard":
             operation = installation_operation(home, binding, requested)
             if operation is None or (operation == "disable" and not binding):
@@ -411,7 +412,20 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
         permissions = repair_permissions(binding, repair_worktrees, repair_push)
         if operation in ("enable", "sync"):
             reconcile_rules(state, binding, cli, force=force, syncing=operation == "sync")
+        members = binding.get("member_sync", {})
+        if sync_members is not None:
+            require(binding.get("signature") and binding.get("repair_push"), "成员同步需要已授权的项目 RSI 自动发布")
+            check_grant(state, binding, cli)
+            members = {}
+            if sync_members:
+                import member_sync
+                from node_refresh import installation
+                _, local = installation(home, Path(state["repo_dir"]), state["set_id"])
+                members = member_sync.enroll(state, local, cli)
+        if not permissions["repair_push"] or operation == "disable":
+            members = {}
         result = dict(title=TITLE, project=state["project"], scope=scope, operation=operation, apply=apply,
+                      sync_members=len(members),
                       cron=CRON, enabled=False, candidate=runtime_scripts(home, apply=False).parent.name,
                       **permissions,
                       project_repairs=binding.get("project_repairs", False) if project_repairs is None else project_repairs)
@@ -448,10 +462,15 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                     provision_engineer(home, state, binding, scripts, cli, activate=activate_repair, force=force)
                     sync_agent_names(home, state, binding, cli)
                     binding.pop("setup_pending", None)
+                    if members:
+                        binding["member_sync"] = members
+                    else:
+                        binding.pop("member_sync", None)
                     binding.update(workflow_scope=auth["scope"], key_id=key["id"])
                     binding["signature"] = signer.sign(signing_input(binding)).hex()
                     check_grant(state, binding, cli)
                 elif binding:
+                    binding.pop("member_sync", None)
                     binding.pop("signature", None)
                     binding.pop("setup_pending", None)
                     if binding.get("engineer"):
@@ -504,6 +523,8 @@ def main(argv=None):
     p.add_argument("--apply", action="store_true")
     p.add_argument("--project-repairs", action=argparse.BooleanOptionalAction, default=None,
                    help="授权 RSI 在原工单登记的本机 worktree 修复业务代码，保留原交付流水线与 Git 授权")
+    p.add_argument("--sync-members", action=argparse.BooleanOptionalAction, default=None,
+                   help="sync 时登记或撤销成员同步。登记后 --refresh-nodes 和已通过 main CI 的 RSI 发布会同步成员并回读版本")
     p.add_argument("--repair-worktrees", action=argparse.BooleanOptionalAction, default=None,
                    help="显式授权 RSI 按案例创建 team-workflow worktree，独立验证后本地提交、合并 main 并清理；不含推送")
     p.add_argument("--repair-push", action=argparse.BooleanOptionalAction, default=None,
@@ -513,6 +534,8 @@ def main(argv=None):
     p.add_argument("--queue", action="store_true", help="仅登记指定复查，待下一次空闲巡检处理，不打断当前分析")
     p.add_argument("--unattended-validation", action="store_true", help="单独资助普通筛选的一个案例及有限修订，不指定目标或增加权限")
     args = p.parse_args(argv)
+    if args.sync_members is not None and args.operation != "sync":
+        p.error("--sync-members 仅配合 sync，可先预览，--apply 须管理员验密授权")
     if (args.repair_worktrees is not None or args.project_repairs is not None or args.repair_push is not None) and args.operation != "enable":
         p.error("修复权限参数仅配合 enable；可先预览，--apply 须管理员验密授权")
     if args.unattended_validation and (args.operation != "run" or not args.apply or args.issue or args.objective_file):
@@ -527,7 +550,8 @@ def main(argv=None):
         result = configure(args.state_dir.resolve(), args.operation, args.apply, issue=args.issue,
                            objective_file=args.objective_file.absolute() if args.objective_file else None,
                            unattended_validation=args.unattended_validation, queue=args.queue,
-                           repair_worktrees=args.repair_worktrees, project_repairs=args.project_repairs, repair_push=args.repair_push)
+                           repair_worktrees=args.repair_worktrees, project_repairs=args.project_repairs, repair_push=args.repair_push,
+                           sync_members=args.sync_members)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as exc:
         if isinstance(exc, ValueError):

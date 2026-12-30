@@ -1,0 +1,441 @@
+"""Member package and cross-node refresh contracts. All service operations are offline."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
+import member_bootstrap as boot
+import member_sync as sync
+import native_contract
+import node_refresh
+import project_rsi_cases as cases
+import runtime_bundle
+import setup_workflow as setup
+
+
+def config():
+    return dict(
+        workspace="ws",
+        project="p",
+        repository="github.com/raptoravis/dokiworlds",
+        branch="dev",
+        owner="admin",
+        tech_lead="lead",
+        workflow_version=setup.WORKFLOW_VERSION,
+    )
+
+
+def agent_for(state, role="qa", version="a" * 24):
+    agent = dict(
+        id=role,
+        name="mtw:" + role,
+        owner_id="member",
+        runtime_id="mac",
+        workspace_id="ws",
+        status="working",
+        max_concurrent_tasks=4,
+        model="fixed",
+        permission_mode="private",
+    )
+    base = "/Users/test/Project With Spaces"
+    policy = dict(
+        version=1, root=base + "/work", common_dir=base + "/repo/.git", scope=native_contract.scope_digest(state)
+    )
+    scope = setup.scope_marker(state, agent["name"], role)
+    grant = setup.verify_git_instructions(None) if role == "verify" else ""
+    agent["instructions"] = (
+        "【凭据保护】\n"
+        '【工作区受管技能 mtw-old】python3.13 -I -B "$CODEX_HOME/skills/mtw-old/prepare.py" '
+        f'"{base}/cache" {version}。MTW_WORKER_READY {version}\n'
+        f"节点 xxx，只读引导目录 {base}/wt，人工负责人 xxx\n"
+        f'python3.13 "{base}/cache/releases/{version}/scripts/example.py" --repo-dir "{base}/repo"\n'
+        f"{grant}\n\nMTW_ISSUE_WORKSPACE {json.dumps(policy)}\nMTW_NATIVE_CONCURRENCY 4\n{scope}\n"
+    )
+    return agent
+
+
+class MemberPackage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.files = {
+            "scripts/example.py": b"x = 1\r\ny = 2\n",
+            "templates/qa.tmpl": "中文\n".encode(),
+            "avatars/qa.png": b"\x89PNG",
+            "scripts/member_bootstrap.py": b"# fixture",
+        }
+        self.version = runtime_bundle._version(self.files)
+        _, self.payload = sync.package(config(), "d" * 64, "b" * 40, self.files)
+        for path, body in self.payload.items():
+            (self.root / path).write_bytes(body)
+        self.manifest = boot.load(self.root / "runtime.json")
+
+    def test_byte_exact_including_mixed_newlines_and_existing_avatar(self):
+        files = boot.unpack(self.root, self.manifest, self.version)
+        old = "e" * 24
+        name = "avatars/qa.png"
+        cached = self.root / "releases" / old / name
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(self.files[name])
+        with patch.object(boot, "urlopen", side_effect=AssertionError("unnecessary download")):
+            files[name] = boot.asset(
+                self.root, [old], self.manifest["commit"], name, self.manifest["assets"][name]
+            )
+        self.assertEqual(files, self.files)
+        self.assertEqual(runtime_bundle._version(files), self.version)
+
+    def test_tampered_chunk_version_and_avatar_fail_closed(self):
+        with self.assertRaises(ValueError):
+            boot.unpack(self.root, self.manifest, "0" * 24)
+        bad = copy.deepcopy(self.manifest)
+        bad["assets"]["avatars/qa.png"]["sha256"] = "0" * 64
+        with self.assertRaises(ValueError):
+            boot.unpack(self.root, bad, self.version)
+        (self.root / "source-0.json").write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            boot.unpack(self.root, self.manifest, self.version)
+
+    def test_damaged_avatar_and_redirect_are_rejected(self):
+        url = (
+            "https://raw.githubusercontent.com/raptoravis/team-workflow/"
+            + "b" * 40
+            + "/.agents/skills/multica-team-workflow/avatars/qa.png"
+        )
+        with patch.object(boot, "urlopen") as get:
+            response = get.return_value.__enter__.return_value
+            for final, payload in ((url, b"xxxx"), ("https://example.invalid/", self.files["avatars/qa.png"])):
+                response.geturl.return_value, response.read.return_value = final, payload
+                with self.assertRaises(ValueError):
+                    boot.asset(
+                        self.root, [], "b" * 40, "avatars/qa.png", self.manifest["assets"]["avatars/qa.png"]
+                    )
+
+    def test_install_only_for_exact_registration_and_preserve_previous(self):
+        home = self.root / "member"
+        old = home / "releases" / ("a" * 24)
+        old.mkdir(parents=True)
+        (old / "keep").write_bytes(b"in flight")
+        data = dict(
+            config(),
+            owner="member",
+            agents=[dict(agent_id="qa", role="QAbot")],
+            installation_mode="member",
+            set_id="first",
+        )
+        for name in ("set.json", "local-node-member.json"):
+            (home / name).write_text(json.dumps(data), encoding="utf8")
+        self.manifest["installation"] = boot.installation("ws", "p", "member", [("qa", "qa")])
+        (self.root / "runtime.json").write_bytes(sync.encoded(self.manifest))
+        with (
+            patch.object(Path, "home", return_value=self.root),
+            patch.dict(os.environ, MULTICA_AGENT_ID="other", MULTICA_WORKSPACE_ID="ws"),
+            patch.object(boot, "asset", return_value=self.files["avatars/qa.png"]) as asset,
+        ):
+            with self.assertRaises(ValueError):
+                boot.prepare(home, self.version, self.root)
+            asset.assert_not_called()
+            with (
+                patch.dict(os.environ, MULTICA_AGENT_ID="qa"),
+                patch.object(runtime_bundle, "runtime_scripts", wraps=runtime_bundle.runtime_scripts) as install,
+                patch.object(runtime_bundle, "_VERIFIED_SOURCES", {(self.version, sys.executable)}),
+            ):
+                boot.prepare(home, self.version, self.root)
+                boot.prepare(home, self.version, self.root)
+                self.assertEqual(install.call_count, 1)
+            self.assertEqual(asset.call_count, 1)
+            self.assertEqual((old / "keep").read_bytes(), b"in flight")
+
+
+class DirectRefresh(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.state = config()
+        self.agent = agent_for(self.state)
+        self.row = dict(id="qa", name=self.agent["name"], runtime_id="mac")
+        self.state.update(qa=["qa"], embedded=dict(pools=dict(qa=[self.row])))
+        self.local = {"agents": []}
+        self.installation = boot.installation("ws", "p", "member", [("qa", "qa")])
+        self.peer = dict(
+            sync.identity(self.state, "qa", self.row, self.agent),
+            installation=self.installation,
+            initial=sync.digest(self.agent["instructions"]),
+        )
+        self.binding = dict(
+            member_sync={"qa": self.peer}, source=str(self.home), repair_push=True, repair_worktrees=True
+        )
+        self.skills = {}
+        self.attached = {"old"}
+        self.writes = []
+        self.enterContext(patch.object(sync.api, "cli", self.cli))
+        self.enterContext(patch.object(sync, "check_grant"))
+        self.enterContext(patch.object(node_refresh, "control"))
+        self.enterContext(patch.object(sync.publication.work, "primary", return_value=self.home))
+        self.enterContext(patch.object(sync.publication, "remote_head", return_value="b" * 40))
+        self.enterContext(
+            patch.object(sync.publication, "read_ci", return_value=dict(status="completed", conclusion="success"))
+        )
+        self.enterContext(
+            patch.object(sync, "published_files", return_value={"scripts/member_bootstrap.py": b"pass"})
+        )
+        self.enterContext(patch.object(sync, "render_pinned", side_effect=lambda src, *a: sync.render(*a)))
+
+    def cli(self, *args):
+        if args[:2] == ("runtime", "list"):
+            return [dict(id="mac", owner_id="member", workspace_id="ws", status="online")]
+        if args[:3] == ("workspace", "member", "list"):
+            return [dict(user_id="member")]
+        if args[:2] == ("agent", "get"):
+            return copy.deepcopy(self.agent)
+        if args[:3] == ("agent", "skills", "list"):
+            return [dict(id=i) for i in self.attached]
+        if args[:2] == ("skill", "list"):
+            return list(self.skills.values())
+        if args[:2] == ("skill", "get"):
+            return copy.deepcopy(self.skills[args[2]])
+        self.writes.append(args[:2])
+
+        def option(key):
+            return args[args.index("--" + key) + 1]
+
+        if args[:2] == ("skill", "create"):
+            self.skills["new"] = dict(
+                name=option("name"),
+                id="new",
+                workspace_id="ws",
+                created_by="admin",
+                visible_to=[option("visible-to")],
+                visibility=option("visibility"),
+                revision=1,
+                files=[],
+                content_hash=boot.digest(Path(option("content-file")).read_bytes()),
+            )
+        elif args[:3] == ("skill", "files", "upsert"):
+            skill = self.skills[args[3]]
+            self.assertEqual(int(option("base-revision")), skill["revision"])
+            skill["files"].append(
+                dict(path=option("path"), content_hash=boot.digest(Path(option("content-file")).read_bytes()))
+            )
+            skill["revision"] += 1
+        elif args[:3] == ("agent", "skills", "add"):
+            self.attached.add(option("skill-ids"))
+        elif args[:2] == ("agent", "update"):
+            self.assertEqual(args[2:4], ("qa", "--instructions-file"))
+            self.agent["instructions"] = Path(args[4]).read_text(encoding="utf8")
+            raise RuntimeError("reply lost")
+        else:
+            self.fail(args[:3])
+
+    def refresh(self, apply=True):
+        return sync.sync(
+            self.home,
+            self.state,
+            self.local,
+            {"qa"},
+            self.home,
+            "c" * 24,
+            self.binding,
+            apply=apply,
+            authorize=Mock(),
+            commit="b" * 40,
+        )
+
+    def test_busy_worker_refreshes_without_polling_and_retry_is_idempotent(self):
+        before = dict(self.agent)
+        self.refresh(False)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.refresh(), {"qa": "c" * 24})
+        self.assertEqual(self.attached, {"old", "new"})
+        text = self.agent["instructions"]
+        self.assertEqual(self.agent, dict(before, instructions=text))
+        self.assertIn("MTW_NATIVE_QA_ACCOUNT_PROFILE 1", text)
+        self.assertIn("--case account-profile --expected-sha DEPLOYED_SHA", text)
+        self.assertIn(
+            'python3.13 "/Users/test/Project With Spaces/cache/releases/' + "c" * 24 + '/scripts/isolated_qa.py"',
+            text,
+        )
+        self.assertIn("file:///Users/test/Project%20With%20Spaces/", text)
+        self.assertNotIn("a" * 24, text)
+        self.writes.clear()
+        self.refresh()
+        self.assertEqual(self.writes, [])
+        self.skills["new"]["files"][0]["content_hash"] = "bad"
+        with self.assertRaises(ValueError):
+            self.refresh()
+        self.assertEqual(self.writes, [])
+
+    def test_unapproved_members_drift_and_red_ci_do_not_publish(self):
+        with patch.dict(self.binding, member_sync={}):
+            self.assertEqual(self.refresh(), {})
+        for diff in [
+            dict(runtime_id="another"),
+            dict(owner_id="other"),
+            dict(archived_at="now"),
+            dict(instructions=self.agent["instructions"] + "\\nmanual edit"),
+        ]:
+            with patch.dict(self.agent, diff), self.assertRaises(ValueError):
+                self.refresh()
+        with (
+            patch.object(
+                sync.publication, "read_ci", return_value={"status": "completed", "conclusion": "failure"}
+            ),
+            self.assertRaises(ValueError),
+        ):
+            self.refresh()
+        self.assertEqual(self.writes, [])
+
+    def test_verify_retains_local_workspace_and_original_git_grants(self):
+        agent = agent_for(self.state, "verify")
+        text = sync.render(self.state, "verify", agent, "b" * 24, "mtw-new")
+        self.assertEqual(node_refresh.grants(text), node_refresh.grants(agent["instructions"]))
+        self.assertIn("MTW_VERIFY_DELIVERY deny", text)
+        self.assertIn("MTW_VERIFY_MERGE deny", text)
+        self.assertIn("/Users/test/Project With Spaces/work", text)
+        self.assertEqual(sync.worker_release(dict(instructions=text)), "b" * 24)
+
+    def test_enrollment_requires_member_private_skill_and_installed_roster(self):
+        source = dict(
+            id="old",
+            name="mtw-old",
+            workspace_id="ws",
+            created_by="admin",
+            visibility="members",
+            visible_to=["member"],
+            files=[dict(path="prepare.py", content='INSTALLATION = "' + self.installation + '"')],
+        )
+
+        def service(*args):
+            if args[:3] == ("agent", "skills", "list"):
+                return [source]
+            if args[:2] == ("skill", "get"):
+                return source
+            return self.cli(*args)
+
+        self.assertEqual(sync.enroll(self.state, self.local, service), self.binding["member_sync"])
+        with patch.dict(source, visibility="workspace"), self.assertRaises(ValueError):
+            sync.enroll(self.state, self.local, service)
+        with (
+            patch.dict(source, files=[dict(path="runtime.json", content='{"installation":"unbound"}')]),
+            self.assertRaises(ValueError),
+        ):
+            sync.enroll(self.state, self.local, service)
+        self.assertFalse(self.writes)
+
+    def test_offline_node_and_scope_change_are_not_marked_deployed(self):
+        def offline(*args):
+            if args[:2] == ("runtime", "list"):
+                return [dict(id="mac", owner_id="member", workspace_id="ws", status="offline")]
+            return self.cli(*args)
+
+        with patch.object(sync.api, "cli", offline), self.assertRaisesRegex(ValueError, "离线"):
+            self.refresh()
+        with (
+            patch.dict(self.binding["member_sync"], new={"role": "dev"}),
+            self.assertRaisesRegex(ValueError, "名单"),
+        ):
+            self.refresh()
+        with (
+            patch.object(sync, "check_grant", side_effect=ValueError("revoked")),
+            self.assertRaisesRegex(ValueError, "revoked"),
+        ):
+            self.refresh()
+        self.assertFalse(self.writes)
+        self.assertFalse((self.home / "member-sync").exists())
+
+    def test_failure_between_activation_and_readback_retries_without_second_update(self):
+        with patch.object(sync, "save", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.refresh()
+        self.assertEqual(sync.worker_release(self.agent), "c" * 24)
+        self.writes.clear()
+        self.assertEqual(self.refresh(), {"qa": "c" * 24})
+        self.assertFalse(self.writes)
+        (receipt,) = (self.home / "member-sync").glob("*.json")
+        self.assertEqual(json.loads(receipt.read_text(encoding="utf8"))["release"], "c" * 24)
+
+    def test_manual_sync_only_selects_requested_roles(self):
+        self.assertEqual(
+            sync.sync(
+                self.home,
+                self.state,
+                self.local,
+                {"review"},
+                self.home,
+                "c" * 24,
+                self.binding,
+                apply=True,
+                authorize=Mock(),
+            ),
+            {},
+        )
+        self.assertFalse(self.writes)
+
+    def test_cached_local_deployment_cannot_skip_pending_member_verification(self):
+        from types import SimpleNamespace
+
+        case_root = self.home / "case"
+        candidate = case_root / "candidate"
+        rel = "scripts/native_dispatch.py"
+        (candidate / "scripts").mkdir(parents=True)
+        (candidate / rel).write_bytes(b"x=2")
+        files = runtime_bundle._files(candidate)
+        release = runtime_bundle._version(files)
+        published = self.home / "releases" / release
+        (published / "scripts").mkdir(parents=True)
+        (published / rel).write_bytes(files[rel])
+        (published / ".mtw-release").write_text(release, encoding="ascii")
+        receipt = case_root / "patch-receipt.json"
+        receipt.write_text(
+            json.dumps(
+                dict(
+                    files=cases.patch_hashes(files),
+                    git_commit="b" * 40,
+                    status="deployed",
+                    release=release,
+                    verified_release=release,
+                )
+            ),
+            encoding="utf8",
+        )
+        binding = dict(self.binding, source=str(candidate))
+        state = dict(self.state, agents=[], repo_dir=str(self.home))
+        journal = dict(cases={"case": dict(push_contents={rel: boot.digest(files[rel])})})
+
+        def deploy():
+            return cases.deploy_patch(
+                self.home, state, binding, case_root, self.cli, Mock(), verified_release=release
+            )
+
+        with (
+            patch.object(cases, "journal", return_value=journal),
+            patch.object(cases.repair_push, "before_deploy") as before_deploy,
+            patch.object(node_refresh, "installation", return_value=(state, self.local)),
+            patch.object(
+                node_refresh.native, "native_agents", return_value=[dict(agent_id="local", role="QAbot")]
+            ),
+            patch.object(node_refresh, "plan_changes", return_value=[]),
+            patch.object(
+                cases.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout='{"local":"body"}')
+            ),
+            patch.object(sync, "sync", return_value={}) as push,
+        ):
+            with self.assertRaisesRegex(ValueError, "回执不完整"):
+                deploy()
+            self.assertNotIn("members", json.loads(receipt.read_text(encoding="utf8")))
+            push.return_value = {"qa": release}
+            self.assertEqual(deploy(), "deployed")
+            self.assertEqual(json.loads(receipt.read_text(encoding="utf8"))["members"], {"qa": release})
+            self.assertEqual(push.call_args.args[4], published)
+            self.assertTrue(before_deploy.called)
+
+
+if __name__ == "__main__":
+    unittest.main()
