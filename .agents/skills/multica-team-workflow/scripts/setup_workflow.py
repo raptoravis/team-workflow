@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+import qa_paths
 from checks import load_checks
 from instructions import cli_qa_instructions, doki_qa_instructions, qa_catalog_identity, render, worker_template
 from native_contract import normalize_qa_surface, scope_digest, QA_BUG_SOURCE_LABEL, VERIFY_MERGE
@@ -314,6 +315,17 @@ def verify_git_instructions(decision):
     )
 
 
+def dialogue_continuity_instructions(repo, scripts_dir):
+    """Supplement web QA without changing a claim or its scheduling policy."""
+    return (
+        f"\n{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n"
+        "仅 v3-post-action-npc-reaction-english-opening / dialogue-continuity 可在同 SHA 补验部分及最后一份转交、换人知情范围、重放与模拟 503 恢复。\n"
+        f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case dialogue-continuity --expected-sha DEPLOYED_SHA\n'
+        "此专项独立于 claim.isolated_case，使用私有 Python 3.12，不启动前端。核对 result.json 中 pytest=6、passed=true 和 continuity_proof。"
+        "合成剧本与模拟模型只提供后端证据，不能替代浏览器实玩或真实对白验收。缺失前置条件按原规则暂缓，单列故障注入与未覆盖项。\n"
+    )
+
+
 def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_root, decision):
     skill = "multica-" + ROLES[role]
     qa_surface = scope.get("qa_surface", "web")
@@ -333,7 +345,9 @@ def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_ro
         VERIFY_GIT_AUTHORIZATION=verify_git_instructions(decision) if role == "verify" else "",
     ))
     if role == "qa" and qa_surface != "cli":
-        content += doki_qa_instructions(scope, repo, scripts_dir)
+        doki = doki_qa_instructions(scope, repo, scripts_dir)
+        if doki:
+            content += doki + dialogue_continuity_instructions(repo, scripts_dir)
     if role == "verify" and (scope["repository"], scope["branch"]) == ("github.com/raptoravis/dokiworlds", "dev"):
         content += (
             "\n涉及手机发现页访客进入 V3 故事并退出时，在候选工作树根目录执行专项浏览器验收 "
