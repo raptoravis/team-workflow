@@ -247,7 +247,13 @@ def plan_changes(home, state, workers, roles, scripts, *, force, render_node, au
             flags = ["--instructions", desired]
             if changed:
                 flags.extend(settings)
-            api.check_command_length(api.cli_command("agent", "update", aid, *flags))
+            try:
+                api.check_command_length(api.cli_command("agent", "update", aid, *flags))
+            except ValueError:
+                # Long QA instructions can exceed CreateProcessW's limit.
+                # Validate the remaining settings at preview without writing a file.
+                flags = ["--instructions-file", "", *flags[2:]]
+                api.check_command_length(api.cli_command("agent", "update", aid, *flags))
         changes.append(Change(agent, node, manifest, path, previous, desired, flags, allowed, environment))
     return changes
 
@@ -273,8 +279,16 @@ def publish(state, change, *, force=False):
             api.parallel_reads({"control": lambda: control(state), "agent": lambda: provision.refresh_agent(agent)})
     if change.flags:
         # A lost response may already have applied the change. Always verify, never replay.
-        with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-            api.cli("agent", "update", aid, *change.flags)
+        use_file = change.flags[0] == "--instructions-file"
+        with tempfile.TemporaryDirectory(prefix="mtw-refresh-") if use_file else nullcontext() as folder:
+            flags = change.flags
+            if use_file:
+                path = Path(folder) / "instructions.txt"
+                path.write_bytes(change.desired.encode("utf8"))
+                flags = ["--instructions-file", str(path), *flags[2:]]
+                api.check_command_length(api.cli_command("agent", "update", aid, *flags))
+            with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                api.cli("agent", "update", aid, *flags)
         if force:
             provision.verify_arguments(aid, agent["name"], agent["runtime_id"],
                                        provision.arguments(node.get("custom_args")), state["owner"], change.allowed,

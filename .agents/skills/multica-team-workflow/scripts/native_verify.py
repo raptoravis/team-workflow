@@ -2764,6 +2764,9 @@ def main(argv=None):
             baseline_report=args.baseline_report,
             comment_file=args.comment_file,
         )
+    if verifier.runtime_home and result.get("outcome") in ("published", "passed"):
+        from worktree_recovery import schedule
+        schedule(verifier.runtime_home, verifier.scope)
     if (verifier.runtime_home and args.action in ("preflight", "stage2-plan")
             and result.get("outcome") == "ready"):
         from worktree_recovery import sweep
