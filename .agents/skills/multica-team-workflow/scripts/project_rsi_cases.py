@@ -285,31 +285,39 @@ def choose(items, report, data, now):
         selected = [r for r in items if r["id"] == focus["issue"]]
         if selected:
             return selected[0], candidates.get(selected[0]["identifier"], dict(cause="focused_verification"))
+    history = {row["id"]: [] for row in ordered}
+    for key, case in data["cases"].items():
+        if case["issue"] in history:
+            history[case["issue"]].append((key, case))
+    stamp = now.timestamp()
     for item in ordered:
-        old = [c for c in data["cases"].values() if c["issue"] == item["id"]
-               and c.get("status") != "installation_failed"]
+        prior = history[item["id"]]
+        old = [c for _, c in prior if c.get("status") != "installation_failed"]
         fp = fingerprint(item)
         missed = [c for c in old if missed_start(c) and c["fingerprint"] == fp
-                  and c["at"] > now.timestamp() - 86400]
-        if len(missed) >= 3 or any(c["at"] > now.timestamp() - 900 for c in missed):
+                  and c["at"] > stamp - 86400]
+        if len(missed) >= 3 or any(c["at"] > stamp - 900 for c in missed):
             continue
         old = [c for c in old if not missed_start(c)]
         # Give a verified retirement the same bounded rollout window as a new
         # repair, even when its original analysis started more than a day ago.
-        if any(c["fingerprint"] == fp and now.timestamp() - c.get("retired_at", c["at"]) < (
-                max(60, c["report"].get("next_check_minutes", 60)) * 60
+        if any(c["fingerprint"] == fp and stamp - c.get("retired_at", c["at"]) < (
+                max(15, c["report"].get("next_check_minutes", 60)) * 60
                 if c.get("report", {}).get("action") in {"wait", "handoff"} else 86400) for c in old):
             continue
-        rounds = [c for k, c in data["cases"].items() if c["issue"] == item["id"]
-                  and budget_kind(data, k) == "automatic" and not c.get("previous") and not missed_start(c)
-                  and c["at"] > now.timestamp() - 86400]
-        if len(rounds) >= MAX_AUTO_ROUNDS:
+        rounds = sum(1 for k, c in prior if c["at"] > stamp - 86400 and not c.get("previous")
+                     and not missed_start(c) and budget_kind(data, k) == "automatic")
+        if rounds >= MAX_AUTO_ROUNDS:
             continue
         failed_again = rsi_queue.held(item) and any(c.get("resumed") and c["fingerprint"] != fp for c in old)
         if rsi_queue.pending(item) and not any(c["fingerprint"] == fp for c in old):
             return item, candidates[item["identifier"]]
-        if old and not failed_again and max(c["at"] for c in old) > now.timestamp() - 3600:
-            continue
+        if old and not failed_again:
+            latest = max(old, key=lambda c: c["at"])
+            requested = (latest["fingerprint"] == fp and
+                         latest.get("report", {}).get("action") in {"wait", "handoff"})
+            if not requested and latest["at"] > stamp - 3600:
+                continue
         return item, candidates[item["identifier"]]
     return None
 
@@ -519,6 +527,27 @@ def _live_releases(state, api, claim):
     return releases
 
 
+def _repair_needs_decision(item, case):
+    """Only an exact technical stop still in RSI may use an environment repair."""
+    meta = item.get("metadata") or {}
+    if not human_decision(meta):
+        return False
+    pending = rsi_queue.pending(item)
+    claim = obj(meta.get("mtw_native_claim"))
+    facts = case["packet"].get("facts", {})
+    role = claim.get("role")
+    if (not pending or role not in ("dev", "testcase", "scan") or claim.get("stage")
+            or item.get("status") not in ("in_progress", "todo") or meta.get("mtw_qa_action")
+            or pending["reason"] != "worker_reported_human:" + role
+            or meta.get("mtw_human_action") != pending["ticket"] + ":environment"
+            or meta.get("mtw_result") != pending["ticket"] + ":human"
+            or obj(facts.get("mtw_native_claim")) != claim
+            or any(meta.get(k) != facts.get(k) for k in
+                   ("mtw_human_action", "mtw_issue_workspace", rsi_queue.PENDING))):
+        return True
+    return False
+
+
 def restore_repaired_issue(home, state, api, key, case, now, authorize, *, binding=None):
     """Requeue only a verified, deployed repair of the unchanged completed human handoff."""
     from project_rsi import control, reopen
@@ -568,7 +597,7 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
     if (not rsi_queue.held(item) or claim.get("role") not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")
             or m.get("mtw_result") not in {str(m.get("mtw_ticket")) + ":" + code for code in
                 (("human", "wait_guard", "wait_fixture") if claim.get("role") == "qa" else ("human",))}
-            or human_decision(m) or any(k in m for k in protected)):
+            or _repair_needs_decision(item, case) or any(k in m for k in protected)):
         return
     data = journal(home, state)
     focus = data.get("focus", {})
@@ -592,6 +621,11 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
         nodes = repair_push.landed_releases(binding, case, releases)
         if not nodes:
             return
+    elif m.get("mtw_human_action"):
+        # A pending environment action is eligible only with both live node
+        # identities bound to the independently verified repair.
+        require(set(_live_releases(state, api, claim).values()) == {receipt["release"]},
+                "环境修复版本或节点身份已变化")
     else:
         from project_rsi import worker_release
         for aid in (agent, state["embedded"]["dispatcher_agent"]):
@@ -611,7 +645,7 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
         if retired:
             require(fm == m and labels(fresh) == labels(item) and _live_releases(state, api, claim) == releases,
                     "恢复期间原单或运行版本变化")
-        require(not human_decision(fm) and not any(k in fm for k in protected)
+        require(not _repair_needs_decision(fresh, case) and not any(k in fm for k in protected)
                 and fingerprint(dict(fresh, status=item["status"], assignee_id=item.get("assignee_id"),
                                      labels=item["labels"])) == fingerprint(item), "恢复期间原单决策或票据变化")
         plan = general_control.unblock_plan(state, api, fresh, state["embedded"]["dispatcher_agent"], None, rsi=True)

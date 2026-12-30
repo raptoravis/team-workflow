@@ -2932,6 +2932,12 @@ class NativeDispatcher:
         notice = dict(id=uuid.uuid4().hex, reason=reason, ticket=meta.get("mtw_ticket"),
                       owner=item.get("assignee_id"), consume=bool(consume and ticket),
                       status=item.get("status"), at=int(self.io.now().timestamp()))
+        if from_rsi:
+            entry = rsi_queue.pending(item)
+            if not entry or entry["ticket"] != ticket or entry["reason"] != reason:
+                return
+            notice["rsi"] = entry["id"]
+            notice["id"] = entry["id"]  # Preserve one stable notification key across recovery.
         if (not from_rsi and ticket == notice["ticket"] and not self.dry_run
                 and rsi_queue.enqueue(self, item, notice)):
             return
@@ -3012,6 +3018,8 @@ class NativeDispatcher:
         if self.dry_run:
             return
         for item in items:
+            if rsi_queue.PENDING in issue_meta(item):
+                continue  # Only the signed RSI decision can finish a partial promotion.
             if self.mode in ("qa", "qa_handoff") and not is_explore_labels(issue_labels(item)):
                 continue
             try:
@@ -3043,7 +3051,7 @@ class NativeDispatcher:
                 self._notify_system_block(item["id"], "handoff_incomplete", issue=item)
                 self._note("notice_retry_pending", issue=item["id"])
 
-    def _resume_intervention(self, item, notice):
+    def _resume_intervention(self, item, notice, *, previous_worker=None):
         iid, ticket = item["id"], notice["ticket"]
         owner = notice["owner"]
         human = self._human_assignee(item)
@@ -3057,9 +3065,10 @@ class NativeDispatcher:
         meta = issue_meta(item)
         if notice.get("consume"):
             claim = parse_json_str(meta.get("mtw_native_claim"))
+            worker = previous_worker or owner
             if (not ticket or not isinstance(claim, dict) or claim.get("ticket") != ticket
-                    or claim.get("agent") != owner or not claim.get("run_id")
-                    or not any(r.get("id") == claim["run_id"] and r.get("agent_id") == owner
+                    or not worker or claim.get("agent") != worker or not claim.get("run_id")
+                    or not any(r.get("id") == claim["run_id"] and r.get("agent_id") == worker
                                and r.get("status") in RUN_TERMINAL for r in self._issue_runs(iid))):
                 return False
             if meta.get("mtw_consumed") != ticket:
@@ -3194,7 +3203,7 @@ class NativeDispatcher:
         if self.dry_run:
             return
         # RSI reads these causes even when no group message was warranted.
-        preserve = notice["reason"].partition(":")[0] in {
+        preserve = bool(notice.get("rsi")) or notice["reason"].partition(":")[0] in {
             "infrastructure_retry_exhausted", "qa_exhausted_wait_guard", "qa_exhausted_wait_fixture",
             "worker_reported_human", "qa_reported_human",
         }

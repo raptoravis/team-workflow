@@ -14,7 +14,7 @@ import qa_paths
 from general_capacity import MARKER, PREFIX
 from general_metrics import metering
 from general_quality import labels, time_of
-from multica_api import paginate_issues
+from multica_api import is_real_cli, is_transient_transport_error, paginate_issues, parallel_reads, uncached_reads
 from native_contract import (
     BOT_PAUSE_PREFIX, CONTROL_HOLDS, CONTROL_LABEL, HUMAN_RECOVERY_KEY, MERGE_SLOT_KEY, RUN_TERMINAL,
     WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, matches_control, parse_candidate, parse_ticket, resolve_claim_run_chain,
@@ -378,6 +378,13 @@ def reopen(state, api, plan, recheck):
     iid = plan["target"]
     current = plan
     resume = plan.get("resume_status", "todo")
+    def write_once(command):
+        try:
+            api(*command)
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, RuntimeError) and not is_transient_transport_error(exc):
+                raise
+            # Only a matching independent read-back below permits the next step.
     require(resume == ("in_review" if plan.get("stage") in ("mtw:review:pending", "mtw:verify:stage-1") else "todo"),
             "恢复阶段不匹配")
     for field, value, command in (("status", resume, ("issue", "status", iid, resume, "--no-start")),
@@ -385,18 +392,21 @@ def reopen(state, api, plan, recheck):
         if current[field] == value:
             continue
         require(recheck() == current, "解阻前工单已变化")
-        api(*command)
-        fresh = recheck()
+        write_once(command)
+        with uncached_reads():
+            fresh = recheck()
         require(fresh and fresh == dict(current, revision=fresh["revision"], **{field: value}), "解阻回读不一致")
         current = fresh
     require(recheck() == current, "人工标记移除前状态变化")
     if current.get("rsi_pending"):
-        api("issue", "metadata", "delete", iid, "--key", rsi_queue.PENDING)
+        write_once(("issue", "metadata", "delete", iid, "--key", rsi_queue.PENDING))
     else:
-        api("issue", "label", "remove", iid, current["label"])
-    final = api("issue", "get", iid)
+        write_once(("issue", "label", "remove", iid, current["label"]))
+    with uncached_reads():
+        final = api("issue", "get", iid)
     require(scoped(final, state) and HUMAN not in labels(final) and not final.get("assignee_id")
             and rsi_queue.PENDING not in final["metadata"]
+            and (not current.get("ticket") or general_control.digest(final["metadata"].get("mtw_ticket")) == current["ticket"])
             and final.get("status") == resume, "解阻结果未确认")
 
 
@@ -408,6 +418,62 @@ def retest_order(row, attempts):
     if previous.get("status") in ("checking", "unverified", "verified"):
         return (1, previous.get("at", 0))
     return (0, int(str((row.get("metadata") or {}).get("mtw_result", "")).endswith(":wait_fixture")))
+
+
+_READ_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError)
+_USAGE_KEYS = ("total_input_tokens", "total_output_tokens", "total_cache_read_tokens", "unreported_task_count")
+
+
+def _read_runs(api, state, iid):
+    try:
+        runs = api("issue", "runs", iid)
+        if (not isinstance(runs, list) or any(not isinstance(r, dict) or not r.get("id") for r in runs)
+                or len({r["id"] for r in runs}) != len(runs)):
+            return None
+        runs = sorted(runs, key=lambda r: time_of(r["created_at"]), reverse=True)
+        for row in runs:
+            for field in ("completed_at", "started_at"):
+                if row.get(field):
+                    time_of(row[field])
+    except _READ_ERRORS:
+        return None
+    require(all(r.get("issue_id") == iid and r.get("workspace_id") == state["workspace"] for r in runs),
+            "跨项目运行记录")
+    return runs
+
+
+def _inspect_samples(state, api, selected, usage_cache, now):
+    """One bounded read-only batch. Do not request usage for absent or cached histories."""
+    now_ts = int(now.timestamp())
+    jobs = {}
+
+    def read(iid):
+        runs = _read_runs(api, state, iid)
+        if not runs:
+            return runs, None
+        stamp = [runs[0]["id"], runs[0].get("completed_at"), len(runs)]
+        cached = usage_cache.get(iid)
+        valid = (isinstance(cached, dict) and cached.get("stamp") == stamp
+                 and type(cached.get("at")) is int and 0 <= now_ts - cached["at"] < 3600
+                 and isinstance(cached.get("tokens"), dict)
+                 and all(r.get("status") in RUN_TERMINAL for r in runs))
+        try:
+            usage = cached["tokens"] if valid else api("issue", "usage", iid)
+            tokens = {k: usage[k] for k in _USAGE_KEYS if type(usage.get(k)) is int and usage[k] >= 0}
+        except _READ_ERRORS:
+            return runs, None
+        return runs, dict(stamp=stamp, at=cached["at"] if valid else now_ts, tokens=tokens) if tokens else None
+
+    for item in selected:
+        meta = item["metadata"]
+        held = rsi_queue.held(item)
+        if rsi_queue.PENDING in meta and not held:
+            continue
+        if not held and elapsed(item["created_at"], now) < SLOW and not (
+                meta.get("mtw_result") and meta.get("mtw_ticket") != meta.get("mtw_consumed")):
+            continue
+        jobs[item["id"]] = lambda iid=item["id"]: read(iid)
+    return parallel_reads(jobs) if is_real_cli(api) else {iid: read_one() for iid, read_one in jobs.items()}
 
 
 def scan(home, state, api, now, *, scheduled=False, authorize=None):
@@ -454,8 +520,12 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
 
     def history(aid, *, after=None):
         if aid not in histories:
-            tasks = api("agent", "tasks", aid, "--limit", "60")
-            histories[aid] = [t for t in tasks if t.get("runtime_id") == workers[aid]["runtime_id"]]
+            try:
+                page = api("agent", "tasks", aid, "--limit", "60")
+                tasks = page.get("tasks") if isinstance(page, dict) else page
+                histories[aid] = [t for t in tasks if t.get("runtime_id") == workers[aid]["runtime_id"]]
+            except _READ_ERRORS:
+                histories[aid] = []
         tasks = histories[aid]
         if after:
             # A manually restarted task can finish successfully without ever obtaining a ticket.
@@ -486,39 +556,28 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     open_ids = {row["id"] for row in items}
     usage_cache = {key: value for key, value in log.get("usage", {}).items() if key in open_ids}
     log["usage"] = usage_cache
+    observations = _inspect_samples(state, api, selected, usage_cache, now)
     for item in selected:
         iid = item["id"]
         m = item["metadata"]
         claim = obj(m.get("mtw_native_claim"))
         aid = claim.get("agent")
         human = rsi_queue.held(item)
-        if rsi_queue.PENDING in m and not human:
+        if iid not in observations:
             continue
-        if not human and elapsed(item["created_at"], now) < SLOW and not (
-                m.get("mtw_result") and m.get("mtw_ticket") != m.get("mtw_consumed")):
+        runs, usage = observations[iid]
+        if runs is None:
+            report["issues"].append(dict(issue=item["identifier"], cause="run_history_unavailable",
+                                         action="保留原票，下一轮复查运行历史"))
             continue
-        runs = api("issue", "runs", iid)
-        require(all(r["issue_id"] == iid and r["workspace_id"] == state["workspace"] for r in runs),
-                "跨项目运行记录")
-        runs = sorted(runs, key=lambda r: time_of(r["created_at"]), reverse=True)
         detail = inspect_issue(item, runs, now)
         report["issues"].append(detail)
         if runs:
-            stamp = [runs[0]["id"], runs[0].get("completed_at"), len(runs)]
-            cached = usage_cache.get(iid, {})
-            if (cached.get("stamp") == stamp and now_ts - cached["at"] < 3600
-                    and all(r.get("status") in RUN_TERMINAL for r in runs)):
-                detail["tokens"] = cached["tokens"]
+            if usage:
+                detail["tokens"] = usage["tokens"]
+                usage_cache[iid] = usage
             else:
-                try:
-                    usage = api("issue", "usage", iid)
-                except (OSError, RuntimeError, subprocess.SubprocessError):
-                    # Optional metering must not prevent RSI from applying a verified repair.
-                    detail["usage_unavailable"] = True
-                else:
-                    detail["tokens"] = {k: usage[k] for k in ("total_input_tokens", "total_output_tokens",
-                                        "total_cache_read_tokens", "unreported_task_count") if type(usage.get(k)) is int}
-                    usage_cache[iid] = dict(at=now_ts, stamp=stamp, tokens=detail["tokens"])
+                detail["usage_unavailable"] = True
             detail["work_minutes"] = sum(elapsed(r["started_at"], time_of(r["completed_at"]))
                                          for r in runs if r.get("started_at") and r.get("completed_at")) // 60
         if aid not in workers:
@@ -566,7 +625,7 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
 
             try:
                 plan = recovery(state, api("issue", "get", iid), api, workers, recent, meta, now, guards.get(iid))
-            except ValueError:
+            except _READ_ERRORS:
                 plan = None
             if plan and not report["actions"]:
                 reserve(key, dict(issue=item["identifier"], kind="reopen", reason=plan["proof"]))
@@ -585,17 +644,33 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
         pairs = [(row["id"], rid) for row, rid in ready]
         if scheduled:
             fresh_control()
-            require(dispatch_state(state, api, datetime.now(timezone.utc))[1], "派单已开始或即将开始")
+            current_pairs = []
             for iid, rid in pairs:
-                fresh = api("issue", "get", iid)
-                require(scoped(fresh, state) and inspect_issue(fresh, api("issue", "runs", iid), now)["cause"] == "handoff"
-                        and obj(fresh["metadata"]["mtw_native_claim"])["run_id"] == rid, "结果已交接")
-                events["wake/" + rid] = dict(at=now_ts, status="coalesced")
-        key = "wake/" + pairs[0][1]
-        reserve(key, dict(kind="wake", count=len(pairs)))
-        if scheduled:
-            api("autopilot", "trigger", state["autopilot_id"])
-        confirm(key)
+                with uncached_reads():
+                    try:
+                        fresh = api("issue", "get", iid)
+                    except _READ_ERRORS:
+                        continue
+                    if (not isinstance(fresh, dict) or not scoped(fresh, state) or fresh.get("id") != iid or fresh.get("duplicate_of")
+                            or fresh.get("status") not in ("in_progress", "in_review") or fresh.get("blocked_count")
+                            or fresh.get("assignee_type") == "member"
+                            or obj(fresh["metadata"].get("mtw_native_claim")).get("run_id") != rid):
+                        continue
+                    live = _read_runs(api, state, iid)
+                    if live and inspect_issue(fresh, live, now)["cause"] == "handoff":
+                        current_pairs.append((iid, rid))
+            pairs = current_pairs
+        if pairs:
+            if scheduled:
+                fresh_control()
+                require(dispatch_state(state, api, datetime.now(timezone.utc))[1], "派单已开始或即将开始")
+                for _, rid in pairs:
+                    events["wake/" + rid] = dict(at=now_ts, status="coalesced")
+            key = "wake/" + pairs[0][1]
+            reserve(key, dict(kind="wake", count=len(pairs)))
+            if scheduled:
+                api("autopilot", "trigger", state["autopilot_id"])
+            confirm(key)
 
     # Learn per-worker throughput; do not increase permissions, touch running tasks, or replace a manual limit.
     for aid, ages in slow.items():

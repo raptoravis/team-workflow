@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -203,7 +204,7 @@ class ProjectRSI(unittest.TestCase):
         self.assertEqual(self.scan()["actions"][0]["kind"], "reopen")
 
     def test_never_nudge_quota_busy_or_held(self):
-        self.issue.update(status="in_progress", assignee_id="qa", labels=[])
+        self.issue.update(status="in_progress", assignee_id="qa", assignee_type="agent", labels=[])
         self.issue["metadata"].update(mtw_consumed="old", mtw_result=self.ticket+":done")
         self.run.update(status="completed")
         with patch.dict(self.rule, status="failed", failure_reason="usage limit"):
@@ -242,6 +243,78 @@ class ProjectRSI(unittest.TestCase):
         self.run["id"] = "different"
         self.scan()
         self.assertEqual(self.usage_reads, 2)
+
+    def test_parallel_inspection_isolates_failed_history_and_bad_optional_usage(self):
+        self.items.append(dict(self.issue, id="other", identifier="T-2", labels=[], metadata=dict(mtw_native_scope=self.scope)))
+        barrier = threading.Barrier(2, timeout=3)
+        original = self.api
+        first = {"i", "other"}
+
+        def api(*args):
+            if args[:2] == ("issue", "runs") and args[-1] in first:
+                first.remove(args[-1])
+                barrier.wait()
+                if args[-1] == "other":
+                    raise RuntimeError("temporary failure with private detail")
+            if args[:2] == ("issue", "usage"):
+                return ["invalid"]
+            return original(*args)
+
+        with patch.object(rsi, "is_real_cli", return_value=True):
+            report = rsi.scan(self.home, self.state, api, self.now, scheduled=False)
+        self.assertFalse(self.writes)
+        self.assertNotIn("private detail", str(report))
+        self.assertTrue(report["issues"][0]["usage_unavailable"])
+        self.assertEqual(report["counts"]["run_history_unavailable"], 1)
+
+    def test_foreign_run_aborts_before_any_recovery(self):
+        self.items.append(dict(self.issue, id="other", identifier="T-2", labels=[], metadata=dict(mtw_native_scope=self.scope)))
+        with patch.dict(self.run, workspace_id="other"), self.assertRaisesRegex(ValueError, "跨项目"):
+            self.scan()
+        self.assertFalse(self.writes)
+
+    def test_changed_handoff_does_not_steal_the_wakeup_of_an_unrelated_ticket(self):
+        self.issue.update(labels=[], status="in_progress", assignee_id="qa", assignee_type="agent")
+        self.issue["metadata"].update(mtw_consumed="old", mtw_result=self.ticket + ":done")
+        self.run.update(status="completed")
+        second = copy.deepcopy(self.issue)
+        second.update(id="other", identifier="T-2")
+        second["metadata"]["mtw_native_claim"] = json.dumps(dict(ticket=self.ticket, agent="qa", role="qa", run_id="r2"))
+        self.items.append(second)
+
+        def api(*args):
+            if args == ("issue", "get", "i"):
+                return dict(self.issue, status="done", assignee_id=None)
+            if args == ("issue", "get", "other"):
+                return second
+            if args == ("issue", "runs", "other"):
+                return [dict(self.run, id="r2", issue_id="other")]
+            return self.api(*args)
+
+        report = rsi.scan(self.home, self.state, api, self.now, scheduled=True, authorize=lambda: None)
+        self.assertEqual(report["actions"], [dict(kind="wake", count=1)])
+        self.assertEqual(self.writes, [("autopilot", "trigger", "rule")])
+        events = json.loads((self.home / rsi.HISTORY).read_text(encoding="utf8"))["events"]
+        self.assertIn("wake/r2", events)
+        self.assertNotIn("wake/run", events)
+
+    def test_lost_reopen_replies_can_only_continue_from_proven_writes(self):
+        self.items.append(dict(self.issue, id="other", identifier="T-2", labels=[], metadata=dict(mtw_native_scope=self.scope)))
+
+        def api(*args):
+            result = self.api(*args)
+            if args[:2] == ("agent", "tasks"):
+                return dict(tasks=result, has_more=False)
+            if args[:2] in (("issue", "status"), ("issue", "assign"), ("issue", "label")):
+                raise TimeoutError()
+            return result
+
+        report = rsi.scan(self.home, self.state, api, self.now, scheduled=True, authorize=lambda: None)
+        self.assertEqual(report["actions"][0]["kind"], "reopen")
+        self.assertEqual([w[1] for w in self.writes], ["status", "assign", "label"])
+        self.assertEqual(self.issue["status"], "todo")
+        self.assertFalse(self.issue["assignee_id"])
+        self.assertFalse(self.scan()["actions"])
 
     def test_temporary_limit_and_restore_never_replace_administrator_value(self):
         self.agent.update(status="working")
