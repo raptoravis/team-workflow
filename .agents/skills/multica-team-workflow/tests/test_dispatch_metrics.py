@@ -90,6 +90,22 @@ class Progress(unittest.TestCase):
         self.assertEqual(self.read()["skipped_days"], 1)
         self.assertIn("unknown", path.read_text())
 
+    def test_hourly_rollover_never_rereads_completed_hours_in_the_dispatch_path(self):
+        first = self.now - timedelta(hours=1)
+        self.save([self.event("a", "one", "retry")], now=first)
+        stored, = self.home.glob("dispatch-progress-*.json")
+        prior = stored.read_bytes()
+        with patch.object(flow, "load", side_effect=AssertionError("old hour reopened")):
+            self.save([self.event("a", "two", "done")], now=self.now)
+        self.assertEqual(stored.read_bytes(), prior)
+        data = flow.progress(self.home, self.scope, self.control, self.now + timedelta(seconds=1))
+        self.assertEqual(data["current"]["retries"]["success_pct"], 100)
+        stored.write_text("not a journal", encoding="utf8")
+        data = flow.progress(self.home, self.scope, self.control, self.now + timedelta(seconds=1))
+        self.assertEqual(data["skipped_days"], 1)
+        self.assertEqual(data["current"]["completed"], 1)
+        self.assertIsNone(data["current"]["retries"]["success_pct"])
+
     def test_bounded_rotation_and_window_boundaries(self):
         for day in range(21, 0, -1):
             self.save([self.event(str(day), str(day), "done")], now=self.now - timedelta(days=day))

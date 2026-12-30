@@ -18,9 +18,10 @@ from resources import save
 
 FORMAT = "mtw-dispatch-progress-v1"
 DAY = 86400
-SLOTS = 15  # Two rolling seven-day windows can span fifteen UTC dates.
-MAX_PASSES = 2048
-MAX_EVENTS = 8192
+HOUR = 3600
+SLOTS = 15 * 24  # Bound each atomic write to the current UTC hour.
+MAX_PASSES = 120
+MAX_EVENTS = 1024
 STAGES = {"dev", "review", "scan", "testcase", "issue", "verify", "stage1", "deliver", "ci", "stage2", "pr", "unknown"}
 EVENTS = {"assigned", "advanced", "retry", "rework", "repair", "human", "done", "wait"}
 CAUSES = {"access", "decision", "workspace", "environment", "merge", "delivery", "evidence",
@@ -102,17 +103,17 @@ def handoff_kind(plan):
     return "advanced" if plan.get("next_key") else "wait"
 
 
-def _slot(home, identity, day):
-    path = Path(home).absolute() / f"dispatch-progress-{identity}-{day % SLOTS}.json"
+def _slot(home, identity, hour):
+    path = Path(home).absolute() / f"dispatch-progress-{identity}-{hour % SLOTS}.json"
     if path.is_symlink() or path.resolve() != path:
         raise ValueError("Redirected progress file")
     return path
 
 
-def _valid_batch(batch, day):
+def _valid_batch(batch, hour):
     if (not isinstance(batch, dict) or set(batch) != {"at", "ms", "limited", "writes", "failed", "events"}
             or any(type(batch[k]) is not int or batch[k] < 0 for k in ("at", "ms", "writes"))
-            or batch["at"] // DAY != day or type(batch["limited"]) is not bool
+            or batch["at"] // HOUR != hour or type(batch["limited"]) is not bool
             or type(batch["failed"]) is not bool or not isinstance(batch["events"], list)):
         return False
     for row in batch["events"]:
@@ -127,15 +128,17 @@ def _valid_batch(batch, day):
     return True
 
 
-def _day(path, identity, day):
+def _bucket(path, identity, hour):
     if not path.exists():
-        return dict(format=FORMAT, identity=identity, day=day, passes=[], truncated=False)
+        return dict(format=FORMAT, identity=identity, hour=hour, passes=[], truncated=False)
+    if path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError("Unexpected progress file size")
     data = load(path)
-    if (not isinstance(data, dict) or set(data) != {"format", "identity", "day", "passes", "truncated"}
+    if (not isinstance(data, dict) or set(data) != {"format", "identity", "hour", "passes", "truncated"}
             or data.get("format") != FORMAT or data.get("identity") != identity
-            or type(data.get("day")) is not int or data["day"] % SLOTS != day % SLOTS
+            or type(data.get("hour")) is not int or data["hour"] % SLOTS != hour % SLOTS
             or not isinstance(data.get("passes"), list) or type(data.get("truncated")) is not bool
-            or not all(_valid_batch(b, data["day"]) for b in data["passes"])):
+            or not all(_valid_batch(b, data["hour"]) for b in data["passes"])):
         raise ValueError("Unexpected progress file")
     return data
 
@@ -144,13 +147,13 @@ def record(home, scope, control, now, duration, report, events, *, failed=False)
     """Persist one batch, replacing only our own expired slot under the Dev pass lock."""
     identity = _digest(scope + "/" + control)
     stamp = int(now.timestamp())
-    day = stamp // DAY
-    path = _slot(home, identity, day)
-    data = _day(path, identity, day)
-    if data["day"] > day:
+    hour = stamp // HOUR
+    path = _slot(home, identity, hour)
+    data = _bucket(path, identity, hour)
+    if data["hour"] > hour:
         raise ValueError("Clock moved behind recorded progress")
-    if data["day"] < day:
-        data.update(day=day, passes=[], truncated=False)
+    if data["hour"] < hour:
+        data.update(hour=hour, passes=[], truncated=False)
     data["passes"].append(dict(at=stamp, ms=max(0, round(duration * 1000)),
                                limited=report.get("exit_reason") == "write_budget_reached",
                                writes=report["writes"], failed=failed, events=events))
@@ -233,20 +236,28 @@ def progress(home, scope, control, end):
     identity = _digest(scope + "/" + control)
     since, until = math.ceil((end - timedelta(days=14)).timestamp()), math.ceil(end.timestamp())
     batches = []
-    skipped = truncated = 0
-    for day in range(since // DAY, (until - 1) // DAY + 1):
+    skipped, truncated = set(), set()
+    try:
+        # Avoid resolving hundreds of missing paths on a new or idle node.
+        present = {p.name for p in Path(home).glob(f"dispatch-progress-{identity}-*.json")}
+    except ERRORS:
+        return dict(unavailable=True)
+    for hour in range(since // HOUR, (until - 1) // HOUR + 1):
+        if f"dispatch-progress-{identity}-{hour % SLOTS}.json" not in present:
+            continue
         try:
-            data = _day(_slot(home, identity, day), identity, day)
-            if data["day"] != day:
+            data = _bucket(_slot(home, identity, hour), identity, hour)
+            if data["hour"] != hour:
                 continue
             batches.extend(data["passes"])
-            truncated += data["truncated"]
+            if data["truncated"]:
+                truncated.add(hour // 24)
         except ERRORS:
-            skipped += 1
+            skipped.add(hour // 24)
     batches.sort(key=lambda b: b["at"])
     midpoint = since + 7 * DAY
     try:
         return dict(current=_summarize(batches, midpoint, until), previous=_summarize(batches, since, midpoint),
-                    skipped_days=skipped, truncated_days=truncated)
+                    skipped_days=len(skipped), truncated_days=len(truncated))
     except ERRORS:
         return dict(unavailable=True)

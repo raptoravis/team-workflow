@@ -39,7 +39,7 @@ python .agents/skills/multica-team-workflow/scripts/generalbot.py --state-dir "$
 
 空样本比例为 `null`。比较两个窗口前，先看样本数、记录起止时间、`skipped_days`、`truncated_days` 和节点的 `partial` 标记。等待时长增长时可按阶段检查并发、依赖和退避，转人工增加时按 `human_causes` 查看首个原因。
 
-已授权的业务调度在本机套件目录写入 `dispatch-progress-*.json`。每个作用域和 CONTROL 使用 15 个按 UTC 日期轮转的文件槽。单日最多保留 2,048 轮、8,192 条事件，超限丢弃较早的整轮并标明截断。文件只保存摘要标识、类别、时间和计数。统计失败不阻止调度，也不参与授权。
+已授权的业务调度在本机套件目录写入 `dispatch-progress-*.json`。每个作用域和 CONTROL 使用 15 天的循环记录，按 UTC 小时分文件，只写当前小时。每小时最多保留 120 轮、1,024 条事件，超限丢弃较早的整轮并标明截断。文件只保存摘要标识、类别、时间和计数。统计失败不阻止调度，也不参与授权。
 
 ## 离线复测
 
