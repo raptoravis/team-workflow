@@ -347,14 +347,28 @@ class Policy(unittest.TestCase):
             self.assertIn("--instructions", call.call_args.args)
             self.assertIn("--max-concurrent-tasks", call.call_args.args)
 
-    def test_registration_preview_rejects_oversized_windows_instructions(self):
+    def test_registration_preview_uses_file_for_oversized_windows_instructions_without_writes(self):
         config = {"agents": [dict(agent_name="QA-A", engine="codex", preview_instructions="X" * 32767)]}
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch.object(provision, "cli", side_effect=[[], [dict(id="r", provider="codex")]]) as call,
+            patch.object(provision, "check_command_length", wraps=api.check_command_length) as checked,
+            patch.object(provision, "TemporaryDirectory") as directory,
+        ):
+            provision.register(config, {"QA-A": "r"}, False)
+        self.assertIn("--instructions-file", checked.call_args.args[0])
+        directory.assert_not_called()
+        self.assertEqual(call.call_count, 2)
+
+    def test_registration_preview_still_rejects_oversized_non_instruction_flags(self):
+        name = "Q" * 32767
+        config = {"agents": [dict(agent_name=name, engine="codex", preview_instructions="instructions")]}
         with (
             patch.object(sys, "platform", "win32"),
             patch.object(provision, "cli", side_effect=[[], [dict(id="r", provider="codex")]]) as call,
             self.assertRaisesRegex(ValueError, "Windows command-line limit"),
         ):
-            provision.register(config, {"QA-A": "r"}, False)
+            provision.register(config, {name: "r"}, False)
         self.assertEqual(call.call_count, 2)
 
     def test_workflow_and_schedule(self):
