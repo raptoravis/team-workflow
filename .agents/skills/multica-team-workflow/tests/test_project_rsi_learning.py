@@ -54,8 +54,10 @@ class LearningContracts(unittest.TestCase):
     def test_revisions_and_same_snapshot_do_not_inflate_recurrence(self):
         first = self.case("1")
         duplicate = self.case("1", previous="0"*32, at=self.now.timestamp()-30)
-        other = self.case("2", verified_release="a"*24,
-                          outcome=dict(status="advanced", attributed=True))
+        other = self.case("2", verified_release="a"*24, applied_at=self.now.isoformat(),
+                          outcome=dict(status="advanced", attributed=True, version=2,
+                                       succeeded=1, evidence="managed_run"))
+        other["report"]["action"] = "patch"
         data = self.data(first, duplicate, other)
         result = learning.summarize(data, self.now)
         group, = result["groups"]
@@ -114,8 +116,12 @@ class LearningContracts(unittest.TestCase):
         self.assertEqual(data, before)
 
     def test_old_candidate_gets_new_controller_module_only_from_installed_source(self):
-        rel = "scripts/project_rsi_learning.py"
         for mode in ("signed", "source-drift", "model-file"):
+            self._check_controller_refresh(mode, "scripts/project_rsi_learning.py")
+            self._check_controller_refresh(mode, "scripts/run_metrics.py")
+
+    def _check_controller_refresh(self, mode, rel):
+        with self.subTest(rel=rel):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 home = Path(tmp).resolve()
                 source = home / "source"

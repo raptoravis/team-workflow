@@ -1,12 +1,92 @@
 """Bounded, advisory recurrence summaries from controller-accepted RSI reports."""
+from collections import Counter
+from datetime import timedelta
 import re
 
 from project_rsi import obj, require
+from run_metrics import timestamp
 from worker_context import preview
 
 WINDOW_DAYS = 30
 SAMPLE_LIMIT = 200
 PREVENTIONS = frozenset({"code", "check", "guidance", "none"})
+REPAIRS = frozenset({"patch", "project_patch", "testcase_rework", "retry_guard"})
+GOOD = frozenset({"done", "advanced"})
+BAD = frozenset({"regressed", "reblocked", "failed"})
+
+
+def effect(case):
+    """No credit for diagnosis alone, an old unverified closure or work still in flight."""
+    out = obj(case.get("outcome"))
+    if (case.get("observation_pending") or not case.get("applied_at") or case.get("report_rejected")
+            or case.get("superseded_by") or obj(case.get("report")).get("action") not in REPAIRS
+            or out.get("version") != 2):
+        return "unknown"
+    if out.get("regressed"):
+        return "regressed"
+    if out.get("status") == "cancelled":
+        return "cancelled"
+    if out.get("status") in {"awaiting_dispatch", "running"}:
+        return "pending"
+    if out.get("evidence") != "managed_run" or out.get("attributed") is not True:
+        return "unknown"
+    if out.get("status") in {"reblocked", "failed"}:
+        return out["status"]
+    if type(out.get("succeeded")) is not int or out["succeeded"] <= 0:
+        return "unknown"
+    if out.get("status") == "closed" and out.get("issue_status") == "done":
+        return "done"
+    return "advanced" if out.get("status") == "advanced" else "unknown"
+
+
+def effectiveness(data, now):
+    """Two seven-day cohorts by last application per issue, with outcomes observed as of now."""
+    end = now.timestamp()
+    mid = (now - timedelta(days=7)).timestamp()
+    start = (now - timedelta(days=14)).timestamp()
+    cohorts = {"current": {}, "previous": {}}
+    for key, case in data["cases"].items():
+        if (not isinstance(case, dict) or not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key)
+                or not isinstance(case.get("issue"), str) or not case["issue"] or case.get("report_rejected")
+                or obj(case.get("report")).get("action") not in REPAIRS):
+            continue
+        at = timestamp(case.get("applied_at"))
+        if at is None or not start <= at < end:
+            continue
+        cohort = cohorts["current" if at >= mid else "previous"]
+        old = cohort.get(case["issue"])
+        if not old or at > old[0]:
+            cohort[case["issue"]] = (at, effect(case))
+        elif at == old[0]:
+            cohort[case["issue"]] = (at, "unknown")
+    stats = {}
+    for name, cohort in cohorts.items():
+        counts = Counter(state for _, state in cohort.values())
+        progress = sum(counts[k] for k in GOOD)
+        assessed = progress + sum(counts[k] for k in BAD)
+        stats[name] = dict(issues=len(cohort), assessed=assessed, progress=progress,
+                           progress_pct=round(100 * progress / assessed, 2) if assessed else None,
+                           **{k: counts[k] for k in sorted(GOOD | BAD | {"cancelled", "pending", "unknown"})})
+    return stats
+
+
+def _context_key(case):
+    packet = obj(case.get("packet"))
+    facts = obj(packet.get("facts"))
+    runs = packet.get("runs") or []
+    failure = obj(runs[0]).get("failure_class") if isinstance(runs, list) and runs else None
+    kinds = tuple(sorted(k for k in packet.get("labels", []) if isinstance(k, str) and k.startswith("mtw:type:")))
+    return (_signature(case), kinds, failure, obj(facts.get("mtw_qa_retry")).get("reason"))
+
+
+def _reusable(case, current):
+    if not current or current.get("issue") == case.get("issue") or _context_key(case) != _context_key(current):
+        return False
+    facts = obj(obj(current.get("packet")).get("facts"))
+    if facts.get("mtw_human_action") or facts.get("mtw_qa_action"):
+        return False
+    return bool(effect(case) in GOOD and case.get("verified_release") and case.get("resumed")
+                and obj(case.get("report")).get("action") == "patch")
 
 
 def validate_learning(value):
@@ -30,7 +110,8 @@ def _signature(case):
 def _groups(data, now, *, current=None):
     rows = []
     for key, case in data.get("cases", {}).items():
-        if (not re.fullmatch(r"[a-f0-9]{32}", key) or case.get("report_rejected")
+        if (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key) or not isinstance(case, dict)
+                or case.get("report_rejected")
                 or not isinstance(case.get("at"), (int, float))
                 or not now.timestamp() - WINDOW_DAYS * 86400 < case["at"] <= now.timestamp()
                 or not case.get("issue") or not case.get("fingerprint")):
@@ -39,7 +120,7 @@ def _groups(data, now, *, current=None):
         # Neither submission files nor unaccepted worker output are read here.
         try:
             learning = validate_learning(case.get("report", {}).get("learning"))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError):
             continue
         if learning["root_cause"] == "unconfirmed":
             continue
@@ -62,13 +143,21 @@ def _groups(data, now, *, current=None):
                                              prevention=learning["prevention"], proposal=learning["proposal"],
                                              validation=learning["validation"],
                                              occurrences=0, issues=set(), verified_repairs=0,
-                                             advanced=0, signatures=set(), examples=[]))
+                                             advanced=0, signatures=set(), examples=[], effects=Counter(),
+                                             reusable=None, failed_issues=set()))
         group["occurrences"] += 1
         group["issues"].add(case["issue"])
         group["signatures"].add(_signature(case))
         group["verified_repairs"] += bool(case.get("verified_release"))
-        group["advanced"] += bool(case.get("outcome", {}).get("attributed")
-                                  and case["outcome"].get("status") in {"advanced", "closed"})
+        result = effect(case)
+        group["effects"][result] += 1
+        group["advanced"] += result in GOOD
+        if result in BAD:
+            group["failed_issues"].add(case["issue"])
+        if group["reusable"] is None and _reusable(case, current):
+            group["reusable"] = dict(case=key, outcome=result,
+                                     proposal=preview(learning["proposal"], 240),
+                                     validation=preview(learning["validation"], 240))
         if len(group["examples"]) < 3:
             group["examples"].append(dict(case=key, identifier=preview(case.get("identifier"), 80),
                                            prevention=learning["prevention"],
@@ -82,15 +171,24 @@ def summarize(data, now, *, current=None):
     groups, sampled, limited = _groups(data, now, current=current)
     selected = []
     signature = _signature(current) if current else None
-    for group in sorted(groups.values(), key=lambda g: (-g["occurrences"], g["root_cause"])):
+    def priority(g):
+        # Surface a regression before recommending any repetition of the same repair.
+        tier = 0 if g["failed_issues"] else 1 if g["reusable"] else 2
+        return tier, -g["occurrences"], g["root_cause"]
+
+    for group in sorted(groups.values(), key=priority):
         if current:
             if not all(signature[:2]) or signature not in group["signatures"]:
                 continue
-        elif group["occurrences"] < 2:
+        elif group["occurrences"] < 2 and not group["failed_issues"]:
             continue
         row = {k: group[k] for k in ("root_cause", "occurrences", "verified_repairs", "advanced")}
         row.update({k: preview(group[k], 240) for k in ("mechanism", "prevention", "proposal", "validation")})
         row["distinct_issues"] = len(group["issues"])
+        row["outcomes"] = dict(group["effects"])
+        row["review_again"] = bool(group["failed_issues"])
+        if group["reusable"] and not row["review_again"]:
+            row["verified_example"] = group["reusable"]
         if current:
             row.update(match="same_trigger_role_stage", examples=group["examples"])
         selected.append(row)

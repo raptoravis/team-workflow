@@ -8,8 +8,10 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import defaultdict
 
 from general_quality import labels, time_of
+from multica_api import is_real_cli, parallel_reads
 from native_contract import HUMAN_RECOVERY_KEY, RUN_TERMINAL, parse_ticket, scope_digest
 from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, require, scoped
 import rsi_queue
@@ -21,6 +23,7 @@ import project_rsi_worktrees as repair_git
 import project_rsi_project as project_repair
 import project_rsi_push as repair_push
 import project_rsi_learning as learning
+import run_metrics
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
@@ -179,6 +182,7 @@ def packet(state, item, api):
     comments = comments.get("comments", []) if isinstance(comments, dict) else comments
     # Avoid raw provider errors and tool output that can contain credentials.
     recent = [dict(id=r["id"], agent=r.get("agent_id"), runtime=r.get("runtime_id"), status=r["status"],
+                   failure_class=run_metrics.failure_class(r),
                    started=r.get("started_at"), finished=r.get("completed_at"), created=r["created_at"])
               for r in runs[:5]]
     selected = sorted(comments, key=lambda c: time_of(c["created_at"]), reverse=True)[:4]
@@ -228,34 +232,139 @@ def retired_patch(case):
             and case.get("report", {}).get("action") == "patch" and bool(case.get("retirement")))
 
 
-def followup(home, state, api, data, now):
-    """Reopen is not completion. Compare actual later runs, stages and final state."""
-    for key, case in data["cases"].items():
+def _repair_time(case):
+    return run_metrics.timestamp(obj(case.get("resume_intent")).get("at") or case.get("applied_at"))
+
+
+def _eligible_repair(case):
+    if not case.get("applied_at") or case.get("report_rejected") or case.get("superseded_by"):
+        return False
+    action = obj(case.get("report")).get("action")
+    if action == "patch":
+        return bool(case.get("resumed") and (case.get("verified_release") or retired_patch(case)))
+    return action in {"testcase_rework", "project_patch", "retry_guard"}
+
+
+def _case_outcome(state, item, runs, case, *, latest, now):
+    """An applied patch, a new Run and an independently observed advance are different facts."""
+    status = item.get("status")
+    closed = status in {"done", "cancelled", "canceled"}
+    packet = case.get("packet") or {}
+    previous = {r["id"] for r in packet.get("runs", [])}
+    cutoff = _repair_time(case) or run_metrics.timestamp(case.get("finished")) or now.timestamp()
+    later = [r for r in runs if r["id"] not in previous and
+             cutoff <= time_of(r["created_at"]).timestamp() <= now.timestamp()]
+    meta = item.get("metadata") or {}
+    value = str(meta.get("mtw_result", ""))
+    prefix = str(meta.get("mtw_ticket") or "") + ":"
+    result = value[len(prefix):] if meta.get("mtw_ticket") and value.startswith(prefix) else ""
+    reblocked = (rsi_queue.held(item) or status == "blocked" or bool(item.get("blocked_count"))
+                 or result in {"human", *qa_paths.WAIT_SECONDS})
+    active = any(r.get("status") not in RUN_TERMINAL for r in later)
+    succeeded = [r for r in later if r.get("status") == "completed"]
+    if closed:
+        outcome = "closed" if status == "done" else "cancelled"
+    elif not later:
+        outcome = "awaiting_dispatch"
+    elif reblocked:
+        outcome = "reblocked"
+    elif active:
+        outcome = "running"
+    else:
+        newest = max(later, key=lambda r: time_of(r["created_at"]))
+        outcome = "advanced" if newest.get("status") == "completed" else "failed"
+
+    row = dict(status=outcome, issue_status=status, runs=len(later), succeeded=0 if reblocked else len(succeeded),
+               at=now.isoformat(), attributed=False, version=2)
+    if latest and _eligible_repair(case) and _repair_time(case) and not active and not item.get("duplicate_of"):
+        role = obj(obj(packet.get("facts")).get("mtw_native_claim")).get("role")
+        if obj(case.get("report")).get("action") == "testcase_rework":
+            role = "testcase"
+        workers = {w["id"]: w.get("runtime_id") for w in state.get("embedded", {}).get("pools", {}).get(role, [])}
+        def matches(r):
+            return (r.get("workspace_id") == state["workspace"] and r.get("issue_id") == item["id"]
+                    and (r.get("status") != "completed" or r.get("started_at"))
+                    and r.get("agent_id") in workers and r.get("runtime_id")
+                    and r["runtime_id"] == workers[r["agent_id"]]
+                    and obj(r.get("attribution")).get("source") == "delegation"
+                    and run_metrics.timing(r, cutoff, now.timestamp() + 1))
+        if (any(matches(r) for r in later) and (reblocked or item.get("assignee_type") != "member")
+                and meta.get("mtw_native_scope") == scope_digest(state)
+                and outcome in {"closed", "advanced", "reblocked", "failed"}):
+            progress = outcome in {"closed", "advanced"}
+            if not progress or (any(matches(r) for r in succeeded) and not reblocked):
+                row.update(attributed=True, evidence="managed_run")
+    prior = obj(case.get("outcome"))
+    if prior.get("version") == 2:
+        if all(prior.get(k) == row[k] for k in row if k != "at"):
+            return prior
+        if prior.get("regressed") or (prior.get("attributed") and (
+                (prior.get("status") == "closed" and not closed)
+                or (prior.get("status") == "advanced" and outcome in {"reblocked", "failed"}))):
+            row["regressed"] = True
+        if prior.get("first_progress"):
+            row["first_progress"] = prior["first_progress"]
+    if row.get("attributed") and outcome in {"advanced", "closed"}:
+        row.setdefault("first_progress", row["at"])
+    return row
+
+
+def followup(home, state, api, data, now, *, observed_open=None):
+    """Check each affected issue once. Only advisory reads run concurrently."""
+    grouped = defaultdict(list)
+    latest = defaultdict(list)
+    cached = 0
+    for case in data["cases"].values():
+        if case.get("applied_at") and (stamp := _repair_time(case)):
+            latest[case["issue"]].append(stamp)
         if (case.get("status") not in {"submitted", "applied", "diagnosed", "waiting", "failed", "patch_pending"}
                 and not (retired_patch(case) and case.get("resumed"))):
             continue
-        item = api("issue", "get", case["issue"])
-        require(item["workspace_id"] == state["workspace"] and item["project_id"] == state["project"], "工单范围改变")
-        if item["status"] in {"done", "cancelled", "canceled"}:
-            case["outcome"] = dict(status="closed", at=now.isoformat(), issue_status=item["status"],
-                                   attributed=bool(case.get("applied_at")))
+        outcome = obj(case.get("outcome"))
+        if (observed_open is not None and case["issue"] not in observed_open and not case.get("observation_pending")
+                and outcome.get("issue_status") in {"done", "cancelled", "canceled"}
+                and (outcome.get("version") == 2 or not case.get("applied_at"))):
+            cached += 1
             continue
-        if case.get("packet"):
-            original = {r["id"] for r in case["packet"]["runs"]}
-            runs = api("issue", "runs", item["id"])
-            cutoff = time_of((case.get("resume_intent") or {}).get("at") or case.get("applied_at")
-                             or case.get("finished") or now.isoformat()).timestamp()
-            newer = [r for r in runs if r["id"] not in original and time_of(r["created_at"]).timestamp() >= cutoff]
-            meta = item.get("metadata") or {}
-            value = str(meta.get("mtw_result", ""))
-            prefix = str(meta.get("mtw_ticket") or "") + ":"
-            result = value[len(prefix):] if meta.get("mtw_ticket") and value.startswith(prefix) else ""
-            reblocked = rsi_queue.held(item) or result in {"human", *qa_paths.WAIT_SECONDS}
-            status = ("reblocked" if reblocked else "advanced") if newer else "awaiting_dispatch"
-            case["outcome"] = dict(status=status, runs=len(newer),
-                                   succeeded=sum(r["status"] == "completed" for r in newer) if not reblocked else 0,
-                                   at=now.isoformat(),
-                                   attributed=bool(case.get("applied_at")))
+        grouped[case["issue"]].append(case)
+
+    errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError)
+    def read(iid):
+        try:
+            item = api("issue", "get", iid)
+            require(item.get("id") == iid and item["workspace_id"] == state["workspace"]
+                    and item["project_id"] == state["project"], "工单范围改变")
+            closed = item.get("status") in {"done", "cancelled", "canceled"}
+            need_runs = any(_eligible_repair(c) for c in grouped[iid]) if closed else any(c.get("packet") for c in grouped[iid])
+            runs = api("issue", "runs", iid) if need_runs else []
+            if (not isinstance(runs, list) or any(not r.get("id") or r.get("issue_id", iid) != iid
+                    or r.get("workspace_id", state["workspace"]) != state["workspace"] for r in runs)
+                    or len({r["id"] for r in runs}) != len(runs)):
+                return None
+            return item, runs
+        except errors:
+            return None
+
+    jobs = {iid: lambda i=iid: read(i) for iid in grouped}
+    snapshots = parallel_reads(jobs) if is_real_cli(api) else {iid: fn() for iid, fn in jobs.items()}
+    unavailable = 0
+    for iid, snapshot in snapshots.items():
+        if snapshot is None:
+            unavailable += 1
+            for case in grouped[iid]:
+                case["observation_pending"] = True
+            continue
+        item, runs = snapshot
+        last = max(latest[iid], default=None)
+        for case in grouped[iid]:
+            try:
+                case["outcome"] = _case_outcome(state, item, runs, case, now=now,
+                    latest=bool(last and last == _repair_time(case) and latest[iid].count(last) == 1))
+                case.pop("observation_pending", None)
+            except errors:
+                case["observation_pending"] = True
+                unavailable += 1
+    return dict(issues=len(grouped), retained_closed=cached, unavailable=unavailable)
 
 
 def missed_start(case):
@@ -736,6 +845,7 @@ def wake_repaired(home, state, data, api, now, authorize, *, batch=None):
     """Coalesce repaired handoffs into one wake; persist intent before the request."""
     from project_rsi import control, dispatch_state
     ready = [(key, c) for key, c in data["cases"].items() if c.get("resumed") and not c.get("wake_intent")
+             and not c.get("observation_pending")
              and c.get("outcome", {}).get("status") == "awaiting_dispatch"
              and (batch is None or c["issue"] in batch)]
     if not ready or control(state, api, now, drain_ids=batch or ())[1] or not dispatch_state(state, api, now)[1]:
@@ -759,7 +869,7 @@ def wake_repaired(home, state, data, api, now, authorize, *, batch=None):
     api("autopilot", "trigger", state["autopilot_id"])
 
 
-def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
+def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, observed_open=None):
     """One analysis in flight, with deduplication and durable write intents."""
     if not binding.get("engineer"):
         return {}
@@ -881,7 +991,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
                 except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                     case["restore_error"] = type(error).__name__
                 save(home / JOURNAL, data)
-    followup(home, state, api, data, now)
+    coverage = followup(home, state, api, data, now, observed_open=observed_open)
     if scheduled:
         releases = data if batch is None else dict(data, cases={
             k: c for k, c in data["cases"].items() if c["issue"] in batch
@@ -896,16 +1006,18 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
     explicit = bool(focus.get("issue") and not focus.get("case") and focus.get("until", 0) > now.timestamp())
     validation = data.get("validation", {})
     untargeted = bool(not validation.get("case") and validation.get("until", 0) > now.timestamp())
-    summary = dict(cases=len(data["cases"]), daily=usage["automatic"], operator_daily=usage["operator"],
+    summary = dict(cases=len(data["cases"]), followup=coverage, daily=usage["automatic"], operator_daily=usage["operator"],
                    total_daily=sum(usage.values()), daily_limit=None, active=len(active),
                    diagnoses=sum(bool(c.get("report")) for c in data["cases"].values()),
                    applied=sum(bool(c.get("applied_at")) for c in data["cases"].values()),
-                   advanced=sum(c.get("outcome", {}).get("status") == "advanced" and c["outcome"].get("attributed")
-                                for c in data["cases"].values()),
-                   observed_progress=sum(c.get("outcome", {}).get("status") in {"advanced", "closed"}
+                   advanced=sum(learning.effect(c) == "advanced" for c in data["cases"].values()),
+                   observed_progress=sum(not c.get("observation_pending")
+                                         and c.get("outcome", {}).get("status") in {"advanced", "closed"}
+                                         and c["outcome"].get("issue_status") not in {"cancelled", "canceled"}
                                          for c in data["cases"].values()))
     summary["pushes"] = repair_push.summaries(data)
     summary["recurring_roots"] = learning.summarize(data, now)
+    summary["repair_effects"] = learning.effectiveness(data, now)
     if scheduled:
         save(home / JOURNAL, data)
     # Paused Dispatch is observed but RSI still diagnoses the queue. Explicit
@@ -1128,10 +1240,10 @@ def refresh_controller_baseline(home, binding, case, root):
     # then include them in the independent verification. Model edits cannot do this.
     signed = home / "releases" / binding["release"]
     changed = False
-    controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py"}
+    controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py", "scripts/run_metrics.py"}
     for rel in sorted(controller_paths):
         before = case["base"].get(rel)
-        if not re.fullmatch(r"scripts/project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?\.py", rel):
+        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?|run_metrics)\.py", rel):
             continue
         candidate = repair_git.candidate(root) / rel
         current = source / rel

@@ -82,11 +82,13 @@ def run_once():
             check_grant(state, binding, api.cli)
 
         with installation_lock(home / "project-rsi", "RSI pass"):
+            observed_open = set()
             report = scan(home, state, api.cli, datetime.now(timezone.utc), scheduled=run["source"] == "schedule",
-                          authorize=authorize)
+                          authorize=authorize, observed_open=observed_open)
             from project_rsi_cases import reconcile
             report["reasoning"] = reconcile(home, state, binding, api.cli, report, datetime.now(timezone.utc),
-                                             scheduled=run["source"] == "schedule", authorize=authorize)
+                                             scheduled=run["source"] == "schedule", authorize=authorize,
+                                             observed_open=observed_open)
             if run["source"] == "schedule":
                 from resources import save
                 log = api.load(home / "project-rsi-history.json")

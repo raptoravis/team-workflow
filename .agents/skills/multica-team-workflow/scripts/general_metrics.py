@@ -235,6 +235,12 @@ def progress_summary(stats):
                              f"（{baseline['count']} 张）")
     if data.get("skipped_days") or data.get("truncated_days") or data.get("unavailable"):
         lines.append("本机调度记录存在缺失或截断，仅统计可核实的记录")
+    effects = (stats.get("repair_effects") or {}).get("current")
+    if effects and effects["issues"]:
+        lines.append(f"修复后有执行证据的工单 {effects['assessed']} 张，"
+                     f"推进或完成 {effects['progress']} 张，复发 {effects['regressed']} 张，"
+                     f"等待观察 {effects['pending']} 张，证据不足 {effects['unknown']} 张，"
+                     f"取消 {effects['cancelled']} 张")
     usage = stats["resources"]
     if usage["runs"]:
         parts = []
@@ -244,6 +250,23 @@ def progress_summary(stats):
             parts.append(f"{name} {value}（已计量 {sample['measured']}/{usage['runs']} 次）")
         lines.append("执行节点 Token 用量 " + "，".join(parts) + ("，节点样本不完整" if usage["partial"] else ""))
     return lines
+
+
+def repair_effects(home, scope, now):
+    """Read local aggregates only. Do not include journal text, names or issue IDs in the report."""
+    from project_rsi_learning import effectiveness
+    path = home / "project-rsi-cases.json"
+    try:
+        if not path.exists():
+            return None
+        if path.resolve() != path.absolute() or path.stat().st_size > 64 * 1024 * 1024:
+            return dict(unavailable=True)
+        data = load(path)
+        if data.get("scope") != scope or not isinstance(data.get("cases"), dict):
+            return dict(unavailable=True)
+        return effectiveness(data, now)
+    except ERRORS:
+        return dict(unavailable=True)
 
 
 def metrics(home, state, data, api, start, end, now):
@@ -327,6 +350,7 @@ def metrics(home, state, data, api, start, end, now):
     return dict(start=start.isoformat(), end=end.isoformat(), workers=nodes,
                 progress=progress(home, scope, state["control_issue"], end), resources=resources,
                 bottlenecks=run_metrics.bottlenecks(role_runs, partial=resources["partial"]),
+                repair_effects=repair_effects(home, scope, end),
                 models=models, comparisons=compare_models(models),
                 trial_cumulative=trial, suggestions=recommendations(nodes))
 
