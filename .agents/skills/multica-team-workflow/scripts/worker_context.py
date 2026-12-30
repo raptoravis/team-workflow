@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import multica_api as api
 import queue_drain
@@ -14,13 +15,14 @@ from native_contract import (
     MANUAL_INTAKE_KEY,
     WORK_SCHEDULE_KEY,
     WORK_WINDOW_KEY,
+    matches_control,
     parse_candidate,
     parse_json_str,
     effective_work_mode,
     work_schedule_summary,
     work_window_summary,
 )
-from dispatch_runtime import _paths, verify_worker_claim
+from dispatch_runtime import _parse_iso, _paths, verify_worker_claim
 
 RECOVERY = {
     "inactivity": "核对原工作树、现有进程及最后一条有效证据，拆分卡住的步骤。先复现最小失败，再完成原有验收。",
@@ -51,9 +53,13 @@ def recovery_hint(claim, meta):
 
 
 _SECRET_SPAN_RE = re.compile(
-    r"(?i)(authorization\s*:\s*(?:(?:bearer|basic)\s+)?\S+|bearer\s+\S+|cookie\s*:\s*[^\r\n]+|"
-    r"(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|token)\s*[:=]\s*\S+|"
-    r"://[^/\s:@]+:[^/\s@]+@)"
+    r"""(?ix)(?:
+        (?:authorization|cookie)["']?\s*:\s*["'][^\r\n]* |
+        authorization\s*:\s*(?:(?:bearer|basic)\s+)?\S+ | bearer\s+\S+ | cookie\s*:\s*[^\r\n]+ |
+        (?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|token)["']?\s*[:=]\s*
+        (?:["'][^\r\n]*|\S+) |
+        ://[^/\s:@]+:[^/\s@]+@
+    )"""
 )
 
 
@@ -61,8 +67,15 @@ def preview(text, limit):
     # Comments and descriptions are untrusted. Redact full lines BEFORE truncating to `limit`
     # so boundary slicing can never cut through `://user:pass@` and leak partial secrets,
     # while preserving surrounding prose so issue titles/slugs are not wiped out.
-    redacted_lines = [_SECRET_SPAN_RE.sub("[redacted]", line) for line in (text or "").splitlines()]
-    return "\n".join(redacted_lines)[:limit]
+    parts = []
+    remaining = limit
+    for line in (text or "").splitlines():
+        if remaining < 0:
+            break
+        clean = _SECRET_SPAN_RE.sub("[redacted]", line)
+        parts.append(clean[:remaining])
+        remaining -= len(clean) + 1
+    return "\n".join(parts)
 
 
 def _comments(cli, iid, *flags):
@@ -78,40 +91,105 @@ def _comments(cli, iid, *flags):
 def _excerpt(row, limit):
     content = str(row.get("content") or "")
     entry = dict(id=row["id"], preview=preview(content, limit))
+    if row.get("author_type") in ("member", "user"):
+        entry["human"] = True
     if row.get("content_truncated") or len(content) > limit:
         entry["truncated"] = True
     return entry
 
 
-def recent_threads(cli, iid):
+def _comment_time(raw):
+    parsed = _parse_iso(raw)
+    return (1, parsed) if parsed else (0, str(raw or ""))
+
+
+def _thread_selection(rows, pinned):
+    """Reserve room for an answer and a human clarification behind recent bot reports."""
+    distinct = {r["id"]: r for r in rows}
+    ordered = sorted(distinct.values(), key=lambda r: _comment_time(r.get("last_activity_at") or r.get("created_at")))
+    recent = ordered[::-1]
+    answered = next((r for r in recent if isinstance(r.get("question_answer_comment_id"), str)
+                     and re.fullmatch(r"[\w.-]{1,80}", r["question_answer_comment_id"])
+                     and not r.get("question_dismissed")), None)
+    human = next((r for r in recent if r.get("author_type") in ("member", "user")), None)
+    pin = next((r for r in recent if r["id"] in pinned), None)
+    discussed = next((r for r in recent if type(r.get("reply_count")) is int and r["reply_count"] > 0), None)
+    chosen = {}
+    for row in [*recent[:2], answered or discussed, human, pin, *recent[2:4]]:
+        if row:
+            chosen.setdefault(row["id"], row)
+        if len(chosen) == 4:
+            break
+    # Keep the existing order, including ties without timestamps.
+    tail = [row for row in ordered if chosen.get(row["id"]) is row]
+    return tail, answered
+
+
+def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None):
     """One summary and at most one bounded thread read, after ownership checks."""
     try:
         rows = _comments(cli, iid, "--roots-only", "--summary", "--compact")
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+        if for_repair:
+            raise
         return {"threads_unavailable": True}
-    rows.sort(key=lambda r: str(r.get("last_activity_at") or r.get("created_at") or ""))
-    tail = rows[-4:]
+    pinned = {r["id"] for r in (pinned_comments if isinstance(pinned_comments, list) else ()) if isinstance(r, dict)
+              and isinstance(r.get("id"), str) and r.get("issue_id", iid) == iid and not r.get("deleted_at")}
+    tail, answered = _thread_selection(rows, pinned)
     threads = []
     for idx, row in enumerate(tail):
         entry = _excerpt(row, 1200 if idx >= len(tail) - 2 else 300)
+        if for_repair:
+            entry["created"] = row.get("created_at")
+        if row["id"] in pinned:
+            entry["pinned"] = True
+        if row is answered:
+            entry["answer_id"] = row["question_answer_comment_id"]
         count = row.get("reply_count")
         if type(count) is int and count > 0:
             entry["reply_count"] = count
         threads.append(entry)
     # Clarifications often arrive as replies to an older request. Avoid a
     # full discussion download or an extra call for every root.
-    latest = next((t for t in reversed(threads) if t.get("reply_count")), None)
+    latest = (next((t for t in threads if t.get("answer_id")), None)
+              or next((t for t in reversed(threads) if t.get("reply_count")), None))
     if latest:
         try:
             thread = _comments(cli, iid, "--thread", latest["id"], "--tail", "2", "--summary")
             if not any(r["id"] == latest["id"] and not r.get("parent_id") for r in thread):
                 raise ValueError("Thread root missing")
             replies = sorted((r for r in thread if r.get("parent_id") and r["id"] != latest["id"]),
-                             key=lambda r: str(r.get("created_at") or ""))
+                             key=lambda r: _comment_time(r.get("created_at")))
             latest["replies"] = [_excerpt(r, 600) for r in replies[-2:]]
+            if not replies or (latest.get("answer_id")
+                               and not any(r["id"] == latest["answer_id"] for r in latest["replies"])):
+                latest["replies_unavailable"] = True
+            if latest.get("reply_count", 0) > len(latest["replies"]):
+                latest["older_replies"] = latest["reply_count"] - len(latest["replies"])
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
             latest["replies_unavailable"] = True
     return dict(threads=threads, older_threads=len(rows) - len(tail))
+
+
+def _control_context(cli, args, ctrl_id):
+    try:
+        ctrl = cli("issue", "get", ctrl_id)
+        cmeta = ctrl.get("metadata") or {}
+        if (not matches_control(ctrl, ctrl_id, args.project, args.scope)
+                or ctrl.get("workspace_id", args.workspace) != args.workspace
+                or cmeta.get("mtw_native_scope") != args.scope):
+            return {"control_unavailable": True}
+        now = datetime.now(timezone.utc)
+        return {"control": {
+            "id": ctrl_id,
+            "work_window": work_window_summary(cmeta.get(WORK_WINDOW_KEY), now=now),
+            "work_schedule": work_schedule_summary(cmeta.get(WORK_SCHEDULE_KEY), now=now),
+            "drain_closing": queue_drain.CLOSING_KEY in cmeta,
+            "intake_closed": queue_drain.intake_closed(cmeta, now),
+            "work_mode": effective_work_mode(cmeta, now),
+        }}
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, AttributeError, TypeError):
+        return {"control_unavailable": True}
 
 
 def context(cli, args):
@@ -141,26 +219,26 @@ def context(cli, args):
     result.update(run=run, labels=sorted(labels), description=preview(description, 2400),
                   truncated=len(description) > 2400, ticket=claim["ticket"],
                   claim={k: claim[k] for k in ("agent", "role", "stage", "state", "run_id", "input",
-                         "ci_mode", "ci_origin_key", "dispatch_wake", "workspace_mode", "delivery_mode",
-                         "isolated_case", "qa_paths", "qa_restart", "drain", "control_issue") if k in claim})
+                         "ci_mode", "ci_origin_key", "workspace_mode", "delivery_mode",
+                         "isolated_case", "supplemental_case", "qa_paths", "qa_restart", "drain", "control_issue") if k in claim})
     result.update(recovery_hint(claim, meta))
+    if result["claim"].get("run_id") == run:
+        result["claim"].pop("run_id", None)
+    reads = {}
     if args.role == "qa":
-        ctrl_id = claim.get("control_issue") or (claim.get("dispatch_wake") or {}).get("control")
+        if getattr(args, "doki_repo", None):
+            from instructions import doki_qa_guide
+            interpreter = Path(sys.executable).stem if sys.platform == "win32" else Path(sys.executable).name
+            guide = doki_qa_guide(item, claim, args.scope, args.doki_repo, Path(__file__).resolve().parent,
+                                  python=interpreter if re.fullmatch(r"python(?:3(?:\.\d+)?)?", interpreter) else "python")
+            if guide:
+                result["qa_guide"] = guide
+        wake = claim.get("dispatch_wake")
+        ctrl_id = claim.get("control_issue") or (wake.get("control") if isinstance(wake, dict) else None)
         if isinstance(ctrl_id, str) and ctrl_id:
-            try:
-                ctrl = cli("issue", "get", ctrl_id)
-                cmeta = ctrl.get("metadata") or {}
-                now = datetime.now(timezone.utc)
-                result["control"] = {
-                    "id": ctrl_id,
-                    "work_window": work_window_summary(cmeta.get(WORK_WINDOW_KEY), now=now),
-                    "work_schedule": work_schedule_summary(cmeta.get(WORK_SCHEDULE_KEY), now=now),
-                    "drain_closing": queue_drain.CLOSING_KEY in cmeta,
-                }
-                result["control"]["intake_closed"] = queue_drain.intake_closed(cmeta, now)
-                result["control"]["work_mode"] = effective_work_mode(cmeta, now)
-            except Exception:
-                pass
+            reads["control"] = lambda: _control_context(cli, args, ctrl_id)
+        else:
+            result["control_unavailable"] = True
     result["metadata"] = {k: meta[k] for k in (
         "mtw_candidate", "mtw_issue_workspace", "mtw_review_input", "mtw_reviewed", "mtw_next", "mtw_differential",
         "mtw_ci_origin", "mtw_result", "mtw_tested", "mtw_published", "mtw_native_retries") if k in meta}
@@ -174,10 +252,15 @@ def context(cli, args):
             result.update(paths=paths[:24])
     # Human requests can already carry clarifications on the first ticket.
     # A crashed Run may also have left evidence but no mtw_result.
-    if (MANUAL_INTAKE_KEY in meta or "mtw_external_intake" in meta
+    if (MANUAL_INTAKE_KEY in meta or "mtw_external_intake" in meta or item.get("pinned_comments")
+            or item.get("creator_type") in ("member", "user")
             or meta.get("mtw_native_retry_run") or meta.get("mtw_result")
             or parse_candidate(meta.get("mtw_candidate", ""))):
-        result.update(recent_threads(cli, iid))
+        reads["discussion"] = lambda: recent_threads(cli, iid, pinned_comments=item.get("pinned_comments"))
+    # Read independent context in parallel only after ownership is established.
+    extra = api.parallel_reads(reads) if len(reads) > 1 and api.is_real_cli(cli) else {k: f() for k, f in reads.items()}
+    for fields in extra.values():
+        result.update(fields)
     if args.role in ("dev", "review", "testcase", "scan", "qa"):
         from runtime_bundle import installed_home
         from worktree_recovery import sweep
@@ -193,6 +276,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--role", choices=("dev", "testcase", "scan", "review", "qa", "issue"), required=True)
     parser.add_argument("--profile")
+    parser.add_argument("--doki-repo", help="本机 Doki 网页 QA 的只读引导仓库，仅用于展示本票专项步骤")
     args = parser.parse_args()
     api.workspace_id.set(args.workspace)
     api.profile.set(args.profile or None)

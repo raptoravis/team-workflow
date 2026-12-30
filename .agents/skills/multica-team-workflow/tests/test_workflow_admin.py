@@ -143,6 +143,24 @@ class WorkflowAuthorization(unittest.TestCase):
 
 
 class UnifiedIssuePaginationTests(unittest.TestCase):
+    def test_parallel_inventory_confirms_exact_multiple_and_rejects_early_end(self):
+        import multica_api as api
+
+        calls = []
+        def page(*args):
+            offset = int(args[-1])
+            calls.append(offset)
+            return dict(offset=offset, total=300, has_more=offset < 300 and offset != early,
+                        issues=[dict(id=str(i), project_id="p") for i in range(offset, min(offset + 100, 300))])
+        early = None
+        with patch.object(api, "is_real_cli", return_value=True):
+            rows = api.paginate_issues(page, project="p", parallel_pages=True, retries=1, strict_page=True)
+            self.assertEqual([r["id"] for r in rows], list(map(str, range(300))))
+            self.assertCountEqual(calls, [0, 100, 200, 300])
+            early = 100
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                api.paginate_issues(page, project="p", parallel_pages=True, retries=1)
+
     def test_paginate_issues_parallel_reads_drift_retry_and_error_types(self):
         import json
         import subprocess

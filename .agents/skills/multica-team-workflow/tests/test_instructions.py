@@ -391,7 +391,10 @@ class InstructionContracts(unittest.TestCase):
             self.assertEqual(content.count("--outcome done"), int(role == "qa"))
             if role == "qa":
                 self.assertIn("本票无草案（全通过或仅 draining 记录）", content)
-                self.assertIn("已登记至少 1 条发现草案（且非 draining）", content)
+                self.assertIn("本票有已登记草案（含 draining 前登记）", content)
+                self.assertIn("停止登记新草案", content)
+                self.assertIn("仅实际需要打开网页时", content)
+                self.assertNotIn("耗尽记 qa_budget_exhausted 报 mtw_result=TICKET:human", content)
                 self.assertIn("intake_handoff.py handoff", content)
                 self.assertIn("--action submit --role qa --agent 本人UUID --outcome RESULT --comment-file", content)
                 self.assertIn("closed=true", content)

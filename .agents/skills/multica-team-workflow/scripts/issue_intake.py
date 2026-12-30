@@ -13,7 +13,7 @@ from queue_drain import IntakeClosed, reserve_intake, marked_body
 from workflow_admin import project_issues
 
 
-def create(cli, project, scope, title, body, *, followup_issue=None, priority=None):
+def create(cli, project, scope, title, body, *, followup_issue=None, priority=None, control_id=None, before_create=None):
     """Low-level creation for workflow handoffs; no creator-only routing is implied."""
     match = re.fullmatch(r"mtw:\[(bug|feature|opt|refactor|testcase|catalog|explore)\] \S.*", title)
     if not match or not body.strip():
@@ -24,11 +24,12 @@ def create(cli, project, scope, title, body, *, followup_issue=None, priority=No
         kind = "opt"
     resolved_priority = resolve_issue_priority(priority, kind=kind)
     body = clarify_performance_hint(kind, body)
-    reservation = (
-        reserve_intake(cli, project, scope, owner=f"followup:{scope}", followup_issue=followup_issue)
-        if followup_issue is not None
-        else reserve_intake(cli, project, scope)
-    )
+    options = {}
+    if control_id is not None or before_create is not None:
+        options.update(control_id=control_id, before_create=before_create)
+    if followup_issue is not None:
+        options.update(owner=f"followup:{scope}", followup_issue=followup_issue)
+    reservation = reserve_intake(cli, project, scope, **options)
     try:
         with reservation as nonce:
             marker = "MTW_ISSUE " + nonce
@@ -37,6 +38,8 @@ def create(cli, project, scope, title, body, *, followup_issue=None, priority=No
                 item = cli("issue", "create", "--project", project, "--status", "backlog", "--title", title,
                            "--priority", resolved_priority, "--description-stdin", "--pr-auto-complete", "off",
                            stdin=marked)
+                if not isinstance(item, dict) or not item.get("id"):
+                    raise RuntimeError("Unconfirmed issue creation")
             except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
                 try:
                     rows = list(project_issues(
@@ -53,13 +56,11 @@ def create(cli, project, scope, title, body, *, followup_issue=None, priority=No
                     raise exc
                 matches = [
                     row for row in candidates
-                    if marker in (row.get("description") or "").splitlines()
+                    if (row.get("description") or "").replace("\r\n", "\n").rstrip() == marked
                 ]
                 if len(matches) == 1 and matches[0].get("id"):
                     return matches[0]
                 raise exc
-            if not isinstance(item, dict) or not item.get("id"):
-                raise RuntimeError("Unconfirmed issue creation")
             return item
     except IntakeClosed:
         return {"status": "draining"}
@@ -161,7 +162,12 @@ def main(argv=None):
         priority=args.priority,
         resume_issue=args.resume_issue,
     )
-    print(json.dumps(result))
+    # The full readback contains private chat attribution and the entire
+    # description the author just sent. Only the confirmation belongs in stdout.
+    summary = {k: result[k] for k in ("id", "identifier", "status", "priority", "url") if k in result}
+    if "labels" in result:
+        summary["labels"] = [{"name": name} for name in sorted(issue_labels(result))]
+    print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
 
 
 if __name__ == "__main__":

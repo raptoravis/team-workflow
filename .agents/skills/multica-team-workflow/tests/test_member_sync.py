@@ -5,7 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import tempfile
 import unittest
@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import instructions
 import member_bootstrap as boot
 import member_sync as sync
 import native_contract
@@ -277,10 +278,22 @@ class DirectRefresh(unittest.TestCase):
         text = self.agent["instructions"]
         self.assertEqual(self.agent, dict(before, instructions=text))
         self.assertIn("MTW_NATIVE_QA_ACCOUNT_PROFILE 1", text)
-        self.assertIn("--case account-profile --expected-sha DEPLOYED_SHA", text)
+        self.assertIn('--doki-repo "/Users/test/Project With Spaces/repo"', text)
+        self.assertNotIn("--case account-profile", text)
+        scope = native_contract.scope_digest(self.state)
+        item = dict(creator_type="agent", metadata=dict(mtw_native_scope=scope),
+                    description=f"MTW_QA_SESSION {scope} test\n"
+                                'MTW_QA_PATH {"id":"account-profile","profile":"gameplay","requires":[]}\n'
+                                '- 功能 ID：`account-settings-privacy`')
+        base = PurePosixPath("/Users/test/Project With Spaces")
+        guide = instructions.doki_qa_guide(
+            item, dict(role="qa", qa_paths=1), scope, base / "repo",
+            base / "cache" / "releases" / ("c" * 24) / "scripts", python="python3.13",
+        )
+        self.assertIn("--case account-profile --expected-sha DEPLOYED_SHA", guide)
         self.assertIn(
             'python3.13 "/Users/test/Project With Spaces/cache/releases/' + "c" * 24 + '/scripts/isolated_qa.py"',
-            text,
+            guide,
         )
         self.assertIn("file:///Users/test/Project%20With%20Spaces/", text)
         self.assertNotIn("a" * 24, text)

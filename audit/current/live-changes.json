@@ -6,8 +6,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
-    "live_sha256": "38d4175b6ec334d8522cf77f8a9937e43686f96720ccbeb5571024e92734598c",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context."
+    "live_sha256": "52646f3419f1379d4b6dc6f943ee30e5ffea76f255ad3701b2b736d107449ce1",
+    "reason": "Deliver QA procedures by path, distinguish resumable budget interruptions and hand off drafts registered before drain."
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
@@ -26,8 +26,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
-    "live_sha256": "525fc82c1f546acf7ebe294f1601024775529ba82fcf13c27bacbe7d98106776",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context."
+    "live_sha256": "3e3c94772ce2d2c835116314d2ecedd6068a088c655f85978dbbc5c67a656d5a",
+    "reason": "Use paginated title review and ticket-bound draft references before creation. Keep the immediate duplicate check and existing receipt protocol."
   },
   ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
@@ -61,8 +61,8 @@
   },
   "docs/autonomous-dispatch.md": {
     "selected_sha256": null,
-    "live_sha256": "c63c5c421a9886e9db490fc3d29bcdf6cc323be21795576e49660bf788822051",
-    "reason": "Document evidence-based QA recovery, retry guidance, worker selection, post-repair evaluation and offline performance benchmarks."
+    "live_sha256": "66c8215046e8b1390b2d5c1778bb8e3df183a187f0aca40ba3185891d708e05d",
+    "reason": "Describe staged intake, bounded context, scheduling, technical recovery, monitoring, and reproducible offline comparisons."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,
@@ -71,7 +71,7 @@
   },
   ".agents/skills/multica-team-workflow/templates/native-worker.tmpl": {
     "selected_sha256": "7b44d30b947643d0212688b6f4ca07b2087f99c13335b11d722f00cc81ff4bb0",
-    "live_sha256": "18eafc59ba7eb94ce77167801891b5555b40e64d7af3d517dfd965b47bade63b",
-    "reason": "Apply the shared troubleshooting policy before requesting help for missing evidence."
+    "live_sha256": "3859e78aaa8da3f0c0749dc475f701df75fd1eac2e34f1a877678115d04c575e",
+    "reason": "Share the verified context entry across roles. Retrieve missing evidence before requesting human input and retain ownership checks."
   }
 }

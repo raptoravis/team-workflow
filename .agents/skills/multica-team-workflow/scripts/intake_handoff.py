@@ -17,6 +17,7 @@ Step 1 & worker bug-discovery intake bridge:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -29,6 +30,7 @@ import dispatch_runtime
 import issue_intake
 import multica_api
 import queue_drain
+from worker_context import preview
 from native_contract import (
     CATALOG_LABEL,
     EXPLICIT_ISSUE_PRIORITIES,
@@ -69,6 +71,59 @@ VALID_AFTER = ("done", "review", "human")
 
 def _compact_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":")).encode()).hexdigest()[:32]
+
+
+def _inventory_rows(cli, project, open_only, *, control_scope=None):
+    """Scan every relevant page locally. UUIDs stay local until a candidate needs inspection."""
+    fields = "id,project_id,identifier,status,status_category,title"
+    if control_scope:
+        # CONTROL may be closed. The creation gate needs the unique scoped
+        # controller even when only open titles participate in duplicate review.
+        fields += ",metadata"
+    rows = multica_api.paginate_issues(
+        cli, project=project, include_closed=bool(control_scope) or not open_only,
+        strict_page=True, parallel_pages=True, fields=fields, sort="created_at", direction="asc",
+    )
+    entries = {}
+    controls = []
+    for row in rows:
+        if (control_scope and issue_meta(row).get("mtw_dispatcher_id")
+                and issue_meta(row).get("mtw_native_scope") == control_scope):
+            controls.append(row["id"])
+        closed = queue_drain.closed(row) if row.get("status") else False
+        if open_only and closed:
+            continue
+        iid, number = row["id"], row.get("identifier") or row["id"]
+        if not all(isinstance(s, str) and s.strip() for s in (iid, number, row.get("title"), row.get("status"))):
+            raise ValueError("Incomplete issue title inventory")
+        entries[iid] = (number, row["title"], closed)
+    if control_scope and len(controls) != 1:
+        raise ValueError("No unique CONTROL")
+    return entries, controls[0] if controls else None
+
+
+def _inventory_view(entries, project, open_only, known=None):
+    # Changes between open states don't affect a title review. Reopens,
+    # additions, edits to titles and removals always invalidate the snapshot.
+    stamp = _digest([project, open_only, entries])
+    result = dict(snapshot=stamp, open_only=open_only, count=len(entries))
+    if known == stamp:
+        return dict(result, unchanged=True)
+    groups = {"open": [], "closed": []}
+    for number, title, closed in entries.values():
+        title = " ".join(preview(title, len(title)).splitlines())
+        groups["closed" if closed else "open"].append([number, title])
+    return dict(result, **{k: v for k, v in groups.items() if v})
+
+
+def inventory(cli, project, *, open_only=False, known=None):
+    entries, _ = _inventory_rows(cli, project, open_only)
+    return _inventory_view(entries, project, open_only, known)
 
 
 def normalize_kind(kind: str) -> str:
@@ -389,20 +444,29 @@ def _extract_explorebot_draft_body(description: str, item: dict[str, Any]) -> st
 
 def inspect_handoff(
     cli, *, project: str, scope: str, issue_id: str, agent: str, ticket: Any = dispatch_runtime._UNSET,
+    with_inventory=False, draft_id=None,
 ) -> dict[str, Any]:
     """Read staged findings and full descriptions for an Issuebot intake handoff run."""
-    issue, _, meta = _verify_issuebot_owner(
+    issue, bound, meta = _verify_issuebot_owner(
         cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent,
     )
     reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
     if not reqs:
         raise ValueError("Missing or malformed mtw_intake_requests on exploration session")
+    if with_inventory and _receipt_blocks_submission(meta, bound["ticket"]):
+        # The summary and receipt already landed. Don't re-read the project,
+        # request another duplicate decision or publish a second set of drafts.
+        return dict(issue_id=issue_id, identifier=issue.get("identifier"), ticket=bound["ticket"],
+                    resume_ref=_resume_ref(bound, meta, reqs))
 
     comments_by_id: dict[str, str] = {}
     missing: set[str] = set()
-    requested = {entry["comment_id"] for entry in reqs["items"] if entry.get("comment_id") and not entry.get("body")}
+    drafts = [entry for entry in reqs["items"] if draft_id is None or entry["id"] == draft_id]
+    if not drafts:
+        raise ValueError("Unknown staged draft")
+    requested = {entry["comment_id"] for entry in drafts if entry.get("comment_id") and not entry.get("body")}
     if requested:
-        raw_comments = cli("issue", "comment", "list", issue_id) or []
+        raw_comments = [] if draft_id is not None else cli("issue", "comment", "list", issue_id) or []
         if isinstance(raw_comments, dict):
             raw_comments = raw_comments.get("comments") or []
         for c in raw_comments:
@@ -428,8 +492,9 @@ def inspect_handoff(
 
     carrier_desc = str(issue.get("description") or "")
     hydrated = []
-    for item in reqs["items"]:
+    for item in drafts:
         body = item.get("body")
+        referenceable = True
         if not body and item.get("comment_id"):
             raw_content = comments_by_id.get(item["comment_id"], "")
             lines = raw_content.splitlines()
@@ -437,22 +502,106 @@ def inspect_handoff(
                 body = "\n".join(lines[1:]).strip()
             elif item["comment_id"] not in missing and not raw_content.startswith(DRAFT_MARKER_PREFIX):
                 body = raw_content.strip()
+                referenceable = False  # Legacy unmarked comments need an explicit review and submit.
         if not body and reqs.get("source") == "explorebot":
             body = _extract_explorebot_draft_body(carrier_desc, item)
         if not body:
             raise ValueError(f"Missing draft body for {item['id']}")
-        hydrated.append({
+        draft = {
             **item,
             "issue_priority": resolve_issue_priority(item.get("priority"), kind=item["kind"]),
             "body": body,
-        })
-    return {
+        }
+        if with_inventory or draft_id is not None:
+            # A reference is evidence of what was shown, never authority to submit.
+            for field in ("draft_ref", "needs_redaction"):
+                draft.pop(field, None)
+            if any(preview(draft[k], len(draft[k])) != "\n".join(draft[k].splitlines())
+                   for k in ("title", "body")):
+                draft.update(needs_redaction=True, title=preview(draft["title"], 300), body=preview(body, len(body)))
+            elif referenceable and bound.get("input") == meta["mtw_intake_requests"]:
+                draft["draft_ref"] = _digest([project, scope, issue_id, agent, bound["ticket"],
+                                              bound["run_id"], bound["input"], draft])
+        hydrated.append(draft)
+    result = {
         "issue_id": issue_id,
         "identifier": issue.get("identifier"),
         "ticket": meta["mtw_ticket"],
         "source": reqs.get("source") or "qabot",
         "items": hydrated,
     }
+    if with_inventory:
+        result["inventory"] = inventory(cli, project, open_only=_only_open(reqs))
+    return result
+
+
+def _only_open(requests):
+    return all(draft["kind"] in ("explore", "testcase", "catalog") for draft in requests["items"])
+
+
+def submit_staged(cli, *, project, scope, issue_id, agent, ticket, draft_id, draft_ref, snapshot):
+    """Publish one reviewed, unchanged draft. Never make the semantic duplicate decision for the agent."""
+    if not draft_id or not draft_ref or not snapshot:
+        raise ValueError("Missing review evidence")
+    with multica_api.uncached_reads():
+        _, claim, meta = _verify_issuebot_owner(
+            cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent)
+        reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
+        if not reqs or not claim.get("input") or _receipt_blocks_submission(meta, ticket):
+            raise ValueError("Missing ticket-bound staged requests")
+        open_only = _only_open(reqs)
+        entries, control = _inventory_rows(cli, project, open_only, control_scope=scope)
+        if claim.get("control_issue", control) != control:
+            raise ValueError("Issuebot CONTROL changed")
+        review = _inventory_view(entries, project, open_only, snapshot)
+        if not review.get("unchanged"):
+            return dict(status="review_required", inventory=review)
+        # Rehydrate the particular original after the scan, including the full
+        # comment if needed. An edit, a retry Run or a new ticket invalidates it.
+        view = inspect_handoff(cli, project=project, scope=scope, issue_id=issue_id,
+                               agent=agent, ticket=ticket, draft_id=draft_id)
+        draft, = view["items"]
+        if draft.get("draft_ref") != draft_ref:
+            raise ValueError("Draft or Run changed, inspect the handoff again")
+        title = multica_api.issue_title(draft["title"], draft["kind"])
+        possible = [number for iid, (number, current, closed) in entries.items()
+                    if iid != issue_id and current == title
+                    and (not closed or draft["kind"] in ("bug", "opt"))]
+        if possible:
+            return dict(status="check_matches", identifiers=possible)
+        origin = meta.get("mtw_intake_origin")
+
+        def confirm_owner():
+            _, current, live = _verify_issuebot_owner(
+                cli, issue_id, project=project, scope=scope, agent=agent, ticket=ticket)
+            if (current != claim or live.get("mtw_intake_origin") != origin
+                    or _receipt_blocks_submission(live, ticket)):
+                raise ValueError("Issuebot handoff changed before issue creation")
+
+        followup = issue_id if origin != "explorebot" and draft["kind"] != "explore" else None
+        created = _create_issuebot_issue(
+            cli, project, scope, agent, draft["kind"], title, draft["body"], draft["issue_priority"],
+            followup_issue=followup, control_id=control, before_create=confirm_owner)
+    if created["status"] == "created":
+        iid = created["id"]
+        entries[iid] = (created.get("identifier") or iid, created["title"], False)
+        created["next_snapshot"] = _digest([project, open_only, entries])
+    return created
+
+
+def _receipt_blocks_submission(meta, ticket):
+    raw = meta.get("mtw_intake_receipt")
+    receipt = parse_intake_receipt(raw)
+    return raw is not None and (not receipt or receipt["ticket"] == ticket)
+
+
+def _resume_ref(claim, meta, requests):
+    raw = meta.get("mtw_intake_receipt")
+    receipt = parse_intake_receipt(raw, expected_ticket=claim["ticket"],
+                                   expected_ids={item["id"] for item in requests["items"]})
+    if not receipt or not claim.get("input") or claim["input"] != meta.get("mtw_intake_requests"):
+        raise ValueError("Cannot resume an ambiguous or incomplete receipt")
+    return _digest([claim["ticket"], claim["run_id"], claim["agent"], claim["input"], raw])
 
 
 def resolve_label_ids(cli, names: list[str]) -> dict[str, str]:
@@ -539,21 +688,41 @@ def submit_as_issuebot(
         explicit_priority if explicit_priority is not None else inherited_priority,
         kind=norm_kind,
     )
-    created = (
-        issue_intake.create(cli, project, scope, formatted_title, body, followup_issue=followup_issue, priority=resolved_priority)
-        if followup_issue is not None
-        else issue_intake.create(cli, project, scope, formatted_title, body, priority=resolved_priority)
-    )
+    return _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_title, body,
+                                  resolved_priority, followup_issue=followup_issue)
+
+
+def _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_title, body, resolved_priority,
+                           *, followup_issue=None, control_id=None, before_create=None):
+    """Use the same publication order and admission checks for copied and referenced drafts."""
+    type_label = KIND_TO_LABEL[norm_kind]
+    required_labels = ["mtw:attempt:0", type_label, ISSUE_BUG_SOURCE_LABEL]
+    label_ids = resolve_label_ids(cli, required_labels)
+    create_options = {}
+    if followup_issue is not None:
+        create_options["followup_issue"] = followup_issue
+    if before_create is not None:
+        create_options.update(control_id=control_id, before_create=before_create)
+    created = issue_intake.create(cli, project, scope, formatted_title, body,
+                                  priority=resolved_priority, **create_options)
     if isinstance(created, dict) and created.get("status") == "draining":
         return {"status": "draining"}
     iid = created.get("id") if isinstance(created, dict) else None
     if not isinstance(iid, str) or not iid:
         raise RuntimeError("Unconfirmed Issuebot creation")
 
-    type_label = KIND_TO_LABEL[norm_kind]
-    required_labels = ["mtw:attempt:0", type_label, ISSUE_BUG_SOURCE_LABEL]
-    label_ids = resolve_label_ids(cli, required_labels)
-    publish_issuebot(cli, iid, scope, label_ids)
+    # A lost acknowledgement can be recovered from a projected inventory
+    # row. Check the actual creator before exposing any assignment labels.
+    initial = created
+    if not {"creator_id", "creator_type", "project_id", "status", "title", "assignee_id", "metadata", "labels"} <= created.keys():
+        initial = cli("issue", "get", iid)
+    if (initial.get("id") != iid or initial.get("project_id") != project
+            or initial.get("creator_type") != "agent" or initial.get("creator_id") != agent
+            or initial.get("status") != "backlog" or initial.get("assignee_id") or initial.get("blocked_count")
+            or initial.get("title") != formatted_title or issue_labels(initial) & {"mtw:need-human", "ai-fix"}
+            or issue_meta(initial).get("mtw_native_scope", scope) != scope or issue_meta(initial).get("mtw_ticket")):
+        raise RuntimeError("Unconfirmed Issuebot creation ownership")
+    publish_issuebot(cli, iid, scope, label_ids, initial=initial)
     fresh = cli("issue", "get", iid)
     fresh_labels = issue_labels(fresh)
     fresh_meta = issue_meta(fresh)
@@ -585,7 +754,8 @@ def finalize_handoff(
     issue_id: str,
     ticket: str,
     agent: str,
-    results: list[dict[str, Any]],
+    results: list[dict[str, Any]] | None = None,
+    resume_ref: str | None = None,
     wake: bool = True,
 ) -> dict[str, Any]:
     """Validate receipt, post summary comment, record mtw_intake_receipt and TICKET:done."""
@@ -595,6 +765,11 @@ def finalize_handoff(
     reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
     if not reqs:
         raise ValueError("Missing or malformed mtw_intake_requests")
+    previous = parse_json_str(meta.get("mtw_intake_receipt"))
+    if resume_ref is not None:
+        if results is not None or _resume_ref(claim, meta, reqs) != resume_ref:
+            raise ValueError("Receipt or Run changed, inspect the handoff again")
+        results = previous["results"]
     expected_ids = {item["id"] for item in reqs["items"]}
     normalized = parse_intake_receipt(
         {"version": 1, "ticket": ticket, "results": results},
@@ -612,13 +787,19 @@ def finalize_handoff(
         ident = row.get("identifier") or row.get("issue_id") or "-"
         note = f"（{row['note']}）" if row.get("note") else ""
         lines.append(f"- `{row['draft_id']}`: {status} → `{ident}`{note}")
-    previous = parse_json_str(meta.get("mtw_intake_receipt"))
     if isinstance(previous, dict) and previous.get("ticket") == ticket:
         if previous != receipt:
             raise ValueError("Conflicting receipt for the current intake ticket")
     else:
         dispatch_runtime.post_worker_comment(cli, issue_id, "\n".join(lines), claim)
         _write_intake_field(cli, issue_id, claim, "mtw_intake_receipt", _compact_json(receipt))
+        with multica_api.uncached_reads():
+            _, current, latest = _verify_issuebot_owner(
+                cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent)
+        if (current["run_id"] != claim["run_id"] or current.get("input") != claim.get("input")
+                or latest.get("mtw_intake_requests") != meta["mtw_intake_requests"]
+                or parse_json_str(latest.get("mtw_intake_receipt")) != receipt):
+            raise ValueError("Handoff changed after recording receipt")
     result_val = f"{ticket}:done"
     _write_intake_field(cli, issue_id, claim, "mtw_result", result_val)
     out: dict[str, Any] = {"status": "done", "result": result_val, "receipt": receipt}
@@ -659,6 +840,16 @@ def main(argv: list[str] | None = None) -> int:
         p_inspect.add_argument("--" + flag, required=True)
     p_inspect.add_argument("--ticket", default=dispatch_runtime._UNSET,
                            help="Optional expected current Issuebot ticket, checked against the active claim")
+    p_inspect.add_argument("--with-inventory", action="store_true",
+                           help="Include a compact project title index and references to reviewed drafts")
+
+    p_inventory = sub.add_parser("inventory", help="Review issue titles without emitting full JSON pages")
+    p_inventory.add_argument("--open-only", action="store_true")
+    p_inventory.add_argument("--known", help="Omit titles when the reviewed snapshot is unchanged")
+
+    p_staged = sub.add_parser("submit-staged", help="Submit an unchanged draft after duplicate review")
+    for flag in ("agent", "issue", "ticket", "draft-id", "draft-ref", "snapshot"):
+        p_staged.add_argument("--" + flag, required=True)
 
     p_submit = sub.add_parser("submit", help="Create one deduplicated business or explore issue as Issuebot with full labels")
     for flag in ("agent", "title", "description-file"):
@@ -681,8 +872,11 @@ def main(argv: list[str] | None = None) -> int:
             '"issue_id":"<uuid>","identifier":"<ABC-1>"}]} (issue_id required for created/duplicate; id accepted as alias for draft_id).'
         ),
     )
-    for flag in ("issue", "ticket", "agent", "receipt-file"):
+    for flag in ("issue", "ticket", "agent"):
         p_fin.add_argument("--" + flag, required=True)
+    receipt_source = p_fin.add_mutually_exclusive_group(required=True)
+    receipt_source.add_argument("--receipt-file")
+    receipt_source.add_argument("--resume-ref", help="Complete the unchanged receipt returned by inspect")
 
     args = parser.parse_args(argv)
     multica_api.workspace_id.set(args.workspace_id)
@@ -726,6 +920,15 @@ def main(argv: list[str] | None = None) -> int:
                 issue_id=args.issue,
                 ticket=args.ticket,
                 agent=args.agent,
+                with_inventory=args.with_inventory,
+            )
+        elif args.action == "inventory":
+            res = inventory(multica_api.cli, args.project, open_only=args.open_only, known=args.known)
+        elif args.action == "submit-staged":
+            res = submit_staged(
+                multica_api.cli, project=args.project, scope=args.scope, issue_id=args.issue,
+                agent=args.agent, ticket=args.ticket, draft_id=args.draft_id,
+                draft_ref=args.draft_ref, snapshot=args.snapshot,
             )
         elif args.action == "submit":
             res = submit_as_issuebot(
@@ -742,8 +945,10 @@ def main(argv: list[str] | None = None) -> int:
                 draft_id=args.draft_id,
             )
         else:
-            raw_receipt = json.loads(Path(args.receipt_file).read_text(encoding="utf-8-sig"))
-            results = raw_receipt["results"] if isinstance(raw_receipt, dict) and "results" in raw_receipt else raw_receipt
+            results = None
+            if args.receipt_file:
+                raw_receipt = json.loads(Path(args.receipt_file).read_text(encoding="utf-8-sig"))
+                results = raw_receipt["results"] if isinstance(raw_receipt, dict) else raw_receipt
             res = finalize_handoff(
                 multica_api.cli,
                 project=args.project,
@@ -752,11 +957,14 @@ def main(argv: list[str] | None = None) -> int:
                 ticket=args.ticket,
                 agent=args.agent,
                 results=results,
+                resume_ref=args.resume_ref,
                 wake=True,
             )
+            if args.resume_ref:
+                res["resumed_count"] = len(res.pop("receipt")["results"])
     except queue_drain.IntakeClosed:
         res = {"status": "draining"}
-    print(json.dumps(res, ensure_ascii=False))
+    print(_compact_json(res))
     return 0 if res.get("status") not in ("error",) else 2
 
 

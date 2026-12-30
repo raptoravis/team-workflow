@@ -650,6 +650,65 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertFalse(worker.report_failure(ticket, "reject")["ok"])
             self.assertNotIn("mtw_result", meta)
 
+    def test_malformed_metadata_acknowledgement_requires_exact_live_readback(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed), tempfile.TemporaryDirectory() as tmp:
+                io = FakeVerifyIO(tmp)
+                ticket = f"500.n5.verify.{VER_ID}"
+                self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+                worker = self._make_verifier(io)
+                original = io.cli
+                def lost(*args, committed=committed, original=original, **kwargs):
+                    if args[:3] == ("issue", "metadata", "set"):
+                        if committed:
+                            original(*args, **kwargs)
+                        raise json.JSONDecodeError("incomplete", "{", 1)
+                    return original(*args, **kwargs)
+                with patch.object(io, "cli", side_effect=lost) as calls:
+                    if committed:
+                        result = worker._set_meta(ISSUE_ID, "mtw_result", ticket + ":retry", ticket=ticket)
+                        self.assertEqual(result["metadata"]["mtw_result"], ticket + ":retry")
+                    else:
+                        with self.assertRaises(json.JSONDecodeError):
+                            worker._set_meta(ISSUE_ID, "mtw_result", ticket + ":retry", ticket=ticket)
+                self.assertEqual(calls.call_count, 2)
+
+    def test_failure_comment_cannot_overwrite_a_late_hold_or_replacement_run(self):
+        for change in ("blocked", "new_run", "decision", "stage"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp) / "work"
+                work.mkdir()
+                io = FakeVerifyIO(work)
+                ticket = f"500.n5.verify.{VER_ID}"
+                self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+                item = io.issues[ISSUE_ID]
+                meta = item["metadata"]
+                io.runs[ISSUE_ID].append(dict(id="run", status="running", agent_id=VER_ID))
+                meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), run_id="run"))
+                worker = self._make_verifier(io)
+                worker.preflight()
+                comment = Path(tmp) / "report.txt"
+                comment.write_text("evidence", encoding="utf8")
+                def posted(*args, change=change, io=io, item=item, meta=meta, ticket=ticket, **kwargs):
+                    if change == "new_run":
+                        io.runs[ISSUE_ID][-1]["id"] = "replacement"
+                    elif change == "decision":
+                        meta["mtw_human_action"] = ticket + ":decision"
+                    elif change == "stage":
+                        item["labels"].append(dict(name="mtw:verify:ci"))
+                    else:
+                        item["blocked_count"] = 1
+                    return True
+                with patch.object(worker, "_post_comment", side_effect=posted) as post:
+                    res = worker.report_failure(ticket, "retry", comment_file=comment)
+                self.assertFalse(res["ok"])
+                self.assertTrue(res["stop_immediately"])
+                post.assert_called_once()
+                self.assertNotIn("mtw_result", meta)
+                with self.assertRaises(RuntimeError):
+                    worker._report_result(ticket, "retry")
+                self.assertNotIn("mtw_result", meta)
+
     def test_publishers_share_personal_git_identity_rule(self):
         source = instructions.template("multica-verifybot-gatekeeper")
         values = {key: "example" for key in instructions.TOKEN.findall(source) if key != "GIT_IDENTITY"}

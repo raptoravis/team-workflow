@@ -827,6 +827,8 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
                 self.assertEqual(drafts[:len(probes)], probes)
                 self.assertEqual([d["title"] for d in drafts[len(probes):]],
                                  [str(i) for i in range(expected)])
+                if percent is not None:
+                    self.assertEqual(exp._next_qa_session.call_count, {0: 0, 50: 5, 60: 5, 100: 3}[percent])
 
     def test_explore_percent_rounds_half_up_and_leaves_probes_alone(self):
         exp, cli, cfg = self._make_dispatcher("qa")
@@ -845,7 +847,9 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         for percent, expected in [(49, 0), (50, 1), (60, 1), (100, 1)]:
             meta[contract.EXPLORE_PERCENT_KEY] = str(percent)
             exp._verify_control()
+            exp._next_qa_session.reset_mock()
             exp._run_qa_lane([])
+            self.assertEqual(exp._next_qa_session.call_count, expected)
             drafts = exp._create_explore_intake_carrier.call_args.kwargs["drafts"]
             self.assertEqual(drafts[:2], probes)
             self.assertEqual(len(drafts), 2 + expected)

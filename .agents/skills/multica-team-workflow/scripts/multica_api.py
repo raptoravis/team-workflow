@@ -522,13 +522,25 @@ def paginate_issues(
             continue
         if last_has_more:
             step = len(first_batch)
-            if use_parallel and isinstance(total, int) and total > step:
-                offsets = list(range(step, total, step))
-                fetched = parallel_reads({off: (lambda o=off: api_fn(*base_args, str(o))) for off in offsets})
-                for off in offsets:
-                    _, last_has_more = _consume(off, fetched[off])
+            if use_parallel and type(total) is int and total > step:
+                # A changing inventory must not enqueue an unbounded number of
+                # CLI processes or accept a short intermediate page as complete.
+                for start in range(step, total, step * 8):
+                    offsets = range(start, min(start + step * 8, total), step)
+                    fetched = parallel_reads({off: (lambda o=off: api_fn(*base_args, str(o))) for off in offsets})
+                    for off in offsets:
+                        batch, last_has_more = _consume(off, fetched[off])
+                        if shifted:
+                            break
+                        if len(batch) != min(step, total - off) or (off + step < total and not last_has_more):
+                            _retry_or_raise("Issue inventory changed during pagination")
+                            break
                     if shifted:
                         break
+                if not shifted and last_has_more and len(seen) == total:
+                    # Some servers advertise another page on an exact multiple.
+                    # Confirm its empty tail, exactly as for sequential reads.
+                    _, last_has_more = _consume(total, api_fn(*base_args, str(total)))
             else:
                 offset = step
                 while True:
