@@ -1220,7 +1220,8 @@ def deploy_patch(home, state, binding, root, api, authorize, *, verified_release
         target = source / rel
         require(target.is_file() and target.resolve() == target, "已发布文件缺失或重定向")
         if gated:
-            require(repair_git.content_hashes({rel: target.read_bytes()})[rel] == authorized_case["push_contents"][rel],
+            expected_contents = authorized_case.get("push", {}).get("merged_contents", authorized_case["push_contents"])
+            require(repair_git.content_hashes({rel: target.read_bytes()})[rel] == expected_contents[rel],
                     "已发布修复文件又被并发修改")
         else:
             require(hashlib.sha256(target.read_bytes()).hexdigest() == expected, "已发布修复文件又被并发修改")

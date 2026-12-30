@@ -403,6 +403,123 @@ class RealPush(unittest.TestCase):
         self.assertEqual(self.sent, [original])
         self.assertEqual(self.tip(), original)
 
+    def publish_separated_edits(self, *, merge):
+        """Prepare a peer change well outside the repair's context in the same blob."""
+        rel = "scripts/native_dispatch.py"
+        middle = "".join(f"# context {i}\n" for i in range(14))
+        initial = "VALUE = 1\n" + middle + "OTHER = 1\n"
+        (self.source / rel).write_text(initial)
+        self.git("commit", "-am", "add unrelated section")
+        self.git("push", str(self.remote), "main")
+        self.base = self.tip()
+        work.git(self.peer, "pull", "--ff-only", "origin", "main")
+        self.start()
+        (self.path / rel).write_text(initial.replace("VALUE = 1", "VALUE = 2"))
+        original = cases.install_patch(self.home, {}, self.binding, self.case, self.root, lambda: None)["git_commit"]
+        (self.peer / work.SKILL / rel).write_text(initial.replace("OTHER = 1", "OTHER = 3"))
+        work.git(self.peer, "commit", "-am", "independent peer edit")
+        if merge:
+            work.git(self.peer, "fetch", str(self.repo), "main")
+            work.git(self.peer, "merge", "--no-ff", "-m", "reviewed integration", original)
+        work.git(self.peer, "push", "origin", "main")
+        return original, self.tip(), rel
+
+    def test_landed_same_file_checks_both_deltas_and_deploys_without_pushing(self):
+        original, tip, rel = self.publish_separated_edits(merge=True)
+        hashes = dict(self.case["push_contents"])
+        # No verification or movement while the exact remote CI is outstanding.
+        with patch.object(cases, "recheck_snapshot") as recheck:
+            self.assertFalse(self.tick())
+            recheck.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "HEAD"), original)
+        self.assertEqual(work.git(self.path, "rev-parse", "HEAD"), original)
+        self.green()
+        with patch.object(cases, "recheck_snapshot", wraps=cases.recheck_snapshot) as recheck:
+            self.assertTrue(self.tick(), self.case["application"])
+            recheck.assert_called_once()
+        self.assertEqual(self.case["push_contents"], hashes)
+        self.assertEqual(self.case["push"]["original_commit"], original)
+        self.assertEqual(self.git("rev-parse", "main"), tip)
+        self.assertEqual(self.tip(), tip)
+        text = (self.source / rel).read_text()
+        self.assertIn("VALUE = 2\n", text)
+        self.assertIn("OTHER = 3\n", text)
+        self.assertEqual(self.case["push"]["merged_contents"][rel], work.content_hashes({rel:text.encode()})[rel])
+        push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        with patch.dict(self.case["push"]["merged_contents"], {rel: "0" * 64}):
+            with self.assertRaisesRegex(ValueError, "整合回执"):
+                push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        self.advance_peer()
+        self.assertTrue(self.tick())
+        self.assertEqual(self.case["push"]["original_commit"], original)
+        self.assertIn(rel, self.case["push"]["merged_contents"])
+        self.assertFalse(self.sent)
+
+    def test_reviewed_merge_on_local_main_and_newer_remote_tip_never_repushes(self):
+        original, merged, rel = self.publish_separated_edits(merge=True)
+        self.git("fetch", str(self.remote), "main")
+        self.git("merge", "--ff-only", merged)
+        tip = self.advance_peer()
+        self.green()
+        with self.assertRaises(ValueError):
+            push.before_deploy(self.binding, self.root, self.case, self.case["verified_release"])
+        self.assertTrue(self.tick())
+        self.assertEqual(self.case["push"]["original_commit"], original)
+        self.assertEqual(self.case["push"]["commit"], tip)
+        self.assertEqual(self.git("rev-parse", "main"), tip)
+        self.assertEqual((self.source / rel).read_bytes(), (self.peer / work.SKILL / rel).read_bytes())
+        self.assertFalse(self.sent)
+
+    def test_unpublished_local_change_cannot_be_adopted_as_an_intermediate_tip(self):
+        _, tip, _ = self.publish_separated_edits(merge=True)
+        self.git("commit", "--allow-empty", "-m", "private")
+        private = self.git("rev-parse", "main")
+        self.green()
+        self.assertFalse(self.tick())
+        self.assertEqual(self.git("rev-parse", "main"), private)
+        self.assertEqual(self.tip(), tip)
+        self.assertFalse(self.sent)
+
+    def test_landed_same_file_interrupted_recheck_retries_on_verified_tip(self):
+        original, tip, _ = self.publish_separated_edits(merge=True)
+        self.green()
+        with patch.object(cases, "recheck_snapshot", side_effect=ValueError("interrupted")):
+            self.assertFalse(self.tick())
+        self.assertEqual(self.git("rev-parse", "main"), original)
+        self.assertEqual(self.case["push"]["commit"], original)
+        self.assertTrue(self.tick())
+        self.assertEqual(self.case["push"]["commit"], tip)
+        self.assertFalse(self.sent)
+
+    def test_unmerged_same_file_requires_review_even_if_git_can_merge(self):
+        original, tip, _ = self.publish_separated_edits(merge=False)
+        self.green()
+        self.assertFalse(self.tick())
+        self.assertEqual(self.git("rev-parse", "main"), original)
+        self.assertEqual(self.tip(), tip)
+        self.ci.assert_not_called()
+        self.assertFalse(self.sent)
+
+    def test_landed_same_file_rejects_modified_repair_deleted_test_and_pin_drift(self):
+        original, tip, rel = self.publish_separated_edits(merge=True)
+        self.green()
+        with patch.dict(self.case["push_contents"], {rel:"0"*64}):
+            self.assertFalse(self.tick())
+        path = self.peer / work.SKILL / rel
+        path.write_text(path.read_text().replace("VALUE = 2", "VALUE = 9"))
+        work.git(self.peer, "commit", "-am", "overwrite verified edit")
+        work.git(self.peer, "push", "origin", "main")
+        self.assertFalse(self.tick())
+        work.git(self.peer, "restore", "--source", tip, "--", str(path))
+        (self.peer / work.SKILL / "tests/test_rsi_new.py").unlink()
+        work.git(self.peer, "commit", "-am", "drop regression")
+        work.git(self.peer, "push", "origin", "main")
+        self.assertFalse(self.tick())
+        self.assertEqual(self.git("rev-parse", "main"), original)
+        self.assertEqual(work.git(self.path, "rev-parse", "HEAD"), original)
+        self.ci.assert_not_called()
+        self.assertFalse(self.sent)
+
     def test_conflicting_remote_never_overwritten(self):
         sha = self.publish()
         peer = self.advance_peer(overlap=True)

@@ -5,6 +5,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+from pathlib import Path
 
 from general_delivery import github
 from installation_lock import installation_lock
@@ -138,6 +140,13 @@ def check_ci(progress, authorize, persist):
     return "awaiting_ci_retry"
 
 
+def published_path(repo, start, checkout, remote):
+    """An intermediate ff is safe only if the same commits are already on remote main."""
+    return (remote and remote != start
+            and work.git(repo, "merge-base", start, checkout) == start
+            and work.git(repo, "merge-base", checkout, remote) == checkout)
+
+
 def local_pin(binding, root, case, *, synced_main=None):
     """Trust only the controller's verification record, never a worker-supplied receipt alone."""
     authorized(binding, case)
@@ -145,20 +154,13 @@ def local_pin(binding, root, case, *, synced_main=None):
     record, repo, path = work.inspect(root)
     commit = pin["commit"]
     local = work.git(repo, "rev-parse", "main")
-    if local != commit:
-        # A previously pushed repair can still be deploying while an administrator
-        # advances both branches. Only follow a confirmed descendant, never roll back.
-        require(local == synced_main and pin.get("pushed") == commit
-                and work.git(repo, "merge-base", commit, local) == commit, "未确认的本地主线变更")
     checkout = work.git(path, "rev-parse", "HEAD")
-    if checkout != commit:
-        # A hold can interrupt revalidation after the case fast-forward but
-        # before receipt publication. Resume only on the already published
-        # ancestry, and only through integrate(), which tests the new tree again.
-        require(synced_main and pin.get("pushed") == commit and synced_main != commit
-                and work.git(repo, "merge-base", commit, checkout) == commit
-                and work.git(repo, "merge-base", checkout, synced_main) == checkout,
-                "案例工作树不在已发布的快进路径上")
+    # An administrator may have merged the repair, or a hold interrupted the previous
+    # recheck. Only advance() supplies the live remote tip. Deployment still requires
+    # exact local and case pins after integrate() has independently verified that tip.
+    require(local == commit or published_path(repo, commit, local, synced_main), "未确认的本地主线变更")
+    require(checkout == commit or published_path(repo, commit, checkout, synced_main),
+            "案例工作树不在已发布的快进路径上")
     require(work.primary(binding["source"]) == repo and record["base"] == case["push_grant"]["base"]
             and work.git(repo, "branch", "--show-current") == "main"
             and not work.git(repo, "status", "--porcelain") and not work.git(path, "status", "--porcelain"),
@@ -171,6 +173,56 @@ def local_pin(binding, root, case, *, synced_main=None):
     return repo, path
 
 
+def verify_landed_changes(repo, case, remote):
+    """Prove that the verified delta and the later edits commute on all protected paths."""
+    progress = case["push"]
+    original = progress.get("original_commit", progress["commit"])
+    base = case["push_grant"]["base"]
+    hashes = case["push_contents"]
+    require(set(hashes) == set(case["push_files"]) and hashes, "修复清单不完整")
+    require(work.git(repo, "merge-base", original, remote) == original
+            and work.git(repo, "rev-list", "--parents", "-1", original).split() == [original, base],
+            "远端没有完整保留原修复提交")
+    work.verify_delta(repo, base, original, hashes)
+    paths = [(work.SKILL / name).as_posix() for name in hashes]
+    with tempfile.TemporaryDirectory(prefix="mtw-replay-") as tmp:
+        # Never use the live index, working files or external diff/filter commands for the proof.
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"), GIT_LITERAL_PATHSPECS="1")
+
+        def run(*args, patch=None):
+            result = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args],
+                                    input=patch, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=60, env=env)
+            require(result.returncode == 0, "同文件改动未通过独立重放，保留现场")
+            return result.stdout
+
+        def delta(start, end):
+            return run("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index",
+                       "--binary", start, end, "--", *paths)
+
+        repair = delta(base, original)
+        concurrent = delta(original, remote)
+        require(repair, "缺少需重放的修复")
+        if not concurrent:
+            return dict(hashes)  # A later change restored the exact original blobs.
+        run("read-tree", base)
+        apply = ("apply", "--cached", "--whitespace=nowarn")
+        # The concurrent changes must apply even in the absence of the repair.
+        run(*apply, patch=concurrent)
+        peer = run("write-tree")
+        run(*apply, patch=repair)
+        run("diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", remote, "--", *paths)
+        run(*apply, "--reverse", patch=repair)
+        require(run("write-tree") == peer, "反向重放未还原并发修改")
+        run(*apply, "--reverse", patch=concurrent)
+        require(run("write-tree") == run("rev-parse", base + "^{tree}"), "反向重放未还原起点")
+        contents = {}
+        for name, path in zip(hashes, paths):
+            require(run("ls-tree", remote, "--", path).startswith(b"100644 blob "), "修复文件类型变化")
+            contents[name] = run("cat-file", "blob", remote + ":" + path)
+        return work.content_hashes(contents)
+
+
 def integrate(root, case, repo, path, remote, authorize):
     """Reconcile a concurrent advance without rebasing or replacing local main."""
     from project_rsi_cases import recheck_snapshot
@@ -178,19 +230,22 @@ def integrate(root, case, repo, path, remote, authorize):
     current = progress["commit"]
     require(progress.get("updates", 0) < MAX_UPDATES, "远端连续变化，保留现场")
     authorize()
-    remote_url(repo)
-    network(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", REF)
-    require(remote_head(repo) == remote, "拉取期间远端变化")
     # Never incorporate unrelated commits from local main, nor accept a rewritten origin.
     require(work.git(repo, "merge-base", progress["base"], remote) == progress["base"],
             "本地含未发布提交或远端历史变化")
     base = work.git(repo, "merge-base", current, remote)
-    require(not work.git(repo, "diff", "--name-only", base, remote, "--",
-                         *((work.SKILL / rel).as_posix() for rel in case["push_files"])),
-            "远端改动涉及本次修复，保留候选待重新审查")
     landed = base == current
+    overlap = work.git(repo, "diff", "--name-only", base, remote, "--",
+                       *((work.SKILL / rel).as_posix() for rel in case["push_files"]))
+    require(landed or not overlap, "远端改动涉及未合入的修复，保留候选待重新审查")
+    merged_contents = progress.get("merged_contents")
+    if overlap:
+        merged_contents = verify_landed_changes(repo, case, remote)
+        run = read_ci(remote)
+        require(run and run["status"] == "completed" and run["conclusion"] == "success",
+                "同文件整合需要当前主线 CI 通过")
     local = work.git(repo, "rev-parse", "main")
-    require(local == current or (landed and local == remote and progress.get("pushed") == current),
+    require(local == current or (landed and published_path(repo, current, local, remote)),
             "本地主线不是已核对的远端后继提交")
     require(landed or not progress.get("pushed"), "远端已撤回修复，不自动重新推送")
     if landed:
@@ -202,6 +257,7 @@ def integrate(root, case, repo, path, remote, authorize):
         work.verify_delta(path, remote, tree, case["push_contents"])
     authorize()
     if landed:
+        require(remote_head(repo) == remote, "复验前远端已变化")
         work.git(path, "merge", "--ff-only", remote)
     else:
         work.git(path, "merge", "--no-commit", "--no-ff", remote)
@@ -218,6 +274,8 @@ def integrate(root, case, repo, path, remote, authorize):
             and (tip == remote if landed else work.git(path, "rev-list", "--parents", "-1", tip).split()
                  == [tip, current, remote]), "整合提交不符合预期")
     authorize()
+    if landed:
+        require(remote_head(repo) == remote, "复验期间远端已变化")
     require(work.git(repo, "branch", "--show-current") == "main" and work.git(repo, "rev-parse", "main") == local
             and not work.git(repo, "status", "--porcelain"), "main 已推进")
     if local != tip:
@@ -236,6 +294,9 @@ def integrate(root, case, repo, path, remote, authorize):
     case["push"] = dict(base=remote, commit=tip, updates=progress.get("updates", 0) + 1,
                         status="revalidated", attempts=0)
     if landed:
+        if merged_contents:
+            # Retain the original approved hashes for every subsequent replay.
+            case["push"]["merged_contents"] = merged_contents
         case["push"].update(pushed=tip, original_commit=progress.get("original_commit", current),
                             attempts=progress["attempts"])
 
@@ -244,12 +305,18 @@ def advance(binding, root, case, authorize, persist):
     """One idempotent push/CI step for an already verified local transaction."""
     authorized(binding, case)
     require(case.get("push") and case.get("push_files"), "缺少控制器验证记录")
-    with installation_lock(work.primary(binding["source"]), "RSI remote publication"):
+    repo = work.primary(binding["source"])
+    with installation_lock(repo, "RSI remote publication"):
         authorize()
-        remote = remote_head(work.primary(binding["source"]))
-        repo, path = local_pin(binding, root, case, synced_main=remote)
+        remote = remote_head(repo)
         progress = case["push"]
-        if remote not in (progress["base"], progress["commit"]):
+        advanced = remote not in (progress["base"], progress["commit"])
+        if advanced:
+            # local_pin may need the new tip to verify a partially completed fast-forward.
+            network(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", REF)
+            require(remote_head(repo) == remote, "拉取期间远端变化")
+        repo, path = local_pin(binding, root, case, synced_main=remote)
+        if advanced:
             integrate(root, case, repo, path, remote, authorize)
             persist()
             repo, path = local_pin(binding, root, case)
@@ -288,6 +355,9 @@ def before_deploy(binding, root, case, release):
             "部署缺少匹配当前提交的 CI 通过记录")
     repo, _ = local_pin(binding, root, case)
     require(remote_head(repo) == progress["commit"], "节点部署前远端 main 已变化")
+    if "merged_contents" in progress:
+        require(verify_landed_changes(repo, case, progress["commit"]) == progress["merged_contents"],
+                "同文件整合回执与当前验证内容不符")
 
 
 def retire_landed(binding, root, case, authorize):
