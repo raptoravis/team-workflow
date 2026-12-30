@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import dispatch_recovery
+import human_guidance
 import technical_handoff
 import rsi_queue
 import external_intake
@@ -2179,8 +2180,9 @@ class NativeDispatcher:
         paused = {lane for lane, rule in self._autopilots.items() if rule.get("status") == "paused"}
 
         def progress(inventory):
-            notices = {i for i in window["issue_ids"] if i in inventory and self._pending_notice(inventory[i])
-                       and i not in self._inactive_notices} if self.notifier else set()
+            notices = {i for i in window["issue_ids"] if i in inventory
+                       and (notice := self._pending_notice(inventory[i]))
+                       and (notice.get("explain") or (self.notifier and i not in self._inactive_notices))}
             notices.update(i for i in window["issue_ids"] if i in inventory
                            and inventory[i].get("status") in OPEN_STATUSES.split(",")
                            and issue_meta(inventory[i]).get("mtw_pending_manual_merge")
@@ -2788,7 +2790,8 @@ class NativeDispatcher:
                               or reason == "worker_reported_human:verify"))
         ci_origin = parse_json_str(meta.get("mtw_ci_origin")) if CI_REPAIR_LABEL in labels_set else None
         mark_ci_escalated = isinstance(ci_origin, dict) and not ci_origin.get("escalated")
-        required = (2 + int(NEED_HUMAN_LABEL not in labels_set) + int(bool(consume and ticket))
+        # A new label also needs a comment and acknowledgement in the existing outbox.
+        required = (2 + 3 * int(NEED_HUMAN_LABEL not in labels_set) + int(bool(consume and ticket))
                     + int(item["status"] != "blocked")
                     + int(bool(deploy)) + int(bool(observe_merge)) + int(mark_ci_escalated))
         if not self.dry_run and self.writes + required > self.write_limit:
@@ -2805,6 +2808,8 @@ class NativeDispatcher:
         if (not from_rsi and ticket == notice["ticket"] and not self.dry_run
                 and rsi_queue.enqueue(self, item, notice)):
             return
+        if NEED_HUMAN_LABEL not in labels_set:
+            notice["explain"] = True
         if deploy:
             self._set_meta(iid, "mtw_auto_deploy_ticket", deploy)
         if observe_merge:
@@ -2822,6 +2827,7 @@ class NativeDispatcher:
         human = self._human_assignee(item)
         if not human:
             self._block(iid, "creator_owner_unknown")
+            self._explain_intervention(iid, notice)
             return
         self._assign(iid, human, no_start=True)
         if not self.dry_run:
@@ -2898,6 +2904,7 @@ class NativeDispatcher:
                     human = self._human_assignee(fresh)
                     if not human:
                         self._block(fresh["id"], "creator_owner_unknown")
+                        self._explain_intervention(fresh["id"], notice)
                         continue
                     if notice.get("consume") and fresh.get("assignee_id") == human and current.get("mtw_consumed") != notice["ticket"]:
                         self._blocked_handoff(fresh, "handoff_incomplete")
@@ -2951,7 +2958,48 @@ class NativeDispatcher:
             self._note("intervention_recovered", issue=iid)
         return confirmed
 
+    def _explain_intervention(self, iid, notice):
+        """Only new labels opt in. A lost response reuses the persisted comment key."""
+        if self.dry_run or self.mode == "audit" or notice.get("explain") is not True:
+            return notice
+
+        def current():
+            with multica_api.uncached_reads():
+                fresh = self._get_issue(iid)
+            human = self._human_assignee(fresh)
+            if (fresh.get("id") == iid and fresh.get("project_id") == self.project
+                    and fresh.get("status") == "blocked" and self._pending_notice(fresh) == notice
+                    and fresh.get("assignee_id") == (human or notice.get("owner"))
+                    and (not notice.get("consume") or issue_meta(fresh).get("mtw_consumed") == notice["ticket"])):
+                return fresh
+
+        try:
+            fresh = current()
+            if not fresh or self.writes + 2 > self.write_limit:
+                return None
+            meta, ticket = issue_meta(fresh), notice["ticket"]
+            body = human_guidance.render(meta, ticket, notice["reason"],
+                                         merge_pending=self._has_inflight_merge_request(meta, ticket))
+            if not self._human_assignee(fresh):
+                body += "\n\n请调度管理员先核实原提单人的成员身份，确认人工接手人。"
+            self._consume_write()
+            human_guidance.post(self.io.cli, iid, notice["id"], body)
+            if not current():
+                return None
+            sent = dict(notice)
+            del sent["explain"]
+            self._set_meta(iid, NOTICE_KEY, compact_json(sent))
+            return sent
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            self._note("notice_retry_pending", issue=iid, status="comment_pending")
+            # The group channel has its own freshness check and deduplication key.
+            return notice
+
     def _send_intervention(self, item, notice):
+        # An issue always needs an explanation, even when the group route is suppressed.
+        notice = self._explain_intervention(item["id"], notice)
+        if not notice:
+            return
         iid, reason, ticket = item["id"], notice["reason"], notice["ticket"]
         labels_set, meta = issue_labels(item), issue_meta(item)
         qa_handoff = reason == "qa_reported_human" and is_explore_labels(labels_set)
@@ -3059,7 +3107,7 @@ class NativeDispatcher:
 
     def _ack_intervention(self, iid, notice):
         """Retire the outbox entry without losing evidence needed for automatic recovery."""
-        if self.dry_run:
+        if self.dry_run or notice.get("explain") is True:
             return
         # RSI reads these causes even when no group message was warranted.
         preserve = notice["reason"].partition(":")[0] in {

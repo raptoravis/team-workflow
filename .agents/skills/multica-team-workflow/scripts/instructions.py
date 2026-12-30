@@ -673,7 +673,7 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
             if role == "review":
                 parts[0] += "\n评论一次写完（约 300–1000 字），禁止反复统计或改写字数。git fetch 遇临时网络或 TLS 超时先重试一次，仍超时报 retry（勿误报 human）。\n"
             parts.append(
-                "人工请求在原单评论标明【需要人工】。"
+                "人工请求在原单评论标明【需要人工】，写明阻塞步骤和脱敏证据、请谁在哪个入口做什么、完成标准和复验方法。"
                 "可写回读 mtw_human_action=TICKET:CODE，CODE 仅 access、decision、workspace、environment。"
             )
         else:
@@ -685,6 +685,8 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
                 "须在原单评论写明旧/新 SHA、已测进度、复现路径与待复证异常，再通过统一入口提交 --outcome retry（mtw_result=TICKET:retry）由 Dispatch 自动签发新票续测；"
                 "禁止仅为了签新票而报 human，也禁止凭旧版本截图直接判通过或提未复证缺陷（超重试上限仍自动转人工）。"
                 "承接续测新票时先读上轮评论记录的待复证目标与步骤，直奔疑似异常在最新部署 SHA 复证，再按剩余预算补齐关键未测项。"
+                "报 retry 时在【QA 续测】写明具体卡点、脱敏证据、需要谁做什么及可复验条件。按实测附 --qa-retry-reason "
+                "save_read（存档读取失败）、story_load（剧本加载失败）、version_drift（版本漂移）或 service_timeout（请求超时），不匹配则省略。"
                 "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )
         if role in ("dev", "review"):

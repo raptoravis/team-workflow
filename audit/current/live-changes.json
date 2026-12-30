@@ -41,8 +41,8 @@
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "140d1b2e5fa67d9b3e1e2b690422ec2d2478bd7804c74053f890aafab3f3734a",
-    "reason": "Include cross-node runtime synchronization alongside direct refresh and admission checks."
+    "live_sha256": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    "reason": "Describe issue-local reasons and operator steps for new human handoffs while retaining cross-node refresh and admission checks."
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",
