@@ -326,6 +326,23 @@ class InstructionContracts(unittest.TestCase):
         for text in ("【QA 阻塞】", "未测项", "可复验条件", "issue comment pin", "pinned_comments"):
             self.assertIn(text, qa)
 
+    def test_qa_distinguishes_public_analytics_ids_from_credential_exposure(self):
+        for surface in ("web", "cli"):
+            with self.subTest(surface=surface):
+                body = instructions.worker_template("multica-qabot-runner", "qa", qa_surface=surface)
+                body = instructions.cli_qa_instructions(body, {"qa_surface": surface})
+                fields = {k: k.lower() for k in instructions.TOKEN.findall(body)}
+                body = instructions.render(body, dict(fields, NODE="qa"))
+                self.assertIn(instructions.CREDENTIAL_POLICY, body)
+                for rule in ("预定义接口类别", "禁贴或截取 URL", "公开项目标识", "PostHog",
+                             "不得仅凭前缀", "不因此报 human 或 wait_guard", "继续原用例",
+                             "拦截阻断必测项", "权限不明", "禁止试探权限",
+                             "疑似私密凭据泄露", "凭据保护规则脱敏报 human"):
+                    self.assertIn(rule, body)
+        doki = instructions.doki_qa_instructions(dict(repository="github.com/raptoravis/dokiworlds", branch="dev"), ".", ".")
+        self.assertIn("[...qa.blockedCounts] 中的方法、接口类别和次数", doki)
+        self.assertNotIn("脱敏方法、路径和次数", doki)
+
     def test_performance_hint_is_advisory_from_intake_through_verification(self):
         for role in ("qa", "issue", "dev", "review", "verify"):
             with self.subTest(role=role):

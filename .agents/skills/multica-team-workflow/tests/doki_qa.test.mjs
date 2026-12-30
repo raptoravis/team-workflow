@@ -1461,6 +1461,41 @@ function creatorFixture(t, slot = 1) {
   return fixture
 }
 
+test('openQA blocks third-party writes without copying identifiers into diagnostics', async t => {
+  const f = creatorFixture(t)
+  const qa = await openQA(f.repo, f.run, f.sha)
+  try {
+    const deny = (url, method = 'POST') => f.route({
+      request: () => ({ method: () => method, url: () => url, headers: () => ({}) }),
+      abort: why => why,
+      continue: () => assert.fail('unexpected write'),
+    })
+    for (const url of [
+      'https://us.i.posthog.com/array/phc_synthetic/config?x=test',
+      'https://untrusted.invalid/api/auth/phx_synthetic',
+    ]) {
+      assert.equal(await deny(url), 'blockedbyclient')
+    }
+    assert.equal(await deny(f.localOrigin + '/api/auth/private-fragment?x=test'), 'blockedbyclient')
+    assert.equal(await deny(f.localOrigin + '/api/auth/id', 'PRIVATE-METHOD'), 'blockedbyclient')
+    assert.deepEqual([...qa.blockedCounts], [['POST external', 2], ['POST auth', 1], ['OTHER auth', 1]])
+    assert.equal(qa.blocked.length, 4)
+    assert.doesNotMatch(JSON.stringify(qa.blocked), /posthog|untrusted|synthetic|fragment|x=test|PRIVATE-METHOD/)
+    const failure = await f.route({
+      request: () => ({
+        method: () => 'POST', url: () => f.localOrigin + '/api/billing/anything',
+        headers: () => { throw Error('unexpected browser error with private details') },
+      }),
+      abort: why => why,
+    })
+    assert.equal(failure, 'blockedbyclient')
+    assert.equal(qa.blocked.at(-1), 'POST billing — QA request failed')
+    assert.equal(qa.blockedCounts.get('POST billing'), 1)
+  } finally {
+    await qa.browser.close()
+  }
+})
+
 test('local Creator import validation retains authentication and refuses gameplay sessions', async t => {
   const f = creatorFixture(t)
   const qa = await openQA(f.repo,f.run,f.sha,{creator:true})
