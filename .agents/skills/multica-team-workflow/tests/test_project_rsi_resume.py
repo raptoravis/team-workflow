@@ -105,6 +105,54 @@ class Resume(unittest.TestCase):
                         dict(mtw_qa_resume=json.dumps(dict(json.loads(meta["mtw_qa_resume"]), run="changed")))):
             self.assertFalse(rsi_queue.eligible(d, dict(item, metadata={**meta, **changes}), self.notice))
 
+    def test_dispatch_routes_three_read_failures_then_pins_new_machine(self):
+        import test_qa_paths as qa
+        io = qa.catalog([qa.path("slot-selection")], fid="save-resume")
+        qa.dispatch(io)
+        item, = qa.sessions(io)
+        m = item["metadata"]
+        io.runtimes.append(dict(io.runtimes[0], id="rt-2", daemon_id="daemon-2"))
+        io.agents.append(dict(io.agents[0], id="spare", runtime_id="rt-2"))
+        pool = io.config["pools"]["qa"]
+        pool.insert(0, dict(pool[0], id="spare", runtime_id="rt-2"))
+        for i in range(3):
+            if i:
+                qa.dispatch(io)
+            ticket = m["mtw_ticket"]
+            run = io.runs[item["id"]][-1]
+            run.update(status="completed", runtime_id="rt-1", issue_id=item["id"],
+                       workspace_id=io.config["workspace"], created_at=f"2026-12-18T12:00:0{i}Z")
+            m["mtw_result"] = m["mtw_submit_comment"] = ticket + ":retry"
+            m["mtw_qa_retry_reason"] = ticket + ":save_read"
+            m["mtw_qa_reads"] = json.dumps(dict(ticket=ticket, run=run["id"], safe=True,
+                                               counts=dict(dict.fromkeys(health.COUNTERS, 0), slots_failed=3)))
+            with patch.object(rsi_queue, "available", return_value=True):
+                qa.dispatch(io)
+        self.assertTrue(rsi_queue.pending(item))
+        self.assertEqual(len(qa_paths.exhausted_resume(item)["read_only"]), 3)
+        intent = dict(ticket=ticket, original_run=run["id"], description=cases.digest(item["description"]),
+                      restart=dict(agent="spare", daemon="daemon-2"))
+        cases.save(self.f.home / cases.JOURNAL, dict(scope=io.scope, cases={"c":dict(issue=item["id"], resume_intent=intent)}))
+        item.update(status="todo", assignee_id=None)
+        del m[rsi_queue.PENDING]
+        original = qa.nd.NativeDispatcher._qa_restart
+
+        def lookup(dispatcher, current, resume):
+            with patch.object(dispatcher, "runtime_home", self.f.home):
+                return original(dispatcher, current, resume)
+
+        with patch.object(qa.nd.NativeDispatcher, "_qa_restart", lookup):
+            qa.dispatch(io)
+            self.assertTrue(json.loads(m["mtw_native_claim"])["qa_restart"])
+            self.assertEqual(item["assignee_id"], "spare")
+            m["mtw_result"] = m["mtw_submit_comment"] = m["mtw_ticket"] + ":retry"
+            io.runs[item["id"]][-1].update(status="completed", runtime_id="rt-2")
+            qa.dispatch(io)
+            self.assertEqual(qa_paths.resume_record(item)["agent"], "spare")
+            qa.dispatch(io)
+            self.assertEqual(item["assignee_id"], "spare")
+            self.assertNotIn("qa_restart", json.loads(m["mtw_native_claim"]))
+
     def test_verified_restart_is_one_shot_and_preserves_origin(self):
         self.assertTrue(self.recover()["restart"])
         self.assertIsNone(self.recover())
