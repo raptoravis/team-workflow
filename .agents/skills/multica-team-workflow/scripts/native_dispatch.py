@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import dispatch_metrics
+import worker_routing
 import dispatch_recovery
 import human_guidance
 import technical_handoff
@@ -738,6 +739,10 @@ class NativeDispatcher:
         self._runtimes_by_id = {}
         self._pool_status = {}
         self._last_assigned = {}
+        self._routing_issues = set()
+        self._routing_history = {}
+        self._worker_profiles = {}
+        self._selection = {}
         self._assigned_files = {}
         self._control_meta = {}
         self._dev_bypasses = 0
@@ -787,6 +792,8 @@ class NativeDispatcher:
                 return
             row = dispatch_metrics.event(item, kind, self.io.now(), claim=claim, reason=reason)
             if row:
+                if kind == "assigned" and reason in worker_routing.REASONS:
+                    row["selection"] = reason
                 self._observations.append(row)
         except dispatch_metrics.ERRORS:
             self._note("progress_observation_unavailable")
@@ -1410,6 +1417,7 @@ class NativeDispatcher:
 
     def _agent_active_tasks(self, agent_id, *, first_only=False):
         tasks = []
+        history = None if first_only else self._routing_history.get(agent_id)
         for rows in multica_api.agent_task_pages(self.io.cli, agent_id):
             for row in rows:
                 if not isinstance(row, dict) or not row.get("id"):
@@ -1418,6 +1426,8 @@ class NativeDispatcher:
                     tasks.append(row)
                     if first_only:
                         return tasks
+                elif history is not None:
+                    history.add(row)
         return tasks
 
     def _worker_load(self, agent_id):
@@ -2473,6 +2483,8 @@ class NativeDispatcher:
 
     def _inspect_pools(self):
         occupied_by_agent = {}
+        self._routing_history = {}
+        self._worker_profiles = {}
         if self.runtime_home:
             from dispatch_runtime import parallel_reads
             inventory = parallel_reads({
@@ -2480,6 +2492,16 @@ class NativeDispatcher:
                 "runtimes": lambda: self.io.cli("runtime", "list"),
             })
             agents, runtimes = inventory["agents"], inventory["runtimes"]
+            if self.mode != "audit" and any(len(pool) > 1 for pool in self.pools.values()):
+                stamp = self.io.now().timestamp()
+                known = self._routing_issues | worker_routing.recent_issues(self.runtime_home, self.scope, stamp)
+                if len(known) >= worker_routing.MIN_ISSUES:
+                    actual = {a["id"]: a.get("runtime_id") for a in agents}
+                    self._routing_history = {
+                        w["id"]: worker_routing.History(self.workspace, w["id"], w["runtime_id"], known, stamp)
+                        for pool in self.pools.values() if len(pool) > 1 for w in pool
+                        if w.get("runtime_id") and actual.get(w["id"]) == w["runtime_id"]
+                    }
             ids = {w["id"] for role, members in self.pools.items() for w in members
                    if self.mode == "audit"
                    or (self.mode == "dev" and self.unified_intake)
@@ -2689,6 +2711,8 @@ class NativeDispatcher:
                     )
                 )
             status[role] = role_list
+        self._worker_profiles = {aid: history.profile() for aid, history in self._routing_history.items()}
+        self._routing_history = {}
         self._pool_status = status
         return status
 
@@ -2834,7 +2858,10 @@ class NativeDispatcher:
             bound = dict(claim, run_id=tip["id"], state="assigned",
                          prior_run_ids=[*claim["prior_run_ids"], *earlier])
             self._set_meta(issue_id, "mtw_native_claim", compact_json(bound))
-            self._observe(item, "assigned", claim=bound)
+            reason = self._selection.pop((issue_id, worker["id"]), None)
+            if reason:
+                self._note("worker_preference", issue=issue_id, role=role, reason=reason)
+            self._observe(item, "assigned", claim=bound, reason=reason)
         return True
 
     def _same_daemon_workers(self, role, daemon_id, ws_root=None, *, item=None):
@@ -2923,11 +2950,27 @@ class NativeDispatcher:
         if not eligible:
             return None
         # Stable sorting keeps the rotating order on ties, including within a trial arm.
-        eligible.sort(key=lambda w: (
-            w["id"] != preferred_id,
-            bool(preferred_daemon_id) and w["daemon_id"] != preferred_daemon_id,
-            (w["occupied"] + w["reserved"]) / w["limit"],
-        ))
+        def rank(w):
+            return (w["id"] != preferred_id,
+                    bool(preferred_daemon_id) and w["daemon_id"] != preferred_daemon_id,
+                    (w["occupied"] + w["reserved"]) / w["limit"])
+
+        eligible.sort(key=rank)
+        if not trial and self.runtime_home and item and len(eligible) > 1:
+            tied = [w for w in eligible if rank(w) == rank(eligible[0])]
+            labels, meta = issue_labels(item), issue_meta(item)
+            prior = parse_json_str(meta.get("mtw_native_claim"))
+            retry_agent = None
+            if (isinstance(prior, dict) and prior.get("role") == role and prior.get("run_id")
+                    and prior.get("ticket") and prior["ticket"] == meta.get("mtw_consumed") == meta.get("mtw_ticket")
+                    and any(meta.get("mtw_native_retries") == str(n) for n in range(1, POLICY["infrastructure_retry_budget"]))
+                    and meta.get("mtw_native_retry_run") == prior["run_id"]):
+                retry_agent = prior.get("agent")
+            complex_work = bool(retry_agent or parse_attempt(labels) or CI_REPAIR_LABEL in labels or len(_paths(item)) >= 8)
+            chosen, reason = worker_routing.choose(tied, self._worker_profiles, complex_work=complex_work,
+                                                   last=last, retry_agent=retry_agent)
+            self._selection[item["id"], chosen["id"]] = reason
+            return chosen
         if not trial:
             return eligible[0]
         from model_trial import choose
@@ -8801,6 +8844,11 @@ class NativeDispatcher:
                         if "ci" in self.report:
                             self.report["ci"]["waiting_reason"] = "pending_ci_intake_recovery"
                 open_issues = self._list_issues(include_closed=False)
+                self._routing_issues = {
+                    row["id"] for row in open_issues if row.get("project_id") == self.project
+                    and row["id"] != self.control_id and issue_meta(row).get("mtw_native_scope") == self.scope
+                    and not issue_labels(row) & (self.excluded_labels | {CONTROL_LABEL})
+                }
                 window, stop = self._sync_work_schedule(open_issues)
                 if stop:
                     self.report["exit_reason"] = stop

@@ -216,6 +216,10 @@ def progress_summary(stats):
                          ci="CI", policy="策略", other="其他")
             lines.append("首次转人工原因 " + "、".join(
                 f"{names[code]} {count} 张" for code, count in Counter(current["human_causes"]).most_common(4)))
+        preferred = current.get("worker_preferences") or {}
+        if preferred:
+            lines.append(f"同负载下调整派单 {sum(preferred.values())} 次，其中稳定性 {preferred.get('reliability', 0)} 次，"
+                         f"耗时 {preferred.get('duration', 0)} 次，重试换节点 {preferred.get('retry_alternate', 0)} 次")
         waits = current["dispatch_wait_seconds"]
         ranked = [stage for stage, row in waits.items() if row["count"] >= 3]
         if ranked:
