@@ -126,18 +126,30 @@ def _source(cli, cfg, env, iid, kind):
     return item, run
 
 
+def _parse_uuid(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        return None
+
+
 def submit(cli, cfg, env, *, issue_id, kind):
     from intake_handoff import publish_issuebot, resolve_label_ids
-    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*-\d+", issue_id):
+    resolved = _parse_uuid(issue_id)
+    # Only canonical UUIDs take precedence over a matching issue key. UUID()
+    # also accepts arbitrary hyphen placement in 32 hex digits.
+    if (isinstance(issue_id, str) and resolved != issue_id.lower()
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*-\d+", issue_id)):
         named = cli("issue", "get", issue_id, "--fields", "id,identifier,workspace_id,project_id")
         if (named.get("identifier") != issue_id.upper() or named.get("workspace_id") != cfg["workspace"]
                 or named.get("project_id") != cfg["project"]):
             raise IntakeRejected("工单号与工作区或项目不匹配")
-        issue_id = named["id"]
-    try:
-        issue_id = str(uuid.UUID(issue_id))
-    except ValueError:
-        raise IntakeRejected("缺少有效的原单编号或 UUID") from None
+        resolved = _parse_uuid(named.get("id"))
+    if not resolved:
+        raise IntakeRejected("缺少有效的原单编号或 UUID")
+    issue_id = resolved
     if kind not in KINDS:
         raise IntakeRejected("不支持此工单类型")
     scope = cfg["native_scope"]

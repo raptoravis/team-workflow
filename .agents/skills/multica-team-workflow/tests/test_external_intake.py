@@ -7,7 +7,6 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
@@ -26,7 +25,8 @@ class ExternalIntakeTest(unittest.TestCase):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
-        self.iid = str(uuid.uuid4())
+        # A letter prefix and all-decimal tail also match the issue-key pattern.
+        self.iid = "a1234567-1111-4444-8888-012345678901"
         self.item = self.cli.add_issue(self.iid, title="本地 CLI 提交游戏", creator_type="agent", creator_id="external",
                                        assignee="issue-1", desc="以同一作品 ID 验证两版。")
         self.item.update(assignee_type="agent", identifier="DOKI-204")
@@ -62,6 +62,32 @@ class ExternalIntakeTest(unittest.TestCase):
     def submit(self, api=None, kind="feature"):
         return intake.submit(api or self.api, self.cfg, self.env, issue_id=self.iid, kind=kind)
 
+    def test_uuid_with_numeric_tail_skips_issue_key_lookup(self):
+        def direct(*args, **kwargs):
+            if args[:2] == ("issue", "get") and args[2] != self.cfg["control_issue"]:
+                self.assertEqual(args[2], self.iid)
+                self.assertNotIn("--fields", args)
+            return self.api(*args, **kwargs)
+
+        for value in (self.iid, self.iid.upper(), self.iid.replace("-", "")):
+            with self.subTest(value=value):
+                result = intake.submit(direct, self.cfg, self.env, issue_id=value, kind="feature")
+                self.assertEqual(result["id"], self.iid)
+        self.assertEqual(len(self.cli.comments[self.iid]), 1)
+
+    def test_hex_issue_key_with_32_digits_still_requires_exact_lookup(self):
+        # uuid.UUID accepts arbitrary hyphen placement, including this issue key.
+        key = "ABCDEF0123456789ABCDEF012345-1234"
+        self.item["identifier"] = key
+
+        def resolve(*args, **kwargs):
+            if args[:3] == ("issue", "get", key.lower()):
+                return self.item
+            return self.api(*args, **kwargs)
+
+        result = intake.submit(resolve, self.cfg, self.env, issue_id=key.lower(), kind="feature")
+        self.assertEqual(result["id"], self.iid)
+
     def test_identifier_requires_exact_key_even_when_cli_matches_by_number(self):
         def resolve(*args, **kwargs):
             if args[:2] == ("issue", "get") and args[2] in ("DOKI-204", "WRONG-204"):
@@ -71,6 +97,15 @@ class ExternalIntakeTest(unittest.TestCase):
             intake.submit(resolve, self.cfg, self.env, issue_id="WRONG-204", kind="feature")
         result = intake.submit(resolve, self.cfg, self.env, issue_id="DOKI-204", kind="feature")
         self.assertEqual(result["id"], self.iid)
+
+    def test_issue_key_rejects_wrong_scope_or_invalid_resolved_uuid_before_writes(self):
+        for change in (dict(workspace_id="other"), dict(project_id="other"), dict(id="not-a-uuid"), dict(id=None)):
+            def resolve(*args):
+                self.assertEqual(args[:3], ("issue", "get", "DOKI-204"))
+                return dict(self.item, **change)
+
+            with self.subTest(change=change), self.assertRaises(intake.IntakeRejected):
+                intake.submit(resolve, self.cfg, self.env, issue_id="DOKI-204", kind="feature")
 
     def verify(self):
         return self.verifier._validate_source(self.item, contract.issue_labels(self.item))
