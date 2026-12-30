@@ -1475,7 +1475,7 @@ class NativeVerifier:
         row = parse_json_str(issue_meta(refreshed).get("mtw_baseline_regression"))
         return row if isinstance(row, dict) and row.get("ticket") == ticket else None
 
-    def _post_comment(self, body, baseline_meta=None):
+    def _post_comment(self, body, baseline_meta=None, *, claim):
         if not body:
             return False
         if isinstance(baseline_meta, dict) and baseline_meta.get("identifier") and baseline_meta.get("issue"):
@@ -1484,7 +1484,8 @@ class NativeVerifier:
                 body = body.replace("{{MTW_BASELINE_ISSUE}}", mention)
             elif baseline_meta["identifier"] not in body:
                 body = body + f"\n\n- 基线回归跟踪单：{mention}"
-        self.io.cli("issue", "comment", "add", self.issue_id, "--content-stdin", stdin=body)
+        from dispatch_runtime import post_worker_comment
+        post_worker_comment(self.io.cli, self.issue_id, body, claim)
         return True
 
     def report_failure(self, ticket, outcome, *, comment_file=None):
@@ -1551,7 +1552,7 @@ class NativeVerifier:
                 reasons.append("ownership_changed")
         if reasons:
             return dict(action="report-failure", ok=False, reasons=reasons)
-        comment_posted = self._post_comment(comment_body) if comment_body else False
+        comment_posted = self._post_comment(comment_body, claim=ctx["claim"]) if comment_body else False
         self._publish_result(ticket, outcome, meta)
         res = dict(action="report-failure", ok=True, ticket=ticket, outcome=outcome)
         if comment_file is not None:
@@ -1944,7 +1945,7 @@ class NativeVerifier:
                 f"- **提交 SHA**：`{commit_sha}`\n"
                 f"- **票据**：`{ticket}`"
             )
-            comment_posted = self._post_comment(summary_md)
+            comment_posted = self._post_comment(summary_md, claim=ctx["claim"])
         self._report_result(ticket, "published")
         return dict(
             action="deliver",
@@ -2034,7 +2035,7 @@ class NativeVerifier:
 
     MERGEABILITY_POLL_DELAYS = (1.0, 4.0, 6.0, 7.0)
 
-    def _ci_auto_comment(self, *, enabled, stage, outcome, pr_num, url="", pr_state="", merged="", reason="", ticket=""):
+    def _ci_auto_comment(self, *, enabled, stage, outcome, pr_num, claim, url="", pr_state="", merged="", reason=""):
         if not enabled:
             return False
         pr_ref = f"[#{pr_num}]({url})" if url else f"`#{pr_num}`"
@@ -2043,9 +2044,8 @@ class NativeVerifier:
             lines.append(f"- **合并提交 SHA**：`{merged}`")
         if reason:
             lines.append(f"- **说明**：`{reason}`")
-        if ticket:
-            lines.append(f"- **票据**：`{ticket}`")
-        return self._post_comment("\n".join(lines))
+        lines.append(f"- **票据**：`{claim['ticket']}`")
+        return self._post_comment("\n".join(lines), claim=claim)
 
     def ci(self, *, auto_comment=False):
         ctx = self._load_context()
@@ -2164,7 +2164,7 @@ class NativeVerifier:
                 self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
                 posted = self._ci_auto_comment(
                     enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
-                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
                 )
                 self._report_result(ticket, "awaiting_merge")
                 return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED",
@@ -2183,7 +2183,7 @@ class NativeVerifier:
                 self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}", ticket=ticket)
                 posted = self._ci_auto_comment(
                     enabled=auto_comment, stage=stage, outcome="merged", pr_num=pr_num,
-                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
                 )
                 self._report_result(ticket, "merged")
                 return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid,
@@ -2191,7 +2191,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
-                url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
             )
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid,
@@ -2248,7 +2248,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_ci", pr_num=pr_num,
-                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="mergeability_unknown", ticket=ticket,
+                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="mergeability_unknown", claim=claim,
             )
             self._report_result(ticket, "awaiting_ci")
             return dict(action="ci", outcome="awaiting_ci", pr=pr_num, reasons=["mergeability_unknown"],
@@ -2261,7 +2261,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_ci", pr_num=pr_num,
-                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="ci_running", ticket=ticket,
+                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="ci_running", claim=claim,
             )
             self._report_result(ticket, "awaiting_ci")
             return dict(action="ci", outcome="awaiting_ci", pr=pr_num,
@@ -2280,7 +2280,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
-                url=pr.get("url", ""), pr_state="OPEN", reason="manual_merge", ticket=ticket,
+                url=pr.get("url", ""), pr_state="OPEN", reason="manual_merge", claim=claim,
             )
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="OPEN", mode="manual",
@@ -2380,7 +2380,7 @@ class NativeVerifier:
                 self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}", ticket=ticket)
                 posted = self._ci_auto_comment(
                     enabled=auto_comment, stage=stage, outcome="merged", pr_num=pr_num,
-                    url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                    url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
                 )
                 self._report_result(ticket, "merged")
                 return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid,
@@ -2388,7 +2388,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
-                url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
             )
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid,
@@ -2613,7 +2613,7 @@ class NativeVerifier:
             if meta.get("mtw_tested") != tested_val:
                 self._set_meta(self.issue_id, "mtw_tested", tested_val, ticket=ticket)
             baseline_meta = self._baseline_for_ticket(ticket) if baseline_report is not None else None
-            comment_posted = self._post_comment(comment_body, baseline_meta) if comment_body else False
+            comment_posted = self._post_comment(comment_body, baseline_meta, claim=ctx["claim"]) if comment_body else False
             self._report_result(ticket, "tested")
             res = dict(action="finalize", outcome="tested", mtw_tested=tested_val)
             if baseline_meta and baseline_meta.get("identifier"):
@@ -2675,7 +2675,7 @@ class NativeVerifier:
             if meta.get("mtw_verified") != verified_val:
                 self._set_meta(self.issue_id, "mtw_verified", verified_val, ticket=ticket)
             baseline_meta = self._baseline_for_ticket(ticket) if baseline_report is not None else None
-            comment_posted = self._post_comment(comment_body, baseline_meta) if comment_body else False
+            comment_posted = self._post_comment(comment_body, baseline_meta, claim=ctx["claim"]) if comment_body else False
             self._report_result(ticket, "passed")
             res = dict(action="finalize", outcome="passed", mtw_verified=verified_val)
             if baseline_meta and baseline_meta.get("identifier"):

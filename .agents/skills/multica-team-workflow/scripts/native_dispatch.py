@@ -529,9 +529,26 @@ def compact_json(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
-def _intake_evidence(raw):
-    # The full request remains in mtw_intake_requests and Issuebot's claim.
+def _evidence_digest(raw):
+    # Keep only a digest in the marker. Platform metadata has an 8 KiB limit.
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+# Keep these inputs until the handoff is consumed. An interruption must not
+# invalidate the only proof that the previous worker finished successfully.
+_INTAKE_EVIDENCE_KEYS = ("mtw_intake_after", "mtw_intake_requests", "mtw_intake_receipt")
+_DELIVERY_EVIDENCE_KEYS = ("mtw_review_input", "mtw_delivery", "mtw_tested", "mtw_reviewed")
+
+
+def _retire_fields(plan):
+    ticket = plan.get("ticket")
+    if not ticket or plan.get("already_consumed") or not plan.get("owner"):
+        return ()
+    if plan.get("result") == ticket + ":done" and plan.get("next_status") in ("todo", "in_review"):
+        return _INTAKE_EVIDENCE_KEYS
+    if plan.get("result") == ticket + ":published" and "mtw:verify:ci" in plan.get("add_labels", ()):
+        return _DELIVERY_EVIDENCE_KEYS
+    return ()
 
 
 def parse_attempt(labels_set):
@@ -1214,6 +1231,16 @@ class NativeDispatcher:
             try:
                 reply = self.io.cli("issue", "metadata", "set", issue_id, "--key", key, "--type", "string", "--value", value)
                 break
+            except (TimeoutError, subprocess.TimeoutExpired):
+                # The server can apply a write before the CLI times out.
+                # Confirm that exact value or leave recovery to the next pass.
+                with multica_api.uncached_reads():
+                    fresh = self._get_issue(issue_id)
+                if fresh.get("id") != issue_id or issue_meta(fresh).get(key) != value:
+                    raise
+                if issue_id == self.control_id:
+                    self._control_meta = issue_meta(fresh)
+                return fresh
             except RuntimeError as exc:
                 if self._is_metadata_capacity_error(exc):
                     raise IssueMetadataCapacityError(issue_id, key) from exc
@@ -2650,14 +2677,61 @@ class NativeDispatcher:
             and (w["occupied"] + w["reserved"]) < w["limit"]
         )
 
-    def _assign_worker(self, issue_id, worker):
-        """Only an assignment spends a turn. Probes and rejected claims do not."""
-        self._assign(issue_id, worker["id"])
+    def _assign_worker(self, issue_id, worker, claim):
+        """Assign once and bind only the unique new Run chain, even after a lost response."""
+        lost = None
+        try:
+            self._assign(issue_id, worker["id"])
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, RuntimeError) and not multica_api.is_transient_transport_error(exc):
+                raise
+            lost = exc
+        # Reserve capacity before any further I/O. A failed read is not proof
+        # of a free worker and never authorizes another assignment.
         worker["reserved"] += 1
+        tip = None
+        if not self.dry_run:
+            with multica_api.uncached_reads():
+                if self.runtime_home or lost:
+                    snapshot = multica_api.parallel_reads({
+                        "issue": lambda: self._get_issue(issue_id),
+                        "history": lambda: self._issue_runs(issue_id),
+                    })
+                    fresh, history = snapshot["issue"], snapshot["history"]
+                    meta = issue_meta(fresh)
+                    if (fresh.get("id") != issue_id or fresh.get("project_id") != self.project
+                            or fresh.get("assignee_id") != worker["id"] or fresh.get("blocked_count")
+                            or fresh.get("assignee_type") == "member"
+                            or fresh.get("status") != ("in_review" if claim.get("stage") else "in_progress")
+                            or issue_labels(fresh) & (self.excluded_labels | {NEED_HUMAN_LABEL})
+                            or meta.get("mtw_native_scope") != self.scope or meta.get("mtw_ticket") != claim["ticket"]
+                            or meta.get("mtw_consumed") == claim["ticket"]
+                            or parse_json_str(meta.get("mtw_native_claim")) != claim):
+                        if lost:
+                            raise lost
+                        self._blocked_handoff(fresh, "claim_assignee_mismatch")
+                        return False
+                else:
+                    history = self._issue_runs(issue_id)
+                prior = set(claim["prior_run_ids"])
+                tip, earlier = resolve_prepared_run_chain(prior, worker["id"], history)
+                if tip and (not prior <= {r["id"] for r in history}
+                            or any(r.get("issue_id", issue_id) != issue_id or r.get("workspace_id", self.workspace) != self.workspace
+                                   or (r["id"] in prior and r.get("status") not in RUN_TERMINAL) for r in history)):
+                    tip = None
+                if lost:
+                    if not tip or self._check_control_safe_for_write():
+                        raise lost
+                    self._note("recovered_assignment_response", issue=issue_id)
         self.report["dispatched"] += 1
         role = worker["role"]
         if len(self.pools[role]) > 1:
             self._last_assigned[role] = worker["id"]
+        if tip:
+            bound = dict(claim, run_id=tip["id"], state="assigned",
+                         prior_run_ids=[*claim["prior_run_ids"], *earlier])
+            self._set_meta(issue_id, "mtw_native_claim", compact_json(bound))
+        return True
 
     def _same_daemon_workers(self, role, daemon_id, ws_root=None, *, item=None):
         result = []
@@ -3182,18 +3256,21 @@ class NativeDispatcher:
         iid = item["id"]
         meta = dict(issue_meta(item))
         cur_labels = issue_labels(item)
-        post_deliver = "mtw:verify:ci" in add_labels and "mtw:verify:deliver" in cur_labels
+        post_deliver = ("mtw:verify:ci" in add_labels and
+                        ("mtw:verify:deliver" in cur_labels or meta.get("mtw_result") == f"{ticket}:published"))
         pre_clear = self._reclaimable_meta_keys(
             meta, cur_labels, next_status=next_status, add_labels=add_labels,
             extra_meta=extra_meta, clear_meta=clear_meta, emergency=False,
         )
+        if post_deliver:
+            pre_clear = [k for k in pre_clear if k not in _DELIVERY_EVIDENCE_KEYS]
         pre_clear_set = set(pre_clear)
         clear_keys = [
             k for k in dict.fromkeys([
                 *clear_meta,
                 "mtw_observation_wait",
                 *(("mtw_candidate_files",) if next_status == "done" or "mtw:verify:stage-2" in add_labels else ()),
-                *(("mtw_review_input", "mtw_delivery", "mtw_tested", "mtw_reviewed") if post_deliver else ()),
+                *(_DELIVERY_EVIDENCE_KEYS if post_deliver else ()),
             ])
             if k not in pre_clear_set
         ]
@@ -3201,12 +3278,13 @@ class NativeDispatcher:
         actual_remove = [n for n in remove_labels if n in cur_labels and n not in add_labels]
         retry_run = (extra_meta or {}).get("mtw_native_retry_run")
         retry_count = (extra_meta or {}).get("mtw_native_retries")
+        already_consumed = meta.get("mtw_consumed") == ticket
         if self.runtime_home and extra_meta:
             extra_meta = {key: value for key, value in extra_meta.items() if meta.get(key) != value}
         if not self.dry_run:
             # Pre-marker reclaim, prepared marker, consumption and cleanup plus conditional writes.
             required = (
-                3 + len(pre_clear) + len(actual_add) + len(actual_remove) + len(extra_meta or {})
+                2 + int(not already_consumed) + len(pre_clear) + len(actual_add) + len(actual_remove) + len(extra_meta or {})
                 + sum(k in meta for k in clear_keys) + int(next_key is not None)
                 + int(next_status == "done") + int(item.get("status") != next_status)
                 + int(bool(unassign and item.get("assignee_id")))
@@ -3216,7 +3294,6 @@ class NativeDispatcher:
         for k in pre_clear:
             self._delete_meta(iid, k)
             meta.pop(k, None)
-        already_consumed = meta.get("mtw_consumed") == ticket
         handoff_doc = dict(
             ticket=ticket,
             owner=item.get("assignee_id"),
@@ -3233,6 +3310,11 @@ class NativeDispatcher:
         if retry_run:
             # The count and Run ID below are separate metadata writes.
             handoff_doc.update(retry_run=retry_run, retry_count=retry_count)
+        retire = {k: _evidence_digest(meta[k]) for k in _retire_fields(handoff_doc) if k in clear_keys and k in meta}
+        if retire:
+            handoff_doc["retire"] = retire
+            if technical_handoff.WAIT in (extra_meta or {}):
+                handoff_doc["dependencies"] = _evidence_digest(extra_meta[technical_handoff.WAIT])
         if already_consumed:
             pending_clear = [k for k in clear_keys if k in meta]
             if pending_clear:
@@ -3245,13 +3327,13 @@ class NativeDispatcher:
             cur_labels=cur_labels,
             next_status=next_status,
             add_labels=add_labels,
-            extra_meta=extra_meta,
+            extra_meta={**(extra_meta or {}), **retire},
             clear_meta=clear_meta,
         )
         for k, v in (extra_meta or {}).items():
             self._set_meta(iid, k, v)
         for k in clear_keys:
-            if k in meta:
+            if k in meta and k not in retire:
                 self._delete_meta(iid, k)
                 meta.pop(k, None)
         for name in actual_add:
@@ -3260,7 +3342,8 @@ class NativeDispatcher:
             self._remove_label(iid, name)
         if next_key is not None:
             self._set_meta(iid, "mtw_next", next_key)
-        self._set_meta(iid, "mtw_consumed", ticket)
+        if not already_consumed:
+            self._set_meta(iid, "mtw_consumed", ticket)
         if next_status == "done":
             handoff_doc["phase"] = "completion_submitted"
             self._set_meta(iid, "mtw_native_handoff", compact_json(handoff_doc))
@@ -3269,6 +3352,10 @@ class NativeDispatcher:
     def _finish_handoff(self, item, plan, *, unassign, recovering=False):
         iid = item["id"]
         ticket, next_status, next_key = plan["ticket"], plan["next_status"], plan.get("next_key")
+        if "retire" in plan and not self.dry_run:
+            item = self._retire_handoff_inputs(item, plan)
+            if not item:
+                return
         if item.get("status") != next_status:
             self._set_status(iid, next_status)
             if recovering and not self._handoff_current(item, next_status, item.get("assignee_id")):
@@ -3319,11 +3406,45 @@ class NativeDispatcher:
                               ("mtw_native_claim", "mtw_merge_request", "mtw_published", "mtw_pr", "mtw_candidate", "mtw_remote"))
                       and issue_labels(fresh) == issue_labels(item)
                       and (issue_labels(fresh) & STAGE_LABELS) in ({"mtw:verify:ci"}, {PR_MERGE_STAGE}))
-        if not next_key and not merge_poll:
+        dependency_poll = (not next_key and next_status == "todo" and TESTCASE_LABEL in labels
+                           and technical_handoff.WAIT in current and plan.get("result") == ticket + ":done")
+        if not next_key and not merge_poll and not dependency_poll:
             return None
-        if not self._is_dev_lane_issue(fresh) or (not merge_poll and not self._matches_next(fresh, ticket, next_key)):
+        if not self._is_dev_lane_issue(fresh) or (next_key and not self._matches_next(fresh, ticket, next_key)):
             return None
         return fresh
+
+    def _retire_handoff_inputs(self, item, plan):
+        """Finish only the allow-listed, unchanged inputs of a confirmed transition."""
+        iid, ticket = item["id"], plan["ticket"]
+        retire = plan["retire"]
+        if not isinstance(retire, dict) or not retire or not set(retire) <= set(_retire_fields(plan)):
+            self._blocked_handoff(item, "handoff_evidence_mismatch")
+            return
+        current = self._get_issue(iid)
+        pending = set(retire)
+        while True:
+            meta = issue_meta(current)
+            if (current.get("id") != iid or current.get("project_id") != self.project
+                    or current.get("assignee_id") != item.get("assignee_id")
+                    or current.get("status") != item.get("status") or current.get("blocked_count")
+                    or issue_labels(current) & (self.excluded_labels | {NEED_HUMAN_LABEL})
+                    or meta.get("mtw_ticket") != ticket or meta.get("mtw_consumed") != ticket
+                    or meta.get("mtw_native_scope") != self.scope or meta.get("mtw_result") != plan.get("result")
+                    or meta.get("mtw_native_claim") != issue_meta(item).get("mtw_native_claim")
+                    or parse_json_str(meta.get("mtw_native_handoff")) != plan
+                    or (plan["next_key"] and not self._matches_next(current, ticket, plan["next_key"]))
+                    or ("dependencies" in plan and _evidence_digest(meta.get(technical_handoff.WAIT, "")) != plan["dependencies"])
+                    or any(k in meta and (k not in pending or _evidence_digest(meta[k]) != digest)
+                           for k, digest in retire.items())):
+                self._blocked_handoff(item, "handoff_evidence_mismatch")
+                return
+            pending.intersection_update(meta)
+            if not pending:
+                return current
+            key = min(pending)
+            pending.remove(key)
+            current = self._delete_meta(iid, key)
 
     def _cleanup_after_merge(self, item, *, pr_head_branch=None, pr_head_sha=None, remote_only=False):
         """Best-effort post-merge cleanup of local worktree, local branch, and remote branch."""
@@ -3391,7 +3512,7 @@ class NativeDispatcher:
         field = POLICY["stage_inputs"].get(stage)
         if stage == INTAKE_STAGE and evidence.startswith("sha256:"):
             raw = meta.get(field)
-            return isinstance(raw, str) and bool(raw) and _intake_evidence(raw) == evidence
+            return isinstance(raw, str) and bool(raw) and _evidence_digest(raw) == evidence
         return bool(field and evidence and meta.get(field) == evidence)
 
     @staticmethod
@@ -3445,7 +3566,10 @@ class NativeDispatcher:
                     or not isinstance(plan.get("add_labels"), list)
                     or not isinstance(plan.get("remove_labels"), list)
                     or not isinstance(raw_clear, list)
-                    or any(not isinstance(n, str) for n in (*plan["add_labels"], *plan["remove_labels"], *raw_clear))):
+                    or any(not isinstance(n, str) for n in (*plan["add_labels"], *plan["remove_labels"], *raw_clear))
+                    or not set(raw_clear) <= {"mtw_native_wait", "mtw_candidate_files", "mtw_observation_wait"}
+                    or any(n not in ("mtw:verify:ci", "mtw:verify:stage-2") and not ATTEMPT_RE.fullmatch(n)
+                           for n in (*plan["add_labels"], *plan["remove_labels"]))):
                 self._blocked_handoff(item, "handoff_state_mismatch")
                 return
             if self._issue_runs(iid, active=True) or self._check_control_safe_for_write():
@@ -3501,6 +3625,8 @@ class NativeDispatcher:
         if not self._handoff_current(item, item.get("status"), item.get("assignee_id")):
             return
         required = 1 + int(item.get("status") != target) + int(bool(item.get("assignee_id")))
+        if isinstance(plan.get("retire"), dict):
+            required += len(plan["retire"].keys() & meta.keys())
         if not self.dry_run and self.writes + required > self.write_limit:
             raise WriteBudgetExhausted("Insufficient write budget to resume handoff")
         self._note("resume_handoff", issue=iid, next_status=target)
@@ -3700,23 +3826,13 @@ class NativeDispatcher:
         self._set_meta(item["id"], "mtw_ticket", ticket)
         if fresh.get("status") != target_status:
             self._set_status(item["id"], target_status)
-        self._assign_worker(item["id"], worker)
+        if not self._assign_worker(item["id"], worker, claim):
+            return False
         if self.runtime_home and stage in OVERLAP_STAGES:
             # A confirmed assignment is fresh even if its pre-dispatch hint had expired.
             for path in _paths(fresh):
                 self._assigned_files[path] = fresh.get("identifier") or fresh["id"]
 
-        if not self.dry_run:
-            runs = self._issue_runs(item["id"], active=False)
-            prior_set = set(prior_runs)
-            new_runs = [
-                r for r in runs
-                if r.get("id") not in prior_set and r.get("agent_id") == worker["id"]
-            ]
-            if len(new_runs) == 1:
-                claim["run_id"] = new_runs[0]["id"]
-                claim["state"] = "assigned"
-                self._set_meta(item["id"], "mtw_native_claim", compact_json(claim))
         self._note("dispatched", issue=item.get("identifier", item["id"]), role=role, agent=worker["name"], ticket=ticket)
         return True
 
@@ -4525,7 +4641,7 @@ class NativeDispatcher:
                 expected_ticket=ticket,
                 expected_ids=expected_ids,
             )
-            if not reqs or not receipt:
+            if not reqs or not receipt or (claim and "input" in claim and claim["input"] != meta.get("mtw_intake_requests")):
                 return None, "invalid_intake_receipt"
             return meta.get("mtw_intake_receipt", ""), None
         if role == "scan" and result == "verify":
@@ -4831,7 +4947,9 @@ class NativeDispatcher:
         if role == "issue" and result == "done" and stage == INTAKE_STAGE and TESTCASE_LABEL in labels_set:
             after = (meta.get("mtw_intake_after") or "human").strip().lower()
             cand = meta.get("mtw_candidate", "")
-            if after == "review" and parse_candidate(cand):
+            candidate = parse_candidate(cand)
+            source = parse_intake_requests(meta.get("mtw_intake_requests"))
+            if after == "review" and candidate and source and candidate["dev_ticket"] == source.get("ticket"):
                 return self._complete_handoff(
                     item,
                     ticket=ticket,
@@ -4895,6 +5013,8 @@ class NativeDispatcher:
             else:
                 if result == "reverify":
                     ev = meta.get("mtw_published", "")
+                if next_stage == INTAKE_STAGE:
+                    ev = _evidence_digest(ev)
                 next_key = f"{ticket}|{next_stage}|{ev}"
         elif next_status == "todo":
             next_key = f"{ticket}||{meta.get('mtw_published') or meta.get('mtw_candidate') or ''}"
@@ -5345,15 +5465,8 @@ class NativeDispatcher:
             self._release_merge_slot_if_held(ticket)
             raise
         self._set_meta(iid, "mtw_ticket", ticket)
-        self._assign_worker(iid, verify_w)
-        if not self.dry_run:
-            runs = self._issue_runs(iid, active=False)
-            new_runs = [r for r in runs if r.get("id") not in set(prior_runs) and r.get("agent_id") == verify_w["id"]]
-            if len(new_runs) == 1:
-                claim["run_id"] = new_runs[0]["id"]
-                claim["state"] = "assigned"
-                self._set_meta(iid, "mtw_native_claim", compact_json(claim))
-        self._note("dispatched_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
+        if self._assign_worker(iid, verify_w, claim):
+            self._note("dispatched_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
         return
 
     def _record_blocker(self, item, reason):
@@ -6039,15 +6152,8 @@ class NativeDispatcher:
         self._set_meta(iid, "mtw_ticket", ticket)
         if item.get("status") != "in_review":
             self._set_status(iid, "in_review")
-        self._assign_worker(iid, verify_w)
-        if not self.dry_run:
-            runs = self._issue_runs(iid, active=False)
-            new_runs = [r for r in runs if r.get("id") not in set(prior_runs) and r.get("agent_id") == verify_w["id"]]
-            if len(new_runs) == 1:
-                claim["run_id"] = new_runs[0]["id"]
-                claim["state"] = "assigned"
-                self._set_meta(iid, "mtw_native_claim", compact_json(claim))
-        self._note("dispatched_pr_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
+        if self._assign_worker(iid, verify_w, claim):
+            self._note("dispatched_pr_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
 
     def _manual_pr_notice(self, item, request, reason):
         self._drain_stalled[item["id"]] = (item.get("updated_at"), reason)
@@ -7270,7 +7376,7 @@ class NativeDispatcher:
                                 expected_ticket=ticket,
                                 expected_ids=expected_ids,
                             )
-                            if reqs and receipt:
+                            if reqs and receipt and ("input" not in claim or claim["input"] == meta.get("mtw_intake_requests")):
                                 self._complete_handoff(
                                     item,
                                     ticket=ticket,
@@ -7316,7 +7422,7 @@ class NativeDispatcher:
                                 next_status="in_review",
                                 add_labels=[INTAKE_STAGE],
                                 remove_labels=[s for s in STAGE_LABELS if s != INTAKE_STAGE],
-                                next_key=f"{ticket}|{INTAKE_STAGE}|{_intake_evidence(raw_reqs)}",
+                                next_key=f"{ticket}|{INTAKE_STAGE}|{_evidence_digest(raw_reqs)}",
                                 unassign=True,
                                 extra_meta={"mtw_native_retries": "0"},
                                 clear_meta=("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry", qa_paths.RESUME_KEY),

@@ -456,7 +456,7 @@ def _set_and_verify_meta(cli, iid, key, value):
     try:
         cli("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", value)
     except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
-        if not isinstance(exc, subprocess.TimeoutExpired) and not is_transient_transport_error(exc):
+        if not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) and not is_transient_transport_error(exc):
             raise
         # A lost response is not permission to repeat the write or the comment.
         with uncached_reads():
@@ -713,9 +713,39 @@ def _read_submit_comment(meta, comment_file):
     return comment_body
 
 
-def _post_submit_comment(cli, iid, meta, marker, body):
+def post_worker_comment(cli, iid, body, claim):
+    """Confirm ambiguous writes by exact Run and body. Never send the comment twice."""
+    try:
+        return cli("issue", "comment", "add", iid, "--content-stdin", stdin=body)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        if (not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError))
+                and not is_transient_transport_error(exc)):
+            raise
+        if not isinstance(claim, dict) or not all(claim.get(k) for k in ("agent", "run_id", "ticket", "role")):
+            raise
+        with uncached_reads():
+            rows = cli("issue", "comment", "list", iid, "--roots-only", "--full")
+            if isinstance(rows, dict):
+                rows = rows.get("comments")
+            if not isinstance(rows, list):
+                raise
+            matches = [c for c in rows if isinstance(c, dict) and c.get("id") and c.get("issue_id") == iid
+                       and c.get("author_type") == "agent" and c.get("author_id") == claim["agent"]
+                       and c.get("source_task_id") == claim["run_id"] and not c.get("parent_id")
+                       and c.get("revision") == 1 and not c.get("deleted_at") and not c.get("content_truncated")
+                       and isinstance(c.get("content"), str)
+                       and c["content"].replace("\r\n", "\n") == body.replace("\r\n", "\n")]
+            if len(matches) != 1:
+                raise
+            verify_worker_claim(cli, iid, ticket=claim["ticket"], roles=(claim["role"],), agent=claim["agent"],
+                                expected_run_id=claim["run_id"], forbid_result=True)
+            return matches[0]
+
+
+def _post_submit_comment(cli, iid, meta, marker, body, run):
     if body is not None and meta.get("mtw_submit_comment") != marker:
-        cli("issue", "comment", "add", iid, "--content-stdin", stdin=body)
+        claim = parse_json_str(meta["mtw_native_claim"])
+        post_worker_comment(cli, iid, body, dict(claim, run_id=run))
         return _set_and_verify_meta(cli, iid, "mtw_submit_comment", marker)
 
 
@@ -746,7 +776,7 @@ def _submit_qa_done(cli, iid, ticket, agent, comment_file):
         body = _read_submit_comment(meta, comment_file)
         if not body:
             raise ValueError("QA completion requires --comment-file")
-        fresh = _post_submit_comment(cli, iid, meta, marker, body)
+        fresh = _post_submit_comment(cli, iid, meta, marker, body, run)
         item, meta, _ = verify(fresh, run)
 
     # Reuse each read-back as the ownership and draft check for the next write.
@@ -850,7 +880,7 @@ def worker_submit(
         _set_and_verify_meta(cli, iid, "mtw_human_action", f"{ticket}:{human_action}")
 
     result_val = f"{ticket}:{outcome}"
-    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body)
+    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body, run)
 
     # Bind both sides of the result write to the original Run. A platform
     # retry can inherit the ticket while this process is still exiting.

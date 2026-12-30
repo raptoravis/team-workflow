@@ -527,6 +527,8 @@ def resolve_claim_run_chain(root_id, agent_id, history):
             or any(not isinstance(row, dict) or not row.get("id") for row in history)):
         return None, []
     by_id = {row["id"]: row for row in history}
+    if len(by_id) != len(history):
+        return None, []
     cur = by_id.get(root_id)
     if not cur or cur.get("agent_id") != agent_id:
         return None, []
@@ -557,8 +559,12 @@ def resolve_prepared_run_chain(prior_ids, agent_id, history):
     if (not isinstance(agent_id, str) or not agent_id or not isinstance(history, list)
             or any(not isinstance(row, dict) or not row.get("id") for row in history)):
         return None, []
+    if len({row["id"] for row in history}) != len(history):
+        return None, []
     new = [row for row in history if row["id"] not in prior_ids]
-    if not new or any(row.get("agent_id") != agent_id for row in new):
+    if not new or any(row.get("agent_id") != agent_id
+                      or (isinstance(row.get("attribution"), dict) and row["attribution"].get("rerun_of_task_id"))
+                      for row in new):
         return None, []
     if len(new) == 1:
         if run_retry_parent(new[0]) is not None:
