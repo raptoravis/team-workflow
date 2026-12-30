@@ -36,9 +36,52 @@ BACKEND_LANE = [BATCH[0], BATCH[2]]
 FRONTEND_LANE = [BATCH[1], BATCH[3], BATCH[4]]
 
 
-def check_environment(command):
+def _release_gate_command(command):
+    if not command:
+        return False
+    if command == BATCH[2]:
+        return True
+    exe = Path(command[0]).name
+    script = r"(?:\./)?(?:backend/)?scripts/check_release_safety\.py"
+    if exe in {"python", "python3", "python3.12", "uv"}:
+        return len(command) > 1 and bool(re.fullmatch(script, command[-1]))
+    if exe in {"sh", "bash", "zsh"} and len(command) == 3 and command[1] in ("-c", "-lc"):
+        return bool(re.fullmatch(
+            r"(?:cd backend && )?(?:uv run (?:[a-z0-9./-]+ )*)?(?:\.venv/bin/)?python(?:3(?:\.12)?)? " + script,
+            command[2]))
+    return False
+
+
+def _busy_release_gate(root, command):
+    """Limit automatic xdist fan-out only for the reviewed Doki release script under high host load."""
+    if (not root or "DOKI_GATE_WORKERS" in os.environ or not hasattr(os, "getloadavg")
+            or not _release_gate_command(command)):
+        return False
+    try:
+        cores = os.cpu_count()
+        if not cores or cores < 4 or os.getloadavg()[0] < 2 * cores:
+            return False
+        # The working directory can be the repository or its backend. Never
+        # infer the host's policy from a ticket, a failure log or a free-form label.
+        repo = Path(root).resolve()
+        if repo.name == "backend":
+            repo = repo.parent
+        manifest = repo / ".mtw/verify/manifest.json"
+        gate = repo / "backend/scripts/check_release_safety.py"
+        if not all(p.is_file() and p.resolve() == p and p.stat().st_size < 65536 for p in (gate, manifest)):
+            return False
+        spec = json.loads(manifest.read_bytes())
+        return (isinstance(spec, dict) and spec.get("name") == "verify-dokiworlds"
+                and spec.get("format") == "mtw-verify-skill-v1" and b"DOKI_GATE_WORKERS" in gate.read_bytes())
+    except (AttributeError, ValueError, OSError, RuntimeError):
+        return False
+
+
+def check_environment(command, root=None):
     # Older Doki snapshots set -X utf8 only on the pytest controller. The
     # environment reaches xdist workers too, without affecting parallel lanes.
+    if _busy_release_gate(root, command):
+        return dict(os.environ, PYTHONUTF8="1", DOKI_GATE_WORKERS="2")
     if command == BATCH[2]:
         return dict(os.environ, PYTHONUTF8="1")
     return None

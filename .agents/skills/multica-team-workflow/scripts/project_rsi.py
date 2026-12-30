@@ -8,6 +8,7 @@ import subprocess
 from statistics import median
 
 import general_control
+import dispatch_capacity
 import queue_drain
 import rsi_queue
 import qa_paths
@@ -608,6 +609,8 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
     usage_cache = {key: value for key, value in log.get("usage", {}).items() if key in open_ids}
     log["usage"] = usage_cache
     observations = _inspect_samples(state, api, selected, usage_cache, now)
+    capacity_waits = dispatch_capacity.confirmed(state, meta, obj(meta.get("mtw_native_health")), selected,
+                                                 {k: v[0] for k, v in observations.items()}, now)
     prior = obj(log.get("activity"))
     prior = {iid: row for iid, row in prior.items() if iid in open_ids}
     log["activity"], activity = run_activity.observe(
@@ -626,6 +629,8 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
                                          action="保留原票，下一轮复查运行历史"))
             continue
         detail = inspect_issue(item, runs, now)
+        if iid in capacity_waits and detail["cause"] == "queue":
+            detail.update(analysis_deferred="worker_capacity", action="目标节点正在执行其他工单，保留排队顺序")
         if iid in activity and detail["cause"] in {"running", "long_run"}:
             detail["activity"] = run_activity.summary(activity[iid])
             status = detail["activity"]["state"]

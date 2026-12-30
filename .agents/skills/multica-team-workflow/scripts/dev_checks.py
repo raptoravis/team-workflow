@@ -189,7 +189,7 @@ def authorize(cli, args):
 def run_step(root, command, log):
     with log.open("xb") as stream:
         proc = subprocess.run(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, timeout=3600, env=check_environment(command))
+                              stdin=subprocess.DEVNULL, timeout=3600, env=check_environment(command, root))
     return proc.returncode
 
 
