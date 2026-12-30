@@ -794,6 +794,8 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         history["interventions"] = diag["interventions"]
         result["diagnostics"] = diag
         result["summary"].append(f"流程异常线索 {len(diag['alerts'])} 项，未核查运行记录 {diag['unchecked']} 项")
+        if diag.get("automatic_waits"):
+            result["summary"].append(f"按计划自动重试 {sum(diag['automatic_waits'].values())} 张，等待期内无需人工重启")
         for alert in diag["alerts"][:4]:
             result["summary"].append(f"{alert['target']} · {alert['action']}")
         ongoing = Counter(r["stage"] for r in diag["interventions"].values())
@@ -810,6 +812,7 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         stats = general_metrics.metrics(home, state, data, api, start, end, now)
         result["efficiency"] = stats
         lines = result["summary"] = [f"最近 7 天 {start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}"]
+        lines.extend(general_metrics.progress_summary(stats))
         for row in stats["workers"]:
             if row.get("unavailable"):
                 lines.append(f"{row['name']} 数据不可用")

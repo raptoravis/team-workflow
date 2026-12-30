@@ -1,5 +1,6 @@
 """Compile the native Agent's policy. This module is installation/test code, never a scheduler."""
 
+from collections import Counter
 import hashlib
 import json
 import re
@@ -193,6 +194,12 @@ def issue_meta(issue) -> dict:
     """Return issue metadata dictionary, defaulting to an empty dict."""
     raw = issue.get("metadata") if isinstance(issue, dict) else None
     return raw if isinstance(raw, dict) else {}
+
+
+def ticket_actions(meta, ticket):
+    """Return only explicit requests belonging to this exact ticket, including partial reports."""
+    return {key: meta[key] for key in ("mtw_human_action", "mtw_qa_action")
+            if ticket and isinstance(meta.get(key), str) and meta[key].startswith(ticket + ":")}
 
 
 def effective_issue_priority_rank(item) -> int:
@@ -526,6 +533,8 @@ def resolve_claim_run_chain(root_id, agent_id, history):
             or any(not isinstance(row, dict) or not row.get("id") for row in history)):
         return None, []
     by_id = {row["id"]: row for row in history}
+    if len(by_id) != len(history):
+        return None, []
     cur = by_id.get(root_id)
     if not cur or cur.get("agent_id") != agent_id:
         return None, []
@@ -556,8 +565,12 @@ def resolve_prepared_run_chain(prior_ids, agent_id, history):
     if (not isinstance(agent_id, str) or not agent_id or not isinstance(history, list)
             or any(not isinstance(row, dict) or not row.get("id") for row in history)):
         return None, []
+    if len({row["id"] for row in history}) != len(history):
+        return None, []
     new = [row for row in history if row["id"] not in prior_ids]
-    if not new or any(row.get("agent_id") != agent_id for row in new):
+    if not new or any(row.get("agent_id") != agent_id
+                      or (isinstance(row.get("attribution"), dict) and row["attribution"].get("rerun_of_task_id"))
+                      for row in new):
         return None, []
     if len(new) == 1:
         if run_retry_parent(new[0]) is not None:
@@ -877,6 +890,13 @@ def base_drift_action(ci_mode, *, same_base, base_is_ancestor, clean_merge=None,
     if base_is_ancestor is not True:
         return "human"
     if same_base is True:
+        # Equality proves ancestry, not that the actual remote PR can merge.
+        if mergeable == "UNKNOWN" or merge_state == "UNKNOWN":
+            return "wait"
+        if mergeable == "CONFLICTING" or merge_state in ("DIRTY", "BEHIND"):
+            return "outdated"
+        if mergeable not in (None, "MERGEABLE"):
+            return "human"
         return "ok"
     if ci_mode == "strict":
         return "outdated"
@@ -897,6 +917,20 @@ def base_drift_action(ci_mode, *, same_base, base_is_ancestor, clean_merge=None,
     return "human"
 
 
+def incomplete_check_registration(settings, rows, *, protected):
+    """An empty or still growing check list can wait, but can never pass CI."""
+    mode = settings["ci_mode"]
+    if mode == "strict":
+        return protected is True and rows == []
+    if mode != "configured" or not isinstance(rows, list):
+        return False
+    if not all(isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"].strip()
+               and r.get("state") == "SUCCESS" for r in rows):
+        return False
+    names = {r["name"] for r in rows}
+    return len(names) == len(rows) and bool(set(settings["ci_checks"]) - names)
+
+
 def ci_decision(settings, rows, *, current, protected=False):
     """Spec for a complete, current PR check snapshot. Strict rows are required checks only."""
     mode = settings["ci_mode"]
@@ -913,13 +947,13 @@ def ci_decision(settings, rows, *, current, protected=False):
             not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"]
             or not isinstance(row.get("state"), str) for row in rows):
         return "human"
-    names = [row["name"] for row in rows]
-    if any(names.count(name) > 1 for name in expected):
+    names = Counter(row["name"] for row in rows)
+    if any(names[name] > 1 for name in expected):
         return "human"
     states = {row.get("state") for row in rows}
     if "FAILURE" in states:
         return "reject"
-    if any(names.count(name) != 1 for name in expected):
+    if any(names[name] != 1 for name in expected):
         if states & {"PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}:
             return "awaiting_ci"
         return "human"

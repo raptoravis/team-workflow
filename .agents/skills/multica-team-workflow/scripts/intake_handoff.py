@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -39,6 +40,7 @@ from native_contract import (
     QA_OPTIMIZATION_LABEL,
     TESTCASE_LABEL,
     issue_labels,
+    ticket_actions,
     issue_meta,
     normalize_issue_priority,
     parse_candidate,
@@ -102,6 +104,9 @@ def parse_intake_requests(raw: Any) -> dict[str, Any] | None:
             or not isinstance(title, str) or not title.strip()
         ):
             return None
+        cid = entry.get("comment_id")
+        if cid and (not isinstance(cid, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,79}", cid)):
+            return None
         raw_body = entry.get("body")
         if raw_body is not None and (not isinstance(raw_body, str) or not raw_body.strip()):
             return None
@@ -142,7 +147,7 @@ def parse_intake_receipt(raw: Any, *, expected_ticket: str | None = None, expect
             return None
         seen.add(did)
         normalized_results.append(row)
-    if expected_ids is not None and not expected_ids.issubset(seen):
+    if expected_ids is not None and expected_ids != seen:
         return None
     return {**data, "results": normalized_results}
 
@@ -154,24 +159,52 @@ def _check_control_open(cli, control_id: str, project: str, scope: str, *, follo
 def _verify_staging_owner(
     cli, issue_id: str, *, project: str, scope: str, ticket: str, agent: str, issue: dict[str, Any] | None = None
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str], str]:
-    item, meta, claim, _, _ = dispatch_runtime.verify_worker_claim(
+    item, meta, claim, _, run = dispatch_runtime.verify_worker_claim(
         cli, issue_id, ticket=ticket, roles=("qa", "testcase"), agent=agent, project=project, scope=scope,
         forbid_result=True, forbid_intake_stage=True, require_testcase_label=True, issue=issue,
         error_message="Worker exploration/testcase ticket or ownership mismatch",
     )
-    return item, claim, meta, claim["role"]
+    if ticket_actions(meta, ticket):
+        raise ValueError("Current ticket already has a human request")
+    return item, dict(claim, run_id=run), meta, claim["role"]
 
 
 def _verify_issuebot_owner(
     cli, issue_id: str, *, project: str, scope: str, ticket: Any = dispatch_runtime._UNSET, agent: str,
     issue: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
-    item, meta, claim, _, _ = dispatch_runtime.verify_worker_claim(
+    item, meta, claim, _, run = dispatch_runtime.verify_worker_claim(
         cli, issue_id, ticket=ticket, roles=("issue",), agent=agent, project=project, scope=scope,
         stage=INTAKE_STAGE, forbid_result=True, issue=issue,
         error_message="Issuebot intake handoff ticket or ownership mismatch",
     )
-    return item, claim, meta
+    if ticket_actions(meta, claim["ticket"]):
+        raise ValueError("Current ticket already has a human request")
+    if "input" in claim and claim["input"] != meta.get("mtw_intake_requests"):
+        raise ValueError("Staged requests changed after Issuebot assignment")
+    return item, dict(claim, run_id=run), meta
+
+
+def _write_intake_field(cli, iid, claim, key, value):
+    """Use the returned metadata map, falling back to a live read on uncertain delivery."""
+    try:
+        reply = cli("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", value)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        if (not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError))
+                and not multica_api.is_transient_transport_error(exc)):
+            raise
+        reply = None
+    if isinstance(reply, dict):
+        fields = reply.get("metadata", reply)
+        if (isinstance(fields, dict) and fields.get(key) == value and fields.get("mtw_ticket") == claim["ticket"]
+                and fields.get("mtw_consumed") != claim["ticket"]):
+            return
+    with multica_api.uncached_reads():
+        _, current, _, _, _ = dispatch_runtime.verify_worker_claim(
+            cli, iid, ticket=claim["ticket"], roles=(claim["role"],), agent=claim["agent"],
+            expected_run_id=claim["run_id"], forbid_result=key != "mtw_result")
+    if current.get(key) != value:
+        raise RuntimeError(f"Intake write not confirmed for {key}")
 
 
 def stage_finding(
@@ -262,12 +295,12 @@ def stage_finding(
 
     comment_header = f"{DRAFT_MARKER_PREFIX}{draft_id} {norm_kind} {formatted_title}"
     comment_body = f"{comment_header}\n\n{body}"
-    comment = cli("issue", "comment", "add", issue_id, "--content-stdin", stdin=comment_body)
+    comment = dispatch_runtime.post_worker_comment(cli, issue_id, comment_body, claim)
     comment_id = comment.get("id") if isinstance(comment, dict) else None
     if not isinstance(comment_id, str) or not comment_id:
         raise RuntimeError("Failed to confirm staged draft comment")
     entry["comment_id"] = comment_id
-    cli(*set_requests, _compact_json(payload))
+    _write_intake_field(cli, issue_id, claim, "mtw_intake_requests", _compact_json(payload))
     return {"status": "staged", "draft_id": draft_id, "comment_id": comment_id, "count": len(items), "item": entry}
 
 
@@ -321,9 +354,9 @@ def handoff_to_issuebot(
                 )
                 meta = issue_meta(issue)
                 files_count = dispatch_runtime.record_candidate_files(cli, issue, meta, claim, ticket)
-        cli("issue", "metadata", "set", issue_id, "--key", "mtw_intake_after", "--type", "string", "--value", resolved_after)
+        _write_intake_field(cli, issue_id, claim, "mtw_intake_after", resolved_after)
     result_val = f"{ticket}:intake"
-    cli("issue", "metadata", "set", issue_id, "--key", "mtw_result", "--type", "string", "--value", result_val)
+    _write_intake_field(cli, issue_id, claim, "mtw_result", result_val)
     out: dict[str, Any] = {"status": "handoff", "result": result_val, "count": len(reqs["items"]), "after": resolved_after}
     if candidate_val is not None:
         out["candidate"] = candidate_val
@@ -366,14 +399,32 @@ def inspect_handoff(
         raise ValueError("Missing or malformed mtw_intake_requests on exploration session")
 
     comments_by_id: dict[str, str] = {}
-    need_comments = any(item.get("comment_id") for item in reqs["items"])
-    if need_comments:
+    missing: set[str] = set()
+    requested = {entry["comment_id"] for entry in reqs["items"] if entry.get("comment_id") and not entry.get("body")}
+    if requested:
         raw_comments = cli("issue", "comment", "list", issue_id) or []
         if isinstance(raw_comments, dict):
             raw_comments = raw_comments.get("comments") or []
         for c in raw_comments:
-            if isinstance(c, dict) and isinstance(c.get("id"), str):
+            if (isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] in requested
+                    and c.get("issue_id", issue_id) == issue_id and not c.get("parent_id")
+                    and not c.get("deleted_at") and not c.get("content_truncated")):
                 comments_by_id[c["id"]] = str(c.get("content") or "")
+
+        # The default list is paginated. Retrieve only missing roots, never
+        # scan the entire history or substitute a similarly titled comment.
+        def fetch_root(cid):
+            rows = cli("issue", "comment", "list", issue_id, "--thread", cid, "--tail", "0")
+            if isinstance(rows, dict):
+                rows = rows.get("comments")
+            matches = [r for r in rows or [] if isinstance(r, dict) and r.get("id") == cid
+                       and r.get("issue_id") == issue_id and not r.get("parent_id")
+                       and not r.get("deleted_at") and not r.get("content_truncated")]
+            return str(matches[0].get("content") or "") if len(matches) == 1 else ""
+
+        missing = requested - comments_by_id.keys()
+        if missing:
+            comments_by_id.update(multica_api.parallel_reads({cid: lambda c=cid: fetch_root(c) for cid in missing}))
 
     carrier_desc = str(issue.get("description") or "")
     hydrated = []
@@ -384,7 +435,7 @@ def inspect_handoff(
             lines = raw_content.splitlines()
             if lines and lines[0].startswith(DRAFT_MARKER_PREFIX + item["id"] + " "):
                 body = "\n".join(lines[1:]).strip()
-            else:
+            elif item["comment_id"] not in missing and not raw_content.startswith(DRAFT_MARKER_PREFIX):
                 body = raw_content.strip()
         if not body and reqs.get("source") == "explorebot":
             body = _extract_explorebot_draft_body(carrier_desc, item)
@@ -538,7 +589,7 @@ def finalize_handoff(
     wake: bool = True,
 ) -> dict[str, Any]:
     """Validate receipt, post summary comment, record mtw_intake_receipt and TICKET:done."""
-    _, _, meta = _verify_issuebot_owner(
+    _, claim, meta = _verify_issuebot_owner(
         cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent,
     )
     reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
@@ -561,10 +612,15 @@ def finalize_handoff(
         ident = row.get("identifier") or row.get("issue_id") or "-"
         note = f"（{row['note']}）" if row.get("note") else ""
         lines.append(f"- `{row['draft_id']}`: {status} → `{ident}`{note}")
-    cli("issue", "comment", "add", issue_id, "--content-stdin", stdin="\n".join(lines))
-    cli("issue", "metadata", "set", issue_id, "--key", "mtw_intake_receipt", "--type", "string", "--value", _compact_json(receipt))
+    previous = parse_json_str(meta.get("mtw_intake_receipt"))
+    if isinstance(previous, dict) and previous.get("ticket") == ticket:
+        if previous != receipt:
+            raise ValueError("Conflicting receipt for the current intake ticket")
+    else:
+        dispatch_runtime.post_worker_comment(cli, issue_id, "\n".join(lines), claim)
+        _write_intake_field(cli, issue_id, claim, "mtw_intake_receipt", _compact_json(receipt))
     result_val = f"{ticket}:done"
-    cli("issue", "metadata", "set", issue_id, "--key", "mtw_result", "--type", "string", "--value", result_val)
+    _write_intake_field(cli, issue_id, claim, "mtw_result", result_val)
     out: dict[str, Any] = {"status": "done", "result": result_val, "receipt": receipt}
     if wake:
         out["wake"] = _best_effort_wake(cli, issue_id, ticket)

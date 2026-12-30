@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from native_admission import GitHubReadUnavailable
 from native_contract import (CATALOG_LABEL, CREATOR_ROUTE_LABEL, MERGE_SLOT_KEY, PR_MERGE_STAGE, RUN_TERMINAL, POLICY,
                              parse_ticket, parse_pr_request, parse_published, valid_sha, merge_slot_action,
                              QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL,
@@ -38,10 +39,6 @@ def issue_labels(item):
 def issue_meta(item):
     meta = item.get("metadata")
     return meta if isinstance(meta, dict) else {}
-
-
-class GitHubReadUnavailable(RuntimeError):
-    """One item's read-only evidence is temporarily unavailable."""
 
 
 def _merge_history(d, iid, claim):
@@ -83,6 +80,39 @@ def _merge_input_matches(d, item, claim, slot):
                 and pub["pr"] == slot["pr"] and pub["commit"] == slot["commit"]
                 and pub["tested"]["candidate"]["base"] == slot["base"]
                 and pub["tested"]["candidate"]["raw"] == meta.get("mtw_candidate"))
+
+
+def merged_during_ci(d, item, claim, run, pr):
+    """A stale awaiting_ci signal is insufficient. Verify the exact intervening merge."""
+    meta = issue_meta(item)
+    labels = issue_labels(item)
+    stage, ticket = claim.get("stage"), claim.get("ticket")
+    parsed = parse_ticket(ticket)
+    if (not parsed or parsed["role"] != "verify" or parsed["agent"] != claim.get("agent")
+            or stage not in ("mtw:verify:ci", PR_MERGE_STAGE) or labels & set(POLICY["stage_roles"]) != {stage}
+            or claim.get("state") != "assigned" or run.get("status") != "completed"
+            or run.get("id") != claim.get("run_id") or run.get("agent_id") != claim.get("agent")
+            or meta.get("mtw_native_wait") != "ci" or meta.get("mtw_result") != ticket + ":awaiting_ci"
+            or meta.get("mtw_human_action") or meta.get("mtw_merge_request")
+            or item.get("status") != "in_review" or labels & d.excluded_labels
+            or not isinstance(pr, dict) or pr.get("state") != "MERGED" or type(pr.get("number")) is not int
+            or pr.get("isCrossRepository") is not False or pr.get("isDraft") is not False
+            or pr.get("baseRefName") != d.branch or not valid_sha(pr.get("headRefOid"))
+            or (meta.get("mtw_remote") and pr.get("headRefName") != meta["mtw_remote"])):
+        return False
+    merge = pr.get("mergeCommit")
+    sha = merge.get("oid") if isinstance(merge, dict) else None
+    if not valid_sha(sha) or meta.get("mtw_merged") not in (None, f"{pr['number']}:{sha}"):
+        return False
+    if stage == PR_MERGE_STAGE:
+        base = d.branch
+    else:
+        published = parse_published(meta.get("mtw_published"), allow_skip_review=CATALOG_LABEL in labels)
+        if not published:
+            return False
+        base = published["tested"]["candidate"]["base"]
+    slot = dict(pr=pr["number"], commit=pr["headRefOid"], base=base)
+    return _merge_input_matches(d, item, claim, slot) and d._gh_is_ancestor(sha, d._gh_branch_tip())
 
 
 def observe_requested_merge(d, item, claim, run):
@@ -154,7 +184,9 @@ def reconcile_merge(d, items):
             and "mtw:need-human" in issue_labels(item)):
         # Resume only this system-owned post-request wait. Never synthesize a
         # successful result: the ordinary poll must still verify CI and trees.
-        released = dict(item, labels=[lab for lab in item["labels"] if lab["name"] != "mtw:need-human"])
+        inventory_row = item
+        released = dict(item, status="in_review", assignee_id=None, assignee_type=None,
+                        labels=[lab for lab in item["labels"] if lab["name"] != "mtw:need-human"])
         stage = claim.get("stage")
         if CREATOR_ROUTE_LABEL in issue_labels(item) and not d._pool_status:
             d._inspect_pools()
@@ -190,8 +222,16 @@ def reconcile_merge(d, items):
             d._assign(iid, unassign=True)
         if current(None):
             d._remove_label(iid, "mtw:need-human")
-            d._delete_meta(iid, "mtw_auto_merge_ticket")
+            fresh = d._delete_meta(iid, "mtw_auto_merge_ticket")
             d._note("observed_completed_merge", issue=iid)
+            # Carry the confirmed read-back into this pass. The request marker
+            # still fences all new merges while the normal poll checks CI and trees.
+            if (isinstance(fresh, dict) and fresh.get("id") == iid and fresh.get("status") == "in_review"
+                    and not fresh.get("assignee_id") and not fresh.get("blocked_count")
+                    and fresh.get("project_id") == d.project and issue_labels(fresh) == issue_labels(released)
+                    and issue_meta(fresh) == {k: v for k, v in meta.items() if k != "mtw_auto_merge_ticket"}):
+                inventory_row.update(fresh)
+                return
             return iid
         return
     if (not d._is_dev_lane_issue(item) or item.get("assignee_id") or meta.get("mtw_native_handoff")

@@ -104,6 +104,15 @@ class RsiFirst(unittest.TestCase):
         self.assertNotIn(queue.PENDING, self.meta)
         self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
 
+    def test_technical_queue_does_not_need_the_larger_human_comment_budget(self):
+        self.d.write_limit = self.d.writes + 3
+        self.stop()
+        self.assertEqual(self.d.writes, self.d.write_limit)
+        self.assertIsNotNone(queue.pending(self.item))
+        self.assertNotIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertFalse(self.io.comments)
+        self.alert.notify.assert_not_called()
+
     def test_drain_keeps_technical_stop_until_rsi_can_finish(self):
         ctrl = self.io.issues["ctrl-1"]["metadata"]
         window = dict(state="armed", mode="drain", origin="schedule", issue_ids=["feature"])
@@ -185,6 +194,71 @@ class RsiFirst(unittest.TestCase):
         self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
         self.assertEqual(len(self.io.comments[self.item["id"]]), 1)
         self.assertNotIn(queue.PENDING, self.meta)
+
+    def test_interrupted_promotion_requires_original_verified_decision_at_every_resume(self):
+        original, history = copy.deepcopy(self.item), copy.deepcopy(self.io.runs["feature"])
+        for step in ("notice", "label", "status", "assignment", "retire"):
+            with self.subTest(step=step):
+                self.io.runs["feature"] = copy.deepcopy(history)
+                self.item = self.io.issues["feature"] = copy.deepcopy(original)
+                self.meta = self.item["metadata"]
+                self.d.writes = 0
+                self.io.calls.clear()
+                self.io.comments.clear()
+                self.stop()
+                evidence = dict(issue="feature", at=10, status="diagnosed", application="requires_decision",
+                                report=dict(action="needs_human"), fingerprint=cases.fingerprint(self.item), analysis_run="r")
+                api = self.io.cli
+
+                def interrupt(*args, **kw):
+                    if step == "retire" and args[:3] == ("issue", "metadata", "delete") and queue.PENDING in args:
+                        raise RuntimeError("interrupted")
+                    result = api(*args, **kw)
+                    if ((step == "notice" and args[:3] == ("issue", "metadata", "set") and nd.NOTICE_KEY in args)
+                            or (step == "label" and args[:3] == ("issue", "label", "add"))
+                            or (step == "status" and args[:2] == ("issue", "status"))
+                            or (step == "assignment" and args[:2] == ("issue", "assign"))):
+                        raise RuntimeError("response lost")
+                    return result
+
+                with patch.object(cases, "journal", return_value=dict(cases={"c": evidence})):
+                    with patch.object(self.io, "cli", side_effect=interrupt):
+                        queue.reconcile(self.d, [self.item])
+                    self.assertIn(queue.PENDING, self.meta)
+                    before = copy.deepcopy(self.item)
+                    with patch.dict(evidence, application="diagnosis_recorded"):
+                        self.d._retry_interventions([self.item])
+                        queue.reconcile(self.d, [self.item])
+                        self.assertEqual(self.item, before)
+                    with patch.dict(self.meta, mtw_human_action=self.ticket + ":access"):
+                        queue.reconcile(self.d, [self.item])
+                        self.assertIn(queue.PENDING, self.meta)
+                    queue.reconcile(self.d, [self.item])
+                    queue.reconcile(self.d, [self.item])
+                self.assertNotIn(queue.PENDING, self.meta)
+                self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
+                self.assertEqual(self.item["status"], "blocked")
+                self.assertEqual(self.item["assignee_id"], self.d.tech_lead)
+                self.assertEqual(sum(c[:2] == ("issue", "assign") and "--no-start" in c for c in self.io.calls), 1)
+                self.assertEqual(len(self.io.comments["feature"]), 1)
+                self.assertIn("人工操作", next(iter(self.io.comments["feature"].values()))["content"])
+
+    def test_requested_recheck_obeys_fifteen_minute_boundary_and_automatic_budget(self):
+        self.stop()
+        now = self.io.now()
+        report = dict(issues=[dict(issue=self.item["identifier"], cause="worker_reported_human")])
+        case = dict(issue=self.item["id"], at=int(now.timestamp()) - 899, fingerprint=cases.fingerprint(self.item),
+                    status="diagnosed", report=dict(action="wait", next_check_minutes=15))
+        data = dict(cases={"c": case})
+        self.assertIsNone(cases.choose([self.item], report, data, now))
+        case["at"] -= 1
+        self.assertEqual(cases.choose([self.item], report, data, now)[0], self.item)
+        case["report"]["next_check_minutes"] = 180
+        self.assertIsNone(cases.choose([self.item], report, data, now))
+        case["report"]["next_check_minutes"] = 15
+        for n in range(1, cases.MAX_AUTO_ROUNDS):
+            data["cases"][str(n)] = dict(case, at=case["at"] - n*3600)
+        self.assertIsNone(cases.choose([self.item], report, data, now))
 
     def test_interrupted_ticket_is_consumed_once_and_cannot_steal_a_new_owner(self):
         original = self.d._set_meta

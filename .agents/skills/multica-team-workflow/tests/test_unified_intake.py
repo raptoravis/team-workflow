@@ -24,7 +24,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import dispatch_runtime
 import intake_handoff
-import issue_intake
 import multica_api
 import naming
 import native_contract as contract
@@ -350,6 +349,38 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
         )
         self.assertEqual(result["count"], 2)
         self.assertEqual(meta["mtw_result"], f"{ticket}:intake")
+
+    def test_inspect_recovers_older_draft_by_exact_id_and_rejects_changed_input(self):
+        raw = json.dumps(dict(version=1, source="qabot", ticket="100.qa.qa.qa-1",
+                             items=[dict(id="d", kind="bug", comment_id="older", title="login")]))
+        ticket = "200.a.issue.issue-1"
+        claim = dict(ticket=ticket, role="issue", stage=contract.INTAKE_STAGE, agent="issue-1",
+                     state="assigned", run_id="run", input=raw)
+        item = self.cli.add_issue("session", title="test", status="in_review", assignee="issue-1",
+            labels=[contract.EXPLORE_LABEL, contract.INTAKE_STAGE],
+            meta=dict(mtw_native_scope=self.scope, mtw_ticket=ticket, mtw_native_claim=json.dumps(claim),
+                      mtw_intake_requests=raw))
+        self.cli.runs["session"].append(dict(id="run", agent_id="issue-1", status="running"))
+        entry = dict(id="older", issue_id="session", content="MTW_INTAKE_DRAFT d bug login\n\nreproduce")
+
+        def cli(*args):
+            if "--thread" in args:
+                self.assertEqual(args[4:], ("--thread", "older", "--tail", "0"))
+                return dict(comments=[entry])
+            return self.cli(*args)
+
+        def inspect():
+            return intake_handoff.inspect_handoff(cli, project="proj-1", scope=self.scope, issue_id="session",
+                                                  agent="issue-1", ticket=ticket)
+
+        self.assertEqual(inspect()["items"][0]["body"], "reproduce")
+        for change in (dict(id="wrong"), dict(issue_id="wrong"), dict(parent_id="reply"),
+                       dict(content="MTW_INTAKE_DRAFT other bug login\n\nwrong")):
+            with patch.dict(entry, change), self.assertRaisesRegex(ValueError, "Missing draft body"):
+                inspect()
+        item["metadata"]["mtw_intake_requests"] = raw.replace("login", "changed")
+        with self.assertRaisesRegex(ValueError, "requests changed"):
+            inspect()
 
     def test_step1_qa_stages_drafts_then_issuebot_submits_and_finalizes(self):
         qa_ticket = self._start_qa_session()
@@ -684,6 +715,51 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         d._control_meta = dict(cli.issues["ctrl-1"]["metadata"])
         d._inspect_pools()
         return d, cli, cfg
+
+    def test_finished_qa_enters_shared_intake_queue_immediately(self):
+        for mode, change in (("dev", ""), ("qa_handoff", ""), ("dev", "drafts"),
+                             ("dev", "blocked"), ("dev", "interrupted")):
+            with self.subTest(mode=mode, change=change):
+                d, cli, cfg = self._make_dispatcher(mode)
+                ticket = "100.abc.qa.qa-1"
+                claim = dict(ticket=ticket, role="qa", agent="qa-1", run_id="r", state="assigned")
+                drafts = json.dumps(dict(version=1, source="qabot", ticket=ticket, items=[
+                    dict(id="a", kind="bug", title="login", comment_id="c")]))
+                item = cli.add_issue("session", title="QA", status="in_progress", assignee="qa-1",
+                    labels=[contract.EXPLORE_LABEL], meta=dict(mtw_native_scope=cfg["native_scope"],
+                        mtw_ticket=ticket, mtw_result=ticket + ":intake", mtw_native_claim=json.dumps(claim),
+                        mtw_intake_requests=drafts))
+                cli.runs["session"].append(dict(id="r", agent_id="qa-1", status="completed"))
+                settle = d._run_dev_lane if mode == "dev" else d._run_qa_lane
+                assign = d._claim_and_assign
+
+                def change_before_claim(*args, **kwargs):
+                    if change == "drafts":
+                        item["metadata"]["mtw_intake_requests"] = drafts.replace("login", "changed")
+                    elif change == "blocked":
+                        item["blocked_count"] = 1
+                    return assign(*args, **kwargs)
+
+                def snapshot():
+                    return cli("issue", "list")["issues"]
+
+                if change == "interrupted":
+                    with patch.object(d, "_finish_handoff", side_effect=RuntimeError("interrupted")), \
+                            self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        settle(snapshot())
+                    d.writes = 0
+                with patch.object(d, "_claim_and_assign", side_effect=change_before_claim) as attempt:
+                    settle(snapshot())
+                    attempt.assert_called_once()
+                self.assertEqual(item["metadata"]["mtw_consumed"], ticket)
+                if change in ("drafts", "blocked"):
+                    settle(snapshot())
+                    self.assertIsNone(item["assignee_id"])
+                    continue
+                self.assertEqual(item["assignee_id"], "issue-1")
+                self.assertEqual(json.loads(item["metadata"]["mtw_native_claim"])["input"], drafts)
+                settle(snapshot())
+                self.assertEqual(len(cli.runs["session"]), 2)
 
     def test_explore_drafts_keep_distinct_paths_and_stop_at_duplicate(self):
         from test_qa_paths import path

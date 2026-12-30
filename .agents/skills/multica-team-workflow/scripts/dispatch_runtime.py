@@ -12,7 +12,7 @@ from pathlib import Path
 
 import qa_paths
 from issue_workspace import workspace_names
-from multica_api import parallel_reads as parallel_reads
+from multica_api import is_transient_transport_error, parallel_reads, uncached_reads
 from native_contract import (
     CATALOG_LABEL,
     CONTROL_HOLDS,
@@ -31,11 +31,12 @@ from native_contract import (
     normalize_issue_priority,
     parse_candidate,
     parse_json_str,
+    ticket_actions,
     valid_sha,
     work_schedule_summary,
     work_window_summary,
 )
-from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt, qa_handoff_prompt
+from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_handoff_prompt
 
 _HUMAN_ACTION_CODES = ("access", "decision", "workspace", "environment")
 _QA_ACTION_CODES = ("environment", "model", "art", "identity", "billing", "decision", "access", "scope")
@@ -147,6 +148,10 @@ def run_exclusive(dispatcher, *, rerun_factory=None):
         except ValueError as exc:
             if not isinstance(exc.__cause__, OSError):
                 raise
+            # The running pass may already have scanned the completed ticket.
+            # Coalesce competing triggers into its single bounded follow-up.
+            if not dispatcher.dry_run:
+                _request_recheck(dispatcher.runtime_home, lane, dispatcher.io.now())
             dispatcher.report["exit_reason"] = "pass_already_running"
             return dispatcher.report
         pass_start = dispatcher.io.now().timestamp()
@@ -166,6 +171,8 @@ def run_exclusive(dispatcher, *, rerun_factory=None):
                     notifier=dispatcher.notifier,
                 )
                 follow.require_live_trigger = getattr(dispatcher, "require_live_trigger", False)
+                follow.claimed_run_id = getattr(dispatcher, "claimed_run_id", None)
+                follow.config_home = getattr(dispatcher, "config_home", None)
                 follow.runtime_home = dispatcher.runtime_home
                 if hasattr(dispatcher, "write_limit"):
                     follow.write_limit = dispatcher.write_limit
@@ -447,7 +454,17 @@ def wake_dispatch(cli, issue, claim, now, *, home=None):
 
 
 def _set_and_verify_meta(cli, iid, key, value):
-    cli("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", value)
+    try:
+        cli("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", value)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+        if not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) and not is_transient_transport_error(exc):
+            raise
+        # A lost response is not permission to repeat the write or the comment.
+        with uncached_reads():
+            fresh = cli("issue", "get", iid)
+        if fresh.get("id") != iid or issue_meta(fresh).get(key) != value:
+            raise
+        return fresh
     fresh = cli("issue", "get", iid)
     actual = (fresh.get("metadata") or {}).get(key)
     if actual != value:
@@ -528,6 +545,9 @@ def verify_worker_claim(
     run = None
     if cli is not None:
         active = prefetched_active if prefetched_active is not None else cli("issue", "runs", iid, "--active")
+        if expected_run_id is not None and (not isinstance(active, list) or len(active) != 1
+                or not isinstance(active[0], dict) or active[0].get("id") != expected_run_id):
+            raise ValueError(run_error_message)
         history = cli("issue", "runs", iid) if needs_claim_history(claim, active) else None
         run = active_claim_run(claim, active, history)
         if not run or (expected_run_id is not None and run != expected_run_id):
@@ -694,9 +714,39 @@ def _read_submit_comment(meta, comment_file):
     return comment_body
 
 
-def _post_submit_comment(cli, iid, meta, marker, body):
+def post_worker_comment(cli, iid, body, claim):
+    """Confirm ambiguous writes by exact Run and body. Never send the comment twice."""
+    try:
+        return cli("issue", "comment", "add", iid, "--content-stdin", stdin=body)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        if (not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError))
+                and not is_transient_transport_error(exc)):
+            raise
+        if not isinstance(claim, dict) or not all(claim.get(k) for k in ("agent", "run_id", "ticket", "role")):
+            raise
+        with uncached_reads():
+            rows = cli("issue", "comment", "list", iid, "--roots-only", "--full")
+            if isinstance(rows, dict):
+                rows = rows.get("comments")
+            if not isinstance(rows, list):
+                raise
+            matches = [c for c in rows if isinstance(c, dict) and c.get("id") and c.get("issue_id") == iid
+                       and c.get("author_type") == "agent" and c.get("author_id") == claim["agent"]
+                       and c.get("source_task_id") == claim["run_id"] and not c.get("parent_id")
+                       and c.get("revision") == 1 and not c.get("deleted_at") and not c.get("content_truncated")
+                       and isinstance(c.get("content"), str)
+                       and c["content"].replace("\r\n", "\n") == body.replace("\r\n", "\n")]
+            if len(matches) != 1:
+                raise
+            verify_worker_claim(cli, iid, ticket=claim["ticket"], roles=(claim["role"],), agent=claim["agent"],
+                                expected_run_id=claim["run_id"], forbid_result=True)
+            return matches[0]
+
+
+def _post_submit_comment(cli, iid, meta, marker, body, run):
     if body is not None and meta.get("mtw_submit_comment") != marker:
-        cli("issue", "comment", "add", iid, "--content-stdin", stdin=body)
+        claim = parse_json_str(meta["mtw_native_claim"])
+        post_worker_comment(cli, iid, body, dict(claim, run_id=run))
         return _set_and_verify_meta(cli, iid, "mtw_submit_comment", marker)
 
 
@@ -712,6 +762,8 @@ def _submit_qa_done(cli, iid, ticket, agent, comment_file):
         )
         if claim.get("state") != "assigned" or item.get("status") not in ("in_progress", "done"):
             raise ValueError("QA assignment or status changed")
+        if ticket_actions(meta, ticket):
+            raise ValueError("A pending human request prevents QA closure")
         raw = meta.get("mtw_intake_requests")
         if raw:
             drafts = parse_intake_requests(raw)
@@ -727,7 +779,7 @@ def _submit_qa_done(cli, iid, ticket, agent, comment_file):
         body = _read_submit_comment(meta, comment_file)
         if not body:
             raise ValueError("QA completion requires --comment-file")
-        fresh = _post_submit_comment(cli, iid, meta, marker, body)
+        fresh = _post_submit_comment(cli, iid, meta, marker, body, run)
         item, meta, _ = verify(fresh, run)
 
     # Reuse each read-back as the ownership and draft check for the next write.
@@ -790,6 +842,10 @@ def worker_submit(
         raise ValueError(f"Invalid human_action code: {human_action}")
     if qa_action is not None and qa_action not in _QA_ACTION_CODES:
         raise ValueError(f"Invalid qa_action code: {qa_action}")
+    if human_action is not None and (role == "qa" or outcome != "human"):
+        raise ValueError("--human-action requires a non-QA human outcome")
+    if qa_action is not None and (role != "qa" or outcome != "human"):
+        raise ValueError("--qa-action requires a QA human outcome")
     if qa_retry_reason is not None and ((role, outcome) != ("qa", "retry") or
                                         qa_retry_reason not in qa_paths.RETRY_ACTIONS):
         raise ValueError("Expected a known --qa-retry-reason for QA retry")
@@ -799,6 +855,11 @@ def worker_submit(
     item, meta, claim, run = _verify_worker_assignment(cli, iid, ticket, role, agent)
     if str(meta.get("mtw_result", "")).startswith(ticket + ":"):
         raise ValueError("Ticket result already reported")
+    existing = ticket_actions(meta, ticket)
+    action = qa_action or human_action
+    if existing and (outcome != "human" or (action and
+            existing != {"mtw_qa_action" if role == "qa" else "mtw_human_action": f"{ticket}:{action}"})):
+        raise ValueError("Current ticket already has a human request")
     if outcome == "intake":
         from intake_handoff import parse_intake_requests
         staged_reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
@@ -838,12 +899,19 @@ def worker_submit(
         _set_and_verify_meta(cli, iid, "mtw_human_action", f"{ticket}:{human_action}")
 
     result_val = f"{ticket}:{outcome}"
-    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body)
+    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body, run)
 
-    # Reuse the marker read-back when available, but always recheck the active run.
-    _verify_worker_assignment(cli, iid, ticket, role, agent, issue=fresh)
-    _set_and_verify_meta(cli, iid, "mtw_result", result_val)
-    done = worker_done(cli, iid, ticket, now=now, home=home)
+    # Bind both sides of the result write to the original Run. A platform
+    # retry can inherit the ticket while this process is still exiting.
+    _, current, _, _, _ = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
+                                             expected_run_id=run, forbid_result=True)
+    if outcome != "human" and ticket_actions(current, ticket):
+        raise ValueError("Human request appeared during submission")
+    reported = _set_and_verify_meta(cli, iid, "mtw_result", result_val)
+    item, meta, claim, labels, _ = verify_worker_claim(
+        cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=reported,
+        expected_run_id=run, require_result=True)
+    done = _wake_reported(cli, item, meta, claim, labels, now, home)
     out = dict(
         action="submit",
         role=role,
@@ -901,6 +969,11 @@ def worker_done(cli, iid, ticket, *, now=None, home=None):
         cli, iid, ticket=ticket, roles=_ALL_WORKER_ROLES, check_status=False,
         require_result=True, check_role_labels=False, error_message="No active handoff for this ticket",
     )
+    return _wake_reported(cli, item, meta, claim, item_labels, now, home)
+
+
+def _wake_reported(cli, item, meta, claim, item_labels, now, home):
+    ticket = claim["ticket"]
     if ((claim["role"] == "qa" and (meta["mtw_result"] == ticket + ":done" or not (item_labels & EXPLORE_LABELS)))
             or (claim["role"] == "issue" and INTAKE_STAGE not in item_labels)):
         raise ValueError("No active handoff for this ticket")

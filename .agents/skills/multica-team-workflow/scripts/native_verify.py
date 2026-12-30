@@ -20,10 +20,11 @@ import multica_api
 import baseline_regression
 import differential
 import stage2_acceptance as stage2
-from check_runtime import check_environment
+from check_runtime import check_environment, log_tail, transient_install
 from issue_workspace import regression_pr, workspace_names
 from verification_receipt import Receipt, _file_hash
-from native_admission import negative_checks, source_type_blocker, stage_one_blocker
+from native_admission import (GitHubReadUnavailable, comparison_is_ancestor, negative_checks,
+                              source_type_blocker, stage_one_blocker)
 from checks import load_checks_spec, select_commands_for_paths
 from native_contract import (
     CATALOG_LABEL,
@@ -48,6 +49,7 @@ from native_contract import (
     base_drift_action,
     branch_ci_grant,
     ci_decision,
+    incomplete_check_registration,
     ci_settings,
     is_disjoint_drift_paths,
     is_metadata_only_paths,
@@ -63,6 +65,7 @@ from native_contract import (
     parse_pr_request,
     pr_merge_request_valid,
     scope_digest,
+    ticket_actions,
     verify_merge_grant,
 )
 from setup_workflow import WORKFLOW_VERSION, matches_scope
@@ -111,6 +114,8 @@ _TRANSIENT_NETWORK_MARKERS = (
 
 
 def _is_transient_network_error(text):
+    if isinstance(text, (GitHubReadUnavailable, TimeoutError, subprocess.TimeoutExpired)):
+        return True
     lower = str(text or "").strip().lower()
     if not lower:
         return False
@@ -143,6 +148,7 @@ def _is_readonly_gh(args):
 
 _STALE_OWNERSHIP_REASONS = frozenset({
     "assignee_mismatch",
+    "pending_human_request",
     "ticket_already_consumed",
     "ticket_already_reported",
     "claim_mismatch",
@@ -293,7 +299,12 @@ class VerifyIO:
         return json.loads(result.stdout) if result.stdout.strip() else None
 
     def gh(self, *args, parse_json=True):
-        return self._gh(*args, parse_json=parse_json)
+        try:
+            return self._gh(*args, parse_json=parse_json)
+        except (subprocess.TimeoutExpired, TimeoutError, json.JSONDecodeError) as exc:
+            if not _is_readonly_gh(args):
+                raise
+            raise GitHubReadUnavailable("GitHub read unavailable") from exc
 
     def _default_git(self, cwd, *args, check=True, timeout=120):
         backoffs = _READONLY_NET_BACKOFFS if _is_readonly_network_git(args) else (0.0,)
@@ -321,7 +332,12 @@ class VerifyIO:
         return result.returncode, stdout, result.stderr.strip()
 
     def git(self, cwd, *args, check=True, timeout=120):
-        return self._git(cwd, *args, check=check, timeout=timeout)
+        try:
+            return self._git(cwd, *args, check=check, timeout=timeout)
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            if not _is_readonly_network_git(args):
+                raise
+            raise RuntimeError("Git read timed out") from exc
 
     def _default_run_cmd(self, cwd, command, log_file, timeout=3600):
         start = time.monotonic()
@@ -338,9 +354,8 @@ class VerifyIO:
                 stdin=subprocess.DEVNULL,
             )
         elapsed = round(time.monotonic() - start, 2)
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        tail_lines = text.splitlines()[-20:]
-        return proc.returncode, elapsed, "\n".join(tail_lines)
+        from worker_context import preview
+        return proc.returncode, elapsed, preview(log_tail(log_path), 131072)[-8192:]
 
     def run_cmd(self, cwd, command, log_file, timeout=3600):
         return self._run_cmd(cwd, command, log_file, timeout=timeout)
@@ -377,7 +392,8 @@ class NativeVerifier:
     def _is_transient_multica_error(exc):
         msg = str(exc or "").lower()
         return (
-            multica_api.is_transient_transport_error(msg)
+            isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+            or multica_api.is_transient_transport_error(msg)
             or "i/o timeout" in msg
         )
 
@@ -387,7 +403,7 @@ class NativeVerifier:
                 time.sleep(min(delay_base + read_attempt, 3.0))
             try:
                 return self.io.cli("issue", "get", issue_id)
-            except RuntimeError as exc:
+            except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
                 if not self._is_transient_multica_error(exc):
                     raise
         return None
@@ -408,7 +424,7 @@ class NativeVerifier:
                 self._report_metadata(refreshed, ticket)
             try:
                 self.io.cli("issue", "metadata", "set", issue_id, "--key", key, "--type", "string", "--value", target)
-            except RuntimeError as exc:
+            except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
                 if not self._is_transient_multica_error(exc):
                     raise
                 last_exc = exc
@@ -424,7 +440,7 @@ class NativeVerifier:
                 raise RuntimeError(f"Failed to read back metadata {key} on {issue_id}")
             actual = issue_meta(refreshed).get(key)
             if actual != target:
-                raise RuntimeError(f"Metadata readback mismatch for {key}: expected {value!r}, got {actual!r}")
+                raise RuntimeError(f"Metadata readback mismatch for {key}")
             return refreshed
         raise last_exc
 
@@ -695,11 +711,18 @@ class NativeVerifier:
                 return None, "verifybot_creator_scope_mismatch"
         return wtype, None
 
-    def _contended(self, claim):
-        runs = self.io.cli("issue", "runs", self.issue_id, "--active") or []
+    def _reads(self, **jobs):
+        """Overlap independent live CLI reads, keeping custom transports ordered."""
+        if self.runtime_home and isinstance(self.io, VerifyIO) and self.io._cli is None:
+            return multica_api.parallel_reads(jobs)
+        return {key: read() for key, read in jobs.items()}
+
+    def _contended(self, claim, runs, history=None):
+        if not isinstance(runs, list):
+            return "other_agent_run_active"
         if not runs:
             return None
-        if len(runs) > 1:
+        if len(runs) > 1 or not isinstance(runs[0], dict):
             return "other_agent_run_active"
         run = runs[0]
         if run.get("agent_id") != self.agent_id:
@@ -710,12 +733,18 @@ class NativeVerifier:
                 return "stale_manual_rerun"
             if not run_retry_parent(run):
                 return "other_agent_run_active"
-            history = self.io.cli("issue", "runs", self.issue_id) or []
+            if history is None:
+                history = self.io.cli("issue", "runs", self.issue_id) or []
             return None if active_claim_run(claim, runs, history) else "other_agent_run_active"
         return None
 
     def _load_context(self):
-        issue = self.io.cli("issue", "get", self.issue_id)
+        snapshot = self._reads(
+            issue=lambda: self.io.cli("issue", "get", self.issue_id),
+            active=lambda: self.io.cli("issue", "runs", self.issue_id, "--active"),
+            agent=lambda: self.io.cli("agent", "get", self.agent_id),
+        )
+        issue, active = snapshot["issue"], snapshot["active"]
         meta = issue_meta(issue)
         labels_set = issue_labels(issue)
         reasons = []
@@ -739,6 +768,8 @@ class NativeVerifier:
             reasons.append("ticket_already_consumed")
         if ticket and str(meta.get("mtw_result", "")).startswith(ticket + ":"):
             reasons.append("ticket_already_reported")
+        if ticket_actions(meta, ticket):
+            reasons.append("pending_human_request")
 
         claim = parse_json_str(meta.get("mtw_native_claim"))
         if (
@@ -755,25 +786,29 @@ class NativeVerifier:
         if not stage or claim.get("stage") != stage:
             reasons.append("stage_mismatch")
 
-        # Active runs and prior run termination check
-        contend_reason = self._contended(claim)
+        # Reuse one history for the auto-retry chain and all prior IDs.
+        prior_ids = claim.get("prior_run_ids") or []
+        checks = dict(source=lambda: self._validate_source(issue, labels_set))
+        if prior_ids or (active and needs_claim_history(claim, active)):
+            checks["history"] = lambda: self.io.cli("issue", "runs", self.issue_id)
+        detail = self._reads(**checks)
+        history = detail.get("history")
+        contend_reason = self._contended(claim, active, history)
         if contend_reason:
             reasons.append(contend_reason)
-        prior_ids = list(claim.get("prior_run_ids") or [])[:5]
         if prior_ids:
-            all_runs = self.io.cli("issue", "runs", self.issue_id) or []
-            runs_by_id = {r.get("id"): r for r in all_runs if isinstance(r, dict) and r.get("id")}
+            runs_by_id = {r.get("id"): r for r in history or [] if isinstance(r, dict) and r.get("id")}
             for prior_id in prior_ids:
                 prun = runs_by_id.get(prior_id)
                 if prun and prun.get("status") not in RUN_TERMINAL:
                     reasons.append(f"prior_run_not_terminal:{prior_id}")
                     break
 
-        work_type, src_err = self._validate_source(issue, labels_set)
+        work_type, src_err = detail["source"]
         if src_err:
             reasons.append(src_err)
 
-        agent = self.io.cli("agent", "get", self.agent_id)
+        agent = snapshot["agent"]
         try:
             grants = self._parse_grants(agent)
             if not grants["scope_ok"]:
@@ -793,6 +828,7 @@ class NativeVerifier:
 
         return dict(
             issue=issue,
+            active_run=active[0].get("id") if active and not contend_reason else None,
             meta=meta,
             labels=labels_set,
             ticket=ticket,
@@ -847,11 +883,11 @@ class NativeVerifier:
             self._fetch_branch(worktree, self.branch)
         _, fetch_head, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
         rc_anc, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", base, fetch_head, check=False)
-        base_is_anc = (rc_anc == 0)
+        base_is_anc = (rc_anc == 0) if rc_anc in (0, 1) else None
         if base_is_anc and is_ci_repair and origin_sha and origin_sha != base:
             rc_orig, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", origin_sha, base, check=False)
             if rc_orig != 0:
-                base_is_anc = False
+                base_is_anc = False if rc_orig == 1 else None
         same_base = (fetch_head == base)
         clean_merge = None
         if base_is_anc and not same_base and ci_mode in ("configured", "verify-only"):
@@ -874,6 +910,10 @@ class NativeVerifier:
             clean_merge=clean_merge,
             is_ci_repair=is_ci_repair,
         )
+        if (base_is_anc is None or not valid_sha(fetch_head) or
+                (base_is_anc and not same_base and ci_mode in ("configured", "verify-only") and clean_merge is None)):
+            # A Git command error is neither a conflict nor a proven history rewrite.
+            action = "retry"
         return dict(
             action=action,
             fetch_head=fetch_head,
@@ -886,14 +926,21 @@ class NativeVerifier:
     def _current_assignment(self, ctx, *, require_active=False):
         """Recheck the original assignment after slow Git or CI reads, before writing."""
         claim, ticket, meta = ctx["claim"], ctx["ticket"], ctx["meta"]
+        with multica_api.uncached_reads():
+            snapshot = self._reads(
+                active=lambda: self.io.cli("issue", "runs", self.issue_id, "--active"),
+                issue=lambda: self.io.cli("issue", "get", self.issue_id),
+            )
+        runs, fresh = snapshot["active"], snapshot["issue"]
+        if ctx.get("active_run") and (not isinstance(runs, list) or len(runs) != 1
+                or not isinstance(runs[0], dict) or runs[0].get("id") != ctx["active_run"]):
+            return None
         if require_active or claim.get("run_id") or claim.get("state") == "prepared":
-            runs = self.io.cli("issue", "runs", self.issue_id, "--active")
             history = self.io.cli("issue", "runs", self.issue_id) if needs_claim_history(claim, runs) else None
             if not active_claim_run(claim, runs, history):
                 return None
-        elif self._contended(claim):
+        elif self._contended(claim, runs):
             return None
-        fresh = self.io.cli("issue", "get", self.issue_id)
         current = issue_meta(fresh)
         fields = ("mtw_native_claim", "mtw_issue_workspace", "mtw_ci_origin", "mtw_candidate",
                   "mtw_reviewed", "mtw_review_input", "mtw_tested", "mtw_published", "mtw_pr", "mtw_remote",
@@ -904,6 +951,7 @@ class NativeVerifier:
                 or fresh.get("project_id") != self.project or fresh.get("status") != "in_review"
                 or fresh.get("blocked_count") or issue_labels(fresh) != ctx["labels"]
                 or current.get("mtw_native_scope") != self.scope or current.get("mtw_ticket") != ticket
+                or ticket_actions(current, ticket)
                 or current.get("mtw_consumed") == ticket
                 or str(current.get("mtw_result", "")).startswith(ticket + ":")
                 or (require_active and current.get("mtw_native_preflight") != meta.get("mtw_native_preflight"))
@@ -987,7 +1035,7 @@ class NativeVerifier:
                     except RuntimeError as exc:
                         if not _is_transient_network_error(exc):
                             raise
-                        transient_error = str(exc)[:240]
+                        transient_error = "transient_network_error"
                         outcome = "retry"
                     else:
                         if drift["action"] != "ok":
@@ -1036,20 +1084,27 @@ class NativeVerifier:
                         except RuntimeError as exc:
                             if not _is_transient_network_error(exc):
                                 raise
-                            transient_error = str(exc)[:240]
+                            transient_error = "transient_network_error"
                             outcome = "retry"
                         else:
                             if drift["action"] != "ok":
                                 outcome = drift["action"]
 
-        pf_status = "blocked" if (reasons or transient_error) else "ready"
+        if reasons in (["ci_origin_unverified"], ["creator_lookup_unavailable"]):
+            outcome = "retry"
+        elif reasons:
+            outcome = "human"
+        pf_status = "blocked" if (reasons or transient_error or outcome == "retry") else "ready"
         pf_reasons = [*reasons, "transient_network_error"] if transient_error else list(reasons)
+        if outcome == "retry" and not pf_reasons:
+            pf_reasons.append("git_comparison_unavailable")
         unsafe_mutation_reasons = {
             "project_mismatch",
             "assignee_mismatch",
             "invalid_ticket_owner",
             "ticket_already_consumed",
             "ticket_already_reported",
+            "pending_human_request",
             "scope_mismatch",
             "other_agent_run_active",
             "stale_manual_rerun",
@@ -1067,42 +1122,21 @@ class NativeVerifier:
                 return dict(action="preflight", status="blocked", outcome="human",
                             reasons=[*pf_reasons, "ownership_changed"])
             if auto_report and (reasons or transient_error or outcome in ("outdated", "human", "retry")):
-                reported = "human" if reasons else ("retry" if transient_error else outcome)
-                self._report_result(ctx["ticket"], reported)
-                outcome = reported
+                self._report_result(ctx["ticket"], outcome)
 
-        threads = None
-        older_threads = None
+        discussion = {}
         verify_skill = None
         task_recipes = None
         if stage == "mtw:verify:stage-1" and pf_status == "ready" and outcome == "ready":
             task_recipes = self._task_recipes(ctx, parse_candidate(meta.get("mtw_candidate")), snapshot)
             verify_skill = discover_for_verify(ctx["worktree"]) if ctx.get("worktree") else None
-            try:
-                from worker_context import preview as _preview
-                rows = self.io.cli("issue", "comment", "list", self.issue_id, "--roots-only", "--summary", "--compact")
-                if isinstance(rows, dict):
-                    rows = rows.get("comments") or []
-                if isinstance(rows, list):
-                    ordered = sorted(rows, key=lambda r: r.get("last_activity_at") or r.get("created_at") or "")
-                    tail = ordered[-4:]
-                    threads = [
-                        dict(
-                            id=r["id"],
-                            preview=_preview(str(r.get("content") or ""), 1200 if idx >= len(tail) - 2 else 300),
-                        )
-                        for idx, r in enumerate(tail)
-                        if isinstance(r, dict) and r.get("id")
-                    ]
-                    older_threads = max(0, len(rows) - 4)
-            except Exception:
-                threads = None
-                older_threads = None
+            from worker_context import recent_threads
+            discussion = recent_threads(self.io.cli, self.issue_id)
 
         return dict(
             action="preflight",
             status=pf_status,
-            outcome="human" if reasons else ("retry" if transient_error else outcome),
+            outcome=outcome,
             stage=stage,
             ticket=ctx["ticket"],
             work_type=ctx["work_type"],
@@ -1114,7 +1148,7 @@ class NativeVerifier:
             **(differential.hint(ctx, parse_candidate(meta.get("mtw_candidate")))
                if stage == "mtw:verify:stage-1" and pf_status == "ready" else {}),
             **(dict(task_recipes=task_recipes) if task_recipes is not None else {}),
-            **(dict(threads=threads, older_threads=older_threads) if threads is not None else {}),
+            **discussion,
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             **(dict(error=transient_error) if transient_error else {}),
             **(_stale_ownership_extra(pf_reasons) if not can_mutate else {}),
@@ -1170,7 +1204,8 @@ class NativeVerifier:
                     except OSError:
                         pass  # Preserve a partial checkout for inspection.
 
-    def run_checks(self, *, checks_file, evidence_dir, base_sha=None, scope_by_diff=False, allow_upstream_baseline=False):
+    def run_checks(self, *, checks_file, evidence_dir, base_sha=None, scope_by_diff=False,
+                   allow_upstream_baseline=False, auto_report=False):
         ctx = self._load_context()
         if ctx["reasons"]:
             return dict(action="run-checks", ok=False, reasons=ctx["reasons"])
@@ -1322,12 +1357,12 @@ class NativeVerifier:
                     commands = [ws_cmd, *commands]
 
         receipt = Receipt(self, ctx)
-        previous = receipt.read(expected_spec=path, expected_hash=fingerprint)
+        previous = []
+        if stage_one:
+            receipt.reset()  # A failed or interrupted fresh attempt invalidates earlier success.
         before, before_errors = self._inspect_worktree(worktree, expect_clean_unstaged=bool(self.runtime_home))
         if stage_one:
             ev_dir = ev_base
-            receipt.reset()  # Never accept an older success after a failed or interrupted retry.
-            previous = []
             if before_errors:
                 return dict(action="run-checks", ok=False, reasons=before_errors)
             if (
@@ -1342,6 +1377,8 @@ class NativeVerifier:
         else:
             preflight = self._checked_stage2_plan(ctx, stage2.publication(ctx))
             targets = preflight["targets"] if preflight else []
+            if before and len(targets) == 2 and before["head"] == targets[1]:
+                previous = receipt.read(expected_spec=path, expected_hash=fingerprint)
             if before_errors:
                 if (before and len(targets) == 2 and before["head"] == targets[1]
                         and previous and previous[0]["head"] == targets[0]):
@@ -1396,7 +1433,11 @@ class NativeVerifier:
                             log_file=str(log_file), tail=[], reused="npm")
             if npm_idx is not None and idx == npm_idx and cache:
                 cache.invalidate("npm.json")
-            rc, elapsed, tail = self.io.run_cmd(worktree, cmd, str(log_file), timeout=3600)
+            try:
+                rc, elapsed, tail = self.io.run_cmd(worktree, cmd, str(log_file), timeout=3600)
+            except subprocess.TimeoutExpired:
+                return dict(index=idx, command=cmd, exit_code=124, passed=False, duration_seconds=3600,
+                            log_file=str(log_file), tail=[], timed_out=True)
             passed = (rc == 0)
             if passed and cache and npm_idx is not None and idx == npm_idx:
                 cache.remember_npm()
@@ -1407,6 +1448,7 @@ class NativeVerifier:
                 passed=passed,
                 duration_seconds=elapsed,
                 log_file=str(log_file),
+                **({"retryable_setup": True} if not passed and transient_install(cmd, log_file) else {}),
                 tail=tail if not passed else tail.splitlines()[-3:] if tail else [],
             )
 
@@ -1415,10 +1457,16 @@ class NativeVerifier:
         if not results:
             if cache:
                 cache.invalidate("checks.json")
-            results = execute(commands, run_one) if parallel else [
-                run_one(idx, cmd) for idx, cmd in enumerate(commands, 1)
-            ]
-        all_passed = all(row["passed"] for row in results)
+            if parallel:
+                results = execute(commands, run_one)
+            else:
+                results = []
+                for idx, cmd in enumerate(commands, 1):
+                    results.append(run_one(idx, cmd))
+                    if results[-1].get("retryable_setup"):
+                        break
+        failures = [row for row in results if not row["passed"]]
+        all_passed = bool(results) and not failures and len(results) == len(commands)
         after, after_errs = self._inspect_worktree(worktree, expect_clean_unstaged=True)
         tree_unchanged = bool(before and after and before["tree"] == after["tree"] and before["head"] == after["head"])
         if (self.runtime_home or not stage_one) and (not after or not before or before["branch"] != after["branch"]
@@ -1427,7 +1475,14 @@ class NativeVerifier:
         upstream_failed = None
         upstream_baseline_matched = None
         parent_check_logs = []
-        if (not stage_one and allow_upstream_baseline and not all_passed and tree_unchanged and not after_errs):
+        retry = {}
+        if failures and tree_unchanged and not after_errs and all(r.get("retryable_setup") for r in failures):
+            retry = dict(outcome="retry", reasons=["dependency_download_unavailable"], reported=False)
+            if (auto_report and self.runtime_home and _file_hash(path) == fingerprint
+                    and self._current_assignment(ctx, require_active=True)):
+                retry["reported"] = bool(self.report_failure(ctx["ticket"], "retry").get("ok"))
+        if (not stage_one and allow_upstream_baseline and failures and tree_unchanged and not after_errs
+                and len(results) == len(commands) and not any(r.get("retryable_setup") or r.get("timed_out") for r in failures)):
             pf_doc = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
             parent_sha = pf_doc.get("parent") if isinstance(pf_doc, dict) else None
             failed_rows = [r for r in results if not r["passed"]]
@@ -1444,11 +1499,13 @@ class NativeVerifier:
             elif len(results) != len(commands) or [r["command"] for r in results] != commands:
                 after_errs.append("incomplete_checks")
             else:
-                receipt.record(path, fingerprint, previous, after, results, upstream_failed=upstream_failed)
+                logs = receipt.record(path, fingerprint, previous, after, results, upstream_failed=upstream_failed,
+                                      expected_logs=cache.restored_logs if resumed else None)
                 if all_passed and cache and (not resumed or cache.mode == "stage2_merged"):
-                    cache.record(results)
+                    cache.record(results, receipt_logs=logs)
         return dict(
             action="run-checks",
+            **retry,
             ok=checks_accepted and tree_unchanged and not after_errs,
             all_passed=all_passed,
             passed_count=sum(1 for r in results if r["passed"]),
@@ -1484,7 +1541,7 @@ class NativeVerifier:
         row = parse_json_str(issue_meta(refreshed).get("mtw_baseline_regression"))
         return row if isinstance(row, dict) and row.get("ticket") == ticket else None
 
-    def _post_comment(self, body, baseline_meta=None):
+    def _post_comment(self, body, baseline_meta=None, *, claim):
         if not body:
             return False
         if isinstance(baseline_meta, dict) and baseline_meta.get("identifier") and baseline_meta.get("issue"):
@@ -1493,7 +1550,8 @@ class NativeVerifier:
                 body = body.replace("{{MTW_BASELINE_ISSUE}}", mention)
             elif baseline_meta["identifier"] not in body:
                 body = body + f"\n\n- 基线回归跟踪单：{mention}"
-        self.io.cli("issue", "comment", "add", self.issue_id, "--content-stdin", stdin=body)
+        from dispatch_runtime import post_worker_comment
+        post_worker_comment(self.io.cli, self.issue_id, body, claim)
         return True
 
     def report_failure(self, ticket, outcome, *, comment_file=None):
@@ -1560,7 +1618,7 @@ class NativeVerifier:
                 reasons.append("ownership_changed")
         if reasons:
             return dict(action="report-failure", ok=False, reasons=reasons)
-        comment_posted = self._post_comment(comment_body) if comment_body else False
+        comment_posted = self._post_comment(comment_body, claim=ctx["claim"]) if comment_body else False
         self._publish_result(ticket, outcome, meta)
         res = dict(action="report-failure", ok=True, ticket=ticket, outcome=outcome)
         if comment_file is not None:
@@ -1681,7 +1739,7 @@ class NativeVerifier:
             if not _is_transient_network_error(exc):
                 raise
             self._report_result(ticket, "retry")
-            return dict(action="deliver", outcome="retry", reasons=["transient_network_error", str(exc)[:240]])
+            return dict(action="deliver", outcome="retry", reasons=["transient_network_error"])
         if not self._write_preflight(ctx, "ready", []):
             return dict(action="deliver", outcome="human", reasons=["ownership_changed"])
         if drift["action"] != "ok":
@@ -1833,7 +1891,7 @@ class NativeVerifier:
             if not _is_transient_network_error(exc):
                 raise
             self._report_result(ticket, "retry")
-            return dict(action="deliver", outcome="retry", commit=commit_sha, reasons=["transient_network_error", str(exc)[:240]])
+            return dict(action="deliver", outcome="retry", commit=commit_sha, reasons=["transient_network_error"])
         open_or_merged = [p for p in existing_prs if p.get("state") in ("OPEN", "MERGED")]
         if len(open_or_merged) > 1:
             self._report_result(ticket, "human", action="pr")
@@ -1931,7 +1989,7 @@ class NativeVerifier:
             if not _is_transient_network_error(exc):
                 raise
             self._report_result(ticket, "retry")
-            return dict(action="deliver", outcome="retry", commit=commit_sha, reasons=["transient_network_error", str(exc)[:240]])
+            return dict(action="deliver", outcome="retry", commit=commit_sha, reasons=["transient_network_error"])
 
         published_val = f"{ticket}:{pr_num}:{commit_sha}:{tested['raw']}"
         self._set_meta(self.issue_id, "mtw_pr", str(pr_num), ticket=ticket)
@@ -1953,7 +2011,7 @@ class NativeVerifier:
                 f"- **提交 SHA**：`{commit_sha}`\n"
                 f"- **票据**：`{ticket}`"
             )
-            comment_posted = self._post_comment(summary_md)
+            comment_posted = self._post_comment(summary_md, claim=ctx["claim"])
         self._report_result(ticket, "published")
         return dict(
             action="deliver",
@@ -2027,7 +2085,10 @@ class NativeVerifier:
             try:
                 prot = self.io.gh("api", f"repos/{self.repo}/branches/{quote(self.branch, safe='')}/protection")
                 break
-            except Exception as exc:
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or _is_transient_network_error(exc):
+                    # VerifyIO already retries reads. An outage says nothing about protection.
+                    raise GitHubReadUnavailable("Branch protection read unavailable") from exc
                 if attempt == 1 or "404" in str(exc):
                     return False
                 time.sleep(0.5)
@@ -2038,9 +2099,9 @@ class NativeVerifier:
             return False
         return bool(rsc.get("contexts") or rsc.get("checks"))
 
-    MERGEABILITY_POLL_DELAYS = (6.0, 6.0, 6.0)
+    MERGEABILITY_POLL_DELAYS = (1.0, 4.0, 6.0, 7.0)
 
-    def _ci_auto_comment(self, *, enabled, stage, outcome, pr_num, url="", pr_state="", merged="", reason="", ticket=""):
+    def _ci_auto_comment(self, *, enabled, stage, outcome, pr_num, claim, url="", pr_state="", merged="", reason=""):
         if not enabled:
             return False
         pr_ref = f"[#{pr_num}]({url})" if url else f"`#{pr_num}`"
@@ -2049,9 +2110,8 @@ class NativeVerifier:
             lines.append(f"- **合并提交 SHA**：`{merged}`")
         if reason:
             lines.append(f"- **说明**：`{reason}`")
-        if ticket:
-            lines.append(f"- **票据**：`{ticket}`")
-        return self._post_comment("\n".join(lines))
+        lines.append(f"- **票据**：`{claim['ticket']}`")
+        return self._post_comment("\n".join(lines), claim=claim)
 
     def ci(self, *, auto_comment=False):
         ctx = self._load_context()
@@ -2091,7 +2151,7 @@ class NativeVerifier:
             if anc == desc:
                 return True
             cmp_data = self.io.gh("api", f"repos/{self.repo}/compare/{anc}...{desc}")
-            return isinstance(cmp_data, dict) and cmp_data.get("status") in ("ahead", "identical")
+            return comparison_is_ancestor(cmp_data)
 
         def fetch_checks():
             if ci_policy["ci_mode"] == "verify-only":
@@ -2101,25 +2161,23 @@ class NativeVerifier:
                 args.append("--required")
             try:
                 return self.io.gh(*args)
-            except RuntimeError:
+            except (RuntimeError, TimeoutError, subprocess.TimeoutExpired):
                 return None
 
-        try:
-            pr = self.io.gh(
+        def read_pr():
+            return self.io.gh(
                 "pr", "view", str(pr_num), "--repo", self.repo,
                 "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,mergeStateStatus,mergedAt,mergeCommit,url",
             )
-            if not isinstance(pr, dict) or pr.get("isCrossRepository") or pr.get("isDraft") or pr.get("baseRefName") != self.branch:
-                self._report_result(ticket, "human")
-                return dict(action="ci", outcome="human", reasons=["pr_identity_invalid"])
-            if not is_pr_ticket and meta.get("mtw_remote") and pr.get("headRefName") != meta.get("mtw_remote"):
-                self._report_result(ticket, "human")
-                return dict(action="ci", outcome="human", reasons=["pr_head_branch_mismatch"])
 
-            if pr.get("headRefOid") != commit_sha:
-                self._report_result(ticket, "outdated")
-                return dict(action="ci", outcome="outdated", reasons=["pr_head_changed"])
+        def identity_error(doc):
+            if (not isinstance(doc, dict) or doc.get("number") != pr_num or doc.get("isCrossRepository")
+                    or doc.get("isDraft") or doc.get("baseRefName") != self.branch):
+                return "pr_identity_invalid"
+            if not is_pr_ticket and meta.get("mtw_remote") and doc.get("headRefName") != meta["mtw_remote"]:
+                return "pr_head_branch_mismatch"
 
+        def read_policy():
             if self.runtime_home and ci_policy["ci_mode"] != "verify-only":
                 jobs = {
                     "ref": lambda: self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}"),
@@ -2136,19 +2194,32 @@ class NativeVerifier:
                 rows = fetch_checks()
                 is_protected = self._gh_strict_branch_protected() if ci_policy["ci_mode"] == "strict" else False
 
-            tip_sha = (ref.get("object") or {}).get("sha") if isinstance(ref, dict) else ""
-            if not valid_sha(tip_sha):
-                self._report_result(ticket, "human")
-                return dict(action="ci", outcome="human", reasons=["invalid_target_tip"])
+            tip = (ref.get("object") or {}).get("sha") if isinstance(ref, dict) else ""
+            if not valid_sha(tip):
+                raise GitHubReadUnavailable("Missing branch tip")
+            verdict = ci_decision(ci_policy, rows, current=True, protected=is_protected)
+            if verdict == "human" and incomplete_check_registration(ci_policy, rows, protected=is_protected):
+                # Dispatch owns the bounded, head-scoped registration timer.
+                verdict = "awaiting_ci"
+            return tip, verdict
 
+        try:
+            pr = read_pr()
+            invalid = identity_error(pr)
+            if invalid:
+                self._report_result(ticket, "human")
+                return dict(action="ci", outcome="human", reasons=[invalid])
+            if pr.get("headRefOid") != commit_sha:
+                self._report_result(ticket, "outdated")
+                return dict(action="ci", outcome="outdated", reasons=["pr_head_changed"])
+            tip_sha, ci_res = read_policy()
             base_is_anc = gh_is_ancestor(base_sha, tip_sha) if valid_sha(base_sha) else True
-        except RuntimeError as exc:
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
             if not _is_transient_network_error(exc):
                 raise
             self._report_result(ticket, "retry")
-            return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error", str(exc)[:240]])
+            return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error"])
 
-        ci_res = ci_decision(ci_policy, rows, current=True, protected=is_protected)
         if not self._write_preflight(ctx, "ready", []):
             return dict(action="ci", outcome="human", reasons=["ownership_changed"])
 
@@ -2159,7 +2230,7 @@ class NativeVerifier:
                 self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
                 posted = self._ci_auto_comment(
                     enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
-                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
                 )
                 self._report_result(ticket, "awaiting_merge")
                 return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED",
@@ -2170,7 +2241,7 @@ class NativeVerifier:
                 if not _is_transient_network_error(exc):
                     raise
                 self._report_result(ticket, "retry")
-                return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error", str(exc)[:240]])
+                return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error"])
             if not merged_in_tip or ci_res not in ("pass", "not_requested"):
                 self._report_result(ticket, "human")
                 return dict(action="ci", outcome="human", reasons=["merged_pr_verification_failed", f"ci={ci_res}"])
@@ -2178,7 +2249,7 @@ class NativeVerifier:
                 self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}", ticket=ticket)
                 posted = self._ci_auto_comment(
                     enabled=auto_comment, stage=stage, outcome="merged", pr_num=pr_num,
-                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                    url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
                 )
                 self._report_result(ticket, "merged")
                 return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid,
@@ -2186,7 +2257,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
-                url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                url=pr.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
             )
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid,
@@ -2217,32 +2288,33 @@ class NativeVerifier:
             )
 
         drift_action = _compute_drift(pr)
-        if drift_action == "wait":
+        if drift_action == "wait" and ci_res in ("pass", "not_requested"):
             for delay in self.MERGEABILITY_POLL_DELAYS:
                 time.sleep(delay)
                 try:
-                    refreshed_pr = self.io.gh(
-                        "pr", "view", str(pr_num), "--repo", self.repo,
-                        "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,mergeStateStatus,mergedAt,mergeCommit,url",
-                    )
-                except RuntimeError as exc:
+                    refreshed_pr = read_pr()
+                    if identity_error(refreshed_pr) or refreshed_pr.get("headRefOid") != commit_sha:
+                        break
+                    pr = refreshed_pr
+                    if pr.get("state") != "OPEN":
+                        break
+                    if _compute_drift(pr) == "wait":
+                        continue
+                    # CI and the target can change independently while GitHub computes mergeability.
+                    tip_sha, ci_res = read_policy()
+                    base_is_anc = gh_is_ancestor(base_sha, tip_sha) if valid_sha(base_sha) else True
+                    drift_action = _compute_drift(pr)
+                    break
+                except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
                     if not _is_transient_network_error(exc):
                         raise
                     self._report_result(ticket, "retry")
-                    return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error", str(exc)[:240]])
-                if not isinstance(refreshed_pr, dict) or refreshed_pr.get("headRefOid") != commit_sha:
-                    break
-                pr = refreshed_pr
-                if pr.get("state") != "OPEN":
-                    break
-                drift_action = _compute_drift(pr)
-                if drift_action != "wait":
-                    break
+                    return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error"])
         if drift_action == "wait":
             self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_ci", pr_num=pr_num,
-                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="mergeability_unknown", ticket=ticket,
+                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="mergeability_unknown", claim=claim,
             )
             self._report_result(ticket, "awaiting_ci")
             return dict(action="ci", outcome="awaiting_ci", pr=pr_num, reasons=["mergeability_unknown"],
@@ -2255,7 +2327,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_ci", pr_num=pr_num,
-                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="ci_running", ticket=ticket,
+                url=pr.get("url", ""), pr_state=pr.get("state", ""), reason="ci_running", claim=claim,
             )
             self._report_result(ticket, "awaiting_ci")
             return dict(action="ci", outcome="awaiting_ci", pr=pr_num,
@@ -2274,7 +2346,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
-                url=pr.get("url", ""), pr_state="OPEN", reason="manual_merge", ticket=ticket,
+                url=pr.get("url", ""), pr_state="OPEN", reason="manual_merge", claim=claim,
             )
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="OPEN", mode="manual",
@@ -2283,11 +2355,6 @@ class NativeVerifier:
         if not self._can_merge(work_type, ctx["grants"]) or not ctx["grants"].get("merge_slot"):
             self._report_result(ticket, "human", action="access")
             return dict(action="ci", outcome="human", reasons=["missing_merge_authorization"])
-
-        slot_errs = self._verify_control_and_slot(claim, pr_num, commit_sha, base_sha, ticket)
-        if slot_errs:
-            self._report_result(ticket, "human")
-            return dict(action="ci", outcome="human", reasons=slot_errs)
 
         # Idempotent mtw_merge_request guard
         req_val = f"{ticket}|{pr_num}|{commit_sha}|{base_sha}"
@@ -2299,30 +2366,43 @@ class NativeVerifier:
                 self._report_result(ticket, "human", action="merge")
                 return dict(action="ci", outcome="human", reasons=["duplicate_merge_request_same_commit"])
 
-        # Final re-verify immediately before recording mtw_merge_request and merging
-        slot_errs_2 = self._verify_control_and_slot(claim, pr_num, commit_sha, base_sha, ticket)
-        if slot_errs_2:
+        # Check after all slow reads, then again after recording the request.
+        with multica_api.uncached_reads():
+            owned = self._current_assignment(ctx)
+            if not owned or issue_meta(owned).get("mtw_merge_request", "") != prior_req:
+                return dict(action="ci", outcome="human", stop_immediately=True, reasons=["ownership_changed"])
+            slot_errs = self._verify_control_and_slot(claim, pr_num, commit_sha, base_sha, ticket)
+        if slot_errs:
             self._report_result(ticket, "human")
-            return dict(action="ci", outcome="human", reasons=slot_errs_2)
+            return dict(action="ci", outcome="human", reasons=slot_errs)
         self._set_meta(self.issue_id, "mtw_merge_request", req_val, ticket=ticket)
 
         # Execute single merge (with one safe retry if a transient transport error left the PR cleanly OPEN)
         merge_err = None
         for merge_attempt in range(2):
             merge_err = None
+            with multica_api.uncached_reads():
+                owned = self._current_assignment(ctx)
+                if (not owned or issue_meta(owned).get("mtw_merge_request") != req_val
+                        or self._verify_control_and_slot(claim, pr_num, commit_sha, base_sha, ticket)):
+                    # Leave the request fenced for Dispatch to observe. No stale result or replay.
+                    return dict(action="ci", outcome="human", stop_immediately=True, reasons=["ownership_changed"])
             try:
                 self.io.gh(
                     "pr", "merge", str(pr_num), "--repo", self.repo, "--merge", "--match-head-commit", commit_sha,
                     parse_json=False,
                 )
+            except (subprocess.TimeoutExpired, TimeoutError):
+                # Only observe a timed-out mutation. The in-flight marker stays authoritative.
+                merge_err = "merge_response_unknown"
             except RuntimeError as exc:
                 merge_err = str(exc)  # Always read back live PR state regardless of exit code
 
+            may_retry = merge_attempt == 0 and _is_transient_network_error(merge_err)
+            if may_retry:
+                time.sleep(2.0)
             try:
-                pr_after = self.io.gh(
-                    "pr", "view", str(pr_num), "--repo", self.repo,
-                    "--json", "number,state,headRefOid,mergeCommit,mergedAt,mergeable,mergeStateStatus,url",
-                )
+                pr_after = read_pr()
             except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
                 pr_after = None
             # An uncertain write needs an identifiable PR before retry or drift classification.
@@ -2335,16 +2415,19 @@ class NativeVerifier:
                 self._report_result(ticket, "human", action="merge")
                 return dict(action="ci", outcome="human", pr=pr_num, reasons=["post_merge_readback_invalid"])
             if (
-                merge_attempt == 0
-                and merge_err
-                and _is_transient_network_error(merge_err)
+                may_retry and not identity_error(pr_after)
+                and pr_after.get("isDraft") is False and pr_after.get("isCrossRepository") is False
                 and pr_after.get("state") == "OPEN"
                 and pr_after.get("headRefOid") == commit_sha
                 and pr_after.get("mergeable") == "MERGEABLE"
                 and pr_after.get("mergeStateStatus") == "CLEAN"
             ):
-                time.sleep(2.0)
-                continue
+                try:
+                    retry_tip, retry_verdict = read_policy()
+                    if retry_tip == tip_sha and retry_verdict in ("pass", "not_requested"):
+                        continue
+                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                    pass  # Ambiguous write. Never resubmit without positive current evidence.
             break
         if pr_after.get("state") == "MERGED":
             merge_commit = pr_after.get("mergeCommit")
@@ -2363,7 +2446,7 @@ class NativeVerifier:
                 self._set_meta(self.issue_id, "mtw_merged", f"{pr_num}:{merged_oid}", ticket=ticket)
                 posted = self._ci_auto_comment(
                     enabled=auto_comment, stage=stage, outcome="merged", pr_num=pr_num,
-                    url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                    url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
                 )
                 self._report_result(ticket, "merged")
                 return dict(action="ci", outcome="merged", pr=pr_num, merged=merged_oid,
@@ -2371,7 +2454,7 @@ class NativeVerifier:
             self._set_meta(self.issue_id, "mtw_native_wait", "merge", ticket=ticket)
             posted = self._ci_auto_comment(
                 enabled=auto_comment, stage=stage, outcome="awaiting_merge", pr_num=pr_num,
-                url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, ticket=ticket,
+                url=pr_after.get("url", ""), pr_state="MERGED", merged=merged_oid, claim=claim,
             )
             self._report_result(ticket, "awaiting_merge")
             return dict(action="ci", outcome="awaiting_merge", pr=pr_num, pr_state="MERGED", merged=merged_oid,
@@ -2383,7 +2466,7 @@ class NativeVerifier:
             return dict(action="ci", outcome="outdated", pr=pr_num, reasons=["merge_rejected_outdated"])
         fail_reasons = ["merge_failed_still_open"]
         if merge_err:
-            fail_reasons.append(merge_err)
+            fail_reasons.append("merge_transport_error" if _is_transient_network_error(merge_err) else "merge_unconfirmed")
         self._report_result(ticket, "human", action="merge")
         return dict(action="ci", outcome="human", pr=pr_num, reasons=fail_reasons)
 
@@ -2489,7 +2572,7 @@ class NativeVerifier:
             if not _is_transient_network_error(exc):
                 raise
             self._report_result(ctx["ticket"], "retry")
-            return dict(action="stage2-plan", outcome="retry", reasons=["transient_network_error", str(exc)[:240]])
+            return dict(action="stage2-plan", outcome="retry", reasons=["transient_network_error"])
         if not matches:
             return dict(action="stage2-plan", outcome="human", reasons=["stage2_pr_not_merged"])
         worktree = ctx["worktree"]
@@ -2501,7 +2584,7 @@ class NativeVerifier:
             if not _is_transient_network_error(exc):
                 raise
             self._report_result(ctx["ticket"], "retry")
-            return dict(action="stage2-plan", outcome="retry", reasons=["transient_network_error", str(exc)[:240]])
+            return dict(action="stage2-plan", outcome="retry", reasons=["transient_network_error"])
         _, tip_sha, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
         _, merged_tree, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^{{tree}}")
         rc_parent, parent_raw, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^1", check=False)
@@ -2596,7 +2679,7 @@ class NativeVerifier:
             if meta.get("mtw_tested") != tested_val:
                 self._set_meta(self.issue_id, "mtw_tested", tested_val, ticket=ticket)
             baseline_meta = self._baseline_for_ticket(ticket) if baseline_report is not None else None
-            comment_posted = self._post_comment(comment_body, baseline_meta) if comment_body else False
+            comment_posted = self._post_comment(comment_body, baseline_meta, claim=ctx["claim"]) if comment_body else False
             self._report_result(ticket, "tested")
             res = dict(action="finalize", outcome="tested", mtw_tested=tested_val)
             if baseline_meta and baseline_meta.get("identifier"):
@@ -2658,7 +2741,7 @@ class NativeVerifier:
             if meta.get("mtw_verified") != verified_val:
                 self._set_meta(self.issue_id, "mtw_verified", verified_val, ticket=ticket)
             baseline_meta = self._baseline_for_ticket(ticket) if baseline_report is not None else None
-            comment_posted = self._post_comment(comment_body, baseline_meta) if comment_body else False
+            comment_posted = self._post_comment(comment_body, baseline_meta, claim=ctx["claim"]) if comment_body else False
             self._report_result(ticket, "passed")
             res = dict(action="finalize", outcome="passed", mtw_verified=verified_val)
             if baseline_meta and baseline_meta.get("identifier"):
@@ -2741,6 +2824,7 @@ def main(argv=None):
             base_sha=args.base_sha,
             scope_by_diff=args.scope_by_diff,
             allow_upstream_baseline=args.allow_upstream_baseline,
+            auto_report=args.auto_report,
         )
     elif args.action == "report-failure":
         result = verifier.report_failure(args.ticket, args.outcome, comment_file=args.comment_file)

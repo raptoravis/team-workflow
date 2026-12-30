@@ -5,26 +5,25 @@ from statistics import median
 import json
 import subprocess
 
+from dispatch_metrics import progress
 from general_capacity import capacity
 from general_quality import time_of
 from model_trial import summarize
-from multica_api import load, parallel_reads
+from multica_api import agent_task_pages, load, parallel_reads
 from native_contract import BOT_PAUSE_PREFIX, RUN_TERMINAL, scope_digest
 from native_health import quota_failure
 from setup_workflow import matches_scope
 
-ROLES = ("dev", "review", "verify", "qa")
+ADMIN_ROLES = {"issue": ("issue",), "testcase": ("testcase", "test"), "scan": ("scan", "feature")}
+ROLES = ("dev", "review", "verify", "qa", *ADMIN_ROLES)
 TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
-ERRORS = (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired)
+ERRORS = (OSError, TypeError, ValueError, KeyError, AttributeError, OverflowError, RuntimeError, subprocess.TimeoutExpired)
 
 
 def history(api, state, aid, issue_ids, start):
     """Walk newest-first. The cursor and all records must belong to one agent."""
-    seen, rows, before = set(), [], []
-    for _ in range(5):
-        batch = api("agent", "tasks", aid, "--limit", "200", *before)
-        if not isinstance(batch, list):
-            raise ValueError("Incomplete agent task history")
+    seen, rows = set(), []
+    for number, (batch, more) in enumerate(agent_task_pages(api, aid, with_more=True), 1):
         for row in batch:
             if (row["workspace_id"] != state["workspace"] or row["agent_id"] != aid
                     or not row["id"] or row["id"] in seen):
@@ -32,12 +31,13 @@ def history(api, state, aid, issue_ids, start):
             seen.add(row["id"])
             if row.get("issue_id") in issue_ids:
                 rows.append(row)
-        if len(batch) < 200:
+        if not more:
             return rows, False
         tail = batch[-1]
         if time_of(tail["created_at"]) < start - timedelta(hours=24):
             return rows, False
-        before = ["--before", tail["created_at"] + "|" + tail["id"]]
+        if number >= 5:
+            return rows, True
     return rows, True
 
 
@@ -98,7 +98,8 @@ def summarize_runs(rows, start, end, slots):
         if not finished or not start <= finished < end:
             continue
         model, usage = metering(row)
-        quota = row["status"] in ("failed", "timed_out") and quota_failure(row.get("error"))
+        quota = row["status"] in ("failed", "timed_out") and any(
+            quota_failure(row.get(k)) for k in ("failure_reason", "error"))
         failed = row["status"] in ("failed", "timed_out")
         count["quota"] += quota
         count["failed"] += failed
@@ -184,6 +185,64 @@ def recommendations(nodes):
     return result
 
 
+def progress_summary(stats):
+    """Keep missing coverage visible. Never turn a missing sample into a zero rate."""
+    data = stats["progress"]
+    current = data.get("current") or {}
+    lines = []
+    if not current.get("passes"):
+        lines.append("本机暂无可用的业务单调度记录，完成耗时与介入率未知")
+    else:
+        def pct(value):
+            return f"{value:g}%" if value is not None else "暂无样本"
+
+        cycle, retries = current["cycle_seconds"], current["retries"]
+        lines.append(f"本机记录 {current['passes']} 轮调度，涉及 {current['issues']} 张业务单，"
+                     f"其中转人工 {current['human']} 张（{pct(current['human_pct'])}），"
+                     f"交自动诊断 {current['repair']} 张")
+        if cycle["count"]:
+            lines.append(f"从创建到确认完成共 {cycle['count']} 张，中位 {cycle['median'] / 60:.1f} 分钟，"
+                         f"P90 为 {cycle['p90'] / 60:.1f} 分钟")
+        else:
+            lines.append("暂无可核实创建和完成时间的业务单")
+        lines.append(f"技术重试后自主完成 {retries['succeeded']} 张，转人工 {retries['human']} 张，"
+                     f"仍待观察 {retries['pending']} 张。已知结果中的自主完成率为 {pct(retries['success_pct'])}")
+        if current["human_causes"]:
+            names = dict(access="权限", decision="业务决策", workspace="工作树", environment="环境",
+                         merge="合并", delivery="交付", evidence="证据不一致", retry_limit="重试耗尽",
+                         ci="CI", policy="策略", other="其他")
+            lines.append("首次转人工原因 " + "、".join(
+                f"{names[code]} {count} 张" for code, count in Counter(current["human_causes"]).most_common(4)))
+        waits = current["dispatch_wait_seconds"]
+        ranked = [stage for stage, row in waits.items() if row["count"] >= 3]
+        if ranked:
+            stage = max(ranked, key=lambda s: waits[s]["median"])
+            delay = waits[stage]
+            lines.append(f"至少 3 个样本的阶段中，{stage} 派单前等待最长，中位 {delay['median'] / 60:.1f} 分钟"
+                         f"（{delay['count']} 次，含退避和依赖等待）")
+        if current["failed_passes"] or current["limited_passes"]:
+            lines.append(f"调度失败 {current['failed_passes']} 轮，触及写入上限 {current['limited_passes']} 轮")
+        previous = data["previous"]
+        if previous["issues"]:
+            lines.append(f"此前 7 天记录到 {previous['issues']} 张业务单，转人工比例 {pct(previous['human_pct'])}，"
+                         f"技术重试自主完成率 {pct(previous['retries']['success_pct'])}")
+            baseline = previous["cycle_seconds"]
+            if baseline["count"]:
+                lines.append(f"此前 7 天的确认完成耗时中位 {baseline['median'] / 60:.1f} 分钟"
+                             f"（{baseline['count']} 张）")
+    if data.get("skipped_days") or data.get("truncated_days") or data.get("unavailable"):
+        lines.append("本机调度记录存在缺失或截断，仅统计可核实的记录")
+    usage = stats["resources"]
+    if usage["runs"]:
+        parts = []
+        for key, name in (("input_tokens", "输入"), ("output_tokens", "输出")):
+            sample = usage["tokens"][key]
+            value = f"{sample['total']:,}" if sample["total"] is not None else "未知"
+            parts.append(f"{name} {value}（已计量 {sample['measured']}/{usage['runs']} 次）")
+        lines.append("执行节点 Token 用量 " + "，".join(parts) + ("，节点样本不完整" if usage["partial"] else ""))
+    return lines
+
+
 def metrics(home, state, data, api, start, end, now):
     if end <= start:
         raise ValueError("统计周期必须大于零")
@@ -191,12 +250,14 @@ def metrics(home, state, data, api, start, end, now):
     agents = {a["id"]: a for a in data["agents"]}
     online = {r["id"] for r in data["runtimes"] if r["status"] == "online"}
     control = data["control"].get("metadata") or {}
-    dispatcher = state.get("embedded", {}).get("dispatcher_agent") or next(
-        (n["agent_id"] for n in state.get("agents", []) if n.get("role") == "Dispatchbot"),
-        state["agents"][0]["agent_id"],
-    )
+    embedded = state.get("embedded", {})
+    dispatcher = embedded.get("dispatcher_agent") or next(
+        (n["agent_id"] for n in state.get("agents", []) if n.get("role") == "Dispatchbot"), None)
     scope = scope_digest(state)
-    pools = state.get("embedded", {}).get("pools", {})
+    pools = dict(embedded.get("pools", {}))
+    if "issue" not in pools and embedded.get("issuebot_agent"):
+        pools["issue"] = [embedded["issuebot_agent"]]
+    admins = {n.get("agent_id"): n.get("role") for n in state.get("agents", [])}
 
     def read(role, entry):
         aid = entry["id"]
@@ -204,7 +265,10 @@ def metrics(home, state, data, api, start, end, now):
         try:
             agent = agents[aid]
             maximum = entry.get("max_concurrent_tasks", 1)
-            if (aid not in state[role] or agent["name"] != entry["name"] or not matches_scope(state, agent, role)
+            roles = ADMIN_ROLES.get(role, (role,))
+            registered = (admins.get(aid) in {r.capitalize() + "bot" for r in roles}
+                          if role in ADMIN_ROLES else aid in state.get(role, []))
+            if (not registered or agent["name"] != entry["name"] or not any(matches_scope(state, agent, r) for r in roles)
                     or agent["runtime_id"] != entry["runtime_id"] or type(maximum) is not int or maximum < 1
                     or agent["max_concurrent_tasks"] != maximum):
                 raise ValueError("Worker drift")
@@ -218,9 +282,10 @@ def metrics(home, state, data, api, start, end, now):
             cd = control.get("mtw_cooldown." + aid) or {}
             if isinstance(cd, str):
                 cd = json.loads(cd)
+            cooling = cd.get("until", 0) > now.timestamp() and cd.get("runtime_id") in (None, "", agent["runtime_id"])
             return dict(node, **stats, slots=slots, maximum=maximum, capacity_until=expiry,
                         online=agent["runtime_id"] in online, paused=BOT_PAUSE_PREFIX + aid in control,
-                        cooling=cd.get("until", 0) > now.timestamp(), configured_model=agent.get("model"),
+                        cooling=cooling, configured_model=agent.get("model"),
                         partial=truncated or bool(stats["missing_times"])), groups
         except ERRORS:
             return dict(node, unavailable=True), {}
@@ -242,7 +307,15 @@ def metrics(home, state, data, api, start, end, now):
         except ERRORS:
             trial = {"unavailable": True}
     models = [by_model(role, model, samples) for (role, model), samples in sorted(groups.items())]
+    tokens = {}
+    for field in TOKENS:
+        measured = sum(m["tokens"][field]["measured"] for m in models)
+        total = sum(m["tokens"][field]["total"] or 0 for m in models)
+        tokens[field] = dict(total=total if measured else None, measured=measured)
+    resources = dict(runs=sum(m["runs"] for m in models), tokens=tokens,
+                     partial=any(n.get("partial") or n.get("unavailable") for n in nodes))
     return dict(start=start.isoformat(), end=end.isoformat(), workers=nodes,
+                progress=progress(home, scope, state["control_issue"], end), resources=resources,
                 models=models, comparisons=compare_models(models),
                 trial_cumulative=trial, suggestions=recommendations(nodes))
 

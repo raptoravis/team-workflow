@@ -66,8 +66,7 @@ class CompletionNotificationTests(unittest.TestCase):
     def test_close_sends_immediately_to_frozen_requester_with_pr_and_issue(self):
         self.item.update(status="in_review", assignee_id="agent-verify")
         dispatcher = self.dispatcher()
-        dispatcher._finish_handoff(self.item, dict(ticket=self.item["metadata"]["mtw_ticket"],
-                                  next_status="done", add_labels=[], remove_labels=[]), unassign=False)
+        dispatcher._complete_handoff(self.item, ticket=self.item["metadata"]["mtw_ticket"], next_status="done")
         self.assertEqual(self.io.issues["manual"]["status"], "done")
         self.assertIn("mtw_completion_notified", self.item["metadata"])
         self.assertEqual(dispatcher.report["notifications"]["sent"], 1)
@@ -196,8 +195,7 @@ class CompletionNotificationTests(unittest.TestCase):
             return original(iid, key, value, **kwargs)
 
         with patch.object(dispatcher, "_set_meta", side_effect=fail_receipt):
-            dispatcher._finish_handoff(self.item, dict(ticket=self.item["metadata"]["mtw_ticket"],
-                                      next_status="done", add_labels=[], remove_labels=[]), unassign=False)
+            dispatcher._complete_handoff(self.item, ticket=self.item["metadata"]["mtw_ticket"], next_status="done")
         self.assertEqual(self.item["status"], "done")
         self.assertEqual(dispatcher.report["closed"], 1)
         self.assertNotIn("mtw_completion_notified", self.item["metadata"])

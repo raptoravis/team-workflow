@@ -863,6 +863,56 @@ class RetryProofs(ProjectRSI):
         cases.restore_repaired_issue(self.home, self.state, self.api, key, case, self.now, lambda: None)
         self.assertEqual(len(self.writes), before)
 
+    def test_deployed_environment_fix_releases_exact_pending_dev_stop_only(self):
+        self.state["embedded"].update(qa_origin_agent_ids=[], issue_origin_agent_ids=["issuer"])
+        self.state["embedded"]["pools"]["dev"] = [dict(id="worker", runtime_id="rt")]
+        self.run.update(status="completed", agent_id="worker")
+        self.issue.update(status="in_progress", assignee_id=None, creator_id="issuer",
+                          labels=[dict(name="mtw:type:bug"), dict(name="mtw:source:issuebot")])
+        ticket = "1.n.dev.worker"
+        claim = dict(ticket=ticket, role="dev", state="assigned", agent="worker", run_id="run")
+        pending = json.dumps(dict(issue="i", ticket=ticket, scope=self.scope, consume=True,
+            run="run", owner="worker", reason="worker_reported_human:dev", status="in_progress", id="a"*32))
+        meta = self.issue["metadata"] = dict(mtw_ticket=ticket, mtw_native_scope=self.scope, mtw_consumed=ticket,
+            mtw_result=ticket + ":human", mtw_native_claim=json.dumps(claim), mtw_rsi_pending=pending,
+            mtw_human_action=ticket + ":environment")
+        key = "a"*32
+        case = dict(issue="i", packet=dict(objective=""), status="patch_pending")
+        self.prepare_repair(key, case)
+        case["packet"]["facts"].update(mtw_human_action=meta["mtw_human_action"], mtw_rsi_pending=pending)
+        data = dict(scope=self.scope, cases={key: case})
+        cases.save(self.home / cases.JOURNAL, data)
+
+        def api(*args):
+            if args == ("issue", "metadata", "delete", "i", "--key", "mtw_rsi_pending"):
+                self.writes.append(args)
+                del meta["mtw_rsi_pending"]
+                return
+            if args[:2] == ("agent", "get"):
+                return dict(self.agent, id=args[2])
+            return self.api(*args)
+
+        def restore():
+            cases.restore_repaired_issue(self.home, self.state, api, key, case, self.now, lambda: None)
+
+        for change in (dict(mtw_human_action=ticket + ":decision"), dict(mtw_human_action=ticket + ":access"),
+                       dict(mtw_human_action=ticket + ":workspace"), dict(mtw_issue_workspace="new"),
+                       dict(mtw_qa_action=ticket + ":billing"), dict(mtw_pr="12"), dict(mtw_rsi_pending="")):
+            with patch.dict(meta, change):
+                self.assertTrue(cases._repair_needs_decision(self.issue, case) or "mtw_pr" in change)
+                restore()
+                self.assertFalse(self.writes)
+        with patch.dict(case, verified_release="c"*24):
+            restore()
+            self.assertFalse(self.writes)
+        restore()
+        self.assertTrue(case["resumed"])
+        self.assertEqual(self.issue["status"], "todo")
+        self.assertNotIn("mtw_rsi_pending", meta)
+        self.assertEqual([w[1] for w in self.writes], ["status", "metadata"])
+        restore()
+        self.assertEqual(len(self.writes), 2)
+
     def test_qa_decisions_block_even_focused_or_interrupted_repair(self):
         self.run["status"] = "completed"
         m = self.issue["metadata"]

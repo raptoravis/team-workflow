@@ -56,8 +56,13 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl": {
     "selected_sha256": "89a584cf7a0223e11a394d4f4e6f24f51da47b8dd90978336c3656f049ad3955",
-    "live_sha256": "92647172373a4229d32543acec05194a403143b9bf4de76112d17a627f03c18a",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context."
+    "live_sha256": "7d2d40834b73f08ce11b9f9c7a809d0060275c07946703cffa78f62c99227c6e",
+    "reason": "Enable bounded retry reporting for verified transient dependency download failures and stop after the result was reported."
+  },
+  "docs/autonomous-dispatch.md": {
+    "selected_sha256": null,
+    "live_sha256": "f84dd8d1c2688793bfb0b9b57a30b0155960e8e551f4aef498d62bab745078a7",
+    "reason": "Document automatic handoff recovery, intervention boundaries, local efficiency measurements and the reproducible offline benchmark."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,

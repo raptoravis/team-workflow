@@ -9,7 +9,8 @@ import sys
 import tempfile
 import time
 
-from check_runtime import BACKEND_LANE, BATCH, CheckCache, FRONTEND, FRONTEND_LANE, check_environment, digest, execute as parallel_execute, parallel_plan
+from check_runtime import (BACKEND_LANE, BATCH, CheckCache, FRONTEND, FRONTEND_LANE, check_environment,
+                           digest, execute as parallel_execute, parallel_plan, transient_install)
 from checks import load_checks_spec, select_commands_for_paths
 from dispatch_runtime import (
     git_changed_paths,
@@ -75,7 +76,7 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
     )
     full_selected = select_commands_for_paths(spec, paths) if safe_for_scoped else all_commands
     full_cmds = [DIFF, *full_selected] if full_selected[:1] != [DIFF] else list(full_selected)
-    full = {"mode": "full", "steps": [(".", cmd) for cmd in full_cmds]}
+    full = {"mode": "full", "steps": [(".", cmd) for cmd in full_cmds], "repository": repo_name}
     layout = parallel_plan(repo_name, all_commands)
     if not ordinary or not paths or len(paths) > 16 or not known_lanes or layout is None:
         return full
@@ -208,7 +209,7 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
     can_parallel = (
         (selected["mode"] == "full"
          and all(cwd == "." for cwd, _ in steps)
-         and parallel_plan("raptoravis/dokiworlds", cmds_only) is not None)
+         and parallel_plan(selected.get("repository"), cmds_only) is not None)
         or focused_plan is not None
     )
 
@@ -233,6 +234,8 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
             step_rc = 127
         row = dict(index=number, cwd=cwd, command=cmd, exit_code=step_rc, reused=reused,
                    seconds=round(time.monotonic() - start, 3), log=log.name)
+        if step_rc and cwd == "." and transient_install(cmd, log):
+            row["retryable_setup"] = True
         with lock:
             report["results"].append(row)
             report["results"].sort(key=lambda r: r["index"])
@@ -288,11 +291,14 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
         report["unchanged"] = False
     report["ok"] = bool(report["unchanged"] and report["results"] and rc == 0
                         and len(report["results"]) == len(steps))
+    failures = [r for r in report["results"] if r["exit_code"] != 0]
+    if failures and report["unchanged"] and all(r.get("retryable_setup") for r in failures):
+        report["outcome"] = "retry"
     write()
     return dict(ok=report["ok"], mode=selected["mode"], planned=len(steps),
                 reused=sum(r["reused"] for r in report["results"]),
                 passed=sum(r["exit_code"] == 0 for r in report["results"]),
-                parallel=can_parallel,
+                parallel=can_parallel, **({"outcome": "retry"} if report.get("outcome") == "retry" else {}),
                 failed_log=str(log) if rc else None, unchanged=report["unchanged"], summary=str(target))
 
 

@@ -5,7 +5,7 @@ import re
 import subprocess
 
 import queue_drain
-from native_contract import (RUN_TERMINAL, issue_labels,
+from native_contract import (HUMAN_RECOVERY_KEY, RUN_TERMINAL, issue_labels,
                              parse_json_str, parse_ticket, scope_digest)
 
 PENDING = "mtw_rsi_pending"
@@ -46,6 +46,16 @@ def held(item):
     return HUMAN in issue_labels(item) or bool(pending(item))
 
 
+def _latest_cases(data):
+    """Index once per snapshot instead of scanning the entire journal for every ticket."""
+    latest = {}
+    for case in data["cases"].values():
+        key = case.get("issue"), case.get("fingerprint")
+        if key not in latest or case["at"] > latest[key]["at"]:
+            latest[key] = case
+    return latest
+
+
 def allowed(d, iid):
     if not d._intake_closed():
         return True
@@ -70,12 +80,11 @@ def drain_waiting(d, window, rows):
     state = load(d.runtime_home / "native.json")
     if scope_digest(state) != d.scope:
         return set()
-    cases = journal(d.runtime_home, state)["cases"].values()
+    cases = _latest_cases(journal(d.runtime_home, state))
     waiting = set()
     for item in candidates:
         fp = fingerprint(item)
-        case = max((c for c in cases if c["issue"] == item["id"] and c["fingerprint"] == fp),
-                   key=lambda c: c["at"], default=None)
+        case = cases.get((item["id"], fp))
         if (not case or case["status"] in {"reserved", "running", "submitted", "needs_revision", "patch_pending"}
                 or (case["status"] == "waiting" and case.get("report", {}).get("action") != "handoff")
                 or case.get("application") == "requires_decision"):
@@ -164,11 +173,13 @@ def enqueue(d, item, notice):
     return True
 
 
-def current(d, item, entry):
+def current(d, item, entry, *, promoting=False):
+    owners = (None, d._human_assignee(item)) if promoting else (None, entry["owner"])
+    statuses = (entry["status"], "blocked") if promoting else (entry["status"],)
     if (d._check_control_safe_for_write() or d._maintenance or not allowed(d, item["id"])
-            or item.get("status") != entry["status"] or item.get("assignee_id") not in (None, entry["owner"])
+            or item.get("status") not in statuses or item.get("assignee_id") not in owners
             or item.get("project_id") != d.project or item.get("blocked_count") or item.get("duplicate_of")
-            or issue_labels(item) & (d.excluded_labels | {HUMAN})):
+            or issue_labels(item) & d.excluded_labels or (not promoting and HUMAN in issue_labels(item))):
         return False
     runs = d._issue_runs(item["id"])
     if (not runs or any(r.get("issue_id") != item["id"] or r.get("workspace_id") != d.workspace
@@ -177,7 +188,7 @@ def current(d, item, entry):
     from general_quality import time_of
     latest = max(runs, key=lambda x: time_of(x["created_at"]))
     return (latest.get("id") == entry["run"] and latest.get("agent_id") == entry["owner"]
-            and d._handoff_current(item, entry["status"], item.get("assignee_id")))
+            and d._handoff_current(item, item["status"], item.get("assignee_id")))
 
 
 def finish(d, item, entry):
@@ -194,7 +205,50 @@ def finish(d, item, entry):
         d._assign(iid, unassign=True)
     if pending(d._get_issue(iid)) == entry:
         d.report["handoffs"] += 1
+        d._observe(item, "repair")
         d._note("rsi_queued", issue=item.get("identifier", iid), reason=entry["reason"])
+
+
+def _promotion(item):
+    """Recover the pre-promotion fingerprint without hiding changes to the worker's result."""
+    meta = item["metadata"]
+    entry = obj(meta.get(PENDING))
+    notice = obj(meta.get("mtw_pending_human_notice") or meta.get(HUMAN_RECOVERY_KEY))
+    if (not entry.get("id") or notice.get("rsi") != entry["id"] or notice.get("id") != entry["id"]
+            or not all(k in notice and k in entry and notice[k] == entry[k] for k in ("ticket", "reason", "status"))
+            or notice.get("consume") is not True or "owner" not in notice or notice["owner"] is not None):
+        return None
+    before = dict(item, status=entry["status"], assignee_id=None,
+                  labels=[lab for lab in item["labels"] if lab["name"] != HUMAN],
+                  metadata={k: v for k, v in meta.items() if k != "mtw_pending_human_notice"})
+    return (before, notice) if pending(before) == entry else None
+
+
+def _finish_promotion(d, item, entry, notice):
+    """Finish only missing steps of the verified handoff. Never remove a human hold."""
+    human = d._human_assignee(item)
+    if not human or not current(d, item, entry, promoting=True):
+        return
+    iid = item["id"]
+    if item.get("status") != "blocked" or item.get("assignee_id") != human or HUMAN not in issue_labels(item):
+        if obj(item["metadata"].get("mtw_pending_human_notice")) != notice:
+            return
+        if HUMAN not in issue_labels(item):
+            if item.get("status") != entry["status"] or item.get("assignee_id"):
+                return
+            d._add_label(iid, HUMAN)
+            item = d._get_issue(iid)
+        recovery = _promotion(item)
+        if (not recovery or d._pending_notice(item) != notice or pending(recovery[0]) != entry
+                or not d._resume_intervention(item, notice, previous_worker=entry["owner"])):
+            return
+        item = d._get_issue(iid)
+    if (HUMAN in issue_labels(item) and item["status"] == "blocked" and item.get("assignee_id") == human
+            and obj(item["metadata"].get(PENDING)) == entry and current(d, item, entry, promoting=True)):
+        fresh = d._delete_meta(iid, PENDING)
+        if d._pending_notice(fresh) == notice:
+            d._send_intervention(fresh, notice)
+        d._note("rsi_promotion_recovered", issue=iid)
 
 
 def reconcile(d, items):
@@ -211,28 +265,31 @@ def reconcile(d, items):
             continue
         try:
             item = d._get_issue(row["id"])
-            entry = pending(item, prepared=True)
+            promotion = _promotion(item)
+            source = promotion[0] if promotion else item
+            entry = pending(source, prepared=True)
             if not entry or entry["scope"] != d.scope:
                 continue
-            if not pending(item):
+            if not pending(source):
                 finish(d, item, entry)
                 continue
             if data is None:
                 state = load(d.runtime_home / "native.json")
                 if scope_digest(state) != d.scope:
                     return
-                data = journal(d.runtime_home, state)
-            fp = fingerprint(item)
-            cases = [c for c in data["cases"].values() if c.get("issue") == item["id"]
-                     and c.get("fingerprint") == fp]
-            case = max(cases, key=lambda c: c["at"], default={})
+                data = _latest_cases(journal(d.runtime_home, state))
+            fp = fingerprint(source)
+            case = data.get((item["id"], fp), {})
             if (case.get("status") != "diagnosed" or case.get("application") != "requires_decision"
                     or (case.get("report") or {}).get("action") != "needs_human" or not case.get("analysis_run")
                     or case.get("resumed") or not available(d)):
                 continue
-            if catalog_stop(item) and not case.get("branch_check_failed"):
+            if catalog_stop(source) and not case.get("branch_check_failed"):
                 continue  # RSI must examine the stale branch before an operator is needed.
             with uncached_reads():
+                if promotion:
+                    _finish_promotion(d, item, entry, promotion[1])
+                    continue
                 if not current(d, item, entry):
                     continue
                 d._escalate_human(item, entry["reason"], ticket=entry["ticket"], consume=True, from_rsi=True)

@@ -13,6 +13,17 @@ from native_contract import (
 )
 
 
+class GitHubReadUnavailable(RuntimeError):
+    """A missing read-only snapshot cannot establish an adverse result."""
+
+
+def comparison_is_ancestor(snapshot):
+    status = snapshot.get("status") if isinstance(snapshot, dict) else None
+    if status not in ("ahead", "identical", "behind", "diverged"):
+        raise GitHubReadUnavailable("Incomplete commit comparison")
+    return status in ("ahead", "identical")
+
+
 def negative_checks(args, result):
     """Some gh versions emit a valid checks table and exit 1/8 for failed/pending.
 
@@ -106,18 +117,22 @@ def ci_origin_blocker(config, labels, origin, gh, *, allow_tip_green=None):
         latest = latest_branch_runs(config, sha, runs, complete=complete)
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
         return "ci_origin_unverified"
+    unresolved = []
     for record in failures:
         run = latest.get(record["workflow_id"])
         if not run or run.get("status") != "completed":
             return "ci_origin_unverified"
         if run.get("conclusion") == "success":
-            return "ci_origin_now_green"
+            continue
         if (
             run.get("conclusion") != "failure"
             or run["id"] != record["run_id"]
             or run["run_attempt"] != record["attempt"]
         ):
             return "ci_origin_superseded"
+        unresolved.append(record)
+    if not unresolved:
+        return "ci_origin_now_green"
     skip_tip_green = bool(origin.get("human_resumed")) if allow_tip_green is None else bool(allow_tip_green)
     if not skip_tip_green:
         try:

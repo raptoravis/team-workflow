@@ -170,6 +170,8 @@ class FakeVerifyIO:
 
     def cli(self, *args, stdin=None, json_output=True):
         cmd = args[:2]
+        if args[:3] == ("issue", "comment", "list"):
+            return []
         if cmd == ("issue", "get"):
             return copy.deepcopy(self.issues[args[2]])
         if cmd == ("agent", "get"):
@@ -779,11 +781,11 @@ class NativeVerifyTests(unittest.TestCase):
                 item = io.issues[ISSUE_ID]
                 ws = json.loads(meta["mtw_issue_workspace"])
                 staged = dict(base=SHA_BASE, head=SHA_TIP, merge="-", tree=SHA_TREE)
-                with patch.object(dispatch_runtime, "_verify_worker_assignment", return_value=(item, meta, {}, "run")), \
+                with patch.object(dispatch_runtime, "verify_worker_claim", return_value=(item, meta, {}, set(), "run")), \
                         patch.object(dispatch_runtime, "verify_registered_worktree", return_value=(ws, Path(io.worktree))), \
                         patch.object(dispatch_runtime, "_git_output", side_effect=git_output), \
                         patch.object(dispatch_runtime, "snapshot_staged_tree", return_value=staged), \
-                        patch.object(dispatch_runtime, "worker_done", return_value=dict(files=1, wake="requested")):
+                        patch.object(dispatch_runtime, "_wake_reported", return_value=dict(files=1, wake="requested")):
                     dispatch_runtime.worker_submit(io.cli, ISSUE_ID, f"500.n5.dev.{DEV_ID}", "dev", DEV_ID,
                                                    "review", base=SHA_BASE)
                 cand = meta["mtw_candidate"]

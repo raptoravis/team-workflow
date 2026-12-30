@@ -257,6 +257,9 @@ def cli(*args, stdin=None, json_output=True):
                     break
         if result.returncode:
             raise RuntimeError(f"{args[:2]}: {result.stderr.strip()}")
+        if args[:2] == ("issue", "timeline") and json_output and (result.stderr or "").strip():
+            # A capped timeline can exit successfully with its truncation warning on stderr.
+            raise ValueError("Issue timeline returned warnings and may be incomplete")
         if not json_output:
             return result.stdout.strip()
         return json.loads(result.stdout) if result.stdout.strip() else None
@@ -414,7 +417,7 @@ def check_scope(config):
     return workspace["id"]
 
 
-def agent_task_pages(api, agent_id):
+def agent_task_pages(api, agent_id, *, with_more=False):
     """Read both paged and bare-list CLI responses without looping on a stale cursor."""
     before = ()
     cursors = set()
@@ -428,8 +431,9 @@ def agent_task_pages(api, agent_id):
         if (not isinstance(rows, list) or (more is not None and type(more) is not bool)
                 or (not rows and (more or cursor))):
             raise RuntimeError("Incomplete agent task history")
-        yield rows
-        if more is False or (more is None and not cursor and len(rows) < limit):
+        finished = more is False or (more is None and not cursor and len(rows) < limit)
+        yield (rows, not finished) if with_more else rows
+        if finished:
             return
         if not cursor:
             tail = rows[-1]

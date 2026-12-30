@@ -1,12 +1,15 @@
 """Advisory workflow diagnostics and local intervention history."""
 from datetime import timedelta
+from collections import Counter
 import json
 import subprocess
 from pathlib import Path
 
 from general_quality import closed, labels, time_of
 from multica_api import load, parallel_reads
-from native_contract import BOT_PAUSE_PREFIX, CONTROL_HOLDS, CONTROL_LABEL, scope_digest
+from native_contract import (BOT_PAUSE_PREFIX, CONTROL_HOLDS, CONTROL_LABEL, EXPLORE_LABELS, INTAKE_STAGE,
+                             POLICY, issue_meta, parse_json_str, parse_ticket, scope_digest)
+import qa_paths
 from queue_drain import intake_closed
 from resources import save
 
@@ -51,15 +54,44 @@ def store_history(home, state, history):
     save(path, dict(history, scope=scope_digest(state), control=state["control_issue"]))
 
 
+def scheduled_wait(row, scope, now):
+    """Recognize only an unassigned, consumed and still bounded automatic wait."""
+    meta = issue_meta(row)
+    ticket = meta.get("mtw_ticket")
+    if (row.get("assignee_id") or row.get("blocked_count") or row["status"] not in ("todo", "in_review")
+            or meta.get("mtw_native_scope") != scope or not parse_ticket(ticket)
+            or ticket != meta.get("mtw_consumed") or meta.get("mtw_native_handoff")
+            or "mtw:need-human" in labels(row)):
+        return None
+    stamp = int(now.timestamp())
+    retry = parse_json_str(meta.get("mtw_qa_retry"))
+    if (row["status"] == "todo" and labels(row) & EXPLORE_LABELS and INTAKE_STAGE not in labels(row)
+            and qa_paths.valid_retry(retry) and retry["ticket"] == ticket
+            and meta.get("mtw_result") == ticket + ":" + retry["reason"]
+            and stamp < retry["retry_at"] <= stamp + 86400):
+        return retry["reason"]
+    claim = parse_json_str(meta.get("mtw_native_claim"))
+    until = str(meta.get("mtw_native_retry_until") or "")
+    if (isinstance(claim, dict) and claim.get("ticket") == ticket and claim.get("run_id")
+            and meta.get("mtw_native_retry_run") == claim["run_id"]
+            and until.isascii() and until.isdigit() and len(until) <= 12
+            and stamp < int(until) <= stamp + POLICY["retry_cooldown_seconds"]):
+        return "infrastructure_retry"
+    return None
+
+
 def collect_runs(state, data, history, api, now, issue=None, *, check_rules=True):
     jobs = {}
     tracked = history.get("interventions", {})
+    scope = scope_digest(state)
     candidates = []
     for row in data["issues"]:
         if closed(row) or CONTROL_LABEL in labels(row):
             continue
         changed = time_of(row.get("last_activity_at") or row["updated_at"])
         pending = row["id"] in tracked or "mtw:need-human" in labels(row)
+        if not pending and row["identifier"] != issue and scheduled_wait(row, scope, now):
+            continue  # Preserve the 20 detailed reads for work that can make progress.
         aged_todo = row["status"] == "todo" and now - changed >= timedelta(hours=2)
         if row["identifier"] == issue or pending or row["status"] in ("in_progress", "in_review") or aged_todo:
             candidates.append((row["identifier"] != issue, not pending, changed, row["id"]))
@@ -93,6 +125,12 @@ def diagnose(state, data, history, now, *, check_rules=True):
     runs = data.get("runs", {})
     alerts, tracked, events = [], dict(history.get("interventions", {})), []
     workers = {aid for role in ("dev", "review", "qa", "verify") for aid in state[role]}
+    embedded = state.get("embedded", {})
+    workers.update(w["id"] for entries in embedded.get("pools", {}).values() for w in entries if w.get("id"))
+    if (embedded.get("issuebot_agent") or {}).get("id"):
+        workers.add(embedded["issuebot_agent"]["id"])
+    scope = scope_digest(state)
+    automatic = Counter()
 
     def warn(key, code):
         alerts.append(dict(target=key, code=code, action=ALERTS[code]))
@@ -170,6 +208,10 @@ def diagnose(state, data, history, now, *, check_rules=True):
                 tracked[iid] = record
         if closed(row):
             continue
+        wait = scheduled_wait(row, scope, now)
+        if wait and not active:
+            automatic[wait] += 1
+            continue
         age = now - time_of(row.get("last_activity_at") or row["updated_at"])
         if not needs and row["status"] in ("in_progress", "in_review", "todo"):
             pending.add(ident)
@@ -209,5 +251,6 @@ def diagnose(state, data, history, now, *, check_rules=True):
             if state[role] and not available.intersection(state[role]):
                 warn(role, "no_capacity")
     return dict(alerts=sorted(alerts, key=lambda a: (a["target"], a["code"])), interventions=tracked, transitions=events,
+                automatic_waits=dict(automatic),
                 unchecked=data.get("unchecked", 0) + sum(value is None for value in runs.values()))
 

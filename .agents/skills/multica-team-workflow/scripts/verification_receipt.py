@@ -90,7 +90,7 @@ class Receipt:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _atomic(self.path, dict(identity=self.identity, spec=str(path), hash=fingerprint, rows=list(rows)))
 
-    def record(self, path, fingerprint, previous, snapshot, results, *, upstream_failed=None):
+    def record(self, path, fingerprint, previous, snapshot, results, *, upstream_failed=None, expected_logs=None):
         if _file_hash(path) != fingerprint or not results:
             raise ValueError("Checks changed before receipt")
         if upstream_failed:
@@ -101,9 +101,12 @@ class Receipt:
         elif not all(r["passed"] and r["exit_code"] == 0 for r in results):
             raise ValueError("Checks changed before receipt")
         logs = [[str(Path(r["log_file"]).absolute()), _file_hash(Path(r["log_file"]))] for r in results]
+        if expected_logs is not None and logs != expected_logs:
+            raise ValueError("Restored check logs changed before receipt")
         row = dict(head=snapshot["head"], tree=snapshot["tree"], logs=logs,
                    commands=digest([r["command"] for r in results]))
         if upstream_failed:
             row["upstream_failed"] = [list(cmd) for cmd in upstream_failed]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _atomic(self.path, dict(identity=self.identity, spec=str(path), hash=fingerprint, rows=previous + [row]))
+        return logs
