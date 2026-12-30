@@ -287,6 +287,132 @@ class WorktreeCleanup(unittest.TestCase):
     def retry_local(self, **kwargs):
         return recovery.sweep(self.home, self.cli, self.policy["scope"], **kwargs)
 
+    def bind_member(self):
+        config = json.loads(self.manifest.read_bytes())
+        (self.home / "set.json").write_text(json.dumps({k: config[k] for k in
+            ("workspace", "project", "owner", "installation_mode", "repo_dir", "set_id")}), encoding="utf8")
+
+    def test_bound_member_rediscovers_only_unique_closed_checkout_and_reports_totals(self):
+        self.bind_member()
+        self.publication()
+        other = self.create(80)
+        self.items["duplicate"] = dict(self.item, id="duplicate", status="in_progress")
+        self.assertEqual(self.retry_local()["discovered"], 0)
+        del self.items["duplicate"]
+        self.assertEqual(self.retry_local(), {})  # throttled even without receipts
+        with patch.object(recovery, "SCAN_INTERVAL", 0):
+            self.assertEqual(self.retry_local(exclude=self.item["id"])["discovered"], 0)
+            result = self.retry_local()
+        self.assertEqual(result["discovered"], 1)
+        self.assertEqual(result["removed_total"], 1)
+        self.assertEqual(result["queue"], 0)
+        self.assertEqual(result["worktrees"], 1)
+        self.assertIn("free_mib", result)
+        self.assertTrue(other.exists())
+        self.assertFalse(self.path.exists())
+        self.assertTrue(git(self.origin, "branch", "--list", self.item["metadata"]["mtw_remote"]))
+
+    def test_mismatched_installation_and_failed_scan_keep_receipt_safe(self):
+        self.bind_member()
+        self.publication()
+        recovery.register(self.home, self.item)
+        with patch.object(recovery, "_bound", return_value=False):
+            self.assertEqual(self.retry_local(), {"installation_mismatch": 1})
+        self.assertTrue(self.path.exists())
+        (self.home / recovery.STATE).write_text("{")
+        with patch.object(sweep, "project_issues", side_effect=RuntimeError):
+            result = self.retry_local()
+        self.assertEqual(result["scan_RuntimeError"], 1)
+        self.assertEqual(result["removed"], 1)
+
+    def test_retained_assignee_must_be_the_verified_final_agent_without_an_active_run(self):
+        meta = self.publication()
+        ticket = "2.b.verify.agent"
+        self.item.update(assignee_id="agent", assignee_type="agent")
+        meta.update(mtw_ticket=ticket, mtw_consumed=ticket, mtw_result=ticket + ":passed",
+                    mtw_native_claim=json.dumps(dict(agent="agent", ticket=ticket, role="verify",
+                                                     stage="mtw:verify:stage-2")))
+        recovery.register(self.home, self.item)
+        self.assertEqual(self.retry_local(), {"pending": 1})
+        meta["mtw_verified"] = ticket + ":" + meta["mtw_merged"] + ":tip"
+        for changes in (dict(assignee_id="other"), dict(assignee_type="user")):
+            with patch.dict(self.item, changes):
+                self.assertEqual(self.retry_local(), {"pending": 1})
+        self.active = [dict(id="still-active")]
+        self.assertEqual(self.retry_local(), {"ValueError": 1})
+        self.active = []
+        self.assertTrue(self.path.exists())
+        self.assertEqual(self.retry_local(), {"removed": 1})
+
+    def test_member_idle_follow_rechecks_after_close_and_stops(self):
+        self.bind_member()
+        self.publication()
+        self.item["status"] = "in_review"
+        recovery.register(self.home, self.item)
+        with patch("runtime_bundle.installed_home", return_value=self.home), \
+                patch.object(recovery.time, "sleep", side_effect=lambda _: self.item.update(status="done")) as wait, \
+                patch.object(sweep.api, "workspace_id"), patch.object(sweep.api, "profile"):
+            recovery.follow(self.policy["scope"])
+        wait.assert_called_once_with(90)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(recovery._files(self.home))
+
+    def test_doki_preserves_sqlite_and_wal_outside_checkout_and_checks_identity(self):
+        self.publication()
+        with (Path(self.policy["common_dir"]) / "info" / "exclude").open("a") as stream:
+            stream.write("\nbackend/data/\n")
+        db = self.path / "backend/data"
+        db.mkdir(parents=True)
+        files = {"game.db": b"SQLite format 3\0test", "game.db-shm": b"index", "game.db-wal": b"rows"}
+        for name, body in files.items():
+            (db / name).write_bytes(body)
+        (db / "pytest-import.db").write_bytes(b"test cache")
+        with patch.object(sweep, "DOKI_REPO", self.repository):
+            self.assertTrue(self.run_cli()["kept"])
+            args = ("--local-only", "--issue", "BMTX-79", "--include-caches")
+            self.assertEqual(self.run_cli(*args)["eligible"][0]["retain"], sorted(files))
+            self.assertFalse(list(self.root.parent.glob("mtw-preserved-*")))
+            with patch.object(sweep.os, "link", side_effect=OSError):
+                self.assertTrue(sweep.cleanup(self.home, issues=["BMTX-79"], local_only=True,
+                                              include_caches=True, apply=True)["failed"])
+            self.assertTrue(db.is_dir())
+            row = self.run_cli(*args, "--apply")["removed"][0]
+        self.assertFalse(self.path.exists())
+        target = Path(row["preserved_at"])
+        self.assertFalse(target.is_relative_to(self.root))
+        self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, files)
+
+    def test_private_ignored_file_allows_only_explicit_cache_eviction_after_close(self):
+        self.bind_member()
+        self.publication()
+        with (Path(self.policy["common_dir"]) / "info" / "exclude").open("a") as stream:
+            stream.write("\n.env\nfrontend/node_modules/\nbackend/.venv/\nfrontend/.next/\n")
+        private = self.path / ".env"
+        private.write_text("keep")
+        caches = [self.path / name for name in ("frontend/node_modules", "frontend/.next", "backend/.venv")]
+        for directory in caches:
+            directory.mkdir(parents=True)
+            (directory / "build").write_text("cache")
+        draft = self.path / "draft"
+        draft.write_text("work")
+        with patch.object(sweep, "DOKI_REPO", self.repository):
+            self.assertEqual(self.retry_local()["dirty"], 1)
+            self.assertTrue(all(p.exists() for p in caches))
+            draft.unlink()
+            self.active = [{"id": "active"}]
+            self.assertEqual(self.retry_local()["ValueError"], 1)
+            self.assertTrue(all(p.exists() for p in caches))
+            self.active = []
+            result = self.retry_local()
+            self.assertEqual(result["cache_only"], 1)
+            self.assertEqual(result["removed_total"], 0)
+            self.assertEqual(self.retry_local()["ignored"], 1)
+        self.assertTrue(all(not p.exists() for p in caches))
+        self.assertEqual(private.read_text(), "keep")
+        for repo, name in ((self.repo, "mtw/bmtx-79-登录"), (self.origin, "fix/bmtx-79-登录")):
+            self.assertTrue(git(repo, "branch", "--list", name))
+        self.assertEqual(len(recovery._files(self.home)), 1)
+
     def test_local_only_requires_selected_merged_issues_and_leaves_origin(self):
         other = self.create(80)
         args = ("--local-only", "--include-caches")
@@ -573,7 +699,7 @@ class WorktreeCleanup(unittest.TestCase):
         def fake_gh(*args, parse_json=True):
             if args == ("api", "repos/org/repo"):
                 return {"default_branch": "main"}
-            if args[:2] == ("api", f"repos/org/repo/git/ref/heads/fix%2Fbmtx-79"):
+            if args[:2] == ("api", "repos/org/repo/git/ref/heads/fix%2Fbmtx-79"):
                 return {"object": {"sha": ref_sha["sha"]}}
             if args[:3] == ("api", "-X", "DELETE"):
                 deleted_refs.append(args[3])

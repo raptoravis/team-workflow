@@ -5,17 +5,24 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import uuid
 
 import cleanup_worktrees as cleanup
 from installation_lock import installation_lock
 from multica_api import uncached_reads
-from native_contract import issue_meta, parse_json_str, parse_published, valid_sha
+from native_contract import issue_meta, parse_json_str, parse_published, parse_ticket, valid_sha
+from resources import save
 
 
 PREFIX = "dispatch-worktree-"
 BATCH = 3
+SCAN_INTERVAL = 600
+STATE = "dispatch-recovery.json"
 
 
 def _receipt(item):
@@ -41,7 +48,7 @@ def _file(home, receipt):
 
 
 def register(home, item):
-    """Called only after publication read-back, never by historical inventory or preview."""
+    """Persist a publication identity, never an instruction to delete a local path."""
     if not home:
         return None
     try:
@@ -66,7 +73,64 @@ def register(home, item):
         return type(exc).__name__
 
 
-def _try_one(file, install, cli, daemons, exclude):
+def _bound(home, config):
+    path = home / "set.json"
+    if not path.is_file() or path.is_symlink() or path.resolve() != path:
+        return False
+    installed = json.loads(path.read_bytes())
+    return (not installed.get("provisioning") and config.get("installation_mode") in ("member", "admin")
+            and all(config.get(k) and installed.get(k) == config[k] for k in
+                    ("installation_mode", "workspace", "project", "owner", "repo_dir", "set_id")))
+
+
+def _discover(home, install, cli, daemons, exclude):
+    """Recover missing receipts only for unique live records and registered local checkouts."""
+    config, repo, policy, _ = install
+    root = Path(policy["root"])
+    paths = {p for p in cleanup.registered(repo) if p.parent == root and p.is_dir()}
+    if not paths:
+        return 0
+    by_path = {}
+    for item in cleanup.project_issues(config, cli, fields="id,identifier,project_id,status,metadata,labels"):
+        record = parse_json_str((item.get("metadata") or {}).get("mtw_issue_workspace"))
+        if isinstance(record, dict) and isinstance(record.get("path"), str):
+            path = Path(record["path"])
+            if path in paths:
+                by_path.setdefault(path, []).append((item, record))
+    added = 0
+    for path, matches in by_path.items():
+        if len(matches) != 1:
+            continue
+        item, record = matches[0]
+        if (item["id"] == exclude or item.get("status") != "done"
+                or not item["metadata"].get("mtw_merged")
+                or cleanup.check_issue(item, record, path, config, policy, daemons)):
+            continue
+        try:
+            target = _file(home, _receipt(item))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if not target.exists() and register(home, item) == "pending":
+            added += 1
+    return added
+
+
+def _closed_owner(item):
+    # A completed stage-2 handoff can retain its final Verify assignee.
+    owner = item.get("assignee_id")
+    if not owner:
+        return True
+    meta = issue_meta(item)
+    ticket = parse_ticket(meta.get("mtw_ticket"))
+    claim = parse_json_str(meta.get("mtw_native_claim"))
+    return (item.get("assignee_type") == "agent" and bool(ticket) and isinstance(claim, dict)
+            and ticket["agent"] == owner == claim.get("agent") and ticket["role"] == claim.get("role") == "verify"
+            and claim.get("stage") == "mtw:verify:stage-2" and claim.get("ticket") == ticket["raw"]
+            and str(meta.get("mtw_verified")).startswith(f"{ticket['raw']}:{meta.get('mtw_merged')}:")
+            and meta.get("mtw_result") == ticket["raw"] + ":passed")
+
+
+def _try_one(file, install, cli, daemons, exclude, details):
     config, repo, policy, _ = install
     if file.is_symlink() or file.resolve() != file or not file.is_file() or file.stat().st_size > 512:
         return "invalid_receipt"
@@ -95,7 +159,8 @@ def _try_one(file, install, cli, daemons, exclude):
 
     def ready(current):
         cm = issue_meta(current)
-        return (current["status"] == "done" and not current.get("assignee_id")
+        return (current["status"] == "done" and _closed_owner(current)
+                and current.get("assignee_id") == item.get("assignee_id")
                 and not current.get("blocked_count") and not current.get("duplicate_of")
                 and ticket and cm.get("mtw_ticket") == ticket and cm.get("mtw_merged") == meta.get("mtw_merged")
                 and pr == cm["mtw_pr"] and valid_sha(merged) and _receipt(current) == receipt
@@ -105,8 +170,13 @@ def _try_one(file, install, cli, daemons, exclude):
         return "pending"
     if not path.exists() and not cleanup.local_tip(repo, record["branch"]):
         return "already_clean"
-    row = dict(issue=item.get("identifier") or iid, branch=record["branch"], completed=[])
-    if cleanup.plan_branches(repo, config, item, record, path, row, True):
+    row = dict(issue=item.get("identifier") or iid, branch=record["branch"], completed=[], recover_caches=True)
+    reason = cleanup.plan_branches(repo, config, item, record, path, row, True)
+    if reason:
+        # Do not put paths, filenames, Git messages or issue contents in run output.
+        category = ("ignored" if "忽略" in reason else "dirty" if "改动" in reason else
+                    "history" if "合入" in reason else "ref" if "远端" in reason else "checkout")
+        details[category] = details.get(category, 0) + 1
         return "protected"
     # The merge itself must be on the target, including when a squash replaced the PR head.
     cleanup.git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", merged, row["target_sha"])
@@ -116,31 +186,63 @@ def _try_one(file, install, cli, daemons, exclude):
             raise ValueError("Issue changed or still running")
 
     cleanup.remove_group(repo, config, path, row, True, local_only=True, before_remove=confirm)
+    if "caches" in row["completed"]:
+        return "cache_only"
+    if "database_preserved" in row["completed"]:
+        details["database_preserved"] = details.get("database_preserved", 0) + 1
     return "removed"
 
 
-def sweep(home, cli, scope, *, exclude=None):
-    """Bound the work per invocation. No directory-wide adoption of historical checkouts."""
+def _files(home):
+    return [p for p in home.glob(PREFIX + "*.json")
+            if re.fullmatch(PREFIX + r"[0-9a-f]{64}\.json", p.name) and not p.is_symlink()]
+
+
+def sweep(home, cli, scope, *, exclude=None, background=False):
+    """Bound each pass, including after discovery. A failed scan cannot block existing receipts."""
     if not home:
         return {}
-    result = {}
+    result, details = {}, {}
     try:
         home = Path(home).absolute()
-        files = [p for p in home.glob(PREFIX + "*.json")
-                 if re.fullmatch(PREFIX + r"[0-9a-f]{64}\.json", p.name) and not p.is_symlink()]
-        if not files:
+        if not (home / "set.json").is_file() and not _files(home):
             return {}
         with installation_lock(home, "local post-merge cleanup"), uncached_reads():
             install = cleanup.local_installation(home)
             config, _, policy, ids = install
             if scope != policy["scope"]:
                 return {"scope_mismatch": 1}
+            bound = _bound(home, config)
+            if (home / "set.json").exists() and not bound:
+                return {"installation_mismatch": 1}
+            state = home / STATE
+            stats = {}
+            if bound and state.is_file():
+                try:
+                    saved = json.loads(state.read_bytes())
+                    if isinstance(saved, dict):
+                        stats = {k: v for k, v in saved.items() if type(v) in (int, float)}
+                except ValueError:
+                    pass  # Statistics never authorize removal or invalidate a receipt.
+            due = bound and not 0 <= time.time() - stats.get("scanned", 0) < SCAN_INTERVAL
+            if not due and not _files(home):
+                return _summary(stats) if stats.get("removed") or stats.get("cache_only") else {}
             daemons = cleanup.workspace_daemons(config, cli("runtime", "list"), ids)
             if not daemons:
                 return {"runtime_unavailable": 1}
+            if due:
+                try:
+                    result["discovered"] = _discover(home, install, cli, daemons, exclude)
+                    stats["scanned"] = time.time()
+                except Exception as exc:
+                    result["scan_" + type(exc).__name__] = 1
+            files = _files(home)
+            root = Path(policy["root"])
+            volume = root if root.is_dir() else root.parent
+            free = shutil.disk_usage(volume).free if bound else 0
             for file in sorted(files, key=lambda p: p.stat().st_mtime_ns)[:BATCH]:
                 try:
-                    outcome = _try_one(file, install, cli, daemons, exclude)
+                    outcome = _try_one(file, install, cli, daemons, exclude, details)
                     if outcome in ("removed", "already_clean", "superseded"):
                         file.unlink()
                 except Exception as exc:
@@ -152,6 +254,74 @@ def sweep(home, cli, scope, *, exclude=None):
                         os.utime(file, follow_symlinks=False)
                     else:  # Windows has no AT_SYMLINK_NOFOLLOW for utime.
                         os.utime(file)
+            if bound:
+                result.update(details)
+                after = shutil.disk_usage(volume).free
+                for key in ("removed", "cache_only", "database_preserved"):
+                    stats[key] = stats.get(key, 0) + result.get(key, 0)
+                stats["queue"] = len(_files(home))
+                stats["free_bytes"] = after
+                if result.get("removed") or result.get("cache_only"):
+                    stats["delta_bytes"] = stats.get("delta_bytes", 0) + after - free
+                stats["worktrees"] = sum(p.parent == root for p in cleanup.registered(install[1]))
+                stats["last"] = result.copy()
+                save(state, stats)
+                result.update(_summary(stats))
+        if not background and result.get("discovered") and result.get("queue"):
+            schedule(home, scope)
     except Exception as exc:
         result[type(exc).__name__] = result.get(type(exc).__name__, 0) + 1
     return result
+
+
+def _summary(stats):
+    return dict(queue=stats["queue"], worktrees=stats["worktrees"], free_mib=stats["free_bytes"] // 2**20,
+                removed_total=stats["removed"], cache_only_total=stats["cache_only"],
+                preserved_total=stats["database_preserved"], delta_mib=stats.get("delta_bytes", 0) // 2**20)
+
+
+def schedule(home, scope):
+    """A member has no Dispatch timer. Retry after the publishing run ends, even on an idle host."""
+    try:
+        from runtime_bundle import installed_home
+        if not home or installed_home(__file__) != Path(home).absolute():
+            return
+        installed = json.loads((Path(home) / "set.json").read_bytes())
+        if installed.get("installation_mode") != "member" or installed.get("provisioning"):
+            return
+        command = ("import sys;sys.path.insert(0,sys.argv[1]);"
+                   "import worktree_recovery as recovery;recovery.follow(sys.argv[2])")
+        subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", command, str(Path(__file__).resolve().parent), scope],
+            cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never"),
+            start_new_session=os.name != "nt", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        # Best effort. The durable queue is also serviced at the next worker entry.
+        return
+
+
+def follow(scope):
+    import multica_api as api
+    from runtime_bundle import installed_home
+
+    home = installed_home(__file__)
+    if not home:
+        return
+    # Only one short-lived poller per installation. Never hold the management
+    # lock while waiting for a merge or for an active run to finish.
+    with installation_lock(home / "worktree-retry", "member post-merge retry"):
+        config, _, policy, _ = cleanup.local_installation(home)
+        if not (_bound(home, config) and config["installation_mode"] == "member" and scope == policy["scope"]):
+            return
+        api.workspace_id.set(config["workspace"])
+        api.profile.set(config.get("profile") or None)
+        deadline = time.monotonic() + 3600
+        for _ in range(60):
+            if time.monotonic() >= deadline or not _files(home):
+                break
+            result = sweep(home, api.cli, scope, background=True)
+            if not _files(home):
+                break
+            time.sleep(5 if result.get("removed") or result.get("cache_only") else 90)
