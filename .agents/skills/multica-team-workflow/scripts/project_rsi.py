@@ -17,7 +17,8 @@ from general_quality import labels, time_of
 from multica_api import paginate_issues
 from native_contract import (
     BOT_PAUSE_PREFIX, CONTROL_HOLDS, CONTROL_LABEL, HUMAN_RECOVERY_KEY, MERGE_SLOT_KEY, RUN_TERMINAL,
-    WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, matches_control, parse_ticket, scope_digest,
+    WORK_SCHEDULE_KEY, WORK_WINDOW_KEY, matches_control, parse_candidate, parse_ticket, resolve_claim_run_chain,
+    run_retry_parent, scope_digest,
     work_schedule_summary, work_window_summary,
 )
 from native_health import unresolved_quota_failures
@@ -242,6 +243,67 @@ def worker_release(agent):
     return next(iter(versions)) if len(versions) == 1 else None
 
 
+def silent_codex_start(api, runs, last):
+    """Require the exact startup failure and an empty transcript for every platform attempt."""
+    by_id = {r["id"]: r for r in runs}
+    run = last
+    attempt = last.get("attempt")
+    if type(attempt) is not int or attempt < 1 or attempt > len(by_id) or len(by_id) != len(runs):
+        return False
+    for number in range(attempt, 0, -1):
+        if not run or run.get("attempt") != number:
+            return False
+        reason, error = run.get("failure_reason"), run.get("error") or ""
+        handshake = reason == "timeout" and re.match(
+            r"codex (thread/(?:start|resume)) failed: codex app-server handshake timeout: "
+            r"\1 did not respond after \d+(?:m\d+)?s\b", error)
+        inactive = reason == "codex_semantic_inactivity" and re.match(
+            r"codex app-server no progress timeout after \d+(?:m\d+)?s: "
+            r"received turn start but no item, message, tool, turn/completed, or error event\b", error)
+        if (not (handshake or inactive) or run.get("status") != "failed" or not run.get("started_at")
+                or not run.get("completed_at") or run.get("result")
+                or any(run.get(k) != last[k] for k in ("workspace_id", "issue_id", "agent_id", "runtime_id"))
+                or obj(run.get("attribution")).get("source") != "delegation"):
+            return False
+        try:
+            if api("issue", "run-messages", run["id"]) != []:
+                return False
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return False
+        if number == 1:
+            tip, _ = resolve_claim_run_chain(run["id"], last["agent_id"], runs)
+            return tip == last and not run.get("parent_task_id") and not obj(run["attribution"]).get("retry_of_task_id")
+        run = by_id.get(run_retry_parent(run))
+    return False
+
+
+def recovery_worker(state, api, agent, worker, *, startup, item):
+    """A member node must be registered in this pool and owned by its live runtime's workspace member."""
+    owner = agent.get("owner_id")
+    if (not owner or agent.get("workspace_id") != state["workspace"] or agent.get("archived_at")
+            or agent.get("runtime_id") != worker["runtime_id"]
+            or agent.get("status") not in ({"idle", "working"} if startup else {"idle"})):
+        return False
+    rt = next((r for r in api("runtime", "list") if r["id"] == worker["runtime_id"]), {})
+    if rt.get("status") != "online" or rt.get("owner_id") != owner:
+        return False
+    if not startup:
+        return owner == state["owner"]
+    if "mtw_issue_workspace" in item["metadata"] or worker["role"] == "review":
+        record = obj(item["metadata"].get("mtw_issue_workspace"))
+        if (record.get("issue") != item["id"] or record.get("scope") != scope_digest(state)
+                or record.get("state") != "ready" or not rt.get("daemon_id")
+                or record.get("daemon_id") != rt["daemon_id"]):
+            return False
+    return (rt.get("provider") == "codex" and rt.get("workspace_id") == state["workspace"]
+            and agent.get("id") == worker["id"] and agent.get("name") == worker.get("name")
+            and worker["id"] in state.get(worker["role"], ())
+            and "MTW_NATIVE_WORKER 1" in (agent.get("instructions") or "").splitlines()
+            and general_control.matches_scope(state, agent, worker["role"])
+            and (owner == state["owner"] or any(m.get("user_id") == owner and m.get("workspace_id") == state["workspace"]
+                                                for m in api("workspace", "member", "list"))))
+
+
 def recovery(state, item, api, workers, recent, meta, now, observed=None):
     """A human decision is never inferred from free text. Reopen only proven technical failures."""
     m = item["metadata"]
@@ -249,12 +311,19 @@ def recovery(state, item, api, workers, recent, meta, now, observed=None):
     notice = human_notice(m)
     aid, ticket = claim.get("agent"), m.get("mtw_ticket")
     worker = workers.get(aid)
-    if (not worker or worker["role"] not in {"qa", "dev", "testcase", "scan"}
-            or claim.get("role") != worker["role"] or claim.get("stage") or not ticket
+    review = claim.get("role") == "review" and claim.get("stage") == "mtw:review:pending"
+    if review:
+        candidate = parse_candidate(m.get("mtw_candidate"))
+        if (not candidate or candidate["raw"] != claim.get("input") or candidate["remote"] != "-"
+                or candidate["merge"] != "-" or "mtw_reviewed" in m or "mtw_tested" in m):
+            return None
+    if (not worker or (not review and (worker["role"] not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")))
+            or claim.get("role") != worker["role"] or not ticket
             or ticket != m.get("mtw_consumed") or ticket != notice.get("ticket")
             or notice.get("owner") != aid or notice.get("consume") is not True
-            or item["status"] not in ("in_progress", "todo", "blocked") or not scoped(item, state)
-            or human_decision(m) or SENSITIVE.intersection(m) or BOT_PAUSE_PREFIX + aid in meta
+            or item["status"] not in (("in_review", "blocked") if review else ("in_progress", "todo", "blocked"))
+            or not scoped(item, state) or human_decision(m) or BOT_PAUSE_PREFIX + aid in meta
+            or SENSITIVE.intersection(m) - ({"mtw_candidate"} if review else set())
             or (obj(meta.get("mtw_cooldown." + aid)).get("until") or 0) > now.timestamp()):
         return None
     reason = notice.get("reason")
@@ -264,22 +333,33 @@ def recovery(state, item, api, workers, recent, meta, now, observed=None):
         return None
     last = max(runs, key=lambda r: time_of(r["created_at"]))
     if (not run_id or last["id"] != run_id or last.get("workspace_id") != state["workspace"]
+            or last.get("issue_id") != item["id"] or last.get("agent_id") != aid
             or last.get("runtime_id") != worker["runtime_id"] or not last.get("completed_at")):
         return None
-    agent = api("agent", "get", aid)
-    if (agent.get("workspace_id") != state["workspace"] or agent.get("owner_id") != state["owner"]
-            or agent.get("runtime_id") != worker["runtime_id"] or agent.get("status") != "idle"
-            or not any(rt["id"] == worker["runtime_id"] and rt["status"] == "online"
-                       and rt["owner_id"] == state["owner"] for rt in api("runtime", "list"))):
-        return None
-    if reason == "infrastructure_retry_exhausted:" + run_id:
-        if (last.get("started_at") or last.get("status") != "failed" or last.get("failure_reason") not in TRANSIENT
-                or m.get("mtw_native_retry_run") != run_id or not recent
+    infrastructure = reason == "infrastructure_retry_exhausted:" + run_id
+    startup = infrastructure and bool(last.get("started_at"))
+    if infrastructure:
+        if (last.get("status") != "failed" or m.get("mtw_native_retry_run") != run_id or not recent
                 or recent[0][0] <= time_of(last["completed_at"])):
             return None
-        proof = "同节点后续执行成功，基础设施已恢复"
-    elif (reason == "qa_exhausted_wait_guard" and worker["role"] == "qa"
-          and m.get("mtw_result") == ticket + ":wait_guard"):
+        if startup:
+            if (claim.get("state") != "assigned" or str(m.get("mtw_result", "")).startswith(ticket + ":")
+                    or str(m.get("mtw_submit_comment", "")).startswith(ticket + ":")
+                    or rsi_queue.PROTECTED.intersection(m) - {"mtw_pending_human_notice"}
+                    or not silent_codex_start(api, runs, last)):
+                return None
+            proof = "Codex 启动超时，整轮无消息，同一节点后续已完成受管任务"
+        elif review or last.get("failure_reason") not in TRANSIENT:
+            return None
+        else:
+            proof = "同节点后续执行成功，基础设施已恢复"
+    agent = api("agent", "get", aid)
+    if not recovery_worker(state, api, agent, worker, startup=startup, item=item):
+        return None
+    if not infrastructure:
+        if (reason != "qa_exhausted_wait_guard" or worker["role"] != "qa"
+                or m.get("mtw_result") != ticket + ":wait_guard"):
+            return None
         # mtw_qa_retry.release belongs to Dispatch. QA may have a different
         # release even when nothing changed since its failure.
         current = worker_release(agent)
@@ -287,9 +367,9 @@ def recovery(state, item, api, workers, recent, meta, now, observed=None):
                 or not observed.get("release") or current == observed["release"]):
             return None
         proof = "QA 运行版本已更新，重新验证环境"
-    else:
-        return None
     plan = general_control.unblock_plan(state, api, item, state["embedded"]["dispatcher_agent"], None, rsi=True)
+    if startup:
+        plan["input_digest"] = general_control.digest([claim.get("input"), m.get("mtw_issue_workspace")])
     return dict(plan, proof=proof)
 
 
@@ -298,7 +378,7 @@ def reopen(state, api, plan, recheck):
     iid = plan["target"]
     current = plan
     resume = plan.get("resume_status", "todo")
-    require(resume == ("in_review" if plan.get("stage") == "mtw:verify:stage-1" else "todo"),
+    require(resume == ("in_review" if plan.get("stage") in ("mtw:review:pending", "mtw:verify:stage-1") else "todo"),
             "恢复阶段不匹配")
     for field, value, command in (("status", resume, ("issue", "status", iid, resume, "--no-start")),
                                   ("owner", None, ("issue", "assign", iid, "--unassign"))):
@@ -372,12 +452,16 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     report["unattended"] = len(items) - len(selected)
     histories = {}
 
-    def history(aid):
+    def history(aid, *, after=None):
         if aid not in histories:
             tasks = api("agent", "tasks", aid, "--limit", "60")
-            histories[aid] = samples([t for t in tasks if t.get("runtime_id") == workers[aid]["runtime_id"]],
-                                     aid, state["workspace"], recent_ids, now)
-        return histories[aid]
+            histories[aid] = [t for t in tasks if t.get("runtime_id") == workers[aid]["runtime_id"]]
+        tasks = histories[aid]
+        if after:
+            # A manually restarted task can finish successfully without ever obtaining a ticket.
+            tasks = [t for t in tasks if not t.get("error") and t.get("started_at")
+                     and time_of(t["started_at"]) > after and obj(t.get("attribution")).get("source") == "delegation"]
+        return samples(tasks, aid, state["workspace"], recent_ids, now)
 
     def fresh_control():
         authorize()
@@ -472,12 +556,16 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
             if held or key in events or detail["cause"] not in {"infrastructure_retry_exhausted", "qa_exhausted_wait_guard"}:
                 continue
 
+            after = (time_of(runs[0]["completed_at"]) if runs and runs[0].get("started_at")
+                     and runs[0].get("completed_at") and detail["cause"] == "infrastructure_retry_exhausted" else None)
+            recent = history(aid, after=after)
+
             def probe():
-                return recovery(state, api("issue", "get", iid), api, workers, history(aid), fresh_control(),
+                return recovery(state, api("issue", "get", iid), api, workers, recent, fresh_control(),
                                 datetime.now(timezone.utc), guards.get(iid))
 
             try:
-                plan = recovery(state, api("issue", "get", iid), api, workers, history(aid), meta, now, guards.get(iid))
+                plan = recovery(state, api("issue", "get", iid), api, workers, recent, meta, now, guards.get(iid))
             except ValueError:
                 plan = None
             if plan and not report["actions"]:
