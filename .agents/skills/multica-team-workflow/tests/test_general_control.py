@@ -249,6 +249,19 @@ class Control(unittest.TestCase):
         self.assertEqual(meta["mtw_native_wait"], "deploy")
         self.assertEqual(meta["mtw_result"], self.ticket + ":awaiting_deploy")
 
+    def test_qa_continuation_exhaustion_requires_same_completed_run(self):
+        self.args.unblock, self.args.evidence = "P-1", "e"
+        meta = self.item["metadata"]
+        meta["mtw_result"] = self.ticket + ":retry"
+        resume = dict(issue="bug", ticket=self.ticket, daemon="d", run="r", count=3)
+        for invalid in (dict(resume, run="old"), dict(resume, count=2), dict(resume, ticket="1.other.qa.qa")):
+            meta["mtw_qa_resume"] = json.dumps(invalid)
+            with self.assertRaises(ValueError):
+                self.preview()
+        meta["mtw_qa_resume"] = json.dumps(resume)
+        self.preview()
+        self.assertEqual(self.call()["result"], "awaiting_dispatch")
+
     def test_deploy_unblock_requires_consumed_qa_wait_and_fresh_review(self):
         self.args.unblock, self.args.evidence = "P-1", "e"
         meta = self.item["metadata"]

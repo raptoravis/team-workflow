@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import qa_paths
 from issue_workspace import workspace_names
 from multica_api import parallel_reads as parallel_reads
 from native_contract import (
@@ -743,7 +744,7 @@ def _submit_qa_done(cli, iid, ticket, agent, comment_file):
     meta = issue_meta(consumed)
     if meta.get("mtw_ticket") != ticket or consumed.get("status") != "done":
         raise ValueError("QA ticket or status changed during consumption")
-    for stale_key in ("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"):
+    for stale_key in ("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry", qa_paths.RESUME_KEY):
         if stale_key in meta:
             try:
                 cli("issue", "metadata", "delete", iid, "--key", stale_key)
