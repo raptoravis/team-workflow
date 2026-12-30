@@ -425,6 +425,14 @@ class NativeVerifier:
                 self._report_metadata(refreshed, ticket)
             try:
                 self.io.cli("issue", "metadata", "set", issue_id, "--key", key, "--type", "string", "--value", target)
+            except json.JSONDecodeError:
+                # Successful CLI exit with an incomplete response. Never replay
+                # the write solely because its acknowledgement did not parse.
+                with multica_api.uncached_reads():
+                    fresh = self.io.cli("issue", "get", issue_id)
+                if fresh.get("id") != issue_id or issue_meta(fresh).get(key) != target:
+                    raise
+                return fresh
             except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
                 if not self._is_transient_multica_error(exc):
                     raise

@@ -650,6 +650,29 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertFalse(worker.report_failure(ticket, "reject")["ok"])
             self.assertNotIn("mtw_result", meta)
 
+    def test_malformed_metadata_acknowledgement_requires_exact_live_readback(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed), tempfile.TemporaryDirectory() as tmp:
+                io = FakeVerifyIO(tmp)
+                ticket = f"500.n5.verify.{VER_ID}"
+                self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+                worker = self._make_verifier(io)
+                original = io.cli
+                def lost(*args, committed=committed, original=original, **kwargs):
+                    if args[:3] == ("issue", "metadata", "set"):
+                        if committed:
+                            original(*args, **kwargs)
+                        raise json.JSONDecodeError("incomplete", "{", 1)
+                    return original(*args, **kwargs)
+                with patch.object(io, "cli", side_effect=lost) as calls:
+                    if committed:
+                        result = worker._set_meta(ISSUE_ID, "mtw_result", ticket + ":retry", ticket=ticket)
+                        self.assertEqual(result["metadata"]["mtw_result"], ticket + ":retry")
+                    else:
+                        with self.assertRaises(json.JSONDecodeError):
+                            worker._set_meta(ISSUE_ID, "mtw_result", ticket + ":retry", ticket=ticket)
+                self.assertEqual(calls.call_count, 2)
+
     def test_failure_comment_cannot_overwrite_a_late_hold_or_replacement_run(self):
         for change in ("blocked", "new_run", "decision", "stage"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:

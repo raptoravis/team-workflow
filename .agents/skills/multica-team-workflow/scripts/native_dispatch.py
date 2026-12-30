@@ -1317,8 +1317,8 @@ class NativeDispatcher:
             try:
                 reply = self.io.cli("issue", "metadata", "set", issue_id, "--key", key, "--type", "string", "--value", value)
                 break
-            except (TimeoutError, subprocess.TimeoutExpired):
-                # The server can apply a write before the CLI times out.
+            except (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                # The server can apply a write before an interrupted CLI reply.
                 # Confirm that exact value or leave recovery to the next pass.
                 with multica_api.uncached_reads():
                     fresh = self._get_issue(issue_id)
@@ -1398,7 +1398,7 @@ class NativeDispatcher:
         lost = None
         try:
             self.io.cli("issue", "metadata", "delete", issue_id, "--key", key)
-        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             if isinstance(exc, RuntimeError) and not multica_api.is_transient_transport_error(exc):
                 raise
             lost = exc
@@ -2905,7 +2905,7 @@ class NativeDispatcher:
         lost = None
         try:
             self._assign(issue_id, worker["id"])
-        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             if isinstance(exc, RuntimeError) and not multica_api.is_transient_transport_error(exc):
                 raise
             lost = exc
@@ -3750,7 +3750,7 @@ class NativeDispatcher:
         def write_once(action, operation, expected_owner):
             try:
                 operation()
-            except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            except (RuntimeError, TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
                 if isinstance(exc, RuntimeError) and not multica_api.is_transient_transport_error(exc):
                     raise
                 if not matches(next_status, expected_owner):

@@ -25,6 +25,42 @@ class Handoff(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.ticket = "200.n.issue.issue-1"
 
+    def test_incomplete_json_after_commit_recovers_without_replaying_any_writes(self):
+        io = fixtures.FakeIO(fixtures.make_config())
+        item = io.add_issue("bug", labels=["mtw:type:bug", nd.QA_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+                            metadata=dict(mtw_native_scope=io.scope))
+        original = io.cli
+        def interrupted(*args, **kwargs):
+            response = original(*args, **kwargs)
+            if (args[:3] == ("issue", "assign", "bug") or
+                    args[:4] in (("issue", "metadata", "set", "bug"), ("issue", "metadata", "delete", "bug"))):
+                raise json.JSONDecodeError("incomplete reply", "{", 1)
+            return response
+        d = nd.NativeDispatcher(io.config, mode="dev", io=io)
+        with patch.object(io, "cli", side_effect=interrupted):
+            self.assertEqual(d.run()["dispatched"], 1)
+            d._delete_meta("bug", "mtw_unused")
+        run, = io.runs["bug"]
+        self.assertEqual(json.loads(item["metadata"]["mtw_native_claim"])["run_id"], run["id"])
+        self.assertEqual(sum(c[:3] == ("issue", "assign", "bug") for c in io.calls), 1)
+        self.assertEqual(sum(c[:4] == ("issue", "metadata", "delete", "bug") for c in io.calls), 1)
+        self.assertEqual(sum(c[:4] == ("issue", "metadata", "set", "bug") and "mtw_ticket" in c
+                             for c in io.calls), 1)
+
+    def test_unconfirmed_json_write_never_retries_on_its_own(self):
+        io = fixtures.FakeIO(fixtures.make_config())
+        io.add_issue("bug")
+        original = io.cli
+        def interrupted(*args):
+            if args[:3] == ("issue", "metadata", "set"):
+                raise json.JSONDecodeError("no proof", "{", 1)
+            return original(*args)
+        d = nd.NativeDispatcher(io.config, mode="dev", io=io)
+        with patch.object(io, "cli", side_effect=interrupted) as calls, self.assertRaises(json.JSONDecodeError):
+            d._set_meta("bug", "mtw_ticket", "new")
+        self.assertEqual(calls.call_count, 2)
+        self.assertNotIn("mtw_ticket", io.issues["bug"]["metadata"])
+
     def test_lost_assignment_response_is_confirmed_once_for_dev_and_merge(self):
         for mode in ("dev", "merge", "pr"):
             with self.subTest(mode=mode):
