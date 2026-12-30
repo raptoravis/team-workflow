@@ -38,6 +38,8 @@ context.root_cause_history 仅为同触发原因、角色和阶段的历史线�
 仅当 mtw:type:testcase 在一阶段 Verify 进入 RSI 队列或已转人工，已审查候选未交付，且验收记录与候选源码共同证明失败源于测试自身、无需产品或权限决策时，优先 action=testcase_rework。只读核对候选树，额外提供 "rework":{{"path":"已修改的测试文件相对路径","line":正整数,"code":"该行完整代码","failure":"逐字摘录 runs[0].verify_summary 中同时含测试框架名和失败或超时的连续原文"}}。在 diagnosis 开头写明修复点，resolution 说明保留哪些断言、如何复验。由固定程序核实后限次退回原 Testcasebot，再走 Review 和 Verify，不要求 project_worktree。环境、真实产品缺陷及原因不明时禁止使用此动作。
 工作流修复 action=patch 必须有针对性代码改动和新增回归测试。管理员启用 repair_worktrees 后，固定控制器负责临时 team-workflow worktree 的本地提交、合并与清理，模型没有 Git 写权限。另行开启 repair_push 时，推送、CI 重试与部署均由固定控制器执行，模型不得操作远端或代报 CI 结果。业务修复 action=project_patch 只允许 context.project_worktree，必须新增或调整回归测试，并将 UTF-8 JSON 数组写入 context.report_dir/project-patch.json，每项仅含 path（仓库内相对路径）、before_sha256（原文件原始字节 SHA256，新文件为 null）、content（完整新文本）。不得给出命令。固定程序核对版本后直接写回原单 worktree，不复制到替代业务目录。其结果是交回原 Dev/Review/Verify 流水线待独立验收，不能宣称已通过、已交付或直接关闭原单。
 入口会独立运行基线契约测试、检查并发修改、发布本地源码，直接刷新节点，不等待空闲或中止在途 Run，核验版本并跟踪原单。不得只为消除失败而弱化断言。
+qa_resume_exhausted 已核验原单的续测次数。若是纯读取故障且历次均无状态变化，申请 wait 由控制器核验健康节点并从头测试。
+若已有同源修复等待部署，使用 wait 和确切的历史根因名。摘要封面超时统一用 qa-summary-sync-cover-timeout。仅经核验的部署和独立观测允许恢复。
 action=retry_guard 仅请求后端核实真实 QA 运行版本已更新后重排，不能用自己的判断代替权限校验。action=handoff 请求当前已完成的交接重新调度。需要人工时写具体决策，不能仅重复“请人工处理”。无源码修复时禁止用 patch。
 先核对 fixed_qa 与原执行节点能力。满档清理、首页可接任务有专用隔离存档，rule-review 须处理跳过序章，生成中断由原 QA 新票先查原槽位账务与草稿，私稿媒体候选由原 Verify 在一阶段比对版本。已具备专用补验条件时交原节点，不能仅因当前分析节点没有 QA 权限或上轮操作预算耗尽而要求人工。真实权限不足、账单不明和需要业务决定时继续保留保护。
 普通技术类人工阻塞不需要管理员逐单指定。action=patch 经独立验证并部署至原节点和调度器后，固定程序可恢复原单并唤醒派单。复验再次失败将有限重分析，每单滚动24小时最多{MAX_AUTO_ROUNDS}轮自动修复。项目自动分析及修订不设每日总量上限。管理员指定验证及其修订单独计量。feedback 是独立验证器的退回原因，修订优先修复该失败。

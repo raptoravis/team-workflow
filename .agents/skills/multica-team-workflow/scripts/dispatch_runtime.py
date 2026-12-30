@@ -819,6 +819,7 @@ def worker_submit(
     human_action=None,
     qa_action=None,
     qa_retry_reason=None,
+    qa_restart_safe=False,
     comment_file=None,
     baseline_report=None,
     now=None,
@@ -849,6 +850,8 @@ def worker_submit(
     if qa_retry_reason is not None and ((role, outcome) != ("qa", "retry") or
                                         qa_retry_reason not in qa_paths.RETRY_ACTIONS):
         raise ValueError("Expected a known --qa-retry-reason for QA retry")
+    if qa_restart_safe and (role != "qa" or outcome != "retry" or qa_retry_reason != "save_read"):
+        raise ValueError("--qa-restart-safe requires QA save_read retry")
     if role == "qa" and outcome == "done":
         return _submit_qa_done(cli, iid, ticket, agent, comment_file)
 
@@ -891,6 +894,14 @@ def worker_submit(
             _set_and_verify_meta(cli, iid, "mtw_native_wait", "deploy")
         if qa_action:
             _set_and_verify_meta(cli, iid, "mtw_qa_action", f"{ticket}:{qa_action}")
+        if outcome == "retry" and comment_body:
+            import qa_read_health
+            reads = qa_read_health.report(run)
+            if reads:
+                comment_body += "\n\n受管读取统计（本轮浏览器和最近日志）\n" + json.dumps(reads, sort_keys=True)
+                safe = bool(qa_restart_safe and qa_paths.portable_save(item) and qa_read_health.read_failure(reads))
+                _set_and_verify_meta(cli, iid, "mtw_qa_reads", json.dumps(
+                    dict(ticket=ticket, run=run, safe=safe, release=Path(__file__).resolve().parents[1].name, **reads), separators=(",", ":")))
         if qa_retry_reason:
             # An observation is not a human decision and must not change automatic repair eligibility.
             _set_and_verify_meta(cli, iid, "mtw_qa_retry_reason", f"{ticket}:{qa_retry_reason}")
@@ -1004,6 +1015,7 @@ if __name__ == "__main__":
     parser.add_argument("--human-action", choices=_HUMAN_ACTION_CODES)
     parser.add_argument("--qa-action", choices=_QA_ACTION_CODES)
     parser.add_argument("--qa-retry-reason", choices=qa_paths.RETRY_ACTIONS)
+    parser.add_argument("--qa-restart-safe", action="store_true", help="All attempts were read-only, no account state to preserve")
     parser.add_argument("--comment-file")
     parser.add_argument("--baseline-report", help="Repeated differential suite results for Dev review")
     args = parser.parse_args()
@@ -1027,5 +1039,5 @@ if __name__ == "__main__":
             multica_api.cli, args.issue, args.ticket, args.role, args.agent, args.outcome,
             base=args.base, expected_tree=args.expected_tree,
             human_action=args.human_action, qa_action=args.qa_action, comment_file=args.comment_file,
-            baseline_report=args.baseline_report, qa_retry_reason=args.qa_retry_reason,
+            baseline_report=args.baseline_report, qa_retry_reason=args.qa_retry_reason, qa_restart_safe=args.qa_restart_safe,
         ), ensure_ascii=False))

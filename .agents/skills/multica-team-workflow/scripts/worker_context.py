@@ -114,7 +114,7 @@ def context(cli, args):
                   truncated=len(description) > 2400, ticket=claim["ticket"],
                   claim={k: claim[k] for k in ("agent", "role", "stage", "state", "run_id", "input",
                          "ci_mode", "ci_origin_key", "dispatch_wake", "workspace_mode", "delivery_mode",
-                         "isolated_case", "qa_paths", "drain", "control_issue") if k in claim})
+                         "isolated_case", "qa_paths", "qa_restart", "drain", "control_issue") if k in claim})
     if args.role == "qa":
         ctrl_id = claim.get("control_issue") or (claim.get("dispatch_wake") or {}).get("control")
         if isinstance(ctrl_id, str) and ctrl_id:

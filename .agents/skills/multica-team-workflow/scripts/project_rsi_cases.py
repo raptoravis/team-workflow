@@ -194,10 +194,11 @@ def packet(state, item, api):
         usage = {"unavailable": True}
     return dict(issue=iid, identifier=item["identifier"], title=preview(item.get("title"), 240),
                 status=item["status"], revision=item.get("revision"), fingerprint=fingerprint(item),
+                description_digest=digest(item.get("description") or ""),
                 description=preview(item.get("description"), 3000), labels=sorted(labels(item)), runs=recent,
                 comments=[dict(id=c["id"], created=c["created_at"], text=preview(c.get("content"), 1800)) for c in selected],
                 facts={k: obj(meta.get(k)) if k in {"mtw_qa_retry", "mtw_native_claim"} else meta.get(k)
-                       for k in ("mtw_qa_retry", "mtw_native_claim", "mtw_result", "mtw_consumed",
+                       for k in ("mtw_qa_retry", "mtw_qa_resume", "mtw_qa_retry_reason", "mtw_qa_reads", "mtw_native_claim", "mtw_result", "mtw_consumed",
                                   "mtw_ticket", "mtw_human_action", "mtw_qa_action", "mtw_pr", "mtw_issue_workspace",
                                   rsi_queue.PENDING) if k in meta},
                 usage=usage, repository=state["repository"], branch=state["branch"])
@@ -276,7 +277,7 @@ def trigger_analysis(home, data, case, api, rule):
 def choose(items, report, data, now):
     candidates = {d["issue"]: d for d in report.get("issues", [])
                   if d["cause"] in {"worker_reported_human", "qa_reported_human", "manual",
-                      "infrastructure_retry_exhausted", "qa_exhausted_wait_guard", "qa_exhausted_wait_fixture",
+                      "infrastructure_retry_exhausted", "qa_exhausted_wait_guard", "qa_exhausted_wait_fixture", "qa_resume_exhausted",
                       "ci_origin_now_green", "wait_guard", "wait_fixture", "long_run", "handoff", "queue", "await_dispatch"}}
     ordered = sorted((r for r in items if r["identifier"] in candidates),
                      key=lambda r: (not rsi_queue.pending(r), HUMAN not in labels(r), r["created_at"], r["id"]))
@@ -594,9 +595,14 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
                  "mtw_intake_after", "mtw_pending_manual_merge", "mtw_pr_request"}
     if retired and _old_qa_draft(m, claim):
         protected.remove("mtw_intake_requests")
+    continuation = qa_paths.exhausted_resume(item)
+    if continuation and (case["packet"]["facts"].get(qa_paths.RESUME_KEY) != m[qa_paths.RESUME_KEY]
+                         or case["packet"].get("description_digest") != digest(item.get("description") or "")
+                         or original != claim):
+        return
     if (not rsi_queue.held(item) or claim.get("role") not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")
-            or m.get("mtw_result") not in {str(m.get("mtw_ticket")) + ":" + code for code in
-                (("human", "wait_guard", "wait_fixture") if claim.get("role") == "qa" else ("human",))}
+            or (not continuation and m.get("mtw_result") not in {str(m.get("mtw_ticket")) + ":" + code for code in
+                (("human", "wait_guard", "wait_fixture") if claim.get("role") == "qa" else ("human",))})
             or _repair_needs_decision(item, case) or any(k in m for k in protected)):
         return
     data = journal(home, state)
@@ -621,10 +627,11 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
         nodes = repair_push.landed_releases(binding, case, releases)
         if not nodes:
             return
-    elif m.get("mtw_human_action"):
+    elif continuation or m.get("mtw_human_action"):
         # A pending environment action is eligible only with both live node
         # identities bound to the independently verified repair.
-        require(set(_live_releases(state, api, claim).values()) == {receipt["release"]},
+        releases = _live_releases(state, api, claim)
+        require(set(releases.values()) == {receipt["release"]},
                 "环境修复版本或节点身份已变化")
     else:
         from project_rsi import worker_release
@@ -642,8 +649,9 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
                 "恢复期间工作窗口或保护状态变化")
         fresh = api("issue", "get", case["issue"])
         fm = fresh.get("metadata") or {}
-        if retired:
-            require(fm == m and labels(fresh) == labels(item) and _live_releases(state, api, claim) == releases,
+        if retired or continuation:
+            require(fm == m and labels(fresh) == labels(item) and _live_releases(state, api, claim) == releases
+                    and (not continuation or fresh.get("description") == item.get("description")),
                     "恢复期间原单或运行版本变化")
         require(not _repair_needs_decision(fresh, case) and not any(k in fm for k in protected)
                 and fingerprint(dict(fresh, status=item["status"], assignee_id=item.get("assignee_id"),
@@ -881,6 +889,9 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize):
                 except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                     case["restore_error"] = type(error).__name__
                 save(home / JOURNAL, data)
+        if not report.get("hold") and rule["status"] == "active":
+            from project_rsi_resume import follow_retries
+            follow_retries(home, state, binding, data, api, authorize, batch)
     followup(home, state, api, data, now)
     if scheduled:
         releases = data if batch is None else dict(data, cases={

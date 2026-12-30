@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 
+import qa_paths
 import queue_drain
 from native_contract import (HUMAN_RECOVERY_KEY, RUN_TERMINAL, issue_labels,
                              parse_json_str, parse_ticket, scope_digest)
@@ -150,6 +151,8 @@ def eligible(d, item, notice):
     if qa and (not isinstance(qa, str) or qa not in (ticket + ":art", ticket + ":model", ticket + ":environment")
                and (not parse_ticket(qa.partition(":")[0]) or qa.startswith(ticket + ":"))):
         return False
+    if reason == "qa_resume_exhausted":
+        return bool(role == "qa" and qa_paths.exhausted_resume(item))
     return (reason == "worker_reported_human:" + role or reason == "qa_reported_human" and role == "qa"
             or reason == "infrastructure_retry_exhausted:" + claim["run_id"]
             or reason.startswith("transition_human:" + role + ":")

@@ -116,11 +116,12 @@ export function ensureLocalServer(repo, sha, { sandboxReload = false, mobileFeed
     backendPython: info.backend_python,
     frontendPackage: info.frontend_package,
     active: () => !released && Boolean(leaseId) && Date.now() - leaseStarted < 3600000,
-    release: () => {
+    release: reads => {
       if (released || !leaseId) return
       released = true
       try {
-        runLocalServerCli(['release', '--lease', leaseId, ...fixtureArgs], 15000)
+        const diagnostics = reads ? ['--qa-reads', JSON.stringify(reads)] : []
+        runLocalServerCli(['release', '--lease', leaseId, ...fixtureArgs, ...diagnostics], 15000)
       } catch {
         // Best-effort release; holder PID liveness cleans up automatically.
       }
@@ -1879,6 +1880,25 @@ function storyRecheck(issue) {
   return requireSlot(entry.slot)
 }
 
+// Only aggregate known reads. Unknown local mutations veto an independent restart.
+export function qaReadCounters(origin) {
+  const counts = { slots_failed: 0, slots_ok: 0, pack_failed: 0, pack_ok: 0, summary_failed: 0, summary_ok: 0, writes: 0 }
+  const routes = new Map([['/api/game/slots', 'slots'], ['/api/game/pack', 'pack'],
+    ['/api/creator/packs/summary', 'summary']])
+  function record(raw, method, result) {
+    let url
+    try { url = new URL(raw, origin) } catch { counts.writes++; return }
+    if (url.origin !== origin) return
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+      if (result === 'start') counts.writes++
+      return
+    }
+    const route = routes.get(url.pathname)
+    if (route && method === 'GET' && ['failed', 'ok'].includes(result)) counts[route + '_' + result]++
+  }
+  return { counts, record }
+}
+
 export async function openQA(repo, runId, sha, { creator = false, locale = 'en', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue } = {}) {
   requireRun(runId)
   if (resumeSlot !== undefined) {
@@ -1956,6 +1976,8 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
   if (sandboxReload) verifyReloadClaim()
   const server = ensureLocalServer(repo, sha, { sandboxReload: sandboxReload === 'DOKI-207' })
   const targetOrigin = server.origin
+  const reads = !creator && !reviewed && !publishedStory && !reconnect && !originalSaveIssue && server.leaseId
+    ? qaReadCounters(targetOrigin) : null
   let client, browser, account, sandbox
   try {
     if (sandboxReload && (!server.active?.() || !/^[a-f0-9]{32}$/.test(server.leaseId) ||
@@ -2011,7 +2033,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     ] }]
     browser = await chromium.launch()
     const releaseAll = () => {
-      try { account?.release() } finally { server.release() }
+      try { account?.release() } finally { server.release(reads && { run: runId, counts: reads.counts }) }
     }
     const rawClose = browser.close.bind(browser)
     browser.close = async (...args) => {
@@ -2074,9 +2096,20 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       }
       return { ...result, published, bindingProof }
     }
-    const accountApi = (path, options = {}) => json(context.request, path, { ...options, headers: {
-      ...options.headers, Authorization: 'DokiSession ' + session.session_id,
-    } }, targetOrigin)
+    const accountApi = async (path, options = {}) => {
+      const method = options.method || 'GET'
+      reads?.record(path, method, 'start')
+      try {
+        const result = await json(context.request, path, { ...options, headers: {
+          ...options.headers, Authorization: 'DokiSession ' + session.session_id,
+        } }, targetOrigin)
+        reads?.record(path, method, 'ok')
+        return result
+      } catch (error) {
+        reads?.record(path, method, 'failed')
+        throw error
+      }
+    }
     const validateImport = async (manifest, assets) => {
       if (!creator || !/^http:\/\/127\.0\.0\.1:\d+$/.test(targetOrigin) || candidate || fixture) {
         throw Error('Import validation requires a managed local Creator session')
@@ -2225,6 +2258,13 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       return route.continue()
     })
     const page = await context.newPage()
+    if (reads) {
+      page.on('request', req => reads.record(req.url(), req.method(), 'start'))
+      page.on('requestfailed', req => reads.record(req.url(), req.method(), 'failed'))
+      page.on('response', res => {
+        if (res.status() === 200) reads.record(res.url(), res.request().method(), 'ok')
+      })
+    }
     if (freeStoryIssue) {
       const creation = req => req === creationRequest
       page.on('response', response => {
