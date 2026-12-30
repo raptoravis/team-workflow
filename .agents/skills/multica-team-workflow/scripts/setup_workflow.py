@@ -316,19 +316,6 @@ def verify_git_instructions(decision):
     )
 
 
-def dialogue_continuity_instructions(repo, scripts_dir):
-    """Supplement web QA without changing a claim or its scheduling policy."""
-    if not isinstance(scripts_dir, PurePath):
-        scripts_dir = Path(scripts_dir)
-    return (
-        f"\n{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n"
-        "仅 v3-post-action-npc-reaction-english-opening / dialogue-continuity 可在同 SHA 补验部分及最后一份转交、换人知情范围、重放与模拟 503 恢复。\n"
-        f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case dialogue-continuity --expected-sha DEPLOYED_SHA\n'
-        "此专项独立于 claim.isolated_case，使用私有 Python 3.12，不启动前端。核对 result.json 中 pytest=6、passed=true 和 continuity_proof。"
-        "合成剧本与模拟模型只提供后端证据，不能替代浏览器实玩或真实对白验收。缺失前置条件按原规则暂缓，单列故障注入与未覆盖项。\n"
-    )
-
-
 def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_root, decision):
     policy = workspace_policy(repo, scope, common(repo), worktree_root=wt_root)
     grant = verify_git_instructions(decision) if role == "verify" else ""
@@ -338,11 +325,11 @@ def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_ro
 
 def _doki_guidance(scope, repo, scripts_dir):
     if isinstance(scripts_dir, Path):
-        return doki_qa_instructions(scope, repo, scripts_dir)
+        return doki_qa_instructions(scope, repo, scripts_dir, full=False)
     # The QA renderer resolves a file URI on its host. Rebase its exact script prefix
     # for the member OS without resolving a foreign filesystem path on this machine.
     local = Path(__file__).resolve().parent
-    text = doki_qa_instructions(scope, repo, local)
+    text = doki_qa_instructions(scope, repo, local, full=False)
     windows = isinstance(scripts_dir, PureWindowsPath)
     uri = ("file:///" if windows else "file://") + quote(scripts_dir.as_posix(), safe="/:")
     text = text.replace(local.as_uri() + "/", uri + "/")
@@ -355,7 +342,8 @@ def render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, 
         scripts_dir = Path(scripts_dir)
     skill = "multica-" + ROLES[role]
     qa_surface = scope.get("qa_surface", "web")
-    content = worker_template(skill, role, qa_surface=qa_surface)
+    doki_web = role == "qa" and qa_surface != "cli" and (scope["repository"], scope["branch"]) == qa_paths.DOKI
+    content = worker_template(skill, role, qa_surface=qa_surface, doki=doki_web)
     if role == "qa" and qa_surface == "cli":
         content = cli_qa_instructions(content, scope)
     if role in PARALLEL_ROLES:
@@ -365,14 +353,12 @@ def render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, 
         ISSUE_WORKSPACE_POLICY=json.dumps(policy, ensure_ascii=False, separators=(",", ":")),
         PROJECT=scope["project"], WORKSPACE=scope["workspace"], SCRIPTS=scripts_dir,
         CHECKS_FILE=home / "checks.json", REPOSITORY=scope["repository"],
-        NATIVE_SCOPE=scope_digest(scope), QA_ORIGIN_LABEL=QA_BUG_SOURCE_LABEL,
+        NATIVE_SCOPE=scope_digest(scope), QA_ORIGIN_LABEL=QA_BUG_SOURCE_LABEL, QA_REPO=repo,
         QA_CATALOG_IDENTITY=qa_catalog_identity(scope) if role == "qa" else "",
         VERIFY_GIT_AUTHORIZATION=grant,
     ))
-    if role == "qa" and qa_surface != "cli":
-        doki = _doki_guidance(scope, repo, scripts_dir)
-        if doki:
-            content += doki + dialogue_continuity_instructions(repo, scripts_dir)
+    if doki_web:
+        content += _doki_guidance(scope, repo, scripts_dir)
     if role == "verify" and (scope["repository"], scope["branch"]) == ("github.com/raptoravis/dokiworlds", "dev"):
         content += (
             "\n涉及手机发现页访客进入 V3 故事并退出时，在候选工作树根目录执行专项浏览器验收 "

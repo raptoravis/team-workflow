@@ -456,8 +456,9 @@ def wake_dispatch(cli, issue, claim, now, *, home=None):
 def _set_and_verify_meta(cli, iid, key, value):
     try:
         cli("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", value)
-    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
-        if not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) and not is_transient_transport_error(exc):
+    except (RuntimeError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
+        if (not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError))
+                and not is_transient_transport_error(exc)):
             raise
         # A lost response is not permission to repeat the write or the comment.
         with uncached_reads():
@@ -467,7 +468,7 @@ def _set_and_verify_meta(cli, iid, key, value):
         return fresh
     fresh = cli("issue", "get", iid)
     actual = (fresh.get("metadata") or {}).get(key)
-    if actual != value:
+    if fresh.get("id") != iid or actual != value:
         raise ValueError(f"Metadata read-back mismatch for {key}")
     return fresh
 
@@ -514,7 +515,7 @@ def verify_worker_claim(
             or (workspace is not None and item.get("workspace_id") != workspace)
             or (project is not None and item.get("project_id") != project)
             or (scope is not None and meta.get("mtw_native_scope") != scope)
-            or not resolved_agent or item.get("assignee_id") != resolved_agent
+            or not resolved_agent or item.get("assignee_id") != resolved_agent or item.get("assignee_type") == "member"
             or not isinstance(claim, dict) or claim.get("agent") != resolved_agent or role not in allowed_roles
             or not resolved_ticket or claim.get("ticket") != resolved_ticket
             or meta.get("mtw_ticket") != resolved_ticket or meta.get("mtw_consumed") == resolved_ticket
@@ -545,6 +546,11 @@ def verify_worker_claim(
     run = None
     if cli is not None:
         active = prefetched_active if prefetched_active is not None else cli("issue", "runs", iid, "--active")
+        if (isinstance(active, list) and len(active) == 1 and isinstance(active[0], dict)
+                and (active[0].get("issue_id", iid) != iid
+                     or (item.get("workspace_id")
+                         and active[0].get("workspace_id", item["workspace_id"]) != item["workspace_id"]))):
+            raise ValueError(run_error_message)
         if expected_run_id is not None and (not isinstance(active, list) or len(active) != 1
                 or not isinstance(active[0], dict) or active[0].get("id") != expected_run_id):
             raise ValueError(run_error_message)
@@ -667,11 +673,18 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
     if status not in ("ready", "blocked"):
         raise ValueError("Invalid preflight status")
     item, meta, claim, run = _verify_worker_assignment(cli, iid, ticket, role, agent)
+    if str(meta.get("mtw_result", "")).startswith(ticket + ":") or ticket_actions(meta, ticket):
+        raise ValueError("Ticket already reported or waiting for intervention")
+    if role == "review":
+        cand = claim.get("input") if review_input in (None, "", "auto") else review_input
+        if not cand or cand != meta.get("mtw_candidate") or cand != claim.get("input"):
+            raise ValueError("Review candidate input mismatch")
     now = now or datetime.now(timezone.utc)
     payload = json.dumps(
         dict(
             ticket=ticket,
             agent=agent,
+            run=run,
             checked_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             status=status,
             reasons=list(reasons or []),
@@ -679,11 +692,14 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
         separators=(",", ":"),
         ensure_ascii=False,
     )
-    _set_and_verify_meta(cli, iid, "mtw_native_preflight", payload)
+    fresh = _set_and_verify_meta(cli, iid, "mtw_native_preflight", payload)
     result = dict(action="preflight", role=role, ticket=ticket, run=run, status=status)
     if role == "review":
-        cand = claim.get("input") if review_input in (None, "", "auto") else review_input
-        if not cand or cand != meta.get("mtw_candidate") or cand != claim.get("input"):
+        _, current, bound, _, _ = verify_worker_claim(
+            cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
+            expected_run_id=run, forbid_result=True)
+        if (cand != current.get("mtw_candidate") or cand != bound.get("input")
+                or ticket_actions(current, ticket)):
             raise ValueError("Review candidate input mismatch")
         val = f"{ticket}:{cand}"
         _set_and_verify_meta(cli, iid, "mtw_review_input", val)
@@ -914,10 +930,18 @@ def worker_submit(
 
     # Bind both sides of the result write to the original Run. A platform
     # retry can inherit the ticket while this process is still exiting.
-    _, current, _, _, _ = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
-                                             expected_run_id=run, forbid_result=True)
-    if outcome != "human" and ticket_actions(current, ticket):
-        raise ValueError("Human request appeared during submission")
+    _, current, bound, _, _ = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
+                                                 expected_run_id=run, forbid_result=True)
+    expected_actions = ({"mtw_qa_action" if role == "qa" else "mtw_human_action": f"{ticket}:{action}"}
+                        if action else existing)
+    if ticket_actions(current, ticket) != expected_actions:
+        raise ValueError("Human request changed during submission")
+    if (bound.get("stage") != claim.get("stage") or bound.get("input") != claim.get("input")
+            or (candidate_val and current.get("mtw_candidate") != candidate_val)
+            or (reviewed_val and (current.get("mtw_candidate") != bound["input"]
+                                  or current.get("mtw_review_input") != reviewed_val
+                                  or current.get("mtw_reviewed") != reviewed_val))):
+        raise ValueError("Candidate or stage changed during submission")
     reported = _set_and_verify_meta(cli, iid, "mtw_result", result_val)
     item, meta, claim, labels, _ = verify_worker_claim(
         cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=reported,
@@ -1024,20 +1048,21 @@ if __name__ == "__main__":
     multica_api.workspace_id.set(args.workspace)
     multica_api.profile.set(args.profile)
     if args.action == "wake":
-        print(json.dumps(worker_done(multica_api.cli, args.issue, args.ticket), ensure_ascii=False))
+        result = worker_done(multica_api.cli, args.issue, args.ticket)
     elif args.action == "preflight":
         if not args.role or not args.agent:
             parser.error("--role and --agent are required for --action preflight")
-        print(json.dumps(worker_preflight(
+        result = worker_preflight(
             multica_api.cli, args.issue, args.ticket, args.role, args.agent,
             status=args.status, reasons=args.reason, review_input=args.review_input,
-        ), ensure_ascii=False))
+        )
     else:
         if not args.role or not args.agent or not args.outcome:
             parser.error("--role, --agent and --outcome are required for --action submit")
-        print(json.dumps(worker_submit(
+        result = worker_submit(
             multica_api.cli, args.issue, args.ticket, args.role, args.agent, args.outcome,
             base=args.base, expected_tree=args.expected_tree,
             human_action=args.human_action, qa_action=args.qa_action, comment_file=args.comment_file,
             baseline_report=args.baseline_report, qa_retry_reason=args.qa_retry_reason, qa_restart_safe=args.qa_restart_safe,
-        ), ensure_ascii=False))
+        )
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

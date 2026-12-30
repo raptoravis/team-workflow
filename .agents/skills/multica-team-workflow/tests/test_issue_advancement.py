@@ -1,0 +1,284 @@
+"""End-to-end contracts for bounded QA reads, retries and worker context."""
+import json
+from pathlib import Path, PurePosixPath
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
+import dispatch_runtime
+import instructions
+import qa_history
+import qa_paths
+import worker_context
+from test_native_dispatch import FakeIO, SHA_TIP, make_config, nd
+from test_qa_paths import catalog, dispatch, path, sessions
+
+
+class QAProgress(unittest.TestCase):
+    def test_active_qa_reads_runs_only_and_clears_timer_only_for_real_ready_preflight(self):
+        io = catalog([path()])
+        dispatch(io)
+        item, = sessions(io)
+        iid, meta = item["id"], item["metadata"]
+        ticket, agent = meta["mtw_ticket"], item["assignee_id"]
+        io.calls.clear()
+        # The handoff lane only settles existing work. A separate planning pass
+        # must still hydrate open sessions to avoid a duplicate path.
+        nd.NativeDispatcher(io.config, mode="qa_handoff", io=io).run()
+        self.assertNotIn(("issue", "get", iid), io.calls)
+        self.assertEqual(io.calls.count(("issue", "runs", iid, "--active")), 1)
+        meta["mtw_native_deploy_wait"] = json.dumps(dict(tip=SHA_TIP, since=1, count=1))
+        dispatch_runtime.worker_preflight(io.cli, iid, ticket, "qa", agent, now=io.now())
+        current = json.loads(meta["mtw_native_preflight"])
+        self.assertEqual(current["status"], "ready")
+        for drift in (dict(status="blocked"), dict(ticket="other"), dict(agent="peer"), dict(run="earlier")):
+            meta["mtw_native_preflight"] = json.dumps(current | drift)
+            dispatch(io)
+            self.assertIn("mtw_native_deploy_wait", meta)
+        meta["mtw_native_preflight"] = json.dumps(current)
+        dispatch(io)
+        self.assertNotIn("mtw_native_deploy_wait", meta)
+        meta["mtw_result"] = ticket + ":wait_fixture"
+        io.runs[iid][0]["status"] = "completed"
+        dispatch(io)
+        self.assertEqual(meta["mtw_consumed"], ticket)
+        self.assertEqual(json.loads(meta["mtw_qa_retry"])["reason"], "wait_fixture")
+
+    def test_same_supplemental_runner_cannot_repeatedly_skip_backoff(self):
+        io = catalog([path("account-profile")], fid="account-settings-privacy")
+        io.agents[0]["instructions"] += "\n" + "\n".join(
+            [qa_paths.FIXED_MARKER, qa_paths.ISOLATED_MARKER, qa_paths.ACCOUNT_PROFILE_MARKER])
+        dispatch(io)
+        item, = sessions(io)
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        self.assertEqual(json.loads(meta["mtw_native_claim"])["supplemental_case"], "account-profile")
+        meta["mtw_result"] = ticket + ":wait_guard"
+        io.runs[item["id"]][0]["status"] = "completed"
+        dispatch(io)
+        retry = json.loads(meta["mtw_qa_retry"])
+        self.assertEqual(retry["supplemental_case"], "account-profile")
+        self.assertGreater(retry["retry_at"], io.now().timestamp())
+        self.assertEqual(dispatch(io)["dispatched"], 0)
+        self.assertEqual(meta["mtw_ticket"], ticket)
+        io.now_dt = io.now_dt.fromtimestamp(retry["retry_at"], io.now_dt.tzinfo)
+        self.assertEqual(dispatch(io)["dispatched"], 1)
+        self.assertNotEqual(meta["mtw_ticket"], ticket)
+
+    def test_guide_uses_verified_claim_and_no_extra_remote_read(self):
+        io = catalog([path("account-profile")], fid="account-settings-privacy")
+        io.agents[0]["instructions"] += "\n" + "\n".join(
+            [qa_paths.FIXED_MARKER, qa_paths.ISOLATED_MARKER, qa_paths.ACCOUNT_PROFILE_MARKER])
+        dispatch(io)
+        item, = sessions(io)
+        item["workspace_id"] = io.config["workspace"]
+        args = SimpleNamespace(role="qa", issue=item["id"], workspace=item["workspace_id"],
+                               project=item["project_id"], scope=io.scope, agent=item["assignee_id"])
+        io.calls.clear()
+        initial = worker_context.context(io.cli, args)
+        calls = io.calls.copy()
+        io.calls.clear()
+        args.doki_repo = "D:/QA repo"
+        result = worker_context.context(io.cli, args)
+        self.assertEqual(io.calls, calls)
+        guide = result.pop("qa_guide")
+        self.assertEqual(result, initial)
+        self.assertIn('--repo-dir "D:/QA repo" --case account-profile', guide)
+        self.assertNotIn("browser-session-exchange", guide)
+        self.assertNotIn("sandbox-reload", guide)
+        item["metadata"]["mtw_consumed"] = result["ticket"]
+        with patch.object(instructions, "doki_qa_guide") as choose:
+            with self.assertRaises(ValueError):
+                worker_context.context(io.cli, args)
+            choose.assert_not_called()
+
+    def test_guide_has_closed_keys_and_isolated_paths_require_matching_ticket(self):
+        scripts = PurePosixPath("/qa/scripts")
+        claim = dict(role="qa", qa_paths=1)
+        scope = "test"
+        def guide(feature, key, *, profile="gameplay", requires=(), change=None, extra="", identifier="test"):
+            data = dict(id=key, profile=profile, requires=list(requires))
+            item = dict(creator_type="agent", identifier=identifier, metadata=dict(mtw_native_scope=scope),
+                        description=f"MTW_QA_SESSION {scope} nonce\n{qa_paths.marker(data)}\n"
+                                    f"- 功能 ID：`{feature}`\n{extra}")
+            return instructions.doki_qa_guide(item, claim | (change or {}), scope, "/repo", scripts)
+        guides = instructions._doki_guides("/repo", scripts)
+        for (fid, pid), (case, req) in qa_paths._SUPPLEMENTAL.items():
+            with self.subTest(case=case):
+                self.assertEqual(guide(fid, pid, requires=req), guides[case].strip())
+                self.assertFalse(guide(fid, pid, requires=["paid"]))
+                self.assertFalse(guide(fid, pid, requires=req, change=dict(supplemental_case="other")))
+        for fid, (case, paths, req) in qa_paths._ISOLATED.items():
+            if case not in guides:
+                continue
+            with self.subTest(case=case):
+                pid, = paths
+                self.assertFalse(guide(fid, pid))
+                self.assertEqual(guide(fid, pid, change=dict(isolated_case=case)), guides[case].strip())
+                self.assertFalse(guide(fid, pid, change=dict(isolated_case="other")))
+        for k, details in guides.items():
+            if isinstance(k, tuple):
+                with self.subTest(key=k):
+                    issue = {"sandbox-reload": "DOKI-207", "fallback-action": "DOKI-343"}.get(k[1], "test")
+                    self.assertEqual(guide(*k, identifier=issue), details.strip())
+                    self.assertFalse(guide(*k, extra="- 功能 ID：`another`", identifier=issue))
+                    self.assertFalse(guide(*k, change=dict(role="dev"), identifier=issue))
+                    self.assertFalse(guide("other", k[1], identifier=issue))
+                    if issue != "test":
+                        self.assertFalse(guide(*k))
+        self.assertFalse(guide("legacy", "unknown", extra="--case account-profile"))
+
+    def test_installed_prompt_and_one_procedure_are_smaller_than_the_reference_catalog(self):
+        scope = dict(repository=qa_paths.DOKI[0], branch=qa_paths.DOKI[1])
+        repo, scripts = Path.cwd(), Path.cwd() / "scripts"
+        common = instructions.doki_qa_instructions(scope, repo, scripts, full=False)
+        reference = instructions.doki_qa_instructions(scope, repo, scripts)
+        guides = instructions._doki_guides(repo, scripts)
+        self.assertLess(len(common) + max(map(len, guides.values())), len(reference) * .5)
+        self.assertEqual([s for s in common.splitlines() if s.startswith("MTW_")],
+                         [s for s in reference.splitlines() if s.startswith("MTW_")])
+        for guard in ("不得发起真实支付", "禁止手动删档", "不借个人登录态", "qa_guide"):
+            self.assertIn(guard, common)
+
+
+class ClosedHistory(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.io = catalog([path("one"), path("two")])
+        dispatch(self.io)
+        self.item = sessions(self.io)[0]
+        self.item.update(status="done", revision=3, assignee_id=None)
+        self.item["description"] += "\nprivate-should-not-be-saved"
+        self.io.runs[self.item["id"]][0]["status"] = "completed"
+
+    def prepare(self, *, dry=False):
+        d = nd.NativeDispatcher(self.io.config, mode="qa", io=self.io, dry_run=dry)
+        d.runtime_home, d.require_live_trigger = self.home, True
+        d._inspect_pools()
+        self.io.calls.clear()
+        rows = [i for i in d._list_issues(include_closed=True) if i["id"] == self.item["id"]]
+        d._qa_history_hints = qa_history.prepare(d, rows)
+        reads = self.io.calls.count(("issue", "get", self.item["id"]))
+        return reads, d._select_next_qa_target(SHA_TIP, rows)["path"]["id"]
+
+    def test_warm_history_preserves_order_and_never_hides_reopened_or_changed_work(self):
+        self.assertEqual(self.prepare(), (1, "two"))
+        cache, = self.home.glob("dispatch-qa-history-*.json")
+        raw = cache.read_text(encoding="utf8")
+        for value in ("private-should-not-be-saved", self.item["id"], "gameplay-dialogue", "one", "玩法"):
+            self.assertNotIn(value, raw)
+        self.assertEqual(self.prepare(), (0, "two"))
+        self.assertEqual(self.prepare(dry=True), (1, "two"))
+        self.item["description"] = self.item["description"].replace('"one"', '"two"')
+        self.item["revision"] += 1
+        self.assertEqual(self.prepare(), (1, "one"))
+        self.assertEqual(self.prepare(), (0, "one"))
+        self.item["status"] = "todo"
+        self.assertEqual(self.prepare(), (1, "one"))
+        self.assertEqual(self.prepare(), (1, "one"))
+
+    def test_corrupt_missing_or_racing_evidence_forces_real_read(self):
+        self.prepare()
+        cache, = self.home.glob("dispatch-qa-history-*.json")
+        cache.write_text("{", encoding="utf8")
+        self.assertEqual(self.prepare(), (1, "two"))
+        self.item.pop("revision")
+        self.assertEqual(self.prepare(), (1, "two"))
+        self.item["revision"] = 4
+        original = self.io.cli
+        def raced(*args, **kw):
+            if args == ("issue", "get", self.item["id"]):
+                self.item["revision"] += 1
+            return original(*args, **kw)
+        with patch.object(self.io, "cli", side_effect=raced):
+            self.assertEqual(self.prepare(), (1, "two"))
+        self.assertEqual(self.prepare(), (1, "two"))
+        self.assertEqual(self.prepare(), (0, "two"))
+        self.item["revision"] += 1
+        with patch.object(qa_history, "save", side_effect=OSError):
+            self.assertEqual(self.prepare(), (1, "two"))
+        self.assertEqual(self.prepare(), (1, "two"))
+
+
+class WorkerAdmission(unittest.TestCase):
+    def test_live_only_pass_skips_capacity_reads_but_todo_or_unconfirmed_work_keeps_them(self):
+        for change in ("", "todo", "report", "missing", "other", "mixed"):
+            with self.subTest(change=change):
+                io = FakeIO(make_config())
+                io._cli = io.cli
+                d = nd.NativeDispatcher(io.config, mode="dev", io=io)
+                d.runtime_home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+                for i in range(3):
+                    iid = f"bug-{i}"
+                    ticket = f"100.n{i}.dev.agent-dev"
+                    claim = dict(ticket=ticket, agent="agent-dev", run_id=f"run-{i}", role="dev", state="assigned")
+                    item = io.add_issue(iid, status="in_progress", assignee="agent-dev",
+                                        labels=("mtw:type:bug", nd.QA_BUG_SOURCE_LABEL, "mtw:attempt:0"),
+                                        metadata=dict(mtw_native_scope=io.scope, mtw_ticket=ticket,
+                                                      mtw_native_claim=json.dumps(claim)))
+                    io.runs[iid].append(dict(id=claim["run_id"], agent_id=claim["agent"], status="running"))
+                if change == "todo":
+                    io.add_issue("ready", labels=("mtw:type:bug", nd.QA_BUG_SOURCE_LABEL, "mtw:attempt:0"),
+                                 metadata=dict(mtw_native_scope=io.scope))
+                elif change == "report":
+                    item["metadata"]["mtw_result"] = ticket + ":retry"
+                elif change == "missing":
+                    io.runs[iid].clear()
+                elif change == "other":
+                    io.runs[iid][0]["id"] = "other"
+                elif change == "mixed":
+                    io.runs[iid].append(dict(id="other", agent_id="other", status="running"))
+                with patch.object(nd.multica_api, "is_real_cli", return_value=True), patch.object(nd.time, "sleep"):
+                    result = d.run()
+                self.assertEqual(("agent", "list") in io.calls, bool(change))
+                self.assertEqual(result["dispatched"], int(change == "todo"))
+                self.assertEqual(d._running_snapshot, {})
+                if not change:
+                    self.assertEqual(result["waiting"], 3)
+                    self.assertEqual(len([c for c in io.calls if c[:2] == ("issue", "runs")]), 3)
+                    self.assertFalse(any(c[0] in ("agent", "runtime") for c in io.calls))
+
+    def test_load_overlaps_instruction_reads_and_bad_nodes_do_not_exclude_healthy_peers(self):
+        io = FakeIO(make_config())
+        d = nd.NativeDispatcher(io.config, mode="dev", io=io)
+        d.runtime_home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        original = io.cli
+        barrier = threading.Barrier(2, timeout=3)
+        def cli(*args, **kwargs):
+            cmd = args[:2]
+            if cmd == ("agent", "list"):
+                return [{k: v for k, v in row.items() if k != "instructions"} for row in io.agents]
+            if cmd == ("agent", "get"):
+                if args[2] == "agent-dev":
+                    barrier.wait()
+                if args[2] == "agent-review":
+                    raise RuntimeError("unavailable")
+                row = next(a for a in io.agents if a["id"] == args[2])
+                return dict(row, runtime_id="moved") if args[2] == "agent-verify" else row
+            if cmd == ("agent", "tasks") and args[2] == "agent-dev":
+                barrier.wait()
+            return original(*args, **kwargs)
+        with patch.object(io, "cli", side_effect=cli):
+            d._inspect_pools()
+        self.assertEqual(d._select_worker("dev")["id"], "agent-dev")
+        self.assertIsNone(d._select_worker("review"))
+        self.assertIsNone(d._select_worker("verify"))
+
+    def test_review_candidate_mismatch_stops_before_ready_write(self):
+        io = FakeIO(make_config())
+        claim = dict(ticket="t", agent="agent-review", role="review", input="old", state="assigned", run_id="run")
+        item = io.add_issue("review", status="in_review", assignee="agent-review", labels=("mtw:review:pending",),
+                            metadata=dict(mtw_native_claim=json.dumps(claim), mtw_candidate="new", mtw_ticket="t"))
+        io.runs["review"].append(dict(id="run", status="running", agent_id="agent-review"))
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            dispatch_runtime.worker_preflight(io.cli, "review", "t", "review", "agent-review")
+        self.assertNotIn("mtw_native_preflight", item["metadata"])
+        item["metadata"].update(mtw_candidate="old", mtw_result="t:approved")
+        with self.assertRaisesRegex(ValueError, "already reported"):
+            dispatch_runtime.worker_preflight(io.cli, "review", "t", "review", "agent-review")
+        self.assertNotIn("mtw_native_preflight", item["metadata"])

@@ -235,6 +235,8 @@ def inspect_issue(item, runs, now):
     duration = max((elapsed(r.get("started_at") or r["created_at"], now) for r in active), default=0)
     report = dict(issue=item["identifier"], minutes=issue_age // 60, run_minutes=duration // 60,
                   runs=len(runs), repeats=max(0, len(runs) - len({r.get("agent_id") for r in runs})))
+    if type(item.get("revision")) is int:
+        report["revision"] = item["revision"]
     if rsi_queue.held(item):
         reason = str(human_notice(m).get("reason", "")).split(":")[0]
         reason = reason if reason in {"infrastructure_retry_exhausted", "qa_exhausted_wait_guard",
@@ -262,6 +264,20 @@ def inspect_issue(item, runs, now):
         report.update(cause="settling" if settling else "await_dispatch", action="由调度器核对上次执行")
     else:
         report.update(cause="queue", action="保留原优先级和等待时长")
+    # The age of a multi-stage issue says very little about its current queue.
+    # Keep the ordinary scheduler and its wakeup active while a recent handoff
+    # settles. A changed or unprovable Run must not suppress diagnosis.
+    ticket = m.get("mtw_ticket")
+    if (report["cause"] in {"queue", "handoff", "await_dispatch"} and runs
+            and ticket and ticket == data.get("ticket")
+            and data.get("run_id") and runs[0].get("id") == data["run_id"]
+            and data.get("agent") and runs[0].get("agent_id") == data["agent"]
+            and runs[0].get("status") in RUN_TERMINAL and runs[0].get("completed_at")
+            and (report["cause"] != "queue" or m.get("mtw_consumed") == ticket)):
+        age = (now - time_of(runs[0]["completed_at"])).total_seconds()
+        if 0 <= age < SLOW:
+            report["stage_seconds"] = int(age)
+            report["analysis_deferred"] = "recent_handoff"
     return report
 
 

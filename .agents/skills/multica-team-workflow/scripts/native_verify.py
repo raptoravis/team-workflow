@@ -384,6 +384,7 @@ class NativeVerifier:
         self.scope = scope_digest(self.scope_cfg)
         self.io = io or VerifyIO(workspace_id=workspace, profile=profile)
         self.runtime_home = None
+        self._report_binding = None
 
     # ------------------------------------------------------------------
     # Metadata & Auth helpers
@@ -446,17 +447,40 @@ class NativeVerifier:
 
     def _report_result(self, ticket, outcome, *, action=None):
         """Recheck ticket ownership after each read-back, before the next write."""
-        fresh = self.io.cli("issue", "get", self.issue_id)
-        meta = self._report_metadata(fresh, ticket)
+        reads = dict(issue=lambda: self.io.cli("issue", "get", self.issue_id))
+        if self._report_binding:
+            reads["active"] = lambda: self.io.cli("issue", "runs", self.issue_id, "--active")
+        with multica_api.uncached_reads():
+            snapshot = self._reads(**reads)
+        meta = self._report_metadata(snapshot["issue"], ticket)
+        if self._report_binding:
+            active = snapshot["active"]
+            if (not isinstance(active, list) or len(active) != 1 or not isinstance(active[0], dict)
+                    or active[0].get("id") != self._report_binding[0]
+                    or active[0].get("agent_id") != self.agent_id or active[0].get("status") in RUN_TERMINAL):
+                raise RuntimeError("Ticket ownership changed before reporting mtw_result")
+        if ticket_actions(meta, ticket):
+            raise RuntimeError("Human request appeared before reporting mtw_result")
         if outcome == "human" and action:
             fresh = self._set_meta(self.issue_id, "mtw_human_action", f"{ticket}:{action}", ticket=ticket)
             meta = self._report_metadata(fresh, ticket)
+            if ticket_actions(meta, ticket) != {"mtw_human_action": f"{ticket}:{action}"}:
+                raise RuntimeError("Human request changed before reporting mtw_result")
         return self._publish_result(ticket, outcome, meta)
 
     def _report_metadata(self, fresh, ticket):
         meta = issue_meta(fresh)
+        claim = parse_json_str(meta.get("mtw_native_claim"))
+        labels = issue_labels(fresh)
         if (
-            fresh.get("assignee_id") != self.agent_id
+            fresh.get("id") != self.issue_id or fresh.get("project_id") != self.project
+            or fresh.get("workspace_id", self.workspace) != self.workspace
+            or fresh.get("assignee_id") != self.agent_id or fresh.get("assignee_type") == "member"
+            or fresh.get("status") != "in_review" or fresh.get("blocked_count")
+            or labels & {"mtw:need-human", "ai-fix"} or meta.get("mtw_native_scope") != self.scope
+            or not isinstance(claim, dict) or claim.get("agent") != self.agent_id or claim.get("role") != "verify"
+            or claim.get("ticket") != ticket or {claim.get("stage")} != labels & VERIFY_STAGES
+            or (self._report_binding and self._report_binding[1:] != (ticket, claim.get("stage"), claim.get("input")))
             or meta.get("mtw_ticket") != ticket
             or meta.get("mtw_consumed") == ticket
             or str(meta.get("mtw_result", "")).startswith(ticket + ":")
@@ -826,9 +850,11 @@ class NativeVerifier:
             if blocker:
                 reasons.append(blocker)
 
+        active_run = active[0].get("id") if active and not contend_reason else None
+        self._report_binding = (active_run, ticket, stage, claim.get("input")) if active_run else None
         return dict(
             issue=issue,
-            active_run=active[0].get("id") if active and not contend_reason else None,
+            active_run=active_run,
             meta=meta,
             labels=labels_set,
             ticket=ticket,
@@ -1631,6 +1657,9 @@ class NativeVerifier:
         if reasons:
             return dict(action="report-failure", ok=False, reasons=reasons)
         comment_posted = self._post_comment(comment_body, claim=ctx["claim"]) if comment_body else False
+        if comment_posted and not self._current_assignment(ctx, require_active=True):
+            return dict(action="report-failure", ok=False, reasons=["ownership_changed"],
+                        comment_posted=True, stop_immediately=True)
         self._publish_result(ticket, outcome, meta)
         res = dict(action="report-failure", ok=True, ticket=ticket, outcome=outcome)
         if comment_file is not None:

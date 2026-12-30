@@ -316,6 +316,18 @@ def read_marker(issue):
     return data
 
 
+def session_target(item, scope):
+    """Read the same feature, path and requirements for dispatch and the worker guide."""
+    description = item.get("description") or ""
+    header = re.match(r"^MTW_QA_SESSION\s+(\S+)\s+(\S+)\s*$", description, re.M)
+    features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", description, re.M)
+    if not header or header[1] != scope or len(features) != 1:
+        return None
+    path = read_marker(item)
+    focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
+    return features[0], path, requirements(features[0], path, focus, True)
+
+
 _ISOLATED = {
     "character-creation-avatar-upgrade": ("legacy-name", {"legacy-name"}, set()),
     "expo-mobile-app-webview-bridge": ("mobile-pkce-oauth", {"pkce-google-oauth"}, set()),

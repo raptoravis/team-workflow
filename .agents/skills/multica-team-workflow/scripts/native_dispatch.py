@@ -40,6 +40,7 @@ import multica_api
 from dispatch_runtime import OVERLAP_STAGES, _paths, path_overlap
 from issue_workspace import MARKER as ISSUE_WORKTREE_LINE, same_workspace_path, workspace_names
 from general_capacity import capacity
+import qa_history
 import qa_paths
 import queue_drain
 from native_admission import (GitHubReadUnavailable, branch_push_runs, ci_origin_blocker,
@@ -159,7 +160,7 @@ from setup_workflow import WORKFLOW_VERSION, matches_scope
 OPEN_STATUSES = "backlog,todo,in_progress,in_review,blocked"
 ISSUE_LIST_FIELDS = (
     "id,project_id,identifier,title,status,priority,assignee_id,assignee_type,"
-    "creator_id,creator_type,requester_id,blocked_count,created_at,updated_at,labels,metadata"
+    "creator_id,creator_type,requester_id,blocked_count,created_at,updated_at,revision,labels,metadata"
 )
 STALE_LIMIT_SECONDS = {"dev": 2 * DEV_INTERVAL_MINUTES * 60, "qa": 3600, "qa_handoff": 2 * DEV_INTERVAL_MINUTES * 60}
 _TRANSIENT_META_WRITE_BACKOFF = (0.5, 1.5)
@@ -680,6 +681,8 @@ class NativeDispatcher:
         self.claimed_run_id = claimed_run_id
         self.require_live_trigger = False
         self._description_cache = {}
+        self._qa_history_hints = {}
+        self._running_snapshot = {}
         self.dry_run = dry_run
         self.notifier = notifier
         self.workspace = config["workspace"]
@@ -1252,7 +1255,7 @@ class NativeDispatcher:
             self._description_cache[item["id"]] = item["description"]
         return item
 
-    def _ensure_descriptions(self, items, *, predicate=None, ignore_errors=False):
+    def _ensure_descriptions(self, items, *, predicate=None, ignore_errors=False, on_detail=None):
         """Hydrate missing issue descriptions via `issue get` with pass-scoped caching."""
         by_id = {}
         for row in items:
@@ -1293,6 +1296,8 @@ class NativeDispatcher:
                 self._description_cache[iid] = text
                 for row in group:
                     row["description"] = text
+                    if on_detail:
+                        on_detail(row, detail)
         return items
 
     def _ensure_description(self, item, *, ignore_errors=False):
@@ -1831,15 +1836,8 @@ class NativeDispatcher:
                 or issue_meta(item).get("mtw_native_scope") != self.scope
                 or not any(w.get("isolated_qa") for w in self._pool_status.get("qa", []))):
             return None
-        description = item.get("description") or ""
-        marker = QA_SESSION_MARKER_RE.match(description)
-        features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", description, re.M)
-        if not marker or marker[1] != self.scope or len(features) != 1:
-            return None
-        path = qa_paths.read_marker(item)
-        focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
-        req = qa_paths.requirements(features[0], path, focus, True)
-        case = qa_paths.isolated_case(features[0], path, req)
+        target = qa_paths.session_target(item, self.scope)
+        case = qa_paths.isolated_case(*target) if target else None
         return case if case and any(qa_paths.runner_supported(w, case) for w in self._pool_status.get("qa", [])) else None
 
     def _supplemental_case(self, item):
@@ -1848,15 +1846,8 @@ class NativeDispatcher:
                 or item.get("creator_type") != "agent" or item.get("creator_id") not in allowed_creators
                 or issue_meta(item).get("mtw_native_scope") != self.scope):
             return None
-        description = item.get("description") or ""
-        marker = QA_SESSION_MARKER_RE.match(description)
-        features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", description, re.M)
-        if not marker or marker[1] != self.scope or len(features) != 1:
-            return None
-        path = qa_paths.read_marker(item)
-        focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
-        req = qa_paths.requirements(features[0], path, focus, True)
-        return qa_paths.supplemental_case(features[0], path, req)
+        target = qa_paths.session_target(item, self.scope)
+        return qa_paths.supplemental_case(*target) if target else None
 
     def _qa_predicate(self, item):
         base = self._qa_capabilities(item)
@@ -2557,6 +2548,7 @@ class NativeDispatcher:
 
     def _inspect_pools(self):
         occupied_by_agent = {}
+        pool_ids = {w["id"] for members in self.pools.values() for w in members}
         self._routing_history = {}
         self._worker_profiles = {}
         if self.runtime_home:
@@ -2581,20 +2573,32 @@ class NativeDispatcher:
                    if self.mode == "audit"
                    or (self.mode == "dev" and self.unified_intake)
                    or (role in ("qa", "issue")) == (self.mode in ("qa", "qa_handoff"))}
-            occupied_by_agent = parallel_reads({
-                a["id"]: lambda aid=a["id"]: self._worker_load(aid)
-                for a in agents if a["id"] in ids
-            })
+            # The list omits instructions. Use the same bounded pool for both
+            # independent reads, so long task histories don't stall every get.
+            online = {rt["id"] for rt in runtimes if rt.get("status") == "online"}
+            reads = {}
+            for a in agents:
+                aid = a["id"]
+                if aid in pool_ids and not isinstance(a.get("instructions"), str):
+                    reads["instructions", aid] = lambda row=a: self._worker_instructions(row)
+                if aid in ids and a.get("runtime_id") in online:
+                    reads["load", aid] = lambda agent=aid: self._worker_load(agent)
+            results = parallel_reads(reads)
+            for a in agents:
+                aid = a["id"]
+                if ("instructions", aid) in results:
+                    a["instructions"] = results["instructions", aid]
+                if ("load", aid) in results:
+                    occupied_by_agent[aid] = results["load", aid]
         else:
             agents = self.io.cli("agent", "list")
             runtimes = self.io.cli("runtime", "list")
-        pool_ids = {w["id"] for members in self.pools.values() for w in members}
-        multica_api.hydrate_instructions(
-            agents,
-            self.io.cli,
-            predicate=lambda a: a.get("id") in pool_ids,
-            parallel=multica_api.is_real_cli(getattr(self.io, "_cli", self.io.cli)),
-        )
+            multica_api.hydrate_instructions(
+                agents,
+                self.io.cli,
+                predicate=lambda a: a.get("id") in pool_ids,
+                parallel=multica_api.is_real_cli(getattr(self.io, "_cli", self.io.cli)),
+            )
         self._agents_by_id = {a["id"]: a for a in agents}
         self._runtimes_by_id = {r["id"]: r for r in runtimes}
         now_ts = int(self.io.now().timestamp())
@@ -2790,6 +2794,18 @@ class NativeDispatcher:
         self._routing_history = {}
         self._pool_status = status
         return status
+
+    def _worker_instructions(self, row):
+        """An unavailable or replaced worker must not disable a healthy peer."""
+        try:
+            detail = self.io.cli("agent", "get", row["id"])
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return ""
+        if (not isinstance(detail, dict) or not isinstance(detail.get("instructions"), str)
+                or any(detail.get(k) != row.get(k) for k in ("id", "runtime_id", "owner_id", "workspace_id")
+                       if k in row)):
+            return ""
+        return detail["instructions"]
 
     def _worker_info(self, role, agent_id):
         for w in self._pool_status.get(role, []):
@@ -4275,6 +4291,10 @@ class NativeDispatcher:
             claim["control_issue"] = self.control_id
             if isolated:
                 claim["isolated_case"] = isolated
+            elif supplemental := self._supplemental_case(fresh):
+                if not qa_paths.supplemental_supported(worker, supplemental):
+                    return False
+                claim["supplemental_case"] = supplemental
             if self._intake_closed():
                 claim["drain"] = True
             if restart:
@@ -4503,7 +4523,36 @@ class NativeDispatcher:
         self._note("recovered_assignment", issue=iid)
         return True, recovered
 
-    def _claim_activity(self, items):
+    def _only_running_claims(self, items):
+        """A pass that can only observe live Runs needs no worker capacity inventory."""
+        if (not items or not self.runtime_home or self.mode != "dev" or self.dry_run or self._maintenance
+                or not multica_api.is_real_cli(getattr(self.io, "_cli", None))
+                or self._control_meta.get("mtw_native_qa_session") or self._control_meta.get(MERGE_SLOT_KEY)
+                or any(k.startswith("mtw_cooldown.") for k in self._control_meta)):
+            return False
+        owners = {}
+        for item in items:
+            meta, labels = issue_meta(item), issue_labels(item)
+            if (not self._assigned_claim(item) or item.get("status") not in ("in_progress", "in_review")
+                    or item.get("assignee_type") != "agent" or item.get("blocked_count")
+                    or item.get("project_id") != self.project or meta.get("mtw_native_scope") != self.scope
+                    or labels & (self.excluded_labels | {CONTROL_LABEL, NEED_HUMAN_LABEL, PR_MERGE_LABEL})
+                    or {NOTICE_KEY, rsi_queue.PENDING, "mtw_native_deploy_wait", external_intake.KEY} & meta.keys()
+                    or str(meta.get("mtw_result", "")).startswith(meta["mtw_ticket"] + ":")):
+                return False
+            claim = parse_json_str(meta["mtw_native_claim"])
+            owners[item["id"]] = claim["agent"], claim["run_id"]
+        observations = self._claim_activity(items, include_single=True)
+        for iid, (agent, rid) in owners.items():
+            rows = observations.get(iid)
+            if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+                    and rows[0].get("id") == rid and rows[0].get("agent_id") == agent
+                    and rows[0].get("issue_id", iid) == iid and rows[0].get("workspace_id", self.workspace) == self.workspace
+                    and rows[0].get("status") == "running"):
+                self._running_snapshot[iid] = rows
+        return len(self._running_snapshot) == len(items)
+
+    def _claim_activity(self, items, *, include_single=False):
         """Batch independent status reads. Never prefetch a write or reuse a prior pass."""
         if not self.runtime_home or not multica_api.is_real_cli(getattr(self.io, "_cli", None)):
             return {}
@@ -4514,20 +4563,21 @@ class NativeDispatcher:
             except (IssueReadError, ValueError) as exc:
                 return exc  # Re-raise under the affected issue's isolation boundary.
 
-        jobs = {}
+        jobs, observed = {}, {}
         for item in items:
-            if not item.get("assignee_id"):
+            if not self._assigned_claim(item):
                 continue
             meta = issue_meta(item)
-            claim = parse_json_str(meta.get("mtw_native_claim"))
-            ticket = meta.get("mtw_ticket")
-            if (isinstance(claim, dict) and claim.get("state") == "assigned" and claim.get("run_id")
-                    and claim.get("agent") == item["assignee_id"] and ticket and claim.get("ticket") == ticket
-                    and meta.get("mtw_consumed") != ticket and "mtw_native_handoff" not in meta
-                    and "mtw_native_deploy_wait" not in meta
-                    and not str(meta.get("mtw_result", "")).startswith(f"{ticket}:")):
-                jobs[item["id"]] = lambda iid=item["id"]: read(iid)
-        return multica_api.parallel_reads(jobs) if len(jobs) > 1 else {}
+            iid = item["id"]
+            if ("mtw_native_deploy_wait" not in meta
+                    and not str(meta.get("mtw_result", "")).startswith(f"{meta['mtw_ticket']}:")):
+                if iid in self._running_snapshot:
+                    observed[iid] = self._running_snapshot.pop(iid)
+                else:
+                    jobs[iid] = lambda key=iid: read(key)
+        if len(jobs) > 1 or (include_single and jobs):
+            observed.update(multica_api.parallel_reads(jobs))
+        return observed
 
     def _recover_or_wait_claim(self, item, claim, active=None):
         """Return ('active'|'terminal'|'uncertain'|'superseded', run_or_none)."""
@@ -7044,7 +7094,12 @@ class NativeDispatcher:
         # Old sessions cover only the legacy focus. A path's own open issue always
         # wins, including when it is cooling down or waiting for a person.
         occupied, uncertain, last, categories = set(), set(), {}, {}
+        category_keys = {cat: qa_history.digest(cat) for cat, _, _ in groups}
         for s in sorted(all_qa_sessions, key=lambda x: x.get("created_at") or ""):
+            hint = self._qa_history_hints.get(s.get("id")) if s.get("status") == "done" else None
+            if hint:
+                last[hint[0]] = categories[hint[1]] = s.get("created_at") or ""
+                continue
             if _is_refactor_qa_session(s):
                 continue
             text = (s.get("title") or "") + "\n" + (s.get("description") or "")
@@ -7062,11 +7117,11 @@ class NativeDispatcher:
             key = (m.group(1), path["id"] if path else None)
             if s.get("status") in OPEN_STATUSES.split(","):
                 occupied.add(key)
-            last[key] = s.get("created_at") or ""
+            last[qa_history.digest(*key)] = s.get("created_at") or ""
             desc_text = s.get("description") or ""
             for cat, _, _ in groups:
                 if f"- **功能分类**：{cat}（" in desc_text or ("- **功能分类**：" not in desc_text and cat in text):
-                    categories[cat] = last[key]
+                    categories[category_keys[cat]] = s.get("created_at") or ""
 
         candidates = []
         gaps = self.report.setdefault("qa_gaps", {})
@@ -7109,11 +7164,12 @@ class NativeDispatcher:
                             gaps[f"{fid}/{path['id']}"] = path["requires"] or ["qa_paths"]
                         continue
                     prio_rank, prio_label = feature_priority_rank(cat, feat, p_path)
-                    tested = key in last
-                    if not tested:
-                        rank = (0, prio_rank, categories.get(cat, ""), "")
+                    seen_key = qa_history.digest(*key)
+                    category_time = categories.get(category_keys[cat], "")
+                    if seen_key not in last:
+                        rank = (0, prio_rank, category_time, "")
                     else:
-                        rank = (1, _qa_effective_revisit_key(last.get(key, ""), prio_rank), categories.get(cat, ""))
+                        rank = (1, _qa_effective_revisit_key(last[seen_key], prio_rank), category_time)
                     candidates.append((rank, dict(category=cat, part_path=p_path, feature=feat,
                                                   path=path, worker=worker, priority=prio_label,
                                                   priority_rank=prio_rank)))
@@ -7821,7 +7877,7 @@ class NativeDispatcher:
                 and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)
                 and issue_meta(i).get("mtw_intake_origin") != "explorebot"
             ]
-            self._ensure_descriptions(all_issues)
+            self._qa_history_hints = qa_history.prepare(self, all_issues)
             virtual_issues = list(all_issues)
             now_iso = self.io.now().strftime("%Y-%m-%dT%H:%M:%SZ")
             planned_keys = set()
@@ -7933,7 +7989,8 @@ class NativeDispatcher:
         deploy_unavailable = False
         for item in qa_items:
             with self._isolate_issue(item):
-                self._ensure_description(item)
+                if not self._assigned_claim(item):
+                    self._ensure_description(item)
                 handled, recovered = self._recover_unassigned(item)
                 if handled:
                     if not recovered or recovered.get("assignee_id") or recovered.get("blocked_count"):
@@ -7953,8 +8010,15 @@ class NativeDispatcher:
                     if state == "active":
                         preflight = parse_json_str(meta.get("mtw_native_preflight"))
                         if ("mtw_native_deploy_wait" in meta and isinstance(preflight, dict)
+                                and claim.get("role") == "qa" and claim.get("run_id") and run
+                                and run.get("id") == claim["run_id"] and run.get("agent_id") == claim.get("agent")
                                 and preflight.get("ticket") == claim.get("ticket") == meta.get("mtw_ticket")
-                                and preflight.get("status") == "ok"):
+                                and preflight.get("agent", claim["agent"]) == claim["agent"]
+                                and preflight.get("run", run["id"]) == run["id"]
+                                and preflight.get("status") in ("ok", "ready")
+                                and not str(meta.get("mtw_result", "")).startswith(claim["ticket"] + ":")
+                                and not self._check_control_safe_for_write()
+                                and self._handoff_current(item, item["status"], claim["agent"])):
                             self._delete_meta(item["id"], "mtw_native_deploy_wait")
                         continue
                     if state != "terminal" or not run:
@@ -8054,6 +8118,8 @@ class NativeDispatcher:
                         record = qa_paths.retry_record(previous, result,
                                                        ticket, int(self.io.now().timestamp()),
                                                        release=release_id)
+                        if claim.get("supplemental_case"):
+                            record["supplemental_case"] = claim["supplemental_case"]
                         if self._qa_repair_pending(item):
                             self.report["waiting"] += 1
                             continue
@@ -8168,7 +8234,7 @@ class NativeDispatcher:
                         sup_ready = bool(
                             (retry["reason"] == "wait_guard" or (
                                 retry["reason"] == "wait_fixture" and sup in ("locked-app-cli-entry", "npc-payoff-refresh", "capacity-migration", "historical-reviewed-release", "v3-room-identity")
-                            )) and sup
+                            )) and sup and retry.get("supplemental_case") != sup
                             and any(qa_paths.supplemental_supported(w, sup) for w in self._pool_status.get("qa", []))
                         )
                         replacement = (runner in qa_paths.FIXED_RUNNERS or sup_ready or (
@@ -8350,6 +8416,18 @@ class NativeDispatcher:
             live=live,
         )
 
+    @staticmethod
+    def _assigned_claim(item):
+        """Active tickets need Run status only. Terminal handling fetches a fresh issue anyway."""
+        if not item.get("assignee_id"):
+            return False
+        meta = issue_meta(item)
+        claim = parse_json_str(meta.get("mtw_native_claim"))
+        return bool(isinstance(claim, dict) and claim.get("state") == "assigned"
+                    and claim.get("run_id") and claim.get("agent") == item["assignee_id"]
+                    and isinstance(claim.get("ticket"), str) and claim["ticket"] and claim["ticket"] == meta.get("mtw_ticket")
+                    and claim["ticket"] != meta.get("mtw_consumed") and "mtw_native_handoff" not in meta)
+
     def _qa_inventory(self, open_issues):
         """Use confirmed live deployment recoveries immediately, without changing the caller's inventory."""
         open_issues = list(open_issues)
@@ -8376,7 +8454,8 @@ class NativeDispatcher:
             ],
             key=lambda x: (x.get("created_at") or "", x["id"]),
         )
-        self._ensure_descriptions(qa_items, ignore_errors=True)
+        if not (self.unified_intake and self.pools.get("issue") and self.mode == "qa"):
+            self._ensure_descriptions(qa_items, predicate=lambda i: not self._assigned_claim(i), ignore_errors=True)
         return open_issues, qa_items, creation_clear, pending
 
     def _settle_explore_in_dev(self, open_issues, *, pending_intake=()):
@@ -8433,7 +8512,7 @@ class NativeDispatcher:
             if all_issues is None:
                 all_issues = [i for i in self._list_issues(include_closed=True) if is_explore_labels(issue_labels(i))
                               and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)]
-                self._ensure_descriptions(all_issues)
+                self._qa_history_hints = qa_history.prepare(self, all_issues)
             session = self._next_qa_session(
                 tip, all_issues, allow_feature=not (check_live and (not live or deploy_running)),
             )
@@ -9040,7 +9119,8 @@ class NativeDispatcher:
                         self._is_dev_lane_issue(i) or (self.unified_intake and is_explore_labels(issue_labels(i)))
                         or {CREATOR_ROUTE_LABEL, NEED_HUMAN_LABEL} <= issue_labels(i)
                         or issue_meta(i).get(NOTICE_KEY) for i in open_issues)):
-                    self._inspect_pools()
+                    if drain or not self._only_running_claims(open_issues):
+                        self._inspect_pools()
                 if self.mode == "dev" or self._autopilots["dev"]["status"] == "paused":
                     self._retry_interventions(open_issues)
                 if self.mode == "dev":
@@ -9084,6 +9164,7 @@ class NativeDispatcher:
             self._write_health()
             return self.report
         finally:
+            self._running_snapshot.clear()
             multica_api.workspace_id.reset(ws_token)
             multica_api.profile.reset(prof_token)
             if self._observations is not None:

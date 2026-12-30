@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import multica_api as api
 import queue_drain
@@ -51,9 +52,13 @@ def recovery_hint(claim, meta):
 
 
 _SECRET_SPAN_RE = re.compile(
-    r"(?i)(authorization\s*:\s*(?:(?:bearer|basic)\s+)?\S+|bearer\s+\S+|cookie\s*:\s*[^\r\n]+|"
-    r"(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|token)\s*[:=]\s*\S+|"
-    r"://[^/\s:@]+:[^/\s@]+@)"
+    r"""(?ix)(?:
+        (?:authorization|cookie)["']?\s*:\s*["'][^\r\n]* |
+        authorization\s*:\s*(?:(?:bearer|basic)\s+)?\S+ | bearer\s+\S+ | cookie\s*:\s*[^\r\n]+ |
+        (?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|token)["']?\s*[:=]\s*
+        (?:["'][^\r\n]*|\S+) |
+        ://[^/\s:@]+:[^/\s@]+@
+    )"""
 )
 
 
@@ -61,8 +66,15 @@ def preview(text, limit):
     # Comments and descriptions are untrusted. Redact full lines BEFORE truncating to `limit`
     # so boundary slicing can never cut through `://user:pass@` and leak partial secrets,
     # while preserving surrounding prose so issue titles/slugs are not wiped out.
-    redacted_lines = [_SECRET_SPAN_RE.sub("[redacted]", line) for line in (text or "").splitlines()]
-    return "\n".join(redacted_lines)[:limit]
+    parts = []
+    remaining = limit
+    for line in (text or "").splitlines():
+        if remaining < 0:
+            break
+        clean = _SECRET_SPAN_RE.sub("[redacted]", line)
+        parts.append(clean[:remaining])
+        remaining -= len(clean) + 1
+    return "\n".join(parts)
 
 
 def _comments(cli, iid, *flags):
@@ -83,24 +95,51 @@ def _excerpt(row, limit):
     return entry
 
 
-def recent_threads(cli, iid):
+def _thread_selection(rows):
+    """Reserve room for an answer and a human clarification behind recent bot reports."""
+    distinct = {r["id"]: r for r in rows}
+    ordered = sorted(distinct.values(), key=lambda r: str(r.get("last_activity_at") or r.get("created_at") or ""))
+    recent = ordered[::-1]
+    answered = next((r for r in recent if isinstance(r.get("question_answer_comment_id"), str)
+                     and re.fullmatch(r"[\w.-]{1,80}", r["question_answer_comment_id"])
+                     and not r.get("question_dismissed")), None)
+    human = next((r for r in recent if r.get("author_type") in ("member", "user")), None)
+    discussed = next((r for r in recent if type(r.get("reply_count")) is int and r["reply_count"] > 0), None)
+    chosen = {}
+    for row in [*recent[:2], answered or discussed, human, *recent[2:4]]:
+        if row:
+            chosen.setdefault(row["id"], row)
+        if len(chosen) == 4:
+            break
+    # Keep the existing order, including ties without timestamps.
+    tail = [row for row in ordered if chosen.get(row["id"]) is row]
+    return tail, answered
+
+
+def recent_threads(cli, iid, *, for_repair=False):
     """One summary and at most one bounded thread read, after ownership checks."""
     try:
         rows = _comments(cli, iid, "--roots-only", "--summary", "--compact")
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+        if for_repair:
+            raise
         return {"threads_unavailable": True}
-    rows.sort(key=lambda r: str(r.get("last_activity_at") or r.get("created_at") or ""))
-    tail = rows[-4:]
+    tail, answered = _thread_selection(rows)
     threads = []
     for idx, row in enumerate(tail):
         entry = _excerpt(row, 1200 if idx >= len(tail) - 2 else 300)
+        if for_repair:
+            entry["created"] = row.get("created_at")
+        if row is answered:
+            entry["answer_id"] = row["question_answer_comment_id"]
         count = row.get("reply_count")
         if type(count) is int and count > 0:
             entry["reply_count"] = count
         threads.append(entry)
     # Clarifications often arrive as replies to an older request. Avoid a
     # full discussion download or an extra call for every root.
-    latest = next((t for t in reversed(threads) if t.get("reply_count")), None)
+    latest = (next((t for t in threads if t.get("answer_id")), None)
+              or next((t for t in reversed(threads) if t.get("reply_count")), None))
     if latest:
         try:
             thread = _comments(cli, iid, "--thread", latest["id"], "--tail", "2", "--summary")
@@ -109,6 +148,11 @@ def recent_threads(cli, iid):
             replies = sorted((r for r in thread if r.get("parent_id") and r["id"] != latest["id"]),
                              key=lambda r: str(r.get("created_at") or ""))
             latest["replies"] = [_excerpt(r, 600) for r in replies[-2:]]
+            if not replies or (latest.get("answer_id")
+                               and not any(r["id"] == latest["answer_id"] for r in latest["replies"])):
+                latest["replies_unavailable"] = True
+            if latest.get("reply_count", 0) > len(latest["replies"]):
+                latest["older_replies"] = latest["reply_count"] - len(latest["replies"])
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
             latest["replies_unavailable"] = True
     return dict(threads=threads, older_threads=len(rows) - len(tail))
@@ -141,10 +185,19 @@ def context(cli, args):
     result.update(run=run, labels=sorted(labels), description=preview(description, 2400),
                   truncated=len(description) > 2400, ticket=claim["ticket"],
                   claim={k: claim[k] for k in ("agent", "role", "stage", "state", "run_id", "input",
-                         "ci_mode", "ci_origin_key", "dispatch_wake", "workspace_mode", "delivery_mode",
-                         "isolated_case", "qa_paths", "qa_restart", "drain", "control_issue") if k in claim})
+                         "ci_mode", "ci_origin_key", "workspace_mode", "delivery_mode",
+                         "isolated_case", "supplemental_case", "qa_paths", "qa_restart", "drain", "control_issue") if k in claim})
     result.update(recovery_hint(claim, meta))
+    if result["claim"].get("run_id") == run:
+        result["claim"].pop("run_id", None)
     if args.role == "qa":
+        if getattr(args, "doki_repo", None):
+            from instructions import doki_qa_guide
+            interpreter = Path(sys.executable).stem if sys.platform == "win32" else Path(sys.executable).name
+            guide = doki_qa_guide(item, claim, args.scope, args.doki_repo, Path(__file__).resolve().parent,
+                                  python=interpreter if re.fullmatch(r"python(?:3(?:\.\d+)?)?", interpreter) else "python")
+            if guide:
+                result["qa_guide"] = guide
         ctrl_id = claim.get("control_issue") or (claim.get("dispatch_wake") or {}).get("control")
         if isinstance(ctrl_id, str) and ctrl_id:
             try:
@@ -193,6 +246,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--role", choices=("dev", "testcase", "scan", "review", "qa", "issue"), required=True)
     parser.add_argument("--profile")
+    parser.add_argument("--doki-repo", help="本机 Doki 网页 QA 的只读引导仓库，仅用于展示本票专项步骤")
     args = parser.parse_args()
     api.workspace_id.set(args.workspace)
     api.profile.set(args.profile or None)

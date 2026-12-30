@@ -17,7 +17,7 @@ from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, r
 import rsi_queue
 from project_rsi_runtime import agent_name
 from resources import admin_owned, save
-from worker_context import preview
+from worker_context import preview, recent_threads
 import qa_paths
 import project_rsi_worktrees as repair_git
 import project_rsi_project as project_repair
@@ -174,40 +174,51 @@ def check_engineer(b, state, api):
     return agent, rule
 
 
-def packet(state, item, api):
+def packet(state, item, api, *, observed_tokens=None):
     """Only relevant text and whitelisted metadata enter the model context."""
     require(scoped(item, state), "工单不属于当前 RSI")
     iid = item["id"]
-    runs = sorted(api("issue", "runs", iid), key=lambda r: time_of(r["created_at"]), reverse=True)
+
+    def read_usage():
+        if isinstance(observed_tokens, dict) and observed_tokens:
+            return observed_tokens
+        try:
+            return api("issue", "usage", iid)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return {"unavailable": True}
+
+    reads = dict(runs=lambda: api("issue", "runs", iid),
+                 discussion=lambda: recent_threads(api, iid, for_repair=True), usage=read_usage)
+    result = parallel_reads(reads) if is_real_cli(api) else {k: fn() for k, fn in reads.items()}
+    runs = sorted(result["runs"], key=lambda r: time_of(r["created_at"]), reverse=True)
     require(all(r["workspace_id"] == state["workspace"] and r["issue_id"] == iid for r in runs), "运行范围不符")
-    comments = api("issue", "comment", "list", iid, "--roots-only", "--summary", "--compact")
-    comments = comments.get("comments", []) if isinstance(comments, dict) else comments
+    discussion = result["discussion"]
+    comments = []
+    for entry in reversed(discussion["threads"]):
+        entry["text"] = entry.pop("preview")
+        comments.append(entry)
     # Avoid raw provider errors and tool output that can contain credentials.
     recent = [dict(id=r["id"], agent=r.get("agent_id"), runtime=r.get("runtime_id"), status=r["status"],
                    failure_class=run_metrics.failure_class(r),
                    started=r.get("started_at"), finished=r.get("completed_at"), created=r["created_at"])
               for r in runs[:5]]
-    selected = sorted(comments, key=lambda c: time_of(c["created_at"]), reverse=True)[:4]
     meta = item.get("metadata") or {}
     if ("mtw:type:testcase" in labels(item) and "mtw:verify:stage-1" in labels(item)
             and runs and runs[0]["status"] == "completed"):
         output = (runs[0].get("result") or {}).get("output")
         if isinstance(output, str):
             recent[0]["verify_summary"] = preview(output, 1800)
-    try:
-        usage = api("issue", "usage", iid)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
-        usage = {"unavailable": True}
     return dict(issue=iid, identifier=item["identifier"], title=preview(item.get("title"), 240),
                 status=item["status"], revision=item.get("revision"), fingerprint=fingerprint(item),
                 description_digest=digest(item.get("description") or ""),
                 description=preview(item.get("description"), 3000), labels=sorted(labels(item)), runs=recent,
-                comments=[dict(id=c["id"], created=c["created_at"], text=preview(c.get("content"), 1800)) for c in selected],
+                comments=comments, older_threads=discussion["older_threads"],
+                active_runs=sum(r.get("status") not in RUN_TERMINAL for r in runs),
                 facts={k: obj(meta.get(k)) if k in {"mtw_qa_retry", "mtw_native_claim"} else meta.get(k)
                        for k in ("mtw_qa_retry", "mtw_qa_resume", "mtw_qa_retry_reason", "mtw_qa_reads", "mtw_native_claim", "mtw_result", "mtw_consumed",
                                   "mtw_ticket", "mtw_human_action", "mtw_qa_action", "mtw_pr", "mtw_issue_workspace",
                                   rsi_queue.PENDING) if k in meta},
-                usage=usage, repository=state["repository"], branch=state["branch"])
+                usage=result["usage"], repository=state["repository"], branch=state["branch"])
 
 
 def snapshot(source, target=None):
@@ -437,14 +448,38 @@ def choose(items, report, data, now):
                       "infrastructure_retry_exhausted", "qa_exhausted_wait_guard", "qa_exhausted_wait_fixture", "qa_resume_exhausted",
                       "ci_origin_now_green", "wait_guard", "wait_fixture", "long_run", "handoff", "queue", "await_dispatch"}}
     rechecks = learning.regression_cases(data, now)
-    ordered = sorted((r for r in items if r["identifier"] in candidates),
-                     key=lambda r: (not rsi_queue.pending(r), HUMAN not in labels(r), r["id"] not in rechecks,
-                                    r["created_at"], r["id"]))
     focus = data.get("focus")
     if focus and not focus.get("case") and focus["until"] > now.timestamp():
         selected = [r for r in items if r["id"] == focus["issue"]]
         if selected:
             return selected[0], candidates.get(selected[0]["identifier"], dict(cause="focused_verification"))
+    validation = data.get("validation") or {}
+    operator = not validation.get("case") and validation.get("until", 0) > now.timestamp()
+
+    def actionable(row):
+        detail = candidates.get(row["identifier"])
+        if not detail or ("revision" in detail and detail["revision"] != row.get("revision")):
+            return False
+        if operator or rsi_queue.pending(row) or row["id"] in rechecks:
+            return True
+        if detail.get("analysis_deferred") == "recent_handoff":
+            return False
+        meta = row.get("metadata") or {}
+        ticket = meta.get("mtw_ticket")
+        if (HUMAN in labels(row) and parse_ticket(ticket) and meta.get("mtw_consumed") == ticket
+                and meta.get("mtw_result") == ticket + ":human"):
+            # These explicit requests need the owner's answer. Environment and
+            # workspace issues still qualify for read-only diagnosis and repair.
+            if (meta.get("mtw_human_action") in (ticket + ":access", ticket + ":decision")
+                    or meta.get("mtw_qa_action") in (ticket + ":access", ticket + ":decision",
+                                                    ticket + ":billing", ticket + ":identity")):
+                return False
+        return True
+
+    ordered = sorted(filter(actionable, items),
+                     key=lambda r: (not rsi_queue.pending(r), HUMAN not in labels(r), r["id"] not in rechecks,
+                                    candidates[r["identifier"]]["cause"] in {"queue", "await_dispatch", "handoff"},
+                                    r["created_at"], r["id"]))
     history = {row["id"]: [] for row in ordered}
     for key, case in data["cases"].items():
         if case["issue"] in history:
@@ -961,8 +996,10 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
             latest, _ = max(newer, key=lambda value: value[1]["at"])
             case.update(status="superseded", application="superseded_by_later_repair", superseded_by=latest)
     for key, case in data["cases"].items():
+        if case.get("status") != "revision_requested":
+            continue
         receipt = case_dir(home, key) / "patch-receipt.json"
-        if case.get("status") == "revision_requested" and receipt.is_file():
+        if receipt.is_file():
             value = json.loads(receipt.read_text(encoding="utf8"))
             source = Path(binding["source"])
             if value.get("status") == "published_local" and all(
@@ -1125,6 +1162,10 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
                                             int(datetime.now(timezone.utc).timestamp())):
                 return summary
     item = latest
+    body = packet(state, item, api, observed_tokens=detail.get("tokens"))
+    if (not is_operator and detail["cause"] in {"queue", "await_dispatch", "handoff"}
+            and body.get("active_runs")):
+        return summary
     key = digest([item["id"], fingerprint(item), now.isoformat()])[:32]
     root = case_dir(home, key)
     root.mkdir(parents=True, exist_ok=False)
@@ -1132,7 +1173,6 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
     base = prepare_candidate(binding, root, authorize)
     candidate = repair_git.candidate(root)
     source = Path(binding["source"])
-    body = packet(state, item, api)
     body.update(cause=detail["cause"], case=key, candidate=str(candidate), source=str(source))
     if detail.get("activity", {}).get("state") == "quiet":
         body["activity"] = detail["activity"]

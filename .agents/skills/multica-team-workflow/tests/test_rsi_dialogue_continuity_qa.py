@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import instructions
 import setup_workflow as setup
 import isolated_qa as runner
 import qa_paths
@@ -169,14 +170,22 @@ class DialogueContinuityIsolation(unittest.TestCase):
 
         text = render()
         self.assertEqual(text.splitlines().count(qa_paths.DIALOGUE_CONTINUITY_MARKER), 1)
-        self.assertEqual(text.count("--case dialogue-continuity --expected-sha DEPLOYED_SHA"), 1)
-        self.assertIn(FEATURE + " / " + CASE, text)
-        self.assertIn("不能替代浏览器实玩或真实对白验收", text)
-        self.assertIn("独立于 claim.isolated_case", text)
+        self.assertIn("--doki-repo", text)
+        self.assertNotIn("--case dialogue-continuity", text)
+        io = catalog([path(CASE, ["story_zh"])], fid=FEATURE)
+        dispatch(io)
+        item, = sessions(io)
+        guide = instructions.doki_qa_guide(
+            item, json.loads(item["metadata"]["mtw_native_claim"]), io.scope, repo, repo / "scripts")
+        self.assertEqual(guide.count("--case dialogue-continuity --expected-sha DEPLOYED_SHA"), 1)
+        self.assertIn(FEATURE + " / " + CASE, guide)
+        self.assertIn("不能替代浏览器实玩或真实对白验收", guide)
+        self.assertIn("独立于 claim.isolated_case", guide)
         for other in (render(branch="main"), render(repository="github.com/other/repo"),
                       render(qa_surface="cli"), render("review")):
             self.assertNotIn(qa_paths.DIALOGUE_CONTINUITY_MARKER, other)
             self.assertNotIn("--case dialogue-continuity", other)
+            self.assertNotIn("--doki-repo", other)
 
 
 if __name__ == "__main__":
