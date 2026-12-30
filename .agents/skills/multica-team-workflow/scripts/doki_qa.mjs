@@ -1848,8 +1848,13 @@ function storyRecheck(issue) {
   return requireSlot(entry.slot)
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue } = {}) {
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue } = {}) {
   requireRun(runId)
+  if (resumeSlot !== undefined) {
+    requireSlot(resumeSlot)
+    if (creator !== false || [reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue]
+      .some(value => value !== undefined)) throw Error('Cannot mix ordinary QA continuation with special sessions')
+  }
   let checkOriginalSave
   if (originalSaveIssue !== undefined) {
     if (originalSaveIssue !== '01a2bbdd-69fb-7701-a431-fc5adbc60525' || creator || reconnect ||
@@ -1884,7 +1889,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
   // Snapshot both identifiers before the first await. Never fall back to a fresh account.
   const packId = reconnect?.packId
   const priorSlot = storyRecheck(freeStoryIssue)
-  const requestedSlot = originalSaveIssue ? 2 : reviewed?.slot ?? publishedStory?.slot ?? reconnect?.slot ?? priorSlot
+  const requestedSlot = originalSaveIssue ? 2 : reviewed?.slot ?? publishedStory?.slot ?? reconnect?.slot ?? priorSlot ?? resumeSlot
   const packHash = publishedStory?.packHash
   if (publishedStory !== undefined) {
     if (creator !== false || reconnect !== undefined || freeStoryIssue !== undefined ||

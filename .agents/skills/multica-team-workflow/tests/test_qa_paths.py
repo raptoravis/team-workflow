@@ -328,6 +328,100 @@ class QAPathTests(unittest.TestCase):
         dispatch(io)
         self.assertEqual({qa_paths.read_marker(row)["id"] for row in sessions(io)}, {"zh", "en"})
 
+    def _two_machine_retry(self, profile="creator", status="completed"):
+        io = catalog([dict(path(), profile=profile)])
+        dispatch(io)
+        issue, = sessions(io)
+        meta = issue["metadata"]
+        meta["mtw_result"] = meta["mtw_submit_comment"] = meta["mtw_ticket"] + ":retry"
+        meta["mtw_native_retries"] = "2"
+        io.runs[issue["id"]][0].update(status=status, runtime_id="rt-1")
+        io.runtimes.append(dict(io.runtimes[0], id="rt-2", daemon_id="daemon-2"))
+        io.agents.append(dict(io.agents[0], id="spare", runtime_id="rt-2"))
+        pool = io.config["pools"]["qa"]
+        pool.insert(0, dict(pool[0], id="spare", runtime_id="rt-2"))
+        return io, issue
+
+    def test_account_retry_waits_for_original_machine_then_issues_new_ticket(self):
+        for profile in ("creator", "gameplay"):
+            with self.subTest(profile=profile):
+                io, issue = self._two_machine_retry(profile)
+                meta = issue["metadata"]
+                old = meta["mtw_ticket"]
+                dispatch(io)
+                self.assertEqual(issue["status"], "todo")
+                self.assertEqual(meta["mtw_consumed"], old)
+                self.assertEqual(meta["mtw_native_retries"], "0")
+                self.assertNotIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
+                io.runtimes[0]["status"] = "offline"
+                dispatch(io)
+                self.assertIsNone(issue["assignee_id"])
+                io.runtimes[0].update(status="online", daemon_id="replacement")
+                dispatch(io)
+                self.assertIsNone(issue["assignee_id"])
+                io.runtimes[0]["daemon_id"] = "daemon-1"
+                dispatch(io)
+                self.assertEqual(issue["assignee_id"], "agent-qa")
+                self.assertNotEqual(meta["mtw_ticket"], old)
+                self.assertEqual(len(io.runs[issue["id"]]), 2)
+                meta["mtw_result"] = meta["mtw_ticket"] + ":done"
+                io.runs[issue["id"]][-1]["status"] = "completed"
+                dispatch(io)
+                self.assertNotIn("mtw_qa_resume", meta)
+
+    def test_failed_run_does_not_pin_an_account(self):
+        io, issue = self._two_machine_retry(status="failed")
+        issue["metadata"]["mtw_native_retries"] = "0"
+        dispatch(io)
+        self.assertIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
+        self.assertNotIn("mtw_qa_resume", issue["metadata"])
+        dispatch(io)
+        self.assertEqual(issue["assignee_id"], "spare")
+
+    def test_account_resume_survives_busy_slot_and_rejects_wrong_origin(self):
+        io, issue = self._two_machine_retry()
+        meta = issue["metadata"]
+        dispatch(io)
+        original = meta["mtw_qa_resume"]
+        dispatch(io)
+        meta["mtw_result"] = meta["mtw_ticket"] + ":wait_account"
+        io.runs[issue["id"]][-1].update(status="completed", runtime_id="rt-1")
+        dispatch(io)
+        self.assertEqual(meta["mtw_qa_resume"], original)
+        io.now_dt += timedelta(minutes=6)
+        for record in ("{", json.dumps(dict(json.loads(original), issue="another")),
+                       json.dumps(dict(json.loads(original), run="missing"))):
+            meta["mtw_qa_resume"] = record
+            dispatch(io)
+            self.assertIsNone(issue["assignee_id"])
+        meta["mtw_qa_resume"] = original
+        dispatch(io)
+        self.assertEqual(issue["assignee_id"], "agent-qa")
+
+    def test_account_retry_is_bounded_and_interrupted_handoff_is_idempotent(self):
+        io, issue = self._two_machine_retry()
+        meta = issue["metadata"]
+        original_cli = io.cli
+
+        def interrupt(*args, **kwargs):
+            if args[:3] == ("issue", "metadata", "set") and "mtw_consumed" in args:
+                raise RuntimeError("interrupted before consumption")
+            return original_cli(*args, **kwargs)
+
+        with patch.object(io, "cli", interrupt), self.assertRaisesRegex(RuntimeError, "interrupted"):
+            dispatch(io)
+        for n in range(1, qa_paths.RESUME_LIMIT + 1):
+            if n > 1:
+                dispatch(io)
+                self.assertEqual(issue["assignee_id"], "agent-qa")
+                meta["mtw_result"] = meta["mtw_ticket"] + ":retry"
+                io.runs[issue["id"]][-1].update(status="completed", runtime_id="rt-1")
+            dispatch(io)
+            self.assertEqual(qa_paths.resume_record(issue)["count"], n)
+        self.assertIn("mtw:need-human", nd.issue_labels(issue))
+        self.assertEqual(meta["mtw_consumed"], meta["mtw_ticket"])
+        self.assertNotIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
+
     def test_defer_then_reassign_without_replaying_ticket(self):
         io = catalog([path()])
         dispatch(io)

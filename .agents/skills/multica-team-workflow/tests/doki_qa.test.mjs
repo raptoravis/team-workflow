@@ -934,6 +934,16 @@ test('reconnect waits only for the requested slot even when earlier slots are fr
   assert.equal(next.email, held.email)
 })
 
+test('ordinary QA continuation narrows slot choice and cannot override special sessions', async () => {
+  const open = options => openQA('.', '01234567-1234-1234-1234-0123456789ab', 'a'.repeat(40), options)
+  for (const resumeSlot of [null, '1', 0, 4, 1.5]) {
+    await assert.rejects(open({ resumeSlot }), /Unknown QA account/)
+  }
+  for (const key of ['creator', 'reconnect', 'publishedStory', 'freeStoryIssue', 'sandboxReload', 'fixture', 'candidate', 'originalSaveIssue']) {
+    await assert.rejects(open({ resumeSlot: 2, [key]: true }), /Cannot mix ordinary QA continuation/)
+  }
+})
+
 test('invalid reconnect options fail before locking accounts or opening the server', async () => {
   const packId = 'creator_playtest_' + 'a'.repeat(32)
   const open = options => openQA('.', '01234567-1234-1234-1234-0123456789ab', 'a'.repeat(40), options)
