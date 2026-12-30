@@ -792,7 +792,7 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         exp._gh_branch_tip = lambda: "a" * 40
         exp._collect_probe_drafts = lambda *_: []
         exp._create_explore_intake_carrier = MagicMock(return_value=True)
-        expected = [0, 1, 1, 2, 2, 3, 4]
+        expected = [0, 1, 1, 2, 2, 3, 3]
         for count in [6, 6, 1, 1, 0, 2, 3, 4, 5, 6]:
             exp.writes = 0
             exp._verify_control()
@@ -806,6 +806,27 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
             self.assertEqual(bool(call), bool(drafts))
             self.assertEqual([d["title"] for d in drafts], [str(i) for i in range(expected[count])])
             self.assertEqual(exp.writes, 0)
+
+    def test_packaged_explore_limit_applies_without_online_settings_and_after_updates(self):
+        for percent, expected in ((None, 3), (0, 0), (50, 3), (60, 3), (100, 3)):
+            with self.subTest(percent=percent):
+                exp, cli, cfg = self._make_dispatcher("qa")
+                if percent is not None:
+                    cli.issues[cfg["control_issue"]]["metadata"][contract.EXPLORE_PERCENT_KEY] = str(percent)
+                exp._verify_control()
+                exp._pool_status["qa"][0]["limit"] = 12
+                exp._gh_branch_tip = lambda: "a" * 40
+                probes = [dict(kind=kind) for kind in ("catalog", "testcase", "catalog", "testcase")]
+                exp._collect_probe_drafts = lambda *_: list(probes)
+                exp._create_explore_intake_carrier = MagicMock(return_value=True)
+                targets = [dict(nonce=f"session-{i}", title=str(i), priority="P1", feature_id=str(i), body="body")
+                           for i in range(12)]
+                exp._next_qa_session = MagicMock(side_effect=targets + [None])
+                exp._run_qa_lane([])
+                drafts = exp._create_explore_intake_carrier.call_args.kwargs["drafts"]
+                self.assertEqual(drafts[:len(probes)], probes)
+                self.assertEqual([d["title"] for d in drafts[len(probes):]],
+                                 [str(i) for i in range(expected)])
 
     def test_explore_percent_rounds_half_up_and_leaves_probes_alone(self):
         exp, cli, cfg = self._make_dispatcher("qa")
