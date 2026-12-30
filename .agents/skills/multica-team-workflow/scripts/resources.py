@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from multica_api import load
@@ -40,7 +41,19 @@ def save(path, data):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        # A Windows reader can briefly deny delete sharing on a busy journal.
+        # Retry only the atomic swap, never the operation that produced the record.
+        for delay in (0.05, 0.15, 0.4, None):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as error:
+                if delay is None or getattr(error, "winerror", None) not in (5, 32) or not path.is_file():
+                    raise
+                prior = path.stat()
+                time.sleep(delay)
+                if path.is_symlink() or path.resolve() != path or path.stat() != prior:
+                    raise
     finally:
         Path(tmp).unlink(missing_ok=True)
 

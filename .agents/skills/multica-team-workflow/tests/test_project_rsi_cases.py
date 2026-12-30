@@ -439,6 +439,46 @@ class CaseContracts(unittest.TestCase):
         self.assertEqual(file.read_bytes(), b"original")
         self.assertEqual(list(self.root.iterdir()), [file])
 
+    def test_journal_retries_windows_sharing_conflict_without_replaying_work(self):
+        import resources
+        path = self.root / cases.JOURNAL
+        cases.save(path, {"generation": 1})
+        busy = PermissionError("sharing violation")
+        busy.winerror = 32
+        original = resources.os.replace
+        attempts = []
+
+        def swap(tmp, dest):
+            attempts.append(tmp)
+            if len(attempts) < 3:
+                raise busy
+            original(tmp, dest)
+
+        with patch.object(resources.os, "replace", side_effect=swap), patch.object(resources.time, "sleep"):
+            cases.save(path, {"generation": 2})
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertEqual(json.loads(path.read_text())["generation"], 2)
+
+    def test_journal_never_overwrites_changed_record_or_discards_it_on_permanent_denial(self):
+        import resources
+        path = self.root / cases.JOURNAL
+        for error_code, concurrent, expected in ((5, False, 4), (32, True, 1), (1, False, 1)):
+            busy = PermissionError("access denied")
+            busy.winerror = error_code
+            path.write_text("original")
+
+            def wait(delay):
+                if concurrent:
+                    path.write_text("newer concurrent update")
+
+            with patch.object(resources.os, "replace", side_effect=busy) as swap, patch.object(resources.time, "sleep", wait):
+                with self.assertRaises(PermissionError):
+                    cases.save(path, {"candidate": True})
+            self.assertEqual(swap.call_count, expected)
+            self.assertEqual(path.read_text(), "newer concurrent update" if concurrent else "original")
+            self.assertEqual(list(self.root.iterdir()), [path])
+
     def test_completed_issue_is_not_attributed_to_diagnosis(self):
         state = dict(workspace="ws", project="p")
         case = dict(issue="i", status="diagnosed", at=self.now.timestamp())
