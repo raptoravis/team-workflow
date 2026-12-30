@@ -1337,9 +1337,19 @@ class NativeDispatcher:
             self._note("dry_delete_meta", issue=issue_id, key=key)
             return
         self._consume_write()
-        self.io.cli("issue", "metadata", "delete", issue_id, "--key", key)
-        fresh = self._get_issue(issue_id)
-        if key in issue_meta(fresh):
+        lost = None
+        try:
+            self.io.cli("issue", "metadata", "delete", issue_id, "--key", key)
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, RuntimeError) and not multica_api.is_transient_transport_error(exc):
+                raise
+            lost = exc
+        with multica_api.uncached_reads():
+            fresh = self._get_issue(issue_id)
+        if (fresh.get("id") != issue_id or key in issue_meta(fresh)
+                or (lost and not isinstance(fresh.get("metadata"), dict))):
+            if lost:
+                raise lost
             raise RuntimeError(f"Metadata delete not confirmed on {issue_id}:{key}")
         if issue_id == self.control_id:
             self._control_meta = issue_meta(fresh)
@@ -2738,7 +2748,7 @@ class NativeDispatcher:
                 or issue_labels(fresh) != labels or current.get("mtw_ticket") != ticket
                 or current.get("mtw_native_scope") != self.scope
                 or any(fresh.get(k) != item.get(k) for k in ("creator_id", "creator_type", "requester_id"))
-                or any(current.get(k) != v for k, v in expected.items())
+                or (current != original if expected is None else any(current.get(k) != v for k, v in expected.items()))
                 or any(original.get(k) != v for k, v in ticket_actions(current, ticket).items())
                 or (PR_MERGE_LABEL in labels and parse_pr_request(fresh.get("description"))
                     != parse_pr_request(self._ensure_description(item)))):
@@ -3163,7 +3173,7 @@ class NativeDispatcher:
         if item["status"] != "blocked":
             self._set_status(iid, "blocked")
             item = dict(item, status="blocked")
-        if not self._handoff_current(item, "blocked", current_owner):
+        if not self._transition_current(item, current_owner, "blocked", ticket, None) or self._maintenance:
             return False
         if current_owner != human:
             self._assign(iid, human, no_start=True)
@@ -3544,23 +3554,56 @@ class NativeDispatcher:
             item = self._retire_handoff_inputs(item, plan)
             if not item:
                 return
+        def matches(status, owner):
+            if recovering:
+                return self._transition_current(item, owner, status, ticket, None)
+            meta = issue_meta(item)
+            expected = dict(mtw_consumed=ticket, mtw_native_handoff=compact_json(plan),
+                            mtw_native_claim=meta.get("mtw_native_claim"), mtw_result=plan["result"])
+            if next_key is not None:
+                expected["mtw_next"] = next_key
+            if next_status == "done":
+                expected.update({k: meta.get(k) for k in (
+                    "mtw_issue_workspace", "mtw_candidate", "mtw_published", "mtw_pr", "mtw_merged", "mtw_merge_request",
+                )})
+            return self._transition_current(item, owner, status, ticket, expected,
+                                            add=plan["add_labels"], remove=plan["remove_labels"])
+
+        def write_once(action, operation, expected_owner):
+            try:
+                operation()
+            except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+                if isinstance(exc, RuntimeError) and not multica_api.is_transient_transport_error(exc):
+                    raise
+                if not matches(next_status, expected_owner):
+                    raise
+                self._note("recovered_" + action + "_response", issue=iid)
+                return True
+            return False
+
+        # A completed worker or a merged PR does not authorize closing a ticket
+        # that changed hands while evidence was collected.
+        owner = item.get("assignee_id") if recovering else plan["owner"]
+        if next_status == "done" and not matches(item["status"], owner):
+            return
+        confirmed = False
         if item.get("status") != next_status:
-            self._set_status(iid, next_status)
-            if recovering and not self._handoff_current(item, next_status, item.get("assignee_id")):
-                return
-        if unassign and item.get("assignee_id"):
-            if not recovering:
-                expected = dict(mtw_consumed=ticket, mtw_native_handoff=compact_json(plan),
-                                mtw_native_claim=issue_meta(item).get("mtw_native_claim"), mtw_result=plan["result"])
-                if next_key is not None:
-                    expected["mtw_next"] = next_key
-                if not self._transition_current(item, plan["owner"], next_status, ticket, expected,
-                                                add=plan["add_labels"], remove=plan["remove_labels"]):
-                    return
-            self._assign(iid, unassign=True)
-            if recovering and not self._handoff_current(item, next_status, None):
+            confirmed = write_once("status", lambda: self._set_status(iid, next_status), owner)
+        if not confirmed and (recovering or (unassign and owner)) and not matches(next_status, owner):
+            return
+        if unassign and owner:
+            confirmed = write_once("unassign", lambda: self._assign(iid, unassign=True), None)
+            if recovering and not confirmed and not self._handoff_current(item, next_status, None):
                 return
         fresh = self._delete_meta(iid, "mtw_native_handoff")
+        if next_status == "done" and not self.dry_run and (
+                fresh.get("status") != "done" or fresh.get("project_id") != self.project
+                or fresh.get("assignee_id") not in (None, plan["owner"])
+                or issue_meta(fresh).get("mtw_native_scope") != self.scope
+                or issue_meta(fresh).get("mtw_consumed") != ticket or issue_meta(fresh).get("mtw_ticket") != ticket):
+            self._block(iid, "handoff_state_changed")
+            self.report["waiting"] += 1
+            return
         self.report["handoffs"] += 1
         if (self._observations is not None and isinstance(fresh, dict) and fresh.get("status") == next_status
                 and issue_meta(fresh).get("mtw_consumed") == issue_meta(fresh).get("mtw_ticket") == ticket):
@@ -5474,7 +5517,7 @@ class NativeDispatcher:
                     else f"{meta.get('mtw_ticket', '')}:{pr_num}:{base}:{commit}"
                 )
                 return self._complete_handoff(
-                    item,
+                    dict(item, metadata=dict(meta, mtw_merged=f"{pr_num}:{merged_sha}")),
                     ticket=meta.get("mtw_ticket", ""),
                     next_status="done",
                     remove_labels=["mtw:verify:ci"],
@@ -6260,7 +6303,7 @@ class NativeDispatcher:
                 close_ticket = f"merged-{pr_num}"
                 self._set_meta(iid, "mtw_ticket", close_ticket)
             self._complete_handoff(
-                item,
+                dict(item, metadata=dict(meta, mtw_merged=f"{pr_num}:{merged_sha}")),
                 ticket=close_ticket,
                 next_status="done",
                 remove_labels=[PR_MERGE_STAGE],

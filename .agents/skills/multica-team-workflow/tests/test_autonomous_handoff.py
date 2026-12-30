@@ -103,6 +103,75 @@ class Handoff(unittest.TestCase):
                     if transition == "escalate":
                         self.assertIn(nd.NOTICE_KEY, meta)
 
+    def test_resume_rechecks_hold_and_new_run_during_status_update(self):
+        for change in ("hold", "active"):
+            with self.subTest(change=change):
+                fx = fixtures.NativeDispatchTests()
+                cfg, io, item = fx._finished_dev()
+                fx._interrupt_handoff(cfg, io, ("issue", "status", "feature"))
+                d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+                original = d._set_status
+
+                def pause(iid, status):
+                    original(iid, status)
+                    if change == "hold":
+                        io.issues["ctrl-1"]["metadata"]["mtw_native_operator_hold"] = "maintenance"
+                    else:
+                        io.runs[iid].append(dict(id="other", agent_id="other", status="running"))
+
+                with patch.object(d, "_set_status", side_effect=pause):
+                    report = d.run()
+                self.assertEqual(report["dispatched"], 0)
+                self.assertEqual(item["assignee_id"], "agent-dev")
+                self.assertIn("mtw_native_handoff", item["metadata"])
+
+    def test_closure_requires_current_ownership_and_readback_even_after_lost_ack(self):
+        for change in ("owner", "hold", "active", "ticket", "evidence", "lost", "delete", "reopen", "normal"):
+            with self.subTest(change=change):
+                cfg, io = fixtures.NativeDispatchTests()._merged_issue()
+                d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+                iid = "bug-same-tree"
+                row = io.issues[iid]
+                original = io.cli
+
+                def race(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    if args[:4] == ("issue", "metadata", "set", iid) and "completion_submitted" in args[-1]:
+                        if change == "owner":
+                            row.update(assignee_id="operator", assignee_type="member")
+                        if change == "hold":
+                            io.issues["ctrl-1"]["metadata"]["mtw_native_operator_hold"] = "maintenance"
+                        if change == "active":
+                            io.runs[iid].append(dict(id="late", agent_id="other", status="running"))
+                        if change == "ticket":
+                            row["metadata"]["mtw_ticket"] = "new"
+                        if change == "evidence":
+                            row["metadata"]["mtw_published"] = "new"
+                    if args[:4] == ("issue", "status", iid, "done"):
+                        if change == "lost":
+                            raise subprocess.TimeoutExpired("multica", 60)
+                        if change == "reopen":
+                            row["status"] = "todo"
+                    if (change == "delete" and args[:4] == ("issue", "metadata", "delete", iid)
+                            and args[-1] == "mtw_native_handoff"):
+                        raise RuntimeError("unexpected EOF")
+                    return result
+
+                with patch.object(io, "cli", side_effect=race), patch.object(d, "_cleanup_after_merge") as clean, \
+                        patch.object(d, "_notify_completion") as notify:
+                    result = d.run()
+                success = change in ("normal", "lost", "delete")
+                self.assertEqual(result["closed"], int(success))
+                self.assertEqual(clean.call_count, int(success))
+                self.assertEqual(notify.call_count, int(success))
+                self.assertEqual(row["status"], "done" if success else "todo" if change == "reopen" else "in_review")
+                attempts = sum(call[:4] == ("issue", "status", iid, "done") for call in io.calls)
+                self.assertEqual(attempts, int(success or change == "reopen"))
+                if success:
+                    self.assertNotIn("mtw_native_handoff", row["metadata"])
+                elif change != "reopen":
+                    self.assertIn("mtw_native_handoff", row["metadata"])
+
     def test_creation_to_close_with_failed_start_ci_delay_and_lost_merge_ack(self):
         cfg = fixtures.make_config()
         io = fixtures.FakeIO(cfg)

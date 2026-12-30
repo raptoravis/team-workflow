@@ -771,19 +771,23 @@ class NativeDispatchTests(unittest.TestCase):
                 else:
                     meta["mtw_tested"] = proof
 
-    def _interrupt_handoff(self, cfg, io, step, *, mode="dev", applied=False):
+    def _interrupt_handoff(self, cfg, io, step, *, mode="dev", applied=False, crash=False):
         original = io.cli
 
         def interrupted(*args, **kwargs):
             if args[:len(step)] == step:
                 if applied:
                     original(*args, **kwargs)
+                if crash:
+                    raise RuntimeError("process interrupted")
                 raise RuntimeError("TLS handshake timed out")
             return original(*args, **kwargs)
 
         io.cli = interrupted
         try:
-            with self.assertRaisesRegex(RuntimeError, "TLS handshake"):
+            if applied and not crash:
+                return nd.NativeDispatcher(cfg, mode=mode, io=io).run()
+            with self.assertRaisesRegex(RuntimeError, "process interrupted" if crash else "TLS handshake"):
                 nd.NativeDispatcher(cfg, mode=mode, io=io).run()
         finally:
             io.cli = original
@@ -825,14 +829,18 @@ class NativeDispatchTests(unittest.TestCase):
             ("issue", "assign", "feature", "--unassign"),
             ("issue", "metadata", "delete", "feature", "--key", "mtw_native_handoff"),
         ]:
-            for applied in (False, True):
-                with self.subTest(step=step, applied=applied):
+            for applied, crash in ((False, False), (True, False), (True, True)):
+                with self.subTest(step=step, applied=applied, crash=crash):
                     cfg, io, issue = self._finished_dev()
                     meta = issue["metadata"]
                     old = meta["mtw_ticket"]
-                    self._interrupt_handoff(cfg, io, step, applied=applied)
+                    report = self._interrupt_handoff(cfg, io, step, applied=applied, crash=crash)
                     self.assertEqual(meta["mtw_consumed"], old)
-                    report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                    if applied and not crash:
+                        self.assertEqual(report["handoffs"], 1)
+                        self.assertEqual(sum(c[:len(step)] == step for c in io.calls), 1)
+                    else:
+                        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
                     self.assertEqual(report["dispatched"], 1)
                     self.assertEqual(issue["status"], "in_review")
                     self.assertEqual(issue["assignee_id"], "agent-review")
