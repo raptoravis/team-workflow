@@ -2928,12 +2928,6 @@ class NativeDispatcher:
                               or reason == "worker_reported_human:verify"))
         ci_origin = parse_json_str(meta.get("mtw_ci_origin")) if CI_REPAIR_LABEL in labels_set else None
         mark_ci_escalated = isinstance(ci_origin, dict) and not ci_origin.get("escalated")
-        # A new label also needs a comment and acknowledgement in the existing outbox.
-        required = (2 + 3 * int(NEED_HUMAN_LABEL not in labels_set) + int(bool(consume and ticket))
-                    + int(item["status"] != "blocked")
-                    + int(bool(deploy)) + int(bool(observe_merge)) + int(mark_ci_escalated))
-        if not self.dry_run and self.writes + required > self.write_limit:
-            raise WriteBudgetExhausted("Insufficient write budget for human handoff")
         # Save the delivery intent before the label hides this issue from dispatch.
         # Never persist a card, comments, credentials or arbitrary worker output.
         if (not re.fullmatch(r"[a-zA-Z0-9_:.-]{1,180}", reason)
@@ -2949,9 +2943,18 @@ class NativeDispatcher:
                 return
             notice["rsi"] = entry["id"]
             notice["id"] = entry["id"]  # Preserve one stable notification key across recovery.
-        if (not from_rsi and ticket == notice["ticket"] and not self.dry_run
+        # Queueing a verified technical stop needs at most three writes. Do not
+        # defer it for lack of budget for an unrelated human notification.
+        if (not from_rsi and ticket == notice["ticket"] and not self.dry_run and self.writes + 3 <= self.write_limit
                 and rsi_queue.enqueue(self, item, notice)):
             return
+        write_consumed = bool(consume and ticket and meta.get("mtw_consumed") != ticket)
+        # Reserve the comment and acknowledgement for every new human label.
+        required = (2 + 3 * int(NEED_HUMAN_LABEL not in labels_set) + int(write_consumed)
+                    + int(item["status"] != "blocked")
+                    + int(bool(deploy)) + int(bool(observe_merge)) + int(mark_ci_escalated))
+        if not self.dry_run and self.writes + required > self.write_limit:
+            raise WriteBudgetExhausted("Insufficient write budget for human handoff")
         if NEED_HUMAN_LABEL not in labels_set:
             notice["explain"] = True
         if deploy:
@@ -2964,7 +2967,7 @@ class NativeDispatcher:
         self._note("escalate_human", issue=item.get("identifier", iid), reason=reason)
         if NEED_HUMAN_LABEL not in labels_set:
             self._add_label(iid, NEED_HUMAN_LABEL)
-        if consume and ticket:
+        if write_consumed:
             self._set_meta(iid, "mtw_consumed", ticket)
         if item["status"] != "blocked":
             self._set_status(iid, "blocked")

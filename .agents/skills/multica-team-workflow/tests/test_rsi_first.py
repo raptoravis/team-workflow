@@ -104,6 +104,15 @@ class RsiFirst(unittest.TestCase):
         self.assertNotIn(queue.PENDING, self.meta)
         self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
 
+    def test_technical_queue_does_not_need_the_larger_human_comment_budget(self):
+        self.d.write_limit = self.d.writes + 3
+        self.stop()
+        self.assertEqual(self.d.writes, self.d.write_limit)
+        self.assertIsNotNone(queue.pending(self.item))
+        self.assertNotIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertFalse(self.io.comments)
+        self.alert.notify.assert_not_called()
+
     def test_drain_keeps_technical_stop_until_rsi_can_finish(self):
         ctrl = self.io.issues["ctrl-1"]["metadata"]
         window = dict(state="armed", mode="drain", origin="schedule", issue_ids=["feature"])
@@ -195,6 +204,7 @@ class RsiFirst(unittest.TestCase):
                 self.meta = self.item["metadata"]
                 self.d.writes = 0
                 self.io.calls.clear()
+                self.io.comments.clear()
                 self.stop()
                 evidence = dict(issue="feature", at=10, status="diagnosed", application="requires_decision",
                                 report=dict(action="needs_human"), fingerprint=cases.fingerprint(self.item), analysis_run="r")
@@ -230,6 +240,8 @@ class RsiFirst(unittest.TestCase):
                 self.assertEqual(self.item["status"], "blocked")
                 self.assertEqual(self.item["assignee_id"], self.d.tech_lead)
                 self.assertEqual(sum(c[:2] == ("issue", "assign") and "--no-start" in c for c in self.io.calls), 1)
+                self.assertEqual(len(self.io.comments["feature"]), 1)
+                self.assertIn("人工操作", next(iter(self.io.comments["feature"].values()))["content"])
 
     def test_requested_recheck_obeys_fifteen_minute_boundary_and_automatic_budget(self):
         self.stop()
