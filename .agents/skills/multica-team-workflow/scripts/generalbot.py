@@ -794,6 +794,8 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         history["interventions"] = diag["interventions"]
         result["diagnostics"] = diag
         result["summary"].append(f"流程异常线索 {len(diag['alerts'])} 项，未核查运行记录 {diag['unchecked']} 项")
+        if diag.get("automatic_waits"):
+            result["summary"].append(f"按计划自动重试 {sum(diag['automatic_waits'].values())} 张，等待期内无需人工重启")
         for alert in diag["alerts"][:4]:
             result["summary"].append(f"{alert['target']} · {alert['action']}")
         ongoing = Counter(r["stage"] for r in diag["interventions"].values())

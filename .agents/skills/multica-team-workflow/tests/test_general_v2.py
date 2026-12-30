@@ -74,6 +74,46 @@ class Quality(unittest.TestCase):
 
 
 class Tracking(unittest.TestCase):
+    def test_scheduled_wait_is_not_a_stall_and_releases_the_detail_budget(self):
+        cfg = state()
+        ticket = "100.n.qa.qa"
+        until = int(NOW.timestamp()) + 300
+
+        def waiting(i):
+            return issue(i, "mtw:type:qa-session", status="todo", metadata=dict(
+                mtw_native_scope=gb.scope_digest(cfg), mtw_ticket=ticket, mtw_consumed=ticket,
+                mtw_result=ticket + ":wait_account",
+                mtw_qa_retry=json.dumps(dict(ticket=ticket, reason="wait_account", count=1, retry_at=until))))
+
+        rows = [waiting(i) for i in range(21)]
+        rows.append(issue(22, "mtw:type:bug", status="in_progress"))
+        data = dict(issues=rows, agents=[], runtimes=[], rules={"autopilots": []}, control={})
+        calls = []
+
+        def read(*args):
+            calls.append(args)
+            return []
+
+        data["runs"], unchecked = followup.collect_runs(cfg, data, {}, read, NOW)
+        self.assertEqual(calls, [("issue", "runs", "22")])
+        self.assertEqual(unchecked, 0)
+        report = followup.diagnose(cfg, data, {}, NOW)
+        self.assertEqual(report["automatic_waits"], {"wait_account": 21})
+        self.assertIn("T-22", {a["target"] for a in report["alerts"]})
+        self.assertIsNone(followup.scheduled_wait(rows[0], gb.scope_digest(cfg), NOW + timedelta(seconds=300)))
+        rows[0]["metadata"]["mtw_consumed"] = "other"
+        self.assertIsNone(followup.scheduled_wait(rows[0], gb.scope_digest(cfg), NOW))
+
+    def test_registered_intake_and_test_workers_are_active_for_patrol(self):
+        cfg = dict(state(), embedded=dict(issuebot_agent=dict(id="ib"), pools=dict(testcase=[dict(id="tc")])))
+        data = dict(issues=[issue(1, status="in_review"), issue(2, status="in_progress")],
+                    agents=[], runtimes=[], rules={"autopilots": []}, control={}, runs={})
+        for i, aid in (("1", "ib"), ("2", "tc")):
+            data["runs"][i] = [dict(id="run-" + i, issue_id=i, agent_id=aid, workspace_id="w",
+                                    status="running", created_at=NOW.isoformat())]
+        diag = followup.diagnose(cfg, data, {}, NOW)
+        self.assertNotIn("no_active_run", {a["code"] for a in diag["alerts"]})
+
     def test_reported_unmarked_resumed_done_and_recurrence(self):
         cfg = state()
         row = issue(1, "mtw:need-human", status="in_progress")
