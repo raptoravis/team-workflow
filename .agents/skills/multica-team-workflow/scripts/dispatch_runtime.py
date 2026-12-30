@@ -12,7 +12,7 @@ from pathlib import Path
 
 import qa_paths
 from issue_workspace import workspace_names
-from multica_api import parallel_reads as parallel_reads
+from multica_api import is_transient_transport_error, parallel_reads, uncached_reads
 from native_contract import (
     CATALOG_LABEL,
     CONTROL_HOLDS,
@@ -35,7 +35,7 @@ from native_contract import (
     work_schedule_summary,
     work_window_summary,
 )
-from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt, qa_handoff_prompt
+from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_handoff_prompt
 
 _HUMAN_ACTION_CODES = ("access", "decision", "workspace", "environment")
 _QA_ACTION_CODES = ("environment", "model", "art", "identity", "billing", "decision", "access", "scope")
@@ -147,6 +147,10 @@ def run_exclusive(dispatcher, *, rerun_factory=None):
         except ValueError as exc:
             if not isinstance(exc.__cause__, OSError):
                 raise
+            # The running pass may already have scanned the completed ticket.
+            # Coalesce competing triggers into its single bounded follow-up.
+            if not dispatcher.dry_run:
+                _request_recheck(dispatcher.runtime_home, lane, dispatcher.io.now())
             dispatcher.report["exit_reason"] = "pass_already_running"
             return dispatcher.report
         pass_start = dispatcher.io.now().timestamp()
@@ -166,6 +170,8 @@ def run_exclusive(dispatcher, *, rerun_factory=None):
                     notifier=dispatcher.notifier,
                 )
                 follow.require_live_trigger = getattr(dispatcher, "require_live_trigger", False)
+                follow.claimed_run_id = getattr(dispatcher, "claimed_run_id", None)
+                follow.config_home = getattr(dispatcher, "config_home", None)
                 follow.runtime_home = dispatcher.runtime_home
                 if hasattr(dispatcher, "write_limit"):
                     follow.write_limit = dispatcher.write_limit
@@ -447,7 +453,17 @@ def wake_dispatch(cli, issue, claim, now, *, home=None):
 
 
 def _set_and_verify_meta(cli, iid, key, value):
-    cli("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", value)
+    try:
+        cli("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", value)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+        if not isinstance(exc, subprocess.TimeoutExpired) and not is_transient_transport_error(exc):
+            raise
+        # A lost response is not permission to repeat the write or the comment.
+        with uncached_reads():
+            fresh = cli("issue", "get", iid)
+        if fresh.get("id") != iid or issue_meta(fresh).get(key) != value:
+            raise
+        return fresh
     fresh = cli("issue", "get", iid)
     actual = (fresh.get("metadata") or {}).get(key)
     if actual != value:
@@ -528,6 +544,9 @@ def verify_worker_claim(
     run = None
     if cli is not None:
         active = prefetched_active if prefetched_active is not None else cli("issue", "runs", iid, "--active")
+        if expected_run_id is not None and (not isinstance(active, list) or len(active) != 1
+                or not isinstance(active[0], dict) or active[0].get("id") != expected_run_id):
+            raise ValueError(run_error_message)
         history = cli("issue", "runs", iid) if needs_claim_history(claim, active) else None
         run = active_claim_run(claim, active, history)
         if not run or (expected_run_id is not None and run != expected_run_id):
@@ -833,10 +852,15 @@ def worker_submit(
     result_val = f"{ticket}:{outcome}"
     fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body)
 
-    # Reuse the marker read-back when available, but always recheck the active run.
-    _verify_worker_assignment(cli, iid, ticket, role, agent, issue=fresh)
-    _set_and_verify_meta(cli, iid, "mtw_result", result_val)
-    done = worker_done(cli, iid, ticket, now=now, home=home)
+    # Bind both sides of the result write to the original Run. A platform
+    # retry can inherit the ticket while this process is still exiting.
+    verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
+                        expected_run_id=run, forbid_result=True)
+    reported = _set_and_verify_meta(cli, iid, "mtw_result", result_val)
+    item, meta, claim, labels, _ = verify_worker_claim(
+        cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=reported,
+        expected_run_id=run, require_result=True)
+    done = _wake_reported(cli, item, meta, claim, labels, now, home)
     out = dict(
         action="submit",
         role=role,
@@ -894,6 +918,11 @@ def worker_done(cli, iid, ticket, *, now=None, home=None):
         cli, iid, ticket=ticket, roles=_ALL_WORKER_ROLES, check_status=False,
         require_result=True, check_role_labels=False, error_message="No active handoff for this ticket",
     )
+    return _wake_reported(cli, item, meta, claim, item_labels, now, home)
+
+
+def _wake_reported(cli, item, meta, claim, item_labels, now, home):
+    ticket = claim["ticket"]
     if ((claim["role"] == "qa" and (meta["mtw_result"] == ticket + ":done" or not (item_labels & EXPLORE_LABELS)))
             or (claim["role"] == "issue" and INTAKE_STAGE not in item_labels)):
         raise ValueError("No active handoff for this ticket")

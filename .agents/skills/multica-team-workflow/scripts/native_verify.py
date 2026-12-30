@@ -1071,33 +1071,14 @@ class NativeVerifier:
                 self._report_result(ctx["ticket"], reported)
                 outcome = reported
 
-        threads = None
-        older_threads = None
+        discussion = {}
         verify_skill = None
         task_recipes = None
         if stage == "mtw:verify:stage-1" and pf_status == "ready" and outcome == "ready":
             task_recipes = self._task_recipes(ctx, parse_candidate(meta.get("mtw_candidate")), snapshot)
             verify_skill = discover_for_verify(ctx["worktree"]) if ctx.get("worktree") else None
-            try:
-                from worker_context import preview as _preview
-                rows = self.io.cli("issue", "comment", "list", self.issue_id, "--roots-only", "--summary", "--compact")
-                if isinstance(rows, dict):
-                    rows = rows.get("comments") or []
-                if isinstance(rows, list):
-                    ordered = sorted(rows, key=lambda r: r.get("last_activity_at") or r.get("created_at") or "")
-                    tail = ordered[-4:]
-                    threads = [
-                        dict(
-                            id=r["id"],
-                            preview=_preview(str(r.get("content") or ""), 1200 if idx >= len(tail) - 2 else 300),
-                        )
-                        for idx, r in enumerate(tail)
-                        if isinstance(r, dict) and r.get("id")
-                    ]
-                    older_threads = max(0, len(rows) - 4)
-            except Exception:
-                threads = None
-                older_threads = None
+            from worker_context import recent_threads
+            discussion = recent_threads(self.io.cli, self.issue_id)
 
         return dict(
             action="preflight",
@@ -1114,7 +1095,7 @@ class NativeVerifier:
             **(differential.hint(ctx, parse_candidate(meta.get("mtw_candidate")))
                if stage == "mtw:verify:stage-1" and pf_status == "ready" else {}),
             **(dict(task_recipes=task_recipes) if task_recipes is not None else {}),
-            **(dict(threads=threads, older_threads=older_threads) if threads is not None else {}),
+            **discussion,
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             **(dict(error=transient_error) if transient_error else {}),
             **(_stale_ownership_extra(pf_reasons) if not can_mutate else {}),

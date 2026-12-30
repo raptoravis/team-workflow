@@ -67,6 +67,31 @@ class AutomaticProgress(unittest.TestCase):
         self.assertEqual(finish(), "rule_changed")
         self.assertEqual(calls, ["ap-qa_handoff", "ap-qa_handoff"])
 
+    def test_assigned_but_never_started_restores_queue_before_retiring_claim(self):
+        for role, original in (("dev", "todo"), ("dev", "backlog"), ("qa", "todo")):
+            with self.subTest(role=role, original=original):
+                cfg = fixtures.make_config()
+                io = fixtures.FakeIO(cfg)
+                agent = "agent-" + role
+                since = int(io.now().timestamp()) - nd.POLICY["claim_grace_seconds"]
+                ticket = f"{since}.a.{role}.{agent}"
+                claim = dict(ticket=ticket, agent=agent, role=role, state="prepared", since=since,
+                             run_id=None, prior_run_ids=[], original_status=original)
+                item = io.add_issue("orphan", status="in_progress", assignee=agent, creator_id="agent-issue",
+                    labels=("mtw:type:qa-session",) if role == "qa" else
+                           ("mtw:type:feature", "mtw:source:issuebot", "mtw:attempt:0"),
+                    metadata=dict(mtw_native_scope=io.scope, mtw_ticket=ticket, mtw_native_claim=json.dumps(claim)))
+                mode = "qa_handoff" if role == "qa" else "dev"
+                for _ in range(nd.POLICY["claim_absence_reads"] - 1):
+                    self.assertEqual(self.runner(io, mode).run()["dispatched"], 0)
+                    self.assertEqual(item["assignee_id"], agent)
+                report = self.runner(io, mode).run()
+                self.assertIn(("issue", "status", "orphan", original), [c[:4] for c in io.calls])
+                self.assertEqual(report["dispatched"], 1)
+                self.assertNotEqual(item["metadata"]["mtw_ticket"], ticket)
+                self.assertEqual(len(io.runs["orphan"]), 1)
+                self.assertEqual(self.runner(io, mode).run()["dispatched"], 0)
+
     def test_early_wake_requires_terminal_run_and_unchanged_ownership(self):
         for outcome in ("terminal", "active", "reassigned", "held"):
             _, io, item = fixtures.NativeDispatchTests()._finished_dev()
@@ -88,6 +113,44 @@ class AutomaticProgress(unittest.TestCase):
             if outcome != "terminal":
                 self.assertEqual(item["metadata"]["mtw_ticket"], original)
                 self.assertNotIn("mtw_consumed", item["metadata"])
+
+    def test_assignment_recovery_survives_lost_release_and_never_replaces_late_runs(self):
+        for fault in ("lost_release", "late", "foreign", "held"):
+            with self.subTest(fault=fault):
+                cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+                meta = item["metadata"]
+                claim = json.loads(meta["mtw_native_claim"])
+                claim.update(state="prepared", run_id=None, original_status="todo", since=100,
+                             misses=nd.POLICY["claim_absence_reads"] - 1, prior_run_ids=[])
+                meta["mtw_native_claim"] = json.dumps(claim)
+                meta.pop("mtw_result")
+                io.runs["feature"] = []
+                runner = self.runner(io)
+                if fault == "lost_release":
+                    assign = runner._assign
+
+                    def release(*args, **kwargs):
+                        assign(*args, **kwargs)
+                        raise TimeoutError("lost response")
+
+                    with patch.object(runner, "_assign", side_effect=release), self.assertRaises(TimeoutError):
+                        runner.run()
+                    self.assertIn("mtw_native_claim", meta)
+                    self.assertIsNone(item["assignee_id"])
+                    self.assertEqual(self.runner(io).run()["dispatched"], 1)
+                    self.assertEqual(len(json.loads(meta["mtw_native_superseded"])), 1)
+                    continue
+                if fault == "held":
+                    io.issues[cfg["control_issue"]]["metadata"]["mtw_native_operator_hold"] = "pause"
+                else:
+                    aid = "other" if fault == "foreign" else claim["agent"]
+                    io.runs["feature"].append(dict(id="late", status="completed" if fault == "foreign" else "running",
+                                                   agent_id=aid))
+                self.assertEqual(runner.run()["dispatched"], 0)
+                self.assertEqual(item["assignee_id"], claim["agent"])
+                self.assertNotIn("mtw_native_superseded", meta)
+                if fault == "late":
+                    self.assertEqual(json.loads(meta["mtw_native_claim"])["run_id"], "late")
 
     def test_qa_lost_create_response_completes_only_the_dispatchers_original_issue(self):
         for kind in ("lost_response", "missing_scope", "other_creator", "duplicate"):
@@ -174,6 +237,51 @@ class AutomaticProgress(unittest.TestCase):
         self.assertEqual(item["assignee_id"], "spare")
         self.assertEqual(meta["mtw_native_retries"], "1")
         self.assertEqual(self.runner(io).run()["dispatched"], 0)
+
+    def test_environment_stop_retries_once_without_rsi_then_hands_off(self):
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        io.gh_responses["git/ref/heads/dev"] = {"object": {"sha": fixtures.SHA_TIP}}
+        io.gh_responses["actions/runs?branch=dev&event=push"] = {"total_count": 0, "workflow_runs": []}
+        meta = item["metadata"]
+        first = meta["mtw_ticket"]
+        meta.update(mtw_result=first + ":human", mtw_human_action=first + ":environment")
+        result = self.runner(io).run()
+        self.assertEqual(result["handoffs"], 1)
+        self.assertEqual(item["status"], "todo")
+        self.assertIsNone(item["assignee_id"])
+        self.assertEqual(meta["mtw_native_retries"], "1")
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        io.now_dt += timedelta(minutes=5)
+        self.assertEqual(self.runner(io).run()["dispatched"], 1)
+        second = meta["mtw_ticket"]
+        self.assertNotEqual(first, second)
+        io.runs["feature"][-1]["status"] = "completed"
+        meta.update(mtw_result=second + ":human", mtw_human_action=second + ":environment")
+        self.runner(io).run()
+        self.assertEqual(item["assignee_id"], cfg["tech_lead"])
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.assertEqual(len(io.runs["feature"]), 2)
+
+    def test_environment_fallback_preserves_human_requests_and_rsi_priority(self):
+        for code, extra in (("access", {}), ("decision", {}), ("workspace", {}),
+                            ("environment", {"mtw_pr": "42"}), ("environment", {"mtw_qa_action": "unknown"}),
+                            ("environment", {"mtw_issue_workspace": "unknown"}),
+                            ("environment", {"mtw_intake_requests": "pending"}), ("environment", {"rsi": True})):
+            with self.subTest(code=code, extra=extra):
+                cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+                meta = item["metadata"]
+                ticket = meta["mtw_ticket"]
+                meta.update(mtw_result=ticket + ":human", mtw_human_action=ticket + ":" + code)
+                if not extra.get("rsi"):
+                    meta.update(extra)
+                with patch.object(nd.rsi_queue, "available", return_value=bool(extra.get("rsi"))), \
+                        patch.object(nd.rsi_queue, "enqueue", return_value=bool(extra.get("rsi"))) as enqueue:
+                    self.runner(io).run()
+                enqueue.assert_called_once()
+                self.assertNotIn("mtw_native_retries", meta)
+                if not extra.get("rsi"):
+                    self.assertEqual(item["assignee_id"], cfg["tech_lead"])
+                    self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
 
     def test_no_spare_waits_then_retries_and_stops_at_budget(self):
         cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()

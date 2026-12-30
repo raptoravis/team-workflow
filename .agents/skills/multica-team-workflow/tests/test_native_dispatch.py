@@ -553,20 +553,22 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertNotIn("mtw_consumed", item["metadata"])
 
     def test_terminal_dev_handoff_preserves_new_claim_after_run_lookup(self):
-        for changed in ("assignee", "run"):
+        for changed in ("assignee", "run", "reported_assignee", "reported_run"):
             with self.subTest(changed=changed):
                 cfg, io, item = self._finished_dev()
                 meta = item["metadata"]
-                result = meta.pop("mtw_result")
+                result = meta["mtw_result"]
+                if not changed.startswith("reported"):
+                    meta.pop("mtw_result")
                 original_claim = json.loads(meta["mtw_native_claim"])
                 runner = nd.NativeDispatcher(cfg, mode="dev", io=io)
                 recover = runner._recover_or_wait_claim
 
-                def finish_lookup(snapshot, claim):
-                    state, run = recover(snapshot, claim)
+                def finish_lookup(snapshot, claim, active=None):
+                    state, run = recover(snapshot, claim, active)
                     self.assertEqual(state, "terminal")
                     meta["mtw_result"] = result
-                    if changed == "assignee":
+                    if changed.endswith("assignee"):
                         item["assignee_id"] = "new-owner"
                     else:
                         meta["mtw_native_claim"] = json.dumps(dict(original_claim, run_id="new-run"))
@@ -579,9 +581,9 @@ class NativeDispatchTests(unittest.TestCase):
                 self.assertEqual(report["handoffs"], 0)
                 self.assertEqual(report["dispatched"], 0)
                 self.assertEqual(item["status"], "in_progress")
-                self.assertEqual(item["assignee_id"], "new-owner" if changed == "assignee" else "agent-dev")
+                self.assertEqual(item["assignee_id"], "new-owner" if changed.endswith("assignee") else "agent-dev")
                 self.assertEqual(json.loads(meta["mtw_native_claim"])["run_id"],
-                                 "new-run" if changed == "run" else original_claim["run_id"])
+                                 "new-run" if changed.endswith("run") else original_claim["run_id"])
                 self.assertEqual(meta["mtw_result"], result)
                 self.assertNotIn("mtw_consumed", meta)
                 self.assertNotIn("mtw_native_handoff", meta)

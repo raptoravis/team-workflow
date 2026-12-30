@@ -2,6 +2,7 @@
 import argparse
 import json
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 
@@ -22,7 +23,7 @@ from dispatch_runtime import _paths, verify_worker_claim
 
 
 _SECRET_SPAN_RE = re.compile(
-    r"(?i)(authorization\s*:\s*(?:bearer\s+)?\S+|bearer\s+\S+|cookie\s*:\s*[^\r\n;]+|"
+    r"(?i)(authorization\s*:\s*(?:(?:bearer|basic)\s+)?\S+|bearer\s+\S+|cookie\s*:\s*[^\r\n]+|"
     r"(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|token)\s*[:=]\s*\S+|"
     r"://[^/\s:@]+:[^/\s@]+@)"
 )
@@ -34,6 +35,55 @@ def preview(text, limit):
     # while preserving surrounding prose so issue titles/slugs are not wiped out.
     redacted_lines = [_SECRET_SPAN_RE.sub("[redacted]", line) for line in (text or "").splitlines()]
     return "\n".join(redacted_lines)[:limit]
+
+
+def _comments(cli, iid, *flags):
+    rows = cli("issue", "comment", "list", iid, *flags)
+    if isinstance(rows, dict):
+        rows = rows.get("comments")
+    if not isinstance(rows, list):
+        raise ValueError("Invalid comment list")
+    return [r for r in rows if isinstance(r, dict) and not r.get("deleted_at")
+            and r.get("issue_id", iid) == iid and isinstance(r.get("id"), str) and r["id"]]
+
+
+def _excerpt(row, limit):
+    content = str(row.get("content") or "")
+    entry = dict(id=row["id"], preview=preview(content, limit))
+    if row.get("content_truncated") or len(content) > limit:
+        entry["truncated"] = True
+    return entry
+
+
+def recent_threads(cli, iid):
+    """One summary and at most one bounded thread read, after ownership checks."""
+    try:
+        rows = _comments(cli, iid, "--roots-only", "--summary", "--compact")
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+        return {"threads_unavailable": True}
+    rows.sort(key=lambda r: str(r.get("last_activity_at") or r.get("created_at") or ""))
+    tail = rows[-4:]
+    threads = []
+    for idx, row in enumerate(tail):
+        entry = _excerpt(row, 1200 if idx >= len(tail) - 2 else 300)
+        count = row.get("reply_count")
+        if type(count) is int and count > 0:
+            entry["reply_count"] = count
+        threads.append(entry)
+    # Clarifications often arrive as replies to an older request. Avoid a
+    # full discussion download or an extra call for every root.
+    latest = next((t for t in reversed(threads) if t.get("reply_count")), None)
+    if latest:
+        try:
+            thread = _comments(cli, iid, "--thread", latest["id"], "--tail", "2", "--summary")
+            if not any(r["id"] == latest["id"] and not r.get("parent_id") for r in thread):
+                raise ValueError("Thread root missing")
+            replies = sorted((r for r in thread if r.get("parent_id") and r["id"] != latest["id"]),
+                             key=lambda r: str(r.get("created_at") or ""))
+            latest["replies"] = [_excerpt(r, 600) for r in replies[-2:]]
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+            latest["replies_unavailable"] = True
+    return dict(threads=threads, older_threads=len(rows) - len(tail))
 
 
 def context(cli, args):
@@ -98,19 +148,7 @@ def context(cli, args):
     if (MANUAL_INTAKE_KEY in meta or "mtw_external_intake" in meta
             or meta.get("mtw_native_retry_run") or meta.get("mtw_result")
             or parse_candidate(meta.get("mtw_candidate", ""))):
-        rows = cli("issue", "comment", "list", iid, "--roots-only", "--summary", "--compact")
-        if isinstance(rows, dict):
-            rows = rows["comments"]
-        ordered = sorted(rows, key=lambda r: r.get("last_activity_at") or r.get("created_at") or "")
-        tail = ordered[-4:]
-        result["threads"] = [
-            dict(
-                id=r["id"],
-                preview=preview(str(r.get("content") or ""), 1200 if idx >= len(tail) - 2 else 300),
-            )
-            for idx, r in enumerate(tail)
-        ]
-        result["older_threads"] = max(0, len(rows)-4)
+        result.update(recent_threads(cli, iid))
     if args.role in ("dev", "review", "testcase", "scan"):
         from runtime_bundle import installed_home
         from worktree_recovery import sweep

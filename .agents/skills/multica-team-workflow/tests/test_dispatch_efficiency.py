@@ -128,6 +128,43 @@ class DispatchRegression(unittest.TestCase):
                     self.assertEqual(len(qa.sessions(self.io)), 1)
                     self.assertNotIn("mtw_native_qa_session", self.io.issues["ctrl-1"]["metadata"])
 
+    def test_live_activity_queries_overlap_and_isolate_failures_before_dispatch(self):
+        import threading
+        import native_dispatch as nd
+
+        self.bug()
+        d = NativeDispatcher(self.io.config, mode="dev", io=self.io)
+        d.runtime_home = self.home
+        d._autopilots = {"dev": self.io.autopilots["ap-dev"]}
+        d._inspect_pools()
+        for iid in ("active", "outage"):
+            ticket = f"100.{iid}.dev.agent-dev"
+            claim = dict(ticket=ticket, role="dev", agent="agent-dev", run_id=iid, state="assigned")
+            self.io.add_issue(iid, status="in_progress", assignee="agent-dev",
+                              labels=("mtw:type:bug", fixtures.QA_BUG_SOURCE_LABEL, "mtw:attempt:0"),
+                              metadata=dict(mtw_native_scope=self.io.scope, mtw_ticket=ticket,
+                                            mtw_native_claim=json.dumps(claim)))
+            self.io.runs[iid].append(dict(id=iid, agent_id="agent-dev", status="running"))
+        barrier = threading.Barrier(2, timeout=5)
+        reads = []
+        original = d._issue_runs
+
+        def read(iid, *, active=False):
+            if iid != "bug":
+                reads.append((iid, active))
+                barrier.wait()
+                if iid == "outage":
+                    raise nd.IssueReadError("unavailable")
+            return original(iid, active=active)
+
+        with patch.object(nd.multica_api, "is_real_cli", return_value=True), \
+                patch.object(d, "_issue_runs", side_effect=read):
+            d._run_dev_lane(list(self.io.issues.values()))
+        self.assertCountEqual(reads, [("active", True), ("outage", True)])
+        self.assertEqual(d.report["dispatched"], 1)
+        self.assertEqual(self.io.issues["bug"]["assignee_id"], "agent-dev")
+        self.assertIn(dict(id="outage", reason="issue_io_unavailable"), d.report["blocked"])
+
     def test_unknown_run_never_reassigned(self):
         self.bug()
         self.interrupt("dev")
@@ -209,7 +246,8 @@ class DispatchRegression(unittest.TestCase):
         sample = "fixture-" + "value" * 30
         spans = {
             "scheme": ("Bearer " + sample, "[redacted]"),
-            "cookie": ("Cookie: session=" + sample + "; public=yes", "[redacted]; public=yes"),
+            "cookie": ("Cookie: first=test; session=" + sample, "[redacted]"),
+            "basic": ("Authorization: Basic " + sample, "[redacted]"),
             "url": ("https://fixture:" + sample + "@example.invalid/path", "https[redacted]example.invalid/path"),
         }
         for kind, (span, redacted) in spans.items():
@@ -267,9 +305,47 @@ class DispatchRegression(unittest.TestCase):
         self.assertTrue(result["truncated"])
         self.assertEqual(result["older_threads"], 2)
         self.assertEqual(result["threads"], [
-            dict(id=str(i), preview=("[redacted]\n" + str(i) * 1500)[:limit])
+            dict(id=str(i), preview=("[redacted]\n" + str(i) * 1500)[:limit], truncated=True)
             for i, limit in ((2, 300), (3, 300), (4, 1200), (5, 1200))
         ])
+
+    def test_context_reads_only_latest_active_replies_and_marks_gaps(self):
+        for fault in ("", "missing", "outage", "roots"):
+            with self.subTest(fault=fault):
+                calls = []
+
+                def cli(*args):
+                    calls.append(args)
+                    if "--roots-only" in args:
+                        if fault == "roots":
+                            raise RuntimeError("secret outage")
+                        return dict(comments=[dict(id="new", created_at="2", reply_count=1),
+                                              dict(id="old", created_at="1", last_activity_at="3",
+                                                   reply_count=8, content_truncated=True)])
+                    if fault == "outage":
+                        raise RuntimeError("secret outage")
+                    return [dict(id="old" if not fault else "wrong"),
+                            dict(id="a", parent_id="old", content="验收条件\nCookie: one=a; sid=secret"),
+                            dict(id="b", parent_id="a", content="b"*701),
+                            dict(id="c", parent_id="a", issue_id="other", content="secret")]
+
+                result = worker_context.recent_threads(cli, "bug")
+                self.assertNotIn("secret", json.dumps(result))
+                if fault == "roots":
+                    self.assertTrue(result["threads_unavailable"])
+                    continue
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[-1][4:], ("--thread", "old", "--tail", "2", "--summary"))
+                earlier, latest = result["threads"]
+                self.assertNotIn("replies", earlier)
+                self.assertTrue(latest["truncated"])
+                self.assertEqual(latest["reply_count"], 8)
+                if fault:
+                    self.assertTrue(latest["replies_unavailable"])
+                else:
+                    self.assertIn("验收条件", latest["replies"][0]["preview"])
+                    self.assertEqual(len(latest["replies"][1]["preview"]), 600)
+                    self.assertTrue(latest["replies"][1]["truncated"])
 
     def test_context_omits_unrelated_metadata(self):
         self.bug()
@@ -693,6 +769,28 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
         self.assertEqual(merged["notifications"]["sent"], 1)
         self.assertEqual(first.report["notifications"]["sent"], 1)
 
+    def test_overlapping_triggers_request_only_one_recheck_and_keep_trigger_identity(self):
+        import dispatch_runtime
+
+        io = fixtures.FakeIO(fixtures.make_config())
+        first = NativeDispatcher(io.config, mode="dev", io=io, task_id="t", claimed_run_id="run")
+        first.runtime_home = self.home
+        first.require_live_trigger = True
+        passes = []
+
+        def run(current):
+            passes.append((current.task_id, current.claimed_run_id, current.require_live_trigger))
+            if current is first:
+                for _ in range(2):
+                    other = NativeDispatcher(io.config, mode="dev", io=io, task_id="other")
+                    other.runtime_home = self.home
+                    self.assertEqual(dispatch_runtime.run_exclusive(other)["exit_reason"], "pass_already_running")
+            return current.report
+
+        with patch.object(NativeDispatcher, "run", run):
+            self.assertTrue(dispatch_runtime.run_exclusive(first)["rechecked"])
+        self.assertEqual(passes, [("t", "run", True)] * 2)
+
     def test_candidate_remote_requires_exact_ref_and_verified_ancestor(self):
         import dispatch_runtime
 
@@ -990,12 +1088,12 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
         self.assertEqual(comments, ["deploying"])
         self.assertNotIn("mtw_result", item["metadata"])
         start = ["get", "runs", "mtw_native_wait", "get"]
-        self.assertEqual(events, start + ["comment", "mtw_submit_comment", "get", "runs", "mtw_result"])
+        self.assertEqual(events, start + ["comment", "mtw_submit_comment", "get", "runs", "mtw_result", "get"])
         retry = len(events)
         res = dispatch_runtime.worker_submit(cli, "qa-1", qa_ticket, "qa", "agent-qa", "awaiting_deploy",
                                              comment_file=str(reply), now=io.now())
         self.assertEqual(events[retry:], start + [
-            "get", "runs", "mtw_result", "get", "get", "runs",
+            "get", "runs", "mtw_result", "get", "runs",
             "get", "autopilot.get", "autopilot.runs", "autopilot.trigger",
         ])
         self.assertEqual(res["wake"], "requested")
@@ -1037,9 +1135,57 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
                                                comment_file=None if mode == "absent" else reply)
                 comment = ["comment", "mtw_submit_comment"] if mode == "new" else []
                 self.assertEqual(events, ["get", "runs"] + comment + [
-                    "get", "runs", "mtw_result", "get", "get", "runs",
+                    "get", "runs", "mtw_result", "get", "runs",
                 ])
                 self.assertEqual(item["metadata"]["mtw_result"], "t:wait_guard")
+
+    def test_worker_submit_confirms_lost_ack_without_repeating_writes(self):
+        import dispatch_runtime
+
+        io, item, reply = self.qa_assignment("t")
+        events = []
+
+        def cli(*args, stdin=None):
+            op = self.submit_event(args)
+            events.append(op)
+            if op == "comment":
+                return {"id": "c"}
+            result = io.cli(*args)
+            if op in ("mtw_submit_comment", "mtw_result"):
+                raise RuntimeError("503 service unavailable")
+            return result
+
+        done = dispatch_runtime.worker_submit(cli, "qa", "t", "qa", "agent-qa", "retry", comment_file=reply)
+        self.assertEqual(done["run"], "r")
+        self.assertEqual(item["metadata"]["mtw_result"], "t:retry")
+        self.assertEqual(events, ["get", "runs", "comment", "mtw_submit_comment", "get", "runs",
+                                  "mtw_result", "get", "runs"])
+
+    def test_worker_submit_never_overwrites_a_result_or_follows_a_replacement_run(self):
+        import dispatch_runtime
+
+        for fault in ("result", "retry", "late_retry"):
+            with self.subTest(fault=fault):
+                io, item, reply = self.qa_assignment("t")
+
+                def cli(*args, stdin=None):
+                    op = self.submit_event(args)
+                    if op == "comment":
+                        return {"id": "c"}
+                    if op == ("mtw_result" if fault == "late_retry" else "mtw_submit_comment"):
+                        if fault == "result":
+                            item["metadata"]["mtw_result"] = "t:human"
+                        else:
+                            io.runs["qa"][0]["status"] = "failed"
+                            io.runs["qa"].append(dict(id="retry", agent_id="agent-qa", status="running",
+                                                     parent_task_id="r", attribution={"retry_of_task_id": "r"}))
+                    return io.cli(*args)
+
+                with patch.object(dispatch_runtime, "wake_dispatch") as wake, self.assertRaises(ValueError):
+                    dispatch_runtime.worker_submit(cli, "qa", "t", "qa", "agent-qa", "retry", comment_file=reply)
+                wake.assert_not_called()
+                self.assertEqual(item["metadata"].get("mtw_result"),
+                                 {"result": "t:human", "late_retry": "t:retry"}.get(fault))
 
     def test_worker_submit_rejects_invalid_comment_readback_or_run(self):
         import dispatch_runtime

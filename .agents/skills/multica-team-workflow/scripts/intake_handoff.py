@@ -102,6 +102,9 @@ def parse_intake_requests(raw: Any) -> dict[str, Any] | None:
             or not isinstance(title, str) or not title.strip()
         ):
             return None
+        cid = entry.get("comment_id")
+        if cid and (not isinstance(cid, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,79}", cid)):
+            return None
         raw_body = entry.get("body")
         if raw_body is not None and (not isinstance(raw_body, str) or not raw_body.strip()):
             return None
@@ -171,6 +174,8 @@ def _verify_issuebot_owner(
         stage=INTAKE_STAGE, forbid_result=True, issue=issue,
         error_message="Issuebot intake handoff ticket or ownership mismatch",
     )
+    if "input" in claim and claim["input"] != meta.get("mtw_intake_requests"):
+        raise ValueError("Staged requests changed after Issuebot assignment")
     return item, claim, meta
 
 
@@ -366,14 +371,32 @@ def inspect_handoff(
         raise ValueError("Missing or malformed mtw_intake_requests on exploration session")
 
     comments_by_id: dict[str, str] = {}
-    need_comments = any(item.get("comment_id") for item in reqs["items"])
-    if need_comments:
+    missing: set[str] = set()
+    requested = {entry["comment_id"] for entry in reqs["items"] if entry.get("comment_id") and not entry.get("body")}
+    if requested:
         raw_comments = cli("issue", "comment", "list", issue_id) or []
         if isinstance(raw_comments, dict):
             raw_comments = raw_comments.get("comments") or []
         for c in raw_comments:
-            if isinstance(c, dict) and isinstance(c.get("id"), str):
+            if (isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] in requested
+                    and c.get("issue_id", issue_id) == issue_id and not c.get("parent_id")
+                    and not c.get("deleted_at") and not c.get("content_truncated")):
                 comments_by_id[c["id"]] = str(c.get("content") or "")
+
+        # The default list is paginated. Retrieve only missing roots, never
+        # scan the entire history or substitute a similarly titled comment.
+        def fetch_root(cid):
+            rows = cli("issue", "comment", "list", issue_id, "--thread", cid, "--tail", "0")
+            if isinstance(rows, dict):
+                rows = rows.get("comments")
+            matches = [r for r in rows or [] if isinstance(r, dict) and r.get("id") == cid
+                       and r.get("issue_id") == issue_id and not r.get("parent_id")
+                       and not r.get("deleted_at") and not r.get("content_truncated")]
+            return str(matches[0].get("content") or "") if len(matches) == 1 else ""
+
+        missing = requested - comments_by_id.keys()
+        if missing:
+            comments_by_id.update(multica_api.parallel_reads({cid: lambda c=cid: fetch_root(c) for cid in missing}))
 
     carrier_desc = str(issue.get("description") or "")
     hydrated = []
@@ -384,7 +407,7 @@ def inspect_handoff(
             lines = raw_content.splitlines()
             if lines and lines[0].startswith(DRAFT_MARKER_PREFIX + item["id"] + " "):
                 body = "\n".join(lines[1:]).strip()
-            else:
+            elif item["comment_id"] not in missing and not raw_content.startswith(DRAFT_MARKER_PREFIX):
                 body = raw_content.strip()
         if not body and reqs.get("source") == "explorebot":
             body = _extract_explorebot_draft_body(carrier_desc, item)
