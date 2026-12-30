@@ -115,6 +115,10 @@ def _files(root, *, use_cache=True):
 
 def _version(files):
     manifest = {name: hashlib.sha256(body).hexdigest() for name, body in files.items()}
+    return _manifest_version(manifest)
+
+
+def _manifest_version(manifest):
     return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:24]
 
 
