@@ -18,6 +18,7 @@ CAPACITY_MARKER = "MTW_NATIVE_QA_CAPACITY_MIGRATION 1"
 HISTORY_MARKER = "MTW_NATIVE_QA_REVIEWED_HISTORY 1"
 ROOM_MARKER = "MTW_NATIVE_QA_ROOM_IDENTITY 1"
 D20_MARKER = "MTW_NATIVE_QA_D20_FORMULA 1"
+WORLDBOOK_MARKER = "MTW_NATIVE_QA_CONDITIONAL_WORLDBOOK 1"
 MATRIX_DEPS_MARKER = "MTW_NATIVE_QA_PRIVATE_BACKEND 1"
 # Informational only. Dialogue checks never gate dispatch or change retry timing.
 DIALOGUE_CONTINUITY_MARKER = "MTW_NATIVE_QA_DIALOGUE_CONTINUITY 1"
@@ -342,6 +343,7 @@ def runner_supported(worker, case):
 
 _SUPPLEMENTAL = {
     ("v3-opening-setup-d20-worldbook", "d20-formula-check"): ("d20-formula", set()),
+    ("v3-opening-setup-d20-worldbook", "conditional-worldbook"): ("conditional-worldbook", set()),
     ("creator-deck-editor-draft-recovery", "v3-recompile-room-identity"): ("v3-room-identity", set()),
     ("v3-official-reviewed-pack-actions", "historical-release"): ("historical-reviewed-release", set()),
     ("save-manager-resume-layout", "capacity-migration"): ("capacity-migration", set()),
@@ -365,10 +367,12 @@ def supplemental_case(fid, path, requirements):
 
 
 def supplemental_supported(worker, case):
-    if case in {"v3-room-identity", "historical-reviewed-release", "capacity-migration"} and not worker.get("private_backend_qa"):
+    if case in {"v3-room-identity", "historical-reviewed-release", "capacity-migration", "conditional-worldbook"} and not worker.get("private_backend_qa"):
         return False
     if case == "d20-formula":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("d20_qa"))
+    if case == "conditional-worldbook":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("conditional_worldbook_qa"))
     if case == "v3-room-identity":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("room_identity_qa"))
     if case == "historical-reviewed-release":

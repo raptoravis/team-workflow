@@ -58,7 +58,8 @@ CAPACITY_MIGRATION = "capacity-migration"
 HISTORICAL_REVIEW = "historical-reviewed-release"
 ROOM_IDENTITY = "v3-room-identity"
 DIALOGUE_CONTINUITY = "dialogue-continuity"
-BACKEND_ONLY_MATRICES = frozenset({CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY})
+CONDITIONAL_WORLDBOOK = "conditional-worldbook"
+BACKEND_ONLY_MATRICES = frozenset({CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY, CONDITIONAL_WORLDBOOK})
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -143,12 +144,18 @@ DIALOGUE_CONTINUITY_CASES = DIALOGUE_CONTINUITY_UPSTREAM_CASES + (
     "test_mtw_partial_and_last_transfer_http_continuity",
     "test_mtw_failed_or_replayed_transfer_does_not_duplicate_or_pollute",
 )
+CONDITIONAL_WORLDBOOK_CASES = (
+    "test_book_315",
+    "test_mtw_conditional_worldbook_conditions_and_budget",
+    "test_mtw_conditional_worldbook_isolation_and_fault_recovery",
+)
 FIXED_CASES = {
     "interaction-consent": ("test_consent_flow[refuse]", "test_consent_flow[agree]",
                             "test_consent_controls_real_delivery_and_replay_cannot_duplicate",
                             "test_consent_http_owner_replay_and_untrusted_response_rejection",
                             "test_stale_consent_request_cannot_apply_after_revision_changes"),
     DIALOGUE_CONTINUITY: DIALOGUE_CONTINUITY_CASES,
+    CONDITIONAL_WORLDBOOK: CONDITIONAL_WORLDBOOK_CASES,
     ROOM_IDENTITY: ROOM_CASES,
     HISTORICAL_REVIEW: HISTORY_CASES,
     CAPACITY_MIGRATION: CAPACITY_CASES,
@@ -167,6 +174,10 @@ PYTEST = {
     DIALOGUE_CONTINUITY: [
         *("test_v3_dialogue_continuity.py::" + name for name in DIALOGUE_CONTINUITY_UPSTREAM_CASES),
         "test_mtw_dialogue_continuity.py",
+    ],
+    CONDITIONAL_WORLDBOOK: [
+        "test_v3_opening.py::test_book_315",
+        "test_mtw_conditional_worldbook.py",
     ],
     ROOM_IDENTITY: ["creator/test_v3_framework_preserves_draft_edits.py::" + name for name in ROOM_CASES],
     HISTORICAL_REVIEW: ["test_historical_save_api_pinning.py::test_bootstrap_pins_historical_non_host_and_host_without_rewriting", "test_mtw_reviewed_history.py"],
@@ -2448,6 +2459,369 @@ def test_mtw_unmatched_history_preserves_authored_pack(tmp_path, reads):
 """
 
 
+CONDITIONAL_WORLDBOOK_TEST = r"""
+# MTW synthetic conditional worldbook fixture. Uses real worldbook routing, staged director prompts,
+# temporary SQLite, /api/game/bootstrap, and /api/game/save.
+import asyncio
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+import app.main as main
+from app.ai_director import staged
+from app.ai_director.generate import AIDirectorUnavailable
+from app.context import trusted_turn
+from app.core.llm import use_sandbox_llm
+from app.rules.core import fresh_state
+from app.storage import SaveOwner, read, write
+from tests.fixtures_v3 import waterworld_pack
+from tests.test_director_staged import body
+
+
+def _record(entry):
+    target = Path(os.environ["MTW_CONDITIONAL_WORLDBOOK_PROOF"])
+    with target.open("a", encoding="utf8") as stream:
+        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _leaf(path, value, op="eq"):
+    return {"path": path, "op": op, "value": value}
+
+
+def _worldbook_fixture():
+    pack = waterworld_pack()
+    state = fresh_state(pack)
+    hit_room = state["currentRoomId"]
+    hit_room_ent = next((e for e in pack["entities"] if e.get("id") == hit_room), None)
+    other_rooms = [e["id"] for e in pack["entities"] if e.get("kind") in ("room", "location") and e.get("id") != hit_room]
+    if other_rooms:
+        miss_room = other_rooms[0]
+    else:
+        miss_room = "room_miss_corridor"
+        extra_room = deepcopy(hit_room_ent) if isinstance(hit_room_ent, dict) else {"kind": "room", "name": "Miss Corridor"}
+        extra_room["id"] = miss_room
+        pack["entities"].append(extra_room)
+
+    state["stats"] = {"insight": 7}
+    state.setdefault("daily", {})["day"] = 105
+    state["timeSlotIndex"] = 2
+    pack["manifest"]["stats"] = {"insight": 7}
+
+    expected_rows = [
+        {"id": "wb_kw_hit", "priority": 100, "text": "WB_TOKEN_KW_HIT",
+         "when": _leaf("keywords", "Lantern", "contains")},
+        {"id": "wb_stat_hit", "priority": 90, "text": "WB_TOKEN_STAT_HIT",
+         "when": _leaf("stats.insight", 7, "gte")},
+        {"id": "wb_loc_hit", "priority": 80, "text": "WB_TOKEN_LOC_HIT",
+         "when": _leaf("location", hit_room)},
+        {"id": "wb_cal_day_hit", "priority": 75, "text": "WB_TOKEN_CAL_DAY_HIT",
+         "when": _leaf("calendar.day", 105)},
+        {"id": "wb_cal_year_hit", "priority": 70, "text": "WB_TOKEN_CAL_YEAR_HIT",
+         "when": _leaf("calendar.year", 2041)},
+        {"id": "wb_cal_slot_hit", "priority": 65, "text": "WB_TOKEN_CAL_SLOT_HIT",
+         "when": _leaf("calendar.slot", 2)},
+        {"id": "wb_fill_1", "priority": 60, "text": "WB_TOKEN_FILL_1",
+         "when": _leaf("location", hit_room)},
+        {"id": "wb_fill_2", "priority": 50, "text": "WB_TOKEN_FILL_2",
+         "when": _leaf("location", hit_room)},
+        {"id": "wb_fill_3", "priority": 40, "text": "WB_TOKEN_FILL_3",
+         "when": _leaf("location", hit_room)},
+        {"id": "wb_fill_4", "priority": 30, "text": "WB_TOKEN_FILL_4",
+         "when": _leaf("location", hit_room)},
+    ]
+    expected_selected = [{"id": row["id"], "text": row["text"]} for row in expected_rows]
+    budget = len(json.dumps({"worldbook": expected_selected})) + 32
+    oversize_entry = {
+        "id": "wb_oversize",
+        "priority": 999,
+        "text": "WB_TOKEN_OVERSIZE_" + ("X" * (budget + 128)),
+        "when": _leaf("location", hit_room),
+    }
+    capped_entry = {
+        "id": "wb_fill_5_capped",
+        "priority": 20,
+        "text": "WB_TOKEN_FILL_5_CAPPED",
+        "when": _leaf("location", hit_room),
+    }
+    miss_entries = [
+        {"id": "wb_kw_miss", "priority": 200, "text": "WB_TOKEN_KW_MISS",
+         "when": _leaf("keywords", "unmentioned_sigil", "contains")},
+        {"id": "wb_stat_miss", "priority": 190, "text": "WB_TOKEN_STAT_MISS",
+         "when": _leaf("stats.insight", 12, "gte")},
+        {"id": "wb_loc_miss", "priority": 180, "text": "WB_TOKEN_LOC_MISS",
+         "when": _leaf("location", "room_unreachable_vault")},
+        {"id": "wb_cal_miss", "priority": 170, "text": "WB_TOKEN_CAL_MISS",
+         "when": _leaf("calendar.day", 999)},
+    ]
+    # Deliberately store unsorted entries to verify priority descending selection.
+    entries = list(reversed(expected_rows)) + [oversize_entry, capped_entry] + miss_entries
+    pack["manifest"]["worldbook"] = {
+        "tokenBudget": budget,
+        "limit": 10,
+        "startYear": 2040,
+        "daysPerYear": 100,
+        "entries": entries,
+    }
+    miss_npc = "npc_su"
+    other_npc = next(
+        (
+            (e["id"], e.get("room_id") or e.get("roomId") or e.get("location"))
+            for e in pack["entities"]
+            if e.get("kind") == "npc"
+            and (e.get("room_id") or e.get("roomId") or e.get("location"))
+            and (e.get("room_id") or e.get("roomId") or e.get("location")) != hit_room
+        ),
+        None,
+    )
+    if other_npc:
+        miss_npc, miss_room = other_npc
+    miss_state = deepcopy(state)
+    miss_state.update(currentRoomId=miss_room, stats={"insight": 1}, timeSlotIndex=0)
+    miss_state.setdefault("daily", {})["day"] = 5
+    for loc_key in ("npcLocations", "npcPositions", "npcRooms"):
+        if isinstance(miss_state.get(loc_key), dict):
+            other_loc = next(((nid, rid) for nid, rid in miss_state[loc_key].items() if rid and rid != hit_room), None)
+            if other_loc:
+                miss_npc, miss_room = other_loc
+                miss_state["currentRoomId"] = miss_room
+            else:
+                miss_state[loc_key][miss_npc] = miss_room
+    if isinstance(miss_state.get("npcs"), dict) and isinstance(miss_state["npcs"].get(miss_npc), dict):
+        for rk in ("roomId", "room_id", "location"):
+            if rk in miss_state["npcs"][miss_npc]:
+                miss_state["npcs"][miss_npc][rk] = miss_room
+    return pack, state, miss_state, miss_npc, expected_selected, budget
+
+
+def _run_speech(pack, state, player_text, *, npc_id="npc_su", protocol="line", scene=True, outage=False):
+    request = trusted_turn({
+        **body(),
+        "stateRevision": state["revision"],
+        "choiceContractVersion": 1,
+        "serverContext": True,
+        "settleWithTurn": True,
+        "dialoguePipelineVersion": 2,
+        "npcContext": {"id": npc_id},
+    }, state, pack, None)
+    request.pop("resolvedAction", None)
+    request["appraisalTarget"] = {"playerText": player_text}
+    request.update(
+        _v3Pack=pack,
+        _v3State=state,
+        _combinedPublicTurn=True,
+        _clientAmbientNpcActions=True,
+        _v3SceneConversation=scene,
+    )
+    if scene:
+        request["_v3SceneFreeInputText"] = player_text
+    else:
+        request["_v3FreeInputText"] = player_text
+    if protocol == "json":
+        request["_v3SpeechProtocol"] = "json"
+    seen = []
+
+    async def receive(req):
+        messages = json.loads(req.content)["messages"]
+        if '"v3SceneBrief"' in messages[-1]["content"]:
+            if outage:
+                return httpx.Response(503, json={"error": "simulated_upstream_unavailable"})
+            seen.append(messages)
+            text = json.dumps({
+                "npcTurn": {"segments": [{"kind": "narration" if scene else "speech",
+                                          "text": "海风吹过走廊。" if scene else "我记得那盏灯。"}],
+                            "emotionTag": "neutral", "referencedFactIds": []},
+                "relationshipAppraisal": "neutral",
+                "conversationStatus": "open",
+                "options": [],
+            })
+        elif "<output_protocol>" in messages[0]["content"]:
+            if outage:
+                return httpx.Response(503, json={"error": "simulated_upstream_unavailable"})
+            seen.append(messages)
+            text = ("海风吹过走廊。" if scene else "我记得那盏灯。") + '\n#meta {"emotion":"neutral","appraisal":"neutral","facts":[]}'
+        else:
+            text = json.dumps({"actions": [], "proposals": [], "conversationStatus": "open", "consistent": True})
+        return httpx.Response(200, json={
+            "model": "deepseek-chat",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 12, "total_tokens": 112},
+        })
+
+    with use_sandbox_llm("deepseek", "deepseek-chat", "offline-fixture"):
+        asyncio.run(staged.generate_staged(request, transport=httpx.MockTransport(receive)))
+    assert seen
+    injected = []
+    for messages in seen:
+        assert "WB_TOKEN_" not in str(messages[:-1])
+        turn = messages[-1]["content"]
+        if protocol == "json":
+            context = json.loads(turn)["v3SceneBrief"]
+        else:
+            assert '"v3SceneBrief"' not in turn
+            context = next(
+                (json.loads(line[line.index("{"):]) for line in turn.splitlines()
+                 if "{" in line and ('"worldbook":' in line or '"stats":' in line)),
+                {},
+            )
+        injected.append((context.get("worldbook", []), turn))
+    return injected
+
+
+def test_mtw_conditional_worldbook_conditions_and_budget(monkeypatch):
+    monkeypatch.delenv("DOKI_V3_SPEECH_PROTOCOL", raising=False)
+    pack, hit_state, miss_state, miss_npc, expected_selected, budget = _worldbook_fixture()
+    expected_ids = [row["id"] for row in expected_selected]
+    assert len(expected_ids) == 10
+
+    for protocol, scene in (("line", True), ("json", False)):
+        hit_calls = _run_speech(pack, hit_state, "Ask about the glowing lantern ahead.",
+                                protocol=protocol, scene=scene)
+        for selected, turn in hit_calls:
+            assert selected == expected_selected
+            assert len(json.dumps({"worldbook": selected})) <= budget
+            assert "WB_TOKEN_OVERSIZE_" not in turn
+            assert "WB_TOKEN_FILL_5_CAPPED" not in turn
+            for miss_token in ("WB_TOKEN_KW_MISS", "WB_TOKEN_STAT_MISS", "WB_TOKEN_LOC_MISS", "WB_TOKEN_CAL_MISS"):
+                assert miss_token not in turn
+            assert turn.count("WB_TOKEN_") == 10
+
+        miss_calls = _run_speech(pack, miss_state, "Quiet corridor with no clues.",
+                                 npc_id=miss_npc, protocol=protocol, scene=scene)
+        for selected, turn in miss_calls:
+            assert selected == []
+            assert "WB_TOKEN_" not in turn
+
+    _record({
+        "case": "conditions_and_budget",
+        "hit_count": len(expected_selected),
+        "hit_ids": expected_ids,
+        "miss_count": 0,
+        "oversize_skipped": True,
+        "capped_at_ten": True,
+        "protocols_checked": ["line", "json"],
+    })
+
+
+def test_mtw_conditional_worldbook_isolation_and_fault_recovery(tmp_path, monkeypatch):
+    monkeypatch.delenv("DOKI_V3_SPEECH_PROTOCOL", raising=False)
+    pack, hit_state, miss_state, miss_npc, expected_selected, _ = _worldbook_fixture()
+    monkeypatch.setenv("LLM_QUOTA_BACKEND", "memory")
+    monkeypatch.setattr(main, "pack_data", lambda *args, **kwargs: deepcopy(pack))
+    app = main.create_app(f"sqlite:///{(tmp_path / 'worldbook.db').as_posix()}")
+    guest = str(uuid4())
+    owner = SaveOwner(guest_key=guest)
+    pid = pack["packId"]
+    with app.state.sessions.begin() as db:
+        write(db, owner, pid, dict(state=hit_state, journal=main.empty_journal(), paused=None))
+
+    def stored_snapshot():
+        with app.state.sessions() as db:
+            st = read(db, owner, pid)["state"]
+            return {k: st.get(k) for k in ("revision", "turn", "knowledge", "memories", "flags")}
+
+    before_stored = stored_snapshot()
+    with TestClient(app, headers={"X-Guest-Key": guest, "X-Doki-State-Mode": "full"}) as client:
+        boot = client.get("/api/game/bootstrap", params={"packId": pid})
+        assert boot.status_code == 200
+        boot_json = boot.json()
+        boot_manifest = (boot_json.get("pack") or boot_json).get("manifest")
+        assert isinstance(boot_manifest, dict) and boot_manifest.get("actionRulesVersion") == 3
+        assert "worldbook" not in boot_manifest
+        assert "WB_TOKEN_" not in json.dumps(boot_json, ensure_ascii=False)
+
+        before_save = client.get("/api/game/save", params={"packId": pid})
+        assert before_save.status_code == 200
+        before_knowledge = deepcopy(before_save.json()["state"].get("knowledge", []))
+
+        hit_calls = _run_speech(pack, hit_state, "Ask about the glowing lantern ahead.", protocol="line", scene=True)
+        assert all(selected == expected_selected for selected, _ in hit_calls)
+        miss_calls = _run_speech(pack, miss_state, "Quiet corridor with no clues.", npc_id=miss_npc, protocol="line", scene=True)
+        assert all(selected == [] for selected, _ in miss_calls)
+
+        after_turns = client.get("/api/game/save", params={"packId": pid})
+        assert after_turns.status_code == 200
+        assert after_turns.json()["state"].get("knowledge", []) == before_knowledge
+        assert "WB_TOKEN_" not in json.dumps(after_turns.json(), ensure_ascii=False)
+        assert stored_snapshot() == before_stored
+
+        with pytest.raises(AIDirectorUnavailable) as raised:
+            _run_speech(pack, hit_state, "Ask about the glowing lantern ahead.",
+                        protocol="line", scene=True, outage=True)
+        failure = raised.value
+        assert failure.code == "ai_upstream_busy"
+        assert failure.diagnostics["stage"] == "speech"
+        assert failure.diagnostics["upstreamStatus"] == 503
+        assert stored_snapshot() == before_stored
+
+        recovered_calls = _run_speech(pack, hit_state, "Ask about the glowing lantern ahead.",
+                                      protocol="json", scene=False, outage=False)
+        assert all(selected == expected_selected for selected, _ in recovered_calls)
+        after_recovery = client.get("/api/game/save", params={"packId": pid})
+        assert after_recovery.status_code == 200
+        assert after_recovery.json()["state"].get("knowledge", []) == before_knowledge
+        assert stored_snapshot() == before_stored
+
+    _record({
+        "case": "isolation_and_fault_recovery",
+        "bootstrap_status": boot.status_code,
+        "bootstrap_worldbook_stripped": True,
+        "save_status": after_recovery.status_code,
+        "knowledge_unchanged": True,
+        "fault_code": failure.code,
+        "fault_stage": failure.diagnostics["stage"],
+        "upstream_status": failure.diagnostics["upstreamStatus"],
+        "recovered_after_fault": True,
+    })
+"""
+
+
+def _validate_conditional_worldbook_proof(proof_path):
+    expected_ids = [
+        "wb_kw_hit", "wb_stat_hit", "wb_loc_hit", "wb_cal_day_hit", "wb_cal_year_hit",
+        "wb_cal_slot_hit", "wb_fill_1", "wb_fill_2", "wb_fill_3", "wb_fill_4",
+    ]
+    expected = {
+        "conditions_and_budget": dict(
+            hit_count=10,
+            hit_ids=expected_ids,
+            miss_count=0,
+            oversize_skipped=True,
+            capped_at_ten=True,
+            protocols_checked=["line", "json"],
+        ),
+        "isolation_and_fault_recovery": dict(
+            bootstrap_status=200,
+            bootstrap_worldbook_stripped=True,
+            save_status=200,
+            knowledge_unchanged=True,
+            fault_code="ai_upstream_busy",
+            fault_stage="speech",
+            upstream_status=503,
+            recovered_after_fault=True,
+        ),
+    }
+    require(proof_path.is_file(), "missing conditional-worldbook proof")
+    by_case = {}
+    for line in proof_path.read_text(encoding="utf8").splitlines():
+        row = json.loads(line)
+        case = row.get("case") if isinstance(row, dict) else None
+        require(isinstance(case, str) and case in expected and case not in by_case,
+                "unexpected conditional-worldbook proof section")
+        fields = expected[case]
+        require(row == dict(case=case, **fields)
+                and all(type(row[k]) is type(v) for k, v in fields.items()),
+                "invalid conditional-worldbook proof")
+        by_case[case] = row
+    require(by_case.keys() == expected.keys(), "incomplete conditional-worldbook proof")
+    return by_case
+
+
 def _validate_dialogue_continuity_proof(proof_path):
     expected = {
         "partial_and_last_transfer": dict(
@@ -2530,6 +2904,9 @@ def run_backend(case, backend, python, env):
     if case == DIALOGUE_CONTINUITY:
         with (backend / "tests/test_mtw_dialogue_continuity.py").open("xb") as fixture:
             fixture.write((HERE / "isolated_dialogue.py").read_bytes())
+    if case == CONDITIONAL_WORLDBOOK:
+        with (backend / "tests/test_mtw_conditional_worldbook.py").open("x", encoding="utf8") as fixture:
+            fixture.write(CONDITIONAL_WORLDBOOK_TEST)
     if case == LEGACY_NAME:
         with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
             fixture.write(LEGACY_NAME_BACKEND)
@@ -2588,6 +2965,11 @@ def run_backend(case, backend, python, env):
             require(not proof.exists(), "stale dialogue-continuity proof")
             env["MTW_DIALOGUE_CONTINUITY_PROOF"] = str(proof)
             args.extend(["--basetemp", backend.parent / "dialogue-continuity-data"])
+        if case == CONDITIONAL_WORLDBOOK:
+            proof = backend.parent / "conditional-worldbook-proof.ndjson"
+            require(not proof.exists(), "stale conditional-worldbook proof")
+            env["MTW_CONDITIONAL_WORLDBOOK_PROOF"] = str(proof)
+            args.extend(["--basetemp", backend.parent / "conditional-worldbook-data"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -2614,6 +2996,9 @@ def run_backend(case, backend, python, env):
             details["payoff_proof"] = _validate_npc_payoff_refresh_proof(Path(env["MTW_NPC_PAYOFF_PROOF"]))
         if case == DIALOGUE_CONTINUITY:
             details["continuity_proof"] = _validate_dialogue_continuity_proof(proof)
+            details.update(supplemental_only=True, browser_verified=False, live_model_verified=False)
+        if case == CONDITIONAL_WORLDBOOK:
+            details["worldbook_proof"] = _validate_conditional_worldbook_proof(proof)
             details.update(supplemental_only=True, browser_verified=False, live_model_verified=False)
         return details
     if case == TIME_BINDING:

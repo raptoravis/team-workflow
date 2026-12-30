@@ -357,7 +357,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
     return (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         "除下述 time-binding、encounter 和 handover-with-cards 专项补验外，仅 claim.isolated_case 有值时，先核对本票、原单范围和部署，按下列隔离流程补验，优先于普通网页步骤。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
         "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、interaction-consent、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
@@ -460,6 +460,9 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "capacity-migration、v3-room-identity、historical-reviewed-release 三套纯后端矩阵在临时目录提取同 SHA 后，使用 uv --frozen 和 Python 3.12 准备私有解释器，不启动前端或本地网页服务；回读 backend_environment.frontend_started=false。其他带前端的隔离入口仍借用同 SHA 受管服务依赖。所有准备均由受管脚本完成，只读仓库不需要 backend/.venv 或 frontend/node_modules，不要自行安装或改仓库。\n"
         "隔离测试结束若版本漂移或版本核验失败，入口仍退出失败且不生成验收 result.json；只在本次 evidence 目录保留 failure.json（passed=false、eligible_for_acceptance=false），用于回填原 SHA 的错误分类和用例诊断，不能作为通过证据。\n"
         "后端文件守卫统一使用已锁定环境中的 tzdata 包，清空宿主机时区路径与缓存，不授权系统时区目录读取。私有矩阵回执包含 backend_environment.timezone_source=packaged_tzdata；若仍有文件拒绝，回填 backend_diagnostics.guard_sources 的脱敏来源类别，禁止关闭守卫或开放整个系统目录。\n"
+        "仅 v3-opening-setup-d20-worldbook / conditional-worldbook：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证条件世界书路由、预算裁剪、知识栏隔离与故障恢复（不要因公开/私有剧本缺少 manifest.worldbook 报 wait_fixture）：\n"
+        f'python "{Path(scripts_dir) / "isolated_qa.py"}" --repo-dir "{repo}" --case conditional-worldbook --expected-sha DEPLOYED_SHA\n'
+        "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行 3 项用例（含上游 test_book_315 及合成条件/预算与隔离/503 故障恢复测试）：核对关键词（大小写无关）、属性（stats.*）、地点（location）与日历（calendar.{day,year,slot}）命中/未命中、按优先级降序最多 10 条注入 line/json 最终台词模型上下文、超 tokenBudget 条目整条跳过且低优先级小条目可入选、/api/game/bootstrap 剥离 worldbook、对话及 503 故障恢复前后 state.knowledge 与持久化存档无写入。回读 result.json 核对 passed=true、pytest=3、cases、worldbook_proof 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。报告须注明隔离合成夹具边界（未覆盖真实线上模型或已发布含世界书剧本）；入口就绪且票据匹配时勿再报 wait_fixture。\n"
         "仅 v3-opening-setup-d20-worldbook / d20-formula-check 使用 openQA(repo,runId,sha,{fixture:'d20-formula'})；调用 qa.fixture.d20Formula('pass'|'fail') 得到专用合成剧本的 path、tool_id 与 expected，再打开 qa.origin+path，在 390×844 和宽屏实点该工具。样本经真实产品编译，默认属性6、技能1、修正-1、DC15，成功率60%；用普通确定性种子准备成功与失败开局，未强制结算或伪造 API 响应。核对真实结算为 D20+6+1-1≥15、skill/mods 标签、公式条、3D 骰子及失败后无旧重投/教训加成，检查幂等重放和页面异常。两后端为同 SHA 独立进程、临时 SQLite 合成账号与素材，报告明确合成剧本边界，不声称真实官方样本覆盖。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
         f'python "{Path(scripts_dir) / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
