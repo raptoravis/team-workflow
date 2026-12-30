@@ -171,6 +171,7 @@ def template(name: str) -> str:
                     "扩展失败先单次复跑并用 git archive 导出完整 BASE 树对照：BASE 过而候选败报 reject/regression；"
                     "testcase 一阶段属测试自身缺陷（含选择器/等待错误）留证报 reject 退回，缺权限/环境/决策仍停。"
                     "二阶段同特征走 --baseline-report；多文件 pytest 可 -n auto 并行，等待勿发多余回合。"
+                    "补跑重型 pytest/vitest 须避开与 run-checks/npm ci 并行重叠。若 run-checks 或补跑仅因共享宿主机负载导致与本单改动无关的瞬时定时/并发峰值/超时波动（单跑原用例通过或跨轮失败项漂移，无确定性失败及候选独有失败），保持原阈值不删改或跳过门禁，换新 --evidence-dir 干净重跑一次；若仍波动则留证报 --outcome retry 交调度冷却自动复验，勿直接报 human；确属候选回归、确定性环境故障或重试耗尽再分别报 reject/regression 或 human。"
                     "[基线回归]（MTW_BASELINE / mtw:source:verifybot）单的一阶段复验绑定登记工作树，无法跨 OS 切换主机；"
                     "若原失败属平台无关的业务逻辑或单测预期问题，在当前 OS 核实完整 BASE 复现同特征失败且候选修复通过（含标准检查），"
                     "注明跨 OS 复验范围即可 finalize，不得仅因宿主机 OS 与复测环境不同而报 human；"
