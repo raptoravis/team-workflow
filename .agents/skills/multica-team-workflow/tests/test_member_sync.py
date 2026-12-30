@@ -1,6 +1,8 @@
 """Member package and cross-node refresh contracts. All service operations are offline."""
 
 import copy
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -77,6 +79,23 @@ class MemberPackage(unittest.TestCase):
         for path, body in self.payload.items():
             (self.root / path).write_bytes(body)
         self.manifest = boot.load(self.root / "runtime.json")
+
+    def test_cleanup_summary_is_optional_numeric_only_and_separate_from_ready(self):
+        path = self.root / "dispatch-recovery.json"
+        with redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+            for value in ("{", "[]", '{"removed":"secret","queue":true}', "x" * 4097):
+                path.write_text(value)
+                boot.report_cleanup(self.root)
+            self.assertEqual(err.getvalue(), "")
+            path.write_text(json.dumps(dict(removed=2, worktrees=9, delta_bytes=-123, private="hidden",
+                                            last=dict(dirty=1, ignored="file", unknown=1))))
+            boot.report_cleanup(self.root)
+        self.assertFalse(out.getvalue())
+        prefix, data = err.getvalue().split(" ", 1)
+        self.assertEqual(prefix, "MTW_LOCAL_CLEANUP")
+        summary = json.loads(data)
+        self.assertGreaterEqual(summary.pop("age_s"), 0)
+        self.assertEqual(summary, dict(removed=2, worktrees=9, delta_bytes=-123, last_dirty=1))
 
     def test_byte_exact_including_mixed_newlines_and_existing_avatar(self):
         files = boot.unpack(self.root, self.manifest, self.version)

@@ -185,6 +185,7 @@ def render(state, role, agent, version, skill):
     header = header.replace(
         "不自行重装、不联网下载。", "不自行重装或另行下载。仅受管 prepare.py 可校验并补齐固定提交的公开头像。"
     )
+    header = header.replace("仅返回 MTW_WORKER_READY", "标准错误中的 MTW_LOCAL_CLEANUP 仅为本机统计。标准输出返回 MTW_WORKER_READY")
     rendered = re.sub(r'\bpython (?=(?:-B )?")', old["python"] + " ", rendered)
     credential, marker, body = rendered.partition("\n节点 ")
     require(marker and "【凭据保护】" in credential, "运行包节点模板边界变化")
