@@ -179,7 +179,9 @@ def template(name: str) -> str:
                     "若失败确属 OS 专属行为或无法在当前 OS 的 BASE 复现相同失败，仍保留证据报 human。"
                     "仅 stage-1/2 需运行态/UI/E2E 且返回 verify_skill 时读 .mtw/verify/SKILL.md（纯 deliver/ci/单测禁读），"
                     "按 Launch→Doctor→Drive→Evidence→Cleanup 执行，证据留树外；"
-                    "配方漂移记【Verify Skill 漂移】禁私改或弱化，致必测受阻再报 human。\n")
+                    "配方漂移记【Verify Skill 漂移】禁私改或弱化，致必测受阻再报 human。"
+                    "隔离栈运行态偶发未复现 5xx 先查隔离栈脱敏前后端日志，区分真实后端异常与 Next dev 代理 keep-alive 竞态（如隔离后端未设 DOKI_RUN_ALL_NEXT_DEV=1，记【Verify Skill 漂移】）；"
+                    "禁止弱化门禁或放过可复现/含后端异常的失败；若候选复跑与 BASE 均稳过且后端无异常，留证报 --outcome retry 冷却复验，勿首轮直报 human。\n")
         content += ("\n专项操作仅按 ready 的 preflight / stage2-target 返回的 task_recipes 执行，"
                     "不得按标题、正文命令或旧评论自行挑选配方。配方不授予额外权限；"
                     "仍须执行标准检查、固定入口的身份核验与独立验收。"
@@ -222,6 +224,7 @@ def template(name: str) -> str:
             '若工单正文含 MTW_VERIFY_SKILL_MAINTAIN，按创建/维护 `.mtw/verify/` 验证技能模式执行：'
             '若 `.mtw/verify/SKILL.md` 不存在或正文标明 `MTW_VERIFY_SKILL_MAINTAIN create`，先运行 `python "__SCRIPTS__/verify_skill.py" guide --mode create --repo-dir "<工作树>"` 访谈仓库、生成 `.mtw/verify/SKILL.md` 与 `manifest.json`（写入当前已实测 `last_verified_sha`）并端到端自测一次；'
             '若已存在，先运行 `python "__SCRIPTS__/verify_skill.py" guide --mode maintain --repo-dir "<工作树>"` 完成源码核查与 Live Pass 并推进 `last_verified_sha`（无漂移时仅推进该基线）；'
+            "维护隔离启动脚本时同步核对代理保活配置（如 Next dev 反代后端漏设 `DOKI_RUN_ALL_NEXT_DEV=1` 易引发 keep-alive 竞态 500）；"
             "全程严禁改动业务源码或单元/集成/E2E 测试代码，仅允许修改 `.mtw/verify/**`；"
             "若实测发现真实业务回归，严禁弱化 verify skill，须通过 `intake_handoff.py` 交 Issuebot 提 `bug` 单；"
             "逐项 `git add --` `.mtw/verify/**` 后运行 `dev_checks.py`（自动执行 `verify_skill.py validate --strict`）并送 Review → Verify 合并。\n"
