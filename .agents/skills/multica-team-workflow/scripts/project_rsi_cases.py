@@ -1205,8 +1205,9 @@ def deploy_patch(home, state, binding, root, api, authorize, *, verified_release
             and receipt.get("release", verified_release) == verified_release, "发布回执与验证版本不符")
     if receipt["status"] == "deployed":
         require(receipt.get("release") == verified_release, "缺少已部署版本")
-        return "deployed"
-    require(receipt["status"] == "published_local", "本地代码发布未完成")
+        if not binding.get("member_sync"):
+            return "deployed"
+    require(receipt["status"] in ("published_local", "deployed"), "本地代码发布未完成")
     source = Path(binding["source"])
     if (root / repair_git.RECORD).is_file():
         require(repair_git.git(repair_git.primary(source), "rev-parse", "main") == receipt.get("git_commit"),
@@ -1247,6 +1248,16 @@ def deploy_patch(home, state, binding, root, api, authorize, *, verified_release
                                      authority=lambda: check_project_binding(api, workers, state, state["owner"]))
         if gated:
             repair_push.before_deploy(binding, root, authorized_case, verified_release)
+        if binding.get("member_sync"):
+            import member_sync
+            from multica_api import uncached_reads
+            require(gated and receipt.get("git_commit"), "跨节点发布需要已验证的 main 提交")
+            with uncached_reads():
+                members = member_sync.sync(home, state, workers, roles, scripts.parent, verified_release,
+                                           binding, apply=True, authorize=authorize, commit=receipt["git_commit"])
+            require(set(members) == set(binding["member_sync"]) and
+                    all(v == verified_release for v in members.values()), "成员部署回执不完整")
+            receipt["members"] = members
         for change in changes:
             authorize()
             from contextlib import redirect_stdout

@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path
 
+import qa_paths
 from general_capacity import MARKER, PREFIX
 from general_quality import labels, time_of
 from installation_lock import installation_lock
@@ -201,6 +202,9 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
             (not stage or POLICY["stage_roles"].get(stage) == lane), "交接阶段不匹配")
     exhausted = (meta.get("mtw_native_retry_run") == claim["run_id"] and
                  int(meta.get("mtw_native_retries", 0)) >= POLICY["infrastructure_retry_budget"])
+    resume = qa_paths.resume_record(item) if lane == "qa" else None
+    continuation_exhausted = (resume and meta.get("mtw_result") == ticket + ":retry" and resume["ticket"] == ticket
+                              and resume["run"] == claim["run_id"] and resume["count"] == qa_paths.RESUME_LIMIT)
     wait = lane == "qa" and meta.get("mtw_result") in {
         ticket + ":" + code for code in ("wait_account", "wait_fixture", "wait_guard", "wait_benefit")}
     # A final reject is escalated without incrementing the last attempt label.
@@ -214,7 +218,8 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
                 and str(claim.get("input")).endswith(":" + candidate["raw"])
                 and not meta.get("mtw_published") and not meta.get("mtw_delivery"),
                 "复验需要未交付且审查通过的同一候选")
-    require(deploy or wait or exhausted or reverify or testcase_post_intake or meta.get("mtw_result") == ticket + ":human",
+    require(deploy or wait or exhausted or continuation_exhausted or reverify or testcase_post_intake
+            or meta.get("mtw_result") == ticket + ":human",
             "需要人工交接、重试耗尽或已转人工的 QA 等待")
     if stage == "mtw:verify:stage-2":
         pr, _, merged = str(meta.get("mtw_merged", "")).partition(":")

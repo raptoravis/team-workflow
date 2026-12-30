@@ -329,6 +329,8 @@ def refresh(home, repo, set_id, requested, *, apply=False, force=False):
             sync_general_patrol(home, state, scripts, api.cli, apply=False, force=force)
         for change in changes:
             print("Update", change.agent["name"], change.agent["status"])
+        from member_sync import manual
+        manual(home, state, workers, roles, Path(__file__).resolve().parents[1], scripts.parent.name, apply)
         if apply and (changes or wd_active or gp_active):
             require(runtime_scripts(home, apply=True) == scripts, "Runtime changed after preview")
             for change in changes:

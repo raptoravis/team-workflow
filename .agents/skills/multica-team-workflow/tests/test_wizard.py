@@ -3484,6 +3484,9 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
 
     def setUp(self):
         import cleanup as cleanup_mod
+        # Load the cleanup module before mocking workflow_access.roots. Its imported
+        # reference otherwise retains this test's mock in a reused contract worker.
+        import shared_cleanup  # noqa: F401
         import codex_binding
         import general_patrol_setup
         import native
@@ -3854,6 +3857,37 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
                           "--reuse", "--postfix=-{machine}", "--apply"])
         self.assertEqual(self.platform.agents[ids[0]]["name"], "mtw:RSI-alex-desk")
         self.assertEqual(self.platform.agents[ids[1]]["name"], "mtw:RSIFix-alex-desk")
+
+    def test_member_sync_is_signed_explicit_and_revocable(self):
+        import project_rsi_setup as rsi
+        import project_rsi_worktrees
+        from project_rsi_runtime import check_grant
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        path = self.admin_home / rsi.BINDING
+        state = api.load(self.admin_home / "native.json")
+        self.assertNotIn("member_sync", api.load(path))
+        with self.assertRaises(ValueError):
+            rsi.configure(self.admin_home, "sync", cli=self.platform.cli, sync_members=True)
+        target = {"qa-peer": {"role": "qa", "owner": "peer"}}
+        primary = self.admin_home.parent / "test-workflow"
+        (primary / project_rsi_worktrees.SKILL).mkdir(parents=True)
+        with (patch.object(project_rsi_worktrees, "primary", return_value=primary),
+              patch("node_refresh.installation", return_value=(state, {})),
+              patch("member_sync.enroll", return_value=target)):
+            rsi.configure(self.admin_home, "enable", apply=True, cli=self.platform.cli,
+                          repair_worktrees=True, repair_push=True)
+            before = path.read_bytes()
+            preview = rsi.configure(self.admin_home, "sync", cli=self.platform.cli, sync_members=True)
+            self.assertEqual(preview["sync_members"], 1)
+            self.assertEqual(path.read_bytes(), before)
+            rsi.configure(self.admin_home, "sync", apply=True, cli=self.platform.cli, sync_members=True)
+            rsi.configure(self.admin_home, "sync", apply=True, cli=self.platform.cli)
+            signed = api.load(path)
+            self.assertEqual(signed["member_sync"], target)
+            check_grant(state, signed, self.platform.cli)
+            rsi.configure(self.admin_home, "sync", apply=True, cli=self.platform.cli, sync_members=False)
+            self.assertNotIn("member_sync", api.load(path))
+            check_grant(state, api.load(path), self.platform.cli)
 
     def test_project_rsi_sync_refreshes_working_engineer_without_resuming_rules(self):
         import project_rsi_setup as rsi

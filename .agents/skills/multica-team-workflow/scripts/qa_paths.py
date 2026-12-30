@@ -3,6 +3,8 @@
 import json
 import re
 
+from native_contract import issue_meta, parse_json_str, parse_ticket
+
 
 PATH_MARKER = "MTW_NATIVE_QA_PATHS 1"
 DOKI_MARKER = "MTW_NATIVE_QA_DOKI 1"
@@ -29,6 +31,8 @@ FIXED_RUNNERS = {
     "guest-action-save", "legacy-name", "mobile-pkce-oauth",
 }
 REPAIR_KEY = "mtw_qa_repair"
+RESUME_KEY = "mtw_qa_resume"
+RESUME_LIMIT = 3
 DOKI = ("github.com/raptoravis/dokiworlds", "dev")
 CAPABILITIES = {"story_en", "story_zh", "free_story", "free_call"}
 UNAVAILABLE = {"ops_write", "paid", "advanced_mode", "remote_read_cache", "admin", "fresh_account", "login_flow"}
@@ -416,6 +420,19 @@ def repair_pending(item, scope, now):
 
 def supports(worker, path):
     return not path or (worker.get("qa_paths") and set(path["requires"]) <= worker["qa_capabilities"])
+
+
+def resume_record(item):
+    meta = issue_meta(item)
+    if RESUME_KEY not in meta:
+        return None
+    record = parse_json_str(meta[RESUME_KEY])
+    ticket = parse_ticket(record.get("ticket")) if isinstance(record, dict) else None
+    if (not ticket or ticket["role"] != "qa" or record.get("issue") != item["id"]
+            or not all(isinstance(record.get(k), str) and record[k] for k in ("daemon", "run"))
+            or type(record.get("count")) is not int or not 1 <= record["count"] <= RESUME_LIMIT):
+        raise ValueError("Invalid QA continuation")
+    return dict(record, agent=ticket["agent"])
 
 
 def valid_retry(record):

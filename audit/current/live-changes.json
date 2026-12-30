@@ -41,8 +41,8 @@
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "ae2f3eaf3b61c829fcf665f57951af59b960e845267c7bf0f30221e8448051dd",
-    "reason": "Make direct node refresh, preservation of active runs and restoration of prior admission explicit in skill discovery."
+    "live_sha256": "140d1b2e5fa67d9b3e1e2b690422ec2d2478bd7804c74053f890aafab3f3734a",
+    "reason": "Include cross-node runtime synchronization alongside direct refresh and admission checks."
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",

@@ -1736,6 +1736,15 @@ class NativeDispatcher:
         return qa_paths.supplemental_case(features[0], path, req)
 
     def _qa_predicate(self, item):
+        base = self._qa_capabilities(item)
+        resume = qa_paths.resume_record(item)
+        if not resume:
+            return base
+        # A slot number is local to a machine. Keep all ordinary capability checks.
+        return lambda w: (w["id"] == resume["agent"] and w.get("daemon_id") == resume["daemon"]
+                          and (base is None or base(w)))
+
+    def _qa_capabilities(self, item):
         if case := self._isolated_case(item):
             return lambda w: qa_paths.runner_supported(w, case)
         if sup := self._supplemental_case(item):
@@ -3579,12 +3588,20 @@ class NativeDispatcher:
             self.report["waiting"] += 1
             return False
 
+        if role == "qa" and issue_meta(item).get(qa_paths.RESUME_KEY) != issue_meta(fresh).get(qa_paths.RESUME_KEY):
+            return False
         isolated = self._isolated_case(fresh) if role == "qa" else None
         if isolated and not qa_paths.runner_supported(worker, isolated):
             return False
         now_ts = int(self.io.now().timestamp())
         ticket = f"{now_ts}.{uuid.uuid4().hex}.{role}.{worker['id']}"
         history = state["runs"] if self.runtime_home else self._issue_runs(item["id"], active=False)
+        if role == "qa" and (resume := qa_paths.resume_record(fresh)):
+            origin = next((r for r in history if r.get("id") == resume["run"]), None)
+            if (not origin or origin.get("status") != "completed" or origin.get("agent_id") != resume["agent"]
+                    or worker["id"] != resume["agent"] or worker.get("daemon_id") != resume["daemon"]):
+                self._blocked_handoff(fresh, "qa_resume_origin_mismatch")
+                return False
         prior_runs = [r["id"] for r in history if r.get("id")]
         claim = dict(
             ticket=ticket,
@@ -7041,6 +7058,39 @@ class NativeDispatcher:
         qa = self._settle_explore_and_intake(qa_items, creation_clear, pending)
         return self._dispatch_qa_sessions(**qa)
 
+    def _continue_qa(self, item, claim, run):
+        """A completed QA progress report gets a bounded continuation, never a worker cooldown."""
+        ticket = claim["ticket"]
+        try:
+            previous = qa_paths.resume_record(item)
+            path = qa_paths.read_marker(item)
+        except ValueError:
+            self._blocked_handoff(item, "invalid_qa_resume")
+            return
+        if not previous and ((self.repository, self.branch) != qa_paths.DOKI or not path
+                             or path["profile"] == "guest" or claim.get("isolated_case")):
+            return self._handle_terminal_without_result(item, claim, run)
+        daemon = self._runtimes_by_id.get(run.get("runtime_id"), {}).get("daemon_id")
+        if not daemon or (previous and (previous["agent"] != claim["agent"] or previous["daemon"] != daemon)):
+            self._blocked_handoff(item, "qa_resume_machine_unknown")
+            return
+        # Replay a partially written handoff once. A new ticket after manual release starts a new budget.
+        count = 1
+        if previous:
+            count = previous["count"]
+            if previous["ticket"] != ticket:
+                count = 1 if count == qa_paths.RESUME_LIMIT else count + 1
+        record = compact_json(dict(issue=item["id"], ticket=ticket, daemon=daemon, run=run["id"], count=count))
+        if count >= qa_paths.RESUME_LIMIT:
+            if issue_meta(item).get(qa_paths.RESUME_KEY) != record:
+                self._set_meta(item["id"], qa_paths.RESUME_KEY, record)
+            self._escalate_human(item, "qa_resume_exhausted", ticket=ticket, consume=True)
+            return
+        self._complete_handoff(item, ticket=ticket, next_status="todo", unassign=True,
+                               extra_meta={"mtw_native_retries": "0", qa_paths.RESUME_KEY: record},
+                               clear_meta=("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"))
+        return self._released_retry(item, claim, run, "qa_resume")
+
     def _settle_explore_and_intake(self, qa_items, creation_clear, pending, *, pending_intake=()):
         # Phase 1: handle in-flight / terminal QA & Issuebot-intake sessions
         unassigned_todo = []
@@ -7122,7 +7172,7 @@ class NativeDispatcher:
                             ticket=ticket,
                             next_status="done",
                             extra_meta={"mtw_native_retries": "0"},
-                            clear_meta=("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"),
+                            clear_meta=("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry", qa_paths.RESUME_KEY),
                         )
                     elif result == "intake":
                         self.report["unconsumed_handoffs"] += 1
@@ -7140,10 +7190,15 @@ class NativeDispatcher:
                                 next_key=f"{ticket}|{INTAKE_STAGE}|{_intake_evidence(raw_reqs)}",
                                 unassign=True,
                                 extra_meta={"mtw_native_retries": "0"},
-                                clear_meta=("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"),
+                                clear_meta=("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry", qa_paths.RESUME_KEY),
                             )
                             if ready:
                                 pending_intake.append(ready)
+                    elif result == "retry" and claim.get("role") == "qa" and run.get("status") == "completed":
+                        self.report["unconsumed_handoffs"] += 1
+                        ready = self._continue_qa(item, claim, run)
+                        if ready:
+                            unassigned_todo.append(ready)
                     elif (result in qa_paths.WAIT_SECONDS and claim.get("qa_paths") == 1
                           and run.get("status") == "completed" and not _is_refactor_qa_session(item)):
                         try:
