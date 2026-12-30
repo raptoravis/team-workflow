@@ -1,5 +1,6 @@
 """Recovery simulations for multi-write stage transitions."""
 import json
+from datetime import timedelta
 import subprocess
 from pathlib import Path
 import sys
@@ -11,6 +12,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 import dispatch_runtime
+import dispatch_metrics
 import intake_handoff
 import native_dispatch as nd
 import test_unified_intake as intake
@@ -58,6 +60,89 @@ class Handoff(unittest.TestCase):
                 run, = io.runs[iid]
                 self.assertEqual((claim["state"], claim["run_id"]), ("assigned", run["id"]))
                 self.assertEqual(sum(c[:3] == ("issue", "assign", iid) for c in io.calls), 1)
+
+    def test_creation_to_close_with_failed_start_ci_delay_and_lost_merge_ack(self):
+        cfg = fixtures.make_config()
+        io = fixtures.FakeIO(cfg)
+        item = io.add_issue("bug", labels=["mtw:type:bug", nd.QA_BUG_SOURCE_LABEL, "mtw:attempt:0"],
+                            metadata=dict(mtw_native_scope=io.scope))
+        item.update(identifier="BMTX-79", created_at=io.now().isoformat())
+        meta = item["metadata"]
+        ctrl = io.issues["ctrl-1"]["metadata"]
+        pr = dict(number=905, state="OPEN", isDraft=False, isCrossRepository=False, baseRefName="dev",
+                  headRefName="fix/bmtx-79-login", headRefOid=fixtures.SHA_COMMIT,
+                  mergeable="MERGEABLE", mergeStateStatus="CLEAN")
+        ref = dict(sha=fixtures.SHA_BASE)
+        io.gh_responses = {
+            ("pr", "view", "905"): pr, ("pr", "checks", "905"): [],
+            "git/ref/heads/dev": {"object": ref},
+            "git/commits/" + fixtures.SHA_COMMIT: dict(sha=fixtures.SHA_COMMIT, tree=dict(sha=fixtures.SHA_TREE)),
+            f"compare/{fixtures.SHA_BASE}...{fixtures.SHA_COMMIT}": dict(status="ahead"),
+            "actions/runs": dict(total_count=0, workflow_runs=[]),
+        }
+
+        def tick(seconds=10):
+            io.now_dt += timedelta(seconds=seconds)
+            io.ap_runs["ap-dev"][0].update(status="running", task_id="dispatch", created_at=io.now().isoformat())
+            d = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch")
+            d.runtime_home = self.home
+            d.require_live_trigger = True
+            with patch.object(d, "_cleanup_after_merge"):
+                result = dispatch_runtime.run_exclusive(d)
+            self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item), result)
+            self.assertNotIn("mtw_native_handoff", meta)
+            return result
+
+        def finish(role, stage, outcome):
+            claim = json.loads(meta["mtw_native_claim"])
+            self.assertEqual((claim["role"], claim["stage"]), (role, stage))
+            self.assertEqual(claim["run_id"], io.runs["bug"][-1]["id"])
+            io.runs["bug"][-1].update(status="completed", completed_at=io.now().isoformat())
+            meta["mtw_result"] = claim["ticket"] + ":" + outcome
+            return claim["ticket"]
+
+        self.assertEqual(tick()["dispatched"], 1)
+        io.runs["bug"][-1].update(status="failed", started_at=None, failure_reason="environment_prepare_failed",
+                                  runtime_id="rt-1", completed_at=io.now().isoformat())
+        self.assertEqual(tick()["dispatched"], 0)
+        self.assertEqual(item["status"], "todo")
+        self.assertEqual(tick(61)["dispatched"], 1)
+        dev = finish("dev", None, "review")
+        meta.update(mtw_candidate=f"{dev}:{fixtures.SHA_BASE}:{fixtures.SHA_BASE}:-:-:{fixtures.SHA_TREE}",
+                    mtw_issue_workspace=json.dumps(dict(version=1, issue="bug", scope=io.scope,
+                        path="/wt/bmtx-79-login", branch="mtw/bmtx-79-login", dev_runtime_id="rt-1",
+                        daemon_id="daemon-1", state="ready")))
+        self.assertEqual(tick()["dispatched"], 1)
+        review = finish("review", "mtw:review:pending", "approved")
+        meta["mtw_reviewed"] = meta["mtw_review_input"] = review + ":" + meta["mtw_candidate"]
+        self.assertEqual(tick()["dispatched"], 1)
+        verify = finish("verify", "mtw:verify:stage-1", "tested")
+        meta["mtw_tested"] = verify + ":" + meta["mtw_reviewed"]
+        self.assertEqual(tick()["dispatched"], 1)
+        delivery = finish("verify", "mtw:verify:deliver", "published")
+        meta.update(mtw_pr="905", mtw_remote=pr["headRefName"],
+                    mtw_delivery=f"{delivery}:{verify}:{fixtures.SHA_COMMIT}",
+                    mtw_published=f"{delivery}:905:{fixtures.SHA_COMMIT}:" + meta["mtw_tested"])
+        self.assertEqual(tick()["waiting"], 1)
+        self.assertNotIn(nd.MERGE_SLOT_KEY, ctrl)
+        io.gh_responses["pr", "checks", "905"] = [dict(name="Skill validation", state="SUCCESS")]
+        self.assertEqual(tick()["dispatched"], 1)
+        merge = finish("verify", "mtw:verify:ci", "human")
+        self.assertEqual(json.loads(ctrl[nd.MERGE_SLOT_KEY])["ticket"], merge)
+        meta.update(mtw_merge_request=f"{merge}|905|{fixtures.SHA_COMMIT}|{fixtures.SHA_BASE}",
+                    mtw_human_action=merge + ":merge")
+        pr.update(state="MERGED", mergeCommit={"oid": fixtures.SHA_COMMIT})
+        ref["sha"] = fixtures.SHA_COMMIT
+        self.assertEqual(tick()["closed"], 1)
+        self.assertNotIn(nd.MERGE_SLOT_KEY, ctrl)
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(tick()["dispatched"], 0)
+        self.assertEqual(len(io.runs["bug"]), 6)
+        self.assertFalse(any(c[:2] == ("pr", "merge") for c in io.gh_calls))
+        stats = dispatch_metrics.progress(self.home, io.scope, cfg["control_issue"], io.now())["current"]
+        self.assertEqual((stats["issues"], stats["completed"], stats["human"]), (1, 1, 0))
+        self.assertEqual(stats["retries"]["success_pct"], 100)
+        self.assertEqual(stats["cycle_seconds"]["median"], 141)
 
     def test_comment_recovery_requires_exact_unmodified_root_from_the_same_active_run(self):
         for change in ("ok", "other_run", "other_agent", "edited", "partial", "reply", "duplicate", "moved"):

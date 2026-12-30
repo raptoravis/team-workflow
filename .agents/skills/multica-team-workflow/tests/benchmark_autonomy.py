@@ -1,0 +1,141 @@
+"""Offline latency and memory comparisons. No live Multica, GitHub or model calls."""
+import json
+from pathlib import Path
+from statistics import median
+import tempfile
+import time
+import tracemalloc
+from unittest.mock import patch
+
+import env_isolation  # noqa: F401
+import check_runtime
+import native_dispatch as nd
+import native_verify as nv
+import project_rsi
+import test_native_dispatch as dispatch
+import test_native_verify as verify
+import test_project_rsi as rsi_fixture
+
+SAMPLES = 5
+
+
+def compare(operation):
+    timings = [[], []]
+    reference = None
+    for i in range(SAMPLES):
+        for concurrent in (i % 2, 1 - i % 2):
+            ms, outcome = operation(bool(concurrent))
+            if reference is not None and outcome != reference:
+                raise RuntimeError("Serial and concurrent results differ")
+            reference = outcome
+            timings[concurrent].append(ms)
+    serial, parallel = (round(median(v), 2) for v in timings)
+    return dict(serial_ms=serial, parallel_ms=parallel, speedup=round(serial / parallel, 2), **reference)
+
+
+def dispatch_active(concurrent):
+    cfg = dispatch.make_config()
+    io = dispatch.FakeIO(cfg)
+    for i in range(12):
+        key, ticket = f"item-{i}", f"100.n{i}.dev.agent-dev"
+        claim = dict(ticket=ticket, role="dev", agent="agent-dev", state="assigned", run_id=f"r{i}")
+        io.add_issue(key, status="in_progress", assignee="agent-dev", creator_id="agent-issue",
+                     labels=("mtw:type:feature", "mtw:source:issuebot", "mtw:attempt:0"),
+                     metadata=dict(mtw_native_scope=io.scope, mtw_native_claim=json.dumps(claim), mtw_ticket=ticket))
+        io.runs[key].append(dict(id=claim["run_id"], status="running", agent_id=claim["agent"]))
+    with tempfile.TemporaryDirectory() as home:
+        d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        d.runtime_home = Path(home).resolve()
+        d._inspect_pools()
+        original = d._issue_runs
+
+        def delayed(*args, **kwargs):
+            time.sleep(.030)
+            return original(*args, **kwargs)
+
+        with patch.object(d, "_issue_runs", side_effect=delayed) as calls, \
+                patch.object(nd.multica_api, "is_real_cli", return_value=concurrent):
+            start = time.perf_counter()
+            d._run_dev_lane(list(io.issues.values()))
+            elapsed = time.perf_counter() - start
+        if (d.report["waiting"], d.writes, calls.call_count) != (12, 0, 12):
+            raise RuntimeError("Active tickets were changed or additional reads issued")
+        return elapsed * 1000, dict(read_ms=30, reads=calls.call_count, writes=d.writes)
+
+
+def verify_context(concurrent):
+    with tempfile.TemporaryDirectory() as home:
+        io = verify.FakeVerifyIO(home)
+        fixture = verify.NativeVerifyTests()
+        claim, meta = fixture._seed_issue(io, stage="mtw:verify:stage-1", ticket="500.v.verify." + verify.VER_ID)
+        meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="r", state="assigned"))
+        io.runs[verify.ISSUE_ID].append(dict(id="r", status="running", agent_id=verify.VER_ID))
+        v = fixture._make_verifier(io)
+        v.runtime_home = Path(home).resolve()
+
+        def delayed(*args, **kwargs):
+            time.sleep(.025)
+            return io.cli(*args, **kwargs)
+
+        with patch.object(nv.multica_api, "cli", side_effect=delayed) as calls:
+            v.io = nv.VerifyIO(workspace_id=verify.WS, cli_fn=None if concurrent else calls)
+            start = time.perf_counter()
+            ctx = v._load_context()
+            current = v._current_assignment(ctx, require_active=True)
+            elapsed = time.perf_counter() - start
+        if ctx["reasons"] or not current or calls.call_count != 7:
+            raise RuntimeError("Verify ownership or read count changed")
+        return elapsed * 1000, dict(read_ms=25, reads=calls.call_count)
+
+
+def inspect_issues(concurrent):
+    fx = rsi_fixture.ProjectRSI()
+    try:
+        fx.setUp()
+        fx.items = [dict(fx.issue, id=f"id-{i}", identifier=f"T-{i}", status="in_progress", labels=[],
+                         metadata=dict(mtw_native_scope=fx.scope)) for i in range(20)]
+        reads = []
+
+        def delayed(*args):
+            if args[:2] in (("issue", "runs"), ("issue", "usage")):
+                reads.append(args)
+                time.sleep(.015)
+            return fx.api(*args)
+
+        with patch.object(project_rsi, "is_real_cli", return_value=concurrent):
+            start = time.perf_counter()
+            report = project_rsi.scan(fx.home, fx.state, delayed, fx.now)
+            elapsed = time.perf_counter() - start
+        if len(report["issues"]) != 20 or fx.writes or len(reads) != 40:
+            raise RuntimeError("Inspection coverage changed")
+        return elapsed * 1000, dict(read_ms=15, reads=len(reads), writes=len(fx.writes), counts=report["counts"])
+    finally:
+        fx.doCleanups()
+
+
+def peak_kib(fn):
+    tracemalloc.start()
+    try:
+        value = fn()
+        return value, round(tracemalloc.get_traced_memory()[1] / 1024, 1)
+    finally:
+        tracemalloc.stop()
+
+
+def log_memory():
+    with tempfile.TemporaryDirectory() as home:
+        path = Path(home) / "check.log"
+        with path.open("wb") as stream:
+            for _ in range(64):
+                stream.write((b"0123456789abcdef" * 7 + b"\n") * 1024)
+        full, before = peak_kib(lambda: "\n".join(path.read_text(encoding="utf8").splitlines()[-20:]))
+        tail, after = peak_kib(lambda: check_runtime.log_tail(path))
+        if full != tail:
+            raise RuntimeError("Log suffix differs")
+        return dict(bytes=path.stat().st_size, full_read_kib=before, bounded_read_kib=after)
+
+
+if __name__ == "__main__":
+    print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active),
+                          verify=compare(verify_context), rsi=compare(inspect_issues),
+                          log_peak=log_memory()), indent=2))
