@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import human_guidance
 from evidence import STAGES, handoff_evidence, valid_oid, valid_ticket, verification_stage
 from multica_api import (
     InvalidMetadata,
@@ -259,7 +260,7 @@ class Dispatcher:
             temp.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
             temp.replace(self.file)
 
-    def finish(self, item, role, result):
+    def finish(self, item, role, result, *, human_reason=None):
         owner, key = item.get("assignee_id"), item["id"]
         if result == "quota" and owner:
             tz = ZoneInfo("Asia/Shanghai")
@@ -276,6 +277,7 @@ class Dispatcher:
             if retry >= 3:
                 self.state["retries"].pop(key, None)
                 result = "human"
+                human_reason = "infrastructure_retry_exhausted"
             else:
                 self.state["retries"][key] = retry
         else:
@@ -284,6 +286,8 @@ class Dispatcher:
         if ticket:
             self.seen_runs.pop(ticket, None)
         self.pending[key] = dict(transition(item, role, result), since=self.now)
+        if human_reason:
+            self.pending[key]["human_reason"] = human_reason
         self.save()
         self.settle(item)
 
@@ -350,6 +354,23 @@ class Dispatcher:
                 return False
         return True
 
+    def _explain_block(self, item, plan):
+        # Only retry the comment on a confirmed handoff. Never replay the update.
+        if (item.get("project_id") != self.cfg["project"] or item.get("status") != "blocked"
+                or item.get("assignee_id") != self.cfg["tech_lead"] or "mtw:need-human" not in tags(item)
+                or meta(item, "ticket") != plan["ticket"] or meta(item, "consumed") != plan["ticket"]):
+            return
+        reason = plan.get("human_reason")
+        if not reason:
+            if plan["result"] != "human" or attempts(item) >= 3:
+                reason = "transition_human:" + plan["role"] + ":" + plan["result"]
+            elif plan["ticket"] and (item.get("metadata") or {}).get("mtw_result") == plan["ticket"] + ":human":
+                reason = "worker_reported_human:" + plan["role"]
+            else:
+                reason = "uncertain_assignment"
+        body = human_guidance.render(item.get("metadata") or {}, plan["ticket"], reason, legacy=True)
+        human_guidance.post(cli, item["id"], plan["comment_id"], body)
+
     def settle(self, item):
         key = item["id"]
         plan = self.pending[key]
@@ -377,7 +398,9 @@ class Dispatcher:
                 (r for r in OUTCOMES if owner in self.cfg.get(r, [])), role_of(fresh)
             )
         human = "mtw:need-human" in plan["add"]
-        if not self.owns_plan(fresh, plan):
+        if human and plan.get("comment_id") and fresh["status"] == "blocked" and owner == self.cfg["tech_lead"]:
+            self._explain_block(fresh, plan)
+        elif not self.owns_plan(fresh, plan):
             print(key, "ownership changed, dropping pending action")
         elif fresh["status"] == "done" and meta(fresh, "consumed") == plan["ticket"]:
             print(key, "completion already applied")
@@ -391,6 +414,9 @@ class Dispatcher:
         elif not self.ready(fresh, plan):
             return
         else:
+            if human and "mtw:need-human" not in tags(fresh) and not plan.get("comment_id"):
+                plan["comment_id"] = uuid.uuid4().hex
+                self.save()
             if plan["result"] == "passed" and not plan.get("clearing_stage"):
                 plan["clearing_stage"] = verification_stage(fresh)
                 self.save()
@@ -431,6 +457,8 @@ class Dispatcher:
                 plan["completion_submitted"] = True
                 self.save()
             cli(*cmd)
+            if human and plan.get("comment_id"):
+                self._explain_block(cli("issue", "get", key), plan)
             if not human and plan["status"] != "done" and owner:
                 updated = cli("issue", "get", key)
                 if updated.get("assignee_id") == owner:
@@ -600,7 +628,8 @@ class Dispatcher:
         ):
             return
         if agent == "human" or attempts(fresh) >= 3:
-            self.finish(fresh, role, "human")
+            reason = "failure_budget_exhausted" if attempts(fresh) >= 3 else "quota_exhausted"
+            self.finish(fresh, role, "human", human_reason=reason)
             return
         print(key, "->", agent, flush=True)
         if self.apply:

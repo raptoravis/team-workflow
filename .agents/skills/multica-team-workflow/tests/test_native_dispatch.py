@@ -184,6 +184,7 @@ class FakeIO:
             }
         }
         self.runs = {}
+        self.comments = {}
         self.agent_tasks = {a["id"]: [] for a in self.agents}
         self.gh_responses = {}
         self._seq = 100
@@ -256,6 +257,10 @@ class FakeIO:
             if "--active" in args:
                 rows = [r for r in rows if r["status"] not in nd.RUN_TERMINAL]
             return copy.deepcopy(rows)
+        if args[:3] == ("issue", "comment", "add"):
+            iid = args[3]
+            key = args[args.index("--idempotency-key") + 1]
+            return self.comments.setdefault(iid, {}).setdefault(key, dict(id=key, issue_id=iid, content=stdin))
         if cmd == ("issue", "metadata") and args[2] == "set":
             iid = args[3]
             key = args[args.index("--key") + 1]

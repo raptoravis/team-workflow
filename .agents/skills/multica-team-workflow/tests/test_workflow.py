@@ -475,8 +475,11 @@ class Queue(unittest.TestCase):
     def put(self, key, name, value):
         next(x for x in self.items if x["id"] == key)["metadata"]["mtw_" + name] = value
 
-    def cli(self, *args):
+    def cli(self, *args, stdin=None):
         self.calls.append(args)
+        if args[:3] == ("issue", "comment", "add"):
+            self.comment = stdin
+            return {"id": "comment", "issue_id": args[3]}
         if args[:2] == ("agent", "list"):
             return self.agents
         if args[:2] == ("runtime", "list"):
@@ -526,6 +529,27 @@ class Queue(unittest.TestCase):
         item = self.items[0]
         item["metadata"]["mtw_result"] = api.meta(item, "ticket") + ":" + value
         self.tick()
+
+    def test_human_comment_retries_only_the_pending_comment(self):
+        self.tick()
+        calls = []
+
+        def lost(*args, **kwargs):
+            if args[:3] == ("issue", "comment", "add"):
+                calls.append(args)
+                raise RuntimeError("lost response")
+            return self.cli(*args, **kwargs)
+
+        with patch.object(d, "cli", lost):
+            self.report("human")
+        self.assertEqual(self.items[0]["status"], "blocked")
+        self.assertTrue(api.load(self.path)["pending"])
+        self.calls.clear()
+        self.tick()
+        self.assertIn(calls[0], self.calls)
+        self.assertFalse(any(c[:2] == ("issue", "update") for c in self.calls))
+        self.assertIn("人工操作", self.comment)
+        self.assertFalse(api.load(self.path)["pending"])
 
     def approve(self):
         item = self.items[0]

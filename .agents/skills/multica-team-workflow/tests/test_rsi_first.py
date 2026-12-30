@@ -45,6 +45,7 @@ class RsiFirst(unittest.TestCase):
         self.stop()
         self.assertIsNone(self.item["assignee_id"])
         self.assertNotIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertFalse(self.io.comments)
         self.assertEqual(self.item["status"], "in_progress")
         self.assertNotIn(nd.NOTICE_KEY, self.meta)
         self.assertEqual(queue.pending(self.item)["run"], "dev-run")
@@ -182,6 +183,7 @@ class RsiFirst(unittest.TestCase):
             queue.reconcile(self.d, [self.item])
         self.assertEqual(self.item["assignee_id"], "sender")
         self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertEqual(len(self.io.comments[self.item["id"]]), 1)
         self.assertNotIn(queue.PENDING, self.meta)
 
     def test_interrupted_ticket_is_consumed_once_and_cannot_steal_a_new_owner(self):
