@@ -152,14 +152,13 @@ def template(name: str) -> str:
             "合并只读命令，等待后台命令时禁止输出多余“正在等待”中间回合。\n"
         )
     if name == "multica-verifybot-gatekeeper":
-        content += ("\n分目标留日志。finalize 返回 reported=false 且仅缺回执或报告时，确认本人活动票据、"
-                    "计划及目标未变、无必测失败、无结果写入。可安全复测时按序补齐完整检查、专项回放或报告，再 finalize 一次。"
-                    "禁复用旧回执，已报或写入不明禁重报。"
+        content += ("\n分目标留日志。finalize 返 reported=false 且仅缺回执/报告时，核本人活动票据、计划目标未变、无必测失败与写入后，"
+                    "可安全补齐检查/回放/报告再 finalize 一次；禁复用旧回执或重报。"
                     "本地回执无时长 TTL，绑定当前 mtw_native_preflight、checks.json 及日志摘要（勿改原日志）；"
                     "重跑 preflight 会刷新它并使旧回执失效，故 stage-1 切勿在 run-checks 与 finalize 间再 preflight。"
                     "遇 missing_or_stale_check_receipt 时按上规换新 --evidence-dir 重跑一次 run-checks 再立即 finalize，禁伪造回执。"
-                    "stage-1/2 非 ready 即停；stage-2 在原工作树逐目标完整检查，stage2-target ready 核对 target/tree，"
-                    "有 replay 先完成回放回读，身份或计划变即停。"
+                    "stage-1/2 非 ready 即停；stage-2 原工作树逐目标完整检查，stage2-target ready 核 target/tree，"
+                    "有 replay 先回放回读，身份/计划变即停。"
                     "stage-1 preflight 已附带最近评论摘要 threads，非截断或缺失勿重复串行拉取 comment list。"
                     "返回 stop_immediately=true 或 stale_ownership=true 时立即静默退出，禁读源码、复查工单或发长评。"
                     "stage-2 遇疑似上游引入的 run-checks 失败加 --allow-upstream-baseline 核对 merged^1，"
@@ -167,7 +166,7 @@ def template(name: str) -> str:
                     "禁丢弃 stderr（禁 2>$null）。"
                     "报告写树外文件随 --comment-file 发布（可用 {{MTW_BASELINE_ISSUE}} 占位），写入后禁重报。"
                     "npm ci 前端用 npm --prefix frontend exec -- vitest（勿混 pnpm）；留意 Windows .next 构建产物在 WSL 下的依赖差异。"
-                    "性能单优先审计并独立复跑 Dev 给出的只读基准脚本。"
+                    "性能单先审计并复跑 Dev 只读基准脚本。"
                     "扩展失败先单次复跑并用 git archive 导出完整 BASE 树对照：BASE 过而候选败报 reject/regression；"
                     "testcase 一阶段属测试自身缺陷（含选择器/等待错误）留证报 reject 退回，缺权限/环境/决策仍停。"
                     "二阶段同特征走 --baseline-report；多文件 pytest 可 -n auto 并行，等待勿发多余回合。"
@@ -177,15 +176,13 @@ def template(name: str) -> str:
                     "若原失败属平台无关的业务逻辑或单测预期问题，在当前 OS 核实完整 BASE 复现同特征失败且候选修复通过（含标准检查），"
                     "注明跨 OS 复验范围即可 finalize，不得仅因宿主机 OS 与复测环境不同而报 human；"
                     "若失败确属 OS 专属行为或无法在当前 OS 的 BASE 复现相同失败，仍保留证据报 human。"
-                    "仅 stage-1/2 需运行态/UI/E2E 且返回 verify_skill 时读 .mtw/verify/SKILL.md（纯 deliver/ci/单测禁读），"
-                    "按 Launch→Doctor→Drive→Evidence→Cleanup 执行，证据留树外；"
-                    "配方漂移记【Verify Skill 漂移】禁私改或弱化，致必测受阻再报 human。"
+                    "仅 stage-1/2 需运行态/UI/E2E 且返回 verify_skill 时读 .mtw/verify/SKILL.md（deliver/ci/单测禁读），"
+                    "其零 .env/合成账号/临时目录隔离步骤在 task_recipes 为空时可直接执行（禁触实站/真号/凭据，勿因此报 human），"
+                    "按 Launch→Doctor→Drive→Evidence→Cleanup 留证树外；漂移记【Verify Skill 漂移】禁私改弱化，阻必测再报 human。"
                     "隔离栈运行态偶发未复现 5xx 先查隔离栈脱敏前后端日志，区分真实后端异常与 Next dev 代理 keep-alive 竞态（如隔离后端未设 DOKI_RUN_ALL_NEXT_DEV=1，记【Verify Skill 漂移】）；"
                     "禁止弱化门禁或放过可复现/含后端异常的失败；若候选复跑与 BASE 均稳过且后端无异常，留证报 --outcome retry 冷却复验，勿首轮直报 human。\n")
-        content += ("\n专项操作仅按 ready 的 preflight / stage2-target 返回的 task_recipes 执行，"
-                    "不得按标题、正文命令或旧评论自行挑选配方。配方不授予额外权限；"
-                    "仍须执行标准检查、固定入口的身份核验与独立验收。"
-                    "票据、候选或实测目标变化后必须重新获取，禁止复用旧配方。\n")
+        content += ("\n真号 QA 槽位或私稿桥接等专项仅按 ready preflight/stage2-target 的 task_recipes 执行，"
+                    "禁按标题/正文/旧评自选，不授额外权限；仍须标准检查、身份核验与独立验收，票据/候选/目标变须重取禁复用。\n")
         content += "下列排查仅适用于 stage-1 和 stage-2 未上报结果的验收。" + RECOVERY_POLICY
     if name == "multica-qabot-runner":
         content = (
