@@ -418,13 +418,34 @@ def _runtime_versions(repo, tree, cache):
             body = data.read(int(size))
             require(data.read(1) == b"\n", "运行包 Git 对象不完整")
             raw = hashlib.sha256(body).hexdigest()
-            cache[oid] = (raw, raw if b"\0" in body else hashlib.sha256(body.replace(b"\n", b"\r\n")).hexdigest())
+            crlf = raw if b"\0" in body or b"\r\n" in body else hashlib.sha256(body.replace(b"\n", b"\r\n")).hexdigest()
+            cache[oid] = (raw, crlf)
     versions = set()
     for mode in (0, 1):
-        manifest = {name: cache[oid][mode] for name, oid in entries.items()}
+        manifest = {name: cache[oid][0 if name.startswith("avatars/") else mode] for name, oid in entries.items()}
         versions.add(_manifest_version(manifest))
         versions.add(_manifest_version({k: v for k, v in manifest.items() if not k.startswith("avatars/")}))
     return versions
+
+
+def _checkout_versions(repo, requested):
+    """Prove mixed LF/CRLF releases only from an exact local byte inventory."""
+    try:
+        checkout = _files(repo / work.SKILL, use_cache=False)
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    proofs = {}
+    code = {k: body for k, body in checkout.items() if not k.startswith("avatars/")}
+    variants = (checkout, code) if len(code) < len(checkout) else (checkout,)
+    for files in variants:
+        installed = _version(files)
+        if installed not in requested:
+            continue
+        normalized = {k: body.replace(b"\r\n", b"\n") if k in code else body for k, body in files.items()}
+        if any(b"\r" in normalized[k] or b"\0" in normalized[k] for k in code):
+            continue
+        proofs[installed] = _version(normalized)
+    return proofs
 
 
 def landed_releases(binding, case, releases):
@@ -453,14 +474,22 @@ def landed_releases(binding, case, releases):
     # Bound work on each pass. Never infer deployment from a later SHA alone.
     history = work.git(repo, "rev-list", "--first-parent", "--max-count=32", head, "^" + original + "^")
     matches, cache = {}, {}
+    requested, checkout = set(releases.values()), None
     for sha in dict.fromkeys([verified, *history.splitlines()]):
         files = baseline if sha == verified else tree(sha)
         if not all(files.get(name) == oid for name, oid in fixed.items()):
             continue
-        found = set(releases.values()) & _runtime_versions(repo, files, cache)
+        versions = _runtime_versions(repo, files, cache)
+        found = requested & versions
+        if requested - matches.keys() - found:
+            # A Windows checkout may contain newly generated LF files among CRLF scripts.
+            # Bind the live bytes to the committed tree without guessing per-file variants.
+            if checkout is None:
+                checkout = _checkout_versions(repo, requested)
+            found.update(version for version, normalized in checkout.items() if normalized in versions)
         if found and work.git(repo, "merge-base", original, sha) == original:
             matches.update({version: sha for version in found})
-        if set(releases.values()) <= matches.keys():
+        if requested <= matches.keys():
             return {aid: dict(release=version, commit=matches[version]) for aid, version in releases.items()}
     return None
 

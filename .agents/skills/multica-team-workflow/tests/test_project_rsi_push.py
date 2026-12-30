@@ -213,6 +213,43 @@ class RealPush(unittest.TestCase):
             push.landed_releases(self.binding, self.case, versions)
         self.assertEqual(self.sent, [original])
 
+    def test_verified_mixed_checkout_needs_exact_inventory_and_live_bytes(self):
+        self.git("config", "core.autocrlf", "true")
+        original = self.publish()
+        self.assertFalse(self.tick())
+        self.case["push"].update(original_commit=original, status="publication_blocked")
+        self.case["status"] = "patch_pending"
+        self.green()
+        self.case["retirement"] = push.retire_landed(self.binding, self.root, self.case, lambda: None)
+        self.case.update(status="superseded", application="landed_publication_retired")
+        script = self.source / "scripts/another.py"
+        avatar = self.source / "avatars/qa.png"
+        avatar.parent.mkdir()
+        avatar.write_bytes(b"\x89PNG\0\r\n")
+        script.write_bytes(b"X = 3\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "new runtime")
+        self.git("push", str(self.remote), "main")
+        (self.source / "scripts/native_dispatch.py").write_bytes(b"VALUE = 2\r\n")
+        files = push._files(self.source, use_cache=False)
+        versions = dict(dispatch=push._version(files),
+                        worker=push._version({k: v for k, v in files.items() if not k.startswith("avatars/")}))
+        proof = push.landed_releases(self.binding, self.case, versions)
+        self.assertEqual(proof, {aid: dict(release=v, commit=self.tip()) for aid, v in versions.items()})
+        for name, replacement in (("scripts/another.py", b"X = 4\n"), ("scripts/untracked.py", b"pass\n"),
+                                  ("avatars/qa.png", b"\x89PNG\0\n"), ("scripts/another.py", b"X = 3\r\r\n")):
+            with self.subTest(name=name, replacement=replacement):
+                changed = {**files, name: replacement}
+                with patch.object(push, "_files", return_value=changed):
+                    nodes = dict(versions, dispatch=push._version(changed))
+                    self.assertIsNone(push.landed_releases(self.binding, self.case, nodes))
+        with patch.object(push, "_files", side_effect=OSError("unreadable checkout")):
+            self.assertIsNone(push.landed_releases(self.binding, self.case, versions))
+        # A differently formatted checkout cannot stand in for the requested byte inventory.
+        script.write_bytes(b"X = 3\r\n")
+        self.assertIsNone(push.landed_releases(self.binding, self.case, versions))
+        self.assertEqual(self.sent, [original])
+
     def test_activation_requires_a_fresh_review_for_an_unpublished_legacy_draft(self):
         self.start()
         state, item = self.issue_context()
