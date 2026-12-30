@@ -3,10 +3,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import sys
@@ -74,7 +76,7 @@ def execute(commands, execute_one, *, stop_on_failure=False):
         for i, cmd in enumerate(commands, 1):
             row = execute_one(i, cmd)
             rows.append(row)
-            if stop_on_failure and not row.get("passed", row.get("exit_code") == 0):
+            if row.get("retryable_setup") or (stop_on_failure and not row.get("passed", row.get("exit_code") == 0)):
                 break
         return rows
 
@@ -86,7 +88,7 @@ def execute(commands, execute_one, *, stop_on_failure=False):
         for i in indices:
             row = execute_one(i, commands[i - 1])
             out.append(row)
-            if stop_on_failure and not _ok(row):
+            if row.get("retryable_setup") or (stop_on_failure and not _ok(row)):
                 break
         return out
 
@@ -99,7 +101,7 @@ def execute(commands, execute_one, *, stop_on_failure=False):
         backend = pool.submit(copy_context().run, lane, plan["backend"])
         frontend = lane(plan["frontend"])
         first = backend.result() + frontend
-    if stop_on_failure and not all(_ok(r) for r in first):
+    if any(r.get("retryable_setup") for r in first) or (stop_on_failure and not all(_ok(r) for r in first)):
         return sorted(prefix + first, key=lambda row: row["index"])
     tail = lane(plan["tail"])
     return sorted(prefix + first + tail, key=lambda row: row["index"])
@@ -112,6 +114,41 @@ def digest(value):
 def _file_hash(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def log_tail(path, *, lines=20, limit=65536):
+    """Read a bounded suffix, dropping a clipped first line even if it contains a credential."""
+    with Path(path).open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - limit))
+        raw = stream.read(limit)
+    if size > limit:
+        raw = raw.partition(b"\n")[2]
+    return "\n".join(raw.decode("utf-8", errors="replace").splitlines()[-lines:])
+
+
+def transient_install(command, log):
+    """Only classify the two known installers. A test failure is never an install outage."""
+    if command not in (NPM_CI, BATCH[0]):
+        return False
+    try:
+        path = Path(log)
+        if not path.is_file() or path.resolve() != path.absolute():
+            return False
+        detail = log_tail(path, lines=100)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if re.search(r"(?i)\b(?:401|403|404|EACCES|EPERM|EINTEGRITY|EUSAGE|ERESOLVE|ELOCKVERIFY|ELIFECYCLE|"
+                 r"ENOSPC|certificate|checksum|unauthorized|forbidden)\b|lockfile needs to be updated|"
+                 r"permission denied|hash mismatch|integrity check failed", detail):
+        return False
+    if command == NPM_CI:
+        return bool(re.search(r"(?im)^npm (?:err!|error) code (?:EAI_AGAIN|ECONNRESET|ETIMEDOUT|"
+                              r"ECONNREFUSED|ERR_SOCKET_TIMEOUT|E(?:429|502|503|504))\s*$", detail))
+    return bool(re.search(r"(?i)failed to (?:download|fetch)|request failed after \d+ retries", detail)
+                and re.search(r"(?i)timed out|connection reset|temporary failure in name resolution|"
+                              r"unexpected eof|(?:http|status)[^ \r\n]* (?:429|502|503|504)\b|"
+                              r"\b(?:502 bad gateway|503 service unavailable|504 gateway timeout)\b", detail))
 
 
 # Process-local lookups; entries are revalidated (path exists / same mtime and size) on use.
@@ -164,8 +201,10 @@ def _dependencies(path):
     _plain(path)
     if not path.is_dir():
         raise ValueError("Missing dependency directory")
-    inventory = []
     def scan(directory, prefix):
+        # Sort a directory at a time. Including the trailing slash in directory
+        # keys yields the same ordering as sorting all complete paths.
+        inventory = []
         with os.scandir(directory) as entries:
             for entry in entries:
                 name = prefix + entry.name
@@ -183,17 +222,33 @@ def _dependencies(path):
                     inventory.append((name, str(target), _file_hash(target / "package.json")))
                 elif stat.S_ISDIR(info.st_mode):
                     if name not in (".cache",) and entry.name != "__pycache__":
-                        scan(entry.path, name + "/")
+                        inventory.append((name + "/", entry.path))
                 elif stat.S_ISREG(info.st_mode):
                     strong = name.startswith((".bin/", "Scripts/")) or name in (".package-lock.json", "pyvenv.cfg")
                     inventory.append((name, info.st_size, info.st_mode, info.st_mtime_ns, info.st_ctime_ns,
                                       _file_hash(Path(entry.path)) if strong else None))
                 else:
                     raise ValueError("Unsupported dependency file")
-    scan(path, "")
-    if not inventory:
+        for row in sorted(inventory):
+            if len(row) == 2:
+                yield from scan(row[1], row[0])
+            else:
+                yield row
+
+    # Stream the canonical JSON array into the same digest as the original
+    # full inventory. Never keep every package's files and JSON in memory.
+    rows = scan(path, "")
+    result = hashlib.sha256(b"[")
+    first = True
+    while batch := list(islice(rows, 512)):
+        if not first:
+            result.update(b",")
+        first = False
+        result.update(json.dumps(batch, separators=(",", ":")).encode()[1:-1])
+    if first:
         raise ValueError("Empty dependency directory")
-    return digest(sorted(inventory))
+    result.update(b"]")
+    return result.hexdigest()
 
 
 def _environment(root, *, require_npm=True):
@@ -269,6 +324,7 @@ class CheckCache:
         self.npm_key = None
         self.key = None
         self.ready = False
+        self.restored_logs = None
         try:
             if (self.path.resolve() != self.path or self.path.is_relative_to(self.root.resolve())
                     or self.root.resolve() != self.root):
@@ -388,56 +444,40 @@ class CheckCache:
     def _uses_backend_venv(self):
         return any(cmd in BACKEND_LANE for cmd in self.commands)
 
-    def record(self, rows):
+    def record(self, rows, *, receipt_logs=None):
         if self.mode == "stage2_tip" or not self.ready or len(rows) != len(self.commands):
             return
         try:
             if not all(row["passed"] and row["exit_code"] == 0 for row in rows):
                 return
-            logs = [(row["log_file"], _file_hash(Path(row["log_file"]))) for row in rows]
-            if self.mode == "stage2_merged":
-                self._write("checks.json", mode="stage2_merged", ticket=self.ticket, logs=logs)
-                return
+            if receipt_logs is None:
+                logs = [[row["log_file"], _file_hash(Path(row["log_file"]))] for row in rows]
+            else:
+                logs = receipt_logs
+                if [p for p, _ in logs] != [str(Path(r["log_file"]).absolute()) for r in rows]:
+                    return
             if self.npm_key is not None and not self.npm:
                 return
             backend = _dependencies(self.root / "backend/.venv") if self._uses_backend_venv() else None
-            self._write("checks.json", ticket=self.ticket, npm=self.npm, backend=backend, logs=logs)
-        except (OSError, ValueError):
+            self._write("checks.json", mode=self.mode, ticket=self.ticket, npm=self.npm, backend=backend, logs=logs)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return
 
     def restore(self):
-        if self.mode == "stage2_tip":
+        self.restored_logs = None
+        if self.mode not in ("stage1", "stage2_merged"):
             return None
-        if self.mode == "stage2_merged":
-            obj = self._read("checks.json")
-            try:
-                if (not obj or obj.get("mode") != "stage2_merged"
-                        or not obj.get("ticket") or obj["ticket"] == self.ticket
-                        or len(obj["logs"]) != len(self.commands)):
-                    return None
-                rows = []
-                for i, (path, expected) in enumerate(obj["logs"], 1):
-                    log_path = Path(path)
-                    _plain(log_path)
-                    if not log_path.is_file() or _file_hash(log_path) != expected:
-                        return None
-                    rows.append(dict(index=i, command=self.commands[i - 1], passed=True, exit_code=0,
-                                     duration_seconds=0, log_file=path, tail=[], reused="stage2_merged_reuse"))
-                return rows
-            except (OSError, ValueError, TypeError, KeyError):
-                return None
-        if not self.resume or self.resume == self.ticket:
+        merged = self.mode == "stage2_merged"
+        if not merged and (not self.resume or self.resume == self.ticket):
             return None
         obj = self._read("checks.json")
         try:
-            backend = _dependencies(self.root / "backend/.venv") if self._uses_backend_venv() else None
-            npm_ok = (self.npm_key is None and obj.get("npm") is None) or (
-                self.npm_key is not None and self.npm_ready() and obj.get("npm") == self.npm
-            )
-            if (not obj or obj.get("mode") == "stage2_merged" or obj["ticket"] != self.resume
-                    or len(obj["logs"]) != len(self.commands)
-                    or not npm_ok
-                    or obj.get("backend") != backend):
+            # Do not walk large dependency trees for a miss, a different
+            # ticket or an incomplete record. Test logs before installations.
+            if (not obj or obj.get("mode", "stage1") != self.mode
+                    or not obj.get("ticket") or obj["ticket"] == self.ticket
+                    or (not merged and obj["ticket"] != self.resume)
+                    or len(obj["logs"]) != len(self.commands)):
                 return None
             rows = []
             for i, (path, expected) in enumerate(obj["logs"], 1):
@@ -446,9 +486,16 @@ class CheckCache:
                 if not log_path.is_file() or _file_hash(log_path) != expected:
                     return None
                 rows.append(dict(index=i, command=self.commands[i - 1], passed=True, exit_code=0,
-                                 duration_seconds=0, log_file=path, tail=[], reused="quota_resume"))
+                                 duration_seconds=0, log_file=path, tail=[],
+                                 reused="stage2_merged_reuse" if merged else "quota_resume"))
+            if self._uses_backend_venv() and (not obj.get("backend")
+                    or obj["backend"] != _dependencies(self.root / "backend/.venv")):
+                return None
+            if self.npm_key is not None and (not obj.get("npm") or not self.npm_ready() or obj["npm"] != self.npm):
+                return None
+            self.restored_logs = obj["logs"]
             return rows
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
 
 

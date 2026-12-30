@@ -20,7 +20,7 @@ import multica_api
 import baseline_regression
 import differential
 import stage2_acceptance as stage2
-from check_runtime import check_environment
+from check_runtime import check_environment, log_tail, transient_install
 from issue_workspace import regression_pr, workspace_names
 from verification_receipt import Receipt, _file_hash
 from native_admission import (GitHubReadUnavailable, comparison_is_ancestor, negative_checks,
@@ -347,9 +347,8 @@ class VerifyIO:
                 stdin=subprocess.DEVNULL,
             )
         elapsed = round(time.monotonic() - start, 2)
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        tail_lines = text.splitlines()[-20:]
-        return proc.returncode, elapsed, "\n".join(tail_lines)
+        from worker_context import preview
+        return proc.returncode, elapsed, preview(log_tail(log_path), 131072)[-8192:]
 
     def run_cmd(self, cwd, command, log_file, timeout=3600):
         return self._run_cmd(cwd, command, log_file, timeout=timeout)
@@ -1161,7 +1160,8 @@ class NativeVerifier:
                     except OSError:
                         pass  # Preserve a partial checkout for inspection.
 
-    def run_checks(self, *, checks_file, evidence_dir, base_sha=None, scope_by_diff=False, allow_upstream_baseline=False):
+    def run_checks(self, *, checks_file, evidence_dir, base_sha=None, scope_by_diff=False,
+                   allow_upstream_baseline=False, auto_report=False):
         ctx = self._load_context()
         if ctx["reasons"]:
             return dict(action="run-checks", ok=False, reasons=ctx["reasons"])
@@ -1313,12 +1313,12 @@ class NativeVerifier:
                     commands = [ws_cmd, *commands]
 
         receipt = Receipt(self, ctx)
-        previous = receipt.read(expected_spec=path, expected_hash=fingerprint)
+        previous = []
+        if stage_one:
+            receipt.reset()  # A failed or interrupted fresh attempt invalidates earlier success.
         before, before_errors = self._inspect_worktree(worktree, expect_clean_unstaged=bool(self.runtime_home))
         if stage_one:
             ev_dir = ev_base
-            receipt.reset()  # Never accept an older success after a failed or interrupted retry.
-            previous = []
             if before_errors:
                 return dict(action="run-checks", ok=False, reasons=before_errors)
             if (
@@ -1333,6 +1333,8 @@ class NativeVerifier:
         else:
             preflight = self._checked_stage2_plan(ctx, stage2.publication(ctx))
             targets = preflight["targets"] if preflight else []
+            if before and len(targets) == 2 and before["head"] == targets[1]:
+                previous = receipt.read(expected_spec=path, expected_hash=fingerprint)
             if before_errors:
                 if (before and len(targets) == 2 and before["head"] == targets[1]
                         and previous and previous[0]["head"] == targets[0]):
@@ -1387,7 +1389,11 @@ class NativeVerifier:
                             log_file=str(log_file), tail=[], reused="npm")
             if npm_idx is not None and idx == npm_idx and cache:
                 cache.invalidate("npm.json")
-            rc, elapsed, tail = self.io.run_cmd(worktree, cmd, str(log_file), timeout=3600)
+            try:
+                rc, elapsed, tail = self.io.run_cmd(worktree, cmd, str(log_file), timeout=3600)
+            except subprocess.TimeoutExpired:
+                return dict(index=idx, command=cmd, exit_code=124, passed=False, duration_seconds=3600,
+                            log_file=str(log_file), tail=[], timed_out=True)
             passed = (rc == 0)
             if passed and cache and npm_idx is not None and idx == npm_idx:
                 cache.remember_npm()
@@ -1398,6 +1404,7 @@ class NativeVerifier:
                 passed=passed,
                 duration_seconds=elapsed,
                 log_file=str(log_file),
+                **({"retryable_setup": True} if not passed and transient_install(cmd, log_file) else {}),
                 tail=tail if not passed else tail.splitlines()[-3:] if tail else [],
             )
 
@@ -1406,10 +1413,16 @@ class NativeVerifier:
         if not results:
             if cache:
                 cache.invalidate("checks.json")
-            results = execute(commands, run_one) if parallel else [
-                run_one(idx, cmd) for idx, cmd in enumerate(commands, 1)
-            ]
-        all_passed = all(row["passed"] for row in results)
+            if parallel:
+                results = execute(commands, run_one)
+            else:
+                results = []
+                for idx, cmd in enumerate(commands, 1):
+                    results.append(run_one(idx, cmd))
+                    if results[-1].get("retryable_setup"):
+                        break
+        failures = [row for row in results if not row["passed"]]
+        all_passed = bool(results) and not failures and len(results) == len(commands)
         after, after_errs = self._inspect_worktree(worktree, expect_clean_unstaged=True)
         tree_unchanged = bool(before and after and before["tree"] == after["tree"] and before["head"] == after["head"])
         if (self.runtime_home or not stage_one) and (not after or not before or before["branch"] != after["branch"]
@@ -1418,7 +1431,14 @@ class NativeVerifier:
         upstream_failed = None
         upstream_baseline_matched = None
         parent_check_logs = []
-        if (not stage_one and allow_upstream_baseline and not all_passed and tree_unchanged and not after_errs):
+        retry = {}
+        if failures and tree_unchanged and not after_errs and all(r.get("retryable_setup") for r in failures):
+            retry = dict(outcome="retry", reasons=["dependency_download_unavailable"], reported=False)
+            if (auto_report and self.runtime_home and _file_hash(path) == fingerprint
+                    and self._current_assignment(ctx, require_active=True)):
+                retry["reported"] = bool(self.report_failure(ctx["ticket"], "retry").get("ok"))
+        if (not stage_one and allow_upstream_baseline and failures and tree_unchanged and not after_errs
+                and len(results) == len(commands) and not any(r.get("retryable_setup") or r.get("timed_out") for r in failures)):
             pf_doc = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
             parent_sha = pf_doc.get("parent") if isinstance(pf_doc, dict) else None
             failed_rows = [r for r in results if not r["passed"]]
@@ -1435,11 +1455,13 @@ class NativeVerifier:
             elif len(results) != len(commands) or [r["command"] for r in results] != commands:
                 after_errs.append("incomplete_checks")
             else:
-                receipt.record(path, fingerprint, previous, after, results, upstream_failed=upstream_failed)
+                logs = receipt.record(path, fingerprint, previous, after, results, upstream_failed=upstream_failed,
+                                      expected_logs=cache.restored_logs if resumed else None)
                 if all_passed and cache and (not resumed or cache.mode == "stage2_merged"):
-                    cache.record(results)
+                    cache.record(results, receipt_logs=logs)
         return dict(
             action="run-checks",
+            **retry,
             ok=checks_accepted and tree_unchanged and not after_errs,
             all_passed=all_passed,
             passed_count=sum(1 for r in results if r["passed"]),
@@ -2758,6 +2780,7 @@ def main(argv=None):
             base_sha=args.base_sha,
             scope_by_diff=args.scope_by_diff,
             allow_upstream_baseline=args.allow_upstream_baseline,
+            auto_report=args.auto_report,
         )
     elif args.action == "report-failure":
         result = verifier.report_failure(args.ticket, args.outcome, comment_file=args.comment_file)

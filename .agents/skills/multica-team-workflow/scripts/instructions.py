@@ -128,7 +128,7 @@ def template(name: str) -> str:
             "优化单按上述差分规则验收指定回归套件。标准检查 ok=true、其余必测和逐项差分均通过时直接报 review，"
             "有既有失败时在 --action submit 加 --baseline-report 和 --expected-tree TREE，"
             "用本轮 Dev 票据。列出完整用例明细供复审，评论过长则分组列出并附可复核的树外证据位置。"
-            "新增或恶化先修复，未解决报 fail。证据不足先补测，不得删除报告重试。\n"
+            "新增或恶化先修复，未解决报 fail。依赖下载故障返回 outcome=retry 时保留日志报 retry。证据不足先补测，不得删除报告重试。\n"
             "\n自测优先定向运行本次修改及直接受影响用例（多文件 pytest 可用 -n auto 加速），"
             "避免单次命令串行堆砌十几分钟无关扩展大套件；标准门禁统一由 dev_checks.py 执行。"
             "修改共享工具函数或处理 [基线回归] 单时，提审前先 git grep 同仓调用方并定向复测关联用例，减少返工轮次。"
@@ -152,9 +152,9 @@ def template(name: str) -> str:
             "合并只读命令，等待后台命令时禁止输出多余“正在等待”中间回合。\n"
         )
     if name == "multica-verifybot-gatekeeper":
-        content += ("\n每个目标单独保留日志。finalize 返回 reported=false 且仅缺回执或报告时，先核实本轮仍为本人活动票据、"
-                    "计划及目标未变、无必测失败、无结果写入。仅可安全复测时按原顺序补齐完整检查、专项回放或报告，再 finalize 一次。"
-                    "不得复用旧回执，已上报或写入结果不明不得重报。"
+        content += ("\n分目标留日志。finalize 返回 reported=false 且仅缺回执或报告时，确认本人活动票据、"
+                    "计划及目标未变、无必测失败、无结果写入。可安全复测时按序补齐完整检查、专项回放或报告，再 finalize 一次。"
+                    "禁复用旧回执，已报或写入不明禁重报。"
                     "本地回执无时长 TTL，绑定当前 mtw_native_preflight、checks.json 及日志摘要（勿改原日志）；"
                     "重跑 preflight 会刷新它并使旧回执失效，故 stage-1 切勿在 run-checks 与 finalize 间再 preflight。"
                     "遇 missing_or_stale_check_receipt 时按上规换新 --evidence-dir 重跑一次 run-checks 再立即 finalize，禁伪造回执。"
