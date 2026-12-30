@@ -11,6 +11,7 @@ import general_control
 import queue_drain
 import rsi_queue
 import qa_paths
+import run_activity
 from general_capacity import MARKER, PREFIX
 from general_metrics import metering
 from general_quality import labels, time_of
@@ -446,6 +447,7 @@ def _read_runs(api, state, iid):
 def _inspect_samples(state, api, selected, usage_cache, now):
     """One bounded read-only batch. Do not request usage for absent or cached histories."""
     now_ts = int(now.timestamp())
+    workers = pool(state)
     jobs = {}
 
     def read(iid):
@@ -470,7 +472,7 @@ def _inspect_samples(state, api, selected, usage_cache, now):
         held = rsi_queue.held(item)
         if rsi_queue.PENDING in meta and not held:
             continue
-        if not held and elapsed(item["created_at"], now) < SLOW and not (
+        if not held and elapsed(item["created_at"], now) < SLOW and not run_activity.due(item, workers, now_ts) and not (
                 meta.get("mtw_result") and meta.get("mtw_ticket") != meta.get("mtw_consumed")):
             continue
         jobs[item["id"]] = lambda iid=item["id"]: read(iid)
@@ -562,6 +564,10 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
     usage_cache = {key: value for key, value in log.get("usage", {}).items() if key in open_ids}
     log["usage"] = usage_cache
     observations = _inspect_samples(state, api, selected, usage_cache, now)
+    prior = obj(log.get("activity"))
+    prior = {iid: row for iid, row in prior.items() if iid in open_ids}
+    log["activity"], activity = run_activity.observe(
+        api, scope, workers, selected if not held else [], observations, prior, now_ts)
     for item in selected:
         iid = item["id"]
         m = item["metadata"]
@@ -576,6 +582,15 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
                                          action="保留原票，下一轮复查运行历史"))
             continue
         detail = inspect_issue(item, runs, now)
+        if iid in activity and detail["cause"] in {"running", "long_run"}:
+            detail["activity"] = run_activity.summary(activity[iid])
+            status = detail["activity"]["state"]
+            if status == "quiet":
+                detail.update(cause="long_run", action="连续观测未发现新进展，保留原执行，先复查当前步骤和现场")
+            elif status in {"moving", "observing", "tool_pending"}:
+                detail.update(cause="running", action="保留运行，等待工具结果或下一次观测")
+            else:
+                detail.update(cause="running", action="活动记录不完整，保留原执行并复查")
         report["issues"].append(detail)
         if runs:
             if usage:

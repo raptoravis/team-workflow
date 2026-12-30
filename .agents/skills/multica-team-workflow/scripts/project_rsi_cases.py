@@ -11,7 +11,7 @@ import tempfile
 from collections import defaultdict
 
 from general_quality import labels, time_of
-from multica_api import is_real_cli, parallel_reads
+from multica_api import is_real_cli, parallel_reads, uncached_reads
 from native_contract import HUMAN_RECOVERY_KEY, POLICY, RUN_TERMINAL, parse_ticket, scope_digest, ticket_actions
 from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, require, scoped
 import rsi_queue
@@ -24,6 +24,7 @@ import project_rsi_project as project_repair
 import project_rsi_push as repair_push
 import project_rsi_learning as learning
 import run_metrics
+import run_activity
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
@@ -1112,6 +1113,12 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
     is_operator = (explicit and focus["issue"] == item["id"]) or untargeted
     latest = api("issue", "get", item["id"])
     require(scoped(latest, state) and fingerprint(latest) == fingerprint(item), "分析前工单状态已变化")
+    if detail.get("activity", {}).get("state") == "quiet":
+        from project_rsi import pool
+        with uncached_reads():
+            if not run_activity.still_quiet(home, scope_digest(state), latest, pool(state), api,
+                                            int(datetime.now(timezone.utc).timestamp())):
+                return summary
     item = latest
     key = digest([item["id"], fingerprint(item), now.isoformat()])[:32]
     root = case_dir(home, key)
@@ -1122,6 +1129,8 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
     source = Path(binding["source"])
     body = packet(state, item, api)
     body.update(cause=detail["cause"], case=key, candidate=str(candidate), source=str(source))
+    if detail.get("activity", {}).get("state") == "quiet":
+        body["activity"] = detail["activity"]
     if evidence and evidence.get("pin", {}).get("fingerprint") == fingerprint(item):
         body["regression"] = evidence
     focus = data.get("focus")
@@ -1318,10 +1327,11 @@ def refresh_controller_baseline(home, binding, case, root):
     # then include them in the independent verification. Model edits cannot do this.
     signed = home / "releases" / binding["release"]
     changed = False
-    controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py", "scripts/run_metrics.py"}
+    controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py", "scripts/run_metrics.py",
+                                           "scripts/run_activity.py"}
     for rel in sorted(controller_paths):
         before = case["base"].get(rel)
-        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?|run_metrics)\.py", rel):
+        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?|run_metrics|run_activity)\.py", rel):
             continue
         candidate = repair_git.candidate(root) / rel
         current = source / rel

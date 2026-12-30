@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import dispatch_metrics
+import run_activity
 import worker_routing
 import dispatch_recovery
 import human_guidance
@@ -757,6 +758,7 @@ class NativeDispatcher:
         self._role_pool_alerted = set()
         self._waited_for_worker = False
         self._observations = None
+        self._recent_activity = None
         self._drain_started_in_pass = False
         self._work_window_notified = False
 
@@ -803,6 +805,11 @@ class NativeDispatcher:
         entry = {"id": item_id, "reason": reason}
         if len(blocked) < 50 and entry not in blocked:
             blocked.append(entry)
+
+    def _activity_for(self, iid, claim, run):
+        if self._recent_activity is None:
+            self._recent_activity = run_activity.load(self.runtime_home, self.scope, self.io.now().timestamp())
+        return run_activity.lookup(self._recent_activity, self.scope, iid, claim, run)
 
     # ------------------------------------------------------------------
     # Feishu notifications (strictly non-blocking)
@@ -4263,6 +4270,11 @@ class NativeDispatcher:
             pending_meta = dict(issue_meta(fresh), mtw_native_claim=compact_json(claim), mtw_ticket=ticket)
             if len(compact_json(pending_meta).encode("utf8")) < 7600:
                 claim["retry_kind"] = kind
+                prior = worker_routing.prior_retry(issue_meta(fresh), role)
+                terminal = next(r for r in history if r["id"] == prior["run_id"])
+                info = self._activity_for(item["id"], prior, terminal)
+                if info.get("state") == "quiet":
+                    claim["quiet_minutes"] = min(1440, info["unchanged_seconds"] // 60)
 
         if not self.dry_run:
             # Reserve room for update, claim, ticket, optional status, assign and run ID.
@@ -4528,7 +4540,8 @@ class NativeDispatcher:
                         self._set_issue_meta_resilient(fresh, "mtw_native_claim", compact_json(updated_claim))
             started = parse_iso(active[0].get("started_at") or active[0].get("created_at"))
             elapsed = (self.io.now() - started).total_seconds() if started else 0
-            if started and elapsed > POLICY["silent_run_seconds"]:
+            if (started and elapsed > POLICY["silent_run_seconds"]
+                    and not run_activity.fresh_activity(self._activity_for(iid, claim, active[0]))):
                 self._block(iid, f"silent_run:{active[0]['id']}")
             self.report["waiting"] += 1
             return "active", active[0]
