@@ -2597,6 +2597,12 @@ class NativeDispatcher:
                                            and qa_paths.PATH_MARKER in lines
                                            and qa_paths.DOKI_MARKER in lines
                                            and (self.repository, self.branch) == qa_paths.DOKI),
+                        account_profile_qa=(qa_paths.ACCOUNT_PROFILE_MARKER in lines
+                                            and qa_paths.FIXED_MARKER in lines
+                                            and qa_paths.ISOLATED_MARKER in lines
+                                            and qa_paths.PATH_MARKER in lines
+                                            and qa_paths.DOKI_MARKER in lines
+                                            and (self.repository, self.branch) == qa_paths.DOKI),
                         isolated_qa=(qa_paths.ISOLATED_MARKER in lines and qa_paths.PATH_MARKER in lines
                                      and qa_paths.DOKI_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         qa_capabilities=(qa_paths.CAPABILITIES if qa_paths.DOKI_MARKER in lines and

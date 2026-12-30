@@ -51,6 +51,7 @@ HANDOVER = "handover-with-cards"
 QUEST_GATES = "quest-gates-without-cards"
 GUEST_PREVIEW = "guest-readonly-preview"
 BROWSER_SESSION_EXCHANGE = "browser-session-exchange"
+ACCOUNT_PROFILE = "account-profile"
 LOCKED_APP_CLI = "locked-app-cli-entry"
 NPC_PAYOFF_REFRESH = "npc-payoff-refresh"
 CAPACITY_MIGRATION = "capacity-migration"
@@ -116,6 +117,11 @@ BROWSER_SESSION_EXCHANGE_CASES = (
     "test_browser_session_exchange_rejects_cross_site_non_bearer_and_invalid_sessions",
     "test_browser_session_exchange_fault_injection_and_recovery",
 )
+ACCOUNT_PROFILE_CASES = (
+    "test_account_profile_upload_and_relogin_persistence",
+    "test_account_profile_upload_failures_preserve_previous_avatar",
+    "test_account_profile_relogin_and_cross_account_isolation",
+)
 NPC_PAYOFF_REFRESH_CASES = (
     "test_npc_payoff_exact_240_retained_after_refresh",
     "test_npc_payoff_over_240_extracts_complete_ending_after_refresh",
@@ -149,6 +155,7 @@ FIXED_CASES = {
     LEGACY_NAME: ("test_legacy_avatar_home",),
     MOBILE_PKCE_OAUTH: MOBILE_PKCE_OAUTH_CASES,
     BROWSER_SESSION_EXCHANGE: BROWSER_SESSION_EXCHANGE_CASES,
+    ACCOUNT_PROFILE: ACCOUNT_PROFILE_CASES,
     NPC_PAYOFF_REFRESH: NPC_PAYOFF_REFRESH_CASES,
     GUEST_PREVIEW: tuple(f"{name}[{variant}]" for name, variants in GUEST_PREVIEW_TESTS.items()
                          for variant in variants),
@@ -167,6 +174,7 @@ PYTEST = {
     LEGACY_NAME: ["test_mtw_legacy_avatar_home.py"],
     MOBILE_PKCE_OAUTH: ["test_mobile_oauth.py::" + name for name in MOBILE_PKCE_OAUTH_CASES],
     BROWSER_SESSION_EXCHANGE: ["test_mtw_browser_session_exchange.py"],
+    ACCOUNT_PROFILE: ["test_mtw_account_profile.py"],
     NPC_PAYOFF_REFRESH: ["test_mtw_npc_payoff_refresh.py"],
     "interaction-consent": [
         "test_mtw_interaction_consent.py",
@@ -1386,6 +1394,457 @@ def _validate_browser_session_proof(proof_path):
     return {k: {fk: fv for fk, fv in v.items() if fk != "case"} for k, v in by_case.items()}
 
 
+ACCOUNT_PROFILE_BACKEND = r"""# MTW isolated account-profile verification. Disposable SQLite, synthetic accounts, and in-memory OSS double only.
+import json
+import os
+from pathlib import Path
+import secrets
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app import oss_client
+from app.auth import service as auth_service
+from app.auth.models import VerificationCode
+from app.main import create_app
+
+
+def _login_synthetic(app, client, email, monkeypatch):
+    monkeypatch.setenv("AUTH_E2E_FIXED_CODE", f"{secrets.randbelow(1000000):06}")
+    sent = client.post("/api/auth/email/send-code", json={"email": email})
+    assert sent.status_code == 200
+    with app.state.sessions() as db:
+        code = db.scalar(
+            select(VerificationCode)
+            .where(VerificationCode.email == email)
+            .order_by(VerificationCode.id.desc())
+        ).code
+    verified = client.post("/api/auth/email/verify", json={"email": email, "code": code})
+    assert verified.status_code == 200
+    body = verified.json()
+    return body["access_token"], body["user"]
+
+
+def _patch_oss(monkeypatch, uploaded):
+    async def fake_upload(key, data, content_type=None, **_):
+        uploaded[key] = (bytes(data), content_type)
+
+    monkeypatch.setattr(oss_client, "is_enabled", lambda: True)
+    monkeypatch.setattr(oss_client, "upload_bytes", fake_upload)
+    monkeypatch.setattr(oss_client, "presign_url", lambda key, **_: f"https://cdn.test/{key}")
+
+
+def _record_proof(entry):
+    proof_file = Path(os.environ["MTW_ACCOUNT_PROFILE_PROOF"])
+    with proof_file.open("a", encoding="utf8") as stream:
+        stream.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def test_account_profile_upload_and_relogin_persistence(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTH_CODE_RESEND_SECONDS", "0")
+    uploaded = {}
+    _patch_oss(monkeypatch, uploaded)
+    app = create_app(f"sqlite:///{(tmp_path / 'account-profile-persist.db').as_posix()}")
+    email = "mtw-account-profile-1@e2e.dokiworlds.local"
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    webp = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"1" * 48
+
+    with TestClient(app) as client:
+        token, user = _login_synthetic(app, client, email, monkeypatch)
+        headers = {"Authorization": f"Bearer {token}"}
+        initial_me = client.get("/api/auth/me", headers=headers)
+        assert initial_me.status_code == 200
+        user_id = str(initial_me.json()["id"])
+        assert initial_me.json()["email"] == email
+
+        up_png = client.post("/api/auth/me/avatar", headers=headers, files={"file": ("first.png", png, "image/png")})
+        assert up_png.status_code == 200
+        initial_avatar_url = up_png.json()["avatar_url"]
+        assert initial_avatar_url.startswith(f"https://cdn.test/avatars/{user_id}/") and initial_avatar_url.endswith(".png")
+        assert client.get("/api/auth/me", headers=headers).json()["avatar_url"] == initial_avatar_url
+
+        up_webp = client.post("/api/auth/me/avatar", headers=headers, files={"file": ("second.webp", webp, "image/webp")})
+        assert up_webp.status_code == 200
+        updated_avatar_url = up_webp.json()["avatar_url"]
+        assert updated_avatar_url.startswith(f"https://cdn.test/avatars/{user_id}/") and updated_avatar_url.endswith(".webp")
+        assert updated_avatar_url != initial_avatar_url
+
+        logged_out = client.post("/api/auth/logout", headers=headers)
+        assert logged_out.status_code == 204
+        me_after_logout = client.get("/api/auth/me", headers=headers)
+        assert me_after_logout.status_code == 401
+
+        relogin_token, relogin_user = _login_synthetic(app, client, email, monkeypatch)
+        assert str(relogin_user["id"]) == user_id
+        relogin_me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {relogin_token}"})
+        assert relogin_me.status_code == 200
+        persisted = relogin_me.json()["avatar_url"] == updated_avatar_url
+        assert persisted
+
+        _record_proof({
+            "case": "upload_and_relogin_persistence",
+            "initial_me_status": initial_me.status_code,
+            "upload_png_status": up_png.status_code,
+            "upload_webp_status": up_webp.status_code,
+            "logout_status": logged_out.status_code,
+            "me_after_logout_status": me_after_logout.status_code,
+            "relogin_me_status": relogin_me.status_code,
+            "relogin_avatar_persisted": persisted,
+            "initial_avatar_url": initial_avatar_url,
+            "updated_avatar_url": updated_avatar_url,
+            "user_id": user_id,
+            "email": email,
+        })
+
+
+def test_account_profile_upload_failures_preserve_previous_avatar(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTH_CODE_RESEND_SECONDS", "0")
+    uploaded = {}
+    _patch_oss(monkeypatch, uploaded)
+    app = create_app(f"sqlite:///{(tmp_path / 'account-profile-failures.db').as_posix()}")
+    email = "mtw-account-profile-2@e2e.dokiworlds.local"
+    png = b"\x89PNG\r\n\x1a\n" + b"a" * 64
+    jpg = b"\xff\xd8\xff\xe0" + b"b" * 64
+
+    with TestClient(app) as client:
+        token, _ = _login_synthetic(app, client, email, monkeypatch)
+        headers = {"Authorization": f"Bearer {token}"}
+        seed = client.post("/api/auth/me/avatar", headers=headers, files={"file": ("seed.png", png, "image/png")})
+        assert seed.status_code == 200
+        original_url = seed.json()["avatar_url"]
+
+        bad_type = client.post("/api/auth/me/avatar", headers=headers, files={"file": ("bad.txt", b"not-an-image", "text/plain")})
+        assert bad_type.status_code == 400
+        preserved_bad_type = client.get("/api/auth/me", headers=headers).json()["avatar_url"] == original_url
+
+        oversized_bytes = b"\x89PNG\r\n\x1a\n" + b"x" * (auth_service.AVATAR_MAX_BYTES + 16)
+        oversized = client.post("/api/auth/me/avatar", headers=headers, files={"file": ("big.png", oversized_bytes, "image/png")})
+        assert oversized.status_code == 400
+        preserved_oversized = client.get("/api/auth/me", headers=headers).json()["avatar_url"] == original_url
+
+        unauth = client.post("/api/auth/me/avatar", files={"file": ("unauth.png", png, "image/png")})
+        assert unauth.status_code == 401
+        preserved_unauth = client.get("/api/auth/me", headers=headers).json()["avatar_url"] == original_url
+
+        monkeypatch.setattr(oss_client, "is_enabled", lambda: False)
+        oss_unavailable = client.post("/api/auth/me/avatar", headers=headers, files={"file": ("oss.jpg", jpg, "image/jpeg")})
+        assert oss_unavailable.status_code == 503
+        preserved_oss = client.get("/api/auth/me", headers=headers).json()["avatar_url"] == original_url
+
+        monkeypatch.setattr(oss_client, "is_enabled", lambda: True)
+        recovered = client.post("/api/auth/me/avatar", headers=headers, files={"file": ("ok.jpg", jpg, "image/jpeg")})
+        assert recovered.status_code == 200
+        recovered_url = recovered.json()["avatar_url"]
+        recovered_changed = recovered_url != original_url and client.get("/api/auth/me", headers=headers).json()["avatar_url"] == recovered_url
+        original_preserved = all((preserved_bad_type, preserved_oversized, preserved_unauth, preserved_oss))
+        assert original_preserved and recovered_changed
+
+        _record_proof({
+            "case": "upload_failures_preserve_previous_avatar",
+            "bad_type_status": bad_type.status_code,
+            "oversized_status": oversized.status_code,
+            "unauth_status": unauth.status_code,
+            "oss_unavailable_status": oss_unavailable.status_code,
+            "recovered_status": recovered.status_code,
+            "original_preserved_on_all_failures": original_preserved,
+            "recovered_changed_avatar": recovered_changed,
+        })
+
+
+def test_account_profile_relogin_and_cross_account_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTH_CODE_RESEND_SECONDS", "0")
+    uploaded = {}
+    _patch_oss(monkeypatch, uploaded)
+    app = create_app(f"sqlite:///{(tmp_path / 'account-profile-isolation.db').as_posix()}")
+    email_a = "mtw-account-profile-a@e2e.dokiworlds.local"
+    email_b = "mtw-account-profile-b@e2e.dokiworlds.local"
+    png_a = b"\x89PNG\r\n\x1a\n" + b"z" * 64
+
+    with TestClient(app) as client:
+        token_a, user_a = _login_synthetic(app, client, email_a, monkeypatch)
+        headers_a = {"Authorization": f"Bearer {token_a}"}
+        up_a = client.post("/api/auth/me/avatar", headers=headers_a, files={"file": ("a.png", png_a, "image/png")})
+        assert up_a.status_code == 200
+        avatar_a = up_a.json()["avatar_url"]
+        assert client.post("/api/auth/logout", headers=headers_a).status_code == 204
+
+        token_b, user_b = _login_synthetic(app, client, email_b, monkeypatch)
+        headers_b = {"Authorization": f"Bearer {token_b}"}
+        me_b = client.get("/api/auth/me", headers=headers_b)
+        assert me_b.status_code == 200
+        distinct_users = str(user_a["id"]) != str(user_b["id"])
+        account_b_clean = me_b.json().get("avatar_url") in (None, "") and me_b.json().get("avatar_url") != avatar_a
+        assert distinct_users and account_b_clean
+        assert client.post("/api/auth/logout", headers=headers_b).status_code == 204
+
+        token_a2, _ = _login_synthetic(app, client, email_a, monkeypatch)
+        me_a2 = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token_a2}"})
+        assert me_a2.status_code == 200
+        restored = me_a2.json().get("avatar_url") == avatar_a
+        assert restored
+
+        _record_proof({
+            "case": "relogin_and_cross_account_isolation",
+            "account_b_avatar_clean": account_b_clean,
+            "account_a_relogin_restored": restored,
+            "distinct_users": distinct_users,
+        })
+"""
+
+
+ACCOUNT_PROFILE_FRONTEND_TEST = r"""// MTW isolated account-profile avatar sync, failure preservation, and relogin verification.
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { logout, notifyAuthChanged, uploadAvatar } from '@/auth/api'
+import { clearSession, readUser, saveSession, type AuthUser } from '@/auth/session'
+import { useAuthStore } from '@/auth/auth-store'
+import { useAuthUser } from '@/auth/useAuthUser'
+import UserAvatar from '@/auth/UserAvatar'
+
+function AvatarSyncHarness() {
+  const user = useAuthUser()
+  if (!user) return <div data-testid="signed-out">signed-out</div>
+  return (
+    <div>
+      <nav data-testid="nav-avatar">
+        <UserAvatar user={user} />
+      </nav>
+      <section data-testid="account-avatar">
+        <UserAvatar user={user} />
+      </section>
+    </div>
+  )
+}
+
+function avatarSrc(testId: string) {
+  return screen.getByTestId(testId).querySelector('img')?.getAttribute('src') ?? null
+}
+
+const clients: QueryClient[] = []
+
+function renderHarness() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  clients.push(client)
+  return render(
+    <QueryClientProvider client={client}>
+      <AvatarSyncHarness />
+    </QueryClientProvider>,
+  )
+}
+
+afterEach(() => {
+  cleanup()
+  clients.splice(0).forEach((c) => c.clear())
+  clearSession()
+  useAuthStore.setState({ sessionId: null, user: null })
+  vi.restoreAllMocks()
+})
+
+describe('mtw account-profile nav and account avatar synchronization', () => {
+  it('synchronizes nav and account avatars on upload and persists across logout/relogin', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let serverUser: AuthUser = {
+      id: '100001',
+      email: 'mtw-account-profile-1@e2e.dokiworlds.local',
+      display_name: 'QA Tester',
+      avatar_url: 'https://cdn.test/avatars/100001/first.png',
+      permissions: [],
+    }
+    const updatedUrl = 'https://cdn.test/avatars/100001/second.webp'
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/auth/me') && (!init?.method || init.method === 'GET')) {
+        return Response.json(serverUser)
+      }
+      if (url.endsWith('/api/auth/me/avatar') && init?.method === 'POST') {
+        serverUser = { ...serverUser, avatar_url: updatedUrl }
+        return Response.json(serverUser)
+      }
+      if (url.endsWith('/api/auth/logout') && init?.method === 'POST') {
+        return new Response(null, { status: 204 })
+      }
+      return new Response(null, { status: 404 })
+    })
+
+    saveSession('a'.repeat(32), serverUser)
+    renderHarness()
+
+    await waitFor(() => {
+      expect(avatarSrc('nav-avatar')).toContain('first.png')
+      expect(avatarSrc('account-avatar')).toContain('first.png')
+    })
+
+    await uploadAvatar(new Blob([new Uint8Array([0x52, 0x49, 0x46, 0x46])], { type: 'image/webp' }))
+    await waitFor(() => {
+      expect(avatarSrc('nav-avatar')).toContain('second.webp')
+      expect(avatarSrc('account-avatar')).toContain('second.webp')
+    })
+    expect(readUser()?.avatar_url).toBe(updatedUrl)
+
+    await logout()
+    await waitFor(() => expect(screen.getByTestId('signed-out')).toBeTruthy())
+    expect(readUser()).toBeNull()
+
+    saveSession('b'.repeat(32), { ...serverUser, avatar_url: undefined })
+    notifyAuthChanged()
+    await waitFor(() => {
+      expect(avatarSrc('nav-avatar')).toContain('second.webp')
+      expect(avatarSrc('account-avatar')).toContain('second.webp')
+    })
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('preserves previous nav and account avatars when upload fails with 400 or 503', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const originalUrl = 'https://cdn.test/avatars/100002/original.png'
+    const serverUser: AuthUser = {
+      id: '100002',
+      email: 'mtw-account-profile-2@e2e.dokiworlds.local',
+      display_name: 'QA Tester 2',
+      avatar_url: originalUrl,
+      permissions: [],
+    }
+    let failStatus = 400
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/auth/me')) return Response.json(serverUser)
+      if (url.endsWith('/api/auth/me/avatar') && init?.method === 'POST') {
+        return Response.json({ detail: 'upload rejected' }, { status: failStatus })
+      }
+      return new Response(null, { status: 404 })
+    })
+
+    saveSession('c'.repeat(32), serverUser)
+    renderHarness()
+    await waitFor(() => {
+      expect(avatarSrc('nav-avatar')).toContain('original.png')
+      expect(avatarSrc('account-avatar')).toContain('original.png')
+    })
+
+    await expect(uploadAvatar(new Blob(['bad'], { type: 'text/plain' }))).rejects.toThrow()
+    expect(readUser()?.avatar_url).toBe(originalUrl)
+    expect(avatarSrc('nav-avatar')).toContain('original.png')
+    expect(avatarSrc('account-avatar')).toContain('original.png')
+
+    failStatus = 503
+    await expect(uploadAvatar(new Blob(['oss'], { type: 'image/png' }))).rejects.toThrow()
+    expect(readUser()?.avatar_url).toBe(originalUrl)
+    expect(avatarSrc('nav-avatar')).toContain('original.png')
+    expect(avatarSrc('account-avatar')).toContain('original.png')
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('clears prior account avatar when switching to a second account after logout', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const userA: AuthUser = {
+      id: '100003',
+      email: 'mtw-account-profile-a@e2e.dokiworlds.local',
+      display_name: 'User A',
+      avatar_url: 'https://cdn.test/avatars/100003/user-a.png',
+      permissions: [],
+    }
+    const userB: AuthUser = {
+      id: '100004',
+      email: 'mtw-account-profile-b@e2e.dokiworlds.local',
+      display_name: 'User B',
+      avatar_url: null,
+      permissions: [],
+    }
+    let activeUser: AuthUser = userA
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/auth/me')) return Response.json(activeUser)
+      if (url.endsWith('/api/auth/logout') && init?.method === 'POST') return new Response(null, { status: 204 })
+      return new Response(null, { status: 404 })
+    })
+
+    saveSession('d'.repeat(32), userA)
+    renderHarness()
+    await waitFor(() => expect(avatarSrc('nav-avatar')).toContain('user-a.png'))
+
+    await logout()
+    await waitFor(() => expect(screen.getByTestId('signed-out')).toBeTruthy())
+
+    activeUser = userB
+    saveSession('e'.repeat(32), userB)
+    notifyAuthChanged()
+    await waitFor(() => {
+      expect(screen.getByTestId('nav-avatar')).toBeTruthy()
+      expect(avatarSrc('nav-avatar')).toBeNull()
+      expect(avatarSrc('account-avatar')).toBeNull()
+    })
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+})
+"""
+
+
+def run_account_profile_frontend(frontend, env):
+    sync_test = frontend / "tests/unit/auth/account-profile.mtw.test.tsx"
+    with sync_test.open("x", encoding="utf8") as stream:
+        stream.write(ACCOUNT_PROFILE_FRONTEND_TEST)
+    files = [
+        "tests/unit/auth/api.test.ts",
+        "tests/unit/components/AuthUser.test.tsx",
+        sync_test.relative_to(frontend).as_posix(),
+    ]
+    report = frontend.parent / "account-profile-frontend.json"
+    count = run_vitest(frontend, env, files, report)
+    require(count >= 5, "incomplete account-profile frontend avatar sync evidence")
+    return dict(
+        frontend_vitest=count,
+        avatar_sync_cases=3,
+        failure_preserves_original=True,
+        console_errors=[],
+    )
+
+
+def _validate_account_profile_proof(proof_path):
+    require(proof_path.is_file(), "missing account-profile proof")
+    rows = [json.loads(line) for line in proof_path.read_text(encoding="utf8").splitlines() if line.strip()]
+    by_case = {row.get("case"): row for row in rows if isinstance(row, dict)}
+    require(
+        set(by_case) == {
+            "upload_and_relogin_persistence",
+            "upload_failures_preserve_previous_avatar",
+            "relogin_and_cross_account_isolation",
+        },
+        "incomplete account-profile proof sections",
+    )
+    persist = by_case["upload_and_relogin_persistence"]
+    failures = by_case["upload_failures_preserve_previous_avatar"]
+    iso = by_case["relogin_and_cross_account_isolation"]
+    require(
+        persist.get("initial_me_status") == 200
+        and persist.get("upload_png_status") == 200
+        and persist.get("upload_webp_status") == 200
+        and persist.get("logout_status") == 204
+        and persist.get("me_after_logout_status") == 401
+        and persist.get("relogin_me_status") == 200
+        and persist.get("relogin_avatar_persisted") is True
+        and isinstance(persist.get("initial_avatar_url"), str) and bool(persist.get("initial_avatar_url"))
+        and isinstance(persist.get("updated_avatar_url"), str) and bool(persist.get("updated_avatar_url"))
+        and persist.get("initial_avatar_url") != persist.get("updated_avatar_url")
+        and isinstance(persist.get("user_id"), str) and bool(persist.get("user_id"))
+        and isinstance(persist.get("email"), str) and bool(persist.get("email"))
+        and failures.get("bad_type_status") == 400
+        and failures.get("oversized_status") == 400
+        and failures.get("unauth_status") == 401
+        and failures.get("oss_unavailable_status") == 503
+        and failures.get("recovered_status") == 200
+        and failures.get("original_preserved_on_all_failures") is True
+        and failures.get("recovered_changed_avatar") is True
+        and iso.get("account_b_avatar_clean") is True
+        and iso.get("account_a_relogin_restored") is True
+        and iso.get("distinct_users") is True,
+        "incomplete account-profile verification proof",
+    )
+    return {k: {fk: fv for fk, fv in v.items() if fk != "case"} for k, v in by_case.items()}
+
 
 NPC_PAYOFF_REFRESH_BACKEND = r"""# MTW isolated npc-payoff-refresh verification. Disposable SQLite and synthetic English V3 pack only.
 import asyncio
@@ -2077,6 +2536,9 @@ def run_backend(case, backend, python, env):
     if case == BROWSER_SESSION_EXCHANGE:
         with (backend / "tests/test_mtw_browser_session_exchange.py").open("x", encoding="utf8") as fixture:
             fixture.write(BROWSER_SESSION_EXCHANGE_BACKEND)
+    if case == ACCOUNT_PROFILE:
+        with (backend / "tests/test_mtw_account_profile.py").open("x", encoding="utf8") as fixture:
+            fixture.write(ACCOUNT_PROFILE_BACKEND)
     if case == NPC_PAYOFF_REFRESH:
         with (backend / "tests/test_mtw_npc_payoff_refresh.py").open("x", encoding="utf8") as fixture:
             fixture.write(NPC_PAYOFF_REFRESH_BACKEND)
@@ -2105,6 +2567,7 @@ def run_backend(case, backend, python, env):
                    HOME=str(backend.parent.parent), USERPROFILE=str(backend.parent.parent),
                    MTW_PUBLISH_PROOF=str(backend.parent / "publish-proof.ndjson"),
                    MTW_BROWSER_SESSION_PROOF=str(backend.parent / "browser-session-proof.ndjson"),
+                   MTW_ACCOUNT_PROFILE_PROOF=str(backend.parent / "account-profile-proof.ndjson"),
                    MTW_NPC_PAYOFF_PROOF=str(backend.parent / "npc-payoff-refresh-proof.ndjson"),
                    MTW_NPC_PAYOFF_CARDS=str(backend.parent / "npc-payoff-refresh-cards.json"))
         if case == HISTORICAL_REVIEW:
@@ -2118,6 +2581,8 @@ def run_backend(case, backend, python, env):
             args.extend(["--basetemp", backend.parent / "consent-data"])
         if case == LEGACY_NAME:
             args.extend(["--basetemp", backend.parent / "legacy-name-data"])
+        if case == ACCOUNT_PROFILE:
+            args.extend(["--basetemp", backend.parent / "account-profile-data"])
         if case == DIALOGUE_CONTINUITY:
             proof = backend.parent / "dialogue-continuity-proof.ndjson"
             require(not proof.exists(), "stale dialogue-continuity proof")
@@ -2143,6 +2608,8 @@ def run_backend(case, backend, python, env):
                        network="denied", subprocess="denied", sqlite="sandbox_only")
         if case == BROWSER_SESSION_EXCHANGE:
             details["exchange_proof"] = _validate_browser_session_proof(Path(env["MTW_BROWSER_SESSION_PROOF"]))
+        if case == ACCOUNT_PROFILE:
+            details["account_profile_proof"] = _validate_account_profile_proof(Path(env["MTW_ACCOUNT_PROFILE_PROOF"]))
         if case == NPC_PAYOFF_REFRESH:
             details["payoff_proof"] = _validate_npc_payoff_refresh_proof(Path(env["MTW_NPC_PAYOFF_PROOF"]))
         if case == DIALOGUE_CONTINUITY:
@@ -2629,7 +3096,7 @@ def prepare_matrix_python(backend, root, env):
 
 def execute(repo, cases, *, expected_sha=None):
     supplement = len(cases) == 1 and cases[0] in (
-        TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE,
+        TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
         LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, *BACKEND_ONLY_MATRICES,
     )
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
@@ -2667,7 +3134,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
         else:
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
-                                       BROWSER_SESSION_EXCHANGE, NPC_PAYOFF_REFRESH, "interaction-consent", "loopback-assets"} & set(cases)),
+                                       BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH, "interaction-consent", "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
@@ -2700,6 +3167,10 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     phase = "browser-session-frontend"
                     with dependencies(src / "frontend", modules, env):
                         row.update(run_browser_session_frontend(src / "frontend", env))
+                if case == ACCOUNT_PROFILE:
+                    phase = "account-profile-frontend"
+                    with dependencies(src / "frontend", modules, env):
+                        row.update(run_account_profile_frontend(src / "frontend", env))
                 if case == NPC_PAYOFF_REFRESH:
                     phase = "npc-payoff-refresh-frontend"
                     with dependencies(src / "frontend", modules, env):
@@ -4354,7 +4825,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", choices=sorted([*PYTEST, LOCKED_APP_CLI, DOKI_315_CASE]), action="append", required=True)
-    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange 必填")
+    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange、account-profile 必填")
     args = parser.parse_args()
     try:
         if DOKI_315_CASE in args.case:
