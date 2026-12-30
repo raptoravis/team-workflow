@@ -188,6 +188,18 @@ class RepairEffects(unittest.TestCase):
                 if state in ("missing", "retry", "unknown", "missing_stage"):
                     self.assertEqual(result, "pending")
 
+    def test_new_ticket_with_an_old_wait_is_observable_but_not_a_confirmed_fix(self):
+        case = self.example("x")
+        self.items["x"].update(status="in_progress")
+        self.items["x"]["metadata"]["mtw_result"] = "111.past.qa.qa:wait_fixture"
+        data = self.data(case)
+        self.check(data)
+        self.assertEqual(case["outcome"]["status"], "advanced")
+        self.assertFalse(case["outcome"]["attributed"])
+        stats = learning.effectiveness(data, self.now)["current"]
+        self.assertEqual((stats["issues"], stats["assessed"], stats["progress"]), (1, 0, 0))
+        self.assertIsNone(stats["progress_pct"])
+
     def test_verified_example_requires_matching_context_and_loses_priority_after_recurrence(self):
         history = self.example("prior")
         current = self.example("current", status="running", report={})

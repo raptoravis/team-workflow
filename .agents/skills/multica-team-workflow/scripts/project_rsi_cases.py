@@ -299,7 +299,7 @@ def _case_outcome(state, item, runs, case, *, latest, now):
     active = any(r.get("status") not in RUN_TERMINAL for r in later)
     succeeded = [r for r in later if r.get("status") == "completed"]
     newest = max(later, key=lambda r: time_of(r["created_at"]), default=None)
-    advanced = bool(newest and _confirmed_advance(state, item, newest, result))
+    confirmed = bool(newest and _confirmed_advance(state, item, newest, result))
     if closed:
         outcome = "closed" if status == "done" else "cancelled"
     elif not later:
@@ -313,7 +313,12 @@ def _case_outcome(state, item, runs, case, *, latest, now):
     elif newest["status"] in {"cancelled", "canceled"}:
         outcome = "cancelled"
     else:
-        outcome = "advanced" if advanced else "awaiting_handoff"
+        # A fresh ticket can retain an old wait result until its own report arrives.
+        # Expose that turnover as observed progress without crediting a repair.
+        previous_ticket, _, previous_result = value.partition(":")
+        moved = (newest.get("status") == "completed" and meta.get("mtw_ticket") and previous_ticket
+                 and previous_result and previous_ticket != meta["mtw_ticket"])
+        outcome = "advanced" if confirmed or moved else "awaiting_handoff"
 
     row = dict(status=outcome, issue_status=status, runs=len(later), succeeded=0 if reblocked else len(succeeded),
                at=now.isoformat(), attributed=False, version=2)
@@ -333,7 +338,7 @@ def _case_outcome(state, item, runs, case, *, latest, now):
                 and meta.get("mtw_native_scope") == scope_digest(state)
                 and outcome in {"closed", "advanced", "reblocked", "failed"}):
             progress = outcome in {"closed", "advanced"}
-            if not progress or (advanced and any(matches(r) for r in succeeded) and not reblocked):
+            if not progress or (confirmed and any(matches(r) for r in succeeded) and not reblocked):
                 row.update(attributed=True, evidence="managed_run")
     prior = obj(case.get("outcome"))
     if prior.get("version") == 2:
