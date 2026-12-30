@@ -2655,8 +2655,25 @@ class NativeDispatcher:
             result.append(w)
         return result
 
-    def _select_worker(self, role, *, preferred_id=None, daemon_id=None, ws_root=None, predicate=None,
-                       trial_item=None, trial_role=None, item=None):
+    def _verify_origin_daemon_id(self, item, labels_set):
+        """Prefer the originating Verifybot's daemon for verify-created baseline regressions."""
+        if VERIFY_BUG_SOURCE_LABEL not in labels_set or item.get("creator_type") != "agent":
+            return None
+        creator_id = item.get("creator_id")
+        if not creator_id:
+            return None
+        for w in self._pool_status.get("verify", []):
+            if w["id"] == creator_id and w.get("daemon_id"):
+                return w["daemon_id"]
+        rt_id = self._worker_runtime_id(creator_id)
+        if not rt_id:
+            agent = getattr(self, "_agents_by_id", {}).get(creator_id)
+            rt_id = agent.get("runtime_id") if isinstance(agent, dict) else None
+        rt = self._runtimes_by_id.get(rt_id) if rt_id else None
+        return rt.get("daemon_id") if rt else None
+
+    def _select_worker(self, role, *, preferred_id=None, daemon_id=None, preferred_daemon_id=None,
+                       ws_root=None, predicate=None, trial_item=None, trial_role=None, item=None):
         item = item if item is not None else trial_item
         candidates = self._pool_status.get(role, [])
         # Rotate the full pool before filtering: the previous worker may be busy now.
@@ -2684,6 +2701,7 @@ class NativeDispatcher:
         # Stable sorting keeps the rotating order on ties, including within a trial arm.
         eligible.sort(key=lambda w: (
             w["id"] != preferred_id,
+            bool(preferred_daemon_id) and w["daemon_id"] != preferred_daemon_id,
             (w["occupied"] + w["reserved"]) / w["limit"],
         ))
         if not trial:
@@ -5672,7 +5690,12 @@ class NativeDispatcher:
                         continue
 
                     matches = self._todo_worker_filter(item, exec_role)
-                    exec_w = self._select_worker(exec_role, predicate=matches, trial_item=item)
+                    preferred_daemon_id = (
+                        self._verify_origin_daemon_id(item, labels_set) if exec_role == "dev" else None
+                    )
+                    exec_w = self._select_worker(
+                        exec_role, preferred_daemon_id=preferred_daemon_id, predicate=matches, trial_item=item,
+                    )
                     if not exec_w:
                         if self.runtime_home:
                             self._note("wait_worker", issue=item["id"], role=exec_role)
