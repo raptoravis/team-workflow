@@ -81,6 +81,13 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
     layout = parallel_plan(repo_name, all_commands)
     if not ordinary or not paths or len(paths) > 16 or not known_lanes or layout is None:
         return full
+    actual = parallel_plan(repo_name, full_cmds)
+    if (actual and safe_for_scoped and all(
+            p in existing and not SENSITIVE.search(p)
+            and p.startswith(("backend/app/", "backend/tests/", "frontend/src/", "frontend/tests/", "frontend/messages/"))
+            for p in paths)):
+        # The build may produce files needed by later checks. Always run it again.
+        full["resume_lanes"] = dict(backend=list(actual["backend"]), frontend=list(actual["frontend"][:2]))
     backend, frontend = [], []
     areas = set()
     for path in sorted(set(paths)):
@@ -514,7 +521,7 @@ def main():
         if ordinary and selected.get("resume_lanes") and not rework_scoped and getattr(args, "run_id", None):
             cache.checkpoint = DevProgress(cache, selected, before, spec_digest, args.run_id, previous=prior)
         summary = execute(selected, before, args.evidence_dir, valid, cache=cache)
-        if summary["ok"] and selected["mode"] == "full" and not rework_scoped:
+        if summary["ok"] and selected["mode"] == "full" and not rework_scoped and not summary.get("resumed"):
             cache.record_dev_full(before["tree"], spec_digest)
         if rework_scoped:
             summary["rework_scoped"] = True

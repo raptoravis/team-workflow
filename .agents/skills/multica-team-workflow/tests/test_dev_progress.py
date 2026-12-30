@@ -91,6 +91,23 @@ class Checkpoints(unittest.TestCase):
         self.assertEqual(self.calls, [dev.DIFF, fx.CLI])
         self.assertTrue(result["ok"])
 
+    def test_full_runner_preserves_build_and_site_commands_on_a_linked_retry(self):
+        paths = ["frontend/tests/e2e/board.spec.ts"]
+        self.selected = dev.plan(fx.SPEC, fx.REPO, paths, ordinary=True)
+        self.before["paths"] = paths
+        self.assertEqual(self.selected["mode"], "full")
+        cache = self.cache(self.first, run="run1")
+        self.assertFalse(self.execute(cache, fail=fx.CLI, error="timeout")["ok"])
+        self.calls.clear()
+        result = self.execute(self.cache(self.second, previous=(self.first, "run1")))
+        self.assertEqual(result["resumed"], 4)
+        self.assertEqual(self.calls, [dev.DIFF, checks.BATCH[4], fx.CLI])
+        self.assertTrue(result["ok"])
+        for changed, ordinary in [(["backend/app/authorization.py", "deploy/ci.sh"], True),
+                                   (["frontend/tests/auth/login.test.ts"], True),
+                                   (["backend/tests/conftest.py"], True), (paths, False)]:
+            self.assertNotIn("resume_lanes", dev.plan(fx.SPEC, fx.REPO, changed, ordinary=ordinary))
+
     def test_timeout_may_resume_but_test_failure_or_lost_ownership_may_not(self):
         for mode in ("timeout", "exit124", "test", "lost"):
             with self.subTest(mode=mode):

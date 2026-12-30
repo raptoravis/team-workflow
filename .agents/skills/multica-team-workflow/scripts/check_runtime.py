@@ -539,6 +539,7 @@ class DevProgress:
         self.identity = digest([cache.key, cache.npm_key, plan, snapshot, spec])
         self.saved = {}
         self.reused = {}
+        self.total = len(plan["steps"])
         self.lanes = plan.get("resume_lanes") or {}
         if cache.mode != "dev" or not cache.ready or not run_id:
             self.lanes = {}
@@ -592,6 +593,8 @@ class DevProgress:
         """The caller serializes final lane snapshots. A stopped process leaves only fully green lanes."""
         if any(r["exit_code"] and not (r.get("timed_out") or r.get("retryable_setup")) for r in results):
             self.cache.invalidate(self.FILE)
+            return
+        if len(results) == self.total and not any(r["exit_code"] for r in results):
             return
         for name, indices in self.lanes.items():
             if index != indices[-1] or name in self.reused or not self.cache.ready:
