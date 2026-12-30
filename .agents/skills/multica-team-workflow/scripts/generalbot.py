@@ -29,6 +29,7 @@ from workflow_admin import project_issues as _project_issues
 
 CST = timezone(timedelta(hours=8))
 FIELDS = ("id,identifier,project_id,workspace_id,title,status,status_category,priority,labels,metadata,"
+          "assignee_id,assignee_type,creator_id,creator_type,requester_id,revision,duplicate_of,"
           "created_at,updated_at,last_activity_at,due_date,blocked_count")
 PAGE = 30
 GENERAL_FEISHU_CONFIG = "general-feishu-notify.json"
@@ -790,6 +791,8 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
             followup.collect_runs(state, data, history, api, now, issue, check_rules=check_rules)
             if not check_rules else followup.collect_runs(state, data, history, api, now, issue)
         )
+        from deferred_intake import planned_waits
+        data["deferred_intake"] = planned_waits(home, state, data, now)
         diag = (
             followup.diagnose(state, data, history, now, check_rules=check_rules)
             if not check_rules else followup.diagnose(state, data, history, now)

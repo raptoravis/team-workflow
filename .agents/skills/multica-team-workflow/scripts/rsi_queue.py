@@ -86,10 +86,14 @@ def drain_waiting(d, window, rows):
     for item in candidates:
         fp = fingerprint(item)
         case = cases.get((item["id"], fp))
-        if (not case or case["status"] in {"reserved", "running", "submitted", "needs_revision", "patch_pending"}
+        if (not case or case["status"] in {"reserved", "running", "submitted", "needs_revision", "patch_pending", "qa_restarting"}
                 or (case["status"] == "waiting" and case.get("report", {}).get("action") != "handoff")
                 or case.get("application") == "requires_decision"):
             waiting.add(item["id"])
+        elif not case.get("reverify_checked"):
+            from project_rsi_reverify import candidate
+            if candidate(case):
+                waiting.add(item["id"])
     return waiting
 
 

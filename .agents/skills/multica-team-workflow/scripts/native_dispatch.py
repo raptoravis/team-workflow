@@ -159,7 +159,7 @@ from setup_workflow import WORKFLOW_VERSION, matches_scope
 
 OPEN_STATUSES = "backlog,todo,in_progress,in_review,blocked"
 ISSUE_LIST_FIELDS = (
-    "id,project_id,identifier,title,status,priority,assignee_id,assignee_type,"
+    "id,workspace_id,project_id,identifier,title,status,priority,assignee_id,assignee_type,duplicate_of,"
     "creator_id,creator_type,requester_id,blocked_count,created_at,updated_at,revision,labels,metadata"
 )
 STALE_LIMIT_SECONDS = {"dev": 2 * DEV_INTERVAL_MINUTES * 60, "qa": 3600, "qa_handoff": 2 * DEV_INTERVAL_MINUTES * 60}
@@ -1185,6 +1185,14 @@ class NativeDispatcher:
                                               details=[f"所需执行角色 {role}。修复节点配置后巡检会继续派发。"])
             return
         if any(not w["reasons"] for w in active):
+            # A fast retry can use a spare immediately. Record a cooldown only when
+            # every eligible healthy worker is actually cooling down.
+            ready = [w for w in active if not w["reasons"]]
+            now = int(self.io.now().timestamp())
+            if (item and self.mode == "dev" and all(now < w.get("cooldown_until", 0) for w in ready)):
+                claim = parse_json_str(issue_meta(item).get("mtw_native_claim"))
+                if isinstance(claim, dict) and any(w["id"] == claim.get("agent") for w in ready):
+                    self._note("worker_retry_wait", issue=item["id"], until=min(w["cooldown_until"] for w in ready))
             return  # A healthy worker will resume after its automatic cooldown.
         condition = "all_workers_unavailable"
         if (role, condition) in self._role_pool_alerted:
@@ -1861,7 +1869,7 @@ class NativeDispatcher:
                           and (base is None or base(w)))
 
     def _qa_restart(self, item, resume):
-        if not self.runtime_home or resume["count"] != qa_paths.RESUME_LIMIT or not qa_paths.portable_save(item):
+        if not self.runtime_home or resume["count"] != qa_paths.RESUME_LIMIT or not qa_paths.portable_reason(item):
             return None
         from project_rsi_resume import destination
         return destination(self.runtime_home, self.scope, item, resume)
@@ -6257,6 +6265,9 @@ class NativeDispatcher:
                 if not ready:
                     continue
                 item = ready
+            elif item.get("assignee_id") in self.issue_origin_ids and not issue_meta(item).get("mtw_ticket"):
+                from deferred_intake import resume
+                resume(self, item)
             if self._is_dev_lane_issue(item):
                 dev_items.append(item)
             else:
@@ -7978,11 +7989,14 @@ class NativeDispatcher:
             if "read_only" in previous:
                 progress["read_only"] = previous["read_only"]
         elif (isinstance(reads, dict) and reads.get("ticket") == ticket and reads.get("run") == run["id"]
-              and reads.get("safe") is True and issue_meta(item).get("mtw_qa_retry_reason") == ticket + ":save_read"
-              and not claim.get("qa_restart") and qa_paths.portable_save(item)):
-            from qa_read_health import read_failure
+              and reads.get("safe") is True and not claim.get("qa_restart")
+              and (reason := qa_paths.portable_reason(item))
+              and issue_meta(item).get("mtw_qa_retry_reason") == ticket + ":" + reason):
+            from qa_read_health import restart_failure
             prior = previous.get("read_only") if previous else []
-            if read_failure(reads) and isinstance(prior, list) and len(prior) == count - 1:
+            if (restart_failure(reads, reason) and isinstance(prior, list)
+                    and len(prior) == len(claim.get("prior_run_ids", [])) and set(prior) == set(claim.get("prior_run_ids", []))
+                    and len(prior) % qa_paths.RESUME_LIMIT == count - 1 and run["id"] not in prior):
                 progress["read_only"] = [*prior, run["id"]]
         record = compact_json(progress)
         if count >= qa_paths.RESUME_LIMIT:
@@ -9017,6 +9031,8 @@ class NativeDispatcher:
         health["recoveries"] = {}
         for action in self.report["actions"]:
             kind = action["kind"]
+            if kind == "worker_retry_wait" and len(health.get("retry_cooldowns", {})) < 20:
+                health.setdefault("retry_cooldowns", {})[action["issue"]] = action["until"]
             if kind.startswith(("recovered_", "resume_")) or kind in {
                     "intervention_recovered", "intake_reconciled", "retired_unstarted_merge",
                     "observed_completed_merge", "deployment_recovered", "infrastructure_requeue", "quota_requeue"}:

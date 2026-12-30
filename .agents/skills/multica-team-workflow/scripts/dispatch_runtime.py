@@ -870,8 +870,8 @@ def worker_submit(
     if qa_retry_reason is not None and ((role, outcome) != ("qa", "retry") or
                                         qa_retry_reason not in qa_paths.RETRY_ACTIONS):
         raise ValueError("Expected a known --qa-retry-reason for QA retry")
-    if qa_restart_safe and (role != "qa" or outcome != "retry" or qa_retry_reason != "save_read"):
-        raise ValueError("--qa-restart-safe requires QA save_read retry")
+    if qa_restart_safe and (role != "qa" or outcome != "retry" or qa_retry_reason not in {"save_read", "story_load"}):
+        raise ValueError("--qa-restart-safe requires a QA save_read or story_load retry")
     if role == "qa" and outcome == "done":
         return _submit_qa_done(cli, iid, ticket, agent, comment_file)
 
@@ -919,7 +919,8 @@ def worker_submit(
             reads = qa_read_health.report(run)
             if reads:
                 comment_body += "\n\n受管读取统计（本轮浏览器和最近日志）\n" + json.dumps(reads, sort_keys=True)
-                safe = bool(qa_restart_safe and qa_paths.portable_save(item) and qa_read_health.read_failure(reads))
+                safe = bool(qa_restart_safe and qa_paths.portable_reason(item) == qa_retry_reason
+                            and qa_read_health.restart_failure(reads, qa_retry_reason))
                 _set_and_verify_meta(cli, iid, "mtw_qa_reads", json.dumps(
                     dict(ticket=ticket, run=run, safe=safe, release=Path(__file__).resolve().parents[1].name, **reads), separators=(",", ":")))
         if qa_retry_reason:

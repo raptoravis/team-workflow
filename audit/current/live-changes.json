@@ -61,8 +61,8 @@
   },
   "docs/autonomous-dispatch.md": {
     "selected_sha256": null,
-    "live_sha256": "66c8215046e8b1390b2d5c1778bb8e3df183a187f0aca40ba3185891d708e05d",
-    "reason": "Describe staged intake, bounded context, scheduling, technical recovery, monitoring, and reproducible offline comparisons."
+    "live_sha256": "eaf0e0ce32e0af0badf1d0506700c44d05aabf36fa4998d7dad5a882c80b9ebf",
+    "reason": "Document deferred direct intake, verified stage-one recovery, automatic QA read checks, operator evidence and scoped retry diagnostics."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,
