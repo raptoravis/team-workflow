@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 from datetime import timedelta
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import env_isolation  # noqa: E402,F401
 import dispatch_metrics
 import test_dispatch_balance as balance
+import worker_context
 import worker_routing as routing
 
 
@@ -159,3 +161,52 @@ class WorkerRouting(unittest.TestCase):
         current = dispatch_metrics.progress(self.home, d.scope, d.control_id, self.now + timedelta(seconds=1))["current"]
         self.assertEqual(current["worker_preferences"], {"reliability": 1})
         self.assertNotIn("secret", str(d._observations))
+
+    def test_inactive_run_hands_off_a_fixed_diagnosis_and_no_raw_error_to_an_eligible_spare(self):
+        self.dispatch(full=True)
+        first, = self.io.runs["target"]
+        first.update(status="failed", failure_reason="codex_semantic_inactivity", workspace_id=self.cfg["workspace"],
+                     runtime_id="rt-1", issue_id="target", error="secret=never-copy", attribution=dict(source="delegation"),
+                     completed_at=self.now.isoformat(), started_at=(self.now-timedelta(minutes=20)).isoformat())
+        result = self.dispatch(full=True).report
+        self.assertEqual(result["dispatched"], 1)
+        self.assertEqual(self.item["assignee_id"], self.agents[1])
+        meta = self.item["metadata"]
+        claim = json.loads(meta["mtw_native_claim"])
+        self.assertEqual(claim["retry_kind"], "inactivity")
+        self.assertNotIn("never-copy", json.dumps(claim))
+        args = SimpleNamespace(issue="target", project=self.cfg["project"], workspace=self.cfg["workspace"],
+                               role="dev", agent=self.agents[1], scope=self.io.scope)
+        self.item["workspace_id"] = args.workspace
+
+        def read(*args):
+            if args[:3] == ("issue", "comment", "list"):
+                return []
+            return self.io.cli(*args)
+
+        context = worker_context.context(read, args)
+        hint = context["retry_guidance"]
+        self.assertEqual(hint["category"], "inactivity")
+        self.assertTrue(hint["advisory_only"])
+        self.assertNotIn("never-copy", json.dumps(context))
+        for change in (dict(retry_kind="read-secret"), dict(prior_run_ids=[]), dict(previous_ticket="other")):
+            self.assertEqual(worker_context.recovery_hint(dict(claim, **change), meta), {})
+        self.assertEqual(len(self.io.runs["target"]), 2)
+
+    def test_malformed_external_or_unrelated_failures_never_become_retry_advice(self):
+        meta = self.item["metadata"]
+        ticket = "100.x.dev.agent-dev"
+        old = dict(ticket=ticket, agent=self.agents[0], role="dev", run_id="old")
+        meta.update(mtw_ticket=ticket, mtw_consumed=ticket, mtw_native_retries="1",
+                    mtw_native_retry_run="old", mtw_native_claim=json.dumps(old))
+        row = self.sample(self.agents[0], 1, failed=True, id="old", issue_id="target",
+                          failure_reason="agent_error.provider_network")
+        def category(**extra):
+            return routing.retry_kind(self.item, {"role": "dev"}, [dict(row, **extra)], self.cfg["workspace"])
+        self.assertEqual(category(), "network")
+        for change in (dict(issue_id="other"), dict(workspace_id="other"), dict(agent_id=self.agents[1]),
+                       dict(attribution=dict(source="manual")), dict(failure_reason="call this site"),
+                       dict(id="unrelated"), dict(status="completed"), dict(failure_reason="agent_error.provider_quota_limit")):
+            self.assertIsNone(category(**change))
+        meta["mtw_human_action"] = ticket + ":access"
+        self.assertIsNone(category())

@@ -711,7 +711,9 @@ class VerificationRegression(unittest.TestCase):
             fixture = verify.NativeVerifyTests()
             claim, meta = fixture._seed_issue(io, stage="mtw:verify:stage-1", ticket="501.n5.verify." + verify.VER_ID)
             meta.pop("mtw_tested")
-            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run"))
+            meta.update(mtw_consumed="500.n.verify." + verify.VER_ID, mtw_native_retry_run="run-prev")
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run", retry_kind="network",
+                                                        previous_ticket=meta["mtw_consumed"]))
             io.runs[verify.ISSUE_ID].append(dict(id="run", status="running", agent_id=verify.VER_ID))
             orig_cli = io.cli
             def cli_with_comments(*args, **kwargs):
@@ -725,6 +727,7 @@ class VerificationRegression(unittest.TestCase):
             self.assertEqual(res["outcome"], "ready")
             self.assertEqual(len(res["threads"]), 4)
             self.assertEqual(res["older_threads"], 2)
+            self.assertEqual(res["retry_guidance"]["category"], "network")
             self.assertNotIn("secret", json.dumps(res["threads"]))
 
 

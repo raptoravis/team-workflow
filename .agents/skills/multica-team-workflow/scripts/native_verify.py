@@ -1130,8 +1130,9 @@ class NativeVerifier:
         if stage == "mtw:verify:stage-1" and pf_status == "ready" and outcome == "ready":
             task_recipes = self._task_recipes(ctx, parse_candidate(meta.get("mtw_candidate")), snapshot)
             verify_skill = discover_for_verify(ctx["worktree"]) if ctx.get("worktree") else None
-            from worker_context import recent_threads
+            from worker_context import recent_threads, recovery_hint
             discussion = recent_threads(self.io.cli, self.issue_id)
+            discussion.update(recovery_hint(claim, meta))
 
         return dict(
             action="preflight",

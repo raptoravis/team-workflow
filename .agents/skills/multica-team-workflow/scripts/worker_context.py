@@ -21,6 +21,27 @@ from native_contract import (
 )
 from dispatch_runtime import _paths, verify_worker_claim
 
+RECOVERY = {
+    "inactivity": "核对原工作树、现有进程及最后一条有效证据，拆分卡住的步骤。先复现最小失败，再完成原有验收。",
+    "timeout": "先核对上次操作的服务端结果和日志，分开排查等待、资源竞争及确定性失败。保留原有超时和断言。",
+    "network": "先确认服务连通性和上次写入的实际结果。只重试可安全重复的读取，结果不明的写入先查证。",
+    "runtime": "核对原执行节点、工作树和进程，确认上次任务已结束后从已验证的进度继续。",
+    "environment": "先检查受管环境、依赖和已安装的工具，复用核验有效的缓存。依赖下载与测试失败分开处理。",
+    "model": "先核对当前节点和模型可用性。保持授权与模型配置，仍不可用时按原规则交回调度器。",
+}
+
+
+def recovery_hint(claim, meta):
+    """Return fixed, read-only advice, never arbitrary text from metadata."""
+    kind = claim.get("retry_kind")
+    prior = meta.get("mtw_native_retry_run")
+    ids = claim.get("prior_run_ids")
+    if (isinstance(kind, str) and kind in RECOVERY and prior and isinstance(ids, list) and prior in ids
+            and claim.get("previous_ticket") and claim["previous_ticket"] == meta.get("mtw_consumed")
+            and claim.get("ticket") == meta.get("mtw_ticket") and claim["ticket"] != claim["previous_ticket"]):
+        return {"retry_guidance": dict(category=kind, first_check=RECOVERY[kind], advisory_only=True)}
+    return {}
+
 
 _SECRET_SPAN_RE = re.compile(
     r"(?i)(authorization\s*:\s*(?:(?:bearer|basic)\s+)?\S+|bearer\s+\S+|cookie\s*:\s*[^\r\n]+|"
@@ -115,6 +136,7 @@ def context(cli, args):
                   claim={k: claim[k] for k in ("agent", "role", "stage", "state", "run_id", "input",
                          "ci_mode", "ci_origin_key", "dispatch_wake", "workspace_mode", "delivery_mode",
                          "isolated_case", "qa_paths", "drain", "control_issue") if k in claim})
+    result.update(recovery_hint(claim, meta))
     if args.role == "qa":
         ctrl_id = claim.get("control_issue") or (claim.get("dispatch_wake") or {}).get("control")
         if isinstance(ctrl_id, str) and ctrl_id:

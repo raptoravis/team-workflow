@@ -2959,13 +2959,8 @@ class NativeDispatcher:
         if not trial and self.runtime_home and item and len(eligible) > 1:
             tied = [w for w in eligible if rank(w) == rank(eligible[0])]
             labels, meta = issue_labels(item), issue_meta(item)
-            prior = parse_json_str(meta.get("mtw_native_claim"))
-            retry_agent = None
-            if (isinstance(prior, dict) and prior.get("role") == role and prior.get("run_id")
-                    and prior.get("ticket") and prior["ticket"] == meta.get("mtw_consumed") == meta.get("mtw_ticket")
-                    and any(meta.get("mtw_native_retries") == str(n) for n in range(1, POLICY["infrastructure_retry_budget"]))
-                    and meta.get("mtw_native_retry_run") == prior["run_id"]):
-                retry_agent = prior.get("agent")
+            prior = worker_routing.prior_retry(meta, role)
+            retry_agent = prior["agent"] if prior else None
             complex_work = bool(retry_agent or parse_attempt(labels) or CI_REPAIR_LABEL in labels or len(_paths(item)) >= 8)
             chosen, reason = worker_routing.choose(tied, self._worker_profiles, complex_work=complex_work,
                                                    last=last, retry_agent=retry_agent)
@@ -4219,6 +4214,13 @@ class NativeDispatcher:
             claim.update(extra_claim)
         if item["id"] in self._trial_assignments:
             claim["trial"] = self._trial_assignments.pop(item["id"])
+
+        kind = worker_routing.retry_kind(fresh, claim, history, self.workspace)
+        if kind:
+            # The advisory category must never displace the claim or its evidence at the 8 KiB boundary.
+            pending_meta = dict(issue_meta(fresh), mtw_native_claim=compact_json(claim), mtw_ticket=ticket)
+            if len(compact_json(pending_meta).encode("utf8")) < 7600:
+                claim["retry_kind"] = kind
 
         if not self.dry_run:
             # Reserve room for update, claim, ticket, optional status, assign and run ID.

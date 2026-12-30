@@ -4,13 +4,43 @@ import json
 from pathlib import Path
 from statistics import median
 
-from run_metrics import timing
+from native_contract import POLICY, parse_json_str, parse_ticket, ticket_actions
+from run_metrics import failure_class, timing
 
 WINDOW = 7 * 86400
 FRESH = 2 * 86400
 MIN_ISSUES = 8
 MAX_ISSUES = 48
 REASONS = frozenset({"reliability", "duration", "retry_alternate"})
+
+
+def prior_retry(meta, role):
+    previous = parse_json_str(meta.get("mtw_native_claim"))
+    ticket = meta.get("mtw_ticket")
+    parsed = parse_ticket(ticket)
+    if (not isinstance(previous, dict) or not parsed or parsed["role"] != role
+            or previous.get("role") != role or parsed["agent"] != previous.get("agent")
+            or not previous.get("run_id") or meta.get("mtw_native_retry_run") != previous["run_id"]
+            or previous.get("ticket") != ticket or meta.get("mtw_consumed") != ticket
+            or not any(meta.get("mtw_native_retries") == str(n) for n in range(1, POLICY["infrastructure_retry_budget"]))
+            or ticket_actions(meta, ticket)):
+        return None
+    return previous
+
+
+def retry_kind(item, claim, history, workspace):
+    """Use only the exact terminal record already fetched at admission, never text supplied by the issue."""
+    prior = prior_retry(item.get("metadata") or {}, claim["role"])
+    if (not prior or prior.get("stage") != claim.get("stage") or prior.get("isolated_case")
+            or claim.get("stage") not in (None, "mtw:review:pending", "mtw:verify:stage-1")):
+        return None
+    run = next((r for r in history if r.get("id") == prior["run_id"]), None)
+    if (not run or run.get("agent_id") != prior["agent"] or run.get("workspace_id") != workspace
+            or run.get("issue_id") != item["id"] or not isinstance(run.get("attribution"), dict)
+            or run["attribution"].get("source") != "delegation"):
+        return None
+    reason = failure_class(run)
+    return reason if reason in {"network", "inactivity", "runtime", "timeout", "environment", "model"} else None
 
 
 def recent_issues(home, scope, now):
