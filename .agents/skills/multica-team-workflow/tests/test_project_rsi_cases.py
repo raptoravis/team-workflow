@@ -374,7 +374,7 @@ class CaseContracts(unittest.TestCase):
                                verified_release=case["verified_release"])
         self.assertFalse((self.root / "releases").exists())
 
-    def test_deployment_defers_second_page_owner_and_renders_from_pinned_release(self):
+    def test_deployment_refreshes_busy_node_from_pinned_release_and_verifies_before_receipt(self):
         import node_refresh
         import runtime_bundle
         from types import SimpleNamespace
@@ -390,33 +390,34 @@ class CaseContracts(unittest.TestCase):
         (pinned / "scripts").mkdir(parents=True)
         (pinned / rel).write_bytes(files[rel])
         (pinned / ".mtw-release").write_text(release, encoding="ascii")
-        receipt = dict(verified_release=release, files=cases.patch_hashes(files), status="published_local")
+        receipt = dict(verified_release=release, files=cases.patch_hashes(files),
+                       status="published_local", pending=["qa"])
         (root / "patch-receipt.json").write_text(json.dumps(receipt), encoding="utf8")
-        records = [dict(id=str(i), project_id="p") for i in range(101)]
-        records[-1]["assignee_id"] = "qa"
-
         def api(*args):
-            self.assertEqual(args[:2], ("issue", "list"))
-            offset = int(args[args.index("--offset")+1])
-            return dict(issues=records[offset:offset+100], total=len(records), has_more=offset == 0)
+            self.fail(f"Deployment must not poll issues or tasks: {args[:2]}")
 
         def deploy():
             return cases.deploy_patch(self.root, state, dict(source=str(candidate)), root, api, lambda: None,
                                       verified_release=release)
 
         workers = dict(agents=[dict(agent_id="qa", role="QAbot")])
-        change = SimpleNamespace(agent=dict(id="qa", status="idle"))
+        change = SimpleNamespace(agent=dict(id="qa", status="working"))
         with patch.object(node_refresh, "installation", return_value=(state, workers)), \
                 patch.object(node_refresh, "plan_changes", return_value=[change]), \
                 patch.object(node_refresh, "publish") as publish, patch.object(cases.subprocess, "run") as render:
             render.return_value = SimpleNamespace(returncode=0, stdout='{"qa":"expected"}')
-            self.assertEqual(deploy(), "awaiting_idle")
+            publish.side_effect = ValueError("readback mismatch")
+            with self.assertRaisesRegex(ValueError, "readback mismatch"):
+                deploy()
+            self.assertEqual(json.loads((root / "patch-receipt.json").read_text(encoding="utf8")), receipt)
             self.assertIn(str(pinned / "scripts"), render.call_args.args[0])
             self.assertNotIn(str(candidate / "scripts"), render.call_args.args[0])
-            publish.assert_not_called()
-            records[-1].pop("assignee_id")
+            publish.reset_mock(side_effect=True)
             self.assertEqual(deploy(), "deployed")
-            publish.assert_called_once()
+            saved = json.loads((root / "patch-receipt.json").read_text(encoding="utf8"))
+            self.assertEqual(saved, dict(receipt, status="deployed", pending=[], release=release))
+            self.assertEqual(deploy(), "deployed")
+            publish.assert_called_once_with(state, change, force=False)
 
     def test_concurrent_source_edit_is_not_overwritten(self):
         source = self.root/"source"

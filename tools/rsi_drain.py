@@ -10,9 +10,8 @@ from installation_lock import installation_lock
 from native_contract import CONTROL_HOLDS, MERGE_SLOT_KEY, matches_control, scope_digest
 from workflow_access import require
 
-WAIT_SECONDS = 30 * 60
-LEASE_SECONDS = WAIT_SECONDS + 10 * 60
-POLL_SECONDS = 20
+# Preserve the expiry in existing signed admission grants for crash recovery.
+LEASE_SECONDS = 40 * 60
 
 
 def admission_grant(state, nodes):
@@ -38,19 +37,14 @@ def _control(binding):
     return meta
 
 
-def _idle(binding, meta):
-    if MERGE_SLOT_KEY in meta:
-        return False
+def _check_targets(binding, meta):
+    require(MERGE_SLOT_KEY not in meta, "项目仍有自动合并票据")
     ids = set(binding["targets"]["nodes"])
     rows = {a["id"]: a for a in api.cli("agent", "list") if a["id"] in ids}
     require(rows.keys() == ids and all(a.get("owner_id") == binding["owner"]
             and a.get("workspace_id") == binding["workspace"] and not a.get("archived_at")
             for a in rows.values()), "RSI 节点身份变化")
-    if any(a["status"] != "idle" for a in rows.values()):
-        return False
-    # The worker may be idle before Dispatch has consumed its result.
-    return not any(row.get("assignee_id") in ids for row in api.issues(
-        binding["project"], "backlog,todo,in_progress,in_review,blocked"))
+    require(all(a.get("status") != "archived" for a in rows.values()), "RSI 节点已归档")
 
 
 def _close(publisher, owned, now):
@@ -63,6 +57,7 @@ def _close(publisher, owned, now):
         key = PREFIX + worker
         meta = _control(b)
         require(not any(meta.get(k) for k in CONTROL_HOLDS), "已有人工暂停或维护")
+        require(MERGE_SLOT_KEY not in meta, "项目仍有自动合并票据")
         # Never replace an active administrator limit, even with a stricter one.
         slots, expiry = capacity(meta, b["scope"], grant["dispatcher"], worker, 1, now)
         if expiry is not None:
@@ -108,42 +103,24 @@ def pause_dispatch(publisher, summary):
     """Hold admission through the checked publication, never while running the initial tests."""
     b = publisher.binding
     owned = {}
-    started = time.monotonic()
-    deadline = started + WAIT_SECONDS
     try:
         with installation_lock(publisher.home, "RSI close admission"):
             publisher.authorize()
             now = int(time.time())
             summary["dispatch_expires_at"] = now + LEASE_SECONDS
             _close(publisher, owned, now)
-        summary["dispatch"] = "draining"
-        while time.monotonic() < deadline:
+        # Fence concurrent dispatch passes only. Existing workers keep their pinned releases.
+        with ExitStack() as stack:
+            for lane in ("dev", "qa"):
+                stack.enter_context(installation_lock(publisher.home / (lane + "-pass"), "RSI publish"))
             publisher.authorize()
             meta = _control(b)
             require(not any(meta.get(k) for k in CONTROL_HOLDS)
-                    and all(meta.get(k) == v for k, v in owned.items()), "停派期间人工设置或限额已变更")
-            if _idle(b, meta):
-                # Dispatch and Explore must keep running during the wait. Fence
-                # both passes only for the final idle check and publication.
-                with ExitStack() as stack:
-                    try:
-                        for lane in ("dev", "qa"):
-                            stack.enter_context(installation_lock(publisher.home / (lane + "-pass"), "RSI publish"))
-                    except ValueError as exc:
-                        if not isinstance(exc.__cause__, OSError):
-                            raise
-                    else:
-                        fresh = _control(b)
-                        require(not any(fresh.get(k) for k in CONTROL_HOLDS)
-                                and all(fresh.get(k) == v for k, v in owned.items()), "发布前停派状态已变更")
-                        if _idle(b, fresh) and time.monotonic() < deadline:
-                            summary["wait_seconds"] = int(time.monotonic() - started)
-                            summary["dispatch"] = "paused"
-                            yield
-                            return
-            time.sleep(max(0, min(POLL_SECONDS, deadline - time.monotonic())))
-        summary["drain_timeout"] = True
-        raise ValueError("等待 RSI 节点空闲超时")
+                    and all(meta.get(k) == v for k, v in owned.items()), "发布前停派状态已变更")
+            _check_targets(b, meta)
+            summary["wait_seconds"] = 0
+            summary["dispatch"] = "paused"
+            yield
     finally:
         summary["dispatch"] = "restore_pending"
         _restore(publisher, owned)

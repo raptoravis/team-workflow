@@ -106,21 +106,33 @@ class NodeRefresh(unittest.TestCase):
         self.assertEqual(path.read_text(encoding="utf8"), target)
         self.assertEqual(len(self.writes()), 1)
 
-    def test_busy_handoff_or_inflight_run_blocks_writes(self):
-        _, agent, _ = self.stage_old()
+    def test_refresh_updates_instructions_during_work_without_pausing_or_requeueing(self):
+        path, agent, target = self.stage_old()
         agent["status"] = "working"
-        with self.assertRaises(SystemExit):
-            self.refresh()
-        agent["status"] = "idle"
-        self.tasks = [dict(agent_id="dispatch", status="running")]
-        with self.assertRaises(SystemExit):
-            self.refresh()
-        self.tasks.clear()
+        self.tasks = [dict(id="live", agent_id="dispatch", status="running")]
         self.install.issues["task"] = dict(id="task", project_id="project", status="in_progress",
-                                           metadata={}, assignee_id="dispatch")
-        with self.assertRaises(SystemExit):
+                                           metadata={"mtw_ticket": "keep"}, assignee_id="dispatch")
+        before = deepcopy((self.tasks, self.install.issues, self.install.autos))
+        expected = dict(agent, instructions=target)
+        with patch.object(fixture.provision, "ensure_released", side_effect=AssertionError("handoff")):
+            self.refresh(apply=False)
+            self.assertFalse(self.writes())
             self.refresh()
-        self.assertFalse(self.writes())
+            self.refresh()
+        self.assertFalse(any(a[:2] == ("agent", "tasks") for a in self.install.calls))
+        self.assertEqual(self.writes(), [("agent", "update", "dispatch", "--instructions", target)])
+        self.assertEqual(agent, expected)
+        self.assertEqual(path.read_text(encoding="utf8"), target)
+        self.assertEqual((self.tasks, self.install.issues, self.install.autos), before)
+
+    def test_work_starting_during_publication_does_not_block_other_nodes(self):
+        self.stage_old()
+        path, other, target = self.stage_old("Featurebot")
+        self.after_write = lambda: other.update(status="working")
+        self.refresh("dispatch,scan")
+        self.assertEqual([c[2] for c in self.writes()], ["dispatch", "scanbot"])
+        self.assertEqual(path.read_text(encoding="utf8"), target)
+        self.assertEqual(other["status"], "working")
 
     def test_force_reconciles_only_selected_nodes_without_task_or_handoff_reads(self):
         path, agent, target = self.stage_old()
@@ -249,16 +261,18 @@ class NodeRefresh(unittest.TestCase):
     def test_failure_after_first_update_retries_only_the_unfinished_node(self):
         first, agent, target = self.stage_old()
         second, other, _ = self.stage_old("Featurebot")
+        original_model = other.get("model")
         def drift():
-            other["status"] = "working"
+            other["model"] = "concurrent-operator-edit"
         self.after_write = drift
         with self.assertRaises(SystemExit):
             self.refresh("dispatch,scan")
         self.assertEqual(first.read_text(encoding="utf8"), target)
         self.assertEqual(len(self.writes()), 1)
         self.assertEqual(second.read_text(encoding="utf8"), other["instructions"])
+        self.assertEqual(other["model"], "concurrent-operator-edit")
         self.after_write = lambda: None
-        other["status"] = "idle"
+        other["model"] = original_model
         self.refresh("dispatch,scan")
         self.assertEqual([c[2] for c in self.writes()], ["dispatch", "scanbot"])
 

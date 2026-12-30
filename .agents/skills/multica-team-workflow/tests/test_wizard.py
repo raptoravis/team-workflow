@@ -3855,6 +3855,28 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.assertEqual(self.platform.agents[ids[0]]["name"], "mtw:RSI-alex-desk")
         self.assertEqual(self.platform.agents[ids[1]]["name"], "mtw:RSIFix-alex-desk")
 
+    def test_project_rsi_sync_refreshes_working_engineer_without_resuming_rules(self):
+        import project_rsi_setup as rsi
+        from project_rsi_runtime import check_grant
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        path = self.admin_home / rsi.BINDING
+        state = api.load(self.admin_home / "native.json")
+        binding = api.load(path)
+        engineer = binding["engineer"]
+        agent = self.platform.agents[engineer["agent"]]
+        agent["status"] = "working"
+        self.platform.autopilots[engineer["rule"]]["status"] = "paused"
+        rules = copy.deepcopy(self.platform.autopilots)
+        before = copy.deepcopy(agent)
+        desired = agent["instructions"] + "\nupdated instructions"
+        with patch.object(rsi, "repair_instructions", return_value=desired):
+            rsi.configure(self.admin_home, "sync", apply=True, cli=self.platform.cli)
+        self.assertEqual(self.platform.agents[engineer["agent"]], dict(before, instructions=desired))
+        self.assertEqual(self.platform.autopilots, rules)
+        updated = api.load(path)
+        self.assertEqual(updated["engineer"]["instructions"], desired)
+        check_grant(state, updated, self.platform.cli)
+
     def test_project_rsi_rename_checks_both_nodes_before_mutation(self):
         import project_rsi_setup as rsi
         self._run_wizard(self._admin_base_args() + ["--apply"])

@@ -1880,7 +1880,7 @@ def main(argv=None):
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--state-dir", help="Configuration cache directory, separate from the code repository")
     parser.add_argument("--set", dest="set_id", help="Select a cached bot set by its local ID")
-    parser.add_argument("--refresh-nodes", metavar="ROLES", help="刷新已安装管理员套件指定角色，例如 qa,test,dispatch 或 all。需 --reuse，保留调度设置")
+    parser.add_argument("--refresh-nodes", metavar="ROLES", help="配合 --reuse 直接刷新已安装角色（如 qa,test,dispatch 或 all），不等待空闲，不中止在途 Run，保留接单和调度设置")
     parser.add_argument("--force", action="store_true",
                         help="立即按本套配置覆盖受管节点设置，跳过忙碌、Run 和交接检查。需 --reuse，写入仍需 --apply")
     parser.add_argument("--new-set", action="store_true", help="Create another independent set, preserving all existing sets")
