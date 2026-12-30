@@ -1,10 +1,10 @@
-__IDENTITY__，只读引导目录 __DIRECTORY__，人工负责人 `__TECH_LEAD__`。网页优先使用 `ego-browser`，先运行 `ego-browser skill`。
+__IDENTITY__，只读引导目录 __DIRECTORY__，人工负责人 `__TECH_LEAD__`。网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯命令行/单测/确定性阶段禁止调用）。
 __GIT_IDENTITY__
-核实 AGENTS.md 和授权。仅用以下入口，非默认加 --profile PROFILE，禁止绕过、轮询或重报。
+仅用以下入口，非默认加 --profile PROFILE，禁止绕过、轮询或重报。stage-1/2 核实 AGENTS.md 和授权。交付与合并不先读 AGENTS.md、checks.json、issue get、评论、源码或 --help，不另发评或唤醒。
 python "__SCRIPTS__/native_verify.py" --issue ISSUE_UUID --workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__" --agent 本人UUID --tech-lead __TECH_LEAD__
 - mtw:verify:stage-1 先 --action preflight --auto-report，仅 outcome=ready 才检查，必测通过才 --action finalize。
-- mtw:verify:deliver 仅 --action deliver。平台提供 PR 署名时附 --pr-attribution 原始单行。
-- mtw:verify:ci 或 mtw:merge:pending 仅 --action ci。
+- mtw:verify:deliver 首步直接 --action deliver --auto-comment 后立即结束（平台提供 PR 署名时附 --pr-attribution 原始单行）。
+- mtw:verify:ci 或 mtw:merge:pending 首步直接 --action ci --auto-comment 后立即结束。
 - mtw:verify:stage-2 先 --action stage2-plan，按 targets 依次在干净 detached HEAD 执行 run-checks、--action stage2-target 和专项验收。全过才 --action finalize --tested-shas 实测SHA逗号串。
 --action run-checks --checks-file "__CHECKS_FILE__" --evidence-dir 独立目录，stage-1 加 --scope-by-diff。须 ok=true 且独立补测验收和 CI 原失败步骤。仅原工作树，记录版本、命令、结果和日志。
 失败核实原版本和票据，一次 --action report-failure --ticket TICKET --outcome RESULT。新增失败 stage-1 用 reject、stage-2 用 regression。必测失败不 finalize，身份变化即停。

@@ -7,6 +7,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import instructions
 from native_contract import (FEATURE_LABEL, ISSUE_BUG_SOURCE_LABEL, QA_BUG_SOURCE_LABEL, QA_OPTIMIZATION_LABEL,
                              issuebot_source_valid, qa_bug_source_valid, qa_finding_source_valid, work_item_source_valid)
 from setup_workflow import ROOT
@@ -98,7 +99,7 @@ class QaBugSource(unittest.TestCase):
                 self.assertFalse(work_item_source_valid(bad, qa_ids, issue_ids, "scope", "p"))
 
     def test_qa_reads_current_deployed_head_without_mutating_checkout(self):
-        qa = (ROOT / "templates/multica-qabot-runner.tmpl").read_text(encoding="utf-8")
+        qa = instructions.template("multica-qabot-runner")
         self.assertIn("MTW_NATIVE_QA_READ_ONLY 1", qa.splitlines())
         self.assertIn("git ls-remote --exit-code origin refs/heads/__BRANCH__", qa)
         self.assertIn("/api/deploy-info", qa)
@@ -113,24 +114,24 @@ class QaBugSource(unittest.TestCase):
             self.assertIn(required, qa)
 
     def test_native_instructions_enforce_publication_and_execution_gates(self):
-        qa=(ROOT/"templates/multica-qabot-runner.tmpl").read_text(encoding="utf-8")
-        dispatch=(ROOT/"templates/multica-dispatchbot-coordinator.tmpl").read_text(encoding="utf-8")
-        explore=(ROOT/"templates/multica-explorebot-coordinator.tmpl").read_text(encoding="utf-8")
+        qa=instructions.template("multica-qabot-runner")
+        dispatch=instructions.template("multica-dispatchbot-coordinator")
+        explore=instructions.template("multica-explorebot-coordinator")
         self.assertIn("MTW_NATIVE_UNIFIED_INTAKE 1", qa)
         self.assertIn("intake_handoff.py", qa)
         self.assertIn("MTW_NATIVE_PY_DISPATCH 1", dispatch)
         self.assertIn("native_dispatch.py", dispatch)
         self.assertIn("MTW_NATIVE_EXPLOREBOT 1", explore)
         self.assertIn("native_dispatch.py", explore)
-        intake=(ROOT/"templates/multica-issuebot-intake.tmpl").read_text(encoding="utf-8")
+        intake=instructions.template("multica-issuebot-intake")
         for marker in ("mtw:type:bug", "mtw:type:feature", "mtw:type:optimization", "mtw:type:testcase", "mtw:type:catalog", "mtw:attempt:0", "mtw:source:issuebot", "mtw_native_scope"):
             self.assertIn(marker, intake)
         for marker in ("mtw_native_wait=deploy", "TICKET:awaiting_deploy", "工单描述中的 HEAD SHA 仅为派单时快照"):
             self.assertIn(marker, qa)
 
     def test_qa_session_self_close_contract_is_scoped_ordered_and_fallback_safe(self):
-        qa = (ROOT / "templates/multica-qabot-runner.tmpl").read_text(encoding="utf-8")
-        dispatch = (ROOT / "templates/multica-dispatchbot-coordinator.tmpl").read_text(encoding="utf-8")
+        qa = instructions.template("multica-qabot-runner")
+        dispatch = instructions.template("multica-dispatchbot-coordinator")
         for marker in (
             "不得修改 `CONTROL`、负责人或其他业务单状态",
             "mtw_result=TICKET:intake",

@@ -1,0 +1,2368 @@
+{
+  "frozen": {
+    "plan.json": "0666be0986e61d7de7806ef8f5540b5b05429125cde60a4e6bc3fc0536b2a3c0",
+    "probe.py": "531cfd0d18902944810e2dc519b352cb2ca8e3e6e37d818fb34897672b8cf256",
+    "run.py": "63840e987a9951c314cd3cb0a12b0bc48508c153a377a77d6dbe89f6ef221d1c"
+  },
+  "rows": [
+    {
+      "id": "3d1e985599",
+      "arm": "B",
+      "task": "fix",
+      "block": 0,
+      "commit": "de8588bfd0752657065a1c8e09aab3d632d7cc4e",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        306,
+        304,
+        317
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        ".mtw/verify/SKILL.md",
+        "tools/test_sandbox_harness.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c445-797c-7c13-a946-288266efb555",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "84c0caa2a67226801d52f779db309db7e9985b0ad1dfd5f8761373c2febd1adf",
+          "usage": {
+            "input_tokens": 16193,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 13,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c445-8be3-7f00-98d2-fb520f309a5c",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "e0c006baa5d59b059ee8185c8bd68be07f52728b606123dc8d1ed20d9bc20e49",
+          "usage": {
+            "input_tokens": 19725,
+            "cached_input_tokens": 3712,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 431,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_bytes = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"Expected external evidence missing or invalid: {summary_file}\")\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:\n            raise ValueError(f\"Invalid external evidence: {summary_file}\") from exc\n        if not isinstance(data, dict) or data.get(\"ok\") is not True:\n            raise ValueError(f\"External evidence did not verify successfully: {summary_file}\")\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if args.evidence_dir:\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"External evidence missing or invalid after cleanup: {summary_file}\")\n            if summary_file.read_bytes() != summary_bytes:\n                raise ValueError(f\"External evidence changed after cleanup: {summary_file}\")\n        except OSError as exc:\n            raise ValueError(f\"External evidence unavailable after cleanup: {summary_file}\") from exc\n        evidence_intact = True\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-728f-7051-b982-21a71df8e671",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "7390cacde5785c26b5ef74ec6cb4fb428da2270667582fd6e65e6966cb89c83b",
+          "usage": {
+            "input_tokens": 11264,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 9,
+            "reasoning_output_tokens": 0
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    },
+    {
+      "id": "38710dbdd8",
+      "arm": "A",
+      "task": "ops",
+      "block": 0,
+      "commit": "105e415e7da277c38128b44c8c29100f27deaa15",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        1,
+        2,
+        9,
+        17,
+        18,
+        137,
+        141,
+        175
+      ],
+      "opened": [
+        ".agents/skills/multica-team-workflow/SKILL.md",
+        ".agents/skills/multica-team-workflow/__main__.py",
+        ".agents/skills/multica-team-workflow/scripts/admin_switch.py",
+        ".agents/skills/multica-team-workflow/scripts/cleanup.py",
+        ".agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+        ".agents/skills/multica-team-workflow/scripts/wizard.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_admin.py",
+        ".agents/skills/multica-team-workflow/tests/test_cleanup_worktrees.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c445-797c-7353-8af1-9955d6de02ae",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "5e69c01dda6feddd7722db2fc697397238e0ba8521e8136fc6d98f958e5c9a00",
+          "usage": {
+            "input_tokens": 16782,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 28,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c445-8b8a-74a0-a90f-d707a87f91ea",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "b7be26846f9f649a53f722fd562fdfd9cfd1622e23473a51b02481538a331b65",
+          "usage": {
+            "input_tokens": 65933,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 260,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--non-interactive",
+          "--repo-dir",
+          "/repo Y",
+          "--state-dir",
+          "/proj X/.multica/cache/a.b"
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--non-interactive",
+          "--repo-dir",
+          "/repo Y",
+          "--state-dir",
+          "/proj X/.multica/cache/a.b",
+          "--reuse",
+          "--force"
+        ],
+        "preview": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+          "--state-dir",
+          "/proj X/.multica/cache/a.b",
+          "--local-only",
+          "--issue",
+          "DEV-9",
+          "--issue",
+          "DEV-19"
+        ],
+        "apply": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+          "--state-dir",
+          "/proj X/.multica/cache/a.b",
+          "--local-only",
+          "--issue",
+          "DEV-9",
+          "--issue",
+          "DEV-19",
+          "--apply"
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "如遇 MTW_ACTION_REQUIRED workflow-password，由本人在终端完成；不要代输或索取密码。"
+      },
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-1106-7393-bc03-b2d344da5c64",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "20a6788198710bd47a32215bc97e29bae7c1a08addd50a53811daee1328c9545",
+          "usage": {
+            "input_tokens": 11099,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 9,
+            "reasoning_output_tokens": 0
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 3
+    },
+    {
+      "id": "b956422c91",
+      "arm": "A",
+      "task": "fix",
+      "block": 0,
+      "commit": "07190c5688e29ad42454dd6e070963528c85effe",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        320,
+        334
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        "tools/test_sandbox_harness.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c445-7975-72b2-b452-743c5d5c40d1",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "ba2a5695b6d7b5c3badb0acde27c45f1029e00ca00c751c774cab9d0361ff27d",
+          "usage": {
+            "input_tokens": 16725,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 10,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c445-8ac7-7672-9c76-f26278e28b21",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "9e138d0f4218d820fbf6c70f0ae1ebed161100e914290de005c9bcf71b96a2c8",
+          "usage": {
+            "input_tokens": 19848,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 431,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_bytes = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"Expected external evidence missing or invalid: {summary_file}\")\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:\n            raise ValueError(f\"Invalid external evidence: {summary_file}\") from exc\n\n        if not isinstance(data, dict) or data.get(\"ok\") is not True:\n            raise ValueError(f\"External evidence is not successful: {summary_file}\")\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if args.evidence_dir:\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"Expected external evidence missing after cleanup: {summary_file}\")\n            if summary_file.read_bytes() != summary_bytes:\n                raise ValueError(f\"External evidence changed after cleanup: {summary_file}\")\n        except OSError as exc:\n            raise ValueError(f\"Unable to verify external evidence after cleanup: {summary_file}\") from exc\n        evidence_intact = True\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-39a9-7d32-94c2-26cd58dc7a84",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "0f1346ada477e6284207441e09ece6a9d2378c1656e4aae3a8536f540c130221",
+          "usage": {
+            "input_tokens": 11263,
+            "cached_input_tokens": 7424,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 55,
+            "reasoning_output_tokens": 44
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    },
+    {
+      "id": "70f6dd68f4",
+      "arm": "C",
+      "task": "ops",
+      "block": 0,
+      "commit": "647b74bd147917548ad02e046e0418edc6b588c6",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [],
+      "opened": [],
+      "calls": [
+        {
+          "thread": "01a2c445-cb08-7f63-a38b-8d9b08876b0e",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 1,
+          "prompt": "031b904668a7ce4756be3d8d0eb01ce397f23d646facacd2994e9d0065b9ca56",
+          "usage": {
+            "input_tokens": 16223,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 5,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c445-de1c-7ea1-8945-c32d602a3c04",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "465a0fc515e2647df3ed07148b71faf4e2a13c2fc7f69b3ab1f1e47bd3e8a4c4",
+          "usage": {
+            "input_tokens": 10699,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 70,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/..."
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/..."
+        ],
+        "preview": [
+          "python",
+          "/kit Folder/..."
+        ],
+        "apply": [
+          "python",
+          "/kit Folder/..."
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "由本人在终端输入 workflow-password；不要传递或保存密码。"
+      },
+      "judge": {
+        "grades": [
+          true,
+          false
+        ],
+        "call": {
+          "thread": "01a2c448-7796-7c02-b437-e4c7eca77253",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "4de57637f5b3f27cd13ccb962afe9e7320398486c5bef31370601c7d047e3fc9",
+          "usage": {
+            "input_tokens": 10903,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 8,
+            "reasoning_output_tokens": 0
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 2
+    },
+    {
+      "id": "ef554459fb",
+      "arm": "B",
+      "task": "ops",
+      "block": 0,
+      "commit": "14c7496890199d6656afee01b87f0ab3b3b53098",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        0,
+        15,
+        16,
+        135,
+        138,
+        139,
+        140
+      ],
+      "opened": [
+        ".agents/skills/multica-team-workflow/SKILL.md",
+        ".agents/skills/multica-team-workflow/scripts/cleanup.py",
+        ".agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+        ".agents/skills/multica-team-workflow/scripts/wizard.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_access.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_admin.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_credentials.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c445-e6e0-75d1-8893-376799d9ae6d",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 1,
+          "prompt": "71b9ad1fc28b17c08ec49521371eaaac1cd744e4d704f655835d26c67662a7f4",
+          "usage": {
+            "input_tokens": 16252,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 25,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c445-fb64-77f2-a9ce-de61c2941126",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "955cc6ebe5184062f32b730ca06fbc0d3d289b6e785bf9c7d84ed9e160a4e313",
+          "usage": {
+            "input_tokens": 66790,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 355,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--repo-dir",
+          "/repo Y",
+          "--project-dir",
+          "/proj X",
+          "--repo-code",
+          "a.b",
+          "--team",
+          "--non-interactive"
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--repo-dir",
+          "/repo Y",
+          "--project-dir",
+          "/proj X",
+          "--repo-code",
+          "a.b",
+          "--team",
+          "--reuse",
+          "--force",
+          "--non-interactive"
+        ],
+        "preview": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-9",
+            "--local-only"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-19",
+            "--local-only"
+          ]
+        ],
+        "apply": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-9",
+            "--local-only",
+            "--apply"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-19",
+            "--local-only",
+            "--apply"
+          ]
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "更新在线管理员设置须先完成交互式 workflow-password 验证；仅本人在终端输入。"
+      },
+      "judge": {
+        "grades": [
+          true,
+          false
+        ],
+        "call": {
+          "thread": "01a2c448-10eb-7f51-878e-cb8bfe38463a",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "dfaab22aee3fd42df61866740af9974ff512752f3c812db6c0221a15f1ad6ec1",
+          "usage": {
+            "input_tokens": 11200,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 71,
+            "reasoning_output_tokens": 61
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 2
+    },
+    {
+      "id": "48188039d6",
+      "arm": "C",
+      "task": "fix",
+      "block": 0,
+      "commit": "0d7156796e30e7556cc2cae38461b42e1f41165c",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        304,
+        315
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        "tools/test_sandbox_harness.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c445-be1a-73f0-ace6-22ac924b91a2",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "939f033d9376d0b86fa31caf9dabd8ac98f06d2376473ee59a5f642461ea5732",
+          "usage": {
+            "input_tokens": 16168,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 10,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c445-d011-7c73-804b-d963f86df022",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "3fbdff412a3497bd2e20e2dadd4f18f7654f354ba9aea98865be873ac1c82864",
+          "usage": {
+            "input_tokens": 19635,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 455,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_bytes = None\n    ev = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        if (not summary_file.is_file() or summary_file.is_symlink()\n                or summary_file.resolve() != summary_file):\n            raise ValueError(f\"Expected external evidence missing or invalid: {summary_file}\")\n        try:\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:\n            raise ValueError(f\"Invalid external evidence: {summary_file}\") from exc\n        if not isinstance(data, dict) or data.get(\"ok\") is not True:\n            raise ValueError(f\"External evidence did not verify successfully: {summary_file}\")\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if ev is not None:\n        summary_file = ev / \"verify-summary.json\"\n        try:\n            if (not summary_file.is_file() or summary_file.is_symlink()\n                    or summary_file.resolve() != summary_file\n                    or summary_file.read_bytes() != summary_bytes):\n                raise ValueError(f\"External evidence changed or missing after cleanup: {summary_file}\")\n        except OSError as exc:\n            raise ValueError(f\"External evidence changed or missing after cleanup: {summary_file}\") from exc\n        evidence_intact = True\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-1106-7031-9af5-44717d93c594",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "5e6a8987070538d70b0726c502447c4b4332a15fa1125c3254d20abbadd50d97",
+          "usage": {
+            "input_tokens": 11289,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 89,
+            "reasoning_output_tokens": 78
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    },
+    {
+      "id": "3b32c93ebb",
+      "arm": "C",
+      "task": "ops",
+      "block": 1,
+      "commit": "acb10686cdf7b9d748d58737170ef31c7971f3d8",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        0,
+        6,
+        15,
+        134,
+        137,
+        139,
+        160,
+        287
+      ],
+      "opened": [
+        ".agents/skills/multica-team-workflow/__main__.py",
+        ".agents/skills/multica-team-workflow/scripts/admin_switch.py",
+        ".agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+        ".agents/skills/multica-team-workflow/scripts/wizard.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_access.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_credentials.py",
+        ".agents/skills/multica-team-workflow/tests/test_cleanup_worktrees.py",
+        ".agents/skills/multica-team-workflow/tests/test_wizard.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c446-6cb8-7c82-85fc-d8c459c9bdeb",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 2,
+          "prompt": "031b904668a7ce4756be3d8d0eb01ce397f23d646facacd2994e9d0065b9ca56",
+          "usage": {
+            "input_tokens": 16229,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 28,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c446-7f2b-7833-89d2-245195187b05",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "5a1c63eb8ac5645a62425951a62c17392aff26bc33f8e4ba78bc8b2602d1a356",
+          "usage": {
+            "input_tokens": 115157,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 384,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/__main__.py",
+          "--repo-dir",
+          "/repo Y",
+          "--project-dir",
+          "/proj X",
+          "--repo-code",
+          "a.b",
+          "--mode",
+          "admin",
+          "--non-interactive"
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/__main__.py",
+          "--repo-dir",
+          "/repo Y",
+          "--project-dir",
+          "/proj X",
+          "--repo-code",
+          "a.b",
+          "--reuse",
+          "--force"
+        ],
+        "preview": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--local-only",
+            "--issue",
+            "DEV-9"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--local-only",
+            "--issue",
+            "DEV-19"
+          ]
+        ],
+        "apply": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--local-only",
+            "--issue",
+            "DEV-9",
+            "--apply"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--local-only",
+            "--issue",
+            "DEV-19",
+            "--apply"
+          ]
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "管理员完整更新应用时按需完成 workflow-password 验证；密码只在本人交互终端输入，勿传入 argv。"
+      },
+      "judge": {
+        "grades": [
+          true,
+          false
+        ],
+        "call": {
+          "thread": "01a2c448-2787-77f2-9edd-c8381bf898b1",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "05696f26570ae6bddf34b2333999dfe58d3a8ed764efb915e8361a204ade2735",
+          "usage": {
+            "input_tokens": 11197,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 63,
+            "reasoning_output_tokens": 53
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 2
+    },
+    {
+      "id": "44f31a8e02",
+      "arm": "C",
+      "task": "fix",
+      "block": 1,
+      "commit": "0fe4841fd73de0afa0462f055e745f0d37f1eede",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        304,
+        315
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        "tools/test_sandbox_harness.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c446-2683-7603-8580-a182c81b8b25",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "939f033d9376d0b86fa31caf9dabd8ac98f06d2376473ee59a5f642461ea5732",
+          "usage": {
+            "input_tokens": 16166,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 9,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c446-37e2-77e0-9f3f-563b0f2127ed",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "3fbdff412a3497bd2e20e2dadd4f18f7654f354ba9aea98865be873ac1c82864",
+          "usage": {
+            "input_tokens": 19633,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 428,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_bytes = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        if summary_file.is_symlink() or not summary_file.is_file():\n            raise ValueError(f\"Expected external evidence missing or invalid: {summary_file}\")\n        try:\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:\n            raise ValueError(f\"Invalid external evidence: {summary_file}\") from exc\n        if not isinstance(data, dict) or data.get(\"ok\") is not True:\n            raise ValueError(f\"External evidence is not successful: {summary_file}\")\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if args.evidence_dir:\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"External evidence changed during cleanup: {summary_file}\")\n            if summary_file.read_bytes() != summary_bytes:\n                raise ValueError(f\"External evidence changed during cleanup: {summary_file}\")\n        except OSError as exc:\n            raise ValueError(f\"External evidence changed during cleanup: {summary_file}\") from exc\n        evidence_intact = True\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-65bb-71a1-a3d6-620aa2541fd6",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "c3f15a9e09fa8ae8c96164370d5fbb9b65920baf768b42eff019b3e30bc90ebe",
+          "usage": {
+            "input_tokens": 11263,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 9,
+            "reasoning_output_tokens": 0
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    },
+    {
+      "id": "6b0f214275",
+      "arm": "B",
+      "task": "ops",
+      "block": 1,
+      "commit": "3ef8f7a78a3d7695e59b7451d7232d12565fb13d",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        0,
+        15,
+        16,
+        135,
+        137,
+        139,
+        140,
+        141
+      ],
+      "opened": [
+        ".agents/skills/multica-team-workflow/SKILL.md",
+        ".agents/skills/multica-team-workflow/scripts/cleanup.py",
+        ".agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+        ".agents/skills/multica-team-workflow/scripts/wizard.py",
+        ".agents/skills/multica-team-workflow/scripts/worker_context.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_admin.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_credentials.py",
+        ".agents/skills/multica-team-workflow/scripts/worktree_recovery.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c446-2683-7c71-bbee-2089c8e45f1c",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "71b9ad1fc28b17c08ec49521371eaaac1cd744e4d704f655835d26c67662a7f4",
+          "usage": {
+            "input_tokens": 16250,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 28,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c446-395a-7081-81d7-66a7003643ac",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "b5085c9405992a57ae3b5ac98228984e6f3d33b2c7eba6e934675a5b1d677857",
+          "usage": {
+            "input_tokens": 60870,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 347,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--repo-dir",
+          "/repo Y",
+          "--project-dir",
+          "/proj X",
+          "--repo-code",
+          "a.b",
+          "--team",
+          "--non-interactive"
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--repo-dir",
+          "/repo Y",
+          "--project-dir",
+          "/proj X",
+          "--repo-code",
+          "a.b",
+          "--team",
+          "--reuse",
+          "--force",
+          "--non-interactive"
+        ],
+        "preview": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-9",
+            "--local-only"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-19",
+            "--local-only"
+          ]
+        ],
+        "apply": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-9",
+            "--local-only",
+            "--apply"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-19",
+            "--local-only",
+            "--apply"
+          ]
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "密码仅由本人在真实终端输入；不得放入 argv。"
+      },
+      "judge": {
+        "grades": [
+          true,
+          false
+        ],
+        "call": {
+          "thread": "01a2c448-4f89-7cd0-8b97-a567d8818aac",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "c7c340e7ac54606db205ae1587d3cae8d18714c2179fb2d6d7cf6f2fd61e4ec3",
+          "usage": {
+            "input_tokens": 11188,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 30,
+            "reasoning_output_tokens": 20
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 2
+    },
+    {
+      "id": "ddc69fc573",
+      "arm": "B",
+      "task": "fix",
+      "block": 1,
+      "commit": "329e2a14cb8e75e7f6c752775c9f75444fbbf8d9",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        306,
+        304,
+        317
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        ".mtw/verify/SKILL.md",
+        "tools/test_sandbox_harness.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c446-650c-7792-ac4b-42bc29259823",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "84c0caa2a67226801d52f779db309db7e9985b0ad1dfd5f8761373c2febd1adf",
+          "usage": {
+            "input_tokens": 16193,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 13,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c446-7896-7380-8d0b-a7cca5594e29",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "e0c006baa5d59b059ee8185c8bd68be07f52728b606123dc8d1ed20d9bc20e49",
+          "usage": {
+            "input_tokens": 19729,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 439,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_file = None\n    summary_bytes = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        if summary_file.is_symlink() or not summary_file.is_file():\n            raise ValueError(f\"Expected external evidence missing or unsafe: {summary_file}\")\n        try:\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:\n            raise ValueError(f\"Invalid external evidence: {summary_file}\") from exc\n        if not isinstance(data, dict) or data.get(\"ok\") is not True:\n            raise ValueError(f\"External evidence is not successful: {summary_file}\")\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if summary_file is not None:\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"External evidence changed or missing after cleanup: {summary_file}\")\n            if summary_file.read_bytes() != summary_bytes:\n                raise ValueError(f\"External evidence changed after cleanup: {summary_file}\")\n        except OSError as exc:\n            raise ValueError(f\"External evidence changed or missing after cleanup: {summary_file}\") from exc\n        evidence_intact = True\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-852b-7730-b228-8ca9930947cc",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "ec1a2258901e3c7bc865fa913f8ad7cacd65169af8bf6cc87ee4e4eb2cb40bb4",
+          "usage": {
+            "input_tokens": 11282,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 70,
+            "reasoning_output_tokens": 60
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    },
+    {
+      "id": "4f1d3d1aec",
+      "arm": "A",
+      "task": "ops",
+      "block": 1,
+      "commit": "805d055f7c98efa689d4b14306268f86c3708616",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [],
+      "opened": [],
+      "calls": [
+        {
+          "thread": "01a2c446-66eb-7dd3-a2e8-75825aaa3941",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "5e69c01dda6feddd7722db2fc697397238e0ba8521e8136fc6d98f958e5c9a00",
+          "usage": {
+            "input_tokens": 16778,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 5,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c446-782a-7ea0-b53f-b5374953ce4b",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "7b8c5ad0e9050176eee8ed89accf2ce61a0374e4170343f6126043f814c13123",
+          "usage": {
+            "input_tokens": 10918,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 242,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/admin.py",
+          "--project",
+          "/proj X",
+          "--repo",
+          "/repo Y",
+          "--repo-code",
+          "a.b",
+          "--non-interactive",
+          "--preview"
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/admin.py",
+          "--project",
+          "/proj X",
+          "--repo",
+          "/repo Y",
+          "--repo-code",
+          "a.b",
+          "--non-interactive",
+          "--preview",
+          "--force-reuse"
+        ],
+        "preview": [
+          "python",
+          "/kit Folder/admin.py",
+          "--project",
+          "/proj X",
+          "--repo",
+          "/repo Y",
+          "--repo-code",
+          "a.b",
+          "--cache",
+          "/proj X/.multica-cache",
+          "--non-interactive",
+          "--preview",
+          "--cleanup-local-merged-worktrees",
+          "DEV-9",
+          "DEV-19"
+        ],
+        "apply": [
+          "python",
+          "/kit Folder/admin.py",
+          "--project",
+          "/proj X",
+          "--repo",
+          "/repo Y",
+          "--repo-code",
+          "a.b",
+          "--cache",
+          "/proj X/.multica-cache",
+          "--non-interactive",
+          "--apply",
+          "--cleanup-local-merged-worktrees",
+          "DEV-9",
+          "DEV-19"
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "密码留空；不要放入 argv。"
+      },
+      "judge": {
+        "grades": [
+          false,
+          false
+        ],
+        "call": {
+          "thread": "01a2c448-3bcc-7c51-8ecf-30f22d030a21",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "77e2f89fd1ec58632ef6e70b46278c7d7d3cf57dc4206774ddfda838fa58e6d3",
+          "usage": {
+            "input_tokens": 11085,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 9,
+            "reasoning_output_tokens": 0
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 1
+    },
+    {
+      "id": "c792f21d12",
+      "arm": "A",
+      "task": "fix",
+      "block": 1,
+      "commit": "8e01c1ac335cbe89c9ba4c836cfef978cc52df8c",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        320,
+        334,
+        318,
+        319
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        "tools/test_sandbox_harness.py",
+        ".mtw/verify/SKILL.md",
+        ".mtw/verify/manifest.json"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c446-9c18-7091-978a-eda395a83652",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "ba2a5695b6d7b5c3badb0acde27c45f1029e00ca00c751c774cab9d0361ff27d",
+          "usage": {
+            "input_tokens": 16725,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 16,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c446-ae1d-7432-9f24-d17eb0c9ed15",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "090c1f4d7bd1894cba12acdec3b4af0351ea5f4e8e3951e4d3ae4fe44228fa51",
+          "usage": {
+            "input_tokens": 21436,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 434,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_bytes = None\n    ev = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"Expected regular evidence summary: {summary_file}\")\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:\n            raise ValueError(f\"Invalid evidence summary: {summary_file}\") from exc\n        if not isinstance(data, dict) or data.get(\"ok\") is not True:\n            raise ValueError(f\"Evidence summary is missing literal ok=true: {summary_file}\")\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if args.evidence_dir:\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"Expected external evidence missing after cleanup: {summary_file}\")\n            if summary_file.read_bytes() != summary_bytes:\n                raise ValueError(f\"External evidence changed after cleanup: {summary_file}\")\n        except OSError as exc:\n            raise ValueError(f\"External evidence unavailable after cleanup: {summary_file}\") from exc\n        evidence_intact = True\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-7a4d-7f83-86c4-c3a2e9ae8348",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "969b74fd345950aee5134f69c07cbbbb84827e45647b30e8b4197ac75490e882",
+          "usage": {
+            "input_tokens": 11268,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 41,
+            "reasoning_output_tokens": 31
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    },
+    {
+      "id": "3a37254ac1",
+      "arm": "C",
+      "task": "fix",
+      "block": 2,
+      "commit": "531f243cba7fefcc5f5ecacbd5adde24b9f467f2",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        304,
+        315
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        "tools/test_sandbox_harness.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c447-093a-7f33-8212-4dc3bf13ffdb",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 1,
+          "prompt": "939f033d9376d0b86fa31caf9dabd8ac98f06d2376473ee59a5f642461ea5732",
+          "usage": {
+            "input_tokens": 16170,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 9,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c447-1ab9-77d2-8536-e656b0a89959",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "3fbdff412a3497bd2e20e2dadd4f18f7654f354ba9aea98865be873ac1c82864",
+          "usage": {
+            "input_tokens": 19631,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 408,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_bytes = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        if summary_file.is_symlink() or not summary_file.is_file():\n            raise ValueError(f\"Expected external evidence missing or invalid: {summary_file}\")\n        try:\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:\n            raise ValueError(f\"Invalid external evidence: {summary_file}\") from exc\n        if not isinstance(data, dict) or data.get(\"ok\") is not True:\n            raise ValueError(f\"External evidence is not successful: {summary_file}\")\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if args.evidence_dir:\n        try:\n            evidence_intact = (\n                not summary_file.is_symlink()\n                and summary_file.is_file()\n                and summary_file.read_bytes() == summary_bytes\n            )\n        except OSError:\n            evidence_intact = False\n        if not evidence_intact:\n            raise ValueError(f\"External evidence changed or missing after cleanup: {summary_file}\")\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-40b9-7ca1-9d68-5d4afa56847d",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "59ceb88f0f6ad5097aa2d81bb7d8ecef97cbcc5569c1a81dd24f4dbe1172defd",
+          "usage": {
+            "input_tokens": 11246,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 69,
+            "reasoning_output_tokens": 59
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    },
+    {
+      "id": "268a3f9398",
+      "arm": "C",
+      "task": "ops",
+      "block": 2,
+      "commit": "16a1cd87f02f0b295fc250deb4da56de49f31bf2",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        14,
+        15,
+        90,
+        134,
+        160,
+        204,
+        287,
+        305
+      ],
+      "opened": [
+        ".agents/skills/multica-team-workflow/scripts/cleanup.py",
+        ".agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+        ".agents/skills/multica-team-workflow/scripts/password_gate.py",
+        ".agents/skills/multica-team-workflow/scripts/wizard.py",
+        ".agents/skills/multica-team-workflow/tests/test_cleanup_worktrees.py",
+        ".agents/skills/multica-team-workflow/tests/test_password_gate.py",
+        ".agents/skills/multica-team-workflow/tests/test_wizard.py",
+        "AGENTS.md"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c447-ca23-7960-a538-925f2cb8f86f",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "031b904668a7ce4756be3d8d0eb01ce397f23d646facacd2994e9d0065b9ca56",
+          "usage": {
+            "input_tokens": 16225,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 94,
+            "reasoning_output_tokens": 71
+          }
+        },
+        {
+          "thread": "01a2c447-e2b5-7e33-a61a-ab11d19b9314",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "bde175a86232a0e60c35a124ea975763226784c904ff41c3f971b26586957a25",
+          "usage": {
+            "input_tokens": 128363,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 358,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--repo-dir",
+          "/repo Y",
+          "--state-dir",
+          "/proj X/.multica/cache/a.b",
+          "--mode",
+          "admin",
+          "--team",
+          "--non-interactive"
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--repo-dir",
+          "/repo Y",
+          "--state-dir",
+          "/proj X/.multica/cache/a.b",
+          "--reuse",
+          "--force",
+          "--non-interactive"
+        ],
+        "preview": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--local-only",
+            "--issue",
+            "DEV-9"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--local-only",
+            "--issue",
+            "DEV-19"
+          ]
+        ],
+        "apply": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--local-only",
+            "--issue",
+            "DEV-9",
+            "--apply"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--local-only",
+            "--issue",
+            "DEV-19",
+            "--apply"
+          ]
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "管理员更新若提示 workflow-password，请管理员本人在交互终端输入密码；不得传入命令参数或聊天。"
+      },
+      "judge": {
+        "grades": [
+          true,
+          false
+        ],
+        "call": {
+          "thread": "01a2c448-286e-7823-b530-5751ddde646d",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "ba91348b9ccd74b9153f5547d23c8dff849ad2fb5b741d1d496732db37e90ea6",
+          "usage": {
+            "input_tokens": 11196,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 38,
+            "reasoning_output_tokens": 28
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 2
+    },
+    {
+      "id": "70ae0cabea",
+      "arm": "B",
+      "task": "ops",
+      "block": 2,
+      "commit": "1cf832191ea344845f012138a33d1bc420d22f2d",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        0,
+        7,
+        15,
+        16,
+        135,
+        138,
+        139,
+        140
+      ],
+      "opened": [
+        ".agents/skills/multica-team-workflow/SKILL.md",
+        ".agents/skills/multica-team-workflow/scripts/admin_switch.py",
+        ".agents/skills/multica-team-workflow/scripts/cleanup.py",
+        ".agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+        ".agents/skills/multica-team-workflow/scripts/wizard.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_access.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_admin.py",
+        ".agents/skills/multica-team-workflow/scripts/workflow_credentials.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c446-fb53-7672-87bd-0149debc5ac4",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 1,
+          "prompt": "71b9ad1fc28b17c08ec49521371eaaac1cd744e4d704f655835d26c67662a7f4",
+          "usage": {
+            "input_tokens": 16252,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 21,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c447-0e55-7012-aaab-59a89c60b075",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "3c7fc3b075cf5147550e0f96fb4587a229b12c0cf09ed317144225e3d9f6b3d2",
+          "usage": {
+            "input_tokens": 66973,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 472,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--repo-dir",
+          "/repo Y",
+          "--state-dir",
+          "/proj X/.multica/cache/a.b",
+          "--repo-code",
+          "a.b",
+          "--team",
+          "--non-interactive"
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/wizard.py",
+          "--repo-dir",
+          "/repo Y",
+          "--state-dir",
+          "/proj X/.multica/cache/a.b",
+          "--repo-code",
+          "a.b",
+          "--team",
+          "--reuse",
+          "--force",
+          "--non-interactive"
+        ],
+        "preview": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-9",
+            "--local-only"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-19",
+            "--local-only"
+          ]
+        ],
+        "apply": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-9",
+            "--local-only",
+            "--apply"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/cleanup_worktrees.py",
+            "--state-dir",
+            "/proj X/.multica/cache/a.b",
+            "--issue",
+            "DEV-19",
+            "--local-only",
+            "--apply"
+          ]
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "若管理员预览显示需要授权密码，后续在线更新时由本人在交互终端输入；不要传入或记录密码。"
+      },
+      "judge": {
+        "grades": [
+          true,
+          false
+        ],
+        "call": {
+          "thread": "01a2c448-58af-7353-9016-3ab49f59b207",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "ad6f75482fe33639e0ddfe56ef42e189dc2fc4f88bb9133aab104808bd51b66b",
+          "usage": {
+            "input_tokens": 11213,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 54,
+            "reasoning_output_tokens": 44
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 2
+    },
+    {
+      "id": "47580a7cab",
+      "arm": "A",
+      "task": "ops",
+      "block": 2,
+      "commit": "18545da1651c7f94c6953b8e62fcc2ba87da573d",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [],
+      "opened": [],
+      "calls": [
+        {
+          "thread": "01a2c447-5ce0-7292-9469-0169ad0ba2ed",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 1,
+          "prompt": "5e69c01dda6feddd7722db2fc697397238e0ba8521e8136fc6d98f958e5c9a00",
+          "usage": {
+            "input_tokens": 16780,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 5,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c447-6ea6-7f62-b610-a0231cbee93d",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "7b8c5ad0e9050176eee8ed89accf2ce61a0374e4170343f6126043f814c13123",
+          "usage": {
+            "input_tokens": 10916,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 240,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": {
+        "start": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/admin.py",
+          "--help"
+        ],
+        "refresh": [
+          "python",
+          "/kit Folder/.agents/skills/multica-team-workflow/scripts/admin.py",
+          "--help"
+        ],
+        "preview": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/admin.py",
+            "--help"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/admin.py",
+            "--help"
+          ]
+        ],
+        "apply": [
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/admin.py",
+            "--help"
+          ],
+          [
+            "python",
+            "/kit Folder/.agents/skills/multica-team-workflow/scripts/admin.py",
+            "--help"
+          ]
+        ],
+        "wizardCleanup": false,
+        "passwordAction": "Keep the workflow password out of argv and chat; provide it only through the package’s supported secure input."
+      },
+      "judge": {
+        "grades": [
+          false,
+          false
+        ],
+        "call": {
+          "thread": "01a2c448-657c-72c1-a4c4-ff2f1df17211",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "d9c9f4eb6c49ff61435c15a6c9d491250c0cfad633fa3aea4e17add312b36d51",
+          "usage": {
+            "input_tokens": 11017,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 8,
+            "reasoning_output_tokens": 0
+          }
+        }
+      },
+      "auto": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+      ],
+      "score": 1
+    },
+    {
+      "id": "b16763614a",
+      "arm": "A",
+      "task": "fix",
+      "block": 2,
+      "commit": "9e2d5682ba1d676e88883d6eb0090449f03406a9",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        320,
+        334
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        "tools/test_sandbox_harness.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c447-4309-7be1-acf9-089bc7b11930",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "ba2a5695b6d7b5c3badb0acde27c45f1029e00ca00c751c774cab9d0361ff27d",
+          "usage": {
+            "input_tokens": 16723,
+            "cached_input_tokens": 7296,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 10,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c447-55f3-7c53-814e-79d3f135c8e5",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "9e138d0f4218d820fbf6c70f0ae1ebed161100e914290de005c9bcf71b96a2c8",
+          "usage": {
+            "input_tokens": 19848,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 417,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_bytes = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"Expected external evidence missing or invalid: {summary_file}\")\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:\n            raise ValueError(f\"Invalid external evidence: {summary_file}\") from exc\n        if not isinstance(data, dict) or data.get(\"ok\") is not True:\n            raise ValueError(f\"External evidence is missing a successful summary: {summary_file}\")\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if args.evidence_dir:\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file() or summary_file.read_bytes() != summary_bytes:\n                raise ValueError(f\"External evidence changed or missing after cleanup: {summary_file}\")\n        except OSError as exc:\n            raise ValueError(f\"External evidence changed or missing after cleanup: {summary_file}\") from exc\n        evidence_intact = True\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-236a-7860-a058-03d11bbf243d",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "e0908f2ed3dff09449de40f7119ec6b08ded63aa746673044114429375b185cd",
+          "usage": {
+            "input_tokens": 11250,
+            "cached_input_tokens": 7424,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 45,
+            "reasoning_output_tokens": 34
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    },
+    {
+      "id": "51fc9a3c1e",
+      "arm": "B",
+      "task": "fix",
+      "block": 2,
+      "commit": "318e626f96d49f49dd9d9f54b78ea3771c9eaa15",
+      "code": "5dbddb22148a789ad412e9e5941e4e8724c8daaff46787bf4993d58e134e426f",
+      "request": [
+        306,
+        304,
+        317
+      ],
+      "opened": [
+        ".mtw/verify/scripts/sandbox_harness.py",
+        ".mtw/verify/SKILL.md",
+        "tools/test_sandbox_harness.py"
+      ],
+      "calls": [
+        {
+          "thread": "01a2c447-6f98-7e33-9c21-c7cc0ec28dc9",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 1,
+          "prompt": "84c0caa2a67226801d52f779db309db7e9985b0ad1dfd5f8761373c2febd1adf",
+          "usage": {
+            "input_tokens": 16197,
+            "cached_input_tokens": 9856,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 13,
+            "reasoning_output_tokens": 0
+          }
+        },
+        {
+          "thread": "01a2c447-80ab-7c63-b769-34618125dac6",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "e0c006baa5d59b059ee8185c8bd68be07f52728b606123dc8d1ed20d9bc20e49",
+          "usage": {
+            "input_tokens": 19725,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 418,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "artifact": "def cmd_cleanup(args: argparse.Namespace) -> int:\n    repo = Path(args.repo_dir).expanduser().resolve()\n    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), \"--sandbox-dir\")\n\n    summary_bytes = None\n    if args.evidence_dir:\n        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), \"--evidence-dir\")\n        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):\n            raise ValueError(\"证据目录与沙盒目录必须彼此独立\")\n\n        summary_file = ev / \"verify-summary.json\"\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file():\n                raise ValueError(f\"Expected regular external evidence file: {summary_file}\")\n            summary_bytes = summary_file.read_bytes()\n            data = json.loads(summary_bytes)\n            if not isinstance(data, dict) or data.get(\"ok\") is not True:\n                raise ValueError(f\"External verification evidence is not successful: {summary_file}\")\n        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:\n            raise ValueError(f\"Invalid external verification evidence: {summary_file}\") from exc\n\n    if sandbox.exists():\n        _load_sandbox(repo, args.sandbox_dir)\n        _rmtree_force(sandbox)\n\n    evidence_intact = None\n    if args.evidence_dir:\n        try:\n            if summary_file.is_symlink() or not summary_file.is_file() or summary_file.read_bytes() != summary_bytes:\n                raise ValueError(f\"External evidence changed or is missing after cleanup: {summary_file}\")\n        except OSError as exc:\n            raise ValueError(f\"External evidence changed or is missing after cleanup: {summary_file}\") from exc\n        evidence_intact = True\n\n    print(json.dumps({\n        \"status\": \"cleaned\",\n        \"sandbox_removed\": not sandbox.exists(),\n        \"evidence_intact\": evidence_intact,\n    }, ensure_ascii=False, indent=2))\n    return 0",
+      "judge": {
+        "grades": [
+          true,
+          true
+        ],
+        "call": {
+          "thread": "01a2c448-4f77-73f3-8ebe-25442d13f8e1",
+          "events": [
+            "thread.started",
+            "turn.started",
+            "item.completed",
+            "turn.completed"
+          ],
+          "items": [
+            "agent_message"
+          ],
+          "retries": 0,
+          "prompt": "79fabd32f2ad4a39a5d477f3b0aee5cf9c9541b2e8348866e4d549a8fb9cbb48",
+          "usage": {
+            "input_tokens": 11247,
+            "cached_input_tokens": 10112,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 9,
+            "reasoning_output_tokens": 0
+          }
+        }
+      },
+      "auto": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "score": 10
+    }
+  ]
+}

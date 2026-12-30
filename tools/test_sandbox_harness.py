@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,76 @@ class SandboxTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(harness.main([command, *self.args, *extra]), 0)
         return json.loads(buf.getvalue())
+
+    def test_check_fails_before_reusing_directories_and_preserves_failed_run(self):
+        with patch.object(harness, "cmd_launch", return_value=0) as launch, \
+                patch.object(harness, "cmd_doctor", return_value=1), \
+                patch.object(harness, "cmd_drive") as drive, patch.object(harness, "cmd_cleanup") as clean:
+            self.sandbox.mkdir()
+            for path in (self.sandbox, self.sandbox / "nested", self.base, ROOT):
+                with self.assertRaises(ValueError):
+                    self.invoke("check", "--evidence-dir", str(path))
+            self.evidence.mkdir()
+            sentinel = self.evidence / "previous"
+            sentinel.touch()
+            with self.assertRaises(ValueError):
+                self.invoke("check", "--evidence-dir", str(self.evidence))
+            launch.assert_not_called()
+            sentinel.unlink()
+            self.assertEqual(harness.main(["check", *self.args, "--evidence-dir", str(self.evidence)]), 1)
+            launch.assert_called_once()
+            drive.assert_not_called()
+            clean.assert_not_called()
+
+    def test_installed_verification_command_runs_every_journey_and_keeps_evidence(self):
+        skill = (ROOT / ".mtw/verify/SKILL.md").read_text(encoding="utf8")
+        command, = [line for line in skill.splitlines() if line.startswith("python ")]
+        interpreter, script, *args = shlex.split(command)
+        self.assertEqual(interpreter, "python")
+        self.assertEqual(ROOT / script, Path(harness.__file__).resolve())
+        values = {"$SANDBOX_DIR": str(self.sandbox), "$EVIDENCE_DIR": str(self.evidence)}
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = harness.main([values.get(a, a) for a in args] + ["--repo-dir", str(ROOT)])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertTrue(json.loads(buf.getvalue())["evidence_intact"])
+        self.assertFalse(self.sandbox.exists())
+        summary = json.loads((self.evidence / "verify-summary.json").read_bytes())
+        self.assertIs(summary["ok"], True)
+        self.assertEqual(len(summary["journeys"]), 3)
+        for journey in ("wizard-preview", "work-window", "explore-audit"):
+            self.assertTrue(json.loads((self.evidence / f"journey-{journey}.json").read_bytes())["ok"])
+
+    def test_evidence_is_required_before_cleanup_and_checked_again_afterwards(self):
+        self.invoke("launch")
+        self.evidence.mkdir()
+        summary = self.evidence / "verify-summary.json"
+        args = ["--evidence-dir", str(self.evidence)]
+        for raw in (None, b"{", b"[]", b'{"ok":false}', b'{"ok":"true"}', b'{"ok":1}', b"\xff"):
+            if raw is not None:
+                summary.write_bytes(raw)
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.invoke("cleanup", *args)
+            self.assertTrue((self.sandbox / "sandbox.json").is_file())
+        summary.write_text('{"ok":true}')
+        with patch.object(harness, "_rmtree_force", side_effect=lambda _: summary.write_text('{ "ok":true }')):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.invoke("cleanup", *args)
+        for _ in range(2):
+            self.assertTrue(self.invoke("cleanup", *args)["evidence_intact"])
+
+    def test_summary_cannot_point_into_sandbox(self):
+        self.evidence.mkdir()
+        summary = self.evidence / "verify-summary.json"
+        self.sandbox.mkdir()
+        target = self.sandbox / "result"
+        target.write_text('{"ok":true}')
+        try:
+            summary.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with self.assertRaisesRegex(ValueError, "regular"):
+            self.invoke("cleanup", "--evidence-dir", str(self.evidence))
+        self.assertTrue(target.exists())
 
     def test_launch_and_cleanup_reject_unowned_directories(self):
         self.sandbox.mkdir()

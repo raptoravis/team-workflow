@@ -31,10 +31,38 @@ CREDENTIAL_POLICY = (
 )
 
 
+_DISPATCH = (
+    contract.PY_DISPATCH_MARKER, contract.BOT_PAUSE_MARKER, contract.WORK_WINDOW_MARKER,
+    contract.FEISHU_NOTIFY_MARKER, "MTW_NATIVE_DISPATCH_GUARDS 1",
+    contract.QA_FINDINGS_LINE, contract.QA_BUDGET_LINE,
+)
+_PUBLISH = (contract.DELIVERY_MARKER, WORKTREE_MARKER, "MTW_ISSUE_WORKSPACE __ISSUE_WORKSPACE_POLICY__")
+_ROLE_MARKERS: dict[str, tuple[str, ...]] = {
+    "multica-dispatchbot-coordinator": (
+        "MTW_NATIVE_DISPATCHER 1", *_DISPATCH, contract.DELIVERY_MARKER,
+        "MTW_NATIVE_WORKER_CONCURRENCY 1", "MTW_NATIVE_CI_REPAIR 1", WORKTREE_MARKER,
+        contract.CI_MARKER, contract.MERGE_SLOT_MARKER,
+    ),
+    "multica-explorebot-coordinator": ("MTW_NATIVE_EXPLOREBOT 1", contract.EXPLORE_PERCENT_MARKER, *_DISPATCH),
+    "multica-issuebot-intake": ("MTW_NATIVE_ISSUEBOT 1", "MTW_NATIVE_CHAT_ISOLATION 1"),
+    "multica-qabot-runner": (
+        contract.QA_BUDGET_LINE, contract.QA_REFACTOR_LINE, contract.QA_SWEEP_LINE,
+        "MTW_NATIVE_QA_READ_ONLY 1", "MTW_NATIVE_QA_FEATURES 1", "MTW_NATIVE_QA_PARTS 1", "MTW_NATIVE_QA_FEATURE_DIRS 1",
+    ),
+    "multica-scanbot-catalog": (
+        "MTW_NATIVE_FEATUREBOT 1", "MTW_NATIVE_SCANBOT 1", "MTW_NATIVE_SCAN_PARTS 1",
+        "MTW_NATIVE_SCAN_FEATURE_DIRS 1", *_PUBLISH,
+    ),
+    "multica-testbot-suite": ("MTW_NATIVE_TESTCASEBOT 1", "MTW_NATIVE_TESTBOT 1", *_PUBLISH),
+}
+
+
 def template(name: str) -> str:
     if not re.fullmatch("[a-z-]+", name):
         raise ValueError(f"Invalid template name: {name}")
     content = (TEMPLATES / (name + ".tmpl")).read_text(encoding="utf-8")
+    if name in _ROLE_MARKERS:
+        content = "\n".join((*_ROLE_MARKERS[name], contract.UNIFIED_INTAKE_MARKER, content))
     if name in ("native-worker", "multica-testbot-suite", "multica-scanbot-catalog"):
         content += RECOVERY_POLICY
     if name in ("multica-testbot-suite", "multica-scanbot-catalog"):
@@ -86,11 +114,12 @@ def template(name: str) -> str:
             "不得推测授权。查证后仍缺建单意愿、核心目标或业务决策时，汇总已知事实、建议方案和仍需用户确认的最少问题。\n"
         )
     if name in ("multica-dispatchbot-coordinator", "multica-explorebot-coordinator"):
-        event_hint = "MTW_NATIVE_DISPATCH" if name == "multica-dispatchbot-coordinator" else "MTW_NATIVE_QA_DISPATCH"
-        content = content.replace(
-            "原样传触发前两项，有 task_id 加 --task-id TASK_ID。",
-            f"原样传触发正文前两项（即 `{event_hint} __SCOPE__`，切勿填 `schedule` 或 Autopilot UUID）；"
-            "有 `MULTICA_TASK_ID` 环境变量时可省略或仅原样传 `--task-id TASK_ID`（勿传 Autopilot Run ID）。",
+        event_hint = contract.DISPATCH_TRIGGERS["dev" if name == "multica-dispatchbot-coordinator" else "qa"]
+        content += (
+            '仅运行一次 python "__SCRIPTS__/native_dispatch.py" --config-file "__DISPATCH_CONFIG__" '
+            f'--trigger EVENT SCOPE，原样传触发前两项（如 {event_hint} __SCOPE__）。有 MULTICA_TASK_ID 时可省略或原样传 --task-id TASK_ID，勿传 Run ID。'
+            "保留退出码。非零仅报 MTW_DISPATCH_ERROR 行，缺失仅报退出码。禁止输出原始错误、重试或手工写入。\n"
+            "```json\n__CONFIG__\n```\n"
         )
         content += ("drain 期间停止探索新问题和建单，继续正常调度已有工单直至完成。"
                     "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n")
@@ -121,22 +150,6 @@ def template(name: str) -> str:
             "合并只读命令，等待后台命令时禁止输出多余“正在等待”中间回合。\n"
         )
     if name == "multica-verifybot-gatekeeper":
-        content = content.replace(
-            "网页优先使用 `ego-browser`，先运行 `ego-browser skill`。",
-            "网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯命令行/单测/确定性阶段禁止调用）。",
-        )
-        content = content.replace(
-            "核实 AGENTS.md 和授权。仅用以下入口，非默认加 --profile PROFILE，禁止绕过、轮询或重报。",
-            "仅用以下入口，非默认加 --profile PROFILE，禁止绕过、轮询或重报。stage-1/2 核实 AGENTS.md 和授权。交付与合并不先读 AGENTS.md、checks.json、issue get、评论、源码或 --help，不另发评或唤醒。",
-        )
-        content = content.replace(
-            "- mtw:verify:deliver 仅 --action deliver。平台提供 PR 署名时附 --pr-attribution 原始单行。",
-            "- mtw:verify:deliver 首步直接 --action deliver --auto-comment 后立即结束（平台提供 PR 署名时附 --pr-attribution 原始单行）。",
-        )
-        content = content.replace(
-            "- mtw:verify:ci 或 mtw:merge:pending 仅 --action ci。",
-            "- mtw:verify:ci 或 mtw:merge:pending 首步直接 --action ci --auto-comment 后立即结束。",
-        )
         content += ("\n每个目标单独保留日志。finalize 返回 reported=false 且仅缺回执或报告时，先核实本轮仍为本人活动票据、"
                     "计划及目标未变、无必测失败、无结果写入。仅可安全复测时按原顺序补齐完整检查、专项回放或报告，再 finalize 一次。"
                     "不得复用旧回执，已上报或写入结果不明不得重报。"
@@ -587,7 +600,7 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
     parts = [
         template(skill),
         "MTW_NATIVE_WORKER 1",
-        "MTW_NATIVE_QA_FINDINGS 1",
+        contract.QA_FINDINGS_LINE,
         "MTW_NATIVE_PREFLIGHT 1",
         f"MTW_NATIVE_LABEL_PREFIX {contract.LABEL_PREFIX}",
         "MTW_PROVIDER_RESULTS " + json.dumps(contract.PROVIDER_RESULTS, separators=(",", ":")),

@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 import multica_api
 from dispatch_runtime import OVERLAP_STAGES, _paths, path_overlap
-from issue_workspace import same_workspace_path, workspace_names
+from issue_workspace import MARKER as ISSUE_WORKTREE_LINE, same_workspace_path, workspace_names
 from general_capacity import capacity
 import qa_paths
 import queue_drain
@@ -53,6 +53,10 @@ from native_autopilots import DEV_INTERVAL_MINUTES, GENERAL_RULES, PROJECT_REPOR
 from intake_handoff import parse_intake_receipt, parse_intake_requests
 import stage2_acceptance as stage2
 from native_contract import (
+    QA_BUDGET_LINE,
+    QA_FINDINGS_LINE,
+    QA_REFACTOR_LINE,
+    QA_SWEEP_LINE,
     BOT_PAUSE_PREFIX,
     BRANCH_CI_MARKER,
     CATALOG_LABEL,
@@ -284,10 +288,6 @@ FEATURE_ID_RE = re.compile(
 REFACTOR_TARGET_RE = re.compile(
     rf"(?:重构目标\s*ID[：:]\s*`?|{multica_api.QA_TITLE_PREFIX}refactor:)" r"([a-z0-9][a-z0-9._-]{1,100})"
 )
-QA_BUDGET_LINE = "MTW_NATIVE_QA_BUDGET 3"
-QA_FINDINGS_LINE = "MTW_NATIVE_QA_FINDINGS 1"
-QA_REFACTOR_LINE = "MTW_NATIVE_QA_REFACTOR 1"
-QA_SWEEP_LINE = "MTW_NATIVE_QA_SWEEP 1"
 QA_REFACTOR_EVERY = 4
 REFACTOR_IGNORED_DIRS = frozenset({
     ".git", ".github", ".mtw", ".multica", ".vscode", ".idea", ".cursor", ".agents",
@@ -378,7 +378,6 @@ SWEEP_CHECKLIST = (
         "文档漂移用 `opt`（写明过时段落、现行事实与证据路径）；功能清单漂移用 `catalog`",
     ),
 )
-ISSUE_WORKTREE_LINE = "MTW_NATIVE_ISSUE_WORKTREE 1"
 ISSUE_WORKSPACE_PREFIX = "MTW_ISSUE_WORKSPACE "
 VERIFY_DELIVERY_ALLOW = "MTW_VERIFY_DELIVERY allow"
 QA_SESSION_LABEL = EXPLORE_LABEL

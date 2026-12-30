@@ -11,6 +11,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import instructions
 import bot_dispatch as bots
 from native_contract import BOT_PAUSE_MARKER, BOT_PAUSE_PREFIX, CONTROL_STATUS, scope_digest
 from resources import save
@@ -166,7 +167,7 @@ class BotDispatch(unittest.TestCase):
             self.manage(pause=["qa"], apply=True)
 
     def test_runtime_contract_covers_claim_assign_retry_and_inflight_handoffs(self):
-        text = (ROOT/"templates/multica-dispatchbot-coordinator.tmpl").read_text(encoding="utf-8")
+        text = instructions.template("multica-dispatchbot-coordinator")
         self.assertIn(BOT_PAUSE_MARKER, text.splitlines())
         self.assertIn("MTW_NATIVE_PY_DISPATCH 1", text.splitlines())
         self.assertIn("native_dispatch.py", text)

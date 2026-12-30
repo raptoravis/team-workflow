@@ -646,24 +646,37 @@ def cmd_drive(args: argparse.Namespace) -> int:
     return 0 if summary["ok"] else 1
 
 
+def _summary_bytes(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file() or path.resolve() != path:
+        raise ValueError("Expected a regular external verify-summary.json")
+    try:
+        raw = path.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("Cannot read verification summary") from error
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        raise ValueError("Verification did not succeed")
+    return raw
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
     repo = Path(args.repo_dir).expanduser().resolve()
     sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), "--sandbox-dir")
-    if args.evidence_dir:
+    if args.evidence_dir is not None:
         ev = _ensure_outside_repo(repo, Path(args.evidence_dir), "--evidence-dir")
         if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):
             raise ValueError("证据目录与沙盒目录必须彼此独立")
+        summary = ev / "verify-summary.json"
+        before = _summary_bytes(summary)
     if sandbox.exists():
         _load_sandbox(repo, args.sandbox_dir)
         _rmtree_force(sandbox)
 
     evidence_intact = None
-    if args.evidence_dir:
-        summary_file = ev / "verify-summary.json"
-        if not summary_file.is_file():
-            raise ValueError(f"Expected external evidence missing after cleanup: {summary_file}")
-        data = json.loads(summary_file.read_text(encoding="utf-8"))
-        evidence_intact = bool(data.get("ok"))
+    if args.evidence_dir is not None:
+        if _summary_bytes(summary) != before:
+            raise ValueError("Verification summary changed during cleanup")
+        evidence_intact = True
 
     print(json.dumps({
         "status": "cleaned",
@@ -673,9 +686,33 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check(args: argparse.Namespace) -> int:
+    repo = Path(args.repo_dir).expanduser().resolve()
+    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), "--sandbox-dir")
+    evidence = _ensure_outside_repo(repo, Path(args.evidence_dir), "--evidence-dir")
+    if sandbox.is_relative_to(evidence) or evidence.is_relative_to(sandbox):
+        raise ValueError("证据目录与沙盒目录必须彼此独立")
+    for directory in (sandbox, evidence):
+        if directory.exists() and any(directory.iterdir()):
+            raise ValueError("check requires fresh sandbox and evidence directories")
+    for step in (cmd_launch, cmd_doctor, cmd_drive):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = step(args)
+        if code:
+            print(output.getvalue(), end="")
+            return code
+    return cmd_cleanup(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    check = sub.add_parser("check", help="Run the full offline lifecycle in two new, separate external directories.")
+    check.add_argument("--repo-dir", default=".")
+    check.add_argument("--sandbox-dir", required=True)
+    check.add_argument("--evidence-dir", required=True)
+    check.set_defaults(func=cmd_check, journey="all")
 
     p_launch = sub.add_parser("launch", help="Initialize an offline sandbox outside the repository.")
     p_launch.add_argument("--repo-dir", default=".")

@@ -61,6 +61,20 @@ class DocLint(unittest.TestCase):
         self.assertTrue(any("password" in e for e in self.lint(script=SCRIPT + 'p.add_argument("--password")\n')))
         self.assertEqual(self.lint(script=SCRIPT + 'p.add_argument("--set-password", action="store_true")\n'), [])
 
+    def test_entry_script_and_both_skill_budgets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            pkg = root / ".agents/skills/multica-team-workflow"
+            (root / ".agents/skills/demo-team-workflow").rename(pkg)
+            (pkg / "SKILL.md").write_text("---\nname: multica-team-workflow\ndescription: demo\n---\nextra")
+            (pkg / "__main__.py").write_text(SCRIPT + 'p.add_argument("--password")')
+            verify = root / ".mtw/verify/SKILL.md"
+            verify.parent.mkdir(parents=True)
+            verify.write_text("超" * 161, encoding="utf8")
+            errors = doc_lint.lint(root)
+            self.assertEqual(sum("budget" in e for e in errors), 2)
+            self.assertTrue(any("__main__.py" in e and "password" in e for e in errors))
+
     def test_root_instructions_budget_crlf_and_references(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = make_repo(Path(tmp))

@@ -444,6 +444,21 @@ class CaseContracts(unittest.TestCase):
         self.assertIn("finish", text)
         self.assertIn("无 commit/push/merge 授权", text)
 
+    def test_worker_report_choices_are_the_validators_choices(self):
+        import project_rsi_learning as learning
+        text = worker.instructions(self.root, dict(project="p", workspace="w", repository="a/b", branch="dev"))
+        schema = json.loads(next(line for line in text.splitlines() if line.startswith("格式 "))[3:-1])
+        section = text.split("learning=", 1)[1].split("，", 1)[0]
+        self.assertEqual(set(json.loads(section)["prevention"].split("|")), learning.PREVENTIONS)
+        self.assertCountEqual(schema["action"].split("|"), cases.REPORT_ACTIONS)
+        for action in cases.REPORT_ACTIONS:
+            if action != "testcase_rework":
+                report = dict(schema, action=action, diagnosis="verified diagnosis", resolution="verified resolution")
+                self.assertEqual(cases.validate_report(report)["action"], action)
+        for bad in ([], {}, None, "not-an-action"):
+            with self.assertRaises(ValueError):
+                cases.validate_report(dict(report, action=bad))
+
     def test_worker_only_writes_its_report_not_shared_installation(self):
         from native_contract import scope_digest
         state = dict(workspace="ws", project="p", repository="a/b", branch="dev", control_issue="ctrl")

@@ -26,6 +26,7 @@ TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
 MAX_MINUTES = 20
 MAX_AUTO_ROUNDS = 3
+REPORT_ACTIONS = ("diagnosed", "wait", "handoff", "retry_guard", "patch", "project_patch", "needs_human", "testcase_rework")
 EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "scripts/worker_context.py",
             "scripts/intake_handoff.py", "scripts/general_followup.py", "scripts/general_metrics.py",
             "scripts/issue_workspace.py", "scripts/instructions.py", "scripts/verify_recipes.py",
@@ -38,7 +39,7 @@ EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "script
 
 def validate_report(report):
     require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes", "rework", "learning"}
-            and report.get("action") in {"diagnosed", "wait", "handoff", "retry_guard", "patch", "project_patch", "needs_human", "testcase_rework"}
+            and report.get("action") in REPORT_ACTIONS
             and ("rework" in report) == (report["action"] == "testcase_rework")
             and all(isinstance(report.get(k), str) and 10 <= len(report[k]) <= 3000 for k in ("diagnosis", "resolution"))
             and isinstance(report.get("evidence"), list) and 1 <= len(report["evidence"]) <= 12
