@@ -476,7 +476,7 @@ def portable_save(item):
     path = read_marker(item)
     features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", item.get("description") or "", re.M)
     return (features == ["save-resume"] and path and path["profile"] == "gameplay"
-            and path["id"] in ("slot-selection", "save-recover") and not path["requires"])
+            and path["id"] in ("slot-selection", "save-recover", "save-language") and not path["requires"])
 
 
 def valid_retry(record):
