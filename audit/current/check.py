@@ -304,6 +304,7 @@ def check_live(selected, changes, tracked, root=ROOT):
             ".agents/skills/multica-team-workflow/README.md",
             ".agents/skills/multica-team-workflow/avatars/README.md",
             ".mtw/verify/SKILL.md",
+            "docs/autonomous-dispatch.md",
             "docs/rsi-guide.md",
             "docs/yunxing-onboarding.md",
         } or re.fullmatch(
