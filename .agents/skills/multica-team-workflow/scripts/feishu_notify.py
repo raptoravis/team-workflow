@@ -28,7 +28,7 @@ from resources import save
 FEISHU_CONFIG_FILENAME = "feishu-notify.json"
 FEISHU_STATE_FILENAME = "feishu-notify-state.json"
 GENERAL_FEISHU_CONFIG_FILENAME = "general-feishu-notify.json"
-EVENT_TYPES = ("need_human", "manual_merge", "system_block", "worker_alert", "work_window")
+EVENT_TYPES = ("need_human", "manual_merge", "system_block", "worker_alert", "work_window", "issue_completed")
 MODES = ("auto", "webhook", "app")
 RECEIVE_ID_TYPES = ("chat_id", "open_id", "user_id")
 DEFAULT_RECEIVE_ID_TYPE = "chat_id"
@@ -37,6 +37,7 @@ DEFAULT_DEDUPE_SECONDS = 21600  # 6 hours
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 EVENT_STYLE = {
+    "issue_completed": ("green", "✅ [MTW] 您提交的工单已完成"),
     "recovered": ("green", "[MTW] 阻塞已解除"),
 
     "general_quality": ("blue", "[MTW] 质量审计"),
@@ -65,6 +66,7 @@ SYSTEM_BLOCK_STYLE = {
 SILENT_RUN_STYLE = ("orange", "⚠️ [MTW] 执行节点长耗时提醒（流程未中断）")
 
 REASON_HINTS = {
+    "manual_issue_completed": "请查看原单中的处理结果、验收和交付记录。",
     "intervention_recovered": "该工单已解除人工介入或进入终态，请以原单最新进度为准。",
     "intervention_pending": "该工单仍等待处理。请技术负责人核对原单处理记录、明确接手人，并在满足恢复条件后解阻。",
     "protection_recovered": "调度积压已消退，原暂停的受管规则已恢复。请以新心跳为准。",
@@ -1016,6 +1018,7 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
                 "work_window_expired_draining": "工作时间窗口已到期，已停止探索新问题与创建新工单，正在收尾已有工单",
                 "work_window_expired_paused": "工作时间窗口已到期且无可推进工单，托管自动化已自动暂停",
                 "work_window_drain_paused": "工作窗口收尾已完成，托管自动化已自动暂停",
+                "manual_issue_completed": "手工提交的工单已完成",
             }.get(reason, f"`{_escape_md(reason)}`")
         lines.append(f"**触发原因**：{display_reason}")
     hint = action_hint or _reason_hint(reason)
@@ -1611,6 +1614,13 @@ class FeishuNotifier:
             for r in (target_user_ids or ())
             if (isinstance(r, str) and r.strip()) or (isinstance(r, dict) and r)
         ]
+        if event_type == "issue_completed":
+            # Only a Multica requester may be resolved. Never treat intake data
+            # as a literal Feishu open_id, @all or an intervention route.
+            targets, fallback_user_ids = [], ()
+            if (len(clean_targets) != 1 or not isinstance(clean_targets[0], str)
+                    or clean_targets[0] == "all" or clean_targets[0].startswith("ou_")):
+                return {"status": "unmapped", "event_type": event_type, "reason": reason}
         recipients = [*targets, *clean_targets]
         if event_type == "work_window" and not recipients:
             mentions, unmapped = [], []
@@ -1620,7 +1630,7 @@ class FeishuNotifier:
                 fallback_user_ids=fallback_user_ids,
                 mode=mode,
                 creds=creds,
-                include_defaults=(event_type != "work_window"),
+                include_defaults=(event_type not in ("work_window", "issue_completed")),
             )
         def reached(ids):
             wanted_ids = {
@@ -1639,6 +1649,8 @@ class FeishuNotifier:
         # to the responsible party when its mapping is repaired.
         incomplete = bool(event_type in EVENT_TYPES and event_type != "work_window"
                           and recipients and not reached(targets or recipients))
+        if event_type == "issue_completed" and (incomplete or any(m["feishu_id"] == "all" for m in mentions)):
+            return {"status": "unmapped", "event_type": event_type, "reason": reason}
         key = (dedupe_key + ":unmapped") if incomplete and dedupe_key else dedupe_key
         if not force and self._is_deduped(key, now_ts):
             return {"status": "unmapped" if incomplete else "skipped_dedupe",
@@ -2740,7 +2752,9 @@ def main(argv=None):
     parser.add_argument("--default-mention", action="append", default=[], help="Always @mention this member/open_id/all")
     parser.add_argument("--clear-default-mentions", action="store_true", help="Clear default_mentions list")
     parser.add_argument("--fallback-mention-all", choices=("on", "off"), help="Fallback to @all when no target has a Feishu ID")
-    parser.add_argument("--event", action="append", default=[], help="Toggle event category: '<need_human|manual_merge|system_block|worker_alert|work_window>=on|off'")
+    parser.add_argument("--event", action="append", default=[],
+                        help="Toggle event category: '<" + "|".join(EVENT_TYPES) + ">=on|off'. "
+                             "issue_completed 默认开启，手工工单完成后只 @ 原提单人，缺少映射或发送失败时由调度补发。")
     parser.add_argument("--dedupe-seconds", type=int, help="Deduplication window in seconds (0 disables dedupe)")
     parser.add_argument("--multica-app-url", help="Optional Multica web app base URL for issue link buttons")
     parser.add_argument("--clear-state", action="store_true", help="Clear local dedupe and open_id cache state")

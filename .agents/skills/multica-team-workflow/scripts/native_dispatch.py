@@ -75,6 +75,8 @@ from native_contract import (
     dispatch_mode,
     ISSUE_BUG_SOURCE_LABEL,
     ISSUE_PRIORITY_RANK,
+    issuebot_source_valid,
+    MANUAL_INTAKE_KEY,
     MERGE_SLOT_KEY,
     MERGE_SLOT_MARKER,
     PERFORMANCE_INTAKE,
@@ -713,6 +715,7 @@ class NativeDispatcher:
         self._gh_cache = {}
         self._inactive_notices = set()
         self._failed_alerts = set()
+        self._completion_since = None
         self._role_pool_alerted = set()
         self._waited_for_worker = False
         self._drain_started_in_pass = False
@@ -748,7 +751,7 @@ class NativeDispatcher:
             blocked.append(entry)
 
     # ------------------------------------------------------------------
-    # Feishu human-intervention notifications (strictly non-blocking)
+    # Feishu notifications (strictly non-blocking)
     # ------------------------------------------------------------------
     def _agent_owner_id(self, agent_id):
         if not agent_id:
@@ -842,7 +845,7 @@ class NativeDispatcher:
                 route = "work_window"
         clean_targets = list(dict.fromkeys(uid for uid in target_user_ids if uid and not self._is_agent_id(uid)))
         clean_fallbacks = [uid for uid in fallback_user_ids if uid and not self._is_agent_id(uid)]
-        if event_type != "work_window":
+        if event_type not in ("work_window", "issue_completed"):
             if self.tech_lead and self.tech_lead not in clean_fallbacks:
                 clean_fallbacks.append(self.tech_lead)
             admin = self._dispatcher_owner_id()
@@ -891,7 +894,7 @@ class NativeDispatcher:
                     self._failed_alerts.add(iid)
         bucket = self.report["notifications"]
         if st in ("failed", "unmapped"):
-            if event_type != "work_window":
+            if event_type not in ("work_window", "issue_completed"):
                 self._failed_alerts.add((issue or {}).get("id", self.control_id))
             if st == "unmapped":
                 bucket["unmapped"] = bucket.get("unmapped", 0) + 1
@@ -901,6 +904,114 @@ class NativeDispatcher:
             compact = {k: v for k, v in res.items() if k != "card"}
             bucket["events"].append(compact)
         return res
+
+    def _completion_enabled(self):
+        if self.dry_run or self.mode == "audit" or self.notifier is None:
+            return False
+        config = getattr(self.notifier, "config", None)
+        return config is None or (config.get("enabled") and config.get("events", {}).get("issue_completed", True))
+
+    def _completion_recipient(self, item):
+        meta = issue_meta(item)
+        if (item.get("project_id") != self.project or meta.get("mtw_native_scope") != self.scope
+                or ISSUE_BUG_SOURCE_LABEL not in issue_labels(item)):
+            return None
+        if MANUAL_INTAKE_KEY in meta:
+            origin = parse_json_str(meta[MANUAL_INTAKE_KEY])
+            if (not issuebot_source_valid(item, self.issue_origin_ids, self.scope, self.project)
+                    or external_intake.KEY in meta or not isinstance(origin, dict)
+                    or not isinstance(origin.get("run"), str) or not origin["run"].strip()):
+                return None
+        elif external_intake.KEY in meta:
+            if item.get("creator_type") == "agent" and item.get("requester_id") is None and not self._agents_by_id:
+                self._inspect_pools()
+        else:
+            return None
+        owner = issue_creator_owner(item, self.scope, self._agent_owner_id)
+        return owner if owner and owner == owner.strip() and not self._is_agent_id(owner) else None
+
+    def _notify_completion(self, item):
+        """Return True when a later scan must retry. The receipt outlives local dedupe."""
+        if not self._completion_enabled():
+            return
+        iid = item.get("id")
+        try:
+            meta = issue_meta(item)
+            ticket = meta.get("mtw_ticket")
+            if not iid or item.get("status") != "done":
+                return
+            owner = self._completion_recipient(item)
+            if not owner:
+                return
+            receipt = compact_json(dict(ticket=ticket, owner=owner))
+            if meta.get("mtw_completion_notified") == receipt:
+                return
+            # A stale list row must never announce a reopened or reassigned request.
+            with multica_api.uncached_reads():
+                fresh = self._get_issue(iid)
+                current = issue_meta(fresh)
+                if (fresh.get("id") != iid or fresh.get("status") != "done" or current.get("mtw_ticket") != ticket
+                        or self._completion_recipient(fresh) != owner
+                        or current.get("mtw_completion_notified") == receipt):
+                    return
+                if external_intake.KEY in current and not external_intake.signed_by(
+                        self.io.cli, fresh, self.scope, self.project, self.issue_origin_ids):
+                    return True
+            if self.writes >= self.write_limit:
+                raise WriteBudgetExhausted()
+            pr_number, commit = None, None
+            raw_merged = current.get("mtw_merged")
+            merged = raw_merged.split(":") if isinstance(raw_merged, str) else []
+            if len(merged) == 2 and merged[0].isdigit() and valid_sha(merged[1]):
+                pr_number, commit = int(merged[0]), merged[1]
+            key = hashlib.sha256(receipt.encode()).hexdigest()[:32]
+            response = self._notify(
+                event_type="issue_completed", reason="manual_issue_completed", issue=fresh,
+                target_user_ids=[owner], dedupe_key=f"issue_completed:{self.scope}:{iid}:{key}",
+                pr_number=pr_number,
+                pr_url=f"https://github.com/{self.repo}/pull/{pr_number}" if pr_number else None,
+                commit_sha=commit,
+                details=["处理结果：工单已完成。" + ("关联改动已合并。" if pr_number else "")],
+            )
+            if isinstance(response, dict) and response.get("status") in ("sent", "skipped_dedupe"):
+                self._set_issue_meta_resilient(fresh, "mtw_completion_notified", receipt, next_status="done")
+                return
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError,
+                subprocess.SubprocessError, WriteBudgetExhausted):
+            pass
+        self._note("completion_notice_retry_pending", issue=iid)
+        return True
+
+    def _retry_completion_notifications(self, until=None):
+        if self.mode != "dev" or not self._completion_enabled():
+            return
+        # Use the same half-open interval for every page. On first activation,
+        # cover one dispatch interval, never replay the project's full history.
+        until = (until or self.io.now()).replace(microsecond=0)
+        health = parse_json_str(self._control_meta.get("mtw_native_health"))
+        since = parse_iso(health.get("completion_since")) if isinstance(health, dict) else None
+        if not since or since > until:
+            since = until - timedelta(minutes=DEV_INTERVAL_MINUTES)
+        self._completion_since = format_utc(since)
+        if since == until or self.writes >= self.write_limit:
+            return
+
+        def recent(*args):
+            return self.io.cli(*args, "--updated-since", format_utc(since), "--updated-until", format_utc(until))
+
+        try:
+            items = multica_api.paginate_issues(recent, project=self.project, statuses="done", fields=ISSUE_LIST_FIELDS)
+            pending = False
+            for item in items:
+                if self.writes >= self.write_limit:
+                    return
+                updated = parse_iso(item.get("updated_at"))
+                if updated and since <= updated < until and self._notify_completion(item):
+                    pending = True
+            if not pending:
+                self._completion_since = format_utc(until)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError):
+            self._note("completion_notice_scan_pending")
 
     def _notify_system_block(self, target_id, reason, *, issue=None, agent_id=None, details=None):
         if not actionable_system_block(reason):
@@ -3138,6 +3249,7 @@ class NativeDispatcher:
                    add=plan["add_labels"], remove=plan["remove_labels"])
         if next_status == "done":
             closed_item = fresh if isinstance(fresh, dict) else item
+            self._notify_completion(closed_item)
             if issue_meta(closed_item).get("mtw_merged"):
                 self._cleanup_after_merge(closed_item)
 
@@ -7831,6 +7943,8 @@ class NativeDispatcher:
                     "observed_completed_merge", "deployment_recovered", "infrastructure_requeue", "quota_requeue"}:
                 health["recoveries"][kind] = health["recoveries"].get(kind, 0) + 1
         health["notifications"] = {k: v for k, v in self.report["notifications"].items() if k != "events"}
+        if self._completion_since:
+            health["completion_since"] = self._completion_since
         if "qa_catalog_error" in self.report:
             health["qa_catalog_error"] = self.report["qa_catalog_error"]
         if not self.dry_run and self.mode == "dev":
@@ -7895,6 +8009,7 @@ class NativeDispatcher:
 
             drain = None
             drain_started_now = False
+            scan_until = self.io.now()
             try:
                 if self.mode == "dev":
                     self._check_branch_ci()
@@ -7979,6 +8094,7 @@ class NativeDispatcher:
                         self._notify_work_window(drain, rows, prog, paused=False)
                     except Exception:
                         pass
+            self._retry_completion_notifications(scan_until)
             self._write_health()
             return self.report
         finally:
