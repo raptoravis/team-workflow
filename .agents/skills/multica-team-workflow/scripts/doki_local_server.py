@@ -1498,7 +1498,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
         )
 
 
-def release(lease_id, *, root_override=None):
+def release(lease_id, *, root_override=None, qa_reads=None):
     if not lease_id:
         return False
     root = server_root(root_override)
@@ -1509,6 +1509,12 @@ def release(lease_id, *, root_override=None):
         for inst in state["instances"].values():
             leases = inst.get("leases") or {}
             if lease_id in leases:
+                if qa_reads and root_override is None:
+                    # Optional diagnostics must never prevent releasing a lease.
+                    with suppress(OSError, KeyError, TypeError, ValueError):
+                        import qa_read_health
+                        record = json.loads(qa_reads)
+                        qa_read_health.collect(root, record["run"], inst["sha"], record["counts"])
                 del leases[lease_id]
                 inst["last_used_at"] = now
                 removed = True
@@ -1776,6 +1782,9 @@ def main(argv=None):
 
     p_release = sub.add_parser("release")
     p_release.add_argument("--lease", required=True)
+    p_release.add_argument("--qa-reads")
+    p_diag = sub.add_parser("diagnose")
+    p_diag.add_argument("--sha", required=True)
     p_release.add_argument("--root", type=Path, default=None)
 
     p_stop = sub.add_parser("stop")
@@ -1809,8 +1818,12 @@ def main(argv=None):
                 sandbox_reload_lease=args.sandbox_reload_lease,
             )))
             return 0
+        if args.cmd == "diagnose":
+            import qa_read_health
+            print(json.dumps(qa_read_health.log_counts(server_root(), args.sha)))
+            return 0
         if args.cmd == "release":
-            print(json.dumps({"released": release(args.lease, root_override=args.root)}))
+            print(json.dumps({"released": release(args.lease, root_override=args.root, qa_reads=args.qa_reads)}))
             return 0
         if args.cmd == "stop":
             print(json.dumps({"stopped": stop(args.sha, root_override=args.root)}))
