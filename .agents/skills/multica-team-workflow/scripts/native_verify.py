@@ -1165,7 +1165,7 @@ class NativeVerifier:
             task_recipes = self._task_recipes(ctx, parse_candidate(meta.get("mtw_candidate")), snapshot)
             verify_skill = discover_for_verify(ctx["worktree"]) if ctx.get("worktree") else None
             from worker_context import recent_threads, recovery_hint
-            discussion = recent_threads(self.io.cli, self.issue_id)
+            discussion = recent_threads(self.io.cli, self.issue_id, pinned_comments=ctx["issue"].get("pinned_comments"))
             discussion.update(recovery_hint(claim, meta))
 
         return dict(

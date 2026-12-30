@@ -12,7 +12,7 @@ from resources import save
 MAX_ENTRIES = 4096
 MAX_BYTES = 1024 * 1024
 _DIGEST = re.compile("[0-9a-f]{32}")
-_CATEGORY = re.compile(r"^- \*\*功能分类\*\*：([^（\r\n]+)（`[^`\r\n]+`）$", re.M)
+_CATEGORY = re.compile(r"^- \*\*功能分类\*\*：([^（\r\n]+)（`[^`\r\n]+`）\r?$", re.M)
 
 
 def digest(*parts):

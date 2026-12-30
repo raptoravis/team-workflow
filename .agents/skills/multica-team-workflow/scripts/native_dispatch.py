@@ -7123,8 +7123,24 @@ class NativeDispatcher:
                 if f"- **功能分类**：{cat}（" in desc_text or ("- **功能分类**：" not in desc_text and cat in text):
                     categories[category_keys[cat]] = s.get("created_at") or ""
 
-        candidates = []
+        best = None
         gaps = self.report.setdefault("qa_gaps", {})
+        # Selection has no side effects without a trial or an item. A single
+        # target scan doesn't reserve slots, so equivalent paths share a lookup.
+        workers = {}
+
+        def pick_worker(path, isolated, supplemental):
+            key = (isolated, supplemental, frozenset(path["requires"]) if path else None)
+            if key not in workers:
+                def eligible(worker):
+                    if isolated:
+                        return qa_paths.runner_supported(worker, isolated)
+                    return ((not supplemental or qa_paths.supplemental_supported(worker, supplemental))
+                            and qa_paths.supports(worker, path))
+
+                workers[key] = self._select_worker("qa", predicate=eligible)
+            return workers[key]
+
         doki = (self.repository, self.branch) == qa_paths.DOKI
         for cat, p_path, items in groups:
             for feat in items:
@@ -7136,6 +7152,7 @@ class NativeDispatcher:
                 except ValueError:
                     self._block(self.control_id, "invalid_qa_paths:" + fid)
                     continue
+                prio_rank, prio_label = feature_priority_rank(cat, feat, p_path)
                 for path in paths:
                     key = (fid, path["id"] if path else None)
                     requested = qa_paths.isolated_case(fid, path, path["requires"] if path else []) if doki else None
@@ -7155,28 +7172,24 @@ class NativeDispatcher:
                         continue
                     if key in occupied:
                         continue
-                    worker = self._select_worker("qa", predicate=lambda w: (
-                        qa_paths.runner_supported(w, isolated) if isolated
-                        else (qa_paths.supplemental_supported(w, sup) and qa_paths.supports(w, path)) if sup
-                        else qa_paths.supports(w, path)))
+                    worker = pick_worker(path, isolated, sup)
                     if not worker:
                         if path and not any(qa_paths.supports(w, path) for w in self._pool_status.get("qa", [])):
                             gaps[f"{fid}/{path['id']}"] = path["requires"] or ["qa_paths"]
                         continue
-                    prio_rank, prio_label = feature_priority_rank(cat, feat, p_path)
                     seen_key = qa_history.digest(*key)
                     category_time = categories.get(category_keys[cat], "")
                     if seen_key not in last:
                         rank = (0, prio_rank, category_time, "")
                     else:
                         rank = (1, _qa_effective_revisit_key(last[seen_key], prio_rank), category_time)
-                    candidates.append((rank, dict(category=cat, part_path=p_path, feature=feat,
-                                                  path=path, worker=worker, priority=prio_label,
-                                                  priority_rank=prio_rank)))
-        if not candidates:
+                    if best is None or rank < best[0]:
+                        best = (rank, dict(category=cat, part_path=p_path, feature=feat,
+                                           path=path, worker=worker, priority=prio_label, priority_rank=prio_rank))
+        if best is None:
             self._note("qa_no_available_path")
             return None
-        return min(candidates, key=lambda row: row[0])[1]
+        return best[1]
 
     def _build_qa_session_description(self, nonce, sha, target):
         feat = target["feature"]
@@ -7870,7 +7883,12 @@ class NativeDispatcher:
         ]
         qa_capacity = sum(max(0, int(w.get("limit", 1))) for w in qa_pool)
         explore_slots = min(max(0, qa_capacity - len(open_explore_work)), 6)
-        if open_findings < 15 and explore_slots > 0 and percent:
+
+        def scaled(count):
+            return min((count * percent + 50) // 100, EXPLORE_BATCH_LIMIT)
+
+        maximum = scaled(explore_slots)
+        if open_findings < 15 and maximum:
             all_issues = [
                 i for i in self._list_issues(include_closed=True)
                 if is_explore_labels(issue_labels(i))
@@ -7896,6 +7914,10 @@ class NativeDispatcher:
                     draft["feature_id"] = session["feature_id"]
                 draft["body"] = session["body"]
                 drafts.append(draft)
+                # No further candidate can affect how many drafts survive or
+                # which prefix is retained. Avoid another catalog/module scan.
+                if scaled(len(drafts) - probe_count) == maximum:
+                    break
                 virtual_issues.append({
                     "id": f"virtual-{draft_id}",
                     "status": "todo",
@@ -7912,7 +7934,7 @@ class NativeDispatcher:
         # Scale against the existing candidate budget, then enforce the packaged ceiling.
         # This keeps saved percentages from reducing an already capped batch a second time.
         eligible = len(drafts) - probe_count
-        keep = min((eligible * percent + 50) // 100, EXPLORE_BATCH_LIMIT)
+        keep = scaled(eligible)
         if keep < eligible:
             del drafts[probe_count + keep:]
             self._note("explore_scaled", percent=percent, eligible=eligible, kept=keep)
@@ -8016,10 +8038,15 @@ class NativeDispatcher:
                                 and preflight.get("agent", claim["agent"]) == claim["agent"]
                                 and preflight.get("run", run["id"]) == run["id"]
                                 and preflight.get("status") in ("ok", "ready")
+                                and meta.get("mtw_native_wait") != "deploy"
                                 and not str(meta.get("mtw_result", "")).startswith(claim["ticket"] + ":")
-                                and not self._check_control_safe_for_write()
-                                and self._handoff_current(item, item["status"], claim["agent"])):
-                            self._delete_meta(item["id"], "mtw_native_deploy_wait")
+                                and not ticket_actions(meta, claim["ticket"])):
+                            with multica_api.uncached_reads():
+                                live = self._issue_runs(item["id"], active=True)
+                                if (active_claim_run(claim, live) == run["id"]
+                                        and not self._check_control_safe_for_write()
+                                        and self._handoff_current(item, item["status"], claim["agent"])):
+                                    self._delete_meta(item["id"], "mtw_native_deploy_wait")
                         continue
                     if state != "terminal" or not run:
                         continue

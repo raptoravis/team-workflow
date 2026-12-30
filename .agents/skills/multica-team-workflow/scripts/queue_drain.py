@@ -107,7 +107,8 @@ _check_control = check_intake_control
 
 
 @contextmanager
-def reserve_intake(api, project, scope, *, require_control=True, owner=None, followup_issue=None, control_id=None):
+def reserve_intake(api, project, scope, *, require_control=True, owner=None, followup_issue=None,
+                   control_id=None, before_create=None):
     """Publish intent before the final gate read. An uncertain create must be reconciled."""
     if followup_issue is not None and not (isinstance(owner, str) and owner.startswith("followup:")):
         raise ValueError("Invalid follow-up reservation")
@@ -117,19 +118,25 @@ def reserve_intake(api, project, scope, *, require_control=True, owner=None, fol
         controls = [row for row in project_issues({"project": project}, api)
                     if (row.get("metadata") or {}).get("mtw_dispatcher_id")
                     and row["metadata"].get("mtw_native_scope") == scope]
-        if not controls and not require_control:
+        if not controls and not require_control and before_create is None:
             yield
             return
         if len(controls) != 1:
             raise ValueError("No unique CONTROL")
         iid = controls[0]["id"]
-    _check_control(api, iid, project, scope, followup_issue=followup_issue)
+    _check_control(api, iid, project, scope, followup_issue=followup_issue, check_holds=before_create is not None)
     holder = owner or scope
     key = RESERVATION_PREFIX + uuid.uuid4().hex
     api("issue", "metadata", "set", iid, "--key", key, "--type", "string", "--value", holder)
     uncertain = False
     try:
-        if _check_control(api, iid, project, scope, followup_issue=followup_issue).get(key) != holder:
+        if before_create is not None:
+            # A slow reservation can outlive the source Run. Release a known
+            # unused reservation on failure, then recheck CONTROL before yielding.
+            before_create()
+        current = _check_control(api, iid, project, scope, followup_issue=followup_issue,
+                                 check_holds=before_create is not None)
+        if current.get(key) != holder:
             raise RuntimeError("Missing intake reservation")
         uncertain = True
         yield key.removeprefix(RESERVATION_PREFIX)

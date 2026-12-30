@@ -272,6 +272,8 @@ def inspect_issue(item, runs, now):
             and ticket and ticket == data.get("ticket")
             and data.get("run_id") and runs[0].get("id") == data["run_id"]
             and data.get("agent") and runs[0].get("agent_id") == data["agent"]
+            and (not item.get("assignee_id") or (item.get("assignee_id") == data["agent"]
+                                                  and item.get("assignee_type") != "member"))
             and runs[0].get("status") in RUN_TERMINAL and runs[0].get("completed_at")
             and (report["cause"] != "queue" or m.get("mtw_consumed") == ticket)):
         age = (now - time_of(runs[0]["completed_at"])).total_seconds()

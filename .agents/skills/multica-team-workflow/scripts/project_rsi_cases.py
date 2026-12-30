@@ -188,7 +188,8 @@ def packet(state, item, api, *, observed_tokens=None):
             return {"unavailable": True}
 
     reads = dict(runs=lambda: api("issue", "runs", iid),
-                 discussion=lambda: recent_threads(api, iid, for_repair=True), usage=read_usage)
+                 discussion=lambda: recent_threads(api, iid, for_repair=True, pinned_comments=item.get("pinned_comments")),
+                 usage=read_usage)
     result = parallel_reads(reads) if is_real_cli(api) else {k: fn() for k, fn in reads.items()}
     runs = sorted(result["runs"], key=lambda r: time_of(r["created_at"]), reverse=True)
     require(all(r["workspace_id"] == state["workspace"] and r["issue_id"] == iid for r in runs), "运行范围不符")

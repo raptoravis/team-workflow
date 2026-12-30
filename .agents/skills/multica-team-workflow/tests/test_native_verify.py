@@ -666,7 +666,7 @@ class NativeVerifyTests(unittest.TestCase):
                 worker.preflight()
                 comment = Path(tmp) / "report.txt"
                 comment.write_text("evidence", encoding="utf8")
-                def posted(*args, **kwargs):
+                def posted(*args, change=change, io=io, item=item, meta=meta, ticket=ticket, **kwargs):
                     if change == "new_run":
                         io.runs[ISSUE_ID][-1]["id"] = "replacement"
                     elif change == "decision":

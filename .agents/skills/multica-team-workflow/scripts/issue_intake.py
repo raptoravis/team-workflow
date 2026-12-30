@@ -13,7 +13,7 @@ from queue_drain import IntakeClosed, reserve_intake, marked_body
 from workflow_admin import project_issues
 
 
-def create(cli, project, scope, title, body, *, followup_issue=None, priority=None):
+def create(cli, project, scope, title, body, *, followup_issue=None, priority=None, control_id=None, before_create=None):
     """Low-level creation for workflow handoffs; no creator-only routing is implied."""
     match = re.fullmatch(r"mtw:\[(bug|feature|opt|refactor|testcase|catalog|explore)\] \S.*", title)
     if not match or not body.strip():
@@ -24,11 +24,12 @@ def create(cli, project, scope, title, body, *, followup_issue=None, priority=No
         kind = "opt"
     resolved_priority = resolve_issue_priority(priority, kind=kind)
     body = clarify_performance_hint(kind, body)
-    reservation = (
-        reserve_intake(cli, project, scope, owner=f"followup:{scope}", followup_issue=followup_issue)
-        if followup_issue is not None
-        else reserve_intake(cli, project, scope)
-    )
+    options = {}
+    if control_id is not None or before_create is not None:
+        options.update(control_id=control_id, before_create=before_create)
+    if followup_issue is not None:
+        options.update(owner=f"followup:{scope}", followup_issue=followup_issue)
+    reservation = reserve_intake(cli, project, scope, **options)
     try:
         with reservation as nonce:
             marker = "MTW_ISSUE " + nonce

@@ -134,3 +134,9 @@ class RepairTriage(unittest.TestCase):
         for text in ('{"password": "part one and two"}', '"Authorization": "Basic part one"',
                      '"api-key": "part one"', "Cookie: id=part one"):
             self.assertNotIn("part", worker_context.preview(text, 256))
+
+    def test_comment_order_handles_timezones_and_duplicate_records(self):
+        rows = [dict(id="one", created_at="2026-12-30T16:00:00+08:00", content="evidence"),
+                dict(id="two", created_at="2026-12-30T10:00:00Z", content="later")]
+        recent = worker_context.recent_threads(lambda *args: [*rows, rows[0]], "i")
+        self.assertEqual([r["id"] for r in recent["threads"]], ["one", "two"])

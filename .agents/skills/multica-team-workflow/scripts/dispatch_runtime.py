@@ -694,12 +694,16 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
     )
     fresh = _set_and_verify_meta(cli, iid, "mtw_native_preflight", payload)
     result = dict(action="preflight", role=role, ticket=ticket, run=run, status=status)
+    # The metadata acknowledgement is a fresh issue snapshot. Reuse it to
+    # reject a late handoff without issuing another issue get.
+    _, current, bound, _, _ = verify_worker_claim(
+        cli if role == "review" else None, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
+        expected_run_id=run, forbid_result=True)
+    if (ticket_actions(current, ticket) or bound.get("input") != claim.get("input")
+            or bound.get("stage") != claim.get("stage")):
+        raise ValueError("Worker assignment changed during preflight")
     if role == "review":
-        _, current, bound, _, _ = verify_worker_claim(
-            cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
-            expected_run_id=run, forbid_result=True)
-        if (cand != current.get("mtw_candidate") or cand != bound.get("input")
-                or ticket_actions(current, ticket)):
+        if cand != current.get("mtw_candidate"):
             raise ValueError("Review candidate input mismatch")
         val = f"{ticket}:{cand}"
         _set_and_verify_meta(cli, iid, "mtw_review_input", val)

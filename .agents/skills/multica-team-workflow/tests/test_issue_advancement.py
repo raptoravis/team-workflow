@@ -20,6 +20,36 @@ from test_qa_paths import catalog, dispatch, path, sessions
 
 
 class QAProgress(unittest.TestCase):
+    def test_pinned_context_and_window_are_read_together_only_after_ownership_checks(self):
+        io = catalog([path()])
+        dispatch(io)
+        item, = sessions(io)
+        item.update(workspace_id=io.config["workspace"], pinned_comments=[dict(id="first")])
+        args = SimpleNamespace(role="qa", issue=item["id"], workspace=item["workspace_id"],
+                               project=item["project_id"], scope=io.scope, agent=item["assignee_id"])
+        roots = [dict(id="first", content="pinned evidence", author_type="member")]
+        roots.extend(dict(id=f"bot-{n}", content="update") for n in range(7))
+        barrier = threading.Barrier(2, timeout=3)
+        def read(*args):
+            if args[:3] == ("issue", "comment", "list"):
+                barrier.wait()
+                return roots
+            if args[:3] == ("issue", "get", "ctrl-1"):
+                barrier.wait()
+            return io.cli(*args)
+        with patch.object(nd.multica_api, "is_real_cli", return_value=True):
+            found = worker_context.context(read, args)
+            self.assertEqual(found["control"]["id"], "ctrl-1")
+            self.assertEqual(found["threads"][0], dict(id="first", preview="pinned evidence", pinned=True, human=True))
+            with patch.dict(io.issues["ctrl-1"], project_id="foreign"):
+                changed = worker_context.context(read, args)
+                self.assertTrue(changed["control_unavailable"])
+                self.assertNotIn("control", changed)
+            with patch.dict(item, assignee_id="replacement"), patch.object(worker_context, "recent_threads") as extra:
+                with self.assertRaises(ValueError):
+                    worker_context.context(read, args)
+                extra.assert_not_called()
+
     def test_active_qa_reads_runs_only_and_clears_timer_only_for_real_ready_preflight(self):
         io = catalog([path()])
         dispatch(io)
@@ -41,6 +71,13 @@ class QAProgress(unittest.TestCase):
             dispatch(io)
             self.assertIn("mtw_native_deploy_wait", meta)
         meta["mtw_native_preflight"] = json.dumps(current)
+        with patch.dict(meta, mtw_native_wait="deploy"):
+            dispatch(io)
+            self.assertIn("mtw_native_deploy_wait", meta)
+        io.runs[iid].append(dict(id="other", status="running", agent_id="other"))
+        dispatch(io)
+        self.assertIn("mtw_native_deploy_wait", meta)
+        io.runs[iid].pop()
         dispatch(io)
         self.assertNotIn("mtw_native_deploy_wait", meta)
         meta["mtw_result"] = ticket + ":wait_fixture"
@@ -282,3 +319,19 @@ class WorkerAdmission(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already reported"):
             dispatch_runtime.worker_preflight(io.cli, "review", "t", "review", "agent-review")
         self.assertNotIn("mtw_native_preflight", item["metadata"])
+
+    def test_preflight_readback_honors_a_late_human_hold_without_an_extra_get(self):
+        io = FakeIO(make_config())
+        claim = dict(ticket="t", agent="agent-dev", role="dev", state="assigned", run_id="run")
+        item = io.add_issue("work", status="in_progress", assignee="agent-dev",
+                            metadata=dict(mtw_native_claim=json.dumps(claim), mtw_ticket="t"))
+        io.runs["work"].append(dict(id="run", status="running", agent_id="agent-dev"))
+        def cli(*args):
+            result = io.cli(*args)
+            if args[:3] == ("issue", "metadata", "set"):
+                item["labels"].append(dict(name="mtw:need-human"))
+            return result
+        with self.assertRaises(ValueError):
+            dispatch_runtime.worker_preflight(cli, "work", "t", "dev", "agent-dev")
+        self.assertEqual(io.calls.count(("issue", "get", "work")), 2)
+        self.assertNotIn("mtw_result", item["metadata"])

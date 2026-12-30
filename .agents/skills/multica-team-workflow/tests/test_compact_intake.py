@@ -87,6 +87,59 @@ class CompactIntake(unittest.TestCase):
         self.assertEqual(self.submit(view)["status"], "review_required")
         self.assertEqual(self.cli._seq, 0)
 
+    def test_single_inventory_pass_still_checks_unique_control_and_late_owner_or_hold(self):
+        view = self.inspect()
+        ctrl = self.cli.issues["ctrl-1"]["metadata"]
+        with patch.dict(self.cli.issues["old"]["metadata"], **ctrl), self.assertRaisesRegex(ValueError, "unique CONTROL"):
+            self.submit(view)
+        for change in ("owner", "hold", "origin", "none"):
+            calls = []
+            def attempt(*args, change=change, calls=calls, **kwargs):
+                calls.append(args)
+                result = self.cli(*args, **kwargs)
+                if args[:4] == ("issue", "metadata", "set", "ctrl-1"):
+                    if change == "owner":
+                        self.source["assignee_id"] = "other"
+                    elif change == "hold":
+                        ctrl["mtw_native_operator_hold"] = "manual"
+                    elif change == "origin":
+                        self.source["metadata"]["mtw_intake_origin"] = "changed"
+                return result
+            params = dict(self.params, draft_id="a", draft_ref=view["items"][0]["draft_ref"],
+                          snapshot=view["inventory"]["snapshot"])
+            with self.subTest(change=change), patch.dict(self.source), patch.dict(self.source["metadata"]), patch.dict(ctrl):
+                if change == "none":
+                    self.assertEqual(intake.submit_staged(attempt, **params)["status"], "created")
+                else:
+                    with self.assertRaises(ValueError):
+                        intake.submit_staged(attempt, **params)
+                    self.assertFalse(any(c[:2] == ("issue", "create") for c in calls))
+                self.assertFalse(any(k.startswith(intake.queue_drain.RESERVATION_PREFIX) for k in ctrl))
+                self.assertEqual(sum(c[:2] == ("issue", "list") for c in calls), 1)
+
+    def test_empty_create_acknowledgement_recovers_only_the_exact_original_with_right_owner(self):
+        view = self.inspect()
+        def empty(*args, **kwargs):
+            result = self.cli(*args, **kwargs)
+            if args[:2] == ("issue", "create"):
+                return None
+            return result
+        created = intake.submit_staged(empty, **self.params, draft_id="a",
+            draft_ref=view["items"][0]["draft_ref"], snapshot=view["inventory"]["snapshot"])
+        self.assertEqual(created["status"], "created")
+        self.assertEqual(self.cli._seq, 1)
+        def replaced(*args, **kwargs):
+            result = self.cli(*args, **kwargs)
+            if args[:2] == ("issue", "create"):
+                self.cli.issues[result["id"]]["creator_id"] = "unrelated"
+                return {}
+            return result
+        with self.assertRaisesRegex(RuntimeError, "ownership"):
+            intake.submit_staged(replaced, **self.params, draft_id="b", draft_ref=view["items"][1]["draft_ref"],
+                                 snapshot=created["next_snapshot"])
+        self.assertEqual(self.cli.issues["created-2"]["metadata"], {})
+        self.assertEqual(self.cli.issues["created-2"]["labels"], [])
+
     def test_bug_review_includes_closed_and_does_not_treat_matching_title_as_a_verdict(self):
         self.stage(dict(self.first, kind="bug", title="older"))
         self.cli.issues["old"]["title"] = "mtw:[bug] older"
@@ -139,6 +192,54 @@ class CompactIntake(unittest.TestCase):
                       "--draft-ref", view["items"][0]["draft_ref"], "--snapshot", view["inventory"]["snapshot"])
         self.assertEqual(created["status"], "created")
         self.assertTrue(run("inventory", "--open-only", "--known", created["next_snapshot"])["unchanged"])
+
+    def test_interrupted_receipt_only_finishes_missing_result_without_inventory_or_reposting(self):
+        view = self.inspect()
+        a = self.submit(view)
+        b = self.submit(view, 1, a["next_snapshot"])
+        results = [dict(draft_id=key, status="created", issue_id=created["id"])
+                   for key, created in (("a", a), ("b", b))]
+        def interrupted(*args, **kw):
+            if args[:3] == ("issue", "metadata", "set") and "mtw_result" in args:
+                raise RuntimeError("interrupted")
+            return self.cli(*args, **kw)
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            intake.finalize_handoff(interrupted, **self.params, results=results, wake=False)
+        meta = self.source["metadata"]
+        self.assertNotIn("mtw_result", meta)
+        self.assertEqual(len(self.cli.comments["carrier"]), 1)
+        with patch.object(intake, "inventory", side_effect=AssertionError("already reviewed")):
+            hint = self.inspect()
+        self.assertNotIn("items", hint)
+        self.assertNotIn("inventory", hint)
+        ref = hint["resume_ref"]
+        receipt = json.loads(meta["mtw_intake_receipt"])
+        for change in ([results[0]], [dict(results[0], issue_id="edited"), results[1]]):
+            with patch.dict(meta, mtw_intake_receipt=json.dumps(dict(receipt, results=change))):
+                with self.assertRaises(ValueError):
+                    intake.finalize_handoff(self.cli, **self.params, resume_ref=ref, wake=False)
+                self.assertNotIn("mtw_result", meta)
+        out = io.StringIO()
+        with patch.object(intake.multica_api, "cli", self.cli), patch.object(intake, "_best_effort_wake", return_value="requested"), redirect_stdout(out):
+            intake.main(["--workspace", self.cli.workspace, "--project", self.cli.project, "--scope", self.cli.scope,
+                         "finalize", "--agent", self.cli.caller_id, "--ticket", self.ticket,
+                         "--issue", "carrier", "--resume-ref", ref])
+        self.assertEqual(json.loads(out.getvalue())["resumed_count"], 2)
+        self.assertEqual(meta["mtw_result"], self.ticket + ":done")
+        self.assertEqual(len(self.cli.comments["carrier"]), 1)
+        self.assertEqual(len([k for k in self.cli.issues if k.startswith("created-")]), 2)
+
+    def test_owner_change_after_receipt_preserves_the_handoff(self):
+        def change_owner(*args, **kwargs):
+            result = self.cli(*args, **kwargs)
+            if args[:3] == ("issue", "metadata", "set") and "mtw_intake_receipt" in args:
+                self.source.update(assignee_id="human", assignee_type="member")
+            return result
+        with self.assertRaises(ValueError):
+            intake.finalize_handoff(change_owner, **self.params, wake=False,
+                                    results=[dict(draft_id=k, status="skipped") for k in ("a", "b")])
+        self.assertIn("mtw_intake_receipt", self.source["metadata"])
+        self.assertNotIn("mtw_result", self.source["metadata"])
 
     def test_inventory_paginates_redacts_and_fails_closed_on_drift_or_missing_page(self):
         calls = []

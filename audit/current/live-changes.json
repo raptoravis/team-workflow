@@ -61,7 +61,7 @@
   },
   "docs/autonomous-dispatch.md": {
     "selected_sha256": null,
-    "live_sha256": "3aebb541e740b3b4ac2cff5b0aa45deb4610094d06fc966768e2c6f70a631d92",
+    "live_sha256": "66c8215046e8b1390b2d5c1778bb8e3df183a187f0aca40ba3185891d708e05d",
     "reason": "Describe staged intake, bounded context, scheduling, technical recovery, monitoring, and reproducible offline comparisons."
   },
   ".mtw/verify/SKILL.md": {
