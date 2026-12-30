@@ -216,6 +216,27 @@ class AutonomousCI(unittest.TestCase):
             self.assertTrue(d._gh_is_ancestor(dispatch.SHA_BASE, dispatch.SHA_TIP))
         self.assertEqual(len(io.gh_calls), 2)
 
+    def test_confirmed_external_merge_enters_post_merge_validation_without_next_tick(self):
+        cfg, io = self.fixture._merged_issue()
+        row = io.issues["bug-same-tree"]
+        row.update(status="blocked", assignee_id=cfg["tech_lead"], assignee_type="member")
+        row["labels"].append(dict(id="lbl-mtw:need-human", name=nd.NEED_HUMAN_LABEL))
+        meta = row["metadata"]
+        ticket = meta["mtw_ticket"]
+        slot = dict(scope=io.scope, issue=row["id"], pr=905, commit=dispatch.SHA_COMMIT,
+                    base=dispatch.SHA_BASE, ticket=ticket, verify="agent-verify")
+        io.issues[cfg["control_issue"]]["metadata"][nd.MERGE_SLOT_KEY] = json.dumps(slot)
+        meta.update(mtw_consumed=ticket, mtw_auto_merge_ticket=ticket,
+                    mtw_merge_request=f"{ticket}|905|{dispatch.SHA_COMMIT}|{dispatch.SHA_BASE}",
+                    mtw_native_claim=json.dumps(dict(ticket=ticket, agent="agent-verify", role="verify",
+                        input=meta["mtw_published"], stage="mtw:verify:ci", run_id="r", prior_run_ids=[])))
+        io.runs[row["id"]] = [dict(id="r", status="completed", agent_id="agent-verify")]
+        result = self.dispatch(io)
+        self.assertEqual(result["closed"], 1)
+        self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues[cfg["control_issue"]]["metadata"])
+        self.assertEqual(row["status"], "done")
+        self.assertFalse(any(c[:2] == ("pr", "merge") for c in io.gh_calls))
+
     def test_github_timeout_classification_is_limited_to_reads(self):
         io = nv.VerifyIO(workspace_id="ws")
         with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 90)) as run:

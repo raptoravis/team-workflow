@@ -26,7 +26,7 @@ import rsi_queue
 import external_intake
 from dispatch_recovery import issue_labels, issue_meta, parse_iso, parse_json_str
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -599,6 +599,10 @@ class WriteBudgetExhausted(Exception):
 
 class IssueReadError(RuntimeError):
     """Only a named issue read failed. Never downgrade a CONTROL or write failure."""
+
+
+class WorkspaceUnavailable(ValueError):
+    """A registered worktree cannot safely be routed to an arbitrary machine."""
 
 
 class IssueMetadataCapacityError(RuntimeError):
@@ -2764,6 +2768,34 @@ class NativeDispatcher:
             result.append(w)
         return result
 
+    def _workspace_target(self, item):
+        """Keep a shared checkout on its registered daemon across runtime replacement."""
+        meta = issue_meta(item)
+        if "mtw_issue_workspace" not in meta:
+            return None, None
+        ws = parse_json_str(meta["mtw_issue_workspace"])
+        if (not isinstance(ws, dict) or ws.get("scope", self.scope) != self.scope
+                or ws.get("issue", item["id"]) != item["id"]):
+            raise WorkspaceUnavailable("workspace_identity_mismatch")
+        aid, recorded = ws.get("dev_runtime_id"), ws.get("daemon_id")
+        runtime = self._runtimes_by_id.get(aid) or {}
+        live = runtime.get("daemon_id")
+        if recorded and live and recorded != live:
+            raise WorkspaceUnavailable("workspace_identity_mismatch")
+        daemon = recorded or live
+        if (aid or "daemon_id" in ws) and (not isinstance(daemon, str) or not daemon):
+            raise WorkspaceUnavailable("workspace_runtime_unknown")
+        root = ws.get("root")
+        if ws.get("version") == 1 and ws.get("path"):
+            path = ws["path"]
+            location = PureWindowsPath(path) if PureWindowsPath(path).is_absolute() else PurePosixPath(path)
+            if not location.is_absolute() or ".." in location.parts:
+                raise WorkspaceUnavailable("workspace_identity_mismatch")
+            if root and not same_workspace_path(str(location.parent), root):
+                raise WorkspaceUnavailable("workspace_identity_mismatch")
+            root = str(location.parent)
+        return daemon, root
+
     def _verify_origin_daemon_id(self, item, labels_set):
         """Prefer the originating Verifybot's daemon for verify-created baseline regressions."""
         if VERIFY_BUG_SOURCE_LABEL not in labels_set or item.get("creator_type") != "agent":
@@ -2856,11 +2888,16 @@ class NativeDispatcher:
 
     def _set_cooldown(self, agent_id, until_ts, until_utc, reason, *, run_id="", issue_id="", runtime_id=""):
         rt_id = runtime_id or self._worker_runtime_id(agent_id) or ""
+        key = "mtw_cooldown." + agent_id
+        existing = parse_json_str(self._control_meta.get(key))
+        if (isinstance(existing, dict) and (not rt_id or existing.get("runtime_id") in (None, "", rt_id))
+                and type(existing.get("until")) in (int, float) and existing["until"] >= until_ts):
+            return  # A shorter failure backoff must never undo an existing quota/worker hold.
         record = dict(until=until_ts, until_utc=until_utc, reason=reason, run_id=run_id, issue=issue_id)
         if rt_id:
             record["runtime_id"] = rt_id
         payload = compact_json(record)
-        self._set_meta(self.control_id, "mtw_cooldown." + agent_id, payload)
+        self._set_meta(self.control_id, key, payload)
         for members in self._pool_status.values():
             for w in members:
                 if w["id"] == agent_id:
@@ -3410,12 +3447,18 @@ class NativeDispatcher:
         # compete for the same Issuebot slots as testcase handoffs.
         labels = issue_labels(fresh)
         if is_explore_labels(labels):
-            if (next_status == "in_review" and INTAKE_STAGE in labels
-                    and fresh.get("project_id") == self.project and current.get("mtw_native_scope") == self.scope
-                    and not fresh.get("blocked_count") and not labels & (self.excluded_labels | {NEED_HUMAN_LABEL, CONTROL_LABEL})
-                    and rsi_queue.PENDING not in current and current.get("mtw_result") == ticket + ":intake"
+            if (fresh.get("project_id") != self.project or current.get("mtw_native_scope") != self.scope
+                    or fresh.get("blocked_count") or labels & (self.excluded_labels | {NEED_HUMAN_LABEL, CONTROL_LABEL})
+                    or rsi_queue.PENDING in current):
+                return None
+            if (next_status == "in_review" and INTAKE_STAGE in labels and current.get("mtw_result") == ticket + ":intake"
                     and self._matches_next(fresh, ticket, next_key)):
                 return fresh
+            if (next_status == "todo" and self._live_qa_gate() and INTAKE_STAGE not in labels
+                    and current.get("mtw_result") == ticket + ":awaiting_deploy"
+                    and current.get("mtw_native_wait") == "deploy" and current.get("mtw_native_deploy_wait")
+                    and fresh.get("description") == item.get("description") and not self._qa_repair_pending(fresh)):
+                return fresh  # Still requires both the deployment probe and the ordinary QA admission checks.
             return None
         if self.mode != "dev":
             return None
@@ -4235,13 +4278,14 @@ class NativeDispatcher:
                 and self._maintenance != "handoff-only"):
             fresh = self._get_issue(item["id"])
             current = issue_meta(fresh)
-            eligible = (
-                (self._is_dev_lane_issue(fresh) or (self.unified_intake and is_explore_labels(issue_labels(fresh))))
-                if self.mode == "dev"
-                else self.mode in ("qa", "qa_handoff") and is_explore_labels(issue_labels(fresh))
-                and current.get("mtw_native_scope") == self.scope
-                and fresh.get("description") == item.get("description")
-            )
+            if is_explore_labels(issue_labels(fresh)):
+                eligible = ((self.mode in ("qa", "qa_handoff") or (self.mode == "dev" and self.unified_intake))
+                            and fresh.get("project_id") == self.project and current.get("mtw_native_scope") == self.scope
+                            and fresh.get("description") == item.get("description")
+                            and not issue_labels(fresh) & (self.excluded_labels | {NEED_HUMAN_LABEL, CONTROL_LABEL})
+                            and rsi_queue.PENDING not in current and not self._qa_repair_pending(fresh))
+            else:
+                eligible = self.mode == "dev" and self._is_dev_lane_issue(fresh)
             if (eligible and not fresh.get("assignee_id") and not fresh.get("blocked_count")
                     and fresh.get("status") == ("in_review" if stage else "todo")
                     and current.get("mtw_ticket") == current.get("mtw_consumed") == ticket
@@ -4366,7 +4410,11 @@ class NativeDispatcher:
         until_dt = now + timedelta(seconds=delay)
         until_ts = int(until_dt.timestamp())
         until_utc = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        self._set_cooldown(claim["agent"], until_ts, until_utc, "infrastructure_retry", run_id=run["id"], issue_id=iid)
+        current_runtime = self._worker_runtime_id(claim["agent"])
+        if fast and run.get("runtime_id") and current_runtime and run["runtime_id"] != current_runtime:
+            self._note("retry_runtime_changed", issue=iid, agent=claim["agent"])
+        else:
+            self._set_cooldown(claim["agent"], until_ts, until_utc, "infrastructure_retry", run_id=run["id"], issue_id=iid)
         if retries >= POLICY["infrastructure_retry_budget"]:
             # An observed pushed commit can safely re-enter the normal delivery
             # checks once. Never grant a fresh retry budget to the same commit.
@@ -4610,6 +4658,8 @@ class NativeDispatcher:
     # ------------------------------------------------------------------
     def _is_dev_lane_issue(self, item):
         labels_set = issue_labels(item)
+        if item.get("status") == "blocked" or (item.get("assignee_id") and item.get("assignee_type") == "member"):
+            return False
         if CONTROL_LABEL in labels_set or is_explore_labels(labels_set):
             return False
         if NEED_HUMAN_LABEL in labels_set or item.get("blocked_count") or rsi_queue.PENDING in issue_meta(item):
@@ -4814,14 +4864,25 @@ class NativeDispatcher:
         """One ordinary infrastructure retry when no RSI service can diagnose a local failure."""
         meta = issue_meta(item)
         role, ticket = claim["role"], claim["ticket"]
+        qa = role == "qa"
+        action, other = ("mtw_qa_action", "mtw_human_action") if qa else ("mtw_human_action", "mtw_qa_action")
         if (not self.runtime_home or self.dry_run or self._maintenance or self._intake_closed()
-                or role not in ("dev", "review", "scan", "testcase")
-                or meta.get("mtw_human_action") != ticket + ":environment"
+                or role not in ("dev", "review", "scan", "testcase", "qa")
+                or meta.get(action) != ticket + ":environment"
                 or meta.get("mtw_native_retries", "0") != "0"
-                or {"mtw_intake_requests", "mtw_qa_action", "mtw_delivery", "mtw_native_wait"} & meta.keys()
+                or {"mtw_intake_requests", other, "mtw_delivery", "mtw_native_wait", "mtw_native_deploy_wait",
+                    "mtw_qa_retry", qa_paths.RESUME_KEY} & meta.keys()
                 or claim.get("state") != "assigned" or claim.get("run_id") != run.get("id")
                 or run.get("status") != "completed" or run.get("agent_id") != claim["agent"]):
             return False
+        if qa:
+            # Guest checks have no account or generated assets to transfer.
+            # Authenticated and isolated sessions retain their own recovery protocol.
+            path = qa_paths.read_marker(item)
+            if ((self.repository, self.branch) != qa_paths.DOKI or not is_explore_labels(issue_labels(item))
+                    or not path or path["profile"] != "guest" or path.get("requires")
+                    or claim.get("isolated_case") or claim.get("qa_paths") != 1 or self._qa_repair_pending(item)):
+                return False
         parsed = parse_ticket(ticket)
         stage = "mtw:review:pending" if role == "review" else None
         if "mtw_issue_workspace" in meta:
@@ -4834,8 +4895,18 @@ class NativeDispatcher:
                 or claim.get("stage") != stage or (issue_labels(item) & STAGE_LABELS) != ({stage} if stage else set())
                 or (stage and (not claim.get("input") or claim["input"] != meta.get("mtw_candidate")))):
             return False
-        notice = dict(consume=True, ticket=ticket, reason="worker_reported_human:" + role)
+        notice = dict(consume=True, ticket=ticket, reason="qa_reported_human" if qa else "worker_reported_human:" + role)
         return rsi_queue.eligible(self, item, notice) and not rsi_queue.available(self)
+
+    def _retry_environment_if_current(self, item, claim, run):
+        with multica_api.uncached_reads():
+            if (self._check_control_safe_for_write() or self._maintenance or self._intake_closed()
+                    or self._issue_runs(item["id"], active=True)
+                    or not self._handoff_current(item, item["status"], claim["agent"])):
+                self.report["waiting"] += 1
+                return
+        self._note("retry_environment", issue=item["id"], previous_run=run["id"])
+        return self._handle_terminal_without_result(item, claim, run)
 
     def _process_dev_handoff(self, item, claim, run):
         meta = issue_meta(item)
@@ -4880,14 +4951,7 @@ class NativeDispatcher:
             if self._has_inflight_merge_request(meta, ticket):
                 return self._resolve_interrupted_merge(item, claim, run, f"worker_reported_human:{role}")
             if self._environment_retry(item, claim, run):
-                with multica_api.uncached_reads():
-                    if (self._check_control_safe_for_write() or self._maintenance or self._intake_closed()
-                            or self._issue_runs(item["id"], active=True)
-                            or not self._handoff_current(item, item["status"], claim["agent"])):
-                        self.report["waiting"] += 1
-                        return
-                self._note("retry_environment", issue=item["id"], previous_run=run["id"])
-                return self._handle_terminal_without_result(item, claim, run)
+                return self._retry_environment_if_current(item, claim, run)
             self._release_merge_slot_if_held(ticket)
             self._escalate_human(item, f"worker_reported_human:{role}", ticket=ticket, consume=True)
             return
@@ -5377,12 +5441,7 @@ class NativeDispatcher:
             )
             self.report["waiting"] += 1
             return
-        ws_meta = parse_json_str(meta.get("mtw_issue_workspace"))
-        daemon_id = None
-        ws_root = ws_meta.get("root") if isinstance(ws_meta, dict) else None
-        if isinstance(ws_meta, dict) and ws_meta.get("dev_runtime_id"):
-            rt = self._runtimes_by_id.get(ws_meta["dev_runtime_id"])
-            daemon_id = rt.get("daemon_id") if rt else None
+        daemon_id, ws_root = self._workspace_target(item)
         is_opt = QA_OPTIMIZATION_LABEL in labels_set
         is_ci_fix = CI_REPAIR_LABEL in labels_set
 
@@ -5602,6 +5661,8 @@ class NativeDispatcher:
             yield
         except IssueReadError:
             self._wait_for_evidence(item, "issue_io_unavailable", persist=False)
+        except WorkspaceUnavailable as exc:
+            self._wait_for_evidence(item, str(exc), persist=False)
         except IssueMetadataCapacityError as exc:
             if exc.issue_id != item["id"] or exc.issue_id == self.control_id or self._check_control_safe_for_write():
                 raise
@@ -5739,14 +5800,8 @@ class NativeDispatcher:
 
     def _todo_worker_filter(self, item, exec_role):
         """Share workspace affinity and companion grants between queue ordering and assignment."""
-        meta = issue_meta(item)
         labels_set = issue_labels(item)
-        ws_meta = parse_json_str(meta.get("mtw_issue_workspace"))
-        daemon_id = None
-        ws_root = ws_meta.get("root") if isinstance(ws_meta, dict) else None
-        if isinstance(ws_meta, dict) and ws_meta.get("dev_runtime_id"):
-            rt = self._runtimes_by_id.get(ws_meta["dev_runtime_id"])
-            daemon_id = rt.get("daemon_id") if rt else None
+        daemon_id, ws_root = self._workspace_target(item)
         is_opt = QA_OPTIMIZATION_LABEL in labels_set
         is_ci_fix = CI_REPAIR_LABEL in labels_set
         is_catalog = exec_role == "scan"
@@ -5911,14 +5966,11 @@ class NativeDispatcher:
                     ws_meta = parse_json_str(meta.get("mtw_issue_workspace"))
                     daemon_id = None
                     ws_root = None
-                    if role != "issue" and isinstance(ws_meta, dict):
-                        if ws_meta.get("state") and ws_meta.get("state") != "ready":
+                    if role != "issue":
+                        if isinstance(ws_meta, dict) and ws_meta.get("state") and ws_meta.get("state") != "ready":
                             self._wait_for_evidence(item, "workspace_not_ready")
                             continue
-                        ws_root = ws_meta.get("root")
-                        if ws_meta.get("dev_runtime_id"):
-                            rt = self._runtimes_by_id.get(ws_meta["dev_runtime_id"])
-                            daemon_id = rt.get("daemon_id") if rt else None
+                        daemon_id, ws_root = self._workspace_target(item)
                     is_opt = QA_OPTIMIZATION_LABEL in labels_set
                     is_ci_fix = CI_REPAIR_LABEL in labels_set
 
@@ -6782,6 +6834,9 @@ class NativeDispatcher:
         self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
         return False
 
+    def _live_qa_gate(self):
+        return self.config.get("qa_deploy_precheck") is True and (self.repository, self.branch) == qa_paths.DOKI
+
     def _verified_deployment(self, tip):
         from testbot_deploy import deployment, github_version
         try:
@@ -6853,11 +6908,13 @@ class NativeDispatcher:
                 or item.get("assignee_id") not in (None, self.tech_lead)
                 or not (is_explore_labels(issue_labels(item)) and NEED_HUMAN_LABEL in issue_labels(item)
                         and issue_labels(item) <= (EXPLORE_LABELS | {NEED_HUMAN_LABEL, "mtw:attempt:0", ISSUE_BUG_SOURCE_LABEL}))
+                or "mtw_human_action" in meta or str(meta.get("mtw_qa_action", "")).startswith(ticket + ":")
+                or self._qa_repair_pending(item) or rsi_queue.PENDING in meta
                 or meta.get("mtw_native_handoff") or self.dry_run or self._maintenance):
             return
         try:
             tip = self._gh_branch_tip()
-            live = self.config.get("qa_deploy_precheck") is True and (self.repository, self.branch) == qa_paths.DOKI
+            live = self._live_qa_gate()
             if live:
                 if not self._verified_deployment(tip):
                     return
@@ -6889,8 +6946,10 @@ class NativeDispatcher:
             item = dict(item, assignee_id=None)
         if not item.get("assignee_id") and unchanged():
             self._remove_label(iid, NEED_HUMAN_LABEL)
-            self._delete_meta(iid, "mtw_auto_deploy_ticket")
+            restored = self._delete_meta(iid, "mtw_auto_deploy_ticket")
             self._note("deployment_recovered", issue=iid)
+            if live:
+                return restored
 
     # ------------------------------------------------------------------
     # Zero-token deterministic probes (Step 1 -> Issuebot intake)
@@ -7379,6 +7438,8 @@ class NativeDispatcher:
                     ready = self._resume_consumed_handoff(item)
                     if ready and INTAKE_STAGE in issue_labels(ready) and ready.get("status") == "in_review" and not ready.get("assignee_id"):
                         pending_intake.append(ready)
+                    elif ready and issue_meta(ready).get("mtw_native_wait") == "deploy":
+                        deploy_waiting.append(ready)
                     continue
                 claim = parse_json_str(meta.get("mtw_native_claim"))
                 if item.get("assignee_id") and isinstance(claim, dict) and claim.get("ticket") != meta.get("mtw_consumed"):
@@ -7519,19 +7580,26 @@ class NativeDispatcher:
                         )
                         if decision == "awaiting_deploy":
                             new_dw = compact_json(dw)
-                            self._complete_handoff(
+                            ready = self._complete_handoff(
                                 item,
                                 ticket=ticket,
                                 next_status="todo",
                                 unassign=True,
                                 extra_meta={"mtw_native_deploy_wait": new_dw},
                             )
+                            if ready:
+                                deploy_waiting.append(ready)
                         else:
                             self._escalate_human(item, "qa_deploy_wait_exceeded", ticket=ticket, consume=True)
                     elif result == "human":
                         self.report["unconsumed_handoffs"] += 1
+                        if self._environment_retry(item, claim, run):
+                            ready = self._retry_environment_if_current(item, claim, run)
+                            if ready:
+                                unassigned_todo.append(ready)
+                            continue
                         if "mtw_native_deploy_wait" in meta:
-                            self._delete_meta(item["id"], "mtw_native_deploy_wait")
+                            item = self._delete_meta(item["id"], "mtw_native_deploy_wait") or item
                         self._escalate_human(item, "qa_reported_human", ticket=ticket, consume=True)
                     else:
                         if result == "quota":
@@ -7676,10 +7744,11 @@ class NativeDispatcher:
         # Phase 2: resume awaiting_deploy QA sessions if deploy workflow settled
         resumed_ids = set()
         deploy_running = False
-        check_live = (self.config.get("qa_deploy_precheck") is True
-                      and (self.repository, self.branch) == qa_paths.DOKI)
+        check_live = self._live_qa_gate()
         live = None
-        if check_live and not deploy_unavailable and (deploy_waiting or self._select_worker("qa")):
+        may_create = self.mode == "qa" and not self._exploration_closed()
+        if (check_live and not deploy_unavailable and (deploy_waiting or
+                ((may_create or any(not _is_refactor_qa_session(i) for i in unassigned_todo)) and self._select_worker("qa")))):
             try:
                 deploy_tip = deploy_tip or self._gh_branch_tip()
                 live = self._verified_deployment(deploy_tip)
@@ -7693,6 +7762,8 @@ class NativeDispatcher:
                 try:
                     deploy_tip = deploy_tip or self._gh_branch_tip()
                     deploy_runs = [] if live and live != deploy_tip else self._qa_deploy_runs(deploy_tip)
+                    if check_live and self._gh_branch_tip() != deploy_tip:
+                        deploy_unavailable = True
                 except GitHubReadUnavailable:
                     deploy_unavailable = True
             if deploy_unavailable:
@@ -7719,9 +7790,15 @@ class NativeDispatcher:
                     self._escalate_human(item, "deploy_workflow_failed")
             else:
                 for item in deploy_waiting:
-                    self._delete_meta(item["id"], "mtw_native_wait")
-                    resumed_ids.add(item["id"])
-                    unassigned_todo.append(item)
+                    with self._isolate_issue(item):
+                        if (self._check_control_safe_for_write() or self._maintenance
+                                or self._issue_runs(item["id"], active=True)
+                                or not self._handoff_current(item, "todo", None)):
+                            self.report["waiting"] += 1
+                            continue
+                        ready = self._delete_meta(item["id"], "mtw_native_wait") or item
+                        resumed_ids.add(item["id"])
+                        unassigned_todo.append(ready)
 
         # Phase 3: resume deployed sessions first. QA module ranks start at -1 for urgent.
         from dispatch_runtime import dispatch_key
@@ -7767,53 +7844,46 @@ class NativeDispatcher:
             live=live,
         )
 
-    def _settle_explore_in_dev(self, open_issues, *, pending_intake=()):
-        """Settle QA runs, dispatch the joint Issuebot queue and return remaining QA work."""
-        for item in open_issues:
+    def _qa_inventory(self, open_issues):
+        """Use confirmed live deployment recoveries immediately, without changing the caller's inventory."""
+        open_issues = list(open_issues)
+        for index, item in enumerate(open_issues):
             if issue_meta(item).get("mtw_auto_deploy_ticket") and NEED_HUMAN_LABEL in issue_labels(item):
                 with self._isolate_issue(item):
-                    self._resume_verified_deployment(item)
+                    restored = self._resume_verified_deployment(item)
+                    if (restored and restored.get("id") == item["id"] and not restored.get("assignee_id")
+                            and restored.get("status") == "todo" and issue_meta(restored).get("mtw_native_wait") == "deploy"
+                            and issue_meta(restored).get("mtw_ticket") == issue_meta(item).get("mtw_auto_deploy_ticket")):
+                        open_issues[index] = restored
         creation_clear = self._recover_pending_qa_creation(open_issues)
         pending = parse_json_str(self._control_meta.get("mtw_native_qa_session"))
         qa_items = sorted(
             [
                 i for i in open_issues
-                if i.get("status") in OPEN_STATUSES.split(",")
+                if i.get("status") in ("todo", "backlog", "in_progress", "in_review")
                 and is_explore_labels(issue_labels(i))
                 and CONTROL_LABEL not in issue_labels(i)
                 and NEED_HUMAN_LABEL not in issue_labels(i) and rsi_queue.PENDING not in issue_meta(i)
-                and not i.get("blocked_count")
+                and not i.get("blocked_count") and not (i.get("assignee_id") and i.get("assignee_type") == "member")
+                and (i.get("assignee_id") or not issue_labels(i) & self.excluded_labels)
                 and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)
             ],
             key=lambda x: (x.get("created_at") or "", x["id"]),
         )
+        self._ensure_descriptions(qa_items, ignore_errors=True)
+        return open_issues, qa_items, creation_clear, pending
+
+    def _settle_explore_in_dev(self, open_issues, *, pending_intake=()):
+        """Settle QA runs, dispatch the joint Issuebot queue and return remaining QA work."""
+        _, qa_items, creation_clear, pending = self._qa_inventory(open_issues)
         if not qa_items and not pending_intake:
             return
         self.report["scanned"] += len(qa_items)
-        self._ensure_descriptions(qa_items, ignore_errors=True)
         return self._settle_explore_and_intake(qa_items, creation_clear, pending, pending_intake=pending_intake)
 
     def _run_qa_lane(self, open_issues):
-        for item in open_issues:
-            if issue_meta(item).get("mtw_auto_deploy_ticket") and NEED_HUMAN_LABEL in issue_labels(item):
-                with self._isolate_issue(item):
-                    self._resume_verified_deployment(item)
-        creation_clear = self._recover_pending_qa_creation(open_issues)
-        pending = parse_json_str(self._control_meta.get("mtw_native_qa_session"))
-        qa_items = sorted(
-            [
-                i for i in open_issues
-                if i.get("status") in OPEN_STATUSES.split(",")
-                and is_explore_labels(issue_labels(i))
-                and CONTROL_LABEL not in issue_labels(i)
-                and NEED_HUMAN_LABEL not in issue_labels(i) and rsi_queue.PENDING not in issue_meta(i)
-                and not i.get("blocked_count")
-                and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)
-            ],
-            key=lambda x: (x.get("created_at") or "", x["id"]),
-        )
+        open_issues, qa_items, creation_clear, pending = self._qa_inventory(open_issues)
         self.report["scanned"] = len(qa_items)
-        self._ensure_descriptions(qa_items, ignore_errors=True)
 
         # Unified two-step mode: Explorebot (mode="qa") ONLY performs Step 1 (exploration planning
         # and zero-token probes -> Issuebot intake carrier). Dispatchbot (mode="dev") owns Step 2

@@ -184,7 +184,9 @@ def reconcile_merge(d, items):
             and "mtw:need-human" in issue_labels(item)):
         # Resume only this system-owned post-request wait. Never synthesize a
         # successful result: the ordinary poll must still verify CI and trees.
-        released = dict(item, labels=[lab for lab in item["labels"] if lab["name"] != "mtw:need-human"])
+        inventory_row = item
+        released = dict(item, status="in_review", assignee_id=None, assignee_type=None,
+                        labels=[lab for lab in item["labels"] if lab["name"] != "mtw:need-human"])
         stage = claim.get("stage")
         if CREATOR_ROUTE_LABEL in issue_labels(item) and not d._pool_status:
             d._inspect_pools()
@@ -220,8 +222,16 @@ def reconcile_merge(d, items):
             d._assign(iid, unassign=True)
         if current(None):
             d._remove_label(iid, "mtw:need-human")
-            d._delete_meta(iid, "mtw_auto_merge_ticket")
+            fresh = d._delete_meta(iid, "mtw_auto_merge_ticket")
             d._note("observed_completed_merge", issue=iid)
+            # Carry the confirmed read-back into this pass. The request marker
+            # still fences all new merges while the normal poll checks CI and trees.
+            if (isinstance(fresh, dict) and fresh.get("id") == iid and fresh.get("status") == "in_review"
+                    and not fresh.get("assignee_id") and not fresh.get("blocked_count")
+                    and fresh.get("project_id") == d.project and issue_labels(fresh) == issue_labels(released)
+                    and issue_meta(fresh) == {k: v for k, v in meta.items() if k != "mtw_auto_merge_ticket"}):
+                inventory_row.update(fresh)
+                return
             return iid
         return
     if (not d._is_dev_lane_issue(item) or item.get("assignee_id") or meta.get("mtw_native_handoff")
