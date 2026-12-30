@@ -1795,7 +1795,7 @@ describe('mtw account-profile nav and account avatar synchronization', () => {
 
 
 def run_account_profile_frontend(frontend, env):
-    sync_test = frontend / "tests/unit/auth/account-profile.mtw.test.tsx"
+    sync_test = frontend / "tests/unit/components/account-profile.mtw.test.tsx"
     with sync_test.open("x", encoding="utf8") as stream:
         stream.write(ACCOUNT_PROFILE_FRONTEND_TEST)
     files = [
@@ -3055,20 +3055,79 @@ def run_unit(case, frontend, env):
     return {"vitest": count}
 
 
+class FrontendCheckError(ValueError):
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+def frontend_diagnostics(files, result, data=None, *, reason):
+    raw_output = getattr(result, "stdout", None)
+    output = raw_output.decode("utf8", errors="replace") if isinstance(raw_output, bytes) else ""
+    requested = [Path(f).as_posix() for f in files]
+    suites = data.get("testResults", []) if isinstance(data, dict) else []
+    suite_names = [Path(t.get("name", "")).as_posix() for t in suites if isinstance(t, dict)]
+    missing_files = [f for f in requested if not any(name.endswith(f) for name in suite_names)]
+    failed_files = [
+        f for f in requested
+        if any(
+            isinstance(t, dict)
+            and Path(t.get("name", "")).as_posix().endswith(f)
+            and t.get("status") != "passed"
+            for t in suites
+        )
+    ]
+    failed_case_count = sum(
+        1
+        for t in suites if isinstance(t, dict)
+        for a in (t.get("assertionResults") or ())
+        if isinstance(a, dict) and a.get("status") != "passed"
+    )
+    return dict(
+        reason=reason,
+        exit_code=getattr(result, "returncode", None),
+        report_present=isinstance(data, dict),
+        requested_files=requested,
+        missing_files=missing_files,
+        failed_files=failed_files,
+        reported_suites=len(suites),
+        total_tests=data.get("numTotalTests", 0) if isinstance(data, dict) else 0,
+        passed_tests=data.get("numPassedTests", 0) if isinstance(data, dict) else 0,
+        failed_tests=data.get("numFailedTests", 0) if isinstance(data, dict) else 0,
+        failed_case_count=failed_case_count,
+        error_types=sorted(set(re.findall(
+            r"\b(?:SyntaxError|TypeError|ReferenceError|RangeError|AssertionError|TestingLibraryElementError)\b",
+            output,
+        ))),
+    )
+
+
 def run_vitest(frontend, env, files, path, *, timeout=240, test_name=None):
     selection = ["-t", test_name] if test_name else []
     result = run(["node", "node_modules/vitest/vitest.mjs", "run", *files, *selection, "--maxWorkers=2",
                   "--reporter=json", "--outputFile", path], frontend, env, timeout=timeout)
-    require(not result.returncode and path.is_file(), "frontend tests failed")
-    data = json.loads(path.read_text(encoding="utf8"))
+    data = None
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf8"))
+        except ValueError:
+            data = None
+    if result.returncode or not isinstance(data, dict):
+        reason = "vitest_exit_nonzero" if result.returncode else "missing_or_invalid_report"
+        raise FrontendCheckError("frontend tests failed", frontend_diagnostics(files, result, data, reason=reason))
     expected = 1 if test_name else data["numTotalTests"]
-    require(data["success"] is True and data["numPassedTests"] == expected > 0
-            and all(any(Path(t["name"]).as_posix().endswith(f) for t in data["testResults"]) for f in files),
-            "incomplete frontend tests")
+    missing = [f for f in files if not any(Path(t["name"]).as_posix().endswith(f) for t in data["testResults"])]
+    if data["success"] is not True or data["numPassedTests"] != expected or expected <= 0 or missing:
+        reason = "missing_requested_files" if missing else "incomplete_or_failed_tests"
+        raise FrontendCheckError("incomplete frontend tests", frontend_diagnostics(files, result, data, reason=reason))
     if test_name:
         passed = [test["title"] for suite in data["testResults"] for test in suite["assertionResults"]
                   if test["status"] == "passed"]
-        require(passed == [test_name], "wrong targeted frontend test")
+        if passed != [test_name]:
+            raise FrontendCheckError(
+                "wrong targeted frontend test",
+                frontend_diagnostics(files, result, data, reason="wrong_targeted_test"),
+            )
     return data["numPassedTests"]
 
 
@@ -3592,6 +3651,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                 code = row.get("phase", phase) + ":" + type(exc).__name__
                 if isinstance(exc, BackendCheckError):
                     row["backend_diagnostics"] = exc.diagnostics
+                if isinstance(exc, FrontendCheckError):
+                    row["frontend_diagnostics"] = exc.diagnostics
                 row.setdefault("failure", code)
                 row.setdefault("failures", []).append(code)
             print(case, "backend", row.get("failure", row.get("pytest")), flush=True)
@@ -3607,6 +3668,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                         result["cases"][case].update(run_unit(case, frontend, env))
                     except Exception as exc:
                         code = "unit:" + type(exc).__name__
+                        if isinstance(exc, FrontendCheckError):
+                            result["cases"][case]["frontend_diagnostics"] = exc.diagnostics
                         result["cases"][case].setdefault("failure", code)
                         result["cases"][case].setdefault("failures", []).append(code)
                 with web_server(frontend, env, encounter=cases == [ENCOUNTER]) as url:
