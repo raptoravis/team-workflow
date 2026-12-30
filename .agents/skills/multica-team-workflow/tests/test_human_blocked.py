@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import env_isolation  # noqa: F401
 import dispatch_recovery
+import human_guidance
 import native_dispatch as nd
 import test_native_dispatch as fx
 from native_contract import MERGE_SLOT_KEY
@@ -24,6 +25,105 @@ class HumanBlocked(unittest.TestCase):
 
     def escalate(self, d, item, ticket):
         d._escalate_human(copy.deepcopy(item), "worker_reported_human:dev", ticket=ticket, consume=True)
+
+    def test_issue_guidance_survives_group_suppression_and_uses_only_current_action(self):
+        for action, expected in (("workspace", "工作树"), ("environment", "依赖"),
+                                 ("stale", "未指定处理类别"), ("unknown", "未指定处理类别")):
+            with self.subTest(action=action):
+                d, io, item, ticket, notifier = self.fixture()
+                item["metadata"]["mtw_human_action"] = {
+                    "stale": "old:decision", "unknown": ticket + ":sensitive-value",
+                }.get(action, ticket + ":" + action)
+                item["description"] = "sensitive-value"
+                self.escalate(d, item, ticket)
+                row, = io.comments[item["id"]].values()
+                for part in ("【需要人工】", "阻塞原因", "人工操作", "如何恢复", expected):
+                    self.assertIn(part, row["content"])
+                for bad in ("sensitive-value", "验收条件存在分歧", ticket):
+                    self.assertNotIn(bad, row["content"])
+                self.assertNotIn(nd.NOTICE_KEY, item["metadata"])
+                notifier.notify.assert_not_called()
+
+    def test_interrupted_comment_resumes_without_duplicate_or_replaying_handoff(self):
+        for applied in (False, True):
+            with self.subTest(applied=applied):
+                d, io, item, ticket, notifier = self.fixture()
+                original = io.cli
+
+                def interrupted(*args, **kwargs):
+                    if args[:3] == ("issue", "comment", "add"):
+                        if applied:
+                            original(*args, **kwargs)
+                        raise RuntimeError("lost response")
+                    return original(*args, **kwargs)
+
+                with patch.object(io, "cli", side_effect=interrupted):
+                    self.escalate(d, item, ticket)
+                notifier.notify.assert_called_once()
+                self.assertEqual(notifier.notify.call_args.kwargs["event_type"], "need_human")
+                self.assertEqual(item["status"], "blocked")
+                self.assertEqual(item["assignee_id"], d.tech_lead)
+                self.assertTrue(json.loads(item["metadata"][nd.NOTICE_KEY])["explain"])
+                retry = nd.NativeDispatcher(io.config, mode="dev", io=io, notifier=notifier)
+                retry._retry_interventions([copy.deepcopy(item)])
+                self.assertNotIn("explain", json.loads(item["metadata"][nd.NOTICE_KEY]))
+                row, = io.comments[item["id"]].values()
+                self.assertIn("需求负责人", row["content"])
+                notifier.notify.return_value = dict(status="sent")
+                retry._retry_interventions([copy.deepcopy(item)])
+                self.assertNotIn(nd.NOTICE_KEY, item["metadata"])
+                self.assertEqual(sum(c[:3] == ("issue", "comment", "add") for c in io.calls), 1 + int(applied))
+                self.assertEqual(sum(c[:2] == ("issue", "assign") for c in io.calls), 1)
+                self.assertEqual(len(io.runs[item["id"]]), 1)
+
+    def test_dry_run_old_handoff_and_released_ticket_never_post(self):
+        d, io, item, ticket, _ = self.fixture()
+        d.dry_run = True
+        self.escalate(d, item, ticket)
+        self.assertFalse(io.comments)
+        d.dry_run = False
+        with patch.object(d, "_send_intervention"):
+            self.escalate(d, item, ticket)
+        notice = json.loads(item["metadata"][nd.NOTICE_KEY])
+        for change in (dict(status="done"), dict(assignee_id="another-user"), dict(labels=[]),
+                       dict(metadata=dict(item["metadata"], mtw_ticket="new"))):
+            io.issues[item["id"]] = dict(item, **change)
+            d._send_intervention(item, notice)
+        io.issues[item["id"]] = item
+        del notice["explain"]
+        item["metadata"][nd.NOTICE_KEY] = nd.compact_json(notice)
+        d._retry_interventions([copy.deepcopy(item)])
+        self.assertFalse(io.comments)
+
+    def test_reason_and_recovery_match_the_stop(self):
+        meta = dict(mtw_ticket="t", mtw_qa_action="t:billing", mtw_qa_retry_reason="stale:save_read")
+        for reason, expected in (("qa_reported_human", "结算"), ("missing_stage_input:mtw_tested", "mtw_tested"),
+                                 ("qa_exhausted_wait_account", "账号管理员"), ("pr_request_ci_reject", "检查"),
+                                 ("qa_resume_exhausted", "原账号位"), ("invalid_review_evidence", "审查结论"),
+                                 ("infrastructure_retry_exhausted:private", "节点负责人"),
+                                 ("transition_human:verify:regression", "回归"), ("untrusted:private", "调度管理员")):
+            with self.subTest(reason=reason):
+                body = human_guidance.render(meta, "t", reason)
+                self.assertIn(expected, body)
+                self.assertNotIn("存档列表", body)
+                self.assertNotIn("private", body)
+        meta.update(mtw_auto_merge_ticket="t")
+        body = human_guidance.render(meta, "t", "worker_reported_human:verify", merge_pending=True)
+        self.assertIn("等待巡检", body)
+        self.assertNotIn("移除", body)
+
+    def test_blocked_preflight_requires_matching_ticket_role_and_agent(self):
+        run = "00000000-0000-0000-0000-000000000001"
+        meta = dict(mtw_ticket="t", mtw_native_claim=json.dumps(dict(ticket="t", role="verify", agent="a", run_id=run)))
+        check = dict(agent="a", ticket="t", status="blocked", reasons=["private", "worktree_snapshot_mismatch"])
+        for change in ({}, dict(ticket="old"), dict(agent="b"), dict(status="ready"), dict(reasons=[{}, "private"])):
+            with self.subTest(change=change):
+                meta["mtw_native_preflight"] = json.dumps(dict(check, **change))
+                body = human_guidance.render(meta, "t", "worker_reported_human:verify")
+                self.assertEqual("工作树快照" in body, not change)
+                self.assertIn(run, body)
+                self.assertNotIn("private", body)
+                self.assertNotIn("工作树快照", human_guidance.render(meta, "t", "worker_reported_human:dev"))
 
     def test_open_handoffs_block_without_starting_a_run_and_retain_original_stage(self):
         for status in nd.OPEN_STATUSES.split(","):
@@ -58,7 +158,7 @@ class HumanBlocked(unittest.TestCase):
     def test_write_budget_includes_status_before_any_handoff_write(self):
         d, _, item, ticket, notifier = self.fixture()
         before = copy.deepcopy(item)
-        d.write_limit = d.writes + 4
+        d.write_limit = d.writes + 6  # One short of a complete handoff including the comment.
         with self.assertRaises(nd.WriteBudgetExhausted):
             self.escalate(d, item, ticket)
         self.assertEqual(item, before)

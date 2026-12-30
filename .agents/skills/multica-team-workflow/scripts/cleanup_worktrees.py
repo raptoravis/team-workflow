@@ -3,6 +3,7 @@
 import argparse
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -27,6 +28,8 @@ DOKI_GENERATED = {"frontend/src/i18n/gameplay-slice.generated.json",
                   "frontend/src/lib/world-first-screen-css.generated.ts"}
 DOKI_OUTPUTS = {"backend/.venv/", "frontend/node_modules/", "frontend/.next/", "frontend/.next-e2e/",
                 "frontend/.next-run-all/", "frontend/next-env.d.ts", "frontend/tsconfig.tsbuildinfo"}
+DOKI_CACHES = {p for p in DOKI_OUTPUTS if p.endswith("/")} | {"node_modules/", "mobile/node_modules/"}
+GAME_DB = {"game.db", "game.db-wal", "game.db-shm", "game.db-journal"}
 OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-apply",
               "rebase-merge", "sequencer", "BISECT_START", "index.lock")
 WORKTREE_ROLES = {"Devbot", "Featurebot", "Scanbot", "Testcasebot", "Testbot", "Reviewbot", "Verifybot"}
@@ -104,22 +107,56 @@ def local_tip(repo, branch):
     return fields[1]
 
 
-def only_test_databases(directory, issue, tracked=()):
+def database_inventory(directory, issue, tracked, preserve):
     """Git reports the whole ignored directory or individual ignored files. Never infer that all its data is disposable."""
     if directory.is_symlink() or directory.resolve() != directory or not directory.is_dir():
-        return False
+        return None
     prefix = re.escape(issue.lower().replace("-", ""))
     pattern = re.compile(r"(?:pytest-import(?:-gw[0-9]+)?|" + prefix + r"-e2e-[0-9]+)\.db(?:-shm|-wal|-journal)?")
-    return all(child.is_file() and not child.is_symlink()
-               and (child.name in tracked or pattern.fullmatch(child.name))
-               for child in directory.iterdir())
+    retained = []
+    for child in directory.iterdir():
+        if child.is_symlink() or not child.is_file() or child.resolve() != child:
+            return None
+        if child.name in tracked or pattern.fullmatch(child.name):
+            continue
+        if not preserve or child.name not in GAME_DB:
+            return None
+        retained.append(child.name)
+    if retained:
+        if "game.db" not in retained:
+            return None
+        with (directory / "game.db").open("rb") as stream:
+            if stream.read(16) != b"SQLite format 3\0":
+                return None
+    return sorted(retained)
+
+
+def retain_database(path, row):
+    """Keep the actual inodes, including the WAL. Never copy a live SQLite file or overwrite a previous backup."""
+    folder = path.parent.with_name("mtw-preserved-" + path.parent.name.removeprefix("mtw-issues-"))
+    target = folder / (path.name + "-" + row["head"][:12])
+    for directory in (folder, target):
+        if directory.is_symlink() or directory.resolve() != directory:
+            raise ValueError("数据库保留目录发生重定向")
+        directory.mkdir(mode=0o700, exist_ok=True)
+    if any(p.name not in row["retain"] for p in target.iterdir()):
+        raise ValueError("保留目录已有其他文件")
+    for name in row["retain"]:
+        src, dest = path / "backend/data" / name, target / name
+        if name not in GAME_DB or src.resolve() != src or src.is_symlink() or not src.is_file():
+            raise ValueError("数据库路径已变化")
+        if not dest.exists():
+            os.link(src, dest)
+        if dest.is_symlink() or dest.resolve() != dest or not dest.samefile(src):
+            raise ValueError("数据库保留副本核验失败")
+    row["preserved_at"] = str(target)
 
 
 def check_files(path, row, include_caches, *, doki, snapshot):
     status = git(path, "--no-optional-locks", "status", "--porcelain=v2", "-z",
                  "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none")
     generated, dependencies, outputs = [], [], set()
-    data_checked = None
+    retained, blocked = None, None
     for line in status.split("\0"):
         if not line:
             continue
@@ -140,31 +177,51 @@ def check_files(path, row, include_caches, *, doki, snapshot):
         if doki and (name in DOKI_OUTPUTS or re.fullmatch(r"frontend/\.next-verify-[0-9a-f]{10}/", name)):
             outputs.add(name)
         elif doki and (name == "backend/data/" or (not name.endswith("/") and ignored.parts[:-1] == ("backend", "data"))):
-            if data_checked is None:
+            if retained is None:
                 tracked = () if name == "backend/data/" else {
                     PurePosixPath(p).name for p in git(path, "ls-files", "-z", "--", "backend/data").split("\0")
                     if p and PurePosixPath(p).parts[:-1] == ("backend", "data")
                 }
-                data_checked = only_test_databases(path / "backend/data", row["issue"], tracked)
-            if not data_checked:
-                return "有其他 Git 忽略的文件 " + name
+                retained = database_inventory(path / "backend/data", row["issue"], tracked, include_caches)
+            if retained is None:
+                blocked = "有其他 Git 忽略的文件 " + name
+                continue
             outputs.add("backend/data/")
         elif doki and name in (".yunxing/validation/", "frontend/test-results/"):
             directory = path / name
             if (directory.is_symlink() or directory.resolve() != directory or not directory.is_dir()
                     or any(name != "frontend/test-results/" or f.name != ".last-run.json"
                            or f.is_symlink() or not f.is_file() for f in directory.iterdir())):
-                return "有其他 Git 忽略的文件 " + name
+                blocked = "有其他 Git 忽略的文件 " + name
+                continue
             outputs.add(name)
         elif name.endswith("/") and ignored.name in DEPENDENCIES:
             dependencies.append(name)
         else:
-            return "有其他 Git 忽略的文件 " + name
+            blocked = "有其他 Git 忽略的文件 " + name
+    # A local recovery may evict whole ignored build directories even when a
+    # private ignored file blocks removal. Never do so for dirty/unknown files.
+    if blocked:
+        caches = sorted((outputs | set(dependencies)) & DOKI_CACHES)
+        if not (doki and include_caches and row.get("recover_caches") and caches and not generated):
+            return blocked
+        if any((path / name).resolve() != path / name or (path / name).is_symlink()
+               or not (path / name).is_dir() for name in caches):
+            return blocked
+        if snapshot:
+            row["cache_only"] = caches
+        elif row.get("cache_only") != caches:
+            return "缓存清单已变化"
+    elif row.get("cache_only"):
+        return "清理范围已变化"
     if dependencies and not include_caches:
         return "有被忽略的依赖目录 " + ", ".join(sorted(dependencies))
     if snapshot:
         row.update(generated=generated, outputs=sorted(outputs.union(dependencies)))
-    elif row["generated"] != generated or row["outputs"] != sorted(outputs.union(dependencies)):
+        if retained:
+            row["retain"] = retained
+    elif (row["generated"] != generated or row["outputs"] != sorted(outputs.union(dependencies))
+          or row.get("retain", []) != (retained or [])):
         return "生成文件或缓存清单已变化"
     return None
 
@@ -287,6 +344,8 @@ def remove_group(repo, config, path, row, include_caches, *, local_only=False, b
     """Use exact old object IDs for both deletions. A rejected push leaves the checkout intact."""
     target, remote = config["branch"], row["remote"]
     doki = config["repository"] == DOKI_REPO
+    if row.get("cache_only") and not (local_only and doki and include_caches and before_remove):
+        raise ValueError("仅允许已核验的本机缓存回收")
     check_origin(repo, config["repository"])
     def state_check():
         if path.exists() != (row["head"] is not None):
@@ -315,6 +374,19 @@ def remove_group(repo, config, path, row, include_caches, *, local_only=False, b
     if state_check():
         raise ValueError("本地工作树状态变化")
     if path.exists():
+        if row.get("cache_only"):
+            # -X only removes ignored files. No force removal of the worktree or its branches.
+            git(path, "--literal-pathspecs", "clean", "-fdX", "--", *row["cache_only"])
+            if any((path / name).exists() for name in row["cache_only"]):
+                raise ValueError("缓存仍存在")
+            row["completed"].append("caches")
+            return
+        if row.get("retain"):
+            retain_database(path, row)
+            if state_check() or any(not (Path(row["preserved_at"]) / name).samefile(path / "backend/data" / name)
+                                    for name in row["retain"]):
+                raise ValueError("保留数据库时工作树已变化")
+            row["completed"].append("database_preserved")
         if row["generated"]:
             # Keep Git's normal worktree removal protections for every other path.
             git(path, "restore", "--worktree", "--", *row["generated"])
@@ -328,7 +400,7 @@ def remove_group(repo, config, path, row, include_caches, *, local_only=False, b
                     time.sleep(0.5)
                     if before_remove:
                         before_remove()
-                    if row["generated"] or state_check():
+                    if row["generated"] or row.get("retain") or state_check():
                         raise ValueError("重试前工作树已变化")
                     continue
                 raise

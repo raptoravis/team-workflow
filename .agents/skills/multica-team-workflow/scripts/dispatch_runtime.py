@@ -818,6 +818,7 @@ def worker_submit(
     expected_tree=None,
     human_action=None,
     qa_action=None,
+    qa_retry_reason=None,
     comment_file=None,
     baseline_report=None,
     now=None,
@@ -845,6 +846,9 @@ def worker_submit(
         raise ValueError("--human-action requires a non-QA human outcome")
     if qa_action is not None and (role != "qa" or outcome != "human"):
         raise ValueError("--qa-action requires a QA human outcome")
+    if qa_retry_reason is not None and ((role, outcome) != ("qa", "retry") or
+                                        qa_retry_reason not in qa_paths.RETRY_ACTIONS):
+        raise ValueError("Expected a known --qa-retry-reason for QA retry")
     if role == "qa" and outcome == "done":
         return _submit_qa_done(cli, iid, ticket, agent, comment_file)
 
@@ -887,6 +891,9 @@ def worker_submit(
             _set_and_verify_meta(cli, iid, "mtw_native_wait", "deploy")
         if qa_action:
             _set_and_verify_meta(cli, iid, "mtw_qa_action", f"{ticket}:{qa_action}")
+        if qa_retry_reason:
+            # An observation is not a human decision and must not change automatic repair eligibility.
+            _set_and_verify_meta(cli, iid, "mtw_qa_retry_reason", f"{ticket}:{qa_retry_reason}")
 
     if human_action:
         _set_and_verify_meta(cli, iid, "mtw_human_action", f"{ticket}:{human_action}")
@@ -996,6 +1003,7 @@ if __name__ == "__main__":
     parser.add_argument("--expected-tree")
     parser.add_argument("--human-action", choices=_HUMAN_ACTION_CODES)
     parser.add_argument("--qa-action", choices=_QA_ACTION_CODES)
+    parser.add_argument("--qa-retry-reason", choices=qa_paths.RETRY_ACTIONS)
     parser.add_argument("--comment-file")
     parser.add_argument("--baseline-report", help="Repeated differential suite results for Dev review")
     args = parser.parse_args()
@@ -1019,5 +1027,5 @@ if __name__ == "__main__":
             multica_api.cli, args.issue, args.ticket, args.role, args.agent, args.outcome,
             base=args.base, expected_tree=args.expected_tree,
             human_action=args.human_action, qa_action=args.qa_action, comment_file=args.comment_file,
-            baseline_report=args.baseline_report,
+            baseline_report=args.baseline_report, qa_retry_reason=args.qa_retry_reason,
         ), ensure_ascii=False))

@@ -1343,6 +1343,15 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
 
         pf = dispatch_runtime.worker_preflight(cli, "qa-1", qa_ticket, "qa", "agent-qa", now=io.now())
         self.assertEqual(pf["status"], "ready")
+        for outcome, code in (("human", "save_read"), ("retry", "arbitrary")):
+            with self.assertRaises(ValueError):
+                dispatch_runtime.worker_submit(cli, "qa-1", qa_ticket, "qa", "agent-qa", outcome,
+                                               qa_retry_reason=code, now=io.now())
+        dispatch_runtime.worker_submit(cli, "qa-1", qa_ticket, "qa", "agent-qa", "retry",
+                                       qa_retry_reason="save_read", now=io.now())
+        self.assertEqual(item["metadata"].pop("mtw_qa_retry_reason"), qa_ticket + ":save_read")
+        self.assertNotIn("mtw_qa_action", item["metadata"])
+        item["metadata"].pop("mtw_result")
         reply = self.home / "qa-wait.md"
         reply.write_text("deploying", encoding="utf-8")
         res_wait = dispatch_runtime.worker_submit(

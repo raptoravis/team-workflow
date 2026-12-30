@@ -33,6 +33,17 @@ FIXED_RUNNERS = {
 REPAIR_KEY = "mtw_qa_repair"
 RESUME_KEY = "mtw_qa_resume"
 RESUME_LIMIT = 3
+# These describe observations, never a diagnosis or permission to change the test environment.
+RETRY_ACTIONS = {
+    "save_read": ("存档列表读取失败，无法验证后续操作。",
+                  "请技术负责人在原节点用原测试账号核对存档读取服务和依赖，确认首页和目标剧本都能返回有效列表或明确空态。"),
+    "story_load": ("剧本加载未完成，无法进入实测步骤。",
+                   "请技术负责人在原节点核对剧本内容服务，确认原版本的完整剧本能加载并出现开局入口。"),
+    "version_drift": ("测试期间部署版本变化，关键步骤未在同一版本复验。",
+                      "请部署负责人确认可稳定复验的版本和时间段，记录目标提交与测试站版本一致的证据。"),
+    "service_timeout": ("必测步骤的请求超时，未取得可验证的结果。",
+                        "请环境负责人按本轮续测记录核对服务耗时和依赖，在原节点确认该步骤能在超时前完成。"),
+}
 DOKI = ("github.com/raptoravis/dokiworlds", "dev")
 CAPABILITIES = {"story_en", "story_zh", "free_story", "free_call"}
 UNAVAILABLE = {"ops_write", "paid", "advanced_mode", "remote_read_cache", "admin", "fresh_account", "login_flow"}

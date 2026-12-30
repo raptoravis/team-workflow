@@ -149,7 +149,7 @@ def context(cli, args):
             or meta.get("mtw_native_retry_run") or meta.get("mtw_result")
             or parse_candidate(meta.get("mtw_candidate", ""))):
         result.update(recent_threads(cli, iid))
-    if args.role in ("dev", "review", "testcase", "scan"):
+    if args.role in ("dev", "review", "testcase", "scan", "qa"):
         from runtime_bundle import installed_home
         from worktree_recovery import sweep
         recovered = sweep(installed_home(__file__), cli, args.scope, exclude=iid)

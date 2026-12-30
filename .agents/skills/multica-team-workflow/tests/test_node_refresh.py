@@ -106,6 +106,32 @@ class NodeRefresh(unittest.TestCase):
         self.assertEqual(path.read_text(encoding="utf8"), target)
         self.assertEqual(len(self.writes()), 1)
 
+    def test_long_instructions_refresh_uses_temporary_utf8_file_and_verifies_busy_node(self):
+        path, agent, target = self.stage_old()
+        agent["status"] = "working"
+        files = []
+
+        def limit(command):
+            if "--instructions" in command:
+                raise ValueError("command too long")
+
+        def upload(*args, **kwargs):
+            if args[:2] == ("agent", "update"):
+                self.assertEqual(args[3], "--instructions-file")
+                files.append(Path(args[4]))
+                args = (*args[:3], "--instructions", files[-1].read_bytes().decode("utf8"), *args[5:])
+            return self.remote(*args, **kwargs)
+
+        with patch.object(api, "check_command_length", side_effect=limit), patch.object(api, "cli", upload):
+            self.refresh(apply=False)
+            self.assertFalse(files)
+            self.refresh()
+        self.assertEqual(len(files), 1)
+        self.assertFalse(files[0].exists())
+        self.assertEqual(agent["status"], "working")
+        self.assertEqual(agent["instructions"], target)
+        self.assertEqual(path.read_text(encoding="utf8"), target)
+
     def test_refresh_updates_instructions_during_work_without_pausing_or_requeueing(self):
         path, agent, target = self.stage_old()
         agent["status"] = "working"
@@ -332,7 +358,7 @@ class NodeRefresh(unittest.TestCase):
         self.assertEqual({rule["status"] for rule in self.install.autos.values()}, {"paused"})
 
     def test_refresh_succeeds_with_paused_retired_rules_and_enforces_explorebot_qa_assignee(self):
-        from native_autopilots import legacy_qa_handoff_spec, legacy_scan_spec, legacy_test_spec
+        from native_autopilots import legacy_qa_handoff_spec, legacy_scan_spec
 
         # Simulate upgraded installation retaining paused retired scan, test, and qa_handoff rules
         for lane, rid, spec_fn, agent_id in (

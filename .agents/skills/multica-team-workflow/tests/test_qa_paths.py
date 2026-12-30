@@ -415,10 +415,15 @@ class QAPathTests(unittest.TestCase):
                 dispatch(io)
                 self.assertEqual(issue["assignee_id"], "agent-qa")
                 meta["mtw_result"] = meta["mtw_ticket"] + ":retry"
+                meta["mtw_qa_retry_reason"] = meta["mtw_ticket"] + ":save_read"
                 io.runs[issue["id"]][-1].update(status="completed", runtime_id="rt-1")
+            self.assertFalse(io.comments)
             dispatch(io)
             self.assertEqual(qa_paths.resume_record(issue)["count"], n)
         self.assertIn("mtw:need-human", nd.issue_labels(issue))
+        comment, = io.comments[issue["id"]].values()
+        for part in ("存档列表读取失败", "3 轮", "原节点", "有效列表或明确空态", "清空负责人", "最后移除"):
+            self.assertIn(part, comment["content"])
         self.assertEqual(meta["mtw_consumed"], meta["mtw_ticket"])
         self.assertNotIn("mtw_cooldown.agent-qa", io.issues["ctrl-1"]["metadata"])
 
@@ -530,6 +535,9 @@ class QAPathTests(unittest.TestCase):
         worker = instructions.worker_template("multica-qabot-runner", "qa")
         import dispatch_runtime
         self.assertEqual(set(dispatch_runtime._QA_ACTION_CODES), set(qa_paths.HUMAN_ACTIONS))
+        self.assertIn("--qa-retry-reason", worker)
+        for code in qa_paths.RETRY_ACTIONS:
+            self.assertIn(code, worker)
         self.assertIn("受管运行包未同步", worker)
         self.assertIn("access 仅用于确实需要新增授权", worker)
         for prompt in ("请谁做什么", "完成标准", "如何恢复", "mtw_qa_action=TICKET:CODE", qa_paths.QA_RESUME):
