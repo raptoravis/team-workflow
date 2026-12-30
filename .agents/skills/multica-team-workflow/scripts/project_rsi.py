@@ -721,28 +721,50 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
             api("issue", "metadata", "set", state["control_issue"], "--key", PREFIX + aid, "--type", "string",
                 "--value", value)
             require(control(state, api, now)[0].get(PREFIX + aid) == value, "限额回读失败")
-            events[key].update(limit=value, baseline=limit)
+            events[key].update(limit=value, baseline=limit, runtime=worker["runtime_id"])
         confirm(key)
 
     for aid, worker in workers.items():
         event = events.get("pressure/" + aid, {})
         value = event.get("limit")
-        if not value or event["at"] + 900 > now_ts:
+        baseline = event.get("baseline") or {}
+        if (not value or event["at"] > now_ts or not isinstance(baseline, dict)
+                or type(baseline.get("slots")) is not int or baseline["slots"] < 1
+                or obj(value) != dict(scope=scope, dispatcher=state["embedded"]["dispatcher_agent"],
+                                      worker=aid, start=event["at"], until=event["at"] + 900,
+                                      slots=baseline["slots"], project_rsi=True)):
+            continue
+        expired = event["at"] + 900 <= now_ts
+        early = (not expired and event["at"] + 300 <= now_ts and event.get("status") == "confirmed"
+                 and meta.get(PREFIX + aid) == value and BOT_PAUSE_PREFIX + aid not in meta
+                 and event.get("runtime") == worker.get("runtime_id")
+                 and not event.get("restored") and batch is None and not report["actions"])
+        if not expired and not early:
             continue
         if not held and not event.get("outcome"):
-            outcome = assess_change(event, history(aid))
+            # Never rate a limit using the long-running tasks that caused it.
+            outcome = assess_change(event, history(aid, after=datetime.fromtimestamp(event["at"], timezone.utc)))
             if outcome:
                 event["outcome"] = outcome
                 report["outcomes"].append(dict(role=worker["role"], **outcome))
-        if event.get("restored"):
+        rollback = early and event.get("outcome", {}).get("improved") is False
+        if event.get("restored") or (not expired and not rollback):
             continue
         # Expiry is enforced by Dispatch even during downtime. Remove only our exact record.
         if scheduled and meta.get(PREFIX + aid) == value and not held:
-            require(fresh_control().get(PREFIX + aid) == value, "限额已由管理员修改")
+            if rollback:
+                agent = api("agent", "get", aid)
+                if (agent.get("workspace_id") != state["workspace"] or agent.get("owner_id") != state["owner"]
+                        or agent.get("runtime_id") != event["runtime"] or agent.get("archived_at")
+                        or agent.get("max_concurrent_tasks") != worker.get("max_concurrent_tasks", 1)):
+                    continue
+            latest = fresh_control()
+            if latest.get(PREFIX + aid) != value or (rollback and BOT_PAUSE_PREFIX + aid in latest):
+                continue
             api("issue", "metadata", "delete", state["control_issue"], "--key", PREFIX + aid)
             require(PREFIX + aid not in control(state, api, now)[0], "恢复限额未确认")
             event["restored"] = True
-            report["actions"].append(dict(kind="restore", role=worker["role"]))
+            report["actions"].append(dict(kind="restore", role=worker["role"], early=bool(rollback)))
 
     report["counts"] = dict(Counter(d["cause"] for d in report["issues"]))
     if scheduled:

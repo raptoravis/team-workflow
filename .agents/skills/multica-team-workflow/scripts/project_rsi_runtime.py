@@ -91,8 +91,13 @@ def run_once():
                                              scheduled=run["source"] == "schedule", authorize=authorize,
                                              observed_open=observed_open, solutions=solutions)
             if run["source"] == "schedule":
+                import dispatch_feedback
                 from resources import save
                 log = api.load(home / "project-rsi-history.json")
+                if not report.get("hold"):
+                    log["feedback"] = dispatch_feedback.refresh(home, binding["scope"], state["control_issue"],
+                                                                datetime.now(timezone.utc), log.get("feedback"))
+                    report["feedback"] = dispatch_feedback.report(log["feedback"])
                 log["last"] = report
                 log["solutions"] = solutions
                 save(home / "project-rsi-history.json", log)

@@ -1334,10 +1334,11 @@ def refresh_controller_baseline(home, binding, case, root):
     signed = home / "releases" / binding["release"]
     changed = False
     controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py", "scripts/run_metrics.py",
-                                           "scripts/run_activity.py", "scripts/solution_library.py"}
+                                           "scripts/run_activity.py", "scripts/solution_library.py",
+                                           "scripts/dispatch_feedback.py"}
     for rel in sorted(controller_paths):
         before = case["base"].get(rel)
-        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?|run_metrics|run_activity|solution_library)\.py", rel):
+        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?|run_metrics|run_activity|solution_library|dispatch_feedback)\.py", rel):
             continue
         candidate = repair_git.candidate(root) / rel
         current = source / rel

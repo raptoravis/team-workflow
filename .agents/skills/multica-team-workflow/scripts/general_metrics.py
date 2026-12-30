@@ -12,6 +12,7 @@ from model_trial import summarize
 from multica_api import agent_task_pages, load, parallel_reads
 from native_contract import BOT_PAUSE_PREFIX, RUN_TERMINAL, scope_digest
 import run_metrics
+import dispatch_feedback
 import run_activity
 import solution_library
 from setup_workflow import matches_scope
@@ -240,6 +241,11 @@ def progress_summary(stats):
                              f"（{baseline['count']} 张）")
     if data.get("skipped_days") or data.get("truncated_days") or data.get("unavailable"):
         lines.append("本机调度记录存在缺失或截断，仅统计可核实的记录")
+    feedback = stats.get("feedback")
+    if feedback and feedback["actions"]:
+        counts = feedback["actions"]
+        lines.append(f"策略保护已生效，恢复轮换 {counts.get('rotate', 0)} 组，延长故障退避 "
+                     f"{counts.get('extend_retry', 0)} 组，恢复默认退避 {counts.get('restore_retry', 0)} 组")
     library = stats.get("solutions")
     if library:
         lines.append(f"已验证排查方案 {library['available']} 类，最近七天业务单带入建议 "
@@ -366,6 +372,7 @@ def metrics(home, state, data, api, start, end, now):
                 repair_effects=repair_effects(home, scope, end),
                 activity=run_activity.counts(home, scope, now.timestamp()),
                 solutions=solution_library.coverage(home, scope, state["control_issue"], now.timestamp()),
+                feedback=dispatch_feedback.report(dispatch_feedback.read(home, scope, state["control_issue"], now.timestamp())),
                 models=models, comparisons=compare_models(models),
                 trial_cumulative=trial, suggestions=recommendations(nodes))
 
