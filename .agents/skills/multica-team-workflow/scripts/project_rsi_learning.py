@@ -70,12 +70,51 @@ def effectiveness(data, now):
     return stats
 
 
+def regression_cases(data, now):
+    """Only the most recent repair per issue can request another diagnostic check."""
+    stop = now.timestamp()
+    latest = {}
+    for key, case in data.get("cases", {}).items():
+        if (not isinstance(case, dict) or not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key)
+                or not isinstance(case.get("issue"), str) or not case["issue"]):
+            continue
+        stamp = timestamp(case.get("applied_at"))
+        if stamp is None or not 0 <= stop - stamp < 7 * 86400:
+            continue
+        issue = case["issue"]
+        old = latest.get(issue)
+        if old is None or stamp > old[0]:
+            latest[issue] = (stamp, key)
+        elif stamp == old[0]:
+            latest[issue] = (stamp, None)
+    return {iid: key for iid, (_, key) in latest.items() if key and effect(data["cases"][key]) in BAD}
+
+
+def prior_failure(data, now, current):
+    """A concrete regression may recur at a different stage after a repair."""
+    key = regression_cases(data, now).get(current["issue"])
+    if not key:
+        return None
+    prior = data["cases"][key]
+    if key == obj(current.get("packet")).get("case"):
+        return None
+    result = dict(case=key, outcome=effect(prior), review_again=True, advisory_only=True)
+    try:
+        note = validate_learning(obj(prior.get("report")).get("learning"))
+    except (ValueError, TypeError):
+        return result
+    if note["root_cause"] != "unconfirmed":
+        result.update(root_cause=note["root_cause"], previous_proposal=preview(note["proposal"], 240),
+                      validation=preview(note["validation"], 240))
+    return result
+
+
 def _context_key(case):
     packet = obj(case.get("packet"))
     facts = obj(packet.get("facts"))
     runs = packet.get("runs") or []
     failure = obj(runs[0]).get("failure_class") if isinstance(runs, list) and runs else None
-    kinds = tuple(sorted(k for k in packet.get("labels", []) if isinstance(k, str) and k.startswith("mtw:type:")))
+    kinds = tuple(sorted(k for k in (packet.get("labels") or []) if isinstance(k, str) and k.startswith("mtw:type:")))
     return (_signature(case), kinds, failure, obj(facts.get("mtw_qa_retry")).get("reason"))
 
 
@@ -85,7 +124,8 @@ def _reusable(case, current):
     facts = obj(obj(current.get("packet")).get("facts"))
     if facts.get("mtw_human_action") or facts.get("mtw_qa_action"):
         return False
-    return bool(effect(case) in GOOD and case.get("verified_release") and case.get("resumed")
+    return bool(effect(case) in GOOD and re.fullmatch("[a-f0-9]{24}", str(case.get("verified_release")))
+                and case.get("resumed") is True
                 and obj(case.get("report")).get("action") == "patch")
 
 
@@ -102,9 +142,10 @@ def validate_learning(value):
 
 
 def _signature(case):
-    packet = case.get("packet") or {}
-    claim = obj((packet.get("facts") or {}).get("mtw_native_claim"))
-    return packet.get("cause"), claim.get("role"), claim.get("stage")
+    packet = obj(case.get("packet"))
+    claim = obj(obj(packet.get("facts")).get("mtw_native_claim"))
+    values = (packet.get("cause"), claim.get("role"), claim.get("stage"))
+    return tuple(v if isinstance(v, str) else None for v in values)
 
 
 def _groups(data, now, *, current=None):

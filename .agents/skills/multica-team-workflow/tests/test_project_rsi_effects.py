@@ -2,6 +2,7 @@
 import copy
 from datetime import datetime, timedelta, timezone
 import json
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -211,3 +212,78 @@ class RepairEffects(unittest.TestCase):
             path.write_text("not json", encoding="utf8")
             self.assertTrue(general_metrics.repair_effects(home, self.scope, self.now)["unavailable"])
             self.assertIsNone(learning.effectiveness(self.data(), self.now)["current"]["progress_pct"])
+
+    def test_verifier_feedback_is_bounded_and_redacts_before_clipping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            text = ("password=" + "private" * 32000 + "\nFAIL: test_regression\n"
+                    + "test passed\n" * 410 + "Authorization: Bearer do-not-emit\n")
+            (root / "verification.log").write_text(text, encoding="utf8")
+            (root / "node-verification.log").write_text("not ok 14 - browser\ntoken=hidden", encoding="utf8")
+            with patch.object(Path, "read_text", side_effect=AssertionError("unbounded read")):
+                report = cases.verifier_feedback(root, ValueError("validation failed"))
+            self.assertLessEqual(len(report), 9000)
+            self.assertIn("validation failed", report)
+            self.assertIn("FAIL: test_regression", report)
+            self.assertIn("not ok 14", report)
+            for secret in ("private", "do-not-emit", "hidden"):
+                self.assertNotIn(secret, report)
+
+    def test_recent_failed_repair_has_priority_but_never_overrides_focus_or_a_newer_fix(self):
+        c = self.example("recur")
+        self.example("old")
+        for key, row in self.items.items():
+            row.update(identifier="T-" + key, status="blocked", created_at=self.when(600 if key == "old" else 300),
+                       labels=[dict(name="mtw:need-human")])
+        data = self.data(c)
+        self.check(data)
+        report = dict(issues=[dict(issue="T-" + iid, cause="manual") for iid in self.items])
+        rows = list(self.items.values())
+        self.assertEqual(cases.choose(rows, report, data, self.now)[0]["id"], "recur")
+        info = learning.prior_failure(data, self.now, dict(issue="recur"))
+        self.assertTrue(info["review_again"])
+        self.assertEqual(info["outcome"], "reblocked")
+        self.assertNotIn("resolution", info)
+        with patch.dict(data, focus=dict(issue="old", until=self.now.timestamp()+600)):
+            self.assertEqual(cases.choose(rows, report, data, self.now)[0]["id"], "old")
+        self.assertEqual(learning.regression_cases(data, self.now + timedelta(days=8)), {})
+        current = dict(c, applied_at=self.when(2), outcome=dict(version=2, status="running"))
+        data["cases"]["b"*32] = current
+        self.assertEqual(learning.regression_cases(data, self.now), {})
+        self.assertIsNone(learning.prior_failure(data, self.now, dict(issue="recur")))
+
+    def test_independent_validation_rejects_test_changes_in_source_or_verified_copy(self):
+        for validation in ("candidate", "integrated"):
+            for target in ("original", "copy"):
+                for mutation in ("edit", "add", "remove"):
+                    with self.subTest(validation=validation, target=target, mutation=mutation), \
+                            tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp).resolve()
+                        source = root / "candidate"
+                        (source / "scripts").mkdir(parents=True)
+                        (source / "tests").mkdir()
+                        code = source / "scripts/native_dispatch.py"
+                        code.write_text("value = 0\n")
+                        runner = source / "tests/contracts.py"
+                        runner.write_text("pass\n")
+                        case = dict(base=cases.snapshot(source))
+                        code.write_text("value = 1\n")
+                        (source / "tests/test_rsi_sample.py").write_text("assert 1\n")
+
+                        def mutate(cmd, **kwargs):
+                            tests = source / "tests" if target == "original" else Path(cmd[2]).parent
+                            if mutation == "remove":
+                                (tests / "test_rsi_sample.py").unlink()
+                            elif mutation == "edit":
+                                (tests / "contracts.py").write_text("print('unchecked')\n")
+                            else:
+                                (tests / "test_rsi_extra.py").write_text("pass\n")
+                            return subprocess.CompletedProcess(cmd, 0)
+
+                        with patch.object(cases.subprocess, "run", side_effect=mutate), self.assertRaisesRegex(
+                                ValueError, "回归测试"):
+                            if validation == "candidate":
+                                cases.validate_patch(root, case)
+                            else:
+                                cases.recheck_snapshot(root, "f"*40)
+                        self.assertNotIn("verified_release", case)

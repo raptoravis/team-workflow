@@ -151,8 +151,11 @@ def main(argv=None):
             result = dict(case["packet"], budget_minutes=15 if focused else 12, max_tool_calls=48 if focused else 24,
                           role="diagnose_and_repair", paused_project=paused, read_only_project=state.get("repo_dir"), report_dir=str(case_dir(home, key)),
                           allowed_files=sorted(__import__("project_rsi_cases").EDITABLE))
-            from project_rsi_learning import summarize
-            result["root_cause_history"] = summarize(data, datetime.now(timezone.utc), current=case)
+            from project_rsi_learning import prior_failure, summarize
+            observed = datetime.now(timezone.utc)
+            result["root_cause_history"] = summarize(data, observed, current=case)
+            if previous := prior_failure(data, observed, case):
+                result["previous_repair"] = previous
         else:
             require(args.report_file, "需要报告文件")
             result = finish(home, args.report_file.absolute())

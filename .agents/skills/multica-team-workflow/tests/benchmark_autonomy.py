@@ -1,5 +1,6 @@
 """Offline latency and memory comparisons. No live Multica, GitHub or model calls."""
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 import tempfile
@@ -12,6 +13,7 @@ import check_runtime
 import native_dispatch as nd
 import native_verify as nv
 import project_rsi
+import project_rsi_cases
 import test_native_dispatch as dispatch
 import test_native_verify as verify
 import test_project_rsi as rsi_fixture
@@ -150,6 +152,43 @@ def inspect_issues(concurrent):
         fx.doCleanups()
 
 
+def followup_cases(grouped):
+    """Compare one read per case with a deduplicated scan using the same complete open inventory."""
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    state, active = dict(project="p", workspace="w"), {f"i-{i}" for i in range(4)}
+    cases, calls = {}, []
+    for n in range(24):
+        iid = f"i-{n % 12}"
+        case = dict(issue=iid, status="diagnosed", packet=dict(runs=[]))
+        if iid not in active:
+            case["outcome"] = dict(status="closed", issue_status="done", version=2, attributed=False,
+                                   runs=0, succeeded=0, at=now.isoformat())
+        cases[str(n)] = case
+
+    def read(kind, action, iid):
+        if kind != "issue" or action not in {"get", "runs"}:
+            raise RuntimeError("Unexpected operation during observation")
+        calls.append((action, iid))
+        time.sleep(.008)
+        if action == "runs":
+            return []
+        return dict(id=iid, workspace_id="w", project_id="p", status="todo" if iid in active else "done")
+
+    with patch.object(project_rsi_cases, "is_real_cli", return_value=grouped):
+        began = time.perf_counter()
+        if grouped:
+            project_rsi_cases.followup(None, state, read, dict(cases=cases), now, observed_open=active)
+        else:
+            for key, case in cases.items():
+                project_rsi_cases.followup(None, state, read, dict(cases={key: case}), now)
+        elapsed = time.perf_counter() - began
+    if (len(calls) != (8 if grouped else 32)
+            or any(case["outcome"]["status"] != ("awaiting_dispatch" if case["issue"] in active else "closed")
+                   or case.get("observation_pending") for case in cases.values())):
+        raise RuntimeError("Observation coverage changed")
+    return elapsed * 1000, dict(cases=len(cases), read_ms=8, serial_reads=32, parallel_reads=8, writes=0)
+
+
 def peak_kib(fn):
     tracemalloc.start()
     try:
@@ -175,4 +214,4 @@ def log_memory():
 if __name__ == "__main__":
     print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active), merge=compare(merge_dispatch),
                           verify=compare(verify_context), rsi=compare(inspect_issues),
-                          log_peak=log_memory()), indent=2))
+                          followup=compare(followup_cases), log_peak=log_memory()), indent=2))

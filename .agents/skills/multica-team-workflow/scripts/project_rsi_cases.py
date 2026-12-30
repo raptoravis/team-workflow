@@ -207,7 +207,7 @@ def packet(state, item, api):
                 usage=usage, repository=state["repository"], branch=state["branch"])
 
 
-def snapshot(source, target):
+def snapshot(source, target=None):
     """Pin workflow code and runtime images, excluding caches and local credentials."""
     require(source.is_dir() and source.resolve() == source, "MTW 源码路径无效")
     manifest = {}
@@ -220,9 +220,10 @@ def snapshot(source, target):
         if not path.is_file() or not (runtime_image or path.suffix in {".py", ".mjs", ".tmpl", ".md", ".txt", ".json"}):
             continue
         body = path.read_bytes()
-        dest = target / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(body)
+        if target is not None and target != source:
+            dest = target / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(body)
         manifest[rel.as_posix()] = hashlib.sha256(body).hexdigest()
     return manifest
 
@@ -387,8 +388,10 @@ def choose(items, report, data, now):
                   if d["cause"] in {"worker_reported_human", "qa_reported_human", "manual",
                       "infrastructure_retry_exhausted", "qa_exhausted_wait_guard", "qa_exhausted_wait_fixture",
                       "ci_origin_now_green", "wait_guard", "wait_fixture", "long_run", "handoff", "queue", "await_dispatch"}}
+    rechecks = learning.regression_cases(data, now)
     ordered = sorted((r for r in items if r["identifier"] in candidates),
-                     key=lambda r: (not rsi_queue.pending(r), HUMAN not in labels(r), r["created_at"], r["id"]))
+                     key=lambda r: (not rsi_queue.pending(r), HUMAN not in labels(r), r["id"] not in rechecks,
+                                    r["created_at"], r["id"]))
     focus = data.get("focus")
     if focus and not focus.get("case") and focus["until"] > now.timestamp():
         selected = [r for r in items if r["id"] == focus["issue"]]
@@ -772,13 +775,22 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
 
 
 def verifier_feedback(root, error):
+    from check_runtime import log_tail
     parts = [preview(str(error), 400)]
     for name in ("verification.log", "node-verification.log"):
         path = root / name
-        if path.is_file() and path.resolve() == path:
-            text = path.read_text(encoding="utf8", errors="replace")
-            parts.append(name + "\n" + preview(text[-6500:], 6500))
-    return "\n".join(parts)[-9000:]
+        try:
+            if not path.is_file() or path.resolve() != path:
+                continue
+            # Redact complete lines before clipping. Keep the first diagnostic from
+            # the bounded tail even if a long test summary would normally hide it.
+            safe = preview(log_tail(path, lines=600), 65536)
+            failures = [line[:260] for line in safe.splitlines() if re.match(
+                r"^\s*(?:FAIL:|ERROR:|AssertionError|not ok |✖ |failureType:|error:)", line)]
+            parts.append("\n".join([name, *dict.fromkeys(failures[:6]), safe[-2450:]]))
+        except (OSError, ValueError, RuntimeError):
+            parts.append(name + " unavailable")
+    return "\n".join(parts)[:9000]
 
 
 def revision_candidate(home, state, binding, data, api, report, now, authorize):
@@ -812,7 +824,7 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
                 if before and hashlib.sha256(body).hexdigest() == before:
                     continue
                 # Never overwrite a source edit made while the previous model ran.
-                if before and base.get(rel) != before:
+                if base.get(rel) != before:
                     continue
                 target = repair_git.candidate(root) / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1108,6 +1120,12 @@ def patch_hashes(changed):
     return {rel: hashlib.sha256(body).hexdigest() for rel, body in changed.items()}
 
 
+def _unchanged_tests(folder, manifest):
+    expected = {name[6:]: value for name, value in manifest.items() if name.startswith("tests/")}
+    tests = folder / "tests"
+    return snapshot(tests) == expected if tests.is_dir() else not expected
+
+
 def validate_patch(root, case):
     from runtime_bundle import _files, _version
     candidate = repair_git.candidate(root)
@@ -1161,6 +1179,8 @@ def validate_patch(root, case):
         require(result.returncode == 0, "候选未通过 QA 浏览器保护回归测试")
     require(_files(candidate, use_cache=False) == runtime_before == _files(verified, use_cache=False),
             "验证期间候选运行代码发生变化")
+    require(_unchanged_tests(candidate, manifest) and _unchanged_tests(verified, manifest),
+            "验证期间回归测试或测试入口发生变化")
     case["verified_release"] = _version(runtime_before)
     return changed
 
@@ -1171,7 +1191,7 @@ def recheck_snapshot(root, tip):
     candidate = repair_git.candidate(root)
     files = _files(candidate, use_cache=False)
     verified = Path(tempfile.mkdtemp(prefix="main-recheck-" + tip[:12] + "-", dir=root)) / "multica-team-workflow"
-    snapshot(candidate, verified)
+    manifest = snapshot(candidate, verified)
     with (root / "main-recheck.log").open("wb") as output:
         result = subprocess.run([sys.executable, "-B", str(verified / "tests/contracts.py"), "all"],
                                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=1200)
@@ -1184,6 +1204,8 @@ def recheck_snapshot(root, tip):
             require(result.returncode == 0, "最新 main 未通过 Node 回归复验")
     require(_files(candidate, use_cache=False) == files == _files(verified, use_cache=False),
             "复验期间候选发生变化")
+    require(_unchanged_tests(candidate, manifest) and _unchanged_tests(verified, manifest),
+            "复验期间回归测试或测试入口发生变化")
     return _version(files)
 
 
