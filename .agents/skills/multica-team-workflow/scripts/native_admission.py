@@ -13,6 +13,17 @@ from native_contract import (
 )
 
 
+class GitHubReadUnavailable(RuntimeError):
+    """A missing read-only snapshot cannot establish an adverse result."""
+
+
+def comparison_is_ancestor(snapshot):
+    status = snapshot.get("status") if isinstance(snapshot, dict) else None
+    if status not in ("ahead", "identical", "behind", "diverged"):
+        raise GitHubReadUnavailable("Incomplete commit comparison")
+    return status in ("ahead", "identical")
+
+
 def negative_checks(args, result):
     """Some gh versions emit a valid checks table and exit 1/8 for failed/pending.
 

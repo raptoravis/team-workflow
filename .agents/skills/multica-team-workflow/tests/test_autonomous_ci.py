@@ -1,0 +1,222 @@
+"""End-to-end checks for PR state changes between independent worker and dispatcher reads."""
+import json
+from datetime import timedelta
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import env_isolation  # noqa: E402,F401
+import native_dispatch as nd
+import native_verify as nv
+import test_native_dispatch as dispatch
+import test_native_verify as verify
+from native_contract import ci_decision, ci_settings
+
+
+GREEN = {"name": "Skill validation", "state": "SUCCESS"}
+
+
+class AutonomousCI(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.fixture = dispatch.NativeDispatchTests()
+        self.verifier = verify.NativeVerifyTests()
+
+    def dispatch(self, io):
+        runner = nd.NativeDispatcher(io.config, mode="dev", io=io)
+        runner.runtime_home = self.home
+        return runner.run()
+
+    def test_partial_ci_registration_observes_open_and_merged_heads_without_authorizing_them(self):
+        for merged in (False, True):
+            with self.subTest(merged=merged):
+                cfg, io = self.fixture._merged_issue() if merged else self.fixture._merge_ready()
+                cfg["ci_checks"] = ["Skill validation", "Build"]
+                checks = ("pr", "checks", "905") if merged else ("pr", "checks")
+                item = io.issues["bug-same-tree" if merged else "bug-ci"]
+                report = self.dispatch(io)
+                self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                self.assertEqual((report["waiting"], report["closed"], report["dispatched"]), (1, 0, 0))
+                self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+                io.gh_responses[checks].append(dict(name="Build", state="SUCCESS"))
+                report = self.dispatch(io)
+                self.assertEqual(report["closed" if merged else "dispatched"], 1)
+
+    def test_missing_check_grace_is_bounded_and_never_waives_a_policy(self):
+        for variant in ("partial", "duplicate", "unknown", "skipped", "malformed"):
+            with self.subTest(variant=variant):
+                cfg, io = self.fixture._merge_ready()
+                cfg["ci_checks"] = ["Skill validation", "Build"]
+                rows = io.gh_responses["pr", "checks"]
+                if variant == "duplicate":
+                    rows.append(dict(GREEN))
+                if variant in ("unknown", "skipped"):
+                    rows.append(dict(name="Build", state=variant.upper()))
+                if variant == "malformed":
+                    rows.append({})
+                settings = ci_settings("configured", cfg["ci_checks"])
+                self.assertEqual(ci_decision(settings, rows, current=True), "human")
+                report = self.dispatch(io)
+                item = io.issues["bug-ci"]
+                if variant == "partial":
+                    self.assertEqual(report["waiting"], 1)
+                    io.now_dt += timedelta(seconds=nd.CHECK_REGISTRATION_SECONDS)
+                    self.dispatch(io)
+                self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+
+    def test_merged_while_verify_was_waiting_for_ci_uses_normal_post_merge_checks(self):
+        for changed in (False, True):
+            _, io = self.fixture._merged_issue()
+            item = io.issues["bug-same-tree"]
+            meta = item["metadata"]
+            ticket = meta["mtw_ticket"]
+            item["assignee_id"] = "agent-verify"
+            meta.update(mtw_result=ticket + ":awaiting_ci", mtw_native_wait="ci",
+                        mtw_native_claim=json.dumps(dict(role="verify", agent="agent-verify", ticket=ticket,
+                            run_id="r", state="assigned", stage="mtw:verify:ci", input=meta["mtw_published"])))
+            io.runs[item["id"]] = [dict(id="r", agent_id="agent-verify", status="completed")]
+            if changed:
+                io.gh_responses["pr", "view", "905"]["headRefOid"] = dispatch.SHA_TIP
+            self.assertEqual(self.dispatch(io)["closed"], int(not changed))
+            self.assertFalse(any(c[:2] == ("pr", "merge") for c in io.gh_calls))
+            self.assertEqual(nd.NEED_HUMAN_LABEL in nd.issue_labels(item), changed)
+
+    def test_incomplete_comparison_never_claims_history_rewrite(self):
+        _, io = self.fixture._merge_ready()
+        key = f"compare/{dispatch.SHA_BASE}...{dispatch.SHA_TIP}"
+        io.gh_responses[key] = {}
+        report = self.dispatch(io)
+        self.assertEqual(report["waiting"], 1)
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(io.issues["bug-ci"]))
+        io.gh_responses[key] = {"status": "ahead"}
+        self.assertEqual(self.dispatch(io)["dispatched"], 1)
+
+    def test_same_base_does_not_override_github_conflict_or_unknown_state(self):
+        for state, mergeable, target in (("UNKNOWN", "UNKNOWN", None), ("DIRTY", "CONFLICTING", "agent-dev")):
+            _, io = self.fixture._merge_ready()
+            io.gh_responses["git/ref/heads/dev"] = dict(object=dict(sha=dispatch.SHA_BASE))
+            io.gh_responses["pr", "view"].update(mergeable=mergeable, mergeStateStatus=state)
+            self.dispatch(io)
+            self.assertEqual(io.issues["bug-ci"]["assignee_id"], target)
+            self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+
+    def test_verify_defers_empty_checks_to_dispatch_and_never_merges(self):
+        for state in ("OPEN", "MERGED"):
+            io, ticket = self.verifier._seed_ci_merge(self.home)
+            io.gh_state["pr_view"]["910"].update(state=state, mergeCommit={"oid": verify.SHA_MERGED})
+            io.gh_state["pr_checks"] = []
+            result = self.verifier._make_verifier(io).ci()
+            expected = "awaiting_ci" if state == "OPEN" else "awaiting_merge"
+            self.assertEqual(result["outcome"], expected)
+            self.assertEqual(io.issues[verify.ISSUE_ID]["metadata"]["mtw_result"], ticket + ":" + expected)
+            self.assertFalse(io.gh_state["merged_calls"])
+
+    def test_transient_branch_protection_read_never_means_unprotected(self):
+        io, ticket = self.verifier._seed_ci_merge(self.home)
+        meta = io.issues[verify.ISSUE_ID]["metadata"]
+        claim = dict(json.loads(meta["mtw_native_claim"]), ci_mode="strict", ci_checks=[])
+        meta["mtw_native_claim"] = json.dumps(claim)
+        original = io.gh
+
+        def fail(*args, **kwargs):
+            if args[0] == "api" and args[1].endswith("/protection"):
+                raise RuntimeError("HTTP 503 secret-canary")
+            return original(*args, **kwargs)
+
+        io.gh = fail
+        with patch.object(nv.time, "sleep"):
+            result = self.verifier._make_verifier(io).ci()
+        self.assertEqual(result["outcome"], "retry")
+        self.assertNotIn("secret-canary", str(result))
+        self.assertEqual(meta["mtw_result"], ticket + ":retry")
+        self.assertFalse(io.gh_state["merged_calls"])
+
+    def test_mergeability_poll_revalidates_pr_target_and_checks(self):
+        for fault in ("draft", "wrong_pr", "foreign", "wrong_branch", "retarget", "failed", "pending"):
+            with self.subTest(fault=fault):
+                io, _ = self.verifier._seed_ci_merge(self.home)
+                pr = io.gh_state["pr_view"]["910"]
+                pr.update(mergeable="UNKNOWN")
+
+                def change(_):
+                    pr.update(mergeable="MERGEABLE")
+                    if fault == "failed":
+                        io.gh_state["pr_checks"] = [dict(GREEN, state="FAILURE")]
+                    elif fault == "pending":
+                        io.gh_state["pr_checks"] = [dict(GREEN, state="PENDING")]
+                    else:
+                        pr.update({"draft": dict(isDraft=True), "wrong_pr": dict(number=911),
+                                   "foreign": dict(isCrossRepository=True), "wrong_branch": dict(headRefName="other"),
+                                   "retarget": dict(baseRefName="other")}[fault])
+                with patch.object(nv.time, "sleep", side_effect=change):
+                    result = self.verifier._make_verifier(io).ci()
+                self.assertEqual(result["outcome"], "reject" if fault == "failed" else "awaiting_ci")
+                self.assertFalse(io.gh_state["merged_calls"])
+
+    def test_uncertain_merge_rechecks_ticket_hold_ci_and_tip_before_one_retry(self):
+        for fault in ("hold", "slot", "owner", "head", "tip", "checks", "timeout"):
+            with self.subTest(fault=fault):
+                io, ticket = self.verifier._seed_ci_merge(self.home)
+                ctrl = io.issues[verify.CTRL_ID]["metadata"]
+                item = io.issues[verify.ISSUE_ID]
+                calls = []
+                original = io.gh
+
+                def merge(*args, **kwargs):
+                    if args[:2] != ("pr", "merge"):
+                        return original(*args, **kwargs)
+                    calls.append(args)
+                    if fault == "timeout":
+                        raise subprocess.TimeoutExpired("gh", 90)
+                    raise RuntimeError("secret-canary: EOF")
+
+                def change(_):
+                    if fault == "hold":
+                        ctrl["mtw_native_operator_hold"] = "paused"
+                    if fault == "slot":
+                        del ctrl[nd.MERGE_SLOT_KEY]
+                    if fault == "owner":
+                        item["assignee_id"] = "another"
+                    if fault == "head":
+                        io.gh_state["pr_view"]["910"]["headRefOid"] = verify.SHA_BASE
+                    if fault == "tip":
+                        io.gh_state["ref_sha"] = verify.SHA_TIP
+                    if fault == "checks":
+                        io.gh_state["pr_checks"] = [dict(GREEN, state="PENDING")]
+
+                io.gh = merge
+                with patch.object(nv.time, "sleep", side_effect=change):
+                    result = self.verifier._make_verifier(io).ci()
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("secret-canary", str(result))
+                self.assertTrue(item["metadata"]["mtw_merge_request"].startswith(ticket + "|"))
+                if fault in {"owner", "slot", "hold"}:
+                    self.assertTrue(result["stop_immediately"])
+                    self.assertNotIn("mtw_result", item["metadata"])
+
+    def test_unavailable_comparison_is_not_cached_and_verified_ancestry_is_reused(self):
+        cfg, io = self.fixture._merge_ready()
+        d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        key = f"compare/{dispatch.SHA_BASE}...{dispatch.SHA_TIP}"
+        io.gh_responses[key] = {"status": "unknown"}
+        with self.assertRaises(nd.GitHubReadUnavailable):
+            d._gh_is_ancestor(dispatch.SHA_BASE, dispatch.SHA_TIP)
+        io.gh_responses[key] = {"status": "ahead"}
+        for _ in range(3):
+            self.assertTrue(d._gh_is_ancestor(dispatch.SHA_BASE, dispatch.SHA_TIP))
+        self.assertEqual(len(io.gh_calls), 2)
+
+    def test_github_timeout_classification_is_limited_to_reads(self):
+        io = nv.VerifyIO(workspace_id="ws")
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 90)) as run:
+            with self.assertRaises(nd.GitHubReadUnavailable):
+                io.gh("pr", "view", "1")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                io.gh("pr", "merge", "1")
+            self.assertEqual(run.call_count, 2)

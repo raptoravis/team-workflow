@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from native_admission import GitHubReadUnavailable
 from native_contract import (CATALOG_LABEL, CREATOR_ROUTE_LABEL, MERGE_SLOT_KEY, PR_MERGE_STAGE, RUN_TERMINAL, POLICY,
                              parse_ticket, parse_pr_request, parse_published, valid_sha, merge_slot_action,
                              QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL,
@@ -38,10 +39,6 @@ def issue_labels(item):
 def issue_meta(item):
     meta = item.get("metadata")
     return meta if isinstance(meta, dict) else {}
-
-
-class GitHubReadUnavailable(RuntimeError):
-    """One item's read-only evidence is temporarily unavailable."""
 
 
 def _merge_history(d, iid, claim):

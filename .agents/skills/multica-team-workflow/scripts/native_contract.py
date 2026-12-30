@@ -1,5 +1,6 @@
 """Compile the native Agent's policy. This module is installation/test code, never a scheduler."""
 
+from collections import Counter
 import hashlib
 import json
 import re
@@ -485,7 +486,7 @@ POLICY = {
         "verify:reverify": {"status": "in_review", "stage": "mtw:verify:stage-2", "failure": False,
                             "requires": ["mtw:verify:stage-2"]},
         "verify:awaiting_ci": {"wait": "ci", "failure": False,
-                               "requires": ["mtw:verify:ci"], "evidence": "published", "pr_states": ["OPEN"]},
+                               "requires": ["mtw:verify:ci"], "evidence": "published", "pr_states": ["OPEN", "MERGED"]},
         "verify:awaiting_merge": {"wait": "merge", "failure": False,
                                   "requires": ["mtw:verify:ci"], "evidence": "published", "pr_states": ["OPEN", "MERGED"]},
     },
@@ -877,6 +878,13 @@ def base_drift_action(ci_mode, *, same_base, base_is_ancestor, clean_merge=None,
     if base_is_ancestor is not True:
         return "human"
     if same_base is True:
+        # Equality proves ancestry, not that the actual remote PR can merge.
+        if mergeable == "UNKNOWN" or merge_state == "UNKNOWN":
+            return "wait"
+        if mergeable == "CONFLICTING" or merge_state in ("DIRTY", "BEHIND"):
+            return "outdated"
+        if mergeable not in (None, "MERGEABLE"):
+            return "human"
         return "ok"
     if ci_mode == "strict":
         return "outdated"
@@ -897,6 +905,20 @@ def base_drift_action(ci_mode, *, same_base, base_is_ancestor, clean_merge=None,
     return "human"
 
 
+def incomplete_check_registration(settings, rows, *, protected):
+    """An empty or still growing check list can wait, but can never pass CI."""
+    mode = settings["ci_mode"]
+    if mode == "strict":
+        return protected is True and rows == []
+    if mode != "configured" or not isinstance(rows, list):
+        return False
+    if not all(isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"].strip()
+               and r.get("state") == "SUCCESS" for r in rows):
+        return False
+    names = {r["name"] for r in rows}
+    return len(names) == len(rows) and bool(set(settings["ci_checks"]) - names)
+
+
 def ci_decision(settings, rows, *, current, protected=False):
     """Spec for a complete, current PR check snapshot. Strict rows are required checks only."""
     mode = settings["ci_mode"]
@@ -913,13 +935,13 @@ def ci_decision(settings, rows, *, current, protected=False):
             not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"]
             or not isinstance(row.get("state"), str) for row in rows):
         return "human"
-    names = [row["name"] for row in rows]
-    if any(names.count(name) > 1 for name in expected):
+    names = Counter(row["name"] for row in rows)
+    if any(names[name] > 1 for name in expected):
         return "human"
     states = {row.get("state") for row in rows}
     if "FAILURE" in states:
         return "reject"
-    if any(names.count(name) != 1 for name in expected):
+    if any(names[name] != 1 for name in expected):
         if states & {"PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}:
             return "awaiting_ci"
         return "human"
@@ -1075,7 +1097,7 @@ MERGE_TRANSITIONS = {
     "verify:outdated": {"status": "todo", "stage": None, "failure": False,
                        "requires": [PR_MERGE_STAGE]},
     "verify:awaiting_ci": {"wait": "ci", "failure": False, "requires": [PR_MERGE_STAGE],
-                          "evidence": "pr_request", "pr_states": ["OPEN"]},
+                          "evidence": "pr_request", "pr_states": ["OPEN", "MERGED"]},
     "verify:awaiting_merge": {"wait": "merge", "failure": False, "requires": [PR_MERGE_STAGE],
                              "evidence": "pr_request", "pr_states": ["OPEN", "MERGED"]},
     "verify:reject": {"status": "todo", "stage": None, "failure": True,

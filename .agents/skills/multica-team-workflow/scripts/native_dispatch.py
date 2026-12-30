@@ -23,7 +23,7 @@ import dispatch_recovery
 import technical_handoff
 import rsi_queue
 import external_intake
-from dispatch_recovery import GitHubReadUnavailable, issue_labels, issue_meta, parse_iso, parse_json_str
+from dispatch_recovery import issue_labels, issue_meta, parse_iso, parse_json_str
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -35,7 +35,8 @@ from issue_workspace import MARKER as ISSUE_WORKTREE_LINE, same_workspace_path, 
 from general_capacity import capacity
 import qa_paths
 import queue_drain
-from native_admission import branch_push_runs, ci_origin_blocker, negative_checks, source_type_blocker, stage_one_blocker
+from native_admission import (GitHubReadUnavailable, branch_push_runs, ci_origin_blocker,
+                              comparison_is_ancestor, negative_checks, source_type_blocker, stage_one_blocker)
 from feature_catalog import (
     PART_KEY,
     PRIORITY_LABELS,
@@ -105,6 +106,7 @@ from native_contract import (
     latest_branch_runs,
     branch_ci_grant,
     ci_decision,
+    incomplete_check_registration,
     ci_settings,
     encode_work_window,
     effective_work_mode,
@@ -4288,8 +4290,14 @@ class NativeDispatcher:
     def _gh_is_ancestor(self, base_sha, head_sha):
         if base_sha == head_sha:
             return True
+        key = ("ancestor", base_sha, head_sha)
+        if key in self._gh_cache:
+            return self._gh_cache[key]
         cmp_data = self._read_github("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
-        return isinstance(cmp_data, dict) and cmp_data.get("status") in ("ahead", "identical")
+        result = comparison_is_ancestor(cmp_data)
+        if valid_sha(base_sha) and valid_sha(head_sha):
+            self._gh_cache[key] = result
+        return result
 
     def _gh_pr_view(self, pr_num):
         return self._read_github(
@@ -4607,9 +4615,12 @@ class NativeDispatcher:
             ):
                 return None, "pr_merged_verification_failed"
             rows = self._gh_pr_checks(pr_num)
-            ci_res = ci_decision(self.ci_policy, rows, current=True, protected=self._gh_strict_branch_protected())
+            protected = self._gh_strict_branch_protected()
+            ci_res = ci_decision(self.ci_policy, rows, current=True, protected=protected)
             if ci_res in ("retry", "awaiting_ci"):
                 return None, "github_check_pending"
+            if ci_res == "human" and self._checks_registering(item, rows, pr_num, req["head"], protected):
+                return None, "github_checks_registering"
             if ci_res not in ("pass", "not_requested"):
                 return None, "pr_merged_ci_failed"
             return merged_meta, None
@@ -4769,6 +4780,8 @@ class NativeDispatcher:
             return
 
         ev, err = self._validate_dev_evidence(item, role, result, ticket, stage, claim=claim)
+        if err == "github_checks_registering":
+            return  # Already recorded with the PR number and exact head as scope.
         if err == "github_check_pending":
             self._wait_for_evidence(item, err)
             return
@@ -4797,7 +4810,8 @@ class NativeDispatcher:
                 self._escalate_human(item, f"missing_wait_marker:{wait_kind}", ticket=ticket, consume=True)
                 return
             # Waiting for CI (or manual merge without an inflight request) must not keep holding the merge slot.
-            if wait_kind == "ci" or (wait_kind == "merge" and pr_state == "OPEN" and not self._has_inflight_merge_request(meta, ticket)):
+            if (pr_state == "OPEN" and not self._has_inflight_merge_request(meta, ticket)
+                    and wait_kind in ("ci", "merge")):
                 self._release_merge_slot_if_held(ticket)
             next_val = f"{ticket}|{stage}|{meta.get('mtw_published', '')}" if stage == "mtw:verify:ci" else None
             ready = self._complete_handoff(
@@ -4918,8 +4932,8 @@ class NativeDispatcher:
 
     def _checks_registering(self, item, rows, pr_num, head, protected):
         # The delivery ticket predates both the push and PR creation. Start the
-        # grace period at the first empty snapshot for this specific PR head.
-        if rows != [] or (self.ci_policy["ci_mode"] == "strict" and not protected):
+        # grace period at the first incomplete snapshot for this specific PR head.
+        if not incomplete_check_registration(self.ci_policy, rows, protected=protected):
             return False
         scope = f"{pr_num}:{head}"
         now = int(self.io.now().timestamp())
@@ -5029,6 +5043,8 @@ class NativeDispatcher:
             )
             rows = prefetched_checks if prefetched_checks is not None else self._gh_pr_checks(pr_num)
             ci_res = ci_decision(self.ci_policy, rows, current=(pr.get("headRefOid") == commit), protected=is_protected)
+            if ci_res == "human" and self._checks_registering(item, rows, pr_num, commit, is_protected):
+                return
             if ci_res in ("retry", "awaiting_ci"):
                 return self._wait_for_evidence(item, "github_check_pending")
             ci_passed = ci_res in ("pass", "not_requested")
@@ -5878,6 +5894,8 @@ class NativeDispatcher:
             merged_sha = (pr.get("mergeCommit") or {}).get("oid") or ""
             rows = self._gh_pr_checks(pr_num)
             ci_res = ci_decision(self.ci_policy, rows, current=(pr.get("headRefOid") == req["head"]), protected=is_protected)
+            if ci_res == "human" and self._checks_registering(item, rows, pr_num, req["head"], is_protected):
+                return
             if ci_res in ("retry", "awaiting_ci"):
                 return self._wait_for_evidence(item, "github_check_pending")
             if (
