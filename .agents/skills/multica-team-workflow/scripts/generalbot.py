@@ -17,6 +17,7 @@ import general_followup as followup
 import general_quality as quality
 import general_metrics
 import run_metrics
+import run_activity
 from general_project import project_report
 from installation_lock import installation_lock
 from multica_api import QA_TITLE_PREFIX, check_scope, cli, hydrate_descriptions, hydrate_instructions, load, parallel_reads
@@ -784,6 +785,7 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
     if mode in ("quality", "commits", "release"):
         result["summary"] = []
     if mode in ("overview", "patrol"):
+        data["run_activity"] = run_activity.load(home, scope_digest(state), now.timestamp())
         data["runs"], data["unchecked"] = (
             followup.collect_runs(state, data, history, api, now, issue, check_rules=check_rules)
             if not check_rules else followup.collect_runs(state, data, history, api, now, issue)

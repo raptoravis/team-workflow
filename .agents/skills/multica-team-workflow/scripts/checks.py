@@ -43,6 +43,18 @@ def _validate_commands(commands, path):
         raise ValueError(f"Replace placeholder checks in {path}")
 
 
+def _relative_path(value):
+    if not isinstance(value, str) or not value or any(c in value for c in ("\0", "\n", "\r")):
+        return None
+    value = value.replace("\\", "/")
+    while value.startswith("./"):
+        value = value[2:]
+    if (not value or value.startswith("/") or re.match("^[A-Za-z]:", value)
+            or any(part in ("", ".", "..") for part in value.removesuffix("/").split("/"))):
+        return None
+    return value
+
+
 def _validate_scoped_commands(scoped, path):
     if scoped is None:
         return []
@@ -61,7 +73,10 @@ def _validate_scoped_commands(scoped, path):
         ):
             raise ValueError(f"Invalid scoped_commands[{idx}].paths in {path}")
         _validate_commands(cmds, path)
-        cleaned.append({"paths": [p.replace("\\", "/").lstrip("./") for p in paths], "commands": cmds})
+        normalized = [_relative_path(p) for p in paths]
+        if not all(normalized):
+            raise ValueError(f"Invalid scoped_commands[{idx}].paths in {path}")
+        cleaned.append({"paths": normalized, "commands": cmds})
     return cleaned
 
 
@@ -139,9 +154,13 @@ def select_commands_for_paths(spec, changed_paths=None):
         for group in scoped:
             selected.extend(group["commands"])
         return selected
-    norm_changed = [p.replace("\\", "/").lstrip("./") for p in changed_paths if isinstance(p, str) and p.strip()]
+    norm_changed = [_relative_path(p) for p in changed_paths]
+    if not all(norm_changed):
+        return select_commands_for_paths(spec, None)
     for group in scoped:
-        prefixes = group["paths"]
+        prefixes = [_relative_path(p) for p in group["paths"]]
+        if not prefixes or not all(prefixes):
+            return select_commands_for_paths(spec, None)
         matched = False
         for cp in norm_changed:
             for pref in prefixes:

@@ -12,6 +12,9 @@ from model_trial import summarize
 from multica_api import agent_task_pages, load, parallel_reads
 from native_contract import BOT_PAUSE_PREFIX, RUN_TERMINAL, scope_digest
 import run_metrics
+import dispatch_feedback
+import run_activity
+import solution_library
 from setup_workflow import matches_scope
 
 ADMIN_ROLES = {"issue": ("issue",), "testcase": ("testcase", "test"), "scan": ("scan", "feature")}
@@ -238,6 +241,19 @@ def progress_summary(stats):
                              f"（{baseline['count']} 张）")
     if data.get("skipped_days") or data.get("truncated_days") or data.get("unavailable"):
         lines.append("本机调度记录存在缺失或截断，仅统计可核实的记录")
+    feedback = stats.get("feedback")
+    if feedback and feedback["actions"]:
+        counts = feedback["actions"]
+        lines.append(f"策略保护已生效，恢复轮换 {counts.get('rotate', 0)} 组，延长故障退避 "
+                     f"{counts.get('extend_retry', 0)} 组，恢复默认退避 {counts.get('restore_retry', 0)} 组")
+    library = stats.get("solutions")
+    if library:
+        lines.append(f"已验证排查方案 {library['available']} 类，最近七天业务单带入建议 "
+                     f"{current.get('verified_pattern_assignments', 0)} 次")
+    activity = stats.get("activity") or {}
+    if activity:
+        lines.append(f"近期执行观测 {sum(activity.values())} 项，连续无新进展 {activity.get('quiet', 0)} 项，"
+                     f"等待工具返回 {activity.get('tool_pending', 0)} 项")
     effects = (stats.get("repair_effects") or {}).get("current")
     if effects and effects["issues"]:
         lines.append(f"修复后有执行证据的工单 {effects['assessed']} 张，"
@@ -350,10 +366,15 @@ def metrics(home, state, data, api, start, end, now):
         tokens[field] = dict(total=total if measured else None, measured=measured)
     resources = dict(runs=sum(m["runs"] for m in models), tokens=tokens,
                      partial=any(n.get("partial") or n.get("unavailable") for n in nodes))
+    snapshot = run_metrics.controller_history(home, scope)
+    tuning = dispatch_feedback.read(home, scope, state["control_issue"], now.timestamp(), snapshot=snapshot)
     return dict(start=start.isoformat(), end=end.isoformat(), workers=nodes,
                 progress=progress(home, scope, state["control_issue"], end), resources=resources,
                 bottlenecks=run_metrics.bottlenecks(role_runs, partial=resources["partial"]),
                 repair_effects=repair_effects(home, scope, end),
+                activity=run_activity.counts(home, scope, now.timestamp(), snapshot=snapshot),
+                solutions=solution_library.coverage(home, scope, state["control_issue"], now.timestamp(), snapshot=snapshot),
+                feedback=dispatch_feedback.report(tuning),
                 models=models, comparisons=compare_models(models),
                 trial_cumulative=trial, suggestions=recommendations(nodes))
 

@@ -20,6 +20,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import dispatch_metrics
+import dispatch_feedback
+import run_activity
+from run_metrics import controller_history
+import solution_library
 import worker_routing
 import dispatch_recovery
 import human_guidance
@@ -757,6 +761,12 @@ class NativeDispatcher:
         self._role_pool_alerted = set()
         self._waited_for_worker = False
         self._observations = None
+        self._recent_activity = None
+        self._solutions = None
+        self._tuning = None
+        self._history_view = None
+        self._route_tags = {}
+        self._retry_tags = {}
         self._drain_started_in_pass = False
         self._work_window_notified = False
 
@@ -794,6 +804,20 @@ class NativeDispatcher:
             if row:
                 if kind == "assigned" and reason in worker_routing.REASONS:
                     row["selection"] = reason
+                if kind == "assigned" and claim and claim.get("agent") and not claim.get("trial"):
+                    group = self._route_tags.pop((item["id"], claim["agent"]), None)
+                    if group:
+                        row["route_key"] = group
+                    previous = parse_ticket(claim.get("previous_ticket"))
+                    if (previous and previous["agent"] == claim["agent"] and previous["role"] == claim["role"]
+                            and claim.get("retry_kind") in ("network", "environment")):
+                        row["retry_key"] = dispatch_feedback.retry_key(
+                            claim["role"], claim.get("stage"), claim["agent"],
+                            self._worker_runtime_id(claim["agent"]), claim["retry_kind"])
+                elif kind == "retry":
+                    tag = self._retry_tags.pop((item["id"], issue_meta(item).get("mtw_ticket")), None)
+                    if tag:
+                        row.update(tag)
                 self._observations.append(row)
         except dispatch_metrics.ERRORS:
             self._note("progress_observation_unavailable")
@@ -803,6 +827,27 @@ class NativeDispatcher:
         entry = {"id": item_id, "reason": reason}
         if len(blocked) < 50 and entry not in blocked:
             blocked.append(entry)
+
+    def _advisory_history(self):
+        if self._observations is None:
+            return None
+        if self._history_view is None:
+            self._history_view = controller_history(self.runtime_home, self.scope)
+        return self._history_view
+
+    def _activity_for(self, iid, claim, run):
+        if self._recent_activity is None:
+            self._recent_activity = run_activity.load(self.runtime_home, self.scope, self.io.now().timestamp(),
+                                                      snapshot=self._advisory_history())
+        return run_activity.lookup(self._recent_activity, self.scope, iid, claim, run)
+
+    def _tuning_rules(self):
+        if self.dry_run or self._observations is None or not self.runtime_home:
+            return {}
+        if self._tuning is None:
+            self._tuning = dispatch_feedback.read(self.runtime_home, self.scope, self.control_id,
+                                                  self.io.now().timestamp(), snapshot=self._advisory_history())
+        return self._tuning
 
     # ------------------------------------------------------------------
     # Feishu notifications (strictly non-blocking)
@@ -2522,7 +2567,8 @@ class NativeDispatcher:
             agents, runtimes = inventory["agents"], inventory["runtimes"]
             if self.mode != "audit" and any(len(pool) > 1 for pool in self.pools.values()):
                 stamp = self.io.now().timestamp()
-                known = self._routing_issues | worker_routing.recent_issues(self.runtime_home, self.scope, stamp)
+                known = self._routing_issues | worker_routing.recent_issues(
+                    self.runtime_home, self.scope, stamp, snapshot=self._advisory_history())
                 if len(known) >= worker_routing.MIN_ISSUES:
                     actual = {a["id"]: a.get("runtime_id") for a in agents}
                     self._routing_history = {
@@ -2997,6 +3043,13 @@ class NativeDispatcher:
             complex_work = bool(retry_agent or parse_attempt(labels) or CI_REPAIR_LABEL in labels or len(_paths(item)) >= 8)
             chosen, reason = worker_routing.choose(tied, self._worker_profiles, complex_work=complex_work,
                                                    last=last, retry_agent=retry_agent)
+            if (self._observations is not None and len(tied) > 1 and not self.config.get("model_trial")
+                    and all(self._worker_profiles.get(w["id"]) for w in tied)):
+                group = dispatch_feedback.route_key(role, sorted(labels & STAGE_LABELS),
+                                                    "retry" if retry_agent else "complex" if complex_work else "ordinary", tied)
+                if dispatch_feedback.rotate(self._tuning_rules(), group, reason):
+                    chosen, reason = tied[0], None
+                self._route_tags[item["id"], chosen["id"]] = group
             self._selection[item["id"], chosen["id"]] = reason
             return chosen
         if not trial:
@@ -4263,6 +4316,20 @@ class NativeDispatcher:
             pending_meta = dict(issue_meta(fresh), mtw_native_claim=compact_json(claim), mtw_ticket=ticket)
             if len(compact_json(pending_meta).encode("utf8")) < 7600:
                 claim["retry_kind"] = kind
+                prior = worker_routing.prior_retry(issue_meta(fresh), role)
+                terminal = next(r for r in history if r["id"] == prior["run_id"])
+                info = self._activity_for(item["id"], prior, terminal)
+                if info.get("state") == "quiet":
+                    claim["quiet_minutes"] = min(1440, info["unchanged_seconds"] // 60)
+                if self.runtime_home and not self.dry_run:
+                    from project_rsi import worker_release
+                    if self._solutions is None:
+                        self._solutions = solution_library.read(self.runtime_home, self.scope, self.control_id, now_ts,
+                                                                snapshot=self._advisory_history())
+                    version = worker_release(worker["agent"]) if self._solutions else None
+                    pattern = solution_library.lookup(self._solutions, fresh, claim, version)
+                    if pattern:
+                        claim["retry_pattern"] = pattern
 
         if not self.dry_run:
             # Reserve room for update, claim, ticket, optional status, assign and run ID.
@@ -4528,7 +4595,8 @@ class NativeDispatcher:
                         self._set_issue_meta_resilient(fresh, "mtw_native_claim", compact_json(updated_claim))
             started = parse_iso(active[0].get("started_at") or active[0].get("created_at"))
             elapsed = (self.io.now() - started).total_seconds() if started else 0
-            if started and elapsed > POLICY["silent_run_seconds"]:
+            if (started and elapsed > POLICY["silent_run_seconds"]
+                    and not run_activity.fresh_activity(self._activity_for(iid, claim, active[0]))):
                 self._block(iid, f"silent_run:{active[0]['id']}")
             self.report["waiting"] += 1
             return "active", active[0]
@@ -4791,6 +4859,18 @@ class NativeDispatcher:
         if fast and retries < POLICY["infrastructure_retry_budget"]:
             if pre_start_failed:
                 delay = min(delay, 60 if retries <= 1 else 180)
+                if (self._observations is not None and not self.dry_run and not self.config.get("model_trial")
+                        and not claim.get("stage") and claim.get("role") in ("dev", "testcase", "scan")
+                        and run.get("runtime_id") and run["runtime_id"] == self._worker_runtime_id(claim["agent"])
+                        and run.get("workspace_id") == self.workspace and run.get("issue_id") == iid
+                        and run.get("agent_id") == claim["agent"] and not ticket_actions(meta, ticket)
+                        and not self._cooldown_until(claim["agent"], run["runtime_id"], int(now.timestamp()))
+                        and BOT_PAUSE_PREFIX + claim["agent"] not in self._control_meta):
+                    category = "network" if run["failure_reason"] == "agent_error.provider_network" else "environment"
+                    group = dispatch_feedback.retry_key(claim["role"], stage, claim["agent"], run["runtime_id"], category)
+                    paced = min(POLICY["retry_cooldown_seconds"], dispatch_feedback.delay(self._tuning_rules(), group, delay))
+                    self._retry_tags[iid, ticket] = dict(pace_key=group, pace="extended" if paced > delay else "standard")
+                    delay = paced
             else:
                 # Leave a 2-minute cron-phase margin so a 5m/10m backoff does not
                 # land right after the next */5 scheduled pass and slip by another 5 minutes.
