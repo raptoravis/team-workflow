@@ -5,19 +5,21 @@ from pathlib import Path
 from statistics import median
 
 from native_contract import POLICY, parse_json_str, parse_ticket, ticket_actions
-from run_metrics import failure_class, timing
+from run_metrics import direct_tokens, failure_class, timing
 
 WINDOW = 7 * 86400
 FRESH = 2 * 86400
 MIN_ISSUES = 8
 MAX_ISSUES = 48
-REASONS = frozenset({"reliability", "duration", "retry_alternate"})
+REASONS = frozenset({"reliability", "duration", "tokens", "retry_alternate"})
 
 
 def prior_retry(meta, role):
+    if not meta.get("mtw_native_retry_run"):
+        return None
     previous = parse_json_str(meta.get("mtw_native_claim"))
     ticket = meta.get("mtw_ticket")
-    parsed = parse_ticket(ticket)
+    parsed = parse_ticket(ticket) if isinstance(ticket, str) and len(ticket) <= 256 else None
     if (not isinstance(previous, dict) or not parsed or parsed["role"] != role
             or previous.get("role") != role or parsed["agent"] != previous.get("agent")
             or not previous.get("run_id") or meta.get("mtw_native_retry_run") != previous["run_id"]
@@ -83,7 +85,7 @@ class History:
             return
         if iid in self.rows and self.rows[iid][0] >= ended:
             return
-        self.rows[iid] = (ended, duration, bool(failure))
+        self.rows[iid] = (ended, duration, bool(failure), direct_tokens(row))
         if len(self.rows) > MAX_ISSUES:
             del self.rows[min(self.rows, key=lambda k: self.rows[k][0])]
 
@@ -91,9 +93,12 @@ class History:
         rows = list(self.rows.values())
         if len(rows) < MIN_ISSUES or self.now - max(r[0] for r in rows) > FRESH:
             return None
-        service = [duration for _, duration, failed in rows if not failed]
+        service = [duration for _, duration, failed, _ in rows if not failed]
+        tokens = [value for _, _, failed, value in rows if not failed and value]
+        measured = len(tokens) >= MIN_ISSUES and len(tokens) * 5 >= len(service) * 4
         return dict(issues=len(rows), failed=len(rows)-len(service),
                     median_seconds=median(service) if len(service) >= 4 else None,
+                    median_tokens=median(tokens) if measured else None,
                     latest=sorted((r[0] for r in rows), reverse=True)[:3])
 
 
@@ -125,9 +130,19 @@ def choose(tied, profiles, *, complex_work, last, retry_agent=None):
         if profiles[fastest["id"]]["median_seconds"] <= .75 * profiles[selected["id"]]["median_seconds"]:
             selected = fastest
             reason = "duration"
+        elif all(profiles[w["id"]].get("median_tokens") for w in stable):
+            # Do not trade poorer service or a higher observed failure rate for fewer tokens.
+            current = profiles[selected["id"]]
+            comparable = [w for w in stable if profiles[w["id"]]["median_seconds"] <= current["median_seconds"]
+                          and profiles[w["id"]]["failed"] * current["issues"]
+                          <= current["failed"] * profiles[w["id"]]["issues"]]
+            efficient = min(comparable, key=lambda w: profiles[w["id"]]["median_tokens"])
+            if profiles[efficient["id"]]["median_tokens"] <= .7 * current["median_tokens"]:
+                selected = efficient
+                reason = "tokens"
     if selected is default:
         return default, None
-    if reason == "duration" and selected["id"] == last and default in stable:
+    if reason in {"duration", "tokens"} and selected["id"] == last and default in stable:
         # Protect rotation after three newer completions on the same fast machine.
         dates = profiles[last]["latest"]
         if len(dates) == 3 and dates[-1] > profiles[default["id"]]["latest"][0]:

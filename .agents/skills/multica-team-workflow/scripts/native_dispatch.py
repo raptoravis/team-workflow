@@ -2794,7 +2794,7 @@ class NativeDispatcher:
         fields = dict(mtw_native_claim=compact_json(claim), mtw_native_handoff=None)
         fields.update({key: issue_meta(item).get(key) for key in (
             "mtw_consumed", "mtw_issue_workspace", "mtw_result", project_repair_key,
-            qa_paths.REPAIR_KEY, qa_paths.RESUME_KEY, rsi_queue.PENDING,
+            "mtw_native_retries", "mtw_native_retry_run", qa_paths.REPAIR_KEY, qa_paths.RESUME_KEY, rsi_queue.PENDING,
         )})
         if stage and stage != PR_MERGE_STAGE:
             fields[POLICY["stage_inputs"][stage]] = claim["input"]

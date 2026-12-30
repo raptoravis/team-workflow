@@ -61,6 +61,19 @@ class Diagnostics(unittest.TestCase):
         self.assertNotIn("password", json.dumps(results))
         self.assertFalse(measurements.summary({}))
 
+    def test_token_cost_and_partial_coverage_are_explicit(self):
+        valid = dict(input_tokens=150, output_tokens=40, cache_read_tokens=4000)
+        rows = [self.row(1, 11, 20, status="failed", usage=[valid, valid]),
+                self.row(2, 30, 40, status="failed", usage=[valid, {"input_tokens": 200}]),
+                self.row(3, 60, 90, usage=[valid])]
+        stats = measurements.bottlenecks({"verify": measurements.role_samples(rows, self.start, self.end)}, partial=False)
+        role, = stats["roles"]
+        self.assertEqual((role["failed_tokens"]["samples"], role["failed_tokens"]["total"]), (1, 380))
+        self.assertEqual(role["completed_tokens"]["median"], 190)
+        self.assertIn("1/2", str(measurements.summary(stats)))
+        for value in (None, -1, False, 1.5, "10"):
+            self.assertIsNone(measurements.direct_tokens(dict(usage=[dict(valid, input_tokens=value)])))
+
     def test_scope_runtime_and_late_pages_of_a_heavily_used_worker(self):
         base = gb.GeneralbotTests()
         base.setUp()

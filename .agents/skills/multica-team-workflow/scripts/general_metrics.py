@@ -11,7 +11,6 @@ from general_quality import time_of
 from model_trial import summarize
 from multica_api import agent_task_pages, load, parallel_reads
 from native_contract import BOT_PAUSE_PREFIX, RUN_TERMINAL, scope_digest
-from native_health import quota_failure
 import run_metrics
 from setup_workflow import matches_scope
 
@@ -101,8 +100,7 @@ def summarize_runs(rows, start, end, slots):
         if not finished or not start <= finished < end:
             continue
         model, usage = metering(row)
-        quota = row["status"] in ("failed", "timed_out") and any(
-            quota_failure(row.get(k)) for k in ("failure_reason", "error"))
+        quota = run_metrics.failure_class(row) == "quota"
         failed = row["status"] in ("failed", "timed_out")
         count["quota"] += quota
         count["failed"] += failed
@@ -219,7 +217,8 @@ def progress_summary(stats):
         preferred = current.get("worker_preferences") or {}
         if preferred:
             lines.append(f"同负载下调整派单 {sum(preferred.values())} 次，其中稳定性 {preferred.get('reliability', 0)} 次，"
-                         f"耗时 {preferred.get('duration', 0)} 次，重试换节点 {preferred.get('retry_alternate', 0)} 次")
+                         f"耗时 {preferred.get('duration', 0)} 次，Token 用量 {preferred.get('tokens', 0)} 次，"
+                         f"重试换节点 {preferred.get('retry_alternate', 0)} 次")
         waits = current["dispatch_wait_seconds"]
         ranked = [stage for stage, row in waits.items() if row["count"] >= 3]
         if ranked:
@@ -280,7 +279,7 @@ def metrics(home, state, data, api, start, end, now):
     issue_ids = {r["id"] for r in data["issues"] if r["id"] != state["control_issue"]
                  and r.get("project_id", state["project"]) == state["project"]
                  and r.get("workspace_id", state["workspace"]) == state["workspace"]
-                 and (r.get("metadata") or {}).get("mtw_native_scope") == scope}
+                 and isinstance(r.get("metadata"), dict) and r["metadata"].get("mtw_native_scope") == scope}
     agents = {a["id"]: a for a in data["agents"]}
     online = {r["id"] for r in data["runtimes"] if r["status"] == "online"}
     control = data["control"].get("metadata") or {}
@@ -317,11 +316,11 @@ def metrics(home, state, data, api, start, end, now):
             if isinstance(cd, str):
                 cd = json.loads(cd)
             cooling = cd.get("until", 0) > now.timestamp() and cd.get("runtime_id") in (None, "", agent["runtime_id"])
-            return dict(node, **stats, slots=slots, maximum=maximum, capacity_until=expiry,
+            node.update(stats, slots=slots, maximum=maximum, capacity_until=expiry,
                         online=agent["runtime_id"] in online, paused=BOT_PAUSE_PREFIX + aid in control,
                         cooling=cooling, configured_model=agent.get("model"),
-                        history_truncated=truncated, partial=truncated or bool(stats["missing_times"])), groups, \
-                run_metrics.role_samples(rows, max(start, installed), end)
+                        history_truncated=truncated, partial=truncated or bool(stats["missing_times"]))
+            return node, groups, run_metrics.role_samples(rows, max(start, installed), end)
         except ERRORS:
             return dict(node, unavailable=True), {}, []
 

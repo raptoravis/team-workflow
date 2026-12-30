@@ -22,10 +22,10 @@ def effect(case):
             or case.get("superseded_by") or obj(case.get("report")).get("action") not in REPAIRS
             or out.get("version") != 2):
         return "unknown"
-    if out.get("regressed"):
-        return "regressed"
     if out.get("status") == "cancelled":
         return "cancelled"
+    if out.get("regressed"):
+        return "regressed"
     if out.get("status") in {"awaiting_dispatch", "running"}:
         return "pending"
     if out.get("evidence") != "managed_run" or out.get("attributed") is not True:

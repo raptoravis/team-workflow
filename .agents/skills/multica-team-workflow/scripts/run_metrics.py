@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 import math
 from statistics import median
+from typing import NamedTuple
 
 from native_health import quota_failure
 
@@ -19,6 +20,33 @@ FAILURE_CLASSES = {
     "timeout": "timeout",
 }
 FINISHED = frozenset({"completed", "failed", "timed_out"})
+
+
+class Sample(NamedTuple):
+    issue: str
+    created: float
+    finished: float
+    wait: float | None
+    execution: float | None
+    failure: str | None
+    tokens: int | None
+
+
+def direct_tokens(row):
+    """Count only fully reported input and output. Cache tokens are metered separately."""
+    usage = row.get("usage")
+    if not isinstance(usage, list) or not usage:
+        return None
+    total = 0
+    for entry in usage:
+        if not isinstance(entry, dict):
+            return None
+        for key in ("input_tokens", "output_tokens"):
+            value = entry.get(key)
+            if type(value) is not int or not 0 <= value < 2**63:
+                return None
+            total += value
+    return total
 
 
 def failure_class(row):
@@ -65,7 +93,7 @@ def distribution(values):
 def role_samples(rows, start, end):
     """Discard prompts, paths, usage details and raw errors before collecting role-level statistics."""
     left, right = start.timestamp(), end.timestamp()
-    return [(row["issue_id"], *sample) for row in rows
+    return [Sample(row["issue_id"], *sample, direct_tokens(row)) for row in rows
             if row.get("issue_id") and (sample := timing(row, left, right)) is not None]
 
 
@@ -76,13 +104,15 @@ def bottlenecks(groups, *, partial):
     for role, rows in sorted(groups.items()):
         if not rows:
             continue
-        causes = Counter(error for *_, error in rows if error)
+        causes = Counter(row.failure for row in rows if row.failure)
         roles.append(dict(role=role, runs=len(rows), failed=sum(causes.values()), causes=dict(causes),
-                          queue_seconds=distribution(row[3] for row in rows),
-                          execution_seconds=distribution(row[4] for row in rows),
-                          failed_seconds=distribution(row[4] for row in rows if row[5])))
-        for issue, created, end, _, _, error in rows:
-            by_issue[issue].append((created, end, role, bool(error)))
+                          queue_seconds=distribution(row.wait for row in rows),
+                          execution_seconds=distribution(row.execution for row in rows),
+                          failed_seconds=distribution(row.execution for row in rows if row.failure),
+                          failed_tokens=distribution(row.tokens for row in rows if row.failure),
+                          completed_tokens=distribution(row.tokens for row in rows if not row.failure)))
+        for row in rows:
+            by_issue[row.issue].append((row.created, row.finished, role, bool(row.failure)))
     for intervals in by_issue.values():
         prior = None
         for created, end, role, failed in sorted(intervals):
@@ -113,6 +143,11 @@ def summary(result):
         reasons = Counter(loss["causes"]).most_common(3)
         lines.append(f"失败执行耗时最多 {loss['role']}，{loss['failed']} 次，共 {seconds/60:.1f} 分钟，"
                      + "、".join(f"{key} {n} 次" for key, n in reasons))
+    expensive = max(roles, key=lambda r: r["failed_tokens"]["total"] or 0)
+    measured = expensive["failed_tokens"]
+    if measured["total"]:
+        lines.append(f"失败执行中已计量的输入和输出 Token 最多 {expensive['role']}，"
+                     f"共 {measured['total']:,}，覆盖 {measured['samples']}/{expensive['failed']} 次")
     for key, title in (("execution_seconds", "执行"), ("queue_seconds", "排队")):
         choice = max((r for r in roles if r[key]["samples"] >= 5), key=lambda r: r[key]["p90"], default=None)
         if choice:

@@ -151,6 +151,25 @@ class WorkerRouting(unittest.TestCase):
         self.assertTrue(all(d._worker_profiles[aid] is None for aid in self.agents))
         self.assertEqual(d._select_worker("dev", item=self.item)["id"], self.agents[0])
 
+    def test_token_preference_requires_broad_measurement_equal_reliability_and_no_slowdown(self):
+        for change in ("lower", "sparse", "slow", "risk", "similar", "zero", "complex"):
+            with self.subTest(change=change):
+                self.seed(first=100, second=110 if change == "slow" else 97, fail_second=int(change == "risk"))
+                for aid, values in self.io.agent_tasks.items():
+                    for i, entry in enumerate(values):
+                        if aid == self.agents[1] and i < 3 and change == "sparse":
+                            continue
+                        value = 1000 if aid == self.agents[0] else 800 if change == "similar" else 450
+                        if change == "zero" and aid == self.agents[1]:
+                            value = 0
+                        entry["usage"] = [dict(input_tokens=value, output_tokens=value, cache_read_tokens=100000)]
+                d = self.dispatch()
+                item = self.item if change != "complex" else dict(self.item, labels=[dict(name="mtw:attempt:1")])
+                chosen = d._select_worker("dev", item=item)
+                self.assertEqual(chosen["id"], self.agents[int(change == "lower")])
+                if change == "lower":
+                    self.assertEqual(d._selection["target", chosen["id"]], "tokens")
+
     def test_preference_counts_are_anonymous_scoped_and_deduplicated(self):
         d = self.dispatch()
         d._observations = []
