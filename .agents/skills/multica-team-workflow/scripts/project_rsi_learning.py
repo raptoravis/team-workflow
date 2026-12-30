@@ -115,7 +115,8 @@ def _context_key(case):
     runs = packet.get("runs") or []
     failure = obj(runs[0]).get("failure_class") if isinstance(runs, list) and runs else None
     kinds = tuple(sorted(k for k in (packet.get("labels") or []) if isinstance(k, str) and k.startswith("mtw:type:")))
-    return (_signature(case), kinds, failure, obj(facts.get("mtw_qa_retry")).get("reason"))
+    reason = str(facts.get("mtw_qa_retry_reason") or "").partition(":")[2]
+    return (_signature(case), kinds, failure, obj(facts.get("mtw_qa_retry")).get("reason"), reason)
 
 
 def _reusable(case, current):

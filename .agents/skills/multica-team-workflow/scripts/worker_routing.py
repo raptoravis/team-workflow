@@ -33,7 +33,7 @@ def prior_retry(meta, role):
 def retry_kind(item, claim, history, workspace):
     """Use only the exact terminal record already fetched at admission, never text supplied by the issue."""
     prior = prior_retry(item.get("metadata") or {}, claim["role"])
-    if (not prior or prior.get("stage") != claim.get("stage") or prior.get("isolated_case")
+    if (not prior or prior.get("stage") != claim.get("stage") or prior.get("isolated_case") or claim.get("qa_restart")
             or claim.get("stage") not in (None, "mtw:review:pending", "mtw:verify:stage-1")):
         return None
     run = next((r for r in history if r.get("id") == prior["run_id"]), None)

@@ -36,7 +36,7 @@ def recovery_hint(claim, meta):
     kind = claim.get("retry_kind")
     prior = meta.get("mtw_native_retry_run")
     ids = claim.get("prior_run_ids")
-    if (isinstance(kind, str) and kind in RECOVERY and prior and isinstance(ids, list) and prior in ids
+    if (not claim.get("qa_restart") and isinstance(kind, str) and kind in RECOVERY and prior and isinstance(ids, list) and prior in ids
             and claim.get("previous_ticket") and claim["previous_ticket"] == meta.get("mtw_consumed")
             and claim.get("ticket") == meta.get("mtw_ticket") and claim["ticket"] != claim["previous_ticket"]):
         return {"retry_guidance": dict(category=kind, first_check=RECOVERY[kind], advisory_only=True)}

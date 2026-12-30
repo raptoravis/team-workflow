@@ -1829,6 +1829,26 @@ class NativeDispatcher:
         from project_rsi_resume import destination
         return destination(self.runtime_home, self.scope, item, resume)
 
+    @staticmethod
+    def _restart_evidence(item, target):
+        meta = issue_meta(item)
+        fields = [meta.get(k) for k in (qa_paths.RESUME_KEY, "mtw_qa_reads", "mtw_qa_retry_reason",
+                                       "mtw_result", "mtw_submit_comment", "mtw_qa_action", "mtw_human_action")]
+        return _evidence_digest(compact_json([item["id"], item.get("description"), target, fields]))
+
+    def _restart_matches(self, item, claim, worker):
+        if not claim.get("qa_restart"):
+            return True
+        try:
+            resume = qa_paths.resume_record(item)
+            target = self._qa_restart(item, resume) if resume else None
+            return bool(worker and target and worker["id"] == target["agent"] == claim["agent"]
+                        and target["daemon"] == worker.get("daemon_id")
+                        and not ticket_actions(issue_meta(item), resume["ticket"])
+                        and claim.get("restart_evidence") == self._restart_evidence(item, target))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+
     def _qa_capabilities(self, item):
         if case := self._isolated_case(item):
             return lambda w: qa_paths.runner_supported(w, case)
@@ -2782,6 +2802,7 @@ class NativeDispatcher:
         if (not snapshot["allowed"] or changed or fresh.get("id") != iid
                 or fresh.get("project_id") != self.project or fresh.get("status") != status
                 or fresh.get("blocked_count") or fresh.get("assignee_id") != owner
+                or (worker and worker.get("role") == "qa" and fresh.get("description") != item.get("description"))
                 or issue_labels(fresh) != labels or current.get("mtw_ticket") != ticket
                 or current.get("mtw_native_scope") != self.scope
                 or any(fresh.get(k) != item.get(k) for k in ("creator_id", "creator_type", "requester_id"))
@@ -2802,6 +2823,7 @@ class NativeDispatcher:
         fields = dict(mtw_native_claim=compact_json(claim), mtw_native_handoff=None)
         fields.update({key: issue_meta(item).get(key) for key in (
             "mtw_consumed", "mtw_issue_workspace", "mtw_result", project_repair_key,
+            "mtw_qa_reads", "mtw_qa_retry_reason", "mtw_qa_action", "mtw_human_action", "mtw_submit_comment",
             "mtw_native_retries", "mtw_native_retry_run", qa_paths.REPAIR_KEY, qa_paths.RESUME_KEY, rsi_queue.PENDING,
         )})
         if stage and stage != PR_MERGE_STAGE:
@@ -2809,6 +2831,9 @@ class NativeDispatcher:
         if not self._transition_current(item, None, "in_review" if stage else "in_progress",
                                         claim["ticket"], fields, add=[stage] if stage else [], worker=worker,
                                         prior_runs=claim["prior_run_ids"]):
+            return False
+        if not self.dry_run and not self._restart_matches(item, claim, worker):
+            self._blocked_handoff(item, "qa_resume_origin_mismatch")
             return False
         if (not self.dry_run and stage in ("mtw:verify:ci", PR_MERGE_STAGE)
                 and merge_slot_action(self._control_meta, merge_slot, ready=True) != "resume"):
@@ -4158,6 +4183,9 @@ class NativeDispatcher:
         restart = None
         if role == "qa" and (resume := qa_paths.resume_record(fresh)):
             restart = self._qa_restart(fresh, resume)
+            if restart and ticket_actions(issue_meta(fresh), resume["ticket"]):
+                self._blocked_handoff(fresh, "qa_resume_origin_mismatch")
+                return False
             destination = restart or resume
             origin = next((r for r in history if r.get("id") == resume["run"]), None)
             if (not origin or origin.get("status") != "completed" or origin.get("agent_id") != resume["agent"]
@@ -4197,6 +4225,7 @@ class NativeDispatcher:
                 claim["drain"] = True
             if restart:
                 claim["qa_restart"] = True
+                claim["restart_evidence"] = self._restart_evidence(fresh, restart)
             if worker.get("qa_paths"):
                 claim["qa_paths"] = 1
         elif role == "issue":
@@ -4307,6 +4336,9 @@ class NativeDispatcher:
                 self.report["waiting"] += 1
                 return True, None
         role_workers = list(self.pools.get(role, []))
+        if claim.get("qa_restart") and not self._restart_matches(item, claim, self._worker_info("qa", claim.get("agent"))):
+            self._blocked_handoff(item, "qa_resume_origin_mismatch")
+            return True, None
         if role == "verify" and expected_stage in ("mtw:verify:deliver", "mtw:verify:ci", PR_MERGE_STAGE):
             role_workers.extend(self.pools.get("deliver", []))
         unstaged_roles = ("qa", "dev", "scan", "testcase")
