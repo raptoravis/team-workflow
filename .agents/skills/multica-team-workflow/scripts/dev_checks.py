@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from check_runtime import (BACKEND_LANE, BATCH, CheckCache, FRONTEND, FRONTEND_LANE, check_environment,
+from check_runtime import (BACKEND_LANE, BATCH, CheckCache, DevProgress, FRONTEND, FRONTEND_LANE, check_environment,
                            digest, execute as parallel_execute, parallel_plan, transient_install)
 from checks import load_checks_spec, select_commands_for_paths
 from dispatch_runtime import (
@@ -22,6 +22,7 @@ from native_contract import (
     QA_OPTIMIZATION_LABEL,
     TESTCASE_LABEL,
     parse_candidate,
+    parse_ticket,
     scope_digest,
     valid_sha,
 )
@@ -99,18 +100,23 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
             or ("packages" in areas and ["npm.cmd", "--prefix", "packages/doki-cli", "test"] not in all_commands)):
         return full
     steps = [(".", DIFF)]
+    lanes = {}
     if backend:
+        first = len(steps) + 1
         steps.extend([(".", BATCH[0]), ("backend", [
             "uv", "run", "--locked", "--python", "3.12", "python", "-m", "pytest",
             "-q", "--tb=short", "--", *backend,
         ])])
+        lanes["backend"] = list(range(first, len(steps) + 1))
     if frontend:
+        first = len(steps) + 1
         steps.extend([(".", BATCH[1]), (".", BATCH[3]), ("frontend", [
             "npm.cmd", "test", "--", *frontend,
         ])])
+        lanes["frontend"] = list(range(first, len(steps) + 1))
     # Keep CLI/SDK/contracts and other trusted tail checks, including added site policy.
     steps.extend((".", all_commands[idx - 1]) for idx in layout["tail"])
-    return {"mode": "focused", "steps": steps}
+    return {"mode": "focused", "steps": steps, "resume_lanes": lanes}
 
 
 def git(*args):
@@ -136,6 +142,21 @@ def _raw_diff_entries(before, base):
     return pw.parse_raw_diff(raw)
 
 
+def predecessor(claim, meta):
+    """A consumed ticket and its actual previous Run must agree, including actor and role."""
+    prior = claim.get("previous_ticket")
+    parsed = parse_ticket(prior) if isinstance(prior, str) and len(prior) <= 256 else None
+    rid = meta.get("mtw_native_retry_run")
+    if (not parsed or prior != meta.get("mtw_consumed") or prior == claim.get("ticket")
+            or parsed["agent"] != claim.get("agent") or parsed["role"] != claim.get("role")
+            or claim.get("role") not in ("dev", "testcase") or claim.get("stage")
+            or not rid or not isinstance(claim.get("prior_run_ids"), list) or rid not in claim["prior_run_ids"]
+            or meta.get("mtw_native_retries") not in ("1", "2")
+            or any(meta.get(k) for k in ("mtw_human_action", "mtw_qa_action", "mtw_native_handoff", "mtw_published"))):
+        return None
+    return prior, rid
+
+
 def authorize(cli, args):
     err = "Dev ticket, active run or registered worktree mismatch"
     issue, meta, claim, labels, rid = verify_worker_claim(
@@ -147,6 +168,7 @@ def authorize(cli, args):
     record, _ = verify_registered_worktree(issue, meta, scope=args.scope, check_git=True, git_fn=git, error_message=err)
     args.run_id = rid
     args.role = claim["role"]
+    args.predecessor = predecessor(claim, meta)
     args.verify_skill_maintain = is_verify_skill_maintain_issue(issue)
     work_types = {s for s in labels if s.startswith("mtw:type:")}
     previous = parse_candidate(claim.get("input"))
@@ -184,6 +206,7 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
     lock = threading.Lock()
     write()
     steps = selected["steps"]
+    checkpoint = getattr(cache, "checkpoint", None)
     cmds_only = [cmd for _, cmd in steps]
     def _focused_lanes(step_list):
         if selected["mode"] != "focused" or not step_list or step_list[0] != (".", DIFF):
@@ -217,10 +240,13 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
         log = folder / f"{number:02d}.log"
         start = time.monotonic()
         install = cache is not None and cwd == "." and cmd == [*FRONTEND, "ci"]
-        reused = bool(install and cache.npm_ready())
+        resumed = checkpoint.restored(number) if checkpoint else None
+        reused = bool(resumed or (install and cache.npm_ready()))
+        timed_out = False
         try:
             if reused:
-                log.write_text("Verified existing Dev dependencies\n", encoding="utf8")
+                log.write_text("Revalidated completed Dev lane\n" if resumed else "Verified existing Dev dependencies\n",
+                               encoding="utf8")
                 step_rc = 0
             else:
                 if install:
@@ -230,16 +256,23 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
                     cache.remember_npm()
         except subprocess.TimeoutExpired:
             step_rc = 124
+            timed_out = True
         except OSError:
             step_rc = 127
         row = dict(index=number, cwd=cwd, command=cmd, exit_code=step_rc, reused=reused,
                    seconds=round(time.monotonic() - start, 3), log=log.name)
+        if resumed:
+            row["resumed"] = resumed
+        if timed_out:
+            row["timed_out"] = True
         if step_rc and cwd == "." and transient_install(cmd, log):
             row["retryable_setup"] = True
         with lock:
             report["results"].append(row)
             report["results"].sort(key=lambda r: r["index"])
             write()
+            if checkpoint:
+                checkpoint.record(number, folder, report["results"])
         return row
 
     if can_parallel and focused_plan is None:
@@ -292,10 +325,16 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
     report["ok"] = bool(report["unchanged"] and report["results"] and rc == 0
                         and len(report["results"]) == len(steps))
     failures = [r for r in report["results"] if r["exit_code"] != 0]
+    if checkpoint:
+        interrupted = bool(report["unchanged"] and failures and all(
+            row.get("timed_out") or row.get("retryable_setup") for row in failures))
+        if not checkpoint.finish(interrupted=interrupted):
+            report.update(ok=False, unchanged=False, reason="checkpoint_changed")
     if failures and report["unchanged"] and all(r.get("retryable_setup") for r in failures):
         report["outcome"] = "retry"
     write()
     return dict(ok=report["ok"], mode=selected["mode"], planned=len(steps),
+                resumed=sum("resumed" in r for r in report["results"]),
                 reused=sum(r["reused"] for r in report["results"]),
                 passed=sum(r["exit_code"] == 0 for r in report["results"]),
                 parallel=can_parallel, **({"outcome": "retry"} if report.get("outcome") == "retry" else {}),
@@ -319,12 +358,16 @@ def main():
                                        repository=args.repository, branch=args.branch,
                                        workflow_version=WORKFLOW_VERSION))
         ordinary, previous = authorize(multica_api.cli, args)
+        prior = getattr(args, "predecessor", None)
+        spec_digest = None
         before = snapshot(args.base)
         if not before["paths"]:
             raise ValueError("Empty candidate")
 
         def valid():
             return (authorize(multica_api.cli, args) == (ordinary, previous)
+                    and getattr(args, "predecessor", None) == prior
+                    and (spec_digest is None or digest(load_checks_spec(home / "checks.json")) == spec_digest)
                     and all(before[key] == value for key, value in snapshot(args.base).items()))
 
         cwd_resolved = Path.cwd().resolve()
@@ -468,8 +511,9 @@ def main():
             ):
                 selected = rework_candidate
                 rework_scoped = True
-        npm_cache = cache if (".", [*FRONTEND, "ci"]) in selected["steps"] else None
-        summary = execute(selected, before, args.evidence_dir, valid, cache=npm_cache)
+        if ordinary and selected.get("resume_lanes") and not rework_scoped and getattr(args, "run_id", None):
+            cache.checkpoint = DevProgress(cache, selected, before, spec_digest, args.run_id, previous=prior)
+        summary = execute(selected, before, args.evidence_dir, valid, cache=cache)
         if summary["ok"] and selected["mode"] == "full" and not rework_scoped:
             cache.record_dev_full(before["tree"], spec_digest)
         if rework_scoped:

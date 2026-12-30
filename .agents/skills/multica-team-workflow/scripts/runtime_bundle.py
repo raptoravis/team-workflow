@@ -237,5 +237,6 @@ def validate_cache_entry(entry):
                 raise ValueError(f"Invalid runtime release: {folder}")
             if _version(_release_files(folder)) != folder.name:
                 raise ValueError(f"Modified runtime release: {folder}")
-        elif any(p.name not in {"npm.json", "checks.json", "receipt.json"} or not p.is_file() for p in folder.iterdir()):
+        elif any(p.name not in {"npm.json", "checks.json", "receipt.json", "dev-progress.json"}
+                 or not p.is_file() or p.resolve() != p for p in folder.iterdir()):
             raise ValueError(f"Unknown cached evidence: {folder}")

@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 import check_runtime as checks
+import checks as spec_io
 import dev_checks as dev
 import native_verify as nv
 import test_native_verify as vf
@@ -156,6 +158,87 @@ class CheckRecovery(unittest.TestCase):
         self.assertIsNone(cache("second", "stage2_merged").restore())
         with patch.object(checks, "_dependencies", side_effect=AssertionError("wrong ticket scan")):
             self.assertIsNone(cache("first", "stage2_merged").restore())
+
+    def test_merged_reuse_checks_both_dependencies_in_parallel_without_extending_ttl(self):
+        def cache(ticket):
+            return checks.CheckCache(self.home, self.work, ["s", "i", "r", "head"], checks.BATCH,
+                                     ticket, None, mode="stage2_merged")
+        for folder in ("frontend/node_modules", "backend/.venv"):
+            path = self.work / folder
+            path.mkdir(parents=True)
+            (path / "dep").write_bytes(b"ok")
+        rows = []
+        for i, cmd in enumerate(checks.BATCH):
+            log = self.root / str(i)
+            log.write_bytes(b"verified")
+            rows.append(dict(index=i+1, command=cmd, passed=True, exit_code=0, log_file=str(log)))
+        with patch.object(checks.time, "time", return_value=100):
+            original = cache("first")
+            original.remember_npm()
+            original.record(rows)
+        barrier = threading.Barrier(2, timeout=5)
+        digest = checks._dependencies
+
+        def simultaneous(path):
+            barrier.wait()
+            return digest(path)
+
+        with patch.object(checks.time, "time", return_value=100+checks.TTL-1):
+            second = cache("second")
+            with patch.object(checks, "_dependencies", side_effect=simultaneous) as dependencies:
+                restored = second.restore()
+                self.assertIsNotNone(restored)
+                second.record(restored, receipt_logs=second.restored_logs)
+                self.assertEqual(dependencies.call_count, 2)
+            self.assertIsNone(cache("second").restore())
+        with patch.object(checks.time, "time", return_value=100+checks.TTL):
+            self.assertIsNone(cache("third").restore())
+
+    def test_scoped_changes_preserve_dot_directories_and_reject_uncertain_paths(self):
+        common, dot, plain = ["lint"], ["dot"], ["plain"]
+        self.spec.write_text(json.dumps(dict(executor="host", commands=[common], scoped_commands=[
+            dict(paths=["./.yunxing/"], commands=[dot]), dict(paths=["yunxing/"], commands=[plain]),
+        ])), encoding="utf8")
+        spec = spec_io.load_checks_spec(self.spec)
+        self.assertEqual(spec_io.select_commands_for_paths(spec, [".yunxing/a"]), [common, dot])
+        self.assertEqual(spec_io.select_commands_for_paths(spec, ["./yunxing/a"]), [common, plain])
+        for path in ("../other", "x/../.yunxing/a", "C:/dir/a", "/outside", "x\ny", None, ""):
+            self.assertEqual(spec_io.select_commands_for_paths(spec, [path]), [common, dot, plain])
+        for path in ("../other", "/outside", "C:\\project"):
+            with self.assertRaises(ValueError):
+                spec_io._validate_scoped_commands([dict(paths=[path], commands=[dot])], "spec")
+
+    def test_unknown_preparation_step_remains_in_order(self):
+        for index in (0, 2, 4):
+            commands = list(checks.BATCH)
+            commands.insert(index, ["python", "prepare.py"])
+            self.assertIsNone(checks.parallel_plan("raptoravis/dokiworlds", commands))
+
+    def test_read_only_worktree_probes_overlap_after_index_is_written(self):
+        _, _, verifier = self._verifier()
+        barrier = threading.Barrier(5, timeout=5)
+        seen = []
+
+        def git(cwd, *args, **kwargs):
+            if args == ("rev-parse", "HEAD"):
+                seen.append("head")
+                return 0, "a"*40, ""
+            if args == ("write-tree",):
+                self.assertEqual(seen, ["head"])
+                seen.append("tree")
+                return 0, "b"*40, ""
+            self.assertIn("tree", seen)
+            seen.append(args[0])
+            barrier.wait()
+            if args[0] == "diff":
+                return 1, "", ""
+            return 0, "issue" if args[0] == "branch" else "", ""
+
+        verifier.io = nv.VerifyIO(workspace_id=vf.WS, git_fn=git)
+        state, errs = verifier._inspect_worktree(str(self.work), expect_branch="issue")
+        self.assertEqual(errs, ["unstaged_changes_present"])
+        self.assertEqual(state["tree"], "b"*40)
+        self.assertEqual(len(seen), 7)
 
     def test_changed_log_after_cache_validation_cannot_become_a_receipt(self):
         _, _, verifier = self._verifier()

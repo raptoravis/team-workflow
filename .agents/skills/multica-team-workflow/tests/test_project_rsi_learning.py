@@ -119,6 +119,7 @@ class LearningContracts(unittest.TestCase):
         for mode in ("signed", "source-drift", "model-file"):
             self._check_controller_refresh(mode, "scripts/project_rsi_learning.py")
             self._check_controller_refresh(mode, "scripts/run_metrics.py")
+            self._check_controller_refresh(mode, "scripts/run_activity.py")
 
     def _check_controller_refresh(self, mode, rel):
         with self.subTest(rel=rel):
