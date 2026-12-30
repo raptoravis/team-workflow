@@ -23,7 +23,7 @@ class RepairEffects(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 30, 16, tzinfo=timezone.utc)
         self.state = dict(workspace="w", project="p", repository="a/b", branch="dev", control_issue="ctrl",
-                          embedded=dict(pools=dict(dev=[dict(id="dev", runtime_id="rt")])))
+                          embedded=dict(pools=dict(qa=[dict(id="qa", runtime_id="rt")])))
         self.scope = scope_digest(self.state)
         self.calls = []
         self.items, self.runs = {}, {}
@@ -32,9 +32,12 @@ class RepairEffects(unittest.TestCase):
         return (self.now - timedelta(minutes=minutes)).isoformat()
 
     def example(self, iid, *, minutes=30, action="patch", **changes):
+        ticket = "123.now.qa.qa"
+        claim = dict(agent="qa", role="qa", run_id="new", ticket=ticket)
         self.items[iid] = dict(id=iid, workspace_id="w", project_id="p", status="done", labels=[],
-                               metadata=dict(mtw_native_scope=self.scope))
-        self.runs[iid] = [dict(id="new", agent_id="dev", issue_id=iid, runtime_id="rt", workspace_id="w",
+                               metadata=dict(mtw_native_scope=self.scope, mtw_ticket=ticket, mtw_consumed=ticket,
+                                             mtw_native_claim=json.dumps(claim), mtw_result=ticket + ":done"))
+        self.runs[iid] = [dict(id="new", agent_id="qa", issue_id=iid, runtime_id="rt", workspace_id="w",
                                created_at=self.when(10), started_at=self.when(9), completed_at=self.when(1),
                                status="completed", attribution={"source": "delegation"})]
         report = dict(action=action, diagnosis="复核本机工具曾读取已经失效的临时文件",
@@ -42,7 +45,7 @@ class RepairEffects(unittest.TestCase):
                       learning=dict(root_cause="early-cleanup", mechanism="清理临时文件发生在交接确认之前",
                                     prevention="check", proposal="增加消费前后中断的回归测试",
                                     validation="用独立快照复验原先失败的步骤"))
-        packet = dict(cause="queue", facts=dict(mtw_native_claim=dict(role="dev")), labels=["mtw:type:bug"],
+        packet = dict(cause="queue", facts=dict(mtw_native_claim=dict(role="qa")), labels=["mtw:type:bug"],
                       runs=[dict(id="old", failure_class="network")])
         c = dict(issue=iid, at=self.now.timestamp() - minutes*60 - 60, fingerprint="fp-" + iid,
                  status="applied", applied_at=self.when(minutes), report=report, packet=packet,
@@ -145,6 +148,45 @@ class RepairEffects(unittest.TestCase):
         self.assertEqual(self.check(data, open_ids=set())["issues"], 1)
         self.assertTrue(b["outcome"]["attributed"])
         self.assertNotIn("observation_pending", b)
+
+    def test_completed_run_needs_real_ticket_progress_before_it_is_a_positive_example(self):
+        for state in ("retry", "reject", "fail", "regression", "unknown", "missing", "old_run",
+                      "not_consumed", "in_handoff", "wrong_agent", "action", "closed_without_result",
+                      "approved_intake", "missing_stage"):
+            with self.subTest(state=state):
+                c = self.example("x")
+                row, run = self.items["x"], self.runs["x"][0]
+                meta = row["metadata"]
+                ticket = meta["mtw_ticket"]
+                if state in ("retry", "reject", "fail", "regression", "unknown"):
+                    row["status"] = "in_progress"
+                    meta["mtw_result"] = ticket + ":" + state
+                elif state in ("missing", "closed_without_result"):
+                    if state == "missing":
+                        row["status"] = "in_progress"
+                    del meta["mtw_result"]
+                elif state == "old_run":
+                    run["id"] = "other"
+                elif state == "not_consumed":
+                    meta["mtw_consumed"] = "previous"
+                elif state == "in_handoff":
+                    meta["mtw_native_handoff"] = "pending"
+                elif state == "wrong_agent":
+                    run["agent_id"] = "operator"
+                elif state == "action":
+                    meta["mtw_qa_action"] = ticket + ":billing"
+                else:
+                    row["status"] = "in_review"
+                    meta["mtw_result"] = ticket + ":intake"
+                    if state == "approved_intake":
+                        row["labels"].append(dict(name=cases.POLICY["transitions"]["qa:intake"]["stage"]))
+                self.check(self.data(c))
+                result = learning.effect(c)
+                self.assertEqual(result in learning.GOOD, state == "approved_intake")
+                if state in ("fail", "reject", "regression"):
+                    self.assertEqual(result, "failed")
+                if state in ("missing", "retry", "unknown", "missing_stage"):
+                    self.assertEqual(result, "pending")
 
     def test_verified_example_requires_matching_context_and_loses_priority_after_recurrence(self):
         history = self.example("prior")

@@ -26,7 +26,7 @@ def effect(case):
         return "cancelled"
     if out.get("regressed"):
         return "regressed"
-    if out.get("status") in {"awaiting_dispatch", "running"}:
+    if out.get("status") in {"awaiting_dispatch", "running", "awaiting_handoff"}:
         return "pending"
     if out.get("evidence") != "managed_run" or out.get("attributed") is not True:
         return "unknown"

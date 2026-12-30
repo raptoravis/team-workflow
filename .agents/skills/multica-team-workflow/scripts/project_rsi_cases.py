@@ -12,7 +12,7 @@ from collections import defaultdict
 
 from general_quality import labels, time_of
 from multica_api import is_real_cli, parallel_reads
-from native_contract import HUMAN_RECOVERY_KEY, RUN_TERMINAL, parse_ticket, scope_digest
+from native_contract import HUMAN_RECOVERY_KEY, POLICY, RUN_TERMINAL, parse_ticket, scope_digest, ticket_actions
 from project_rsi import HUMAN, human_decision, human_notice, obj, open_issues, require, scoped
 import rsi_queue
 from project_rsi_runtime import agent_name
@@ -242,8 +242,43 @@ def _eligible_repair(case):
         return False
     action = obj(case.get("report")).get("action")
     if action == "patch":
-        return bool(case.get("resumed") and (case.get("verified_release") or retired_patch(case)))
+        return bool(case.get("resumed") is True and (
+            re.fullmatch("[0-9a-f]{24}", str(case.get("verified_release"))) or retired_patch(case)))
     return action in {"testcase_rework", "project_patch", "retry_guard"}
+
+
+def _role_workers(state, role):
+    embedded = state.get("embedded", {})
+    pool = embedded.get("pools", {}).get(role, [])
+    if role == "issue" and not pool and embedded.get("issuebot_agent"):
+        pool = [embedded["issuebot_agent"]]
+    return {w["id"]: w.get("runtime_id") for w in pool}
+
+
+def _confirmed_advance(state, item, run, result):
+    """A platform completion can report a rejection. Only a consumed workflow transition is progress."""
+    meta = item.get("metadata") or {}
+    ticket = meta.get("mtw_ticket")
+    claim = obj(meta.get("mtw_native_claim"))
+    parsed = parse_ticket(ticket)
+    if (not parsed or ticket != meta.get("mtw_consumed") or ticket != claim.get("ticket")
+            or any(claim.get(k) != parsed[k] for k in ("agent", "role"))
+            or claim.get("run_id") != run["id"] or run.get("status") != "completed"
+            or run.get("workspace_id") != state["workspace"] or run.get("issue_id") != item["id"]
+            or run.get("agent_id") != parsed["agent"] or not run.get("runtime_id")
+            or run["runtime_id"] != _role_workers(state, parsed["role"]).get(parsed["agent"])
+            or obj(run.get("attribution")).get("source") != "delegation"
+            or ticket_actions(meta, ticket) or meta.get("mtw_native_handoff")):
+        return False
+    step = POLICY["transitions"].get(parsed["role"] + ":" + result, {})
+    if item["status"] == "done":
+        if step.get("status") == "done":
+            return True
+        return bool(parsed["role"] == "verify" and meta.get("mtw_merged")
+                    and (result == "merged" or (result in {"published", "awaiting_ci", "awaiting_merge"}
+                         and str(meta.get("mtw_fast_forward", "")).startswith(ticket + ":"))))
+    return (step.get("status") == item["status"] == "in_review"
+            and step.get("stage") in labels(item) and not step.get("failure"))
 
 
 def _case_outcome(state, item, runs, case, *, latest, now):
@@ -263,6 +298,8 @@ def _case_outcome(state, item, runs, case, *, latest, now):
                  or result in {"human", *qa_paths.WAIT_SECONDS})
     active = any(r.get("status") not in RUN_TERMINAL for r in later)
     succeeded = [r for r in later if r.get("status") == "completed"]
+    newest = max(later, key=lambda r: time_of(r["created_at"]), default=None)
+    advanced = bool(newest and _confirmed_advance(state, item, newest, result))
     if closed:
         outcome = "closed" if status == "done" else "cancelled"
     elif not later:
@@ -271,9 +308,12 @@ def _case_outcome(state, item, runs, case, *, latest, now):
         outcome = "reblocked"
     elif active:
         outcome = "running"
+    elif newest["status"] in {"failed", "timed_out"} or result in {"fail", "reject", "regression"}:
+        outcome = "failed"
+    elif newest["status"] in {"cancelled", "canceled"}:
+        outcome = "cancelled"
     else:
-        newest = max(later, key=lambda r: time_of(r["created_at"]))
-        outcome = "advanced" if newest.get("status") == "completed" else "failed"
+        outcome = "advanced" if advanced else "awaiting_handoff"
 
     row = dict(status=outcome, issue_status=status, runs=len(later), succeeded=0 if reblocked else len(succeeded),
                at=now.isoformat(), attributed=False, version=2)
@@ -281,7 +321,7 @@ def _case_outcome(state, item, runs, case, *, latest, now):
         role = obj(obj(packet.get("facts")).get("mtw_native_claim")).get("role")
         if obj(case.get("report")).get("action") == "testcase_rework":
             role = "testcase"
-        workers = {w["id"]: w.get("runtime_id") for w in state.get("embedded", {}).get("pools", {}).get(role, [])}
+        workers = _role_workers(state, role)
         def matches(r):
             return (r.get("workspace_id") == state["workspace"] and r.get("issue_id") == item["id"]
                     and (r.get("status") != "completed" or r.get("started_at"))
@@ -293,7 +333,7 @@ def _case_outcome(state, item, runs, case, *, latest, now):
                 and meta.get("mtw_native_scope") == scope_digest(state)
                 and outcome in {"closed", "advanced", "reblocked", "failed"}):
             progress = outcome in {"closed", "advanced"}
-            if not progress or (any(matches(r) for r in succeeded) and not reblocked):
+            if not progress or (advanced and any(matches(r) for r in succeeded) and not reblocked):
                 row.update(attributed=True, evidence="managed_run")
     prior = obj(case.get("outcome"))
     if prior.get("version") == 2:
