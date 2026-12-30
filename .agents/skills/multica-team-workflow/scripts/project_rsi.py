@@ -200,6 +200,32 @@ def assess_change(event, recent):
                 improved=seconds < baseline["slow_seconds"] and tokens <= baseline["slow_tokens"])
 
 
+def repeated_failures(rows, state, worker, seen, start, now):
+    """Look only at the first three distinct delegated issues after our temporary reduction."""
+    samples = {}
+    for row in rows:
+        if (row.get("workspace_id") != state["workspace"] or row.get("agent_id") != worker["id"]
+                or row.get("runtime_id") != worker["runtime_id"] or row.get("issue_id") not in seen
+                or row.get("status") not in ("failed", "timed_out", "completed") or not row.get("id")
+                or obj(row.get("attribution")).get("source") != "delegation"):
+            continue
+        try:
+            created = time_of(row["created_at"]).timestamp()
+            ended = time_of(row["completed_at"]).timestamp()
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+            continue
+        if not start < created <= ended <= now:
+            continue
+        issue = row["issue_id"]
+        if issue not in samples or ended < samples[issue][0]:
+            samples[issue] = (ended, row["status"] != "completed")
+    first = sorted(samples.values())[:3]
+    failures = sum(failed for _, failed in first)
+    if len(first) == 3 and failures >= 2:
+        return dict(improved=False, failures=failures, reason="repeated_failures")
+    return None
+
+
 def inspect_issue(item, runs, now):
     m = item["metadata"]
     data = obj(m.get("mtw_native_claim"))
@@ -743,7 +769,9 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
             continue
         if not held and not event.get("outcome"):
             # Never rate a limit using the long-running tasks that caused it.
-            outcome = assess_change(event, history(aid, after=datetime.fromtimestamp(event["at"], timezone.utc)))
+            recent = history(aid, after=datetime.fromtimestamp(event["at"], timezone.utc))
+            outcome = (repeated_failures(histories[aid], state, worker, recent_ids, event["at"], now_ts)
+                       or assess_change(event, recent))
             if outcome:
                 event["outcome"] = outcome
                 report["outcomes"].append(dict(role=worker["role"], **outcome))

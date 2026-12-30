@@ -12,6 +12,7 @@ import re
 from statistics import median
 
 from worker_routing import REASONS
+from run_metrics import controller_history
 
 WINDOW = 3 * 86400
 HOLD = 86400
@@ -122,15 +123,24 @@ def _live(snapshot, scope, control, now):
             or not isinstance(snapshot.get("rules"), list) or len(snapshot["rules"]) > CAP
             or snapshot.get("truncated") or snapshot.get("incomplete")):
         return {}
-    rules = []
+    rules, seen = [], set()
     for rule in snapshot["rules"]:
         if (not isinstance(rule, dict) or not isinstance(rule.get("group"), str)
                 or not re.fullmatch("[a-f0-9]{24}", rule["group"]) or type(rule.get("until")) is not int
                 or rule["until"] > snapshot["at"] + HOLD or type(rule.get("baseline")) is not int
-                or rule["baseline"] < MIN_SAMPLE or type(rule.get("observed")) is not int
-                or rule["observed"] < 4 or rule.get("action") not in ("rotate", "extend_retry", "restore_retry")
-                or (rule["action"] == "rotate" and (rule["observed"] < MIN_SAMPLE or rule.get("arm") not in REASONS))):
+                or not MIN_SAMPLE <= rule["baseline"] <= 48 or type(rule.get("observed")) is not int
+                or not 4 <= rule["observed"] <= 48 or rule.get("action") not in ("rotate", "extend_retry", "restore_retry")
+                or (rule["action"] == "rotate" and (rule["observed"] < MIN_SAMPLE or rule.get("arm") not in REASONS
+                                                   or rule.get("reason") not in ("duration", "failures")))
+                or (rule["action"] == "extend_retry" and (rule.get("arm") != "extended"
+                    or rule.get("reason") != "repeat_failure" or not rule["baseline"] <= 2 * rule["observed"] <= 2 * rule["baseline"]))
+                or (rule["action"] == "restore_retry" and (rule.get("arm") != "standard"
+                                                          or rule.get("reason") != "no_improvement"))):
             return {}
+        key = (rule["group"], rule["arm"] if rule["action"] == "rotate" else "pacing")
+        if key in seen:
+            return {}
+        seen.add(key)
         if rule["until"] > now:
             rules.append(rule)
     return dict(snapshot, rules=rules)
@@ -151,14 +161,9 @@ def refresh(home, scope, control, now, previous):
         return dict(at=stamp, binding=binding, incomplete=True, rules=[])
 
 
-def read(home, scope, control, now):
-    if not home:
-        return {}
-    path = Path(home).absolute() / "project-rsi-history.json"
+def read(home, scope, control, now, *, snapshot=None):
     try:
-        if not path.is_file() or path.resolve() != path or path.stat().st_size > 4 * 1024 * 1024:
-            return {}
-        log = json.loads(path.read_text(encoding="utf-8-sig"))
+        log = controller_history(home, scope) if snapshot is None else snapshot
         if log["scope"] != scope:
             return {}
         return _live(log.get("feedback"), scope, control, now)

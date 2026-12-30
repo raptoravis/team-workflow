@@ -59,6 +59,10 @@ class FeedbackTests(unittest.TestCase):
         self.assertFalse(policy.rotate(decision, self.group, "tokens"))
         self.assertFalse(policy.rotate(decision, "b"*24, "duration"))
         self.assertEqual(policy.report(decision)["actions"], {"rotate": 1})
+        rule, = decision["rules"]
+        for bad in ([rule, rule], [dict(rule, observed=1)], [dict(rule, reason="unknown")],
+                    [dict(rule, until=self.stamp+policy.HOLD+1)]):
+            self.assertFalse(policy._live(dict(decision, rules=bad), "scope", "control", self.stamp))
         for scope, control, delta in (("scope", "other", 1), ("other", "control", 1),
                                       ("scope", "control", -1), ("scope", "control", policy.FRESH)):
             self.assertFalse(policy.read(self.home, scope, control, self.stamp + delta))
@@ -160,8 +164,83 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(d._observations[-1]["pace_key"], self.group)
         self.assertNotIn("agent-dev", json.dumps(d._observations))
 
+    def test_real_released_and_reassigned_tickets_feed_only_one_timing_sample(self):
+        cfg, io, item = dispatch.NativeDispatchTests()._finished_dev()
+        item["metadata"].pop("mtw_result")
+        item["metadata"].pop("mtw_candidate")
+        def tick():
+            d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+            d.runtime_home = self.home
+            d._observations = []
+            d._verify_control()
+            d._discover_autopilots()
+            d._inspect_pools()
+            d._run_dev_lane([io.cli("issue", "get", "feature")])
+            self.events.extend(d._observations)
+            return d.report["dispatched"]
+
+        def fail():
+            io.runs["feature"][-1].update(status="failed", started_at=None, runtime_id="rt-1",
+                failure_reason="agent_error.provider_network", workspace_id=cfg["workspace"],
+                issue_id="feature", attribution={"source": "delegation"})
+
+        fail()
+        self.assertEqual(tick(), 0)
+        io.now_dt += timedelta(seconds=61)
+        self.assertEqual(tick(), 1)
+        fail()
+        io.now_dt += timedelta(seconds=5)
+        self.assertEqual(tick(), 0)
+        cohorts = policy._outcomes(self.events + self.events)
+        self.assertEqual(len(cohorts), 1)
+        sample, = next(iter(cohorts.values())).values()
+        self.assertEqual(sample[1:], (True, 66))
+        self.assertEqual(len(io.runs["feature"]), 2)
+
+    def test_one_history_read_per_live_pass_and_no_authorization_from_record_contents(self):
+        fx = routing.WorkerRouting()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        fx.seed()
+        d = fx.fx.dispatcher()
+        d.runtime_home = fx.home
+        d._observations = []
+        d._verify_control()
+        original = Path.read_text
+        reads = []
+
+        def count(path, *args, **kwargs):
+            if path == fx.path:
+                reads.append(path)
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", count):
+            d._inspect_pools()
+            d._select_worker("dev", item=fx.item)
+            d._activity_for("target", {}, {})
+            self.assertFalse(d._tuning_rules())
+        self.assertEqual(reads, [fx.path])
+        self.assertEqual(d.writes, 0)
+
 
 class CapacityRollback(unittest.TestCase):
+    def test_no_successful_sample_needed_to_detect_three_distinct_failed_tasks(self):
+        f = fixtures.ProjectRSI()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        worker = rsi.pool(f.state)["qa"]
+        rows = [dict(f.run, id=f"run-{n}", issue_id=str(n), attribution={"source": "delegation"},
+                     created_at=f.at(-4), completed_at=f.at(-2)) for n in range(3)]
+        def evaluate(tasks):
+            return rsi.repeated_failures(tasks, f.state, worker, {"0", "1", "2"},
+                                         f.now.timestamp()-300, f.now.timestamp())
+        self.assertEqual(evaluate(rows)["failures"], 3)
+        self.assertIsNone(evaluate(rows[:2]*4))
+        for change in (dict(runtime_id="old"), dict(attribution={"source": "manual"}),
+                       dict(workspace_id="other"), dict(issue_id="other"), dict(created_at=f.at(-8)),
+                       dict(completed_at=f.at(1)), dict(status="running")):
+            self.assertIsNone(evaluate(rows[:2]+[dict(rows[2], **change)]))
+
     def test_only_restore_our_own_limit_after_three_verified_non_improving_completions(self):
         for change in ("poor", "better", "two", "admin", "paused", "different_runtime", "expired"):
             with self.subTest(change=change):

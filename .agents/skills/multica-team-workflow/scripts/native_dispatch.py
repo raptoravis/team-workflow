@@ -22,6 +22,7 @@ from contextlib import contextmanager
 import dispatch_metrics
 import dispatch_feedback
 import run_activity
+from run_metrics import controller_history
 import solution_library
 import worker_routing
 import dispatch_recovery
@@ -763,6 +764,7 @@ class NativeDispatcher:
         self._recent_activity = None
         self._solutions = None
         self._tuning = None
+        self._history_view = None
         self._route_tags = {}
         self._retry_tags = {}
         self._drain_started_in_pass = False
@@ -826,9 +828,17 @@ class NativeDispatcher:
         if len(blocked) < 50 and entry not in blocked:
             blocked.append(entry)
 
+    def _advisory_history(self):
+        if self._observations is None:
+            return None
+        if self._history_view is None:
+            self._history_view = controller_history(self.runtime_home, self.scope)
+        return self._history_view
+
     def _activity_for(self, iid, claim, run):
         if self._recent_activity is None:
-            self._recent_activity = run_activity.load(self.runtime_home, self.scope, self.io.now().timestamp())
+            self._recent_activity = run_activity.load(self.runtime_home, self.scope, self.io.now().timestamp(),
+                                                      snapshot=self._advisory_history())
         return run_activity.lookup(self._recent_activity, self.scope, iid, claim, run)
 
     def _tuning_rules(self):
@@ -836,7 +846,7 @@ class NativeDispatcher:
             return {}
         if self._tuning is None:
             self._tuning = dispatch_feedback.read(self.runtime_home, self.scope, self.control_id,
-                                                  self.io.now().timestamp())
+                                                  self.io.now().timestamp(), snapshot=self._advisory_history())
         return self._tuning
 
     # ------------------------------------------------------------------
@@ -2557,7 +2567,8 @@ class NativeDispatcher:
             agents, runtimes = inventory["agents"], inventory["runtimes"]
             if self.mode != "audit" and any(len(pool) > 1 for pool in self.pools.values()):
                 stamp = self.io.now().timestamp()
-                known = self._routing_issues | worker_routing.recent_issues(self.runtime_home, self.scope, stamp)
+                known = self._routing_issues | worker_routing.recent_issues(
+                    self.runtime_home, self.scope, stamp, snapshot=self._advisory_history())
                 if len(known) >= worker_routing.MIN_ISSUES:
                     actual = {a["id"]: a.get("runtime_id") for a in agents}
                     self._routing_history = {
@@ -4313,7 +4324,8 @@ class NativeDispatcher:
                 if self.runtime_home and not self.dry_run:
                     from project_rsi import worker_release
                     if self._solutions is None:
-                        self._solutions = solution_library.read(self.runtime_home, self.scope, self.control_id, now_ts)
+                        self._solutions = solution_library.read(self.runtime_home, self.scope, self.control_id, now_ts,
+                                                                snapshot=self._advisory_history())
                     version = worker_release(worker["agent"]) if self._solutions else None
                     pattern = solution_library.lookup(self._solutions, fresh, claim, version)
                     if pattern:

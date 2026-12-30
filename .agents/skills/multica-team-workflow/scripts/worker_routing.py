@@ -1,11 +1,9 @@
 """Use observed service history only to break ties between already eligible workers."""
 
-import json
-from pathlib import Path
 from statistics import median
 
 from native_contract import POLICY, parse_json_str, parse_ticket, ticket_actions
-from run_metrics import direct_tokens, failure_class, timing
+from run_metrics import controller_history, direct_tokens, failure_class, timing
 
 WINDOW = 7 * 86400
 FRESH = 2 * 86400
@@ -45,15 +43,10 @@ def retry_kind(item, claim, history, workspace):
     return reason if reason in {"network", "inactivity", "runtime", "timeout", "environment", "model"} else None
 
 
-def recent_issues(home, scope, now):
+def recent_issues(home, scope, now, *, snapshot=None):
     """The controller already keeps a seven-day scoped inventory. Never fetch more just to rank a worker."""
-    if not home:
-        return set()
-    path = Path(home).absolute() / "project-rsi-history.json"
     try:
-        if not path.is_file() or path.resolve() != path or path.stat().st_size > 4 * 1024 * 1024:
-            return set()
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = controller_history(home, scope) if snapshot is None else snapshot
         if not isinstance(data, dict) or data.get("scope") != scope or not isinstance(data.get("seen"), dict):
             return set()
         return {key for key, stamp in data["seen"].items()

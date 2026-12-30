@@ -3,11 +3,10 @@
 from collections import defaultdict
 from hashlib import sha256
 import json
-from pathlib import Path
 import re
 
 from native_contract import issue_labels, issue_meta
-from run_metrics import timestamp
+from run_metrics import controller_history, timestamp
 
 MAX_ENTRIES = 64
 MAX_EXAMPLES = 12
@@ -126,14 +125,9 @@ def build(data, scope, control, now):
                 entries={key: entries[key] for key in ordered[:MAX_ENTRIES]})
 
 
-def read(home, scope, control, now):
-    if not home:
-        return {}
-    path = Path(home).absolute() / "project-rsi-history.json"
+def read(home, scope, control, now, *, snapshot=None):
     try:
-        if path.resolve() != path or not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
-            return {}
-        log = json.loads(path.read_text(encoding="utf-8-sig"))
+        log = controller_history(home, scope) if snapshot is None else snapshot
         index = log["solutions"]
         if (log["scope"] != scope or index.get("version") != 1 or index["scope"] != _digest([scope, control])
                 or type(index["at"]) is not int or not 0 <= now - index["at"] < MAX_AGE
@@ -144,8 +138,8 @@ def read(home, scope, control, now):
         return {}
 
 
-def coverage(home, scope, control, now):
-    info = read(home, scope, control, now)
+def coverage(home, scope, control, now, *, snapshot=None):
+    info = read(home, scope, control, now, snapshot=snapshot)
     if not info:
         return None
     blocked = info.get("blocked")

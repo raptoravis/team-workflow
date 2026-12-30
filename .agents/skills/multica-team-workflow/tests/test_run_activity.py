@@ -118,6 +118,15 @@ class Activity(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertEqual(activity.load(f.home, f.scope, f.now.timestamp()), {})
 
+    def test_manual_or_reserved_issue_never_queries_execution_messages(self):
+        f = self.fx
+        for changes in (dict(mtw_human_action=self.ticket+":decision"), dict(mtw_qa_action=self.ticket+":billing"),
+                        dict(mtw_rsi_pending="held"), dict(mtw_rsi_project_repair="held")):
+            item = dict(f.issue, metadata={**f.issue["metadata"], **changes})
+            self.assertFalse(activity.due(item, rsi.pool(f.state), int(f.now.timestamp())))
+        self.assertFalse(activity.due(dict(f.issue, labels=[dict(name=rsi.HUMAN)]),
+                                      rsi.pool(f.state), int(f.now.timestamp())))
+
     def test_rotation_scope_and_stale_record_guards(self):
         f = self.fx
         f.items = [dict(f.issue, id=f"i-{n}", identifier=f"T-{n}") for n in range(activity.MAX_PROBES + 3)]

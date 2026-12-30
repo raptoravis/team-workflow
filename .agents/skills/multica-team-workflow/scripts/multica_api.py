@@ -26,6 +26,7 @@ _RETRYABLE_READS = {
     ("agent", "get"), ("agent", "list"), ("agent", "tasks"), ("agent", "env", "get"),
     ("autopilot", "get"), ("autopilot", "list"), ("autopilot", "runs"),
     ("issue", "get"), ("issue", "list"), ("issue", "runs"), ("issue", "timeline"), ("issue", "comment", "list"),
+    ("issue", "run-messages"),
     ("runtime", "list"), ("runtime", "profile", "list"),
     ("workspace", "get"), ("workspace", "member", "list"), ("workspace", "list"),
     ("project", "get"), ("project", "list"), ("project", "workflow", "get"),

@@ -3,19 +3,18 @@
 from collections import Counter
 from hashlib import sha256
 import json
-from pathlib import Path
 import subprocess
 
 from multica_api import is_real_cli, parallel_reads
-from native_contract import RUN_TERMINAL, issue_meta, parse_json_str, parse_ticket
-from run_metrics import timestamp
+from native_contract import RUN_TERMINAL, issue_labels, issue_meta, parse_json_str, parse_ticket, ticket_actions
+from rsi_queue import HUMAN, PENDING
+from run_metrics import controller_history, timestamp
 
 START_AFTER = 600
 QUIET_AFTER = 600
 MAX_GAP = 1800
 MAX_PROBES = 6
 MAX_RECORDS = 64
-HISTORY = "project-rsi-history.json"
 ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError, subprocess.SubprocessError)
 
 
@@ -35,7 +34,9 @@ def due(item, workers, now):
     worker = workers.get(claim.get("agent")) if isinstance(claim.get("agent"), str) else None
     return bool(parsed and worker and worker.get("role") == claim.get("role") == parsed["role"]
                 and parsed["agent"] == claim["agent"] == item.get("assignee_id")
-                and item.get("assignee_type") == "agent" and not item.get("blocked_count")
+                and item.get("assignee_type") == "agent" and not item.get("blocked_count") and not item.get("duplicate_of")
+                and HUMAN not in issue_labels(item) and not ticket_actions(meta, ticket)
+                and PENDING not in meta and "mtw_rsi_project_repair" not in meta
                 and item.get("status") in ("in_progress", "in_review")
                 and meta.get("mtw_ticket") == ticket != meta.get("mtw_consumed")
                 and not meta.get("mtw_native_handoff") and not str(meta.get("mtw_result", "")).startswith(ticket + ":")
@@ -172,14 +173,9 @@ def summary(record):
                 unchanged_seconds=record["at"] - record["since"])
 
 
-def load(home, scope, now):
-    if not home:
-        return {}
-    path = Path(home).absolute() / HISTORY
+def load(home, scope, now, *, snapshot=None):
     try:
-        if not path.is_file() or path.resolve() != path or path.stat().st_size > 4 * 1024 * 1024:
-            return {}
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = controller_history(home, scope) if snapshot is None else snapshot
         if data.get("scope") != scope:
             return {}
         return {iid: row for iid, row in data.get("activity", {}).items() if _valid(row, now)}
@@ -225,5 +221,5 @@ def still_quiet(home, scope, item, workers, api, now):
         return False
 
 
-def counts(home, scope, now):
-    return dict(Counter(row["state"] for row in load(home, scope, now).values()))
+def counts(home, scope, now, *, snapshot=None):
+    return dict(Counter(row["state"] for row in load(home, scope, now, snapshot=snapshot).values()))

@@ -366,13 +366,15 @@ def metrics(home, state, data, api, start, end, now):
         tokens[field] = dict(total=total if measured else None, measured=measured)
     resources = dict(runs=sum(m["runs"] for m in models), tokens=tokens,
                      partial=any(n.get("partial") or n.get("unavailable") for n in nodes))
+    snapshot = run_metrics.controller_history(home, scope)
+    tuning = dispatch_feedback.read(home, scope, state["control_issue"], now.timestamp(), snapshot=snapshot)
     return dict(start=start.isoformat(), end=end.isoformat(), workers=nodes,
                 progress=progress(home, scope, state["control_issue"], end), resources=resources,
                 bottlenecks=run_metrics.bottlenecks(role_runs, partial=resources["partial"]),
                 repair_effects=repair_effects(home, scope, end),
-                activity=run_activity.counts(home, scope, now.timestamp()),
-                solutions=solution_library.coverage(home, scope, state["control_issue"], now.timestamp()),
-                feedback=dispatch_feedback.report(dispatch_feedback.read(home, scope, state["control_issue"], now.timestamp())),
+                activity=run_activity.counts(home, scope, now.timestamp(), snapshot=snapshot),
+                solutions=solution_library.coverage(home, scope, state["control_issue"], now.timestamp(), snapshot=snapshot),
+                feedback=dispatch_feedback.report(tuning),
                 models=models, comparisons=compare_models(models),
                 trial_cumulative=trial, suggestions=recommendations(nodes))
 
