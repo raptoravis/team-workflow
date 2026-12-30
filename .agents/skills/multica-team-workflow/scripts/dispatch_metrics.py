@@ -15,6 +15,7 @@ from statistics import median
 from multica_api import load
 from native_contract import CONTROL_LABEL, EXPLORE_LABELS, PR_MERGE_STAGE, issue_labels, issue_meta, parse_json_str
 from resources import save
+from worker_routing import REASONS
 
 FORMAT = "mtw-dispatch-progress-v1"
 DAY = 86400
@@ -118,7 +119,8 @@ def _valid_batch(batch, hour):
         return False
     for row in batch["events"]:
         if (not isinstance(row, dict) or not {"issue", "kind", "stage", "at"} <= row.keys()
-                or row.keys() - {"issue", "ticket", "previous", "stage", "kind", "cause", "at", "age"}
+                or row.keys() - {"issue", "ticket", "previous", "stage", "kind", "cause", "at", "age", "selection"}
+                or ("selection" in row and (row["kind"] != "assigned" or row["selection"] not in REASONS))
                 or row["kind"] not in EVENTS or row["stage"] not in STAGES
                 or ("cause" in row and row["cause"] not in CAUSES)
                 or any(type(row[k]) is not int or row[k] < 0 for k in ("at", "age") if k in row)
@@ -184,6 +186,7 @@ def _summarize(batches, start, end):
     issues, interventions, repairs = set(), {}, set()
     done, retries, stage_waits = {}, {}, defaultdict(list)
     releases, seen = {}, set()
+    selection = Counter()
     for batch in samples:
         for row in batch["events"]:
             iid, kind, stage = row["issue"], row["kind"], row["stage"]
@@ -194,6 +197,8 @@ def _summarize(batches, start, end):
             seen.add(key)
             issues.add(iid)
             if kind == "assigned":
+                if row.get("selection") in REASONS:
+                    selection[row["selection"]] += 1
                 if row.get("previous"):
                     release = releases.get((iid, row["previous"]))
                     wait = row["at"] - release if release is not None else None
@@ -224,6 +229,7 @@ def _summarize(batches, start, end):
         limited_passes=sum(b["limited"] for b in samples), failed_passes=sum(b["failed"] for b in samples),
         writes=sum(b["writes"] for b in samples),
         issues=len(issues), completed=len(done), human=len(interventions), repair=len(repairs),
+        worker_preferences=dict(selection),
         human_pct=_rate(len(interventions), len(issues)), human_causes=dict(Counter(interventions.values())),
         cycle_seconds=_distribution(v for v in done.values() if type(v) is int and v >= 0),
         retries=dict(issues=len(retries), succeeded=settled["success"], human=settled["human"],

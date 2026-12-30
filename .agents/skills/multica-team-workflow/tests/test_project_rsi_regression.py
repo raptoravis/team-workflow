@@ -166,3 +166,18 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(saved["regressions"]["issue"], result["regression"])
         self.assertEqual(saved["cases"]["a"*32]["application"], "requires_decision")
         self.assertNotIn("created", result)
+
+    def test_relapse_refreshes_a_green_check_once_per_distinct_repair(self):
+        self.mock_repos()
+        self.assertEqual(self.review()["status"], "passed")
+        self.assertEqual(self.tests.call_count, 1)
+        issue = self.item["id"]
+        case = dict(issue=issue, status="applied", report=dict(action="patch"), applied_at=self.now.isoformat(),
+                    outcome=dict(version=2, attributed=True, evidence="managed_run", status="reblocked"))
+        self.data["cases"]["c" * 32] = case
+        result = self.review()
+        self.assertEqual(result["repair_case"], "c" * 32)
+        self.assertEqual(self.tests.call_count, 2)
+        self.assertEqual(self.review()["status"], "passed")
+        self.assertEqual(self.tests.call_count, 2)
+        self.assertEqual(self.item["metadata"]["mtw_human_action"], "ticket:access")

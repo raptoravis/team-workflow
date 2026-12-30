@@ -16,6 +16,7 @@ import general_delivery as delivery
 import general_followup as followup
 import general_quality as quality
 import general_metrics
+import run_metrics
 from general_project import project_report
 from installation_lock import installation_lock
 from multica_api import QA_TITLE_PREFIX, check_scope, cli, hydrate_descriptions, hydrate_instructions, load, parallel_reads
@@ -813,6 +814,7 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         result["efficiency"] = stats
         lines = result["summary"] = [f"最近 7 天 {start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}"]
         lines.extend(general_metrics.progress_summary(stats))
+        lines.extend(run_metrics.summary(stats.get("bottlenecks") or {}))
         for row in stats["workers"]:
             if row.get("unavailable"):
                 lines.append(f"{row['name']} 数据不可用")

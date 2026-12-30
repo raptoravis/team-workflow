@@ -9,8 +9,8 @@ from pathlib import Path
 import isolated_qa
 from general_delivery import github
 from project_rsi import human_decision, require, scoped
+from project_rsi_learning import regression_cases
 from rsi_queue import held
-from general_quality import labels
 from qa_paths import DOKI
 from setup_workflow import git, repository_id
 
@@ -252,11 +252,22 @@ def review(home, state, binding, data, items, report, api, now, authorize, *, pr
     if not candidates:
         return None
     records = data.setdefault("regressions", {})
-    item = min(candidates, key=lambda i: (i["id"] != priority, records.get(i["id"], {}).get("at", 0), i["id"]))
+    repairs = regression_cases(data, now)
+
+    def needs_check(iid):
+        return iid in repairs and records.get(iid, {}).get("repair_case") != repairs[iid]
+
+    item = min(candidates, key=lambda i: (i["id"] != priority, not needs_check(i["id"]),
+                                         records.get(i["id"], {}).get("at", 0), i["id"]))
     try:
-        result = check_one(home, state, binding, item, api, records.get(item["id"], {}), authorize)
+        # Re-run a previously green check once when the repaired issue regresses,
+        # even if the two Git tips and the issue fingerprint are unchanged.
+        previous = {} if needs_check(item["id"]) else records.get(item["id"], {})
+        result = check_one(home, state, binding, item, api, previous, authorize)
     except ERRORS as exc:
         # Never include Git/CLI output, test logs or sensitive ticket text.
         result = dict(identifier=item["identifier"], status="unavailable", error=type(exc).__name__)
     records[item["id"]] = dict(result, at=int(now.timestamp()))
+    if item["id"] in repairs:
+        records[item["id"]]["repair_case"] = repairs[item["id"]]
     return records[item["id"]]

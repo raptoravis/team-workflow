@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import dispatch_metrics
+import worker_routing
 import dispatch_recovery
 import human_guidance
 import technical_handoff
@@ -738,6 +739,10 @@ class NativeDispatcher:
         self._runtimes_by_id = {}
         self._pool_status = {}
         self._last_assigned = {}
+        self._routing_issues = set()
+        self._routing_history = {}
+        self._worker_profiles = {}
+        self._selection = {}
         self._assigned_files = {}
         self._control_meta = {}
         self._dev_bypasses = 0
@@ -787,6 +792,8 @@ class NativeDispatcher:
                 return
             row = dispatch_metrics.event(item, kind, self.io.now(), claim=claim, reason=reason)
             if row:
+                if kind == "assigned" and reason in worker_routing.REASONS:
+                    row["selection"] = reason
                 self._observations.append(row)
         except dispatch_metrics.ERRORS:
             self._note("progress_observation_unavailable")
@@ -1410,6 +1417,7 @@ class NativeDispatcher:
 
     def _agent_active_tasks(self, agent_id, *, first_only=False):
         tasks = []
+        history = None if first_only else self._routing_history.get(agent_id)
         for rows in multica_api.agent_task_pages(self.io.cli, agent_id):
             for row in rows:
                 if not isinstance(row, dict) or not row.get("id"):
@@ -1418,6 +1426,8 @@ class NativeDispatcher:
                     tasks.append(row)
                     if first_only:
                         return tasks
+                elif history is not None:
+                    history.add(row)
         return tasks
 
     def _worker_load(self, agent_id):
@@ -1818,6 +1828,26 @@ class NativeDispatcher:
             return None
         from project_rsi_resume import destination
         return destination(self.runtime_home, self.scope, item, resume)
+
+    @staticmethod
+    def _restart_evidence(item, target):
+        meta = issue_meta(item)
+        fields = [meta.get(k) for k in (qa_paths.RESUME_KEY, "mtw_qa_reads", "mtw_qa_retry_reason",
+                                       "mtw_result", "mtw_submit_comment", "mtw_qa_action", "mtw_human_action")]
+        return _evidence_digest(compact_json([item["id"], item.get("description"), target, fields]))
+
+    def _restart_matches(self, item, claim, worker):
+        if not claim.get("qa_restart"):
+            return True
+        try:
+            resume = qa_paths.resume_record(item)
+            target = self._qa_restart(item, resume) if resume else None
+            return bool(worker and target and worker["id"] == target["agent"] == claim["agent"]
+                        and target["daemon"] == worker.get("daemon_id")
+                        and not ticket_actions(issue_meta(item), resume["ticket"])
+                        and claim.get("restart_evidence") == self._restart_evidence(item, target))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
 
     def _qa_capabilities(self, item):
         if case := self._isolated_case(item):
@@ -2481,6 +2511,8 @@ class NativeDispatcher:
 
     def _inspect_pools(self):
         occupied_by_agent = {}
+        self._routing_history = {}
+        self._worker_profiles = {}
         if self.runtime_home:
             from dispatch_runtime import parallel_reads
             inventory = parallel_reads({
@@ -2488,6 +2520,16 @@ class NativeDispatcher:
                 "runtimes": lambda: self.io.cli("runtime", "list"),
             })
             agents, runtimes = inventory["agents"], inventory["runtimes"]
+            if self.mode != "audit" and any(len(pool) > 1 for pool in self.pools.values()):
+                stamp = self.io.now().timestamp()
+                known = self._routing_issues | worker_routing.recent_issues(self.runtime_home, self.scope, stamp)
+                if len(known) >= worker_routing.MIN_ISSUES:
+                    actual = {a["id"]: a.get("runtime_id") for a in agents}
+                    self._routing_history = {
+                        w["id"]: worker_routing.History(self.workspace, w["id"], w["runtime_id"], known, stamp)
+                        for pool in self.pools.values() if len(pool) > 1 for w in pool
+                        if w.get("runtime_id") and actual.get(w["id"]) == w["runtime_id"]
+                    }
             ids = {w["id"] for role, members in self.pools.items() for w in members
                    if self.mode == "audit"
                    or (self.mode == "dev" and self.unified_intake)
@@ -2697,6 +2739,8 @@ class NativeDispatcher:
                     )
                 )
             status[role] = role_list
+        self._worker_profiles = {aid: history.profile() for aid, history in self._routing_history.items()}
+        self._routing_history = {}
         self._pool_status = status
         return status
 
@@ -2758,6 +2802,7 @@ class NativeDispatcher:
         if (not snapshot["allowed"] or changed or fresh.get("id") != iid
                 or fresh.get("project_id") != self.project or fresh.get("status") != status
                 or fresh.get("blocked_count") or fresh.get("assignee_id") != owner
+                or (worker and worker.get("role") == "qa" and fresh.get("description") != item.get("description"))
                 or issue_labels(fresh) != labels or current.get("mtw_ticket") != ticket
                 or current.get("mtw_native_scope") != self.scope
                 or any(fresh.get(k) != item.get(k) for k in ("creator_id", "creator_type", "requester_id"))
@@ -2778,13 +2823,17 @@ class NativeDispatcher:
         fields = dict(mtw_native_claim=compact_json(claim), mtw_native_handoff=None)
         fields.update({key: issue_meta(item).get(key) for key in (
             "mtw_consumed", "mtw_issue_workspace", "mtw_result", project_repair_key,
-            qa_paths.REPAIR_KEY, qa_paths.RESUME_KEY, rsi_queue.PENDING,
+            "mtw_qa_reads", "mtw_qa_retry_reason", "mtw_qa_action", "mtw_human_action", "mtw_submit_comment",
+            "mtw_native_retries", "mtw_native_retry_run", qa_paths.REPAIR_KEY, qa_paths.RESUME_KEY, rsi_queue.PENDING,
         )})
         if stage and stage != PR_MERGE_STAGE:
             fields[POLICY["stage_inputs"][stage]] = claim["input"]
         if not self._transition_current(item, None, "in_review" if stage else "in_progress",
                                         claim["ticket"], fields, add=[stage] if stage else [], worker=worker,
                                         prior_runs=claim["prior_run_ids"]):
+            return False
+        if not self.dry_run and not self._restart_matches(item, claim, worker):
+            self._blocked_handoff(item, "qa_resume_origin_mismatch")
             return False
         if (not self.dry_run and stage in ("mtw:verify:ci", PR_MERGE_STAGE)
                 and merge_slot_action(self._control_meta, merge_slot, ready=True) != "resume"):
@@ -2842,7 +2891,10 @@ class NativeDispatcher:
             bound = dict(claim, run_id=tip["id"], state="assigned",
                          prior_run_ids=[*claim["prior_run_ids"], *earlier])
             self._set_meta(issue_id, "mtw_native_claim", compact_json(bound))
-            self._observe(item, "assigned", claim=bound)
+            reason = self._selection.pop((issue_id, worker["id"]), None)
+            if reason:
+                self._note("worker_preference", issue=issue_id, role=role, reason=reason)
+            self._observe(item, "assigned", claim=bound, reason=reason)
         return True
 
     def _same_daemon_workers(self, role, daemon_id, ws_root=None, *, item=None):
@@ -2931,11 +2983,22 @@ class NativeDispatcher:
         if not eligible:
             return None
         # Stable sorting keeps the rotating order on ties, including within a trial arm.
-        eligible.sort(key=lambda w: (
-            w["id"] != preferred_id,
-            bool(preferred_daemon_id) and w["daemon_id"] != preferred_daemon_id,
-            (w["occupied"] + w["reserved"]) / w["limit"],
-        ))
+        def rank(w):
+            return (w["id"] != preferred_id,
+                    bool(preferred_daemon_id) and w["daemon_id"] != preferred_daemon_id,
+                    (w["occupied"] + w["reserved"]) / w["limit"])
+
+        eligible.sort(key=rank)
+        if not trial and self.runtime_home and item and len(eligible) > 1:
+            tied = [w for w in eligible if rank(w) == rank(eligible[0])]
+            labels, meta = issue_labels(item), issue_meta(item)
+            prior = worker_routing.prior_retry(meta, role)
+            retry_agent = prior["agent"] if prior else None
+            complex_work = bool(retry_agent or parse_attempt(labels) or CI_REPAIR_LABEL in labels or len(_paths(item)) >= 8)
+            chosen, reason = worker_routing.choose(tied, self._worker_profiles, complex_work=complex_work,
+                                                   last=last, retry_agent=retry_agent)
+            self._selection[item["id"], chosen["id"]] = reason
+            return chosen
         if not trial:
             return eligible[0]
         from model_trial import choose
@@ -4120,6 +4183,9 @@ class NativeDispatcher:
         restart = None
         if role == "qa" and (resume := qa_paths.resume_record(fresh)):
             restart = self._qa_restart(fresh, resume)
+            if restart and ticket_actions(issue_meta(fresh), resume["ticket"]):
+                self._blocked_handoff(fresh, "qa_resume_origin_mismatch")
+                return False
             destination = restart or resume
             origin = next((r for r in history if r.get("id") == resume["run"]), None)
             if (not origin or origin.get("status") != "completed" or origin.get("agent_id") != resume["agent"]
@@ -4159,6 +4225,7 @@ class NativeDispatcher:
                 claim["drain"] = True
             if restart:
                 claim["qa_restart"] = True
+                claim["restart_evidence"] = self._restart_evidence(fresh, restart)
             if worker.get("qa_paths"):
                 claim["qa_paths"] = 1
         elif role == "issue":
@@ -4189,6 +4256,13 @@ class NativeDispatcher:
             claim.update(extra_claim)
         if item["id"] in self._trial_assignments:
             claim["trial"] = self._trial_assignments.pop(item["id"])
+
+        kind = worker_routing.retry_kind(fresh, claim, history, self.workspace)
+        if kind:
+            # The advisory category must never displace the claim or its evidence at the 8 KiB boundary.
+            pending_meta = dict(issue_meta(fresh), mtw_native_claim=compact_json(claim), mtw_ticket=ticket)
+            if len(compact_json(pending_meta).encode("utf8")) < 7600:
+                claim["retry_kind"] = kind
 
         if not self.dry_run:
             # Reserve room for update, claim, ticket, optional status, assign and run ID.
@@ -4262,6 +4336,9 @@ class NativeDispatcher:
                 self.report["waiting"] += 1
                 return True, None
         role_workers = list(self.pools.get(role, []))
+        if claim.get("qa_restart") and not self._restart_matches(item, claim, self._worker_info("qa", claim.get("agent"))):
+            self._blocked_handoff(item, "qa_resume_origin_mismatch")
+            return True, None
         if role == "verify" and expected_stage in ("mtw:verify:deliver", "mtw:verify:ci", PR_MERGE_STAGE):
             role_workers.extend(self.pools.get("deliver", []))
         unstaged_roles = ("qa", "dev", "scan", "testcase")
@@ -8836,6 +8913,11 @@ class NativeDispatcher:
                         if "ci" in self.report:
                             self.report["ci"]["waiting_reason"] = "pending_ci_intake_recovery"
                 open_issues = self._list_issues(include_closed=False)
+                self._routing_issues = {
+                    row["id"] for row in open_issues if row.get("project_id") == self.project
+                    and row["id"] != self.control_id and issue_meta(row).get("mtw_native_scope") == self.scope
+                    and not issue_labels(row) & (self.excluded_labels | {CONTROL_LABEL})
+                }
                 window, stop = self._sync_work_schedule(open_issues)
                 if stop:
                     self.report["exit_reason"] = stop

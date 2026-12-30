@@ -1,6 +1,7 @@
 """Ticket continuity, technical queue, privacy and cross-machine restart contracts."""
 
 from copy import deepcopy
+from datetime import timedelta
 import json
 from pathlib import Path
 import sys
@@ -105,7 +106,7 @@ class Resume(unittest.TestCase):
                         dict(mtw_qa_resume=json.dumps(dict(json.loads(meta["mtw_qa_resume"]), run="changed")))):
             self.assertFalse(rsi_queue.eligible(d, dict(item, metadata={**meta, **changes}), self.notice))
 
-    def test_dispatch_routes_three_read_failures_then_pins_new_machine(self):
+    def prepared_restart(self):
         import test_qa_paths as qa
         io = qa.catalog([qa.path("slot-selection")], fid="save-resume")
         qa.dispatch(io)
@@ -141,6 +142,11 @@ class Resume(unittest.TestCase):
             with patch.object(dispatcher, "runtime_home", self.f.home):
                 return original(dispatcher, current, resume)
 
+        return qa, io, item, lookup
+
+    def test_dispatch_routes_three_read_failures_then_pins_new_machine(self):
+        qa, io, item, lookup = self.prepared_restart()
+        m = item["metadata"]
         with patch.object(qa.nd.NativeDispatcher, "_qa_restart", lookup):
             qa.dispatch(io)
             self.assertTrue(json.loads(m["mtw_native_claim"])["qa_restart"])
@@ -152,6 +158,62 @@ class Resume(unittest.TestCase):
             qa.dispatch(io)
             self.assertEqual(item["assignee_id"], "spare")
             self.assertNotIn("qa_restart", json.loads(m["mtw_native_claim"]))
+
+    def test_restart_never_overrides_a_late_change_of_scope_evidence_or_destination(self):
+        for change in ("description", "intent", "reads", "reason", "decision"):
+            with self.subTest(change=change):
+                qa, io, item, lookup = self.prepared_restart()
+                original = qa.nd.NativeDispatcher._assign_worker
+                before = len(io.runs[item["id"]])
+                seen = []
+
+                def intervene(dispatcher, fresh, worker, claim):
+                    seen.append(claim.get("qa_restart"))
+                    if change == "description":
+                        item["description"] += " changed"
+                    elif change == "intent":
+                        cases.save(self.f.home / cases.JOURNAL, dict(scope=io.scope, cases={}))
+                    elif change == "reads":
+                        item["metadata"]["mtw_qa_reads"] = "{}"
+                    elif change == "reason":
+                        item["metadata"]["mtw_qa_retry_reason"] = "changed"
+                    else:
+                        item["metadata"]["mtw_qa_action"] = claim["previous_ticket"] + ":billing"
+                    return original(dispatcher, fresh, worker, claim)
+
+                with patch.object(qa.nd.NativeDispatcher, "_qa_restart", lookup), \
+                        patch.object(qa.nd.NativeDispatcher, "_assign_worker", intervene):
+                    report = qa.dispatch(io)
+                self.assertEqual(seen, [True])
+                self.assertEqual(report["dispatched"], 0)
+                self.assertEqual(len(io.runs[item["id"]]), before)
+                self.assertIsNone(item["assignee_id"])
+                self.assertEqual(json.loads(item["metadata"]["mtw_native_claim"])["state"], "prepared")
+                io.now_dt += timedelta(minutes=3)
+                with patch.object(qa.nd.NativeDispatcher, "_qa_restart", lookup):
+                    for _ in range(4):
+                        self.assertEqual(qa.dispatch(io)["dispatched"], 0)
+                self.assertEqual(len(io.runs[item["id"]]), before)
+                self.assertIsNone(item["assignee_id"])
+
+    def test_interrupted_restart_can_resume_if_the_same_evidence_is_restored(self):
+        qa, io, item, lookup = self.prepared_restart()
+        old_reads = item["metadata"]["mtw_qa_reads"]
+        original = qa.nd.NativeDispatcher._assign_worker
+
+        def interrupt(dispatcher, current, worker, claim):
+            item["metadata"]["mtw_qa_reads"] = "{}"
+            return original(dispatcher, current, worker, claim)
+
+        with patch.object(qa.nd.NativeDispatcher, "_qa_restart", lookup):
+            with patch.object(qa.nd.NativeDispatcher, "_assign_worker", interrupt):
+                self.assertEqual(qa.dispatch(io)["dispatched"], 0)
+            item["metadata"]["mtw_qa_reads"] = old_reads
+            io.now_dt += timedelta(minutes=3)
+            dispatched = sum(qa.dispatch(io)["dispatched"] for _ in range(5))
+        self.assertEqual(dispatched, 1)
+        self.assertEqual(item["assignee_id"], "spare")
+        self.assertTrue(json.loads(item["metadata"]["mtw_native_claim"])["qa_restart"])
 
     def test_verified_restart_is_one_shot_and_preserves_origin(self):
         self.assertTrue(self.recover()["restart"])

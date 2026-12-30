@@ -477,7 +477,7 @@ def _inspect_samples(state, api, selected, usage_cache, now):
     return parallel_reads(jobs) if is_real_cli(api) else {iid: read_one() for iid, read_one in jobs.items()}
 
 
-def scan(home, state, api, now, *, scheduled=False, authorize=None):
+def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_open=None):
     """One bounded pass. Only a verified scheduled runtime can opt in to writes."""
     scope = scope_digest(state)
     path = home / HISTORY
@@ -496,6 +496,10 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None):
     else:
         can_wake = False
     items = open_issues(state, api)
+    if observed_open is not None:
+        # Collect before filters and rotation. A previously closed issue can reopen
+        # outside the current batch. An absent issue is never proof of completion.
+        observed_open.update(r["id"] for r in items)
     items = [r for r in items if scoped(r, state) and (batch is None or r["id"] in batch)]
     candidates = sorted(items, key=lambda x: (not rsi_queue.pending(x), HUMAN not in labels(x), x["updated_at"], x["id"]))
     recent_ids = {k: v for k, v in log.get("seen", {}).items() if v > now_ts - 7 * 86400}
