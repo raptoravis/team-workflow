@@ -1,8 +1,8 @@
 {
   ".agents/skills/multica-team-workflow/templates/multica-explorebot-coordinator.tmpl": {
     "selected_sha256": null,
-    "live_sha256": "acdfb1a9b7fe95ea248ad556d53b7c433a0881e653435ce248051ec5c60f193a",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context."
+    "live_sha256": "0d2e28ff0536a6e93b249949a9568749aa061643b7830905b9e8bde13f224d7c",
+    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context. Document the packaged three-issue automatic exploration ceiling, enforced after percentage scaling and covered by test_unified_intake.py."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",

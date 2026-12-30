@@ -75,6 +75,7 @@ from native_contract import (
     issue_creator_owner,
     DELIVERY_MARKER,
     DISPATCH_TRIGGERS,
+    EXPLORE_BATCH_LIMIT,
     EXPLORE_LABEL,
     EXPLORE_LABELS,
     EXPLORE_PERCENT_KEY,
@@ -7852,10 +7853,11 @@ class NativeDispatcher:
         elif open_findings >= 15:
             self._note("qa_paused_findings_cap", open_findings=open_findings)
 
-        # Round each batch independently, leaving probe drafts and target order intact.
+        # Scale against the existing candidate budget, then enforce the packaged ceiling.
+        # This keeps saved percentages from reducing an already capped batch a second time.
         eligible = len(drafts) - probe_count
-        if eligible and percent < 100:
-            keep = (eligible * percent + 50) // 100
+        keep = min((eligible * percent + 50) // 100, EXPLORE_BATCH_LIMIT)
+        if keep < eligible:
             del drafts[probe_count + keep:]
             self._note("explore_scaled", percent=percent, eligible=eligible, kept=keep)
         if drafts:
