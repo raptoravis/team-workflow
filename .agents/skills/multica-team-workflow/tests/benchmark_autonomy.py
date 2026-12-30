@@ -63,6 +63,43 @@ def dispatch_active(concurrent):
         return elapsed * 1000, dict(read_ms=30, reads=calls.call_count, writes=d.writes)
 
 
+def merge_dispatch(concurrent):
+    cfg, io = dispatch.NativeDispatchTests()._merge_ready()
+    with tempfile.TemporaryDirectory() as home:
+        d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        d.runtime_home = Path(home).resolve()
+        d._verify_control()
+        d._autopilots = {"dev": io.autopilots["ap-dev"]}
+        d._inspect_pools()
+        item = io.cli("issue", "get", "bug-ci")
+        original, parallel = io.cli, nd.multica_api.parallel_reads
+
+        def delayed(*args, **kwargs):
+            time.sleep(.010)
+            result = original(*args, **kwargs)
+            if args[:3] == ("issue", "metadata", "set"):
+                return dict(io.issues[args[3]]["metadata"])
+            return result
+
+        def execute(jobs, **kwargs):
+            if concurrent:
+                return parallel(jobs, **kwargs)
+            return {name: read() for name, read in jobs.items()}
+
+        with patch.object(io, "cli", side_effect=delayed) as calls, \
+                patch.object(nd.multica_api, "is_real_cli", return_value=True), \
+                patch.object(nd.multica_api, "parallel_reads", side_effect=execute):
+            start = time.perf_counter()
+            d._run_dev_lane([item])
+            elapsed = time.perf_counter() - start
+        claim = json.loads(io.issues["bug-ci"]["metadata"]["mtw_native_claim"])
+        slot = json.loads(io.issues["ctrl-1"]["metadata"][nd.MERGE_SLOT_KEY])
+        if (claim["ticket"] != slot["ticket"] or claim["run_id"] != io.runs["bug-ci"][0]["id"]
+                or len(io.runs["bug-ci"]) != 1 or d.report["dispatched"] != 1 or d.writes != 6):
+            raise RuntimeError("Unexpected merge reservation, assignment or Run")
+        return elapsed * 1000, dict(call_ms=10, reads=calls.call_count - d.writes, writes=d.writes)
+
+
 def verify_context(concurrent):
     with tempfile.TemporaryDirectory() as home:
         io = verify.FakeVerifyIO(home)
@@ -136,6 +173,6 @@ def log_memory():
 
 
 if __name__ == "__main__":
-    print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active),
+    print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active), merge=compare(merge_dispatch),
                           verify=compare(verify_context), rsi=compare(inspect_issues),
                           log_peak=log_memory()), indent=2))

@@ -165,6 +165,66 @@ class DispatchRegression(unittest.TestCase):
         self.assertEqual(self.io.issues["bug"]["assignee_id"], "agent-dev")
         self.assertIn(dict(id="outage", reason="issue_io_unavailable"), d.report["blocked"])
 
+    def test_claim_reads_overlap_but_history_and_ownership_are_checked_again_after_writes(self):
+        import threading
+        import native_dispatch as nd
+
+        self.bug()
+        d = NativeDispatcher(self.io.config, mode="dev", io=self.io)
+        d.runtime_home = self.home
+        d._autopilots = {"dev": self.io.autopilots["ap-dev"]}
+        d._inspect_pools()
+        item = self.io.cli("issue", "get", "bug")
+        worker = d._pool_status["dev"][0]
+        original = self.io.cli
+        barrier = threading.Barrier(3, timeout=5)
+        reads = []
+        phase = "start"
+
+        def trace(*args, **kwargs):
+            nonlocal phase
+            reply = original(*args, **kwargs)
+            if args[:2] == ("issue", "update"):
+                phase = "write"
+            elif args[:2] == ("issue", "status"):
+                phase = "prepared"
+            elif args[:2] == ("issue", "assign"):
+                phase = "assigned"
+            elif phase in ("start", "prepared"):
+                reads.append((phase, args))
+                barrier.wait()
+            return reply
+
+        with patch.object(nd.multica_api, "is_real_cli", return_value=True), \
+                patch.object(self.io, "cli", side_effect=trace):
+            self.assertTrue(d._claim_and_assign(item, "dev", worker, target_status="in_progress"))
+        self.assertCountEqual(reads, [(phase_name, args) for phase_name in ("start", "prepared") for args in (
+            ("issue", "get", "ctrl-1"), ("issue", "get", "bug"), ("issue", "runs", "bug"))])
+        self.assertEqual(len(self.io.runs["bug"]), 1)
+
+    def test_untrusted_or_live_history_never_reserves_a_merge_slot(self):
+        for change in ("running", "foreign_issue", "foreign_workspace", "duplicate", "missing_id"):
+            with self.subTest(change=change):
+                cfg, io = fixtures.NativeDispatchTests()._merge_ready()
+                history = io.runs["bug-ci"]
+                record = dict(id="older", agent_id="agent-verify", status="completed")
+                history.append(record)
+                if change == "running":
+                    record["status"] = "running"
+                elif change == "foreign_issue":
+                    record["issue_id"] = "other"
+                elif change == "foreign_workspace":
+                    record["workspace_id"] = "other"
+                elif change == "duplicate":
+                    history.append(dict(record))
+                else:
+                    record.pop("id")
+                dispatcher = NativeDispatcher(cfg, mode="dev", io=io)
+                dispatcher.runtime_home = self.home
+                self.assertEqual(dispatcher.run()["dispatched"], 0)
+                self.assertNotIn(fixtures.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+                self.assertNotIn("mtw_native_claim", io.issues["bug-ci"]["metadata"])
+
     def test_unknown_run_never_reassigned(self):
         self.bug()
         self.interrupt("dev")

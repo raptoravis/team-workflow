@@ -1306,7 +1306,7 @@ class NativeDispatcher:
         if (self.runtime_home and issue_id != self.control_id and isinstance(reply, dict)
                 and key in reply and reply[key] == value and key in {
                     "mtw_native_handoff", "mtw_consumed", "mtw_next", "mtw_native_retries",
-                    "mtw_native_claim", "mtw_ticket", "mtw_quota_ticket"}):
+                    "mtw_native_claim", "mtw_ticket", "mtw_quota_ticket", "mtw_merged", "mtw_fast_forward"}):
             return {"id": issue_id, "metadata": reply}
         fresh = self._get_issue(issue_id)
         if issue_meta(fresh).get(key) != value:
@@ -2716,33 +2716,38 @@ class NativeDispatcher:
             and (w["occupied"] + w["reserved"]) < w["limit"]
         )
 
+    def _transition_reads(self, item, worker=None):
+        """Read CONTROL, the issue and its Runs together. Never share a snapshot across a write."""
+        iid = item["id"]
+        reads = dict(allowed=lambda: self._admit_claim(item, worker) if worker else not self._check_control_safe_for_write(),
+                     issue=lambda: self._get_issue(iid),
+                     runs=lambda: self._issue_runs(iid, active=worker is None))
+        with multica_api.uncached_reads():
+            if self.runtime_home and multica_api.is_real_cli(getattr(self.io, "_cli", None)):
+                return multica_api.parallel_reads(reads)
+            return {name: read() for name, read in reads.items()}
+
+    def _idle_history(self, iid, runs):
+        return (all(isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]
+                    and r.get("status") in RUN_TERMINAL and r.get("issue_id", iid) == iid
+                    and r.get("workspace_id", self.workspace) == self.workspace for r in runs)
+                and len({r["id"] for r in runs}) == len(runs))
+
     def _transition_current(self, item, owner, status, ticket, expected, *, add=(), remove=(), worker=None,
                             prior_runs=None):
         """Recheck the transition after status/metadata writes, before replacing an assignee."""
         if self.dry_run:
             return True
         iid = item["id"]
-        def runs_changed():
-            if prior_runs is None:
-                return bool(self._issue_runs(iid, active=True))
-            # Also catch a late Run that already finished while the claim was written.
-            history = self._issue_runs(iid)
-            return (len(history) != len(prior_runs)
-                    or any(not run.get("id") or run.get("status") not in RUN_TERMINAL for run in history)
-                    or {run["id"] for run in history} != set(prior_runs))
-
-        reads = dict(issue=lambda: self._get_issue(iid),
-                     changed=runs_changed,
-                     allowed=lambda: self._admit_claim(item, worker) if worker else not self._check_control_safe_for_write())
-        with multica_api.uncached_reads():
-            if self.runtime_home and multica_api.is_real_cli(getattr(self.io, "_cli", None)):
-                snapshot = multica_api.parallel_reads(reads)
-            else:
-                snapshot = {name: read() for name, read in reads.items()}
+        snapshot = self._transition_reads(item, worker)
+        history = snapshot["runs"]
+        # Also catch a late Run that already finished while the claim was written.
+        changed = (bool(history) if prior_runs is None else
+                   not self._idle_history(iid, history) or {r["id"] for r in history} != set(prior_runs))
         fresh = snapshot["issue"]
         current, original = issue_meta(fresh), issue_meta(item)
         labels = (issue_labels(item) - set(remove)) | set(add)
-        if (not snapshot["allowed"] or snapshot["changed"] or fresh.get("id") != iid
+        if (not snapshot["allowed"] or changed or fresh.get("id") != iid
                 or fresh.get("project_id") != self.project or fresh.get("status") != status
                 or fresh.get("blocked_count") or fresh.get("assignee_id") != owner
                 or issue_labels(fresh) != labels or current.get("mtw_ticket") != ticket
@@ -3545,6 +3550,8 @@ class NativeDispatcher:
         if next_status == "done":
             handoff_doc["phase"] = "completion_submitted"
             self._set_meta(iid, "mtw_native_handoff", compact_json(handoff_doc))
+            if extra_meta:
+                item = dict(item, metadata={**meta, **extra_meta})
         return self._finish_handoff(item, handoff_doc, unassign=unassign)
 
     def _finish_handoff(self, item, plan, *, unassign, recovering=False):
@@ -3564,7 +3571,8 @@ class NativeDispatcher:
                 expected["mtw_next"] = next_key
             if next_status == "done":
                 expected.update({k: meta.get(k) for k in (
-                    "mtw_issue_workspace", "mtw_candidate", "mtw_published", "mtw_pr", "mtw_merged", "mtw_merge_request",
+                    "mtw_issue_workspace", "mtw_candidate", "mtw_published", "mtw_pr", "mtw_merged",
+                    "mtw_merge_request", "mtw_fast_forward",
                 )})
             return self._transition_current(item, owner, status, ticket, expected,
                                             add=plan["add_labels"], remove=plan["remove_labels"])
@@ -3920,26 +3928,24 @@ class NativeDispatcher:
             return False
         return True
 
+    def _claim_snapshot(self, item, worker):
+        if self._maintenance == "handoff-only":
+            return None
+        state = self._transition_reads(item, worker)
+        if not state["allowed"]:
+            return None
+        if state["issue"].get("assignee_id") or not self._idle_history(item["id"], state["runs"]):
+            self._note("wait_active", issue=item["id"])
+            self.report["waiting"] += 1
+            return None
+        return state
+
     def _claim_and_assign(self, item, role, worker, *, target_status, stage=None, stage_input="",
                           extra_claim=None):
-        if self._maintenance == "handoff-only" or not self._admit_claim(item, worker):
+        state = self._claim_snapshot(item, worker)
+        if state is None:
             return False
-        if self.runtime_home:
-            from dispatch_runtime import parallel_reads
-            state = parallel_reads({
-                "issue": lambda: self._get_issue(item["id"]),
-                "runs": lambda: self._issue_runs(item["id"]),
-            })
-            fresh = state["issue"]
-            if (fresh.get("assignee_id")
-                    or any(r.get("status") not in RUN_TERMINAL for r in state["runs"])):
-                self._note("wait_active", issue=item["id"])
-                self.report["waiting"] += 1
-                return False
-        else:
-            fresh = self._get_issue(item["id"])
-            if fresh.get("assignee_id") or self._issue_runs(item["id"], active=True):
-                return False
+        fresh = state["issue"]
         if self.mode == "dev" and role not in ("qa", "issue") and not self._dev_dispatch_current(item, fresh):
             return False
         if not self._worker_matches_creator(fresh, worker):
@@ -3996,7 +4002,7 @@ class NativeDispatcher:
             return False
         now_ts = int(self.io.now().timestamp())
         ticket = f"{now_ts}.{uuid.uuid4().hex}.{role}.{worker['id']}"
-        history = state["runs"] if self.runtime_home else self._issue_runs(item["id"], active=False)
+        history = state["runs"]
         if role == "qa" and (resume := qa_paths.resume_record(fresh)):
             origin = next((r for r in history if r.get("id") == resume["run"]), None)
             if (not origin or origin.get("status") != "completed" or origin.get("agent_id") != resume["agent"]
@@ -5681,11 +5687,10 @@ class NativeDispatcher:
             self.report["waiting"] += 1
             return
 
-        if (
-            not self._admit_claim(item, verify_w)
-            or not self._dev_dispatch_current(item, self._get_issue(iid))
-            or self._issue_runs(iid, active=True)
-        ):
+        state = self._claim_snapshot(item, verify_w)
+        if state is None:
+            return
+        if not self._dev_dispatch_current(item, state["issue"]):
             self.report["waiting"] += 1
             return
 
@@ -5712,7 +5717,7 @@ class NativeDispatcher:
             self._delete_meta(iid, "mtw_native_wait")
 
         # Claim with exact pre-generated ticket bound to slot
-        prior_runs = [r["id"] for r in self._issue_runs(iid, active=False) if r.get("id")]
+        prior_runs = [r["id"] for r in state["runs"]]
         claim = dict(
             ticket=ticket,
             agent=verify_w["id"],
@@ -6362,9 +6367,8 @@ class NativeDispatcher:
             self.report["waiting"] += 1
             return
 
-        if (not self._admit_claim(item, verify_w)
-                or not self._dev_dispatch_current(item, self._get_issue(iid))
-                or self._issue_runs(iid, active=True)):
+        state = self._claim_snapshot(item, verify_w)
+        if state is None or not self._dev_dispatch_current(item, state["issue"]):
             return
 
         now_ts = int(self.io.now().timestamp())
@@ -6391,7 +6395,7 @@ class NativeDispatcher:
         if PR_MERGE_STAGE not in labels_set:
             self._add_label(iid, PR_MERGE_STAGE)
         stage_input = f"MTW_PR_REQUEST {req['repo']}#{req['number']} {req['base']} {req['head']} {req['nonce']}"
-        prior_runs = [r["id"] for r in self._issue_runs(iid, active=False) if r.get("id")]
+        prior_runs = [r["id"] for r in state["runs"]]
         claim = dict(
             ticket=ticket,
             agent=verify_w["id"],
