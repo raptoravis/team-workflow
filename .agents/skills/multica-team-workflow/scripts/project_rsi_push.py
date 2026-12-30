@@ -146,7 +146,7 @@ def local_pin(binding, root, case, *, synced_main=None):
     commit = pin["commit"]
     local = work.git(repo, "rev-parse", "main")
     if local != commit:
-        # A previously pushed repair can be pending idle nodes while an administrator
+        # A previously pushed repair can still be deploying while an administrator
         # advances both branches. Only follow a confirmed descendant, never roll back.
         require(local == synced_main and pin.get("pushed") == commit
                 and work.git(repo, "merge-base", commit, local) == commit, "未确认的本地主线变更")

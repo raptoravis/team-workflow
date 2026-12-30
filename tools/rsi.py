@@ -902,7 +902,7 @@ def run_scheduled(paths, run_id, refresh, pause_dispatch, *, runner=_run):
             with ExitStack() as stack:
                 paused = False
 
-                def when_idle(candidate, *, apply, expected_release):
+                def refresh_nodes(candidate, *, apply, expected_release):
                     nonlocal paused
                     if not paused:
                         summary["stage"] = "drain"
@@ -912,12 +912,12 @@ def run_scheduled(paths, run_id, refresh, pause_dispatch, *, runner=_run):
                     refresh(candidate, apply=apply, expected_release=expected_release)
 
                 try:
-                    code = _promote(args, paths, summary, runner=runner, refresh=when_idle)
+                    code = _promote(args, paths, summary, runner=runner, refresh=refresh_nodes)
                 except TargetMoved:
                     if not paused:
                         raise
                     summary["rechecked_tip"] = True
-                    code = _promote(args, paths, summary, runner=runner, refresh=when_idle)
+                    code = _promote(args, paths, summary, runner=runner, refresh=refresh_nodes)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         code = 1
         summary["status"] = _wizard_blocker(str(exc)) or "failed"

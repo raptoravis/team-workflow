@@ -235,14 +235,15 @@ class PromotionPermissionTests(unittest.TestCase):
         self.state.update(embedded={"unified_intake": True})
         workers = {"agents": [{"agent_id": "dev", "role": "Devbot"}]}
         scripts = self.home / "releases" / ("a" * 24) / "scripts"
-        change = SimpleNamespace(agent={"id": "dev", "status": "idle"}, environment=False,
+        change = SimpleNamespace(agent={"id": "dev", "status": "running"}, environment=False,
                                  flags=["--instructions", "new"], desired="new")
         nodes = rsi_refresh.nodes
         candidate = self.paths["root"] / "candidate"
         with (patch.object(publisher, "authorize"), patch.object(nodes, "installation", return_value=(self.state, workers)),
               patch.object(nodes.native, "native_agents", return_value=[]),
               patch.object(nodes, "plan_changes", return_value=[change]) as plan,
-              patch.object(nodes.provision, "ensure_released"), patch.object(nodes, "publish") as write,
+              patch.object(nodes.provision, "ensure_released", side_effect=AssertionError("handoff")),
+              patch.object(nodes, "publish") as write,
               patch.object(nodes, "control"),
               patch.object(rsi_refresh, "runtime_scripts", return_value=scripts) as bundle,
               patch.object(rsi_refresh, "render_candidate", return_value={"dev": "new"}),
@@ -254,7 +255,7 @@ class PromotionPermissionTests(unittest.TestCase):
             publisher.refresh(candidate, apply=False, expected_release=scripts.parent.name)
             self.assertFalse(plan.call_args.kwargs["force"])
             for key, value in (("flags", ["--permission-mode", "private"]), ("environment", True),
-                               ("desired", "other"), ("agent", {"id": "dev", "status": "running"})):
+                               ("desired", "other"), ("agent", {"id": "other", "status": "running"})):
                 with patch.object(change, key, value), self.assertRaises(ValueError):
                     publisher.refresh(candidate, apply=True, expected_release=scripts.parent.name)
             write.assert_not_called()
@@ -407,43 +408,42 @@ class DispatchPauseTests(unittest.TestCase):
             self.assertEqual(args[2], "delete")
             del self.meta[key]
 
-    def test_wait_for_worker_then_handoff_and_merge_before_publishing(self):
+    def test_refresh_does_not_wait_for_active_work_or_handoffs(self):
         self.workers[1]["status"] = "working"
         self.rows = [{"assignee_id": "dev"}]
         initial = self.meta.copy()
-        def handoff(seconds):
-            self.now += seconds
-            if self.workers[1]["status"] == "working":
-                self.workers[1]["status"] = "idle"
-            elif self.rows:
-                self.rows.clear()
-                self.meta[drain.MERGE_SLOT_KEY] = "finishing"
-            else:
-                del self.meta[drain.MERGE_SLOT_KEY]
-            # The normal dispatcher can still process handoffs during the wait.
-            with drain.installation_lock(self.publisher.home / "dev-pass"):
-                for worker in ("dev", "issue"):
-                    slots, until = drain.capacity(self.meta, self.meta["mtw_native_scope"], "dispatch", worker, 2, self.now)
-                    self.assertEqual(slots, 0)
-                    self.assertEqual(until, 100 + drain.LEASE_SECONDS)
-                    self.assertEqual(drain.capacity(self.meta, self.meta["mtw_native_scope"], "dispatch", worker, 2, until),
-                                     (2, None))
-        self.clock.sleep.side_effect = handoff
         with drain.pause_dispatch(self.publisher, self.summary):
-            self.assertEqual(self.summary["wait_seconds"], 3 * drain.POLL_SECONDS)
-            with self.assertRaises(ValueError), drain.installation_lock(self.publisher.home / "dev-pass"):
-                self.fail("concurrent dispatch during publication")
+            self.assertEqual(self.summary["wait_seconds"], 0)
+            self.clock.sleep.assert_not_called()
+            drain.api.issues.assert_not_called()
+            for worker in ("dev", "issue"):
+                slots, until = drain.capacity(self.meta, self.meta["mtw_native_scope"], "dispatch", worker, 2, self.now)
+                self.assertEqual(slots, 0)
+                self.assertEqual(until, 100 + drain.LEASE_SECONDS)
+                self.assertEqual(drain.capacity(self.meta, self.meta["mtw_native_scope"], "dispatch", worker, 2, until),
+                                 (2, None))
+            for lane in ("dev", "qa"):
+                with self.assertRaises(ValueError), drain.installation_lock(self.publisher.home / (lane + "-pass")):
+                    self.fail("concurrent dispatch during publication")
         self.assertEqual(self.meta, initial)
         self.assertEqual(self.summary["dispatch"], "restored")
+        self.assertEqual(self.workers[1]["status"], "working")
 
-    def test_timeout_and_lost_write_reply_restore_all_owned_limits(self):
+    def test_merge_and_concurrent_dispatch_protection_restore_without_polling(self):
+        self.meta[drain.MERGE_SLOT_KEY] = "finishing"
+        with self.assertRaisesRegex(ValueError, "自动合并票据"), drain.pause_dispatch(self.publisher, self.summary):
+            self.fail("merge in progress")
+        self.assertEqual(self.meta.pop(drain.MERGE_SLOT_KEY), "finishing")
         initial = self.meta.copy()
-        self.workers[1]["status"] = "working"
-        with (patch.object(drain, "WAIT_SECONDS", 25), self.assertRaisesRegex(ValueError, "超时"),
-              drain.pause_dispatch(self.publisher, self.summary)):
-            self.fail("must not publish")
-        self.assertTrue(self.summary["drain_timeout"])
+        with drain.installation_lock(self.publisher.home / "qa-pass"):
+            with self.assertRaises(ValueError), drain.pause_dispatch(self.publisher, self.summary):
+                self.fail("dispatch in progress")
         self.assertEqual(self.meta, initial)
+        self.assertEqual(self.summary["dispatch"], "restored")
+        self.clock.sleep.assert_not_called()
+
+    def test_lost_write_reply_restores_all_owned_limits(self):
+        initial = self.meta.copy()
         def lost_reply(*args):
             out = self.api(*args)
             if args[:3] == ("issue", "metadata", "set") and args[5] == drain.PREFIX + "issue":

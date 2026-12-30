@@ -93,7 +93,7 @@ def preview_installation(home, state, requested, cli, *, force=False):
     operation = installation_operation(home, binding, requested)
     if operation in ("enable", "sync"):
         if binding:
-            reconcile_rules(state, binding, cli, force=force)
+            reconcile_rules(state, binding, cli, force=force, syncing=operation == "sync")
         print(f"项目 RSI：同步 {TITLE}（每 5 分钟）和 {REPAIR_TITLE}（按需），允许验证通过后发布工作流修复。")
     else:
         print("项目 RSI：停用并保留记录。" if operation else "项目 RSI：保持停用。")
@@ -141,7 +141,7 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
         e["rule"] = result.get("autopilot", result)["id"]
         save(home / BINDING, b)
     agent, rule = check_engineer(b, state, cli)
-    require(force or agent["status"] == "idle", "分析节点仍在运行，请等待其提交")
+    require(not activate or force or agent["status"] == "idle", "分析节点仍在运行，请等待其提交")
     if e["instructions"] != desired:
         cli("agent", "update", e["agent"], "--instructions", desired)
         e["instructions"] = desired
@@ -294,7 +294,7 @@ def provision(home, state, binding, scripts, cli):
     save(path, b)
 
 
-def reconcile_rules(state, binding, cli, *, force):
+def reconcile_rules(state, binding, cli, *, force, syncing=False):
     """Only recreate missing IDs after checking a complete inventory. Never adopt by name."""
     listing = cli("autopilot", "list")
     rows = listing["autopilots"]
@@ -317,7 +317,7 @@ def reconcile_rules(state, binding, cli, *, force):
             binding.pop("trigger")
     if binding.get("engineer", {}).get("rule"):
         agent, _ = check_engineer(binding, state, cli)
-        require(force or agent["status"] == "idle", "分析节点仍在运行，请等待其提交")
+        require(syncing or force or agent["status"] == "idle", "分析节点仍在运行，请等待其提交")
 
 
 def repair_permissions(binding, worktrees, push):
@@ -410,7 +410,7 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
         require(repair_push is None or operation == "enable", "只能通过 enable 修改自动推送授权")
         permissions = repair_permissions(binding, repair_worktrees, repair_push)
         if operation in ("enable", "sync"):
-            reconcile_rules(state, binding, cli, force=force)
+            reconcile_rules(state, binding, cli, force=force, syncing=operation == "sync")
         result = dict(title=TITLE, project=state["project"], scope=scope, operation=operation, apply=apply,
                       cron=CRON, enabled=False, candidate=runtime_scripts(home, apply=False).parent.name,
                       **permissions,
@@ -431,7 +431,7 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                     require(signer, "MTW_ACTION_REQUIRED workflow-password")
                     scripts = runtime_scripts(home, apply=True)
                     require(scripts.parent.name == result["candidate"], "候选版本已变化")
-                    reconcile_rules(state, binding, cli, force=force)
+                    reconcile_rules(state, binding, cli, force=force, syncing=operation == "sync")
                     activate_scan = operation == "enable" or not binding.get("autopilot")
                     activate_repair = operation == "enable" or not binding.get("engineer", {}).get("rule")
                     binding.pop("signature", None)
@@ -499,7 +499,7 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("operation", choices=("preview", "status", "enable", "disable", "sync", "run"), default="status", nargs="?",
-                   help="sync 同步运行版本与统一节点名称，保留规则暂停状态")
+                   help="sync 直接刷新已绑定节点的运行版本，保留在途任务及规则暂停状态。改名需节点空闲")
     p.add_argument("--state-dir", type=Path, required=True)
     p.add_argument("--apply", action="store_true")
     p.add_argument("--project-repairs", action=argparse.BooleanOptionalAction, default=None,

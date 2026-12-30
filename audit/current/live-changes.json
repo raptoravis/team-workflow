@@ -41,8 +41,8 @@
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "a7b6b775b55b4646cedd0399747e55d59e9c714b6ed2217ac9f6a96f390a406f",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context."
+    "live_sha256": "ae2f3eaf3b61c829fcf665f57951af59b960e845267c7bf0f30221e8448051dd",
+    "reason": "Make direct node refresh, preservation of active runs and restoration of prior admission explicit in skill discovery."
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",

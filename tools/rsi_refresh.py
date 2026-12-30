@@ -121,8 +121,6 @@ class Publisher:
                 require(aid in desired and change.desired == desired[aid] and not change.environment
                         and change.flags in ([], ["--instructions", desired[aid]]),
                         "仅允许刷新已授权的节点指令")
-            nodes.provision.ensure_released(state["project"], {c.agent["id"] for c in changes})
-            require(all(c.agent["status"] == "idle" for c in changes), "Selected nodes still busy")
             if not apply:
                 return
             self.authorize()

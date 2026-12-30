@@ -19,7 +19,6 @@ from native_contract import MERGE_SLOT_KEY, matches_control, scope_digest, valid
 from runtime_bundle import runtime_scripts
 from resources import admin_owned
 from setup_workflow import ROLES, WORKFLOW_VERSION, matches_scope, render_worker, repository_id, worktree
-from shared_cleanup import idle
 from task_environment import configure_environment, environment_matches, selected_defaults
 from workflow_admin import check_project, verify_workflow
 
@@ -268,16 +267,10 @@ def publish(state, change, *, force=False):
     agent, node = change.agent, change.node
     aid = agent["id"]
     if change.flags or change.environment:
-        if force:
+        # A run keeps its pinned release. Only the next run reads the new instructions.
+        # Force additionally reconciles managed settings.
+        with api.uncached_reads():
             api.parallel_reads({"control": lambda: control(state), "agent": lambda: provision.refresh_agent(agent)})
-        else:
-            api.parallel_reads({
-                "control": lambda: control(state),
-                "released": lambda: provision.ensure_released(state["project"], {aid}),
-                "tasks": lambda: idle(api.cli, agent),
-            })
-            fresh = provision.refresh_agent(agent)
-            require(fresh["status"] == "idle", "Node became busy: " + agent["name"])
     if change.flags:
         # A lost response may already have applied the change. Always verify, never replay.
         with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
@@ -336,9 +329,6 @@ def refresh(home, repo, set_id, requested, *, apply=False, force=False):
             sync_general_patrol(home, state, scripts, api.cli, apply=False, force=force)
         for change in changes:
             print("Update", change.agent["name"], change.agent["status"])
-        if changes and not force:
-            provision.ensure_released(state["project"], {c.agent["id"] for c in changes})
-            require(all(c.agent["status"] == "idle" for c in changes), "Selected nodes still busy")
         if apply and (changes or wd_active or gp_active):
             require(runtime_scripts(home, apply=True) == scripts, "Runtime changed after preview")
             for change in changes:

@@ -1189,7 +1189,7 @@ def install_patch(home, state, binding, case, root, authorize):
 
 
 def deploy_patch(home, state, binding, root, api, authorize, *, verified_release):
-    """Refresh idle nodes through existing MTW identity and Git-grant checks."""
+    """Refresh pinned instructions without draining workers or changing their settings."""
     import node_refresh as nodes
     from installation_lock import installation_lock
     from runtime_bundle import runtime_scripts
@@ -1245,20 +1245,15 @@ def deploy_patch(home, state, binding, root, api, authorize, *, verified_release
         changes = nodes.plan_changes(home, state, workers, roles, scripts, force=False,
                                      render_node=lambda h, s, w, n, path: desired[n["agent_id"]],
                                      authority=lambda: check_project_binding(api, workers, state, state["owner"]))
-        occupied = {r.get("assignee_id") for r in open_issues(state, api, "id,project_id,assignee_id")}
-        pending = []
         if gated:
             repair_push.before_deploy(binding, root, authorized_case, verified_release)
         for change in changes:
-            if change.agent["status"] != "idle" or change.agent["id"] in occupied:
-                pending.append(change.agent["id"])
-                continue
             authorize()
             from contextlib import redirect_stdout
             from io import StringIO
             with redirect_stdout(StringIO()):
                 nodes.publish(state, change, force=False)
-        receipt.update(release=scripts.parent.name, pending=pending,
-                       status="published_local" if pending else "deployed")
+        # Mark old pending entries complete only after every changed node passed read-back.
+        receipt.update(release=scripts.parent.name, pending=[], status="deployed")
         save(receipt_file, receipt)
-        return "awaiting_idle" if pending else "deployed"
+        return "deployed"
