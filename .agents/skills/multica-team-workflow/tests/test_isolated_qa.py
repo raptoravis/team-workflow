@@ -44,7 +44,7 @@ class Sandbox(unittest.TestCase):
             for case in runner.BACKEND_ONLY_MATRICES:
                 self.assertTrue(runner.execute(Path('.'),[case],expected_sha=sha)['passed'])
             dependencies.assert_not_called()
-            self.assertEqual(execute.call_count,3)
+            self.assertEqual(execute.call_count, len(runner.BACKEND_ONLY_MATRICES))
 
     def test_private_matrix_installer_is_frozen_bounded_and_does_not_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:

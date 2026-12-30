@@ -56,7 +56,8 @@ NPC_PAYOFF_REFRESH = "npc-payoff-refresh"
 CAPACITY_MIGRATION = "capacity-migration"
 HISTORICAL_REVIEW = "historical-reviewed-release"
 ROOM_IDENTITY = "v3-room-identity"
-BACKEND_ONLY_MATRICES = frozenset({CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY})
+DIALOGUE_CONTINUITY = "dialogue-continuity"
+BACKEND_ONLY_MATRICES = frozenset({CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY})
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -126,11 +127,22 @@ NPC_PAYOFF_REFRESH_CASES = (
 CAPACITY_CASES = ("test_capacity_and_avatar_use_three_round_trips", "test_capacity_missing_grants_table_preserves_transaction", "test_capacity_without_subscription_table_keeps_other_sources[True]", "test_capacity_without_subscription_table_keeps_other_sources[False]")
 HISTORY_CASES = tuple(f"test_bootstrap_pins_historical_non_host_and_host_without_rewriting[{slot}-{hash_only}-{host}]" for slot in (1, 2) for hash_only in (False, True) for host in (False, True)) + ("test_mtw_historical_reviewed_tools_and_rewards", "test_mtw_unmatched_history_preserves_authored_pack")
 ROOM_CASES = ("test_patch_world_start_room_and_new_room_survive_put_v3_framework", "test_delete_non_trailing_positional_room_survives_put_v3_framework_without_duplicates_or_ghosts")
+DIALOGUE_CONTINUITY_UPSTREAM_CASES = (
+    "test_transfer_still_grounds_next_free_reply_without_settlement",
+    "test_partial_transfer_and_unrelated_npc_do_not_imply_loss_of_the_last_copy",
+    "test_chinese_followup_preserves_the_same_ownership_rules",
+    "test_cross_turn_repetition_rule_in_system_history_reminder_and_json",
+)
+DIALOGUE_CONTINUITY_CASES = DIALOGUE_CONTINUITY_UPSTREAM_CASES + (
+    "test_mtw_partial_and_last_transfer_http_continuity",
+    "test_mtw_failed_or_replayed_transfer_does_not_duplicate_or_pollute",
+)
 FIXED_CASES = {
     "interaction-consent": ("test_consent_flow[refuse]", "test_consent_flow[agree]",
                             "test_consent_controls_real_delivery_and_replay_cannot_duplicate",
                             "test_consent_http_owner_replay_and_untrusted_response_rejection",
                             "test_stale_consent_request_cannot_apply_after_revision_changes"),
+    DIALOGUE_CONTINUITY: DIALOGUE_CONTINUITY_CASES,
     ROOM_IDENTITY: ROOM_CASES,
     HISTORICAL_REVIEW: HISTORY_CASES,
     CAPACITY_MIGRATION: CAPACITY_CASES,
@@ -145,6 +157,10 @@ FIXED_CASES = {
                "legacy-sqlite-migration": MIGRATION_CASES,
                "loopback-assets": ("test_pull_draft_loopback_forwarded_host_origin",)}
 PYTEST = {
+    DIALOGUE_CONTINUITY: [
+        *("test_v3_dialogue_continuity.py::" + name for name in DIALOGUE_CONTINUITY_UPSTREAM_CASES),
+        "test_mtw_dialogue_continuity.py",
+    ],
     ROOM_IDENTITY: ["creator/test_v3_framework_preserves_draft_edits.py::" + name for name in ROOM_CASES],
     HISTORICAL_REVIEW: ["test_historical_save_api_pinning.py::test_bootstrap_pins_historical_non_host_and_host_without_rewriting", "test_mtw_reviewed_history.py"],
     CAPACITY_MIGRATION: ["test_save_listing_performance.py::" + name.split("[")[0] for name in dict.fromkeys(n.split("[")[0] for n in CAPACITY_CASES)],
@@ -1973,6 +1989,35 @@ def test_mtw_unmatched_history_preserves_authored_pack(tmp_path, reads):
 """
 
 
+def _validate_dialogue_continuity_proof(proof_path):
+    expected = {
+        "partial_and_last_transfer": dict(
+            partial_player_qty=1, partial_npc_remaining=1, last_player_qty=2, last_npc_remaining=0,
+            speaker_ownership_checked=True, private_item_hidden=True,
+        ),
+        "fault_injection_and_recovery": dict(
+            replay_status=200, stale_revision_status=409, invalid_token_status=200, invalid_token_ok=False,
+            fault_code="ai_upstream_busy", fault_stage="speech", upstream_status=503,
+            gameplay_state_unchanged=True, recovered_after_fault=True,
+        ),
+    }
+    require(proof_path.is_file(), "missing dialogue-continuity proof")
+    by_case = {}
+    for line in proof_path.read_text(encoding="utf8").splitlines():
+        row = json.loads(line)
+        case = row.get("case") if isinstance(row, dict) else None
+        require(isinstance(case, str) and case in expected and case not in by_case,
+                "unexpected dialogue-continuity proof section")
+        fields = expected[case]
+        # JSON true/false must not stand in for inventory counts 1/0.
+        require(row == dict(case=case, **fields)
+                and all(type(row[k]) is type(v) for k, v in fields.items()),
+                "invalid dialogue-continuity proof")
+        by_case[case] = row
+    require(by_case.keys() == expected.keys(), "incomplete dialogue-continuity proof")
+    return by_case
+
+
 class BackendCheckError(ValueError):
     def __init__(self, diagnostics):
         super().__init__("backend tests failed or skipped")
@@ -2023,6 +2068,9 @@ def _write_isolated_stdlib_plugin(backend):
 def run_backend(case, backend, python, env):
     if case == HISTORICAL_REVIEW:
         (backend / "tests/test_mtw_reviewed_history.py").write_text(HISTORICAL_REVIEW_TEST, encoding="utf8")
+    if case == DIALOGUE_CONTINUITY:
+        with (backend / "tests/test_mtw_dialogue_continuity.py").open("xb") as fixture:
+            fixture.write((HERE / "isolated_dialogue.py").read_bytes())
     if case == LEGACY_NAME:
         with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
             fixture.write(LEGACY_NAME_BACKEND)
@@ -2070,6 +2118,11 @@ def run_backend(case, backend, python, env):
             args.extend(["--basetemp", backend.parent / "consent-data"])
         if case == LEGACY_NAME:
             args.extend(["--basetemp", backend.parent / "legacy-name-data"])
+        if case == DIALOGUE_CONTINUITY:
+            proof = backend.parent / "dialogue-continuity-proof.ndjson"
+            require(not proof.exists(), "stale dialogue-continuity proof")
+            env["MTW_DIALOGUE_CONTINUITY_PROOF"] = str(proof)
+            args.extend(["--basetemp", backend.parent / "dialogue-continuity-data"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -2092,6 +2145,9 @@ def run_backend(case, backend, python, env):
             details["exchange_proof"] = _validate_browser_session_proof(Path(env["MTW_BROWSER_SESSION_PROOF"]))
         if case == NPC_PAYOFF_REFRESH:
             details["payoff_proof"] = _validate_npc_payoff_refresh_proof(Path(env["MTW_NPC_PAYOFF_PROOF"]))
+        if case == DIALOGUE_CONTINUITY:
+            details["continuity_proof"] = _validate_dialogue_continuity_proof(proof)
+            details.update(supplemental_only=True, browser_verified=False, live_model_verified=False)
         return details
     if case == TIME_BINDING:
         require(sorted(names) == sorted(TIME_CASES), "missing or duplicate time binding evidence")
@@ -2572,8 +2628,10 @@ def prepare_matrix_python(backend, root, env):
 
 
 def execute(repo, cases, *, expected_sha=None):
-    supplement = cases in ([TIME_BINDING], [ENCOUNTER], [HANDOVER], [QUEST_GATES], [GUEST_PREVIEW],
-                           [BROWSER_SESSION_EXCHANGE], [LOCKED_APP_CLI], [NPC_PAYOFF_REFRESH], [CAPACITY_MIGRATION], [HISTORICAL_REVIEW], [ROOM_IDENTITY])
+    supplement = len(cases) == 1 and cases[0] in (
+        TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE,
+        LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, *BACKEND_ONLY_MATRICES,
+    )
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
