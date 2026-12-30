@@ -410,14 +410,26 @@ export async function fetchSameOriginRoute(route, targetOrigin, client = null) {
   return route.fetch({ maxRedirects: 0, headers })
 }
 
+// Match frontend listCreatorPackSummaries(): QA summary checks only inspect
+// metadata (packId/versionId/versionKind/published/title/contentHash) and must
+// not block on synchronous remote OSS cover manifest fetches.
+export function qaRequestPath(path, method = 'GET') {
+  const verb = String(method || 'GET').toUpperCase()
+  if (verb === 'GET' && path === '/api/creator/packs/summary') {
+    return '/api/creator/packs/summary?include_covers=false'
+  }
+  return path
+}
+
 async function json(client, path, options = {}, targetOrigin = DEFAULT_REMOTE_ORIGIN) {
   const isGet = !options.method || options.method.toUpperCase() === 'GET'
+  const requestPath = qaRequestPath(path, options.method)
   const buildHeaders = async () => {
     const base = { Origin: targetOrigin, 'Cache-Control': 'no-cache', ...options.headers }
     if (!Object.keys(base).some(k => k.toLowerCase() === 'sec-fetch-site')) {
       base['Sec-Fetch-Site'] = 'same-origin'
     }
-    const cookie = await loopbackCookieHeader(client, targetOrigin, path, options.headers)
+    const cookie = await loopbackCookieHeader(client, targetOrigin, requestPath, options.headers)
     if (cookie) {
       for (const key of Object.keys(base)) {
         if (key.toLowerCase() === 'cookie') delete base[key]
@@ -426,7 +438,7 @@ async function json(client, path, options = {}, targetOrigin = DEFAULT_REMOTE_OR
     }
     return base
   }
-  const fetchOnce = async () => client.fetch(targetOrigin + path, {
+  const fetchOnce = async () => client.fetch(targetOrigin + requestPath, {
     ...options, maxRedirects: 0, timeout: 30000,
     headers: await buildHeaders(),
   })
