@@ -462,7 +462,7 @@ def resume_record(item):
     return dict(record, agent=ticket["agent"])
 
 
-def exhausted_resume(item):
+def exhausted_resume(item, *, reviewed_previous_ticket=None):
     """Only the exact completed continuation can enter technical recovery."""
     meta = issue_meta(item)
     claim = parse_json_str(meta.get("mtw_native_claim"))
@@ -476,7 +476,10 @@ def exhausted_resume(item):
             or record["run"] != claim.get("run_id") or claim.get("agent") != record["agent"]
             or record["ticket"] != claim.get("ticket") or record["ticket"] != meta.get("mtw_ticket")
             or meta.get("mtw_result") != record["ticket"] + ":retry"
-            or meta.get("mtw_submit_comment") != meta.get("mtw_result")
+            or (meta.get("mtw_submit_comment") != meta.get("mtw_result")
+                and not (reviewed_previous_ticket and parse_ticket(reviewed_previous_ticket)
+                         and claim.get("previous_ticket") == reviewed_previous_ticket
+                         and meta.get("mtw_submit_comment") == reviewed_previous_ticket + ":retry"))
             or any(k in meta for k in ("mtw_qa_action", "mtw_human_action", "mtw_intake_requests",
                                        "mtw_issue_workspace", "mtw_rsi_project_repair"))):
         return None
@@ -488,7 +491,19 @@ def portable_save(item):
     path = read_marker(item)
     features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", item.get("description") or "", re.M)
     return (features == ["save-resume"] and path and path["profile"] == "gameplay"
-            and path["id"] in ("slot-selection", "save-recover", "save-language") and not path["requires"])
+            and path["id"] in ("slot-selection", "save-recover", "save-language", "soul-host") and not path["requires"])
+
+
+def portable_reason(item):
+    """Only unstarted checks on a replaceable, independent gameplay baseline."""
+    if portable_save(item):
+        return "save_read"
+    path = read_marker(item)
+    features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", item.get("description") or "", re.M)
+    if (features == ["v3-storyhook-relationships-rapport"] and path and path["profile"] == "gameplay"
+            and path["id"] in ("npc-relations", "npc-inventory") and path["requires"] == ["story_zh"]):
+        return "story_load"
+    return None
 
 
 def valid_retry(record):

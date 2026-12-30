@@ -92,6 +92,7 @@ def template(name: str) -> str:
             '`python "__SCRIPTS__/external_intake.py" --issue 原单编号 --kind KIND`，原单编号传完整 identifier。KIND 取 feature、bug、opt、testcase 或 catalog。'
             "脚本补齐来源、类型、优先级和作用域，默认 mtw:route:creator 限提单人的 BOT。禁手工贴标或解派。仅 queued 回报「原单已入队，待调度」。"
             "其余情况回报入队未确认及 reason 或 phase、error，不重建、不声称已派工。draining 保留草稿，说明正在处理存量，禁止绕行或重试。\n"
+            "draining 且 deferred=true 表示已登记下个窗口复查。收到原单的新 Run 须先重新核对归属、用户意愿、最新回复及查重，仍符合条件才用原单签收入口。\n"
             "原单缺优先级按类型取默认值。新单用 --priority urgent|high|medium|low，遵循用户指定，否则按实际影响定级。等待提级归 Dispatch。\n"
             "feature 默认 `high`，紧急或阻断发版 urgent，明确不急 medium 或 low。\n"
             "bug 主流程阻断、崩溃/白屏/500、数据损坏或丢失、安全/鉴权/计费故障、严重线上回归 urgent，核心受损难绕行 high，一般或有绕行 medium（默认），轻微文案/样式或边缘瑕疵 low。\n"
@@ -407,7 +408,8 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
         "页头拦截仅匹配目标脚本和 feed，宽泛路由对其他请求用 route.fallback()。"
         "这两种入口均不用 openQA。其他需预登录的路径才用下例，仅创作生成传 creator:true。\n"
         f"const qa = await openQA({json.dumps(str(repo))}, runId, sha, {{creator:false, locale:'en'}})\n"
-        "仅当本轮 claim.qa_restart=true 时，已核实无写入，换机从头实测。用本机专号，不传 resumeSlot，勿迁移原账号、私稿、存档或登录态。"
+        "本轮 claim.qa_restart=true 时无需保留游戏进度，换机从头实测。用本机专号，不传 resumeSlot，勿迁移原账号、私稿、存档或登录态。"
+        "换机测中文基准稿只用 await qa.story('zh',{existingOnly:true})，禁止补稿，缺稿报 wait_fixture。"
         "普通登录路径提交 retry 时在原单记录节点、qa.slot 和测试对象。续测须核对原节点，"
         "用 openQA 的 {resumeSlot:原槽位号} 独占原账号，忙则 wait_account，复核对象和权限后再操作。"
         "槽位号仅在本机有效，换机勿试读原私稿或申请扩权。专用入口仍按各自规则接续。\n"
@@ -761,8 +763,8 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web", doki=Fals
                 "承接续测新票时先读上轮评论记录的待复证目标与步骤，直奔疑似异常在最新部署 SHA 复证，再按剩余预算补齐关键未测项。"
                 "报 retry 时在【QA 续测】写明具体卡点、脱敏证据、需要谁做什么及可复验条件。按实测附 --qa-retry-reason "
                 "save_read（存档读取失败）、story_load（剧本加载失败）、version_drift（版本漂移）或 service_timeout（请求超时），不匹配则省略。"
-                "仅 save-resume 的 slot-selection、save-recover、save-language 因 save_read 失败且确认本单历次未写入、未选定需保留的测试档、无需原账号时，"
-                "先关闭浏览器再附 --qa-restart-safe。无法确认则省略。"
+                "仅 save-resume 的 slot-selection、save-recover、save-language、soul-host 遇 save_read，或中文基准稿 npc-relations、npc-inventory 遇 story_load，"
+                "且确认历次未进入游戏、未写入、无需原账号或进度，先关闭浏览器再附 --qa-restart-safe。无法确认则省略。"
                 "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )
         if role in ("dev", "review"):

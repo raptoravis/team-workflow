@@ -630,9 +630,10 @@ const stories = new Map([
   ['zh', ['creator_6ff052c3fa29effcf2c215f7bf1cef3a', '奪回我的週末']],
 ])
 
-export async function ensureStory(language, owner, api) {
+export async function ensureStory(language, owner, api, { existingOnly = false } = {}) {
   if (!stories.has(language) || !owner) throw Error('Unknown QA story or owner')
-  return privateFork(language, owner, api, stories.get(language), 'QA · ')
+  if (typeof existingOnly !== 'boolean') throw Error('Invalid QA story lookup')
+  return privateFork(language, owner, api, stories.get(language), 'QA · ', undefined, existingOnly)
 }
 
 // The Manhattan giver leaves after chapter one. Use a separate copy from the editable review fixture.
@@ -839,7 +840,7 @@ export async function ensureFallbackDraft(scenario, owner, api, check) {
   return { ...draft, scenario, toolId: id, flag, revealBeat: tool.revealBeat }
 }
 
-async function privateFork(language, owner, api, [source, name], prefix, check) {
+async function privateFork(language, owner, api, [source, name], prefix, check, existingOnly = false) {
   const title = prefix + name
   const lookup = async () => {
     const { projects } = await api('/api/studio/projects')
@@ -853,6 +854,7 @@ async function privateFork(language, owner, api, [source, name], prefix, check) 
     return p.packId
   }
   let packId = await lookup()
+  if (!packId && existingOnly) throw Error('Existing QA draft unavailable')
   if (!packId) {
     const { market } = await api('/api/plaza', { headers: { 'X-Doki-Content-Language': language === 'en' ? 'en' : 'zh-TW' } })
     if (!market.some(p => p.packId === source && p.playable && p.title === name &&
@@ -1882,9 +1884,10 @@ function storyRecheck(issue) {
 
 // Only aggregate known reads. Unknown local mutations veto an independent restart.
 export function qaReadCounters(origin) {
-  const counts = { slots_failed: 0, slots_ok: 0, pack_failed: 0, pack_ok: 0, summary_failed: 0, summary_ok: 0, writes: 0 }
+  const counts = { slots_failed: 0, slots_ok: 0, pack_failed: 0, pack_ok: 0, summary_failed: 0, summary_ok: 0, writes: 0,
+    filtered_slots_failed: 0, filtered_slots_ok: 0, playtest_failed: 0, playtest_ok: 0, denied: 0 }
   const routes = new Map([['/api/game/slots', 'slots'], ['/api/game/pack', 'pack'],
-    ['/api/creator/packs/summary', 'summary']])
+    ['/api/creator/packs/summary', 'summary'], ['/api/game/playtest-content', 'playtest']])
   function record(raw, method, result) {
     let url
     try { url = new URL(raw, origin) } catch { counts.writes++; return }
@@ -1894,13 +1897,45 @@ export function qaReadCounters(origin) {
       return
     }
     const route = routes.get(url.pathname)
-    if (route && method === 'GET' && ['failed', 'ok'].includes(result)) counts[route + '_' + result]++
+    if (result === 'denied') counts.denied++
+    if (route && method === 'GET' && ['failed', 'ok'].includes(result)) {
+      counts[route + '_' + result]++
+      if (route === 'slots' && url.searchParams.get('packId')) counts['filtered_slots_' + result]++
+    }
   }
   return { counts, record }
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue } = {}) {
+// A local capacity check cannot create a fork, load a prior player's save or
+// issue gameplay writes. Only a boolean crosses the managed session boundary.
+export async function testReadService(kind, owner, api) {
+  if (!owner) throw Error('Missing QA identity')
+  if (kind === 'save_read') {
+    const [pack] = reviewSources.get('en')
+    const all = await api('/api/game/slots?allWorlds=true&includeOtherLanguageSaves=true')
+    if (!Array.isArray(all?.slots) || !Array.isArray(all.otherLanguageSaves) ||
+        !Number.isInteger(all.quota?.limit) || !Number.isInteger(all.quota?.used)) return false
+    const listing = await api('/api/game/slots?allWorlds=false&packId=' + pack)
+    return Array.isArray(listing?.slots) && listing.slots.some(row => row?.packId === pack)
+  }
+  if (kind !== 'story_load') throw Error('Unknown QA read service')
+  const draft = await ensureStory('zh', owner, api, { existingOnly: true }).catch(() => null)
+  if (!draft || !/^proj_[a-f0-9]{16}$/.test(draft.packId)) return false
+  const { versionId, published } = await api('/api/game/owner-playtest?packId=' + draft.packId)
+  if (published !== false || !/^(?:pv_)?[a-f0-9]{32}$/.test(versionId)) return false
+  const id = 'playtest_' + versionId
+  const { pack, entry } = await api('/api/game/playtest-content?packId=' + id)
+  const listing = await api('/api/game/playtest-entry?packId=' + id)
+  return pack?.packId === draft.packId && Array.isArray(listing?.listing?.slots) &&
+    [entry, listing].every(v => v?.packId === id && v.sourcePackId === draft.packId && v.versionId === versionId)
+}
+
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe } = {}) {
   requireRun(runId)
+  if (readProbe !== undefined && (!['save_read', 'story_load'].includes(readProbe) || creator !== false ||
+      process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR ||
+      [resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue]
+        .some(v => v !== undefined))) throw Error('Invalid read probe options')
   if (resumeSlot !== undefined) {
     requireSlot(resumeSlot)
     if (creator !== false || [reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue]
@@ -1976,7 +2011,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
   if (sandboxReload) verifyReloadClaim()
   const server = ensureLocalServer(repo, sha, { sandboxReload: sandboxReload === 'DOKI-207' })
   const targetOrigin = server.origin
-  const reads = !creator && !reviewed && !publishedStory && !reconnect && !originalSaveIssue && server.leaseId
+  const reads = !readProbe && !creator && !reviewed && !publishedStory && !reconnect && !originalSaveIssue && server.leaseId
     ? qaReadCounters(targetOrigin) : null
   let client, browser, account, sandbox
   try {
@@ -2106,8 +2141,25 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
         reads?.record(path, method, 'ok')
         return result
       } catch (error) {
-        reads?.record(path, method, 'failed')
+        const status = / HTTP (\d{3})$/.exec(String(error?.message ?? ''))?.[1]
+        reads?.record(path, method, status && +status < 500 ? 'denied' : 'failed')
         throw error
+      }
+    }
+    if (readProbe) {
+      try {
+        const readOnly = async path => {
+          if (!server.leaseId || !isLoopbackHttp(targetOrigin) || !account.active() || !browser.isConnected()) {
+            throw Error('QA read lease changed')
+          }
+          return accountApi(path, { method: 'GET' })
+        }
+        await check()
+        const ok = await testReadService(readProbe, session.user.id, readOnly)
+        await check()
+        return { ok, kind: readProbe, sha }
+      } finally {
+        await browser.close()
       }
     }
     const validateImport = async (manifest, assets) => {
@@ -2262,7 +2314,10 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       page.on('request', req => reads.record(req.url(), req.method(), 'start'))
       page.on('requestfailed', req => reads.record(req.url(), req.method(), 'failed'))
       page.on('response', res => {
-        if (res.status() === 200) reads.record(res.url(), res.request().method(), 'ok')
+        const status = res.status()
+        if (status >= 400 || (status >= 200 && status < 300)) {
+          reads.record(res.url(), res.request().method(), status < 300 ? 'ok' : status >= 500 ? 'failed' : 'denied')
+        }
       })
     }
     if (freeStoryIssue) {
@@ -2348,14 +2403,15 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       }
     }
     const ensureSaveSpace = saveSpaceGuard(check, accountApi)
-    const prepare = async language => {
+    const prepare = async (language, existingOnly) => {
       await check()
-      return ensureStory(language, session.user.id, accountApi)
+      return ensureStory(language, session.user.id, accountApi, { existingOnly })
     }
     const pending = new Map()
-    const story = language => {
-      if (!pending.has(language)) pending.set(language, prepare(language).finally(() => pending.delete(language)))
-      return pending.get(language)
+    const story = (language, { existingOnly = false } = {}) => {
+      const key = JSON.stringify([language, existingOnly])
+      if (!pending.has(key)) pending.set(key, prepare(language, existingOnly).finally(() => pending.delete(key)))
+      return pending.get(key)
     }
     const reviews = new Map()
     const reviewDraft = language => {

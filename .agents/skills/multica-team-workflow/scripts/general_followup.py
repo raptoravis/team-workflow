@@ -55,7 +55,7 @@ def store_history(home, state, history):
     save(path, dict(history, scope=scope_digest(state), control=state["control_issue"]))
 
 
-def scheduled_wait(row, scope, now):
+def scheduled_wait(row, scope, now, control=None):
     """Recognize only an unassigned, consumed and still bounded automatic wait."""
     meta = issue_meta(row)
     ticket = meta.get("mtw_ticket")
@@ -78,7 +78,32 @@ def scheduled_wait(row, scope, now):
             and until.isascii() and until.isdigit() and len(until) <= 12
             and stamp < int(until) <= stamp + POLICY["retry_cooldown_seconds"]):
         return "infrastructure_retry"
+    if control and until == "0" and isinstance(claim, dict):
+        parsed = parse_ticket(ticket)
+        worker = parsed["agent"]
+        record = parse_json_str(control.get("mtw_cooldown." + worker))
+        if (isinstance(record, dict) and record.get("issue") == row["id"] and claim.get("agent") == worker
+                and claim.get("ticket") == ticket and claim.get("role") == parsed["role"]
+                and claim.get("run_id") and record.get("run_id") == meta.get("mtw_native_retry_run") == claim["run_id"]
+                and record.get("reason") == "infrastructure_retry" and type(record.get("until")) is int
+                and stamp < record["until"] <= stamp + POLICY["retry_cooldown_seconds"]
+                and BOT_PAUSE_PREFIX + worker not in control):
+            return "infrastructure_retry"
     return None
+
+
+def retry_waits_only(data, health, scope, now):
+    """Require a complete, current explanation for every eligible item on this pass."""
+    waits = health.get("retry_cooldowns")
+    if (health.get("blocked") or not isinstance(waits, dict) or not waits
+            or health.get("eligible") != len(waits) or health.get("mode") != "dev"):
+        return False
+    control = issue_meta(data["control"])
+    rows = {r["id"]: r for r in data["issues"] if r["id"] in waits}
+    return bool(waits.keys() == rows.keys() and all(
+        type(until) is int and now.timestamp() < until <= now.timestamp() + POLICY["retry_cooldown_seconds"]
+        and scheduled_wait(rows[iid], scope, now, control) == "infrastructure_retry"
+        for iid, until in waits.items()))
 
 
 def collect_runs(state, data, history, api, now, issue=None, *, check_rules=True):
@@ -119,6 +144,32 @@ def collect_runs(state, data, history, api, now, issue=None, *, check_rules=True
             return None
 
     return parallel_reads({k: lambda fn=v: safe(fn) for k, v in jobs.items()}), max(0, len(candidates) - 20)
+
+
+def progressing_after_rework(row, recent, now, scope):
+    """An old attempt label survives acceptance. Distinguish it from a fresh rejection."""
+    m = issue_meta(row)
+    claim = parse_json_str(m.get("mtw_native_claim"))
+    ticket = m.get("mtw_ticket")
+    parsed = parse_ticket(ticket)
+    if (not parsed or not isinstance(claim, dict) or claim.get("ticket") != ticket
+            or claim.get("agent") != parsed["agent"] or claim.get("role") != parsed["role"]
+            or claim.get("state") != "assigned" or m.get("mtw_native_scope") != scope
+            or not claim.get("run_id") or "mtw:need-human" in labels(row) or row.get("blocked_count")
+            or row.get("status") not in ("in_progress", "in_review") or not recent):
+        return False
+    run = max(recent, key=lambda r: time_of(r["created_at"]))
+    if (run.get("id") != claim["run_id"] or run.get("agent_id") != claim["agent"]
+            or not timedelta(0) <= now - time_of(run["created_at"]) < timedelta(hours=2)):
+        return False
+    current = str(m.get("mtw_result") or "")
+    if current.startswith(ticket + ":") and current.split(":", 1)[1] not in {
+            "review", "approved", "tested", "published", "awaiting_ci", "awaiting_merge", "merged", "passed"}:
+        return False
+    if run["status"] in ACTIVE:
+        return (row.get("assignee_id") == claim["agent"] and m.get("mtw_consumed") != ticket
+                and sum(r["status"] in ACTIVE for r in recent) == 1)
+    return run["status"] == "completed" and current.startswith(ticket + ":")
 
 
 def diagnose(state, data, history, now, *, check_rules=True):
@@ -166,7 +217,8 @@ def diagnose(state, data, history, now, *, check_rules=True):
                 health = json.loads(health)
             except ValueError:
                 health = {}
-        if isinstance(health, dict) and health.get("eligible") and not health.get("dispatched") and health.get("waiting"):
+        if (isinstance(health, dict) and health.get("eligible") and not health.get("dispatched") and health.get("waiting")
+                and not (lane == "dev" and retry_waits_only(data, health, scope, now))):
             warn(lane, "no_dispatch")
 
     pending = set()
@@ -209,7 +261,9 @@ def diagnose(state, data, history, now, *, check_rules=True):
                 tracked[iid] = record
         if closed(row):
             continue
-        wait = scheduled_wait(row, scope, now)
+        wait = scheduled_wait(row, scope, now, control)
+        if not wait and iid in data.get("deferred_intake", {}):
+            wait = "issuebot_next_window"
         if wait and not active:
             automatic[wait] += 1
             continue
@@ -226,7 +280,10 @@ def diagnose(state, data, history, now, *, check_rules=True):
                              data.get("run_activity", {}), scope, iid,
                              parse_json_str(issue_meta(row).get("mtw_native_claim")), r)) for r in active):
                     warn(ident, "run_stalled")
-        if any(t.startswith("mtw:attempt:") and t[12:].isdecimal() and t[12:] not in ("0", "1") for t in names):
+        # Keep attempt counts intact. A review or handoff on the current
+        # ticket is progress, not evidence that the previous rejection recurred.
+        if (any(t.startswith("mtw:attempt:") and t[12:].isdecimal() and t[12:] not in ("0", "1") for t in names)
+                and not progressing_after_rework(row, recent, now, scope)):
             warn(ident, "rework")
     if pending:
         if (state.get("operator_hold") or any(control.get(k) for k in CONTROL_HOLDS)

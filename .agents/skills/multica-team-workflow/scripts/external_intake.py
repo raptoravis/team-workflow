@@ -135,7 +135,7 @@ def _parse_uuid(value):
         return None
 
 
-def submit(cli, cfg, env, *, issue_id, kind):
+def submit(cli, cfg, env, *, issue_id, kind, home=None):
     from intake_handoff import publish_issuebot, resolve_label_ids
     resolved = _parse_uuid(issue_id)
     # Only canonical UUIDs take precedence over a matching issue key. UUID()
@@ -157,7 +157,17 @@ def submit(cli, cfg, env, *, issue_id, kind):
     # The single live Run and its server-side idempotency key serialize signing.
     with multica_api.uncached_reads():
         item, run = _source(cli, cfg, env, issue_id, kind)
-        gate = queue_drain.check_intake_control(cli, cfg["control_issue"], cfg["project"], scope, check_holds=True)
+        control = cli("issue", "get", cfg["control_issue"])
+        try:
+            gate = queue_drain.check_intake_control(cli, cfg["control_issue"], cfg["project"], scope,
+                                                    check_holds=True, item=control)
+        except queue_drain.IntakeClosed:
+            if home:
+                from datetime import datetime, timezone
+                from deferred_intake import remember
+                if remember(home, cfg, item, run, kind, control, datetime.now(timezone.utc), apply=True):
+                    return dict(status="draining", deferred=True)
+            raise
         if gate.get("mtw_native_activation") in ("paused", "quota_blocked"):
             raise queue_drain.IntakeClosed()
         if gate.get("mtw_dispatcher_id") != cfg["dispatcher_agent"]:
@@ -218,7 +228,7 @@ def main(argv=None):
         cfg = multica_api.load(home / "dispatch-config.json")
         multica_api.workspace_id.set(cfg["workspace"])
         phase = "request"
-        result = submit(cli, cfg, os.environ, issue_id=args.issue, kind=args.kind)
+        result = submit(cli, cfg, os.environ, issue_id=args.issue, kind=args.kind, home=home)
     except queue_drain.IntakeClosed:
         result = {"status": "draining"}
     except IntakeRejected as exc:

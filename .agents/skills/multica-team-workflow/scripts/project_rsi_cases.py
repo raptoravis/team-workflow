@@ -80,7 +80,8 @@ def budget_kind(data, key):
 def budget_usage(data, now):
     counts = dict(automatic=0, operator=0)
     for key, case in data["cases"].items():
-        if now.timestamp() - 86400 < case["at"] <= now.timestamp() and not missed_start(case):
+        if (now.timestamp() - 86400 < case["at"] <= now.timestamp() and not missed_start(case)
+                and not case.get("automatic_retest")):
             kind = budget_kind(data, key)
             counts[kind if kind in counts else "automatic"] += 1
     return counts
@@ -502,7 +503,7 @@ def choose(items, report, data, now):
                 if c.get("report", {}).get("action") in {"wait", "handoff"} else 86400) for c in old):
             continue
         rounds = sum(1 for k, c in prior if c["at"] > stamp - 86400 and not c.get("previous")
-                     and not missed_start(c) and budget_kind(data, k) == "automatic")
+                     and not missed_start(c) and not c.get("automatic_retest") and budget_kind(data, k) == "automatic")
         if rounds >= MAX_AUTO_ROUNDS:
             continue
         failed_again = rsi_queue.held(item) and any(c.get("resumed") and c["fingerprint"] != fp for c in old)
@@ -956,7 +957,12 @@ def wake_repaired(home, state, data, api, now, authorize, *, batch=None):
     eligible = []
     for key, case in ready:
         item = api("issue", "get", case["issue"])
-        if (scoped(item, state) and item["status"] == "todo" and not item.get("assignee_id")
+        reverify = case.get("resume_intent", {}).get("reverify")
+        stage = "mtw:verify:stage-1"
+        ready_stage = (item["status"] == "in_review" and stage in labels(item)
+                       and obj(item["metadata"].get("mtw_native_claim")).get("stage") == stage
+                       if reverify else item["status"] == "todo")
+        if (scoped(item, state) and ready_stage and not item.get("assignee_id")
                 and not rsi_queue.held(item) and obj(item["metadata"].get("mtw_native_claim")).get("run_id")
                 == case.get("resume_intent", {}).get("original_run")):
             eligible.append(case)
@@ -1098,6 +1104,8 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
                 save(home / JOURNAL, data)
         if not report.get("hold") and rule["status"] == "active":
             from project_rsi_resume import follow_retries
+            from project_rsi_reverify import follow
+            follow(home, state, binding, data, api, report, authorize, batch)
             follow_retries(home, state, binding, data, api, authorize, batch)
     coverage = followup(home, state, api, data, now, observed_open=observed_open)
     if scheduled:
@@ -1168,6 +1176,11 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
             and body.get("active_runs")):
         return summary
     key = digest([item["id"], fingerprint(item), now.isoformat()])[:32]
+    if not is_operator and not report.get("hold") and detail["cause"] == "qa_resume_exhausted":
+        from project_rsi_resume import try_read_restart
+        if try_read_restart(home, state, binding, data, key, body, api, authorize, now):
+            summary.update(qa_retest=item["identifier"], case=key)
+            return summary
     root = case_dir(home, key)
     root.mkdir(parents=True, exist_ok=False)
     # Snapshots are evidence directories under the existing project cache.
