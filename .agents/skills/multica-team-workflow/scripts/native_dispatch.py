@@ -4873,7 +4873,7 @@ class NativeDispatcher:
         if result == "retry":
             return self._handle_terminal_without_result(item, claim, run)
 
-        pr_state = None
+        pr_state = pr_snapshot = None
         pr_num_for_state = None
         if meta.get("mtw_pr") and meta["mtw_pr"].isdigit():
             pr_num_for_state = int(meta["mtw_pr"])
@@ -4886,9 +4886,20 @@ class NativeDispatcher:
                     pr_num_for_state = int(req["number"])
         if pr_num_for_state is not None and role == "verify" and stage in (
                 "mtw:verify:ci", "mtw:verify:stage-2", PR_MERGE_STAGE):
-            pr_state = self._gh_pr_view(pr_num_for_state).get("state")
+            pr_snapshot = self._gh_pr_view(pr_num_for_state)
+            if not isinstance(pr_snapshot, dict) or not pr_snapshot.get("state"):
+                raise GitHubReadUnavailable("Missing PR state")
+            pr_state = pr_snapshot["state"]
 
         plan = transition(role, result, attempts, stage=stage, pr_state=pr_state)
+        if (role == "verify" and result == "awaiting_ci" and pr_state == "MERGED"
+                and dispatch_recovery.merged_during_ci(self, item, claim, run, pr_snapshot)):
+            if (self._check_control_safe_for_write() or self._issue_runs(item["id"], active=True)
+                    or not self._handoff_current(item, "in_review", claim["agent"])):
+                self.report["waiting"] += 1
+                return
+            self._note("observed_merge_during_ci", issue=item["id"])
+            plan = dict(action="wait", wait="ci")  # Only release to ordinary read-only post-merge validation.
         if plan["action"] == "human":
             if not self._has_inflight_merge_request(meta, ticket):
                 self._release_merge_slot_if_held(ticket)

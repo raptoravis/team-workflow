@@ -82,6 +82,39 @@ def _merge_input_matches(d, item, claim, slot):
                 and pub["tested"]["candidate"]["raw"] == meta.get("mtw_candidate"))
 
 
+def merged_during_ci(d, item, claim, run, pr):
+    """A stale awaiting_ci signal is insufficient. Verify the exact intervening merge."""
+    meta = issue_meta(item)
+    labels = issue_labels(item)
+    stage, ticket = claim.get("stage"), claim.get("ticket")
+    parsed = parse_ticket(ticket)
+    if (not parsed or parsed["role"] != "verify" or parsed["agent"] != claim.get("agent")
+            or stage not in ("mtw:verify:ci", PR_MERGE_STAGE) or labels & set(POLICY["stage_roles"]) != {stage}
+            or claim.get("state") != "assigned" or run.get("status") != "completed"
+            or run.get("id") != claim.get("run_id") or run.get("agent_id") != claim.get("agent")
+            or meta.get("mtw_native_wait") != "ci" or meta.get("mtw_result") != ticket + ":awaiting_ci"
+            or meta.get("mtw_human_action") or meta.get("mtw_merge_request")
+            or item.get("status") != "in_review" or labels & d.excluded_labels
+            or not isinstance(pr, dict) or pr.get("state") != "MERGED" or type(pr.get("number")) is not int
+            or pr.get("isCrossRepository") is not False or pr.get("isDraft") is not False
+            or pr.get("baseRefName") != d.branch or not valid_sha(pr.get("headRefOid"))
+            or (meta.get("mtw_remote") and pr.get("headRefName") != meta["mtw_remote"])):
+        return False
+    merge = pr.get("mergeCommit")
+    sha = merge.get("oid") if isinstance(merge, dict) else None
+    if not valid_sha(sha) or meta.get("mtw_merged") not in (None, f"{pr['number']}:{sha}"):
+        return False
+    if stage == PR_MERGE_STAGE:
+        base = d.branch
+    else:
+        published = parse_published(meta.get("mtw_published"), allow_skip_review=CATALOG_LABEL in labels)
+        if not published:
+            return False
+        base = published["tested"]["candidate"]["base"]
+    slot = dict(pr=pr["number"], commit=pr["headRefOid"], base=base)
+    return _merge_input_matches(d, item, claim, slot) and d._gh_is_ancestor(sha, d._gh_branch_tip())
+
+
 def observe_requested_merge(d, item, claim, run):
     """Classify a lost merge acknowledgement. Never release the slot or issue a Git write."""
     raw = d._control_meta.get(MERGE_SLOT_KEY)

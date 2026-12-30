@@ -330,7 +330,12 @@ class VerifyIO:
         return result.returncode, stdout, result.stderr.strip()
 
     def git(self, cwd, *args, check=True, timeout=120):
-        return self._git(cwd, *args, check=check, timeout=timeout)
+        try:
+            return self._git(cwd, *args, check=check, timeout=timeout)
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            if not _is_readonly_network_git(args):
+                raise
+            raise RuntimeError("Git read timed out") from exc
 
     def _default_run_cmd(self, cwd, command, log_file, timeout=3600):
         start = time.monotonic()
@@ -704,11 +709,18 @@ class NativeVerifier:
                 return None, "verifybot_creator_scope_mismatch"
         return wtype, None
 
-    def _contended(self, claim):
-        runs = self.io.cli("issue", "runs", self.issue_id, "--active") or []
+    def _reads(self, **jobs):
+        """Overlap independent live CLI reads, keeping custom transports ordered."""
+        if self.runtime_home and isinstance(self.io, VerifyIO) and self.io._cli is None:
+            return multica_api.parallel_reads(jobs)
+        return {key: read() for key, read in jobs.items()}
+
+    def _contended(self, claim, runs, history=None):
+        if not isinstance(runs, list):
+            return "other_agent_run_active"
         if not runs:
             return None
-        if len(runs) > 1:
+        if len(runs) > 1 or not isinstance(runs[0], dict):
             return "other_agent_run_active"
         run = runs[0]
         if run.get("agent_id") != self.agent_id:
@@ -719,12 +731,18 @@ class NativeVerifier:
                 return "stale_manual_rerun"
             if not run_retry_parent(run):
                 return "other_agent_run_active"
-            history = self.io.cli("issue", "runs", self.issue_id) or []
+            if history is None:
+                history = self.io.cli("issue", "runs", self.issue_id) or []
             return None if active_claim_run(claim, runs, history) else "other_agent_run_active"
         return None
 
     def _load_context(self):
-        issue = self.io.cli("issue", "get", self.issue_id)
+        snapshot = self._reads(
+            issue=lambda: self.io.cli("issue", "get", self.issue_id),
+            active=lambda: self.io.cli("issue", "runs", self.issue_id, "--active"),
+            agent=lambda: self.io.cli("agent", "get", self.agent_id),
+        )
+        issue, active = snapshot["issue"], snapshot["active"]
         meta = issue_meta(issue)
         labels_set = issue_labels(issue)
         reasons = []
@@ -764,25 +782,29 @@ class NativeVerifier:
         if not stage or claim.get("stage") != stage:
             reasons.append("stage_mismatch")
 
-        # Active runs and prior run termination check
-        contend_reason = self._contended(claim)
+        # Reuse one history for the auto-retry chain and all prior IDs.
+        prior_ids = claim.get("prior_run_ids") or []
+        checks = dict(source=lambda: self._validate_source(issue, labels_set))
+        if prior_ids or (active and needs_claim_history(claim, active)):
+            checks["history"] = lambda: self.io.cli("issue", "runs", self.issue_id)
+        detail = self._reads(**checks)
+        history = detail.get("history")
+        contend_reason = self._contended(claim, active, history)
         if contend_reason:
             reasons.append(contend_reason)
-        prior_ids = list(claim.get("prior_run_ids") or [])[:5]
         if prior_ids:
-            all_runs = self.io.cli("issue", "runs", self.issue_id) or []
-            runs_by_id = {r.get("id"): r for r in all_runs if isinstance(r, dict) and r.get("id")}
+            runs_by_id = {r.get("id"): r for r in history or [] if isinstance(r, dict) and r.get("id")}
             for prior_id in prior_ids:
                 prun = runs_by_id.get(prior_id)
                 if prun and prun.get("status") not in RUN_TERMINAL:
                     reasons.append(f"prior_run_not_terminal:{prior_id}")
                     break
 
-        work_type, src_err = self._validate_source(issue, labels_set)
+        work_type, src_err = detail["source"]
         if src_err:
             reasons.append(src_err)
 
-        agent = self.io.cli("agent", "get", self.agent_id)
+        agent = snapshot["agent"]
         try:
             grants = self._parse_grants(agent)
             if not grants["scope_ok"]:
@@ -802,6 +824,7 @@ class NativeVerifier:
 
         return dict(
             issue=issue,
+            active_run=active[0].get("id") if active and not contend_reason else None,
             meta=meta,
             labels=labels_set,
             ticket=ticket,
@@ -856,11 +879,11 @@ class NativeVerifier:
             self._fetch_branch(worktree, self.branch)
         _, fetch_head, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
         rc_anc, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", base, fetch_head, check=False)
-        base_is_anc = (rc_anc == 0)
+        base_is_anc = (rc_anc == 0) if rc_anc in (0, 1) else None
         if base_is_anc and is_ci_repair and origin_sha and origin_sha != base:
             rc_orig, _, _ = self.io.git(worktree, "merge-base", "--is-ancestor", origin_sha, base, check=False)
             if rc_orig != 0:
-                base_is_anc = False
+                base_is_anc = False if rc_orig == 1 else None
         same_base = (fetch_head == base)
         clean_merge = None
         if base_is_anc and not same_base and ci_mode in ("configured", "verify-only"):
@@ -883,6 +906,10 @@ class NativeVerifier:
             clean_merge=clean_merge,
             is_ci_repair=is_ci_repair,
         )
+        if (base_is_anc is None or not valid_sha(fetch_head) or
+                (base_is_anc and not same_base and ci_mode in ("configured", "verify-only") and clean_merge is None)):
+            # A Git command error is neither a conflict nor a proven history rewrite.
+            action = "retry"
         return dict(
             action=action,
             fetch_head=fetch_head,
@@ -895,14 +922,21 @@ class NativeVerifier:
     def _current_assignment(self, ctx, *, require_active=False):
         """Recheck the original assignment after slow Git or CI reads, before writing."""
         claim, ticket, meta = ctx["claim"], ctx["ticket"], ctx["meta"]
+        with multica_api.uncached_reads():
+            snapshot = self._reads(
+                active=lambda: self.io.cli("issue", "runs", self.issue_id, "--active"),
+                issue=lambda: self.io.cli("issue", "get", self.issue_id),
+            )
+        runs, fresh = snapshot["active"], snapshot["issue"]
+        if ctx.get("active_run") and (not isinstance(runs, list) or len(runs) != 1
+                or not isinstance(runs[0], dict) or runs[0].get("id") != ctx["active_run"]):
+            return None
         if require_active or claim.get("run_id") or claim.get("state") == "prepared":
-            runs = self.io.cli("issue", "runs", self.issue_id, "--active")
             history = self.io.cli("issue", "runs", self.issue_id) if needs_claim_history(claim, runs) else None
             if not active_claim_run(claim, runs, history):
                 return None
-        elif self._contended(claim):
+        elif self._contended(claim, runs):
             return None
-        fresh = self.io.cli("issue", "get", self.issue_id)
         current = issue_meta(fresh)
         fields = ("mtw_native_claim", "mtw_issue_workspace", "mtw_ci_origin", "mtw_candidate",
                   "mtw_reviewed", "mtw_review_input", "mtw_tested", "mtw_published", "mtw_pr", "mtw_remote",
@@ -1051,8 +1085,14 @@ class NativeVerifier:
                             if drift["action"] != "ok":
                                 outcome = drift["action"]
 
-        pf_status = "blocked" if (reasons or transient_error) else "ready"
+        if reasons in (["ci_origin_unverified"], ["creator_lookup_unavailable"]):
+            outcome = "retry"
+        elif reasons:
+            outcome = "human"
+        pf_status = "blocked" if (reasons or transient_error or outcome == "retry") else "ready"
         pf_reasons = [*reasons, "transient_network_error"] if transient_error else list(reasons)
+        if outcome == "retry" and not pf_reasons:
+            pf_reasons.append("git_comparison_unavailable")
         unsafe_mutation_reasons = {
             "project_mismatch",
             "assignee_mismatch",
@@ -1076,9 +1116,7 @@ class NativeVerifier:
                 return dict(action="preflight", status="blocked", outcome="human",
                             reasons=[*pf_reasons, "ownership_changed"])
             if auto_report and (reasons or transient_error or outcome in ("outdated", "human", "retry")):
-                reported = "human" if reasons else ("retry" if transient_error else outcome)
-                self._report_result(ctx["ticket"], reported)
-                outcome = reported
+                self._report_result(ctx["ticket"], outcome)
 
         discussion = {}
         verify_skill = None
@@ -1092,7 +1130,7 @@ class NativeVerifier:
         return dict(
             action="preflight",
             status=pf_status,
-            outcome="human" if reasons else ("retry" if transient_error else outcome),
+            outcome=outcome,
             stage=stage,
             ticket=ctx["ticket"],
             work_type=ctx["work_type"],

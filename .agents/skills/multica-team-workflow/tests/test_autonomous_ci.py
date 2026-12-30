@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -71,7 +72,7 @@ class AutonomousCI(unittest.TestCase):
                 self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
 
     def test_merged_while_verify_was_waiting_for_ci_uses_normal_post_merge_checks(self):
-        for changed in (False, True):
+        for changed in ("", "head", "claim", "cross_repo", "draft", "unknown_merge"):
             _, io = self.fixture._merged_issue()
             item = io.issues["bug-same-tree"]
             meta = item["metadata"]
@@ -81,11 +82,14 @@ class AutonomousCI(unittest.TestCase):
                         mtw_native_claim=json.dumps(dict(role="verify", agent="agent-verify", ticket=ticket,
                             run_id="r", state="assigned", stage="mtw:verify:ci", input=meta["mtw_published"])))
             io.runs[item["id"]] = [dict(id="r", agent_id="agent-verify", status="completed")]
-            if changed:
-                io.gh_responses["pr", "view", "905"]["headRefOid"] = dispatch.SHA_TIP
+            pr = io.gh_responses["pr", "view", "905"]
+            if changed == "claim":
+                meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), input="other"))
+            pr.update({"head": dict(headRefOid=dispatch.SHA_TIP), "cross_repo": dict(isCrossRepository=True),
+                       "draft": dict(isDraft=True), "unknown_merge": dict(mergeCommit=None)}.get(changed, {}))
             self.assertEqual(self.dispatch(io)["closed"], int(not changed))
             self.assertFalse(any(c[:2] == ("pr", "merge") for c in io.gh_calls))
-            self.assertEqual(nd.NEED_HUMAN_LABEL in nd.issue_labels(item), changed)
+            self.assertEqual(nd.NEED_HUMAN_LABEL in nd.issue_labels(item), bool(changed))
 
     def test_incomplete_comparison_never_claims_history_rewrite(self):
         _, io = self.fixture._merge_ready()
@@ -220,3 +224,76 @@ class AutonomousCI(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 io.gh("pr", "merge", "1")
             self.assertEqual(run.call_count, 2)
+
+    def test_verify_batches_reads_and_pins_the_run_seen_before_slow_checks(self):
+        io, ticket = self.verifier._seed_ci_merge(self.home)
+        item = io.issues[verify.ISSUE_ID]
+        meta = item["metadata"]
+        claim = dict(json.loads(meta["mtw_native_claim"]), run_id="original", state="assigned")
+        meta["mtw_native_claim"] = json.dumps(claim)
+        runs = io.runs[verify.ISSUE_ID]
+        runs.extend([dict(id="original", status="failed", agent_id=verify.VER_ID),
+                     dict(id="retry", status="running", agent_id=verify.VER_ID,
+                          attribution=dict(retry_of_task_id="original"))])
+        v = self.verifier._make_verifier(io)
+        v.runtime_home = self.home
+        v.io = nv.VerifyIO(workspace_id=verify.WS, profile="worker")
+        first = threading.Barrier(3, timeout=5)
+        second = threading.Barrier(2, timeout=5)
+        initial = True
+        calls = []
+
+        def read(*args, **kwargs):
+            self.assertEqual(nv.multica_api.workspace_id.get(), verify.WS)
+            self.assertEqual(nv.multica_api.profile.get(), "worker")
+            calls.append(args)
+            if initial:
+                if args in (("issue", "get", verify.ISSUE_ID), ("issue", "runs", verify.ISSUE_ID, "--active"),
+                            ("agent", "get", verify.VER_ID)):
+                    first.wait()
+                else:
+                    second.wait()
+            return io.cli(*args, **kwargs)
+
+        with patch.object(nv.multica_api, "cli", side_effect=read):
+            ctx = v._load_context()
+            initial = False
+            self.assertEqual(ctx["reasons"], [])
+            self.assertEqual(ctx["active_run"], "retry")
+            self.assertEqual(calls.count(("issue", "runs", verify.ISSUE_ID)), 1)
+            runs[-1]["status"] = "failed"
+            runs.append(dict(id="retry2", status="running", agent_id=verify.VER_ID,
+                             attribution=dict(retry_of_task_id="retry")))
+            self.assertIsNone(v._current_assignment(ctx))
+        self.assertEqual(meta["mtw_ticket"], ticket)
+        self.assertNotIn("mtw_result", meta)
+
+    def test_preflight_retries_unavailable_reads_not_confirmed_history_rewrites(self):
+        for failure in ("compare", "conflict_probe", "creator", "rewrite"):
+            with self.subTest(failure=failure):
+                io = verify.FakeVerifyIO(self.home)
+                ticket = "500.v.verify." + verify.VER_ID
+                _, meta = self.verifier._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+                io.git_state.update(fetch_head=verify.SHA_TIP)
+                original_git, original_cli = io.git, io.cli
+
+                def git(cwd, *args, **kw):
+                    if args[0] == "merge-base" and failure in ("compare", "rewrite"):
+                        return (1 if failure == "rewrite" else 128), "", "private"
+                    if args[0] == "merge-tree" and failure == "conflict_probe":
+                        return 128, "", "private"
+                    return original_git(cwd, *args, **kw)
+
+                def cli(*args, **kw):
+                    if failure == "creator" and args == ("agent", "get", verify.QA_ID):
+                        raise RuntimeError("503 service unavailable")
+                    return original_cli(*args, **kw)
+
+                io.git, io.cli = git, cli
+                result = self.verifier._make_verifier(io).preflight(auto_report=True)
+                outcome = "human" if failure == "rewrite" else "retry"
+                self.assertEqual(result["outcome"], outcome)
+                self.assertEqual(meta["mtw_result"], f"{ticket}:{outcome}")
+                if outcome == "retry":
+                    self.assertEqual(result["status"], "blocked")
+                self.assertNotIn("private", json.dumps(result))
