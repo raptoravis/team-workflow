@@ -194,6 +194,7 @@ def finish(d, item, entry):
         d._assign(iid, unassign=True)
     if pending(d._get_issue(iid)) == entry:
         d.report["handoffs"] += 1
+        d._observe(item, "repair")
         d._note("rsi_queued", issue=item.get("identifier", iid), reason=entry["reason"])
 
 

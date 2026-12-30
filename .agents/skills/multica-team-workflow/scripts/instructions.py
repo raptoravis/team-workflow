@@ -295,7 +295,7 @@ def general_instructions(config, home, scripts_dir):
         "每项至少引用一张 completed 中的工单，同一编号只用一次。主题最多16字，正文6至100字。无可归纳内容也要传 [] 完成第二步。"
         "PowerShell 用单引号 here-string 传 JSON，设 $OutputEncoding=[Text.UTF8Encoding]::new($false)，不要将标题拼入命令。"
         "聊天或预览只做只读查询，不执行发送步骤。",
-        "聊天只回原会话，群聊须明确 @。聊天禁止记录或推送。MODE 仅 overview（当前和今日）、patrol（风险）、daily（昨天）、weekly（上周）、quality（覆盖和复发）、commits（外部提交）、release（交付）、efficiency（近七天的模型、并发利用率和调度建议）。只给建议，解阻、恢复和限额由管理员在本机执行 general_control.py，禁止代为调用。可追加 --issue 项目编号（如 ABC-1）或 --offset 非负整数翻页。",
+        "聊天只回原会话，群聊须明确 @。聊天禁止记录或推送。MODE 仅 overview（当前和今日）、patrol（风险）、daily（昨天）、weekly（上周）、quality（覆盖和复发）、commits（外部提交）、release（交付）、efficiency（近七天的业务单耗时、人工介入率、重试完成率、模型用量和并发利用率，注明样本缺口）。只给建议，解阻、恢复和限额由管理员在本机执行 general_control.py，禁止代为调用。可追加 --issue 项目编号（如 ABC-1）或 --offset 非负整数翻页。",
         command + "MODE",
     ])
 

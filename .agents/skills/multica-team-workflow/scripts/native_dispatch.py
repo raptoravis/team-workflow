@@ -19,6 +19,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+import dispatch_metrics
 import dispatch_recovery
 import technical_handoff
 import rsi_queue
@@ -737,6 +738,7 @@ class NativeDispatcher:
         self._completion_since = None
         self._role_pool_alerted = set()
         self._waited_for_worker = False
+        self._observations = None
         self._drain_started_in_pass = False
         self._work_window_notified = False
 
@@ -762,6 +764,19 @@ class NativeDispatcher:
 
     def _note(self, kind, **details):
         self.report["actions"].append(dict(kind=kind, **details))
+
+    def _observe(self, item, kind, *, claim=None, reason=None):
+        if self._observations is None:
+            return
+        try:
+            if (item.get("project_id") != self.project or item.get("workspace_id", self.workspace) != self.workspace
+                    or issue_meta(item).get("mtw_native_scope") != self.scope):
+                return
+            row = dispatch_metrics.event(item, kind, self.io.now(), claim=claim, reason=reason)
+            if row:
+                self._observations.append(row)
+        except dispatch_metrics.ERRORS:
+            self._note("progress_observation_unavailable")
 
     def _block(self, item_id, reason):
         blocked = self.report["blocked"]
@@ -2677,8 +2692,9 @@ class NativeDispatcher:
             and (w["occupied"] + w["reserved"]) < w["limit"]
         )
 
-    def _assign_worker(self, issue_id, worker, claim):
+    def _assign_worker(self, item, worker, claim):
         """Assign once and bind only the unique new Run chain, even after a lost response."""
+        issue_id = item["id"]
         lost = None
         try:
             self._assign(issue_id, worker["id"])
@@ -2731,6 +2747,7 @@ class NativeDispatcher:
             bound = dict(claim, run_id=tip["id"], state="assigned",
                          prior_run_ids=[*claim["prior_run_ids"], *earlier])
             self._set_meta(issue_id, "mtw_native_claim", compact_json(bound))
+            self._observe(item, "assigned", claim=bound)
         return True
 
     def _same_daemon_workers(self, role, daemon_id, ws_root=None, *, item=None):
@@ -2910,6 +2927,7 @@ class NativeDispatcher:
                 return
         self._block(iid, reason)
         self.report["handoffs"] += 1
+        self._observe(item, "human", reason=reason)
         self._send_intervention(item, notice)
 
     def _pending_notice(self, item):
@@ -3025,6 +3043,7 @@ class NativeDispatcher:
         confirmed = fresh.get("status") == "blocked" and fresh.get("assignee_id") == human
         if confirmed:
             self._note("intervention_recovered", issue=iid)
+            self._observe(fresh, "human", reason=notice["reason"])
         return confirmed
 
     def _send_intervention(self, item, notice):
@@ -3366,6 +3385,9 @@ class NativeDispatcher:
                 return
         fresh = self._delete_meta(iid, "mtw_native_handoff")
         self.report["handoffs"] += 1
+        if (self._observations is not None and isinstance(fresh, dict) and fresh.get("status") == next_status
+                and issue_meta(fresh).get("mtw_consumed") == issue_meta(fresh).get("mtw_ticket") == ticket):
+            self._observe(fresh, dispatch_metrics.handoff_kind(plan))
         if next_status == "done":
             self.report["closed"] += 1
         self._note("handoff", issue=item.get("identifier", iid), next_status=next_status,
@@ -3826,7 +3848,7 @@ class NativeDispatcher:
         self._set_meta(item["id"], "mtw_ticket", ticket)
         if fresh.get("status") != target_status:
             self._set_status(item["id"], target_status)
-        if not self._assign_worker(item["id"], worker, claim):
+        if not self._assign_worker(item, worker, claim):
             return False
         if self.runtime_home and stage in OVERLAP_STAGES:
             # A confirmed assignment is fresh even if its pre-dispatch hint had expired.
@@ -5476,7 +5498,7 @@ class NativeDispatcher:
             self._release_merge_slot_if_held(ticket)
             raise
         self._set_meta(iid, "mtw_ticket", ticket)
-        if self._assign_worker(iid, verify_w, claim):
+        if self._assign_worker(item, verify_w, claim):
             self._note("dispatched_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
         return
 
@@ -6163,7 +6185,7 @@ class NativeDispatcher:
         self._set_meta(iid, "mtw_ticket", ticket)
         if item.get("status") != "in_review":
             self._set_status(iid, "in_review")
-        if self._assign_worker(iid, verify_w, claim):
+        if self._assign_worker(item, verify_w, claim):
             self._note("dispatched_pr_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
 
     def _manual_pr_notice(self, item, request, reason):
@@ -8296,6 +8318,7 @@ class NativeDispatcher:
             self._set_meta(self.control_id, "mtw_native_activation", "active", count_budget=False)
 
     def run(self):
+        started = time.perf_counter()
         ws_token = multica_api.workspace_id.set(self.workspace)
         prof_token = multica_api.profile.set(self.config.get("profile") or None)
         try:
@@ -8340,6 +8363,8 @@ class NativeDispatcher:
 
             drain = None
             drain_started_now = False
+            if self.mode == "dev" and self.runtime_home and self.require_live_trigger and not self.dry_run:
+                self._observations = []
             scan_until = self.io.now()
             try:
                 if self.mode == "dev":
@@ -8431,6 +8456,15 @@ class NativeDispatcher:
         finally:
             multica_api.workspace_id.reset(ws_token)
             multica_api.profile.reset(prof_token)
+            if self._observations is not None:
+                try:
+                    dispatch_metrics.record(self.runtime_home, self.scope, self.control_id, self.io.now(),
+                                            time.perf_counter() - started, self.report, self._observations,
+                                            failed=sys.exc_info()[0] is not None)
+                except dispatch_metrics.ERRORS:
+                    self._note("progress_record_unavailable")
+                finally:
+                    self._observations = None
 
 
 def load_dispatch_config(args):
