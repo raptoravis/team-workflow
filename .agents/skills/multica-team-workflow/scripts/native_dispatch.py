@@ -4410,7 +4410,7 @@ class NativeDispatcher:
         until_dt = now + timedelta(seconds=delay)
         until_ts = int(until_dt.timestamp())
         until_utc = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        current_runtime = self._worker_runtime_id(claim["agent"])
+        current_runtime = self._worker_runtime_id(claim["agent"]) if fast and run.get("runtime_id") else None
         if fast and run.get("runtime_id") and current_runtime and run["runtime_id"] != current_runtime:
             self._note("retry_runtime_changed", issue=iid, agent=claim["agent"])
         else:
@@ -5722,6 +5722,11 @@ class NativeDispatcher:
         self._assigned_files.clear()
         dev_items = []
         for item in open_issues:
+            if item.get("status") == "blocked":
+                meta = issue_meta(item)
+                if meta.get("mtw_native_scope") == self.scope and self._needs_handoff_recovery(meta):
+                    self._block(item["id"], "handoff_state_mismatch")
+                continue
             if (item.get("assignee_id") in self.issue_origin_ids and external_intake.KEY in issue_meta(item)
                     and not issue_meta(item).get("mtw_ticket")):
                 ready = None
@@ -7976,28 +7981,41 @@ class NativeDispatcher:
     # ------------------------------------------------------------------
     # CI repair lane (push failures on target branch tip only)
     # ------------------------------------------------------------------
-    def _recover_pending_ci_intake(self, all_issues):
-        """Recover or clear an interrupted CONTROL mtw_native_ci_intake record before creating any new CI issue."""
+    def _recover_pending_ci_intake(self, *, new_issue=False):
+        """Return the single confirmed issue ID, or keep the creation intent fenced."""
         raw = self._control_meta.get("mtw_native_ci_intake")
         if not raw:
-            return True
+            return None
         rec = parse_json_str(raw)
-        if not isinstance(rec, dict) or not rec.get("nonce") or not valid_sha(rec.get("sha")):
+        if (not isinstance(rec, dict) or not isinstance(rec.get("nonce"), str)
+                or not re.fullmatch("[A-Za-z0-9-]{1,80}", rec["nonce"]) or not valid_sha(rec.get("sha"))
+                or not isinstance(rec.get("failures"), list) or not rec["failures"]
+                or any(not isinstance(f, dict) or any(type(f.get(k)) is not int or f[k] <= 0
+                       for k in ("workflow_id", "run_id", "attempt", "job_id")) for f in rec["failures"])):
             self._block(self.control_id, "invalid_ci_intake_record")
             self._notify_system_block(self.control_id, "invalid_ci_intake_record")
             return False
+        marker = f"MTW_BRANCH_CI {self.scope} {rec['sha']} {rec['nonce']}"
+        title = multica_api.issue_title(f"{self.branch} {rec['sha'][:12]}", "ci")
+
+        def candidate(row):
+            return (row.get("project_id") == self.project and row.get("workspace_id", self.workspace) == self.workspace
+                    and row.get("creator_type") == "agent" and row.get("creator_id") == self.dispatcher_id
+                    and (not rec.get("document") or row.get("title") == title)
+                    and issue_labels(row) <= {CI_REPAIR_LABEL, "mtw:attempt:0"})
+
+        def matching(row):
+            body = (row.get("description") or "").replace("\r\n", "\n").rstrip("\n")
+            return (candidate(row) and body.splitlines()[:1] == [marker]
+                    and ("document" not in rec or rec["document"] == _evidence_digest(body)))
+
         iid = rec.get("issue_id")
         if not iid:
-            marker = f"MTW_BRANCH_CI {self.scope} {rec['sha']} {rec['nonce']}"
-            self._ensure_descriptions(
-                all_issues,
-                predicate=lambda i: CONTROL_LABEL not in issue_labels(i) and not is_explore_labels(issue_labels(i)),
-            )
-            matches = [i for i in all_issues if marker in (i.get("description") or "")]
+            candidates = [i for i in self._list_issues(include_closed=True) if candidate(i)]
+            self._ensure_descriptions(candidates)
+            matches = [i for i in candidates if matching(i)]
             if len(matches) == 1:
                 iid = matches[0]["id"]
-                rec["issue_id"] = iid
-                self._set_meta(self.control_id, "mtw_native_ci_intake", compact_json(rec))
             elif len(matches) > 1:
                 self._block(self.control_id, "duplicate_ci_intake_creation")
                 self._notify_system_block(self.control_id, "duplicate_ci_intake_creation")
@@ -8016,28 +8034,45 @@ class NativeDispatcher:
         item = self._get_issue(iid)
         meta = issue_meta(item)
         labels_set = issue_labels(item)
-        if meta.get("mtw_native_scope") != self.scope:
+        origin_meta = dict(
+            scope=self.scope, repository=self.repository, branch=self.branch, sha=rec["sha"],
+            event="push", nonce=rec["nonce"], failures=rec["failures"],
+            ci_autopilot_id=rec.get("ci_autopilot_id") or self._autopilots["dev"]["id"],
+            dispatch_run_id=rec.get("dispatch_run_id") or self.task_id or "recovery",
+        )
+        if (item.get("id") != iid or not matching(item) or item.get("assignee_id") or item.get("status") != "todo"
+                or item.get("blocked_count") or item.get("duplicate_of")
+                or meta.keys() - {"mtw_native_scope", "mtw_ci_origin"}
+                or meta.get("mtw_native_scope", self.scope) != self.scope
+                or ("mtw_ci_origin" in meta and parse_json_str(meta["mtw_ci_origin"]) != origin_meta)
+                or origin_meta["ci_autopilot_id"] != self._autopilots["dev"]["id"] or self._issue_runs(iid)):
+            self._block(self.control_id, "ci_intake_creation_unknown")
+            return False
+        if (self._check_control_safe_for_write() or self._maintenance
+                or self._control_meta.get("mtw_native_ci_intake") != raw):
+            return False
+        if not rec.get("issue_id"):
+            rec["issue_id"] = iid
+            rec["dispatch_run_id"] = origin_meta["dispatch_run_id"]
+            raw = compact_json(rec)
+            self._set_meta(self.control_id, "mtw_native_ci_intake", raw)
+        if "mtw_native_scope" not in meta:
             self._set_meta(iid, "mtw_native_scope", self.scope)
-        if not meta.get("mtw_ci_origin"):
-            origin_meta = dict(
-                scope=self.scope,
-                repository=self.repository,
-                branch=self.branch,
-                sha=rec["sha"],
-                event="push",
-                nonce=rec["nonce"],
-                ci_autopilot_id=rec.get("ci_autopilot_id") or self._autopilots["dev"]["id"],
-                dispatch_run_id=rec.get("dispatch_run_id") or self.task_id or "recovery",
-                failures=rec.get("failures") or [],
-            )
+        if "mtw_ci_origin" not in meta:
             self._set_meta(iid, "mtw_ci_origin", compact_json(origin_meta))
         if not any(ATTEMPT_RE.fullmatch(label) for label in labels_set):
             self._add_label(iid, "mtw:attempt:0")
         if CI_REPAIR_LABEL not in labels_set:
             self._add_label(iid, CI_REPAIR_LABEL)
+        fresh = self._get_issue(iid)
+        if (not matching(fresh) or issue_labels(fresh) != {CI_REPAIR_LABEL, "mtw:attempt:0"}
+                or issue_meta(fresh).get("mtw_native_scope") != self.scope
+                or parse_json_str(issue_meta(fresh).get("mtw_ci_origin")) != origin_meta
+                or self._check_control_safe_for_write() or self._control_meta.get("mtw_native_ci_intake") != raw):
+            return False
         self._delete_meta(self.control_id, "mtw_native_ci_intake")
-        self._note("recovered_ci_intake", issue=iid, sha=rec["sha"])
-        return True
+        self._note("created_ci_intake" if new_issue else "recovered_ci_intake", issue=iid, sha=rec["sha"])
+        return iid
 
     def _traceback_ci_failure(self, job):
         """Treat a non-code (deploy/host) job failure as code when its failed log has a Python traceback.
@@ -8068,7 +8103,7 @@ class NativeDispatcher:
         """Run at most once per :05/:25/:45 slot, including manual Dev wakeups."""
         if self._intake_closed():
             if self._control_meta.get("mtw_native_ci_intake") and not self._maintenance:
-                self._recover_pending_ci_intake(self._list_issues(include_closed=True))
+                self._recover_pending_ci_intake()
             return
         now = self.io.now()
         last = parse_iso(self._control_meta.get("mtw_native_ci_heartbeat"))
@@ -8083,7 +8118,7 @@ class NativeDispatcher:
             return
         ci = self.report["ci"] = dict(branch=self.branch, failed_runs=[], deduped=0, waiting_reason=None,
                                       utc=format_utc(now), autopilot_id=self._autopilots["dev"]["id"])
-        if pending and not self._recover_pending_ci_intake(self._list_issues(include_closed=True)):
+        if pending and not self._recover_pending_ci_intake():
             ci["waiting_reason"] = "pending_ci_intake_recovery"
             return
         try:
@@ -8116,31 +8151,43 @@ class NativeDispatcher:
         for item in all_issues:
             origin = parse_json_str(issue_meta(item).get("mtw_ci_origin"))
             if (
-                isinstance(origin, dict)
+                item.get("creator_id") == self.dispatcher_id and item.get("creator_type") == "agent"
+                and CI_REPAIR_LABEL in issue_labels(item) and isinstance(origin, dict)
                 and origin.get("scope") == self.scope
+                and origin.get("repository") == self.repository
                 and origin.get("branch") == self.branch
                 and origin.get("sha") == tip
             ):
                 ci["deduped"] += 1
                 return
 
-        # Filter to code failures via gh run view
+        # Fan out immutable run IDs. A rerun between list and detail can give
+        # the same ID a different attempt, so never mix snapshots.
+        def detail(run_id):
+            return self._read_github("run", "view", str(run_id), "--repo", self.repo,
+                                     "--json", "databaseId,event,headBranch,headSha,attempt,status,conclusion,jobs")
+        try:
+            views = multica_api.parallel_reads({r["id"]: lambda rid=r["id"]: detail(rid) for r in failing})
+        except GitHubReadUnavailable:
+            ci["waiting_reason"] = "github_read_unavailable"
+            return
         code_failures = []
         for r in failing:
-            try:
-                view = self._read_github(
-                    "run", "view", str(r["id"]),
-                    "--repo", self.repo,
-                    "--json", "databaseId,event,headBranch,headSha,attempt,status,conclusion,jobs",
-                )
-            except GitHubReadUnavailable:
-                ci["waiting_reason"] = "github_read_unavailable"
+            view = views[r["id"]]
+            identity = dict(databaseId=r["id"], event="push", headBranch=self.branch, headSha=tip,
+                            attempt=r["run_attempt"], status="completed", conclusion="failure")
+            if (not isinstance(view, dict) or any(view.get(k, v) != v for k, v in identity.items())
+                    or not isinstance(view.get("jobs"), list) or not all(isinstance(job, dict) for job in view["jobs"])):
+                ci["waiting_reason"] = "incomplete_ci_snapshot"
                 return
-            jobs = view.get("jobs") or []
+            jobs = view["jobs"]
             failed_jobs = [j for j in jobs if j.get("conclusion") == "failure"]
             if not failed_jobs:
                 continue
             for job in failed_jobs:
+                if type(job.get("databaseId")) is not int or job["databaseId"] <= 0:
+                    ci["waiting_reason"] = "incomplete_ci_snapshot"
+                    return
                 code_steps = _code_ci_failure_steps(job)
                 excerpt = None
                 if code_steps is None:
@@ -8181,32 +8228,9 @@ class NativeDispatcher:
         nonce = uuid.uuid4().hex
         now_ts = int(self.io.now().timestamp())
         failures_meta = [
-            dict(workflow_id=r["workflow_id"], run_id=r["id"], attempt=r["run_attempt"], job_id=j.get("databaseId") or 1)
+            dict(workflow_id=r["workflow_id"], run_id=r["id"], attempt=r["run_attempt"], job_id=j["databaseId"])
             for r, j, _, _ in code_failures
         ]
-        if self._check_control_safe_for_write() or self._maintenance or self._intake_closed():
-            return
-        intake_rec = dict(nonce=nonce, since=now_ts, sha=tip, failures=failures_meta, issue_id=None,
-                          ci_autopilot_id=ci["autopilot_id"], dispatch_run_id=self.task_id or "manual")
-        self._set_meta(self.control_id, "mtw_native_ci_intake", compact_json(intake_rec))
-        if self._intake_closed():
-            self._delete_meta(self.control_id, "mtw_native_ci_intake")
-            return
-        if self.dry_run:
-            self._note("dry_create_ci_repair", sha=tip, dev=dev_w["name"])
-            return
-
-        origin_meta = dict(
-            scope=self.scope,
-            repository=self.repository,
-            branch=self.branch,
-            sha=tip,
-            event="push",
-            nonce=nonce,
-            ci_autopilot_id=self._autopilots["dev"]["id"],
-            dispatch_run_id=self.task_id or "manual",
-            failures=failures_meta,
-        )
         summary_lines = "\n".join(
             f"- Run `{r['id']}` (workflow `{r['workflow_id']}`, attempt {r['run_attempt']}): job `{j.get('name', 'unknown')}`"
             + (f" (step: {', '.join(f'`{s}`' for s in steps)})" if steps else "")
@@ -8221,27 +8245,52 @@ class NativeDispatcher:
             f"MTW_BRANCH_CI {self.scope} {tip} {nonce}\n\n"
             f"目标分支 `{self.branch}` 最新 push (`{tip}`) CI 失败，需要自动修复：\n{summary_lines}\n{excerpts}"
         )
-        self._consume_write()
-        created = self.io.cli(
-            "issue", "create",
-            "--project", self.project,
-            "--status", "todo",
-            "--title", multica_api.issue_title(f"{self.branch} {tip[:12]}", "ci"),
-            "--priority", "urgent",
-            "--description-stdin",
-            "--pr-auto-complete", "off",
-            stdin=desc,
-        )
-        iid = created["id"]
-        intake_rec["issue_id"] = iid
+        if self.dry_run:
+            self._note("dry_create_ci_repair", sha=tip, dev=dev_w["name"])
+            return
+        # Triage and worker discovery can outlive the failing head. Avoid
+        # creating a stale repair that would immediately require intervention.
+        try:
+            if self._gh_branch_tip() != tip:
+                ci["waiting_reason"] = "incomplete_ci_snapshot"
+                return
+            runs, complete = branch_push_runs(self.io.gh, self.repo, self.branch, tip)
+            current = latest_branch_runs(self.config, tip, runs, complete=complete)
+            if any(current.get(r["workflow_id"], {}).get(k) != r[k] for r, _, _, _ in code_failures
+                   for k in ("id", "run_number", "run_attempt", "status", "conclusion")):
+                ci["waiting_reason"] = "incomplete_ci_snapshot"
+                return
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+            ci["waiting_reason"] = "github_read_unavailable"
+            return
+        if (self._check_control_safe_for_write() or self._maintenance or self._intake_closed()
+                or self._control_meta.get("mtw_native_ci_intake")):
+            return
+        intake_rec = dict(nonce=nonce, since=now_ts, sha=tip, failures=failures_meta, issue_id=None,
+                          ci_autopilot_id=ci["autopilot_id"], dispatch_run_id=self.task_id or "manual",
+                          document=_evidence_digest(desc.replace("\r\n", "\n").rstrip("\n")))
         self._set_meta(self.control_id, "mtw_native_ci_intake", compact_json(intake_rec))
-        self._set_meta(iid, "mtw_native_scope", self.scope)
-        self._set_meta(iid, "mtw_ci_origin", compact_json(origin_meta))
-        self._add_label(iid, "mtw:attempt:0")
-        self._add_label(iid, CI_REPAIR_LABEL)
-        self._delete_meta(self.control_id, "mtw_native_ci_intake")
-        # The ordinary Dev queue owns all assignments, including recovered CI issues.
-        ci["created_issue"] = iid
+        if self._intake_closed():
+            self._delete_meta(self.control_id, "mtw_native_ci_intake")
+            return
+        self._consume_write()
+        try:
+            created = self.io.cli(
+                "issue", "create", "--project", self.project, "--status", "todo",
+                "--title", multica_api.issue_title(f"{self.branch} {tip[:12]}", "ci"),
+                "--priority", "urgent", "--description-stdin", "--pr-auto-complete", "off", stdin=desc)
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            if isinstance(exc, RuntimeError) and not multica_api.is_transient_transport_error(exc):
+                raise
+            created = None  # Never replay issue create. Recover from exact attested contents.
+        if isinstance(created, dict) and created.get("id"):
+            intake_rec["issue_id"] = created["id"]
+            self._set_meta(self.control_id, "mtw_native_ci_intake", compact_json(intake_rec))
+        confirmed = self._recover_pending_ci_intake(new_issue=bool(intake_rec.get("issue_id")))
+        if confirmed:
+            ci["created_issue"] = confirmed
+        else:
+            ci["waiting_reason"] = "pending_ci_intake_recovery"
 
     # ------------------------------------------------------------------
     # Health / heartbeat & entry point
@@ -8438,7 +8487,12 @@ class NativeDispatcher:
             scan_until = self.io.now()
             try:
                 if self.mode == "dev":
-                    self._check_branch_ci()
+                    try:
+                        self._check_branch_ci()
+                    except IssueReadError:
+                        self._block(self.control_id, "issue_io_unavailable")
+                        if "ci" in self.report:
+                            self.report["ci"]["waiting_reason"] = "pending_ci_intake_recovery"
                 open_issues = self._list_issues(include_closed=False)
                 window, stop = self._sync_work_schedule(open_issues)
                 if stop:

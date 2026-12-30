@@ -14,6 +14,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import env_isolation  # noqa: E402,F401
 import native_dispatch as nd
 import native_verify as nv
+from native_admission import ci_origin_blocker
 import test_native_dispatch as dispatch
 import test_native_verify as verify
 from native_contract import ci_decision, ci_settings
@@ -32,6 +33,96 @@ class AutonomousCI(unittest.TestCase):
         runner = nd.NativeDispatcher(io.config, mode="dev", io=io)
         runner.runtime_home = self.home
         return runner.run()
+
+    def test_branch_repair_rechecks_attempt_and_tip_before_creating(self):
+        for change in ("tip", "green", "attempt", "job", "stale_view"):
+            with self.subTest(change=change):
+                _, io = self.fixture._failed_branch_ci()
+                source = io.gh
+
+                def view(*args, **kwargs):
+                    response = source(*args, **kwargs)
+                    if args[:2] == ("run", "view"):
+                        original = io.gh_responses["actions/runs"]["workflow_runs"][0]
+                        if change == "tip":
+                            io.gh_responses["git/ref/heads/dev"]["object"]["sha"] = dispatch.SHA_BASE
+                        elif change == "green":
+                            original["conclusion"] = "success"
+                        elif change == "attempt":
+                            original["run_attempt"] += 1
+                        elif change == "stale_view":
+                            response["attempt"] = 7
+                        else:
+                            del response["jobs"][0]["databaseId"]
+                    return response
+
+                io.gh = view
+                result = self.dispatch(io)
+                self.assertEqual(result["ci"]["waiting_reason"], "incomplete_ci_snapshot")
+                self.assertNotIn("mtw_native_ci_intake", io.issues["ctrl-1"]["metadata"])
+                self.assertFalse(any(call[:2] == ("issue", "create") for call in io.calls))
+
+    def test_partial_green_run_does_not_hide_remaining_known_code_failure(self):
+        cfg, io = self.fixture._failed_branch_ci()
+        run = io.gh_responses["actions/runs"]["workflow_runs"][0]
+        rows = [dict(run, id=56, workflow_id=11, conclusion="success"), run]
+        io.gh_responses["actions/runs"] = dict(total_count=2, workflow_runs=rows)
+        origin = dict(scope=io.scope, event="push", branch="dev", repository=cfg["repository"],
+                      sha=dispatch.SHA_TIP, failures=[dict(workflow_id=r["workflow_id"], run_id=r["id"],
+                                                         attempt=1, job_id=1) for r in rows])
+        self.assertIsNone(ci_origin_blocker(cfg, {nd.CI_REPAIR_LABEL}, origin, io.gh))
+        run.update(conclusion="success")
+        self.assertEqual(ci_origin_blocker(cfg, {nd.CI_REPAIR_LABEL}, origin, io.gh), "ci_origin_now_green")
+
+    def test_lost_create_recovers_only_an_unmodified_dispatcher_issue_and_never_repeats(self):
+        for change in ("", "creator", "metadata", "title", "body", "duplicate", "blocked", "prior"):
+            with self.subTest(change=change):
+                _, io = self.fixture._failed_branch_ci()
+                for idx in range(15):
+                    io.add_issue(f"old-{idx}", status="done", title="old")
+                source = io.cli
+                created = []
+
+                def lose(*args, **kwargs):
+                    reply = source(*args, **kwargs)
+                    if args[:2] == ("issue", "create"):
+                        iid = reply["id"]
+                        created.append(iid)
+                        row = io.issues[iid]
+                        if change == "creator":
+                            row["creator_id"] = "other"
+                        elif change == "metadata":
+                            row["metadata"]["mtw_native_scope"] = "foreign"
+                        elif change == "title":
+                            row["title"] += " changed"
+                        elif change == "body":
+                            row["description"] += " changed"
+                        elif change == "duplicate":
+                            io.add_issue("dup", title=row["title"], description=row["description"],
+                                         creator_id=row["creator_id"])
+                        elif change == "blocked":
+                            row["blocked_count"] = 1
+                        elif change == "prior":
+                            io.runs[iid].append(dict(id="prior", agent_id="a", status="completed"))
+                        raise subprocess.TimeoutExpired("multica", 60)
+                    return reply
+
+                io.cli = lose
+                first = self.dispatch(io)
+                self.dispatch(io)
+                self.assertEqual(len(created), 1)
+                row = io.issues[created[0]]
+                self.assertFalse(any(c[:2] == ("issue", "get") and c[2].startswith("old-") for c in io.calls))
+                if change:
+                    self.assertIn("mtw_native_ci_intake", io.issues["ctrl-1"]["metadata"])
+                    self.assertNotIn("mtw_ci_origin", row["metadata"])
+                    self.assertNotIn(nd.CI_REPAIR_LABEL, nd.issue_labels(row))
+                    self.assertIsNone(row["assignee_id"])
+                else:
+                    self.assertEqual(first["ci"]["created_issue"], created[0])
+                    self.assertNotIn("mtw_native_ci_intake", io.issues["ctrl-1"]["metadata"])
+                    self.assertEqual(row["assignee_id"], "agent-dev")
+                    self.assertEqual(len(io.runs[created[0]]), 1)
 
     def test_partial_ci_registration_observes_open_and_merged_heads_without_authorizing_them(self):
         for merged in (False, True):
