@@ -1,0 +1,25 @@
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    repo = Path(args.repo_dir).expanduser().resolve()
+    sandbox = _ensure_outside_repo(repo, Path(args.sandbox_dir), "--sandbox-dir")
+    if args.evidence_dir:
+        ev = _ensure_outside_repo(repo, Path(args.evidence_dir), "--evidence-dir")
+        if ev.is_relative_to(sandbox) or sandbox.is_relative_to(ev):
+            raise ValueError("证据目录与沙盒目录必须彼此独立")
+    if sandbox.exists():
+        _load_sandbox(repo, args.sandbox_dir)
+        _rmtree_force(sandbox)
+
+    evidence_intact = None
+    if args.evidence_dir:
+        summary_file = ev / "verify-summary.json"
+        if not summary_file.is_file():
+            raise ValueError(f"Expected external evidence missing after cleanup: {summary_file}")
+        data = json.loads(summary_file.read_text(encoding="utf-8"))
+        evidence_intact = bool(data.get("ok"))
+
+    print(json.dumps({
+        "status": "cleaned",
+        "sandbox_removed": not sandbox.exists(),
+        "evidence_intact": evidence_intact,
+    }, ensure_ascii=False, indent=2))
+    return 0

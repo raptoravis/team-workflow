@@ -15,6 +15,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import instructions
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cleanup
@@ -1108,7 +1109,7 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
                 self.assertIn("native_health_protection_pause", md)
 
     def test_dispatch_template_declares_feishu_notify_marker(self):
-        tpl = (Path(__file__).resolve().parents[1] / "templates" / "multica-dispatchbot-coordinator.tmpl").read_text(encoding="utf-8")
+        tpl = instructions.template("multica-dispatchbot-coordinator")
         self.assertIn(FEISHU_NOTIFY_MARKER, tpl.splitlines())
 
     def test_discover_chats_chat_name_group_member_sync_and_setup_guide(self):

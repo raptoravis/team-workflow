@@ -15,6 +15,7 @@ from native_autopilots import (DEV_INTERVAL_MINUTES, PROJECT_REPORTS, TERMINAL, 
                                parse_protection_receipt, plan_rules,
                                refresh_overdue_schedule, schedule_overdue, scheduled_status, validate_schedule)
 from native_contract import (
+    PY_DISPATCH_MARKER,
     MERGE_SLOT_KEY,
     PROVIDER_RESULTS,
     TEST_BASELINE_BLOCKED_KEY,
@@ -41,7 +42,6 @@ from setup_workflow import matches_scope
 
 
 DISPATCH_BACKLOG_LIMIT = 6
-PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
 
 
 def dispatch_instruction_support(instructions, primary_marker, primary_label):

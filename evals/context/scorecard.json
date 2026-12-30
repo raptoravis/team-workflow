@@ -1,0 +1,248 @@
+{
+  "scores": {
+    "ops": {
+      "winner": "C",
+      "C": {
+        "scores": [
+          2,
+          2,
+          2
+        ],
+        "median": 2,
+        "auto_passes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          3
+        ],
+        "judge_passes": [
+          3,
+          0
+        ],
+        "median_actor_input": 131386
+      },
+      "B": {
+        "scores": [
+          2,
+          2,
+          2
+        ],
+        "median": 2,
+        "auto_passes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          3
+        ],
+        "judge_passes": [
+          3,
+          0
+        ],
+        "median_actor_input": 83042
+      },
+      "A": {
+        "scores": [
+          3,
+          1,
+          1
+        ],
+        "median": 1,
+        "auto_passes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          3
+        ],
+        "judge_passes": [
+          1,
+          1
+        ],
+        "median_actor_input": 27696
+      }
+    },
+    "fix": {
+      "winner": "C",
+      "C": {
+        "scores": [
+          10,
+          10,
+          10
+        ],
+        "median": 10,
+        "auto_passes": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "judge_passes": [
+          3,
+          3
+        ],
+        "median_actor_input": 35801
+      },
+      "B": {
+        "scores": [
+          10,
+          10,
+          10
+        ],
+        "median": 10,
+        "auto_passes": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "judge_passes": [
+          3,
+          3
+        ],
+        "median_actor_input": 35922
+      },
+      "A": {
+        "scores": [
+          10,
+          10,
+          10
+        ],
+        "median": 10,
+        "auto_passes": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "judge_passes": [
+          3,
+          3
+        ],
+        "median_actor_input": 36573
+      }
+    }
+  },
+  "root_injected": 18,
+  "explicit_reads": {
+    ".agents/skills/multica-team-workflow/README.md": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/SKILL.md": {
+      "A": 1,
+      "B": 3
+    },
+    ".agents/skills/multica-team-workflow/avatars/README.md": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/git-identity.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/issue-workspace.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-explorebot-coordinator.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl": {
+      "A": 0
+    },
+    ".agents/skills/multica-team-workflow/templates/native-worker.tmpl": {
+      "A": 0
+    },
+    ".mtw/verify/SKILL.md": {
+      "A": 1,
+      "B": 3
+    },
+    "AGENTS.md": {
+      "A": 0,
+      "B": 0,
+      "C": 1
+    },
+    "README.md": {
+      "A": 0
+    },
+    "docs/rsi-guide.md": {
+      "A": 0
+    },
+    "docs/yunxing-onboarding.md": {
+      "A": 0
+    }
+  },
+  "never_opened": [
+    ".agents/skills/multica-team-workflow/README.md",
+    ".agents/skills/multica-team-workflow/avatars/README.md",
+    ".agents/skills/multica-team-workflow/templates/git-identity.tmpl",
+    ".agents/skills/multica-team-workflow/templates/issue-workspace.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-explorebot-coordinator.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl",
+    ".agents/skills/multica-team-workflow/templates/native-worker.tmpl",
+    "README.md",
+    "docs/rsi-guide.md",
+    "docs/yunxing-onboarding.md"
+  ],
+  "bytes": {
+    "context": {
+      "bytes_before": 140754,
+      "bytes_after": 791
+    },
+    "runtime": {
+      "bytes_before": 19868,
+      "bytes_after": 18135
+    },
+    "archive": {
+      "bytes_before": 13448,
+      "bytes_after": 13448
+    }
+  }
+}

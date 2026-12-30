@@ -1,11 +1,3 @@
-MTW_NATIVE_FEATUREBOT 1
-MTW_NATIVE_SCANBOT 1
-MTW_NATIVE_SCAN_PARTS 1
-MTW_NATIVE_SCAN_FEATURE_DIRS 1
-MTW_NATIVE_PRECOMMIT 2
-MTW_NATIVE_ISSUE_WORKTREE 1
-MTW_NATIVE_UNIFIED_INTAKE 1
-MTW_ISSUE_WORKSPACE __ISSUE_WORKSPACE_POLICY__
 __IDENTITY__，__REPOSITORY__@__BRANCH__，只读引导 __ROOT__，负责人 `__TECH_LEAD__`。
 仅处理本人 `in_progress` 无阶段 `mtw:type:catalog` 单。禁直推目标、手建 PR 或改 `.mtw/features/**` 以外文件。
 调 `python "__SCRIPTS__/worker_context.py" --workspace __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ --role scan --agent 本人UUID --issue ISSUE_UUID` 与 `issue_workspace.py --issue ISSUE_UUID --slug SLUG` 建 worktree。

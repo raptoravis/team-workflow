@@ -2,7 +2,6 @@ import contextlib
 import io
 import itertools
 import runpy
-import shlex
 import subprocess
 import tempfile
 from unittest.mock import patch
@@ -68,34 +67,82 @@ class InstructionContracts(unittest.TestCase):
         self.assertTrue(discovery[2].startswith("description: "))
         self.assertEqual(discovery[3], "---")
         self.assertLessEqual(sum(len(p.read_text(encoding="utf8").encode())
-                                 for p in instructions.TEMPLATES.glob("*.tmpl")), 19998)
+                                 for p in instructions.TEMPLATES.glob("*.tmpl")), 18200)
 
-    def test_install_example_resolves_from_the_installed_skill_directory(self):
+    def test_generated_role_markers_agree_with_dispatch_and_are_unique(self):
+        import native_dispatch as dispatch
+        import native_health as health
+
+        for name in instructions._ROLE_MARKERS:
+            raw = (instructions.TEMPLATES / (name + ".tmpl")).read_text(encoding="utf8")
+            self.assertFalse(any(line.startswith("MTW_NATIVE_") for line in raw.splitlines()))
+            lines = instructions.template(name).splitlines()
+            self.assertEqual(lines.count(contract.UNIFIED_INTAKE_MARKER), 1, name)
+            for marker in (dispatch.QA_BUDGET_LINE, dispatch.QA_FINDINGS_LINE, dispatch.QA_REFACTOR_LINE,
+                           dispatch.QA_SWEEP_LINE, dispatch.ISSUE_WORKTREE_LINE, health.PY_DISPATCH_MARKER):
+                self.assertEqual(lines.count(marker), int(marker in instructions._ROLE_MARKERS[name]), name)
+            if name.endswith("-coordinator"):
+                self.assertIn(dispatch.QA_FINDINGS_LINE, lines)
+                self.assertIn(dispatch.QA_BUDGET_LINE, lines)
+                self.assertEqual(health.dispatch_instruction_support("\n".join(lines), "absent", "legacy"),
+                                 "py_dispatch")
+
+    def test_list_sets_is_read_only_and_projects_only_repository_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+            cmd = [sys.executable, str(ROOT), "--list-sets", "--project-dir", tmp]
+            self.assertEqual(json.loads(subprocess.check_output(cmd)), [])
+            self.assertEqual(list(project.iterdir()), [])
+            home = project / ".multica/cache/demo"
+            home.mkdir(parents=True)
+            path = home / "set.json"
+            raw = json.dumps(dict(repo_dir="My Repo", private="not for display"))
+            path.write_text(raw)
+            self.assertEqual(json.loads(subprocess.check_output(cmd)),
+                             [dict(repo_code="demo", repo_dir="My Repo")])
+            for extra in (["--apply"], ["--repo-code", "demo"], ["--state-dir", tmp]):
+                result = subprocess.run(cmd + extra, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn(b"not for display", result.stdout + result.stderr)
+            self.assertEqual(path.read_text(), raw)
+            path.write_text("not for display")
+            result = subprocess.run(cmd, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(b"not for display", result.stdout + result.stderr)
+
+    def test_offline_commands_resolve_installed_paths_and_roundtrip_both_parsers(self):
+        import cleanup_worktrees
         import wizard
 
-        body = (ROOT / "SKILL.md").read_text(encoding="utf8")
-        marker = 'python "<技能目录>/scripts/wizard.py"'
-        self.assertEqual(body.count(marker), 1)
-        example = marker + body.split(marker, 1)[1].split("。", 1)[0].rstrip(chr(96))
-        argv = shlex.split(example.replace("<技能目录>", "/kit").replace("<项目>", "/work")
-                           .replace("<仓库代号>", "demo").replace("<目标仓库>", "/work/My App"))
-        self.assertEqual(argv[:2], ["python", "/kit/scripts/wizard.py"])
-        self.assertEqual(ROOT / argv[1].removeprefix("/kit/"), Path(wizard.__file__).resolve())
-        with patch.object(wizard, "configure") as configure:
-            wizard.main(argv[2:])
-            opts, = configure.call_args.args
-            self.assertTrue(opts.non_interactive)
-            self.assertFalse(opts.apply)
-            self.assertEqual(opts.repo_dir, "/work/My App")
-            self.assertEqual(opts.state_dir, "/work/.multica/cache/demo")
-
-    def test_skill_checks_cache_and_asks_cache_or_fresh_install_first(self):
-        body = (ROOT / "SKILL.md").read_text(encoding="utf8")
-        self.assertIn(".multica/cache/", body)
-        self.assertIn("set.json", body)
-        self.assertIn("cache", body)
-        self.assertIn("全新安装", body)
-        self.assertLess(body.index(".multica/cache/"), body.index('python "<技能目录>/scripts/wizard.py"'))
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve() / "proj X"
+            repo = project / "repo Y"
+            home = str(project / ".multica/cache/a.b")
+            entry = [sys.executable, str(ROOT), "--project-dir", str(project), "--repo-dir", str(repo),
+                     "--repo-code", "a.b", "--print-argv"]
+            issues = ["--issue", "DEV-9", "--issue", "DEV-19"]
+            for mode in ("admin-preview", "force-preview", "local-preview", "local-apply"):
+                local = mode.startswith("local-")
+                argv = json.loads(subprocess.check_output([*entry, mode, *(issues if local else [])], cwd=tmp))
+                target = cleanup_worktrees if local else wizard
+                self.assertEqual(argv[:2], [sys.executable, str(Path(target.__file__).resolve())])
+                with contextlib.redirect_stdout(io.StringIO()), patch.object(wizard, "configure") as config, \
+                        patch.object(cleanup_worktrees, "installation_lock", return_value=contextlib.nullcontext()), \
+                        patch.object(cleanup_worktrees, "cleanup", return_value={"failed": []}) as clean:
+                    target.main(argv[2:])
+                    if local:
+                        clean.assert_called_once_with(home, issues=issues[1::2], apply=mode == "local-apply",
+                                                      local_only=True, include_caches=False)
+                    else:
+                        opts, = config.call_args.args
+                        self.assertEqual((opts.state_dir, opts.repo_dir), (home, str(repo)))
+                        self.assertEqual((opts.non_interactive, opts.apply), (True, False))
+                        self.assertEqual(opts.mode, "admin" if mode == "admin-preview" else None)
+                        self.assertEqual((opts.force, opts.reuse), (mode == "force-preview",) * 2)
+            for args in (["local-apply"], ["admin-preview", *issues], ["force-preview", "--apply"],
+                         ["local-preview", *issues, "--include-caches"]):
+                self.assertEqual(subprocess.run(entry + args, capture_output=True).returncode, 2)
+            self.assertFalse(project.exists())
 
     def test_package_entry_point_resumes_with_the_same_external_cache(self):
         import wizard
@@ -110,7 +157,8 @@ class InstructionContracts(unittest.TestCase):
             arguments = runpy.run_path(str(ROOT / "__main__.py"))["arguments"]
             common = ["--repo-dir", str(repo), "--project-dir", str(project), "--repo-code", "demo"]
             member = ["--mode", "member", "--branch", "release"]
-            for flags in ([], member, member + ["--apply"], ["--mode", "cleanup"]):
+            for flags in ([], member, member + ["--apply"], ["--mode", "cleanup"],
+                          ["--mode", "admin"], ["--reuse", "--force"]):
                 with patch.object(wizard, "configure") as configure:
                     wizard.main(arguments(common + flags))
                     opts, = configure.call_args.args
@@ -119,8 +167,9 @@ class InstructionContracts(unittest.TestCase):
                     self.assertEqual(opts.state_dir, str(project / ".multica/cache/demo"))
                     self.assertEqual(opts.apply, "--apply" in flags)
                     self.assertEqual(opts.branch, "release" if "--branch" in flags else None)
-                    if flags:
+                    if "--mode" in flags:
                         self.assertEqual(opts.mode, flags[1])
+                    self.assertEqual(opts.force, "--force" in flags)
             with patch.object(wizard, "configure", side_effect=wizard.ChoiceRequired):
                 with self.assertRaises(SystemExit) as pending:
                     wizard.main(arguments(common))
@@ -359,9 +408,6 @@ class InstructionContracts(unittest.TestCase):
         self.assertIn("MTW_VERIFY_SKILL_MAINTAIN", instructions.template("multica-testbot-suite"))
         self.assertIn("verify_skill.py", instructions.template("multica-testbot-suite"))
         self.assertIn("MTW_VERIFY_SKILL_MAINTAIN", instructions.template("multica-issuebot-intake"))
-        skill_doc = (ROOT / "SKILL.md").read_text(encoding="utf8")
-        self.assertIn("verify_skill.py", skill_doc)
-        self.assertIn(".mtw/verify/", skill_doc)
         self.assertIn("目标文件不超过 8 个", instructions.template("multica-qabot-runner"))
         for role_name in ("dev", "review", "qa"):
             wt = instructions.worker_template("multica-" + ROLES[role_name], role_name)

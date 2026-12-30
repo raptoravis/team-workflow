@@ -57,6 +57,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python tools/doc_lint.py
+      - run: python evals/context/check.py
       - run: python -m unittest discover -s tools
   contracts:
     needs: [checks, docs]

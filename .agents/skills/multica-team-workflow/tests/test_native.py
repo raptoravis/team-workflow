@@ -16,6 +16,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import instructions
 import cleanup
 import model_settings
 import multica_api
@@ -1816,11 +1817,11 @@ class NativePolicy(unittest.TestCase):
         self.assertEqual(POLICY["claim_grace_seconds"],120)
         self.assertEqual(POLICY["claim_absence_reads"],3)
         self.assertEqual(POLICY["infrastructure_retry_budget"],3)
-        text=(setup.ROOT/"templates/multica-dispatchbot-coordinator.tmpl").read_text(encoding="utf-8")
+        text=instructions.template("multica-dispatchbot-coordinator")
         self.assertIn("MTW_NATIVE_PY_DISPATCH 1", text.splitlines())
         for key in ("--trigger EVENT SCOPE", "--task-id TASK_ID", "native_dispatch.py"):
             self.assertIn(key, text)
-        qa=(setup.ROOT/"templates/multica-qabot-runner.tmpl").read_text(encoding="utf-8")
+        qa=instructions.template("multica-qabot-runner")
         self.assertNotIn("MTW_QA_INTAKE",qa)
         self.assertIn("不承接定时造单入口",qa)
         for path in (setup.ROOT/"templates").glob("*.tmpl"):

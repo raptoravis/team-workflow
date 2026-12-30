@@ -16,7 +16,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT_BUDGET = 1200
+ROOT_BUDGET = 350
 SKILL_BODY_BUDGET = 600
 DESCRIPTION_LIMIT = 1024
 # Flags that belong to other tools, not to this package's scripts.
@@ -113,11 +113,16 @@ def lint_skill(root: Path, pkg: Path) -> list[str]:
     if len(lines) < 4 or lines[0] != "---" or lines[1] != f"name: {pkg.name}" or not lines[2].startswith("description: ") or lines[3] != "---":
         return [f"{rel}: front matter must be exactly ---/name: {pkg.name}/description: .../---"]
     errors = []
+    if not lines[2].removeprefix("description: ").strip():
+        errors.append(f"{rel}: empty description")
     if len(lines[2]) - len("description: ") > DESCRIPTION_LIMIT:
         errors.append(f"{rel}: description exceeds {DESCRIPTION_LIMIT} characters")
     body = len("\n".join(lines[4:]).strip().encode("utf8"))
-    if body > SKILL_BODY_BUDGET:
-        errors.append(f"{rel}: body is {body} bytes, budget {SKILL_BODY_BUDGET}; keep SKILL.md to a minimal entry pointer and put detail in code, --help or tests")
+    budget = 0 if pkg.name == "multica-team-workflow" else SKILL_BODY_BUDGET
+    if body > budget:
+        errors.append(f"{rel}: body is {body} bytes, budget {budget}")
+    if pkg.name == "multica-team-workflow" and len(lines[2].encode()) > 180:
+        errors.append(f"{rel}: description exceeds 180 bytes")
     return errors
 
 
@@ -152,7 +157,7 @@ def lint_root(root: Path) -> list[str]:
 
 def lint_secrets(root: Path, pkg: Path) -> list[str]:
     errors = []
-    for path in (pkg / "scripts").glob("*.py"):
+    for path in [*(pkg / "scripts").glob("*.py"), *pkg.glob("__main__.py")]:
         for node in ast.walk(ast.parse(path.read_text(encoding="utf8"), str(path))):
             if not (isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument"):
                 continue
@@ -165,6 +170,9 @@ def lint_secrets(root: Path, pkg: Path) -> list[str]:
 
 def lint(root: Path) -> list[str]:
     errors = lint_root(root)
+    verify = root / ".mtw/verify/SKILL.md"
+    if verify.is_file() and len(verify.read_text(encoding="utf8").encode()) > 480:
+        errors.append(".mtw/verify/SKILL.md: budget 480 bytes")
     for pkg in packages(root):
         errors += lint_docs(root, pkg) + lint_skill(root, pkg) + lint_secrets(root, pkg)
     return errors
