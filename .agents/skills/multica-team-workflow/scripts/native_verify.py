@@ -847,12 +847,20 @@ class NativeVerifier:
         errs = []
         _, head, _ = self.io.git(worktree, "rev-parse", "HEAD")
         _, tree, _ = self.io.git(worktree, "write-tree")
-        _, branch, _ = self.io.git(worktree, "branch", "--show-current")
-        rc_merge, merge_sha, _ = self.io.git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
+        # write-tree may refresh the index. Overlap only the subsequent read-only probes.
+        reads = self._reads(
+            branch=lambda: self.io.git(worktree, "branch", "--show-current"),
+            merge=lambda: self.io.git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False),
+            diff=lambda: self.io.git(worktree, "diff", "--exit-code", "--quiet", check=False),
+            unmerged=lambda: self.io.git(worktree, "ls-files", "-u"),
+            untracked=lambda: self.io.git(worktree, "ls-files", "--others", "--exclude-standard"),
+        )
+        _, branch, _ = reads["branch"]
+        rc_merge, merge_sha, _ = reads["merge"]
         merge_val = merge_sha if rc_merge == 0 and valid_sha(merge_sha) else "-"
-        rc_diff, _, _ = self.io.git(worktree, "diff", "--exit-code", "--quiet", check=False)
-        _, unmerged, _ = self.io.git(worktree, "ls-files", "-u")
-        _, untracked, _ = self.io.git(worktree, "ls-files", "--others", "--exclude-standard")
+        rc_diff, _, _ = reads["diff"]
+        _, unmerged, _ = reads["unmerged"]
+        _, untracked, _ = reads["untracked"]
         if expect_branch and branch != expect_branch:
             errs.append(f"branch_mismatch:{branch}!={expect_branch}")
         if expect_clean_unstaged and rc_diff != 0:
@@ -1235,8 +1243,9 @@ class NativeVerifier:
             cand = stage_one_cand
             if not cand or (base_sha is not None and base_sha != cand["base"]):
                 return dict(action="run-checks", ok=False, reasons=["invalid_check_base"])
-            _, diff_out, _ = self.io.git(worktree, "diff", "--cached", "--name-only", cand["base"], "--")
-            changed_paths = [path.strip() for path in diff_out.splitlines() if path.strip()]
+            _, diff_out, _ = self.io.git(worktree, "diff", "--cached", "--name-only", "-z", "--no-renames",
+                                         cand["base"], "--")
+            changed_paths = [path for path in diff_out.split("\0") if path]
 
         nstate = self._load_native_state()
         if ctx["work_type"] == CATALOG_LABEL:
@@ -1251,8 +1260,10 @@ class NativeVerifier:
                 path_errs = self._validate_work_type_paths(worktree, CATALOG_LABEL, cand["base"])
                 if path_errs:
                     return dict(action="run-checks", ok=False, reasons=path_errs)
-                _, diff_out, _ = self.io.git(worktree, "diff", "--cached", "--name-only", cand["base"], "--")
-                changed_paths = [p.strip() for p in diff_out.splitlines() if p.strip()]
+                if changed_paths is None:
+                    _, diff_out, _ = self.io.git(worktree, "diff", "--cached", "--name-only", "-z", "--no-renames",
+                                                 cand["base"], "--")
+                    changed_paths = [p for p in diff_out.split("\0") if p]
                 if cat_path not in changed_paths and f".mtw/features/{self.scope}.json" in changed_paths:
                     cat_path = f".mtw/features/{self.scope}.json"
                 cat_file = Path(worktree) / cat_path

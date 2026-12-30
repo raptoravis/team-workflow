@@ -10,6 +10,7 @@ from multica_api import load, parallel_reads
 from native_contract import (BOT_PAUSE_PREFIX, CONTROL_HOLDS, CONTROL_LABEL, EXPLORE_LABELS, INTAKE_STAGE,
                              POLICY, issue_meta, parse_json_str, parse_ticket, scope_digest)
 import qa_paths
+import run_activity
 from queue_drain import intake_closed
 from resources import save
 
@@ -220,7 +221,10 @@ def diagnose(state, data, history, now, *, check_rules=True):
             if age >= timedelta(hours=2) and iid in runs and runs[iid] is not None:
                 if not active:
                     warn(ident, "no_active_run")
-                elif any(now - time_of(r["created_at"]) >= timedelta(hours=2) for r in active):
+                elif any(now - time_of(r["created_at"]) >= timedelta(hours=2)
+                         and not run_activity.fresh_activity(run_activity.lookup(
+                             data.get("run_activity", {}), scope, iid,
+                             parse_json_str(issue_meta(row).get("mtw_native_claim")), r)) for r in active):
                     warn(ident, "run_stalled")
         if any(t.startswith("mtw:attempt:") and t[12:].isdecimal() and t[12:] not in ("0", "1") for t in names):
             warn(ident, "rework")

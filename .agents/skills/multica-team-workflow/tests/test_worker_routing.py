@@ -12,6 +12,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 import dispatch_metrics
+import run_activity
 import test_dispatch_balance as balance
 import worker_context
 import worker_routing as routing
@@ -187,6 +188,11 @@ class WorkerRouting(unittest.TestCase):
         first.update(status="failed", failure_reason="codex_semantic_inactivity", workspace_id=self.cfg["workspace"],
                      runtime_id="rt-1", issue_id="target", error="secret=never-copy", attribution=dict(source="delegation"),
                      completed_at=self.now.isoformat(), started_at=(self.now-timedelta(minutes=20)).isoformat())
+        previous = json.loads(self.item["metadata"]["mtw_native_claim"])
+        key = run_activity._identity(self.io.scope, "target", previous, first)
+        record = dict(key=key, at=int(self.now.timestamp())-1, since=int(self.now.timestamp())-601,
+                      samples=3, tokens=0, cursor=0, progress=0, pending=0, state="quiet")
+        self.path.write_text(json.dumps(dict(scope=self.io.scope, activity={"target": record})), encoding="utf8")
         result = self.dispatch(full=True).report
         self.assertEqual(result["dispatched"], 1)
         self.assertEqual(self.item["assignee_id"], self.agents[1])
@@ -206,6 +212,7 @@ class WorkerRouting(unittest.TestCase):
         context = worker_context.context(read, args)
         hint = context["retry_guidance"]
         self.assertEqual(hint["category"], "inactivity")
+        self.assertEqual(hint["observed_quiet_minutes"], 10)
         self.assertTrue(hint["advisory_only"])
         self.assertNotIn("never-copy", json.dumps(context))
         for change in (dict(retry_kind="read-secret"), dict(prior_run_ids=[]), dict(previous_ticket="other")):

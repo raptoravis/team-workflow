@@ -2,7 +2,9 @@
 
 from collections import Counter, defaultdict
 from datetime import datetime
+import json
 import math
+from pathlib import Path
 from statistics import median
 from typing import NamedTuple
 
@@ -20,6 +22,22 @@ FAILURE_CLASSES = {
     "timeout": "timeout",
 }
 FINISHED = frozenset({"completed", "failed", "timed_out"})
+
+
+def controller_history(home, scope):
+    """Read only advisory fields from one atomic, scoped snapshot. Never use this for authorization."""
+    if not home:
+        return {}
+    try:
+        path = Path(home).absolute() / "project-rsi-history.json"
+        if not path.is_file() or path.resolve() != path or path.stat().st_size > 4 * 1024 * 1024:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or data.get("scope") != scope:
+            return {}
+        return {key: data[key] for key in ("scope", "seen", "activity", "feedback", "solutions") if key in data}
+    except (OSError, ValueError, RuntimeError, TypeError, OverflowError):
+        return {}
 
 
 class Sample(NamedTuple):

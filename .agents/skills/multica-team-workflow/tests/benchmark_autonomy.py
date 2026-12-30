@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import env_isolation  # noqa: F401
 import check_runtime
+import dev_checks
 import native_dispatch as nd
 import native_verify as nv
 import project_rsi
@@ -17,6 +18,7 @@ import project_rsi_cases
 import test_native_dispatch as dispatch
 import test_native_verify as verify
 import test_project_rsi as rsi_fixture
+import test_dev_progress as progress_fixture
 
 SAMPLES = 5
 
@@ -189,6 +191,61 @@ def followup_cases(grouped):
     return elapsed * 1000, dict(cases=len(cases), read_ms=8, serial_reads=32, parallel_reads=8, writes=0)
 
 
+def worktree_probes(concurrent):
+    with tempfile.TemporaryDirectory() as home:
+        worker = verify.NativeVerifyTests()._make_verifier(verify.FakeVerifyIO(home))
+        worker.runtime_home = Path(home).resolve()
+        calls = []
+
+        def git(cwd, *args, **kwargs):
+            calls.append(args)
+            time.sleep(.015)
+            if args[0] == "branch":
+                return 0, "issue", ""
+            if args == ("rev-parse", "HEAD"):
+                return 0, "a"*40, ""
+            if args == ("write-tree",):
+                return 0, "b"*40, ""
+            return 0, "", ""
+
+        worker.io = nv.VerifyIO(workspace_id=verify.WS, git_fn=git, cli_fn=None if concurrent else lambda: None)
+        start = time.perf_counter()
+        snapshot, errors = worker._inspect_worktree(home, expect_branch="issue")
+        elapsed = time.perf_counter() - start
+        if (errors or snapshot["tree"] != "b"*40 or len(calls) != 7
+                or calls[:2] != [("rev-parse", "HEAD"), ("write-tree",)]):
+            raise RuntimeError("Worktree probes changed coverage or ordering")
+        return elapsed * 1000, dict(call_ms=15, calls=7)
+
+
+def resume_dev(reuse):
+    """Same staged tree, identical command plan and warm npm state after an interrupted tail."""
+    fx = progress_fixture.Checkpoints()
+    try:
+        fx.setUp()
+        initial = fx.cache(fx.first, run="run1")
+        if fx.execute(initial, fail=fx.selected["steps"][-1][1], error="timeout")["ok"]:
+            raise RuntimeError("Missing interrupted attempt")
+        calls = []
+
+        def step(cwd, command, log):
+            calls.append(command)
+            time.sleep(.015)
+            log.write_bytes(b"pass")
+            return 0
+
+        start = time.perf_counter()
+        cache = fx.cache(fx.second, previous=(fx.first, "run1") if reuse else None)
+        result = dev_checks.execute(fx.selected, fx.before, fx.logs, lambda: True, run=step, cache=cache)
+        elapsed = time.perf_counter() - start
+        if (not result["ok"] or result["passed"] != result["planned"] or len(calls) != (2 if reuse else 6)
+                or calls[0] != dev_checks.DIFF or calls[-1] != fx.selected["steps"][-1][1]):
+            raise RuntimeError("Missing Dev checks")
+        return elapsed * 1000, dict(call_ms=15, checks=result["planned"], baseline_calls=6, resumed_calls=2)
+    finally:
+        fx.doCleanups()
+
+
 def peak_kib(fn):
     tracemalloc.start()
     try:
@@ -212,6 +269,10 @@ def log_memory():
 
 
 if __name__ == "__main__":
+    resumed = compare(resume_dev)
+    resumed["baseline_ms"] = resumed.pop("serial_ms")
+    resumed["resumed_ms"] = resumed.pop("parallel_ms")
     print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active), merge=compare(merge_dispatch),
                           verify=compare(verify_context), rsi=compare(inspect_issues),
-                          followup=compare(followup_cases), log_peak=log_memory()), indent=2))
+                          followup=compare(followup_cases), worktree=compare(worktree_probes),
+                          dev_resume=resumed, log_peak=log_memory()), indent=2))

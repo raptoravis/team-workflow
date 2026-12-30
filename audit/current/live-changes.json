@@ -61,7 +61,7 @@
   },
   "docs/autonomous-dispatch.md": {
     "selected_sha256": null,
-    "live_sha256": "87fe8e20b001d6e50f8f44ed6a86f5e1bb25babfb7671f05143b2b811653ddc3",
+    "live_sha256": "c63c5c421a9886e9db490fc3d29bcdf6cc323be21795576e49660bf788822051",
     "reason": "Document evidence-based QA recovery, retry guidance, worker selection, post-repair evaluation and offline performance benchmarks."
   },
   ".mtw/verify/SKILL.md": {

@@ -11,6 +11,7 @@ import general_control
 import queue_drain
 import rsi_queue
 import qa_paths
+import run_activity
 from general_capacity import MARKER, PREFIX
 from general_metrics import metering
 from general_quality import labels, time_of
@@ -197,6 +198,32 @@ def assess_change(event, recent):
     tokens = int(median(t for _, t in completed))
     return dict(seconds=seconds, tokens=tokens,
                 improved=seconds < baseline["slow_seconds"] and tokens <= baseline["slow_tokens"])
+
+
+def repeated_failures(rows, state, worker, seen, start, now):
+    """Look only at the first three distinct delegated issues after our temporary reduction."""
+    samples = {}
+    for row in rows:
+        if (row.get("workspace_id") != state["workspace"] or row.get("agent_id") != worker["id"]
+                or row.get("runtime_id") != worker["runtime_id"] or row.get("issue_id") not in seen
+                or row.get("status") not in ("failed", "timed_out", "completed") or not row.get("id")
+                or obj(row.get("attribution")).get("source") != "delegation"):
+            continue
+        try:
+            created = time_of(row["created_at"]).timestamp()
+            ended = time_of(row["completed_at"]).timestamp()
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+            continue
+        if not start < created <= ended <= now:
+            continue
+        issue = row["issue_id"]
+        if issue not in samples or ended < samples[issue][0]:
+            samples[issue] = (ended, row["status"] != "completed")
+    first = sorted(samples.values())[:3]
+    failures = sum(failed for _, failed in first)
+    if len(first) == 3 and failures >= 2:
+        return dict(improved=False, failures=failures, reason="repeated_failures")
+    return None
 
 
 def inspect_issue(item, runs, now):
@@ -446,6 +473,7 @@ def _read_runs(api, state, iid):
 def _inspect_samples(state, api, selected, usage_cache, now):
     """One bounded read-only batch. Do not request usage for absent or cached histories."""
     now_ts = int(now.timestamp())
+    workers = pool(state)
     jobs = {}
 
     def read(iid):
@@ -470,7 +498,7 @@ def _inspect_samples(state, api, selected, usage_cache, now):
         held = rsi_queue.held(item)
         if rsi_queue.PENDING in meta and not held:
             continue
-        if not held and elapsed(item["created_at"], now) < SLOW and not (
+        if not held and elapsed(item["created_at"], now) < SLOW and not run_activity.due(item, workers, now_ts) and not (
                 meta.get("mtw_result") and meta.get("mtw_ticket") != meta.get("mtw_consumed")):
             continue
         jobs[item["id"]] = lambda iid=item["id"]: read(iid)
@@ -562,6 +590,10 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
     usage_cache = {key: value for key, value in log.get("usage", {}).items() if key in open_ids}
     log["usage"] = usage_cache
     observations = _inspect_samples(state, api, selected, usage_cache, now)
+    prior = obj(log.get("activity"))
+    prior = {iid: row for iid, row in prior.items() if iid in open_ids}
+    log["activity"], activity = run_activity.observe(
+        api, scope, workers, selected if not held else [], observations, prior, now_ts)
     for item in selected:
         iid = item["id"]
         m = item["metadata"]
@@ -576,6 +608,15 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
                                          action="保留原票，下一轮复查运行历史"))
             continue
         detail = inspect_issue(item, runs, now)
+        if iid in activity and detail["cause"] in {"running", "long_run"}:
+            detail["activity"] = run_activity.summary(activity[iid])
+            status = detail["activity"]["state"]
+            if status == "quiet":
+                detail.update(cause="long_run", action="连续观测未发现新进展，保留原执行，先复查当前步骤和现场")
+            elif status in {"moving", "observing", "tool_pending"}:
+                detail.update(cause="running", action="保留运行，等待工具结果或下一次观测")
+            else:
+                detail.update(cause="running", action="活动记录不完整，保留原执行并复查")
         report["issues"].append(detail)
         if runs:
             if usage:
@@ -706,28 +747,52 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
             api("issue", "metadata", "set", state["control_issue"], "--key", PREFIX + aid, "--type", "string",
                 "--value", value)
             require(control(state, api, now)[0].get(PREFIX + aid) == value, "限额回读失败")
-            events[key].update(limit=value, baseline=limit)
+            events[key].update(limit=value, baseline=limit, runtime=worker["runtime_id"])
         confirm(key)
 
     for aid, worker in workers.items():
         event = events.get("pressure/" + aid, {})
         value = event.get("limit")
-        if not value or event["at"] + 900 > now_ts:
+        baseline = event.get("baseline") or {}
+        if (not value or event["at"] > now_ts or not isinstance(baseline, dict)
+                or type(baseline.get("slots")) is not int or baseline["slots"] < 1
+                or obj(value) != dict(scope=scope, dispatcher=state["embedded"]["dispatcher_agent"],
+                                      worker=aid, start=event["at"], until=event["at"] + 900,
+                                      slots=baseline["slots"], project_rsi=True)):
+            continue
+        expired = event["at"] + 900 <= now_ts
+        early = (not expired and event["at"] + 300 <= now_ts and event.get("status") == "confirmed"
+                 and meta.get(PREFIX + aid) == value and BOT_PAUSE_PREFIX + aid not in meta
+                 and event.get("runtime") == worker.get("runtime_id")
+                 and not event.get("restored") and batch is None and not report["actions"])
+        if not expired and not early:
             continue
         if not held and not event.get("outcome"):
-            outcome = assess_change(event, history(aid))
+            # Never rate a limit using the long-running tasks that caused it.
+            recent = history(aid, after=datetime.fromtimestamp(event["at"], timezone.utc))
+            outcome = (repeated_failures(histories[aid], state, worker, recent_ids, event["at"], now_ts)
+                       or assess_change(event, recent))
             if outcome:
                 event["outcome"] = outcome
                 report["outcomes"].append(dict(role=worker["role"], **outcome))
-        if event.get("restored"):
+        rollback = early and event.get("outcome", {}).get("improved") is False
+        if event.get("restored") or (not expired and not rollback):
             continue
         # Expiry is enforced by Dispatch even during downtime. Remove only our exact record.
         if scheduled and meta.get(PREFIX + aid) == value and not held:
-            require(fresh_control().get(PREFIX + aid) == value, "限额已由管理员修改")
+            if rollback:
+                agent = api("agent", "get", aid)
+                if (agent.get("workspace_id") != state["workspace"] or agent.get("owner_id") != state["owner"]
+                        or agent.get("runtime_id") != event["runtime"] or agent.get("archived_at")
+                        or agent.get("max_concurrent_tasks") != worker.get("max_concurrent_tasks", 1)):
+                    continue
+            latest = fresh_control()
+            if latest.get(PREFIX + aid) != value or (rollback and BOT_PAUSE_PREFIX + aid in latest):
+                continue
             api("issue", "metadata", "delete", state["control_issue"], "--key", PREFIX + aid)
             require(PREFIX + aid not in control(state, api, now)[0], "恢复限额未确认")
             event["restored"] = True
-            report["actions"].append(dict(kind="restore", role=worker["role"]))
+            report["actions"].append(dict(kind="restore", role=worker["role"], early=bool(rollback)))
 
     report["counts"] = dict(Counter(d["cause"] for d in report["issues"]))
     if scheduled:

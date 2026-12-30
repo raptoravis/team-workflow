@@ -16,6 +16,7 @@ from multica_api import load
 from native_contract import CONTROL_LABEL, EXPLORE_LABELS, PR_MERGE_STAGE, issue_labels, issue_meta, parse_json_str
 from resources import save
 from worker_routing import REASONS
+import solution_library
 
 FORMAT = "mtw-dispatch-progress-v1"
 DAY = 86400
@@ -79,6 +80,8 @@ def event(item, kind, now, *, claim=None, reason=None):
     if ticket:
         row["ticket"] = _digest(ticket)
     if kind == "assigned":
+        if solution_library.hint(claim.get("retry_pattern")):
+            row["pattern"] = True
         previous = claim.get("previous_ticket", meta.get("mtw_ticket"))
         if previous and previous != ticket:
             row["previous"] = _digest(previous)
@@ -119,13 +122,18 @@ def _valid_batch(batch, hour):
         return False
     for row in batch["events"]:
         if (not isinstance(row, dict) or not {"issue", "kind", "stage", "at"} <= row.keys()
-                or row.keys() - {"issue", "ticket", "previous", "stage", "kind", "cause", "at", "age", "selection"}
+                or row.keys() - {"issue", "ticket", "previous", "stage", "kind", "cause", "at", "age", "selection",
+                                 "pattern", "route_key", "retry_key", "pace_key", "pace"}
+                or ("pattern" in row and (row["kind"] != "assigned" or row["pattern"] is not True))
+                or (("route_key" in row or "retry_key" in row) and row["kind"] != "assigned")
+                or ("pace_key" in row) != ("pace" in row)
+                or ("pace" in row and (row["kind"] != "retry" or row["pace"] not in ("standard", "extended")))
                 or ("selection" in row and (row["kind"] != "assigned" or row["selection"] not in REASONS))
                 or row["kind"] not in EVENTS or row["stage"] not in STAGES
                 or ("cause" in row and row["cause"] not in CAUSES)
                 or any(type(row[k]) is not int or row[k] < 0 for k in ("at", "age") if k in row)
                 or any(not isinstance(row[k], str) or not re.fullmatch("[a-f0-9]{24}", row[k])
-                       for k in ("issue", "ticket", "previous") if k in row)):
+                       for k in ("issue", "ticket", "previous", "route_key", "retry_key", "pace_key") if k in row)):
             return False
     return True
 
@@ -187,6 +195,7 @@ def _summarize(batches, start, end):
     done, retries, stage_waits = {}, {}, defaultdict(list)
     releases, seen = {}, set()
     selection = Counter()
+    patterns = 0
     for batch in samples:
         for row in batch["events"]:
             iid, kind, stage = row["issue"], row["kind"], row["stage"]
@@ -197,6 +206,7 @@ def _summarize(batches, start, end):
             seen.add(key)
             issues.add(iid)
             if kind == "assigned":
+                patterns += int(row.get("pattern", False))
                 if row.get("selection") in REASONS:
                     selection[row["selection"]] += 1
                 if row.get("previous"):
@@ -229,13 +239,30 @@ def _summarize(batches, start, end):
         limited_passes=sum(b["limited"] for b in samples), failed_passes=sum(b["failed"] for b in samples),
         writes=sum(b["writes"] for b in samples),
         issues=len(issues), completed=len(done), human=len(interventions), repair=len(repairs),
-        worker_preferences=dict(selection),
+        worker_preferences=dict(selection), verified_pattern_assignments=patterns,
         human_pct=_rate(len(interventions), len(issues)), human_causes=dict(Counter(interventions.values())),
         cycle_seconds=_distribution(v for v in done.values() if type(v) is int and v >= 0),
         retries=dict(issues=len(retries), succeeded=settled["success"], human=settled["human"],
                      pending=settled["pending"], success_pct=_rate(settled["success"], len(retries) - settled["pending"])),
         dispatch_wait_seconds={k: _distribution(v) for k, v in sorted(stage_waits.items())},
     )
+
+
+def feedback_events(home, scope, control, since, until):
+    """Read complete hours only. A partial sample may be reported, never used for tuning."""
+    identity = _digest(scope + "/" + control)
+    present = {p.name for p in Path(home).glob(f"dispatch-progress-{identity}-*.json")}
+    for hour in range(since // HOUR, until // HOUR + 1):
+        if f"dispatch-progress-{identity}-{hour % SLOTS}.json" not in present:
+            continue
+        data = _bucket(_slot(home, identity, hour), identity, hour)
+        if data["hour"] != hour:
+            continue
+        if data["truncated"]:
+            raise ValueError("Incomplete feedback window")
+        for batch in data["passes"]:
+            if not batch["failed"] and since < batch["at"] <= until:
+                yield from batch["events"]
 
 
 def progress(home, scope, control, end):

@@ -61,6 +61,13 @@ def parallel_plan(repo, commands):
         return None
     used = set(prefix) | set(backend) | set(frontend)
     tail = tuple(i for i in range(1, len(commands) + 1) if i not in used)
+    # Only the known package tests can move behind both lanes. An unknown
+    # command in the middle may be a mandatory setup step for a later check.
+    for idx in tail:
+        cmd = commands[idx - 1]
+        if idx < max(used) and cmd not in (["npm.cmd", "--prefix", "packages/doki-cli", "test"],
+                                           ["npm.cmd", "--prefix", "packages/dokiworlds-app-sdk", "test"]):
+            return None
     return dict(prefix=prefix, backend=backend, frontend=frontend, tail=tail)
 
 
@@ -325,6 +332,7 @@ class CheckCache:
         self.key = None
         self.ready = False
         self.restored_logs = None
+        self._restored_record = None
         try:
             if (self.path.resolve() != self.path or self.path.is_relative_to(self.root.resolve())
                     or self.root.resolve() != self.root):
@@ -395,11 +403,12 @@ class CheckCache:
             pass
         return {}
 
-    def _write(self, name, **fields):
+    def _write(self, name, *, recorded_at=None, **fields):
         folder = self._dir(name)
         if self.ready and folder and self._key(name):
             try:
-                _atomic(folder / name, dict(key=self._key(name), time=time.time(), **fields))
+                stamp = time.time() if recorded_at is None else recorded_at
+                _atomic(folder / name, dict(key=self._key(name), time=stamp, **fields))
             except OSError:
                 self.ready = False
 
@@ -458,6 +467,14 @@ class CheckCache:
                     return
             if self.npm_key is not None and not self.npm:
                 return
+            if self.mode == "stage2_merged" and self.restored_logs is not None:
+                # Transfer the receipt to the new ticket without renewing its TTL
+                # or certifying dependencies that changed after the original run.
+                prior = self._read("checks.json")
+                if prior == self._restored_record and logs == self.restored_logs:
+                    self._write("checks.json", recorded_at=prior["time"], mode=self.mode, ticket=self.ticket,
+                                npm=prior.get("npm"), backend=prior.get("backend"), logs=logs)
+                return
             backend = _dependencies(self.root / "backend/.venv") if self._uses_backend_venv() else None
             self._write("checks.json", mode=self.mode, ticket=self.ticket, npm=self.npm, backend=backend, logs=logs)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -465,6 +482,7 @@ class CheckCache:
 
     def restore(self):
         self.restored_logs = None
+        self._restored_record = None
         if self.mode not in ("stage1", "stage2_merged"):
             return None
         merged = self.mode == "stage2_merged"
@@ -488,15 +506,125 @@ class CheckCache:
                 rows.append(dict(index=i, command=self.commands[i - 1], passed=True, exit_code=0,
                                  duration_seconds=0, log_file=path, tail=[],
                                  reused="stage2_merged_reuse" if merged else "quota_resume"))
-            if self._uses_backend_venv() and (not obj.get("backend")
-                    or obj["backend"] != _dependencies(self.root / "backend/.venv")):
+            backend = self._uses_backend_venv()
+            frontend = self.npm_key is not None
+            if (backend and not obj.get("backend")) or (frontend and not obj.get("npm")):
                 return None
-            if self.npm_key is not None and (not obj.get("npm") or not self.npm_ready() or obj["npm"] != self.npm):
+            if backend and frontend:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    check = pool.submit(_dependencies, self.root / "backend/.venv")
+                    if not self.npm_ready() or obj["npm"] != self.npm or obj["backend"] != check.result():
+                        return None
+            elif backend and obj["backend"] != _dependencies(self.root / "backend/.venv"):
+                return None
+            elif frontend and (not self.npm_ready() or obj["npm"] != self.npm):
                 return None
             self.restored_logs = obj["logs"]
+            self._restored_record = obj
             return rows
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
+
+
+class DevProgress:
+    """Resumable self-checks for one directly linked Dev or Testcase retry, never a Verify receipt."""
+
+    FILE = "dev-progress.json"
+    MAX_AGE = 30 * 60
+    ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, OverflowError)
+
+    def __init__(self, cache, plan, snapshot, spec, run_id, previous=None, *, inputs_current):
+        self.cache = cache
+        self.source = digest([cache.ticket, run_id])
+        self.identity = digest([cache.key, cache.npm_key, plan, snapshot, spec])
+        self.saved = {}
+        self.reused = {}
+        self.total = len(plan["steps"])
+        self.inputs_current = inputs_current
+        self.changed = False
+        self.lanes = plan.get("resume_lanes") or {}
+        if cache.mode != "dev" or not cache.ready or not run_id:
+            self.lanes = {}
+            return
+        # Claim once, even when the previous attempt was interrupted by process exit.
+        old = cache._read(self.FILE) if previous and previous[0] != cache.ticket else {}
+        cache.invalidate(self.FILE)
+        if (not cache.ready or not old or old.get("source") != digest(previous)
+                or old.get("identity") != self.identity or not isinstance(old.get("lanes"), dict)):
+            return
+        for name, indices in self.lanes.items():
+            proof = old["lanes"].get(name)
+            if self._valid(name, indices, proof):
+                self.reused[name] = proof
+
+    def _dependencies(self, name):
+        if name == "frontend":
+            if not self.cache.npm_key or not self.cache.npm_ready():
+                return None
+            return self.cache.npm
+        if name == "backend":
+            return _dependencies(self.cache.root / "backend/.venv")
+        return None
+
+    def _logs(self, logs):
+        results = []
+        for path in logs:
+            file = Path(path)
+            if (file.resolve() != file or file.is_symlink() or not file.is_file()
+                    or file.is_relative_to(self.cache.root) or not re.fullmatch(r"\d{2,}\.log", file.name)):
+                raise ValueError("Invalid Dev log")
+            results.append([str(file), _file_hash(file)])
+        return results
+
+    def _valid(self, name, indices, proof):
+        try:
+            if (not isinstance(proof, dict) or not proof.get("dependencies")
+                    or not 0 <= time.time() - proof["time"] < self.MAX_AGE
+                    or len(proof["logs"]) != len(indices)):
+                return False
+            if self._logs([path for path, _ in proof["logs"]]) != proof["logs"]:
+                return False
+            return self._dependencies(name) == proof["dependencies"]
+        except self.ERRORS:
+            return False
+
+    def restored(self, index):
+        return next((name for name in self.reused if index in self.lanes[name]), None)
+
+    def record(self, index, folder, results):
+        """The caller serializes final lane snapshots. A stopped process leaves only fully green lanes."""
+        if self.changed:
+            return
+        if any(r["exit_code"] and not (r.get("timed_out") or r.get("retryable_setup")) for r in results):
+            self.cache.invalidate(self.FILE)
+            return
+        if len(results) == self.total and not any(r["exit_code"] for r in results):
+            return
+        for name, indices in self.lanes.items():
+            if index != indices[-1] or name in self.reused or not self.cache.ready:
+                continue
+            by_index = {r["index"]: r for r in results}
+            if not all(i in by_index and by_index[i]["exit_code"] == 0 for i in indices):
+                continue
+            try:
+                deps = self.cache.npm if name == "frontend" else self._dependencies(name)
+                if not deps:
+                    continue
+                paths = [folder / by_index[i]["log"] for i in indices]
+                logs = self._logs(paths)
+                if not self.inputs_current():
+                    self.cache.invalidate(self.FILE)
+                    self.changed = True
+                    return
+                self.saved[name] = dict(time=time.time(), dependencies=deps, logs=logs)
+                self.cache._write(self.FILE, source=self.source, identity=self.identity, lanes=self.saved)
+            except self.ERRORS:
+                continue  # No proof means a fresh run, never an incomplete pass.
+
+    def finish(self, *, interrupted):
+        if not interrupted:
+            self.cache.invalidate(self.FILE)
+        return not self.changed and all(self._valid(name, self.lanes[name], proof) for name, proof in self.reused.items())
 
 
 def stage_one_cache(verifier, ctx, before, spec, commands):
