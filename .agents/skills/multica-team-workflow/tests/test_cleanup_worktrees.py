@@ -350,10 +350,11 @@ class WorktreeCleanup(unittest.TestCase):
         self.item["status"] = "in_review"
         recovery.register(self.home, self.item)
         with patch("runtime_bundle.installed_home", return_value=self.home), \
-                patch.object(recovery.time, "sleep", side_effect=lambda _: self.item.update(status="done")) as wait, \
+                patch.object(recovery, "time", wraps=recovery.time) as clock, \
                 patch.object(sweep.api, "workspace_id"), patch.object(sweep.api, "profile"):
+            clock.sleep.side_effect = lambda _: self.item.update(status="done")
             recovery.follow(self.policy["scope"])
-        wait.assert_called_once_with(90)
+        clock.sleep.assert_called_once_with(90)
         self.assertFalse(self.path.exists())
         self.assertFalse(recovery._files(self.home))
 
