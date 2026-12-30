@@ -1,4 +1,5 @@
 """Signed, single-repository publication gate for verified RSI workflow repairs."""
+import hashlib
 import json
 import os
 import re
@@ -286,6 +287,49 @@ def before_deploy(binding, root, case, release):
             "部署缺少匹配当前提交的 CI 通过记录")
     repo, _ = local_pin(binding, root, case)
     require(remote_head(repo) == progress["commit"], "节点部署前远端 main 已变化")
+
+
+def retire_landed(binding, root, case, authorize):
+    """Retire a blocked publication only when its exact patch survives on green main.
+
+    This releases the publication queue; it does not assert deployment or issue acceptance.
+    """
+    progress = case.get("push") or {}
+    if case.get("status") != "patch_pending" or progress.get("status") != "publication_blocked":
+        return None
+    original = progress.get("original_commit")
+    if not isinstance(original, str) or not re.fullmatch(r"[0-9a-f]{40}", original):
+        return None
+    with installation_lock(work.primary(binding["source"]), "RSI publication retirement"):
+        authorize()
+        repo = work.primary(binding["source"])
+        remote = remote_head(repo)
+        repo, _ = local_pin(binding, root, case, synced_main=remote)
+        require(work.git(repo, "rev-parse", "main") == remote, "本地主线未同步")
+        pushed = progress.get("pushed")
+        require(pushed == progress.get("commit") and
+                work.git(repo, "merge-base", original, pushed) == original and
+                work.git(repo, "merge-base", pushed, remote) == pushed, "发布提交谱系不符")
+        files = set(work.git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", original).splitlines())
+        expected = {(work.SKILL / name).as_posix() for name in case["push_files"]}
+        require(files == expected and files, "原补丁文件范围不符")
+        require(set(case["push_contents"]) == set(case["push_files"]), "补丁内容证明不完整")
+        for name, digest in case["push_contents"].items():
+            blob = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "show",
+                                            original + ":" + (work.SKILL / name).as_posix()], timeout=30)
+            require(hashlib.sha256(blob).hexdigest() == digest, "原补丁内容不符")
+        patch = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "show",
+                                         "--format=", "--binary", original], timeout=30)
+        require(bool(patch), "原补丁为空")
+        subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "apply", "--reverse", "--check"],
+                       input=patch, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=30)
+        run = read_ci(remote)
+        require(run and run.get("status") == "completed" and run.get("conclusion") == "success", "当前主线 CI 未通过")
+        authorize()
+        require(remote_head(repo) == remote and work.git(repo, "rev-parse", "main") == remote
+                and not work.git(repo, "status", "--porcelain"), "核验期间主线发生变化")
+        return dict(original_commit=original, previous_commit=pushed, verified_commit=remote,
+                    run_id=run["id"], run_attempt=run["run_attempt"])
 
 
 def gate(binding, root, case, authorize, persist):

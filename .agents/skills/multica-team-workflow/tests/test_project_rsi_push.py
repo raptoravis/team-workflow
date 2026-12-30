@@ -158,6 +158,27 @@ class RealPush(unittest.TestCase):
         self.case.update(fingerprint=cases.fingerprint(item), packet=dict(runs=[], facts={}), comment=True)
         return state, item
 
+    def test_retire_landed_requires_original_patch_and_green_current_ci(self):
+        original = self.publish()
+        self.assertFalse(self.tick())  # publish the original commit
+        self.case["push"].update(original_commit=original, status="publication_blocked")
+        self.case["status"] = "patch_pending"
+        self.assertIsNone(self.ci.return_value)
+        with self.assertRaises(ValueError):
+            push.retire_landed(self.binding, self.root, self.case, lambda: None)
+        self.green()
+        evidence = push.retire_landed(self.binding, self.root, self.case, lambda: None)
+        self.assertEqual(evidence["verified_commit"], original)
+        self.assertEqual(evidence["original_commit"], original)
+        self.assertEqual(self.case["status"], "patch_pending")
+        self.binding["repair_push_epoch"] = "revoked"
+        with self.assertRaises(ValueError):
+            push.retire_landed(self.binding, self.root, self.case, lambda: None)
+        self.binding["repair_push_epoch"] = "active"
+        self.case["push_contents"]["scripts/native_dispatch.py"] = "0" * 64
+        with self.assertRaises(ValueError):
+            push.retire_landed(self.binding, self.root, self.case, lambda: None)
+
     def test_activation_requires_a_fresh_review_for_an_unpublished_legacy_draft(self):
         self.start()
         state, item = self.issue_context()

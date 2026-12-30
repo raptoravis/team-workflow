@@ -395,6 +395,14 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
                         and not dispatch_state(state, api, current)[0],
                         "发布期间调度保护已变化")
 
+            try:
+                retirement = repair_push.retire_landed(b, root, case, authorize_publication)
+            except (ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError, subprocess.SubprocessError):
+                retirement = None
+            if retirement:
+                case.update(status="superseded", application="landed_publication_retired", retirement=retirement)
+                persist()
+                return
             if not repair_push.gate(b, root, case, authorize_publication, persist):
                 return
             deploy_authorize = authorize_publication
