@@ -533,13 +533,15 @@ class DevProgress:
     MAX_AGE = 30 * 60
     ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, OverflowError)
 
-    def __init__(self, cache, plan, snapshot, spec, run_id, previous=None):
+    def __init__(self, cache, plan, snapshot, spec, run_id, previous=None, *, inputs_current):
         self.cache = cache
         self.source = digest([cache.ticket, run_id])
         self.identity = digest([cache.key, cache.npm_key, plan, snapshot, spec])
         self.saved = {}
         self.reused = {}
         self.total = len(plan["steps"])
+        self.inputs_current = inputs_current
+        self.changed = False
         self.lanes = plan.get("resume_lanes") or {}
         if cache.mode != "dev" or not cache.ready or not run_id:
             self.lanes = {}
@@ -591,6 +593,8 @@ class DevProgress:
 
     def record(self, index, folder, results):
         """The caller serializes final lane snapshots. A stopped process leaves only fully green lanes."""
+        if self.changed:
+            return
         if any(r["exit_code"] and not (r.get("timed_out") or r.get("retryable_setup")) for r in results):
             self.cache.invalidate(self.FILE)
             return
@@ -607,7 +611,12 @@ class DevProgress:
                 if not deps:
                     continue
                 paths = [folder / by_index[i]["log"] for i in indices]
-                self.saved[name] = dict(time=time.time(), dependencies=deps, logs=self._logs(paths))
+                logs = self._logs(paths)
+                if not self.inputs_current():
+                    self.cache.invalidate(self.FILE)
+                    self.changed = True
+                    return
+                self.saved[name] = dict(time=time.time(), dependencies=deps, logs=logs)
                 self.cache._write(self.FILE, source=self.source, identity=self.identity, lanes=self.saved)
             except self.ERRORS:
                 continue  # No proof means a fresh run, never an incomplete pass.
@@ -615,7 +624,7 @@ class DevProgress:
     def finish(self, *, interrupted):
         if not interrupted:
             self.cache.invalidate(self.FILE)
-        return all(self._valid(name, self.lanes[name], proof) for name, proof in self.reused.items())
+        return not self.changed and all(self._valid(name, self.lanes[name], proof) for name, proof in self.reused.items())
 
 
 def stage_one_cache(verifier, ctx, before, spec, commands):

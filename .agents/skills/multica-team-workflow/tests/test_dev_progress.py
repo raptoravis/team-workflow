@@ -32,10 +32,11 @@ class Checkpoints(unittest.TestCase):
         self.second = "200.new.dev.worker"
         self.calls = []
 
-    def cache(self, ticket, *, previous=None, run="run2", spec="spec", mode="dev"):
+    def cache(self, ticket, *, previous=None, run="run2", spec="spec", mode="dev", current=lambda: True):
         cache = checks.CheckCache(self.home, self.work, ["dev-scope", "issue", "release"], checks.BATCH,
                                   ticket, None, mode=mode)
-        cache.checkpoint = checks.DevProgress(cache, self.selected, self.before, spec, run, previous)
+        cache.checkpoint = checks.DevProgress(cache, self.selected, self.before, spec, run, previous,
+                                              inputs_current=current)
         return cache
 
     def execute(self, cache, *, fail=None, error="transport", valid=True, during=None):
@@ -149,6 +150,16 @@ class Checkpoints(unittest.TestCase):
                               during=lambda: (folder/"03.log").write_bytes(b"altered"))
         self.assertFalse(result["ok"])
         self.assertEqual(json.loads(Path(result["summary"]).read_text(encoding="utf8"))["reason"], "checkpoint_changed")
+
+    def test_drift_at_a_lane_boundary_removes_the_previous_checkpoint_even_on_process_exit(self):
+        states = iter((True, False))
+        cache = self.cache(self.first, run="run1", current=lambda: next(states))
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.execute(cache, fail=fx.CLI, error="crash")
+        self.assertTrue(cache.checkpoint.changed)
+        self.assertFalse((cache.path / checks.DevProgress.FILE).exists())
+        retry = self.cache(self.second, previous=(self.first, "run1"))
+        self.assertEqual(self.execute(retry)["resumed"], 0)
 
     def test_direct_predecessor_is_bound_to_the_same_authorized_worker_and_run(self):
         claim = dict(ticket=self.second, previous_ticket=self.first, prior_run_ids=["run1"], agent="worker", role="dev")

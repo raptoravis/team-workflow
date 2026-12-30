@@ -371,11 +371,18 @@ def main():
         if not before["paths"]:
             raise ValueError("Empty candidate")
 
+        def inputs_current():
+            # Only local inputs are checked inside a lane. The caller independently
+            # verifies the current ticket and Run again before reporting success.
+            try:
+                return ((spec_digest is None or digest(load_checks_spec(home / "checks.json")) == spec_digest)
+                        and all(before[key] == value for key, value in snapshot(args.base).items()))
+            except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError):
+                return False
+
         def valid():
             return (authorize(multica_api.cli, args) == (ordinary, previous)
-                    and getattr(args, "predecessor", None) == prior
-                    and (spec_digest is None or digest(load_checks_spec(home / "checks.json")) == spec_digest)
-                    and all(before[key] == value for key, value in snapshot(args.base).items()))
+                    and getattr(args, "predecessor", None) == prior and inputs_current())
 
         cwd_resolved = Path.cwd().resolve()
         role = getattr(args, "role", "dev")
@@ -519,7 +526,8 @@ def main():
                 selected = rework_candidate
                 rework_scoped = True
         if ordinary and selected.get("resume_lanes") and not rework_scoped and getattr(args, "run_id", None):
-            cache.checkpoint = DevProgress(cache, selected, before, spec_digest, args.run_id, previous=prior)
+            cache.checkpoint = DevProgress(cache, selected, before, spec_digest, args.run_id, previous=prior,
+                                           inputs_current=inputs_current)
         summary = execute(selected, before, args.evidence_dir, valid, cache=cache)
         if summary["ok"] and selected["mode"] == "full" and not rework_scoped and not summary.get("resumed"):
             cache.record_dev_full(before["tree"], spec_digest)

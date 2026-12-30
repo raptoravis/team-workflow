@@ -214,6 +214,44 @@ class CheckRecovery(unittest.TestCase):
             commands.insert(index, ["python", "prepare.py"])
             self.assertIsNone(checks.parallel_plan("raptoravis/dokiworlds", commands))
 
+    def test_real_git_rename_keeps_both_required_scopes_and_unquoted_paths(self):
+        io, _, verifier = self._verifier()
+        commands = [["common"], ["origin"], ["destination"]]
+        self.spec.write_text(json.dumps(dict(executor="host", commands=commands[:1], scoped_commands=[
+            dict(paths=[".yunxing/"], commands=commands[1:2]), dict(paths=["backend/"], commands=commands[2:]),
+        ])), encoding="utf8")
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.work), *args], stderr=subprocess.PIPE)
+
+        git("init", "--template=", "-b", "work")
+        (self.work/".yunxing").mkdir()
+        (self.work/"backend").mkdir()
+        (self.work/".yunxing"/"测试 file.py").write_bytes(b"same contents\n")
+        git("add", ".yunxing")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false",
+            "commit", "-m", "base")
+        git("mv", ".yunxing/测试 file.py", "backend/new.py")
+        mock = io.git
+        calls = []
+        def intercept(cwd, *args, **kwargs):
+            if args[:3] == ("diff", "--cached", "--name-only"):
+                self.assertIn("--no-renames", args)
+                self.assertIn("-z", args)
+                return 0, git(*args[:-2], "HEAD", "--").decode("utf8"), ""
+            return mock(cwd, *args, **kwargs)
+
+        def run(cwd, command, log, **kwargs):
+            calls.append(command)
+            Path(log).write_bytes(b"ok")
+            return 0, 1, "success"
+
+        io.git, io.run_cmd = intercept, run
+        result = verifier.run_checks(checks_file=self.spec, evidence_dir=self.root / "logs", scope_by_diff=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["changed_paths"], [".yunxing/测试 file.py", "backend/new.py"])
+        self.assertEqual(calls, commands)
+
     def test_read_only_worktree_probes_overlap_after_index_is_written(self):
         _, _, verifier = self._verifier()
         barrier = threading.Barrier(5, timeout=5)
