@@ -1255,6 +1255,25 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["ci"]["deduped"], 1)
         self.assertEqual(sum(a[:2] == ("issue", "create") for a in io.calls), 1)
 
+    def test_incomplete_ci_snapshot_retries_next_dispatch_and_intakes_parallel_gate(self):
+        cfg, io = self._failed_branch_ci()
+        io.now_dt = io.now_dt.replace(minute=6)
+        response = io.gh_responses["actions/runs"]
+        response["total_count"] = 2
+        io.gh_responses[("run", "view", "55")] = {"jobs": [dict(
+            databaseId=42, name="deploy", conclusion="failure", steps=[dict(
+                name="Protocol safety gate + frontend build and CDN publish (parallel)",
+                conclusion="failure")])]}
+        first = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+        self.assertEqual(first["ci"]["waiting_reason"], "incomplete_ci_snapshot")
+        self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+        response["total_count"] = 1
+        io.now_dt += timedelta(minutes=5)
+        io.ap_runs["ap-dev"][0]["created_at"] = io.now().isoformat()
+        second = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+        self.assertIn("created_issue", second["ci"])
+        self.assertEqual(second["ci"]["failed_runs"], [55])
+
     def test_code_failure_steps_distinguish_build_from_rollout_and_rate_limits(self):
         for job_name, successful, failed, expected in (
             ("Checks", ["Build"], ["Unit tests"], ["Unit tests"]),

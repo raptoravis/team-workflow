@@ -7538,9 +7538,14 @@ class NativeDispatcher:
             return
         now = self.io.now()
         last = parse_iso(self._control_meta.get("mtw_native_ci_heartbeat"))
+        previous = parse_json_str(self._control_meta.get("mtw_native_ci_health"))
+        retry = isinstance(previous, dict) and previous.get("waiting_reason") in {
+            "github_read_unavailable", "incomplete_ci_snapshot", "github_check_pending",
+            "no_available_ci_workers",
+        }
         slot = now.replace(second=0, microsecond=0) - timedelta(minutes=(now.minute - 5) % CI_INTERVAL_MINUTES)
         pending = self._control_meta.get("mtw_native_ci_intake")
-        if self._maintenance == "handoff-only" or (not pending and last and slot <= last <= now):
+        if self._maintenance == "handoff-only" or (not pending and not retry and last and slot <= last <= now):
             return
         ci = self.report["ci"] = dict(branch=self.branch, failed_runs=[], deduped=0, waiting_reason=None,
                                       utc=format_utc(now), autopilot_id=self._autopilots["dev"]["id"])
