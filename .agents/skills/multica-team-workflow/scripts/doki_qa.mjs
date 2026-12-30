@@ -29,6 +29,25 @@ export function rtcHandshake(url, method, headers, targetOrigin = DEFAULT_REMOTE
      (rtcConfig.has(url.origin) && url.href === url.origin + '/api/v1?action=config'))
 }
 
+// Only fixed guard messages may reach QA evidence. Browser errors can contain whole URLs.
+class GuardDenial extends Error {}
+
+function blockedRequests(origin) {
+  const blocked = []
+  const blockedCounts = new Map()
+  const recordBlock = (method, url, reason) => {
+    const verb = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/.test(method) ? method : 'OTHER'
+    const category = url.origin !== origin ? 'external'
+      : url.pathname.match(/^\/api\/(auth|billing|payment|payments|checkout|entitlements|ops|game|director|creator|studio)(?:\/|$)/)?.[1] ?? 'other'
+    const key = verb + ' ' + category
+    const message = key + ' — ' + reason
+    blocked.push(message)
+    blockedCounts.set(key, (blockedCounts.get(key) ?? 0) + 1)
+    return message
+  }
+  return { blocked, blockedCounts, recordBlock }
+}
+
 function runLocalServerCli(args, timeoutMs = 660000, script = LOCAL_SERVER_SCRIPT) {
   const candidates = process.env.MTW_PYTHON
     ? [process.env.MTW_PYTHON]
@@ -461,7 +480,7 @@ async function checkAccount(client, session, email, reviewPack, targetOrigin = D
   const user = await json(client, '/api/auth/me', { headers }, targetOrigin)
   if (!user.id || user.id !== session.user.id || user.email !== email ||
       user.permissions?.some(p => ['admin', 'ops:write'].includes(p))) {
-    throw Error('Unexpected dev QA identity')
+    throw new GuardDenial('Unexpected dev QA identity')
   }
   const wallet = await json(client, '/api/billing/me?includeCatalog=false', { headers }, targetOrigin)
   if (reviewPack) return wallet.creatorFirstStory
@@ -488,40 +507,40 @@ export function freeReviewGuard(owner, check, api) {
   const verifyWaiver = async target => {
     const waiver = await check(target)
     if (waiver?.packId !== target || !['held', 'used'].includes(waiver.status)) {
-      throw Error('Free story confirmation not bound to this pack')
+      throw new GuardDenial('Free story confirmation not bound to this pack')
     }
     return waiver
   }
   const singleEntry = async target => {
     const entries = await api('/api/creator/packs/generations')
     const matches = entries.filter(row => row.packId === target)
-    if (matches.length !== 1) throw Error('QA review stage mismatch')
+    if (matches.length !== 1) throw new GuardDenial('QA review stage mismatch')
     return matches[0]
   }
   return {
     arm(key) {
       requireRun(key)
-      if (packId || adopting || !owner) throw Error('Invalid free story confirmation')
+      if (packId || adopting || !owner) throw new GuardDenial('Invalid free story confirmation')
       packId = 'creator_playtest_' + createHash('sha256').update(owner + ':' + key).digest('hex').slice(0, 32)
     },
     async adopt() {
       if (packId) return packId
-      if (!owner) throw Error('Invalid free story confirmation')
+      if (!owner) throw new GuardDenial('Invalid free story confirmation')
       if (!adopting) {
         adopting = (async () => {
           const waiver = await check(true)
           const target = waiver?.packId
           if (!target || !ephemeralPackPattern.test(target) || !['held', 'used'].includes(waiver.status)) {
-            throw Error('Free story confirmation not bound to this pack')
+            throw new GuardDenial('Free story confirmation not bound to this pack')
           }
           const entry = await singleEntry(target)
           const textReview = entry.status === 'review' && textReviewStages.has(entry.reviewStage)
           const textPending = entry.status === 'pending' && entry.resumable === true && !entry.reviewStage &&
             textReviewStages.has(entry.checkpointStep)
           if (entry.error || (!textReview && !textPending)) {
-            throw Error('QA review stage mismatch')
+            throw new GuardDenial('QA review stage mismatch')
           }
-          if (packId && packId !== target) throw Error('Invalid free story confirmation')
+          if (packId && packId !== target) throw new GuardDenial('Invalid free story confirmation')
           packId = target
           return packId
         })().finally(() => { adopting = undefined })
@@ -533,13 +552,13 @@ export function freeReviewGuard(owner, check, api) {
       if (!packId || path !== '/api/creator/packs/' + packId + '/generation-checkpoint' ||
           method !== 'PATCH' || !textReviewStages.has(stage) ||
           !body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload) ||
-          Object.keys(body).length !== 2 || approved.has(stage)) throw Error('QA review not permitted')
+          Object.keys(body).length !== 2 || approved.has(stage)) throw new GuardDenial('QA review not permitted')
       approved.add(stage)
       try {
         await verifyWaiver(packId)
         const entry = await singleEntry(packId)
         if (entry.status !== 'review' || entry.reviewStage !== stage || entry.error) {
-          throw Error('QA review stage mismatch')
+          throw new GuardDenial('QA review stage mismatch')
         }
       } catch (error) {
         approved.delete(stage)
@@ -556,14 +575,14 @@ export function freeReviewGuard(owner, check, api) {
     },
     async resume(path, method, headers = {}, body = null) {
       if (!packId || resuming || path !== '/api/creator/packs/' + packId + '/resume/stream' || method !== 'POST') {
-        throw Error('Paid retries and extra media are disabled')
+        throw new GuardDenial('Paid retries and extra media are disabled')
       }
       const normalized = Object.fromEntries(
         Object.entries(headers || {}).map(([k, v]) => [k.toLowerCase(), v]),
       )
       const startMode = normalized['x-doki-start-mode']
       if (normalized['x-card-confirmation'] || (startMode && startMode !== 'continue_review')) {
-        throw Error('Paid retries and extra media are disabled')
+        throw new GuardDenial('Paid retries and extra media are disabled')
       }
       if (body !== null && body !== undefined) {
         if (typeof body !== 'object' || Array.isArray(body) ||
@@ -572,7 +591,7 @@ export function freeReviewGuard(owner, check, api) {
             (body.reviewPolicy !== undefined && body.reviewPolicy !== null && !reviewPolicies.has(body.reviewPolicy)) ||
             (body.deferValidation !== undefined && body.deferValidation !== null && typeof body.deferValidation !== 'boolean') ||
             (body.qaFaults !== undefined && body.qaFaults !== null && (!Array.isArray(body.qaFaults) || body.qaFaults.length > 0))) {
-          throw Error('Paid retries and extra media are disabled')
+          throw new GuardDenial('Paid retries and extra media are disabled')
         }
       }
       resuming = true
@@ -582,7 +601,7 @@ export function freeReviewGuard(owner, check, api) {
         const step = entry.checkpointStep
         if (entry.status !== 'pending' || entry.resumable !== true || entry.reviewStage || entry.error ||
             !textReviewStages.has(step) || resumed.has(step)) {
-          throw Error('Paid retries and extra media are disabled')
+          throw new GuardDenial('Paid retries and extra media are disabled')
         }
         resumed.add(step)
       } finally {
@@ -927,7 +946,7 @@ export function saveSpaceGuard(check, api) {
 }
 
 function requireRun(runId) {
-  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(runId)) throw Error('Invalid QA Run UUID')
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(runId)) throw new GuardDenial('Invalid QA Run UUID')
 }
 
 // Leave the page blank so the caller can hold hydration before the first navigation.
@@ -2078,8 +2097,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     let submitted = false
     let submitting = false
     let confirmation
-    const blocked = []
-    const blockedCounts = new Map()
+    const { blocked, blockedCounts, recordBlock } = blockedRequests(targetOrigin)
     const trials = new Set()
     const dialogues = new Set()
     await context.route('**/*', async route => {
@@ -2089,17 +2107,17 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       const path = url.pathname
       let isPackCreate = false
       try {
-        if (publishedStory || originalSaveIssue) throw Error('Original story verification is read-only')
+        if (publishedStory || originalSaveIssue) throw new GuardDenial('Original story verification is read-only')
         const previewResponse = await sandbox?.initialize(req)
         if (previewResponse) return route.fulfill(previewResponse)
         if (url.origin !== targetOrigin) {
-          if (!rtcHandshake(url, req.method(), req.headers(), targetOrigin)) throw Error('Outside dev QA write scope')
-          const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw Error('RTC handshake failed') })
-          if (response.status() >= 300 && response.status() < 400) throw Error('RTC redirect refused')
+          if (!rtcHandshake(url, req.method(), req.headers(), targetOrigin)) throw new GuardDenial('Outside dev QA write scope')
+          const response = await route.fetch({ maxRedirects: 0 }).catch(() => { throw new GuardDenial('RTC handshake failed') })
+          if (response.status() >= 300 && response.status() < 400) throw new GuardDenial('RTC redirect refused')
           return route.fulfill({ response })
         }
         if (req.method() === 'DELETE' && /^\/api\/game\/save\/?$/.test(path)) {
-          throw Error('Use ensureSaveSpace for full QA accounts')
+          throw new GuardDenial('Use ensureSaveSpace for full QA accounts')
         }
         if (/^\/api\/(billing|payments?|checkout|entitlements|auth|ops)(\/|$)/.test(path)) {
           const post = req.method() === 'POST' && req.headers().authorization === 'DokiSession ' + session.session_id
@@ -2107,44 +2125,44 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
           if (post && freeRequest(path, body, trials, dialogues)) {
             if (!path.endsWith('/reserve')) return route.continue()
             const live = path === '/api/billing/live-chat/reserve'
-            if (live && !(await check()).freeCall) throw Error('Free live trial unavailable')
-            const response = await fetchSameOriginRoute(route, targetOrigin, context.request).catch(() => { throw Error('Reservation failed') })
-            if (response.status() >= 300 && response.status() < 400) throw Error('Reservation redirect refused')
+            if (live && !(await check()).freeCall) throw new GuardDenial('Free live trial unavailable')
+            const response = await fetchSameOriginRoute(route, targetOrigin, context.request).catch(() => { throw new GuardDenial('Reservation failed') })
+            if (response.status() >= 300 && response.status() < 400) throw new GuardDenial('Reservation redirect refused')
             if (response.ok()) {
-              const receipt = await response.json().catch(() => { throw Error('Invalid reservation receipt') })
+              const receipt = await response.json().catch(() => { throw new GuardDenial('Invalid reservation receipt') })
               if (live) {
-                if (!freeReceipt(receipt)) throw Error('Unverified live trial receipt')
+                if (!freeReceipt(receipt)) throw new GuardDenial('Unverified live trial receipt')
                 trials.add(receipt.chargeId)
               } else {
-                if (!freeDialogue(receipt, body)) throw Error('Unverified dialogue receipt')
+                if (!freeDialogue(receipt, body)) throw new GuardDenial('Unverified dialogue receipt')
                 dialogues.add(receipt.chargeId)
               }
             }
             return route.fulfill({ response })
           }
-          throw Error('Outside dev QA write scope')
+          throw new GuardDenial('Outside dev QA write scope')
         }
         if (reconnect && /^\/api\/(creator|studio)(\/|$)/.test(path)) {
-          throw Error('QA reconnect forbids creator writes')
+          throw new GuardDenial('QA reconnect forbids creator writes')
         }
         if (/^\/api\/creator\/packs(?:\/stream)?\/?$/.test(path)) {
           isPackCreate = true
           if (!creator || !confirmation || submitted || submitting || req.method() !== 'POST' ||
               req.headers().authorization !== 'DokiSession ' + session.session_id ||
               req.postDataJSON()?.durationTier !== 'short') {
-            throw Error('Only one free short story per QA Run')
+            throw new GuardDenial('Only one free short story per QA Run')
           }
           submitting = true
           try {
-            if (!(await check()).freeStory) throw Error('Free first short story unavailable')
-            if (!confirmation || submitted) throw Error('Free confirmation expired')
+            if (!(await check()).freeStory) throw new GuardDenial('Free first short story unavailable')
+            if (!confirmation || submitted) throw new GuardDenial('Free confirmation expired')
             if (confirmation.preview) {
               await route.abort('blockedbyclient')
               confirmation?.resolve()
               return
             }
             if (recovery && (recovery.status !== 'clear' || req.postDataJSON().ephemeralPlaytest !== true)) {
-              throw Error('Only a cleared private generation may proceed')
+              throw new GuardDenial('Only a cleared private generation may proceed')
             }
             if (req.postDataJSON().ephemeralPlaytest === true) {
               const key = req.headers()['idempotency-key']
@@ -2166,13 +2184,13 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
           const isCheckpoint = /^\/api\/creator\/packs\/[^/]+\/generation-checkpoint$/.test(path)
           const isResumeStream = /^\/api\/creator\/packs\/[^/]+\/resume\/stream$/.test(path)
           if (!creator || url.search || req.headers().authorization !== 'DokiSession ' + session.session_id ||
-              (!isCheckpoint && !isResumeStream)) throw Error('Paid retries and extra media are disabled')
+              (!isCheckpoint && !isResumeStream)) throw new GuardDenial('Paid retries and extra media are disabled')
           if (!submitted) await review.adopt()
           if (isCheckpoint) {
             const payload = req.postDataJSON()
             await review.approve(path, req.method(), payload)
-            const response = await fetchSameOriginRoute(route, targetOrigin, context.request).catch(() => { throw Error('QA review failed') })
-            if (response.status() >= 300 && response.status() < 400) throw Error('QA review redirect refused')
+            const response = await fetchSameOriginRoute(route, targetOrigin, context.request).catch(() => { throw new GuardDenial('QA review failed') })
+            if (response.status() >= 300 && response.status() < 400) throw new GuardDenial('QA review redirect refused')
             if (response.status() >= 400 && response.status() < 500) review.releaseApproval(payload?.stage)
             return route.fulfill({ response })
           }
@@ -2182,16 +2200,13 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
           // block browser-initiated publish, delete, fork, or media generation mutations.
           if (/\/(publish|unpublish|fork|delete|regenerate|media|voice|tts|video|image)(\/|$)/i.test(path) ||
               req.method() === 'DELETE') {
-            throw Error('Outside dev QA creator/studio write scope')
+            throw new GuardDenial('Outside dev QA creator/studio write scope')
           }
         }
       } catch (error) {
-        const reason = error instanceof SyntaxError ? 'Invalid request body' : error.message.split('\n')[0]
-        const safePath = path.replace(/\/(ch_|qt_|ord_)[^/]+/g, '/:id')
-          .replace(/[^/]*(?:@|%40)[^/]*/gi, ':email').replace(/[a-f0-9-]{20,}/gi, ':id')
-        const message = req.method() + ' ' + (url.origin === targetOrigin ? '' : url.origin) + safePath + ' — ' + reason
-        blocked.push(message)
-        blockedCounts.set(message, (blockedCounts.get(message) ?? 0) + 1)
+        const reason = error instanceof GuardDenial ? error.message
+          : error instanceof SyntaxError ? 'Invalid request body' : 'QA request failed'
+        const message = recordBlock(req.method(), url, reason)
         if (isPackCreate) confirmation?.reject(Error(message))
         return route.abort('blockedbyclient')
       }
@@ -2884,17 +2899,9 @@ export async function openDoki321CandidatePlay(repo, runId, sha, stateDir, overr
 
     const page = await context.newPage()
     page.setDefaultTimeout(90000)
-    const blocked = []
-    const blockedCounts = new Map()
+    const { blocked, blockedCounts, recordBlock } = blockedRequests(candidateOrigin)
     const dialogues = new Set()
     const receipts = []
-    const recordBlock = (method, url, reason) => {
-      const safePath = url.pathname.replace(/\/(ch_|qt_|ord_)[^/]+/g, '/:id')
-        .replace(/[^/]*(?:@|%40)[^/]*/gi, ':email').replace(/[a-f0-9-]{20,}/gi, ':id')
-      const message = method + ' ' + (url.origin === candidateOrigin ? '' : url.origin) + safePath + ' — ' + reason
-      blocked.push(message)
-      blockedCounts.set(message, (blockedCounts.get(message) ?? 0) + 1)
-    }
 
     await context.route('**/*', async route => {
       const req = route.request()
@@ -2995,8 +3002,8 @@ export async function openDoki321CandidatePlay(repo, runId, sha, stateDir, overr
           } catch {}
         }
         await route.fulfill({ status: response.status(), headers: reply, body: rawBody })
-      } catch (error) {
-        recordBlock(method, url, error?.message?.split('\n')[0] || 'Bridge request failed')
+      } catch {
+        recordBlock(method, url, 'Bridge request failed')
         await route.abort('failed').catch(() => {})
       }
     })
