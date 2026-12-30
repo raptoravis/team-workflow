@@ -135,6 +135,7 @@ from native_contract import (
     qa_deploy_action,
     schedule_window_record,
     scope_digest,
+    ticket_actions,
     transition,
     verify_merge_grant,
     work_item_source_valid,
@@ -573,10 +574,17 @@ def repo_slug(repository):
     return repository.removeprefix("github.com/").strip("/")
 
 
-def terminal_result(ticket: str, raw: str | None, run: dict) -> str | None:
+def terminal_result(ticket: str, raw: str | None, run: dict, *, meta=None) -> str | None:
     """Classify only the current ticket and provider fields from its pinned Run."""
     prefix = ticket + ":"
     result = raw[len(prefix):] if isinstance(raw, str) and raw.startswith(prefix) else None
+    # An explicit decision or consent request may have landed before the
+    # final result write failed. Provider hints must not override it.
+    if meta and ticket_actions(meta, ticket):
+        return "human"
+    if result == "provider_limit":
+        # This is an exact worker outcome, not a substring match on a log.
+        return "quota"
     if result in (None, "", "human", "blocked", "failed", "retry"):
         if any(quota_failure(run.get(k)) for k in ("failure_reason", "error")):
             return "quota"
@@ -4877,7 +4885,7 @@ class NativeDispatcher:
         action, other = ("mtw_qa_action", "mtw_human_action") if qa else ("mtw_human_action", "mtw_qa_action")
         if (not self.runtime_home or self.dry_run or self._maintenance or self._intake_closed()
                 or role not in ("dev", "review", "scan", "testcase", "qa")
-                or meta.get(action) != ticket + ":environment"
+                or meta.get(action) != ticket + ":environment" or meta.get("mtw_result") != ticket + ":human"
                 or meta.get("mtw_native_retries", "0") != "0"
                 or {"mtw_intake_requests", other, "mtw_delivery", "mtw_native_wait", "mtw_native_deploy_wait",
                     "mtw_qa_retry", qa_paths.RESUME_KEY} & meta.keys()
@@ -4923,7 +4931,7 @@ class NativeDispatcher:
         ticket = claim["ticket"]
         role = claim["role"]
         stage = claim.get("stage")
-        result = terminal_result(ticket, meta.get("mtw_result"), run)
+        result = terminal_result(ticket, meta.get("mtw_result"), run, meta=meta)
         if self.runtime_home and self.config.get("model_trial") and not self.dry_run:
             from model_trial import record
             try:
@@ -7473,7 +7481,7 @@ class NativeDispatcher:
                     meta = issue_meta(item)
                     self._release_worker_slot(claim.get("agent"), item["id"])
                     ticket = claim["ticket"]
-                    result = terminal_result(ticket, meta.get("mtw_result"), run)
+                    result = terminal_result(ticket, meta.get("mtw_result"), run, meta=meta)
                     if claim.get("role") == "issue":
                         if result == "done":
                             self.report["unconsumed_handoffs"] += 1

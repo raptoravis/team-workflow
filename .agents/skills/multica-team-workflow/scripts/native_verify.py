@@ -65,6 +65,7 @@ from native_contract import (
     parse_pr_request,
     pr_merge_request_valid,
     scope_digest,
+    ticket_actions,
     verify_merge_grant,
 )
 from setup_workflow import WORKFLOW_VERSION, matches_scope
@@ -147,6 +148,7 @@ def _is_readonly_gh(args):
 
 _STALE_OWNERSHIP_REASONS = frozenset({
     "assignee_mismatch",
+    "pending_human_request",
     "ticket_already_consumed",
     "ticket_already_reported",
     "claim_mismatch",
@@ -766,6 +768,8 @@ class NativeVerifier:
             reasons.append("ticket_already_consumed")
         if ticket and str(meta.get("mtw_result", "")).startswith(ticket + ":"):
             reasons.append("ticket_already_reported")
+        if ticket_actions(meta, ticket):
+            reasons.append("pending_human_request")
 
         claim = parse_json_str(meta.get("mtw_native_claim"))
         if (
@@ -947,6 +951,7 @@ class NativeVerifier:
                 or fresh.get("project_id") != self.project or fresh.get("status") != "in_review"
                 or fresh.get("blocked_count") or issue_labels(fresh) != ctx["labels"]
                 or current.get("mtw_native_scope") != self.scope or current.get("mtw_ticket") != ticket
+                or ticket_actions(current, ticket)
                 or current.get("mtw_consumed") == ticket
                 or str(current.get("mtw_result", "")).startswith(ticket + ":")
                 or (require_active and current.get("mtw_native_preflight") != meta.get("mtw_native_preflight"))
@@ -1099,6 +1104,7 @@ class NativeVerifier:
             "invalid_ticket_owner",
             "ticket_already_consumed",
             "ticket_already_reported",
+            "pending_human_request",
             "scope_mismatch",
             "other_agent_run_active",
             "stale_manual_rerun",

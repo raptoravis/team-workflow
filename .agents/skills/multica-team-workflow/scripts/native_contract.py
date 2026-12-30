@@ -196,6 +196,12 @@ def issue_meta(issue) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def ticket_actions(meta, ticket):
+    """Return only explicit requests belonging to this exact ticket, including partial reports."""
+    return {key: meta[key] for key in ("mtw_human_action", "mtw_qa_action")
+            if ticket and isinstance(meta.get(key), str) and meta[key].startswith(ticket + ":")}
+
+
 def effective_issue_priority_rank(item) -> int:
     """Return numeric dispatch priority rank (0=urgent, 1=high, 2=medium, 3=low) for an issue."""
     raw = item.get("priority") if isinstance(item, dict) else None

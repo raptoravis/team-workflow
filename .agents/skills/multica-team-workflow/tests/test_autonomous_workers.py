@@ -9,6 +9,7 @@ from unittest.mock import patch
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import dispatch_runtime
 import native_dispatch as nd
 import test_native_dispatch as fx
 import test_qa_paths as qa
@@ -65,6 +66,66 @@ class WorkerContinuity(unittest.TestCase):
         holds["mtw_cooldown.agent-dev"] = prior
         self.assertEqual(self.runner(io).run()["dispatched"], 0)
         self.assertEqual(holds["mtw_cooldown.agent-dev"], prior)
+
+    def test_explicit_provider_limit_is_quota_even_without_an_error_log(self):
+        _, io, item = fx.NativeDispatchTests()._finished_dev()
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        meta["mtw_result"] = ticket + ":provider_limit"
+        self.runner(io).run()
+        self.assertEqual(item["status"], "todo")
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.assertNotIn("mtw_native_retries", meta)
+        cd = json.loads(io.issues["ctrl-1"]["metadata"]["mtw_cooldown.agent-dev"])
+        self.assertEqual(cd["reason"], "quota")
+
+    def test_ticket_bound_consent_survives_quota_and_missing_result(self):
+        for role, action in (("dev", "access"), ("dev", "decision"), ("qa", "billing"), ("qa", "identity")):
+            for outcome in ("human", None):
+                with self.subTest(role=role, action=action, outcome=outcome):
+                    if role == "dev":
+                        _, io, item = fx.NativeDispatchTests()._finished_dev()
+                    else:
+                        io = qa.catalog([qa.path()])
+                        qa.dispatch(io)
+                        item, = qa.sessions(io)
+                    meta = item["metadata"]
+                    ticket = meta["mtw_ticket"]
+                    field = "mtw_qa_action" if role == "qa" else "mtw_human_action"
+                    meta[field] = ticket + ":" + action
+                    if outcome:
+                        meta["mtw_result"] = ticket + ":" + outcome
+                    else:
+                        meta.pop("mtw_result", None)
+                    io.runs[item["id"]][0].update(status="failed", error="quota exceeded")
+                    self.runner(io, "qa_handoff" if role == "qa" else "dev").run()
+                    self.assertEqual(item["status"], "blocked")
+                    self.assertEqual(meta[field], ticket + ":" + action)
+                    self.assertNotIn("mtw_native_retries", meta)
+                    self.assertEqual(len(io.runs[item["id"]]), 1)
+        self.assertEqual(nd.terminal_result("t", "t:quota", {}, meta={"mtw_human_action": "old:access"}), "quota")
+
+    def test_contradictory_worker_results_are_rejected_before_any_io(self):
+        for role, result, extra in (("qa", "done", dict(qa_action="access")),
+                                    ("dev", "retry", dict(human_action="access")),
+                                    ("dev", "human", dict(qa_action="billing")),
+                                    ("qa", "human", dict(human_action="workspace"))):
+            with self.assertRaises(ValueError):
+                dispatch_runtime.worker_submit(self.fail, "i", "t", role, "a", result, **extra)
+
+    def test_partial_account_consent_request_cannot_be_overwritten_or_self_closed(self):
+        for result, extra in (("done", {}), ("retry", {}), ("human", dict(qa_action="environment"))):
+            io = qa.catalog([qa.path()])
+            qa.dispatch(io)
+            row, = qa.sessions(io)
+            meta = row["metadata"]
+            ticket = meta["mtw_ticket"]
+            meta["mtw_qa_action"] = ticket + ":billing"
+            io.calls.clear()
+            with self.assertRaisesRegex(ValueError, "human request"):
+                dispatch_runtime.worker_submit(io.cli, row["id"], ticket, "qa", "agent-qa", result, **extra)
+            self.assertFalse(any(c[1] not in ("get", "runs") for c in io.calls))
+            self.assertEqual(meta["mtw_qa_action"], ticket + ":billing")
 
     def test_qa_environment_retry_is_guest_only_and_respects_rsi_and_consent(self):
         for profile, code in (("guest", "environment"), ("guest", "access"), ("guest", "billing"),

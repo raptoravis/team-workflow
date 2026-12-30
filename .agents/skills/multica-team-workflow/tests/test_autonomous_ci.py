@@ -212,6 +212,16 @@ class AutonomousCI(unittest.TestCase):
             self.assertEqual(io.issues[verify.ISSUE_ID]["metadata"]["mtw_result"], ticket + ":" + expected)
             self.assertFalse(io.gh_state["merged_calls"])
 
+    def test_verify_does_not_merge_after_a_partial_access_request(self):
+        io, ticket = self.verifier._seed_ci_merge(self.home)
+        meta = io.issues[verify.ISSUE_ID]["metadata"]
+        meta["mtw_human_action"] = ticket + ":access"
+        result = self.verifier._make_verifier(io).ci()
+        self.assertTrue(result["stop_immediately"])
+        self.assertIn("pending_human_request", result["reasons"])
+        self.assertFalse(io.gh_state["merged_calls"])
+        self.assertNotIn("mtw_result", meta)
+
     def test_transient_branch_protection_read_never_means_unprotected(self):
         io, ticket = self.verifier._seed_ci_merge(self.home)
         meta = io.issues[verify.ISSUE_ID]["metadata"]

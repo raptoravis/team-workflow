@@ -31,6 +31,7 @@ from native_contract import (
     normalize_issue_priority,
     parse_candidate,
     parse_json_str,
+    ticket_actions,
     valid_sha,
     work_schedule_summary,
     work_window_summary,
@@ -761,6 +762,8 @@ def _submit_qa_done(cli, iid, ticket, agent, comment_file):
         )
         if claim.get("state") != "assigned" or item.get("status") not in ("in_progress", "done"):
             raise ValueError("QA assignment or status changed")
+        if ticket_actions(meta, ticket):
+            raise ValueError("A pending human request prevents QA closure")
         raw = meta.get("mtw_intake_requests")
         if raw:
             drafts = parse_intake_requests(raw)
@@ -838,12 +841,21 @@ def worker_submit(
         raise ValueError(f"Invalid human_action code: {human_action}")
     if qa_action is not None and qa_action not in _QA_ACTION_CODES:
         raise ValueError(f"Invalid qa_action code: {qa_action}")
+    if human_action is not None and (role == "qa" or outcome != "human"):
+        raise ValueError("--human-action requires a non-QA human outcome")
+    if qa_action is not None and (role != "qa" or outcome != "human"):
+        raise ValueError("--qa-action requires a QA human outcome")
     if role == "qa" and outcome == "done":
         return _submit_qa_done(cli, iid, ticket, agent, comment_file)
 
     item, meta, claim, run = _verify_worker_assignment(cli, iid, ticket, role, agent)
     if str(meta.get("mtw_result", "")).startswith(ticket + ":"):
         raise ValueError("Ticket result already reported")
+    existing = ticket_actions(meta, ticket)
+    action = qa_action or human_action
+    if existing and (outcome != "human" or (action and
+            existing != {"mtw_qa_action" if role == "qa" else "mtw_human_action": f"{ticket}:{action}"})):
+        raise ValueError("Current ticket already has a human request")
     if outcome == "intake":
         from intake_handoff import parse_intake_requests
         staged_reqs = parse_intake_requests(meta.get("mtw_intake_requests"))
@@ -884,8 +896,10 @@ def worker_submit(
 
     # Bind both sides of the result write to the original Run. A platform
     # retry can inherit the ticket while this process is still exiting.
-    verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
-                        expected_run_id=run, forbid_result=True)
+    _, current, _, _, _ = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
+                                             expected_run_id=run, forbid_result=True)
+    if outcome != "human" and ticket_actions(current, ticket):
+        raise ValueError("Human request appeared during submission")
     reported = _set_and_verify_meta(cli, iid, "mtw_result", result_val)
     item, meta, claim, labels, _ = verify_worker_claim(
         cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=reported,

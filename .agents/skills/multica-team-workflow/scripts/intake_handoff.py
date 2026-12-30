@@ -40,6 +40,7 @@ from native_contract import (
     QA_OPTIMIZATION_LABEL,
     TESTCASE_LABEL,
     issue_labels,
+    ticket_actions,
     issue_meta,
     normalize_issue_priority,
     parse_candidate,
@@ -163,6 +164,8 @@ def _verify_staging_owner(
         forbid_result=True, forbid_intake_stage=True, require_testcase_label=True, issue=issue,
         error_message="Worker exploration/testcase ticket or ownership mismatch",
     )
+    if ticket_actions(meta, ticket):
+        raise ValueError("Current ticket already has a human request")
     return item, dict(claim, run_id=run), meta, claim["role"]
 
 
@@ -175,6 +178,8 @@ def _verify_issuebot_owner(
         stage=INTAKE_STAGE, forbid_result=True, issue=issue,
         error_message="Issuebot intake handoff ticket or ownership mismatch",
     )
+    if ticket_actions(meta, claim["ticket"]):
+        raise ValueError("Current ticket already has a human request")
     if "input" in claim and claim["input"] != meta.get("mtw_intake_requests"):
         raise ValueError("Staged requests changed after Issuebot assignment")
     return item, dict(claim, run_id=run), meta

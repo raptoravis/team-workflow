@@ -67,7 +67,7 @@ def template(name: str) -> str:
         content += RECOVERY_POLICY
     if name in ("multica-testbot-suite", "multica-scanbot-catalog"):
         content += ("本单改动未通过报 fail，临时故障用 --outcome retry，人工请求用 --outcome human "
-                    "并附 --human-action access 或 decision，以上均省略 --base。\n")
+                    "并附 --human-action access（授权）、decision（业务决策）、workspace（工作树风险）或 environment（节点环境故障），以上均省略 --base。\n")
     if name in ("multica-dispatchbot-coordinator", "multica-explorebot-coordinator"):
         content += "\n" + contract.WORK_MODE_MARKER + "\n"
     if name in ("multica-issuebot-intake", "multica-dispatchbot-coordinator",
@@ -674,7 +674,8 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
                 parts[0] += "\n评论一次写完（约 300–1000 字），禁止反复统计或改写字数。git fetch 遇临时网络或 TLS 超时先重试一次，仍超时报 retry（勿误报 human）。\n"
             parts.append(
                 "人工请求在原单评论标明【需要人工】。"
-                "可写回读 mtw_human_action=TICKET:CODE，CODE 仅 access、decision、workspace、environment。"
+                "用 --human-action CODE 写回读 mtw_human_action=TICKET:CODE，CODE 仅 access、decision、workspace、environment。"
+                "仅缺外部授权用 access，需业务裁决用 decision，工作树归属或数据风险用 workspace，节点环境故障用 environment。"
             )
         else:
             parts.append(
