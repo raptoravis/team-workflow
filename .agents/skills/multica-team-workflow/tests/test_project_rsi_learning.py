@@ -120,6 +120,7 @@ class LearningContracts(unittest.TestCase):
             self._check_controller_refresh(mode, "scripts/project_rsi_learning.py")
             self._check_controller_refresh(mode, "scripts/run_metrics.py")
             self._check_controller_refresh(mode, "scripts/run_activity.py")
+            self._check_controller_refresh(mode, "scripts/solution_library.py")
 
     def _check_controller_refresh(self, mode, rel):
         with self.subTest(rel=rel):

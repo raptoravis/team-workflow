@@ -86,13 +86,15 @@ def run_once():
             report = scan(home, state, api.cli, datetime.now(timezone.utc), scheduled=run["source"] == "schedule",
                           authorize=authorize, observed_open=observed_open)
             from project_rsi_cases import reconcile
+            solutions = {}
             report["reasoning"] = reconcile(home, state, binding, api.cli, report, datetime.now(timezone.utc),
                                              scheduled=run["source"] == "schedule", authorize=authorize,
-                                             observed_open=observed_open)
+                                             observed_open=observed_open, solutions=solutions)
             if run["source"] == "schedule":
                 from resources import save
                 log = api.load(home / "project-rsi-history.json")
                 log["last"] = report
+                log["solutions"] = solutions
                 save(home / "project-rsi-history.json", log)
         return 0, json.dumps(report, ensure_ascii=False, separators=(",", ":"))
     except Exception as exc:

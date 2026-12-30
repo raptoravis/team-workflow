@@ -25,6 +25,7 @@ import project_rsi_push as repair_push
 import project_rsi_learning as learning
 import run_metrics
 import run_activity
+import solution_library
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
@@ -935,7 +936,7 @@ def wake_repaired(home, state, data, api, now, authorize, *, batch=None):
     api("autopilot", "trigger", state["autopilot_id"])
 
 
-def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, observed_open=None):
+def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, observed_open=None, solutions=None):
     """One analysis in flight, with deduplication and durable write intents."""
     if not binding.get("engineer"):
         return {}
@@ -1087,6 +1088,10 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
     summary["pushes"] = repair_push.summaries(data)
     summary["recurring_roots"] = learning.summarize(data, now)
     summary["repair_effects"] = learning.effectiveness(data, now)
+    index = solution_library.build(data, scope_digest(state), state["control_issue"], now)
+    summary["solution_patterns"] = dict(available=len(index.get("entries", {})), withheld=index.get("blocked", 0))
+    if scheduled and solutions is not None:
+        solutions.update(index)
     if scheduled:
         save(home / JOURNAL, data)
     # Paused Dispatch is observed but RSI still diagnoses the queue. Explicit
@@ -1247,6 +1252,7 @@ def validate_patch(root, case):
     require(_unchanged_tests(candidate, manifest) and _unchanged_tests(verified, manifest),
             "验证期间回归测试或测试入口发生变化")
     case["verified_release"] = _version(runtime_before)
+    case["verified_component"] = solution_library.component(changed)
     return changed
 
 
@@ -1328,10 +1334,10 @@ def refresh_controller_baseline(home, binding, case, root):
     signed = home / "releases" / binding["release"]
     changed = False
     controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py", "scripts/run_metrics.py",
-                                           "scripts/run_activity.py"}
+                                           "scripts/run_activity.py", "scripts/solution_library.py"}
     for rel in sorted(controller_paths):
         before = case["base"].get(rel)
-        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?|run_metrics|run_activity)\.py", rel):
+        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?|run_metrics|run_activity|solution_library)\.py", rel):
             continue
         candidate = repair_git.candidate(root) / rel
         current = source / rel

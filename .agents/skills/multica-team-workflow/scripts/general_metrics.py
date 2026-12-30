@@ -13,6 +13,7 @@ from multica_api import agent_task_pages, load, parallel_reads
 from native_contract import BOT_PAUSE_PREFIX, RUN_TERMINAL, scope_digest
 import run_metrics
 import run_activity
+import solution_library
 from setup_workflow import matches_scope
 
 ADMIN_ROLES = {"issue": ("issue",), "testcase": ("testcase", "test"), "scan": ("scan", "feature")}
@@ -239,6 +240,10 @@ def progress_summary(stats):
                              f"（{baseline['count']} 张）")
     if data.get("skipped_days") or data.get("truncated_days") or data.get("unavailable"):
         lines.append("本机调度记录存在缺失或截断，仅统计可核实的记录")
+    library = stats.get("solutions")
+    if library:
+        lines.append(f"已验证排查方案 {library['available']} 类，最近七天业务单带入建议 "
+                     f"{current.get('verified_pattern_assignments', 0)} 次")
     activity = stats.get("activity") or {}
     if activity:
         lines.append(f"近期执行观测 {sum(activity.values())} 项，连续无新进展 {activity.get('quiet', 0)} 项，"
@@ -360,6 +365,7 @@ def metrics(home, state, data, api, start, end, now):
                 bottlenecks=run_metrics.bottlenecks(role_runs, partial=resources["partial"]),
                 repair_effects=repair_effects(home, scope, end),
                 activity=run_activity.counts(home, scope, now.timestamp()),
+                solutions=solution_library.coverage(home, scope, state["control_issue"], now.timestamp()),
                 models=models, comparisons=compare_models(models),
                 trial_cumulative=trial, suggestions=recommendations(nodes))
 

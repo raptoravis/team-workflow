@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 import multica_api as api
 import queue_drain
+import solution_library
 from issue_workspace import needs_english_slug, regression_pr, workspace_names
 from native_contract import (
     MANUAL_INTAKE_KEY,
@@ -43,6 +44,8 @@ def recovery_hint(claim, meta):
         quiet = claim.get("quiet_minutes")
         if type(quiet) is int and 10 <= quiet <= 1440:
             hint["observed_quiet_minutes"] = quiet
+        if not meta.get("mtw_human_action") and not meta.get("mtw_qa_action") and not claim.get("isolated_case"):
+            hint.update(solution_library.hint(claim.get("retry_pattern")))
         return {"retry_guidance": hint}
     return {}
 

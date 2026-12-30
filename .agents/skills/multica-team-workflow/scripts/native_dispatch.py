@@ -21,6 +21,7 @@ from contextlib import contextmanager
 
 import dispatch_metrics
 import run_activity
+import solution_library
 import worker_routing
 import dispatch_recovery
 import human_guidance
@@ -759,6 +760,7 @@ class NativeDispatcher:
         self._waited_for_worker = False
         self._observations = None
         self._recent_activity = None
+        self._solutions = None
         self._drain_started_in_pass = False
         self._work_window_notified = False
 
@@ -4275,6 +4277,14 @@ class NativeDispatcher:
                 info = self._activity_for(item["id"], prior, terminal)
                 if info.get("state") == "quiet":
                     claim["quiet_minutes"] = min(1440, info["unchanged_seconds"] // 60)
+                if self.runtime_home and not self.dry_run:
+                    from project_rsi import worker_release
+                    if self._solutions is None:
+                        self._solutions = solution_library.read(self.runtime_home, self.scope, self.control_id, now_ts)
+                    version = worker_release(worker["agent"]) if self._solutions else None
+                    pattern = solution_library.lookup(self._solutions, fresh, claim, version)
+                    if pattern:
+                        claim["retry_pattern"] = pattern
 
         if not self.dry_run:
             # Reserve room for update, claim, ticket, optional status, assign and run ID.
