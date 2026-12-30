@@ -49,7 +49,9 @@ class Isolation(unittest.TestCase):
         )
 
     def test_owner_concurrency_defaults_preserve_saved_and_explicit_choices(self):
-        for mode, expected in (("admin", 2), ("member", 4)):
+        from native_contract import DEFAULT_ISSUE_CONCURRENCY
+        self.assertEqual(DEFAULT_ISSUE_CONCURRENCY, 2)
+        for mode, expected in (("admin", 1), ("member", 4)):
             with self.subTest(mode=mode):
                 self.args.installation_mode = mode
                 choices, limits = setup.worker_limits(self.args, {})
@@ -61,7 +63,7 @@ class Isolation(unittest.TestCase):
                 self.assertEqual(setup.worker_limits(self.args, old)[1], dict(qa=3, dev=6, review=1, verify=6))
                 del self.args.dev_concurrency
         del self.args.installation_mode
-        self.assertEqual(setup.worker_limits(self.args, dict(installation_mode="admin"))[1], dict.fromkeys(setup.ROLES, 2))
+        self.assertEqual(setup.worker_limits(self.args, dict(installation_mode="admin"))[1], dict.fromkeys(setup.ROLES, 1))
 
     def test_install_and_resume(self):
         preflight = patch.object(setup, "load_checks")
@@ -345,14 +347,28 @@ class Policy(unittest.TestCase):
             self.assertIn("--instructions", call.call_args.args)
             self.assertIn("--max-concurrent-tasks", call.call_args.args)
 
-    def test_registration_preview_rejects_oversized_windows_instructions(self):
+    def test_registration_preview_uses_file_for_oversized_windows_instructions_without_writes(self):
         config = {"agents": [dict(agent_name="QA-A", engine="codex", preview_instructions="X" * 32767)]}
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch.object(provision, "cli", side_effect=[[], [dict(id="r", provider="codex")]]) as call,
+            patch.object(provision, "check_command_length", wraps=api.check_command_length) as checked,
+            patch.object(provision, "TemporaryDirectory") as directory,
+        ):
+            provision.register(config, {"QA-A": "r"}, False)
+        self.assertIn("--instructions-file", checked.call_args.args[0])
+        directory.assert_not_called()
+        self.assertEqual(call.call_count, 2)
+
+    def test_registration_preview_still_rejects_oversized_non_instruction_flags(self):
+        name = "Q" * 32767
+        config = {"agents": [dict(agent_name=name, engine="codex", preview_instructions="instructions")]}
         with (
             patch.object(sys, "platform", "win32"),
             patch.object(provision, "cli", side_effect=[[], [dict(id="r", provider="codex")]]) as call,
             self.assertRaisesRegex(ValueError, "Windows command-line limit"),
         ):
-            provision.register(config, {"QA-A": "r"}, False)
+            provision.register(config, {name: "r"}, False)
         self.assertEqual(call.call_count, 2)
 
     def test_workflow_and_schedule(self):

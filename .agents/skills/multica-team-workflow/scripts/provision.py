@@ -260,6 +260,30 @@ def check_identity(name, expected_id, current):
         raise ValueError(f"节点 {name} 的 Agent ID 已变化或记录缺失，请核对原节点再继续")
 
 
+def _registration_flags(command, flags):
+    try:
+        check_command_length(cli_command(*command, *flags))
+    except ValueError:
+        # Validate long instructions at preview without creating an upload file.
+        flags = list(flags)
+        index = flags.index("--instructions")
+        flags[index:index + 2] = ["--instructions-file", ""]
+        check_command_length(cli_command(*command, *flags))
+    return flags
+
+
+def _write_registration(command, flags, instructions):
+    if "--instructions-file" not in flags:
+        return cli(*command, *flags)
+    with TemporaryDirectory(prefix="mtw-register-") as directory:
+        path = Path(directory) / "instructions.txt"
+        path.write_bytes(instructions.encode("utf8"))
+        flags = list(flags)
+        flags[flags.index("--instructions-file") + 1] = str(path)
+        check_command_length(cli_command(*command, *flags))
+        return cli(*command, *flags)
+
+
 def register(
     config,
     bindings,
@@ -393,9 +417,9 @@ def register(
                     raise ValueError(f"{name} is busy or unmanaged. Cannot update.")
                 if not force:
                     pending_release.add(current["id"])
-                check_command_length(cli_command("agent", "update", current["id"], *flags))
+                flags = _registration_flags(("agent", "update", current["id"]), flags)
         else:
-            check_command_length(cli_command("agent", "create", *flags))
+            flags = _registration_flags(("agent", "create"), flags)
         planned.append((node, name, concurrency, runtime, instructions, desired_permissions,
                         general, verify_text, current, environment_ready, desired_args,
                         settings, flags, needs_update))
@@ -429,14 +453,14 @@ def register(
                         _node=node, _name=name, _conc=concurrency, _rt=runtime,
                         _perm=desired_permissions, _vtext=verify_text, _cur=current,
                         _env_ok=keep_env, _dargs=desired_args, _settings=settings,
-                        _flags=flags, _needs=needs_update,
+                        _flags=flags, _needs=needs_update, _instructions=instructions,
                     ):
                         if apply and _needs:
                             with multica_api.uncached_reads():
                                 _cur = refresh_agent(_cur)
                             if not force and _cur["status"] != "idle":
                                 raise ValueError(f"{_name} became busy before update")
-                            cli("agent", "update", _cur["id"], *_flags)
+                            _write_registration(("agent", "update", _cur["id"]), _flags, _instructions)
                             saved = verify_arguments(
                                 _cur["id"], _name, _rt["id"],
                                 _dargs if force or "--custom-args" in _settings else None,
@@ -462,7 +486,7 @@ def register(
             continue
         print("Register", name)
         if apply:
-            created = cli("agent", "create", *flags)
+            created = _write_registration(("agent", "create"), flags, instructions)
             if isinstance(created, dict) and created.get("id"):
                 ids[name] = created["id"]
             elif owner:

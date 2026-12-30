@@ -989,6 +989,37 @@ class Installation(unittest.TestCase):
         self.assertEqual(dev["permission_mode"], "private")
         self.assertEqual(self.writes, ["update", "update"])
 
+    def test_long_registration_previews_without_files_and_uploads_full_utf8_on_create_and_update(self):
+        files = []
+
+        def limit(command):
+            if "--instructions" in command:
+                raise ValueError("command too long")
+
+        def upload(*args, **kwargs):
+            if "--instructions-file" in args:
+                index = args.index("--instructions-file")
+                path = Path(args[index + 1])
+                files.append(path)
+                args = (*args[:index], "--instructions", path.read_bytes().decode("utf8"), *args[index + 2:])
+            return self.remote(*args, **kwargs)
+
+        args = self.project_dispatch()
+        with patch.object(provision, "check_command_length", side_effect=limit), patch.object(provision, "cli", upload):
+            run_wizard(args)
+            self.assertFalse(files)
+            self.assertFalse(self.writes)
+            run_wizard(args + ["--apply"])
+            run_wizard(["--repo-dir", str(self.repo), "--state-dir", str(self.repo / ".multica"),
+                        "--reuse", "--force", "--apply", "--qa-concurrency", "1", "--dev-concurrency", "1"])
+        self.assertEqual(len(files), 4)
+        self.assertTrue(all(not path.exists() for path in files))
+        saved = api.load(self.repo / ".multica/local-node-alex.json")
+        for node in saved["agents"]:
+            agent = next(a for a in self.agents if a["id"] == node["agent_id"])
+            self.assertEqual(agent["max_concurrent_tasks"], 1)
+            self.assertEqual(agent["instructions"], Path(node["instructions"]).read_text(encoding="utf8"))
+
     def test_parallel_worker_defaults_overrides_and_reuse(self):
         args = self.project_dispatch()
         manifest = self.repo / ".multica/local-node-alex.json"
