@@ -2706,9 +2706,53 @@ class NativeDispatcher:
             and (w["occupied"] + w["reserved"]) < w["limit"]
         )
 
+    def _transition_current(self, item, owner, status, ticket, expected, *, add=(), remove=(), worker=None):
+        """Recheck the transition after status/metadata writes, before replacing an assignee."""
+        if self.dry_run:
+            return True
+        iid = item["id"]
+        reads = dict(issue=lambda: self._get_issue(iid),
+                     active=lambda: self._issue_runs(iid, active=True),
+                     allowed=lambda: self._admit_claim(item, worker) if worker else not self._check_control_safe_for_write())
+        with multica_api.uncached_reads():
+            if self.runtime_home and multica_api.is_real_cli(getattr(self.io, "_cli", None)):
+                snapshot = multica_api.parallel_reads(reads)
+            else:
+                snapshot = {name: read() for name, read in reads.items()}
+        fresh = snapshot["issue"]
+        current, original = issue_meta(fresh), issue_meta(item)
+        labels = (issue_labels(item) - set(remove)) | set(add)
+        if (not snapshot["allowed"] or snapshot["active"] or fresh.get("id") != iid
+                or fresh.get("project_id") != self.project or fresh.get("status") != status
+                or fresh.get("blocked_count") or fresh.get("assignee_id") != owner
+                or issue_labels(fresh) != labels or current.get("mtw_ticket") != ticket
+                or current.get("mtw_native_scope") != self.scope
+                or any(fresh.get(k) != item.get(k) for k in ("creator_id", "creator_type", "requester_id"))
+                or any(current.get(k) != v for k, v in expected.items())
+                or any(original.get(k) != v for k, v in ticket_actions(current, ticket).items())
+                or (PR_MERGE_LABEL in labels and parse_pr_request(fresh.get("description"))
+                    != parse_pr_request(self._ensure_description(item)))):
+            self._block(iid, "handoff_state_changed")
+            self.report["waiting"] += 1
+            return False
+        return True
+
     def _assign_worker(self, item, worker, claim):
         """Assign once and bind only the unique new Run chain, even after a lost response."""
         issue_id = item["id"]
+        stage = claim.get("stage")
+        fields = dict(mtw_native_claim=compact_json(claim), mtw_native_handoff=None)
+        if stage and stage != PR_MERGE_STAGE:
+            fields[POLICY["stage_inputs"][stage]] = claim["input"]
+        if not self._transition_current(item, None, "in_review" if stage else "in_progress",
+                                        claim["ticket"], fields, add=[stage] if stage else [], worker=worker):
+            return False
+        if stage in ("mtw:verify:ci", PR_MERGE_STAGE):
+            slot = parse_json_str(self._control_meta.get(MERGE_SLOT_KEY))
+            if (not isinstance(slot, dict) or slot.get("ticket") != claim["ticket"]
+                    or slot.get("issue") != issue_id or slot.get("verify") != worker["id"]):
+                self._blocked_handoff(item, "merge_slot_uncertain")
+                return False
         lost = None
         try:
             self._assign(issue_id, worker["id"])
@@ -2975,6 +3019,12 @@ class NativeDispatcher:
         if not human:
             self._block(iid, "creator_owner_unknown")
             self._explain_intervention(iid, notice)
+            return
+        expected = {NOTICE_KEY: compact_json(notice), "mtw_native_claim": meta.get("mtw_native_claim")}
+        if notice["consume"]:
+            expected["mtw_consumed"] = ticket
+        if not self._transition_current(item, notice["owner"], "blocked", notice["ticket"], expected,
+                                        add=[NEED_HUMAN_LABEL]):
             return
         self._assign(iid, human, no_start=True)
         if not self.dry_run:
@@ -3485,6 +3535,14 @@ class NativeDispatcher:
             if recovering and not self._handoff_current(item, next_status, item.get("assignee_id")):
                 return
         if unassign and item.get("assignee_id"):
+            if not recovering:
+                expected = dict(mtw_consumed=ticket, mtw_native_handoff=compact_json(plan),
+                                mtw_native_claim=issue_meta(item).get("mtw_native_claim"), mtw_result=plan["result"])
+                if next_key is not None:
+                    expected["mtw_next"] = next_key
+                if not self._transition_current(item, plan["owner"], next_status, ticket, expected,
+                                                add=plan["add_labels"], remove=plan["remove_labels"]):
+                    return
             self._assign(iid, unassign=True)
             if recovering and not self._handoff_current(item, next_status, None):
                 return

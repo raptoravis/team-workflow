@@ -61,6 +61,48 @@ class Handoff(unittest.TestCase):
                 self.assertEqual((claim["state"], claim["run_id"]), ("assigned", run["id"]))
                 self.assertEqual(sum(c[:3] == ("issue", "assign", iid) for c in io.calls), 1)
 
+    def test_no_takeover_after_status_change_during_ordinary_handoff_or_assignment(self):
+        for transition in ("release", "assign", "escalate"):
+            for race in ("new_owner", "hold", "active"):
+                with self.subTest(transition=transition, race=race):
+                    cfg, io, row = fixtures.NativeDispatchTests()._finished_dev()
+                    meta = row["metadata"]
+                    if transition == "assign":
+                        row.update(status="todo", assignee_id=None, assignee_type=None)
+                        io.runs["feature"].clear()
+                        meta.clear()
+                        meta["mtw_native_scope"] = io.scope
+                    if transition == "escalate":
+                        meta.update(mtw_result=meta["mtw_ticket"] + ":human",
+                                    mtw_human_action=meta["mtw_ticket"] + ":decision")
+                    d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+                    d.runtime_home = self.home
+                    change_status = d._set_status
+
+                    def take_over(iid, status):
+                        result = change_status(iid, status)
+                        if race == "new_owner":
+                            row.update(assignee_id="operator", assignee_type="member")
+                        if race == "hold":
+                            io.issues[cfg["control_issue"]]["metadata"]["mtw_native_operator_hold"] = "maintenance"
+                        if race == "active":
+                            io.runs[iid].append(dict(id="other", agent_id="other", status="running"))
+                        return result
+
+                    with patch.object(d, "_set_status", side_effect=take_over):
+                        report = d.run()
+                    self.assertEqual(report["dispatched"], 0)
+                    self.assertFalse(any(c[:2] == ("issue", "assign") for c in io.calls))
+                    self.assertFalse(io.comments)
+                    if race == "new_owner":
+                        self.assertEqual(row["assignee_id"], "operator")
+                    if transition == "release":
+                        self.assertIn("mtw_native_handoff", meta)
+                    if transition == "assign":
+                        self.assertEqual(json.loads(meta["mtw_native_claim"])["state"], "prepared")
+                    if transition == "escalate":
+                        self.assertIn(nd.NOTICE_KEY, meta)
+
     def test_creation_to_close_with_failed_start_ci_delay_and_lost_merge_ack(self):
         cfg = fixtures.make_config()
         io = fixtures.FakeIO(cfg)
