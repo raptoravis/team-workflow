@@ -1817,9 +1817,17 @@ class NativeDispatcher:
         resume = qa_paths.resume_record(item)
         if not resume:
             return base
-        # A slot number is local to a machine. Keep all ordinary capability checks.
-        return lambda w: (w["id"] == resume["agent"] and w.get("daemon_id") == resume["daemon"]
+        # Never interpret a slot on another machine. A controller-authorized
+        # fresh test has its own destination and starts without a resumeSlot.
+        destination = self._qa_restart(item, resume) or resume
+        return lambda w: (w["id"] == destination["agent"] and w.get("daemon_id") == destination["daemon"]
                           and (base is None or base(w)))
+
+    def _qa_restart(self, item, resume):
+        if not self.runtime_home or resume["count"] != qa_paths.RESUME_LIMIT or not qa_paths.portable_save(item):
+            return None
+        from project_rsi_resume import destination
+        return destination(self.runtime_home, self.scope, item, resume)
 
     def _qa_capabilities(self, item):
         if case := self._isolated_case(item):
@@ -4147,10 +4155,13 @@ class NativeDispatcher:
         now_ts = int(self.io.now().timestamp())
         ticket = f"{now_ts}.{uuid.uuid4().hex}.{role}.{worker['id']}"
         history = state["runs"]
+        restart = None
         if role == "qa" and (resume := qa_paths.resume_record(fresh)):
+            restart = self._qa_restart(fresh, resume)
+            destination = restart or resume
             origin = next((r for r in history if r.get("id") == resume["run"]), None)
             if (not origin or origin.get("status") != "completed" or origin.get("agent_id") != resume["agent"]
-                    or worker["id"] != resume["agent"] or worker.get("daemon_id") != resume["daemon"]):
+                    or worker["id"] != destination["agent"] or worker.get("daemon_id") != destination["daemon"]):
                 self._blocked_handoff(fresh, "qa_resume_origin_mismatch")
                 return False
         prior_runs = [r["id"] for r in history if r.get("id")]
@@ -4184,6 +4195,8 @@ class NativeDispatcher:
                 claim["isolated_case"] = isolated
             if self._intake_closed():
                 claim["drain"] = True
+            if restart:
+                claim["qa_restart"] = True
             if worker.get("qa_paths"):
                 claim["qa_paths"] = 1
         elif role == "issue":
@@ -7754,6 +7767,10 @@ class NativeDispatcher:
                              or path["profile"] == "guest" or claim.get("isolated_case")):
             return self._handle_terminal_without_result(item, claim, run)
         daemon = self._runtimes_by_id.get(run.get("runtime_id"), {}).get("daemon_id")
+        if previous and claim.get("qa_restart") is True:
+            target = self._qa_restart(item, previous)
+            if target and target["agent"] == claim["agent"] and target["daemon"] == daemon:
+                previous = None
         if not daemon or (previous and (previous["agent"] != claim["agent"] or previous["daemon"] != daemon)):
             self._blocked_handoff(item, "qa_resume_machine_unknown")
             return
@@ -7763,10 +7780,28 @@ class NativeDispatcher:
             count = previous["count"]
             if previous["ticket"] != ticket:
                 count = 1 if count == qa_paths.RESUME_LIMIT else count + 1
-        record = compact_json(dict(issue=item["id"], ticket=ticket, daemon=daemon, run=run["id"], count=count))
+        progress = dict(issue=item["id"], ticket=ticket, daemon=daemon, run=run["id"], count=count)
+        reads = parse_json_str(issue_meta(item).get("mtw_qa_reads"))
+        if previous and previous["ticket"] == ticket:
+            if "read_only" in previous:
+                progress["read_only"] = previous["read_only"]
+        elif (isinstance(reads, dict) and reads.get("ticket") == ticket and reads.get("run") == run["id"]
+              and reads.get("safe") is True and issue_meta(item).get("mtw_qa_retry_reason") == ticket + ":save_read"
+              and not claim.get("qa_restart") and qa_paths.portable_save(item)):
+            from qa_read_health import read_failure
+            prior = previous.get("read_only") if previous else []
+            if read_failure(reads) and isinstance(prior, list) and len(prior) == count - 1:
+                progress["read_only"] = [*prior, run["id"]]
+        record = compact_json(progress)
         if count >= qa_paths.RESUME_LIMIT:
             if issue_meta(item).get(qa_paths.RESUME_KEY) != record:
-                self._set_meta(item["id"], qa_paths.RESUME_KEY, record)
+                saved = self._set_meta(item["id"], qa_paths.RESUME_KEY, record)
+                if not self.dry_run:
+                    item = saved
+                    if (issue_meta(item).get(qa_paths.RESUME_KEY) != record or issue_meta(item).get("mtw_ticket") != ticket
+                            or item.get("assignee_id") != claim["agent"] or item.get("status") != "in_progress"
+                            or issue_meta(item).get("mtw_result") != ticket + ":retry"):
+                        return
             self._escalate_human(item, "qa_resume_exhausted", ticket=ticket, consume=True)
             return
         self._complete_handoff(item, ticket=ticket, next_status="todo", unassign=True,

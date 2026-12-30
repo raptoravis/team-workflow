@@ -450,6 +450,35 @@ def resume_record(item):
     return dict(record, agent=ticket["agent"])
 
 
+def exhausted_resume(item):
+    """Only the exact completed continuation can enter technical recovery."""
+    meta = issue_meta(item)
+    claim = parse_json_str(meta.get("mtw_native_claim"))
+    try:
+        record = resume_record(item)
+    except (ValueError, KeyError, TypeError):
+        return None
+    if (not record or record["count"] != RESUME_LIMIT or not isinstance(claim, dict)
+            or claim.get("state") != "assigned" or claim.get("role") != "qa"
+            or claim.get("stage") or claim.get("isolated_case") or claim.get("qa_paths") != 1
+            or record["run"] != claim.get("run_id") or claim.get("agent") != record["agent"]
+            or record["ticket"] != claim.get("ticket") or record["ticket"] != meta.get("mtw_ticket")
+            or meta.get("mtw_result") != record["ticket"] + ":retry"
+            or meta.get("mtw_submit_comment") != meta.get("mtw_result")
+            or any(k in meta for k in ("mtw_qa_action", "mtw_human_action", "mtw_intake_requests",
+                                       "mtw_issue_workspace", "mtw_rsi_project_repair"))):
+        return None
+    return record
+
+
+def portable_save(item):
+    """Only these unstarted gameplay checks can begin anew on an independent account."""
+    path = read_marker(item)
+    features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", item.get("description") or "", re.M)
+    return (features == ["save-resume"] and path and path["profile"] == "gameplay"
+            and path["id"] in ("slot-selection", "save-recover") and not path["requires"])
+
+
 def valid_retry(record):
     return (isinstance(record, dict) and isinstance(record.get("ticket"), str) and bool(record["ticket"])
             and isinstance(record.get("reason"), str) and record["reason"] in WAIT_SECONDS

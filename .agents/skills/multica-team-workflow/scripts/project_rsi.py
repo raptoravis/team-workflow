@@ -211,7 +211,7 @@ def inspect_issue(item, runs, now):
     if rsi_queue.held(item):
         reason = str(human_notice(m).get("reason", "")).split(":")[0]
         reason = reason if reason in {"infrastructure_retry_exhausted", "qa_exhausted_wait_guard",
-                                      "qa_exhausted_wait_fixture", "ci_origin_now_green",
+                                      "qa_exhausted_wait_fixture", "qa_resume_exhausted", "ci_origin_now_green",
                                       "worker_reported_human", "qa_reported_human"} else "manual"
         report.update(cause=reason, action="等待 RSI 诊断和复验" if rsi_queue.pending(item) else "保留人工确认")
     elif item.get("blocked_count") or item.get("status") == "blocked":
@@ -277,7 +277,7 @@ def silent_codex_start(api, runs, last):
     return False
 
 
-def recovery_worker(state, api, agent, worker, *, startup, item):
+def recovery_worker(state, api, agent, worker, *, startup, item, qa_retest=False):
     """A member node must be registered in this pool and owned by its live runtime's workspace member."""
     owner = agent.get("owner_id")
     if (not owner or agent.get("workspace_id") != state["workspace"] or agent.get("archived_at")
@@ -295,7 +295,8 @@ def recovery_worker(state, api, agent, worker, *, startup, item):
                 or record.get("state") != "ready" or not rt.get("daemon_id")
                 or record.get("daemon_id") != rt["daemon_id"]):
             return False
-    return (rt.get("provider") == "codex" and rt.get("workspace_id") == state["workspace"]
+    engines = ("codex", "antigravity") if qa_retest and worker["role"] == "qa" else ("codex",)
+    return (rt.get("provider") in engines and rt.get("workspace_id") == state["workspace"]
             and agent.get("id") == worker["id"] and agent.get("name") == worker.get("name")
             and worker["id"] in state.get(worker["role"], ())
             and "MTW_NATIVE_WORKER 1" in (agent.get("instructions") or "").splitlines()

@@ -510,6 +510,7 @@ def doki_qa_instructions(scope, repo, scripts_dir):
         "页头拦截仅匹配目标脚本和 feed，宽泛路由对其他请求用 route.fallback()。"
         "这两种入口均不用 openQA。其他需预登录的路径才用下例，仅创作生成传 creator:true。\n"
         f"const qa = await openQA({json.dumps(str(repo))}, runId, sha, {{creator:false, locale:'en'}})\n"
+        "仅当本轮 claim.qa_restart=true 时，已核实无写入，换机从头实测。用本机专号，不传 resumeSlot，勿迁移原账号、私稿、存档或登录态。"
         "普通登录路径提交 retry 时在原单记录节点、qa.slot 和测试对象。续测须核对原节点，"
         "用 openQA 的 {resumeSlot:原槽位号} 独占原账号，忙则 wait_account，复核对象和权限后再操作。"
         "槽位号仅在本机有效，换机勿试读原私稿或申请扩权。专用入口仍按各自规则接续。\n"
@@ -684,10 +685,12 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web") -> str:
                 "截图读取上限保持不变，但常规矩阵取证前须预留至少 2 张截图读取预算，用于复证疑似视觉异常或版本推进后的核验。"
                 "若探索中途遇到目标分支 SHA 漂移且读图预算耗尽（qa_budget_exhausted），导致尚无法在最新部署 SHA 复证疑似异常或相关改动且不存在权限、账号、计费或产品决策阻塞，"
                 "须在原单评论写明旧/新 SHA、已测进度、复现路径与待复证异常，再通过统一入口提交 --outcome retry（mtw_result=TICKET:retry）由 Dispatch 自动签发新票续测；"
-                "禁止仅为了签新票而报 human，也禁止凭旧版本截图直接判通过或提未复证缺陷（超重试上限仍自动转人工）。"
+                "禁止仅为了签新票而报 human，也禁止凭旧版本截图直接判通过或提未复证缺陷（续测耗尽优先交 RSI 复查，无可用 RSI 时超重试上限仍自动转人工）。"
                 "承接续测新票时先读上轮评论记录的待复证目标与步骤，直奔疑似异常在最新部署 SHA 复证，再按剩余预算补齐关键未测项。"
                 "报 retry 时在【QA 续测】写明具体卡点、脱敏证据、需要谁做什么及可复验条件。按实测附 --qa-retry-reason "
                 "save_read（存档读取失败）、story_load（剧本加载失败）、version_drift（版本漂移）或 service_timeout（请求超时），不匹配则省略。"
+                "仅 save-resume 的 slot-selection、save-recover 因 save_read 失败且确认本单历次未写入、未选定需保留的测试档、无需原账号时，"
+                "先关闭浏览器再附 --qa-restart-safe。无法确认则省略。"
                 "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )
         if role in ("dev", "review"):

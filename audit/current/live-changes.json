@@ -61,8 +61,8 @@
   },
   "docs/autonomous-dispatch.md": {
     "selected_sha256": null,
-    "live_sha256": "7924084d81802ba1ffe03f5b5de06289f806ffe2ee4db00ce59003a335300796",
-    "reason": "Document automatic handoff recovery, intervention boundaries, local efficiency measurements and the reproducible offline benchmark."
+    "live_sha256": "87fe8e20b001d6e50f8f44ed6a86f5e1bb25babfb7671f05143b2b811653ddc3",
+    "reason": "Document evidence-based QA recovery, retry guidance, worker selection, post-repair evaluation and offline performance benchmarks."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,
