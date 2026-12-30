@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 from urllib.request import Request, urlopen
 
 
@@ -98,6 +99,29 @@ def asset(home, previous, commit, name, record):
     return body
 
 
+def report_cleanup(home):
+    """Expose only bounded numeric counters, even if worker JSON is filtered downstream."""
+    try:
+        path = home / "dispatch-recovery.json"
+        if path.resolve() != path or not path.is_file() or path.stat().st_size > 4096:
+            return
+        data = load(path)
+        summary = {key: data[key] for key in ("worktrees", "queue", "removed", "cache_only", "database_preserved",
+                                              "free_bytes", "delta_bytes")
+                   if type(data.get(key)) is int and abs(data[key]) < 2**63}
+        if not summary:
+            return
+        summary["age_s"] = max(0, int(time.time() - path.stat().st_mtime))
+        last = data.get("last")
+        if isinstance(last, dict):
+            for key in ("pending", "dirty", "ignored", "checkout", "history", "ref", "ValueError", "RuntimeError"):
+                if type(last.get(key)) is int and 0 < last[key] < 1000:
+                    summary["last_" + key] = last[key]
+        print("MTW_LOCAL_CLEANUP " + json.dumps(summary, separators=(",", ":")), file=sys.stderr)
+    except (AttributeError, OSError, ValueError, RecursionError):
+        pass  # A damaged or missing counter file must never stop a verified worker.
+
+
 def prepare(home, version, root):
     manifest = load(root / "runtime.json")
     verify_home(home, manifest)
@@ -138,6 +162,7 @@ def prepare(home, version, root):
             )
         finally:
             sys.path.remove(str(source / "scripts"))
+    report_cleanup(home)
     print("MTW_WORKER_READY " + version)
 
 
