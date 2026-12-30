@@ -49,7 +49,9 @@ class Isolation(unittest.TestCase):
         )
 
     def test_owner_concurrency_defaults_preserve_saved_and_explicit_choices(self):
-        for mode, expected in (("admin", 2), ("member", 4)):
+        from native_contract import DEFAULT_ISSUE_CONCURRENCY
+        self.assertEqual(DEFAULT_ISSUE_CONCURRENCY, 2)
+        for mode, expected in (("admin", 1), ("member", 4)):
             with self.subTest(mode=mode):
                 self.args.installation_mode = mode
                 choices, limits = setup.worker_limits(self.args, {})
@@ -61,7 +63,7 @@ class Isolation(unittest.TestCase):
                 self.assertEqual(setup.worker_limits(self.args, old)[1], dict(qa=3, dev=6, review=1, verify=6))
                 del self.args.dev_concurrency
         del self.args.installation_mode
-        self.assertEqual(setup.worker_limits(self.args, dict(installation_mode="admin"))[1], dict.fromkeys(setup.ROLES, 2))
+        self.assertEqual(setup.worker_limits(self.args, dict(installation_mode="admin"))[1], dict.fromkeys(setup.ROLES, 1))
 
     def test_install_and_resume(self):
         preflight = patch.object(setup, "load_checks")
