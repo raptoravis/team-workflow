@@ -61,7 +61,7 @@
   },
   "docs/autonomous-dispatch.md": {
     "selected_sha256": null,
-    "live_sha256": "74f2f1847c4a2e1859580f9e252ea6c869c06ef3a7880921b68200fd43951ae8",
+    "live_sha256": "f84dd8d1c2688793bfb0b9b57a30b0155960e8e551f4aef498d62bab745078a7",
     "reason": "Document automatic handoff recovery, intervention boundaries, local efficiency measurements and the reproducible offline benchmark."
   },
   ".mtw/verify/SKILL.md": {

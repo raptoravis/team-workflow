@@ -172,6 +172,213 @@ class Handoff(unittest.TestCase):
                 elif change != "reopen":
                     self.assertIn("mtw_native_handoff", row["metadata"])
 
+    def test_interrupted_merge_close_rechecks_proof_and_never_replays_a_possible_reopen(self):
+        for change in ("missing_label", "consumed", "already_consumed", "submitted", "new_pr", "active",
+                       "new_owner", "reopened_pr", "new_merge", "hold", "action", "pending_ci", "stale_proof",
+                       "bad_consumption"):
+            with self.subTest(change=change):
+                cfg, io = fixtures.NativeDispatchTests()._merged_issue()
+                iid = "bug-same-tree"
+                row = io.issues[iid]
+                meta = row["metadata"]
+                if change == "already_consumed":
+                    meta["mtw_consumed"] = meta["mtw_ticket"]
+                old = io.cli
+
+                def interrupt(*args, **kwargs):
+                    result = old(*args, **kwargs)
+                    if change in ("missing_label", "already_consumed"):
+                        stop = args[:4] == ("issue", "label", "remove", iid)
+                    elif change == "submitted":
+                        stop = args[:4] == ("issue", "metadata", "set", iid) and "completion_submitted" in args[-1]
+                    else:
+                        stop = args[:6] == ("issue", "metadata", "set", iid, "--key", "mtw_consumed")
+                    if stop:
+                        raise RuntimeError("crashed")
+                    return result
+
+                def tick():
+                    return nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+
+                with patch.object(io, "cli", side_effect=interrupt), self.assertRaisesRegex(RuntimeError, "crashed"):
+                    tick()
+                self.assertNotIn("mtw:verify:ci", nd.issue_labels(row))
+                pr = io.gh_responses["pr", "view", "905"]
+                if change == "new_pr":
+                    meta["mtw_pr"] = "909"
+                elif change == "bad_consumption":
+                    meta["mtw_consumed"] = "other"
+                elif change == "new_owner":
+                    row.update(assignee_id="operator", assignee_type="member")
+                elif change == "active":
+                    io.runs[iid].append(dict(id="late", status="running", agent_id="other"))
+                elif change == "reopened_pr":
+                    pr.update(state="OPEN", mergeCommit=None, mergeable="MERGEABLE", mergeStateStatus="CLEAN")
+                elif change == "new_merge":
+                    pr["mergeCommit"] = {"oid": fixtures.SHA_TIP}
+                elif change == "hold":
+                    io.issues["ctrl-1"]["metadata"]["mtw_native_operator_hold"] = "maintenance"
+                elif change == "action":
+                    meta["mtw_human_action"] = meta["mtw_ticket"] + ":decision"
+                elif change == "stale_proof":
+                    meta["mtw_native_handoff"] = json.dumps(dict(json.loads(meta["mtw_native_handoff"]), poll="x"))
+                elif change == "pending_ci":
+                    check = io.gh_responses["pr", "checks", "905"][0]
+                    check["state"] = "PENDING"
+                    self.assertEqual(tick()["closed"], 0)
+                    self.assertEqual(row["status"], "in_review")
+                    check["state"] = "SUCCESS"
+                success = change in ("missing_label", "consumed", "already_consumed", "pending_ci")
+                self.assertEqual(tick()["closed"], int(success))
+                self.assertEqual(tick()["closed"], 0)
+                self.assertEqual(row["status"], "done" if success else "in_review")
+                self.assertEqual(sum(c[:4] == ("issue", "status", iid, "done") for c in io.calls), int(success))
+                self.assertFalse(any(c[:3] == ("issue", "assign", iid) for c in io.calls))
+                self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+
+    def test_uncertain_close_requires_an_unbroken_status_history_and_only_one_retry(self):
+        for change in ("safe", "explicit_pr", "reopened", "later", "owner", "missing", "truncated",
+                       "foreign", "gap", "time_order", "unknown", "offline", "twice", "during_ci"):
+            with self.subTest(change=change):
+                cfg, io = fixtures.NativeDispatchTests()._merged_issue()
+                iid = "bug-same-tree"
+                row = io.issues[iid]
+                row["updated_at"] = "2026-12-18T11:45:00Z"
+                if change == "explicit_pr":
+                    row.update(status="todo", creator_id=cfg["tech_lead"], creator_type="member",
+                               labels=[dict(name=nd.PR_MERGE_LABEL, id="pr")],
+                               description=f"MTW_PR_REQUEST org/repo#905 dev {fixtures.SHA_COMMIT} n",
+                               metadata=dict(mtw_native_scope=io.scope))
+                status = row["status"]
+                history = [dict(action="status_changed", issue_id=iid, created_at="2026-12-18T11:00:00Z",
+                                details={"from": "backlog", "to": status})]
+                if change == "reopened":
+                    history[0]["details"]["from"] = "done"
+                elif change == "later":
+                    history[0]["created_at"] = "2026-12-18T12:00:01Z"
+                elif change == "owner":
+                    history.append(dict(action="assignee_changed", created_at="2026-12-18T12:00:02Z"))
+                elif change == "missing":
+                    history.clear()
+                elif change == "truncated":
+                    history[0]["truncated"] = True
+                elif change == "foreign":
+                    history[0]["issue_id"] = "foreign"
+                elif change in ("gap", "time_order"):
+                    history.insert(0, dict(action="status_changed", created_at="2026-12-18T10:40:00Z",
+                                           details={"from": "todo", "to": "in_progress" if change == "gap" else "backlog"}))
+                    if change == "time_order":
+                        history[0]["created_at"] = "2026-12-18T11:15:00Z"
+                elif change == "unknown":
+                    history[0]["details"].pop("from")
+                original = io.cli
+                lookups, attempts = [], []
+
+                def fail_close(*args, **kwargs):
+                    if args[:2] == ("issue", "timeline"):
+                        lookups.append(args)
+                        self.assertEqual(args[2:], (iid, "--action", "status_changed,assignee_changed"))
+                        if change == "offline" and len(lookups) == 1:
+                            raise TimeoutError("offline")
+                        if change == "during_ci" and len(lookups) > 1:
+                            return [*history, dict(action="status_changed", created_at="2026-12-18T12:00:01Z",
+                                                   details={"from": "done", "to": status})]
+                        return history
+                    if args[:4] == ("issue", "status", iid, "done"):
+                        attempts.append(args)
+                        if len(attempts) == 1 or change == "twice":
+                            raise RuntimeError("process stopped before submission")
+                    return original(*args, **kwargs)
+
+                def tick(seconds=0):
+                    io.now_dt += timedelta(seconds=seconds)
+                    io.issues["ctrl-1"]["metadata"]["mtw_native_ci_heartbeat"] = nd.format_utc(io.now())
+                    return nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+
+                with patch.object(io, "cli", side_effect=fail_close):
+                    with self.assertRaisesRegex(RuntimeError, "process stopped"):
+                        tick()
+                    self.assertEqual(tick(30)["closed"], 0)
+                    self.assertFalse(lookups)
+                    if change == "twice":
+                        with self.assertRaisesRegex(RuntimeError, "process stopped"):
+                            tick(100)
+                        self.assertEqual(tick(130)["closed"], 0)
+                    else:
+                        result = tick(100)
+                        if change == "offline":
+                            self.assertEqual(result["closed"], 0)
+                            self.assertFalse(io.comments)
+                            result = tick(10)
+                        self.assertEqual(result["closed"], int(change in ("safe", "explicit_pr", "offline")))
+                self.assertEqual(len(attempts), 2 if change in ("safe", "explicit_pr", "offline", "twice") else 1)
+                self.assertEqual(row["status"], "done" if change in ("safe", "explicit_pr", "offline") else status)
+
+    def test_timeline_warning_cannot_be_used_as_proof_of_no_reopen(self):
+        reply = subprocess.CompletedProcess([], 0, stdout="[]", stderr="Timeline truncated")
+        with nd.multica_api.uncached_reads(), patch.object(subprocess, "run", return_value=reply), \
+                self.assertRaisesRegex(ValueError, "incomplete"):
+            nd.multica_api.cli("issue", "timeline", "i", "--action", "status_changed,assignee_changed")
+
+    def test_every_write_boundary_in_review_merge_and_close_recovers_without_duplicate_runs(self):
+        fx = fixtures.NativeDispatchTests()
+
+        def exercise(factory, expected, position=None, after=False):
+            cfg, io, *_ = factory()
+            row, = [v for k, v in io.issues.items() if k != cfg["control_issue"]]
+            iid = row["id"]
+            row["updated_at"] = "2026-12-18T11:40:00Z"
+            original, writes = io.cli, []
+            existing = len(io.runs[iid])
+            home = self.home / f"{factory.__name__}-{position}-{after}"
+            home.mkdir()
+
+            def transport(*args, **kwargs):
+                if args[:2] == ("issue", "timeline"):
+                    return [dict(action="status_changed", issue_id=iid, created_at="2026-12-18T11:25:00Z",
+                                 details={"from": "in_progress", "to": "in_review"})]
+                if args[0] == "issue" and args[1] in ("update", "assign", "metadata", "status", "label"):
+                    writes.append(args[1])
+                    if len(writes) == position:
+                        if after:
+                            original(*args, **kwargs)
+                        raise RuntimeError("simulated interruption")
+                return original(*args, **kwargs)
+
+            def reached():
+                if not expected:
+                    return row["status"] == "done"
+                claim = json.loads(row["metadata"].get("mtw_native_claim", "{}"))
+                return (row["assignee_id"] == expected and claim.get("state") == "assigned"
+                        and claim.get("run_id") == io.runs[iid][-1]["id"])
+
+            with patch.object(io, "cli", side_effect=transport):
+                for _ in range(7 if position else 1):
+                    io.issues[cfg["control_issue"]]["metadata"]["mtw_native_ci_heartbeat"] = nd.format_utc(io.now())
+                    runner = nd.NativeDispatcher(cfg, mode="dev", io=io)
+                    runner.runtime_home = home
+                    try:
+                        runner.run()
+                    except RuntimeError as exc:
+                        if str(exc) != "simulated interruption":
+                            raise
+                    if reached():
+                        break
+                    io.now_dt += timedelta(seconds=135)
+            self.assertTrue(reached())
+            self.assertEqual(len(io.runs[iid]) - existing, int(bool(expected)))
+            self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(row))
+            if position:
+                self.assertGreaterEqual(len(writes), position)
+            return writes
+
+        for factory, expected in ((fx._finished_dev, "agent-review"), (fx._merge_ready, "agent-verify"),
+                                  (fx._merged_issue, None)):
+            for position, op in enumerate(exercise(factory, expected), 1):
+                for after in (False, True):
+                    with self.subTest(path=factory.__name__, position=position, op=op, after=after):
+                        exercise(factory, expected, position, after)
+
     def test_creation_to_close_with_failed_start_ci_delay_and_lost_merge_ack(self):
         cfg = fixtures.make_config()
         io = fixtures.FakeIO(cfg)

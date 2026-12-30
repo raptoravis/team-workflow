@@ -3454,11 +3454,31 @@ class NativeDispatcher:
                 raise exc
             raise IssueMetadataCapacityError(iid, key) from exc
 
+    def _merge_poll_proof(self, item, ticket, seen):
+        """Bind an interrupted close to the original unassigned poll, even after its stage label is gone."""
+        labels, meta = issue_labels(item), issue_meta(item)
+        request = parse_pr_request(self._ensure_description(item)) if PR_MERGE_LABEL in labels else None
+        stage = PR_MERGE_STAGE if PR_MERGE_LABEL in labels else "mtw:verify:ci"
+        actors = [item.get(k) for k in ("id", "project_id", "creator_id", "creator_type", "requester_id")]
+        fields = [meta.get(k) for k in (
+            "mtw_native_scope", "mtw_native_claim", "mtw_result", "mtw_merged", "mtw_pr", "mtw_remote",
+            "mtw_published", "mtw_candidate", "mtw_issue_workspace", "mtw_merge_request",
+        )]
+        return _evidence_digest(compact_json([ticket, seen, actors, sorted(labels - {stage}), request, fields]))
+
     def _complete_handoff(self, item, *, ticket, next_status, add_labels=(), remove_labels=(),
-                          next_key=None, unassign=False, extra_meta=None, clear_meta=()):
+                          next_key=None, unassign=False, extra_meta=None, clear_meta=(), merge_poll=False):
         iid = item["id"]
         meta = dict(issue_meta(item))
         cur_labels = issue_labels(item)
+        prior_poll = parse_json_str(meta.get("mtw_native_handoff")) if merge_poll else None
+        if not isinstance(prior_poll, dict) or prior_poll.get("ticket") != ticket or not prior_poll.get("poll"):
+            prior_poll = {}
+        retry_close = prior_poll.get("phase") == "completion_submitted" or prior_poll.get("retry_close")
+        # CI and tree verification can be slow. A later reopen or handoff overrides
+        # the earlier timeline even when the current status string matches again.
+        if retry_close and not self._unchanged_status_history(item, prior_poll):
+            return self._blocked_handoff(item, "completion_unknown")
         post_deliver = ("mtw:verify:ci" in add_labels and
                         ("mtw:verify:deliver" in cur_labels or meta.get("mtw_result") == f"{ticket}:published"))
         pre_clear = self._reclaimable_meta_keys(
@@ -3510,6 +3530,13 @@ class NativeDispatcher:
             already_consumed=already_consumed,
             phase="prepared",
         )
+        if merge_poll and next_status == "done" and not handoff_doc["owner"] and ticket:
+            seen = prior_poll.get("seen", item.get("updated_at"))
+            if retry_close:
+                handoff_doc["retry_close"] = True
+            if not already_consumed and meta.get("mtw_consumed"):
+                handoff_doc["prior_consumed"] = meta["mtw_consumed"]
+            handoff_doc.update(poll=self._merge_poll_proof(item, ticket, seen), seen=seen)
         if retry_run:
             # The count and Run ID below are separate metadata writes.
             handoff_doc.update(retry_run=retry_run, retry_count=retry_count)
@@ -3549,6 +3576,8 @@ class NativeDispatcher:
             self._set_meta(iid, "mtw_consumed", ticket)
         if next_status == "done":
             handoff_doc["phase"] = "completion_submitted"
+            if "poll" in handoff_doc:
+                handoff_doc["submitted"] = int(self.io.now().timestamp())
             self._set_meta(iid, "mtw_native_handoff", compact_json(handoff_doc))
             if extra_meta:
                 item = dict(item, metadata={**meta, **extra_meta})
@@ -3887,6 +3916,83 @@ class NativeDispatcher:
             raise WriteBudgetExhausted("Insufficient write budget to resume handoff")
         self._note("resume_handoff", issue=iid, next_status=target)
         return self._finish_handoff(item, plan, unassign=True, recovering=True)
+
+    def _unchanged_status_history(self, item, plan):
+        """Require a complete, positive record of the original open status. Absence is not proof."""
+        seen = parse_iso(plan.get("seen"))
+        created, updated = parse_iso(item.get("created_at")), parse_iso(item.get("updated_at"))
+        if not (created and seen and updated and created < seen <= updated <= self.io.now()):
+            return False
+        try:
+            with multica_api.uncached_reads():
+                rows = self.io.cli("issue", "timeline", item["id"], "--action", "status_changed,assignee_changed")
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            raise IssueReadError("Timeline unavailable") from exc
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            if multica_api.is_transient_transport_error(exc):
+                raise IssueReadError("Timeline unavailable") from exc
+            return False
+        if not isinstance(rows, list) or not rows:
+            return False
+        last, status = created, None
+        allowed = {"backlog", "todo", "in_progress", "in_review"}
+        for row in rows:
+            if (not isinstance(row, dict) or row.get("issue_id", item["id"]) != item["id"]
+                    or row.get("action") not in ("status_changed", "assignee_changed") or row.get("truncated")):
+                return False
+            at = parse_iso(row.get("created_at"))
+            if not at or not last <= at <= seen:
+                return False
+            last = at
+            if row["action"] == "status_changed":
+                details = row.get("details")
+                if (not isinstance(details, dict) or details.get("from") not in allowed or details.get("to") not in allowed
+                        or (status and details["from"] != status)):
+                    return False
+                status = details["to"]
+        return status == item.get("status")
+
+    def _resume_merge_poll(self, item, plan):
+        """Revalidate interrupted post-merge checks. Never send a second merge request."""
+        meta, labels = issue_meta(item), issue_labels(item)
+        ticket = meta.get("mtw_ticket")
+        merged = re.fullmatch(r"([1-9]\d*):([0-9a-f]{40})", str(meta.get("mtw_merged") or ""))
+        if (not merged or not ticket or ticket != plan.get("ticket") or plan.get("next_status") != "done"
+                or plan.get("owner") is not None or item.get("assignee_id") or item.get("status") not in ("todo", "in_review")
+                or item["status"] != plan.get("original_status") or plan.get("result") != meta.get("mtw_result")
+                or (meta.get("mtw_consumed") != ticket and (
+                    plan.get("already_consumed") or meta.get("mtw_consumed") != plan.get("prior_consumed")))
+                or ticket_actions(meta, ticket) or plan.get("poll") != self._merge_poll_proof(item, ticket, plan.get("seen"))):
+            return self._blocked_handoff(item, "handoff_evidence_mismatch")
+        if self._maintenance or self._in_retry_backoff(item):
+            self.report["waiting"] += 1
+            return
+        phase = plan.get("phase")
+        if phase == "completion_submitted":
+            submitted = plan.get("submitted")
+            seen = parse_iso(plan.get("seen"))
+            now = self.io.now().timestamp()
+            if (plan.get("retry_close") or type(submitted) is not int or not 0 < submitted <= now
+                    or not seen or seen.timestamp() > submitted or meta.get("mtw_consumed") != ticket):
+                return self._blocked_handoff(item, "completion_unknown")
+            if now - submitted < POLICY["claim_grace_seconds"]:
+                self.report["waiting"] += 1
+                return
+        elif phase != "prepared":
+            return self._blocked_handoff(item, "completion_unknown")
+        if (phase == "completion_submitted" or plan.get("retry_close")) and not self._unchanged_status_history(item, plan):
+            return self._blocked_handoff(item, "completion_unknown")
+        number = int(merged[1])
+        pr = self._gh_pr_view(number)
+        if (not isinstance(pr, dict) or pr.get("number") != number or pr.get("state") != "MERGED"
+                or (pr.get("mergeCommit") or {}).get("oid") != merged[2]):
+            return self._blocked_handoff(item, "handoff_evidence_mismatch")
+        if not self._transition_current(item, None, item["status"], ticket, None) or self._maintenance:
+            return
+        self._note("resume_merge_poll", issue=item["id"])
+        # The ordinary poll must still verify the PR, current checks, branch ancestry and trees.
+        poll = self._poll_pr_merge_request if PR_MERGE_LABEL in labels else self._poll_ci_or_merge_wait
+        return poll(item, pr)
 
     def _dev_dispatch_current(self, item, fresh):
         """Reject a stale selection if the issue changed during this pass."""
@@ -5381,7 +5487,7 @@ class NativeDispatcher:
                 or (reason == "merge_slot_uncertain" and now - since >= MERGE_OBSERVATION_SECONDS)):
             self._notify_system_block(item["id"], reason, issue=item)
 
-    def _poll_ci_or_merge_wait(self, item):
+    def _poll_ci_or_merge_wait(self, item, pr=None):
         """Return a ready Dev/stage-2 snapshot only when CI advances the issue."""
         iid = item["id"]
         meta = issue_meta(item)
@@ -5407,7 +5513,8 @@ class NativeDispatcher:
             self._escalate_human(item, "invalid_base_or_commit_sha")
             return
 
-        pr = self._gh_pr_view(pr_num)
+        if pr is None:
+            pr = self._gh_pr_view(pr_num)
         if (
             not isinstance(pr, dict)
             or pr.get("number", pr_num) != pr_num
@@ -5506,7 +5613,8 @@ class NativeDispatcher:
                 self._escalate_human(item, "post_merge_verification_failed")
                 return
             self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
-            self._set_issue_meta_resilient(item, "mtw_merged", f"{pr_num}:{merged_sha}")
+            if meta.get("mtw_merged") != f"{pr_num}:{merged_sha}":
+                self._set_issue_meta_resilient(item, "mtw_merged", f"{pr_num}:{merged_sha}")
             trial = self.config.get("model_trial")
             if self.runtime_home and trial and trial["role"] == "merge" and not self.dry_run:
                 from model_trial import confirm_merge
@@ -5526,6 +5634,7 @@ class NativeDispatcher:
                     dict(item, metadata=dict(meta, mtw_merged=f"{pr_num}:{merged_sha}")),
                     ticket=meta.get("mtw_ticket", ""),
                     next_status="done",
+                    merge_poll=True,
                     remove_labels=["mtw:verify:ci"],
                     extra_meta={"mtw_fast_forward": ff_val},
                     clear_meta=("mtw_native_wait",),
@@ -5938,6 +6047,10 @@ class NativeDispatcher:
         activity = self._claim_activity(dev_items)
         for item in dev_items:
             with self._isolate_issue(item):
+                pending = parse_json_str(issue_meta(item).get("mtw_native_handoff"))
+                if isinstance(pending, dict) and "poll" in pending:
+                    self._with_github_evidence(item, self._resume_merge_poll, pending)
+                    continue
                 handled, recovered = self._recover_unassigned(item)
                 if handled:
                     if recovered and not recovered.get("assignee_id") and not recovered.get("blocked_count"):
@@ -6263,7 +6376,7 @@ class NativeDispatcher:
                     if assigned and bypass is not None:
                         self._dev_bypasses = self._dev_bypasses + 1 if bypass else 0
 
-    def _poll_pr_merge_request(self, item):
+    def _poll_pr_merge_request(self, item, pr=None):
         """Evaluate an unassigned mtw:type:pr merge-request ticket and reserve merge slot before dispatch."""
         iid = item["id"]
         meta = issue_meta(item)
@@ -6273,7 +6386,8 @@ class NativeDispatcher:
             self._escalate_human(item, "invalid_pr_request")
             return
         pr_num = int(req["number"])
-        pr = self._gh_pr_view(pr_num)
+        if pr is None:
+            pr = self._gh_pr_view(pr_num)
         if (
             not isinstance(pr, dict)
             or pr.get("number", pr_num) != pr_num
@@ -6302,7 +6416,8 @@ class NativeDispatcher:
                 self._escalate_human(item, "pr_request_merged_verification_failed")
                 return
             self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
-            self._set_issue_meta_resilient(item, "mtw_merged", f"{pr_num}:{merged_sha}")
+            if meta.get("mtw_merged") != f"{pr_num}:{merged_sha}":
+                self._set_issue_meta_resilient(item, "mtw_merged", f"{pr_num}:{merged_sha}")
             close_ticket = meta.get("mtw_ticket", "")
             if not close_ticket:
                 close_ticket = f"merged-{pr_num}"
@@ -6311,6 +6426,7 @@ class NativeDispatcher:
                 dict(item, metadata=dict(meta, mtw_merged=f"{pr_num}:{merged_sha}")),
                 ticket=close_ticket,
                 next_status="done",
+                merge_poll=True,
                 remove_labels=[PR_MERGE_STAGE],
                 clear_meta=("mtw_native_wait",),
             )

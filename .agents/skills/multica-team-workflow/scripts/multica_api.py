@@ -257,6 +257,9 @@ def cli(*args, stdin=None, json_output=True):
                     break
         if result.returncode:
             raise RuntimeError(f"{args[:2]}: {result.stderr.strip()}")
+        if args[:2] == ("issue", "timeline") and json_output and (result.stderr or "").strip():
+            # A capped timeline can exit successfully with its truncation warning on stderr.
+            raise ValueError("Issue timeline returned warnings and may be incomplete")
         if not json_output:
             return result.stdout.strip()
         return json.loads(result.stdout) if result.stdout.strip() else None
