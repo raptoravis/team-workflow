@@ -915,7 +915,11 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
         key = digest([previous_key, now.isoformat()])[:32]
         root = case_dir(home, key)
         root.mkdir(parents=True, exist_ok=False)
-        base = prepare_candidate(binding, root, authorize)
+        try:
+            base = prepare_candidate(binding, root, authorize)
+        except repair_git.SourceNotReady as error:
+            root.rmdir()  # SourceNotReady is raised before any worktree writes.
+            return dict(deferred=str(error), issue=item['identifier'])
         older = repair_git.candidate(case_dir(home, previous_key))
         review_tests = {}
         # Warm-start the permitted changes and newly added regression tests.
@@ -1200,7 +1204,12 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
     root = case_dir(home, key)
     root.mkdir(parents=True, exist_ok=False)
     # Snapshots are evidence directories under the existing project cache.
-    base = prepare_candidate(binding, root, authorize)
+    try:
+        base = prepare_candidate(binding, root, authorize)
+    except repair_git.SourceNotReady as error:
+        root.rmdir()
+        summary.update(deferred=str(error), issue=item['identifier'])
+        return summary
     candidate = repair_git.candidate(root)
     source = Path(binding["source"])
     body.update(cause=detail["cause"], case=key, candidate=str(candidate), source=str(source))

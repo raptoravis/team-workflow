@@ -12,6 +12,10 @@ SKILL = Path('.agents/skills/multica-team-workflow')
 RECORD = 'workflow-worktree.json'
 
 
+class SourceNotReady(ValueError):
+    """A temporary source-checkout condition; no worktree has been created."""
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -40,8 +44,10 @@ def prepare(binding, root):
     """The signed administrator option is separate from business-repository Git grants."""
     require(binding.get('repair_worktrees') is True, '未授权工作流修复的本地提交和合并')
     repo = primary(binding['source'])
-    require(not git(repo, 'status', '--porcelain'), 'team-workflow 有未提交改动')
-    require(git(repo, 'branch', '--show-current') == 'main', 'team-workflow 主检出不在 main')
+    if git(repo, 'status', '--porcelain'):
+        raise SourceNotReady('workflow_source_dirty')
+    if git(repo, 'branch', '--show-current') != 'main':
+        raise SourceNotReady('workflow_source_not_main')
     base = git(repo, 'rev-parse', 'main')
     require(re.fullmatch('[a-f0-9]{32}', root.name), '案例编号无效')
     path = root / 'workflow'

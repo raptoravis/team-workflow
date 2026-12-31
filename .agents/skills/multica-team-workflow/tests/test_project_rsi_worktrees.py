@@ -1,5 +1,6 @@
 """Real Git checks for the controller's local-only repair transaction."""
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -110,13 +111,76 @@ class GitRepair(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '授权'):
             flow.prepare(dict(self.binding, repair_worktrees=False), self.case)
         (self.repo / 'other.txt').write_text('in progress')
-        with self.assertRaisesRegex(ValueError, '未提交'):
+        with self.assertRaisesRegex(flow.SourceNotReady, 'workflow_source_dirty'):
             flow.prepare(self.binding, self.case)
         self.assertFalse((self.case / 'workflow').exists())
         (self.repo / 'other.txt').unlink()
         self.git('remote', 'set-url', 'origin', 'https://github.com/other/business.git')
         with self.assertRaisesRegex(ValueError, 'team-workflow'):
             flow.prepare(self.binding, self.case)
+
+    def test_source_busy_defers_new_and_revision_cases_then_retries_without_charging_budget(self):
+        import project_rsi_cases as cases
+        from native_contract import scope_digest
+        for revision in (False, True):
+            for condition in ('dirty', 'not_main'):
+                with self.subTest(revision=revision, condition=condition):
+                    home = self.root / f'state-{revision}-{condition}'
+                    home.mkdir()
+                    now = datetime.now(timezone.utc)
+                    state = dict(workspace='ws', project='p', repository='a/b', branch='dev', control_issue='ctrl')
+                    item = dict(id='i', identifier='P-1', workspace_id='ws', project_id='p', status='todo',
+                                revision=1, created_at=(now-timedelta(hours=2)).isoformat(), labels=[],
+                                metadata=dict(mtw_native_scope=scope_digest(state)))
+                    data = dict(scope=scope_digest(state), cases={},
+                                focus=dict(issue='i', objective='Check the original recovery path', until=now.timestamp()+600),
+                                validation=dict(until=now.timestamp()+600))
+                    if revision:
+                        key = 'b'*32
+                        (cases.case_dir(home, key) / 'candidate').mkdir(parents=True)
+                        data['cases'][key] = dict(issue='i', at=int(now.timestamp()), status='needs_revision',
+                            fingerprint=cases.fingerprint(item), base={}, packet={}, feedback='regression failed')
+                    cases.save(home / cases.JOURNAL, data)
+                    before = (home / cases.JOURNAL).read_bytes()
+                    binding = dict(self.binding, engineer=dict(rule='repair'))
+                    report = dict(issues=[dict(issue='P-1', cause='manual')])
+                    writes = []
+                    def api(*args):
+                        if args[:2] == ('autopilot', 'runs'):
+                            return dict(runs=[])
+                        if args[:2] == ('issue', 'list'):
+                            return dict(issues=[item], has_more=False)
+                        if args[:2] == ('issue', 'get'):
+                            return item
+                        writes.append(args)
+                    def run():
+                        return cases.reconcile(home, state, binding, api, report, now,
+                                               scheduled=True, authorize=lambda: None)
+                    dirty = self.repo / 'in-progress.txt'
+                    if condition == 'dirty':
+                        dirty.write_text('user work in progress')
+                    else:
+                        self.git('checkout', '-b', f'operator-{revision}')
+                    with patch.object(cases, 'check_engineer', return_value=({'status': 'idle'}, {'status': 'active'})), \
+                            patch.object(cases, 'packet', return_value=dict(runs=[])):
+                        for _ in range(2):
+                            result = run()
+                            self.assertEqual(result['deferred'], 'workflow_source_'+condition)
+                            self.assertNotIn('created', result)
+                            self.assertEqual((home / cases.JOURNAL).read_bytes(), before)
+                            self.assertEqual(len(list((home / 'project-rsi-cases').iterdir())), int(revision))
+                            self.assertFalse(writes)
+                        if condition == 'dirty':
+                            self.assertEqual(dirty.read_text(), 'user work in progress')
+                            dirty.unlink()
+                        else:
+                            self.assertEqual(self.git('branch', '--show-current'), f'operator-{revision}')
+                            self.git('checkout', 'main')
+                        result = run()
+                    self.assertEqual(result['created'], 'P-1')
+                    self.assertEqual(writes, [('autopilot', 'trigger', 'repair')])
+                    self.assertTrue((cases.case_dir(home, result['case']) / 'workflow').is_dir())
+                    self.assertEqual(len(cases.journal(home, state)['cases']), 1+int(revision))
 
     def test_main_drift_or_unreviewed_files_never_enter_main(self):
         changed = self.patch()
