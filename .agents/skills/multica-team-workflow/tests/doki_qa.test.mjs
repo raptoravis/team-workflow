@@ -68,6 +68,21 @@ test('account switch fixture denies all UI writes without broadening ordinary gu
   assert.equal(preparedMutationAllowed('handover-with-cards', '/api/game/action', 'POST', 'proj_fixture_owner'), true)
 })
 
+test('travel fixture permits only its reset and real gameplay actions without granting other fixture or account writes', () => {
+  for (const path of ['/api/_verify/travel-preview', '/api/game/action', '/api/director/turn/stream',
+    '/api/director/warm', '/api/game/runtime-incidents']) {
+    assert.equal(preparedMutationAllowed('travel-preview', path, 'POST', 'unused'), true)
+    for (const method of ['PUT', 'PATCH', 'DELETE']) {
+      assert.equal(preparedMutationAllowed('travel-preview', path, method, 'unused'), false)
+    }
+  }
+  for (const path of ['/api/_verify/handover/current', '/api/_verify/d20-formula/pass', '/api/auth/logout',
+    '/api/creator/packs/unused/v3-framework', '/api/billing/charges', '/api/game/save', '/api/game/new']) {
+    assert.equal(preparedMutationAllowed('travel-preview', path, 'POST', 'unused'), false)
+  }
+  assert.equal(preparedMutationAllowed('handover-with-cards', '/api/_verify/travel-preview', 'POST', 'unused'), false)
+})
+
 test('account switch accepts only isolated identities and stores an atomic product snapshot first', () => {
   for (const session of [null, {}, { session_id: 'a'.repeat(32), user: { id: 1 } },
     { session_id: 'bad', user: { id: 1 }, isolated: true }]) {

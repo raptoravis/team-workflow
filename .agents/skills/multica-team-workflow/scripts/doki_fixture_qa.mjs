@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { acquireAccount, loopbackCookieHeader, saveSpaceGuard, qaPlaywright } from './doki_qa.mjs'
 
 const saves = new Set(['offered-quests', 'full-slots'])
-const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness', 'editor-account-switch', 'd20-formula', ...saves])
+const cases = new Set(['handover-with-cards', 'deck-preview-cache-freshness', 'editor-account-switch', 'd20-formula', 'travel-preview', ...saves])
 
 export function accountSwitchStorage(session) {
   if (!/^[0-9a-f]{32}$/.test(session?.session_id) || !session.user?.id || session.isolated !== true) {
@@ -19,6 +19,10 @@ export function accountSwitchStorage(session) {
 }
 
 export function preparedMutationAllowed(fixture, path, method, packId) {
+  if (fixture === 'travel-preview') {
+    return method === 'POST' && ['/api/game/action', '/api/director/turn/stream', '/api/director/warm',
+      '/api/game/runtime-incidents', '/api/_verify/travel-preview'].includes(path)
+  }
   // Account switching uses synthetic sessions through its private helper. The UI remains read-only.
   return fixture !== 'editor-account-switch' && fixtureMutationAllowed(path, method, packId)
 }
@@ -51,7 +55,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
   let browser, loginClient
   try {
     loginClient = await request.newContext()
-    const scenario = saves.has(fixture) ? fixture : ''
+    const scenario = saves.has(fixture) || fixture === 'travel-preview' ? fixture : ''
     const login = await loginClient.post(server.origin + '/api/_verify/fixture-session?scenario=' + scenario)
     if (!login.ok()) throw Error('Prepared fixture login failed')
     let session = await login.json()
@@ -68,7 +72,10 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
     const origin = server.origin
     const endpoints = { A: server.backend_a, B: server.backend_b }
     const packId = session.creator_pack
-    const allowed = path => (fixture === 'editor-account-switch' && path === '/api/home') ||
+    const allowed = path => fixture === 'travel-preview'
+      ? path.startsWith('/api/game/') || path.startsWith('/api/director/') ||
+        path === '/api/auth/me' || path === '/api/_verify/travel-preview'
+      : (fixture === 'editor-account-switch' && path === '/api/home') ||
       path.startsWith('/api/game/') || path.startsWith('/api/director/') || path === '/api/auth/me' ||
       /^\/api\/_verify\/handover\/(current|wrong-node|wrong-status|exit|failure)$/.test(path) ||
       (fixture === 'd20-formula' && /^\/api\/_verify\/d20-formula\/(pass|fail)$/.test(path)) ||
@@ -184,6 +191,13 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       if (!response.ok()) throw Error('D20 fixture unavailable (HTTP ' + response.status() + ')')
       return response.json()
     }
+    const travelPreview = fixture !== 'travel-preview' ? undefined : async () => {
+      await check()
+      await context.addCookies([{ name: 'NEXT_LOCALE', value: 'zh-TW', url: origin }])
+      const response = await api('/api/_verify/travel-preview', { method: 'POST' })
+      if (!response.ok()) throw Error('Travel fixture unavailable (HTTP ' + response.status() + ')')
+      return response.json()
+    }
     const close = browser.close.bind(browser)
     browser.close = async (...args) => { try { return await close(...args) } finally { account.release() } }
     browser.once('disconnected', () => account.release())
@@ -194,7 +208,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       return response.json()
     }) : undefined
     return { slot: account.slot, origin, browser, context, page, check, ensureSaveSpace,
-      fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover, switchAccount, d20Formula }, fixtureApi: api }
+      fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover, switchAccount, d20Formula, travelPreview }, fixtureApi: api }
   } catch (error) {
     if (browser) await browser.close()
     account.release()
