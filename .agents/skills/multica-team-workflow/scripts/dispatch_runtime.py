@@ -848,10 +848,13 @@ def _read_submit_comment(meta, comment_file):
     return comment_body
 
 
-def post_worker_comment(cli, iid, body, claim):
+def post_worker_comment(cli, iid, body, claim, attachments=()):
     """Confirm ambiguous writes by exact Run and body. Never send the comment twice."""
+    files = [arg for path in attachments for arg in ("--attachment", str(path))]
+    if files:
+        files.append("--allow-external-file")
     try:
-        return cli("issue", "comment", "add", iid, "--content-stdin", stdin=body)
+        return cli("issue", "comment", "add", iid, "--content-stdin", *files, stdin=body)
     except (OSError, RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         if (not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError))
                 and not is_transient_transport_error(exc)):
@@ -877,10 +880,10 @@ def post_worker_comment(cli, iid, body, claim):
             return matches[0]
 
 
-def _post_submit_comment(cli, iid, meta, marker, body, run):
+def _post_submit_comment(cli, iid, meta, marker, body, run, attachments=()):
     if body is not None and meta.get("mtw_submit_comment") != marker:
         claim = parse_json_str(meta["mtw_native_claim"])
-        post_worker_comment(cli, iid, body, dict(claim, run_id=run))
+        post_worker_comment(cli, iid, body, dict(claim, run_id=run), attachments)
         return _set_and_verify_meta(cli, iid, "mtw_submit_comment", marker)
 
 
@@ -1009,6 +1012,7 @@ def worker_submit(
     comment_body = _read_submit_comment(meta, comment_file)
     candidate_val = None
     reviewed_val = None
+    attachments = []
     if role in ("dev", "testcase", "scan"):
         needs_base = (outcome == "review" and role in ("dev", "testcase")) or (outcome == "verify" and role == "scan")
         if needs_base and not base:
@@ -1016,6 +1020,8 @@ def worker_submit(
         if base:
             candidate_val, _ = _record_dev_candidate(cli, item, meta, ticket, base, expected_tree,
                                                      baseline_report=baseline_report)
+            if role == "dev" and outcome == "review" and comment_body is not None:
+                comment_body = _attach_candidate_patch(candidate_val, comment_body, attachments)
     elif role == "review" and outcome == "approved":
         expected_input = f"{ticket}:{claim.get('input')}"
         if (not claim.get("input") or meta.get("mtw_candidate") != claim.get("input")
@@ -1045,7 +1051,7 @@ def worker_submit(
         _set_and_verify_meta(cli, iid, "mtw_human_action", f"{ticket}:{human_action}")
 
     result_val = f"{ticket}:{outcome}"
-    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body, run)
+    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body, run, attachments)
 
     # Bind both sides of the result write to the original Run. A platform
     # retry can inherit the ticket while this process is still exiting.
@@ -1081,6 +1087,22 @@ def worker_submit(
     if reviewed_val is not None:
         out["reviewed"] = reviewed_val
     return out
+
+
+def _attach_candidate_patch(candidate_val, comment_body, attachments):
+    """Add a portable BASE..TREE patch to the Dev handoff so another node can continue after a stop."""
+    import candidate_patch
+    parsed = parse_candidate(candidate_val)
+    if not parsed or not parsed.get("tree"):
+        return comment_body
+    info, reason = candidate_patch.best_effort(parsed["base"], parsed["tree"], os.getcwd())
+    if info is None:
+        # Only a refusal the author can act on is worth a line; environment noise must not alter the comment.
+        if reason in ("secret_like", "env_file", "too_large", "too_many_files"):
+            comment_body += f"\n\n候选补丁未导出（{reason}）。"
+        return comment_body
+    attachments.append(info["path"])
+    return comment_body + "\n" + candidate_patch.describe(info)
 
 
 def record_candidate_files(cli, item, meta, claim, ticket):
