@@ -6,6 +6,7 @@ import subprocess
 import time
 
 import feature_catalog as catalog
+from exploration_policy import archive_reason, exploration_score, feature_counts, feature_weights, origin_commit, policy_from_catalog
 from general_quality import ancestry
 from native_contract import scope_digest, valid_sha
 from publisher_check import require_local
@@ -93,11 +94,14 @@ def covered(state, summary):
                         or not _reaches_verified_base(repo, scope, tip, base)):
         return False
     doc = catalog.read_catalog_file(repo, tip, path)
+    policy = policy_from_catalog(doc)
     groups = (catalog.split_categories(repo, tip, path, doc) if doc["format"] == "mtw-features-v2"
               else doc["categories"])
     includes = ancestry(repo)
-    for features in groups.values():
+    for category, features in groups.items():
         for feature in features:
+            if archive_reason(policy, category, feature):
+                continue
             entry = manifest["items"].get(feature["id"])
             if not isinstance(entry, dict) or entry.get("feature_commit") != feature["commit"]:
                 return False
@@ -113,13 +117,15 @@ def covered(state, summary):
 _TEST_STATUS_ORDER = {"stale": 0, "missing": 1, "unverified": 2, "partial": 3, "blocked": 4}
 
 
-def recommended_targets(state, summary, *, limit=5):
-    """Return uncovered/stale features ordered by core-module priority (P0 > P1 > P2) for Testbot."""
+def recommended_targets(state, summary, *, limit=5, history=()):
+    """Balance uncovered features by continuous freshness and past turns, then P0/P1/P2."""
     if not isinstance(summary, dict) or summary.get("status") not in ("valid", "behind") or not summary.get("features"):
         return []
     repo, tip, path = state["repo_dir"], summary["tip"], summary["path"]
     scope = scope_digest(state)
     doc = catalog.read_catalog_file(repo, tip, path)
+    policy = policy_from_catalog(doc)
+    weights = feature_weights(repo, tip, policy)
     groups = (
         catalog.split_categories(repo, tip, path, doc)
         if doc.get("format") == "mtw-features-v2"
@@ -139,9 +145,13 @@ def recommended_targets(state, summary, *, limit=5):
         items = {}
     includes = ancestry(repo)
     candidates = []
+    feature_ids = {feature["id"] for features in groups.values() for feature in features}
+    counts = feature_counts(history, feature_ids, policy)
     for category, features in groups.items():
         p_path = part_paths.get(category)
         for feature in features:
+            if archive_reason(policy, category, feature):
+                continue
             fid = feature["id"]
             commit = feature["commit"]
             entry = items.get(fid)
@@ -162,7 +172,7 @@ def recommended_targets(state, summary, *, limit=5):
                     status = raw_status if raw_status in _TEST_STATUS_ORDER else "partial"
             prio_rank, prio_label = catalog.feature_priority_rank(category, feature, p_path)
             candidates.append((
-                (prio_rank, _TEST_STATUS_ORDER.get(status, 5), category, fid),
+                (exploration_score(feature, weights, counts), prio_rank, _TEST_STATUS_ORDER.get(status, 5), category, fid),
                 dict(
                     id=fid,
                     name=feature.get("name") or fid,
@@ -170,6 +180,9 @@ def recommended_targets(state, summary, *, limit=5):
                     priority=prio_label,
                     status=status,
                     commit=commit,
+                    introduced_commit=origin_commit(feature),
+                    exploration_weight=round(weights.get(origin_commit(feature), 1), 4),
+                    excluded_paths=[key.split("/", 1)[1] for key in policy["archived_paths"] if key.startswith(fid + "/")],
                 ),
             ))
     candidates.sort(key=lambda row: row[0])

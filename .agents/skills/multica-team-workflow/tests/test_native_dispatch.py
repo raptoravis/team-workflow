@@ -325,6 +325,14 @@ class FakeIO:
                 return copy.deepcopy(value)
             if isinstance(key, str) and any(key in str(a) for a in args):
                 return copy.deepcopy(value)
+        # Existing-ticket dispatch now rechecks the catalog's archive policy.
+        # This fixture defaults to a published catalog with no retired features.
+        if args == ("api", f"repos/{self.config['repository'].removeprefix('github.com/')}/git/ref/heads/{self.config['branch']}"):
+            return dict(object=dict(sha=SHA_TIP))
+        if len(args) == 2 and "/contents/.mtw/features/index.json?ref=" in args[1]:
+            doc = dict(format="mtw-features-v1", scope=self.scope, repository=self.config["repository"],
+                       branch=self.config["branch"], head=SHA_BASE, categories={})
+            return dict(type="file", content=base64.b64encode(json.dumps(doc).encode()).decode())
         raise AssertionError(f"Unexpected gh call: {args}")
 
 

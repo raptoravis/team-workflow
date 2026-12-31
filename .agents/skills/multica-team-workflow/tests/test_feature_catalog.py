@@ -99,6 +99,34 @@ class CatalogPaths(unittest.TestCase):
 
 
 class FeatureCatalog(unittest.TestCase):
+    def test_catalog_refresh_cannot_refresh_the_introduction_date(self):
+        self.feature["introduced_commit"] = self.base
+        previous = self.commit_catalog()
+        self.data["head"] = previous
+        self.feature["introduced_commit"] = previous
+        target = self.scan / self.path
+        target.write_text(json.dumps(self.data), encoding="utf8")
+        git(self.scan, "add", "--", self.path)
+        with self.assertRaisesRegex(ValueError, "introduced_commit"):
+            check_publication(self.scan, self.config, self.path, "allow", previous)
+
+    def test_catalog_refresh_preserves_archive_rules_in_staged_and_committed_publications(self):
+        self.data["exploration"] = dict(archived_features={"login": "user paused this feature"})
+        archived = self.commit_catalog()
+        self.data["head"] = archived
+        target = self.scan / self.path
+        target.write_text(json.dumps(self.data), encoding="utf8")
+        git(self.scan, "add", "--", self.path)
+        self.assertEqual(check_publication(self.scan, self.config, self.path, "allow", archived)["features"], 1)
+        self.data.pop("exploration")
+        target.write_text(json.dumps(self.data), encoding="utf8")
+        git(self.scan, "add", "--", self.path)
+        with self.assertRaisesRegex(ValueError, "archive rules"):
+            check_publication(self.scan, self.config, self.path, "allow", archived)
+        git(self.scan, "commit", "-m", "invalid automatic reactivation")
+        with self.assertRaisesRegex(ValueError, "archive rules"):
+            check_publication(self.scan, self.config, self.path, "allow", archived, committed=True)
+
     def setUp(self):
         import hashlib
         tmp = tempfile.TemporaryDirectory()
