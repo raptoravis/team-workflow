@@ -724,6 +724,31 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
              for action in report["actions"] if action["kind"] == "wait_overlap"],
             [("review-conflict", ["VERIFY"], 1)],
         )
+        [notice] = io.comments["review-conflict"].values()
+        self.assertIn("本轮未派发独立评审", notice["content"])
+        self.assertIn("`VERIFY` 有 1 个候选文件重叠", notice["content"])
+        self.assertIn("最后更新满 30 分钟", notice["content"])
+        self.assertNotIn("review-independent", io.comments)
+
+        io.calls.clear()
+        report = self._run_dev(io)
+        self.assertTrue(any(a["kind"] == "wait_overlap" and a["issue"] == "review-conflict"
+                            for a in report["actions"]))
+        self.assertFalse(any(call[:3] == ("issue", "comment", "add") for call in io.calls))
+
+        # A genuinely different blocker is visible even when the stage is unchanged.
+        verify = io.issues["verify"]
+        verify["updated_at"] = (io.now() - timedelta(minutes=30)).isoformat()
+        replacement = io.add_issue(
+            "verify-next", status="in_review", priority="low", creator_id="agent-issue",
+            labels=("mtw:type:bug", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:verify:stage-1"),
+            metadata=verify["metadata"],
+        )
+        replacement["created_at"] = replacement["updated_at"] = io.now().isoformat()
+        report = self._run_dev(io)
+        self.assertTrue(any(a["kind"] == "wait_overlap" and a["earlier"] == ["VERIFY-NEXT"]
+                            for a in report["actions"]))
+        self.assertTrue(any("`VERIFY-NEXT`" in row["content"] for row in io.comments["review-conflict"].values()))
 
     def test_aged_review_reserves_files_only_when_dispatched(self):
         for age, retry, winner in ((179, False, "fresh"), (180, False, "aged"), (180, True, "fresh")):
