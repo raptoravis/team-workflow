@@ -28,7 +28,8 @@ class Cleanup(unittest.TestCase):
         self.addCleanup(profile.set, None)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
-        from repo_fixture import clone_fixture, seed_identity
+        from repo_fixture import clone_fixture, seed_identity, use_host_capabilities
+        use_host_capabilities(self)
         clone_fixture(self.repo)
         self.home = self.root / "controller" / ".multica" / "cache" / "test"
         args = argparse.Namespace(repo_dir=self.repo, state_dir=self.home, workspace="ws", project="p",

@@ -67,7 +67,10 @@ class ContractRunner(unittest.TestCase):
         self.assertLess(peak, 1024 * 1024)
 
     def test_interleaving_keeps_each_selected_case_once(self):
-        ids = [f"{mod}.Tests.test_{i}" for mod in ("test_native", "test_wizard", "test_light") for i in range(11)]
+        # Include an unknown integration module: adding tests must not require
+        # updating a hand-maintained list of expensive modules in the runner.
+        classes = ("test_native.Tests", "test_wizard.Unit", "test_wizard.EndToEnd", "test_new_git_integration.Tests")
+        ids = [f"{cls}.test_{i}" for cls in classes for i in range(11)]
         suite = unittest.TestSuite()
         for name in ids:
             case = unittest.FunctionTestCase(lambda: None)
@@ -75,7 +78,48 @@ class ContractRunner(unittest.TestCase):
             suite.addTest(case)
         chunks = contracts._build_chunks(suite)
         self.assertCountEqual([name for chunk in chunks for name in chunk], ids)
-        self.assertEqual(chunks[:2], [[ids[0]], [ids[11]]])
+        self.assertTrue(all(len(chunk) == 1 for chunk in chunks))
+        self.assertEqual(chunks[:8], [[ids[i]] for i in (0, 11, 22, 33, 1, 12, 23, 34)])
+
+    def test_cost_hints_prioritize_slow_cases_and_batch_only_known_fast_classes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "contract_costs.json").write_text(
+            '{"test_fast.Cases": 0.01, "test_slow.Cases": 5}', encoding="utf-8")
+        ids = [f"{name}.test_{i}" for name, count in (
+            ("test_fast.Cases", 11), ("test_slow.Cases", 2), ("test_new.Cases", 2)) for i in range(count)]
+        suite = unittest.TestSuite()
+        for name in ids:
+            case = unittest.FunctionTestCase(lambda: None)
+            case.id = lambda name=name: name
+            suite.addTest(case)
+        with patch.object(contracts, "TESTS_DIR", root):
+            chunks = contracts._build_chunks(suite)
+        self.assertCountEqual([name for chunk in chunks for name in chunk], ids)
+        self.assertEqual(chunks[:4], [[name] for name in ids[11:]])
+        self.assertEqual([len(chunk) for chunk in chunks[4:]], [8, 3])
+
+    def test_installation_host_probe_is_shared_but_results_and_overrides_are_isolated(self):
+        import execution_environment
+        import setup_workflow
+        observed = dict(version=1, os="linux", python="3.12.1", tools=["git"])
+        first, second = unittest.TestCase(), unittest.TestCase()
+        repo_fixture._host_capabilities.cache_clear()
+        try:
+            with patch.object(execution_environment, "local_capabilities", return_value=observed) as probe:
+                repo_fixture.use_host_capabilities(first)
+                result = setup_workflow.local_capabilities()
+                result["tools"].append("node")
+                repo_fixture.use_host_capabilities(second)
+                self.assertEqual(setup_workflow.local_capabilities(), observed)
+                probe.assert_called_once_with()
+                # Host discovery tests can still inject a different environment.
+                with patch.object(setup_workflow, "local_capabilities", return_value={}):
+                    self.assertEqual(setup_workflow.local_capabilities(), {})
+                self.assertEqual(setup_workflow.local_capabilities(), observed)
+        finally:
+            second.doCleanups()
+            first.doCleanups()
+            repo_fixture._host_capabilities.cache_clear()
 
     def test_independent_checkouts_do_not_change_seed_or_sibling(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
