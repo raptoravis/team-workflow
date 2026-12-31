@@ -7,6 +7,7 @@ import subprocess
 
 from dispatch_runtime import _paths
 import feature_catalog as catalog
+from exploration_policy import archive_reason, path_archive_reason, policy_from_catalog
 from native_contract import scope_digest, valid_sha
 import qa_paths
 from setup_workflow import git, repository_id
@@ -113,7 +114,7 @@ def read_quality(state):
         pass  # No usable ledger is different from zero coverage.
     delta = catalog.catalog_delta(state, index["head"], rev)
     return dict(tip=rev, baseline=index["head"], groups=groups, manifest=manifest, includes=includes,
-                catalog_behind=delta == "behind", catalog_delta=delta)
+                catalog_behind=delta == "behind", catalog_delta=delta, exploration=policy_from_catalog(index))
 
 
 def is_explore_intake_carrier(row):
@@ -154,9 +155,13 @@ def coverage(state, rows, source, now):
     manifest, includes = source["manifest"], source["includes"]
     doki = (state["repository"], state["branch"]) == qa_paths.DOKI
     totals, areas, gaps = Counter(), {}, []
+    policy = source.get("exploration") or policy_from_catalog({})
     for category, features in source["groups"].items():
         area = Counter()
         for feature in features:
+            if archive_reason(policy, category, feature):
+                area["archived"] += 1
+                continue
             fid, change = feature["id"], feature["commit"]
             entry = (manifest or {}).get(fid)
             auto = "unknown" if manifest is None else "missing"
@@ -171,7 +176,8 @@ def coverage(state, rows, source, now):
                     auto = "unverified"
             area["features"] += 1
             area["automated"] += auto == "covered"
-            paths = qa_paths.paths_for(feature, doki)
+            paths = [path for path in qa_paths.paths_for(feature, doki)
+                     if not path_archive_reason(policy, fid, path)]
             if paths and paths[0] and evidence.get((fid, None)):
                 area["feature_only"] += 1
             tested = 0

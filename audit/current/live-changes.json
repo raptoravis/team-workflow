@@ -11,13 +11,13 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
-    "live_sha256": "dfb24e834fe3a42ed82979c4505e9801b2b57133b95c2a74724117ba521514a6",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context."
+    "live_sha256": "8b61c9efbd4ae3050aba5dbf642c2428d7af7d529623f48bd06957db56bbc8d5",
+    "reason": "Use deterministic publisher_plan recommendations, continuous feature freshness and catalog archive exclusions. test_exploration_policy.py verifies retired features do not create missing-coverage work and newer features receive more rounds."
   },
   ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl": {
     "selected_sha256": "36454ad7726934651cd205d1243707fc15fbc5c013d17a29ca6b48d1c5a9a2b2",
-    "live_sha256": "284e32a6cab12e15d24844cc391e2597726996a8a7095aa7c89fc2eb3384217d",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context."
+    "live_sha256": "589440cf42dcdc94e1dcede381954841e36ad9a7429d62bf434a3581d66211cd",
+    "reason": "Keep catalog-owned archive rules and immutable introduced_commit during automated refresh. Publication guards and regression tests in test_feature_catalog.py prevent reactivation and refreshed introduction dates; test_exploration_policy.py verifies continuous freshness weighting."
   },
   ".agents/skills/multica-team-workflow/templates/publisher.tmpl": {
     "selected_sha256": "ccb569c11d30af58cc5cb03b03636099496c7446657179196fb5b21f2db13987",

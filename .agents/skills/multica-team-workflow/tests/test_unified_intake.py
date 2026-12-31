@@ -5,6 +5,7 @@ Step 2: Ticketed routing -> Featurebot (`mtw:type:catalog`, skips Review -> Veri
         Devbot (`bug`/`feature`/`opt`/`ci` -> Reviewbot -> Verifybot).
 """
 
+import base64
 import io
 import json
 import subprocess
@@ -707,8 +708,18 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
             labels=[contract.CONTROL_LABEL], desc=contract.control_description(scope),
             meta={"mtw_native_scope": scope, "mtw_dispatcher_id": "dispatch-1"},
         )
+        def gh(*args, parse_json=True):
+            if args == ("api", "repos/org/repo/git/ref/heads/main"):
+                return dict(object=dict(sha="a" * 40))
+            if len(args) == 2 and "/contents/.mtw/features/index.json?ref=" in args[1]:
+                doc = dict(format="mtw-features-v1", scope=scope, repository=cfg["repository"],
+                           branch="main", head="a" * 40, categories={})
+                return dict(type="file", content=base64.b64encode(json.dumps(doc).encode()).decode())
+            raise AssertionError(f"Unexpected gh call: {args}")
+
         io = native_dispatch.DispatcherIO(
             cli_fn=cli,
+            gh_fn=gh,
             now_fn=lambda: datetime(2026, 12, 24, 6, 0, 0, tzinfo=timezone.utc),
         )
         d = native_dispatch.NativeDispatcher(cfg, mode=mode, io=io)
@@ -915,6 +926,7 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         # Step 2: Dispatchbot (mode="dev") picks up the carrier and assigns it to Issuebot!
         io = native_dispatch.DispatcherIO(
             cli_fn=cli,
+            gh_fn=exp.io.gh,
             now_fn=lambda: datetime(2026, 12, 24, 6, 1, 0, tzinfo=timezone.utc),
         )
         disp = native_dispatch.NativeDispatcher(cfg, mode="dev", io=io)

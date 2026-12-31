@@ -31,6 +31,7 @@ import human_guidance
 import technical_handoff
 import rsi_queue
 import external_intake
+import exploration_policy
 from dispatch_recovery import issue_labels, issue_meta, parse_iso, parse_json_str
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -4255,6 +4256,9 @@ class NativeDispatcher:
 
         if role == "qa" and issue_meta(item).get(qa_paths.RESUME_KEY) != issue_meta(fresh).get(qa_paths.RESUME_KEY):
             return False
+        if not stage and (role in ("qa", "testcase") or QA_OPTIMIZATION_LABEL in issue_labels(fresh)):
+            if self._hold_archived_exploration(fresh):
+                return False
         isolated = self._isolated_case(fresh) if role == "qa" else None
         if isolated and not qa_paths.runner_supported(worker, isolated):
             return False
@@ -4337,6 +4341,9 @@ class NativeDispatcher:
                 claim["ci_mode"] = self.ci_policy["ci_mode"]
             if stage in ("mtw:verify:ci", "mtw:verify:stage-2", PR_MERGE_STAGE):
                 claim["ci_checks"] = self.ci_policy["ci_checks"]
+        archive = exploration_policy.archive_scope(getattr(self, "_exploration_policy", {}))
+        if archive and (role in ("qa", "testcase", "issue") or QA_OPTIMIZATION_LABEL in issue_labels(fresh)):
+            claim["exploration_archive"] = archive
         if extra_claim:
             claim.update(extra_claim)
         if item["id"] in self._trial_assignments:
@@ -6801,6 +6808,59 @@ class NativeDispatcher:
     # ------------------------------------------------------------------
     # QA lane (recover / fallback close / awaiting_deploy / feature rotation)
     # ------------------------------------------------------------------
+    def _exploration_catalog(self, sha):
+        if getattr(self, "_qa_catalog_sha", None) != sha:
+            self._qa_catalog = self._load_remote_features(sha)
+            self._qa_catalog_sha = sha
+        return self._qa_catalog
+
+    def _hold_archived_exploration(self, item):
+        """Hold unstarted automatic work; keep tickets and active handoffs intact."""
+        if not (issue_labels(item) & {TESTCASE_LABEL, QA_OPTIMIZATION_LABEL}
+                or is_explore_labels(issue_labels(item))):
+            return False
+        if issue_meta(item).get("mtw_native_scope") != self.scope:
+            return False
+        self._ensure_descriptions([item])
+        try:
+            groups = self._exploration_catalog(self._gh_branch_tip())
+        except (ValueError, RuntimeError, GitHubReadUnavailable):
+            self._note("exploration_policy_unavailable", issue=item["id"])
+            self.report["waiting"] += 1
+            return True
+        policy = getattr(self, "_exploration_policy", exploration_policy.policy_from_catalog({}))
+        if not any(policy[key] for key in exploration_policy.ARCHIVE_KEYS):
+            return False
+        ids = {feature["id"] for _, _, features in groups for feature in features}
+        selected = exploration_policy.issue_features(item, ids)
+        for category, _, features in groups:
+            for feature in features:
+                reason = exploration_policy.archive_reason(policy, category, feature)
+                fid = feature.get("id", "").strip()
+                if fid in selected and not reason and policy["archived_paths"]:
+                    try:
+                        marker = qa_paths.read_marker(item) if is_explore_labels(issue_labels(item)) else None
+                    except ValueError:
+                        return False  # The normal QA admission gate rejects damaged path markers.
+                    reason = exploration_policy.path_archive_reason(policy, fid, marker)
+                if reason and fid in selected:
+                    self.report.setdefault("archived_exploration", {})[item["id"]] = dict(feature=fid, reason=reason)
+                    self.report["waiting"] += 1
+                    return True
+        return False
+
+    def _exploration_scope_note(self, sha):
+        try:
+            self._exploration_catalog(sha)
+        except (ValueError, RuntimeError, GitHubReadUnavailable):
+            return ""
+        policy = getattr(self, "_exploration_policy", {})
+        rules = exploration_policy.archive_scope(policy)
+        if not rules:
+            return ""
+        return ("- **归档范围**：以下规则命中的功能及其创作、试玩链路不参与本轮审计、优化、测试或补测试；"
+                "保留历史记录，不据此新建工单。\nMTW_EXPLORATION_ARCHIVE " + compact_json(rules) + "\n")
+
     def _load_remote_features(self, sha):
         index_path = ".mtw/features/index.json"
         try:
@@ -6810,6 +6870,7 @@ class NativeDispatcher:
             data = self._gh_read_file_at_sha(sha, index_path)
         if catalog_read_identity(self.config, index_path, data, allow_scope_migration=True) is None:
             raise ValueError("Invalid feature catalog identity")
+        self._exploration_policy = exploration_policy.policy_from_catalog(data)
         catalog_scope = data["scope"]
         if data["format"] == "mtw-features-v1":
             groups = data.get("categories") or {}
@@ -6981,6 +7042,7 @@ class NativeDispatcher:
             f"- **审计代码范围**：`{mod}`（含其测试、文档、CI 作业与构建产物）\n"
             f"- **目标仓库与分支**：`{self.repository}` @ `{self.branch}`（派单时 HEAD：`{sha}`）\n\n"
             f"{budget_line('sweep')}\n"
+            f"{self._exploration_scope_note(sha)}"
             f"仓库只读，只用 git/gh 只读查询和授权测试环境；除模糊测试项外无需等待或核对线上网页部署。\n\n"
             f"## 维护清单（逐项完成，每项约 15 分钟）\n"
             f"{items}\n"
@@ -7080,16 +7142,14 @@ class NativeDispatcher:
             f"- **审计重点**：{lfocus}\n"
             f"- **目标仓库与分支**：`{self.repository}` @ `{self.branch}`（派单时 HEAD：`{sha}`）\n\n"
             f"{budget_line('refactor')}\n"
+            f"{self._exploration_scope_note(sha)}"
             f"无需等待或核对线上网页部署。仅有可核实收益（性能、内存/资源或代码质量优化：更直接、更简单、更少代码量且行为等价）时用 `--kind opt` 提 {QA_OPTIMIZATION_LABEL}，附实测 SHA、路径、符号、等价边界和验证方式。\n"
             f"{PERFORMANCE_INTAKE}\n"
         )
 
     def _select_next_qa_target(self, sha, all_qa_sessions):
         try:
-            if getattr(self, "_qa_catalog_sha", None) != sha:
-                self._qa_catalog = self._load_remote_features(sha)
-                self._qa_catalog_sha = sha
-            groups = self._qa_catalog
+            groups = self._exploration_catalog(sha)
         except Exception as error:
             import traceback
             self.report["qa_catalog_error"] = dict(type=type(error).__name__, stage=[
@@ -7156,8 +7216,20 @@ class NativeDispatcher:
             return workers[key]
 
         doki = (self.repository, self.branch) == qa_paths.DOKI
+        policy = getattr(self, "_exploration_policy", exploration_policy.policy_from_catalog({}))
+        if getattr(self, "_recent_feature_sha", None) != sha:
+            self._recent_feature_weights = exploration_policy.feature_weights(
+                self.config.get("repo_dir"), sha, policy, now=self.io.now())
+            self._recent_feature_sha = sha
+        weights = self._recent_feature_weights
+        active_ids = {feat["id"].strip() for cat, _, items in groups for feat in items
+                      if isinstance(feat.get("id"), str) and feat["id"].strip()
+                      and not exploration_policy.archive_reason(policy, cat, feat)}
+        counts = exploration_policy.feature_counts(all_qa_sessions, active_ids, policy, now=self.io.now())
         for cat, p_path, items in groups:
             for feat in items:
+                if exploration_policy.archive_reason(policy, cat, feat):
+                    continue
                 fid = (feat.get("id") or "").strip()
                 if not fid or fid in uncertain:
                     continue
@@ -7168,6 +7240,8 @@ class NativeDispatcher:
                     continue
                 prio_rank, prio_label = feature_priority_rank(cat, feat, p_path)
                 for path in paths:
+                    if exploration_policy.path_archive_reason(policy, fid, path):
+                        continue
                     key = (fid, path["id"] if path else None)
                     requested = qa_paths.isolated_case(fid, path, path["requires"] if path else []) if doki else None
                     capable = any(qa_paths.runner_supported(w, requested) for w in self._pool_status.get("qa", []))
@@ -7197,6 +7271,7 @@ class NativeDispatcher:
                         rank = (0, prio_rank, category_time, "")
                     else:
                         rank = (1, _qa_effective_revisit_key(last[seen_key], prio_rank), category_time)
+                    rank = (exploration_policy.exploration_score(feat, weights, counts), *rank)
                     if best is None or rank < best[0]:
                         best = (rank, dict(category=cat, part_path=p_path, feature=feat,
                                            path=path, worker=worker, priority=prio_label, priority_rank=prio_rank))
@@ -7576,7 +7651,10 @@ class NativeDispatcher:
             test_auth = self._probe_test_git_authorization()
             if test_auth:
                 state["test_git_authorization"] = test_auth
-            return publisher_plan.recommended_targets(state, summary, limit=5) or []
+            history = self._list_issues(include_closed=True)
+            history = [row for row in history if TESTCASE_LABEL in issue_labels(row)
+                       and issue_meta(row).get("mtw_native_scope") == self.scope]
+            return publisher_plan.recommended_targets(state, summary, limit=5, history=history) or []
         except Exception:
             return []
 
@@ -7740,6 +7818,7 @@ class NativeDispatcher:
                         f"- 重要度：`{prio}` ｜ 当前覆盖状态：`{status_tag}`",
                         f"- 分类：`{selected.get('category') or '-'}` ｜ 目标提交：`{tip}`",
                         f"- 建议测试层级：{', '.join(layers)}（按功能特性补齐单测、集成测试和/或 E2E，并更新 `.mtw/tests/manifest.json`）",
+                        f"- 归档排除路径：{', '.join(selected.get('excluded_paths') or []) or '无'}；仅补未归档功能，不恢复旧版归档创作或试玩链路。",
                         "",
                         "### 验收标准",
                         "- 严禁修改业务源码；仅允许在测试白名单路径与 `.mtw/tests/manifest.json` 内新增/修复用例。",

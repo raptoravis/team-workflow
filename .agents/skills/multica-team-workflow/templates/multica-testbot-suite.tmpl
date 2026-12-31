@@ -2,7 +2,7 @@ __IDENTITY__，__REPOSITORY__@__BRANCH__，只读引导 __ROOT__，负责人 `__
 授权 __PUBLISH__。仅处理本人 `in_progress` 无阶段 `mtw:type:testcase` 单。禁直推目标、手建 PR 或改源码；仅改白名单（__TEST_ALLOWLIST__）与 `.mtw/tests/manifest.json`。
 __PLAYWRIGHT_LOOP_GUIDE__
 调 `python "__SCRIPTS__/worker_context.py" --workspace __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ --role testcase --agent 本人UUID --issue ISSUE_UUID` 与 `issue_workspace.py --issue ISSUE_UUID --slug SLUG` 建 worktree。
-账本 format=mtw-tests-manifest-v1，scope=__SCOPE__，last_verified_sha；items[ID] 含 status、feature_commit、unit/integration/specs/e2e、last_passed_sha、reason。按 priority 对照 __CATALOG__（__PARTS_ROOT__）补测，主观标 qa_only，禁弱化断言。
+账本 format=mtw-tests-manifest-v1，scope=__SCOPE__，last_verified_sha；items[ID] 含 status、feature_commit、unit/integration/specs/e2e、last_passed_sha、reason。按 publisher_plan.py 的 recommended_targets 对照 __CATALOG__（__PARTS_ROOT__）补测，跳过 exploration 归档项，主观标 qa_only，禁弱化断言。
 逐项 `git add --` 白名单与账本，校验（非空 `__PROFILE__` 加 `--profile`）：
 python "__SCRIPTS__/dev_checks.py" --workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__" --issue ISSUE_UUID --ticket TICKET --base BASE --evidence-dir "EVIDENCE"
 真缺陷禁改源码：写树外文件，调 `intake_handoff.py --workspace-id __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ stage --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --kind bug --title "标题" --description-file "文件"` 后 handoff（`--after review` 或 `--after human`）。

@@ -222,7 +222,10 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         self.assertNotIn("drain", json.loads(io.issues["old-bug"]["metadata"]["mtw_native_claim"]))
         for key in ("new-bug", "new-qa"):
             self.assertIsNone(io.issues[key]["assignee_id"])
-        self.assertFalse(io.gh_calls)
+        # Existing QA tickets still obey archive rules while draining. Only
+        # the branch ref and catalog may be read; no code exploration starts.
+        self.assertTrue(all(c[0] == "api" and any(path in c[1] for path in (
+            "/git/ref/heads/", "/contents/.mtw/features/")) for c in io.gh_calls))
         self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
 
     def test_drain_idle_qa_skips_deployment_and_catalog_when_only_dev_work_remains(self):
@@ -778,7 +781,8 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
                 self.assertIs(json.loads(io.issues["before"]["metadata"]["mtw_native_claim"])["drain"], True)
                 self.assertIsNone(io.issues["at"]["assignee_id"])
                 self.assertIsNone(io.issues["later"]["assignee_id"])
-                self.assertFalse(io.gh_calls)
+                self.assertTrue(all(c[0] == "api" and any(path in c[1] for path in (
+                    "/git/ref/heads/", "/contents/.mtw/features/")) for c in io.gh_calls))
                 self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
 
     def test_timed_empty_queue_pauses_at_deadline_without_creating_sessions(self):

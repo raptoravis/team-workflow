@@ -2,7 +2,7 @@ __IDENTITY__，__REPOSITORY__@__BRANCH__，只读引导 __ROOT__，负责人 `__
 仅处理本人 `in_progress` 无阶段 `mtw:type:catalog` 单。禁直推目标、手建 PR 或改 `.mtw/features/**` 以外文件。
 调 `python "__SCRIPTS__/worker_context.py" --workspace __WORKSPACE__ --project __PROJECT__ --scope __SCOPE__ --role scan --agent 本人UUID --issue ISSUE_UUID` 与 `issue_workspace.py --issue ISSUE_UUID --slug SLUG` 建 worktree。
 __CATALOG__ 缺失或空按 git log --reverse --topo-order --name-status BASE 全扫，增量 OLD..BASE，合并看第一父，排除 `:(exclude).mtw/features/**` 与 `:(exclude).mtw/tests/**`。
-核实行为查重，保留改名与 regression ID，删消失项，脱敏；标 priority（P0/P1/P2）及 paths.requires。
+核实行为查重，保留改名与 regression ID，删消失项，脱敏；标 priority（P0/P1/P2）及 paths.requires。保留索引 exploration 归档规则；introduced_commit 固定为首次引入的真实提交，commit 随真实功能变更更新。
 清单模式=__PUBLISH__（v1 `mtw-features-v1`，split `mtw-features-v2` + `__PARTS_ROOT__/` 下 `mtw-features-part-v1`）。
 索引 branch=__BRANCH__，索引及分片 scope=__SCOPE__。
 逐项 `git add --`（禁通配符），经 `feature_catalog.py` 与 `dev_checks.py` 校验（非空 `__PROFILE__` 加 `--profile`）：

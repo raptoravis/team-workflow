@@ -7,6 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from exploration_policy import policy_from_catalog, preserve_archives
 from multica_api import current_session
 from native_contract import CATALOG_FORMAT, catalog_peer_branch, scope_digest
 from qa_paths import validate_paths
@@ -398,6 +399,7 @@ def catalog_needs_bootstrap(config, *, allow_local_ref=False):
 
 
 def validate_features(repo, rev, path, data):
+    policy_from_catalog(data)
     def sha(value):
         return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value)
 
@@ -417,6 +419,8 @@ def validate_features(repo, rev, path, data):
                 raise ValueError("Invalid or duplicate Scanbot feature")
             if "priority" in item and item["priority"] not in FEATURE_PRIORITIES:
                 raise ValueError("Invalid Scanbot feature priority")
+            if "introduced_commit" in item and not sha(item["introduced_commit"]):
+                raise ValueError("Invalid Scanbot feature introduced_commit")
             ids.add(item["id"].strip())
             validate_paths(item)
             if "regression" in item:
@@ -511,6 +515,19 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
             or any(data.get(k) != config[k] for k in ("repository", "branch"))):
         raise ValueError("Catalog identity does not match the selected grant and base")
     _, count = validate_features(repo, revision, path, data)
+    previous_path = path if git(repo, "ls-tree", base, "--", path) else legacy_catalog_path(config)
+    if git(repo, "ls-tree", base, "--", previous_path):
+        previous = read_catalog_file(repo, base, previous_path)
+        preserve_archives(policy_from_catalog(previous), policy_from_catalog(data))
+        def feature_map(doc, ref, doc_path):
+            groups = (split_categories(repo, ref, doc_path, doc) if doc.get("format") == "mtw-features-v2" and doc.get("parts")
+                      else doc.get("categories") or {})
+            return {feature["id"]: feature for features in groups.values() for feature in features}
+        current_features = feature_map(data, revision, path)
+        for fid, feature in feature_map(previous, base, previous_path).items():
+            if (fid in current_features and "introduced_commit" in feature
+                    and current_features[fid].get("introduced_commit") != feature["introduced_commit"]):
+                raise ValueError("Catalog refresh cannot rewrite feature introduced_commit")
     allowed = {path}
     if mode == "split":
         allowed.update(part_path(path, key) for key in data["parts"])
