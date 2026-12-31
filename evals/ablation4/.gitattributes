@@ -1,0 +1,8 @@
+# Frozen inputs retain exact bytes, including the Windows-generated JSON line endings.
+PREREGISTRATION.md -text
+probes.py -text
+run.py -text
+tasks.json -text whitespace=cr-at-eol
+results/key.json -text whitespace=cr-at-eol
+results/manifest.json -text whitespace=cr-at-eol
+results/transcripts.zip -text

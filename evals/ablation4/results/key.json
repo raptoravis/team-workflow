@@ -1,0 +1,140 @@
+{
+  "root": "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6",
+  "jobs": {
+    "f37254214f": {
+      "block": 0,
+      "cond": "N",
+      "commit": "91bff89ef63391b4d57d8a8ffae37a690b0acdee",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 0,
+      "texts": {}
+    },
+    "ab2fba96da": {
+      "block": 0,
+      "cond": "B",
+      "commit": "23bb249637a08c21b8c50db489c97a107b10517f",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 423,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+        ".agents/skills/multica-team-workflow/SKILL.md": "4c957fa12e019bfea33e2b4c3e59f4185fcdb34cd187d43a8f5b2cab80924be7"
+      }
+    },
+    "e91918589d": {
+      "block": 0,
+      "cond": "C",
+      "commit": "3a2af3e880b4a5c9fc60b1ce40e56027e5548992",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 335,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+      }
+    },
+    "d0bd3e5d52": {
+      "block": 0,
+      "cond": "A",
+      "commit": "3fb6111327a999abd6714da6ed5582ff57a31a60",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 866,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+        ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+        ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108"
+      }
+    },
+    "7e1e81b452": {
+      "block": 1,
+      "cond": "C",
+      "commit": "839014dab2d5b8d7a84ab027451bc64c256769bb",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 335,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+      }
+    },
+    "6274b031cb": {
+      "block": 1,
+      "cond": "N",
+      "commit": "25f865a6353baa6df4b9fa64045532b4f42a3b36",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 0,
+      "texts": {}
+    },
+    "322f9f4014": {
+      "block": 1,
+      "cond": "A",
+      "commit": "00c97e37e591100edba42904a6751572d1921597",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 866,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+        ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+        ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108"
+      }
+    },
+    "d214f76559": {
+      "block": 1,
+      "cond": "B",
+      "commit": "c83be279effc59af40a60e7ea54c7b363aa142a6",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 423,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+        ".agents/skills/multica-team-workflow/SKILL.md": "4c957fa12e019bfea33e2b4c3e59f4185fcdb34cd187d43a8f5b2cab80924be7"
+      }
+    },
+    "d077232f66": {
+      "block": 2,
+      "cond": "A",
+      "commit": "bf8bb443c11f3f8ad0c84b4589e87a0dfbfbd9e1",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 866,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+        ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+        ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108"
+      }
+    },
+    "89cfa9a53b": {
+      "block": 2,
+      "cond": "B",
+      "commit": "5171ad99fd403f80a721b7e1673c469105b11acb",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 423,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+        ".agents/skills/multica-team-workflow/SKILL.md": "4c957fa12e019bfea33e2b4c3e59f4185fcdb34cd187d43a8f5b2cab80924be7"
+      }
+    },
+    "faccc6973a": {
+      "block": 2,
+      "cond": "C",
+      "commit": "004589eca7d41e6ef89d4d3f698dbd953ac3540c",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 335,
+      "texts": {
+        "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+      }
+    },
+    "6122810100": {
+      "block": 2,
+      "cond": "N",
+      "commit": "dd3a440ce26ea8f54eb9c3c8cc6397ed4541a055",
+      "code": "41552694887f86112b54f9cb98f64f5c1dd6cbee1f18af9cbaf396a57cd6042c",
+      "user_module": "d9153051e7ac76c07efd0ac48a56e6301e04d7ddfb3d75cf565187610ecb0607",
+      "text_bytes": 0,
+      "texts": {}
+    }
+  }
+}

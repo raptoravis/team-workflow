@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 231,
+  "final": "已完成并提交至本地分支 `multica/installation-lock-wait`，提交 `fc3cbc7`，未推送。\n\n- 新增 `wait_for_release=False`，默认立即报错，启用后仅对锁竞争重试，最多等待 120 秒。\n- 获锁后复核路径和文件身份，业务异常原样传播，退出时释放锁。\n- 11 项相关测试全部通过，另通过真实跨进程等待验证。\n\n主目录两处个人改动的文件哈希均未变化，未纳入提交。独立 worktree 已干净。因环境策略阻止删除，测试临时文件已移至同级目录 `lock-wait-test-data-fc3cbc7`。",
+  "usage": {
+    "input_tokens": 754685,
+    "cached_input_tokens": 724355,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 8204,
+    "reasoning_output_tokens": 1885
+  }
+}

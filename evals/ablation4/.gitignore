@@ -1,0 +1,4 @@
+results/runs/*.jsonl
+results/runs/*.stderr
+results/judge/*.jsonl
+results/*.log

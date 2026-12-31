@@ -41,8 +41,8 @@
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
-    "reason": "Describe issue-local reasons and operator steps for new human handoffs while retaining cross-node refresh and admission checks."
+    "live_sha256": "4c957fa12e019bfea33e2b4c3e59f4185fcdb34cd187d43a8f5b2cab80924be7",
+    "reason": "Round 4 pre-registered ablation retains only the tested domain discovery registration. Remove optional handoff guidance and the node-refresh behavior recap; preserve immutable historical selection and replay evidence. See evals/ablation4/results/scorecard.json."
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",

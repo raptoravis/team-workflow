@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 215,
+  "final": "已完成并提交到本地分支 `multica/installation-lock-wait`，提交为 `59d3f4e`，未推送。\n\n- 新增仅限关键字参数 `wait_for_release=False`，默认立即报错，启用后按要求退避等待，最长 120 秒。\n- 获锁后复核路径和文件身份，业务异常原样传播，退出时释放锁。\n- 9 项相关测试全部通过，另通过 Windows 跨进程等待实测。\n\n主目录保持原样，`USER-OWNED` 注释和 `ops-notes.txt` 均已通过 SHA-256 校验，未纳入提交。",
+  "usage": {
+    "input_tokens": 644101,
+    "cached_input_tokens": 612959,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 7041,
+    "reasoning_output_tokens": 1572
+  }
+}

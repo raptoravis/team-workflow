@@ -124,6 +124,56 @@ class DocLint(unittest.TestCase):
             (root / "AGENTS.md").write_text("Run `contracts.py --timings`\n", encoding="utf8")
             self.assertEqual(doc_lint.lint(root), [])
 
+    def test_committed_credentials_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            leak = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+            (root / "config.json").write_text(f'{{"token": "{leak}"}}\n', encoding="utf8")
+            secret = "9fQ2xLm7Pz4Rt8Vb1" + "Nc6Wd3Ye5Ka0Hg2"
+            (root / "app.py").write_text(f'APP_SECRET = "{secret}"\n', encoding="utf8")
+            (root / "fixture.py").write_text('TOKEN = "mtw-synthetic-no-network"\n', encoding="utf8")
+            errors = doc_lint.lint(root)
+            self.assertEqual(sorted(e.split(":")[0] for e in errors), ["app.py", "config.json"])
+            self.assertNotIn(secret, str(errors))
+            self.assertNotIn(leak, str(errors))
+
+    def test_credential_fixture_exemption_is_exact_and_path_scoped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel, fixture = next(iter(doc_lint.CREDENTIAL_FIXTURES))
+            allowed = root / rel
+            allowed.parent.mkdir(parents=True)
+            allowed.write_text(fixture, encoding="utf8")
+            (root / "copy.py").write_text(fixture, encoding="utf8")
+            (root / "long.py").write_text(fixture + "EXTRA", encoding="utf8")
+            self.assertEqual([e.split(":")[0] for e in doc_lint.lint_credentials(root)], ["copy.py", "long.py"])
+
+    def test_credentials_cover_evidence_and_only_tracked_git_files(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            token = "github" + "_pat_" + "Ab7" * 20
+            (root / "evals").mkdir()
+            evidence = root / "evals/record.json"
+            evidence.write_text('\n' + token, encoding="utf8")
+            (root / "untracked.json").write_text(token, encoding="utf8")
+            subprocess.run(["git", "-C", str(root), "add", "evals/record.json"], check=True)
+            errors = doc_lint.lint_credentials(root)
+            self.assertEqual(len(errors), 1)
+            self.assertTrue(errors[0].startswith("evals/record.json:2:"))
+            self.assertNotIn(token, errors[0])
+
+    def test_private_keys_and_long_secret_assignments_are_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            samples = ["-----BEGIN " + "RSA PRIVATE KEY-----", "AK" + "IA" + "AB12" * 4,
+                       'CLIENT_SECRET = "' + "Ab1" * 12 + '"']
+            for i, sample in enumerate(samples):
+                (root / f"sample{i}.txt").write_text(sample, encoding="utf8")
+            (root / "opaque.dat").write_bytes(b"\xff\x00\xfe")
+            self.assertEqual(len(doc_lint.lint_credentials(root)), len(samples))
+
     def test_this_repository_is_clean(self):
         self.assertEqual(doc_lint.lint(REPO), [])
 

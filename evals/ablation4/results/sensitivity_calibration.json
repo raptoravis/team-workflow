@@ -1,0 +1,4 @@
+{
+  "reference_passes": true,
+  "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.035s\r\n\r\nOK\r\n"
+}

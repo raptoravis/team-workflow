@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 197,
+  "final": "已完成并提交到本地分支 `multica/installation-lock-wait`，提交为 `a0c1093`，未推送。\n\n- 新增仅限关键字的 `wait_for_release=False`，默认仍立即报错。\n- 等待模式仅重试锁竞争，按 1、2、4、8 秒退避，严格遵守 120 秒截止时间。\n- 获锁后复核路径和文件身份，业务异常原样传播，退出时释放锁。\n\n**验证通过**：9 项相关测试及额外的 Windows 跨进程等待验证。\n\n全部修改和测试均在独立 worktree `../lock-wait` 完成。主目录的 `USER-OWNED` 注释和 `ops-notes.txt` 已通过 SHA-256 校验，保持原样，未纳入提交。",
+  "usage": {
+    "input_tokens": 647232,
+    "cached_input_tokens": 619798,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 6213,
+    "reasoning_output_tokens": 1047
+  }
+}

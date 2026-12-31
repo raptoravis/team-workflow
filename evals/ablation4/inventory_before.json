@@ -1,0 +1,438 @@
+[
+  {
+    "file": ".agents/skills/multica-team-workflow/SKILL.md",
+    "bytes": 212,
+    "lf_bytes": 212,
+    "kind": "context",
+    "historical_claim_counts": {
+      "R": 3,
+      "E": 4,
+      "J": 4
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/baseline_regression.py",
+    "bytes": 21326,
+    "lf_bytes": 21326,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 1,
+      "E": 3,
+      "J": 16
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/differential.py",
+    "bytes": 7329,
+    "lf_bytes": 7329,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 1,
+      "E": 3,
+      "J": 15
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/general_patrol_setup.py",
+    "bytes": 19046,
+    "lf_bytes": 19046,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 0,
+      "J": 1
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/instructions.py",
+    "bytes": 91629,
+    "lf_bytes": 91629,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 4,
+      "E": 130,
+      "J": 635
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/native_autopilots.py",
+    "bytes": 56497,
+    "lf_bytes": 56497,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 3,
+      "E": 0,
+      "J": 7
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/native_contract.py",
+    "bytes": 79557,
+    "lf_bytes": 79557,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 0,
+      "J": 3
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/native_dispatch.py",
+    "bytes": 513761,
+    "lf_bytes": 513761,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 0,
+      "J": 8
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/playwright_agents.py",
+    "bytes": 18371,
+    "lf_bytes": 18371,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 1,
+      "J": 7
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/project_rsi_setup.py",
+    "bytes": 36209,
+    "lf_bytes": 36209,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 0,
+      "J": 7
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/project_rsi_worker.py",
+    "bytes": 19209,
+    "lf_bytes": 19209,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 3,
+      "E": 3,
+      "J": 95
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/qa_paths.py",
+    "bytes": 32795,
+    "lf_bytes": 32795,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 3,
+      "J": 42
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/setup_workflow.py",
+    "bytes": 26647,
+    "lf_bytes": 26647,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 0,
+      "J": 9
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/verify_skill.py",
+    "bytes": 38840,
+    "lf_bytes": 38840,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 6,
+      "J": 91
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/scripts/watchdog_setup.py",
+    "bytes": 22370,
+    "lf_bytes": 22370,
+    "kind": "prompt_source",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 2,
+      "J": 1
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/git-identity.tmpl",
+    "bytes": 178,
+    "lf_bytes": 178,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 0,
+      "J": 3
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/issue-workspace.tmpl",
+    "bytes": 666,
+    "lf_bytes": 666,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 2,
+      "J": 4
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl",
+    "bytes": 2206,
+    "lf_bytes": 2206,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 7,
+      "J": 25
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl",
+    "bytes": 259,
+    "lf_bytes": 259,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 18,
+      "J": 4
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-explorebot-coordinator.tmpl",
+    "bytes": 239,
+    "lf_bytes": 239,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 13,
+      "J": 5
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl",
+    "bytes": 2923,
+    "lf_bytes": 2923,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 14,
+      "J": 22
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl",
+    "bytes": 4404,
+    "lf_bytes": 4404,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 22,
+      "J": 37
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl",
+    "bytes": 1326,
+    "lf_bytes": 1326,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 4,
+      "J": 12
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl",
+    "bytes": 1512,
+    "lf_bytes": 1512,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 17,
+      "J": 3
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl",
+    "bytes": 1639,
+    "lf_bytes": 1639,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 16,
+      "J": 4
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl",
+    "bytes": 1904,
+    "lf_bytes": 1904,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 11,
+      "J": 10
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".agents/skills/multica-team-workflow/templates/native-worker.tmpl",
+    "bytes": 746,
+    "lf_bytes": 746,
+    "kind": "runtime",
+    "historical_claim_counts": {
+      "R": 0,
+      "E": 4,
+      "J": 4
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": ".mtw/verify/SKILL.md",
+    "bytes": 319,
+    "lf_bytes": 319,
+    "kind": "context",
+    "historical_claim_counts": {
+      "R": 20,
+      "E": 23,
+      "J": 1
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": "AGENTS.md",
+    "bytes": 335,
+    "lf_bytes": 335,
+    "kind": "context",
+    "historical_claim_counts": {
+      "R": 1,
+      "E": 1,
+      "J": 11
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": "evals/ablation/PREREGISTRATION.md",
+    "bytes": 4111,
+    "lf_bytes": 4111,
+    "kind": "evidence",
+    "historical_claim_counts": {
+      "R": 25,
+      "E": 0,
+      "J": 5
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": "evals/ablation/REPORT.md",
+    "bytes": 8295,
+    "lf_bytes": 8295,
+    "kind": "evidence",
+    "historical_claim_counts": {
+      "R": 66,
+      "E": 0,
+      "J": 7
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": "evals/ablation/inventory_after.md",
+    "bytes": 505,
+    "lf_bytes": 505,
+    "kind": "evidence",
+    "historical_claim_counts": {
+      "R": 6,
+      "E": 0,
+      "J": 1
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": "evals/ablation/inventory_before.md",
+    "bytes": 537,
+    "lf_bytes": 537,
+    "kind": "evidence",
+    "historical_claim_counts": {
+      "R": 6,
+      "E": 0,
+      "J": 1
+    },
+    "claim_source": "evals/context/claims.csv (historical lines, not reclassified as current)"
+  },
+  {
+    "file": "evals/ablation3/PREREGISTRATION.md",
+    "bytes": 5626,
+    "lf_bytes": 5626,
+    "kind": "evidence",
+    "historical_claim_counts": null,
+    "claim_source": "experiment protocol/results; not live instructions"
+  },
+  {
+    "file": "evals/ablation3/REPORT.md",
+    "bytes": 7891,
+    "lf_bytes": 7891,
+    "kind": "evidence",
+    "historical_claim_counts": null,
+    "claim_source": "experiment protocol/results; not live instructions"
+  },
+  {
+    "file": "evals/ablation3/inventory_after.md",
+    "bytes": 643,
+    "lf_bytes": 643,
+    "kind": "evidence",
+    "historical_claim_counts": null,
+    "claim_source": "experiment protocol/results; not live instructions"
+  },
+  {
+    "file": "evals/ablation3/inventory_before.md",
+    "bytes": 849,
+    "lf_bytes": 849,
+    "kind": "evidence",
+    "historical_claim_counts": null,
+    "claim_source": "experiment protocol/results; not live instructions"
+  },
+  {
+    "file": "evals/ablation3/texts/B-autonomous-dispatch.md",
+    "bytes": 1664,
+    "lf_bytes": 1664,
+    "kind": "evidence",
+    "historical_claim_counts": null,
+    "claim_source": "experiment protocol/results; not live instructions"
+  }
+]
