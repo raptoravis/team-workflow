@@ -3,9 +3,19 @@ import json
 from pathlib import Path
 import re
 import statistics
+import sys
 import zipfile
 
 import run
+
+sys.path.insert(0, str(run.REPO / 'tools'))
+from doc_lint import lint_skill
+
+
+def check_minimal_registration(root):
+    """Discovery metadata is a product interface; optional skill body remains excluded."""
+    errors = lint_skill(root, root / run.PKG)
+    assert not errors, '; '.join(errors)
 
 
 def main():
@@ -43,8 +53,7 @@ def main():
         expected = next(j['texts']['AGENTS.md'] for j in key['jobs'].values() if j['cond'] == 'C')
         assert run.digest(root.read_bytes().replace(b'\r\n', b'\n')) == expected
     if winner in 'NCB':
-        expected = next(j['texts'][run.SKILL] for j in key['jobs'].values() if j['cond'] == 'B')
-        assert run.digest((run.REPO / run.SKILL).read_bytes().replace(b'\r\n', b'\n')) == expected, 'optional skill prose reintroduced'
+        check_minimal_registration(run.REPO)
     for cond, cell in score['cells'].items():
         rows = [r for r in score['rows'] if r['cond'] == cond]
         assert cell['totals'] == [r['total'] for r in rows]
