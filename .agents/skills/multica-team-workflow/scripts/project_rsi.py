@@ -88,7 +88,7 @@ def open_issues(state, api, fields=FIELDS):
 
 
 def control(state, api, now, *, drain_ids=()):
-    """Only the initial scan (None) or work bound to this automatic batch may run after hours."""
+    """Only the initial scan (None) or work bound to this drain batch (automatic or manual) may run after hours."""
     row = api("issue", "get", state["control_issue"])
     meta = row.get("metadata") or {}
     scope = scope_digest(state)
@@ -109,7 +109,7 @@ def control(state, api, now, *, drain_ids=()):
         return meta, "非工作时段或正在收尾"
     if window and window.get("mode") == "drain":
         batch = queue_drain.current(meta)
-        if (not queue_drain.automatic(batch) or not batch["issue_ids"]
+        if (not queue_drain.rsi_open(batch) or not batch["issue_ids"]
                 or drain_ids is not None and (not drain_ids or not set(drain_ids).issubset(batch["issue_ids"]))):
             return meta, "非工作时段或正在收尾"
     return meta, None
@@ -537,7 +537,7 @@ def scan(home, state, api, now, *, scheduled=False, authorize=None, observed_ope
     meta, held = control(state, api, now, drain_ids=None)
     window = (queue_drain.current(meta)
               if (work_window_summary(meta.get(WORK_WINDOW_KEY), now=now) or {}).get("mode") == "drain" else None)
-    batch = set(window["issue_ids"]) if queue_drain.automatic(window) else None
+    batch = set(window["issue_ids"]) if queue_drain.rsi_open(window) else None
     if not held:
         held, can_wake = dispatch_state(state, api, now)
     else:

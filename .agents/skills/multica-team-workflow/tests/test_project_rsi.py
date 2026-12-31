@@ -205,7 +205,10 @@ class ProjectRSI(unittest.TestCase):
                           for i in ("other", "late"))
         self.assertTrue(rsi.control(self.state, self.api, self.now, drain_ids=["late"])[1])
         self.assertTrue(rsi.control(self.state, self.api, self.now)[1])
-        for change in (dict(origin="manual"), dict(state="paused"), dict(issue_ids=[])):
+        with patch.dict(meta, {rsi.WORK_WINDOW_KEY: json.dumps(dict(window, origin="manual"))}):
+            self.assertIsNone(rsi.control(self.state, self.api, self.now, drain_ids=["i"])[1])
+            self.assertTrue(rsi.control(self.state, self.api, self.now, drain_ids=["late"])[1])
+        for change in (dict(state="paused"), dict(issue_ids=[])):
             with patch.dict(meta, {rsi.WORK_WINDOW_KEY: json.dumps(dict(window, **change))}):
                 self.assertTrue(self.scan(False)["hold"])
         for key in ("mtw_native_maintenance", "mtw_native_operator_hold", "mtw_native_drain_closing"):

@@ -142,8 +142,12 @@ class RsiFirst(unittest.TestCase):
         self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
         self.assertEqual(progress()["deferred"], {self.item["identifier"]: "need_human"})
 
-    def test_manual_drain_and_snapshot_fence_do_not_admit_rsi(self):
-        for change in (dict(origin="manual"), dict(state="paused"), dict(issue_ids=["other"])):
+    def test_manual_drain_admits_snapshot_rsi_but_fence_still_holds(self):
+        window = dict(state="armed", mode="drain", origin="manual", issue_ids=["feature"])
+        self.d._control_meta[nd.WORK_WINDOW_KEY] = nd.encode_work_window(window)
+        self.assertTrue(queue.allowed(self.d, "feature"))
+        self.assertFalse(queue.allowed(self.d, "outside"))
+        for change in (dict(state="paused"), dict(issue_ids=["other"])):
             window = dict(state="armed", mode="drain", origin="schedule", issue_ids=["feature"])
             window.update(change)
             self.d._control_meta[nd.WORK_WINDOW_KEY] = nd.encode_work_window(window)
