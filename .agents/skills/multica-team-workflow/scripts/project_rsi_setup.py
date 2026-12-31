@@ -106,7 +106,7 @@ def sync_installation(home, requested, cli, *, force=False):
         print(REPAIR_TITLE, result["reasoning"]["status"])
 
 
-def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=False):
+def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=False, follow_general=False):
     """Use General when available, otherwise reuse the existing dispatcher model."""
     e = b.get("engineer", {})
     general = next((a for a in state["agents"] if a["role"] == "Generalbot"), None)
@@ -116,6 +116,11 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
     require(runtime and runtime["status"] == "online", "既有模型运行时离线")
     desired = repair_instructions(scripts, state)
     args = list(model.get("custom_args") or [])
+    if e and not follow_general:
+        bound_agent, _ = check_engineer(b, state, cli)
+        runtime = next((r for r in cli("runtime", "list") if r["id"] == e["runtime"]), None)
+        require(runtime and runtime["status"] == "online", "既有分析运行时离线")
+        args = list(bound_agent.get("custom_args") or [])
     for index in range(len(args) - 2, -1, -1):
         if args[index] == "-c" and args[index+1].startswith("sandbox_workspace_write.writable_roots="):
             del args[index:index+2]
@@ -135,6 +140,24 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
         e["agent"] = result.get("agent", result)["id"]
         b["engineer"] = e
         save(home / BINDING, b)
+    elif follow_general:
+        agent, _ = check_engineer(b, state, cli)
+        require(agent["status"] == "idle", "分析节点仍在运行，请等待其提交后切换模型")
+        settings = dict(runtime=model["runtime_id"], model=model["model"],
+                        thinking_level=model.get("thinking_level") or "", custom_args=args)
+        if any(e.get(k) != value for k, value in settings.items()):
+            cli("agent", "update", e["agent"], "--runtime-id", settings["runtime"],
+                "--model", settings["model"], "--thinking-level", settings["thinking_level"],
+                "--custom-args", json.dumps(args))
+            saved = cli("agent", "get", e["agent"])
+            expected = dict(runtime_id=settings["runtime"], model=settings["model"],
+                            thinking_level=settings["thinking_level"], custom_args=args)
+            require(all(saved.get(k) == value for k, value in expected.items())
+                    and all(saved.get(k) == agent.get(k) for k in
+                            ("id", "name", "owner_id", "workspace_id", "instructions", "permission_mode", "max_concurrent_tasks")),
+                    "分析节点模型切换回读失败")
+            e.update(settings)
+            save(home / BINDING, b)
     if not e.get("rule"):
         result = cli("autopilot", "create", "--title", REPAIR_TITLE, "--project", state["project"], "--mode", "run_only",
                      "--agent", e["agent"], "--description", e["prompt"])
@@ -330,7 +353,8 @@ def repair_permissions(binding, worktrees, push):
 
 
 def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objective_file=None, unattended_validation=False, queue=False,
-              requested=None, force=False, repair_worktrees=None, project_repairs=None, repair_push=None, sync_members=None):
+              requested=None, force=False, repair_worktrees=None, project_repairs=None, repair_push=None, sync_members=None,
+              follow_general=False):
     # A processing pass acquires the installation lock only around deployment.
     # Holding it here would make the same pass's non-reentrant deploy lock fail.
     lock_target = home / "project-rsi-admin" if operation == "run" else home
@@ -341,6 +365,7 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
         scope = scope_digest(state)
         binding = load_runner_binding(home, state, filename=BINDING, title=TITLE, state_keys=KEYS) or {}
         require(sync_members is None or operation == "sync", "成员同步授权仅支持 sync")
+        require(not follow_general or operation == "sync", "模型切换仅支持 sync")
         if operation == "wizard":
             operation = installation_operation(home, binding, requested)
             if operation is None or (operation == "disable" and not binding):
@@ -429,6 +454,10 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                       cron=CRON, enabled=False, candidate=runtime_scripts(home, apply=False).parent.name,
                       **permissions,
                       project_repairs=binding.get("project_repairs", False) if project_repairs is None else project_repairs)
+        if follow_general:
+            general = next((a for a in state["agents"] if a["role"] == "Generalbot"), None)
+            target = cli("agent", "get", general["agent_id"] if general else state["embedded"]["dispatcher_agent"])
+            result["planned_engineer"] = {k: target.get(k) for k in ("runtime_id", "model", "thinking_level")}
         if operation in ("enable", "sync") and binding.get("autopilot") and binding.get("engineer", {}).get("rule"):
             result["agent_names"] = [dict(id=node["agent"], current=agent["name"], desired=name)
                                      for node, agent, name in agent_name_plan(state, binding, cli)]
@@ -459,7 +488,8 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                     if project_repairs is not None:
                         binding["project_repairs"] = project_repairs
                     provision(home, state, binding, scripts, cli)
-                    provision_engineer(home, state, binding, scripts, cli, activate=activate_repair, force=force)
+                    provision_engineer(home, state, binding, scripts, cli, activate=activate_repair, force=force,
+                                       follow_general=follow_general)
                     sync_agent_names(home, state, binding, cli)
                     binding.pop("setup_pending", None)
                     if members:
@@ -527,6 +557,7 @@ def main(argv=None):
                    help="sync 直接刷新已绑定节点的运行版本，保留在途任务及规则暂停状态。改名需节点空闲")
     p.add_argument("--state-dir", type=Path, required=True)
     p.add_argument("--apply", action="store_true")
+    p.add_argument("--follow-general", action="store_true", help="仅配合 sync，显式将空闲 RSI 分析节点切换到 General 的 Runtime、模型和推理强度")
     p.add_argument("--project-repairs", action=argparse.BooleanOptionalAction, default=None,
                    help="授权 RSI 在原工单登记的本机 worktree 修复业务代码，保留原交付流水线与 Git 授权")
     p.add_argument("--sync-members", action=argparse.BooleanOptionalAction, default=None,
@@ -557,7 +588,7 @@ def main(argv=None):
                            objective_file=args.objective_file.absolute() if args.objective_file else None,
                            unattended_validation=args.unattended_validation, queue=args.queue,
                            repair_worktrees=args.repair_worktrees, project_repairs=args.project_repairs, repair_push=args.repair_push,
-                           sync_members=args.sync_members)
+                           sync_members=args.sync_members, follow_general=args.follow_general)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as exc:
         if isinstance(exc, ValueError):

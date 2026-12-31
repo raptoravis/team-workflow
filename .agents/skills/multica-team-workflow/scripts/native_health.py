@@ -200,6 +200,13 @@ def unresolved_quota_failures(rows):
     return [row for row in failures if last_completed is None or run_time(row) >= last_completed]
 
 
+def quota_assessment(state, lane, rule_id, rows, metadata, now):
+    from quota_recovery import pending
+    failures = unresolved_quota_failures(rows)
+    probes = pending(state or {}, lane, rule_id, failures, metadata, now)
+    return [r for r in failures if r not in probes], probes
+
+
 def _waiting_after_resume(state, lane, rule_id, now, timeout):
     # Only a confirmed paused -> active transition starts this clock. A new
     # window, an awaiting_run flag or a completed Run under hold proves nothing.
@@ -331,12 +338,25 @@ def health_summary(state, plans, histories, metadata, now=None):
             latest_completed_age = (now - completed_dt).total_seconds()
         error = settled.get("failure_reason") if settled and settled["status"] == "failed" else None
         # A different failure is useful diagnostic information, not proof of quota recovery.
-        if unresolved_quota_failures(terminal):
+        quota_failures, probes = quota_assessment(state, lane, plan.get("id"), terminal, metadata, now)
+        if quota_failures:
             blockers.append("provider_quota:" + lane)
+        if probes:
+            result.setdefault("quota_recovery_pending", {})[lane] = [r["id"] for r in probes]
+            waiting.append(lane)
         if error and not quota_failure(error):
             blockers.append("latest_run_failed:" + lane)
+        historical_schedule_failure = False
         if scheduled in ("failed", "timed_out", "canceled", "cancelled") and not error:
-            blockers.append("scheduled_run_failed:" + lane)
+            failures = [r for r in ordered if r.get("source") == "schedule" and r.get("status") in
+                        ("failed", "timed_out", "canceled", "cancelled")]
+            historical_schedule_failure = bool(
+                lane in ("dev", "qa", "qa_handoff") and heartbeat_state == "fresh" and completed and failures
+                and all(quota_failure(r.get("failure_reason")) for r in failures)
+                and run_time(completed[-1]) > max(run_time(r) for r in failures)
+                and datetime.fromisoformat(heartbeat.replace("Z", "+00:00")) >= run_time(completed[-1]))
+            if not historical_schedule_failure:
+                blockers.append("scheduled_run_failed:" + lane)
         read_only = lane.startswith("general_") or (
             (lane == "scan" and state.get("scan_git_authorization", {}).get("publish") == "deny")
             or (lane == "test" and state.get("test_git_authorization", {}).get("publish") == "deny")
@@ -392,6 +412,8 @@ def health_summary(state, plans, histories, metadata, now=None):
             latest_completed_age_seconds=latest_completed_age)
         if latest_completed_hint is not None:
             lane_summary["latest_completed_hint"] = latest_completed_hint
+        if historical_schedule_failure:
+            lane_summary["historical_scheduled_failure"] = True
         if recent_blocker_hint is not None:
             lane_summary["recent_blocker_hint"] = recent_blocker_hint
         if baseline_blocked is not None:
@@ -404,7 +426,7 @@ def health_summary(state, plans, histories, metadata, now=None):
     result.update(pending_or_running=pending, blockers=blockers,
         status="paused" if paused else "degraded" if blockers or result["operator_hold"] else "active")
     if waiting:
-        result["waiting_after_resume"] = waiting
+        result["waiting_after_resume"] = list(dict.fromkeys(waiting))
         if result["status"] == "active":
             result["status"] = "awaiting_run"
     return result

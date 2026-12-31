@@ -20,6 +20,67 @@ from setup_workflow import WORKFLOW_VERSION
 
 
 class ProjectRSI(unittest.TestCase):
+    def test_explicit_follow_general_switches_runtime_model_and_provider_args(self):
+        engineer = dict(agent="repair", runtime="agy", rule="repair-rule", instructions="repair",
+                        custom_args=[], model="gemini", thinking_level="")
+        binding = dict(engineer=engineer)
+        state = dict(owner="owner", workspace="ws", agents=[dict(role="Generalbot", agent_id="general")])
+        bound = dict(id="repair", status="idle", custom_args=[], name="repair", owner_id="owner", workspace_id="ws",
+                     instructions="repair", permission_mode="private", max_concurrent_tasks=1)
+        general = dict(id="general", owner_id="owner", workspace_id="ws", runtime_id="codex", model="gpt-6.2-sol",
+                       thinking_level="medium", custom_args=["-c", "windows.sandbox=\"unelevated\""])
+        updates = []
+
+        def api(*args):
+            if args == ("agent", "get", "general"):
+                return general
+            if args == ("agent", "get", "repair"):
+                return dict(bound)
+            if args == ("runtime", "list"):
+                return [dict(id="codex", provider="codex", status="online")]
+            if args[:3] == ("agent", "update", "repair"):
+                updates.append(args)
+                for flag, key in (("--runtime-id", "runtime_id"), ("--model", "model"), ("--thinking-level", "thinking_level")):
+                    bound[key] = args[args.index(flag) + 1]
+                bound["custom_args"] = json.loads(args[args.index("--custom-args") + 1])
+                return dict(bound)
+            self.fail(f"Unexpected mutation or read: {args[:2]}")
+
+        with patch.object(setup, "repair_instructions", return_value="repair"), \
+                patch.object(setup, "check_engineer", side_effect=lambda *a: (dict(bound), dict(status="active"))), \
+                patch.object(setup, "sync_bound_avatar"):
+            setup.provision_engineer(self.home, state, binding, Path(setup.__file__).parent, api,
+                                     activate=False, follow_general=True)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual((engineer["runtime"], engineer["model"], engineer["thinking_level"]),
+                         ("codex", "gpt-6.2-sol", "medium"))
+        self.assertIn("windows.sandbox=\"unelevated\"", engineer["custom_args"])
+        self.assertTrue(any("project-rsi-cases" in arg for arg in engineer["custom_args"]))
+
+    def test_sync_preserves_engineer_provider_args_after_general_switch(self):
+        engineer = dict(agent="repair", runtime="agy", rule="repair-rule", instructions="repair",
+                        custom_args=[], model="gemini", thinking_level="")
+        binding = dict(engineer=engineer)
+        state = dict(owner="owner", workspace="ws", agents=[dict(role="Generalbot", agent_id="general")])
+        bound = dict(id="repair", status="idle", custom_args=[])
+        general = dict(id="general", owner_id="owner", workspace_id="ws", runtime_id="codex",
+                       custom_args=["-c", "sandbox_mode=\"danger-full-access\""])
+
+        def api(*args):
+            if args == ("agent", "get", "general"):
+                return general
+            if args == ("runtime", "list"):
+                return [dict(id="codex", provider="codex", status="online"),
+                        dict(id="agy", provider="antigravity", status="online")]
+            self.fail(f"Unexpected mutation or read: {args[:2]}")
+
+        with patch.object(setup, "repair_instructions", return_value="repair"), \
+                patch.object(setup, "check_engineer", return_value=(bound, dict(status="active"))), \
+                patch.object(setup, "sync_bound_avatar"):
+            setup.provision_engineer(self.home, state, binding, Path(setup.__file__).parent, api, activate=False)
+        self.assertEqual(engineer["runtime"], "agy")
+        self.assertEqual(engineer["custom_args"], [])
+
     def test_runtime_scope_failure_has_actionable_hint_without_raw_exception_text(self):
         import project_rsi_runtime as runtime
         with patch('runtime_bundle.installed_home', side_effect=runtime.GrantScopeChanged('private diagnostic')):
