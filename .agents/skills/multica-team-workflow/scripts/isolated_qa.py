@@ -59,7 +59,11 @@ HISTORICAL_REVIEW = "historical-reviewed-release"
 ROOM_IDENTITY = "v3-room-identity"
 DIALOGUE_CONTINUITY = "dialogue-continuity"
 CONDITIONAL_WORLDBOOK = "conditional-worldbook"
-BACKEND_ONLY_MATRICES = frozenset({CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY, CONDITIONAL_WORLDBOOK})
+PRIVATE_PLAYTEST = "private-playtest"
+BACKEND_ONLY_MATRICES = frozenset({
+    CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY,
+    CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST,
+})
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
     "test_preparation_reads_storage_when_another_worker_committed": ("operation-view", "ordinary-content"),
@@ -149,6 +153,27 @@ CONDITIONAL_WORLDBOOK_CASES = (
     "test_mtw_conditional_worldbook_conditions_and_budget",
     "test_mtw_conditional_worldbook_isolation_and_fault_recovery",
 )
+PRIVATE_PLAYTEST_UPSTREAM_NODES = (
+    "test_empty_entry_is_database_only_and_does_not_create_saves_or_quota",
+    "test_entry_preserves_backup_damaged_digest_and_high_slots_without_repair",
+    "test_entry_checks_current_version_status_without_rejecting_checkpoint_drafts",
+    "test_entry_rechecks_guest_ownership_and_hides_missing_versions",
+    "test_entry_rechecks_membership_and_preserves_account_avatar_and_save_isolation",
+    "test_entry_presentation_omits_logical_assets_and_private_metadata",
+)
+PRIVATE_PLAYTEST_CASES = (
+    "test_empty_entry_is_database_only_and_does_not_create_saves_or_quota",
+    "test_entry_preserves_backup_damaged_digest_and_high_slots_without_repair",
+    "test_entry_checks_current_version_status_without_rejecting_checkpoint_drafts[draft]",
+    "test_entry_checks_current_version_status_without_rejecting_checkpoint_drafts[rejected]",
+    "test_entry_checks_current_version_status_without_rejecting_checkpoint_drafts[published]",
+    "test_entry_checks_current_version_status_without_rejecting_checkpoint_drafts[archived]",
+    "test_entry_rechecks_guest_ownership_and_hides_missing_versions",
+    "test_entry_rechecks_membership_and_preserves_account_avatar_and_save_isolation",
+    "test_entry_presentation_omits_logical_assets_and_private_metadata",
+    "test_mtw_private_playtest_content_and_save_isolation",
+    "test_mtw_private_playtest_permissions_and_fault_recovery",
+)
 FIXED_CASES = {
     "interaction-consent": ("test_consent_flow[refuse]", "test_consent_flow[agree]",
                             "test_consent_controls_real_delivery_and_replay_cannot_duplicate",
@@ -156,6 +181,7 @@ FIXED_CASES = {
                             "test_stale_consent_request_cannot_apply_after_revision_changes"),
     DIALOGUE_CONTINUITY: DIALOGUE_CONTINUITY_CASES,
     CONDITIONAL_WORLDBOOK: CONDITIONAL_WORLDBOOK_CASES,
+    PRIVATE_PLAYTEST: PRIVATE_PLAYTEST_CASES,
     ROOM_IDENTITY: ROOM_CASES,
     HISTORICAL_REVIEW: HISTORY_CASES,
     CAPACITY_MIGRATION: CAPACITY_CASES,
@@ -178,6 +204,10 @@ PYTEST = {
     CONDITIONAL_WORLDBOOK: [
         "test_v3_opening.py::test_book_315",
         "test_mtw_conditional_worldbook.py",
+    ],
+    PRIVATE_PLAYTEST: [
+        *("test_playtest_entry.py::" + name for name in PRIVATE_PLAYTEST_UPSTREAM_NODES),
+        "test_mtw_private_playtest.py",
     ],
     ROOM_IDENTITY: ["creator/test_v3_framework_preserves_draft_edits.py::" + name for name in ROOM_CASES],
     HISTORICAL_REVIEW: ["test_historical_save_api_pinning.py::test_bootstrap_pins_historical_non_host_and_host_without_rewriting", "test_mtw_reviewed_history.py"],
@@ -2822,6 +2852,427 @@ def _validate_conditional_worldbook_proof(proof_path):
     return by_case
 
 
+PRIVATE_PLAYTEST_TEST = r"""
+# MTW synthetic private playtest vs published isolation fixture.
+# Uses real FastAPI routes, real account sessions, real SQLite, and in-memory object store.
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app.main import create_app
+from app.rules import available_actions
+from app.storage import Pack, PackVersion, ProjectMember, PublishGrant, Save
+from tests.creator.auth import creator_auth_headers
+from tests.guest_headers import GUEST_HEADERS
+from tests.test_avatar_setup import request as avatar_request
+
+PACK_ID = "creator_mtw_playtest_iso"
+PUB_VID = "pv_" + "1" * 32
+DRAFT_VID = "pv_" + "2" * 32
+REVIEW_VID = "pv_" + "3" * 32
+PLAYTEST_ID = f"playtest_{DRAFT_VID}"
+REVIEW_PLAYTEST_ID = f"playtest_{REVIEW_VID}"
+AUTHOR_ID = 100_000_000_951
+VIEWER_ID = 100_000_000_952
+OUTSIDER_ID = 100_000_000_953
+PUB_TITLE = "MTW Published Harbor v1"
+DRAFT_TITLE = "MTW Draft Harbor v2"
+PUB_MARKER = "MTW_PUBLISHED_V1_ONLY"
+DRAFT_MARKER = "MTW_DRAFT_V2_UNPUBLISHED"
+
+
+def _record(entry):
+    target = Path(os.environ["MTW_PRIVATE_PLAYTEST_PROOF"])
+    with target.open("a", encoding="utf8") as stream:
+        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _save_snapshot(app):
+    with app.state.sessions() as db:
+        return [
+            (row.id, row.pack_id, row.slot, row.owner_user_id, row.guest_key, row.digest)
+            for row in db.scalars(select(Save).order_by(Save.id))
+        ]
+
+
+def _pack_snapshot(app):
+    with app.state.sessions() as db:
+        pack = db.get(Pack, PACK_ID)
+        pub = db.get(PackVersion, PUB_VID)
+        draft = db.get(PackVersion, DRAFT_VID)
+        review = db.get(PackVersion, REVIEW_VID)
+        return (
+            pack.visibility,
+            pack.current_version_id,
+            pack.draft_version_id,
+            pub.status,
+            draft.status,
+            review.status,
+        )
+
+
+def _setup_fixture(tmp_path, monkeypatch, db_name):
+    monkeypatch.setattr("app.creator.service.CreatorService.start_generation_admission", lambda self: None)
+    monkeypatch.setattr("app.creator.generation.art_videos.start_art_video_recovery", lambda service: None)
+    monkeypatch.setattr("app.collection.soul_portrait.prepare_after_save", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.oss_client.presign_url", lambda key, **kwargs: f"https://assets.invalid/{key}")
+    base = json.loads((Path(__file__).parent / "fixtures/content/fourteenth_floor.pack.json").read_text(encoding="utf-8"))
+    assert base["manifest"].get("actionRulesVersion") == 3
+
+    pub_pack = deepcopy(base)
+    pub_pack["packId"] = PACK_ID
+    pub_pack["contentHash"] = "a" * 64
+    pub_pack["contentVersion"] = "1.0.0"
+    pub_pack["manifest"]["pack_id"] = PACK_ID
+    pub_pack["manifest"]["is_default"] = False
+    pub_pres = pub_pack["manifest"].setdefault("presentation", {})
+    pub_pres["campaign_title"] = PUB_TITLE
+    pub_pres["campaign_tagline"] = PUB_MARKER
+
+    draft_pack = deepcopy(pub_pack)
+    draft_pack["contentHash"] = "b" * 64
+    draft_pack["contentVersion"] = "2.0.0-draft"
+    draft_pres = draft_pack["manifest"].setdefault("presentation", {})
+    draft_pres["campaign_title"] = DRAFT_TITLE
+    draft_pres["campaign_tagline"] = DRAFT_MARKER
+
+    review_pack = deepcopy(pub_pack)
+    review_pack["contentHash"] = "c" * 64
+    review_pack["contentVersion"] = "1.5.0-review"
+
+    assets_payload = json.dumps({"packId": PACK_ID, "assets": {}}).encode("utf-8")
+    objects = {
+        f"packs/{PACK_ID}/pub.json": json.dumps(pub_pack).encode("utf-8"),
+        f"packs/{PACK_ID}/pub-assets.json": assets_payload,
+        f"packs/{PACK_ID}/draft.json": json.dumps(draft_pack).encode("utf-8"),
+        f"packs/{PACK_ID}/draft-assets.json": assets_payload,
+        f"packs/{PACK_ID}/review.json": json.dumps(review_pack).encode("utf-8"),
+        f"packs/{PACK_ID}/review-assets.json": assets_payload,
+    }
+    fault = {"enabled": False}
+
+    def read_object(key):
+        if fault["enabled"] and key.endswith("draft.json"):
+            raise RuntimeError("simulated_oss_outage")
+        return objects.get(key)
+
+    monkeypatch.setattr("app.oss_client.get_bytes_sync", read_object)
+    monkeypatch.setattr("app.oss_client.is_enabled", lambda: True)
+
+    app = create_app(f"sqlite:///{(tmp_path / db_name).as_posix()}")
+    author_headers = creator_auth_headers(app, user_id=AUTHOR_ID)
+    viewer_headers = creator_auth_headers(app, user_id=VIEWER_ID)
+    outsider_headers = creator_auth_headers(app, user_id=OUTSIDER_ID)
+
+    with app.state.sessions.begin() as db:
+        db.add(Pack(
+            id=PACK_ID,
+            title=PUB_TITLE,
+            description=PUB_MARKER,
+            visibility="public",
+            is_default=False,
+            owner_user_id=AUTHOR_ID,
+            current_version_id=PUB_VID,
+            draft_version_id=DRAFT_VID,
+        ))
+        db.add(PackVersion(
+            id=PUB_VID,
+            pack_id=PACK_ID,
+            content_version="1.0.0",
+            status="published",
+            source_object_key=f"packs/{PACK_ID}/pub-source.zip",
+            compiled_object_key=f"packs/{PACK_ID}/pub.json",
+            manifest_object_key=f"packs/{PACK_ID}/pub-assets.json",
+            content_hash="a" * 64,
+            release_hash="pub-release",
+            metadata_json=json.dumps({
+                "presentation": {"campaign_title": PUB_TITLE, "campaign_tagline": PUB_MARKER},
+            }),
+            created_by=AUTHOR_ID,
+        ))
+        db.add(PackVersion(
+            id=DRAFT_VID,
+            pack_id=PACK_ID,
+            content_version="2.0.0-draft",
+            status="draft",
+            source_object_key=f"packs/{PACK_ID}/draft-source.zip",
+            compiled_object_key=f"packs/{PACK_ID}/draft.json",
+            manifest_object_key=f"packs/{PACK_ID}/draft-assets.json",
+            content_hash="b" * 64,
+            release_hash="draft-release",
+            metadata_json=json.dumps({
+                "presentation": {"campaign_title": DRAFT_TITLE, "campaign_tagline": DRAFT_MARKER},
+                "privateNote": "MTW_PRIVATE_NOTE_HIDDEN",
+            }),
+            created_by=AUTHOR_ID,
+        ))
+        db.add(PackVersion(
+            id=REVIEW_VID,
+            pack_id=PACK_ID,
+            content_version="1.5.0-review",
+            status="pending_review",
+            source_object_key=f"packs/{PACK_ID}/review-source.zip",
+            compiled_object_key=f"packs/{PACK_ID}/review.json",
+            manifest_object_key=f"packs/{PACK_ID}/review-assets.json",
+            content_hash="c" * 64,
+            release_hash="review-release",
+            metadata_json="{}",
+            created_by=AUTHOR_ID,
+        ))
+        db.add(ProjectMember(pack_id=PACK_ID, user_id=AUTHOR_ID, role="manager"))
+        db.add(ProjectMember(pack_id=PACK_ID, user_id=VIEWER_ID, role="viewer"))
+        db.add(PublishGrant(pack_id=PACK_ID, user_id=AUTHOR_ID, granted=False, granted_by=AUTHOR_ID))
+        db.add(PublishGrant(pack_id=PACK_ID, user_id=VIEWER_ID, granted=False, granted_by=AUTHOR_ID))
+
+    return app, draft_pack, author_headers, viewer_headers, outsider_headers, fault
+
+
+def test_mtw_private_playtest_content_and_save_isolation(tmp_path, monkeypatch):
+    app, draft_pack, author_headers, _, outsider_headers, _ = _setup_fixture(
+        tmp_path, monkeypatch, "private-playtest-isolation.db"
+    )
+    with TestClient(app) as client:
+        entry = client.get("/api/game/playtest-entry", params={"packId": PLAYTEST_ID}, headers=author_headers)
+        assert entry.status_code == 200, entry.text
+        assert entry.headers["cache-control"] == "private, no-store"
+        entry_body = entry.json()
+        assert entry_body["packId"] == PLAYTEST_ID
+        assert entry_body["sourcePackId"] == PACK_ID
+        assert entry_body["versionId"] == DRAFT_VID
+        assert entry_body["title"] == DRAFT_TITLE
+        assert "MTW_PRIVATE_NOTE_HIDDEN" not in entry.text
+
+        draft_boot = client.get("/api/game/bootstrap", params={"packId": PLAYTEST_ID}, headers=author_headers)
+        assert draft_boot.status_code == 200, draft_boot.text
+        draft_pres = draft_boot.json()["pack"]["manifest"]["presentation"]
+        assert draft_pres["campaign_title"] == DRAFT_TITLE
+        assert draft_pres["campaign_tagline"] == DRAFT_MARKER
+        assert PUB_MARKER not in draft_boot.text
+
+        assert client.post("/api/home/avatars", json=avatar_request(), headers=author_headers).status_code == 201
+        draft_new = client.post("/api/game/new", params={"packId": PLAYTEST_ID}, json={}, headers=author_headers)
+        assert draft_new.status_code == 200, draft_new.text
+        draft_state = draft_new.json()["state"]
+        action = next(
+            row for row in available_actions(draft_state, draft_pack)
+            if row.get("available") and row.get("id") == "action_dialogue_continue_npc_qin"
+        )
+        acted = client.post(
+            "/api/game/action",
+            params={"packId": PLAYTEST_ID},
+            json={
+                "actionId": action["id"],
+                "targetId": action.get("targetId") or action.get("target_id") or "player_local",
+                "clientStateVersion": draft_state["revision"],
+                "idempotencyKey": "mtw-playtest-iso-action-1",
+            },
+            headers={**author_headers, "X-Doki-State-Mode": "full"},
+        )
+        assert acted.status_code == 200, acted.text
+        assert acted.json()["resolution"]["ok"] is True
+        draft_save = client.get("/api/game/save", params={"packId": PLAYTEST_ID}, headers=author_headers)
+        assert draft_save.status_code == 200, draft_save.text
+        draft_rev = draft_save.json()["state"]["revision"]
+        assert draft_rev > draft_state["revision"]
+
+        packs = client.get("/api/game/packs", headers=outsider_headers)
+        assert packs.status_code == 200, packs.text
+        pack_ids = {row["packId"] for row in packs.json()}
+        assert PACK_ID in pack_ids
+        assert PLAYTEST_ID not in pack_ids
+        assert DRAFT_MARKER not in packs.text
+
+        for headers in (author_headers, outsider_headers):
+            pub_boot = client.get("/api/game/bootstrap", params={"packId": PACK_ID}, headers=headers)
+            assert pub_boot.status_code == 200, pub_boot.text
+            pub_pres = pub_boot.json()["pack"]["manifest"]["presentation"]
+            assert pub_pres["campaign_title"] == PUB_TITLE
+            assert pub_pres["campaign_tagline"] == PUB_MARKER
+            assert DRAFT_MARKER not in pub_boot.text
+
+        pub_new = client.post("/api/game/new", params={"packId": PACK_ID}, json={}, headers=author_headers)
+        assert pub_new.status_code == 200, pub_new.text
+        pub_save = client.get("/api/game/save", params={"packId": PACK_ID}, headers=author_headers)
+        assert pub_save.status_code == 200, pub_save.text
+        pub_rev = pub_save.json()["state"]["revision"]
+        assert pub_rev == pub_new.json()["state"]["revision"]
+        assert pub_rev < draft_rev
+
+        draft_save_after = client.get("/api/game/save", params={"packId": PLAYTEST_ID}, headers=author_headers)
+        assert draft_save_after.status_code == 200, draft_save_after.text
+        assert draft_save_after.json()["state"]["revision"] == draft_rev
+
+        library = client.get("/api/game/library", headers=author_headers)
+        assert library.status_code == 200, library.text
+        assert PLAYTEST_ID not in library.text
+
+        outsider_entry = client.get("/api/game/playtest-entry", params={"packId": PLAYTEST_ID}, headers=outsider_headers)
+        assert outsider_entry.status_code == 403, outsider_entry.text
+        assert DRAFT_TITLE not in outsider_entry.text and DRAFT_MARKER not in outsider_entry.text
+
+        outsider_boot = client.get("/api/game/bootstrap", params={"packId": PLAYTEST_ID}, headers=outsider_headers)
+        assert outsider_boot.status_code == 403, outsider_boot.text
+        assert DRAFT_TITLE not in outsider_boot.text and DRAFT_MARKER not in outsider_boot.text
+
+        outsider_new = client.post("/api/game/new", params={"packId": PLAYTEST_ID}, json={}, headers=outsider_headers)
+        assert outsider_new.status_code == 403, outsider_new.text
+
+        guest_entry = client.get("/api/game/playtest-entry", params={"packId": PLAYTEST_ID}, headers=GUEST_HEADERS)
+        assert guest_entry.status_code == 404, guest_entry.text
+        guest_boot = client.get("/api/game/bootstrap", params={"packId": PLAYTEST_ID}, headers=GUEST_HEADERS)
+        assert guest_boot.status_code == 404, guest_boot.text
+
+        review_author = client.get("/api/game/playtest-entry", params={"packId": REVIEW_PLAYTEST_ID}, headers=author_headers)
+        assert review_author.status_code == 404, review_author.text
+        review_outsider = client.get("/api/game/playtest-entry", params={"packId": REVIEW_PLAYTEST_ID}, headers=outsider_headers)
+        assert review_outsider.status_code == 403, review_outsider.text
+
+    _record({
+        "case": "content_and_save_isolation",
+        "playtest_entry_status": entry.status_code,
+        "draft_bootstrap_status": draft_boot.status_code,
+        "published_bootstrap_status": pub_boot.status_code,
+        "draft_revision_ahead_of_published": draft_rev > pub_rev,
+        "playtest_hidden_from_public_packs": PLAYTEST_ID not in pack_ids,
+        "playtest_hidden_from_library": PLAYTEST_ID not in library.text,
+        "outsider_entry_status": outsider_entry.status_code,
+        "outsider_bootstrap_status": outsider_boot.status_code,
+        "guest_entry_status": guest_entry.status_code,
+        "pending_review_author_status": review_author.status_code,
+    })
+
+
+def test_mtw_private_playtest_permissions_and_fault_recovery(tmp_path, monkeypatch):
+    app, _, author_headers, viewer_headers, outsider_headers, fault = _setup_fixture(
+        tmp_path, monkeypatch, "private-playtest-permissions.db"
+    )
+    before_pack = _pack_snapshot(app)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.post("/api/home/avatars", json=avatar_request(), headers=viewer_headers).status_code == 201
+        viewer_entry = client.get("/api/game/playtest-entry", params={"packId": PLAYTEST_ID}, headers=viewer_headers)
+        assert viewer_entry.status_code == 200, viewer_entry.text
+        viewer_new = client.post("/api/game/new", params={"packId": PLAYTEST_ID}, json={}, headers=viewer_headers)
+        assert viewer_new.status_code == 200, viewer_new.text
+
+        summaries = client.get("/api/creator/packs/summary", params={"include_covers": "false"}, headers=author_headers)
+        assert summaries.status_code == 200, summaries.text
+        draft_summary = next(row for row in summaries.json() if row["packId"] == PACK_ID and row["versionId"] == DRAFT_VID)
+        pub_denied = client.post(
+            f"/api/creator/packs/{PACK_ID}/publish",
+            json={"expectedVersionId": DRAFT_VID, "expectedDraftToken": draft_summary["draftContentToken"]},
+            headers=author_headers,
+        )
+        assert pub_denied.status_code == 403, pub_denied.text
+
+        unpub_denied = client.post(
+            f"/api/creator/packs/{PACK_ID}/unpublish",
+            json={"expectedVersionId": PUB_VID, "expectedPublicationToken": "0" * 64},
+            headers=author_headers,
+        )
+        assert unpub_denied.status_code == 403, unpub_denied.text
+
+        restore_denied = client.post(
+            f"/api/moderation/versions/{PUB_VID}/restore",
+            headers=author_headers,
+        )
+        assert restore_denied.status_code == 403, restore_denied.text
+        assert _pack_snapshot(app) == before_pack
+
+        saves_before_revoke = _save_snapshot(app)
+        with app.state.sessions.begin() as db:
+            db.delete(db.get(ProjectMember, {"pack_id": PACK_ID, "user_id": VIEWER_ID}))
+
+        revoked_entry = client.get("/api/game/playtest-entry", params={"packId": PLAYTEST_ID}, headers=viewer_headers)
+        assert revoked_entry.status_code == 403, revoked_entry.text
+        revoked_boot = client.get("/api/game/bootstrap", params={"packId": PLAYTEST_ID}, headers=viewer_headers)
+        assert revoked_boot.status_code == 403, revoked_boot.text
+        assert _save_snapshot(app) == saves_before_revoke
+
+        # Evict any cached draft snapshot so injected storage outage hits the real read path.
+        app.state.content_repository.invalidate(PACK_ID)
+        with app.state.content_repository._cache_lock:
+            app.state.content_repository._cache.pop(DRAFT_VID, None)
+        fault["enabled"] = True
+        fault_boot = client.get("/api/game/bootstrap", params={"packId": PLAYTEST_ID}, headers=author_headers)
+        assert fault_boot.status_code >= 500
+        assert _pack_snapshot(app) == before_pack
+        assert _save_snapshot(app) == saves_before_revoke
+
+        fault["enabled"] = False
+        recovered_draft = client.get("/api/game/bootstrap", params={"packId": PLAYTEST_ID}, headers=author_headers)
+        assert recovered_draft.status_code == 200, recovered_draft.text
+        assert recovered_draft.json()["pack"]["manifest"]["presentation"]["campaign_tagline"] == DRAFT_MARKER
+
+        recovered_pub = client.get("/api/game/bootstrap", params={"packId": PACK_ID}, headers=outsider_headers)
+        assert recovered_pub.status_code == 200, recovered_pub.text
+        assert recovered_pub.json()["pack"]["manifest"]["presentation"]["campaign_tagline"] == PUB_MARKER
+        assert _pack_snapshot(app) == before_pack
+
+    _record({
+        "case": "permissions_and_fault_recovery",
+        "viewer_initial_status": viewer_entry.status_code,
+        "publish_denied_status": pub_denied.status_code,
+        "unpublish_denied_status": unpub_denied.status_code,
+        "restore_denied_status": restore_denied.status_code,
+        "revoked_entry_status": revoked_entry.status_code,
+        "revoked_bootstrap_status": revoked_boot.status_code,
+        "saves_unchanged_after_revoke_and_fault": True,
+        "pack_unchanged_after_denied_writes_and_fault": True,
+        "fault_status": fault_boot.status_code,
+        "recovered_draft_status": recovered_draft.status_code,
+        "recovered_published_status": recovered_pub.status_code,
+    })
+"""
+
+
+def _validate_private_playtest_proof(proof_path):
+    expected = {
+        "content_and_save_isolation": dict(
+            playtest_entry_status=200,
+            draft_bootstrap_status=200,
+            published_bootstrap_status=200,
+            draft_revision_ahead_of_published=True,
+            playtest_hidden_from_public_packs=True,
+            playtest_hidden_from_library=True,
+            outsider_entry_status=403,
+            outsider_bootstrap_status=403,
+            guest_entry_status=404,
+            pending_review_author_status=404,
+        ),
+        "permissions_and_fault_recovery": dict(
+            viewer_initial_status=200,
+            publish_denied_status=403,
+            unpublish_denied_status=403,
+            restore_denied_status=403,
+            revoked_entry_status=403,
+            revoked_bootstrap_status=403,
+            saves_unchanged_after_revoke_and_fault=True,
+            pack_unchanged_after_denied_writes_and_fault=True,
+            fault_status=500,
+            recovered_draft_status=200,
+            recovered_published_status=200,
+        ),
+    }
+    require(proof_path.is_file(), "missing private-playtest proof")
+    by_case = {}
+    for line in proof_path.read_text(encoding="utf8").splitlines():
+        row = json.loads(line)
+        case = row.get("case") if isinstance(row, dict) else None
+        require(isinstance(case, str) and case in expected and case not in by_case,
+                "unexpected private-playtest proof section")
+        fields = expected[case]
+        require(row == dict(case=case, **fields)
+                and all(type(row[k]) is type(v) for k, v in fields.items()),
+                "invalid private-playtest proof")
+        by_case[case] = row
+    require(by_case.keys() == expected.keys(), "incomplete private-playtest proof")
+    return by_case
+
+
 def _validate_dialogue_continuity_proof(proof_path):
     expected = {
         "partial_and_last_transfer": dict(
@@ -2907,6 +3358,9 @@ def run_backend(case, backend, python, env):
     if case == CONDITIONAL_WORLDBOOK:
         with (backend / "tests/test_mtw_conditional_worldbook.py").open("x", encoding="utf8") as fixture:
             fixture.write(CONDITIONAL_WORLDBOOK_TEST)
+    if case == PRIVATE_PLAYTEST:
+        with (backend / "tests/test_mtw_private_playtest.py").open("x", encoding="utf8") as fixture:
+            fixture.write(PRIVATE_PLAYTEST_TEST)
     if case == LEGACY_NAME:
         with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
             fixture.write(LEGACY_NAME_BACKEND)
@@ -2970,6 +3424,11 @@ def run_backend(case, backend, python, env):
             require(not proof.exists(), "stale conditional-worldbook proof")
             env["MTW_CONDITIONAL_WORLDBOOK_PROOF"] = str(proof)
             args.extend(["--basetemp", backend.parent / "conditional-worldbook-data"])
+        if case == PRIVATE_PLAYTEST:
+            proof = backend.parent / "private-playtest-proof.ndjson"
+            require(not proof.exists(), "stale private-playtest proof")
+            env["MTW_PRIVATE_PLAYTEST_PROOF"] = str(proof)
+            args.extend(["--basetemp", backend.parent / "private-playtest-data"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -3000,6 +3459,9 @@ def run_backend(case, backend, python, env):
         if case == CONDITIONAL_WORLDBOOK:
             details["worldbook_proof"] = _validate_conditional_worldbook_proof(proof)
             details.update(supplemental_only=True, browser_verified=False, live_model_verified=False)
+        if case == PRIVATE_PLAYTEST:
+            details["playtest_proof"] = _validate_private_playtest_proof(proof)
+            details.update(supplemental_only=True, browser_verified=False)
         return details
     if case == TIME_BINDING:
         require(sorted(names) == sorted(TIME_CASES), "missing or duplicate time binding evidence")

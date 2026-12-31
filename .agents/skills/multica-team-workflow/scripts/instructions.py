@@ -360,7 +360,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
     common = (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
@@ -586,6 +586,11 @@ def _doki_guides(repo, scripts_dir):
             "仅 v3-opening-setup-d20-worldbook / conditional-worldbook：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证条件世界书路由、预算裁剪、知识栏隔离与故障恢复（不要因公开/私有剧本缺少 manifest.worldbook 报 wait_fixture）：\n"
             f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case conditional-worldbook --expected-sha DEPLOYED_SHA\n'
             "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行 3 项用例（含上游 test_book_315 及合成条件/预算与隔离/503 故障恢复测试）：核对关键词（大小写无关）、属性（stats.*）、地点（location）与日历（calendar.{day,year,slot}）命中/未命中、按优先级降序最多 10 条注入 line/json 最终台词模型上下文、超 tokenBudget 条目整条跳过且低优先级小条目可入选、/api/game/bootstrap 剥离 worldbook、对话及 503 故障恢复前后 state.knowledge 与持久化存档无写入。回读 result.json 核对 passed=true、pytest=3、cases、worldbook_proof 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。报告须注明隔离合成夹具边界（未覆盖真实线上模型或已发布含世界书剧本）；入口就绪且票据匹配时勿再报 wait_fixture。\n"
+        ),
+        "private-playtest": (
+            "仅 creator-deck-editor-draft-recovery / private-playtest：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证同一作品的未发布草稿试玩、公开已发布版本内容与存档隔离、非成员及游客拒读、审核版本隔离、未授权发布/撤下/恢复拦截及故障恢复（不要因本地专号无同时含公开旧版与可编辑草稿的作品报 wait_fixture，也不要为验收调用真实发布接口）：\n"
+            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case private-playtest --expected-sha DEPLOYED_SHA\n'
+            "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行 11 项用例（含上游 test_playtest_entry.py 9 项核心契约及 2 项合成同作品隔离/权限/故障恢复 HTTP 测试）：核对作者试玩 playtest_{draftVersionId} 返回未发布修改与独立存档且不计入常规存档库、公开 /api/game/packs 与 /api/game/bootstrap 仍返回原发布版且独立开档互不串档、普通非成员账号读草稿返回 403 且不泄露草稿文案、游客读草稿返回 404、pending_review 审核版本不可经试玩入口读取、无发布授权的作者/协作者调用发布/撤下及普通账号调用审核恢复均返回 403 且版本指针与状态不变、撤销协作者成员权限后立即 403 且存档不变，以及注入对象存储异常后原发布/草稿状态与存档不变且解除故障即恢复 200。回读 result.json 核对 passed=true、pytest=11、cases、playtest_proof 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。报告须注明隔离合成夹具边界（未覆盖真实已发布作品或跨真实账号前端登录交互）；入口就绪且票据匹配时勿再报 wait_fixture。\n"
         ),
         "d20-formula": (
             "仅 v3-opening-setup-d20-worldbook / d20-formula-check 使用 openQA(repo,runId,sha,{fixture:'d20-formula'})；调用 qa.fixture.d20Formula('pass'|'fail') 得到专用合成剧本的 path、tool_id 与 expected，再打开 qa.origin+path，在 390×844 和宽屏实点该工具。样本经真实产品编译，默认属性6、技能1、修正-1、DC15，成功率60%；用普通确定性种子准备成功与失败开局，未强制结算或伪造 API 响应。核对真实结算为 D20+6+1-1≥15、skill/mods 标签、公式条、3D 骰子及失败后无旧重投/教训加成，检查幂等重放和页面异常。两后端为同 SHA 独立进程、临时 SQLite 合成账号与素材，报告明确合成剧本边界，不声称真实官方样本覆盖。\n"
