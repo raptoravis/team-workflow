@@ -984,6 +984,14 @@ def configure(args):
             sync_installation(home, args.project_rsi, cli, force=args.force)
         elif args.project_rsi is not False:
             print("项目 RSI 尚未授权。设密后请重新执行管理员完整更新 --reuse --apply。")
+        if ready and outcome.get("quota_recovery"):
+            from quota_recovery import start_passes
+            current = native_state(home)
+            record = current.get("quota_recovery")
+            if not record or record["id"] != outcome["quota_recovery"]["id"]:
+                raise ValueError("额度恢复验证记录已变化")
+            start_passes(home, current, record, cli)
+            print("额度恢复：验证通道已启动，等待业务心跳和实际工单交接；Run completed 本身不代表流转恢复。")
     if outcome and outcome.get("admin_applied") and interactive:
         from feishu_notify import run_setup_guide, setup_guidance
         feishu_guide = setup_guidance(home)
@@ -1581,6 +1589,8 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
             allow_dispatchers = []
             print("未发现可确认的原生派单入口，新节点仅本人可调用。")
     codex_ids = {engines["codex"] for engines in roles.values() if "codex" in engines}
+    from codex_accounts import preflight as account_preflight
+    account_preflight(home, dict(config, owner=user["id"]), rows, codex_ids, cli)
     pins = [pin for r in rows if r["id"] in codex_ids and (pin := device_binding(r))]
     if args.team:
         # Report shared worker and administrator runtimes together after selection.
@@ -1897,6 +1907,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
     had_completed_admin = _completed_admin(saved_native_preflight, saved_set_preflight)
     return dict(
         admin_applied=bool(args.team),
+        quota_recovery=data.get("quota_recovery") if args.team else None,
         first_admin_setup=bool(args.team and not had_completed_admin),
     )
 

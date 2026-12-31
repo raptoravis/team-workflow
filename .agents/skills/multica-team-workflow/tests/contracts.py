@@ -22,6 +22,7 @@ from env_isolation import (  # noqa: E402
 )
 
 ADMIN_MODULES = {
+    "test_quota_recovery",
     "test_native",
     "test_native_health",
     "test_workflow_access",
@@ -40,6 +41,7 @@ ADMIN_MODULES = {
 }
 
 INSTALL_MODULES = {
+    "test_codex_accounts",
     "test_bot_avatars",
     "test_avatar_palettes",
     "test_wizard",

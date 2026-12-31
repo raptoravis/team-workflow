@@ -159,7 +159,7 @@ from native_contract import (
     worker_concurrency_matches,
 )
 from native_health import (DISPATCH_BACKLOG_LIMIT, identify_previous_runtime_failures, quota_failure,
-                           run_time, unresolved_quota_failures)
+                           quota_assessment, run_time)
 from setup_workflow import WORKFLOW_VERSION, matches_scope
 
 
@@ -2527,11 +2527,15 @@ class NativeDispatcher:
             })
         else:
             lane_runs = {lane: execution_history(self.io.cli, ap["id"]) for lane, ap in found.items()}
+        binding_state = self._quota_binding_state() if self.mode != "audit" else None
         if self.mode != "audit":
-            identify_previous_runtime_failures(self._quota_binding_state(), found, lane_runs, self.io.cli)
+            identify_previous_runtime_failures(binding_state, found, lane_runs, self.io.cli)
         for lane, rows in lane_runs.items():
             ordered = sorted(rows, key=lambda r: (run_time(r), r["id"]))
-            for row in unresolved_quota_failures(ordered):
+            failures, probes = quota_assessment(binding_state, lane, found[lane]["id"], ordered, self._control_meta, now)
+            if probes:
+                self.report.setdefault("quota_recovery_pending", {})[lane] = [r["id"] for r in probes]
+            for row in failures:
                 quota_breach = (lane, row["id"], row.get("failure_reason"))
             outstanding = [r for r in ordered if r.get("status") not in TERMINAL]
             total_pending += len(outstanding)
