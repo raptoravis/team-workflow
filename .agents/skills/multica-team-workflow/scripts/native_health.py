@@ -657,7 +657,8 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
 
 def retired_autopilot_ids(state):
     return {state[k] for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id",
-                               "retired_test_autopilot_id", "retired_qa_handoff_autopilot_id") if state.get(k)}
+                               "retired_test_autopilot_id", "retired_qa_handoff_autopilot_id",
+                               "retired_general_commits_autopilot_id", "retired_general_release_autopilot_id") if state.get(k)}
 
 
 def protection_state(state, summary, metadata):

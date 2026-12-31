@@ -10,7 +10,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import general_webhooks as wh
-from native_autopilots import rule_specs
+from native_autopilots import install_rules, legacy_specs, plan_rules, rule_specs, retired_autopilot_ids
 
 
 class GeneralWebhooksTest(unittest.TestCase):
@@ -29,7 +29,7 @@ class GeneralWebhooksTest(unittest.TestCase):
         for lane in wh.LANES:
             rid = lane + "-ap"
             self.state[lane + "_autopilot_id"] = rid
-            spec = rule_specs(self.state)[lane]
+            spec = legacy_specs(self.state)[lane]
             self.details[rid] = dict(autopilot=dict(
                 id=rid, workspace_id="w", project_id="p", execution_mode="run_only", assignee_type="agent",
                 assignee_id="g", created_by_type="member", created_by_id="owner", description=spec["prompt"],
@@ -62,8 +62,8 @@ class GeneralWebhooksTest(unittest.TestCase):
             return copy.deepcopy(next(h for h in self.hooks if h["id"] == int(endpoint.split("/")[1])))
         raise AssertionError(endpoint)
 
-    def post(self, state, endpoint, payload):
-        records = list(self.home.glob("general-webhook-connect-*.json"))
+    def patch(self, state, endpoint, payload):
+        records = list(self.home.glob("general-webhook-disconnect-*.json"))
         self.assertEqual(len(records), 1)
         text = records[0].read_text(encoding="utf-8")
         self.assertNotIn("PRIVATE-CREDENTIAL", text)
@@ -71,18 +71,23 @@ class GeneralWebhooksTest(unittest.TestCase):
         self.posts.append((endpoint, payload))
         if self.fail_post:
             raise RuntimeError("write response unavailable")
-        if endpoint == "hooks":
-            hook = dict(id=len(self.hooks) + 100, **copy.deepcopy(payload), last_response=dict(code=None, status=None))
-            self.hooks.append(hook)
-            return copy.deepcopy(hook)
-        self.assertTrue(endpoint.endswith("/pings"))
-        return None
+        hook = next(h for h in self.hooks if h["id"] == int(endpoint.split("/")[1]))
+        hook.update(payload)
+        return copy.deepcopy(hook)
+
+    def prepare_disconnect(self):
+        for lane, detail in zip(wh.LANES, self.details.values()):
+            detail["autopilot"]["status"] = "paused"
+            self.hooks.append(dict(id=len(self.hooks) + 100, active=True,
+                                   events=[legacy_specs(self.state)[lane]["filters"][0]["event"]],
+                                   config=dict(url=wh.webhook_endpoint(detail["triggers"][0], "https://control.example"),
+                                               content_type="json", insecure_ssl="0")))
+
+    def disconnect(self):
+        return wh.disconnect(self.home, self.state, self.api, self.github, self.patch)
 
     def diagnose(self):
         return wh.diagnose(self.state, self.api, self.github)
-
-    def connect(self):
-        return wh.connect(self.home, self.state, self.api, self.github, self.post)
 
     def test_zero_runs_and_ignored_delivery_are_not_missing_events_or_configured_ingress(self):
         report = self.diagnose()
@@ -96,67 +101,85 @@ class GeneralWebhooksTest(unittest.TestCase):
         self.assertFalse(self.posts)
         self.assertFalse(list(self.home.iterdir()))
 
-    def test_connect_preserves_other_hooks_transfers_credentials_only_to_post_and_is_idempotent(self):
-        unrelated = dict(id=17, active=True, events=["push"], config=dict(
-            url="https://control.example/other/PRIVATE-CREDENTIAL", secret="PRIVATE-CREDENTIAL"))
-        self.hooks.append(copy.deepcopy(unrelated))
-        result = self.connect()
-        self.assertEqual(self.hooks[0], unrelated)
-        self.assertEqual(result["result"], "configured_awaiting_delivery")
-        self.assertEqual([h["events"] for h in self.hooks[1:]], [["push"], ["workflow_run"]])
-        for lane, hook in zip(wh.LANES, self.hooks[1:]):
-            self.assertEqual(hook["config"], dict(url="https://control.example/received/" + lane + "-PRIVATE-CREDENTIAL",
-                                                content_type="json", insecure_ssl="0"))
-        self.assertNotIn("PRIVATE-CREDENTIAL", Path(result["rollback_record"]).read_text(encoding="utf-8"))
-        self.assertNotIn("PRIVATE-CREDENTIAL", json.dumps(result))
-        self.assertEqual(self.connect()["result"], "unchanged")
-        self.assertEqual(len(self.posts), 4)
-        self.assertEqual({r["connection"]["status"] for r in self.diagnose()["rules"].values()}, {"configured"})
+    def test_retired_rules_are_never_installed_or_reconnected(self):
+        self.assertTrue(set(wh.LANES).isdisjoint(rule_specs(self.state)))
+        for lane in wh.LANES:
+            self.state["retired_" + lane + "_autopilot_id"] = self.state.pop(lane + "_autopilot_id")
+        self.assertEqual(retired_autopilot_ids(self.state), {lane + "-ap" for lane in wh.LANES})
+        self.assertEqual(set(self.diagnose()["rules"]), set(wh.LANES))
+        with self.assertRaisesRegex(ValueError, "retired"):
+            wh.connect(self.home, self.state, self.api, self.github)
+        self.assertFalse(self.posts)
 
-    def test_owner_permission_pause_signing_and_unavailable_credentials_prevent_all_writes(self):
-        rid = self.state["general_release_autopilot_id"]
-        for change in (dict(can_write=False), dict(status="paused")):
-            original = copy.deepcopy(self.details[rid])
-            self.details[rid]["autopilot"].update(change)
-            with self.assertRaises(ValueError):
-                self.connect()
-            self.details[rid] = original
-        for change in (dict(has_signing_secret=True), dict(webhook_path=None, webhook_token=None)):
-            original = copy.deepcopy(self.details[rid])
-            self.details[rid]["triggers"][0].update(change)
-            with self.assertRaises(ValueError):
-                self.connect()
-            self.details[rid] = original
+    def test_disconnect_preserves_unrelated_hooks_and_is_idempotent(self):
+        self.prepare_disconnect()
+        unrelated = dict(id=17, active=True, events=["push"], config=dict(url="https://other.example/hook"))
+        self.hooks.append(copy.deepcopy(unrelated))
+        result = self.disconnect()
+        self.assertEqual(result["result"], "disconnected")
+        self.assertEqual(self.hooks[-1], unrelated)
+        self.assertEqual([h["active"] for h in self.hooks[:2]], [False, False])
+        self.assertEqual(self.posts, [("hooks/100", {"active": False}), ("hooks/101", {"active": False})])
+        self.assertNotIn("PRIVATE-CREDENTIAL", Path(result["operation_record"]).read_text(encoding="utf-8"))
+        self.assertNotIn("PRIVATE-CREDENTIAL", json.dumps(result))
+        self.assertEqual(self.disconnect()["result"], "unchanged")
+        self.assertEqual(len(self.posts), 2)
+
+    def test_upgrade_retires_event_rules_and_does_not_restore_them(self):
+        def api(*args):
+            if args[:2] == ("autopilot", "list"):
+                return dict(total=len(self.details), autopilots=[d["autopilot"] for d in self.details.values()])
+            if args[:2] == ("autopilot", "get"):
+                return copy.deepcopy(self.details[args[2]])
+            if args[:2] == ("autopilot", "update"):
+                self.assertEqual(args[3:], ("--status", "paused"))
+                self.details[args[2]]["autopilot"]["status"] = "paused"
+                return {}
+            if args[:2] == ("autopilot", "runs"):
+                return dict(total=0, runs=[])
+            self.fail(args)
+
+        plans = plan_rules(self.home, self.state, self.state, api)
+        retired = {lane: plans[lane] for lane in wh.LANES}
+        updated = copy.deepcopy(self.state)
+        install_rules(self.home, updated, self.state, retired, "dispatch", None, None, api)
+        for lane in wh.LANES:
+            self.assertNotIn(lane + "_autopilot_id", updated)
+            self.assertEqual(updated["retired_" + lane + "_autopilot_id"], lane + "-ap")
+            self.assertEqual(self.details[lane + "-ap"]["autopilot"]["status"], "paused")
+        self.assertTrue(set(wh.LANES).isdisjoint(plan_rules(self.home, updated, updated, api)))
+        from watchdog_identity import pinned_rules
+        from native_health import retired_autopilot_ids as health_retired_ids
+        self.assertEqual(health_retired_ids(updated), retired_autopilot_ids(updated))
+        self.assertTrue(retired_autopilot_ids(updated).isdisjoint(pinned_rules(updated).values()))
+
+    def test_unpaused_rules_wrong_owner_or_shared_hooks_prevent_writes(self):
+        self.prepare_disconnect()
+        self.details[self.state["general_release_autopilot_id"]]["autopilot"]["status"] = "active"
+        with self.assertRaises(ValueError):
+            self.disconnect()
+        self.details[self.state["general_release_autopilot_id"]]["autopilot"]["status"] = "paused"
         self.owner = "other"
         with self.assertRaises(ValueError):
-            self.connect()
-        self.assertFalse(self.posts)
-        self.assertFalse(list(self.home.iterdir()))
-
-    def test_existing_disabled_broader_event_or_wrong_format_hook_is_not_replaced(self):
-        trigger = self.details[self.state["general_commits_autopilot_id"]]["triggers"][0]
-        for change in (dict(active=False), dict(events=["push", "workflow_run"]),
-                       dict(config=dict(url=wh.webhook_endpoint(trigger, "https://control.example"),
-                                        content_type="form", insecure_ssl="0"))):
-            hook = dict(id=1, active=True, events=["push"], config=dict(
-                url=wh.webhook_endpoint(trigger, "https://control.example"), content_type="json", insecure_ssl="0"))
-            hook.update(change)
-            self.hooks[:] = [hook]
-            with self.assertRaises(ValueError):
-                self.connect()
-            self.assertEqual(self.hooks, [hook])
+            self.disconnect()
+        self.owner = "owner"
+        self.hooks[0]["events"].append("workflow_run")
+        with self.assertRaises(ValueError):
+            self.disconnect()
         self.assertFalse(self.posts)
 
-    def test_lost_write_response_leaves_redacted_attempt_record_without_retry(self):
+    def test_lost_disable_response_leaves_redacted_attempt_without_retry(self):
+        self.prepare_disconnect()
         self.fail_post = True
         with self.assertRaises(RuntimeError):
-            self.connect()
+            self.disconnect()
         self.assertEqual(len(self.posts), 1)
-        path, = self.home.glob("general-webhook-connect-*.json")
+        path, = self.home.glob("general-webhook-disconnect-*.json")
         record = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(record["result"], "unconfirmed")
-        self.assertEqual(record["created"], [])
+        self.assertEqual(record["disabled"], [])
         self.assertEqual(record["attempted"][0]["lane"], "general_commits")
+        self.assertNotIn("PRIVATE-CREDENTIAL", path.read_text(encoding="utf-8"))
 
     def test_authoritative_url_wins_and_foreign_scheme_or_path_cannot_redirect_connection(self):
         self.assertEqual(wh.webhook_endpoint(dict(webhook_url="https://public.example/official"), "https://control.example"),

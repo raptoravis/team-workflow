@@ -34,6 +34,8 @@ def pinned_rules(state):
         "retired_scan_autopilot_id",
         "retired_test_autopilot_id",
         "retired_qa_handoff_autopilot_id",
+        "retired_general_commits_autopilot_id",
+        "retired_general_release_autopilot_id",
     }
     return {
         key: value
