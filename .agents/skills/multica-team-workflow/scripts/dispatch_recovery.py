@@ -4,9 +4,10 @@ import json
 import re
 from datetime import datetime, timezone
 
+import multica_api
 from native_admission import GitHubReadUnavailable
 from native_contract import (CATALOG_LABEL, CREATOR_ROUTE_LABEL, MERGE_SLOT_KEY, PR_MERGE_STAGE, RUN_TERMINAL, POLICY,
-                             parse_ticket, parse_pr_request, parse_published, valid_sha, merge_slot_action,
+                             ci_decision, parse_ticket, parse_pr_request, parse_published, valid_sha, merge_slot_action,
                              QA_BUG_SOURCE_LABEL, ISSUE_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL,
                              VERIFY_BUG_SOURCE_LABEL, SOURCE_LABELS, TESTCASE_LABEL,
                              verifybot_source_valid, issuebot_source_valid)
@@ -52,8 +53,9 @@ def _merge_history(d, iid, claim):
     return history
 
 
-def _requested_pr_state(d, slot, meta):
-    pr = d._gh_pr_view(slot["pr"])
+def _requested_pr_state(d, slot, meta, *, pr=None):
+    if pr is None:
+        pr = d._gh_pr_view(slot["pr"])
     if (not isinstance(pr, dict) or pr.get("number") != slot["pr"] or pr.get("headRefOid") != slot["commit"]
             or pr.get("baseRefName") != d.branch or pr.get("isCrossRepository") or pr.get("isDraft")
             or (meta.get("mtw_remote") and pr.get("headRefName") != meta["mtw_remote"])):
@@ -146,6 +148,58 @@ def observe_requested_merge(d, item, claim, run):
     return state
 
 
+def _retire_closed_merge(d, item, claim, slot, raw):
+    """Release a confirmed merge's fence, preserving the human's terminal issue verbatim.
+
+    This does not consume the claim or certify post-merge verification. A merged
+    PR can still need stage-2, just as in the ordinary merge poll after release.
+    """
+    meta, labels = issue_meta(item), issue_labels(item)
+    iid, ticket = item["id"], slot["ticket"]
+    stage = claim.get("stage") if isinstance(claim, dict) else None
+    if (meta.get("mtw_native_scope") != d.scope or meta.get("mtw_ticket") != ticket
+            or not isinstance(claim, dict) or claim.get("ticket") != ticket
+            or claim.get("state") != "assigned" or claim.get("role") != "verify"
+            or claim.get("agent") != slot["verify"] or not claim.get("run_id")
+            or stage not in ("mtw:verify:ci", PR_MERGE_STAGE)
+            or labels & set(POLICY["stage_roles"]) != {stage}
+            or meta.get("mtw_native_handoff")
+            or meta.get("mtw_human_action") not in (None, ticket + ":merge")
+            or meta.get("mtw_merge_request") != f"{ticket}|{slot['pr']}|{slot['commit']}|{slot['base']}"
+            or not d._is_dev_lane_issue(dict(item, assignee_id=None, assignee_type=None))
+            or not _merge_input_matches(d, item, claim, slot)):
+        return "uncertain"
+    if d._issue_runs(iid, active=True):
+        d._wait_for_evidence(item, "merge_run_pending", persist=False)
+        return "wait"
+    history = _merge_history(d, iid, claim)
+    if not history or not any(r["id"] == claim["run_id"] and r["status"] == "completed" for r in history):
+        return "uncertain"
+    try:
+        pr = d._gh_pr_view(slot["pr"])
+        if (not isinstance(pr, dict) or pr.get("isCrossRepository") is not False
+                or pr.get("isDraft") is not False or _requested_pr_state(d, slot, meta, pr=pr) != "merged"):
+            return "uncertain"
+        ci = ci_decision(d.ci_policy, d._gh_pr_checks(slot["pr"]), current=True,
+                         protected=d._gh_strict_branch_protected())
+    except GitHubReadUnavailable:
+        d._wait_for_evidence(item, "github_read_unavailable", persist=False)
+        return "wait"
+    if ci in ("retry", "awaiting_ci"):
+        d._wait_for_evidence(item, "github_check_pending", persist=False)
+        return "wait"
+    if ci not in ("pass", "not_requested"):
+        return "uncertain"
+    with multica_api.uncached_reads():
+        if (d._check_control_safe_for_write() or d._maintenance or d._control_meta.get(MERGE_SLOT_KEY) != raw
+                or d._issue_runs(iid, active=True) or d._issue_runs(iid) != history
+                or d._get_issue(iid) != item):
+            return "changed"
+    d._release_merge_slot_if_held(ticket)
+    d._note("retired_closed_merge", issue=iid, pr=slot["pr"], status=item["status"])
+    return "retired"
+
+
 def reconcile_merge(d, items):
     raw = d._control_meta.get(MERGE_SLOT_KEY)
     if raw is None or d.dry_run or d._maintenance:
@@ -168,10 +222,23 @@ def reconcile_merge(d, items):
         return alert()
     iid = slot["issue"]
     item = next((i for i in items if i["id"] == iid), None)
-    if not item or item.get("project_id") != d.project:
+    if item is None:
+        # The ordinary inventory excludes terminal issues, including a manual
+        # close between Verify's merge request and Dispatch's next poll.
+        with multica_api.uncached_reads():
+            item = d._get_issue(iid)
+        if not isinstance(item, dict) or not closed(item):
+            return alert()
+    if (item.get("id") != iid or item.get("project_id") != d.project
+            or item.get("workspace_id", d.workspace) != d.workspace):
         return alert()
     meta = issue_meta(item)
     claim = parse_json_str(meta.get("mtw_native_claim"))
+    if closed(item):
+        outcome = _retire_closed_merge(d, item, claim, slot, raw)
+        if outcome == "uncertain":
+            return alert()
+        return iid if outcome == "retired" else None
     matches = isinstance(claim, dict) and claim.get("ticket") == ticket
     if (matches and item.get("assignee_id") == slot["verify"] and meta.get("mtw_ticket") == ticket
             and meta.get("mtw_consumed") != ticket and d._is_dev_lane_issue(item)):
