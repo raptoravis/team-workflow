@@ -32,7 +32,8 @@ class Isolation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo with space"
-        from repo_fixture import clone_fixture, seed_identity
+        from repo_fixture import clone_fixture, seed_identity, use_host_capabilities
+        use_host_capabilities(self)
         clone_fixture(self.repo)
         self.branch = seed_identity()[1]
         self.args = argparse.Namespace(

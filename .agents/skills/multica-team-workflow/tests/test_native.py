@@ -34,7 +34,8 @@ class NativeInstallation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
-        from repo_fixture import clone_fixture, seed_identity, use_seed_probes
+        from repo_fixture import clone_fixture, seed_identity, use_seed_probes, use_host_capabilities
+        use_host_capabilities(self)
         clone_fixture(self.repo)
         use_seed_probes(self, self.repo)
         repository, branch = seed_identity()

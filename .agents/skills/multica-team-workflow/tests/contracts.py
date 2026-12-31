@@ -3,6 +3,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import io
+import json
 import os
 import shutil
 import sys
@@ -68,35 +69,6 @@ INSTALL_MODULES = {
     "test_instructions",
     "test_cli_contracts",
 }
-
-_HEAVY_MODULES = frozenset({
-    "test_wizard",
-    "test_native",
-    "test_native_health",
-    "test_native_dispatch",
-    "test_work_window",
-    "test_general_patrol_optimization",
-    "test_testbot",
-    "test_runtime_bundle",
-    "test_runtime_release",
-    "test_issue_workspace",
-    "test_qa_paths",
-    "test_unified_intake",
-    "test_workflow",
-    "test_native_verify",
-    "test_cleanup",
-    "test_cleanup_worktrees",
-    "test_verify_skill",
-    "test_resilience",
-    "test_automatic_progress",
-    "test_gate",
-    "test_publisher_check",
-    "test_dispatch_efficiency",
-    "test_watchdog_setup",
-    "test_node_refresh",
-    "test_feature_catalog",
-})
-
 
 def cases(suite):
     for entry in suite:
@@ -214,22 +186,23 @@ def _run_chunk(test_ids):
 
 
 def _build_chunks(suite):
-    by_module = {}
+    by_class = {}
     for case in cases(suite):
         test_id = case.id()
-        mod = test_id.split(".", 1)[0]
-        by_module.setdefault(mod, []).append(test_id)
-    heavy_chunks = []
-    light_chunks = []
-    for mod, ids in by_module.items():
-        # Git-heavy cases can take longer individually than an entire lightweight module.
-        # Interleave them to avoid running a whole batch of identical I/O at once.
-        if mod in _HEAVY_MODULES:
-            heavy_chunks.append(ids)
-        else:
-            light_chunks.extend(ids[i:i + 8] for i in range(0, len(ids), 8))
-    interleaved = [[tid] for group in zip_longest(*heavy_chunks) for tid in group if tid]
-    return interleaved + light_chunks
+        test_class = test_id.rsplit(".", 1)[0]
+        by_class.setdefault(test_class, []).append(test_id)
+    # Timings affect scheduling only. New classes default to independent cases;
+    # known cheap classes are batched to avoid importing them in every process.
+    cost_file = TESTS_DIR / "contract_costs.json"
+    costs = json.loads(cost_file.read_text(encoding="utf-8")) if cost_file.is_file() else {}
+    groups = []
+    for name, ids in by_class.items():
+        size = 8 if costs.get(name, 1.0) < 0.5 else 1
+        groups.append([ids[i:i + size] for i in range(0, len(ids), size)])
+    chunks = [chunk for group in zip_longest(*groups) for chunk in group if chunk]
+    # Start expensive work early; stable ties keep the class interleaving.
+    return sorted(chunks, key=lambda chunk: len(chunk) * costs.get(chunk[0].rsplit(".", 1)[0], 1.0),
+                  reverse=True)
 
 
 def _git_path():
@@ -281,7 +254,7 @@ def main(argv=None):
 def _run(args, tests_dir, root):
     _worker_init(str(tests_dir))
     import repo_fixture
-    jobs = args.jobs if args.jobs is not None else min(os.cpu_count() or 4, 14)
+    jobs = args.jobs if args.jobs is not None else min(os.cpu_count() or 4, 28)
     if jobs > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             runtime = pool.submit(_preverify_runtime)
@@ -348,6 +321,13 @@ def _run_parallel(selected, tests_dir, jobs, verified_runtime, template, show_ti
     if show_timings:
         for dt, ran, first_id in sorted(timings, reverse=True)[:10]:
             print(f"  {dt:6.2f}s ({ran} tests) {first_id}", flush=True)
+        by_module = {}
+        for dt, _, first_id in timings:
+            module = first_id.split(".", 1)[0]
+            by_module[module] = by_module.get(module, 0) + dt
+        print("Slowest modules (sum of worker time):", flush=True)
+        for module, dt in sorted(by_module.items(), key=lambda item: item[1], reverse=True)[:10]:
+            print(f"  {dt:6.2f}s {module}", flush=True)
     if total_ran != selected.countTestCases():
         print(f"Expected {selected.countTestCases()} tests, ran {total_ran}", file=sys.stderr)
         all_ok = False

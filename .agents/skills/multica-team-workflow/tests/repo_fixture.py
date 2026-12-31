@@ -13,6 +13,25 @@ from setup_workflow import ROOT, git, repository_id
 _template = None
 
 
+@lru_cache(maxsize=1)
+def _host_capabilities():
+    from execution_environment import local_capabilities
+    return local_capabilities()
+
+
+def use_host_capabilities(case):
+    """Installation fixtures share one real host probe, with independent results.
+
+    Tool discovery and host changes are exercised by test_execution_environment
+    and WorkerEnvironmentRendering. Installation scenarios keep a stable host;
+    repeatedly searching PATH for every rendered worker only repeats that setup.
+    """
+    import setup_workflow
+    observed = _host_capabilities()
+    case.enterContext(patch.object(setup_workflow, "local_capabilities",
+                                  side_effect=lambda: deepcopy(observed)))
+
+
 def create_seed(root, source=ROOT):
     try:
         branch = git(source, "branch", "--show-current") or "main"
