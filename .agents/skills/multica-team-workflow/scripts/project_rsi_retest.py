@@ -3,17 +3,20 @@
 A deployment can supply a missing technical prerequisite. It never grants the
 scanner authority to run private workflows, issue a ticket or accept delivery.
 """
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from io import StringIO
 import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 import general_control
 from general_quality import labels, time_of
 from multica_api import uncached_reads
 from native_contract import BOT_PAUSE_PREFIX, scope_digest, valid_sha
-from project_rsi import HISTORY, SENSITIVE, obj, reopen, require, scoped, worker_release
+from project_rsi import HISTORY, SENSITIVE, human_notice, obj, recovery_worker, reopen, require, scoped, worker_release
 from rsi_queue import held
 from project_rsi_runtime import BINDING
 from resources import save
@@ -32,6 +35,8 @@ _PATHS = {
         ("full-slots", "wait_fixture", None, ("满档", "免费")),
     ("home-available-quests-vs-goals", None, None):
         ("offered-quests", "wait_fixture", "journey", ("可接任務", "存檔")),
+    ("creator-deck-editor-draft-recovery", "private-playtest", "creator"):
+        ("private-playtest", "wait_fixture", None, ("wait_fixture",)),
     (_CREATOR, "rule-review", "creator"):
         ("rule-review", "human", None, ("跳过序章", "HUD", "保存")),
     (_CREATOR, "english-generation", "creator"):
@@ -145,7 +150,72 @@ def classify(state, item, run, *, pause_api=None):
     if result == "wait_fixture" and (obj(m.get("mtw_qa_retry")).get("reason") != result
                                      or obj(m.get("mtw_qa_retry")).get("ticket") == ticket):
         return None
+    if case == "private-playtest":
+        retry = obj(m.get("mtw_qa_retry"))
+        if (c.get("supplemental_case") or c.get("qa_restart") or qa_paths.RESUME_KEY in m
+                or m.get("mtw_submit_comment") != m["mtw_result"] or not qa_paths.valid_retry(retry)
+                or retry["ticket"] != c.get("previous_ticket")
+                or human_notice(m).get("reason") != "qa_exhausted_wait_fixture"
+                or human_notice(m).get("ticket") != ticket or qa_paths.supplemental_case(ids[0], path, []) != case):
+            return None
     return case
+
+
+def verified_fixture_upgrade(home, state, item, run, worker, binding, api):
+    """A retry can finish after its original repair reservation expires. Prove that exact upgrade."""
+    from hashlib import sha256
+    import member_sync
+    from project_rsi_cases import case_dir, digest, journal
+    from multica_api import load
+
+    meta = item["metadata"]
+    claim = obj(meta.get("mtw_native_claim"))
+    previous = obj(meta.get("mtw_qa_retry"))
+    old = previous.get("release")
+    require(isinstance(old, str) and re.fullmatch("[a-f0-9]{24}", old) and old != binding["release"],
+            "未确认旧版 QA 运行包")
+    origin = home / "releases" / old
+    require(origin.resolve() == origin and _version(_release_files(origin)) == old
+            and qa_paths.PRIVATE_PLAYTEST_MARKER not in (origin / "scripts/qa_paths.py").read_text(encoding="utf8"),
+            "旧版补验能力不明")
+    proofs = []
+    for key, other in journal(home, state)["cases"].items():
+        if other["issue"] != item["id"] or other.get("status") != "applied" or other.get("application") != "deployed":
+            continue
+        packet = other.get("packet", {})
+        facts = packet.get("facts", {})
+        predecessor = obj(facts.get("mtw_native_claim"))
+        if (other.get("report_rejected") or other.get("report", {}).get("action") != "patch"
+                or not other.get("applied_at") or time_of(run["created_at"]) > time_of(other["applied_at"])
+                or other.get("push", {}).get("status") != "ci_passed" or not other.get("verified_release")
+                or packet.get("description_digest") != digest(item["description"])
+                or obj(facts.get("mtw_qa_retry")) != previous or predecessor.get("ticket") != previous["ticket"]
+                or predecessor.get("run_id") not in claim.get("prior_run_ids", ())
+                or predecessor.get("agent") != worker["id"] or predecessor.get("role") != "qa"
+                or predecessor.get("supplemental_case") or facts.get("mtw_result") != previous["ticket"] + ":wait_fixture"
+                or not {"scripts/isolated_qa.py","scripts/qa_paths.py","scripts/native_dispatch.py"} <= set(other.get("push_files", {}))):
+            continue
+        receipt = load(case_dir(home,key) / "patch-receipt.json")
+        if (receipt.get("status") == "deployed" and receipt.get("pending") == []
+                and receipt.get("git_commit") and receipt["git_commit"] == other["push"].get("pushed")
+                and receipt.get("release") == receipt.get("verified_release") == other["verified_release"]):
+            proofs.append(predecessor["run_id"])
+    require(len(proofs) == 1 and run.get("completed_at") and run["runtime_id"] == worker["runtime_id"],
+            "未确认上轮技术修复与当前重试的关联")
+    aid = worker["id"]
+    node = api("agent","get",aid)
+    require(recovery_worker(state,api,node,worker,startup=True,item=item,qa_retest=True)
+            and worker_release(node) == binding["release"]
+            and qa_paths.PRIVATE_PLAYTEST_MARKER in node["instructions"].splitlines(), "节点缺少新版隔离入口")
+    if node["owner_id"] != state["owner"]:
+        peer = binding.get("member_sync",{}).get(aid) or {}
+        actual = load(home / "member-sync" / (sha256(aid.encode()).hexdigest() + ".json"))
+        require(peer.get("role") == "qa" and peer.get("owner") == node["owner_id"]
+                and peer.get("runtime") == node["runtime_id"] and peer.get("name") == node["name"]
+                and actual.get("binding") == peer and actual.get("release") == binding["release"]
+                and actual.get("instructions") == member_sync.digest(node["instructions"])
+                and actual.get("skill") in member_sync.attachments(aid), "未核实成员 QA 运行包")
+    return node
 
 
 def save_probe(repo, case, sha):
@@ -160,6 +230,21 @@ def save_probe(repo, case, sha):
 
 
 def prerequisite(repo, case, sha):
+    if case == "private-playtest":
+        # No live user, production artifacts, game progress or application credentials.
+        with tempfile.TemporaryDirectory(prefix="mtw-private-check-") as tmp, redirect_stdout(StringIO()):
+            root = Path(tmp).resolve()
+            backend = root / "src" / "backend"
+            env = dict(isolated_qa.clean_env(root), UV_OFFLINE="1")
+            isolated_qa.extract(repo, backend.parent, sha, False)
+            python = isolated_qa.prepare_matrix_python(backend, root, env)
+            results = isolated_qa.run_backend(case, backend, python, env)
+            require(results.get("supplemental_only") is True and results.get("browser_verified") is False
+                    and results.get("playtest_proof") and results.get("network") == "denied"
+                    and results.get("subprocess") == "denied" and results.get("sqlite") == "sandbox_only"
+                    and results.get("pytest") == len(isolated_qa.PRIVATE_PLAYTEST_CASES),
+                    "缺少独立验证或隔离证明")
+            return results["pytest"]
     if case in ("full-slots", "offered-quests"):
         return save_probe(repo, case, sha)
     if case == isolated_qa.QUEST_GATES:
@@ -330,9 +415,11 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
             require(isinstance(discussion, list) and all(row.get("author_type") == "agent" for row in discussion),
                     "原单已有人工接手或新增意见")
             for key in (aid, dispatcher):
-                node = api("agent", "get", key)
+                fixture = key == aid and case == "private-playtest"
+                node = (verified_fixture_upgrade(home, state, fresh, run, worker, binding, api)
+                        if fixture else api("agent", "get", key))
                 require(node["id"] == key and node["workspace_id"] == state["workspace"]
-                        and node["owner_id"] == state["owner"] and not node.get("archived_at")
+                        and (fixture or node["owner_id"] == state["owner"]) and not node.get("archived_at")
                         and worker_release(node) == release, "补验版本未同步")
                 if key == aid:
                     require(node["runtime_id"] == worker["runtime_id"]

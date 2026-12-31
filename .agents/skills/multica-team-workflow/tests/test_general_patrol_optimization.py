@@ -146,6 +146,28 @@ class GeneralPatrolSlimmingTests(unittest.TestCase):
         summary = nh.health_summary(fx.state, {"general_patrol": plan}, {"general_patrol": []}, {}, now=NOW)
         self.assertEqual(summary["lanes"]["general_patrol"]["stale_after_seconds"], 12 * 3600)
 
+    def test_first_patrol_after_overnight_pause_needs_a_verified_transition(self):
+        fx = self._fixture()
+        lane = "general_patrol"
+        title = na.rule_specs(fx.state)[lane]["title"]
+        resumed = NOW - timedelta(hours=1)
+        fx.state["activation"] = dict(status="awaiting_run",window_resumed_rules={lane:lane},
+                                      window_resumed_at=resumed.isoformat())
+        schedule = dict(status="completed",last_fired_at=(NOW-timedelta(hours=10)).isoformat(),
+                        next_run_at=(NOW+timedelta(hours=2)).isoformat())
+        fx.data["schedules"] = {lane:schedule}
+        result = gb.health(fx.state,fx.data,NOW)
+        self.assertIn(title,result["awaiting_schedule"])
+        self.assertNotIn(title+" 长时间未运行",result["faults"])
+        for change in (dict(status="active"),dict(window_resumed_rules={lane:"wrong"}),
+                       dict(window_resumed_at=(NOW-timedelta(hours=6)).isoformat())):
+            with patch.dict(fx.state["activation"],change):
+                self.assertIn(title+" 长时间未运行",gb.health(fx.state,fx.data,NOW)["faults"])
+        with patch.dict(schedule,next_run_at=(NOW-timedelta(minutes=20)).isoformat()):
+            self.assertIn(title+" 定时触发已逾期",gb.health(fx.state,fx.data,NOW)["faults"])
+        with patch.dict(schedule,status="failed"):
+            self.assertIn(title+" 最近运行异常",gb.health(fx.state,fx.data,NOW)["faults"])
+
     def test_patrol_delegates_rules_and_heartbeats_when_watchdog_active(self):
         fx = self._fixture()
         # Break rule statuses and heartbeats, but keep worker nodes & issues clean.

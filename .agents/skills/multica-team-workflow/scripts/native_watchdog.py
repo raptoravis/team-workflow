@@ -330,7 +330,8 @@ def acknowledged(state, iid, since, now):
 def check(home, *, apply=False, recover=False, recover_work_window=False, retire_quota_receipts=False, scheduled=False):
     if not scheduled and any(os.getenv(k) for k in ("MULTICA_TASK_ID", "MULTICA_AGENT_ID", "MULTICA_RUN_ID")):
         raise ValueError("Run from the installation administrator's account outside Multica tasks")
-    with installation_lock(home, "watchdog") if apply else nullcontext():
+    # Only wait for acquisition. Never replay a partially executed health pass.
+    with installation_lock(home, "watchdog", wait_for_release=scheduled) if apply else nullcontext():
         state = native_state(home)
         health = inspect(home, apply=apply, recover_backlog=recover and apply,
                          retire_quota_receipts=retire_quota_receipts and apply,

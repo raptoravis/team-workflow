@@ -61,8 +61,8 @@
   },
   "docs/autonomous-dispatch.md": {
     "selected_sha256": null,
-    "live_sha256": "5278cd867105677a30f470fef2d95ac9d1714ecd501c043705708eef40ea7e99",
-    "reason": "Document direct intake through drain and verified schedule pauses, status checks, safe retries and capacity-aware diagnostics."
+    "live_sha256": "6ced1b8a08502d0ccb1e37e6e1b9ca7c5649e76eb05c8b1cc83b64e2d57d503f",
+    "reason": "Document registered backlog waits, first patrol after a scheduled pause, bounded lock acquisition, and private playtest retests after a deployment."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,

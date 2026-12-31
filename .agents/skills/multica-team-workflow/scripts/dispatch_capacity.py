@@ -4,10 +4,16 @@ from collections import Counter
 
 from native_contract import (
     BOT_PAUSE_PREFIX,
+    CATALOG_LABEL,
     CONTROL_HOLDS,
+    EXPLORE_LABELS,
+    ISSUE_BUG_SOURCE_LABEL,
+    POLICY,
     RUN_TERMINAL,
+    TESTCASE_LABEL,
     issue_labels,
     issue_meta,
+    issuebot_source_valid,
     parse_json_str,
     parse_ticket,
     scope_digest,
@@ -56,6 +62,25 @@ def _scope(row, state, scope):
             )
         )
     )
+
+
+def _queued(row, state, scope, role):
+    """A Backlog row enters the ready queue only through a registered Issuebot handoff."""
+    if row.get("status") in ("todo", "in_review"):
+        return True
+    if row.get("status") != "backlog":
+        return False
+    labels = issue_labels(row)
+    origins = state.get("embedded", {}).get("issue_origin_agent_ids", ())
+    if not labels.isdisjoint(POLICY["stage_roles"]) or ISSUE_BUG_SOURCE_LABEL not in labels:
+        return False
+    if role == "qa":
+        kinds = {name for name in labels if name.startswith("mtw:type:")}
+        sources = {name for name in labels if name.startswith("mtw:source:")}
+        return (len(kinds) == 1 and kinds <= EXPLORE_LABELS and sources == {ISSUE_BUG_SOURCE_LABEL}
+                and row.get("creator_type") == "agent" and row.get("creator_id") in origins)
+    expected = "scan" if CATALOG_LABEL in labels else "testcase" if TESTCASE_LABEL in labels else "dev"
+    return role == expected and issuebot_source_valid(row, origins, scope, state["project"])
 
 
 def confirmed(state, control, health, rows, runs, now, *, agents=None, runtimes=None):
@@ -157,7 +182,7 @@ def confirmed(state, control, health, rows, runs, now, *, agents=None, runtimes=
             row
             and row.get("revision") == revision
             and not row.get("assignee_id")
-            and row.get("status") in ("todo", "in_review")
+            and _queued(row, state, scope, pool[aid][0])
             and _scope(row, state, scope)
             and busy[aid] == pool[aid][1]["max_concurrent_tasks"]
             and (
