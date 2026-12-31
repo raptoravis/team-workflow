@@ -3812,6 +3812,7 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         state = self._native.native_state(self.admin_home)
         agent = state["agents"][0]["agent_id"]
         source = self.root / "selected"
+        source.mkdir()
         fingerprint = "1234567890abcdef"
         w.write_json(root / "binding.json", dict(workspace=state["workspace"], owner=state["owner"],
                      agent_ids=[agent], codex_home=str(source), account_fingerprint=fingerprint))
@@ -3819,7 +3820,8 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
                      runtime_run_verified=True, account_fingerprint=fingerprint,
                      auth_resolved_path=str(source / "auth.json"))
         args = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home), "--reuse"]
-        with patch.dict(w.os.environ, {"CODEX_HOME": str(source)}):
+        with patch.dict(w.os.environ, {"CODEX_HOME": str(source)}), patch("codex_accounts.account_proof", return_value=dict(
+                home=str(source), account_fingerprint=fingerprint, api_verified=True, ordinary_usage_allowed=True)):
             w.write_json(root / "real-run-verification.json", dict(proof, actual_account_api_verified=True))
             preview = self._run_wizard(args)
             w.write_json(root / "restart-verification.json", dict(proof, auth_link_verified_at_launch=True,

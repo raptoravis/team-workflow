@@ -119,7 +119,7 @@ def preflight(home, state, runtimes, selected, cli):
             continue
         proof = runtime_account(home, state, runtime, cli)
         if proof:
-            print("Codex 实际固定账户", proof["home"], proof["account_fingerprint"], "实时额度可用")
+            print("Codex 实际固定账户", proof["home"], "已实时核对，额度可用")
 
 
 def bind(home, *, account=None, codex_home=None, runtime_id=None, apply=False, cli=api.cli):

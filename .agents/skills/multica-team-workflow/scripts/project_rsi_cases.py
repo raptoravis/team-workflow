@@ -155,7 +155,7 @@ def release_qa_repairs(state, api, data, authorize):
         case["repair_released"] = True
 
 
-def check_engineer(b, state, api):
+def check_engineer_agent(b, state, api):
     e = b["engineer"]
     agent = api("agent", "get", e["agent"])
     require(admin_owned(agent, state["owner"]) and agent["workspace_id"] == state["workspace"] and agent["owner_id"] == state["owner"]
@@ -164,6 +164,12 @@ def check_engineer(b, state, api):
             and agent["permission_mode"] == "private" and agent["max_concurrent_tasks"] == 1
             and agent.get("model") == e["model"] and agent.get("thinking_level") == e["thinking_level"]
             and (agent.get("custom_args") or []) == e["custom_args"], "RSI 分析节点身份发生变化")
+    return agent
+
+
+def check_engineer(b, state, api):
+    e = b["engineer"]
+    agent = check_engineer_agent(b, state, api)
     doc = api("autopilot", "get", e["rule"])
     rule = doc["autopilot"]
     require(admin_owned(rule, state["owner"]) and not doc.get("triggers") and not doc.get("collaborators") and rule["id"] == e["rule"]
