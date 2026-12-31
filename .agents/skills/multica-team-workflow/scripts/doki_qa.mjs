@@ -629,6 +629,43 @@ const stories = new Map([
   ['en', ['escape_manhattan_en', 'Escape from Manhattan']],
   ['zh', ['creator_6ff052c3fa29effcf2c215f7bf1cef3a', '奪回我的週末']],
 ])
+const protectedBaselineTitles = new Set([...stories.values()].map(([, name]) => 'QA · ' + name))
+const creatorUiArtifactPath = /^\/api\/creator\/packs\/([A-Za-z0-9_-]{1,100})\/ui\/artifact$/
+
+// Only clearing the UI layout binding on a mutable private draft is permitted as a creator DELETE.
+export function parseCreatorUiArtifactClear(rawUrl, method, headers, body, sessionId) {
+  if (method !== 'DELETE' || typeof rawUrl !== 'string' || typeof sessionId !== 'string' || !sessionId) return null
+  let url
+  try { url = new URL(rawUrl) } catch { return null }
+  if (url.search || url.hash) return null
+  const rawPathname = rawUrl.split(/[?#]/, 1)[0].slice(url.origin.length)
+  if (rawPathname !== url.pathname || /[%\\]|\/\//.test(rawPathname)) return null
+  const match = creatorUiArtifactPath.exec(url.pathname)
+  if (!match) return null
+  const authEntries = Object.entries(headers ?? {}).filter(([k]) => k.toLowerCase() === 'authorization')
+  if (authEntries.length !== 1 || authEntries[0][1] !== 'DokiSession ' + sessionId) return null
+  if (!isPlainObject(body)) return null
+  const keys = Object.keys(body)
+  if (!keys.length || !keys.every(k => k === 'versionId' || k === 'expectedHash')) return null
+  if (typeof body.versionId !== 'string' || body.versionId.length < 1 || body.versionId.length > 80 ||
+      /[\s/\\]/.test(body.versionId)) return null
+  if (body.expectedHash !== undefined && body.expectedHash !== null &&
+      (typeof body.expectedHash !== 'string' || body.expectedHash.length > 64)) return null
+  return { packId: match[1], versionId: body.versionId }
+}
+
+export function isMutableDraftForUiClear(summary, packId, versionId) {
+  const rows = summary?.packs ?? summary
+  if (!Array.isArray(rows)) return false
+  const matches = rows.filter(row => row?.packId === packId)
+  if (matches.length !== 1) return false
+  const [row] = matches
+  if (row.visibility !== 'private' || row.published !== false || row.versionKind !== 'draft' ||
+      row.canEdit === false || (row.draftVersionId ?? row.versionId) !== versionId) {
+    return false
+  }
+  return typeof row.title === 'string' && row.title.trim().length > 0 && !protectedBaselineTitles.has(row.title)
+}
 
 export async function ensureStory(language, owner, api, { existingOnly = false } = {}) {
   if (!stories.has(language) || !owner) throw Error('Unknown QA story or owner')
@@ -2294,10 +2331,22 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
           await review.resume(path, req.method(), req.headers(), req.postData() ? req.postDataJSON() : null)
         } else if (/^\/api\/(creator|studio)(\/|$)/.test(path)) {
           // Only allow non-publishing draft playtest/framework reads or explicit helpers via accountApi;
-          // block browser-initiated publish, delete, fork, or media generation mutations.
-          if (/\/(publish|unpublish|fork|delete|regenerate|media|voice|tts|video|image)(\/|$)/i.test(path) ||
-              req.method() === 'DELETE') {
+          // block browser-initiated publish, delete, fork, or media generation mutations, except
+          // clearing the UI layout binding on a verified mutable private draft.
+          if (/\/(publish|unpublish|fork|delete|regenerate|media|voice|tts|video|image)(\/|$)/i.test(path)) {
             throw new GuardDenial('Outside dev QA creator/studio write scope')
+          }
+          if (req.method() === 'DELETE') {
+            if (!creatorUiArtifactPath.test(path)) {
+              throw new GuardDenial('Outside dev QA creator/studio write scope')
+            }
+            const body = typeof req.postDataJSON === 'function' ? req.postDataJSON() : null
+            const target = parseCreatorUiArtifactClear(req.url(), req.method(), req.headers(), body, session.session_id)
+            if (!target) throw new GuardDenial('Outside dev QA creator/studio write scope')
+            const summary = await accountApi('/api/creator/packs/summary')
+            if (!isMutableDraftForUiClear(summary, target.packId, target.versionId)) {
+              throw new GuardDenial('Outside dev QA creator/studio write scope')
+            }
           }
         }
       } catch (error) {
