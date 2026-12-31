@@ -10,9 +10,30 @@ import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from doki_fixture_app import FileObjects
 from doki_fixture_server import prepare_assets
+import doki_fixture_server as server
+from unittest.mock import patch
 
 
 class SharedFixtureObjectsTests(unittest.TestCase):
+    def test_changed_fixture_code_gets_a_new_stack_without_reusing_a_stale_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "scripts"
+            source.mkdir()
+            for name in ("doki_fixture_server.py", "doki_fixture_app.py", "doki_travel_fixture.py"):
+                (source / name).write_bytes(b"old")
+            with patch.object(server, "HERE", source), patch.object(server.local, "server_root", return_value=root):
+                before = server.root_for("a" * 40)
+                before.mkdir(parents=True)
+                marker = before / "fixture.json"
+                marker.write_bytes(b"existing-stack")
+                (source / "doki_travel_fixture.py").write_bytes(b"new")
+                after = server.root_for("a" * 40)
+                self.assertNotEqual(before, after)
+                self.assertEqual(server.root_for("a" * 40), after)
+                self.assertEqual(marker.read_bytes(), b"existing-stack")
+                self.assertFalse(after.exists())
+
     def test_missing_bundled_art_is_materialized_without_overwriting_existing_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

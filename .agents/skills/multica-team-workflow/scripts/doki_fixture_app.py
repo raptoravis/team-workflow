@@ -228,8 +228,9 @@ def prepare(root, packs):
     read_swr.http_read_swr_enabled = lambda _remote: True
     os.environ["DSH_AUTHORING_ROOT"] = str(Path(root) / "dsh")
     routes._authoring_enabled = lambda: True
+    from doki_travel_fixture import travel_pack
     scenarios = [save_pack(lang, target) for lang in ("en", "zh-TW") for target in (False, True)]
-    for pack in scenarios + [handover_pack(case) for case in CASES] + [d20_pack()]:
+    for pack in scenarios + [handover_pack(case) for case in CASES] + [d20_pack(), travel_pack()]:
         (Path(packs) / (pack["packId"] + ".pack.json")).write_text(
             json.dumps(pack, ensure_ascii=False), encoding="utf-8")
     return objects
@@ -274,6 +275,9 @@ def install(app, root, worker, issue_user, objects):
     from app.english_openings import new_game_copy
     from app.storage import Pack, Save, SaveOwner, write
     from sqlalchemy import select
+    from doki_travel_fixture import install as install_travel
+
+    install_travel(app, root)
 
     @app.middleware("http")
     async def identify_worker(request, call_next):
@@ -284,14 +288,14 @@ def install(app, root, worker, issue_user, objects):
 
     @app.post("/api/_verify/fixture-session")
     def login(response: Response, scenario: str = ""):
-        if scenario not in ("", "full-slots", "offered-quests"):
+        if scenario not in ("", "full-slots", "offered-quests", "travel-preview"):
             raise HTTPException(404)
         token, user = issue_user()
         uid = int(user["id"])
         pack_id = "proj_" + hashlib.sha256((str(root) + str(uid)).encode()).hexdigest()[:16]
         with app.state.sessions() as db:
             present = db.get(Pack, pack_id) is not None
-        if scenario:
+        if scenario in ("full-slots", "offered-quests"):
             # Only the newly issued synthetic user, never reset a save or grant a benefit.
             import time
             owner = SaveOwner(user_id=uid)
@@ -314,7 +318,7 @@ def install(app, root, worker, issue_user, objects):
                     write(db, owner, pack["packId"], data)
                     db.flush()
                     time.sleep(.02)  # Separate millisecond save stamps for the guarded oldest-only cleanup.
-        elif not present:
+        elif not present and scenario != "travel-preview":
             seed_creator(app, root, objects, pack_id, uid)
         selector = set_session_cookie(response, token, 86400)
         response.headers["Cache-Control"] = "no-store"

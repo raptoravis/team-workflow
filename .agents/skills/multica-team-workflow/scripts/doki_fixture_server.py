@@ -1,6 +1,7 @@
 """SHA-pinned, zero-dotenv QA fixture stack with two independent backend workers."""
 import argparse
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,11 @@ def load_verify(repo):
 def root_for(sha):
     if not local.SHA_RE.fullmatch(sha):
         raise ValueError("Invalid fixture SHA")
-    return local.server_root() / "prepared-qa-v3" / sha
+    fixture_version = hashlib.sha256(sha.encode("ascii"))
+    for name in ("doki_fixture_server.py", "doki_fixture_app.py", "doki_travel_fixture.py"):
+        fixture_version.update((HERE / name).read_bytes())
+    # Keep generated asset paths below Windows' legacy path limit.
+    return local.server_root() / "prepared-qa-v3" / fixture_version.hexdigest()[:24]
 
 
 def get(url):

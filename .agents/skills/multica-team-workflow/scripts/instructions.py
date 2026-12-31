@@ -420,7 +420,8 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
         "这两种入口均不用 openQA。其他需预登录的路径才用下例，仅创作生成传 creator:true。\n"
         f"const qa = await openQA({json.dumps(str(repo))}, runId, sha, {{creator:false, locale:'en'}})\n"
         "本轮 claim.qa_restart=true 时无需保留游戏进度，换机从头实测。用本机专号，不传 resumeSlot，勿迁移原账号、私稿、存档或登录态。"
-        "换机测中文基准稿只用 await qa.story('zh',{existingOnly:true})，禁止补稿，缺稿报 wait_fixture。"
+        "map-travel / travel-preview 按本票 qa_guide 使用同 SHA 隔离旅行夹具，不调用 qa.story，也不改共享中文基准稿。"
+        "其他路径换机测中文基准稿只用 await qa.story('zh',{existingOnly:true})，禁止补稿，缺稿报 wait_fixture。"
         "普通登录路径提交 retry 时在原单记录节点、qa.slot 和测试对象。续测须核对原节点，"
         "用 openQA 的 {resumeSlot:原槽位号} 独占原账号，忙则 wait_account，复核对象和权限后再操作。"
         "槽位号仅在本机有效，换机勿试读原私稿或申请扩权。专用入口仍按各自规则接续。\n"
@@ -479,6 +480,16 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
 def _doki_guides(repo, scripts_dir):
     """Fixed runner names or exact (feature, path) pairs. Never interpolate issue text."""
     return {
+        ("map-travel", "travel-preview"): (
+            "仅 map-travel / travel-preview：使用同 SHA 临时 SQLite 合成旅行夹具，不修改 story_zh、共享账号或业务配置：\n"
+            f'node "{scripts_dir / "doki_travel_verify.mjs"}" "{repo}" DEPLOYED_SHA\n'
+            "入口独占本机 QA 槽位，在仓库外生成本轮临时证据目录；核实 result.json 的 passed=true、isolated=true、sha 与 deployment。"
+            "必须实测普通及全屏地图的可达与可见受限地点、禁行原因与禁用按钮、Esc 取消零行动请求及权威存档不变、"
+            "真实接口拒绝零结算、确认移动的非零路费与时间推进（V3 原生移动行动点应保持不变）、途中停止并刷新续程、抵达后位置与在场角色一致、"
+            "重放终结请求不重复扣费及零非预期页面/控制台/HTTP 异常。"
+            "分别记录页面操作与接口重放证据，保留截图及未覆盖项。"
+            "报告仅为隔离合成夹具验收，不代表线上账号或原中文基准稿；入口和版本匹配时勿再因原基准稿缺受限路线报 wait_fixture。\n"
+        ),
         "interaction-consent": (
             "interaction-consent 仅限 v3-post-action-npc-reaction-english-opening 的 interaction-consent 路径。使用下方固定入口，"
             "以临时 SQLite 的合成 NPC 和真实授权接口、规则及 Chromium 操作窗口验证拒绝、获准、变更对象或物品失效和单次结算。"
