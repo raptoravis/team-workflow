@@ -1,8 +1,11 @@
 """Full --force reconciliation for Watchdog, extra managed agents, and Feishu status."""
 
+import json
 from pathlib import Path
 
-from multica_api import hydrate_instructions, load, uncached_reads
+from multica_api import agent_task_pages, hydrate_instructions, load, paginate_issues, uncached_reads
+from native_contract import RUN_TERMINAL
+from native_autopilots import TERMINAL, execution_history
 from resources import admin_owned, save
 from watchdog_identity import pinned_rules
 from zero_token_runner import load_runner_binding, sync_runner_binding
@@ -134,15 +137,55 @@ def prune_extra_agents(home, config, keep_ids, cli, *, apply=False, agents=None)
     extras = extra_agents(home, config, set(keep_ids), inventory)
     archived = []
     for agent in extras:
-        print("Archive extra agent", agent["name"], agent["id"])
         if not apply:
-            archived.append(agent["id"])
+            print("Inspect extra agent before archive", agent["name"], agent["id"], agent.get("status", "unknown"))
             continue
         with uncached_reads():
             fresh = cli("agent", "get", agent["id"])
         if (fresh.get("id") != agent["id"] or fresh.get("name") != agent["name"]
                 or not extra_agents(home, config, set(keep_ids), [fresh])):
             raise ValueError("节点归属或退役记录已变化，取消归档")
+        # Retirement is optional. Keep the original node and retirement record
+        # rather than revoking access from an in-flight or still-claimed Run.
+        reason = None
+        with uncached_reads():
+            if fresh.get("status") != "idle":
+                reason = "status=" + str(fresh.get("status", "unknown"))
+            elif any(row.get("agent_id") != agent["id"] or row.get("status") not in RUN_TERMINAL
+                     for page in agent_task_pages(cli, agent["id"]) for row in page):
+                reason = "queued/running Run"
+            else:
+                listing = cli("autopilot", "list")
+                rules = listing.get("autopilots") if isinstance(listing, dict) else None
+                if not isinstance(rules, list) or listing.get("total", len(rules)) != len(rules):
+                    raise ValueError("Incomplete Autopilot inventory before agent retirement")
+                for rule in rules:
+                    if rule.get("assignee_id") != agent["id"]:
+                        continue
+                    if (rule.get("status") != "paused"
+                            or any(run.get("status") not in TERMINAL for run in execution_history(cli, rule["id"]))):
+                        reason = "Autopilot=" + rule["id"]
+                        break
+            if reason is None:
+                for item in paginate_issues(cli, project=config["project"], include_closed=True):
+                    meta = item.get("metadata") or {}
+                    raw = meta.get("mtw_native_claim")
+                    try:
+                        claim = json.loads(raw) if isinstance(raw, str) else raw
+                    except (ValueError, TypeError):
+                        reason = "unreadable claim"
+                        break
+                    if raw is not None and (not isinstance(claim, dict) or not isinstance(claim.get("agent"), str)):
+                        reason = "unreadable claim"
+                        break
+                    if ((isinstance(claim, dict) and claim.get("agent") == agent["id"])
+                            or (item.get("assignee_id") == agent["id"] and item.get("status") not in ("done", "cancelled", "canceled"))):
+                        reason = "Issue/claim=" + item["id"]
+                        break
+        if reason:
+            print("Keep retired agent", agent["name"], agent["id"], reason, "（未归档，保留原权限与执行状态）")
+            continue
+        print("Archive extra agent", agent["name"], agent["id"])
         cli("agent", "update", agent["id"], "--permission-mode", "private")
         cli("agent", "archive", agent["id"])
         saved = cli("agent", "get", agent["id"])

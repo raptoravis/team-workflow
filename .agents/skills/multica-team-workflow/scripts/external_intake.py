@@ -225,7 +225,7 @@ def main(argv=None):
         if not home:
             raise IntakeRejected("需要已安装的 Issuebot")
         phase = "binding"
-        cfg = multica_api.load(home / "dispatch-config.json")
+        cfg = multica_api.load(home / "native.json")["embedded"]
         multica_api.workspace_id.set(cfg["workspace"])
         phase = "request"
         result = submit(cli, cfg, os.environ, issue_id=args.issue, kind=args.kind, home=home)

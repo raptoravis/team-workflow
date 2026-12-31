@@ -1264,7 +1264,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
     if args.team and saved_native_preflight.get("control_issue"):
         reads["control"] = lambda: cli("issue", "get", saved_native_preflight["control_issue"])
     inventory = parallel_reads(reads)
-    if MERGE_SLOT_KEY in (inventory.get("control", {}).get("metadata") or {}):
+    if not args.force and MERGE_SLOT_KEY in (inventory.get("control", {}).get("metadata") or {}):
         raise ValueError("项目仍有自动合并票据，请先核对合并请求和真实 Run，保留合并记录")
     remote = inventory["agents"]
     saved_binding = None
@@ -1708,7 +1708,9 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
         require_update_authorization(home, interactive=password_interactive, purpose="wizard-update",
                                      profile=profile.get() or "", expected_actor=user["id"])
     from installation_lock import installation_lock
-    with installation_lock(home, "wizard apply"):
+    from force_update import execution_checkpoint
+    with installation_lock(home, "wizard apply"), execution_checkpoint(
+            home, dict(config, owner=user["id"]), cli, enabled=args.force):
         # A fresh session must not serve the preview's cached agent details at apply time.
         with multica_api.uncached_reads(), api_session():
             if online_merge is not None and member_online_merge(old, verify_scope, cli) != online_merge:
@@ -1755,8 +1757,10 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
             if discover_dispatcher(config, current_members, cli("agent", "list"), cli) != automatic:
                 raise ValueError("派单身份在预览后发生变化，请重新预览授权")
         if args.team:
-            check_project(cli, config, native_state(home), user["id"])
-            pause_native(home, dict(config, owner=user["id"]), force=args.force)
+            current_native = native_state(home)
+            check_project(cli, config, current_native, user["id"])
+            if not args.force or current_native.get("autopilot_id"):
+                pause_native(home, dict(config, owner=user["id"]), force=args.force)
             if renaming:
                 migrate_labels(home, dict(config, owner=user["id"]), cli, expected_plan=renaming)
         initialize_home(home)
@@ -1882,7 +1886,7 @@ def main(argv=None):
     parser.add_argument("--set", dest="set_id", help="Select a cached bot set by its local ID")
     parser.add_argument("--refresh-nodes", metavar="ROLES", help="配合 --reuse 直接刷新已安装角色（如 qa,test,dispatch 或 all），不等待空闲，不中止在途 Run，保留接单和调度设置")
     parser.add_argument("--force", action="store_true",
-                        help="立即按本套配置覆盖受管节点设置，跳过忙碌、Run 和交接检查。需 --reuse，写入仍需 --apply")
+                        help="先记录并备份执行状态，再立即更新，不等待 Run 或合并槽空闲；保留在途 Run 和票据。需 --reuse，写入仍需 --apply")
     parser.add_argument("--new-set", action="store_true", help="Create another independent set, preserving all existing sets")
     parser.add_argument("--postfix", help="Choose the suffix before first bot creation; supports {machine}, {engine}, {provider}, {set}; --postfix= explicitly selects no suffix")
     parser.add_argument("--node-postfix", action="append", help="Override one node's postfix: role.provider=SUFFIX (repeatable)")
@@ -1994,7 +1998,7 @@ def main(argv=None):
             if not args.reuse or not args.state_dir or args.new_set or args.mode == "cleanup":
                 parser.error("--force requires --reuse --state-dir and cannot create or clean up a set")
             args.non_interactive = True
-            print("Force：立即同步受管节点设置，不等待任务或交接，不中止在途 Run。")
+            print("Force：先持久化执行快照，再立即同步受管节点设置；不等待 Run 或合并槽空闲，不中止或重派在途任务。")
         if args.refresh_nodes is not None:
             from node_refresh import refresh, validate_requested_roles
             allowed = {"refresh_nodes", "repo_dir", "state_dir", "set_id", "reuse", "non_interactive", "apply", "force", "_password_interactive"}

@@ -1,4 +1,6 @@
 import json
+import io
+from contextlib import redirect_stdout
 import sys
 import tempfile
 import unittest
@@ -270,6 +272,8 @@ class ForceReconcileTests(unittest.TestCase):
                     return {}
                 if args[:2] == ("autopilot", "get"):
                     return {"triggers": list(triggers)}
+                if args[:2] == ("autopilot", "runs"):
+                    return dict(runs=[], total=0)
                 if args == ("autopilot", "list"):
                     return {"autopilots": [
                         dict(id="ap-keep", project_id="proj", workspace_id="ws", created_by_type="member",
@@ -383,7 +387,7 @@ class ForceReconcileTests(unittest.TestCase):
                 "a-keep": dict(id="a-keep", name="mtw:Dev-me", owner_id="me", workspace_id="ws",
                                instructions="Project `proj`", archived_at=None),
                 "a-extra": dict(id="a-extra", name="mtw:Old-me", owner_id="me", workspace_id="ws",
-                                instructions="Project `proj`", archived_at=None),
+                                status="idle", instructions="Project `proj`", archived_at=None),
                 "a-other-proj": dict(id="a-other-proj", name="mtw:Dev-me-2", owner_id="me", workspace_id="ws",
                                      instructions="Project `other`", archived_at=None),
                 "a-other-user": dict(id="a-other-user", name="mtw:Dev-bob", owner_id="bob", workspace_id="ws",
@@ -393,6 +397,12 @@ class ForceReconcileTests(unittest.TestCase):
             def api(*args):
                 if args == ("agent", "list"):
                     return list(agents.values())
+                if args[:2] == ("agent", "tasks"):
+                    return []
+                if args[:2] == ("issue", "list"):
+                    return dict(issues=[], has_more=False)
+                if args[:2] == ("autopilot", "list"):
+                    return dict(autopilots=[], total=0)
                 if args[:2] == ("agent", "update"):
                     return agents[args[2]]
                 if args[:2] == ("agent", "archive"):
@@ -407,6 +417,59 @@ class ForceReconcileTests(unittest.TestCase):
             self.assertIsNotNone(agents["a-extra"]["archived_at"])
             self.assertIsNone(agents["a-other-proj"]["archived_at"])
             self.assertIsNone(agents["a-other-user"]["archived_at"])
+
+    def test_retired_nodes_with_running_queued_or_claimed_work_keep_their_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = dict(owner="me", workspace="ws", project="proj", repository="r", branch="dev")
+            agent = dict(id="old", name="mtw:Old", owner_id="me", workspace_id="ws",
+                         instructions="Project `proj`", status="idle", permission_mode="public_to")
+            for kind in ("working", "running", "queued", "scheduled", "claim"):
+                with self.subTest(kind=kind):
+                    state = dict(cfg, retired_agents=[dict(agent_id="old")])
+                    save(home / "native.json", state)
+                    node = dict(agent, status="working" if kind == "working" else "idle")
+                    writes = []
+                    def api(*args):
+                        if args[:2] == ("agent", "get"):
+                            return dict(node)
+                        if args[:2] == ("agent", "tasks"):
+                            tasks = [dict(id="live", agent_id="old", status=kind)] if kind in ("running", "queued") else []
+                            return dict(tasks=tasks, has_more=False)
+                        if args[:2] == ("autopilot", "list"):
+                            rows = [dict(id="old-rule", assignee_id="old", status="paused")] if kind == "scheduled" else []
+                            return dict(autopilots=rows, total=len(rows))
+                        if args[:2] == ("autopilot", "runs"):
+                            return dict(runs=[dict(id="queued-execution", autopilot_id="old-rule", status="queued")], total=1)
+                        if args[:2] == ("issue", "list"):
+                            rows = [dict(id="delivery", project_id="proj", status="in_review", assignee_id=None,
+                                         metadata=dict(mtw_native_claim='{"agent":"old","run_id":"finished"}'))] if kind == "claim" else []
+                            return dict(issues=rows, has_more=False)
+                        writes.append(args)
+                        raise AssertionError(args)
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        archived = fr.prune_extra_agents(home, cfg, set(), api, apply=True, agents=[node])
+                    self.assertEqual(archived, [])
+                    self.assertEqual(writes, [])
+                    self.assertEqual(json.loads((home / "native.json").read_text(encoding="utf8")), state)
+                    self.assertIn("Keep retired agent", output.getvalue())
+
+    def test_extra_autopilot_with_execution_history_is_not_deleted(self):
+        row = dict(id="old", title="mtw:旧规则", project_id="proj", workspace_id="ws",
+                   created_by_type="member", created_by_id="me")
+        cfg = dict(project="proj", workspace="ws", owner="me")
+        for status in ("running", "queued", "completed"):
+            calls = []
+            def api(*args, **kwargs):
+                calls.append(args)
+                if args[:2] == ("autopilot", "get"):
+                    return dict(autopilot=dict(row), triggers=[])
+                if args[:2] == ("autopilot", "runs"):
+                    return dict(runs=[dict(id="existing", autopilot_id="old", status=status)], total=1)
+                raise AssertionError(args)
+            self.assertFalse(na._delete_extra_autopilot(row, cfg, api))
+            self.assertFalse(any(call[:2] == ("autopilot", "delete") for call in calls))
 
     def test_api_session_caches_reads_deduplicates_inflight_and_invalidates_on_writes(self):
         import threading
@@ -543,6 +606,12 @@ class ForceReconcileTests(unittest.TestCase):
             def api(*args):
                 if args == ("agent", "list"):
                     return [{k: v for k, v in a.items() if k != "instructions"} for a in agents.values()]
+                if args[:2] == ("agent", "tasks"):
+                    return []
+                if args[:2] == ("issue", "list"):
+                    return dict(issues=[], has_more=False)
+                if args[:2] == ("autopilot", "list"):
+                    return dict(autopilots=[], total=0)
                 if args[:2] == ("agent", "get"):
                     return dict(agents[args[2]])
                 if args[:2] == ("agent", "update"):
@@ -676,6 +745,8 @@ class ForceReconcileTests(unittest.TestCase):
             ]
 
             def api(*args):
+                if args[:2] == ("autopilot", "runs"):
+                    return dict(runs=[], total=0)
                 self.assertEqual(args, ("autopilot", "list"))
                 return dict(autopilots=rows)
 

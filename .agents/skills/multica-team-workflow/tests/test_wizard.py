@@ -19,6 +19,7 @@ import model_settings
 import task_environment
 import issue_views
 import resource_prefix
+from dispatch_snapshot import read_config
 import node
 from native_autopilots import dispatch_specs, legacy_scan_spec
 from setup_workflow import WORKFLOW_VERSION, scope_marker, repository_id
@@ -875,7 +876,13 @@ class Installation(unittest.TestCase):
             return [dict(user_id="me", name="Alex", role=getattr(self, "workspace_role", "admin")),
                     dict(user_id="lead", name="Leader", role=getattr(self, "leader_role", "admin"))]
         if a[:2] == ("issue", "list"):
-            return {"issues": getattr(self, "project_controls", []), "has_more": False}
+            return {"issues": [*getattr(self, "project_controls", []),
+                               *getattr(self, "work_issues", {}).values()], "has_more": False}
+        if a[:2] == ("issue", "get"):
+            rows = [*getattr(self, "project_controls", []), *getattr(self, "work_issues", {}).values()]
+            return copy.deepcopy(next(row for row in rows if row["id"] == a[2]))
+        if a[:2] == ("issue", "runs"):
+            return copy.deepcopy(getattr(self, "issue_runs", {}).get(a[2], []))
         if a == ("runtime", "list"):
             return [
                 dict(
@@ -894,6 +901,8 @@ class Installation(unittest.TestCase):
         if a[:2] == ("agent", "get"):
             agent=next(agent for agent in self.agents if agent["id"] == a[2])
             return dict(agent, custom_args=agent.get("custom_args", []))
+        if a[:2] == ("agent", "tasks"):
+            return copy.deepcopy(getattr(self, "agent_tasks", {}).get(a[2], []))
         if a[:3] == ("agent", "env", "get"):
             agent = next(agent for agent in self.agents if agent["id"] == a[3])
             return dict(agent_id=a[3], custom_env=dict(agent.get("custom_env", {})))
@@ -988,6 +997,24 @@ class Installation(unittest.TestCase):
         self.assertTrue(dev["instructions"].startswith(provision.INACTIVE))
         self.assertEqual(dev["permission_mode"], "private")
         self.assertEqual(self.writes, ["update", "update"])
+
+    def test_force_member_update_preserves_queued_work_and_records_recovery_evidence(self):
+        run_wizard(self.project_dispatch() + ["--apply"])
+        qa, dev = self.agents
+        qa["model"] = "drift"
+        work = dict(id="member-work", project_id="p", workspace_id="ws", status="in_progress",
+                    assignee_id=qa["id"], metadata={"mtw_ticket": "keep-ticket", "mtw_native_claim": "keep-claim"})
+        run = dict(id="queued-member-run", issue_id=work["id"], agent_id=qa["id"], status="queued")
+        self.agent_tasks = {qa["id"]: [run]}
+        self.work_issues = {work["id"]: work}
+        self.issue_runs = {work["id"]: [run]}
+        before = copy.deepcopy((self.agent_tasks, self.work_issues, self.issue_runs))
+        home = self.repo / ".multica"
+        run_wizard(["--repo-dir", str(self.repo), "--state-dir", str(home), "--reuse", "--force", "--apply"])
+        self.assertEqual(qa["model"], "test-model")
+        self.assertEqual(qa["status"], "idle")
+        self.assertEqual((self.agent_tasks, self.work_issues, self.issue_runs), before)
+        self.assertTrue(list((home / "force-updates").glob("*/snapshot.json")))
 
     def test_long_registration_previews_without_files_and_uploads_full_utf8_on_create_and_update(self):
         files = []
@@ -3377,6 +3404,7 @@ class _InMemoryProvisioningPlatform:
                 status="active",
                 created_by_type="member",
                 created_by_id=self.actor,
+                updated_at=f"2026-12-31T00:00:00.{self.writes:06d}Z",
             )
             self.autopilots[apid] = ap
             self.triggers[apid] = []
@@ -3393,6 +3421,7 @@ class _InMemoryProvisioningPlatform:
             ):
                 if flag in cmd:
                     ap[field] = _prov_flag(cmd, flag)
+            ap["updated_at"] = f"2026-12-31T00:00:00.{self.writes:06d}Z"
             return dict(autopilot=cp(ap))
         if cmd[:2] == ("autopilot", "trigger-add"):
             self.writes += 1
@@ -3746,6 +3775,57 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
                 self._run_wizard(args + flags + ["--apply"])
                 self.assertEqual(personal(), before)
 
+    def test_force_admin_update_preserves_busy_delivery_and_manual_schedule_pause(self):
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        state = self._native.native_state(self.admin_home)
+        control = self.platform.issues[state["control_issue"]]
+        verify = state["verify"][0]
+        slot = json.dumps(dict(issue="delivery", ticket="keep-verify-ticket", pr=17, verify=verify))
+        control["metadata"]["mtw_native_merge_slot"] = slot
+        self.platform.issues["delivery"] = dict(id="delivery", workspace_id=state["workspace"],
+            project_id=state["project"], status="in_review", assignee_id=verify, assignee_type="agent", labels=[],
+            metadata={"mtw_native_scope": control["metadata"]["mtw_native_scope"],
+                      "mtw_ticket": "keep-verify-ticket", "mtw_native_claim": "keep-claim"})
+        self.platform.agent_tasks[verify] = [dict(id="live-delivery", issue_id="delivery", agent_id=verify,
+                                                status="running")]
+        for node in state["agents"]:
+            self.platform.agents[node["agent_id"]]["status"] = "working"
+        self.platform.autopilots[state["qa_autopilot_id"]]["status"] = "paused"
+        task = copy.deepcopy(self.platform.issues["delivery"])
+        running = copy.deepcopy(self.platform.agent_tasks[verify])
+        statuses = {key: row["status"] for key, row in self.platform.autopilots.items()}
+        args = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home), "--reuse"]
+
+        with self.assertRaises(SystemExit):
+            self._run_wizard(args + ["--apply"])
+        self._run_wizard(args + ["--force", "--apply"])
+
+        self.assertEqual(control["metadata"]["mtw_native_merge_slot"], slot)
+        self.assertEqual(self.platform.issues["delivery"], task)
+        self.assertEqual(self.platform.agent_tasks[verify], running)
+        self.assertEqual({key: row["status"] for key, row in self.platform.autopilots.items()}, statuses)
+        self.assertTrue(list((self.admin_home / "force-updates").glob("*/snapshot.json")))
+
+    def test_force_failure_resumes_only_rules_paused_for_this_update(self):
+        self._run_wizard(self._admin_base_args() + ["--apply"])
+        state = self._native.native_state(self.admin_home)
+        self.platform.autopilots[state["qa_autopilot_id"]]["status"] = "paused"
+        before = {key: row["status"] for key, row in self.platform.autopilots.items()}
+        original = w.register
+
+        def fail_apply(*args, **kwargs):
+            if args[2]:
+                raise RuntimeError("registration interrupted")
+            return original(*args, **kwargs)
+
+        args = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home),
+                "--reuse", "--force", "--apply"]
+        with patch.object(w, "register", side_effect=fail_apply), self.assertRaises(SystemExit):
+            self._run_wizard(args)
+        self.assertEqual({key: row["status"] for key, row in self.platform.autopilots.items()}, before)
+        self._run_wizard(args)
+        self.assertEqual({key: row["status"] for key, row in self.platform.autopilots.items()}, before)
+
     def test_full_force_prunes_only_finished_projectless_account_checks(self):
         self._run_wizard(self._admin_base_args() + ["--generalbot", "--apply"])
         state = self._native.native_state(self.admin_home)
@@ -4000,7 +4080,7 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.assertGreater(self.platform.writes, 0)
         team_doc = api.load(self.admin_home / "team.json")
         native_doc = native.native_state(self.admin_home)
-        dispatch_cfg = api.load(self.admin_home / "dispatch-config.json")
+        dispatch_cfg = read_config(self.admin_home, native_doc)
         self.assertEqual(native_doc["set_id"], "admin")
         self.assertEqual(native_doc["qa_surface"], "cli")
         self.assertEqual(native_doc["merge_policy"], "manual")
@@ -4081,7 +4161,7 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.assertIn("线上被修改", reuse_out)
         merged_team = api.load(self.admin_home / "team.json")
         merged_native = native.native_state(self.admin_home)
-        merged_dispatch = api.load(self.admin_home / "dispatch-config.json")
+        merged_dispatch = read_config(self.admin_home, merged_native)
 
         self.assertEqual(len(merged_team["qa"]), 2)
         self.assertEqual(len(merged_team["dev"]), 2)

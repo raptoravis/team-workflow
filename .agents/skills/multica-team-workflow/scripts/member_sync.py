@@ -11,6 +11,7 @@ import tempfile
 
 import multica_api as api
 import member_bootstrap as bootstrap
+from force_update import active_checkpoint
 from native_contract import scope_digest
 from project_rsi import require, worker_release
 from project_rsi_runtime import BINDING, check_grant
@@ -367,14 +368,14 @@ def check_agent(agent, expected, text):
     )
 
 
-def publish(state, agent, desired, sid, path, authorize):
+def publish(state, agent, desired, sid, path, authorize, *, force=False):
     import node_refresh
 
     aid = agent["id"]
     before = attachments(aid)
 
     def check_live():
-        node_refresh.control(state)
+        node_refresh.control(state, force=force)
         check_agent(api.cli("agent", "get", aid), agent, agent["instructions"])
 
     if sid not in before:
@@ -465,7 +466,8 @@ def sync(home, state, local, roles, source, version, binding, *, apply, authoriz
             for group, agent, desired, receipt in changes:
                 if group != key:
                     continue
-                publish(state, agent, desired, sid, root / "instructions.txt", authorize)
+                publish(state, agent, desired, sid, root / "instructions.txt", authorize,
+                        force=active_checkpoint(home) is not None)
                 proof = dict(
                     scope=scope_digest(state),
                     binding=enrolled[agent["id"]],

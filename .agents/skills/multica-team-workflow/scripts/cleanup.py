@@ -39,7 +39,7 @@ def safe_home(home, repo):
             or (home / ".git").exists()):
         raise ValueError("Unsafe cleanup cache path")
     allowed = {".gitignore", "resources.json", "cleanup-state.json", "bindings.json", "checks.json",
-               "team.json", "native.json", "set.json", "dispatch-config.json",
+               "team.json", "native.json", "set.json", "dispatch-config.json", "dispatch-configs",
                "dispatcher-service.json", "dispatcher.log", "install-dispatcher.ps1", "skills",
                "backlog-pause.json", "watchdog.json", "watchdog-binding.json", "watchdog-run.json",
                "general-patrol-binding.json",
@@ -67,6 +67,13 @@ def safe_home(home, repo):
         if (home / folder).exists() and not resuming_rmtree:
             from runtime_bundle import validate_cache_entry
             validate_cache_entry(home / folder)
+    snapshots = home / "dispatch-configs"
+    if snapshots.exists():
+        from dispatch_snapshot import config_home
+        if not snapshots.is_dir():
+            raise ValueError("Invalid dispatch snapshot directory")
+        for snapshot in snapshots.iterdir():
+            config_home(snapshot)
     records = home / "general-records"
     if records.exists() and (not records.is_dir() or any(
             p.name not in ("general-history.json", "general-notify-state.json", "general-patrol-run.json") or not p.is_file()

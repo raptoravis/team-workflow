@@ -1,10 +1,11 @@
 import base64
+import argparse
 import copy
 import json
 import sys
 import io as streams
 import tempfile
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -386,6 +387,40 @@ def make_config():
 
 
 class NativeDispatchTests(unittest.TestCase):
+    def test_legacy_migration_fence_waits_read_only_then_allows_the_next_pass(self):
+        config = make_config()
+        config.update(owner="owner", legacy_run_fence=[dict(autopilot_id="ap-qa", run_ids=["legacy-qa"])])
+        io = FakeIO(config)
+        io.autopilots["ap-qa"].update(created_by_id="owner", created_by_type="member")
+        io.ap_runs["ap-qa"] = [dict(id="legacy-qa", autopilot_id="ap-qa", status="queued")]
+        for status in ("queued", "running", "unknown"):
+            with self.subTest(status=status):
+                io.ap_runs["ap-qa"][0]["status"] = status
+                before = copy.deepcopy((io.issues, io.ap_runs))
+                runner = nd.NativeDispatcher(config, mode="dev", io=io)
+                self.assertEqual(runner.run()["exit_reason"], "legacy_runs_pending")
+                self.assertEqual(runner.writes, 0)
+                self.assertEqual((io.issues, io.ap_runs), before)
+        io.ap_runs["ap-qa"].clear()
+        self.assertEqual(nd.NativeDispatcher(config, mode="dev", io=io).run()["exit_reason"], "legacy_runs_pending")
+        io.ap_runs["ap-qa"] = [dict(id="legacy-qa", autopilot_id="ap-qa", status="completed"),
+                               dict(id="new-qa", autopilot_id="ap-qa", status="running")]
+        # A later new-protocol Run on the same rule must not perpetuate the old fence.
+        io.issues[config["control_issue"]]["metadata"]["mtw_native_operator_hold"] = "manual"
+        runner = nd.NativeDispatcher(config, mode="dev", io=io)
+        self.assertEqual(runner.run()["exit_reason"], "operator_hold")
+        self.assertEqual(runner.writes, 0)
+
+    def test_legacy_migration_fence_rejects_rule_ownership_drift_without_writes(self):
+        config = make_config()
+        config.update(owner="owner", legacy_run_fence=[dict(autopilot_id="ap-qa", run_ids=["legacy-qa"])])
+        io = FakeIO(config)
+        io.autopilots["ap-qa"].update(created_by_id="other", created_by_type="member")
+        runner = nd.NativeDispatcher(config, mode="dev", io=io)
+        with self.assertRaisesRegex(ValueError, "identity changed"):
+            runner.run()
+        self.assertEqual(runner.writes, 0)
+
     def test_qa_catalog_failure_diagnostic_does_not_include_credentials(self):
         config = make_config()
         runner = nd.NativeDispatcher(config, mode="qa", io=FakeIO(config))
@@ -425,16 +460,6 @@ class NativeDispatchTests(unittest.TestCase):
                     runner.runtime_home = home
                     self.assertEqual(run_exclusive(runner)["exit_reason"], "pass_already_running")
             self.assertFalse(any(call[:2] == ("issue", "create") for call in io.calls))
-
-    def test_legacy_migration_rejects_queued_qa_even_when_forced(self):
-        cfg = make_config()
-        cfg.update(owner="owner", autopilot_id="dev", agents=[{"agent_id": "dispatcher"}])
-        plans = {"qa": {"id": "qa", "data": {"autopilot": {"id": "qa", "assignee_id": "dispatcher", "status": "paused"}}}}
-        with tempfile.TemporaryDirectory() as tmp, patch.object(native, "native_state", return_value=cfg), \
-                patch.object(native, "plan_rules", return_value=plans), patch.object(native, "retire_legacy"), \
-                patch.object(native, "execution_history", return_value=[{"status": "queued"}]):
-            with self.assertRaisesRegex(ValueError, "queued or active"):
-                native.pause_native(tmp, cfg, force=True)
 
     def test_paused_qa_rule_does_not_block_business_issue_dispatch(self):
         cfg = make_config()
@@ -1737,18 +1762,45 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(io.issues["bug-2"]["status"], "todo")
 
     def test_thin_dispatch_shell_is_compact_and_well_under_windows_limit(self):
+        from dispatch_snapshot import write_config
         cfg = make_config()
-        rendered = native.render_dispatch(
-            dict(cfg, workflow_version=WORKFLOW_VERSION),
-            "mtw:Dispatch-u",
-            cfg,
-            config_file="/cache/dispatch-config.json",
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(Path(tmp).resolve(), cfg)
+            rendered = native.render_dispatch(
+                dict(cfg, workflow_version=WORKFLOW_VERSION),
+                "mtw:Dispatch-u",
+                cfg,
+                config_file=path,
+            )
         self.assertIn("MTW_NATIVE_PY_DISPATCH 1", rendered.splitlines())
         self.assertIn("native_dispatch.py", rendered)
         self.assertEqual(rendered.count("--trigger EVENT SCOPE"), 1)
         self.assertNotIn("--mode ", rendered)
         self.assertLess(len(rendered.encode("utf-16-le")) // 2, 10000)
+
+    def test_cli_schedule_routes_pinned_and_native_configs_using_the_installation_home(self):
+        from dispatch_snapshot import write_config
+        config = make_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            pinned = write_config(home, config)
+            native_file = home / "native.json"
+            native_file.write_text(json.dumps(dict(config, embedded=config, autopilot_id="ap-dev",
+                                                  qa_autopilot_id="ap-qa")), encoding="utf8")
+            for path in (pinned, native_file):
+                with self.subTest(path=path.name):
+                    io = FakeIO(config)
+                    io.issues[config["control_issue"]]["metadata"]["mtw_native_operator_hold"] = "manual"
+                    args = argparse.Namespace(config_file=str(path), config_stdin=False,
+                                              trigger=("schedule", "ap-dev"), task_id=None,
+                                              dry_run=True, feishu_config=None)
+                    output = streams.StringIO()
+                    with patch.object(nd, "DispatcherIO", return_value=io), redirect_stdout(output):
+                        self.assertEqual(nd._run_dispatch(args), 0)
+                    report = json.loads(output.getvalue())
+                    self.assertEqual(report["mode"], "dev")
+                    self.assertEqual(report["exit_reason"], "operator_hold")
+                    self.assertEqual(report["writes"], 0)
 
     def _merged_issue(self):
         cfg = make_config()
