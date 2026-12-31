@@ -159,6 +159,14 @@ def automatic(window):
                      or window.get("window_mode") in ("schedule", "run_for", "pause_at")))
 
 
+def rsi_open(window):
+    """Closing only stops exploration and new tickets; RSI may still finish the snapshot's existing issues.
+
+    Unlike automatic(), this admits every armed drain, including an explicit manual one.
+    """
+    return bool(window and window.get("state") == "armed" and window.get("mode") == "drain")
+
+
 def intake_pending(meta):
     return any(meta.get(k) for k in ("mtw_native_qa_session", "mtw_native_ci_intake")) or any(
         k.startswith(("mtw_finding.", RESERVATION_PREFIX)) for k in meta)
@@ -295,13 +303,13 @@ def progress(window, rows, meta, excluded, now, *, stalled=None, paused_lanes=()
         elif fields.get("mtw_native_handoff"):
             remaining.append(key)
         elif not closed(row):
-            if (automatic(window) and meta.get("mtw_native_scope")
+            if (rsi_open(window) and meta.get("mtw_native_scope")
                     and qa_paths.repair_pending(row, meta["mtw_native_scope"], int(now.timestamp()))):
                 # An RSI Run uses its own rule, so the issue's active Run list can be empty.
                 remaining.append(key)
                 continue
             why = reason(row, excluded, now, control=meta)
-            if why == "rsi_pending" and automatic(window):
+            if why == "rsi_pending" and rsi_open(window):
                 # Keep the scheduler alive, but never make the same ticket assignable.
                 from rsi_queue import pending as rsi_pending
                 if ((rsi_waiting is None and rsi_pending(row, prepared=True))

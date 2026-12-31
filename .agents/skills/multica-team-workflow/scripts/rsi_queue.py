@@ -61,13 +61,13 @@ def allowed(d, iid):
     if not d._intake_closed():
         return True
     window = queue_drain.current(d._control_meta)
-    return (queue_drain.automatic(window) and queue_drain.CLOSING_KEY not in d._control_meta
+    return (queue_drain.rsi_open(window) and queue_drain.CLOSING_KEY not in d._control_meta
             and iid in window["issue_ids"])
 
 
 def drain_waiting(d, window, rows):
     """Wait for actionable cases, not for a disabled suite or a completed diagnosis."""
-    if not queue_drain.automatic(window):
+    if not queue_drain.rsi_open(window):
         return set()
     candidates = [rows[i] for i in window["issue_ids"] if i in rows
                   and not queue_drain.closed(rows[i]) and pending(rows[i], prepared=True)
