@@ -246,6 +246,13 @@ def published_branch_matches(item, branch, sha):
                 and pub["commit"] == sha)
 
 
+# Delivered with the stage-1 preflight rather than the role text, which has no size headroom.
+FAILURE_PROTOCOL = (
+    "独立补测验收项失败时先跑完其余必测与实玩项，并对失败写法做邻近变异探测（换赋值或拼接、同类 API、各入口），"
+    "全部失败合并成一份报告，列类别、最小复现和统一修法；仅环境或权限受阻才可提前结束并写明未验项。"
+)
+
+
 class VerifyIO:
     """Thin boundary over multica CLI, gh CLI, git CLI, host commands, and wall-clock time."""
 
@@ -1197,7 +1204,9 @@ class NativeVerifier:
         discussion = {}
         verify_skill = None
         task_recipes = None
+        failure_protocol = None
         if stage == "mtw:verify:stage-1" and pf_status == "ready" and outcome == "ready":
+            failure_protocol = FAILURE_PROTOCOL
             task_recipes = self._task_recipes(ctx, parse_candidate(meta.get("mtw_candidate")), snapshot)
             verify_skill = discover_for_verify(ctx["worktree"]) if ctx.get("worktree") else None
             from worker_context import recent_threads, recovery_hint
@@ -1220,6 +1229,7 @@ class NativeVerifier:
             **(differential.hint(ctx, parse_candidate(meta.get("mtw_candidate")))
                if stage == "mtw:verify:stage-1" and pf_status == "ready" else {}),
             **(dict(task_recipes=task_recipes) if task_recipes is not None else {}),
+            **(dict(failure_protocol=failure_protocol) if failure_protocol else {}),
             **discussion,
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             **(dict(error=transient_error) if transient_error else {}),

@@ -67,10 +67,12 @@ class Templates(unittest.TestCase):
         self.assertIn("覆盖矩阵", text)
         self.assertIn("复合赋值", text)
 
-    def test_verify_reports_every_failure_in_one_round(self):
-        text = self.read("multica-verifybot-gatekeeper.tmpl")
-        self.assertIn("邻近变异探测", text)
-        self.assertIn("全部失败合并成一份报告", text)
+    def test_verify_stage_one_preflight_carries_the_one_round_failure_protocol(self):
+        import native_verify
+        self.assertIn("邻近变异探测", native_verify.FAILURE_PROTOCOL)
+        self.assertIn("全部失败合并成一份报告", native_verify.FAILURE_PROTOCOL)
+        # The role text itself must stay inside its size budget, so the rule is not duplicated there.
+        self.assertNotIn("邻近变异探测", self.read("multica-verifybot-gatekeeper.tmpl"))
 
     def test_review_sends_semantic_drift_back_without_spending_the_failure_budget(self):
         text = self.read("multica-reviewbot-reviewer.tmpl")

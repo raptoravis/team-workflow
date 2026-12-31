@@ -78,7 +78,7 @@ class RecipeContracts(unittest.TestCase):
             self.assertNotIn(specific, text)
         for required in ("task_recipes", "stop_immediately", "finalize", "report-failure", "标准检查"):
             self.assertIn(required, text)
-        self.assertLess(len(text), 4700)
+        self.assertLess(len(text), 4500)
 
     def test_pinned_recipes_match_uuid_base_tree_scope_and_stage(self):
         for iid, base, tree, name, stages in (
