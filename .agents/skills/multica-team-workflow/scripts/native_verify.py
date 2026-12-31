@@ -2162,10 +2162,15 @@ class NativeVerifier:
         if (
             not isinstance(ap, dict)
             or ap.get("id") != ap_id
-            or ap.get("status") != "active"
             or ap.get("execution_mode") != "run_only"
             or ap.get("assignee_id") != claim.get("dispatcher_agent")
         ):
+            return ["dev_autopilot_inactive_or_mismatch"]
+        if ap.get("status") == "paused":
+            # Forced updates pause matching rules briefly. Stop merging without
+            # turning that pause into a durable human handoff or resuming the rule.
+            return ["dev_autopilot_paused"]
+        if ap.get("status") != "active":
             return ["dev_autopilot_inactive_or_mismatch"]
         return []
 
@@ -2463,6 +2468,15 @@ class NativeVerifier:
                 return dict(action="ci", outcome="human", stop_immediately=True, reasons=["ownership_changed"])
             slot_errs = self._verify_control_and_slot(claim, pr_num, commit_sha, base_sha, ticket)
         if slot_errs:
+            if slot_errs == ["dev_autopilot_paused"]:
+                self._set_meta(self.issue_id, "mtw_native_wait", "ci", ticket=ticket)
+                posted = self._ci_auto_comment(
+                    enabled=auto_comment, stage=stage, outcome="awaiting_ci", pr_num=pr_num,
+                    url=pr.get("url", ""), pr_state="OPEN", reason=slot_errs[0], claim=claim,
+                )
+                self._report_result(ticket, "awaiting_ci")
+                return dict(action="ci", outcome="awaiting_ci", pr=pr_num, reasons=slot_errs,
+                            **(dict(comment_posted=posted) if auto_comment else {}))
             self._report_result(ticket, "human")
             return dict(action="ci", outcome="human", reasons=slot_errs)
         self._set_meta(self.issue_id, "mtw_merge_request", req_val, ticket=ticket)

@@ -1508,6 +1508,63 @@ class NativeVerifyTests(unittest.TestCase):
         })
         return io, ticket
 
+    def test_ci_paused_dispatch_waits_without_merge_and_resumes_on_new_ticket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io, ticket = self._seed_ci_merge(tmp)
+            io.autopilots[AP_DEV_ID]["status"] = "paused"
+            slot = io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY]
+
+            res = self._make_verifier(io).ci()
+
+            self.assertEqual(res["outcome"], "awaiting_ci")
+            self.assertEqual(res["reasons"], ["dev_autopilot_paused"])
+            meta = io.issues[ISSUE_ID]["metadata"]
+            self.assertEqual(meta["mtw_result"], f"{ticket}:awaiting_ci")
+            self.assertEqual(meta["mtw_native_wait"], "ci")
+            self.assertNotIn("mtw_merge_request", meta)
+            self.assertNotIn("mtw_human_action", meta)
+            self.assertFalse(io.gh_state["merged_calls"])
+            self.assertEqual(io.autopilots[AP_DEV_ID]["status"], "paused")
+            self.assertEqual(io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY], slot)
+
+            # The update restores the rule; Dispatch supplies a fresh CI ticket and slot.
+            io.autopilots[AP_DEV_ID]["status"] = "active"
+            next_ticket = f"933.n2.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:ci", ticket=next_ticket)
+            next_slot = dict(json.loads(slot), ticket=next_ticket)
+            io.issues[CTRL_ID]["metadata"][MERGE_SLOT_KEY] = json.dumps(next_slot)
+            res = self._make_verifier(io).ci()
+
+            self.assertEqual(res["outcome"], "awaiting_merge")
+            self.assertEqual(len(io.gh_state["merged_calls"]), 1)
+            self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{next_ticket}:awaiting_merge")
+
+    def test_ci_paused_dispatch_does_not_hide_identity_or_control_errors(self):
+        cases = [
+            ("id", "another-rule", "dev_autopilot_inactive_or_mismatch"),
+            ("execution_mode", "create_issue", "dev_autopilot_inactive_or_mismatch"),
+            ("assignee_id", "another-dispatcher", "dev_autopilot_inactive_or_mismatch"),
+            ("status", "unknown", "dev_autopilot_inactive_or_mismatch"),
+            ("mtw_native_operator_hold", "1", "control_paused_or_maintenance"),
+            ("mtw_native_maintenance", "handoff-only", "control_paused_or_maintenance"),
+            ("mtw_admin_transfer", "1", "control_paused_or_maintenance"),
+            (MERGE_SLOT_KEY, "{}", "control_merge_slot_mismatch"),
+        ]
+        for key, value, reason in cases:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                io, ticket = self._seed_ci_merge(tmp)
+                io.autopilots[AP_DEV_ID]["status"] = "paused"
+                target = io.autopilots[AP_DEV_ID] if not key.startswith("mtw_") else io.issues[CTRL_ID]["metadata"]
+                target[key] = value
+
+                res = self._make_verifier(io).ci()
+
+                self.assertEqual(res["outcome"], "human")
+                self.assertEqual(res["reasons"], [reason])
+                self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket}:human")
+                self.assertNotIn("mtw_merge_request", io.issues[ISSUE_ID]["metadata"])
+                self.assertFalse(io.gh_state["merged_calls"])
+
     def test_ci_merge_transient_eof_requires_positive_readback_before_retry(self):
         for mergeable, status in (
             ("UNKNOWN", "UNKNOWN"), ("UNKNOWN", "CLEAN"), ("MERGEABLE", "UNKNOWN"),
