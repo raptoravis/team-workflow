@@ -529,7 +529,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             return {"custom_env": {}}
         raise AssertionError(a)
 
-    def test_generalbot_github_webhooks_are_scoped_and_reused(self):
+    def test_generalbot_reuses_schedules_without_retired_github_webhooks(self):
         self.team["repository"] = "github.com/org/demo"
         for worker in self.workers + self.agents:
             worker["instructions"] = worker["instructions"].split("MTW_SCOPE ")[0] + setup.scope_marker(
@@ -542,16 +542,15 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
                                            rows=self.rows, args=args, apply=True, trigger_scan=False)
 
         first = install()["general_autopilots"]
-        self.assertEqual(len(first), 6)
+        self.assertEqual(set(first), {"general_patrol", "general_daily", "general_weekly", "general_quality"})
         self.assertEqual(first, install()["general_autopilots"])
         self.assertNotIn("never-save-this", (self.home / "native.json").read_text(encoding="utf8"))
-        for lane, event in (("general_commits", "push"), ("general_release", "workflow_run")):
-            trigger, = self.triggers[first[lane]]
-            self.assertEqual(trigger["kind"], "webhook")
-            self.assertEqual(trigger["event_filters"][0]["event"], event)
-            self.assertIn("org/demo", str(trigger["event_filters"]))
-        trigger["event_filters"] = []
-        with self.assertRaisesRegex(ValueError, "Webhook"):
+        for rule_id in first.values():
+            trigger, = self.triggers[rule_id]
+            self.assertEqual(trigger["kind"], "schedule")
+            self.assertNotIn("event_filters", trigger)
+        trigger["cron_expression"] = "* * * * *"
+        with self.assertRaisesRegex(ValueError, "trigger changed"):
             install()
 
     def test_generalbot_install_pause_reuse_then_add_testbot(self):

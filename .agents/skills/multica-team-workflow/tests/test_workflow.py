@@ -51,7 +51,7 @@ class Isolation(unittest.TestCase):
     def test_owner_concurrency_defaults_preserve_saved_and_explicit_choices(self):
         from native_contract import DEFAULT_ISSUE_CONCURRENCY
         self.assertEqual(DEFAULT_ISSUE_CONCURRENCY, 2)
-        for mode, expected in (("admin", 1), ("member", 4)):
+        for mode, expected in (("admin", 1), ("member", 3)):
             with self.subTest(mode=mode):
                 self.args.installation_mode = mode
                 choices, limits = setup.worker_limits(self.args, {})
