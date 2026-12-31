@@ -121,6 +121,18 @@ class CodexAccounts(unittest.TestCase):
                     patch.object(accounts.subprocess, "run", return_value=response), self.assertRaises(ValueError):
                 accounts.account_selection(account="selected@example.invalid")
 
+    def test_update_preflight_rechecks_live_quota_and_identity_without_changing_pin(self):
+        before = (self.root / "binding.json").read_bytes()
+        for response in (dict(accountId="selected-account", ordinaryUsageAllowed=False),
+                         dict(accountId="other-account", ordinaryUsageAllowed=True)):
+            with self.subTest(response=response), patch.object(accounts, "read_limits", return_value=response), \
+                    self.assertRaises(ValueError):
+                accounts.preflight(self.home, self.state, [self.runtime], {"rt"}, self.api)
+            self.assertEqual((self.root / "binding.json").read_bytes(), before)
+        with patch.object(accounts, "read_limits", return_value=dict(accountId="selected-account", ordinaryUsageAllowed=True)):
+            self.assertIsNone(accounts.preflight(self.home, self.state, [self.runtime], {"rt"}, self.api))
+        self.assertEqual((self.root / "binding.json").read_bytes(), before)
+
     def test_unrelated_profile_and_shared_runtime_cannot_be_rebound(self):
         self.runtime.pop("profile_id")
         with self.assertRaisesRegex(ValueError, "共享 daemon"):

@@ -21,7 +21,7 @@ from runtime_bundle import runtime_scripts
 from workflow_admin import check_project
 import workflow_access
 from zero_token_runner import load_runner_binding, runner_fixed_args
-from project_rsi_cases import TITLE as REPAIR_TITLE, check_engineer, reconcile
+from project_rsi_cases import TITLE as REPAIR_TITLE, check_engineer, check_engineer_agent, reconcile
 from project_rsi_worker import instructions as repair_instructions
 from bot_avatars import sync_bound_avatar
 
@@ -117,7 +117,7 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
     desired = repair_instructions(scripts, state)
     args = list(model.get("custom_args") or [])
     if e and not follow_general:
-        bound_agent, _ = check_engineer(b, state, cli)
+        bound_agent = check_engineer(b, state, cli)[0] if e.get("rule") else check_engineer_agent(b, state, cli)
         runtime = next((r for r in cli("runtime", "list") if r["id"] == e["runtime"]), None)
         require(runtime and runtime["status"] == "online", "既有分析运行时离线")
         args = list(bound_agent.get("custom_args") or [])

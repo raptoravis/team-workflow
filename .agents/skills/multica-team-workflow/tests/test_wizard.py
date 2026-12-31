@@ -3819,7 +3819,8 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
                      runtime_run_verified=True, account_fingerprint=fingerprint,
                      auth_resolved_path=str(source / "auth.json"))
         args = ["--non-interactive", "--repo-dir", str(self.repo), "--state-dir", str(self.admin_home), "--reuse"]
-        with patch.dict(w.os.environ, {"CODEX_HOME": str(source)}):
+        # This checks historical summaries; real account preflight is covered separately.
+        with patch.dict(w.os.environ, {"CODEX_HOME": str(source)}), patch("codex_accounts.preflight"):
             w.write_json(root / "real-run-verification.json", dict(proof, actual_account_api_verified=True))
             preview = self._run_wizard(args)
             w.write_json(root / "restart-verification.json", dict(proof, auth_link_verified_at_launch=True,
