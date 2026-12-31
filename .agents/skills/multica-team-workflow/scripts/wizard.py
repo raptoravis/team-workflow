@@ -801,6 +801,25 @@ def matches_saved(value, selected, rows, field):
     return matches == {selected["id"]}
 
 
+def refresh_roster_agents(config, agents, api):
+    """Do not publish another member's preview-time concurrency or instruction markers."""
+    candidates = {
+        a["id"]: a for a in agents
+        if a.get("id") and f"Project `{config['project']}`" in (a.get("instructions") or "")
+        and any((a.get("name") or "").removeprefix("mtw:").lower().startswith(role + "-")
+                for role in ROLES)
+    }
+    reads = {aid: (lambda aid=aid: api("agent", "get", aid)) for aid in candidates}
+    with multica_api.uncached_reads():
+        fresh = parallel_reads(reads) if multica_api.is_real_cli(api) else {aid: read() for aid, read in reads.items()}
+    for aid, agent in fresh.items():
+        before = candidates[aid]
+        if (not isinstance(agent, dict) or agent.get("id") != aid
+                or any(agent.get(k) != before.get(k) for k in ("owner_id", "name", "runtime_id"))):
+            raise ValueError("团队节点身份在预览后发生变化，请重新预览")
+    return [fresh.get(a.get("id"), a) for a in agents]
+
+
 def roster(config, agents, previous):
     data = {
         key: config[key]
@@ -1803,6 +1822,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                 node["agent_id"] = agent_id
                 write_json(pending_file, config)
 
+        previous_limits = {a["id"]: a.get("max_concurrent_tasks") for a in remote if a.get("id")}
         updated_workers = {}
         reg_kwargs = dict(registration, out_agents=updated_workers) if multica_api.is_real_cli(cli) else registration
         register(config, bindings, True, checkpoint=checkpoint, **reg_kwargs)
@@ -1835,6 +1855,7 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
                     or any((a.get("name") or "").removeprefix("mtw:").lower().startswith(r + "-") for r in ROLES)
                 ),
             )
+            agents = refresh_roster_agents(config, agents, cli)
             data = roster(config, agents, previous)
             if not all(data[r] for r in ROLES):
                 raise ValueError("节点安装已完成，团队仍缺少角色。待其他成员完成注册后重试 --team。")
@@ -1867,6 +1888,12 @@ def _configure_in_session(args, repo, home, team_file, previous, manifests, last
             write_json(team_file, data)
             print_scan_bootstrap(scan_bootstrap)
         print("本机配置已同步", member)
+        if not args.team:
+            if any(previous_limits.get(n.get("agent_id"))
+                   != n.get("max_concurrent_tasks", 1) for n in config.get("agents", [])
+                   if n["role"][:-3].lower() in PARALLEL_ROLES):
+                print("执行节点并发已变更：请原安装管理员核对并同步发布调度登记。"
+                      "变更完成后须核对登记值、线上值、指令标记和临时限额，并以原工单的实际派发 Run 确认恢复。")
     had_completed_admin = _completed_admin(saved_native_preflight, saved_set_preflight)
     return dict(
         admin_applied=bool(args.team),

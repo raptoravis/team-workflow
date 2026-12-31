@@ -1162,6 +1162,33 @@ class NativeDispatcher:
                                   agent_id=claim.get("agent") if isinstance(claim, dict) else None,
                                   details=["请在原单记录核查结果。调度器将重新检查，勿重跑旧票。"])
 
+    @staticmethod
+    def _worker_concurrency(worker):
+        return dict(
+            registered=worker["maximum"],
+            actual=(worker.get("agent") or {}).get("max_concurrent_tasks"),
+            markers=[line for line in worker.get("lines", ()) if line.startswith("MTW_NATIVE_CONCURRENCY ")],
+        )
+
+    def _worker_config_details(self, worker):
+        if "concurrency_mismatch" not in worker["reasons"]:
+            return []
+        c = self._worker_concurrency(worker)
+        return [f"节点 `{worker['name']}`（{worker['role']}）：并发登记={c['registered']}，"
+                f"线上={c['actual']}，指令标记={json.dumps(c['markers'], ensure_ascii=False)}。"
+                "请同步节点并发、指令标记和管理员调度登记；保留原单等待巡检恢复。"]
+
+    def _related_worker_config_details(self, role, item, extra_roles):
+        # A healthy worker owned by someone else must not hide a creator's broken pool.
+        roles = [role, *extra_roles]
+        if role in ("dev", "testcase"):
+            roles.extend(("review", "verify"))
+        elif role == "scan":
+            roles.append("verify")
+        return [detail for r in dict.fromkeys(roles) for worker in self._pool_status.get(r, ())
+                if self._worker_matches_creator(item, worker)
+                for detail in self._worker_config_details(worker)]
+
     def _matching_pool(self, role, extra_roles, eligible):
         roles_to_check = [role, *extra_roles]
         members = []
@@ -1194,7 +1221,8 @@ class NativeDispatcher:
                 self._drain_stalled[item["id"]] = (item.get("updated_at"), cause)
                 if cause == "required_worker_unavailable":
                     self._notify_system_block(item["id"], cause, issue=item,
-                                              details=[f"所需执行角色 {role}。修复节点配置后巡检会继续派发。"])
+                                              details=[f"所需执行角色 {role}。修复节点配置后巡检会继续派发。",
+                                                       *self._related_worker_config_details(role, item, extra_roles)])
             return
         if any(not w["reasons"] for w in active):
             # A fast retry can use a spare immediately. Record a cooldown only when
@@ -1225,6 +1253,7 @@ class NativeDispatcher:
             if w["reasons"]:
                 status_bits.append("异常=" + ",".join(w["reasons"]))
             details.append(f"节点 `{w['name']}`：{'；'.join(status_bits) or '不可用'}")
+            details.extend(self._worker_config_details(w))
             fp_parts.append(f"{w['id']}:{w['cooldown_until']}:{','.join(w['reasons'])}")
         targets.append(self.tech_lead)
         self._notify(
@@ -9297,8 +9326,9 @@ class NativeDispatcher:
                 self.report["autopilots"] = {k: v.get("status") for k, v in self._autopilots.items()}
                 self.report["pools"] = {
                     role: [
-                        dict(name=w["name"], occupied=w["occupied"], limit=w["limit"], paused=w["paused"],
+                        dict(id=w["id"], name=w["name"], occupied=w["occupied"], limit=w["limit"], paused=w["paused"],
                              maximum=w["maximum"], capacity_until=w["capacity_until"],
+                             concurrency=self._worker_concurrency(w),
                              cooling=w["cooldown_until"] > 0, reasons=w["reasons"])
                         for w in members
                     ]
@@ -9547,7 +9577,13 @@ def _report_failure(args, exc):
 def main(argv=None):
     if sys.platform == "win32":
         os.environ.setdefault("GODEBUG", "tlsmlkem=0")
-    parser = argparse.ArgumentParser(description="Stateless single-pass Multica native dispatcher.")
+    parser = argparse.ArgumentParser(
+        description="Stateless single-pass Multica native dispatcher.",
+        epilog="并发漂移排查：用线上 Dispatch 指令所引用的 --config-file 运行 --mode audit --dry-run，"
+               "比较 pools[].concurrency 的登记值、线上值和指令标记，并单独检查 limit/capacity_until 临时限额。"
+               "由节点负责人同步节点配置、管理员重新发布调度登记；临时限额仅在获准恢复时使用 general_control.py --restore。"
+               "保留创建者路由和原工单，以原单 assignee、claim 及对应 Run 确认实际恢复，不能只凭节点匹配成功。",
+    )
     route = parser.add_mutually_exclusive_group(required=True)
     route.add_argument("--mode", choices=tuple(DISPATCH_TRIGGERS))
     route.add_argument("--trigger", nargs=2, metavar=("EVENT", "SCOPE"))

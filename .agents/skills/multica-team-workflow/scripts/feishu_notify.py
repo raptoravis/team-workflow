@@ -113,7 +113,7 @@ REASON_HINTS = {
     "completion_unknown": "关单结果不明。请技术负责人确认是否有人重开工单，核对实际交付结果后处理原单。",
     "invalid_qa_path": "QA 路径标记不完整。请测试负责人对照功能清单修复原单路径，保留原票据。",
     "invalid_qa_retry": "QA 暂缓记录损坏。请测试负责人核对原单的等待原因、票据和重试时间。",
-    "required_worker_unavailable": "当前阶段找不到满足同机、工作树或授权要求的节点。请管理员核对该角色的 Runtime、工作树和交付授权。",
+    "required_worker_unavailable": "当前阶段找不到满足路由、同机、工作树或授权要求的节点。请管理员核对该角色及配套节点的 Runtime、并发登记、工作树和交付授权。",
     "uncertain_claim_budget_exceeded": "派单确认连续超时，已达最大重试次数，请核查工单负责人与在途 Run。",
     "ci_reject_budget_exhausted": "CI 失败修复已达最大重试次数，请人工排查失败用例或环境问题。",
     "ci_origin_now_green": "目标分支对应失败工作流已转绿，已暂停自动派发。若原 CI 问题已修复请直接关闭本单；若因 diff 范围检查未覆盖原文件等假绿情况仍需落地修复，请恢复 Todo、清空负责人，最后移除 mtw:need-human 恢复派发。",
@@ -150,7 +150,7 @@ REASON_HINTS = {
     "protection_paused": "检测到额度耗尽或派单队列积压，自动化已触发保护暂停，请核查并在确认恢复后人工解冻。",
     "native_health_protection_pause": "健康检查保护已暂停全部受管自动化，请确认额度与运行队列恢复后再手动恢复。",
     "all_workers_cooling": "该角色的可用节点都处于冷却期。到期后自动恢复派发，如需提前处理请管理员核对备用节点和额度。",
-    "all_workers_unavailable": "没有在线且配置有效的执行节点。请节点负责人核对下列 Runtime 和授权，恢复后巡检会自动派发。",
+    "all_workers_unavailable": "没有在线且配置有效的执行节点。请节点负责人核对下列 Runtime、并发登记和授权，恢复后巡检会自动派发。",
 }
 
 
