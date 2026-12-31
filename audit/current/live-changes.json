@@ -26,8 +26,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
-    "live_sha256": "3e3c94772ce2d2c835116314d2ecedd6068a088c655f85978dbbc5c67a656d5a",
-    "reason": "Use paginated title review and ticket-bound draft references before creation. Keep the immediate duplicate check and existing receipt protocol."
+    "live_sha256": "7d58ff32958fb3f90f1bc72dad7f091dfeb1f15b9a345414501e444075361322",
+    "reason": "Use paginated title review and ticket-bound draft references before creation. Keep the immediate duplicate check and existing receipt protocol. Preserve execution requirements across staged and rewritten handoffs by binding the source issue, ticket and draft."
   },
   ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
@@ -66,7 +66,7 @@
   },
   ".agents/skills/multica-team-workflow/templates/native-worker.tmpl": {
     "selected_sha256": "7b44d30b947643d0212688b6f4ca07b2087f99c13335b11d722f00cc81ff4bb0",
-    "live_sha256": "3859e78aaa8da3f0c0749dc475f701df75fd1eac2e34f1a877678115d04c575e",
-    "reason": "Share the verified context entry across roles. Retrieve missing evidence before requesting human input and retain ownership checks."
+    "live_sha256": "293ff963c289e6125241d043a619813c133fb1ee991ded6ae5363235c845fa60",
+    "reason": "Share the verified context entry across roles. Retrieve missing evidence before requesting human input and retain ownership checks. Stop before worktree or source changes when execution requirements mismatch; preflight records platform, Python and tool gaps and returns retry to wait for a matching environment without consuming infrastructure retries."
   }
 }

@@ -8,6 +8,11 @@ from native_contract import issue_meta, matches_control, parse_json_str
 PREFIX = "mtw_execution_environment."
 
 
+def can_observe(claim):
+    """A manual inspector must not attribute its own host to a remote worker."""
+    return bool(claim.get("agent") and os.environ.get("MULTICA_AGENT_ID") == claim["agent"])
+
+
 def resolve(worker, metadata, scope):
     """A stale observation must not revive older installation-time capabilities."""
     aid = worker["id"]
@@ -34,7 +39,7 @@ def observe(cli, item, claim, capabilities):
     """Called only after current-run ownership checks, and rechecked before writing."""
     wake = claim.get("dispatch_wake") or {}
     control_id = claim.get("control_issue") or wake.get("control")
-    if not control_id or not capabilities:
+    if not can_observe(claim) or not control_id or not capabilities:
         return False
     capabilities = environment.validate_capabilities(capabilities)
     scope = issue_meta(item).get("mtw_native_scope")

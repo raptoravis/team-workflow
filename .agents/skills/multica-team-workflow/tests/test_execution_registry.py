@@ -15,6 +15,7 @@ from test_execution_dispatch import profile
 
 class ExecutionRegistryTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict("os.environ", {"MULTICA_AGENT_ID": "agent-dev"}))
         self.cfg, self.io, self.item = fixtures.NativeDispatchTests()._finished_dev()
         self.item["workspace_id"] = self.cfg["workspace"]
         self.item["metadata"].pop("mtw_result")
@@ -33,6 +34,12 @@ class ExecutionRegistryTests(unittest.TestCase):
             self.io.calls.append(args)
             return copy.deepcopy(next(a for a in self.io.agents if a["id"] == args[2]))
         return self.io.cli(*args, **kwargs)
+
+    def test_manual_or_foreign_agent_cannot_publish_local_facts_for_another_worker(self):
+        for agent in ("", "other-worker"):
+            with self.subTest(agent=agent), patch.dict("os.environ", {"MULTICA_AGENT_ID": agent}):
+                self.assertFalse(registry.observe(self.fail, self.item, self.claim, profile()))
+        self.assertNotIn(self.key, self.control)
 
     def test_publish_is_runtime_bound_idempotent_and_preserves_inflight_work(self):
         agents, runs, item = copy.deepcopy(self.io.agents), copy.deepcopy(self.io.runs), copy.deepcopy(self.item)

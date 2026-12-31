@@ -589,7 +589,7 @@ class ModelTrial(unittest.TestCase):
     def test_delivery_and_merge_use_only_authorized_idle_workers(self):
         cfg = fx.make_config()
         io = fx.FakeIO(cfg)
-        item = dict(self.item, metadata=dict(mtw_candidate="c",
+        item = dict(self.item, description="", metadata=dict(mtw_candidate="c",
                     mtw_candidate_files=json.dumps(dict(candidate="c", files=FRONT))))
         for role in ("deliver", "merge"):
             cfg["model_trial"] = dict(self.policy, role=role)

@@ -784,8 +784,7 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
         if not cand or cand != meta.get("mtw_candidate") or cand != claim.get("input"):
             raise ValueError("Review candidate input mismatch")
     observed = execution_registry.preflight(item)
-    from multica_api import is_real_cli
-    if observed and is_real_cli(cli):
+    if observed and execution_registry.can_observe(claim):
         execution_registry.observe(cli, item, claim, observed["capabilities"])
     reasons = list(reasons or [])
     if observed and observed["missing"]:

@@ -3066,7 +3066,8 @@ class NativeDispatcher:
         return rt.get("daemon_id") if rt else None
 
     def _execution_requirements(self, item):
-        self._ensure_description(item)
+        if not isinstance(item.get("description"), str):
+            self._ensure_description(item)
         return execution_environment.read_requirements(item)
 
     def _execution_matches(self, item, worker, required=None):

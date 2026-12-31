@@ -201,7 +201,7 @@ def context(cli, args):
         project=args.project, scope=args.scope, error_message="Worker identity changed",
     )
     observed = execution_registry.preflight(item)
-    if api.is_real_cli(cli):
+    if execution_registry.can_observe(claim):
         execution_registry.observe(cli, item, claim, execution_environment.local_capabilities())
     raw_title = item.get("title") or ""
     result = {k: item.get(k) for k in ("identifier", "title", "status", "priority", "creator_type", "creator_id")}

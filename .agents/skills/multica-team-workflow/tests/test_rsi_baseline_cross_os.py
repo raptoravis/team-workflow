@@ -80,6 +80,7 @@ class BaselineCrossOsRegressionTests(unittest.TestCase):
 
         item = {
             "id": "issue-484",
+            "description": "",
             "creator_type": "agent",
             "creator_id": "ver-win",
             "labels": [{"name": "mtw:type:bug"}, {"name": "mtw:source:verifybot"}],
@@ -104,6 +105,7 @@ class BaselineCrossOsRegressionTests(unittest.TestCase):
 
         item = {
             "id": "issue-regular",
+            "description": "",
             "creator_type": "agent",
             "creator_id": "ver-win",
             "labels": [{"name": "mtw:type:bug"}, {"name": "mtw:source:qabot"}],
