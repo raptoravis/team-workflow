@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cleanup
 import feishu_notify as fn
+from general_followup import history_file
 import native_dispatch as nd
 import native_health
 from native_contract import FEISHU_NOTIFY_MARKER, WORK_WINDOW_KEY, scope_digest
@@ -129,6 +130,84 @@ class OperationalFeishuTests(unittest.TestCase):
         self.assertEqual(self.general.read_bytes(), original)
         self.assertFalse(self.base.exists())
         self.assertFalse(self.state.exists())
+
+    def _prepare_general_test(self):
+        self.context.update(repository="github.com/org/repo", branch="dev")
+        self.native.write_text(json.dumps(self.context), encoding="utf8")
+        return history_file(self.home).with_name("general-notify-state.json")
+
+    def test_general_preview_has_no_send_or_state_write(self):
+        state = self._prepare_general_test()
+        original = self.general.read_bytes()
+        result = fn.configure_general(self.home, test=True, **self.io)
+        self.assertEqual(result["test"]["status"], "dry_run")
+        self.assertIn("验证", json.dumps(result["test"]["card"], ensure_ascii=False))
+        self.assertEqual(result["test"]["mentions"], [])
+        self.assertFalse(any("/im/v1/messages" in r["url"] for r in self.server.requests))
+        self.assertFalse(state.exists())
+        self.assertEqual(self.general.read_bytes(), original)
+
+    def test_general_test_sends_marked_card_and_preserves_weekly_ledger(self):
+        state = self._prepare_general_test()
+        state.parent.mkdir()
+        moment = datetime(2026, 12, 31, 6, tzinfo=timezone.utc)
+        previous = {"at": int(moment.timestamp()), "event_type": "general_weekly", "reason": "项目汇总"}
+        state.write_text(json.dumps({"version": 1, "sent": {"prior-week": previous}, "open_id_cache": {}}),
+                         encoding="utf8")
+        original = self.general.read_bytes()
+        result = fn.configure_general(self.home, test=True, apply=True, now_fn=lambda: moment, **self.io)
+        self.assertEqual(result["test"]["status"], "sent")
+        self.assertTrue(result["test"]["state_saved"])
+        self.assertEqual(result["test"]["mentions"], [])
+        sent = [r for r in self.server.requests if "/im/v1/messages" in r["url"]]
+        self.assertEqual(len(sent), 1)
+        self.assertIn("【验证消息】", sent[0]["payload"]["content"])
+        self.assertNotIn('<at ', sent[0]["payload"]["content"])
+        ledger = fn.load_state(state)["sent"]
+        self.assertEqual(ledger["prior-week"], previous)
+        self.assertEqual(ledger[result["test"]["dedupe_key"]]["event_type"], "general_test")
+        self.assertEqual(self.general.read_bytes(), original)
+        self.assertNotIn("fixture", json.dumps(result))
+
+    def test_general_test_requires_operator_before_sending(self):
+        state = self._prepare_general_test()
+        self.account = "someone-else"
+        with self.assertRaisesRegex(ValueError, "原安装管理员"):
+            fn.configure_general(self.home, test=True, apply=True, **self.io)
+        self.assertFalse(any("/im/v1/messages" in r["url"] for r in self.server.requests))
+        self.assertFalse(state.exists())
+
+    def test_general_test_checks_persistence_before_sending(self):
+        self._prepare_general_test()
+        with mock.patch.object(fn, "save", side_effect=PermissionError("state denied")):
+            with self.assertRaisesRegex(PermissionError, "state denied"):
+                fn.configure_general(self.home, test=True, apply=True, **self.io)
+        self.assertFalse(any("/im/v1/messages" in r["url"] for r in self.server.requests))
+
+    def test_general_test_reports_sent_but_unconfirmed_receipt_without_retry(self):
+        state = self._prepare_general_test()
+        with mock.patch.object(fn.FeishuNotifier, "_record_sent", side_effect=PermissionError("receipt denied")):
+            result = fn.configure_general(self.home, test=True, apply=True, **self.io)
+        self.assertEqual(result["test"]["status"], "sent_state_unconfirmed")
+        self.assertFalse(result["test"]["state_saved"])
+        self.assertIn("请勿直接重发", result["test"]["error"])
+        self.assertEqual(len([r for r in self.server.requests if "/im/v1/messages" in r["url"]]), 1)
+        self.assertEqual(fn.load_state(state)["sent"], {})
+
+    def test_general_test_cli_uses_the_dedicated_app_without_mutating_settings(self):
+        import io
+        state = self._prepare_general_test()
+        original = self.general.read_bytes()
+        output = io.StringIO()
+        with (mock.patch.object(fn.multica_api, "cli", self.cli),
+              mock.patch.object(fn, "_default_http_post", self.server.post),
+              mock.patch.object(fn, "_default_http_get", self.get), mock.patch("sys.stdout", output)):
+            self.assertEqual(fn.main(["--state-dir", str(self.home), "--general", "--test", "--apply"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["test"]["status"], "sent")
+        self.assertTrue(result["test"]["state_saved"])
+        self.assertTrue(state.is_file())
+        self.assertEqual(self.general.read_bytes(), original)
 
     def test_untrusted_native_context_cannot_select_general(self):
         (self.home / "team.json").write_text(json.dumps(self.context), encoding="utf8")
@@ -1430,7 +1509,7 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             err_buf = io.StringIO()
             with mock.patch("sys.stderr", err_buf):
                 with self.assertRaises(SystemExit) as ctx1:
-                    fn.main(["--state-dir", str(home), "--general", "--test"])
+                    fn.main(["--state-dir", str(home), "--general", "--test-member", "operator"])
                 self.assertEqual(ctx1.exception.code, 1)
                 with self.assertRaises(SystemExit) as ctx2:
                     fn.main(["--state-dir", str(home), "--general", "--mode", "webhook"])

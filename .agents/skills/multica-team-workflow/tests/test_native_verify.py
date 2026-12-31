@@ -632,6 +632,32 @@ class NativeVerifyTests(unittest.TestCase):
                 self.assertEqual(meta["mtw_result"], f"{ticket}:{outcome}")
                 self.assertNotIn("mtw_consumed", meta)
 
+    def test_cli_reports_scheduled_wake_without_changing_the_published_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"500.n5.verify.{VER_ID}"
+            self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            meta = io.issues[ISSUE_ID]["metadata"]
+            claim = dict(json.loads(meta["mtw_native_claim"]), run_id="live")
+            meta["mtw_native_claim"] = json.dumps(claim)
+            io.runs[ISSUE_ID].append(dict(id="live", status="running", agent_id=VER_ID))
+            worker = self._make_verifier(io)
+            self.assertEqual(worker.preflight()["outcome"], "ready")
+            worker.runtime_home = Path(tmp)
+            wake = dict(status="awaiting_schedule", reason="invoke_not_granted", handoff="recorded",
+                        recheck_requested=True, scheduled=True, trigger="not_sent")
+            args = ["--action", "report-failure", "--ticket", ticket, "--outcome", "human",
+                    "--workspace", WS, "--project", PROJ, "--repository", REPO, "--branch", BRANCH,
+                    "--agent", VER_ID, "--tech-lead", TECH_LEAD, "--issue", ISSUE_ID]
+            with (patch.object(nv, "NativeVerifier", return_value=worker),
+                  patch("dispatch_runtime.wake_dispatch", return_value=wake), patch("builtins.print") as output):
+                self.assertEqual(nv.main(args), 0)
+            receipt = json.loads(output.call_args.args[0])
+            self.assertEqual(receipt["wake"], wake)
+            self.assertEqual(meta["mtw_result"], f"{ticket}:human")
+            self.assertEqual(json.loads(meta["mtw_native_claim"]), claim)
+            self.assertNotIn("mtw_consumed", meta)
+
     def test_failure_requires_original_ticket_stage_preflight_and_live_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             io = FakeVerifyIO(tmp)

@@ -350,8 +350,81 @@ def _schedule_due(rule_res, now, seconds):
     return seconds - int(now.timestamp()) % seconds <= SCHEDULE_DUE_SECONDS
 
 
+def _wake_permission(cli, issue, claim, target_agent):
+    """Check the CLI's actual principal, not the worker owner or task originator."""
+    from provision import can_invoke
+
+    user = cli("user", "profile", "get")
+    caller = user.get("id") if isinstance(user, dict) else None
+    if not isinstance(caller, str) or not caller.strip():
+        return "caller_unknown"
+    env_agent = os.environ.get("MULTICA_AGENT_ID")
+    env_task = os.environ.get("MULTICA_TASK_ID")
+    managed = any(os.environ.get(k) for k in (
+        "MULTICA_AGENT_ID", "MULTICA_TASK_ID", "MULTICA_RUN_ID", "MULTICA_TASK_ENV_FILE",
+    ))
+    if managed:
+        if (env_agent != claim.get("agent")
+                or os.environ.get("MULTICA_WORKSPACE_ID", issue["workspace_id"]) != issue["workspace_id"]):
+            return "caller_identity_changed"
+        _, _, _, _, current_run = verify_worker_claim(
+            cli, issue["id"], issue=issue, ticket=claim["ticket"], check_status=False,
+            require_result=True, check_role_labels=False,
+        )
+        rows = cli("agent", "tasks", env_agent, "--limit", "100")
+        rows = rows.get("tasks") if isinstance(rows, dict) else rows
+        if not isinstance(rows, list):
+            return "caller_unknown"
+        matches = [row for row in rows if isinstance(row, dict) and row.get("id") == current_run]
+        if len(matches) != 1:
+            return "caller_identity_changed"
+        task = matches[0]
+        if (task.get("agent_id") != env_agent or task.get("workspace_id") != issue["workspace_id"]
+                or task.get("issue_id") != issue["id"] or task.get("status") != "running"
+                or (env_task and env_task != current_run)):
+            return "caller_identity_changed"
+        if not env_task:
+            # Some pooled runners export only a managed-task marker. Bind that
+            # session to the exact live task directory; never read its env file.
+            if (not os.environ.get("MULTICA_TASK_ENV_FILE") or not task.get("work_dir")
+                    or Path(task["work_dir"]).resolve() != Path.cwd().resolve()):
+                return "caller_unknown"
+    target = cli("agent", "get", target_agent)
+    if (not isinstance(target, dict) or target.get("id") != target_agent
+            or target.get("workspace_id") != issue["workspace_id"]
+            or not isinstance(target.get("owner_id"), str) or not target["owner_id"]
+            or target.get("archived_at") or target.get("status") == "archived"):
+        return "target_identity_changed"
+    if (target.get("permission_mode") or target.get("visibility")) not in ("private", "public_to", "workspace"):
+        return "permission_unknown"
+    return "allowed" if can_invoke(target, caller) else "invoke_not_granted"
+
+
+def _defer_wake(home, lane, now, issue, ticket, rule_res, reason, *, operation=None, error=None, trigger=None):
+    """Keep the handoff durable without pretending a manual trigger succeeded."""
+    if home is None:
+        try:
+            from runtime_bundle import installed_home
+            home = installed_home(__file__)
+        except (ImportError, OSError, ValueError):
+            home = None
+    recheck = _request_recheck(home, lane, now, issue.get("id"), ticket)
+    triggers = rule_res.get("triggers") if isinstance(rule_res, dict) else None
+    scheduled = (any(isinstance(t, dict) and t.get("kind") == "schedule" and t.get("enabled") is True
+                     and isinstance(t.get("cron_expression"), str) and t["cron_expression"].strip()
+                     for t in triggers) if isinstance(triggers, list) else None)
+    out = dict(status="awaiting_schedule" if scheduled else "unavailable", reason=reason,
+               handoff="recorded", recheck_requested=recheck, scheduled=scheduled,
+               trigger=trigger or "not_sent")
+    if operation:
+        out["operation"] = operation
+    if error is not None:
+        out["error_type"] = type(error).__name__
+    return out
+
+
 def wake_dispatch(cli, issue, claim, now, *, home=None):
-    """Only nudge the already-bound rule. Failure never retries a result write."""
+    """Only nudge the bound rule with a verified caller. Never retry a result write."""
     meta = issue.get("metadata") or {}
     ticket = claim.get("ticket")
     wake = claim.get("dispatch_wake")
@@ -364,6 +437,8 @@ def wake_dispatch(cli, issue, claim, now, *, home=None):
         return "not_eligible"
     qa = claim.get("role") == "qa"
     seconds = DEV_INTERVAL_MINUTES * 60
+    lane, rule_res, validated_rule = "qa" if qa else "dev", None, False
+    operation = "validate_rule"
     try:
         project, scope = issue["project_id"], meta["mtw_native_scope"]
         ctrl = cli("issue", "get", wake["control"])
@@ -431,8 +506,10 @@ def wake_dispatch(cli, issue, claim, now, *, home=None):
                 or rule.get("execution_mode") != "run_only" or rule["assignee_id"] != expected_agent
                 or rule.get("description") != expected_prompt):
             return "rule_changed"
+        validated_rule = True
         if _schedule_due(rule_res, now, seconds):
             return "schedule_due"
+        operation = "autopilot.runs"
         recent = cli("autopilot", "runs", rule["id"], "--limit", "10")["runs"]
         for row in recent:
             raw_ts = row.get("triggered_at") or row.get("created_at")
@@ -448,10 +525,36 @@ def wake_dispatch(cli, issue, claim, now, *, home=None):
                         target_home = None
                 _request_recheck(target_home, lane, now, issue.get("id"), ticket)
                 return "coalesced"
-        cli("autopilot", "trigger", rule["id"])
+        with uncached_reads():
+            operation = "authorization"
+            permission = _wake_permission(cli, issue, claim, expected_agent)
+            operation = "issue.get"
+            fresh = cli("issue", "get", issue["id"])
+            fm = issue_meta(fresh)
+            if (any(fresh.get(k) != issue.get(k) for k in ("id", "workspace_id", "project_id", "assignee_id"))
+                    or fm.get("mtw_native_scope") != scope or fm.get("mtw_ticket") != ticket
+                    or fm.get("mtw_consumed") == ticket or fm.get("mtw_result") != meta.get("mtw_result")
+                    or parse_json_str(fm.get("mtw_native_claim")) != claim):
+                return "not_eligible"
+            if permission != "allowed":
+                return _defer_wake(home, lane, now, issue, ticket, rule_res, permission)
+            operation = "autopilot.trigger"
+            triggered = cli("autopilot", "trigger", rule["id"])
+        run = triggered.get("run", triggered) if isinstance(triggered, dict) else {}
+        if isinstance(run, dict) and run.get("status") in ("skipped", "failed", "cancelled", "canceled", "timed_out"):
+            out = _defer_wake(home, lane, now, issue, ticket, rule_res, "trigger_rejected", trigger="rejected")
+            out["run_id"], out["run_status"] = run.get("id") or triggered.get("run_id"), run["status"]
+            return out
         return "requested"
-    except (KeyError, TypeError, ValueError, RuntimeError, OSError, AttributeError, subprocess.SubprocessError):
-        return "schedule_fallback"
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError, AttributeError, subprocess.SubprocessError) as error:
+        if validated_rule:
+            return _defer_wake(home, lane, now, issue, ticket, rule_res,
+                               "trigger_failed" if operation == "autopilot.trigger" else "wake_check_failed",
+                               operation=operation, error=error,
+                               trigger="failed" if operation == "autopilot.trigger" else "not_sent")
+        return dict(status="unavailable", reason="wake_check_failed", handoff="recorded",
+                    trigger="not_sent", operation=operation, error_type=type(error).__name__,
+                    recheck_requested=False, scheduled=None)
 
 
 def _set_and_verify_meta(cli, iid, key, value):

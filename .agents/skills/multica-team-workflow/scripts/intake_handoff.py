@@ -366,14 +366,18 @@ def stage_finding(
     return {"status": "staged", "draft_id": draft_id, "comment_id": comment_id, "count": len(items), "item": entry}
 
 
-def _best_effort_wake(cli, issue_id: str, ticket: str) -> str:
+def _best_effort_wake(cli, issue_id: str, ticket: str) -> str | dict:
     try:
         from runtime_bundle import installed_home
 
         done = dispatch_runtime.worker_done(cli, issue_id, ticket, home=installed_home(__file__))
-        return str(done.get("wake") or "requested")
-    except Exception:
-        return "schedule_fallback"
+        wake = done.get("wake") if isinstance(done, dict) else None
+        if isinstance(wake, (str, dict)) and wake:
+            return wake
+        return dict(status="unavailable", reason="missing_wake_receipt", trigger="unknown")
+    except Exception as error:
+        return dict(status="unavailable", reason="wake_failed", trigger="unknown",
+                    error_type=type(error).__name__)
 
 
 def handoff_to_issuebot(

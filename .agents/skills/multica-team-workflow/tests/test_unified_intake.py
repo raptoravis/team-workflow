@@ -1431,6 +1431,10 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
         orig_call = cli.__call__
 
         def cli_with_trigger(*args, **kw):
+            if args == ("user", "profile", "get"):
+                return {"id": "owner"}
+            if args == ("agent", "get", "dispatch-1"):
+                return dict(id="dispatch-1", workspace_id="ws-1", owner_id="owner", permission_mode="private")
             if args[:2] == ("autopilot", "trigger"):
                 triggered.append(args[2])
                 return {"run_id": "trig-1"}

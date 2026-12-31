@@ -124,8 +124,11 @@ def add_trigger(api, ap_id, spec):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "filters.json"
         path.write_text(json.dumps(spec["filters"]), encoding="utf8")
-        # Never log or persist the webhook credentials returned at creation.
+        # Creating a receiver does not configure GitHub's sender. Credentials can
+        # be retrieved later through the official get --show-secrets interface.
         api("autopilot", "trigger-add", ap_id, "--kind", "webhook", "--event-filters-file", str(path))
+        print("Generalbot Webhook receiver created; inspect GitHub ingress with general_webhooks.py --state-dir <installation>; "
+              "--connect explicitly adds missing hooks without rotating existing triggers")
 
 
 def validate_schedule(triggers, spec, *, allow_legacy=False):

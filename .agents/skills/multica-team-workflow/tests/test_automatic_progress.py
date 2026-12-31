@@ -48,6 +48,11 @@ class AutomaticProgress(unittest.TestCase):
         calls = []
 
         def cli(*args):
+            if args == ("user", "profile", "get"):
+                return {"id": "owner"}
+            if args == ("agent", "get", io.config["dispatcher_agent"]):
+                return dict(id=io.config["dispatcher_agent"], workspace_id=io.config["workspace"],
+                            owner_id="owner", permission_mode="private")
             if args[:2] == ("autopilot", "trigger"):
                 calls.append(args[-1])
                 return {}

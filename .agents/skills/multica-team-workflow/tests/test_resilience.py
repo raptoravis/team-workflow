@@ -1307,8 +1307,14 @@ class Resilience(unittest.TestCase):
         io_dev.ap_runs["ap-dev"][0]["triggered_at"] = (io_dev.now() - timedelta(seconds=5)).isoformat()
         dev_claim = json.loads(dev_item["metadata"]["mtw_native_claim"])
         dev_claim["dispatch_wake"] = dict(rule="ap-dev", agent=cfg["dispatcher_agent"], control="ctrl-1")
+        dev_item["metadata"]["mtw_native_claim"] = json.dumps(dev_claim)
         triggered = []
         def wake_cli(*args):
+            if args == ("user", "profile", "get"):
+                return {"id": "owner"}
+            if args == ("agent", "get", cfg["dispatcher_agent"]):
+                return dict(id=cfg["dispatcher_agent"], workspace_id=cfg["workspace"],
+                            owner_id="owner", permission_mode="private")
             if args[:2] == ("autopilot", "trigger"):
                 triggered.append(args[-1])
                 return {}

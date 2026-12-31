@@ -43,6 +43,7 @@ EVENT_STYLE = {
     "general_quality": ("blue", "[MTW] 质量审计"),
     "general_commits": ("blue", "[MTW] 提交影响"),
     "general_release": ("blue", "[MTW] 发版追踪"),
+    "general_test": ("blue", "[MTW] General 通知验证"),
     "general_daily": ("blue", "[MTW] 项目日报"),
     "general_weekly": ("blue", "[MTW] 项目周报"),
     "general_patrol": ("orange", "[MTW] 项目巡检"),
@@ -2575,13 +2576,14 @@ def configure_general(
     chat_name=None,
     base_url=None,
     discover_chats=False,
+    test=False,
     apply=False,
     cli_fn=None,
     http_post=None,
     http_get=None,
     now_fn=None,
 ):
-    """Configure dedicated Generalbot Feishu push (general-feishu-notify.json)."""
+    """Configure or verify the dedicated Generalbot Feishu transport."""
     if enable and disable:
         raise ValueError("Cannot pass both --enable and --disable")
     home = Path(home).expanduser().resolve()
@@ -2641,7 +2643,7 @@ def configure_general(
     ))
 
     native_ctx = _operational_context(home)
-    if apply and has_mutations:
+    if apply and (has_mutations or test):
         check_admin_cache_locks(home)
         from workflow_admin import require_operator
         if native_ctx.get("workspace"):
@@ -2683,6 +2685,16 @@ def configure_general(
                     entry["members_error"] = str(exc)
                 discovered_chats.append(entry)
 
+    test_path = None
+    if test:
+        if not cfg["enabled"]:
+            raise ValueError("General 专用飞书推送未启用，不能发送验证消息")
+        if (not _native_generalbot_name(native_ctx) or not native_ctx.get("repository")
+                or not native_ctx.get("branch")):
+            raise ValueError("需要本套有效的 Generalbot 安装才能验证推送")
+        from general_followup import history_file
+        test_path = history_file(home).with_name("general-notify-state.json")
+
     verified_bot = None
     if cfg["enabled"]:
         if not all(cfg["app"].get(k) for k in ("app_id", "app_secret", "chat_id")):
@@ -2696,7 +2708,10 @@ def configure_general(
                 raise ValueError("General 专用飞书应用凭据解析失败")
             verify_cfg = copy.deepcopy(probe_cfg)
             verify_cfg["app"] = resolved
-            sender = FeishuNotifier(verify_cfg, cli_fn=cli_fn, http_post=http_post, http_get=http_get, now_fn=now_fn, dry_run=True)
+            verify_cfg.update(default_mentions=[], fallback_mention_all=False, routes={})
+            sender = FeishuNotifier(verify_cfg, state_path=test_path, cli_fn=cli_fn,
+                                   http_post=http_post, http_get=http_get, now_fn=now_fn,
+                                   dry_run=not (test and apply))
             verify_general_sender(sender, native_ctx)
             verified_bot = True
 
@@ -2711,10 +2726,34 @@ def configure_general(
                 with ignore.open("a", encoding="utf-8") as stream:
                     stream.write(suffix)
 
+    test_result = None
+    if test:
+        from contextlib import nullcontext
+        from installation_lock import installation_lock
+        with installation_lock(home / "general-notify", "general notification test") if apply else nullcontext():
+            if apply:
+                test_path.parent.mkdir(exist_ok=True)
+                # Verify persistence before posting; never resend a card because its receipt was lost.
+                with installation_lock(test_path.parent / "feishu-state", "feishu notify state"):
+                    save(test_path, load_state(test_path))
+            key = f"general-test:{time.time_ns()}"
+            test_result = sender.notify(
+                event_type="general_test", repository=native_ctx["repository"], branch=native_ctx["branch"],
+                agent_name=_native_generalbot_name(native_ctx), reason="管理员通知链路验证",
+                details=["【验证消息】仅验证消息发送与通知状态保存，不是正式周报，无需处理。"],
+                dedupe_key=key,
+            )
+            if apply and test_result["status"] == "sent":
+                test_result["state_saved"] = key in load_state(test_path)["sent"]
+                if not test_result["state_saved"]:
+                    test_result.update(status="sent_state_unconfirmed",
+                                       error="验证消息已发送，但通知状态保存未确认；请勿直接重发")
+
     redacted = redact_config(probe_cfg)
     return {
         "apply": bool(apply),
         "general": True,
+        "test": test_result,
         "configured": bool(cfg["enabled"] and all(cfg["app"].get(k) for k in ("app_id", "app_secret", "chat_id"))),
         "config_path": str(cfg_path),
         "verified_general_sender": verified_bot,
@@ -2804,7 +2843,6 @@ def main(argv=None):
                     ("--dedupe-seconds", args.dedupe_seconds is not None),
                     ("--multica-app-url", args.multica_app_url is not None),
                     ("--clear-state", bool(args.clear_state)),
-                    ("--test", bool(args.test)),
                     ("--test-member", args.test_member is not None),
                 )
                 if active
@@ -2822,6 +2860,7 @@ def main(argv=None):
                     chat_name=args.chat_name,
                     base_url=args.base_url,
                     discover_chats=args.discover_chats,
+                    test=args.test,
                     apply=args.apply,
                 )
                 print(json.dumps(result, ensure_ascii=False, indent=2))

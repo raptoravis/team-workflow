@@ -273,8 +273,14 @@ class RuntimeTests(unittest.TestCase):
         item["workspace_id"] = cfg["workspace"]
         claim = json.loads(item["metadata"]["mtw_native_claim"])
         claim["dispatch_wake"] = dict(control=cfg["control_issue"], rule="ap-dev", agent=cfg["dispatcher_agent"])
+        item["metadata"]["mtw_native_claim"] = json.dumps(claim)
         calls = []
         def cli(*args):
+            if args == ("user", "profile", "get"):
+                return {"id": "owner"}
+            if args == ("agent", "get", cfg["dispatcher_agent"]):
+                return dict(id=cfg["dispatcher_agent"], workspace_id=cfg["workspace"],
+                            owner_id="owner", permission_mode="private")
             if args[:2] == ("autopilot", "trigger"):
                 calls.append(args)
                 return {}
@@ -293,6 +299,145 @@ class RuntimeTests(unittest.TestCase):
         item["metadata"]["mtw_consumed"] = claim["ticket"]
         self.assertEqual(wake(io.now()), "not_eligible")
         self.assertEqual(len(calls), 1)
+
+    def _permission_wake_fixture(self, caller="owner"):
+        cfg, io, item = df.NativeDispatchTests()._finished_dev()
+        item["workspace_id"] = cfg["workspace"]
+        claim = json.loads(item["metadata"]["mtw_native_claim"])
+        claim["dispatch_wake"] = dict(control=cfg["control_issue"], rule="ap-dev", agent=cfg["dispatcher_agent"])
+        item["metadata"].update(mtw_native_claim=json.dumps(claim), mtw_result=claim["ticket"] + ":fail")
+        io.ap_runs["ap-dev"][0]["triggered_at"] = io.ap_runs["ap-dev"][0]["created_at"]
+        target = dict(id=cfg["dispatcher_agent"], workspace_id=cfg["workspace"],
+                      owner_id="owner", permission_mode="private", invocation_targets=[])
+        triggers = [dict(kind="schedule", enabled=True, cron_expression="*/5 * * * *",
+                         next_run_at=(io.now() + timedelta(minutes=4)).isoformat())]
+        calls = []
+
+        def cli(*args):
+            calls.append(args)
+            if args == ("user", "profile", "get"):
+                return {"id": caller}
+            if args == ("agent", "get", cfg["dispatcher_agent"]):
+                return dict(target)
+            if args == ("autopilot", "get", "ap-dev"):
+                return dict(autopilot=dict(io.autopilots["ap-dev"]), triggers=triggers)
+            if args[:2] == ("autopilot", "trigger"):
+                return {"run_id": "accepted"}
+            return io.cli(*args)
+
+        return io, item, claim, target, triggers, calls, cli
+
+    def test_wake_authorizes_actual_profile_owner_and_explicit_grantee(self):
+        for caller in ("owner", "member"):
+            with self.subTest(caller=caller):
+                io, item, claim, target, _, calls, cli = self._permission_wake_fixture(caller)
+                if caller == "member":
+                    target.update(permission_mode="public_to", invocation_targets=[
+                        dict(target_type="member", target_id=caller)])
+                self.assertEqual(dispatch.wake_dispatch(cli, item, claim, io.now(), home=self.root), "requested")
+                self.assertEqual([c for c in calls if c[:2] == ("autopilot", "trigger")],
+                                 [("autopilot", "trigger", "ap-dev")])
+
+    def test_cross_owner_worker_keeps_handoff_and_recheck_without_manual_skip(self):
+        io, item, claim, _, _, calls, cli = self._permission_wake_fixture("member")
+        run = io.runs[item["id"]][0]
+        run["status"] = "running"
+        # Attribution describes who assigned the work, not this CLI's principal.
+        io.agent_tasks[claim["agent"]] = [dict(
+            id=run["id"], agent_id=claim["agent"], issue_id=item["id"],
+            workspace_id=item["workspace_id"], status="running",
+            attribution=dict(precise=True, source="delegation", initiator={"id": "owner"}),
+        )]
+        original = json.dumps(item, sort_keys=True)
+        history = json.dumps(io.ap_runs, sort_keys=True)
+        with patch.dict(os.environ, MULTICA_TASK_ID=run["id"], MULTICA_AGENT_ID=claim["agent"],
+                        MULTICA_WORKSPACE_ID=item["workspace_id"]):
+            receipt = dispatch.worker_done(cli, item["id"], claim["ticket"], now=io.now(), home=self.root)
+        self.assertEqual(receipt["files"], 0)
+        self.assertEqual(receipt["wake"], dict(status="awaiting_schedule", reason="invoke_not_granted",
+                                             handoff="recorded", recheck_requested=True,
+                                             scheduled=True, trigger="not_sent"))
+        self.assertEqual(json.dumps(item, sort_keys=True), original)
+        self.assertEqual(json.dumps(io.ap_runs, sort_keys=True), history)
+        self.assertFalse(any(c[:2] == ("autopilot", "trigger") for c in calls))
+        marker = json.loads(dispatch._recheck_path(self.root, "dev").read_text(encoding="utf8"))
+        self.assertEqual((marker["issue"], marker["ticket"]), (item["id"], claim["ticket"]))
+        self.assertTrue(dispatch._consume_recheck(self.root, "dev", io.now().timestamp(), 0))
+
+    def test_wake_unknown_or_drifted_identity_never_triggers(self):
+        for change in ("unknown", "wrong_task", "wrong_agent", "wrong_workspace", "target", "permission"):
+            with self.subTest(change=change):
+                io, item, claim, target, _, calls, cli = self._permission_wake_fixture(None if change == "unknown" else "owner")
+                env = {}
+                if change.startswith("wrong_"):
+                    run = io.runs[item["id"]][0]
+                    run["status"] = "running"
+                    io.agent_tasks[claim["agent"]] = [dict(
+                        id=run["id"], agent_id=claim["agent"], issue_id=item["id"],
+                        workspace_id=item["workspace_id"], status="running")]
+                    env = dict(MULTICA_TASK_ID=run["id"], MULTICA_AGENT_ID=claim["agent"],
+                               MULTICA_WORKSPACE_ID=item["workspace_id"])
+                    env[{"wrong_task": "MULTICA_TASK_ID", "wrong_agent": "MULTICA_AGENT_ID",
+                         "wrong_workspace": "MULTICA_WORKSPACE_ID"}[change]] = "foreign"
+                elif change == "target":
+                    target["workspace_id"] = "foreign"
+                elif change == "permission":
+                    target["permission_mode"] = "unrecognized"
+                with patch.dict(os.environ, env):
+                    out = dispatch.wake_dispatch(cli, item, claim, io.now(), home=self.root)
+                self.assertIsInstance(out, dict)
+                self.assertNotEqual(out["reason"], "invoke_not_granted")
+                self.assertEqual(out["trigger"], "not_sent")
+                self.assertFalse(any(c[:2] == ("autopilot", "trigger") for c in calls))
+
+    def test_wake_rechecks_scope_and_claim_after_authorization(self):
+        for change in ("scope", "claim", "ticket", "consumed"):
+            with self.subTest(change=change):
+                io, item, claim, _, _, calls, base_cli = self._permission_wake_fixture()
+                snapshot = json.loads(json.dumps(item))
+
+                def cli(*args):
+                    out = base_cli(*args)
+                    if args[:2] == ("agent", "get"):
+                        meta = item["metadata"]
+                        key = {"scope": "mtw_native_scope", "claim": "mtw_native_claim",
+                               "ticket": "mtw_ticket", "consumed": "mtw_consumed"}[change]
+                        meta[key] = claim["ticket"] if change == "consumed" else "changed"
+                    return out
+
+                self.assertEqual(dispatch.wake_dispatch(cli, snapshot, claim, io.now(), home=self.root), "not_eligible")
+                self.assertFalse(any(c[:2] == ("autopilot", "trigger") for c in calls))
+
+    def test_wake_unavailable_or_rejected_is_structured_and_not_success(self):
+        for failure in ("profile", "trigger", "rejected", "no_schedule"):
+            with self.subTest(failure=failure):
+                io, item, claim, _, triggers, calls, base_cli = self._permission_wake_fixture(
+                    "member" if failure == "no_schedule" else "owner")
+                if failure == "no_schedule":
+                    triggers.clear()
+
+                def cli(*args):
+                    if failure == "profile" and args == ("user", "profile", "get"):
+                        raise RuntimeError("unavailable token=must-not-leak")
+                    if args[:2] == ("autopilot", "trigger"):
+                        if failure == "trigger":
+                            raise RuntimeError("permission changed token=must-not-leak")
+                        if failure == "rejected":
+                            return {"run": {"id": "skipped-run", "status": "skipped", "error": "must-not-leak"}}
+                    return base_cli(*args)
+
+                out = dispatch.wake_dispatch(cli, item, claim, io.now(), home=self.root)
+                self.assertIsInstance(out, dict)
+                self.assertNotIn("must-not-leak", json.dumps(out))
+                if failure == "no_schedule":
+                    self.assertEqual((out["status"], out["scheduled"]), ("unavailable", False))
+                elif failure == "profile":
+                    self.assertEqual((out["reason"], out["operation"]), ("wake_check_failed", "authorization"))
+                elif failure == "trigger":
+                    self.assertEqual((out["reason"], out["trigger"]), ("trigger_failed", "failed"))
+                else:
+                    self.assertEqual((out["reason"], out["run_id"], out["run_status"]),
+                                     ("trigger_rejected", "skipped-run", "skipped"))
 
     def test_release_safety_utf8_reaches_dev_and_verify_workers_only(self):
         import dev_checks
@@ -579,6 +724,7 @@ class RuntimeTests(unittest.TestCase):
         item["workspace_id"] = cfg["workspace"]
         claim = json.loads(item["metadata"]["mtw_native_claim"])
         claim["dispatch_wake"] = dict(control=cfg["control_issue"], rule="ap-dev", agent=cfg["dispatcher_agent"])
+        item["metadata"]["mtw_native_claim"] = json.dumps(claim)
         row = io.ap_runs["ap-dev"][0]
         row["triggered_at"] = row["created_at"]
         base_now = io.now().replace(hour=6, minute=14, second=50)
@@ -592,6 +738,11 @@ class RuntimeTests(unittest.TestCase):
         calls = []
 
         def cli(*args):
+            if args == ("user", "profile", "get"):
+                return {"id": "owner"}
+            if args == ("agent", "get", cfg["dispatcher_agent"]):
+                return dict(id=cfg["dispatcher_agent"], workspace_id=cfg["workspace"],
+                            owner_id="owner", permission_mode="private")
             if args[:2] == ("autopilot", "get"):
                 return {"autopilot": dict(io.autopilots[args[2]]), "triggers": list(triggers)}
             if args[:2] == ("autopilot", "trigger"):

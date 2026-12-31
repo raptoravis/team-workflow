@@ -403,6 +403,7 @@ class NativeVerifier:
         self.io = io or VerifyIO(workspace_id=workspace, profile=profile)
         self.runtime_home = None
         self._report_binding = None
+        self._dispatch_wake = None
 
     # ------------------------------------------------------------------
     # Metadata & Auth helpers
@@ -520,7 +521,8 @@ class NativeVerifier:
             from dispatch_runtime import wake_dispatch
             claim = parse_json_str(meta.get("mtw_native_claim"))
             if isinstance(claim, dict):
-                wake_dispatch(self.io.cli, reported, claim, self.io.now())
+                self._dispatch_wake = wake_dispatch(self.io.cli, reported, claim, self.io.now(),
+                                                    home=self.runtime_home)
         return outcome
 
     def _parse_grants(self, agent):
@@ -2939,6 +2941,8 @@ def main(argv=None):
         result["reused"] = [r["index"] for r in rows if r.get("reused")]
         result["failed_logs"] = [r["log_file"] for r in rows if not r["passed"]]
         result["evidence_dir"] = str(Path(rows[0]["log_file"]).parent) if rows else None
+    if verifier._dispatch_wake is not None:
+        result["wake"] = verifier._dispatch_wake
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0
 

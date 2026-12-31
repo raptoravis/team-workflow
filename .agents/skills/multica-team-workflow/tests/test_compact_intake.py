@@ -229,6 +229,21 @@ class CompactIntake(unittest.TestCase):
         self.assertEqual(len(self.cli.comments["carrier"]), 1)
         self.assertEqual(len([k for k in self.cli.issues if k.startswith("created-")]), 2)
 
+    def test_wake_receipt_preserves_structured_deferral_and_never_defaults_to_success(self):
+        deferred = dict(status="awaiting_schedule", reason="invoke_not_granted", handoff="recorded",
+                        recheck_requested=True, scheduled=True, trigger="not_sent")
+        for wake in ("requested", deferred):
+            with self.subTest(wake=wake), patch.object(intake.dispatch_runtime, "worker_done", return_value={"wake": wake}):
+                self.assertEqual(intake._best_effort_wake(self.cli, "carrier", self.ticket), wake)
+        for missing in ({}, {"wake": None}, {"wake": ""}):
+            with self.subTest(missing=missing), patch.object(intake.dispatch_runtime, "worker_done", return_value=missing):
+                result = intake._best_effort_wake(self.cli, "carrier", self.ticket)
+                self.assertEqual((result["status"], result["reason"]), ("unavailable", "missing_wake_receipt"))
+        with patch.object(intake.dispatch_runtime, "worker_done", side_effect=RuntimeError("token=must-not-leak")):
+            result = intake._best_effort_wake(self.cli, "carrier", self.ticket)
+        self.assertEqual((result["status"], result["error_type"]), ("unavailable", "RuntimeError"))
+        self.assertNotIn("must-not-leak", json.dumps(result))
+
     def test_owner_change_after_receipt_preserves_the_handoff(self):
         def change_owner(*args, **kwargs):
             result = self.cli(*args, **kwargs)
