@@ -8859,7 +8859,7 @@ class NativeDispatcher:
                     and issue_labels(row) <= {CI_REPAIR_LABEL, "mtw:attempt:0"})
 
         def matching(row):
-            body = (row.get("description") or "").replace("\r\n", "\n").rstrip("\n")
+            body = (row.get("description") or "").replace("\r\n", "\n").rstrip("\r\n")
             return (candidate(row) and body.splitlines()[:1] == [marker]
                     and ("document" not in rec or rec["document"] == _evidence_digest(body)))
 
@@ -9122,7 +9122,7 @@ class NativeDispatcher:
             return
         intake_rec = dict(nonce=nonce, since=now_ts, sha=tip, failures=failures_meta, issue_id=None,
                           ci_autopilot_id=ci["autopilot_id"], dispatch_run_id=self.task_id or "manual",
-                          document=_evidence_digest(desc.replace("\r\n", "\n").rstrip("\n")))
+                          document=_evidence_digest(desc.replace("\r\n", "\n").rstrip("\r\n")))
         self._set_meta(self.control_id, "mtw_native_ci_intake", compact_json(intake_rec))
         if self._intake_closed():
             self._delete_meta(self.control_id, "mtw_native_ci_intake")
