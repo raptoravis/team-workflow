@@ -124,8 +124,8 @@ class CandidatePatch(unittest.TestCase):
 
     def test_credentials_env_files_and_oversized_changes_are_never_exported(self):
         cases = {
-            "secret_like": {"k.txt": "-----BEGIN RSA PRIVATE KEY-----\nabc\n"},
-            "secret_like ": {"cfg.py": "api_key = \"abcdefghijklmnop\"\n"},
+            "secret_like": {"k.txt": "-----BEGIN " + "RSA PRIVATE KEY-----\nabc\n"},
+            "secret_like ": {"cfg.py": "api" + "_key = \"" + "abcdefghijklmnop" + "\"\n"},
             "env_file": {"sub/.env.local": "A=1\n"},
         }
         for expected, files in cases.items():
@@ -165,7 +165,7 @@ class CandidatePatch(unittest.TestCase):
             body = runtime._attach_candidate_patch(candidate, "评论", attachments)
         self.assertEqual(len(attachments), 1)
         self.assertIn(tree, body)
-        tree2 = self.stage({"x.txt": "-----BEGIN PRIVATE KEY-----\n"})
+        tree2 = self.stage({"x.txt": "-----BEGIN " + "PRIVATE KEY-----\n"})
         refused = []
         with patch.object(os, "getcwd", return_value=str(self.repo)):
             body = runtime._attach_candidate_patch(":".join(("1.n.dev.d", self.base, self.base, "-", "-", tree2)), "评论", refused)
