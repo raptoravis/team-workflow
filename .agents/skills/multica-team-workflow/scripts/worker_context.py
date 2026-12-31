@@ -65,18 +65,31 @@ _SECRET_SPAN_RE = re.compile(
 )
 
 
+_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _lines(text):
+    """Yield splitlines() boundaries without allocating the unvisited suffix."""
+    start = 0
+    for boundary in _LINE_BREAK.finditer(text):
+        yield text[start:boundary.start()]
+        start = boundary.end()
+    if start < len(text):
+        yield text[start:]
+
+
 def preview(text, limit):
     # Comments and descriptions are untrusted. Redact full lines BEFORE truncating to `limit`
     # so boundary slicing can never cut through `://user:pass@` and leak partial secrets,
     # while preserving surrounding prose so issue titles/slugs are not wiped out.
     parts = []
     remaining = limit
-    for line in (text or "").splitlines():
-        if remaining < 0:
-            break
+    for line in _lines(text or ""):
         clean = _SECRET_SPAN_RE.sub("[redacted]", line)
         parts.append(clean[:remaining])
         remaining -= len(clean) + 1
+        if remaining < 0:
+            break
     return "\n".join(parts)
 
 
@@ -117,7 +130,9 @@ def _thread_selection(rows, pinned):
     pin = next((r for r in recent if r["id"] in pinned), None)
     discussed = next((r for r in recent if type(r.get("reply_count")) is int and r["reply_count"] > 0), None)
     chosen = {}
-    for row in [*recent[:2], answered or discussed, human, pin, *recent[2:4]]:
+    # Reserve evidence first: two recent bot reports must not crowd out a
+    # pinned diagnosis when a separate answer and human clarification exist.
+    for row in [answered or discussed, human, pin, *recent[:4]]:
         if row:
             chosen.setdefault(row["id"], row)
         if len(chosen) == 4:
@@ -128,7 +143,7 @@ def _thread_selection(rows, pinned):
 
 
 def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None):
-    """One summary and at most one bounded thread read, after ownership checks."""
+    """One summary and bounded thread reads, after ownership checks."""
     try:
         rows = _comments(cli, iid, "--roots-only", "--summary", "--compact")
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
@@ -162,6 +177,18 @@ def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None):
                 raise ValueError("Thread root missing")
             replies = sorted((r for r in thread if r.get("parent_id") and r["id"] != latest["id"]),
                              key=lambda r: _comment_time(r.get("created_at")))
+            answer = latest.get("answer_id")
+            if answer and not any(r["id"] == answer for r in replies):
+                # The accepted answer can predate newer bot replies. Try one
+                # bounded expansion before asking a person to repeat it.
+                try:
+                    expanded = _comments(cli, iid, "--thread", latest["id"], "--tail", "16", "--summary")
+                except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+                    expanded = []
+                valid = any(r["id"] == latest["id"] and not r.get("parent_id") for r in expanded)
+                accepted = next((r for r in expanded if r["id"] == answer and r.get("parent_id")), None) if valid else None
+                if accepted:
+                    replies = [accepted, *[r for r in replies if r["id"] != answer][-1:]]
             latest["replies"] = [_excerpt(r, 600) for r in replies[-2:]]
             if not replies or (latest.get("answer_id")
                                and not any(r["id"] == latest["answer_id"] for r in latest["replies"])):
@@ -171,6 +198,25 @@ def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None):
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
             latest["replies_unavailable"] = True
     return dict(threads=threads, older_threads=len(rows) - len(tail))
+
+
+def compact_metadata(meta, claim):
+    """Present identical evidence once; references preserve the exact value."""
+    fields = ("mtw_candidate", "mtw_issue_workspace", "mtw_review_input", "mtw_reviewed", "mtw_next",
+              "mtw_differential", "mtw_ci_origin", "mtw_result", "mtw_tested", "mtw_published", "mtw_native_retries")
+    values, refs = {}, {}
+    seen = {claim["input"]: "claim.input"} if isinstance(claim.get("input"), str) and len(claim["input"]) >= 128 else {}
+    for key in fields:
+        if key not in meta:
+            continue
+        value = meta[key]
+        if isinstance(value, str) and value and value in seen:
+            refs[key] = seen[value]
+        else:
+            values[key] = value
+            if isinstance(value, str) and len(value) >= 128:
+                seen[value] = "metadata." + key
+    return dict(metadata=values, **({"metadata_refs": refs} if refs else {}))
 
 
 def _control_context(cli, args, ctrl_id):
@@ -249,9 +295,7 @@ def context(cli, args):
             reads["control"] = lambda: _control_context(cli, args, ctrl_id)
         else:
             result["control_unavailable"] = True
-    result["metadata"] = {k: meta[k] for k in (
-        "mtw_candidate", "mtw_issue_workspace", "mtw_review_input", "mtw_reviewed", "mtw_next", "mtw_differential",
-        "mtw_ci_origin", "mtw_result", "mtw_tested", "mtw_published", "mtw_native_retries") if k in meta}
+    result.update(compact_metadata(meta, result["claim"]))
     paths = sorted(_paths(item))
     if paths:
         delta = json.loads(meta["mtw_candidate_files"]).get("rework")

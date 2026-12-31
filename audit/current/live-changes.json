@@ -66,7 +66,7 @@
   },
   ".agents/skills/multica-team-workflow/templates/native-worker.tmpl": {
     "selected_sha256": "7b44d30b947643d0212688b6f4ca07b2087f99c13335b11d722f00cc81ff4bb0",
-    "live_sha256": "293ff963c289e6125241d043a619813c133fb1ee991ded6ae5363235c845fa60",
-    "reason": "Share the verified context entry across roles. Retrieve missing evidence before requesting human input and retain ownership checks. Stop before worktree or source changes when execution requirements mismatch; preflight records platform, Python and tool gaps and returns retry to wait for a matching environment without consuming infrastructure retries."
+    "live_sha256": "c66aea6bc017df2e7fffb503376e0ee3ddf76564aedd7981812215e12338f1b3",
+    "reason": "Share the verified context entry across roles. Retrieve missing evidence before requesting human input and retain ownership checks. Stop before worktree or source changes when execution requirements mismatch; preflight records platform, Python and tool gaps and returns retry to wait for a matching environment without consuming infrastructure retries. Explain lossless metadata_refs so workers reuse evidence already present in the context instead of fetching duplicate fields. Covered by test_autonomy_efficiency.py."
   }
 }

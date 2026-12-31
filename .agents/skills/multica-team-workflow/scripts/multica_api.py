@@ -302,7 +302,8 @@ def cli(*args, stdin=None, json_output=True):
         try:
             data = invoke()
             with session.lock:
-                if session.versions[res] == entry["ver"]:
+                current = session.versions[res] == entry["ver"]
+                if current:
                     session.cache[key] = copy.deepcopy(data)
                     if isinstance(data, list):
                         if args == ("agent", "list"):
@@ -321,7 +322,11 @@ def cli(*args, stdin=None, json_output=True):
                                 if isinstance(item, dict) and item.get("id") and "steps" in item:
                                     session.cache[(key[0], key[1], ("workflow", "get", item["id"]))] = copy.deepcopy(item)
             entry["value"] = data
-            return data
+            # The leader must obey the same invalidation rule as its waiters.
+            # A concurrent write can change ownership or permissions while a
+            # read is in flight; neither caller may act on that old snapshot.
+            if current:
+                return data
         except BaseException as exc:
             entry["error"] = exc
             raise

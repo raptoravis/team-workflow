@@ -85,7 +85,8 @@ class RepairTriage(unittest.TestCase):
             calls.append(args)
             if "--roots-only" in args:
                 return rows
-            self.assertEqual(args[4:], ("--thread", "q", "--tail", "2", "--summary"))
+            self.assertIn(args[4:], (("--thread", "q", "--tail", "2", "--summary"),
+                                    ("--thread", "q", "--tail", "16", "--summary")))
             return [rows[0], dict(id="a", parent_id="q", content='clarification\n{"password":"never share"}'),
                     dict(id="b", parent_id="q", issue_id="other", content="foreign")]
         calls = []

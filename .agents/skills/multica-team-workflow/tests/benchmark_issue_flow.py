@@ -16,6 +16,7 @@ import native_dispatch as dispatch
 import qa_history
 import qa_paths
 import setup_workflow as setup
+import worker_context
 from test_native_dispatch import FakeIO, SHA_TIP, make_config
 from test_qa_paths import catalog, path
 
@@ -53,7 +54,13 @@ def measure_text(encoding):
     seen = sorted(view.get("closed", []) + view.get("open", []))
     if seen != sorted([r["identifier"], r["title"]] for r in rows) or not again.get("unchanged"):
         raise RuntimeError("Review coverage changed")
+    candidate = f"100.c.dev.agent-dev:{'a'*40}:{'b'*40}:-:-:{'c'*40}"
+    claim = dict(role="review", input=candidate)
+    metadata = dict(mtw_candidate=candidate, mtw_review_input=candidate, mtw_native_retries="0")
+    raw = size(dump(dict(claim=claim, metadata=metadata)))
+    compact = size(dump(dict(claim=claim, **worker_context.compact_metadata(metadata, claim))))
     return dict(unit=encoding.name if encoding else "characters",
+                worker_evidence=dict(raw=raw, compact=compact, reduction_percent=round(100 * (1 - compact / raw), 1)),
                 qa=dict(common=size(prompt), with_largest=size(prompt) + longest,
                         all_procedures=size(prompt + "\n".join(procedures)), procedures=len(procedures)),
                 intake=dict(issues=len(rows), raw_pages=full, titles=titles, unchanged=size(dump(again))))

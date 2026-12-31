@@ -15,6 +15,7 @@ import native_dispatch as nd
 import native_verify as nv
 import project_rsi
 import project_rsi_cases
+import worker_context
 import test_native_dispatch as dispatch
 import test_native_verify as verify
 import test_project_rsi as rsi_fixture
@@ -268,6 +269,26 @@ def log_memory():
         return dict(bytes=path.stat().st_size, full_read_kib=before, bounded_read_kib=after)
 
 
+def preview_memory():
+    body = "acceptance\n" + "irrelevant status line\n" * 100000
+
+    def reference():
+        parts, remaining = [], 20
+        for line in body.splitlines():
+            if remaining < 0:
+                break
+            clean = worker_context._SECRET_SPAN_RE.sub("[redacted]", line)
+            parts.append(clean[:remaining])
+            remaining -= len(clean) + 1
+        return "\n".join(parts)
+
+    full, before = peak_kib(reference)
+    bounded, after = peak_kib(lambda: worker_context.preview(body, 20))
+    if full != bounded:
+        raise RuntimeError("Context preview changed")
+    return dict(characters=len(body), displayed=len(bounded), full_split_kib=before, bounded_split_kib=after)
+
+
 if __name__ == "__main__":
     resumed = compare(resume_dev)
     resumed["baseline_ms"] = resumed.pop("serial_ms")
@@ -275,4 +296,4 @@ if __name__ == "__main__":
     print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active), merge=compare(merge_dispatch),
                           verify=compare(verify_context), rsi=compare(inspect_issues),
                           followup=compare(followup_cases), worktree=compare(worktree_probes),
-                          dev_resume=resumed, log_peak=log_memory()), indent=2))
+                          dev_resume=resumed, log_peak=log_memory(), preview_peak=preview_memory()), indent=2))
