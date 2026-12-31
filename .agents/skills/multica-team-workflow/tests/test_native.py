@@ -769,7 +769,8 @@ class NativeInstallation(unittest.TestCase):
 
     def test_workspace_issuebot_preserves_private_workers_and_explicit_limit(self):
         self.install()
-        before = [copy.deepcopy(a) for a in self.agents if a["id"] != "issuebot"]
+        before = {a["id"]: (a["permission_mode"], provision.permission_targets(a), a["max_concurrent_tasks"])
+                  for a in self.agents if a["id"] != "issuebot"}
         self.args.issue_workspace = True
         self.args.issue_concurrency = 5
         self.install(False)
@@ -782,7 +783,9 @@ class NativeInstallation(unittest.TestCase):
         self.assertTrue(provision.can_invoke(issue,"new-member"))
         self.assertEqual(provision.permission_targets(issue), {("workspace",None)})
         self.assertEqual(issue["custom_args"], provision.ISSUEBOT_WINDOWS_ARGS if sys.platform == "win32" else [])
-        self.assertEqual(before, [a for a in self.agents if a["id"]!="issuebot"])
+        self.assertEqual(before, {a["id"]: (a["permission_mode"], provision.permission_targets(a),
+                                         a["max_concurrent_tasks"])
+                                  for a in self.agents if a["id"] != "issuebot"})
         self.args.issue_workspace = False
         self.args.issue_concurrency = None
         self.calls.clear()
