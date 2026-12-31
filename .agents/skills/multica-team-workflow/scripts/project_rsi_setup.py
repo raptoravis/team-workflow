@@ -516,7 +516,11 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, epilog=(
+        "巡检报告 deferred=workflow_source_dirty/workflow_source_not_main 表示暂缓新分析；"
+        "保留用户改动，待源码主检出干净且位于 main 后自动重试。"
+        "GrantScopeChanged 表示授权绑定失配：核对安装范围后，由管理员执行 "
+        "sync --state-dir <状态目录> --apply 验密同步，再确认下一次定时巡检成功；不得手改绑定或跳过校验。"))
     p.add_argument("operation", choices=("preview", "status", "enable", "disable", "sync", "run"), default="status", nargs="?",
                    help="sync 直接刷新已绑定节点的运行版本，保留在途任务及规则暂停状态。改名需节点空闲")
     p.add_argument("--state-dir", type=Path, required=True)

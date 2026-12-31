@@ -10,6 +10,10 @@ KEYS = ("workspace", "project", "owner", "control_issue", "repository", "branch"
 ENTRY = "project_rsi_runtime.py"
 
 
+class GrantScopeChanged(ValueError):
+    """The administrator must synchronize and sign the current installation."""
+
+
 def agent_name(binding, *, repair=False):
     node = binding.get("engineer", {}) if repair else binding
     if node.get("agent_name"):
@@ -35,14 +39,15 @@ def check_grant(state, binding, api):
                 and isinstance(binding.get("repair_push_epoch"), str) and binding["repair_push_epoch"],
                 "自动推送缺少独立的工作树授权")
     scope = binding["workflow_scope"]
-    require(binding.get("signature") and state.get("installation_mode") == "admin"
+    if not (binding.get("signature") and state.get("installation_mode") == "admin"
             and all(binding[k] == state[k] for k in KEYS)
             and all(scope[k] == state[k] for k in ("workspace", "project", "owner"))
             and scope["control"] == state["control_issue"]
             and scope["native"] == binding["scope"] == scope_digest(state)
             and binding["workers"] == state["embedded"]["pools"]
             and binding["dispatcher"] == state["embedded"]["dispatcher_agent"]
-            and binding["lead"] == state["tech_lead"], "RSI 授权范围发生变化")
+            and binding["lead"] == state["tech_lead"]):
+        raise GrantScopeChanged("RSI 授权范围发生变化，请管理员执行 project_rsi_setup.py sync")
     keys = roots(api, scope)
     require(len(keys) == 1 and keys[0]["id"] == binding["key_id"], "RSI 授权已失效")
     Ed25519PublicKey.from_public_bytes(bytes.fromhex(keys[0]["public"])).verify(
@@ -110,6 +115,8 @@ def run_once():
             if Path(code.co_filename).parent == Path(__file__).parent:
                 steps.append(f"{Path(code.co_filename).stem}.{code.co_name}:{trace.tb_lineno}")
             trace = trace.tb_next
+        if isinstance(exc, GrantScopeChanged):
+            steps.append("action=project_rsi_setup.py:sync")
         return 1, " ".join(["MTW_PROJECT_RSI_ERROR", type(exc).__name__, *steps[-4:]])
 
 

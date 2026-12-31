@@ -4080,6 +4080,32 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.assertEqual(updated["engineer"]["instructions"], desired)
         check_grant(state, updated, self.platform.cli)
 
+    def test_project_rsi_pool_drift_requires_signed_sync_preserving_rules_and_permissions(self):
+        import project_rsi_setup as rsi
+        from project_rsi_runtime import GrantScopeChanged, check_grant
+        self._run_wizard(self._admin_base_args() + ['--apply'])
+        path = self.admin_home / rsi.BINDING
+        initial = api.load(path)
+        state = api.load(self.admin_home / 'native.json')
+        pool = next(nodes for nodes in state['embedded']['pools'].values() if nodes)
+        pool[0]['max_concurrent_tasks'] += 1
+        w.write_json(self.admin_home / 'native.json', state)
+        before = path.read_bytes()
+        with self.assertRaises(GrantScopeChanged):
+            check_grant(state, initial, self.platform.cli)
+        self.assertEqual(path.read_bytes(), before)
+        for rule in (initial['autopilot'], initial['engineer']['rule']):
+            self.platform.autopilots[rule]['status'] = 'paused'
+        rules = copy.deepcopy(self.platform.autopilots)
+        rsi.configure(self.admin_home, 'sync', apply=True, cli=self.platform.cli)
+        updated = api.load(path)
+        check_grant(state, updated, self.platform.cli)
+        self.assertEqual(updated['workers'], state['embedded']['pools'])
+        self.assertNotEqual(initial['signature'], updated['signature'])
+        self.assertEqual(self.platform.autopilots, rules)
+        for key in ('agent', 'autopilot', 'repair_worktrees', 'repair_push', 'project_repairs'):
+            self.assertEqual(initial.get(key), updated.get(key))
+
     def test_project_rsi_rename_checks_both_nodes_before_mutation(self):
         import project_rsi_setup as rsi
         self._run_wizard(self._admin_base_args() + ["--apply"])

@@ -20,6 +20,20 @@ from setup_workflow import WORKFLOW_VERSION
 
 
 class ProjectRSI(unittest.TestCase):
+    def test_runtime_scope_failure_has_actionable_hint_without_raw_exception_text(self):
+        import project_rsi_runtime as runtime
+        with patch('runtime_bundle.installed_home', side_effect=runtime.GrantScopeChanged('private diagnostic')):
+            code, message = runtime.run_once()
+        self.assertEqual(code, 1)
+        self.assertIn('GrantScopeChanged', message)
+        self.assertIn('action=project_rsi_setup.py:sync', message)
+        self.assertNotIn('private diagnostic', message)
+        with patch('runtime_bundle.installed_home', side_effect=ValueError('untrusted diagnostic')):
+            code, message = runtime.run_once()
+        self.assertEqual(code, 1)
+        self.assertNotIn('action=', message)
+        self.assertNotIn('untrusted diagnostic', message)
+
     def test_legacy_and_recorded_node_names_remain_readable(self):
         from project_rsi_runtime import agent_name
         binding = dict(scope="scope")
