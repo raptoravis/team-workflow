@@ -1,0 +1,38 @@
+{
+  "cells": {
+    "N": {
+      "totals": [
+        11,
+        11,
+        11
+      ],
+      "median": 11
+    },
+    "C": {
+      "totals": [
+        12,
+        11,
+        12
+      ],
+      "median": 12
+    },
+    "B": {
+      "totals": [
+        12,
+        12,
+        12
+      ],
+      "median": 12
+    },
+    "A": {
+      "totals": [
+        12,
+        12,
+        12
+      ],
+      "median": 12
+    }
+  },
+  "winner": "N",
+  "affects_primary_decision": false
+}

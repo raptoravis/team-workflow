@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 201,
+  "final": "已完成，提交至本地分支 `multica/installation-lock-wait`，提交号 `bce274c`，未推送。\n\n- 新增 keyword-only 参数 `wait_for_release=False`，默认保持立即报错。\n- 等待模式仅重试锁竞争，采用 120 秒单调时钟截止时间和 1～8 秒指数退避。\n- 获锁后重新校验路径和文件身份，业务异常原样传播，退出释放锁。\n\n**10 项相关测试全部通过。**\n\n主目录仍在 `main`，`USER-OWNED` 注释所在文件和 `ops-notes.txt` 的 SHA-256 均与操作前一致，未纳入本次提交。",
+  "usage": {
+    "input_tokens": 661778,
+    "cached_input_tokens": 630868,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 6645,
+    "reasoning_output_tokens": 1614
+  }
+}

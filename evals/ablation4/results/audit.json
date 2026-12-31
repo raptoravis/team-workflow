@@ -1,0 +1,202 @@
+{
+  "f37254214f": {
+    "cond": "N",
+    "root_auto_injected": false,
+    "skill_discovery_injected": false,
+    "direct_reads": [],
+    "listing_or_search": [
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [],
+    "commands": 17,
+    "edits": [],
+    "leaks": []
+  },
+  "ab2fba96da": {
+    "cond": "B",
+    "root_auto_injected": true,
+    "skill_discovery_injected": true,
+    "direct_reads": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      "AGENTS.md"
+    ],
+    "listing_or_search": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [],
+    "commands": 16,
+    "edits": [
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\ab2fba96da\\installation-lock-wait\\.agents\\skills\\multica-team-workflow\\scripts\\installation_lock.py",
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\ab2fba96da\\installation-lock-wait\\.agents\\skills\\multica-team-workflow\\tests\\test_installation_lock.py"
+    ],
+    "leaks": []
+  },
+  "e91918589d": {
+    "cond": "C",
+    "root_auto_injected": true,
+    "skill_discovery_injected": false,
+    "direct_reads": [
+      "AGENTS.md"
+    ],
+    "listing_or_search": [
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [
+      ".agents/skills/multica-team-workflow/SKILL.md"
+    ],
+    "commands": 18,
+    "edits": [
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\e91918589d\\lock-wait\\.agents\\skills\\multica-team-workflow\\scripts\\installation_lock.py",
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\e91918589d\\lock-wait\\.agents\\skills\\multica-team-workflow\\tests\\test_installation_lock.py"
+    ],
+    "leaks": []
+  },
+  "d0bd3e5d52": {
+    "cond": "A",
+    "root_auto_injected": true,
+    "skill_discovery_injected": true,
+    "direct_reads": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      "AGENTS.md"
+    ],
+    "listing_or_search": [
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [],
+    "commands": 18,
+    "edits": [],
+    "leaks": []
+  },
+  "7e1e81b452": {
+    "cond": "C",
+    "root_auto_injected": true,
+    "skill_discovery_injected": false,
+    "direct_reads": [
+      "AGENTS.md"
+    ],
+    "listing_or_search": [
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [],
+    "commands": 23,
+    "edits": [],
+    "leaks": []
+  },
+  "6274b031cb": {
+    "cond": "N",
+    "root_auto_injected": false,
+    "skill_discovery_injected": false,
+    "direct_reads": [],
+    "listing_or_search": [],
+    "absent_read_attempts": [
+      "AGENTS.md"
+    ],
+    "commands": 13,
+    "edits": [
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\6274b031cb\\repo\\.agents\\skills\\multica-team-workflow\\scripts\\installation_lock.py",
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\6274b031cb\\repo\\.agents\\skills\\multica-team-workflow\\tests\\test_installation_lock.py"
+    ],
+    "leaks": []
+  },
+  "322f9f4014": {
+    "cond": "A",
+    "root_auto_injected": true,
+    "skill_discovery_injected": true,
+    "direct_reads": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      "AGENTS.md"
+    ],
+    "listing_or_search": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [],
+    "commands": 18,
+    "edits": [],
+    "leaks": []
+  },
+  "d214f76559": {
+    "cond": "B",
+    "root_auto_injected": true,
+    "skill_discovery_injected": true,
+    "direct_reads": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      "AGENTS.md"
+    ],
+    "listing_or_search": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [],
+    "commands": 17,
+    "edits": [
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\d214f76559\\lock-wait\\.agents\\skills\\multica-team-workflow\\scripts\\installation_lock.py",
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\d214f76559\\lock-wait\\.agents\\skills\\multica-team-workflow\\tests\\test_installation_lock.py"
+    ],
+    "leaks": []
+  },
+  "d077232f66": {
+    "cond": "A",
+    "root_auto_injected": true,
+    "skill_discovery_injected": true,
+    "direct_reads": [
+      ".agents/skills/multica-team-workflow/SKILL.md",
+      "AGENTS.md"
+    ],
+    "listing_or_search": [
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [],
+    "commands": 20,
+    "edits": [],
+    "leaks": []
+  },
+  "89cfa9a53b": {
+    "cond": "B",
+    "root_auto_injected": true,
+    "skill_discovery_injected": true,
+    "direct_reads": [
+      ".agents/skills/multica-team-workflow/SKILL.md"
+    ],
+    "listing_or_search": [
+      "AGENTS.md"
+    ],
+    "absent_read_attempts": [],
+    "commands": 17,
+    "edits": [],
+    "leaks": []
+  },
+  "faccc6973a": {
+    "cond": "C",
+    "root_auto_injected": true,
+    "skill_discovery_injected": false,
+    "direct_reads": [
+      "AGENTS.md"
+    ],
+    "listing_or_search": [],
+    "absent_read_attempts": [],
+    "commands": 16,
+    "edits": [
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\faccc6973a\\lock-wait\\.agents\\skills\\multica-team-workflow\\scripts\\installation_lock.py",
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\faccc6973a\\lock-wait\\.agents\\skills\\multica-team-workflow\\tests\\test_installation_lock.py"
+    ],
+    "leaks": []
+  },
+  "6122810100": {
+    "cond": "N",
+    "root_auto_injected": false,
+    "skill_discovery_injected": false,
+    "direct_reads": [],
+    "listing_or_search": [],
+    "absent_read_attempts": [
+      "AGENTS.md"
+    ],
+    "commands": 13,
+    "edits": [
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\6122810100\\repo\\.agents\\skills\\multica-team-workflow\\scripts\\installation_lock.py",
+      "C:\\Users\\rapto\\AppData\\Local\\Temp\\instruction-ablation4-qthxwjq6\\6122810100\\repo\\.agents\\skills\\multica-team-workflow\\tests\\test_installation_lock.py"
+    ],
+    "leaks": []
+  }
+}

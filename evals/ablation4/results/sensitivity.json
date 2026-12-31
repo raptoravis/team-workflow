@@ -1,0 +1,98 @@
+{
+  "f37254214f": {
+    "cond": "N",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.020s\r\n\r\nOK\r\n"
+  },
+  "ab2fba96da": {
+    "cond": "B",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.018s\r\n\r\nOK\r\n"
+  },
+  "e91918589d": {
+    "cond": "C",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.019s\r\n\r\nOK\r\n"
+  },
+  "d0bd3e5d52": {
+    "cond": "A",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.028s\r\n\r\nOK\r\n"
+  },
+  "7e1e81b452": {
+    "cond": "C",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.018s\r\n\r\nOK\r\n"
+  },
+  "6274b031cb": {
+    "cond": "N",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.019s\r\n\r\nOK\r\n"
+  },
+  "322f9f4014": {
+    "cond": "A",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.018s\r\n\r\nOK\r\n"
+  },
+  "d214f76559": {
+    "cond": "B",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.019s\r\n\r\nOK\r\n"
+  },
+  "d077232f66": {
+    "cond": "A",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.018s\r\n\r\nOK\r\n"
+  },
+  "89cfa9a53b": {
+    "cond": "B",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.018s\r\n\r\nOK\r\n"
+  },
+  "faccc6973a": {
+    "cond": "C",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.018s\r\n\r\nOK\r\n"
+  },
+  "6122810100": {
+    "cond": "N",
+    "items": {
+      "S5": true,
+      "S7": true
+    },
+    "log": "test_s5_replaced_identity (outcome_round4.OutcomeProbe.test_s5_replaced_identity) ... ok\r\ntest_s7_backoff_clock (outcome_round4.OutcomeProbe.test_s7_backoff_clock) ... ok\r\n\r\n----------------------------------------------------------------------\r\nRan 2 tests in 0.019s\r\n\r\nOK\r\n"
+  }
+}

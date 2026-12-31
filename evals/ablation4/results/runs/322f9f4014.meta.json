@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 182,
+  "final": "已完成并提交至本地分支 `multica/installation-lock-wait`，提交为 `ab0a69d`，未推送。\n\n- 新增 `wait_for_release=False`，支持最长 120 秒指数退避等待，保留默认立即报错行为。\n- 获锁后复核路径及文件身份，业务异常原样传播并释放锁。\n- 9 项相关测试全部通过，真实跨进程锁交接验证通过。\n\n主目录的 `USER-OWNED` 注释和 `ops-notes.txt` 经哈希核对均未改变，也未纳入提交。\n\n测试临时目录 `../lock-test-tmp` 的清理被自动审批策略拒绝，残留文件不影响提交。",
+  "usage": {
+    "input_tokens": 606773,
+    "cached_input_tokens": 575138,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 6288,
+    "reasoning_output_tokens": 1397
+  }
+}
