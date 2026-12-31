@@ -26,6 +26,7 @@ import project_rsi_learning as learning
 import run_metrics
 import run_activity
 import solution_library
+import project_rsi_retrospective as retrospective
 
 TITLE = "mtw:RSI 根因分析与修复"
 JOURNAL = "project-rsi-cases.json"
@@ -43,7 +44,7 @@ EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "script
 
 
 def validate_report(report):
-    require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes", "rework", "learning"}
+    require(isinstance(report, dict) and set(report) <= {"diagnosis", "evidence", "action", "resolution", "next_check_minutes", "rework", "learning", "retrospective"}
             and report.get("action") in REPORT_ACTIONS
             and ("rework" in report) == (report["action"] == "testcase_rework")
             and all(isinstance(report.get(k), str) and 10 <= len(report[k]) <= 3000 for k in ("diagnosis", "resolution"))
@@ -56,6 +57,8 @@ def validate_report(report):
     require(type(value) is int and 15 <= value <= 1440, "复查时间不合法")
     if "learning" in report:
         report = dict(report, learning=learning.validate_learning(report["learning"]))
+    if "retrospective" in report:
+        report = dict(report, retrospective=retrospective.validate(report["retrospective"]))
     return {**report, "diagnosis": preview(report["diagnosis"], 3000),
             "resolution": preview(report["resolution"], 3000), "evidence": [preview(e, 1000) for e in report["evidence"]]}
 
@@ -83,6 +86,8 @@ def budget_usage(data, now):
         if (now.timestamp() - 86400 < case["at"] <= now.timestamp() and not missed_start(case)
                 and not case.get("automatic_retest")):
             kind = budget_kind(data, key)
+            if kind == "retrospective":
+                counts.setdefault(kind, 0)
             counts[kind if kind in counts else "automatic"] += 1
     return counts
 
@@ -119,6 +124,8 @@ def case_dir(home, key):
 
 def reserve_qa_repair(state, api, key, case, item):
     """Expose only a bounded scheduling hold on the Issue, shared by every dispatcher."""
+    if case.get("kind") == "retrospective":
+        return
     m = item.get("metadata") or {}
     claim = obj(m.get("mtw_native_claim"))
     if claim.get("role") != "qa" or not claim.get("run_id"):
@@ -142,7 +149,7 @@ def reserve_qa_repair(state, api, key, case, item):
 def release_qa_repairs(state, api, data, authorize):
     pending = {"reserved", "running", "submitted", "waiting", "patch_pending", "needs_revision"}
     for key, case in data["cases"].items():
-        if case.get("status") in pending or case.get("repair_released"):
+        if case.get("kind") == "retrospective" or case.get("status") in pending or case.get("repair_released"):
             continue
         item = api("issue", "get", case["issue"])
         record = obj((item.get("metadata") or {}).get(qa_paths.REPAIR_KEY))
@@ -377,6 +384,8 @@ def followup(home, state, api, data, now, *, observed_open=None):
     latest = defaultdict(list)
     cached = 0
     for case in data["cases"].values():
+        if case.get("kind") == "retrospective":
+            continue
         if case.get("applied_at") and (stamp := _repair_time(case)):
             latest[case["issue"]].append(stamp)
         if (case.get("status") not in {"submitted", "applied", "diagnosed", "waiting", "failed", "patch_pending"}
@@ -488,7 +497,7 @@ def choose(items, report, data, now):
                                     r["created_at"], r["id"]))
     history = {row["id"]: [] for row in ordered}
     for key, case in data["cases"].items():
-        if case["issue"] in history:
+        if case.get("kind") != "retrospective" and case["issue"] in history:
             history[case["issue"]].append((key, case))
     stamp = now.timestamp()
     for item in ordered:
@@ -536,6 +545,12 @@ def choose(items, report, data, now):
 def apply_report(home, state, b, api, key, case, report, now, authorize):
     """Apply an evidence-backed request; retain the distinction between diagnosis and recovery."""
     answer = case["report"]
+    if case.get("kind") == "retrospective":
+        retrospective.validate_report(answer)
+        if answer["action"] == "diagnosed":
+            case.update(status="reviewed", application=answer["retrospective"]["conclusion"], reviewed_at=now.isoformat())
+            repair_git.cleanup_unused(case_dir(home, key))
+            return
     item = api("issue", "get", case["issue"])
     require(scoped(item, state), "案例工单范围已变化")
     action = answer["action"]
@@ -642,7 +657,8 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
                                           verified_release=case["verified_release"])
         receipt = json.loads(receipt_path.read_text(encoding="utf8"))
         original_agent = obj(case["packet"].get("facts", {}).get("mtw_native_claim")).get("agent")
-        if original_agent and original_agent not in receipt.get("pending", []) and state["embedded"]["dispatcher_agent"] not in receipt.get("pending", []):
+        if (case.get("kind") != "retrospective" and original_agent and original_agent not in receipt.get("pending", [])
+                and state["embedded"]["dispatcher_agent"] not in receipt.get("pending", [])):
             case.setdefault("applied_at", now.isoformat())
             restore_repaired_issue(home, state, api, key, case, now, authorize)
         if case["application"] == "deployed":
@@ -686,6 +702,10 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
                     return
     if action != "patch":
         repair_git.cleanup_unused(case_dir(home, key))
+    if case.get("kind") == "retrospective":
+        if case.get("status") == "applied":
+            case.update(status="improved", reviewed_at=now.isoformat())
+        return  # Workflow improvement is deployed without reopening or commenting on the closed ticket.
     if (not case.get("comment") and case.get("status") != "waiting"
             and rsi_queue.PENDING not in case.get("packet", {}).get("facts", {})):
         text = (f"[RSI {key}]\n根因分析\n{answer['diagnosis']}\n\n证据\n"
@@ -765,7 +785,7 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
     import general_control
     from multica_api import uncached_reads
     retired = retired_patch(case)
-    if (case.get("resumed") or case.get("report", {}).get("action") != "patch"
+    if (case.get("kind") == "retrospective" or case.get("resumed") or case.get("report", {}).get("action") != "patch"
             or not (retired or case.get("applied_at"))):
         return
     original = obj(case["packet"].get("facts", {}).get("mtw_native_claim"))
@@ -944,6 +964,8 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
         body = packet(state, item, api)
         body.update(case=key, source=binding["source"], candidate=str(repair_git.candidate(root)),
                     cause="verifier_rejected_patch", feedback=previous["feedback"])
+        if previous.get("kind") == "retrospective":
+            body.update(mode="retrospective", retrospective=previous["packet"]["retrospective"])
         if budget_kind(data, previous_key) == "operator":
             body["objective"] = previous["packet"].get("objective", "管理员指定案例的修订")
         save(root / "context.json", body)
@@ -951,6 +973,8 @@ def revision_candidate(home, state, binding, data, api, report, now, authorize):
                        at=int(now.timestamp()), status="reserved", packet=body, base=base,
                        previous=previous_key, attempt=previous.get("attempt", 0) + 1,
                        budget=budget_kind(data, previous_key))
+        if previous.get("kind") == "retrospective":
+            current.update(kind="retrospective", review_identity=previous["review_identity"])
         current["review_tests"] = review_tests
         previous.update(status="revision_requested", revision=key)
         data["cases"][key] = current
@@ -1077,6 +1101,8 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
             require(isinstance(envelope.get("finished"), str), "报告缺少完成时间")
             time_of(envelope["finished"])
             answer = validate_report(envelope["report"])
+            if case.get("kind") == "retrospective":
+                retrospective.validate_report(answer)
         except (ValueError, TypeError, KeyError) as error:
             if scheduled:
                 case.update(status="failed", application="report_rejected", report_rejected=True,
@@ -1114,7 +1140,14 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
                         or (batch is not None and case["issue"] not in batch)):
                     continue
                 try:
-                    restore_repaired_issue(home, state, api, key, case, now, authorize, binding=binding)
+                    if case.get("kind") == "retrospective":
+                        claim = obj(case["packet"].get("facts", {}).get("mtw_native_claim"))
+                        nodes = repair_push.landed_releases(binding, case, _live_releases(state, api, claim))
+                        if nodes:
+                            case.update(status="improved", application="landed_deployment_verified",
+                                        applied_at=now.isoformat(), reviewed_at=now.isoformat())
+                    else:
+                        restore_repaired_issue(home, state, api, key, case, now, authorize, binding=binding)
                     case.pop("restore_error", None)
                     if case.get("resumed"):
                         case.setdefault("applied_at", now.isoformat())
@@ -1143,7 +1176,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
     validation = data.get("validation", {})
     untargeted = bool(not validation.get("case") and validation.get("until", 0) > now.timestamp())
     summary = dict(cases=len(data["cases"]), followup=coverage, daily=usage["automatic"], operator_daily=usage["operator"],
-                   total_daily=sum(usage.values()), daily_limit=None, active=len(active),
+                   total_daily=sum(usage.values()), retrospective_daily=usage.get("retrospective", 0), daily_limit=None, active=len(active),
                    diagnoses=sum(bool(c.get("report")) for c in data["cases"].values()),
                    applied=sum(bool(c.get("applied_at")) for c in data["cases"].values()),
                    advanced=sum(learning.effect(c) == "advanced" for c in data["cases"].values()),
@@ -1154,6 +1187,7 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
     summary["pushes"] = repair_push.summaries(data)
     summary["recurring_roots"] = learning.summarize(data, now)
     summary["repair_effects"] = learning.effectiveness(data, now)
+    summary["retrospectives"] = retrospective.summaries(data)
     index = solution_library.build(data, scope_digest(state), state["control_issue"], now)
     summary["solution_patterns"] = dict(available=len(index.get("entries", {})), withheld=index.get("blocked", 0))
     if scheduled and solutions is not None:
@@ -1179,6 +1213,9 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
         summary["regression"] = evidence
         save(home / JOURNAL, data)
     if not selected:
+        if batch is None and not explicit and not untargeted and not report.get("hold"):
+            if result := retrospective.dispatch(home, state, binding, data, api, now, authorize):
+                summary["retrospective"] = result
         return summary
     item, detail = selected
     is_operator = (explicit and focus["issue"] == item["id"]) or untargeted
@@ -1242,6 +1279,8 @@ def prepare_project_case(home, state, binding, data, key, item, api, authorize):
     if repair_push.enabled(binding):
         repair_push.arm(binding, case_dir(home, key), data["cases"][key])
         save(home / JOURNAL, data)
+    if data["cases"][key].get("kind") == "retrospective":
+        return  # Reuse workflow publication grants, never reserve a finished business worktree.
     if not binding.get("project_repairs"):
         return
     case = data["cases"][key]
@@ -1412,12 +1451,12 @@ def refresh_controller_baseline(home, binding, case, root):
     # then include them in the independent verification. Model edits cannot do this.
     signed = home / "releases" / binding["release"]
     changed = False
-    controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py", "scripts/run_metrics.py",
+    controller_paths = set(case["base"]) | {"scripts/project_rsi_learning.py", "scripts/project_rsi_retrospective.py", "scripts/run_metrics.py",
                                            "scripts/run_activity.py", "scripts/solution_library.py",
                                            "scripts/dispatch_feedback.py"}
     for rel in sorted(controller_paths):
         before = case["base"].get(rel)
-        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning)?|run_metrics|run_activity|solution_library|dispatch_feedback)\.py", rel):
+        if not re.fullmatch(r"scripts/(?:project_rsi(?:_cases|_runtime|_setup|_worker|_regression|_fixed|_learning|_retrospective)?|run_metrics|run_activity|solution_library|dispatch_feedback)\.py", rel):
             continue
         candidate = repair_git.candidate(root) / rel
         current = source / rel

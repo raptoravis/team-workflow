@@ -504,6 +504,8 @@ def configure(home, operation, apply=False, cli=api.cli, *, issue=None, objectiv
                 data = journal(home, state)
                 from project_rsi_push import summaries
                 result["pushes"] = summaries(data)
+                from project_rsi_retrospective import summaries as retrospective_summaries
+                result["retrospectives"] = retrospective_summaries(data)
                 records = data.get("regressions", {})
                 result["regressions"] = sorted(records.values(), key=lambda row: row["at"], reverse=True)[:20]
             history = home / HISTORY

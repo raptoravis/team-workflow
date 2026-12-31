@@ -156,6 +156,8 @@ class RegressionTests(unittest.TestCase):
                                          fingerprint=cases.fingerprint(self.item), application="requires_decision")
         (self.root / cases.JOURNAL).write_text(json.dumps(self.data), encoding="utf8")
         def api(*args):
+            if args[:2] == ("issue", "list") and "done,cancelled" in args:
+                return dict(issues=[], has_more=False)
             return {"runs": []} if args[:2] == ("autopilot", "runs") else self.api(*args)
         with patch.object(cases, "open_issues", return_value=[self.item]), patch.object(
                 cases, "check_engineer", return_value=({"status": "idle"}, {"status": "active"})):
