@@ -2,6 +2,7 @@
 import argparse
 from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -9,6 +10,33 @@ import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
+
+
+class HostBusy(RuntimeError):
+    """No stack was launched. Keep assertions and timeouts and retry after cooling."""
+
+
+def host_pressure():
+    cores = os.cpu_count()
+    try:
+        load = os.getloadavg()[0]
+    except (AttributeError, OSError):
+        return dict(state="unknown", reason="load_unavailable")
+    if not cores or not isinstance(load, (int, float)) or not math.isfinite(load) or load < 0:
+        return dict(state="unknown", reason="load_unavailable")
+    return dict(state="busy" if load >= 2 * cores else "ready", cpu_count=cores,
+                load_1m=round(load, 2), limit=2 * cores)
+
+
+def check_host(evidence):
+    pressure = host_pressure()
+    (evidence / "host.json").write_text(json.dumps(pressure, indent=2), encoding="utf8")
+    if pressure["state"] == "busy":
+        (evidence / "failure.json").write_text(json.dumps(dict(
+            passed=False, outcome="retry", reason="host_overloaded", launched=False,
+            next_step="Cool down and rerun the complete matrix with unchanged assertions and timeouts."),
+            indent=2), encoding="utf8")
+        raise HostBusy("host_overloaded: cool down before launching Discover verification")
 
 
 def seed_guest_catalog(app, reference):
@@ -77,6 +105,7 @@ def config_preflight(evidence, managed):
 
 def run_mode(stack, repo, evidence, managed):
     evidence.mkdir()
+    check_host(evidence)
     spawn = stack._spawn_background
     with tempfile.TemporaryDirectory(prefix="doki-discover-", dir=evidence.parent) as folder:
         state = Path(folder)
@@ -143,4 +172,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--serve":
         serve(Path(sys.argv[2]), Path(sys.argv[3]))
     else:
-        main()
+        try:
+            main()
+        except HostBusy:
+            print(json.dumps(dict(passed=False, outcome="retry", reason="host_overloaded")))
+            raise SystemExit(75)

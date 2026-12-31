@@ -76,6 +76,7 @@ class LocalStack:
 
 class DiscoverIsolationTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(discover, "host_pressure", return_value=dict(state="ready")))
         folder = tempfile.TemporaryDirectory(prefix="discover isolated test ")
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()

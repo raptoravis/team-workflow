@@ -9324,6 +9324,8 @@ class NativeDispatcher:
             self._restore_dispatch_order()
             if self.mode == "audit":
                 self._inspect_pools()
+                import worker_release_audit
+                expected_release = worker_release_audit.expected_release()
                 open_issues = self._list_issues(include_closed=False)
                 self.report["scanned"] = len(open_issues)
                 self.report["unconsumed_handoffs"] = sum(
@@ -9341,6 +9343,7 @@ class NativeDispatcher:
                         dict(id=w["id"], name=w["name"], occupied=w["occupied"], limit=w["limit"], paused=w["paused"],
                              maximum=w["maximum"], capacity_until=w["capacity_until"],
                              concurrency=self._worker_concurrency(w),
+                             release=worker_release_audit.inspect(w.get("agent"), expected_release),
                              cooling=w["cooldown_until"] > 0, reasons=w["reasons"])
                         for w in members
                     ]
@@ -9593,6 +9596,8 @@ def main(argv=None):
         description="Stateless single-pass Multica native dispatcher.",
         epilog="并发漂移排查：用线上 Dispatch 指令所引用的 --config-file 运行 --mode audit --dry-run，"
                "比较 pools[].concurrency 的登记值、线上值和指令标记，并单独检查 limit/capacity_until 临时限额。"
+               "pools[].release 比较本次审计代码与节点指令绑定版本；different 只表示版本不同，不证明在途 Run 已切换。"
+               "源码修复须发布、CI、同步节点并回读版本后才算生效；跨节点使用 member_sync，禁止改旧 release。"
                "由节点负责人同步节点配置、管理员重新发布调度登记；临时限额仅在获准恢复时使用 general_control.py --restore。"
                "保留创建者路由和原工单，以原单 assignee、claim 及对应 Run 确认实际恢复，不能只凭节点匹配成功。",
     )
