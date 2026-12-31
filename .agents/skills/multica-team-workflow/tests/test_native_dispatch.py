@@ -1095,6 +1095,40 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(result["dispatched"], 1)
         self.assertEqual(json.loads(meta[MERGE_SLOT_KEY])["verify"], "agent-verify")
 
+    def test_ci_pause_wait_handoff_resumes_with_fresh_ticket_without_human_or_retry(self):
+        cfg, io = self._merge_ready()
+        self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["dispatched"], 1)
+        item = io.issues["bug-ci"]
+        meta = item["metadata"]
+        previous = json.loads(meta["mtw_native_claim"])
+        published = meta["mtw_published"]
+        io.runs["bug-ci"][-1]["status"] = "completed"
+        # Verify stopped before recording/sending a merge request while Dispatch was paused.
+        meta.update(mtw_native_wait="ci", mtw_result=previous["ticket"] + ":awaiting_ci")
+
+        # The update has restored the rule before the next ordinary Dispatch pass.
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["handoffs"], 1)
+        self.assertEqual(meta["mtw_consumed"], previous["ticket"])
+        self.assertIsNone(item["assignee_id"])
+        self.assertNotIn(MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+
+        current = json.loads(meta["mtw_native_claim"])
+        self.assertEqual(report["dispatched"], 1)
+        self.assertEqual(item["status"], "in_review")
+        self.assertEqual(item["assignee_id"], "agent-verify")
+        self.assertEqual(current["stage"], "mtw:verify:ci")
+        self.assertNotEqual(current["ticket"], previous["ticket"])
+        self.assertNotEqual(current["run_id"], previous["run_id"])
+        self.assertEqual(meta["mtw_consumed"], previous["ticket"])
+        self.assertEqual(meta["mtw_published"], published)
+        self.assertEqual(meta["mtw_native_retries"], "0")
+        self.assertNotIn("mtw_merge_request", meta)
+        self.assertNotIn("mtw:need-human", nd.issue_labels(item))
+        self.assertIn("mtw:attempt:0", nd.issue_labels(item))
+        self.assertEqual(json.loads(io.issues["ctrl-1"]["metadata"][MERGE_SLOT_KEY])["ticket"], current["ticket"])
+
     def test_dev_lane_clean_behind_reserves_merge_slot_then_advances_to_stage2_on_merge(self):
         cfg, io = self._merge_ready()
         disp = nd.NativeDispatcher(cfg, mode="dev", io=io)
