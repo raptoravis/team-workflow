@@ -11,6 +11,7 @@ import tempfile
 
 import multica_api as api
 import member_bootstrap as bootstrap
+from execution_environment import read_capabilities
 from force_update import active_checkpoint
 from native_contract import scope_digest
 from project_rsi import require, worker_release
@@ -139,10 +140,14 @@ def enroll(state, local, cli):
 
 
 def render(state, role, agent, version, skill):
-    """Regenerate capabilities and commands without inheriting the administrator's paths or grants."""
+    """Regenerate guidance while preserving only the member's recorded environment and grants."""
     import node_refresh
 
     text = agent["instructions"].replace("\r\n", "\n")
+    environment = read_capabilities(text)
+    scope = {k: v for k, v in state.items() if k != "execution_environment"}
+    if environment:
+        scope["execution_environment"] = environment
     old = launch(text)
     path = PureWindowsPath if PureWindowsPath(old["home"]).drive else PurePosixPath
     home = path(old["home"])
@@ -169,7 +174,7 @@ def render(state, role, agent, version, skill):
         require(found, "成员 Verify 授权块缺失")
         grant = found[0]
     rendered = render_worker_text(
-        state,
+        scope,
         role,
         agent["name"],
         path(directory[1]),
@@ -194,8 +199,9 @@ def render(state, role, agent, version, skill):
     require(
         node_refresh.grants(text) == node_refresh.grants(result)
         and matches_scope(state, dict(name=agent["name"], instructions=result), role)
+        and read_capabilities(result) == environment
         and launch(result)["version"] == version,
-        "成员授权或目标版本变化",
+        "成员授权、执行环境或目标版本变化",
     )
     return result
 
@@ -442,6 +448,7 @@ def sync(home, state, local, roles, source, version, binding, *, apply, authoriz
         require(
             matches_scope(state, dict(name=agent["name"], instructions=desired), role)
             and node_refresh.grants(agent["instructions"]) == node_refresh.grants(desired)
+            and read_capabilities(agent["instructions"]) == read_capabilities(desired)
             and worker_release(dict(instructions=desired)) == version
             and launch(desired)["skill"] == name,
             "成员运行指令与授权不符",

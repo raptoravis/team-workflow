@@ -30,6 +30,7 @@ import dispatch_runtime
 import issue_intake
 import multica_api
 import queue_drain
+from execution_environment import read_requirements, requirement_marker
 from worker_context import preview
 from native_contract import (
     CATALOG_LABEL,
@@ -163,8 +164,13 @@ def parse_intake_requests(raw: Any) -> dict[str, Any] | None:
         if cid and (not isinstance(cid, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,79}", cid)):
             return None
         raw_body = entry.get("body")
-        if raw_body is not None and (not isinstance(raw_body, str) or not raw_body.strip()):
-            return None
+        if raw_body is not None:
+            if not isinstance(raw_body, str) or not raw_body.strip():
+                return None
+            try:
+                read_requirements({"description": raw_body})
+            except ValueError:
+                return None
         if not is_explorebot and not entry.get("comment_id") and not raw_body:
             return None
         seen.add(did)
@@ -283,6 +289,7 @@ def stage_finding(
     body = (description or "").strip()
     if not body:
         raise ValueError("Finding description cannot be empty")
+    read_requirements({"description": body})
     if priority is not None:
         priority = normalize_issue_priority(priority, kind=norm_kind, allow_none=False)
         if not priority:
@@ -500,13 +507,14 @@ def inspect_handoff(
             lines = raw_content.splitlines()
             if lines and lines[0].startswith(DRAFT_MARKER_PREFIX + item["id"] + " "):
                 body = "\n".join(lines[1:]).strip()
-            elif item["comment_id"] not in missing and not raw_content.startswith(DRAFT_MARKER_PREFIX):
+            elif raw_content and not raw_content.startswith(DRAFT_MARKER_PREFIX):
                 body = raw_content.strip()
                 referenceable = False  # Legacy unmarked comments need an explicit review and submit.
         if not body and reqs.get("source") == "explorebot":
             body = _extract_explorebot_draft_body(carrier_desc, item)
         if not body:
             raise ValueError(f"Missing draft body for {item['id']}")
+        read_requirements({"description": body})
         draft = {
             **item,
             "issue_priority": resolve_issue_priority(item.get("priority"), kind=item["kind"]),
@@ -621,6 +629,7 @@ def resolve_label_ids(cli, names: list[str]) -> dict[str, str]:
 
 def publish_issuebot(cli, iid, scope, label_ids, *, initial=None, before_source=None):
     """Expose the source label last, after the scope and type are visible."""
+    read_requirements(initial or {})
     if not issue_meta(initial).get("mtw_native_scope"):
         cli("issue", "metadata", "set", iid, "--key", "mtw_native_scope", "--type", "string", "--value", scope)
     for name, lid in label_ids.items():
@@ -653,6 +662,33 @@ def _staged_draft_priority(
     return None
 
 
+def _preserve_staged_requirements(cli, *, project, scope, issue_id, agent, ticket, meta,
+                                  kind, title, draft_id, body):
+    requests = parse_intake_requests(meta.get("mtw_intake_requests"))
+    if not requests:
+        raise ValueError("Missing or malformed staged intake requests")
+    entries = [entry for entry in requests["items"] if
+               (entry["id"] == draft_id if draft_id else
+                entry["kind"] == kind and multica_api.issue_title(entry["title"], kind) == title)]
+    if not entries and not draft_id:
+        view = inspect_handoff(cli, project=project, scope=scope, issue_id=issue_id,
+                               agent=agent, ticket=ticket)
+        if any(read_requirements({"description": draft["body"]}) for draft in view["items"]):
+            raise ValueError("A rewritten constrained draft requires an explicit draft_id")
+        return body
+    if len(entries) != 1 or entries[0]["kind"] != kind:
+        raise ValueError("Unknown or ambiguous staged draft")
+    view = inspect_handoff(cli, project=project, scope=scope, issue_id=issue_id,
+                           agent=agent, ticket=ticket, draft_id=entries[0]["id"])
+    original = read_requirements({"description": view["items"][0]["body"]})
+    supplied = read_requirements({"description": body})
+    if original and supplied and original != supplied:
+        raise ValueError("Staged execution requirements cannot be changed during intake")
+    if original and not supplied:
+        body = body.rstrip() + "\n\n" + requirement_marker(original)
+    return body
+
+
 def submit_as_issuebot(
     cli,
     *,
@@ -670,13 +706,19 @@ def submit_as_issuebot(
     """Create one deduplicated business issue under Issuebot identity and apply full MTW labels & scope."""
     norm_kind = normalize_kind(kind) if kind not in ("feature",) else "feature"
     formatted_title = multica_api.issue_title(title, norm_kind)
+    read_requirements({"description": body})
     explicit_priority = normalize_issue_priority(priority, kind=norm_kind, allow_none=True) if priority is not None else None
     followup_issue: str | None = None
     inherited_priority: str | None = None
     if source_issue is not None:
-        _, _, src_meta = _verify_issuebot_owner(
+        _, source_claim, src_meta = _verify_issuebot_owner(
             cli, source_issue, project=project, scope=scope, agent=agent,
             ticket=dispatch_runtime._UNSET if source_ticket is None else source_ticket,
+        )
+        body = _preserve_staged_requirements(
+            cli, project=project, scope=scope, issue_id=source_issue, agent=agent,
+            ticket=source_claim["ticket"], meta=src_meta, kind=norm_kind,
+            title=formatted_title, draft_id=draft_id, body=body,
         )
         if src_meta.get("mtw_intake_origin") != "explorebot" and norm_kind != "explore":
             followup_issue = source_issue
@@ -695,6 +737,7 @@ def submit_as_issuebot(
 def _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_title, body, resolved_priority,
                            *, followup_issue=None, control_id=None, before_create=None):
     """Use the same publication order and admission checks for copied and referenced drafts."""
+    requirements = read_requirements({"description": body})
     type_label = KIND_TO_LABEL[norm_kind]
     required_labels = ["mtw:attempt:0", type_label, ISSUE_BUG_SOURCE_LABEL]
     label_ids = resolve_label_ids(cli, required_labels)
@@ -714,7 +757,7 @@ def _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_titl
     # A lost acknowledgement can be recovered from a projected inventory
     # row. Check the actual creator before exposing any assignment labels.
     initial = created
-    if not {"creator_id", "creator_type", "project_id", "status", "title", "assignee_id", "metadata", "labels"} <= created.keys():
+    if not {"creator_id", "creator_type", "project_id", "status", "title", "description", "assignee_id", "metadata", "labels"} <= created.keys():
         initial = cli("issue", "get", iid)
     if (initial.get("id") != iid or initial.get("project_id") != project
             or initial.get("creator_type") != "agent" or initial.get("creator_id") != agent
@@ -722,6 +765,8 @@ def _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_titl
             or initial.get("title") != formatted_title or issue_labels(initial) & {"mtw:need-human", "ai-fix"}
             or issue_meta(initial).get("mtw_native_scope", scope) != scope or issue_meta(initial).get("mtw_ticket")):
         raise RuntimeError("Unconfirmed Issuebot creation ownership")
+    if read_requirements(initial) != requirements:
+        raise RuntimeError("Unconfirmed Issuebot execution requirements")
     publish_issuebot(cli, iid, scope, label_ids, initial=initial)
     fresh = cli("issue", "get", iid)
     fresh_labels = issue_labels(fresh)
@@ -860,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=ISSUE_PRIORITY_CLI_CHOICES,
         help="Issue priority: urgent, high, medium, low, none (or P0-P3). Inherits staged draft priority when omitted, else kind default.",
     )
-    p_submit.add_argument("--draft-id", help="Optional staged draft ID on --source-issue to inherit priority from")
+    p_submit.add_argument("--draft-id", help="Bind a rewritten staged draft on --source-issue; preserve execution requirements and inherit priority")
     p_submit.add_argument("--source-issue", help="Active mtw:intake:pending source issue UUID (enables in-batch drain defect follow-up)")
     p_submit.add_argument("--source-ticket", help="Active Issuebot ticket on --source-issue")
 

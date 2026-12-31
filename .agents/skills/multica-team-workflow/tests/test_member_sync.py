@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import execution_environment as execution
 import instructions
 import member_bootstrap as boot
 import member_sync as sync
@@ -271,13 +272,20 @@ class DirectRefresh(unittest.TestCase):
         )
 
     def test_busy_worker_refreshes_without_polling_and_retry_is_idempotent(self):
-        before = dict(self.agent)
+        member_environment = dict(version=1, os="macos", python="3.13.7", tools=["git", "node"])
+        self.state["execution_environment"] = dict(version=1, os="windows", python="3.15.2", tools=["git"])
+        self.agent["instructions"] += execution.environment_marker(member_environment) + "\n"
+        self.agent.update(custom_env_key_count=2, invocation_targets=["private-target"],
+                          disabled_runtime_skills=["disabled"], service_tier="standard")
+        self.peer["initial"] = sync.digest(self.agent["instructions"])
+        before = copy.deepcopy(self.agent)
         self.refresh(False)
         self.assertEqual(self.writes, [])
         self.assertEqual(self.refresh(), {"qa": "c" * 24})
         self.assertEqual(self.attached, {"old", "new"})
         text = self.agent["instructions"]
         self.assertEqual(self.agent, dict(before, instructions=text))
+        self.assertEqual(execution.read_capabilities(text), member_environment)
         self.assertIn("MTW_NATIVE_QA_ACCOUNT_PROFILE 1", text)
         self.assertIn('--doki-repo "/Users/test/Project With Spaces/repo"', text)
         self.assertNotIn("--case account-profile", text)
@@ -354,6 +362,63 @@ class DirectRefresh(unittest.TestCase):
         ):
             self.refresh()
         self.assertEqual(self.writes, [])
+
+    def test_member_render_preserves_only_its_environment_across_roles(self):
+        administrator = dict(version=1, os="windows", python="3.15.2", tools=["git"])
+        self.state["execution_environment"] = administrator
+        environments = [
+            {},
+            dict(version=1, os="macos", python="3.13.7", tools=["git"]),
+            dict(version=1, os="linux", python="3.12.9", tools=["git", "uv"]),
+            administrator,
+        ]
+        original_state = copy.deepcopy(self.state)
+        with patch.object(setup, "local_capabilities", side_effect=AssertionError("administrator probe")):
+            for role in setup.ROLES:
+                for environment in environments:
+                    with self.subTest(role=role, environment=environment):
+                        agent = agent_for(self.state, role)
+                        if environment:
+                            agent["instructions"] += execution.environment_marker(environment) + "\n"
+                        original_agent = copy.deepcopy(agent)
+                        text = sync.render(self.state, role, agent, "b" * 24, "mtw-new")
+                        self.assertEqual(execution.read_capabilities(text), environment)
+                        self.assertEqual(node_refresh.grants(text), node_refresh.grants(agent["instructions"]))
+                        self.assertEqual(sync.launch(text)["skill"], "mtw-new")
+                        self.assertEqual(sync.worker_release(dict(instructions=text)), "b" * 24)
+                        self.assertEqual(agent, original_agent)
+        self.assertEqual(self.state, original_state)
+
+    def test_member_render_rejects_malformed_or_duplicate_environment(self):
+        marker = execution.environment_marker(dict(version=1, os="macos", python="3.13.7", tools=["git"]))
+        for suffix in (execution.CAPABILITIES_MARKER + "{", marker + "\n" + marker):
+            with self.subTest(marker=suffix), self.assertRaises(ValueError):
+                sync.render(self.state, "qa", dict(self.agent, instructions=self.agent["instructions"] + suffix),
+                            "b" * 24, "mtw-new")
+        self.assertFalse(self.writes)
+
+    def test_pinned_renderer_cannot_invent_replace_or_drop_member_environment(self):
+        windows = dict(version=1, os="windows", python="3.15.2", tools=["git"])
+        macos = dict(version=1, os="macos", python="3.13.7", tools=["git"])
+        initial = self.agent["instructions"]
+        for recorded, forged in (({}, windows), (macos, windows), (macos, {})):
+            with self.subTest(recorded=recorded, forged=forged):
+                self.agent["instructions"] = initial
+                if recorded:
+                    self.agent["instructions"] += execution.environment_marker(recorded) + "\n"
+                self.peer["initial"] = sync.digest(self.agent["instructions"])
+
+                def render_untrusted(source, *args):
+                    text = sync.render(*args)
+                    text = "\n".join(line for line in text.splitlines()
+                                     if not line.startswith(execution.CAPABILITIES_MARKER)) + "\n"
+                    return text + (execution.environment_marker(forged) + "\n" if forged else "")
+
+                with patch.object(sync, "render_pinned", side_effect=render_untrusted):
+                    with self.assertRaisesRegex(ValueError, "成员运行指令与授权不符"):
+                        self.refresh()
+                self.assertFalse(self.writes)
+                self.assertFalse((self.home / "member-sync").exists())
 
     def test_verify_retains_local_workspace_and_original_git_grants(self):
         agent = agent_for(self.state, "verify")

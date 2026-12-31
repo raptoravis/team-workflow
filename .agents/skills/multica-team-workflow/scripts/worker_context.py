@@ -10,6 +10,8 @@ from pathlib import Path
 import multica_api as api
 import queue_drain
 import solution_library
+import execution_environment
+import execution_registry
 from issue_workspace import needs_english_slug, regression_pr, workspace_names
 from native_contract import (
     MANUAL_INTAKE_KEY,
@@ -198,8 +200,13 @@ def context(cli, args):
         cli, iid, roles=(args.role,), agent=args.agent, workspace=args.workspace,
         project=args.project, scope=args.scope, error_message="Worker identity changed",
     )
+    observed = execution_registry.preflight(item)
+    if api.is_real_cli(cli):
+        execution_registry.observe(cli, item, claim, execution_environment.local_capabilities())
     raw_title = item.get("title") or ""
     result = {k: item.get(k) for k in ("identifier", "title", "status", "priority", "creator_type", "creator_id")}
+    if observed:
+        result["execution_environment"] = observed
     result["title"] = preview(raw_title, 240)
     if args.role in ("dev", "testcase", "scan"):
         record = None

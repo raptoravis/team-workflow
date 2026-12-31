@@ -6,6 +6,7 @@ from pathlib import Path
 
 import native_contract as contract
 import qa_paths
+import execution_environment
 from issue_workspace import MARKER as WORKTREE_MARKER
 
 
@@ -74,6 +75,16 @@ def template(name: str) -> str:
         content += contract.WORK_SCHEDULE_WINDOWS_MARKER + "\n"
     if name in ("multica-issuebot-intake", "multica-qabot-runner"):
         content += contract.PERFORMANCE_INTAKE + "\n"
+    if name in ("multica-issuebot-intake", "multica-qabot-runner", "multica-scanbot-catalog",
+                "multica-testbot-suite", "multica-explorebot-coordinator"):
+        content += (
+            '\n工单/草案中已知的执行与验收约束须在正文独占一行声明，如 '
+            '`MTW_EXECUTION_REQUIREMENTS {"version":1,"os":["windows"],"python_min":"3.12","tools":["git"]}`。'
+            'os 仅 windows/macos/linux，python_min、tools 可省，至少一项；工具限 '
+            + '/'.join(execution_environment.TOOL_NAMES)
+            + '。无约束不加，不从主机名、路径或任意叙述猜测。示例非本票要求；声明唯一且不放代码围栏，'
+            '交接/脱敏/改写保留原约束，环境不符不放宽测试。\n'
+        )
     if name in ("multica-devbot-fixer", "multica-reviewbot-reviewer", "multica-verifybot-gatekeeper"):
         import differential
         content += "\n" + differential.POLICY + "\n"

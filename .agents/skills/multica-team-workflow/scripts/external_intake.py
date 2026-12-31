@@ -9,6 +9,7 @@ import uuid
 
 import multica_api
 import queue_drain
+from execution_environment import read_requirements
 from native_contract import (CREATOR_ROUTE_LABEL, ISSUE_BUG_SOURCE_LABEL, ISSUEBOT_TYPES, canonical_text, issue_labels,
                              issue_meta, parse_json_str, resolve_issue_priority, scope_digest)
 from runtime_bundle import installed_home
@@ -112,6 +113,10 @@ def _source(cli, cfg, env, iid, kind):
     item = cli("issue", "get", iid)
     if item.get("id") != iid or not eligible(item, cfg, kind):
         raise IntakeRejected("只受理本项目明确指派给本人的未阻塞 Todo 或 Backlog 外部工单")
+    try:
+        read_requirements(item)
+    except ValueError:
+        raise IntakeRejected("执行环境要求声明无效，请使用唯一且有效的 MTW_EXECUTION_REQUIREMENTS 单行 JSON") from None
     active = cli("issue", "runs", iid, "--active")
     if not isinstance(active, list) or len(active) != 1:
         raise IntakeRejected("外部工单没有唯一活动 Run")

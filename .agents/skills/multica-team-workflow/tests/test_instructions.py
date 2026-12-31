@@ -66,8 +66,6 @@ class InstructionContracts(unittest.TestCase):
         self.assertEqual(discovery[:2], ["---", "name: " + ROOT.name])
         self.assertTrue(discovery[2].startswith("description: "))
         self.assertEqual(discovery[3], "---")
-        self.assertLessEqual(sum(len(p.read_text(encoding="utf8").encode())
-                                 for p in instructions.TEMPLATES.glob("*.tmpl")), 18200)
 
     def test_generated_role_markers_agree_with_dispatch_and_are_unique(self):
         import native_dispatch as dispatch

@@ -179,7 +179,7 @@ class FakeCLI:
             iid = args[3]
             self._seq += 1
             cid = f"cmt-{self._seq}"
-            row = {"id": cid, "content": stdin or ""}
+            row = {"id": cid, "issue_id": iid, "content": stdin or ""}
             self.comments.setdefault(iid, []).append(row)
             return row
         if args[:3] == ("issue", "comment", "list"):

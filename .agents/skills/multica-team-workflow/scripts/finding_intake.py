@@ -10,6 +10,7 @@ import uuid
 
 import multica_api
 import queue_drain
+from execution_environment import read_requirements
 from native_contract import (CONTROL_HOLDS, ISSUE_PRIORITY_CLI_CHOICES, clarify_performance_hint,
                              matches_control, resolve_issue_priority)
 
@@ -120,6 +121,7 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
         kind = "opt"
     if kind not in ("bug", "opt", "testcase", "catalog"):
         raise ValueError("Invalid finding kind")
+    read_requirements({"description": description})
     resolved_priority = resolve_issue_priority(priority, kind=kind)
     description = clarify_performance_hint(kind, description)
     title = multica_api.issue_title(title, kind)

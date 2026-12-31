@@ -32,6 +32,8 @@ import technical_handoff
 import rsi_queue
 import external_intake
 import exploration_policy
+import execution_environment
+import execution_registry
 from dispatch_recovery import issue_labels, issue_meta, parse_iso, parse_json_str
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -1178,6 +1180,12 @@ class NativeDispatcher:
             original = eligible
             eligible = lambda w: self._worker_matches_creator(item, w) and (original is None or original(w))
         active, cause = self._matching_pool(role, extra_roles, eligible)
+        required = self._execution_requirements(item) if item is not None and role != "issue" else {}
+        if required and (cause or not any(not w["reasons"] and (eligible is None or eligible(w)) for w in active)):
+            self.report.setdefault("environment_waits", {})[item["id"]] = dict(role=role, required=required)
+            self._drain_stalled[item["id"]] = (item.get("updated_at"), "execution_environment_unavailable")
+            self._note("wait_execution_environment", issue=item["id"], role=role, required=required)
+            return
         if cause:
             if not any(self._pool_status.get(key) for key in (role, *extra_roles)):
                 self._notify_system_block((item or {}).get("id", self.control_id), "required_worker_unavailable",
@@ -3057,9 +3065,21 @@ class NativeDispatcher:
         rt = self._runtimes_by_id.get(rt_id) if rt_id else None
         return rt.get("daemon_id") if rt else None
 
+    def _execution_requirements(self, item):
+        self._ensure_description(item)
+        return execution_environment.read_requirements(item)
+
+    def _execution_matches(self, item, worker, required=None):
+        if worker.get("role") == "issue":
+            return True
+        required = self._execution_requirements(item) if required is None else required
+        return not required or not execution_environment.missing(
+            required, execution_registry.resolve(worker, self._control_meta, self.scope))
+
     def _select_worker(self, role, *, preferred_id=None, daemon_id=None, preferred_daemon_id=None,
                        ws_root=None, predicate=None, trial_item=None, trial_role=None, item=None):
         item = item if item is not None else trial_item
+        required = self._execution_requirements(item) if item is not None and role != "issue" else {}
         candidates = self._pool_status.get(role, [])
         # Rotate the full pool before filtering: the previous worker may be busy now.
         last = self._last_assigned.get(role)
@@ -3079,6 +3099,8 @@ class NativeDispatcher:
             if ws_root and not same_workspace_path((w["ws_policy"] or {}).get("root"), ws_root):
                 continue
             if predicate and not predicate(w):
+                continue
+            if required and not self._execution_matches(item, w, required):
                 continue
             eligible.append(w)
         if not eligible:
@@ -4183,6 +4205,7 @@ class NativeDispatcher:
             and fresh.get("requester_id") == item.get("requester_id")
             and issue_labels(fresh) == issue_labels(item)
             and issue_meta(fresh) == issue_meta(item)
+            and execution_environment.read_requirements(fresh) == self._execution_requirements(item)
             and not issue_meta(fresh).get("mtw_native_handoff")
         )
 
@@ -4191,6 +4214,8 @@ class NativeDispatcher:
         if not self._worker_matches_creator(item, worker):
             return False
         if self._check_control_safe_for_write() or self._maintenance == "handoff-only":
+            return False
+        if not self._execution_matches(item, worker):
             return False
         window = work_window_summary(self._control_meta.get(WORK_WINDOW_KEY), now=self.io.now())
         if window and window["state"] != "armed":
@@ -4234,6 +4259,8 @@ class NativeDispatcher:
         if self.mode == "dev" and role not in ("qa", "issue") and not self._dev_dispatch_current(item, fresh):
             return False
         if not self._worker_matches_creator(fresh, worker):
+            return False
+        if role != "issue" and not self._execution_matches(fresh, worker):
             return False
         if role == "qa" and ((fresh.get("status") != "todo"
                               and not (fresh.get("status") == "backlog" and ISSUE_BUG_SOURCE_LABEL in issue_labels(fresh)))
@@ -5521,6 +5548,15 @@ class NativeDispatcher:
             return
 
         if result == "retry":
+            if execution_registry.blocked_handoff(item, claim, run):
+                self._release_merge_slot_if_held(ticket)
+                self._note("execution_environment_changed", issue=item["id"], agent=claim["agent"])
+                evidence = (meta.get(POLICY["stage_inputs"].get(stage)) if stage
+                            else meta.get("mtw_published") or meta.get("mtw_candidate") or "")
+                return self._complete_handoff(
+                    item, ticket=ticket, next_status="in_review" if stage else "todo", unassign=True,
+                    next_key=f"{ticket}|{stage or ''}|{evidence}",
+                )
             return self._handle_terminal_without_result(item, claim, run)
 
         pr_state = pr_snapshot = None
@@ -6384,8 +6420,11 @@ class NativeDispatcher:
         is_ci_fix = CI_REPAIR_LABEL in labels_set
         is_catalog = exec_role == "scan"
         is_testcase = exec_role == "testcase"
+        required = self._execution_requirements(item)
 
         def matches(w):
+            if not self._execution_matches(item, w, required):
+                return False
             if not self._worker_matches_creator(item, w):
                 return False
             if daemon_id and w["daemon_id"] != daemon_id:
@@ -6398,12 +6437,14 @@ class NativeDispatcher:
                 return False
             d = w["daemon_id"]
             r = (w["ws_policy"] or {}).get("root")
-            vers = self._same_daemon_workers("verify", d, r, item=item)
+            vers = [x for x in self._same_daemon_workers("verify", d, r, item=item)
+                    if self._execution_matches(item, x, required)]
             if is_catalog:
                 # Featurebot -> Verifybot (deterministic catalog validation, skips code Review).
                 vers = [x for x in vers if x["delivery_allow"]]
                 return bool(vers)
-            revs = self._same_daemon_workers("review", d, r, item=item)
+            revs = [x for x in self._same_daemon_workers("review", d, r, item=item)
+                    if self._execution_matches(item, x, required)]
             if is_opt:
                 revs = [x for x in revs if x["has_qa_findings"]]
                 vers = [x for x in vers if x["has_qa_findings"] and x["opt_grant"].get("commit") == "allow" and x["opt_grant"].get("push") == "allow"]
@@ -8285,6 +8326,10 @@ class NativeDispatcher:
                             )
                             if ready:
                                 pending_intake.append(ready)
+                    elif result == "retry" and execution_registry.blocked_handoff(item, claim, run):
+                        self.report["unconsumed_handoffs"] += 1
+                        self._complete_handoff(item, ticket=ticket, next_status="todo", unassign=True)
+                        self._note("execution_environment_changed", issue=item["id"], agent=claim["agent"])
                     elif result == "retry" and claim.get("role") == "qa" and run.get("status") == "completed":
                         self.report["unconsumed_handoffs"] += 1
                         ready = self._continue_qa(item, claim, run)

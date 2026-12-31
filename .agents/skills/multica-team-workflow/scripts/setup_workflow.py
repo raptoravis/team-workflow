@@ -12,6 +12,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import qa_paths
 from checks import load_checks
+from execution_environment import environment_marker, local_capabilities, validate_capabilities
 from instructions import cli_qa_instructions, doki_qa_instructions, qa_catalog_identity, render, worker_template
 from native_contract import normalize_qa_surface, scope_digest, QA_BUG_SOURCE_LABEL, VERIFY_MERGE
 from native_contract import BRANCH_CI_GRANT, CI_DELIVERY
@@ -319,7 +320,8 @@ def verify_git_instructions(decision):
 def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_root, decision):
     policy = workspace_policy(repo, scope, common(repo), worktree_root=wt_root)
     grant = verify_git_instructions(decision) if role == "verify" else ""
-    text = render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, policy, grant)
+    observed = dict(scope, execution_environment=local_capabilities())
+    text = render_worker_text(observed, role, name, path, limit, repo, home, scripts_dir, policy, grant)
     return text, policy
 
 
@@ -337,7 +339,8 @@ def _doki_guidance(scope, repo, scripts_dir):
 
 
 def render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, policy, grant):
-    """Render with the target installation's paths and existing Git authorization."""
+    """Render explicit target facts; foreign paths never identify the rendering host."""
+    environment = validate_capabilities(scope.get("execution_environment", {}))
     if not isinstance(scripts_dir, PurePath):
         scripts_dir = Path(scripts_dir)
     skill = "multica-" + ROLES[role]
@@ -368,6 +371,8 @@ def render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, 
             "JSON 留存原始/有效配置、覆盖范围、后端真实 release/hash、截图及实际偏移；该隔离 V3 配置及模拟分发不代表 DEV 产品发行可见范围。"
             "仍须执行标准门禁与工单其他验收要求。\n"
         )
+    if environment:
+        content += "\n" + environment_marker(environment) + "\n"
     content += "\n" + scope_marker(scope, name, role) + "\n"
     return content
 

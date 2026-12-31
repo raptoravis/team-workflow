@@ -16,6 +16,7 @@ import test_native as fixture
 import multica_api as api
 import native
 import node_refresh
+import execution_environment as execution
 from installation_sets import host_name
 from resources import save
 import wizard
@@ -370,8 +371,14 @@ class NodeRefresh(unittest.TestCase):
 
     def test_worker_update_preserves_context_and_scheduled_pause(self):
         worker = next(a for a in self.install.agents if a["id"] == "qa")
-        worker.update(workspace_id="ws", custom_args=[])
+        worker.update(workspace_id="ws", custom_args=[], status="working")
         worker["instructions"] = worker["instructions"].replace("MTW_VERIFY_MERGE allow\n", "")
+        worker["instructions"] = "\n".join(
+            line for line in worker["instructions"].splitlines()
+            if not line.startswith(execution.CAPABILITIES_MARKER)
+        ) + "\n"
+        before_worker = deepcopy(worker)
+        observed = dict(version=1, os="windows", python="3.15.2", tools=["git"])
         name = worker["name"]
         directory = self.install.root / "qa"
         fixture.setup.worktree(self.install.repo, directory, "HEAD")
@@ -389,10 +396,26 @@ class NodeRefresh(unittest.TestCase):
         meta = self.install.issues["control"]["metadata"]
         meta.update(mtw_native_operator_hold="scheduled_pause", mtw_native_activation="paused")
         before = deepcopy(meta)
-        self.refresh("qa")
+        release = "a" * 24
+        old_scripts = self.home / "releases" / release / "scripts"
+        old_scripts.mkdir(parents=True, exist_ok=True)
+        (old_scripts / "worker_context.py").write_bytes(b"# pinned in-flight release\n")
+        self.tasks = [dict(id="qa-live", agent_id="qa", status="running", scripts_dir=str(old_scripts))]
+        self.install.issues["qa-live"] = dict(id="qa-live", project_id="project", assignee_id="qa",
+            status="in_progress", metadata={"mtw_ticket": "keep", "mtw_native_claim": "pinned-claim"})
+        before_work = deepcopy((self.tasks, self.install.issues))
+        with patch.object(fixture.setup, "local_capabilities", return_value=observed):
+            self.refresh("qa", apply=False)
+            self.assertFalse(self.writes())
+            self.refresh("qa")
+            self.refresh("qa")
         self.assertEqual(len(self.writes()), 1)
         self.assertIn("intake_handoff.py", worker["instructions"])
+        self.assertEqual(execution.read_capabilities(worker["instructions"]), observed)
+        self.assertEqual(worker, dict(before_worker, instructions=worker["instructions"]))
         self.assertEqual(path.read_text(encoding="utf8"), worker["instructions"])
+        self.assertEqual((self.tasks, self.install.issues), before_work)
+        self.assertEqual((old_scripts / "worker_context.py").read_bytes(), b"# pinned in-flight release\n")
         self.assertEqual(meta, before)
         self.assertEqual({rule["status"] for rule in self.install.autos.values()}, {"paused"})
 

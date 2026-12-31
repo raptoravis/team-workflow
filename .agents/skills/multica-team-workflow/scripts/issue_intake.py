@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import multica_api
+from execution_environment import read_requirements
 from native_contract import (CREATOR_ROUTE_LABEL, MANUAL_INTAKE_KEY, ISSUE_PRIORITY_CLI_CHOICES,
                              clarify_performance_hint, issue_labels, issue_meta, resolve_issue_priority)
 from queue_drain import IntakeClosed, reserve_intake, marked_body
@@ -22,6 +23,7 @@ def create(cli, project, scope, title, body, *, followup_issue=None, priority=No
     if title.startswith("mtw:[refactor] "):  # Deprecated alias: treated as opt.
         title = "mtw:[opt] " + title[len("mtw:[refactor] "):]
         kind = "opt"
+    read_requirements({"description": body})
     resolved_priority = resolve_issue_priority(priority, kind=kind)
     body = clarify_performance_hint(kind, body)
     options = {}
@@ -104,6 +106,7 @@ def create_manual(cli, workspace, project, scope, title, body, *, priority=None,
     kind = re.fullmatch(r"mtw:\[(bug|feature|opt|refactor|testcase|catalog|explore)\] \S.*", title)
     if not kind or not body.strip():
         raise ValueError("Invalid issue title or description")
+    requirements = read_requirements({"description": body})
     names = ["mtw:attempt:0", KIND_TO_LABEL[kind.group(1)], CREATOR_ROUTE_LABEL, "mtw:source:issuebot"]
     labels = resolve_label_ids(cli, names)
     record = json.dumps(origin, sort_keys=True, separators=(",", ":"))
@@ -124,6 +127,8 @@ def create_manual(cli, workspace, project, scope, title, body, *, priority=None,
             or issue_meta(fresh).get(MANUAL_INTAKE_KEY, record) != record
             or stamp not in (fresh.get("description") or "").splitlines()):
         raise ValueError("手工提单回查不符，只能恢复当前 Run 创建的同一工单")
+    if read_requirements(fresh) != requirements:
+        raise ValueError("手工提单的执行环境要求与原单不符")
     try:
         cli("issue", "metadata", "set", iid, "--key", MANUAL_INTAKE_KEY, "--type", "string", "--value", record)
         publish_issuebot(cli, iid, scope, labels, initial=fresh)

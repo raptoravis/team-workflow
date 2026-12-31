@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import qa_paths
+import execution_registry
 from issue_workspace import workspace_names
 from multica_api import is_transient_transport_error, parallel_reads, uncached_reads
 from native_contract import (
@@ -679,6 +680,14 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
         cand = claim.get("input") if review_input in (None, "", "auto") else review_input
         if not cand or cand != meta.get("mtw_candidate") or cand != claim.get("input"):
             raise ValueError("Review candidate input mismatch")
+    observed = execution_registry.preflight(item)
+    from multica_api import is_real_cli
+    if observed and is_real_cli(cli):
+        execution_registry.observe(cli, item, claim, observed["capabilities"])
+    reasons = list(reasons or [])
+    if observed and observed["missing"]:
+        status = "blocked"
+        reasons.extend("execution_environment:" + gap for gap in observed["missing"])
     now = now or datetime.now(timezone.utc)
     payload = json.dumps(
         dict(
@@ -687,13 +696,16 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
             run=run,
             checked_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             status=status,
-            reasons=list(reasons or []),
+            reasons=reasons,
+            **({"execution_environment": observed} if observed else {}),
         ),
         separators=(",", ":"),
         ensure_ascii=False,
     )
     fresh = _set_and_verify_meta(cli, iid, "mtw_native_preflight", payload)
     result = dict(action="preflight", role=role, ticket=ticket, run=run, status=status)
+    if observed:
+        result["execution_environment"] = observed
     # The metadata acknowledgement is a fresh issue snapshot. Reuse it to
     # reject a late handoff without issuing another issue get.
     _, current, bound, _, _ = verify_worker_claim(

@@ -5,7 +5,7 @@ import argparse
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -19,6 +19,8 @@ import model_settings
 import task_environment
 import issue_views
 import resource_prefix
+import execution_environment as execution
+import setup_workflow as setup
 from dispatch_snapshot import read_config
 import node
 from native_autopilots import dispatch_specs, legacy_scan_spec
@@ -2964,6 +2966,62 @@ class Installation(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
             self.assertIn("--profile", stderr.getvalue())
             self.assertIn(old_ws, stderr.getvalue())
+
+
+class WorkerEnvironmentRendering(unittest.TestCase):
+    def setUp(self):
+        self.scope = dict(workspace="ws", project="p", branch="main", repository="github.com/org/repo",
+                          tech_lead="lead", workflow_version=WORKFLOW_VERSION)
+        self.windows = dict(version=1, os="windows", python="3.15.2", tools=["git", "node"])
+        self.linux = dict(version=1, os="linux", python="3.13.1", tools=["git"])
+
+    def test_local_worker_replaces_cached_environment_without_mutating_scope(self):
+        scope = dict(self.scope, execution_environment=self.windows)
+        original = copy.deepcopy(scope)
+        root = Path("local-worker")
+        policy = dict(version=1, scope="fixed")
+        with (
+            patch.object(setup, "local_capabilities", return_value=self.linux) as observe,
+            patch.object(setup, "common", return_value=root / ".git"),
+            patch.object(setup, "workspace_policy", return_value=policy),
+        ):
+            text, actual_policy = setup.render_worker(
+                scope, "dev", "worker", root / "wt", 2, root / "repo", root / "cache",
+                root / "scripts", root / "worktrees", None,
+            )
+        observe.assert_called_once_with()
+        self.assertEqual(execution.read_capabilities(text), self.linux)
+        self.assertEqual(scope, original)
+        self.assertIs(actual_policy, policy)
+        self.assertTrue(setup.matches_scope(scope, dict(name="worker", instructions=text), "dev"))
+
+    def test_text_renderer_uses_only_explicit_facts_not_foreign_path_style(self):
+        cases = [
+            (PurePosixPath("/Users/windows-worker"), None),
+            (PurePosixPath("/Users/windows-worker"), {}),
+            (PurePosixPath("/Users/windows-worker"), self.windows),
+            (PureWindowsPath("C:/linux-worker"), self.linux),
+        ]
+        with patch.object(setup, "local_capabilities", side_effect=AssertionError("foreign host probe")):
+            for root, environment in cases:
+                with self.subTest(path=str(root), environment=environment):
+                    scope = dict(self.scope)
+                    if environment is not None:
+                        scope["execution_environment"] = environment
+                    original = copy.deepcopy(scope)
+                    text = setup.render_worker_text(
+                        scope, "dev", "remote", root / "wt", 2, root / "repo", root / "cache",
+                        root / "scripts", {}, "",
+                    )
+                    self.assertEqual(execution.read_capabilities(text), environment or {})
+                    self.assertEqual(scope, original)
+            for malformed in (None, False, [], dict(self.windows, python="unknown")):
+                with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                    setup.render_worker_text(
+                        dict(self.scope, execution_environment=malformed), "dev", "remote",
+                        PurePosixPath("/remote/wt"), 2, PurePosixPath("/remote/repo"),
+                        PurePosixPath("/remote/cache"), PurePosixPath("/remote/scripts"), {}, "",
+                    )
 
 
 _PROV_AMBIENT_KEYS = (

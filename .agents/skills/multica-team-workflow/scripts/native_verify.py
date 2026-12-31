@@ -19,6 +19,8 @@ from urllib.parse import quote
 import multica_api
 import baseline_regression
 import differential
+import execution_environment
+import execution_registry
 import stage2_acceptance as stage2
 from check_runtime import check_environment, log_tail, transient_install
 from issue_workspace import regression_pr, workspace_names
@@ -1023,6 +1025,7 @@ class NativeVerifier:
         payload = compact_json(dict(
             ticket=ctx["ticket"],
             agent=self.agent_id,
+            run=ctx.get("active_run"),
             checked_at=self.io.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
             status=status,
             reasons=list(reasons), **details,
@@ -1053,6 +1056,11 @@ class NativeVerifier:
         drift = None
         outcome = "ready"
         transient_error = None
+        observed = execution_registry.preflight(ctx["issue"]) if not reasons else None
+        if not reasons and isinstance(self.io, VerifyIO) and self.io._cli is None:
+            execution_registry.observe(self.io.cli, ctx["issue"], claim, execution_environment.local_capabilities())
+        if observed and observed["missing"]:
+            reasons.extend("execution_environment:" + gap for gap in observed["missing"])
 
         if not reasons and stage in ("mtw:verify:stage-1", "mtw:verify:deliver"):
             if not self._can_commit_push(ctx["work_type"], ctx["grants"]):
@@ -1148,7 +1156,8 @@ class NativeVerifier:
                             if drift["action"] != "ok":
                                 outcome = drift["action"]
 
-        if reasons in (["ci_origin_unverified"], ["creator_lookup_unavailable"]):
+        if (reasons in (["ci_origin_unverified"], ["creator_lookup_unavailable"])
+                or (reasons and all(r.startswith("execution_environment:") for r in reasons))):
             outcome = "retry"
         elif reasons:
             outcome = "human"
@@ -1176,7 +1185,8 @@ class NativeVerifier:
             for r in reasons
         )
         if can_mutate:
-            if not self._write_preflight(ctx, pf_status, pf_reasons):
+            if not self._write_preflight(ctx, pf_status, pf_reasons,
+                                         **({"execution_environment": observed} if observed else {})):
                 return dict(action="preflight", status="blocked", outcome="human",
                             reasons=[*pf_reasons, "ownership_changed"])
             if auto_report and (reasons or transient_error or outcome in ("outdated", "human", "retry")):
