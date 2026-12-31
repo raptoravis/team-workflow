@@ -34,7 +34,8 @@ def commit_window(state, cursor, since, api=github):
     tip = None
     commits = []
     seen = set()
-    max_pages = 3 if cursor else 1
+    # Bootstrap needs pagination too: a busy day's history can exceed one page.
+    max_pages = 3
     exhausted = False
     for page_num in range(1, max_pages + 1):
         ref = branch if page_num == 1 else tip

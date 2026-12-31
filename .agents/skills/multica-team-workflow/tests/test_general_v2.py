@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 from pathlib import Path
@@ -185,6 +186,94 @@ class Tracking(unittest.TestCase):
 
 
 class Delivery(unittest.TestCase):
+    def test_bootstrap_paginates_until_time_boundary_and_pins_tip(self):
+        entries = [dict(sha=f"{i:040x}", commit=dict(message="change", committer={"date": NOW.isoformat()}))
+                   for i in range(1, 103)]
+        entries[-1]["commit"]["committer"]["date"] = (NOW - timedelta(days=2)).isoformat()
+        calls = []
+
+        def api(cfg, path):
+            calls.append(path)
+            return entries[:100] if len(calls) == 1 else entries[100:]
+
+        window = delivery.commit_window(state(), None, NOW - timedelta(days=1), api)
+        self.assertFalse(window["incomplete"])
+        self.assertEqual(len(window["commits"]), 101)
+        self.assertEqual(calls, ["commits?sha=dev&per_page=100",
+                                 f"commits?sha={entries[0]['sha']}&per_page=100&page=2"])
+
+    def test_bootstrap_remains_incomplete_at_bounded_page_limit(self):
+        calls = []
+
+        def api(cfg, path):
+            start = len(calls) * 100 + 1
+            calls.append(path)
+            return [dict(sha=f"{i:040x}", commit=dict(message="change", committer={"date": NOW.isoformat()}))
+                    for i in range(start, start + 100)]
+
+        window = delivery.commit_window(state(), None, NOW - timedelta(days=1), api)
+        self.assertTrue(window["incomplete"])
+        self.assertEqual(len(window["commits"]), 300)
+        self.assertEqual(len(calls), 3)
+
+    def test_partial_window_only_reports_new_commits_and_retains_verified_cursor(self):
+        cfg = state()
+        data = dict(issues=[], agents=[], runtimes=[], control={}, rules={"autopilots": []})
+        window = dict(tip=B, incomplete=True, external_candidates=[dict(sha=B, related=[]), dict(sha=A, related=[])])
+        with tempfile.TemporaryDirectory() as folder, patch.object(gb, "snapshot", return_value=data), \
+                patch.object(delivery, "changes", side_effect=lambda *a: copy.deepcopy(window)), \
+                patch.object(gb, "authorize"):
+            home = Path(folder)
+            first = gb.run(home, cfg, None, "commits", NOW, record=True)
+            self.assertEqual(first["changes"]["total"], 2)
+            self.assertNotIn("commit_tip", followup.read_history(home, cfg))
+            repeated = gb.run(home, cfg, None, "commits", NOW, record=True)
+            self.assertEqual(repeated["changes"]["total"], 0)
+            self.assertNotIn("event_key", repeated)
+            self.assertEqual(followup.read_history(home, cfg)["commit_observed_shas"], [B, A])
+            window.update(tip=C, external_candidates=[dict(sha=C, related=[]), dict(sha=B, related=[]), dict(sha=A, related=[])])
+            changed = gb.run(home, cfg, None, "commits", NOW, record=True)
+            self.assertEqual([c["sha"] for c in changed["changes"]["external_candidates"]], [C])
+            window["incomplete"] = False
+            completed = gb.run(home, cfg, None, "commits", NOW, record=True)
+            self.assertNotIn("event_key", completed)
+            history = followup.read_history(home, cfg)
+            self.assertEqual(history["commit_tip"], C)
+            self.assertEqual(history["commit_observed_shas"], [])
+
+    def test_partial_window_seeds_deduplication_from_legacy_report(self):
+        history = dict(recent_changes=dict(changes=[dict(sha=A, related=[])]), commit_tip=A)
+        feed = dict(tip=C, incomplete=True, external_candidates=[dict(sha=C, related=[]), dict(sha=B, related=[])])
+        # A prior partial report can contain commits newer than the verified cursor.
+        history["recent_changes"]["changes"] = [dict(sha=B, related=[])]
+        result = dict(summary=[])
+        with patch.object(delivery, "changes", return_value=feed):
+            gb.commit_section(state(), dict(issues=[]), result, history, NOW, 0)
+        self.assertEqual([c["sha"] for c in result["changes"]["external_candidates"]], [C])
+        self.assertEqual(history["commit_tip"], A)
+        self.assertEqual(history["commit_observed_shas"], [C, B])
+
+    def test_partial_window_failed_notification_and_manual_run_remain_retryable(self):
+        cfg = dict(state(), general_notify=True)
+        data = dict(issues=[], agents=[], runtimes=[], control={}, rules={"autopilots": []})
+        window = dict(tip=B, incomplete=True, external_candidates=[dict(sha=B, related=[])])
+        with tempfile.TemporaryDirectory() as folder, patch.object(gb, "snapshot", return_value=data), \
+                patch.object(delivery, "changes", return_value=window), \
+                patch.object(gb, "notify", return_value="failed") as notify:
+            home = Path(folder)
+            automatic = dict(source="webhook")
+            gb.run(home, cfg, None, "commits", NOW, record=True, push=True, live_run=automatic)
+            self.assertEqual(followup.read_history(home, cfg), {})
+            notify.return_value = "sent"
+            manual = gb.run(home, cfg, None, "commits", NOW, record=True, push=True,
+                            live_run=dict(source="manual"))
+            self.assertFalse(manual["recorded"])
+            self.assertEqual(followup.read_history(home, cfg), {})
+            retried = gb.run(home, cfg, None, "commits", NOW, record=True, push=True, live_run=automatic)
+            self.assertEqual(retried["changes"]["total"], 1)
+            self.assertTrue(retried["recorded"])
+            self.assertEqual(followup.read_history(home, cfg)["commit_observed_shas"], [B])
+
     def test_ignore_known_commits_and_require_exact_references(self):
         row = issue(1, "mtw:need-human", status="in_progress",
                     metadata=dict(mtw_pr="11", mtw_merged="11:"+A))

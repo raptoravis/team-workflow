@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 import multica_api
 from native_contract import FEISHU_NOTIFY_MARKER
+from native_autopilots import TITLES as AUTOPILOT_TITLES
 from native_health import PY_DISPATCH_MARKER, check_admin_cache_locks, dispatch_instruction_support
 from resources import save
 
@@ -40,13 +41,13 @@ EVENT_STYLE = {
     "issue_completed": ("green", "✅ [MTW] 您提交的工单已完成"),
     "recovered": ("green", "[MTW] 阻塞已解除"),
 
-    "general_quality": ("blue", "[MTW] 质量审计"),
-    "general_commits": ("blue", "[MTW] 提交影响"),
-    "general_release": ("blue", "[MTW] 发版追踪"),
+    "general_quality": ("blue", AUTOPILOT_TITLES["general_quality"]),
+    "general_commits": ("blue", AUTOPILOT_TITLES["general_commits"]),
+    "general_release": ("blue", AUTOPILOT_TITLES["general_release"]),
     "general_test": ("blue", "[MTW] General 通知验证"),
-    "general_daily": ("blue", "[MTW] 项目日报"),
-    "general_weekly": ("blue", "[MTW] 项目周报"),
-    "general_patrol": ("orange", "[MTW] 项目巡检"),
+    "general_daily": ("blue", AUTOPILOT_TITLES["general_daily"]),
+    "general_weekly": ("blue", AUTOPILOT_TITLES["general_weekly"]),
+    "general_patrol": ("orange", AUTOPILOT_TITLES["general_patrol"]),
     "need_human": ("red", "[MTW] 工单待处理"),
     "manual_merge": ("blue", "🔀 [MTW] PR 已通过 CI，等待人工合并"),
     "system_block": ("red", "⛔ [MTW] 调度/系统异常需要人工处理"),

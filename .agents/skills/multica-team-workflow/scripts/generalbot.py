@@ -756,7 +756,15 @@ def commit_section(state, data, result, history, now, offset):
     except delivery.READ_ERRORS:
         result["summary"].append("无法核对远程提交，保留上次游标")
         return
-    changes = feed["external_candidates"]
+    # Keep the verified cursor when history has a gap, but do not announce the
+    # overlapping part of that bounded window again on every new branch tip.
+    # Seed older installations from their last report until the new field exists.
+    observed = set(history.get("commit_observed_shas", [
+        c["sha"] for c in history.get("recent_changes", {}).get("changes", [])
+    ]))
+    candidates = feed["external_candidates"]
+    changes = [c for c in candidates if c["sha"] not in observed]
+    history["commit_observed_shas"] = [c["sha"] for c in candidates] if feed["incomplete"] else []
     related = sorted({r["id"] for c in changes for r in c["related"]})
     feed["total"] = len(changes)
     feed["external_candidates"] = changes[offset:offset+PAGE]
@@ -867,7 +875,7 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         if mode == "release" or (issue and mode == "overview"):
             owned_keys += ("release",)
         if mode == "commits":
-            owned_keys += ("commit_tip", "recent_changes")
+            owned_keys += ("commit_tip", "recent_changes", "commit_observed_shas")
         saved = False
         try:
             for attempt in range(5):

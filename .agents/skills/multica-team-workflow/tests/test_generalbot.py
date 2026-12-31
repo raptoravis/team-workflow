@@ -597,7 +597,7 @@ class GeneralbotTests(unittest.TestCase):
             now_utc=NOW,
         )
         self.assertEqual(card["header"]["template"], "orange")
-        self.assertEqual(card["header"]["title"]["content"], "[MTW] 项目巡检")
+        self.assertEqual(card["header"]["title"]["content"], "mtw:General项目巡检")
         self.assertEqual(card["elements"][1], {"tag": "hr"})
         header_md = card["elements"][0]["content"]
         self.assertIn("**仓库 / 分支**：github.com/raptoravis/dokiworlds（dev）", header_md)
