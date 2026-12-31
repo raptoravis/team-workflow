@@ -141,7 +141,7 @@ def provision_engineer(home, state, b, scripts, cli, *, activate=True, force=Fal
         b["engineer"] = e
         save(home / BINDING, b)
     elif follow_general:
-        agent, _ = check_engineer(b, state, cli)
+        agent = check_engineer(b, state, cli)[0] if e.get("rule") else check_engineer_agent(b, state, cli)
         require(agent["status"] == "idle", "分析节点仍在运行，请等待其提交后切换模型")
         settings = dict(runtime=model["runtime_id"], model=model["model"],
                         thinking_level=model.get("thinking_level") or "", custom_args=args)
