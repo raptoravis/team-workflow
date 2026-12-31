@@ -34,6 +34,32 @@ def _write_minimal_source(dest: Path, *, py_body: str = "VALUE = 1\n", mjs_body:
     return dest
 
 
+def _write_importable_source(dest):
+    """Small real package for failure injection; the cold-publish test uses the full skill.
+
+    Every required import is a real file, so removing one or importing an absent
+    export still fails in the isolated interpreter rather than a mocked probe.
+    """
+    _write_minimal_source(dest)
+    modules = (
+        "native_dispatch native_verify cleanup_worktrees feature_catalog playwright_agents "
+        "dispatch_runtime check_runtime dev_checks model_trial finding_intake intake_handoff "
+        "external_intake testbot_gate publisher_plan dispatch_entry worker_context "
+        "doki_local_server general_patrol_runtime general_patrol_entry general_patrol_identity "
+        "general_patrol_setup watchdog_runtime watchdog_entry watchdog_identity watchdog_verify "
+        "watchdog_setup native_contract"
+    ).split()
+    for name in modules:
+        (dest / "scripts" / f"{name}.py").write_text("VALUE = 1\n", encoding="utf8")
+    (dest / "scripts/worker_context.py").write_text(
+        "import argparse\n"
+        "if __name__ == '__main__':\n"
+        "    parser = argparse.ArgumentParser()\n"
+        "    parser.add_argument('--workspace')\n"
+        "    parser.parse_args()\n", encoding="utf8")
+    return dest
+
+
 class RuntimeBundleUnitTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -458,7 +484,7 @@ class RuntimeBundleIntegrationTests(unittest.TestCase):
             bundle.validate_cache_entry(home / "releases")
 
     def test_broken_bundle_syntax_undefined_symbol_and_isolated_import_failures_preserve_installed_release(self):
-        skill_copy = _copy_skill_tree(bundle.SOURCE, self.root / "skill-copy")
+        skill_copy = _write_importable_source(self.root / "skill-copy")
         home = self.root / "runtime-home"
 
         with patch.object(bundle, "_VERIFIED_SOURCES", set()):

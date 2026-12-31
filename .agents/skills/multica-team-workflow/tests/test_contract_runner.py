@@ -16,6 +16,37 @@ from setup_workflow import git, repository_id
 
 
 class ContractRunner(unittest.TestCase):
+    def test_shared_runtime_keeps_local_state_independent_and_explicit_sources_real(self):
+        import runtime_bundle
+        first, second = unittest.TestCase(), unittest.TestCase()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        original = runtime_bundle.runtime_scripts
+        try:
+            repo_fixture.use_runtime_fixture(first)
+            first_scripts = runtime_bundle.runtime_scripts(root / "first", apply=True)
+            preview = runtime_bundle.runtime_scripts(root / "second", apply=False)
+            self.assertFalse(preview.exists())
+            self.assertEqual(runtime_bundle.installed_home(first_scripts / "fixture.py"), root / "first")
+            runtime_bundle.validate_cache_entry(root / "first/releases")
+            repo_fixture.use_runtime_fixture(second)
+            other_scripts = runtime_bundle.runtime_scripts(root / "other", apply=True)
+            original_body = (other_scripts / "fixture.py").read_bytes()
+            (first_scripts / "fixture.py").write_bytes(b"changed\n")
+            self.assertEqual((other_scripts / "fixture.py").read_bytes(), original_body)
+            runtime_bundle.validate_cache_entry(root / "other/releases")
+            # A custom source still computes its own digest/path, without
+            # publishing anything in preview mode.
+            source = root / "source"
+            (source / "scripts").mkdir(parents=True)
+            (source / "scripts/sample.py").write_text("VALUE = 1\n", encoding="utf8")
+            custom = runtime_bundle.runtime_scripts(root / "custom", apply=False, source=source)
+            self.assertEqual(custom, original(root / "custom", apply=False, source=source))
+            self.assertNotEqual(custom, first_scripts)
+        finally:
+            second.doCleanups()
+            first.doCleanups()
+        self.assertIs(runtime_bundle.runtime_scripts, original)
+
     def run_chunk(self, writes, *, fail=False):
         def emit():
             for i, text in enumerate(writes):
@@ -97,6 +128,22 @@ class ContractRunner(unittest.TestCase):
         self.assertCountEqual([name for chunk in chunks for name in chunk], ids)
         self.assertEqual(chunks[:4], [[name] for name in ids[11:]])
         self.assertEqual([len(chunk) for chunk in chunks[4:]], [8, 3])
+
+    def test_slow_method_hint_is_not_hidden_in_a_fast_class_batch(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "contract_costs.json").write_text(
+            '{"test_fast.Cases": 0.01, "test_fast.Cases.test_5": 12}', encoding="utf8")
+        ids = [f"test_fast.Cases.test_{i}" for i in range(11)]
+        suite = unittest.TestSuite()
+        for name in ids:
+            case = unittest.FunctionTestCase(lambda: None)
+            case.id = lambda name=name: name
+            suite.addTest(case)
+        with patch.object(contracts, "TESTS_DIR", root):
+            chunks = contracts._build_chunks(suite)
+        self.assertCountEqual([name for chunk in chunks for name in chunk], ids)
+        self.assertEqual(chunks[0], [ids[5]])
+        self.assertEqual([len(chunk) for chunk in chunks[1:]], [5, 5])
 
     def test_installation_host_probe_is_shared_but_results_and_overrides_are_isolated(self):
         import execution_environment

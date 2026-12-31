@@ -21,6 +21,9 @@ from setup_workflow import git, install
 
 class WorktreeCleanup(unittest.TestCase):
     def setUp(self):
+        from repo_fixture import use_host_capabilities, use_runtime_fixture
+        use_host_capabilities(self)
+        use_runtime_fixture(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()

@@ -13,6 +13,52 @@ from setup_workflow import ROOT, git, repository_id
 _template = None
 
 
+def use_runtime_fixture(case):
+    """Use a small, valid release in tests of provisioning, not runtime packaging.
+
+    These consumers render paths but never launch the installed scripts. Full
+    package publication, execution and deletion stay covered by runtime_bundle,
+    runtime_release and workflow isolation tests, without this fixture.
+    """
+    import runtime_bundle
+    # Load direct-import consumers before patching, so none retains a fixture
+    # function after the owning test finishes.
+    import general_patrol_setup
+    import node_refresh
+    import project_rsi_setup
+    import watchdog_setup
+    files = _runtime_contents()
+    version = runtime_bundle._version(files)
+    created = set()
+
+    def published(home, *, apply, **kwargs):
+        # Explicit sources and publication options still exercise the real publisher.
+        if kwargs:
+            return runtime_scripts(home, apply=apply, **kwargs)
+        home = Path(home).absolute()
+        target = home / "releases" / version
+        if apply and target not in created:
+            if target.exists():
+                return runtime_scripts(home, apply=apply)
+            for folder in ("scripts", "templates", "avatars"):
+                (target / folder).mkdir(parents=True, exist_ok=True)
+            (home / "releases/.gitignore").write_text("*\n", encoding="ascii")
+            for name, body in files.items():
+                (target / name).write_bytes(body)
+            (target / ".mtw-release").write_text(version, encoding="ascii")
+            created.add(target)
+        return target / "scripts"
+
+    runtime_scripts = runtime_bundle.runtime_scripts
+    for module in (runtime_bundle, general_patrol_setup, node_refresh, project_rsi_setup, watchdog_setup):
+        case.enterContext(patch.object(module, "runtime_scripts", published))
+
+
+@lru_cache(maxsize=1)
+def _runtime_contents():
+    return {"scripts/fixture.py": b"VALUE = 1\n"}
+
+
 @lru_cache(maxsize=1)
 def _host_capabilities():
     from execution_environment import local_capabilities
