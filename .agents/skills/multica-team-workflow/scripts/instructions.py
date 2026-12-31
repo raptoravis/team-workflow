@@ -371,7 +371,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
     common = (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
@@ -586,6 +586,14 @@ def _doki_guides(repo, scripts_dir):
             "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 英文 V3 剧本页面实测或健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
             "报告须区分隔离合成边界夹具与真实试玩范围；入口就绪且票据匹配时勿再报 wait_fixture。\n"
         ),
+        "map-fare-en": (
+            "仅 map-travel / map-fare-en：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口在英文合成地图夹具上验证可达免费路线（Fare 显示 Free）、可达收费路线（Fare 仅显示数值与货币名，无重复 Fare: 前缀，且满足货币门控后真实移动落库）、受限不可达路线与余额不足路线（Fare 显示 —、按钮禁用且展示清晰锁定原因）及异常请求恢复：\n"
+            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case map-fare-en --expected-sha DEPLOYED_SHA\n'
+            "此专项独立于 claim.isolated_case；在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中通过真实 GET /api/game/save 与 POST /api/game/action 核对免费/收费/锁定/余额不足/404 恢复矩阵，并将真实后端返回的英文包与存档交由前端 MapDrawer / JourneyMap（en.json）及原有 map-travel.test.tsx 渲染验证无重复 Fare: 前缀、锁定原因清晰与零控制台报错。"
+            "回读 result.json 核对 passed=true、pytest=4、map_fare_proof、frontend_vitest、fare_labels_verified=true、no_duplicate_fare_prefix=true、locked_route_verified=true、console_errors=[] "
+            "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 英文剧本本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
+            "报告须明确区分隔离合成英文收费夹具与真实基准稿覆盖范围；入口就绪且票据匹配时勿再因英文基准稿缺可达收费路线报 wait_fixture。\n"
+        ),
         "v3-room-identity": (
             "仅 creator-deck-editor-draft-recovery / v3-recompile-room-identity：保留原 UI 实测要求，删除边界使用专门的同 SHA 隔离夹具补验，禁止删除真实被引用房间来凑测试：\n"
             f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case v3-room-identity --expected-sha DEPLOYED_SHA\n'
@@ -613,6 +621,11 @@ def _doki_guides(repo, scripts_dir):
             "仅 creator-deck-editor-draft-recovery / private-playtest：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证同一作品的未发布草稿试玩、公开已发布版本内容与存档隔离、非成员及游客拒读、审核版本隔离、未授权发布/撤下/恢复拦截及故障恢复（不要因本地专号无同时含公开旧版与可编辑草稿的作品报 wait_fixture，也不要为验收调用真实发布接口）：\n"
             f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case private-playtest --expected-sha DEPLOYED_SHA\n'
             "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行 11 项用例（含上游 test_playtest_entry.py 9 项核心契约及 2 项合成同作品隔离/权限/故障恢复 HTTP 测试）：核对作者试玩 playtest_{draftVersionId} 返回未发布修改与独立存档且不计入常规存档库、公开 /api/game/packs 与 /api/game/bootstrap 仍返回原发布版且独立开档互不串档、普通非成员账号读草稿返回 403 且不泄露草稿文案、游客读草稿返回 404、pending_review 审核版本不可经试玩入口读取、无发布授权的作者/协作者调用发布/撤下及普通账号调用审核恢复均返回 403 且版本指针与状态不变、撤销协作者成员权限后立即 403 且存档不变，以及注入对象存储异常后原发布/草稿状态与存档不变且解除故障即恢复 200。回读 result.json 核对 passed=true、pytest=11、cases、playtest_proof 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。报告须注明隔离合成夹具边界（未覆盖真实已发布作品或跨真实账号前端登录交互）；入口就绪且票据匹配时勿再报 wait_fixture。\n"
+        ),
+        "dev-qa-env-gate": (
+            "仅 dev-qa-synthetic-identities / env-gate-and-batch-prepare：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口运行 backend/tests/test_dev_qa.py 的四项后端契约用例（不要在只读仓库安装依赖、切换版本或操作共享 DEV 账号/数据库）：\n"
+            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case dev-qa-env-gate --expected-sha DEPLOYED_SHA\n'
+            "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中精确执行 test_retry_conflicts_and_no_registration、test_isolation、test_per_group_and_per_action_rbac_no_bypass_and_legacy_env_ignored 与 test_audit_empty_lookup_and_distinct_outcomes_without_secrets 四例：覆盖非 DEV/缺部署印章/DOKI_DEV_QA_ENABLED 关闭 404、按组按操作 RBAC 最小权限校验（忽略旧 DOKI_DEV_QA_OPERATORS 且 admin/super_admin 不自动放行）、空组 lookup 200 与脱敏审计、并发批量 prepare 幂等建号与重名/跨组 denied、零注册奖励与默认角色副作用、普通账号改用 Doki-QA-* 昵称 403，以及关闭开关/非 DEV/畸形超深超大 JSON/无效 Cookie 故障注入（404/422/401/403）与恢复（200）。回读 result.json 核对 passed=true、pytest=4、四项 cases、backend_environment（frontend_started=false、timezone_source=packaged_tzdata）及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only）。本路径属纯后端隔离验证，不要求浏览器页面操作或真实外部账号；报告须注明同 SHA 临时 SQLite 隔离夹具边界，并单列故障注入与恢复结果；入口就绪且票据匹配时勿再报 environment 阻塞或 wait_fixture。\n"
         ),
         "d20-formula": (
             "仅 v3-opening-setup-d20-worldbook / d20-formula-check 使用 openQA(repo,runId,sha,{fixture:'d20-formula'})；调用 qa.fixture.d20Formula('pass'|'fail') 得到专用合成剧本的 path、tool_id 与 expected，再打开 qa.origin+path，在 390×844 和宽屏实点该工具。样本经真实产品编译，默认属性6、技能1、修正-1、DC15，成功率60%；用普通确定性种子准备成功与失败开局，未强制结算或伪造 API 响应。核对真实结算为 D20+6+1-1≥15、skill/mods 标签、公式条、3D 骰子及失败后无旧重投/教训加成，检查幂等重放和页面异常。两后端为同 SHA 独立进程、临时 SQLite 合成账号与素材，报告明确合成剧本边界，不声称真实官方样本覆盖。\n"
