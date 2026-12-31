@@ -371,7 +371,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
     common = (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
@@ -626,6 +626,18 @@ def _doki_guides(repo, scripts_dir):
             "仅 dev-qa-synthetic-identities / env-gate-and-batch-prepare：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口运行 backend/tests/test_dev_qa.py 的四项后端契约用例（不要在只读仓库安装依赖、切换版本或操作共享 DEV 账号/数据库）：\n"
             f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case dev-qa-env-gate --expected-sha DEPLOYED_SHA\n'
             "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中精确执行 test_retry_conflicts_and_no_registration、test_isolation、test_per_group_and_per_action_rbac_no_bypass_and_legacy_env_ignored 与 test_audit_empty_lookup_and_distinct_outcomes_without_secrets 四例：覆盖非 DEV/缺部署印章/DOKI_DEV_QA_ENABLED 关闭 404、按组按操作 RBAC 最小权限校验（忽略旧 DOKI_DEV_QA_OPERATORS 且 admin/super_admin 不自动放行）、空组 lookup 200 与脱敏审计、并发批量 prepare 幂等建号与重名/跨组 denied、零注册奖励与默认角色副作用、普通账号改用 Doki-QA-* 昵称 403，以及关闭开关/非 DEV/畸形超深超大 JSON/无效 Cookie 故障注入（404/422/401/403）与恢复（200）。回读 result.json 核对 passed=true、pytest=4、四项 cases、backend_environment（frontend_started=false、timezone_source=packaged_tzdata）及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only）。本路径属纯后端隔离验证，不要求浏览器页面操作或真实外部账号；报告须注明同 SHA 临时 SQLite 隔离夹具边界，并单列故障注入与恢复结果；入口就绪且票据匹配时勿再报 environment 阻塞或 wait_fixture。\n"
+        ),
+        "h5-release-sod": (
+            "仅 dev-h5-first-release-phone-lobby / submit-review-and-separation-of-duties：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口借用受管本地服务依赖运行完整后端 test_h5_release.py + 选人独立性/非浏览器 execute 补测与前端 h5-release.test.tsx，保持只读 QA 工作树不变（不要自行检出、安装依赖或调用真实发布接口）：\n"
+            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case h5-release-sod --expected-sha DEPLOYED_SHA\n'
+            "此专项独立于 claim.isolated_case；在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行 31 项后端用例（含上游 test_h5_release.py 全部 30 例，覆盖四项声明必填、submit/reject/withdraw 流转、普通与 dev-qa:h5 合成审核员未试玩 TRIAL_REQUIRED 拦截、短会话结束保留初审、撤权重授失效、并发互斥、失效阻断无脏写与过期候选补提，另含 1 例合成补测核对初审员同人队列不可见与选人 403 拦截、作者入选及重复受众 409 INVALID_AUDIENCE、execute 携带 Origin/Sec-Fetch-Site 403 拦截与非浏览器 execute 200 恢复），并用同 SHA 受管 node_modules 运行 frontend/tests/unit/authoring/h5-release.test.tsx（覆盖四项声明与失联刷新、试玩前置拦截及 ReviewQueue 401/403/503 错误提示与空态区分）。"
+            "回读 result.json 核对 passed=true、pytest=31、sod_proof、frontend_vitest（>=15）、queue_error_cases=4 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
+            "报告须注明隔离合成夹具边界（未覆盖真实线上账号或发布）；入口就绪且票据匹配时勿再因工作树缺依赖报 environment 或 wait_fixture。\n"
+        ),
+        "h5-advisor-source-review": (
+            "仅 dev-h5-advisor-source-and-playtest / author-consultation-and-source-review：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口运行前后端 H5 Advisor 基础咨询与源码节选用例（无需真实账号、在线模型或付费调用，禁止自行在只读仓库检出或安装依赖）：\n"
+            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case h5-advisor-source-review --expected-sha DEPLOYED_SHA\n'
+            "此专项独立于 claim.isolated_case；在凭据排除、禁外网、禁子进程与临时 SQLite 的同 SHA 副本中，借用受管本地服务同版 Python 与 node_modules 依赖，执行 backend/tests/test_h5_advisor.py 的 8 项基础咨询与源码节选测试及 frontend/tests/unit/authoring/H5Advisor.test.tsx 的 6 项对应前端单测（不展开离线试玩路径）：覆盖仅作品本人有效 Web 会话与 Cache-Control: private, no-store 及零密钥回显、空态原型咨询与取消清空、托管版本锁定与追问、DSH/独立模型路由与接收方变更 409、会话中途撤销 401 重验、ZIP 源码提取过滤二进制与密钥/内嵌资源遮蔽及 48,000 字符限额行号保留、按勾选片段发送与强制引用/可玩示例 502 及超时 504 校验、前端还原文件行号且复制不含路径与编号。回读 result.json 核对 passed=true、pytest=8、cases、frontend_vitest=6、frontend_cases 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。报告须注明隔离合成夹具与模拟模型边界（未覆盖真实线上模型或离线试玩路径）；入口就绪且票据匹配时勿再报 environment 或 wait_fixture。\n"
         ),
         "d20-formula": (
             "仅 v3-opening-setup-d20-worldbook / d20-formula-check 使用 openQA(repo,runId,sha,{fixture:'d20-formula'})；调用 qa.fixture.d20Formula('pass'|'fail') 得到专用合成剧本的 path、tool_id 与 expected，再打开 qa.origin+path，在 390×844 和宽屏实点该工具。样本经真实产品编译，默认属性6、技能1、修正-1、DC15，成功率60%；用普通确定性种子准备成功与失败开局，未强制结算或伪造 API 响应。核对真实结算为 D20+6+1-1≥15、skill/mods 标签、公式条、3D 骰子及失败后无旧重投/教训加成，检查幂等重放和页面异常。两后端为同 SHA 独立进程、临时 SQLite 合成账号与素材，报告明确合成剧本边界，不声称真实官方样本覆盖。\n"

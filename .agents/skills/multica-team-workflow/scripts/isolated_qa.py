@@ -62,6 +62,8 @@ DIALOGUE_CONTINUITY = "dialogue-continuity"
 CONDITIONAL_WORLDBOOK = "conditional-worldbook"
 PRIVATE_PLAYTEST = "private-playtest"
 DEV_QA_ENV_GATE = "dev-qa-env-gate"
+H5_RELEASE_SOD = "h5-release-sod"
+H5_ADVISOR_SOURCE_REVIEW = "h5-advisor-source-review"
 BACKEND_ONLY_MATRICES = frozenset({
     CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY,
     CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST, DEV_QA_ENV_GATE,
@@ -188,6 +190,85 @@ DEV_QA_ENV_GATE_CASES = (
     "test_per_group_and_per_action_rbac_no_bypass_and_legacy_env_ignored",
     "test_audit_empty_lookup_and_distinct_outcomes_without_secrets",
 )
+H5_RELEASE_SOD_UPSTREAM_NODES = (
+    "test_return_resubmit_withdraw_replay",
+    "test_published_only_for_selected_player_and_live_bundle",
+    "test_invalidated_approval_cannot_publish",
+    "test_account_version_and_private_access_are_separate",
+    "test_technical_revocation_interrupts_live_lease",
+    "test_approval_is_bound_to_generation_and_declared_materials",
+    "test_expired_application_does_not_block_another_valid_candidate",
+    "test_qa_operator_permissions_do_not_grant_content_review",
+    "test_qa_review_return_and_resubmit",
+    "test_qa_review_and_delegated_publish_keep_separate_authority",
+    "test_qa_session_end_preserves_independent_clearance",
+    "test_qa_invalidated_review_stops_publication",
+    "test_qa_regrant_requires_new_review",
+    "test_qa_trial_does_not_survive_unobserved_regrant",
+    "test_qa_review_scope_even_with_ops_roles",
+    "test_qa_review_checks_live_session_and_grant",
+    "test_qa_review_competing_decisions",
+)
+H5_RELEASE_SOD_CASES = (
+    "test_return_resubmit_withdraw_replay",
+    "test_published_only_for_selected_player_and_live_bundle",
+    "test_invalidated_approval_cannot_publish[package]",
+    "test_invalidated_approval_cannot_publish[save]",
+    "test_invalidated_approval_cannot_publish[catalog]",
+    "test_invalidated_approval_cannot_publish[expiry]",
+    "test_invalidated_approval_cannot_publish[environment]",
+    "test_invalidated_approval_cannot_publish[role]",
+    "test_invalidated_approval_cannot_publish[mapping]",
+    "test_invalidated_approval_cannot_publish[executor]",
+    "test_account_version_and_private_access_are_separate",
+    "test_technical_revocation_interrupts_live_lease",
+    "test_approval_is_bound_to_generation_and_declared_materials",
+    "test_expired_application_does_not_block_another_valid_candidate",
+    "test_qa_operator_permissions_do_not_grant_content_review",
+    "test_qa_review_return_and_resubmit",
+    "test_qa_review_and_delegated_publish_keep_separate_authority",
+    "test_qa_session_end_preserves_independent_clearance[logout]",
+    "test_qa_session_end_preserves_independent_clearance[expiry]",
+    "test_qa_invalidated_review_stops_publication[permission]",
+    "test_qa_invalidated_review_stops_publication[retire]",
+    "test_qa_invalidated_review_stops_publication[binding]",
+    "test_qa_invalidated_review_stops_publication[switch]",
+    "test_qa_invalidated_review_stops_publication[package]",
+    "test_qa_regrant_requires_new_review[assignment]",
+    "test_qa_regrant_requires_new_review[role_permission]",
+    "test_qa_trial_does_not_survive_unobserved_regrant",
+    "test_qa_review_scope_even_with_ops_roles",
+    "test_qa_review_checks_live_session_and_grant",
+    "test_qa_review_competing_decisions",
+    "test_mtw_h5_release_sod_independent_selection_and_non_browser_execute",
+)
+H5_RELEASE_SOD_FRONTEND_TESTS = (
+    "requires the four declarations and posts only the selected revision, then refreshes after a lost reply",
+    "confirms publication and never lets a reviewer approve before a playtest",
+    "scopes the separate phone entry to the session and removes it after revocation",
+    "distinguishes queue failure 401 auth_session_expired from an empty queue and hides stale rows",
+    "distinguishes queue failure 401 LOGIN_REQUIRED from an empty queue and hides stale rows",
+    "distinguishes queue failure 403 H5_FORBIDDEN from an empty queue and hides stale rows",
+    "distinguishes queue failure 503 SERVICE_NOT_ENABLED from an empty queue and hides stale rows",
+)
+H5_ADVISOR_SOURCE_REVIEW_CASES = (
+    "test_selected_evidence_only_and_followup",
+    "test_authority_and_recipient_rechecked",
+    "test_prototype_images_invalid_evidence_and_timeout",
+    "test_dsh_model_routing_and_revocation",
+    "test_source_is_opt_in_bound_to_candidate_and_not_client_supplied",
+    "test_code_review_requires_a_playable_example_even_when_a_bug_is_obvious",
+    "test_zip_scoped_excerpts_and_enforced_citations",
+    "test_long_source_is_bounded_with_original_line_numbers_and_visible_omissions",
+)
+H5_ADVISOR_FRONTEND_TESTS = (
+    "allows a local prototype from the empty page and clears canceled material without sending",
+    "reviews hosted code without notes, sends only the selected references, and shows the actual file and lines",
+    "does not carry a source selection into an author-only review",
+    "keeps the default revision and draft during refresh, then follows latest again after closing",
+    "scopes a consultation to the selected revision and resubmits reviewed evidence on follow-up",
+    "rejects a reply referring to another candidate",
+)
 FIXED_CASES = {
     "interaction-consent": ("test_consent_flow[refuse]", "test_consent_flow[agree]",
                             "test_consent_controls_real_delivery_and_replay_cannot_duplicate",
@@ -197,6 +278,8 @@ FIXED_CASES = {
     CONDITIONAL_WORLDBOOK: CONDITIONAL_WORLDBOOK_CASES,
     PRIVATE_PLAYTEST: PRIVATE_PLAYTEST_CASES,
     DEV_QA_ENV_GATE: DEV_QA_ENV_GATE_CASES,
+    H5_RELEASE_SOD: H5_RELEASE_SOD_CASES,
+    H5_ADVISOR_SOURCE_REVIEW: H5_ADVISOR_SOURCE_REVIEW_CASES,
     ROOM_IDENTITY: ROOM_CASES,
     HISTORICAL_REVIEW: HISTORY_CASES,
     CAPACITY_MIGRATION: CAPACITY_CASES,
@@ -226,6 +309,13 @@ PYTEST = {
         "test_mtw_private_playtest.py",
     ],
     DEV_QA_ENV_GATE: ["test_dev_qa.py::" + name for name in DEV_QA_ENV_GATE_CASES],
+    H5_RELEASE_SOD: [
+        *("test_h5_release.py::" + name for name in H5_RELEASE_SOD_UPSTREAM_NODES),
+        "test_mtw_h5_release_sod.py",
+    ],
+    H5_ADVISOR_SOURCE_REVIEW: [
+        "test_h5_advisor.py::" + name for name in H5_ADVISOR_SOURCE_REVIEW_CASES
+    ],
     ROOM_IDENTITY: ["creator/test_v3_framework_preserves_draft_edits.py::" + name for name in ROOM_CASES],
     HISTORICAL_REVIEW: ["test_historical_save_api_pinning.py::test_bootstrap_pins_historical_non_host_and_host_without_rewriting", "test_mtw_reviewed_history.py"],
     CAPACITY_MIGRATION: ["test_save_listing_performance.py::" + name.split("[")[0] for name in dict.fromkeys(n.split("[")[0] for n in CAPACITY_CASES)],
@@ -3843,6 +3933,139 @@ def _validate_private_playtest_proof(proof_path):
     return by_case
 
 
+H5_RELEASE_SOD_BACKEND = r"""# MTW isolated H5 separation-of-duties & non-browser execute companion fixture.
+import json
+import os
+from pathlib import Path
+
+from sqlalchemy import select
+
+from app.rbac.models import Role, UserRole
+from test_h5_registry import counts
+from test_h5_release import flow
+from test_private_h5 import client, error  # noqa: F401
+
+
+def test_mtw_h5_release_sod_independent_selection_and_non_browser_execute(flow):
+    pending = flow.submit()
+    flow.ok(104, "bundle", application=pending["application"], channel="review")
+    row, = flow.ok(104, "queue")["items"]
+    reviewed = flow.ok(104, "approve", revision=row["revision"])
+
+    # Grant ops roles to the reviewer (uid 104) to verify independent selection still fails closed.
+    with flow.client.app.state.sessions.begin() as db:
+        admin_role = db.scalar(select(Role.id).where(Role.code == "admin"))
+        db.add(UserRole(user_id=104, role_id=admin_role))
+
+    before_select_rejects = counts(flow.client)
+    assert flow.ok(104, "queue")["items"] == []
+    same_reviewer = flow.send(104, "select", revision=reviewed["revision"], audience=["103"])
+    assert same_reviewer.status_code == 403
+
+    author_in_audience = flow.send(111, "select", revision=reviewed["revision"], audience=["105"])
+    error(author_in_audience, 409, "INVALID_AUDIENCE")
+
+    duplicate_audience = flow.send(111, "select", revision=reviewed["revision"], audience=["103", "103"])
+    error(duplicate_audience, 409, "INVALID_AUDIENCE")
+    assert counts(flow.client) == before_select_rejects
+
+    chosen = flow.ok(111, "select", revision=reviewed["revision"], audience=["103"])
+    assert chosen["stage"] == "selected"
+
+    # Execute must reject browser requests carrying Origin or Sec-Fetch-Site headers without mutating state.
+    before_exec_rejects = counts(flow.client)
+    base_headers = dict(flow.auth[0])
+    try:
+        flow.auth[0] = {**base_headers, "Origin": "http://127.0.0.1:3000"}
+        origin_rejected = flow.send(0, "execute", revision=chosen["revision"])
+        assert origin_rejected.status_code == 403
+
+        flow.auth[0] = {**base_headers, "Sec-Fetch-Site": "same-origin"}
+        fetch_site_rejected = flow.send(0, "execute", revision=chosen["revision"])
+        assert fetch_site_rejected.status_code == 403
+        assert counts(flow.client) == before_exec_rejects
+    finally:
+        flow.auth[0] = base_headers
+
+    approved = flow.ok(0, "execute", revision=chosen["revision"])
+    assert approved["stage"] == "approved"
+
+    proof_path = Path(os.environ["MTW_H5_RELEASE_SOD_PROOF"])
+    with proof_path.open("a", encoding="utf8") as out:
+        out.write(json.dumps({
+            "case": "sod_and_non_browser_execute",
+            "same_reviewer_queue_hidden": True,
+            "same_reviewer_select_status": same_reviewer.status_code,
+            "author_in_audience_status": author_in_audience.status_code,
+            "author_in_audience_code": "INVALID_AUDIENCE",
+            "duplicate_audience_status": duplicate_audience.status_code,
+            "independent_select_status": 200,
+            "browser_origin_execute_status": origin_rejected.status_code,
+            "browser_sec_fetch_execute_status": fetch_site_rejected.status_code,
+            "non_browser_execute_status": 200,
+            "final_stage": approved["stage"],
+            "no_dirty_writes_on_rejects": True,
+        }) + "\n")
+"""
+
+
+def _validate_h5_release_sod_proof(proof_path):
+    expected = {
+        "sod_and_non_browser_execute": dict(
+            same_reviewer_queue_hidden=True,
+            same_reviewer_select_status=403,
+            author_in_audience_status=409,
+            author_in_audience_code="INVALID_AUDIENCE",
+            duplicate_audience_status=409,
+            independent_select_status=200,
+            browser_origin_execute_status=403,
+            browser_sec_fetch_execute_status=403,
+            non_browser_execute_status=200,
+            final_stage="approved",
+            no_dirty_writes_on_rejects=True,
+        ),
+    }
+    require(proof_path.is_file(), "missing h5-release-sod proof")
+    by_case = {}
+    for line in proof_path.read_text(encoding="utf8").splitlines():
+        row = json.loads(line)
+        case = row.get("case") if isinstance(row, dict) else None
+        require(isinstance(case, str) and case in expected and case not in by_case,
+                "unexpected h5-release-sod proof section")
+        fields = expected[case]
+        require(row == dict(case=case, **fields)
+                and all(type(row[k]) is type(v) for k, v in fields.items()),
+                "invalid h5-release-sod proof")
+        by_case[case] = row
+    require(by_case.keys() == expected.keys(), "incomplete h5-release-sod proof")
+    return by_case
+
+
+def run_h5_release_sod_frontend(frontend, env):
+    files = ["tests/unit/authoring/h5-release.test.tsx"]
+    report = frontend.parent / "h5-release-sod-frontend.json"
+    count = run_vitest(frontend, env, files, report)
+    data = json.loads(report.read_text(encoding="utf8"))
+    passed_titles = {
+        test.get("title")
+        for suite in data.get("testResults", [])
+        if isinstance(suite, dict)
+        for test in (suite.get("assertionResults") or ())
+        if isinstance(test, dict) and test.get("status") == "passed"
+    }
+    missing_titles = [title for title in H5_RELEASE_SOD_FRONTEND_TESTS if title not in passed_titles]
+    if missing_titles or count < len(H5_RELEASE_SOD_FRONTEND_TESTS):
+        diag = frontend_diagnostics(files, None, data, reason="missing_required_h5_release_tests")
+        diag["missing_required_cases"] = len(missing_titles)
+        raise FrontendCheckError("incomplete h5-release frontend tests", diag)
+    return dict(
+        frontend_vitest=count,
+        frontend_file=files[0],
+        queue_error_cases=4,
+        required_frontend_cases=len(H5_RELEASE_SOD_FRONTEND_TESTS),
+    )
+
+
 def _validate_dialogue_continuity_proof(proof_path):
     expected = {
         "partial_and_last_transfer": dict(
@@ -3931,6 +4154,9 @@ def run_backend(case, backend, python, env):
     if case == PRIVATE_PLAYTEST:
         with (backend / "tests/test_mtw_private_playtest.py").open("x", encoding="utf8") as fixture:
             fixture.write(PRIVATE_PLAYTEST_TEST)
+    if case == H5_RELEASE_SOD:
+        with (backend / "tests/test_mtw_h5_release_sod.py").open("x", encoding="utf8") as fixture:
+            fixture.write(H5_RELEASE_SOD_BACKEND)
     if case == LEGACY_NAME:
         with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
             fixture.write(LEGACY_NAME_BACKEND)
@@ -4006,6 +4232,13 @@ def run_backend(case, backend, python, env):
             args.extend(["--basetemp", backend.parent / "private-playtest-data"])
         if case == DEV_QA_ENV_GATE:
             args.extend(["--basetemp", backend.parent / "dev-qa-env-gate-data"])
+        if case == H5_RELEASE_SOD:
+            proof = backend.parent / "h5-release-sod-proof.ndjson"
+            require(not proof.exists(), "stale h5-release-sod proof")
+            env["MTW_H5_RELEASE_SOD_PROOF"] = str(proof)
+            args.extend(["--basetemp", backend.parent / "h5-release-sod-data"])
+        if case == H5_ADVISOR_SOURCE_REVIEW:
+            args.extend(["--basetemp", backend.parent / "h5-advisor-data"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -4043,6 +4276,10 @@ def run_backend(case, backend, python, env):
             details.update(supplemental_only=True, browser_verified=False)
         if case == DEV_QA_ENV_GATE:
             details.update(supplemental_only=True, browser_verified=False)
+        if case == H5_RELEASE_SOD:
+            details["sod_proof"] = _validate_h5_release_sod_proof(proof)
+        if case == H5_ADVISOR_SOURCE_REVIEW:
+            details.update(supplemental_only=True, live_model_verified=False)
         return details
     if case == TIME_BINDING:
         require(sorted(names) == sorted(TIME_CASES), "missing or duplicate time binding evidence")
@@ -4145,8 +4382,31 @@ def frontend_diagnostics(files, result, data=None, *, reason):
     )
 
 
-def run_vitest(frontend, env, files, path, *, timeout=240, test_name=None):
-    selection = ["-t", test_name] if test_name else []
+def run_h5_advisor_source_review_frontend(frontend, env):
+    files = ["tests/unit/authoring/H5Advisor.test.tsx"]
+    report = frontend.parent / "h5-advisor-frontend.json"
+    count = run_vitest(frontend, env, files, report, test_names=H5_ADVISOR_FRONTEND_TESTS)
+    require(count == len(H5_ADVISOR_FRONTEND_TESTS), "incomplete h5-advisor frontend evidence")
+    return dict(
+        frontend_vitest=count,
+        frontend_cases=list(H5_ADVISOR_FRONTEND_TESTS),
+        frontend_file=files[0],
+    )
+
+
+def run_vitest(frontend, env, files, path, *, timeout=240, test_name=None, test_names=None):
+    require(not (test_name and test_names), "cannot combine test_name and test_names")
+    if test_names is not None:
+        expected_names = list(test_names)
+        require(expected_names and len(set(expected_names)) == len(expected_names),
+                "invalid targeted frontend test list")
+        selection = ["-t", r"^\s*(?:" + "|".join(re.escape(name) for name in expected_names) + r")$"]
+    elif test_name:
+        expected_names = [test_name]
+        selection = ["-t", test_name]
+    else:
+        expected_names = None
+        selection = []
     result = run(["node", "node_modules/vitest/vitest.mjs", "run", *files, *selection, "--maxWorkers=2",
                   "--reporter=json", "--outputFile", path], frontend, env, timeout=timeout)
     data = None
@@ -4158,15 +4418,16 @@ def run_vitest(frontend, env, files, path, *, timeout=240, test_name=None):
     if result.returncode or not isinstance(data, dict):
         reason = "vitest_exit_nonzero" if result.returncode else "missing_or_invalid_report"
         raise FrontendCheckError("frontend tests failed", frontend_diagnostics(files, result, data, reason=reason))
-    expected = 1 if test_name else data["numTotalTests"]
+    expected = len(expected_names) if expected_names is not None else data["numTotalTests"]
     missing = [f for f in files if not any(Path(t["name"]).as_posix().endswith(f) for t in data["testResults"])]
     if data["success"] is not True or data["numPassedTests"] != expected or expected <= 0 or missing:
         reason = "missing_requested_files" if missing else "incomplete_or_failed_tests"
         raise FrontendCheckError("incomplete frontend tests", frontend_diagnostics(files, result, data, reason=reason))
-    if test_name:
+    if expected_names is not None:
         passed = [test["title"] for suite in data["testResults"] for test in suite["assertionResults"]
                   if test["status"] == "passed"]
-        if passed != [test_name]:
+        matched = (passed == expected_names) if test_name else (sorted(passed) == sorted(expected_names))
+        if not matched:
             raise FrontendCheckError(
                 "wrong targeted frontend test",
                 frontend_diagnostics(files, result, data, reason="wrong_targeted_test"),
@@ -4584,7 +4845,7 @@ def prepare_matrix_python(backend, root, env):
 def execute(repo, cases, *, expected_sha=None):
     supplement = len(cases) == 1 and cases[0] in (
         TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
-        LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, MAP_FARE_EN, *BACKEND_ONLY_MATRICES,
+        LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_RELEASE_SOD, MAP_FARE_EN, *BACKEND_ONLY_MATRICES,
     )
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
@@ -4621,7 +4882,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
         else:
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
-                                       BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH, MAP_FARE_EN, "interaction-consent", "loopback-assets"} & set(cases)),
+                                       BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH,
+                                       H5_ADVISOR_SOURCE_REVIEW, H5_RELEASE_SOD, MAP_FARE_EN, "interaction-consent", "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
@@ -4666,6 +4928,14 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     phase = "map-fare-en-frontend"
                     with dependencies(src / "frontend", modules, env):
                         row.update(run_map_fare_en_frontend(src / "frontend", env))
+                if case == H5_RELEASE_SOD:
+                    phase = "h5-release-sod-frontend"
+                    with dependencies(src / "frontend", modules, env):
+                        row.update(run_h5_release_sod_frontend(src / "frontend", env))
+                if case == H5_ADVISOR_SOURCE_REVIEW:
+                    phase = "h5-advisor-frontend"
+                    with dependencies(src / "frontend", modules, env):
+                        row.update(run_h5_advisor_source_review_frontend(src / "frontend", env))
                 if case == "loopback-assets":
                     with dependencies(src / "frontend", modules, env):
                         row.update(run_loopback(src, python, env))
@@ -6320,7 +6590,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", choices=sorted([*PYTEST, LOCKED_APP_CLI, DOKI_315_CASE]), action="append", required=True)
-    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange、account-profile 必填")
+    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange、account-profile、h5-release-sod 必填")
     args = parser.parse_args()
     try:
         if DOKI_315_CASE in args.case:

@@ -24,6 +24,8 @@ D20_MARKER = "MTW_NATIVE_QA_D20_FORMULA 1"
 WORLDBOOK_MARKER = "MTW_NATIVE_QA_CONDITIONAL_WORLDBOOK 1"
 PRIVATE_PLAYTEST_MARKER = "MTW_NATIVE_QA_PRIVATE_PLAYTEST 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
+H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
+H5_ADVISOR_SOURCE_REVIEW_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_SOURCE_REVIEW 1"
 MATRIX_DEPS_MARKER = "MTW_NATIVE_QA_PRIVATE_BACKEND 1"
 # Informational only. Dialogue checks never gate dispatch or change retry timing.
 DIALOGUE_CONTINUITY_MARKER = "MTW_NATIVE_QA_DIALOGUE_CONTINUITY 1"
@@ -389,6 +391,8 @@ _SUPPLEMENTAL = {
     ("doki-cli-sdk-authoring", "locked-app-cli-entry"): ("locked-app-cli-entry", set()),
     ("account-settings-privacy", "account-profile"): ("account-profile", set()),
     ("dev-qa-synthetic-identities", "env-gate-and-batch-prepare"): ("dev-qa-env-gate", set()),
+    ("dev-h5-first-release-phone-lobby", "submit-review-and-separation-of-duties"): ("h5-release-sod", set()),
+    ("dev-h5-advisor-source-and-playtest", "author-consultation-and-source-review"): ("h5-advisor-source-review", set()),
 }
 
 
@@ -432,6 +436,10 @@ def supplemental_supported(worker, case):
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("account_profile_qa"))
     if case == "dev-qa-env-gate":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("dev_qa_env_gate_qa"))
+    if case == "h5-release-sod":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_release_sod_qa"))
+    if case == "h5-advisor-source-review":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_advisor_source_review_qa"))
     return False
 
 
