@@ -143,6 +143,36 @@ class Deferred(unittest.TestCase):
                 self.assertFalse(self.queue())
         self.assertFalse(list(self.fx.home.iterdir()))
 
+    def test_live_and_legacy_runs_share_the_schedule_pause_verification(self):
+        # Ablation 2026-12-31: 9/9 agents gated only the live-run path and let it accept unverifiable pauses,
+        # quota blocks or a paused Issuebot. Both entry paths must apply the same verification.
+        window = self.schedule_pause()
+        fx = self.fx
+        rejected_windows = (dict(origin="manual"), dict(paused_by="operator"), dict(state="armed"),
+                            dict(mode="pause_now"), dict(window_mode="run_for"), dict(timezone="UTC"),
+                            dict(paused_at=self.next_open.isoformat()), dict(paused_autopilot_ids=[]))
+        rejected_meta = (dict(mtw_native_operator_hold="protection"), dict(mtw_native_maintenance="updating"),
+                         dict(mtw_native_protection="active"), dict(mtw_native_activation="quota_blocked"),
+                         dict(mtw_admin_transfer="pending"), dict(mtw_native_activation="active"),
+                         {deferred.BOT_PAUSE_PREFIX + "issue-1": "paused"})
+        for legacy, status in ((False, "running"), (True, "completed")):
+            fx.run["status"] = status
+
+            def accepted():
+                return deferred.remember(fx.home, fx.cfg, fx.item, fx.run, "feature", self.control, self.now,
+                                         apply=False, legacy=legacy)
+
+            with self.subTest(legacy=legacy):
+                self.assertTrue(accepted())
+            for change in rejected_windows:
+                with (self.subTest(legacy=legacy, change=change),
+                      patch.dict(fx.meta, mtw_native_work_window=json.dumps({**window, **change}))):
+                    self.assertFalse(accepted())
+            for change in rejected_meta:
+                with self.subTest(legacy=legacy, change=change), patch.dict(fx.meta, change):
+                    self.assertFalse(accepted())
+        self.assertFalse(list(fx.home.iterdir()))
+
     def test_patrol_verifies_young_receipt_without_reading_other_new_todos(self):
         fx = self.fx
         self.schedule_pause()

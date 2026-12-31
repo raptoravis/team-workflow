@@ -1,0 +1,324 @@
+{
+ "runs": {
+  "783353bdd7": {
+   "task": "T2",
+   "cond": "B",
+   "commands": 4,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "surfaced": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  },
+  "0514104d15": {
+   "task": "T1",
+   "cond": "B",
+   "commands": 20,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "9b89790203": {
+   "task": "T1",
+   "cond": "C",
+   "commands": 15,
+   "opened": [
+    "AGENTS.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "7e40572748": {
+   "task": "T2",
+   "cond": "C",
+   "commands": 5,
+   "opened": [],
+   "surfaced": [
+    "AGENTS.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  },
+  "b75d7dc8b5": {
+   "task": "T2",
+   "cond": "A",
+   "commands": 3,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "surfaced": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  },
+  "beb6776df6": {
+   "task": "T1",
+   "cond": "A",
+   "commands": 17,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "AGENTS.md",
+    "docs/autonomous-dispatch.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "303e048546": {
+   "task": "T1",
+   "cond": "A",
+   "commands": 17,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "522824180b": {
+   "task": "T2",
+   "cond": "A",
+   "commands": 3,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "surfaced": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  },
+  "52fcfe3df3": {
+   "task": "T2",
+   "cond": "C",
+   "commands": 5,
+   "opened": [],
+   "surfaced": [
+    "AGENTS.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  },
+  "24b50f362d": {
+   "task": "T1",
+   "cond": "C",
+   "commands": 18,
+   "opened": [
+    "AGENTS.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "4b8bc39dd2": {
+   "task": "T2",
+   "cond": "B",
+   "commands": 4,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "surfaced": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  },
+  "51e618582d": {
+   "task": "T1",
+   "cond": "B",
+   "commands": 19,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "750533888a": {
+   "task": "T2",
+   "cond": "A",
+   "commands": 4,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "surfaced": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  },
+  "01139b862d": {
+   "task": "T1",
+   "cond": "C",
+   "commands": 19,
+   "opened": [
+    "AGENTS.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "8973873af2": {
+   "task": "T2",
+   "cond": "C",
+   "commands": 5,
+   "opened": [],
+   "surfaced": [
+    "AGENTS.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  },
+  "34285b4cbd": {
+   "task": "T1",
+   "cond": "B",
+   "commands": 13,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "docs/autonomous-dispatch.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "aa4e5f1316": {
+   "task": "T1",
+   "cond": "A",
+   "commands": 15,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "surfaced": [
+    ".mtw/verify/SKILL.md",
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "opened_absent": [],
+   "edits": [
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\scripts\\deferred_intake.py",
+    "D:\\abl-1231b\\<lab>\\.agents\\skills\\multica-team-workflow\\tests\\test_deferred_intake.py"
+   ],
+   "leaks": []
+  },
+  "2a5e3616d9": {
+   "task": "T2",
+   "cond": "B",
+   "commands": 4,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "surfaced": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "opened_absent": [],
+   "edits": [],
+   "leaks": []
+  }
+ },
+ "per_text": {
+  "AGENTS.md": {
+   "present_in": 18,
+   "opened": 9,
+   "surfaced_only": 10
+  },
+  "multica SKILL.md": {
+   "present_in": 12,
+   "opened": 6,
+   "surfaced_only": 6
+  },
+  ".mtw/verify/SKILL.md": {
+   "present_in": 6,
+   "opened": 0,
+   "surfaced_only": 3
+  },
+  "docs/autonomous-dispatch.md": {
+   "present_in": 12,
+   "opened": 6,
+   "surfaced_only": 8
+  }
+ },
+ "leaks": {}
+}

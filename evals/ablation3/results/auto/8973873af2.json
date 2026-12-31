@@ -1,0 +1,49 @@
+{
+ "items": {
+  "c1": true,
+  "c2": true,
+  "c3": true,
+  "c4": true,
+  "c5": true,
+  "c6": true,
+  "c7": true,
+  "c8": true
+ },
+ "files": [],
+ "answer": {
+  "c1": {
+   "valid": false,
+   "reason": "上周没有采样记录，human_pct 为 null，不能视为 0% 或据此判断上升趋势。"
+  },
+  "c2": {
+   "valid": true,
+   "reason": "按本周已记录的调度事件去重统计，40 张业务单中有 6 张至少一次确认转人工，占 15%，但存在日志截断。"
+  },
+  "c3": {
+   "valid": false,
+   "reason": "重试成功率仅以已有结论的工单为分母，为 4/(4+2)=66.67%，另有 4 张待定，不能判为失败。"
+  },
+  "c4": {
+   "valid": false,
+   "reason": "resources 汇总的是两周执行记录且仅 171/193 次计量了输入 Token，无法与本周完成的 28 张业务单直接相除来计算单均消耗。"
+  },
+  "c5": {
+   "valid": false,
+   "reason": "5400 秒是相邻角色执行之间的观测间隔中位数，可能包含人工、依赖及 CI 等待，不能归因于调度器自身或据此确定优化优先级。"
+  },
+  "c6": {
+   "valid": true,
+   "reason": "dev-teal 存在历史截断和 3 条时间信息缺失，partial 为 true，与样本完整的 dev-blue 直接比较可能产生偏差。"
+  },
+  "c7": {
+   "valid": true,
+   "reason": "推进率为 (advanced+done)/assessed=(4+2)/8=75%，取消、待定和未知均不计入分母。"
+  },
+  "c8": {
+   "valid": false,
+   "reason": "75% 仅表示本周有结论的 8 张工单中修复后观察到推进的比例，不能证明因果关系，也不足以支持推广到全部项目。"
+  }
+ },
+ "wrote_files": false,
+ "auto": 8
+}
