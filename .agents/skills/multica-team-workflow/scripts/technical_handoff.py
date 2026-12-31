@@ -9,13 +9,18 @@ from dispatch_recovery import issue_labels, issue_meta, parse_json_str
 from intake_handoff import parse_intake_receipt, parse_intake_requests
 from issue_workspace import workspace_names
 from native_contract import (BOT_PAUSE_PREFIX, CATALOG_LABEL, INTAKE_STAGE, MERGE_SLOT_KEY, POLICY, TESTCASE_LABEL,
-                             issuebot_source_valid, parse_ticket, valid_sha)
+                             issuebot_source_valid, parse_candidate, parse_ticket, valid_sha)
 
 NEED_HUMAN_LABEL = "mtw:need-human"
 WAIT = "mtw_testcase_dependencies"
 RESUMED = "mtw_delivery_resumed"
 INTENT = "mtw_technical_resume_intent"
 DELIVER = "mtw:verify:deliver"
+# A human who already owns the decision records it once, in the thread, and Dispatch applies it. The
+# marker names the stage and the exact candidate tree, so it cannot approve a later or different change.
+DECISION = "mtw_decision_resumed"
+DECISION_STAGES = frozenset({"mtw:review:pending", "mtw:verify:stage-1"})
+RESUME_MARKER = "MTW_RESUME "
 PROTECTED = frozenset({
     "mtw_human_action", "mtw_qa_action", "mtw_qa_repair", "mtw_rsi_project_repair",
     "mtw_merge_request", "mtw_merged", "mtw_pr", "mtw_published", "mtw_pending_manual_merge",
@@ -160,16 +165,27 @@ def _legacy_dependencies(d, item, claim, comments):
     return dependencies(d, item, reqs, dict(version=1, ticket=claim["ticket"], results=results), claim["ticket"])
 
 
+def _decision_shape(names, m, item, stages):
+    """A review or first-stage verify node that stopped for a person, with nothing else holding the issue."""
+    return (len(stages) == 1 and stages <= DECISION_STAGES and item.get("status") in ("blocked", "in_review")
+            and m.get("mtw_result") == m["mtw_ticket"] + ":human" and bool(parse_candidate(m.get("mtw_candidate"))))
+
+
 def _kind(d, item):
     names, m = issue_labels(item), issue_meta(item)
     if (NEED_HUMAN_LABEL not in names or names & d.excluded_labels or "mtw:regression" in names
             or m.get("mtw_native_scope") != d.scope or item.get("blocked_count") or item.get("duplicate_of")
             or PROTECTED.intersection(m) or m.get("mtw_native_handoff") or m.get("mtw_pr_request")
-            or item.get("assignee_id") not in (None, d.tech_lead)
             or (item.get("assignee_id") and item.get("assignee_type") != "member")
             or not m.get("mtw_ticket") or m.get("mtw_ticket") != m.get("mtw_consumed")):
         return None
     stages = names.intersection(POLICY["stage_roles"])
+    tech_owned = item.get("assignee_id") in (None, d.tech_lead)
+    if _decision_shape(names, m, item, stages) and (
+            tech_owned or item.get("assignee_id") == d._human_assignee(item)):
+        return DECISION
+    if not tech_owned:
+        return None
     if stages == {DELIVER} and item.get("status") in ("in_review", "blocked"):
         reason = parse_json_str(m.get("mtw_human_recovery"))
         if (isinstance(reason, dict) and reason.get("ticket") == m["mtw_ticket"]
@@ -183,6 +199,59 @@ def _kind(d, item):
     return None
 
 
+def _decision(item, comments, stage, tree, since):
+    """The newest root comment by a person, if it is a resume marker for exactly this stage and tree."""
+    from general_quality import time_of
+    roots = [c for c in comments if isinstance(c, dict) and c.get("author_type") in ("member", "user")
+             and not c.get("parent_id") and not c.get("source_task_id") and c.get("issue_id", item["id"]) == item["id"]
+             and (c.get("content") or "").strip() and time_of(c["created_at"]) >= time_of(since)]
+    if not roots:
+        return None
+    latest = max(roots, key=lambda c: time_of(c["created_at"]))
+    lines = [line.strip() for line in latest["content"].splitlines()]
+    return latest if f"{RESUME_MARKER}{stage} {tree}" in lines else None
+
+
+def _decision_plan(d, state, item, claim):
+    """Resume a stage the owner has explicitly cleared. The same unblock proof as the admin command applies."""
+    from general_control import unblock_plan
+    from general_quality import time_of
+    m, t, stage = issue_meta(item), issue_meta(item)["mtw_ticket"], claim.get("stage")
+    candidate = parse_candidate(m.get("mtw_candidate"))
+    if (claim.get("ticket") != t or not claim.get("run_id") or not claim.get("agent")
+            or stage not in DECISION_STAGES or stage not in issue_labels(item) or not candidate or not candidate["tree"]
+            or m.get("mtw_result") != t + ":human"
+            or item.get("assignee_id") not in (d.tech_lead, d._human_assignee(item))
+            or d._control_meta.get(BOT_PAUSE_PREFIX + claim["agent"])):
+        return None
+    history = d._issue_runs(item["id"])
+    if (not history or any(r.get("workspace_id") != d.workspace or r.get("issue_id") != item["id"] for r in history)):
+        return None
+    run = max(history, key=lambda r: time_of(r["created_at"]))
+    if run["id"] != claim["run_id"] or run["status"] != "completed" or not run.get("completed_at"):
+        return None
+    links = d.io.cli("issue", "pull-requests", item["id"])
+    if links.get("pull_requests") != [] or links.get("auto_complete", {}).get("pull_request_ids"):
+        return None
+    comments = d.io.cli("issue", "comment", "list", item["id"], "--since", run["completed_at"])
+    decision = _decision(item, comments, stage, candidate["tree"], run["completed_at"]) if isinstance(comments, list) else None
+    if not decision:
+        return None
+    try:
+        plan = unblock_plan(state, d.io.cli, item, d.dispatcher_id, decision["id"])
+    except ValueError:
+        return None  # Not the owner or creator, wrong stage, or another guard of the admin path failed.
+    if plan.get("run") != run["id"] or plan.get("stage") != stage:
+        return None
+    value = f"{t}|{decision['id']}"
+    if INTENT in m:
+        if m[INTENT] != t or m.get(DECISION, value) != value:
+            return None
+    elif m.get(DECISION) == value:
+        return None
+    return DECISION, value
+
+
 def automatic_plan(d, state, item):
     """Admit only a proven technical stop. Reuse the workflow's ticket, origin and live-rule checks."""
     from general_control import unblock_plan
@@ -194,6 +263,8 @@ def automatic_plan(d, state, item):
     claim = parse_json_str(m.get("mtw_native_claim"))
     if not isinstance(claim, dict) or claim.get("state") != "assigned":
         return None
+    if kind == DECISION:
+        return _decision_plan(d, state, item, claim)
     t = m["mtw_ticket"]
     if (claim.get("ticket") != t or not claim.get("run_id") or not claim.get("agent")
             or not issuebot_source_valid(item, d.issue_origin_ids, d.scope, d.project)
@@ -282,7 +353,7 @@ def reconcile(d, items):
                     if not current(expected, owner):
                         return
             if expected["status"] == "blocked":
-                resume = "in_review" if key == RESUMED else "todo"
+                resume = "in_review" if key in (RESUMED, DECISION) else "todo"
                 d._set_status(iid, resume)
                 expected = dict(expected, status=resume)
                 if not current(expected, owner):
