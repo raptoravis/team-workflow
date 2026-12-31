@@ -878,8 +878,9 @@ class Installation(unittest.TestCase):
         self.addCleanup(api.workspace_id.set, None)
         self.addCleanup(api.profile.set, None)
         self.repo = Path(tmp.name).resolve() / "repo"
-        from repo_fixture import clone_fixture, use_host_capabilities
+        from repo_fixture import clone_fixture, use_host_capabilities, use_runtime_fixture
         use_host_capabilities(self)
+        use_runtime_fixture(self)
         clone_fixture(self.repo)
         available = patch.object(provision, "issues", return_value=[])
         available.start()
@@ -3615,6 +3616,8 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
     def setUpClass(cls):
         import os as _os
         import runtime_bundle as _rb
+        if cls._VERIFIED_VERSION and (cls._VERIFIED_VERSION, sys.executable) in _rb._VERIFIED_SOURCES:
+            return
         cls._VERIFIED_VERSION = _rb._version(_rb._files(_rb.SOURCE))
         if (cls._VERIFIED_VERSION, sys.executable) in _rb._VERIFIED_SOURCES:
             return
@@ -3644,8 +3647,9 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         import watchdog_verify
         import work_window
         import workflow_access
-        from repo_fixture import clone_fixture, use_host_capabilities
+        from repo_fixture import clone_fixture, use_host_capabilities, use_runtime_fixture
         use_host_capabilities(self)
+        use_runtime_fixture(self)
 
         if self._VERIFIED_VERSION:
             _rb.mark_verified(self._VERIFIED_VERSION)

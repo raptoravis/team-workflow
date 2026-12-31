@@ -34,8 +34,9 @@ class NativeInstallation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
-        from repo_fixture import clone_fixture, seed_identity, use_seed_probes, use_host_capabilities
+        from repo_fixture import clone_fixture, seed_identity, use_seed_probes, use_host_capabilities, use_runtime_fixture
         use_host_capabilities(self)
+        use_runtime_fixture(self)
         clone_fixture(self.repo)
         use_seed_probes(self, self.repo)
         repository, branch = seed_identity()
@@ -283,7 +284,10 @@ class NativeInstallation(unittest.TestCase):
         raise AssertionError(a)
 
     def install(self,apply=True):
-        return native.provision_native(self.team,self.home,self.user,member="alice",rows=self.rows,args=self.args,apply=apply)
+        # Match the wizard's request boundary: Git discovery is shared within
+        # one update, and a later update still gets fresh reads.
+        with multica_api.api_session():
+            return native.provision_native(self.team,self.home,self.user,member="alice",rows=self.rows,args=self.args,apply=apply)
 
     def assert_autopilot_contracts_equal(self, actual, expected):
         self.assertEqual({rid: {k: v for k, v in ap.items() if k != "updated_at"} for rid, ap in actual.items()},
