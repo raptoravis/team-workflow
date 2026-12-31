@@ -15,9 +15,12 @@ from native_contract import (
     CONTROL_HOLDS,
     RUN_TERMINAL,
     WORK_SCHEDULE_KEY,
+    WORK_WINDOW_HOLD_VALUE,
+    WORK_WINDOW_KEY,
     issue_labels,
     issue_meta,
     matches_control,
+    parse_work_window,
     scope_digest,
     work_schedule_summary,
 )
@@ -100,6 +103,51 @@ def _run_matches(cfg, item, run):
     )
 
 
+def next_open(cfg, control, now):
+    """A verified schedule pause permits a local wait receipt only. Dispatch remains paused."""
+    meta = issue_meta(control)
+    schedule = work_schedule_summary(meta.get(WORK_SCHEDULE_KEY), now)
+    if (
+        not matches_control(control, cfg["control_issue"], cfg["project"], cfg["native_scope"])
+        or meta.get("mtw_dispatcher_id") != cfg["dispatcher_agent"]
+        or meta.get("mtw_native_scope") != cfg["native_scope"]
+        or not schedule
+        or not schedule.get("enabled")
+        or schedule.get("in_window")
+        or not schedule.get("next_open_at")
+        or not queue_drain.intake_closed(meta, now)
+        or meta.get("mtw_native_protection")
+        or meta.get("mtw_native_activation") == "quota_blocked"
+        or BOT_PAUSE_PREFIX + cfg["issuebot_agent"]["id"] in meta
+    ):
+        return None
+    holds = {key for key in CONTROL_HOLDS if meta.get(key)}
+    window = parse_work_window(meta.get(WORK_WINDOW_KEY)) or {}
+    if holds or meta.get("mtw_native_activation") == "paused" or window.get("state") == "paused":
+        if (
+            holds != {"mtw_native_operator_hold"}
+            or meta["mtw_native_operator_hold"] != WORK_WINDOW_HOLD_VALUE
+            or meta.get("mtw_native_activation") != "paused"
+            or window.get("state") != "paused"
+            or window.get("origin") != "schedule"
+            or window.get("paused_by") != "dispatch"
+            or not window.get("paused_autopilot_ids")
+            or not window.get("paused_at")
+            or time_of(window["paused_at"]) > now
+            or window.get("timezone") != schedule.get("timezone")
+            or not (
+                window.get("mode") == "schedule"
+                or window.get("mode") == "drain"
+                and window.get("window_mode") == "schedule"
+            )
+        ):
+            return None
+    elif window.get("origin") == "manual":
+        return None
+    until = int(time_of(schedule["next_open_at"]).timestamp())
+    return until if now.timestamp() < until <= now.timestamp() + 8 * 86400 else None
+
+
 def remember(home, cfg, item, run, kind, control, now, *, apply, legacy=False):
     """Record just the original request identity. Never sign or create an issue outside working hours."""
     from external_intake import eligible, KINDS
@@ -112,24 +160,10 @@ def remember(home, cfg, item, run, kind, control, now, *, apply, legacy=False):
         and cfg["issuebot_agent"]["id"] in cfg["issue_origin_agent_ids"]
         and _run_matches(cfg, item, run)
         and run["status"] == ("completed" if legacy else "running")
-        and matches_control(control, cfg["control_issue"], cfg["project"], cfg["native_scope"])
     ):
         return False
-    meta = issue_meta(control)
-    schedule = work_schedule_summary(meta.get(WORK_SCHEDULE_KEY), now)
-    if (
-        meta.get("mtw_dispatcher_id") != cfg["dispatcher_agent"]
-        or meta.get("mtw_native_scope") != cfg["native_scope"]
-        or any(meta.get(k) for k in CONTROL_HOLDS)
-        or not schedule
-        or not schedule.get("enabled")
-        or schedule.get("in_window")
-        or not schedule.get("next_open_at")
-        or not queue_drain.intake_closed(meta, now)
-    ):
-        return False
-    until = int(time_of(schedule["next_open_at"]).timestamp())
-    if not now.timestamp() < until <= now.timestamp() + 8 * 86400:
+    until = next_open(cfg, control, now)
+    if not until:
         return False
     path = path_for(home, item["id"])
     record = dict(
@@ -204,19 +238,37 @@ def _history(cfg, item, record, runs):
     )
 
 
-def planned_waits(home, state, data, now):
-    """Show a bounded scheduled wait only for a recorded and still unstarted intake."""
+def pending_waits(home, state, data, now):
+    """Index receipts before the bounded Run sample, including requests younger than two hours."""
     cfg = state.get("embedded", {})
     waits = {}
+    until = None
     for item in data["issues"]:
         try:
             record = load_wait(home, cfg, item, now)
-            if (
-                record
-                and now.timestamp() < record["until"]
-                and queue_drain.intake_closed(issue_meta(data["control"]), now)
-                and _history(cfg, item, record, data["runs"].get(item["id"]))
-            ):
+            if not record or now.timestamp() >= record["until"]:
+                continue
+            if until is None:
+                until = next_open(cfg, data["control"], now)
+                if not until:
+                    return {}
+            if record["until"] == until:
+                waits[item["id"]] = record
+        except ERRORS:
+            continue
+    return waits
+
+
+def planned_waits(home, state, data, now, *, pending=None):
+    """Only confirmed, still unstarted direct Runs can explain an automatic wait."""
+    cfg = state.get("embedded", {})
+    if pending is None:
+        pending = pending_waits(home, state, data, now)
+    waits = {}
+    for item in data["issues"]:
+        record = pending.get(item["id"])
+        try:
+            if record and _history(cfg, item, record, data["runs"].get(item["id"])):
                 waits[item["id"]] = record["until"]
         except ERRORS:
             continue

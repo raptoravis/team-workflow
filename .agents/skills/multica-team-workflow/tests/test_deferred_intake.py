@@ -74,6 +74,126 @@ class Deferred(unittest.TestCase):
     def run_pass(self):
         self.fx.d._run_dev_lane([self.fx.item])
 
+    def schedule_pause(self):
+        window = dict(
+            version=1,
+            state="paused",
+            mode="drain",
+            issue_ids=[],
+            origin="schedule",
+            window_mode="schedule",
+            timezone="Asia/Shanghai",
+            paused_by="dispatch",
+            paused_at=(self.now - timedelta(minutes=1)).isoformat(),
+            paused_autopilot_ids=["ap"],
+        )
+        self.fx.meta.update(
+            mtw_native_operator_hold=deferred.WORK_WINDOW_HOLD_VALUE,
+            mtw_native_activation="paused",
+            mtw_native_work_window=json.dumps(window),
+        )
+        self.fx.d._control_meta = dict(self.fx.meta)
+        return window
+
+    def test_closed_schedule_never_signs_or_resumes_before_watchdog_opens(self):
+        self.schedule_pause()
+        fx = self.fx
+        fx.item.update(creator_type="member", creator_id="user-1")
+        self.assertTrue(self.queue())
+        self.run_pass()
+        self.clock.return_value = self.next_open
+        self.run_pass()
+        self.assertFalse(self.attempts)
+        self.assertEqual(fx.item["metadata"], {})
+        self.assertFalse(fx.cli.comments[fx.iid])
+        del fx.meta["mtw_native_operator_hold"], fx.meta["mtw_native_work_window"]
+        fx.meta["mtw_native_activation"] = "active"
+        fx.d._control_meta = dict(fx.meta)
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(self.attempts, [("issue", "rerun-task", "run-1", "--fresh")])
+
+    def test_only_the_dispatchers_own_recurring_pause_permits_a_wait_receipt(self):
+        window = self.schedule_pause()
+        for change in (
+            dict(origin="manual"),
+            dict(paused_by="operator"),
+            dict(state="armed"),
+            dict(mode="pause_now"),
+            dict(window_mode="run_for"),
+            dict(timezone="UTC"),
+            dict(paused_at=self.next_open.isoformat()),
+            dict(paused_autopilot_ids=[]),
+        ):
+            with (
+                self.subTest(change=change),
+                patch.dict(self.fx.meta, mtw_native_work_window=json.dumps({**window, **change})),
+            ):
+                self.assertFalse(self.queue())
+        for change in (
+            dict(mtw_native_operator_hold="protection"),
+            dict(mtw_native_maintenance="updating"),
+            dict(mtw_native_protection="active"),
+            dict(mtw_native_activation="quota_blocked"),
+            dict(mtw_admin_transfer="pending"),
+            dict(mtw_native_activation="active"),
+            {deferred.BOT_PAUSE_PREFIX + "issue-1": "paused"},
+        ):
+            with self.subTest(change=change), patch.dict(self.fx.meta, change):
+                self.assertFalse(self.queue())
+        self.assertFalse(list(self.fx.home.iterdir()))
+
+    def test_patrol_verifies_young_receipt_without_reading_other_new_todos(self):
+        fx = self.fx
+        self.schedule_pause()
+        self.assertTrue(self.queue())
+        fx.item["updated_at"] = fx.item["last_activity_at"] = self.now.isoformat()
+        other = dict(fx.item, id="unrelated", identifier="Z-1")
+        state = dict(fx.cfg, embedded=fx.cfg)
+        data = dict(issues=[other, fx.item], control=self.control)
+        candidates = deferred.pending_waits(fx.home, state, data, self.now)
+        self.assertEqual(set(candidates), {fx.iid})
+        data["pending_intakes"] = set(candidates)
+        calls = []
+
+        def read(*args):
+            calls.append(args)
+            return fx.cli.runs[args[-1]]
+
+        data["runs"], unchecked = general_followup.collect_runs(state, data, {}, read, self.now, check_rules=False)
+        self.assertEqual(unchecked, 0)
+        self.assertEqual(calls, [("issue", "runs", fx.iid)])
+        self.assertEqual(
+            deferred.planned_waits(fx.home, state, data, self.now, pending=candidates),
+            {fx.iid: int(self.next_open.timestamp())},
+        )
+        with patch.dict(fx.meta, mtw_native_operator_hold="manual"):
+            self.assertFalse(deferred.planned_waits(fx.home, state, data, self.now))
+        with patch.dict(fx.run, status="running"):
+            self.assertFalse(deferred.planned_waits(fx.home, state, data, self.now, pending=candidates))
+
+    def test_live_issuebot_returns_local_receipt_during_schedule_pause(self):
+        self.now = datetime.now(timezone.utc)
+        self.schedule_pause()
+        fx = self.fx
+        fx.run["status"] = "running"
+        with (
+            patch("queue_drain.intake_closed", return_value=True),
+            patch(
+                "deferred_intake.work_schedule_summary",
+                return_value=dict(
+                    enabled=True,
+                    in_window=False,
+                    timezone="Asia/Shanghai",
+                    next_open_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                ),
+            ),
+        ):
+            result = external_intake.submit(fx.api, fx.cfg, fx.env, issue_id=fx.iid, kind="feature", home=fx.home)
+        self.assertEqual(result, {"status": "draining", "deferred": True})
+        self.assertFalse(fx.cli.comments[fx.iid])
+        self.assertTrue(deferred.path_for(fx.home, fx.iid).is_file())
+
     def test_legacy_preview_does_not_change_assignment_and_reopens_in_regular_dispatch(self):
         fx = self.fx
         self.assertTrue(self.queue(apply=False))
