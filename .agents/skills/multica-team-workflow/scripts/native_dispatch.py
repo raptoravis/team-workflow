@@ -114,6 +114,7 @@ from native_contract import (
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     active_claim_run,
+    attempt_grant,
     base_drift_action,
     budget_line,
     branch_ci_failures,
@@ -5614,7 +5615,7 @@ class NativeDispatcher:
                 raise GitHubReadUnavailable("Missing PR state")
             pr_state = pr_snapshot["state"]
 
-        plan = transition(role, result, attempts, stage=stage, pr_state=pr_state)
+        plan = transition(role, result, attempts, stage=stage, pr_state=pr_state, grant=attempt_grant(meta))
         if (role == "verify" and result == "awaiting_ci" and pr_state == "MERGED"
                 and dispatch_recovery.merged_during_ci(self, item, claim, run, pr_snapshot)):
             if (self._check_control_safe_for_write() or self._issue_runs(item["id"], active=True)

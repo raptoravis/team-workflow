@@ -46,13 +46,13 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",
-    "live_sha256": "a3aafdc2a648fb39b42aa04fa947641e2e1dcb4c89163d381eb9cc3bcb9d2846",
-    "reason": "Prefer ego-browser for web checks and replace rigid character-counting rules with concise targeted review guidance. Reserve history escalation for a confirmed rewrite and handle transient reads through the common policy."
+    "live_sha256": "ca7b228dde62b490fcd5f4d713f0296038ebb688d47ddcd765de59c178bda464",
+    "reason": "Prefer ego-browser for web checks and replace rigid character-counting rules with concise targeted review guidance. Reserve history escalation for a confirmed rewrite and handle transient reads through the common policy. Report semantic drift from target-branch changes as outdated instead of reject."
   },
   ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl": {
     "selected_sha256": "398c7c6336d836164cefe5ff9b0200275ad42dbd81cd96f83ea3168f490c5dba",
-    "live_sha256": "7ad2544621a20751491ff195b60143c457198f3cb639eea67a283b0393608e20",
-    "reason": "Use the registered worktree and branch names from worker context for both readable and legacy workspaces. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename. Compare performance and memory at the same load without assuming a universal speedup target. Distinguish recoverable setup failures and routine conflicts from authorization and ownership issues."
+    "live_sha256": "e5ff21f6c766fe1cb62edf8a8accdd1778cea5762034c5d563bdd40ab174eb3e",
+    "reason": "Use the registered worktree and branch names from worker context for both readable and legacy workspaces. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename. Compare performance and memory at the same load without assuming a universal speedup target. Distinguish recoverable setup failures and routine conflicts from authorization and ownership issues. Require rework to cover the whole failure class with a variant matrix, not just the named sample."
   },
   ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl": {
     "selected_sha256": "89a584cf7a0223e11a394d4f4e6f24f51da47b8dd90978336c3656f049ad3955",

@@ -15,7 +15,7 @@ from installation_lock import installation_lock
 from multica_api import check_scope, cli, load
 from native import native_agents, native_state
 from native_autopilots import TERMINAL, legacy_specs, rule_specs, validate_schedule
-from native_contract import (valid_sha, parse_candidate, POLICY, PR_MERGE_STAGE, pr_merge_request_valid, BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY,
+from native_contract import (ATTEMPT_GRANT_KEY, ATTEMPT_GRANT_MAX, valid_sha, parse_candidate, POLICY, PR_MERGE_STAGE, pr_merge_request_valid, BOT_PAUSE_PREFIX, CONTROL_HOLDS, MERGE_SLOT_KEY, RUN_TERMINAL, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY,
                              CREATOR_ROUTE_LABEL, issue_creator_owner,
                              parse_ticket, scope_digest, work_schedule_summary, work_window_summary, work_item_source_valid)
 from native_health import check_admin_cache_locks, load_admin_control_context, quota_failure
@@ -152,7 +152,7 @@ def recovery_plan(state, api, dispatch, lane, now):
                 next_run_at=next_run, trigger=trigger)
 
 
-def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
+def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=None):
     """A completed, consumed handoff stays guarded by need-human until the last write."""
     meta, names = item["metadata"], labels(item)
     scope, tech = scope_digest(state), state["tech_lead"]
@@ -207,8 +207,22 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
                               and resume["run"] == claim["run_id"] and resume["count"] == qa_paths.RESUME_LIMIT)
     wait = lane == "qa" and meta.get("mtw_result") in {
         ticket + ":" + code for code in ("wait_account", "wait_fixture", "wait_guard", "wait_benefit")}
+    # An administrator rework sends a rejected review or verify stage back to the Dev that owns the
+    # registered worktree instead of re-running the same unfixed candidate.
+    rework_on = rework is not None
+    rework_candidate = None
+    if rework_on:
+        require(evidence and lane in ("review", "verify") and stage in ("mtw:review:pending", "mtw:verify:stage-1")
+                and POLICY["stage_roles"].get(stage) == lane
+                and meta.get("mtw_result") == ticket + ":reject",
+                "返工仅适用于已消费的审查或一阶段验收退回，且需要处理记录")
+        rework_candidate = parse_candidate(meta.get("mtw_candidate"))
+        require(rework_candidate and rework_candidate["tree"] and item["status"] in ("in_review", "blocked", "todo")
+                and not any(meta.get(k) for k in ("mtw_published", "mtw_delivery", "mtw_pr", "mtw_remote",
+                                                  "mtw_merged", "mtw_merge_request")),
+                "返工需要未交付的原候选")
     # A final reject is escalated without incrementing the last attempt label.
-    reverify = (stage == "mtw:verify:stage-1" and lane == "verify"
+    reverify = (not rework_on and stage == "mtw:verify:stage-1" and lane == "verify"
                 and meta.get("mtw_result") == ticket + ":reject"
                 and {s for s in names if s.startswith("mtw:attempt:")} == {f"mtw:attempt:{POLICY['failure_budget'] - 1}"})
     if reverify:
@@ -218,7 +232,7 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
                 and str(claim.get("input")).endswith(":" + candidate["raw"])
                 and not meta.get("mtw_published") and not meta.get("mtw_delivery"),
                 "复验需要未交付且审查通过的同一候选")
-    require(deploy or wait or exhausted or continuation_exhausted or reverify or testcase_post_intake
+    require(deploy or wait or exhausted or continuation_exhausted or reverify or rework_on or testcase_post_intake
             or meta.get("mtw_result") == ticket + ":human",
             "需要人工交接、重试耗尽或已转人工的 QA 等待")
     if stage == "mtw:verify:stage-2":
@@ -293,8 +307,15 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
             "最近 Run 与原人工交接不符")
     plan = dict(action="unblock", target=item["id"], identifier=item["identifier"], revision=item["revision"],
                 label=flags[0] if not queued else None, run=last["id"], lane=lane, status=item["status"], owner=item.get("assignee_id"),
-                ticket=digest(ticket), evidence=evidence, resume_status="in_review" if stage else "todo",
-                stage=stage)
+                ticket=digest(ticket), evidence=evidence,
+                resume_status="todo" if rework_on else "in_review" if stage else "todo", stage=stage)
+    if rework_on:
+        stage_labels = [lab["id"] for lab in item["labels"] if lab["name"] == stage]
+        require(len(stage_labels) == 1 and stage_labels[0], "返工需要唯一的阶段标签")
+        grant = int(rework.get("grant") or 0)
+        require(0 <= grant <= ATTEMPT_GRANT_MAX, "追加返工次数超出上限")
+        plan["rework"] = dict(tree=rework_candidate["tree"], grant=grant, stage_label=stage_labels[0],
+                              next_key=ticket + "||" + rework_candidate["raw"])
     if queued:
         plan["rsi_pending"] = meta[PENDING]
     if reverify:
@@ -317,6 +338,10 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False):
             require(comment["author_id"] in {state["owner"], tech}
                     and f"MTW_REVERIFY {candidate['tree']}" in comment["content"].splitlines(),
                     "需要管理员明确确认原候选树的复验范围")
+        if rework_on:
+            require(comment["author_id"] in {state["owner"], tech}
+                    and f"MTW_REWORK {rework_candidate['tree']}" in comment["content"].splitlines(),
+                    "需要管理员明确确认返工的原候选树")
         plan["evidence_revision"] = digest([comment["revision"], comment["content"]])
     return plan
 
@@ -332,7 +357,8 @@ def plan(state, api, args, now):
         else:
             item = api("issue", "get", args.unblock)
             require(args.unblock in (item["id"], item["identifier"]), "工单身份不符")
-            change = unblock_plan(state, api, item, dispatch["id"], args.evidence)
+            rework = dict(grant=getattr(args, "grant_attempts", 0) or 0) if getattr(args, "rework", False) else None
+            change = unblock_plan(state, api, item, dispatch["id"], args.evidence, rework=rework)
     return dict(change, scope=scope_digest(state), dispatcher=dispatch["id"], control=state["control_issue"])
 
 
@@ -384,10 +410,25 @@ def execute(state, api, args, approved, now):
         require(fresh == expected, "等待记录变化，保留人工介入标签")
         current = fresh
     require(plan(state, api, args, datetime.now(timezone.utc)) == current, "工单发生变化，保留人工介入标签")
+    rework = approved.get("rework")
+    if rework:
+        # The need-human label is released last, so an interruption leaves the issue parked for a new plan.
+        if rework["grant"]:
+            api("issue", "metadata", "set", target, "--key", ATTEMPT_GRANT_KEY, "--type", "string",
+                "--value", str(rework["grant"]))
+        api("issue", "metadata", "set", target, "--key", "mtw_next", "--type", "string", "--value", rework["next_key"])
+        api("issue", "label", "remove", target, rework["stage_label"])
+        done = api("issue", "get", target)
+        require(done["id"] == target and approved["stage"] not in labels(done)
+                and done["metadata"].get("mtw_next") == rework["next_key"]
+                and (not rework["grant"] or done["metadata"].get(ATTEMPT_GRANT_KEY) == str(rework["grant"])),
+                "返工写入回读不符，保留人工介入标签")
     api("issue", "label", "remove", target, approved["label"])
     final = api("issue", "get", target)
     require(final["id"] == target and "mtw:need-human" not in labels(final)
-            and not final.get("assignee_id") and final["status"] == target_status, "移除标签后状态变化，请核对原单与新 Run")
+            and not final.get("assignee_id") and final["status"] == target_status
+            and (not rework or approved["stage"] not in labels(final)),
+            "移除标签后状态变化，请核对原单与新 Run")
     return "awaiting_dispatch"
 
 
@@ -433,11 +474,17 @@ def main():
     parser.add_argument("--slots", type=int)
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--evidence", help="原单管理员或技术负责人处理记录的根评论 UUID")
+    parser.add_argument("--rework", action="store_true",
+                        help="把已消费的审查或一阶段验收退回交回原 Dev 返工（处理记录须含 MTW_REWORK 候选树行），而非原样复验")
+    parser.add_argument("--grant-attempts", type=int, default=0, choices=range(ATTEMPT_GRANT_MAX + 1),
+                        help="返工时额外授予的失败次数（上限 %d），写入 mtw_attempt_grant 并保留 attempt 标签" % ATTEMPT_GRANT_MAX)
     parser.add_argument("--confirm", help="本次预览校验码")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if (args.evidence and not args.unblock) or (args.slots is not None and not args.limit):
         parser.error("参数与动作不匹配")
+    if (args.rework and not (args.unblock and args.evidence)) or (args.grant_attempts and not args.rework):
+        parser.error("--rework 需要 --unblock 与 --evidence，--grant-attempts 仅用于 --rework")
     try:
         if args.apply:
             from password_gate import require_update_authorization

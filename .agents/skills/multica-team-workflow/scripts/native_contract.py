@@ -1158,7 +1158,21 @@ def pr_merge_request_valid(issue, *, tech_lead_id, scope, project, repository, b
                 and request["head"].strip("0"))
 
 
-def transition(role, result, attempts=0, *, stage=None, pr_state=None):
+ATTEMPT_GRANT_KEY = "mtw_attempt_grant"
+# attempt labels stop at mtw:attempt:3, so one administrator-granted extra failure is the ceiling.
+ATTEMPT_GRANT_MAX = 1
+
+
+def attempt_grant(meta):
+    """Extra failure attempts an administrator granted to one issue; never negative or above the cap."""
+    try:
+        value = int((meta or {}).get(ATTEMPT_GRANT_KEY) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(ATTEMPT_GRANT_MAX, value))
+
+
+def transition(role, result, attempts=0, *, stage=None, pr_state=None, grant=0):
     """Executable specification of the policy embedded in the coordinator instructions."""
     if result in {"human", "quota", "retry"}:
         return dict(action=result, attempts=attempts)
@@ -1170,7 +1184,7 @@ def transition(role, result, attempts=0, *, stage=None, pr_state=None):
             or (pr_state is not None and "pr_states" in rule and pr_state not in rule["pr_states"])):
         return dict(action="human", attempts=attempts)
     count = attempts + int(rule["failure"])
-    if count >= POLICY["failure_budget"]:
+    if count >= POLICY["failure_budget"] + max(0, min(int(grant or 0), ATTEMPT_GRANT_MAX)):
         return dict(action="human", attempts=count)
     return dict(rule, action="wait" if "wait" in rule else "handoff", attempts=count)
 

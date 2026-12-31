@@ -148,6 +148,15 @@ def _evidence_gap(kind):
             f"请技术负责人对照原始运行和交付记录核实{_EVIDENCE[kind]}，补齐缺失证据或退回对应阶段重新验证。")
 
 
+# A consumed review or stage-1 verify rejection can be sent back to the Dev that owns the worktree.
+REWORK_REASONS = frozenset({"transition_human:review:reject", "transition_human:verify:reject"})
+REWORK_RESUME = (
+    "请管理员或技术负责人在本单新建根评论记录处理结果，并单独写一行 `MTW_REWORK 候选树`（树哈希取自候选记录）。"
+    "确认无活动运行后，由管理员用 `general_control.py --unblock 单号 --evidence 评论ID --rework` 预览并执行，"
+    "工单回到原 Dev 返工，不会原样复验同一候选；需要再多一次失败机会时加 `--grant-attempts 1`。勿重跑旧任务。"
+)
+
+
 def _resume_marker(meta, ticket):
     """Offer the in-thread release only for a stage a person can clear, bound to its exact candidate tree."""
     claim, candidate = parse_json_str(meta.get("mtw_native_claim")), parse_candidate(meta.get("mtw_candidate"))
@@ -168,6 +177,8 @@ def render(meta, ticket, reason, *, merge_pending=False, legacy=False):
         resume = "在本单记录测试站版本，等待巡检确认部署后恢复派测。"
     elif not legacy and reason.startswith("qa_"):
         resume = "在本单记录复验结果。确认无活动运行及其他阻塞后，设为 Todo、清空负责人，最后移除 `mtw:need-human`，等待重新派测。"
+    elif not legacy and ticket and meta.get("mtw_consumed") == ticket and reason in REWORK_REASONS:
+        resume = REWORK_RESUME
     elif not legacy and reason.partition(":")[0] in _CI_STALE_REASONS:
         # The dispatcher parks these without a human-handoff result, so `general_control.py --unblock`
         # always rejects them. Point to the resume path the dispatcher actually honours.
