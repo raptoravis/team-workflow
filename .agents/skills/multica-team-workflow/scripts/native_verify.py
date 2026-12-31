@@ -2683,6 +2683,8 @@ class NativeVerifier:
         if not self._write_preflight(ctx, "ready", [], **pf_extra):
             return dict(action="stage2-plan", outcome="human", reasons=["ownership_changed"])
         verify_skill = discover_for_verify(worktree, rev=targets[-1]) if targets else None
+        from worker_context import recent_threads
+        discussion = recent_threads(self.io.cli, self.issue_id, pinned_comments=ctx["issue"].get("pinned_comments"))
         return dict(
             action="stage2-plan",
             ticket=ctx["ticket"],
@@ -2698,6 +2700,7 @@ class NativeVerifier:
             metadata_only_drift=drift == "metadata",
             disjoint_drift=drift == "disjoint",
             targets=targets,
+            **discussion,
         )
 
     # ------------------------------------------------------------------
