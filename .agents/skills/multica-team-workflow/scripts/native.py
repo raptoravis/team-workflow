@@ -60,6 +60,8 @@ from issue_workspace import MARKER as ISSUE_WORKSPACE_MARKER
 from naming import chosen_name, local_name, naming_options
 from provision import WORKSPACE_ACCESS, can_invoke, permissions_need_update, register
 from resources import Ledger, admin_owned, save
+from force_update import active_checkpoint, execution_checkpoint
+from dispatch_snapshot import config_path, write_config
 from setup_workflow import ROOT, ROLES, common, fetch_branch, git, machine_name, matches_scope, scope_marker, valid, worktree
 
 
@@ -102,14 +104,16 @@ def native_agents(state):
 
 
 def pause_native(home, config, *, force=False):
-    """Pause only the pinned native rule before changing worker instructions or the roster."""
+    """Pause only inside the forced update transaction before changing the roster."""
+    if force and active_checkpoint(home) is None:
+        raise ValueError("Force pause requires execution checkpoint")
     state = native_state(home)
     retire_legacy(Path(home))
     if not state.get("autopilot_id"):
         return
     if any(state.get(k) != config.get(k) for k in ("workspace", "project", "repository", "branch", "owner")):
         raise ValueError("Native dispatcher belongs to another scope")
-    plans = plan_rules(home, state, state, cli)
+    plans = plan_rules(home, state, state, cli, force=force)
     paused = set(state.get("paused_for_update_ids", []))
     assignees = {state["agents"][0]["agent_id"]}
     to_pause = []
@@ -123,34 +127,39 @@ def pause_native(home, config, *, force=False):
         if ap["status"] == "active":
             paused.add(ap["id"])
             to_pause.append(ap["id"])
+    record = active_checkpoint(home)
+    def pause_rule(apid):
+        with multica_api.uncached_reads():
+            if record is not None:
+                record.record_pause(apid, cli("autopilot", "get", apid))
+            cli("autopilot", "update", apid, "--status", "paused")
+            if record is not None:
+                record.record_pause(apid, cli("autopilot", "get", apid))
     if to_pause:
         if multica_api.is_real_cli(cli) and current_session() is not None:
             state["paused_for_update_ids"] = sorted(paused)
             save(Path(home) / "native.json", state)
-            parallel_calls({
-                apid: (lambda rid=apid: cli("autopilot", "update", rid, "--status", "paused"))
-                for apid in to_pause
-            })
+            parallel_calls({apid: (lambda rid=apid: pause_rule(rid)) for apid in to_pause})
         else:
             incremental = set(state.get("paused_for_update_ids", []))
             for apid in to_pause:
                 incremental.add(apid)
                 state["paused_for_update_ids"] = sorted(incremental)
                 save(Path(home) / "native.json", state)
-                cli("autopilot", "update", apid, "--status", "paused")
+                pause_rule(apid)
     has_split_or_unified = bool(
         state.get("qa_handoff_autopilot_id")
         or state.get("retired_qa_handoff_autopilot_id")
         or (state.get("embedded") or {}).get("unified_intake")
     )
+    if force:
+        from native_autopilots import prepare_legacy_run_fence
+        prepare_legacy_run_fence(home, state, plans, cli)
+        return
     if not has_split_or_unified:
         legacy_qa = plans.get("qa", {}).get("id")
         if legacy_qa and any(run.get("status") not in TERMINAL for run in execution_history(cli, legacy_qa)):
             raise ValueError("Legacy QA dispatch still has queued or active runs; wait before splitting QA rules")
-    # Legacy QA passes do not acquire the new shared lock. Never overlap one
-    # with the split rules, including during a forced protocol migration.
-    if force and has_split_or_unified:
-        return
     statuses = parallel_reads({
         id_: lambda agent=id_: cli("agent", "get", agent)["status"] for id_ in assignees
     })
@@ -577,10 +586,18 @@ def scan_authorization(team, owner, old, decision):
 def provision_native(team, home, user, *, member, rows=None, runtime_loader=None, args=None, agents=None,
                      apply=False, transfer=None, trigger_scan=True):
     with multica_api.api_session():
-        return _provision_native(
-            team, home, user, member=member, rows=rows, runtime_loader=runtime_loader,
-            args=args, agents=agents, apply=apply, transfer=transfer, trigger_scan=trigger_scan,
-        )
+        checkpoint_enabled = bool(apply and getattr(args, "force", False))
+        if checkpoint_enabled:
+            if transfer is not None:
+                raise ValueError("禁止接管现有工作流")
+            check_admin(team, user["id"])
+            if cli("user", "profile", "get")["id"] != user["id"]:
+                raise ValueError("当前登录账号与安装管理员不一致")
+        with execution_checkpoint(home, dict(team, owner=user["id"]), cli, enabled=checkpoint_enabled):
+            return _provision_native(
+                team, home, user, member=member, rows=rows, runtime_loader=runtime_loader,
+                args=args, agents=agents, apply=apply, transfer=transfer, trigger_scan=trigger_scan,
+            )
 
 
 def _provision_native(team, home, user, *, member, rows=None, runtime_loader=None, args=None, agents=None,
@@ -673,6 +690,9 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         if old.get("general_patrol_agent_id"):
             scope["general_patrol_agent_id"] = old["general_patrol_agent_id"]
     plans = plan_rules(home, scope, old, cli, force=force)
+    if apply and force and old:
+        from native_autopilots import prepare_legacy_run_fence
+        prepare_legacy_run_fence(home, old, plans, cli)
     wd = None
     gp = None
     if old.get("control_issue"):
@@ -1095,7 +1115,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         if ignore.is_symlink() or ignore.resolve() != ignore:
             raise ValueError("Redirected cache ignore file")
         current_ignore = ignore.read_text(encoding="utf-8") if ignore.exists() else ""
-        missing = [line for line in ("native.json", "resources.json", "dispatch-config.json") if line not in current_ignore.splitlines()]
+        missing = [line for line in ("native.json", "resources.json", "dispatch-config.json", "dispatch-configs/", "force-updates/") if line not in current_ignore.splitlines()]
         if missing:
             with ignore.open("a", encoding="utf-8") as stream:
                 stream.write(("\n" if current_ignore and not current_ignore.endswith("\n") else "") + "\n".join(missing) + "\n")
@@ -1112,7 +1132,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
                 or not admin_owned(item, scope["owner"], workspace=scope["workspace"], recorded=True)):
             raise ValueError("Native control Issue identity changed")
         metadata = item.get("metadata") or {}
-        if MERGE_SLOT_KEY in metadata:
+        if not force and MERGE_SLOT_KEY in metadata:
             raise ValueError("项目仍有自动合并票据，请先核对合并请求和真实 Run，保留合并记录")
         if metadata.get("mtw_admin_transfer"):
             raise ValueError("发现旧管理员移交记录，禁止修改或接管")
@@ -1172,7 +1192,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
     else:
         print("工作时间窗口", "关闭（全天运行）")
     embedded = {k:scope[k] for k in ("workspace", "project", "repository", "branch", "tech_lead", "merge_policy")}
-    embedded.update(**ci, protocol=PROTOCOL, native_scope=scope_digest(scope), control_issue=control,
+    embedded.update(**ci, protocol=PROTOCOL, owner=scope["owner"], native_scope=scope_digest(scope), control_issue=control,
                     workspace_mode="issue-shared", ci_workers=ci_workers, qa_deploy_precheck=False,
                     unified_intake=True, repo_dir=str(repo),
                     scan_publish=grant["publish"],
@@ -1204,6 +1224,8 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
                     pools={r: [{"id": id_, "runtime_id": workers[id_]["runtime_id"], "name": workers[id_]["name"],
                                 "max_concurrent_tasks": workers[id_]["max_concurrent_tasks"]}
                                for id_ in team[r]] for r in ROLES})
+    if old.get("legacy_run_fence"):
+        embedded["legacy_run_fence"] = old["legacy_run_fence"]
     if intake.get("agent_id"):
         embedded["issuebot_agent"] = {
             "id": intake["agent_id"], "runtime_id": node_runtimes[issue_name],
@@ -1227,7 +1249,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         embedded["audit_modules"] = list(scope["audit_modules"])
     if trial:
         embedded["model_trial"] = trial
-    dispatch_config_path = home / "dispatch-config.json"
+    dispatch_config_path = write_config(home, embedded) if apply else config_path(home, embedded)
     instructions = render_dispatch(scope, name, embedded, scripts_dir=scripts_dir, config_file=dispatch_config_path)
     node["preview_instructions"] = instructions
     explore_instructions = render_explore(scope, explore_name, embedded, scripts_dir=scripts_dir, config_file=dispatch_config_path)
@@ -1239,7 +1261,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
             publisher["issue_workspace_policy"] = issue_ws_policy
             publisher["preview_instructions"] = render_publisher(
                 scope, publisher, scripts_dir, control, grant, test_grant, wt_root=wt_root)
-    registration = dict(scope, agents=nodes, retired_agents=[], issue_members=issue_members, scan_git_authorization=grant,
+    registration = dict(scope, agents=nodes, retired_agents=list(old.get("retired_agents", [])), issue_members=issue_members, scan_git_authorization=grant,
                         issue_public_to_workspace=issue_workspace,
                         bindings=dict(node_runtimes))
     if test_grant:
@@ -1373,7 +1395,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
     for key in ("activation", "embedded", "autopilot_id", "qa_autopilot_id", "qa_handoff_autopilot_id",
                 "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id",
                 "retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-                "retired_qa_handoff_autopilot_id",
+                "retired_qa_handoff_autopilot_id", "legacy_run_fence",
                 "general_patrol_agent_id", "paused_for_update",
                 "paused_for_update_ids", "operator_hold", "pause_protection", "work_window",
                 WORK_SCHEDULE_SYNCED, GENERAL_WORKSPACE_SYNCED):
@@ -1436,9 +1458,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
             "id": ids[test_name], "runtime_id": test_runtime["id"],
             "name": test_name, "max_concurrent_tasks": 1,
         }]
-    if dispatch_config_path.is_symlink() or (dispatch_config_path.exists() and dispatch_config_path.resolve() != dispatch_config_path):
-        raise ValueError("Redirected dispatch config file")
-    save(dispatch_config_path, embedded)
+    dispatch_config_path = write_config(home, embedded)
     final = render_dispatch(scope, name, embedded, scripts_dir=scripts_dir, config_file=dispatch_config_path)
     Path(node["instructions"]).write_text(final, encoding="utf-8")
     final_explore = render_explore(scope, explore_name, embedded, scripts_dir=scripts_dir, config_file=dispatch_config_path)
@@ -1473,9 +1493,10 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
             key: (lambda k=key, v=value: cli("issue", "metadata", "set", control, "--key", k, "--type", "string", "--value", v))
             for key, value in meta_updates.items()
         })
-    confirmed_control = cli("issue", "get", control) if (meta_updates or created_control) else item
+    with multica_api.uncached_reads():
+        confirmed_control = cli("issue", "get", control)
     metadata = confirmed_control.get("metadata") or {}
-    if (MERGE_SLOT_KEY in metadata or metadata.get("mtw_native_merge_policy") != merge_config or metadata.get("mtw_dispatcher_id") != dispatcher
+    if ((not force and MERGE_SLOT_KEY in metadata) or metadata.get("mtw_native_merge_policy") != merge_config or metadata.get("mtw_dispatcher_id") != dispatcher
             or metadata.get("mtw_native_scope") != scope_digest(scope)
             or metadata.get(WORK_SCHEDULE_KEY) != encoded_schedule):
         raise ValueError("Verify merge policy read-back failed")

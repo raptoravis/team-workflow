@@ -198,7 +198,8 @@ class DirectRefresh(unittest.TestCase):
         self.writes = []
         self.enterContext(patch.object(sync.api, "cli", self.cli))
         self.enterContext(patch.object(sync, "check_grant"))
-        self.enterContext(patch.object(node_refresh, "control"))
+        self.control_reader = node_refresh.control
+        self.control_check = self.enterContext(patch.object(node_refresh, "control"))
         self.enterContext(patch.object(sync.publication.work, "primary", return_value=self.home))
         self.enterContext(patch.object(sync.publication, "remote_head", return_value="b" * 40))
         self.enterContext(
@@ -304,6 +305,35 @@ class DirectRefresh(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.refresh()
         self.assertEqual(self.writes, [])
+
+    def test_checkpointed_force_can_publish_member_during_live_merge(self):
+        self.state["control_issue"] = "control"
+        self.state["embedded"]["dispatcher_agent"] = "dispatch"
+        scope = native_contract.scope_digest(self.state)
+        slot = json.dumps(dict(issue="delivery", ticket="verify-ticket", pr=9, verify="verify"))
+        control = dict(id="control", project_id="p", workspace_id="ws", status="cancelled",
+            creator_type="member", creator_id="admin", assignee_id=None,
+            description=native_contract.control_description(scope),
+            metadata={"mtw_native_scope": scope, "mtw_dispatcher_id": "dispatch",
+                      native_contract.MERGE_SLOT_KEY: slot})
+        self.control_check.side_effect = self.control_reader
+        before = copy.deepcopy(self.agent)
+
+        def remote(*args):
+            if args[:2] == ("issue", "get"):
+                self.assertEqual(args[2], "control")
+                return copy.deepcopy(control)
+            return self.cli(*args)
+
+        with patch.object(sync.api, "cli", remote):
+            with self.assertRaisesRegex(ValueError, "CONTROL changed"):
+                self.refresh()
+            self.assertEqual(self.agent, before)
+            with patch.object(sync, "active_checkpoint", return_value=object()):
+                self.assertEqual(self.refresh(), {"qa": "c" * 24})
+        self.assertEqual(sync.worker_release(self.agent), "c" * 24)
+        self.assertEqual(self.agent["status"], before["status"])
+        self.assertEqual(control["metadata"][native_contract.MERGE_SLOT_KEY], slot)
 
     def test_unapproved_members_drift_and_red_ci_do_not_publish(self):
         with patch.dict(self.binding, member_sync={}):

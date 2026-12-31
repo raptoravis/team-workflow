@@ -12,6 +12,7 @@ from multica_api import current_session, hydrate_instructions, load, parallel_ca
 from native_contract import LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, scope_digest
 from resources import SCOPE, admin_owned, check_trigger_owners, save
 from setup_workflow import matches_scope
+from force_update import active_checkpoint
 
 
 DEV_INTERVAL_MINUTES = 5
@@ -497,17 +498,52 @@ def known_prompts(lane, config):
     return prompts
 
 
-def reconcile_triggers(api, ap_id, spec, triggers, *, force=False):
+def reconcile_triggers(api, ap_id, spec, triggers, *, force=False, checkpoint=None, expected_rule=None):
+    def begin_change(expected):
+        if checkpoint is not None:
+            checkpoint.record_mutation(ap_id, expected=expected)
+
+    def add_expectation():
+        if "filters" in spec:
+            return {"trigger_add": {"kind": "webhook", "event_filters": spec["filters"], "enabled": True}}
+        return {"trigger_add": {"kind": "schedule", "cron_expression": spec["cron"],
+                                "timezone": "Asia/Shanghai", "enabled": True}}
+
+    def confirm_change(*, removed=None, updated=None, values=None, added=False):
+        if checkpoint is None:
+            return
+        with multica_api.uncached_reads():
+            detail = api("autopilot", "get", ap_id)
+        current, rows = detail["autopilot"], detail["triggers"]
+        if expected_rule is not None and any(current.get(key) != expected_rule.get(key) for key in (
+                "id", "workspace_id", "project_id", "title", "description", "execution_mode",
+                "assignee_id", "assignee_type", "created_by_type", "created_by_id")):
+            raise ValueError("Native Autopilot identity changed during trigger update")
+        if removed is not None and any(row.get("id") == removed for row in rows):
+            raise ValueError("Native trigger deletion was not confirmed")
+        if updated is not None:
+            found = [row for row in rows if row.get("id") == updated]
+            if len(found) != 1 or any(found[0].get(key) != value for key, value in values.items()):
+                raise ValueError("Native trigger update was not confirmed")
+        if added:
+            validate_schedule(rows, spec)
+        if current.get("status") == "paused":
+            checkpoint.record_pause(ap_id, detail)
+
     if not force:
         if not triggers:
+            begin_change(add_expectation())
             add_trigger(api, ap_id, spec)
+            confirm_change(added=True)
             triggers = api("autopilot", "get", ap_id)["triggers"]
         elif ("filters" not in spec and len(triggers) == 1 and triggers[0]["enabled"]
               and triggers[0]["timezone"] == "Asia/Shanghai"
               and triggers[0]["cron_expression"] in (
                   spec.get("legacy_crons") or ((spec["legacy_cron"],) if "legacy_cron" in spec else ())
               )):
+            begin_change({"trigger_update": {"id": triggers[0]["id"], "cron_expression": spec["cron"]}})
             api("autopilot", "trigger-update", ap_id, triggers[0]["id"], "--cron", spec["cron"])
+            confirm_change(updated=triggers[0]["id"], values={"cron_expression": spec["cron"]})
             triggers = api("autopilot", "get", ap_id)["triggers"]
         validate_schedule(triggers, spec)
         return triggers
@@ -517,24 +553,33 @@ def reconcile_triggers(api, ap_id, spec, triggers, *, force=False):
     mutated = False
     for t in triggers or []:
         if not keep or t.get("id") != keep.get("id"):
+            begin_change({"trigger_delete": t["id"]})
             api("autopilot", "trigger-delete", ap_id, t["id"])
+            confirm_change(removed=t["id"])
             mutated = True
     if not keep:
+        begin_change(add_expectation())
         add_trigger(api, ap_id, spec)
+        confirm_change(added=True)
         mutated = True
     elif kind == "webhook":
         if keep.get("event_filters") != spec["filters"] or keep.get("enabled") is not True:
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "filters.json"
                 path.write_text(json.dumps(spec["filters"]), encoding="utf8")
+                begin_change({"trigger_update": {"id": keep["id"], "event_filters": spec["filters"], "enabled": True}})
                 api("autopilot", "trigger-update", ap_id, keep["id"], "--event-filters-file", str(path), "--enabled")
+            confirm_change(updated=keep["id"], values={"event_filters": spec["filters"], "enabled": True})
             mutated = True
     else:
         if (keep.get("cron_expression") != spec["cron"]
                 or keep.get("timezone") != "Asia/Shanghai"
                 or keep.get("enabled") is not True):
+            begin_change({"trigger_update": {"id": keep["id"], "cron_expression": spec["cron"],
+                                              "timezone": "Asia/Shanghai", "enabled": True}})
             api("autopilot", "trigger-update", ap_id, keep["id"],
                 "--cron", spec["cron"], "--timezone", "Asia/Shanghai", "--enabled")
+            confirm_change(updated=keep["id"], values={"cron_expression": spec["cron"], "timezone": "Asia/Shanghai", "enabled": True})
             mutated = True
     fresh = api("autopilot", "get", ap_id)["triggers"] if mutated else list(triggers or [])
     validate_schedule(fresh, spec)
@@ -610,7 +655,11 @@ def _delete_extra_autopilot(extra, state, api):
                         for k in ("id", "title", "description", "assignee_id", "updated_at"))):
                 raise ValueError("自动化归属或共享设置已变化，取消删除")
             check_trigger_owners(detail.get("triggers") or [], state["owner"], extra["id"])
+            if execution_history(api, extra["id"]):
+                print("Keep extra autopilot with execution history", extra["id"])
+                return False
     api("autopilot", "delete", extra["id"], json_output=False)
+    return True
 
 
 def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
@@ -672,7 +721,13 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
         if title in (rsi_title, repair_title) or desc.startswith(("MTW_PROJECT_RSI ", "MTW_PROJECT_RSI_REPAIR ")):
             raise ValueError("存在未绑定的 RSI 规则，请先核对本项目的管理员缓存")
         if aid in recorded_ids and not ap.get("subscribers") and not ap.get("collaborators"):
-            extras.append(ap)
+            with multica_api.uncached_reads():
+                history = execution_history(api, aid)
+            if history:
+                print("Keep extra autopilot with execution history", aid,
+                      "unfinished=" + str(sum(row.get("status") not in TERMINAL for row in history)))
+            else:
+                extras.append(ap)
     return sorted(extras, key=lambda a: (a.get("title") or "", a["id"]))
 
 
@@ -802,7 +857,61 @@ def revise_record(ledger, prior, name, details):
     save(ledger.path, data)
 
 
-def retire_ci_rule(plan, api):
+def prepare_legacy_run_fence(home, state, plans, api):
+    """Fence only old schedulers without shared locking; never wait for their Runs."""
+    saved = state.get("legacy_run_fence", (state.get("embedded") or {}).get("legacy_run_fence", []))
+    if (not isinstance(saved, list) or any(
+            not isinstance(row, dict) or set(row) != {"autopilot_id", "run_ids"}
+            or not isinstance(row["autopilot_id"], str) or not row["autopilot_id"]
+            or not isinstance(row["run_ids"], list) or not row["run_ids"]
+            or any(not isinstance(rid, str) or not rid for rid in row["run_ids"])
+            for row in saved)):
+        raise ValueError("Invalid legacy Run migration fence")
+    fence = {}
+    for row in saved:
+        fence.setdefault(row["autopilot_id"], set()).update(row["run_ids"])
+    has_shared_lock = bool(state.get("qa_handoff_autopilot_id")
+                           or state.get("retired_qa_handoff_autopilot_id")
+                           or (state.get("embedded") or {}).get("unified_intake"))
+    lanes = set(LEGACY_RETIRE_LANES)
+    if not has_shared_lock:
+        lanes.update(("dev", "qa"))
+    record = active_checkpoint(home)
+    for lane in sorted(lanes):
+        plan = plans.get(lane)
+        if not plan or not plan.get("data"):
+            continue
+        rid = plan["id"]
+        with multica_api.uncached_reads():
+            detail = api("autopilot", "get", rid)
+            ap = detail["autopilot"]
+            expected = plan["data"]["autopilot"]
+            if any(ap.get(k) != expected.get(k) for k in (
+                    "id", "workspace_id", "project_id", "title", "description", "execution_mode",
+                    "assignee_id", "assignee_type", "created_by_type", "created_by_id")):
+                raise ValueError("Legacy Autopilot identity changed before migration")
+            if ap.get("status") == "active":
+                state["paused_for_update_ids"] = sorted(set(state.get("paused_for_update_ids", [])) | {rid})
+                save(Path(home) / "native.json", state)
+                if record is not None:
+                    record.record_pause(rid, detail)
+                api("autopilot", "update", rid, "--status", "paused")
+                detail = api("autopilot", "get", rid)
+                if record is not None:
+                    record.record_pause(rid, detail)
+            if detail["autopilot"].get("status") != "paused":
+                raise ValueError("Legacy Autopilot pause was not confirmed")
+            rows = execution_history(api, rid)
+        active = {row["id"] for row in rows if row.get("status") not in TERMINAL}
+        if active:
+            fence.setdefault(rid, set()).update(active)
+    if fence:
+        state["legacy_run_fence"] = [dict(autopilot_id=rid, run_ids=sorted(ids))
+                                     for rid, ids in sorted(fence.items())]
+        save(Path(home) / "native.json", state)
+
+
+def retire_ci_rule(plan, api, *, allow_running=False):
     """Preserve execution history. Never resume this rule with Dev or a work window."""
     rid = plan["id"]
     expected = plan["data"]["autopilot"]
@@ -818,7 +927,7 @@ def retire_ci_rule(plan, api):
 
     if status() == "active":
         api("autopilot", "update", rid, "--status", "paused")
-    if status() != "paused" or any(r["status"] not in TERMINAL for r in execution_history(api, rid)):
+    if status() != "paused" or (not allow_running and any(r["status"] not in TERMINAL for r in execution_history(api, rid))):
         raise ValueError("CI repair Autopilot is still active or has unfinished runs")
     return rid
 
@@ -867,7 +976,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
     )
     for retired_lane in LEGACY_RETIRE_LANES:
         if retired_lane in plans:
-            state[f"retired_{retired_lane}_autopilot_id"] = retire_ci_rule(plans[retired_lane], api)
+            state[f"retired_{retired_lane}_autopilot_id"] = retire_ci_rule(plans[retired_lane], api, allow_running=force)
             state.pop(plans[retired_lane]["spec"]["state_key"], None)
             plans = {lane: plan for lane, plan in plans.items() if lane != retired_lane}
             save(Path(home) / "native.json", state)
@@ -924,13 +1033,23 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             if initial in (None, "active") and (not quota_blocked or lane in PROJECT_REPORTS):
                 state["paused_for_update_ids"] = sorted(set(state.get("paused_for_update_ids", [])) | {ap_id})
             save(Path(home) / "native.json", state)
-        if plan["data"] is None or changed or not triggers:
+        if plan["data"] is None or changed or not triggers or force:
+            record = active_checkpoint(home)
             if ap["status"] == "active":
+                if record is not None:
+                    record.record_pause(ap_id, data)
                 api("autopilot", "update", ap_id, "--status", "paused")
+                if record is not None:
+                    with multica_api.uncached_reads():
+                        record.record_pause(ap_id, api("autopilot", "get", ap_id))
             if target_changed:
+                if record is not None:
+                    record.record_mutation(ap_id, expected={"rule": dict(desired, title=spec["title"])})
                 api("autopilot", "update", ap_id, "--title", spec["title"], "--description", spec["prompt"],
                     "--agent", assignee, "--mode", "run_only")
             elif changed:
+                if record is not None:
+                    record.record_mutation(ap_id, expected={"rule": {"title": spec["title"]}})
                 api("autopilot", "update", ap_id, "--title", spec["title"])
             data = api("autopilot", "get", ap_id)
             ap, triggers = data["autopilot"], data["triggers"]
@@ -939,6 +1058,9 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         if (ap.get("id") != ap_id or ap.get("project_id") != state["project"]
                 or ap.get("title") != spec["title"] or any(ap.get(k) != v for k, v in desired.items())):
             raise ValueError("Native Autopilot update was not confirmed")
+        record = active_checkpoint(home)
+        if record is not None and ap.get("status") == "paused":
+            record.record_pause(ap_id, data)
         if plan["record"] and (plan["record"]["name"] != spec["title"] or plan["record"]["details"] != desired):
             with state_lock:
                 revise_record(ledger, plan["record"], spec["title"], desired)
@@ -946,7 +1068,8 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             if ap.get("status") != "paused":
                 raise ValueError("Autopilot pause was not confirmed before scheduling")
         check_trigger_owners(triggers, state["owner"], ap_id)
-        triggers = reconcile_triggers(api, ap_id, spec, triggers, force=force)
+        triggers = reconcile_triggers(api, ap_id, spec, triggers, force=force,
+                                      checkpoint=active_checkpoint(home), expected_rule=ap)
         enable = initial in (None, "active") or ap_id in update_pauses
         if lane not in PROJECT_REPORTS:
             enable = not quota_blocked and not effective_hold and (enable or (resume and ap_id in resume_ids))
@@ -1017,8 +1140,12 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
                     if not matches(ap_id, current, expected):
                         return ap_id  # Never modify a repurposed rule.
                     api("autopilot", "update", ap_id, "--status", "paused")
-                    if api("autopilot", "get", ap_id)["autopilot"]["status"] != "paused":
+                    detail = api("autopilot", "get", ap_id)
+                    if detail["autopilot"]["status"] != "paused":
                         return ap_id
+                    record = active_checkpoint(home)
+                    if record is not None:
+                        record.record_pause(ap_id, detail)
             except Exception:
                 return ap_id
             return None
@@ -1043,9 +1170,8 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         for extra in extras:
             eid = extra["id"]
             print("Delete extra autopilot", extra.get("title", ""), eid)
-            deleted.append(eid)
             del_jobs[eid] = lambda row=extra: _delete_extra_autopilot(row, state, api)
-        parallel_calls(del_jobs)
+        deleted = [eid for eid, removed in parallel_calls(del_jobs).items() if removed]
         remaining = {a["id"] for a in api("autopilot", "list")["autopilots"]}
         if any(eid in remaining for eid in deleted):
             raise ValueError("Extra autopilot deletion not confirmed")

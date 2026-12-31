@@ -160,7 +160,7 @@ class NodeRefresh(unittest.TestCase):
         self.assertEqual(path.read_text(encoding="utf8"), target)
         self.assertEqual(other["status"], "working")
 
-    def test_force_reconciles_only_selected_nodes_without_task_or_handoff_reads(self):
+    def test_force_reconciles_only_selected_nodes_preserving_active_work(self):
         path, agent, target = self.stage_old()
         _, other, _ = self.stage_old("Featurebot")
         other_before = deepcopy(other)
@@ -177,7 +177,6 @@ class NodeRefresh(unittest.TestCase):
             self.assertNotEqual(path.read_text(encoding="utf8"), target)
             self.refresh(force=True)
             self.refresh(force=True)
-        self.assertFalse(any(a[:2] == ("agent", "tasks") for a in self.install.calls))
         self.assertEqual(len(self.writes()), 1)
         self.assertEqual(path.read_text(encoding="utf8"), target)
         self.assertEqual(agent["instructions"], target)
@@ -189,6 +188,47 @@ class NodeRefresh(unittest.TestCase):
         self.assertEqual(agent["status"], "working")
         self.assertEqual(other, other_before)
         self.assertEqual(self.install.autos, before)
+
+    def test_force_updates_during_merge_and_keeps_delivery_progress(self):
+        path, agent, target = self.stage_old()
+        agent["status"] = "working"
+        meta = self.install.issues["control"]["metadata"]
+        original_slot = json.dumps(dict(issue="task", ticket="live-verify", pr=7, verify="verify"))
+        meta[fixture.MERGE_SLOT_KEY] = original_slot
+        task = dict(id="task", project_id="project", status="in_progress", assignee_id="dispatch",
+                    metadata={"mtw_ticket": "live-verify", "mtw_native_claim": "original-claim"})
+        self.install.issues["task"] = task
+        self.tasks = [dict(id="live", agent_id="dispatch", status="running")]
+        schedule = deepcopy(self.install.autos)
+
+        def finish_delivery():
+            meta.pop(fixture.MERGE_SLOT_KEY, None)
+            task["metadata"]["mtw_merged"] = "7:merged-sha"
+            self.tasks[0]["status"] = "completed"
+
+        self.after_write = finish_delivery
+        self.refresh(force=True)
+        self.assertEqual(path.read_text(encoding="utf8"), target)
+        self.assertEqual(agent["instructions"], target)
+        self.assertEqual(agent["status"], "working")
+        self.assertNotIn(fixture.MERGE_SLOT_KEY, meta)
+        self.assertEqual(task["metadata"], {"mtw_ticket": "live-verify", "mtw_native_claim": "original-claim",
+                                         "mtw_merged": "7:merged-sha"})
+        self.assertEqual(self.tasks[0]["status"], "completed")
+        self.assertEqual(self.install.autos, schedule)
+
+    def test_force_keeps_live_merge_ticket_and_run_while_refreshing(self):
+        _, agent, target = self.stage_old()
+        meta = self.install.issues["control"]["metadata"]
+        slot = json.dumps(dict(issue="task", ticket="live-verify", pr=8, verify="verify"))
+        meta[fixture.MERGE_SLOT_KEY] = slot
+        self.install.issues["task"] = dict(id="task", project_id="project", status="in_review",
+            assignee_id="verify", metadata={"mtw_ticket": "live-verify", "mtw_native_claim": "original-claim"})
+        self.tasks = [dict(id="live", agent_id="verify", status="running")]
+        before = deepcopy((self.tasks, self.install.issues, self.install.autos))
+        self.refresh(force=True)
+        self.assertEqual(agent["instructions"], target)
+        self.assertEqual((self.tasks, self.install.issues, self.install.autos), before)
 
     def test_force_repairs_environment_only_without_exposing_unmanaged_values(self):
         self.state["managed_task_environment"] = {"GODEBUG": "tlsmlkem=0"}
@@ -243,8 +283,7 @@ class NodeRefresh(unittest.TestCase):
         _, agent, _ = self.stage_old("Featurebot")
         for record, delta in [(agent, dict(owner_id="other")), (agent, dict(runtime_id="other")),
                               (agent, dict(instructions="no scope")),
-                              (agent, dict(instructions=agent["instructions"].replace("清单模式=allow", "清单模式=deny"))),
-                              (self.install.issues["control"]["metadata"], {fixture.MERGE_SLOT_KEY: "pending"})]:
+                              (agent, dict(instructions=agent["instructions"].replace("清单模式=allow", "清单模式=deny")))]:
             with self.subTest(fields=tuple(delta)), patch.dict(record, delta), self.assertRaises(SystemExit):
                 self.refresh("scan", force=True)
         self.assertFalse(self.writes())

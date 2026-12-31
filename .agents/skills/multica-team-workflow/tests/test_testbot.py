@@ -334,6 +334,8 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         ]
         self.agent_updates = []
         self.issues, self.autos, self.triggers, self.runs = {}, {}, {}, {}
+        self.agent_tasks, self.issue_runs = {}, {}
+        self.api_revision = 0
         for mod in (native, provision):
             mock = patch.object(mod, "cli", side_effect=self.remote)
             mock.start()
@@ -366,6 +368,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def remote(self, *a, **kw):
+        self.api_revision += 1
         if a == ("user", "profile", "get"):
             return self.user
         if a == ("workspace", "member", "list"):
@@ -383,6 +386,8 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             return dict(agent_id=a[2], id=upload_id, avatar_url=agent["avatar_url"])
         if a[:2] == ("agent", "get"):
             return copy.deepcopy(next(x for x in self.agents if x["id"] == a[2]))
+        if a[:2] == ("agent", "tasks"):
+            return copy.deepcopy(self.agent_tasks.get(a[2], []))
         if a[:2] == ("agent", "create"):
             lines = a[a.index("--instructions") + 1].splitlines()
             role = "dispatch"
@@ -451,6 +456,8 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
             return copy.deepcopy(issue)
         if a[:2] == ("issue", "get"):
             return copy.deepcopy(self.issues[a[2]])
+        if a[:2] == ("issue", "runs"):
+            return copy.deepcopy(self.issue_runs.get(a[2], []))
         if a[:2] == ("issue", "list"):
             return {"issues": copy.deepcopy(list(self.issues.values())), "has_more": False}
         if a[:3] == ("issue", "label", "add"):
@@ -476,6 +483,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
                 created_by_type="member",
                 created_by_id="owner",
                 status="paused",
+                updated_at=f"2026-12-31T00:00:00.{self.api_revision:06d}Z",
             )
             self.autos[ap_id] = ap
             self.triggers[ap_id] = []
@@ -494,6 +502,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
                 ap["assignee_id"] = a[a.index("--agent") + 1]
             if "--mode" in a:
                 ap["execution_mode"] = a[a.index("--mode") + 1]
+            ap["updated_at"] = f"2026-12-31T00:00:00.{self.api_revision:06d}Z"
             return {"autopilot": copy.deepcopy(ap)}
         if a[:2] == ("autopilot", "trigger-add"):
             if "--event-filters-file" in a:

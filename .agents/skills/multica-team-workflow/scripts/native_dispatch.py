@@ -61,6 +61,7 @@ from feature_catalog import (
 from feishu_notify import FeishuNotifier, actionable_system_block, intervention_action
 from native import native_state
 from native_autopilots import DEV_INTERVAL_MINUTES, GENERAL_RULES, PROJECT_REPORTS, TERMINAL, execution_history, general_rule_matches, legacy_specs, rule_specs
+from dispatch_snapshot import DIRECTORY as DISPATCH_CONFIG_DIRECTORY, config_home
 from intake_handoff import parse_intake_receipt, parse_intake_requests
 import stage2_acceptance as stage2
 from native_contract import (
@@ -1517,6 +1518,30 @@ class NativeDispatcher:
             raise ValueError("CONTROL ownership metadata mismatch")
         self._control_meta = meta
         return item, meta
+
+    def _legacy_runs_pending(self):
+        fence = self.config.get("legacy_run_fence", [])
+        if (not isinstance(fence, list) or any(
+                not isinstance(row, dict) or set(row) != {"autopilot_id", "run_ids"}
+                or not isinstance(row["autopilot_id"], str) or not row["autopilot_id"]
+                or not isinstance(row["run_ids"], list) or not row["run_ids"]
+                or any(not isinstance(rid, str) or not rid for rid in row["run_ids"])
+                for row in fence)):
+            raise ValueError("Invalid legacy Run migration fence")
+        if fence and (not isinstance(self.config.get("owner"), str) or not self.config["owner"]):
+            raise ValueError("Legacy Run migration owner missing")
+        for entry in fence:
+            with multica_api.uncached_reads():
+                rule = self.io.cli("autopilot", "get", entry["autopilot_id"])["autopilot"]
+                if (rule.get("id") != entry["autopilot_id"] or rule.get("project_id") != self.project
+                        or rule.get("workspace_id") != self.workspace
+                        or rule.get("created_by_type") != "member"
+                        or rule.get("created_by_id") != self.config["owner"]):
+                    raise ValueError("Legacy Run migration rule identity changed")
+                runs = {row["id"]: row for row in execution_history(self.io.cli, entry["autopilot_id"])}
+            if any(rid not in runs or runs[rid].get("status") not in TERMINAL for rid in entry["run_ids"]):
+                return True
+        return False
 
     def _check_control_safe_for_write(self):
         _, meta = self._verify_control()
@@ -9192,6 +9217,11 @@ class NativeDispatcher:
         ws_token = multica_api.workspace_id.set(self.workspace)
         prof_token = multica_api.profile.set(self.config.get("profile") or None)
         try:
+            # Pre-shared-lock Runs keep their immutable old contract. New passes
+            # stay read-only until those exact Runs finish; no timeout can bypass it.
+            if self.mode != "audit" and self._legacy_runs_pending():
+                self.report["exit_reason"] = "legacy_runs_pending"
+                return self.report
             guard = self._check_control_safe_for_write()
             if guard and self.mode != "audit":
                 if (guard == "operator_hold" and self._control_meta.get("mtw_native_operator_hold") == "protection"):
@@ -9502,7 +9532,8 @@ def _resolve_trigger_mode(trigger, config, *, config_file=None):
                 lane_ids[val] = mode
         if config_file:
             cfg_path = Path(config_file).expanduser().resolve()
-            native_path = cfg_path.parent / "native.json"
+            home = config_home(cfg_path) if cfg_path.parent.name == DISPATCH_CONFIG_DIRECTORY else cfg_path.parent
+            native_path = home / "native.json"
             try:
                 if native_path.is_file() and not native_path.is_symlink() and native_path.resolve() == native_path:
                     state = multica_api.load(native_path)
@@ -9542,7 +9573,10 @@ def _run_dispatch(args):
     notifier = None
     notifier_error = None
     feishu_cfg_path = args.feishu_config or os.environ.get("MTW_FEISHU_CONFIG")
-    cache_dir = Path(args.config_file).expanduser().resolve().parent if args.config_file else None
+    cache_dir = None
+    if args.config_file:
+        config_file = Path(args.config_file).expanduser().absolute()
+        cache_dir = config_home(config_file) if config_file.parent.name == DISPATCH_CONFIG_DIRECTORY else config_file.resolve().parent
     try:
         notifier = FeishuNotifier.from_cache_dir(
             cache_dir,

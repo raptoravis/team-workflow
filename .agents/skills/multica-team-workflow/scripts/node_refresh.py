@@ -12,6 +12,8 @@ import multica_api as api
 import native
 import provision
 from installation_lock import installation_lock
+from force_update import execution_checkpoint
+from dispatch_snapshot import config_path, read_config
 from installation_sets import descriptor, host_name
 from naming import local_name
 from native_autopilots import GENERAL_RULES, general_rule_assignee, plan_rules, validate_schedule
@@ -47,7 +49,7 @@ def installation(home, repo, set_id):
     require(manifests[0].name == f"local-node-{state['member']}.json"
             and state["workflow_version"] == WORKFLOW_VERSION and state["repository"] == repository_id(repo)
             and state["installation_mode"] == "admin" and state["set_id"] == set_id
-            and Path(state["repo_dir"]) == repo and state["embedded"] == read(home, "dispatch-config.json")
+            and Path(state["repo_dir"]) == repo and state["embedded"] == read_config(home, state)
             and state["embedded"]["native_scope"] == scope_digest(state)
             and state["embedded"]["control_issue"] == state["control_issue"]
             and not any(state.get(k) for k in ("pending_registration", "pending_runtime_updates",
@@ -95,10 +97,10 @@ def render(home, state, workers, node, scripts):
         return text
     if role == "dispatch":
         return native.render_dispatch(state, name, state["embedded"], scripts_dir=scripts,
-                                      config_file=home / "dispatch-config.json")
+                                      config_file=config_path(home, state["embedded"]))
     if role == "explore":
         return native.render_explore(state, name, state["embedded"], scripts_dir=scripts,
-                                     config_file=home / "dispatch-config.json")
+                                     config_file=config_path(home, state["embedded"]))
     if role in ("scan", "feature", "test", "testcase"):
         scan = native.scan_authorization(state, state["owner"], state, None)
         test = native.test_authorization(state, state["owner"], state, None) if role in ("test", "testcase") else None
@@ -108,7 +110,7 @@ def render(home, state, workers, node, scripts):
     return native.render_admin_node(state, node, scripts_dir=scripts, HOME=home, SCOPE=scope_digest(state))
 
 
-def control(state):
+def control(state, *, force=False):
     iid = state["control_issue"]
     item = api.cli("issue", "get", iid)
     meta = item.get("metadata") or {}
@@ -117,7 +119,7 @@ def control(state):
             and item.get("workspace_id") == state["workspace"]
             and meta.get("mtw_native_scope") == scope_digest(state)
             and meta.get("mtw_dispatcher_id") == state["embedded"]["dispatcher_agent"]
-            and MERGE_SLOT_KEY not in meta and not meta.get("mtw_admin_transfer")
+            and (force or MERGE_SLOT_KEY not in meta) and not meta.get("mtw_admin_transfer")
             and not meta.get("mtw_native_maintenance"), "CONTROL changed, merging or under maintenance")
 
 
@@ -189,7 +191,7 @@ def plan_changes(home, state, workers, roles, scripts, *, force, render_node, au
         "authority": authority,
         "workflow": lambda: verify_workflow(api.cli, state, read(home, "resources.json")),
         "rules": lambda: rules(home, state),
-        "control": lambda: control(state),
+        "control": lambda: control(state, force=force),
         "project": lambda: api.cli("project", "get", project),
         "runtimes": lambda: api.cli("runtime", "list"),
     }
@@ -276,7 +278,7 @@ def publish(state, change, *, force=False):
         # A run keeps its pinned release. Only the next run reads the new instructions.
         # Force additionally reconciles managed settings.
         with api.uncached_reads():
-            api.parallel_reads({"control": lambda: control(state), "agent": lambda: provision.refresh_agent(agent)})
+            api.parallel_reads({"control": lambda: control(state, force=force), "agent": lambda: provision.refresh_agent(agent)})
     if change.flags:
         # A lost response may already have applied the change. Always verify, never replay.
         use_file = change.flags[0] == "--instructions-file"
@@ -331,29 +333,30 @@ def refresh(home, repo, set_id, requested, *, apply=False, force=False):
         )
         api.workspace_id.set(state["workspace"])
         api.profile.set(state.get("profile") or None)
-        scripts = runtime_scripts(home, apply=False)
-        changes = inspect(home, state, workers, roles, scripts, force=force)
-        wd_active = (home / "watchdog-binding.json").is_file() and ("dispatch" in roles or requested == "all")
-        gp_active = (home / "general-patrol-binding.json").is_file() and ("general" in roles or requested == "all")
-        if wd_active:
-            from force_reconcile import sync_watchdog
-            sync_watchdog(home, state, scripts, api.cli, apply=False, force=force)
-        if gp_active:
-            from force_reconcile import sync_general_patrol
-            sync_general_patrol(home, state, scripts, api.cli, apply=False, force=force)
-        for change in changes:
-            print("Update", change.agent["name"], change.agent["status"])
-        from member_sync import manual
-        manual(home, state, workers, roles, Path(__file__).resolve().parents[1], scripts.parent.name, apply)
-        if apply and (changes or wd_active or gp_active):
-            require(runtime_scripts(home, apply=True) == scripts, "Runtime changed after preview")
-            for change in changes:
-                publish(state, change, force=force)
+        with execution_checkpoint(home, state, api.cli, enabled=apply and force):
+            scripts = runtime_scripts(home, apply=False)
+            changes = inspect(home, state, workers, roles, scripts, force=force)
+            wd_active = (home / "watchdog-binding.json").is_file() and ("dispatch" in roles or requested == "all")
+            gp_active = (home / "general-patrol-binding.json").is_file() and ("general" in roles or requested == "all")
             if wd_active:
                 from force_reconcile import sync_watchdog
-                sync_watchdog(home, state, scripts, api.cli, apply=True, force=force)
+                sync_watchdog(home, state, scripts, api.cli, apply=False, force=force)
             if gp_active:
                 from force_reconcile import sync_general_patrol
-                sync_general_patrol(home, state, scripts, api.cli, apply=True, force=force)
-        print("Applied" if apply else "Preview", scripts.parent.name, len(changes), "nodes",
-              round(time.monotonic() - start, 2), "seconds")
+                sync_general_patrol(home, state, scripts, api.cli, apply=False, force=force)
+            for change in changes:
+                print("Update", change.agent["name"], change.agent["status"])
+            from member_sync import manual
+            manual(home, state, workers, roles, Path(__file__).resolve().parents[1], scripts.parent.name, apply)
+            if apply and (changes or wd_active or gp_active):
+                require(runtime_scripts(home, apply=True) == scripts, "Runtime changed after preview")
+                for change in changes:
+                    publish(state, change, force=force)
+                if wd_active:
+                    from force_reconcile import sync_watchdog
+                    sync_watchdog(home, state, scripts, api.cli, apply=True, force=force)
+                if gp_active:
+                    from force_reconcile import sync_general_patrol
+                    sync_general_patrol(home, state, scripts, api.cli, apply=True, force=force)
+            print("Applied" if apply else "Preview", scripts.parent.name, len(changes), "nodes",
+                  round(time.monotonic() - start, 2), "seconds")

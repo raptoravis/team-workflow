@@ -1759,7 +1759,7 @@ def _resolve_multica_member(ref, ws_members):
 
 
 def _load_native_context(home):
-    for name in ("native.json", "dispatch-config.json", "team.json"):
+    for name in ("native.json", "team.json"):
         p = home / name
         if p.exists():
             data = json.loads(p.read_text(encoding="utf-8-sig"))
@@ -2730,7 +2730,7 @@ def configure_general(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state-dir", required=True, help="Local MTW cache directory containing native.json / dispatch-config.json")
+    parser.add_argument("--state-dir", required=True, help="Local MTW cache directory containing native.json")
     parser.add_argument("--general", action="store_true", help="Configure dedicated Generalbot Feishu push (general-feishu-notify.json)")
     parser.add_argument("--setup-guide", action="store_true", help="Run interactive guided setup to bind Feishu group chat alerts")
     parser.add_argument("--discover-chats", action="store_true", help="List Feishu groups and members visible to the configured app (read-only)")

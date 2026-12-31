@@ -287,7 +287,9 @@ class ExternalIntakeTest(unittest.TestCase):
         self.assertEqual(self.item["assignee_id"], "dev-1")
 
     def test_installed_entrypoint_only_returns_short_receipt(self):
-        (self.home / "dispatch-config.json").write_text(json.dumps(self.cfg), encoding="utf-8")
+        (self.home / "native.json").write_text(json.dumps({"embedded": self.cfg}), encoding="utf-8")
+        # The historical shared file is not authoritative for this installed consumer.
+        (self.home / "dispatch-config.json").write_text('{"workspace":"obsolete"}', encoding="utf-8")
         output = io.StringIO()
         with (patch.object(intake, "installed_home", return_value=self.home),
               patch.object(intake.multica_api, "cli", self.api),

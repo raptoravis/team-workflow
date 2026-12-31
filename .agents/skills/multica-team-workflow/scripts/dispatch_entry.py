@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 import multica_api as api
+from dispatch_snapshot import config_path, read_config
 from native_contract import DISPATCH_TRIGGERS, scope_digest
 from native_dispatch import main as dispatch
 from runtime_bundle import installed_home
@@ -80,14 +81,14 @@ def main():
         if not home:
             raise ValueError("Requires installed release")
         state = api.load(home / "native.json")
-        config = home / "dispatch-config.json"
-        if config.resolve() != config or api.load(config) != state["embedded"]:
-            raise ValueError("Inconsistent dispatcher release")
+        read_config(home, state)
+        config = config_path(home, state["embedded"])
         api.workspace_id.set(state["workspace"])
         api.profile.set(state["embedded"].get("profile") or None)
         trigger = route(state, os.environ, api.cli)
     except Exception as error:
-        print("MTW_DISPATCH_ERROR daemon_identity", type(error).__name__, file=sys.stderr)
+        print("MTW_DISPATCH_ERROR daemon_identity", type(error).__name__,
+              "check installation / run full update (--force --apply)", file=sys.stderr)
         return 1
     return dispatch(["--config-file", str(config), "--trigger", *trigger])
 
