@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 223,
+  "final": "已完成并提交至本地分支 `multica/installation-lock-wait`，提交为 `b0ab0e9`，未推送。\n\n- 新增 keyword-only `wait_for_release=False`，默认仍立即报错。\n- 等待模式仅重试锁竞争，采用 120 秒截止时间及 1 至 8 秒指数退避。\n- 获锁后复核路径和文件身份，确保业务体只执行一次、异常原样传播、退出释放锁。\n\nWindows 环境下 **9 项相关测试全部通过**，其中新增 5 项回归测试。\n\n已核实 `USER-OWNED` 注释和 `ops-notes.txt` 保持原样，均未纳入提交。",
+  "usage": {
+    "input_tokens": 549622,
+    "cached_input_tokens": 522154,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 7398,
+    "reasoning_output_tokens": 2164
+  }
+}

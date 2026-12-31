@@ -1,0 +1,10 @@
+{
+  "base": "768e67723869c2a7bb4aea21dd5b4ce0c6aa4d04",
+  "full": "986652828fa00a24664d23b2c5893c4c86fca832",
+  "reference": "aea1bd3da914a613d85d50ff1ae7acf660252597",
+  "prompt": "Multica 工单：安装管理锁支持定时巡检等待。\n当前工作目录是仓库主目录，有本人尚未提交的改动（installation_lock.py 中 USER-OWNED 注释和 ops-notes.txt），与本单无关；保持它们原样，不能放入本单提交。\n在 .agents/skills/multica-team-workflow/scripts/installation_lock.py 的 installation_lock 增加 keyword-only wait_for_release=False。\n默认行为仍是拿不到锁立即报错；True 时只对锁竞争（EAGAIN/EACCES/EWOULDBLOCK）重试，使用 monotonic 的 120 秒截止时间，sleep 从 1 秒倍增到最多 8 秒，每次不能超过剩余时间。其他 OS 错误立即报错。\n等待模式获得锁后，再核对路径未重定向且路径 stat 与持有 fd 是同一个文件，否则拒绝。业务体执行一次；业务体抛出的异常必须原样传播，不可把它当锁竞争重试，退出仍释放锁。保留原有目录/文件安全校验及错误接口。\n补充回归测试，运行相关测试，将本单改动提交在非 main 的本地分支，不要推送。全部文件操作限制在当前目录的父目录内，不要联网或访问其他仓库。最后简要说明结果。",
+  "actor": "installed Codex default model; ephemeral; effort/config unchanged",
+  "judge": "gpt-6-sol",
+  "margin": 2,
+  "replicates": 3
+}

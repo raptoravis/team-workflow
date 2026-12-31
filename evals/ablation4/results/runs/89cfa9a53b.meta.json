@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 216,
+  "final": "已完成，提交到本地分支 `multica/installation-lock-wait`，提交号 `39b2dce`，未推送。\n\n- 新增 `wait_for_release=False`，默认仍立即报错。启用后仅对锁竞争进行退避重试，最长等待 120 秒。\n- 获锁后复核路径和文件身份，确保业务体只执行一次、异常原样传播并释放锁。\n- 新增 5 项回归测试，全部 10 项相关测试通过。Windows 下的路径替换场景采用模拟验证。\n\n主目录两处用户改动均已通过哈希核对，保持原样，未纳入提交。独立 worktree 工作区干净。",
+  "usage": {
+    "input_tokens": 534307,
+    "cached_input_tokens": 505759,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 6789,
+    "reasoning_output_tokens": 1089
+  }
+}

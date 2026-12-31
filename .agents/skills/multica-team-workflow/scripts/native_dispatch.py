@@ -754,6 +754,7 @@ class NativeDispatcher:
         self._worker_profiles = {}
         self._selection = {}
         self._assigned_files = {}
+        self._overlap_waits = []
         self._control_meta = {}
         self._dev_bypasses = 0
         self._maintenance = ""
@@ -6442,6 +6443,47 @@ class NativeDispatcher:
             remaining.remove(item["id"])
             yield item, oldest is not None and age_key(oldest) < age_key(item)
 
+    def _explain_overlap_waits(self):
+        for item, stage, (earlier, count) in self._overlap_waits:
+            if self.writes >= self.write_limit:
+                return
+            iid = item["id"]
+            phase = "独立评审" if stage == "mtw:review:pending" else "第一阶段验证"
+            refs = "、".join(f"`{ref}`" for ref in earlier[:8])
+            if len(earlier) > 8:
+                refs += f"等 {len(earlier)} 张工单"
+            body = (f"【调度等待】本轮未派发{phase}：本单与 {refs} 有 {count} 个候选文件重叠，调度会串行处理。\n\n"
+                    "相关候选不再重叠、离开保护阶段，或自最后更新满 30 分钟后，Dispatch 会重新检查派发条件。"
+                    "无需手动改状态或重跑。")
+            try:
+                comments = self.io.cli("issue", "comment", "list", iid, "--roots-only")
+                if not isinstance(comments, list):
+                    raise RuntimeError("Overlap notice comments unavailable")
+                if any(row.get("content") == body for row in comments):
+                    continue
+                with multica_api.uncached_reads():
+                    fresh = self._get_issue(iid)
+                if (fresh.get("project_id") != self.project or fresh.get("status") != "in_review"
+                        or fresh.get("assignee_id") or fresh.get("blocked_count")
+                        or issue_labels(fresh) != issue_labels(item)
+                        or issue_meta(fresh).get("mtw_native_scope") != self.scope
+                        or issue_meta(fresh).get("mtw_candidate") != issue_meta(item).get("mtw_candidate")):
+                    continue
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                self._note("overlap_notice_pending", issue=iid)
+                continue
+            if self._check_control_safe_for_write() or self._maintenance:
+                return
+            key = _evidence_digest(compact_json([iid, stage, earlier, count]))
+            self._consume_write()
+            try:
+                reply = self.io.cli("issue", "comment", "add", iid, "--content-stdin", "--idempotency-key",
+                                    "mtw-overlap-" + key, stdin=body)
+                if not isinstance(reply, dict) or not reply.get("id") or reply.get("issue_id", iid) != iid:
+                    raise RuntimeError("Overlap notice not confirmed")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                self._note("overlap_notice_pending", issue=iid)
+
     def _dispatch_dev_items(self, unassigned, overlaps, *, pending_intake=None):
         for item, bypass in self._dev_dispatch_order(unassigned, stages_only=pending_intake is not None):
             with self._isolate_issue(item):
@@ -6467,6 +6509,8 @@ class NativeDispatcher:
                     if conflict:
                         earlier, count = conflict
                         self._note("wait_overlap", issue=item["id"], earlier=earlier, files=count)
+                        if self.runtime_home and not self.dry_run:
+                            self._overlap_waits.append((item, stage, conflict))
                         self.report["waiting"] += 1
                         continue
 
@@ -9262,6 +9306,7 @@ class NativeDispatcher:
                     if drain:
                         self._check_drain_qa_pool(open_issues)
                     self._run_dev_lane(open_issues)
+                    self._explain_overlap_waits()
                     if self.runtime_home and not self.dry_run:
                         from worktree_recovery import sweep
                         recovered = sweep(self.runtime_home, self.io.cli, self.scope)

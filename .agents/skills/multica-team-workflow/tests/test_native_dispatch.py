@@ -257,6 +257,8 @@ class FakeIO:
             if "--active" in args:
                 rows = [r for r in rows if r["status"] not in nd.RUN_TERMINAL]
             return copy.deepcopy(rows)
+        if args[:3] == ("issue", "comment", "list"):
+            return copy.deepcopy(list(self.comments.get(args[3], {}).values()))
         if args[:3] == ("issue", "comment", "add"):
             iid = args[3]
             key = args[args.index("--idempotency-key") + 1]

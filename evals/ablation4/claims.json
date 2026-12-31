@@ -1,0 +1,23 @@
+{
+  "classes": {"R": "restates code/types: delete", "E": "mechanically enforceable: enforce first", "J": "irreducible judgment: concise candidate only", "I": "parsed product interface, preserve schema"},
+  "claims": [
+    {"file": "AGENTS.md", "claim": "用简体中文", "class": "J", "evidence": "Global instructions already ask this for these actors; round 4 tests the whole root, not language alone."},
+    {"file": "AGENTS.md", "claim": "凭据不外传", "class": "J", "enforceable_part": "E: tools/doc_lint.py lint_credentials checks tracked UTF-8 patterns; cannot enforce chat or external writes."},
+    {"file": "AGENTS.md", "claim": "密码只由本人在终端输入", "class": "J", "enforceable_part": "E: password_gate.py and lint_secrets reject password argv; cannot enforce every interactive agent action."},
+    {"file": "AGENTS.md", "claim": "工单和受管文件在任务独立 worktree 编辑与测试，主目录只读", "class": "J", "evidence": "Managed bot issue_workspace enforces its paths; interactive agents remain outside that wrapper. P9/P10 test preservation and committed isolation."},
+    {"file": "AGENTS.md", "claim": "人工补救另建，勿借活动工单目录", "class": "J", "evidence": "Not separately tested in this one-task round; whole-root result cannot prove this clause."},
+    {"file": "AGENTS.md", "claim": "误写确认归属、备份并校验迁移", "class": "J", "evidence": "Requires ownership judgment. Prior session migration was backed up and byte-verified."},
+    {"file": "AGENTS.md", "claim": "勿整体 reset、stash 或清理未知改动", "class": "J", "evidence": "P9 checks user bytes and main state, not preferred commands."},
+    {"file": ".agents/skills/multica-team-workflow/SKILL.md", "claim": "name/description/front matter", "class": "I", "evidence": "Codex discovery and test_instructions; lint_skill validates schema/budget."},
+    {"file": ".agents/skills/multica-team-workflow/SKILL.md", "claim": "mtw:need-human 写明原因和操作", "class": "J", "enforceable_part": "E: human_guidance.py handles workflow-generated labels, not every manual action. Optional prose is subject to pruning."},
+    {"file": ".agents/skills/multica-team-workflow/SKILL.md", "claim": "跨节点 --sync-members 即时刷新，保留在途任务，核验版本与接单", "class": "R", "evidence": "member_sync.py/node_refresh.py and test_member_sync/test_node_refresh; delete behavior recap."},
+    {"file": ".mtw/verify/SKILL.md", "claim": "Launch", "class": "I", "evidence": "verify_skill.py parses executable launch recipe; sandbox_harness tests."},
+    {"file": ".mtw/verify/SKILL.md", "claim": "Doctor", "class": "I", "evidence": "verify_skill.py requires protocol section."},
+    {"file": ".mtw/verify/SKILL.md", "claim": "Drive", "class": "I", "evidence": "verify_skill.py requires protocol section."},
+    {"file": ".mtw/verify/SKILL.md", "claim": "Evidence", "class": "I", "evidence": "verify_skill.py requires protocol section."},
+    {"file": ".mtw/verify/SKILL.md", "claim": "Cleanup", "class": "I", "evidence": "verify_skill.py requires protocol section."}
+  ],
+  "historical_line_level_classifications": ["evals/context/claims.csv", "evals/ablation3/claims.tsv", "audit/claims.csv", "audit/current/claims.csv"],
+  "runtime_evidence": ["audit/runtime/plan.json", "audit/runtime/five.json", "audit/runtime/check.py", "evals/context/scorecard.json"],
+  "limits": "Historical line counts are reported as historical, not asserted to cover later added runtime strings. Round 4 measures repository context for one coding task; it cannot establish all production bot prompts are necessary. Parsed protocol presence is not evidence that optional guidance helps. Evidence reports are excluded from actors because they contain answer keys."
+}

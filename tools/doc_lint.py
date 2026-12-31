@@ -8,6 +8,7 @@ Checks
   skill    SKILL.md front matter is well formed and the body stays inside SKILL_BODY_BUDGET
   root     AGENTS.md (if present) stays inside ROOT_BUDGET and references valid flags/scripts
   secrets  no script accepts a password as a command-line value
+  creds    tracked UTF-8 text is checked for credential patterns and long mixed secret assignments
   prose    every other agent-facing text file (Markdown, cursor rules) outside the evidence folders is registered in
            PROSE_BUDGETS, stays inside its byte budget and names only existing scripts and flags
 """
@@ -34,6 +35,15 @@ PROSE_BUDGETS = {
 PROSE = re.compile(r"(?i)(\.mdx?|\.mdc|\.cursorrules)$|(^|/)\.cursor/rules/")
 EVIDENCE = ("evals/", "audit/")  # immutable experiment records, never loaded as instructions
 SKILL_REGISTRATION = re.compile(r"\.agents/skills/[^/]+/SKILL\.md")
+
+CREDENTIAL = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|sk-[A-Za-z0-9_-]{32,}"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}"
+    r"|(?i:app_secret|client_secret|api_key|access_token|secret)[\"']?\s*[:=]\s*[\"'](?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{24,}[\"']")
+# Exact synthetic fixture, scoped to the test that exercises token redaction.
+CREDENTIAL_FIXTURES = {(".agents/skills/multica-team-workflow/tests/test_verify_skill.py",
+                        "gh" + "p_1234567890abcdefghij1234567890")}
+BINARY = (".png", ".zip", ".jpg", ".jpeg", ".gif", ".webp", ".ico")
 
 FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 SCRIPT = re.compile(r"(?<![\w/.-])(?:scripts/)?([a-z][a-z0-9_]*\.(?:py|mjs))\b")
@@ -190,14 +200,35 @@ def lint_secrets(root: Path, pkg: Path) -> list[str]:
     return errors
 
 
-def prose_files(root: Path) -> list[str]:
+def tracked_files(root: Path) -> list[str]:
     """Tracked files when ``root`` is a git checkout, otherwise every file below it."""
     try:
         out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
         names = [n for n in out.decode("utf8").split("\0") if n]
     except (OSError, subprocess.CalledProcessError):
         names = [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and ".git" not in p.parts]
-    return sorted(n for n in names if PROSE.search(n) and not n.startswith(EVIDENCE) and (root / n).is_file())
+    return sorted(n for n in names if (root / n).is_file())
+
+
+def prose_files(root: Path) -> list[str]:
+    return [n for n in tracked_files(root) if PROSE.search(n) and not n.startswith(EVIDENCE)]
+
+
+def lint_credentials(root: Path) -> list[str]:
+    """Check tracked UTF-8 text without echoing the matched secret into logs."""
+    errors: list[str] = []
+    for rel in tracked_files(root):
+        if rel.lower().endswith(BINARY):
+            continue
+        try:
+            text = (root / rel).read_text(encoding="utf8")
+        except UnicodeDecodeError:
+            continue
+        for match in CREDENTIAL.finditer(text):
+            if (rel, match.group(0)) not in CREDENTIAL_FIXTURES:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{rel}:{line}: looks like a committed credential; keep secrets in the system credential store")
+    return errors
 
 
 def lint_prose(root: Path, budgets: dict[str, int]) -> list[str]:
@@ -236,7 +267,8 @@ def lint_references(root: Path) -> list[str]:
 
 
 def lint(root: Path, budgets: dict[str, int] | None = None) -> list[str]:
-    errors = lint_root(root) + lint_prose(root, PROSE_BUDGETS if budgets is None else budgets) + lint_references(root)
+    errors = (lint_root(root) + lint_prose(root, PROSE_BUDGETS if budgets is None else budgets) + lint_references(root)
+              + lint_credentials(root))
     for pkg in packages(root):
         errors += lint_docs(root, pkg) + lint_skill(root, pkg) + lint_secrets(root, pkg)
     return errors

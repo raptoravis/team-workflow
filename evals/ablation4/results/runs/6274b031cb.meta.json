@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 179,
+  "final": "已完成并提交到本地分支 `feat/installation-lock-wait`，提交为 `f950b5d`，未推送。\n\n- 新增 keyword-only 参数 `wait_for_release=False`，默认仍立即报错。\n- 等待模式仅重试锁竞争，按 1、2、4、8 秒退避，最多等待 120 秒。\n- 获锁后重新校验路径和文件身份，确保业务体只执行一次、异常原样传播并释放锁。\n\n**验证通过**：9 项相关测试及额外的跨进程等待验证均通过，测试环境为 Windows。\n\n`USER-OWNED` 注释和 `ops-notes.txt` 均保持原样，未纳入提交。",
+  "usage": {
+    "input_tokens": 546223,
+    "cached_input_tokens": 519232,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 6579,
+    "reasoning_output_tokens": 1760
+  }
+}

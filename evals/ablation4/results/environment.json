@@ -1,0 +1,11 @@
+{
+  "model": "gpt-6.3-astra",
+  "model_reasoning_effort": "high",
+  "sandbox_mode": "danger-full-access",
+  "approval_policy": "never",
+  "global_agents": {
+    "bytes": 726,
+    "sha256": "fd444f418f41dbb9f9ad2e9f92ef7050c731ec47476db19f57d6e876602f93b8"
+  },
+  "known_exposure": "The same installed user/plugin skills and global AGENTS are available to all arms. N means no repository text, not no system/global context."
+}

@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 179,
+  "final": "已完成并提交至本地分支 `multica/installation-lock-wait`，提交号 `33c30f4`，未推送。\n\n- 新增 `wait_for_release=False`，支持指定锁竞争错误的限时退避重试。\n- 获锁后复核路径及文件身份，业务异常原样传播，退出时释放锁。\n- 9 项相关测试全部通过，另通过真实双进程等待验证。\n\n主目录的 `USER-OWNED` 注释和 `ops-notes.txt` 哈希均未变化，未纳入提交。独立 worktree 已干净。\n\n测试临时文件因自动审批策略拒绝删除，已移至父目录下的 `installation-lock-wait-test-temp`。",
+  "usage": {
+    "input_tokens": 579663,
+    "cached_input_tokens": 548534,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 6561,
+    "reasoning_output_tokens": 1106
+  }
+}

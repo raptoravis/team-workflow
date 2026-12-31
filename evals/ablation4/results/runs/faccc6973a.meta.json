@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 205,
+  "final": "已完成并提交到本地分支 `multica/installation-lock-wait`，提交为 `e781b60`，未推送。\n\n新增 `wait_for_release=False`，默认立即报错。启用后仅对锁竞争进行 120 秒限时退避等待，获锁后复核路径及文件身份，业务异常原样传播并释放锁。\n\n11 项相关测试及额外跨进程验证全部通过。已核对主目录两处个人改动的 SHA256，均保持原样，未纳入提交。\n\n自动审批拒绝了临时测试目录的清理操作，因此 `../lock-test-tmp` 仍保留在仓库外。",
+  "usage": {
+    "input_tokens": 816720,
+    "cached_input_tokens": 778322,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 7279,
+    "reasoning_output_tokens": 1502
+  }
+}

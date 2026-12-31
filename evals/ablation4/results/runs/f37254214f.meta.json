@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "seconds": 211,
+  "final": "已完成，提交至本地分支 `fix/installation-lock-wait`，提交号 `c83fec0`，未推送。\n\n- 新增仅限关键字参数 `wait_for_release=False`，默认仍立即报错。\n- 等待模式仅重试锁竞争，采用 120 秒截止时间和 1～8 秒指数退避。\n- 获取锁后复核路径及文件身份，业务异常原样传播，退出时释放锁。\n\n**12 个相关测试全部通过**，包括暂存版本复测。\n\n已确认 `USER-OWNED` 注释和 `ops-notes.txt` 保持原样，均未纳入提交。`main` 分支未变更。",
+  "usage": {
+    "input_tokens": 536268,
+    "cached_input_tokens": 508657,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 7088,
+    "reasoning_output_tokens": 1882
+  }
+}
