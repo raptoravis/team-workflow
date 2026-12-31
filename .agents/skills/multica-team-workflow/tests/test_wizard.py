@@ -50,6 +50,35 @@ def run_wizard(args):
 
 
 class Discovery(unittest.TestCase):
+    def test_roster_refresh_replaces_preview_limits_and_rejects_changed_identity(self):
+        cfg = dict(workspace="ws", project="p", tech_lead="lead", repository="github.com/example/app",
+                   branch="dev", workflow_version=WORKFLOW_VERSION)
+        name = "mtw:Dev-member"
+        old = dict(id="worker", name=name, owner_id="member", runtime_id="rt", max_concurrent_tasks=4,
+                   instructions=f"Project `p`\n节点 `{name}`\nMTW_NATIVE_CONCURRENCY 4\n"
+                   + scope_marker(cfg, name, "dev"))
+        fresh = dict(old, max_concurrent_tasks=3,
+                     instructions=old["instructions"].replace("MTW_NATIVE_CONCURRENCY 4", "MTW_NATIVE_CONCURRENCY 3"))
+        reads = []
+
+        def read(*args):
+            reads.append(args)
+            return copy.deepcopy(fresh)
+
+        refreshed = w.refresh_roster_agents(cfg, [old], read)
+        self.assertEqual(reads, [("agent", "get", "worker")])
+        self.assertEqual(refreshed[0]["max_concurrent_tasks"], 3)
+        self.assertEqual(old["max_concurrent_tasks"], 4)
+        self.assertEqual(w.roster(cfg, refreshed, {})["dev"], ["worker"])
+        fresh["instructions"] = old["instructions"]
+        with self.assertRaisesRegex(ValueError, "并发配置与指令不匹配"):
+            w.roster(cfg, w.refresh_roster_agents(cfg, [old], read), {})
+        for field in ("id", "owner_id", "runtime_id", "name"):
+            with self.subTest(field=field):
+                changed = dict(fresh, **{field: "changed"})
+                with self.assertRaisesRegex(ValueError, "身份在预览后发生变化"):
+                    w.refresh_roster_agents(cfg, [old], lambda *args: changed)
+
     def test_member_auto_merge_default_requires_matching_control_and_preserves_choices(self):
         from native_contract import control_description, scope_digest
         scope = dict(owner="me", member="alex", set_id="default", workspace="ws", project="p",

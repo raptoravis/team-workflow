@@ -52,6 +52,54 @@ class CreatorRoutingTests(unittest.TestCase):
         io.runs[item["id"]] = [dict(id="human-run", agent_id="agent-dev", status="completed")]
         return cfg, io, item
 
+    def test_creator_concurrency_drift_reports_exact_limits_and_recovers_on_original_issue(self):
+        for broken_role in ("dev", "review", "verify"):
+            with self.subTest(role=broken_role):
+                cfg, io, item = self.setup_issue()
+                for role in ("dev", "review", "verify"):
+                    entry = next(w for w in cfg["pools"][role] if w["id"] == f"agent-{role}-user")
+                    entry["max_concurrent_tasks"] = 4
+                    worker = next(a for a in io.agents if a["id"] == entry["id"])
+                    worker["max_concurrent_tasks"] = 3 if role == broken_role else 4
+                    worker["instructions"] = worker["instructions"].replace(
+                        "MTW_NATIVE_CONCURRENCY 3", f"MTW_NATIVE_CONCURRENCY {worker['max_concurrent_tasks']}")
+                notifier = Mock()
+                notifier.notify.return_value = dict(status="sent")
+                report = nd.NativeDispatcher(cfg, mode="dev", io=io, notifier=notifier).run()
+                self.assertEqual(report["dispatched"], 0, report)
+                self.assertIsNone(item["assignee_id"])
+                self.assertNotIn("mtw_ticket", item["metadata"])
+                event = next(call.kwargs for call in notifier.notify.call_args_list
+                             if call.kwargs.get("reason") == "required_worker_unavailable")
+                details = "\n".join(event["details"])
+                self.assertIn(f"（{broken_role}）：并发登记=4，线上=3", details)
+                self.assertIn("MTW_NATIVE_CONCURRENCY 3", details)
+                self.assertIn("同步节点并发、指令标记和管理员调度登记", details)
+
+                worker = next(a for a in io.agents if a["id"] == f"agent-{broken_role}-user")
+                worker["max_concurrent_tasks"] = 4
+                worker["instructions"] = worker["instructions"].replace(
+                    "MTW_NATIVE_CONCURRENCY 3", "MTW_NATIVE_CONCURRENCY 4")
+                resumed = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+                self.assertEqual(resumed["dispatched"], 1, resumed)
+                self.assertEqual(item["assignee_id"], "agent-dev-user")
+
+    def test_concurrency_audit_keeps_temporary_admission_limit_visible(self):
+        cfg, io, _ = self.setup_issue()
+        aid = "agent-dev-user"
+        now = int(io.now().timestamp())
+        io.issues[cfg["control_issue"]]["metadata"]["mtw_general_limit." + aid] = json.dumps(dict(
+            scope=cfg["native_scope"], dispatcher=cfg["dispatcher_agent"], worker=aid,
+            start=now, until=now + 1800, slots=1))
+        report = nd.NativeDispatcher(cfg, mode="audit", io=io).run()
+        rows = report["pools"]["dev"]
+        row = next(w for w in rows if w["id"] == aid)
+        self.assertEqual(row["concurrency"], dict(
+            registered=3, actual=3, markers=["MTW_NATIVE_CONCURRENCY 3"]))
+        self.assertEqual(row["limit"], 1)
+        self.assertEqual(row["capacity_until"], now + 1800)
+        self.assertEqual(row["reasons"], [])
+
     def test_human_handoff_uses_original_sender_and_mentions_them(self):
         for routed, frozen, expected in ((False, False, "lead-1"), (True, False, "user-1"),
                                          (True, True, "sender-2")):
