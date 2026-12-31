@@ -1634,7 +1634,12 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
         AUTH_LOCAL_CODE_ECHO="1",
     )
     backend_entry = ["-m", "uvicorn"]
-    backend_env = env
+    # Snapshots carry a deploy-owned dev stamp. Bind the backend to that same
+    # target instead of relying on a shared dotenv to enable private H5 routes.
+    backend_env = dict(
+        env, APP_ENV="dev", BRANCH="dev", DOKI_DEPLOYED_SERVICE="0",
+        H5_PRIVATE_DRAFTS_TARGET="dev",
+    )
     if root.name == MOBILE_FIXTURE_ROOT:
         env.pop("AUTH_LOCAL_CODE_ECHO")
         backend_entry, backend_env = _mobile_fixture_backend(root, snapshot, sha, env)

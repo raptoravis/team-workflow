@@ -338,15 +338,24 @@ class DokiLocalServerTests(unittest.TestCase):
                 pid_snapshots.append(json.loads(pf.read_text(encoding="utf-8")))
             return True
 
-        with patch.object(srv.subprocess, "Popen", side_effect=fake_popen), \
+        with patch.dict(os.environ, APP_ENV="master", BRANCH="master", H5_PRIVATE_DRAFTS_TARGET="prod",
+                        DOKI_DEPLOYED_SERVICE="1", DOKI_BUILD_TARGET="master"), \
+                patch.object(srv.subprocess, "Popen", side_effect=fake_popen), \
                 patch.object(srv, "_health_ok", side_effect=check_health), \
                 patch.object(srv, "_terminate_pid_tree"):
             rc = srv._supervise(self.root, self.sha1, snap, self.root / "py", 35178, 18875)
+            self.assertEqual(os.environ["H5_PRIVATE_DRAFTS_TARGET"], "prod")
 
         self.assertEqual(rc, 1)
         self.assertEqual(len(seen_envs), 2)
         self.assertEqual(seen_envs[0].get("AUTH_LOCAL_CODE_ECHO"), "1")
         self.assertEqual(seen_envs[1].get("AUTH_LOCAL_CODE_ECHO"), "1")
+        self.assertEqual({key: seen_envs[0].get(key) for key in (
+            "APP_ENV", "BRANCH", "H5_PRIVATE_DRAFTS_TARGET", "DOKI_DEPLOYED_SERVICE",
+        )}, {"APP_ENV": "dev", "BRANCH": "dev", "H5_PRIVATE_DRAFTS_TARGET": "dev",
+             "DOKI_DEPLOYED_SERVICE": "0"})
+        self.assertNotIn("DOKI_BUILD_TARGET", seen_envs[0])
+        self.assertNotIn("H5_PRIVATE_DRAFTS_TARGET", seen_envs[1])
         self.assertTrue(pid_snapshots)
         self.assertEqual(pid_snapshots[0]["backend_pid"], 71001)
         self.assertNotIn("frontend_pid", pid_snapshots[0])
