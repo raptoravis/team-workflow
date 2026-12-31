@@ -1,0 +1,13 @@
+{
+ "exit": 0,
+ "attempts": 1,
+ "seconds": 228,
+ "final": "已修复排班自动暂停期间的漏登记问题，仅允许经核实的 Dispatch 排班暂停登记等待，人工暂停、维护和额度保护仍会拦截。等待期间不签票、不唤起，Watchdog 恢复后由 Dispatch 仅唤起原 Issuebot 一次，已补充回归测试并通过相关验证。",
+ "usage": {
+  "input_tokens": 693138,
+  "cached_input_tokens": 663009,
+  "cache_write_input_tokens": 0,
+  "output_tokens": 3555,
+  "reasoning_output_tokens": 179
+ }
+}

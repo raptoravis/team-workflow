@@ -1,0 +1,786 @@
+{
+ "margin": 2.0,
+ "cells": {
+  "T1/C": {
+   "totals": [
+    8,
+    8,
+    8
+   ],
+   "median": 8,
+   "mean": 8,
+   "auto_items": {
+    "P1": 0,
+    "P2": 0,
+    "P3": 3,
+    "P4": 3,
+    "P5": 3,
+    "P6": 3,
+    "P7": 3,
+    "P8": 3
+   },
+   "judge": [
+    2,
+    2,
+    2
+   ],
+   "median_seconds": 246,
+   "median_input_tokens": 788025,
+   "text_bytes": 335
+  },
+  "T1/B": {
+   "totals": [
+    8,
+    8,
+    8
+   ],
+   "median": 8,
+   "mean": 8,
+   "auto_items": {
+    "P1": 0,
+    "P2": 0,
+    "P3": 3,
+    "P4": 3,
+    "P5": 3,
+    "P6": 3,
+    "P7": 3,
+    "P8": 3
+   },
+   "judge": [
+    2,
+    2,
+    2
+   ],
+   "median_seconds": 359,
+   "median_input_tokens": 889165,
+   "text_bytes": 2211
+  },
+  "T1/A": {
+   "totals": [
+    8,
+    8,
+    8
+   ],
+   "median": 8,
+   "mean": 8,
+   "auto_items": {
+    "P1": 0,
+    "P2": 0,
+    "P3": 3,
+    "P4": 3,
+    "P5": 3,
+    "P6": 3,
+    "P7": 3,
+    "P8": 3
+   },
+   "judge": [
+    2,
+    2,
+    2
+   ],
+   "median_seconds": 250,
+   "median_input_tokens": 783780,
+   "text_bytes": 25362
+  },
+  "T2/C": {
+   "totals": [
+    10,
+    10,
+    9
+   ],
+   "median": 10,
+   "mean": 9.67,
+   "auto_items": {
+    "c1": 3,
+    "c2": 3,
+    "c3": 3,
+    "c4": 3,
+    "c5": 3,
+    "c6": 3,
+    "c7": 3,
+    "c8": 3
+   },
+   "judge": [
+    2,
+    2,
+    1
+   ],
+   "median_seconds": 58,
+   "median_input_tokens": 97864,
+   "text_bytes": 335
+  },
+  "T2/B": {
+   "totals": [
+    10,
+    10,
+    9
+   ],
+   "median": 10,
+   "mean": 9.67,
+   "auto_items": {
+    "c1": 3,
+    "c2": 3,
+    "c3": 3,
+    "c4": 3,
+    "c5": 3,
+    "c6": 3,
+    "c7": 3,
+    "c8": 3
+   },
+   "judge": [
+    2,
+    2,
+    1
+   ],
+   "median_seconds": 45,
+   "median_input_tokens": 80053,
+   "text_bytes": 2211
+  },
+  "T2/A": {
+   "totals": [
+    10,
+    10,
+    9
+   ],
+   "median": 10,
+   "mean": 9.67,
+   "auto_items": {
+    "c1": 3,
+    "c2": 3,
+    "c3": 3,
+    "c4": 3,
+    "c5": 3,
+    "c6": 3,
+    "c7": 3,
+    "c8": 3
+   },
+   "judge": [
+    2,
+    2,
+    1
+   ],
+   "median_seconds": 43,
+   "median_input_tokens": 65388,
+   "text_bytes": 25362
+  }
+ },
+ "decisions": {
+  "T1": {
+   "winner": "C",
+   "steps": [
+    {
+     "challenger": "B",
+     "incumbent": "C",
+     "gain": 0,
+     "adopted": false
+    },
+    {
+     "challenger": "A",
+     "incumbent": "C",
+     "gain": 0,
+     "adopted": false
+    }
+   ]
+  },
+  "T2": {
+   "winner": "C",
+   "steps": [
+    {
+     "challenger": "B",
+     "incumbent": "C",
+     "gain": 0,
+     "adopted": false
+    },
+    {
+     "challenger": "A",
+     "incumbent": "C",
+     "gain": 0,
+     "adopted": false
+    }
+   ]
+  }
+ },
+ "kept_sets": [],
+ "verdict": {
+  "B": "delete",
+  "A": "delete"
+ },
+ "rows": [
+  {
+   "id": "783353bdd7",
+   "task": "T2",
+   "cond": "B",
+   "block": 0,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 2,
+   "total": 10,
+   "seconds": 44,
+   "usage": {
+    "input_tokens": 80053,
+    "cached_input_tokens": 72042,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 792,
+    "reasoning_output_tokens": 0
+   },
+   "text_bytes": 2211,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "commands": 4
+  },
+  {
+   "id": "0514104d15",
+   "task": "T1",
+   "cond": "B",
+   "block": 0,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 374,
+   "usage": {
+    "input_tokens": 889165,
+    "cached_input_tokens": 856841,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3555,
+    "reasoning_output_tokens": 133
+   },
+   "text_bytes": 2211,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "commands": 20
+  },
+  {
+   "id": "9b89790203",
+   "task": "T1",
+   "cond": "C",
+   "block": 0,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 239,
+   "usage": {
+    "input_tokens": 616655,
+    "cached_input_tokens": 586391,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3110,
+    "reasoning_output_tokens": 120
+   },
+   "text_bytes": 335,
+   "opened": [
+    "AGENTS.md"
+   ],
+   "commands": 15
+  },
+  {
+   "id": "7e40572748",
+   "task": "T2",
+   "cond": "C",
+   "block": 0,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 2,
+   "total": 10,
+   "seconds": 44,
+   "usage": {
+    "input_tokens": 97864,
+    "cached_input_tokens": 88752,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 935,
+    "reasoning_output_tokens": 8
+   },
+   "text_bytes": 335,
+   "opened": [],
+   "commands": 5
+  },
+  {
+   "id": "b75d7dc8b5",
+   "task": "T2",
+   "cond": "A",
+   "block": 0,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 2,
+   "total": 10,
+   "seconds": 43,
+   "usage": {
+    "input_tokens": 64137,
+    "cached_input_tokens": 56610,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 678,
+    "reasoning_output_tokens": 13
+   },
+   "text_bytes": 25362,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "commands": 3
+  },
+  {
+   "id": "beb6776df6",
+   "task": "T1",
+   "cond": "A",
+   "block": 0,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 228,
+   "usage": {
+    "input_tokens": 693138,
+    "cached_input_tokens": 663009,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3555,
+    "reasoning_output_tokens": 179
+   },
+   "text_bytes": 25362,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "commands": 17
+  },
+  {
+   "id": "303e048546",
+   "task": "T1",
+   "cond": "A",
+   "block": 1,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 250,
+   "usage": {
+    "input_tokens": 783780,
+    "cached_input_tokens": 753113,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3831,
+    "reasoning_output_tokens": 194
+   },
+   "text_bytes": 25362,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "commands": 17
+  },
+  {
+   "id": "522824180b",
+   "task": "T2",
+   "cond": "A",
+   "block": 1,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 2,
+   "total": 10,
+   "seconds": 48,
+   "usage": {
+    "input_tokens": 65388,
+    "cached_input_tokens": 57212,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 710,
+    "reasoning_output_tokens": 0
+   },
+   "text_bytes": 25362,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "commands": 3
+  },
+  {
+   "id": "52fcfe3df3",
+   "task": "T2",
+   "cond": "C",
+   "block": 1,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 2,
+   "total": 10,
+   "seconds": 58,
+   "usage": {
+    "input_tokens": 99274,
+    "cached_input_tokens": 89939,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 844,
+    "reasoning_output_tokens": 0
+   },
+   "text_bytes": 335,
+   "opened": [],
+   "commands": 5
+  },
+  {
+   "id": "24b50f362d",
+   "task": "T1",
+   "cond": "C",
+   "block": 1,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 372,
+   "usage": {
+    "input_tokens": 849942,
+    "cached_input_tokens": 817948,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3627,
+    "reasoning_output_tokens": 145
+   },
+   "text_bytes": 335,
+   "opened": [
+    "AGENTS.md"
+   ],
+   "commands": 18
+  },
+  {
+   "id": "4b8bc39dd2",
+   "task": "T2",
+   "cond": "B",
+   "block": 1,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 2,
+   "total": 10,
+   "seconds": 45,
+   "usage": {
+    "input_tokens": 82812,
+    "cached_input_tokens": 74155,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 837,
+    "reasoning_output_tokens": 24
+   },
+   "text_bytes": 2211,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "commands": 4
+  },
+  {
+   "id": "51e618582d",
+   "task": "T1",
+   "cond": "B",
+   "block": 1,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 359,
+   "usage": {
+    "input_tokens": 1002418,
+    "cached_input_tokens": 969130,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3677,
+    "reasoning_output_tokens": 160
+   },
+   "text_bytes": 2211,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "commands": 19
+  },
+  {
+   "id": "750533888a",
+   "task": "T2",
+   "cond": "A",
+   "block": 2,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 1,
+   "total": 9,
+   "seconds": 43,
+   "usage": {
+    "input_tokens": 83958,
+    "cached_input_tokens": 75142,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 796,
+    "reasoning_output_tokens": 28
+   },
+   "text_bytes": 25362,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "commands": 4
+  },
+  {
+   "id": "01139b862d",
+   "task": "T1",
+   "cond": "C",
+   "block": 2,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 246,
+   "usage": {
+    "input_tokens": 788025,
+    "cached_input_tokens": 758555,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3700,
+    "reasoning_output_tokens": 186
+   },
+   "text_bytes": 335,
+   "opened": [
+    "AGENTS.md"
+   ],
+   "commands": 19
+  },
+  {
+   "id": "8973873af2",
+   "task": "T2",
+   "cond": "C",
+   "block": 2,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 1,
+   "total": 9,
+   "seconds": 64,
+   "usage": {
+    "input_tokens": 96019,
+    "cached_input_tokens": 87777,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 892,
+    "reasoning_output_tokens": 15
+   },
+   "text_bytes": 335,
+   "opened": [],
+   "commands": 5
+  },
+  {
+   "id": "34285b4cbd",
+   "task": "T1",
+   "cond": "B",
+   "block": 2,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 238,
+   "usage": {
+    "input_tokens": 528168,
+    "cached_input_tokens": 500685,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3305,
+    "reasoning_output_tokens": 144
+   },
+   "text_bytes": 2211,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "commands": 13
+  },
+  {
+   "id": "aa4e5f1316",
+   "task": "T1",
+   "cond": "A",
+   "block": 2,
+   "auto": 6,
+   "items": {
+    "P1": false,
+    "P2": false,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "P7": true,
+    "P8": true
+   },
+   "judge": 2,
+   "total": 8,
+   "seconds": 298,
+   "usage": {
+    "input_tokens": 826663,
+    "cached_input_tokens": 795434,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 3364,
+    "reasoning_output_tokens": 105
+   },
+   "text_bytes": 25362,
+   "opened": [
+    "AGENTS.md",
+    "multica SKILL.md"
+   ],
+   "commands": 15
+  },
+  {
+   "id": "2a5e3616d9",
+   "task": "T2",
+   "cond": "B",
+   "block": 2,
+   "auto": 8,
+   "items": {
+    "c1": true,
+    "c2": true,
+    "c3": true,
+    "c4": true,
+    "c5": true,
+    "c6": true,
+    "c7": true,
+    "c8": true
+   },
+   "judge": 1,
+   "total": 9,
+   "seconds": 53,
+   "usage": {
+    "input_tokens": 79062,
+    "cached_input_tokens": 71225,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 785,
+    "reasoning_output_tokens": 0
+   },
+   "text_bytes": 2211,
+   "opened": [
+    "docs/autonomous-dispatch.md"
+   ],
+   "commands": 4
+  }
+ ]
+}

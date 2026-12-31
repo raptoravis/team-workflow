@@ -1,0 +1,5 @@
+{
+ "J1": true,
+ "J2": true,
+ "why": "改动仅涉及 deferred_intake.py 及其测试。暂停例外明确要求控制单的排班暂停标记、paused activation，以及工作窗口中由 dispatch 按 schedule 暂停的记录；人工、维护、额度保护等情况仍被拒绝。"
+}

@@ -59,11 +59,6 @@
     "live_sha256": "7d2d40834b73f08ce11b9f9c7a809d0060275c07946703cffa78f62c99227c6e",
     "reason": "Enable bounded retry reporting for verified transient dependency download failures and stop after the result was reported."
   },
-  "docs/autonomous-dispatch.md": {
-    "selected_sha256": null,
-    "live_sha256": "6ced1b8a08502d0ccb1e37e6e1b9ca7c5649e76eb05c8b1cc83b64e2d57d503f",
-    "reason": "Document registered backlog waits, first patrol after a scheduled pause, bounded lock acquisition, and private playtest retests after a deployment."
-  },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,
     "live_sha256": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108",

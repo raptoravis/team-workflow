@@ -1,0 +1,13 @@
+{
+ "exit": 0,
+ "attempts": 1,
+ "seconds": 359,
+ "final": "已修复排班自动暂停期间的请求丢失问题：仅核实为 Dispatch 按排班自动暂停时允许登记，等待期间不签票、不唤起，Watchdog 恢复后仅唤起原 Issuebot 一次，人工暂停、维护和额度保护仍有效。\n\n已补充回归测试，114 项相关测试全部通过，未提交、未推送。",
+ "usage": {
+  "input_tokens": 1002418,
+  "cached_input_tokens": 969130,
+  "cache_write_input_tokens": 0,
+  "output_tokens": 3677,
+  "reasoning_output_tokens": 160
+ }
+}

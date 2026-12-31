@@ -1,0 +1,251 @@
+{
+ "lab_root": "D:\\abl-1231",
+ "labs": {
+  "6e5d651721": {
+   "id": "6e5d651721",
+   "block": 0,
+   "task": "T1",
+   "cond": "A",
+   "commit": "23d0814540abc6d2522b9d077e7d730a6a2166dc",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108",
+    "docs/autonomous-dispatch.md": "b1c70ad32fdb32f07859442c2926a69329a57d31f7dbc01151dff7448218a4d0"
+   },
+   "text_bytes": 25362
+  },
+  "8c93ac19ed": {
+   "id": "8c93ac19ed",
+   "block": 0,
+   "task": "T2",
+   "cond": "B",
+   "commit": "31c7f3f7b87d1b07cf3aea895b10f59f551e96a4",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    "docs/autonomous-dispatch.md": "87218063fe3f1b8768f328591cbf4ac486e0ae3d88c06904efd80c2ea84a1841"
+   },
+   "text_bytes": 2211
+  },
+  "53a8332fad": {
+   "id": "53a8332fad",
+   "block": 0,
+   "task": "T1",
+   "cond": "C",
+   "commit": "0adc8f76a767f5e91543074226d58c19201db731",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+   },
+   "text_bytes": 335
+  },
+  "2689ea458e": {
+   "id": "2689ea458e",
+   "block": 0,
+   "task": "T1",
+   "cond": "B",
+   "commit": "2eaeb041c9ada55ee6dad1cc82a84f3979467334",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    "docs/autonomous-dispatch.md": "87218063fe3f1b8768f328591cbf4ac486e0ae3d88c06904efd80c2ea84a1841"
+   },
+   "text_bytes": 2211
+  },
+  "adcc3418df": {
+   "id": "adcc3418df",
+   "block": 0,
+   "task": "T2",
+   "cond": "C",
+   "commit": "c93507e9d70e6ef22e15566e04d52654972bd275",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+   },
+   "text_bytes": 335
+  },
+  "9b5dcb8d45": {
+   "id": "9b5dcb8d45",
+   "block": 0,
+   "task": "T2",
+   "cond": "A",
+   "commit": "dbe80f4981d0e9f37c6e437a6803036b3a1f9b3c",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108",
+    "docs/autonomous-dispatch.md": "b1c70ad32fdb32f07859442c2926a69329a57d31f7dbc01151dff7448218a4d0"
+   },
+   "text_bytes": 25362
+  },
+  "a8a389abb5": {
+   "id": "a8a389abb5",
+   "block": 1,
+   "task": "T1",
+   "cond": "A",
+   "commit": "7401c236ece727de192f1d89271d607581da3eff",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108",
+    "docs/autonomous-dispatch.md": "b1c70ad32fdb32f07859442c2926a69329a57d31f7dbc01151dff7448218a4d0"
+   },
+   "text_bytes": 25362
+  },
+  "950e09cdc8": {
+   "id": "950e09cdc8",
+   "block": 1,
+   "task": "T2",
+   "cond": "C",
+   "commit": "367d77b1dc45e8201150de738be86c97f38ae2af",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+   },
+   "text_bytes": 335
+  },
+  "b1834b4c81": {
+   "id": "b1834b4c81",
+   "block": 1,
+   "task": "T2",
+   "cond": "A",
+   "commit": "33e1889cf622b0a9a87a6ca22e7625dd12cbacea",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108",
+    "docs/autonomous-dispatch.md": "b1c70ad32fdb32f07859442c2926a69329a57d31f7dbc01151dff7448218a4d0"
+   },
+   "text_bytes": 25362
+  },
+  "8804596e1e": {
+   "id": "8804596e1e",
+   "block": 1,
+   "task": "T2",
+   "cond": "B",
+   "commit": "a177053cce91988755f2f2e002e5c262c19989fe",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    "docs/autonomous-dispatch.md": "87218063fe3f1b8768f328591cbf4ac486e0ae3d88c06904efd80c2ea84a1841"
+   },
+   "text_bytes": 2211
+  },
+  "c8b362708d": {
+   "id": "c8b362708d",
+   "block": 1,
+   "task": "T1",
+   "cond": "B",
+   "commit": "07ec7d99a612d478f59a2c051e22a3030c8f6a3d",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    "docs/autonomous-dispatch.md": "87218063fe3f1b8768f328591cbf4ac486e0ae3d88c06904efd80c2ea84a1841"
+   },
+   "text_bytes": 2211
+  },
+  "55e65acfa4": {
+   "id": "55e65acfa4",
+   "block": 1,
+   "task": "T1",
+   "cond": "C",
+   "commit": "7c5d39558cefd51bd2add97224bd4cdda4c5d435",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+   },
+   "text_bytes": 335
+  },
+  "292cfcc425": {
+   "id": "292cfcc425",
+   "block": 2,
+   "task": "T2",
+   "cond": "B",
+   "commit": "f730ee8ccfe715fc2c692ec7475eab9dc5fc9c64",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    "docs/autonomous-dispatch.md": "87218063fe3f1b8768f328591cbf4ac486e0ae3d88c06904efd80c2ea84a1841"
+   },
+   "text_bytes": 2211
+  },
+  "8db5246eda": {
+   "id": "8db5246eda",
+   "block": 2,
+   "task": "T1",
+   "cond": "A",
+   "commit": "5064650a9778e184bb999055e067b089c6051b9c",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108",
+    "docs/autonomous-dispatch.md": "b1c70ad32fdb32f07859442c2926a69329a57d31f7dbc01151dff7448218a4d0"
+   },
+   "text_bytes": 25362
+  },
+  "510b394e36": {
+   "id": "510b394e36",
+   "block": 2,
+   "task": "T2",
+   "cond": "A",
+   "commit": "bde3c51f683d633c0c1e665806817a4345f0cb7e",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    ".mtw/verify/SKILL.md": "a52da07c39469bf3091039aac0ddd92ec1e3f0c877b9db1dedfd2962ecab7108",
+    "docs/autonomous-dispatch.md": "b1c70ad32fdb32f07859442c2926a69329a57d31f7dbc01151dff7448218a4d0"
+   },
+   "text_bytes": 25362
+  },
+  "b2a4691066": {
+   "id": "b2a4691066",
+   "block": 2,
+   "task": "T1",
+   "cond": "B",
+   "commit": "ce839592ddc35d13acae50e4ecf10a8e48e5f2d4",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a",
+    ".agents/skills/multica-team-workflow/SKILL.md": "74d9ed053e79cf37cd38ce459b83bae96941d892b52de3f2a43fe11b152858f3",
+    "docs/autonomous-dispatch.md": "87218063fe3f1b8768f328591cbf4ac486e0ae3d88c06904efd80c2ea84a1841"
+   },
+   "text_bytes": 2211
+  },
+  "192f7ca2af": {
+   "id": "192f7ca2af",
+   "block": 2,
+   "task": "T2",
+   "cond": "C",
+   "commit": "d38653005785ac622783948ae52b324c6d050e3e",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+   },
+   "text_bytes": 335
+  },
+  "011270efdb": {
+   "id": "011270efdb",
+   "block": 2,
+   "task": "T1",
+   "cond": "C",
+   "commit": "04b9d9dc28b25f085438d492e43910b9416604e6",
+   "code": "91d19e3ce037077aa846cb31c731d06bab84283234dac2aecec77f82889fa45c",
+   "text": {
+    "AGENTS.md": "481fbe64b71f5beb6f701523487268aaae0ac267238494f7a793e3a81de2297a"
+   },
+   "text_bytes": 335
+  }
+ }
+}

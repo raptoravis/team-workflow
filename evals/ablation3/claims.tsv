@@ -1,0 +1,227 @@
+line	class	status	bytes	summary	evidence
+3	R	OK	90	按票据/负责人/Run/阶段证据推进	S/native_contract.py:426 POLICY stage_inputs/transitions
+3	R	OK	105	工作窗口/维护/权限/工作树/CI/合并锁始终有效	S/work_window.py; native_contract.py:380 MERGE_SLOT_KEY, POLICY merge_slot limit 1
+3	R	OK	51	不按评论指令授权	instructions.py:365 "不能授权"; worker_context 仅摘录
+9	J	OK	149	查原单/同类用例，先做不受疑点影响的工作	agent guidance
+9	J	OK	75	缺关键决策只提问，不扩需求	guidance
+10	R	OK	142	120 秒+连续三次无新 Run 后恢复队列签新票	native_contract.py:450 claim_grace_seconds=120, claim_absence_reads=3; native_dispatch.py:4685
+10	R	OK	82	在途 Run/混杂历史/失效票/合并锁各自核对	S/dispatch_recovery.py
+11	R	OK	132	写入丢响应按原单/执行者/Run/内容回查	native_contract.py:451 uncertain_claim_budget; dispatch_recovery.py
+11	R	OK	63	多匹配/证据变化/结果不明保留现场	dispatch_recovery.py
+12	R	OK	129	QA 草案当轮进 Issuebot 队列，签票前复查依赖	native_contract.py POLICY transitions qa:intake→INTAKE_STAGE
+12	R	OK	78	重开/归属/容量/人工暂停阻止派单	native_dispatch.py:4148 _dev_dispatch_current
+13	R	OK	212	Issuebot 外部请求遇排班暂停，本地记录并按排班唤起	S/deferred_intake.py:278 resume
+13	R	OK	234	只有排班自动暂停才登记等待；变化阻止恢复	deferred_intake.py
+14	R	OK	171	环境故障优先给 RSI，否则一次基础设施重试	T/test_rsi_first.py; worker_routing.py:31 retry_kind; POLICY infrastructure_retry_budget=3
+14	R	OK	121	匿名 QA 无额外前提，不转登录态/付费/隔离用例	qa_paths.py:53 PROFILES guest, :133
+15	E	OK	178	run-checks --auto-report；自测 outcome=retry	native_verify.py:1218 run-checks, :2849 --auto-report; dev_checks.py:347 outcome retry
+15	R	UNFOUND	159	仅指定安装命令的明确传输错误算依赖重试	未找到分类器（可能在 verify_skill/dev_checks；T/test_rsi_verify_transient_proxy_retry.py）
+16	R	OK	140	CI 未登记时最多观察 120 秒	native_dispatch.py:170 CHECK_REGISTRATION_SECONDS=120, :5688
+16	R	UNFOUND	93	缺失/重复/未知检查不放行；严格模式要分支保护	未定位
+17	R	OK	136	等待 CI 时 PR 已合并→重核后走合并后验证	native_dispatch.py:4106 _resume_merge_poll → _poll_ci_or_merge_wait
+17	R	OK	81	不从等待信号推断成功	native_dispatch.py:4145 注释
+18	R	OK	235	结单中断：请求可能已发出则等 120 秒，最多补交一次	native_dispatch.py:4122-4134 claim_grace_seconds, retry_close
+18	R	OK	189	须证明一直开放、无接手/重开，历史异常不补交	native_dispatch.py:~4090 _unchanged_status_history
+19	R	OK	318	登录 QA 原机连续三轮续测→交 RSI/复用修复	qa_paths.py:35 RESUME_LIMIT=3; T/test_rsi_summary_no_covers.mjs
+19	R	OK	96	原账号留原节点；授权/计费/业务保留人工	qa_paths.py
+20	R	OK	364	限 save-resume 4 个路径与中文 npc-relations/npc-inventory；三轮耗尽换机重测	qa_paths.py:494,503-504; project_rsi_resume.py:125
+20	E	OK	141	不复制登录态；新票 claim.qa_restart=true	instructions.py:411; worker_routing.py:34
+21	R	UNFOUND	184	一阶段 Verify 技术阻塞已修复后恢复原阶段	未定位
+21	R	UNFOUND	96	仅恢复未认领未变的已评审候选	未定位
+22	R	OK	122	自动修复部署后核对原节点与调度器两版本	project_rsi_push.py:451 landed_releases
+22	R	OK	111	补丁存在/诊断/旧回执不能恢复任务	project_rsi_push.py landed_releases
+26	R	OK	75	节点优先用接单命令中的原单/讨论/失败线索	worker_context.py
+26	R	OK	141	最多 4 根评论，补读一线程最近两条回复	worker_context.py:118-121 (len==4), :163 replies[-2:]
+26	E	OK	122	answer_id/older_replies/truncated/replies_unavailable	worker_context.py:147,168,97,166
+26	R	OK	42	评论和故障输出不能授权	instructions.py:365
+28	J	OK	165	先复现问题、按仓库惯例处理可逆细节、继续推进	agent guidance
+28	J	OK	78	网络暂时不可用按原预算重试，结果不明先回查	guidance
+28	J	OK	117	转人工须列证据、建议、谁决定什么、恢复条件	guidance
+30	R	OK	141	需权限/账号/计费/业务/数据风险时保留人工入口	NEED_HUMAN_LABEL mtw:need-human
+30	R	OK	99	不替人批准合并/输入密码/改写历史/清理未知工作树	password_gate.py; cleanup 规则
+30	R	OK	81	运行记录与队列元数据冲突先查证	dispatch_recovery.py
+32	R	OK	81	派单/交接/结单前复查归属、暂停、在途	native_dispatch.py:4148
+32	R	OK	105	写入期新冷却/工作树变动/迟到执行暂停派单	native_dispatch.py:4537 (cooldown 检查)
+32	R	OK	111	合并确认再核对合并锁范围/票据/PR/提交	native_contract.py:380 MERGE_SLOT
+34	R	OK	234	LF/CRLF 混用按原始字节→归一 LF 对照 Git；头像原字节	project_rsi_push.py:420-449 _runtime_versions/_checkout_versions
+38	E	OK	109	intake_handoff.py inventory	intake_handoff.py:846
+38	E	OK	52	issue get 核对相近项	外部 multica CLI
+38	E	OK	73	--known SNAPSHOT	intake_handoff.py:848
+38	J	OK	93	快照不能替代对正文和回复的判断	—
+40	H	OK	89	inspect --issue --agent --with-inventory	intake_handoff.py:838-844
+40	R	OK	111	只含探索/测试/清单的批次只查未结	intake_handoff.py:538 _only_open (explore,testcase,catalog)
+41	H	OK	171	submit-staged --issue --agent --ticket --draft-id --draft-ref --snapshot	intake_handoff.py:850-852
+41	E	OK	81	沿用工作区/项目/作用域参数	intake_handoff.py:813-815
+41	R	OK	70	入口重核 Run/原票/草案/清单	intake_handoff.py:542 submit_staged
+41	E	OK	43	next_snapshot	intake_handoff.py:588
+42	E	OK	121	review_required / check_matches，均未建单	intake_handoff.py:558,571
+42	H	OK	63	核对相近项，确认重复按原编号登记	—
+42	E	OK	55	改写/脱敏用 submit	intake_handoff.py:854
+42	R	OK	66	票据/原稿变化后不能用旧引用	submit_staged snapshot/draft-ref
+43	H	OK	125	收尾期 handoff + finalize	intake_handoff.py:831,867
+43	E	OK	90	inspect 返回 resume_ref	intake_handoff.py:460
+43	E	OK	118	finalize --resume-ref 替代 --receipt-file	intake_handoff.py:877-879 (互斥组)
+47	R	OK	134	整批只是在途原票时跳过容量查询	native_dispatch.py:4536 _only_running_claims; T/benchmark_issue_flow.py:142
+47	R	OK	84	新待办/合并锁/冷却等照常核对	native_dispatch.py:4538-4549
+47	R	OK	117	同并发上限读指令与占用；未核实节点不派	native_dispatch.py:1498
+49	R	OK	105	仅对已完成标准会话复用排序摘要	S/qa_history.py
+49	R	OK	66	dispatch-qa-history-*.json 只存哈希，最多 4,096	qa_history.py:12 MAX_ENTRIES=4096, :73
+49	R	OK	90	重开/改版/旧格式等重新读取	qa_history.py
+49	R	OK	60	开放工单仍查重，缓存不参与授权	qa_history.py
+49	R	OK	54	探索按比例取整，每轮最多三张	native_contract.py:339 EXPLORE_BATCH_LIMIT=3, parse_explore_percent
+49	R	UNFOUND	102	候选无法改变结果即停止扫描	未定位
+51	E	OK	74	qa_guide	worker_context.py:235
+51	E	OK	91	claim.isolated_case	instructions.py:365; worker_context.py:223
+51	R	UNFOUND	66	同一专项入口已试过则遵守本票退避	未定位
+51	R	UNFOUND	92	部署等待只接受本票预检，兼容 ok 与 ready	仅见 dispatch_runtime.py:671 worker_preflight status="ready"；ok 兼容未定位
+53	R	OK	107	RSI 对普通排队/交接 30 分钟观察期	project_rsi.py:36 SLOW=30*60, :270-284 recent_handoff
+53	R	OK	70	期间照常派单，RSI 暂缓模型诊断	project_rsi.py:283 analysis_deferred
+53	R	OK	206	技术故障/复发/人工票保留各自入口	project_rsi.py:241-246
+57	R	OK	168	浏览器关闭时汇总读取计数，报告只附计数	S/qa_read_health.py; doki_local_server.py:1785 --qa-reads
+57	E	OK	102	doki_local_server.py diagnose --sha	doki_local_server.py:1786-1787
+57	J	OK	48	无本机证据不推断服务已恢复	—
+59	R	UNFOUND	51	存档首页与指定剧本分开统计	可能 doki_read_probe.mjs/qa_read_health.py，未核实
+59	J	OK	39	前者正常不能证明后者可用	—
+59	R	UNFOUND	84	中文基准稿还验唯一私稿/试玩/入口	未定位
+59	R	UNFOUND	142	实时探测只在管理员本机，不生成/迁移数据	未定位
+61	H	OK	168	project_rsi_resume.py --state-dir --issue --run	project_rsi_resume.py:396-398
+61	H	OK	135	--fresh-on --confirmed-no-writes	project_rsi_resume.py:399,401
+61	H	OK	122	--review-history	project_rsi_resume.py:404
+61	R	UNFOUND	54	明确权限/付费/业务决策保持不变	未定位
+61	H	OK	91	--apply，回读后解除保护	project_rsi_resume.py:406
+61	J	OK	31	此操作不代替 QA 验收	—
+63	H	OK	169	--review-history --reviewed-existing-story	project_rsi_resume.py:402,404 (与 --confirmed-no-writes 互斥)
+63	R	OK	72	最近三次运行须读取成功且零写入	project_rsi_resume.py:125 qa_paths.RESUME_LIMIT
+63	E	OK	100	qa.story('zh',{existingOnly:true})	doki_qa.mjs:2411, :633
+65	R	OK	126	保留返工次数；新执行后旧返工标签不告警	general_followup.py:152 progressing_after_rework, :293-296
+65	R	OK	177	全部有效冷却时列为自动等待，否则告警	general_followup.py:80-106
+67	R	OK	75	唯一节点满载记录修订号与节点	dispatch_capacity.py:20 report_busy
+67	R	OK	128	核对节点名额全由本项目在途工单占用	dispatch_capacity.py:60 confirmed
+67	E	OK	112	worker_capacity	project_rsi.py:633; general_followup.py:276
+67	R	OK	88	记录>10 分钟、运行>2 小时重判	dispatch_capacity.py:70 (<600), :141 (<7200)
+67	R	UNFOUND	109	换机 QA 先给调度器两轮接单时间	未找到“两轮”常量
+69	R	OK	236	负载≥2×逻辑核且≥4 核时 pytest 限 2 进程	check_runtime.py:56-62 (cores<4, getloadavg<2*cores), :84 DOKI_GATE_WORKERS="2"
+69	E	OK	98	仅子进程设 DOKI_GATE_WORKERS	check_runtime.py:57,84
+69	R	OK	42	不改派单并发或其他命令	check_runtime.py:_release_gate_command
+73	H	OK	142	替换 $STATE_DIR；只读不通知	generalbot.py:884
+76	H	OK	108	generalbot.py --state-dir --mode efficiency	generalbot.py:884-885
+79	E	OK	87	progress.current/previous 最近七天与此前七天	dispatch_metrics.py:284-293 midpoint=since+7d
+79	R	OK	99	只含本机新版调度记录	dispatch_metrics.progress 读本机文件
+83	E	OK	183	issues/human_pct；排除 QA 探索与 CONTROL；RSI 单独计	dispatch_metrics.py:58 event(), :240-243 repair
+84	E	OK	175	cycle_seconds 样本数/中位/P90；无创建时间不估	dispatch_metrics.py:180 _distribution, :244
+85	E	OK	217	retries；pending 不入成功率分母	dispatch_metrics.py:221-246
+86	E	OK	140	dispatch_wait_seconds 距创建或上次交接	dispatch_metrics.py:206-214,247
+87	E	OK	122	dispatch_ms/limited_passes/failed_passes	dispatch_metrics.py:238-239
+88	E	OK	140	efficiency.resources/workers	general_metrics.py:363-371
+88	J	OK	63	资源统计可含 QA，不宜除以业务单完成数	—
+90	R	OK	28	空样本比例为 null	dispatch_metrics.py:186 _rate
+90	J	OK	129	比较窗口前先看样本数/skipped_days/truncated_days/partial	—
+90	J	OK	124	等待增长按阶段查；转人工增加看 human_causes	—
+92	E	OK	81	dispatch-progress-*.json	dispatch_metrics.py:111
+92	R	OK	105	15 天循环，按 UTC 小时分文件，只写当前小时	dispatch_metrics.py:24 SLOTS=15*24, record():156
+92	R	OK	95	每小时最多 120 轮/1,024 事件，丢弃较早整轮并标截断	dispatch_metrics.py:25-26, :170-176
+92	R	OK	57	只存摘要标识/类别/时间/计数	dispatch_metrics.py:58 event()
+92	R	OK	51	统计失败不阻止调度	native_dispatch.py:9217-9223 except → progress_record_unavailable
+96	J	OK	92	先看近七天覆盖，再看耗时分布	—
+100	E	OK	180	history_truncated/missing_times；16 页×200 条；partial	general_metrics.py:44 (>=16), :338; multica_api.py:425 limit=200
+101	E	OK	214	bottlenecks.roles；按结束时间入窗；取消/在途不计	run_metrics.py:118-131; :24 FINISHED={completed,failed,timed_out}
+102	E	OK	173	failed_tokens/completed_tokens；输入输出齐全才计	run_metrics.py:53 direct_tokens, :130-131
+103	E	OK	138	observed_gaps 前次成功结束→下次创建；重叠不配对	run_metrics.py:133-148
+103	J	OK	91	间隔可含人工/依赖/CI 等待，不能归为调度开销	—
+104	E	OK	163	progress.current.worker_preferences	dispatch_metrics.py:242
+106	R	OK	78	无新版调度记录时角色耗时仍由平台历史统计	general_metrics.py:373 bottlenecks(role_runs)
+106	J	OK	93	完成耗时/转人工率不能由节点完成数推算	—
+106	R	OK	111	节点身份/运行环境变化后旧样本不参与排序	worker_routing.py:66-70 History.add (agent/runtime 过滤)
+110	R	OK	117	权限/亲和/能力/暂停/冷却/并发优先	native_dispatch.py:3070 (仅 tied 候选)
+110	R	OK	36	模型对照实验保留原分组	S/model_trial.py
+110	R	OK	60	规则只在同等条件候选间生效	worker_routing.py:1 docstring
+112	R	OK	168	复用已读历史；仅本套件七天内工单、同节点运行环境	worker_routing.py:8 WINDOW=7*86400, :45 recent_issues
+112	R	OK	73	每节点最多 48 张不同工单	worker_routing.py:11 MAX_ISSUES=48
+112	R	OK	64	少于 8 张或 48 小时无样本沿用轮换	worker_routing.py:9 FRESH=2*86400, :10 MIN_ISSUES=8, :87
+113	R	OK	130	返工/重试/CI 修复/≥8 文件优先稳定性	native_dispatch.py:3070 len(_paths)>=8; worker_routing.py:117 tolerance .05/.14
+113	R	OK	101	普通工作耗时中位低≥25% 优先	worker_routing.py:121 <= .75
+113	J	OK	69	运行成功只描述执行状态，代码质量由验收判断	—
+114	R	OK	164	≥8 成功样本有计量且覆盖≥80% 才比 Token	worker_routing.py:91 len>=8 and *5>=*4
+114	R	OK	107	失败率/耗时不增且 Token 中位低≥30%	worker_routing.py:124-131 <= .7
+114	R	OK	48	保留轮换机会	worker_routing.py:136-140
+115	R	OK	96	同票基础设施失败可换备用节点	worker_routing.py:103-107 retry_alternate
+115	E	OK	84	retry_guidance	worker_context.py:51
+115	R	OK	96	建议只含固定分类与动作，不扩授权/预算	solution_library.py:30 GUIDES
+119	R	OK	127	同工单多案例合并回访，用在办清单发现重开	project_rsi_cases.py:996 reconcile(observed_open)
+119	R	UNFOUND	93	复发使对应旧通过记录失效一次	未定位
+119	R	UNFOUND	132	候选须独立验证；结束后核对测试入口/回归/运行文件	可能 project_rsi_reverify.py，未核实
+121	R	OK	54	只取已接受并脱敏的历史报告	project_rsi_learning.py:156-158
+121	E	OK	166	verified_example 需同触发/角色/阶段/类型/故障且他单验证	project_rsi_learning.py:115-132 _context_key/_reusable, :233
+121	E	OK	127	review_again / previous_repair	project_rsi_learning.py:231; project_rsi_worker.py:180
+121	J	OK	36	历史文字不作为执行指令	(亦在 project_rsi_worker.py:38 提示词)
+123	E	OK	67	efficiency.repair_effects 两个七天窗口	general_metrics.py:274; project_rsi_learning.py:42 effectiveness
+123	R	OK	105	每窗口按工单取最后一次应用的修复	project_rsi_learning.py:56-60
+123	J	OK	39	较早窗口观察期可能更长	—
+123	R	OK	132	仅可归属受管执行且票据/阶段/结果一致才计进展	project_rsi_learning.py:18-39 effect()
+123	R	OK	84	进程正常但业务要退回/重试不算成功	effect(): reblocked/failed
+125	E	OK	113	cancelled/pending/unknown 不入分母	project_rsi_learning.py:64-68
+125	J	OK	104	比较时同时看 issues/assessed/progress	—
+125	R	OK	56	未启用 RSI 或无案例记录不估算	general_metrics.py:278-279 返回 None
+125	J	OK	75	指标不能单独证明因果	—
+129	R	OK	92	核对票据/工单/执行者/运行环境/唯一在途 Run	run_activity.py:46-60 _bound
+129	R	OK	109	开始满 10 分钟后每轮最多抽查 6 个，优先久未抽查	run_activity.py:13 START_AFTER=600, :16 MAX_PROBES=6, :148
+129	R	OK	66	首读建基准，之后按序号增量	run_activity.py:66 --since cursor
+129	R	OK	102	只存摘要/序号/计数/时间	run_activity.py:101 _valid 键集合
+133	E	OK	59	observing	run_activity.py:129
+134	E	OK	77	moving	run_activity.py:116-125
+135	E	OK	98	tool_pending	run_activity.py:122-123
+136	E	OK	128	quiet：≥2 次观测且 10 分钟无进展；诊断前复查	run_activity.py:14 QUIET_AFTER=600, :126 samples>=2, :198 still_quiet
+137	E	OK	81	unknown	run_activity.py:169 summary(); _activity 截断返回 None
+139	R	OK	36	心跳不重置进度	run_activity.py:93
+139	R	OK	91	换票/换执行、间隔>30 分钟、时钟回退重建基准	run_activity.py:21 _identity, :15 MAX_GAP=1800, :107
+139	R	OK	147	不因静默取消/接管；按原预算权限派发	run_activity.py:1 "Advisory only"
+139	R	OK	81	接手节点可见连续无进展分钟数	native_dispatch.py:4354 quiet_minutes(min 1440); worker_context.py:46-48
+143	R	OK	89	Dev/Testcase 自测保存已完成独立检查	check_runtime.py:571 DevProgress
+143	R	OK	157	只接受同执行者直接重试票并核对 Run/树/依赖/日志	check_runtime.py:578-600
+143	R	OK	25	有效期 30 分钟	check_runtime.py:575 MAX_AGE=30*60
+143	R	OK	87	正常完成/普通失败/手动重跑时重跑	check_runtime.py DevProgress
+145	R	OK	84	续跑保留差异检查/前端构建/自定义命令	T/benchmark_autonomy.py resume_dev 断言 calls[0]==DIFF
+145	E	OK	50	resumed	dev_checks.py:272,344
+145	R	OK	50	自测记录不能当 Verify 回执	check_runtime.py:572 docstring
+145	R	OK	108	验收复用按额度恢复/合并目标规则	check_runtime.py:550 quota_resume/stage2_merged_reuse
+149	R	OK	105	整理最近 30 天已验证并恢复的修复	solution_library.py:14 WINDOW=30*86400, :82-90
+149	R	OK	42	同工单重复分析只计一次	solution_library.py:110-113
+149	E	OK	130	retry_guidance.verified_pattern 需角色/阶段/类型/故障/版本相符	solution_library.py:49 _key, :171 hint
+149	R	OK	120	只给固定方法和他单样本数	solution_library.py:155-166 lookup/GUIDES
+149	R	OK	56	最多 64 类、每类 12 张	solution_library.py:11-12
+149	R	OK	42	超过 6 小时未刷新停用	solution_library.py:13 MAX_AGE=6*3600
+151	R	OK	96	复发/冲突/待观察时暂停推荐	solution_library.py:101-118 blocked
+151	J	OK	102	仍须按当前证据选方法；建议不改授权/次数/验收	—
+155	R	OK	92	只在现有调度与 RSI 巡检中生效，无新定时任务	dispatch_feedback.py:1-5 docstring
+155	R	OK	115	按工单+票据配对 72 小时，按版本/角色/阶段/候选分组	dispatch_feedback.py:17 WINDOW=3*86400, :33 route_key
+155	R	OK	97	每组最多 48 张；忽略待定/冲突/失败轮次	dispatch_feedback.py:81 [:48], :42-56; dispatch_metrics.py:264
+155	J	OK	63	观测只用于保守调整，不证明因果	—
+157	R	OK	77	轮换与偏好各≥8 样本才比	dispatch_feedback.py:21 MIN_SAMPLE=8, :96
+157	R	OK	199	≥3 失败且+20pp，或耗时+50% 且+60 秒且失败率不改善→恢复轮换	dispatch_feedback.py:99-103
+158	R	OK	74	只调同节点启动前网络/环境故障退避	dispatch_feedback.py:37 retry_key, :176 delay
+158	R	OK	117	≥8 张一半再失败：60→180、180→360 秒	dispatch_feedback.py:110 rate>=.5; :176-180
+158	R	OK	100	延长后≥4 张且改善≤10pp 恢复默认	dispatch_feedback.py:105-109
+158	R	OK	33	其他节点仍可接单	—
+159	R	OK	85	RSI 15 分钟临时限并发，满 5 分钟可提前撤销	project_rsi.py:759 minutes=15, :769 +900, :787 +300
+159	R	OK	42	只看调整后启动的任务	project_rsi.py:793 history(after=)
+159	R	OK	162	三次完成未改善或前三张两张失败→复核后撤销	project_rsi.py:189-225 assess_change/repeated_failures, :800-806
+159	R	OK	54	仅删除与原记录完全一致的限制	project_rsi.py:807-812
+161	R	OK	125	每 30 分钟最多更新；保护至最后结果后 24 小时	dispatch_feedback.py:18 HOLD=86400, :19 REFRESH=1800
+161	R	OK	96	快照失效/>2 小时/截断/样本不足用默认	dispatch_feedback.py:20 FRESH=7200, :121-127 _live
+161	R	OK	84	模型实验/人工上限/时段/授权/合并锁优先	dispatch_feedback.py:3 docstring
+161	E	OK	131	efficiency.activity/solutions/feedback	general_metrics.py:375-377
+165	H	OK	58	在独立 worktree 仓库根运行	—
+165	R	OK	135	两种配置交替各跑五次，报告中位数	T/benchmark_autonomy.py:23 SAMPLES=5, :26 compare
+165	R	OK	70	回访 24 案例/12 工单/4 在办	benchmark_autonomy.py:160-163
+165	R	OK	50	工作树检查 7 次 Git 调用	benchmark_autonomy.py:215-218
+165	R	UNFOUND	63	续跑对比 7 步自测计划	基准只断言 baseline_calls=6/resumed_calls=2，checks=planned 取自 fixture；7 未核实
+165	R	OK	62	日志测试比较 Python 峰值分配	benchmark_autonomy.py:250-268 tracemalloc
+165	J	OK	63	数字只反映局部路径	—
+168	H	OK	71	benchmark_autonomy.py	文件存在
+169	H	OK	73	benchmark_issue_flow.py	文件存在
+170	H	OK	76	contracts.py all --timings	T/contracts.py:249-251
+173	R	OK	184	600 合成工单/100 完成+4 在办/12 在途	benchmark_issue_flow.py:40, :64-68, :119-134
+173	R	OK	70	正文读取每次 10 毫秒，冷热各五次	benchmark_issue_flow.py:75 sleep(.01), :103 range(5)
+173	R	OK	24	默认报告字符数	benchmark_issue_flow.py
+173	E	OK	92	tiktoken/o200k_base/--tokens	benchmark_issue_flow.py:147-152
+173	J	OK	105	实际消耗还取决于轮数/工具输出/缓存	—

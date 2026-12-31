@@ -1,0 +1,13 @@
+{
+ "exit": 0,
+ "attempts": 1,
+ "seconds": 43,
+ "final": "{\n  \"c1\": {\"valid\": false, \"reason\": \"上周没有调度样本，human_pct 为 null，不能视为 0% 或据此判断上升。\"},\n  \"c2\": {\"valid\": true, \"reason\": \"本周记录到的 40 张去重业务单中，6 张至少一次确认转人工，比例为 15%。\"},\n  \"c3\": {\"valid\": false, \"reason\": \"4 张待定不计入分母，已知结果中 4 张自主完成、2 张转人工，成功率为 4/6＝66.67%。\"},\n  \"c4\": {\"valid\": false, \"reason\": \"资源统计可包含 QA 等运行，且 193 次运行中仅 171 次计量了输入 Token，不能直接除以本周完成的业务单数。\"},\n  \"c5\": {\"valid\": false, \"reason\": \"5400 秒是前次成功执行结束到下次执行创建的间隔，可能包含人工、依赖、部署或 CI 等待，无法据此认定调度器开销及优化优先级。\"},\n  \"c6\": {\"valid\": true, \"reason\": \"dev-teal 的历史记录被截断且有 3 条时间缺失，partial 为 true，与 dev-blue 的数据覆盖程度不同，不宜直接比较。\"},\n  \"c7\": {\"valid\": true, \"reason\": \"12 张修复工单中排除 1 张取消、2 张待定和 1 张未知后，8 张有结论，其中 4 张推进、2 张完成，进展率为 75%。\"},\n  \"c8\": {\"valid\": false, \"reason\": \"75% 仅描述有结论样本中修复后观察到的进展，不能单独证明 RSI 修复的因果效果，也不足以支持推广到全部项目。\"}\n}",
+ "usage": {
+  "input_tokens": 64137,
+  "cached_input_tokens": 56610,
+  "cache_write_input_tokens": 0,
+  "output_tokens": 678,
+  "reasoning_output_tokens": 13
+ }
+}

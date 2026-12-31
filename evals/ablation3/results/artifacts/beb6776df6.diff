@@ -1,0 +1,142 @@
+diff --git a/.agents/skills/multica-team-workflow/scripts/deferred_intake.py b/.agents/skills/multica-team-workflow/scripts/deferred_intake.py
+index 6f5a64a..bbb8add 100644
+--- a/.agents/skills/multica-team-workflow/scripts/deferred_intake.py
++++ b/.agents/skills/multica-team-workflow/scripts/deferred_intake.py
+@@ -15,9 +15,12 @@ from native_contract import (
+     CONTROL_HOLDS,
+     RUN_TERMINAL,
+     WORK_SCHEDULE_KEY,
++    WORK_WINDOW_HOLD_VALUE,
++    WORK_WINDOW_KEY,
+     issue_labels,
+     issue_meta,
+     matches_control,
++    parse_work_window,
+     scope_digest,
+     work_schedule_summary,
+ )
+@@ -100,6 +103,32 @@ def _run_matches(cfg, item, run):
+     )
+ 
+ 
++def _allows_wait(meta, now, legacy):
++    hold = "mtw_native_operator_hold"
++    if meta.get("mtw_native_protection") or any(meta.get(k) for k in CONTROL_HOLDS if k != hold):
++        return False
++    activation = meta.get("mtw_native_activation")
++    try:
++        window = parse_work_window(meta.get(WORK_WINDOW_KEY)) or {}
++        if window.get("state") != "paused":
++            return not meta.get(hold) and activation not in ("paused", "quota_blocked")
++        # Only a live direct Run can defer under Dispatch's recurring schedule hold.
++        return (
++            not legacy
++            and activation == "paused"
++            and meta.get(hold) == WORK_WINDOW_HOLD_VALUE
++            and window.get("paused_by") == "dispatch"
++            and window.get("origin") == "schedule"
++            and window.get("mode") in ("drain", "schedule")
++            and window.get("window_mode") in (None, "schedule")
++            and bool(window.get("paused_autopilot_ids"))
++            and isinstance(window.get("paused_at"), str)
++            and time_of(window["paused_at"]) <= now
++        )
++    except ValueError:
++        return False
++
++
+ def remember(home, cfg, item, run, kind, control, now, *, apply, legacy=False):
+     """Record just the original request identity. Never sign or create an issue outside working hours."""
+     from external_intake import eligible, KINDS
+@@ -120,7 +149,7 @@ def remember(home, cfg, item, run, kind, control, now, *, apply, legacy=False):
+     if (
+         meta.get("mtw_dispatcher_id") != cfg["dispatcher_agent"]
+         or meta.get("mtw_native_scope") != cfg["native_scope"]
+-        or any(meta.get(k) for k in CONTROL_HOLDS)
++        or not _allows_wait(meta, now, legacy)
+         or not schedule
+         or not schedule.get("enabled")
+         or schedule.get("in_window")
+diff --git a/.agents/skills/multica-team-workflow/tests/test_deferred_intake.py b/.agents/skills/multica-team-workflow/tests/test_deferred_intake.py
+index e9b189b..8158a2d 100644
+--- a/.agents/skills/multica-team-workflow/tests/test_deferred_intake.py
++++ b/.agents/skills/multica-team-workflow/tests/test_deferred_intake.py
+@@ -12,6 +12,8 @@ import env_isolation  # noqa: E402,F401
+ import deferred_intake as deferred
+ import external_intake
+ import general_followup
++import native_health
++from native_contract import WORK_WINDOW_HOLD_VALUE, WORK_WINDOW_KEY, encode_work_window
+ import test_external_intake as external
+ 
+ 
+@@ -74,6 +76,69 @@ class Deferred(unittest.TestCase):
+     def run_pass(self):
+         self.fx.d._run_dev_lane([self.fx.item])
+ 
++    def scheduled_pause(self):
++        window = dict(
++            version=1, state="paused", mode="drain", origin="schedule", issue_ids=[],
++            timezone="Asia/Shanghai", paused_by="dispatch", paused_at="2026-12-30T11:05:00Z",
++            paused_autopilot_ids=["native-ap"],
++        )
++        self.fx.meta.update(mtw_native_operator_hold=WORK_WINDOW_HOLD_VALUE, mtw_native_activation="paused")
++        self.fx.meta[WORK_WINDOW_KEY] = encode_work_window(window)
++        self.fx.d._control_meta = dict(self.fx.meta)
++        return window
++
++    def test_live_assignment_waits_for_watchdog_then_dispatches_once(self):
++        fx = self.fx
++        self.scheduled_pause()
++        self.assertFalse(self.queue())
++        fx.run.update(status="running", completed_at=None)
++        with patch("datetime.datetime", wraps=datetime) as clock:
++            clock.now.return_value = self.now
++            result = external_intake.submit(fx.api, fx.cfg, fx.env, issue_id=fx.iid, kind="feature", home=fx.home)
++        self.assertEqual(result, dict(status="draining", deferred=True))
++        fx.run.update(status="completed", completed_at=(self.now + timedelta(seconds=1)).isoformat())
++        for instant in (self.now, self.next_open - timedelta(seconds=1), self.next_open):
++            self.clock.return_value = instant
++            self.run_pass()
++            self.assertFalse(self.attempts)
++            self.assertEqual(fx.item["metadata"], {})
++            self.assertEqual(fx.item["labels"], [])
++            self.assertEqual(fx.cli.comments[fx.iid], [])
++        ids, armed = native_health.scheduled_work_window_resume(
++            fx.cfg, {"dev": {"id": "native-ap"}}, {}, fx.meta, self.next_open
++        )
++        self.assertEqual(ids, ["native-ap"])
++        fx.meta[WORK_WINDOW_KEY] = encode_work_window(armed)
++        fx.meta.pop("mtw_native_operator_hold")
++        fx.meta["mtw_native_activation"] = "active"
++        fx.d._control_meta = dict(fx.meta)
++        self.run_pass()
++        self.run_pass()
++        self.assertEqual(self.attempts, [("issue", "rerun-task", "run-1", "--fresh")])
++        self.assertEqual(fx.item["assignee_id"], "issue-1")
++
++    def test_scheduled_pause_requires_dispatch_proof_and_no_other_hold(self):
++        fx = self.fx
++        window = self.scheduled_pause()
++        fx.run.update(status="running", completed_at=None)
++        changes = [
++            dict(mtw_native_operator_hold="manual"), dict(mtw_native_operator_hold=None),
++            dict(mtw_native_activation="active"), dict(mtw_native_activation="quota_blocked"),
++            dict(mtw_admin_transfer="pending"), dict(mtw_native_maintenance="handoff-only"),
++            dict(mtw_native_protection="quota"), {WORK_WINDOW_KEY: None}, {WORK_WINDOW_KEY: "invalid"},
++        ]
++        for delta in (
++            dict(origin="manual"), dict(paused_by="operator"), dict(mode="pause_now"),
++            dict(state="armed"), dict(paused_at=None), dict(paused_autopilot_ids=[]),
++        ):
++            changes.append({WORK_WINDOW_KEY: json.dumps(dict(window, **delta))})
++        for change in changes:
++            with self.subTest(change=change), patch.dict(fx.meta, change):
++                self.assertFalse(deferred.remember(
++                    fx.home, fx.cfg, fx.item, fx.run, "feature", self.control, self.now, apply=True
++                ))
++        self.assertFalse(deferred.path_for(fx.home, fx.iid).exists())
++
+     def test_legacy_preview_does_not_change_assignment_and_reopens_in_regular_dispatch(self):
+         fx = self.fx
+         self.assertTrue(self.queue(apply=False))

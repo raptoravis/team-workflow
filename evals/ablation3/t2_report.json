@@ -1,0 +1,287 @@
+{
+ "start": "2026-12-16T00:00:00+00:00",
+ "end": "2026-12-30T00:00:00+00:00",
+ "workers": [
+  {
+   "name": "dev-blue",
+   "id": "a1",
+   "role": "dev",
+   "finished": 64,
+   "failed": 5,
+   "quota": 0,
+   "running_now": 1,
+   "queued_now": 0,
+   "missing_times": 0,
+   "peak": 2,
+   "median_wait_seconds": 95.0,
+   "busy_pct": 61.2,
+   "utilization_pct": 44.8,
+   "observed_from": "2026-12-16T00:00:00+00:00",
+   "slots": 1,
+   "maximum": 2,
+   "capacity_until": null,
+   "online": true,
+   "paused": false,
+   "cooling": false,
+   "configured_model": "gpt-6.3-astra",
+   "history_truncated": false,
+   "partial": false
+  },
+  {
+   "name": "dev-teal",
+   "id": "a2",
+   "role": "dev",
+   "finished": 41,
+   "failed": 2,
+   "quota": 0,
+   "running_now": 1,
+   "queued_now": 0,
+   "missing_times": 3,
+   "peak": 2,
+   "median_wait_seconds": 62.0,
+   "busy_pct": 38.5,
+   "utilization_pct": 27.1,
+   "observed_from": "2026-12-16T00:00:00+00:00",
+   "slots": 1,
+   "maximum": 2,
+   "capacity_until": null,
+   "online": true,
+   "paused": false,
+   "cooling": false,
+   "configured_model": "gpt-6.3-astra",
+   "history_truncated": true,
+   "partial": true
+  },
+  {
+   "name": "qa-amber",
+   "id": "a3",
+   "role": "qa",
+   "finished": 88,
+   "failed": 8,
+   "quota": 0,
+   "running_now": 0,
+   "queued_now": 0,
+   "missing_times": 0,
+   "peak": 3,
+   "median_wait_seconds": 40.0,
+   "busy_pct": 72.4,
+   "utilization_pct": 51.9,
+   "observed_from": "2026-12-16T00:00:00+00:00",
+   "slots": 2,
+   "maximum": 3,
+   "capacity_until": null,
+   "online": true,
+   "paused": false,
+   "cooling": false,
+   "configured_model": "gpt-6-luna",
+   "history_truncated": false,
+   "partial": false
+  },
+  {
+   "name": "review-rose",
+   "id": "a4",
+   "role": "review",
+   "unavailable": true
+  }
+ ],
+ "progress": {
+  "current": {
+   "passes": 1810,
+   "days": 7,
+   "first_sample": 1798588800,
+   "last_sample": 1799193540,
+   "dispatch_ms": {
+    "count": 1810,
+    "median": 820,
+    "p90": 2400
+   },
+   "limited_passes": 12,
+   "failed_passes": 3,
+   "writes": 466,
+   "issues": 40,
+   "completed": 28,
+   "human": 6,
+   "repair": 9,
+   "worker_preferences": {
+    "history": 7,
+    "retry": 3
+   },
+   "verified_pattern_assignments": 2,
+   "human_pct": 15.0,
+   "human_causes": {
+    "authorization": 3,
+    "business": 2,
+    "other": 1
+   },
+   "cycle_seconds": {
+    "count": 22,
+    "median": 41800,
+    "p90": 151200
+   },
+   "retries": {
+    "issues": 10,
+    "succeeded": 4,
+    "human": 2,
+    "pending": 4,
+    "success_pct": 66.67
+   },
+   "dispatch_wait_seconds": {
+    "dev": {
+     "count": 31,
+     "median": 140,
+     "p90": 1900
+    },
+    "review": {
+     "count": 25,
+     "median": 95,
+     "p90": 700
+    }
+   }
+  },
+  "previous": {
+   "passes": 0,
+   "days": 0,
+   "first_sample": null,
+   "last_sample": null,
+   "dispatch_ms": {
+    "count": 0,
+    "median": null,
+    "p90": null
+   },
+   "limited_passes": 0,
+   "failed_passes": 0,
+   "writes": 0,
+   "issues": 0,
+   "completed": 0,
+   "human": 0,
+   "repair": 0,
+   "worker_preferences": {},
+   "verified_pattern_assignments": 0,
+   "human_pct": null,
+   "human_causes": {},
+   "cycle_seconds": {
+    "count": 0,
+    "median": null,
+    "p90": null
+   },
+   "retries": {
+    "issues": 0,
+    "succeeded": 0,
+    "human": 0,
+    "pending": 0,
+    "success_pct": null
+   },
+   "dispatch_wait_seconds": {}
+  },
+  "skipped_days": 0,
+  "truncated_days": 1
+ },
+ "resources": {
+  "runs": 193,
+  "tokens": {
+   "input_tokens": {
+    "total": 91200000,
+    "measured": 171
+   },
+   "output_tokens": {
+    "total": 2100000,
+    "measured": 171
+   },
+   "cache_read_tokens": {
+    "total": 640000000,
+    "measured": 150
+   },
+   "cache_write_tokens": {
+    "total": null,
+    "measured": 0
+   }
+  },
+  "partial": true
+ },
+ "bottlenecks": {
+  "roles": [
+   {
+    "role": "dev",
+    "runs": 97,
+    "failed": 7,
+    "causes": {
+     "infrastructure": 4,
+     "test": 3
+    },
+    "queue_seconds": {
+     "samples": 97,
+     "median": 90.0,
+     "p90": 600.0,
+     "total": 13990.0
+    },
+    "execution_seconds": {
+     "samples": 97,
+     "median": 1200.0,
+     "p90": 3600.0,
+     "total": 139600.0
+    },
+    "failed_seconds": {
+     "samples": 7,
+     "median": 2400.0,
+     "p90": 5100.0,
+     "total": 17800.0
+    },
+    "failed_tokens": {
+     "samples": 6,
+     "median": 410000.0,
+     "p90": 900000.0,
+     "total": 2600000.0
+    },
+    "completed_tokens": {
+     "samples": 80,
+     "median": 380000.0,
+     "p90": 820000.0,
+     "total": 33000000.0
+    }
+   }
+  ],
+  "observed_gaps": [
+   {
+    "source": "dev",
+    "target": "review",
+    "seconds": {
+     "samples": 14,
+     "median": 5400.0,
+     "p90": 20400.0,
+     "total": 96000.0
+    }
+   }
+  ],
+  "partial": true
+ },
+ "repair_effects": {
+  "current": {
+   "issues": 12,
+   "assessed": 8,
+   "progress": 6,
+   "progress_pct": 75.0,
+   "advanced": 4,
+   "done": 2,
+   "failed": 1,
+   "reblocked": 0,
+   "regressed": 1,
+   "cancelled": 1,
+   "pending": 2,
+   "unknown": 1
+  },
+  "previous": {
+   "issues": 0,
+   "assessed": 0,
+   "progress": 0,
+   "progress_pct": null,
+   "advanced": 0,
+   "done": 0,
+   "failed": 0,
+   "reblocked": 0,
+   "regressed": 0,
+   "cancelled": 0,
+   "pending": 0,
+   "unknown": 0
+  }
+ }
+}

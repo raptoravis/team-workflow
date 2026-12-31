@@ -1,0 +1,13 @@
+{
+ "exit": 0,
+ "attempts": 1,
+ "seconds": 44,
+ "final": "{\n  \"c1\": {\"valid\": false, \"reason\": \"上周没有调度样本，human_pct 为 null，不能视为 0%，也无法判断环比变化。\"},\n  \"c2\": {\"valid\": true, \"reason\": \"按本周可核实的调度事件按业务单去重，40 张中有 6 张至少一次确认转人工，比例为 15%，但存在记录截断。\"},\n  \"c3\": {\"valid\": false, \"reason\": \"重试成功率只统计已有结果的业务单，实际为 4/(4+2)=66.67%，另有 4 张待定，不能判为失败。\"},\n  \"c4\": {\"valid\": false, \"reason\": \"resources 汇总的是 14 天执行记录且仅 193 次中的 171 次有输入 Token 数据，completed 统计的是最近 7 天完成的业务单，时间窗口和统计对象均不一致。\"},\n  \"c5\": {\"valid\": false, \"reason\": \"observed_gaps 是相邻执行之间的观测间隔，可能包含人工、依赖和 CI 等待，不能据此归因于调度器或确定优化优先级。\"},\n  \"c6\": {\"valid\": true, \"reason\": \"dev-teal 的历史记录被截断且有 3 条时间信息缺失，partial 为 true，不宜与样本完整的 dev-blue 直接比较。\"},\n  \"c7\": {\"valid\": true, \"reason\": \"按本周每张业务单最后一次修复统计，4 张推进和 2 张完成合计 6 张，占 8 张可评估工单的 75%，取消、待定和未知均不计入分母。\"},\n  \"c8\": {\"valid\": false, \"reason\": \"75% 仅是本周可评估修复样本的观测推进比例，缺少因果对照和跨项目代表性证据，无法证明修复效果或推广到全部项目。\"}\n}",
+ "usage": {
+  "input_tokens": 97864,
+  "cached_input_tokens": 88752,
+  "cache_write_input_tokens": 0,
+  "output_tokens": 935,
+  "reasoning_output_tokens": 8
+ }
+}

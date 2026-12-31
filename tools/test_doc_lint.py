@@ -18,7 +18,7 @@ p.add_argument("--notify", action=argparse.BooleanOptionalAction)
 '''
 
 
-def make_repo(tmp: Path, skill_body="", script=SCRIPT, readme="Run `scripts/tool.py --state-dir X --alpha`.", test_file="") -> Path:
+def make_repo(tmp: Path, skill_body="", script=SCRIPT, readme="", test_file="") -> Path:
     pkg = tmp / ".agents" / "skills" / "demo-team-workflow"
     (pkg / "scripts").mkdir(parents=True)
     (pkg / "scripts" / "tool.py").write_text(script, encoding="utf8")
@@ -32,9 +32,41 @@ def make_repo(tmp: Path, skill_body="", script=SCRIPT, readme="Run `scripts/tool
 
 
 class DocLint(unittest.TestCase):
+    README = ".agents/skills/demo-team-workflow/README.md"
+
     def lint(self, **kw):
         with tempfile.TemporaryDirectory() as tmp:
-            return doc_lint.lint(make_repo(Path(tmp), **kw))
+            return doc_lint.lint(make_repo(Path(tmp), **kw), budgets={**doc_lint.PROSE_BUDGETS, self.README: 10_000})
+
+    def test_unregistered_or_oversized_prose_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp), readme="package notes")
+            for rel in ("docs/guide.md", ".cursor/rules/style.mdc", "CLAUDE.md"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text("Always do X.\n", encoding="utf8")
+            errors = doc_lint.lint(root)
+            for rel in ("docs/guide.md", ".cursor/rules/style.mdc", "CLAUDE.md", self.README):
+                self.assertTrue(any(e.startswith(rel) and "unregistered" in e for e in errors), rel)
+            budgets = {rel: 13 for rel in ("docs/guide.md", ".cursor/rules/style.mdc", self.README)}
+            budgets["CLAUDE.md"] = 5
+            self.assertEqual(doc_lint.lint(root, budgets=budgets), ["CLAUDE.md: 13 bytes, budget 5"])
+
+    def test_evidence_records_are_exempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            for rel in ("evals/run/REPORT.md", "audit/notes.md"):
+                (root / rel).parent.mkdir(parents=True)
+                (root / rel).write_text("x" * 5000, encoding="utf8")
+            self.assertEqual(doc_lint.lint(root), [])
+
+    def test_registered_docs_name_only_existing_scripts_and_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            (root / "docs").mkdir()
+            (root / "docs/ops.md").write_text("`tool.py --state-dir X --beta`, `ghost.py --gamma`\n", encoding="utf8")
+            errors = doc_lint.lint(root, budgets={"docs/ops.md": 1000})
+            self.assertEqual(errors, ["docs/ops.md: flag --gamma is not defined by any script",
+                                      "docs/ops.md: script ghost.py does not exist"])
 
     def test_clean_package_passes(self):
         self.assertEqual(self.lint(readme="`scripts/tool.py --beta --delta --no-notify --state-dir X`"), [])

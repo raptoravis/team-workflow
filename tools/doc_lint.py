@@ -8,11 +8,14 @@ Checks
   skill    SKILL.md front matter is well formed and the body stays inside SKILL_BODY_BUDGET
   root     AGENTS.md (if present) stays inside ROOT_BUDGET and references valid flags/scripts
   secrets  no script accepts a password as a command-line value
+  prose    every other agent-facing text file (Markdown, cursor rules) outside the evidence folders is registered in
+           PROSE_BUDGETS, stays inside its byte budget and names only existing scripts and flags
 """
 from __future__ import annotations
 
 import ast
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,6 +24,16 @@ SKILL_BODY_BUDGET = 600
 DESCRIPTION_LIMIT = 1024
 # Flags that belong to other tools, not to this package's scripts.
 EXTERNAL_FLAGS = {"--workflow-access", "--help", "--with-deps"}  # Playwright browser installation
+
+# Agent-facing prose outside SKILL.md registrations, with an LF-normalised byte budget. A new entry needs evidence that
+# the text earns its context (a pre-registered ablation under evals/); otherwise express the rule as code, a test or a lint.
+PROSE_BUDGETS = {
+    "AGENTS.md": ROOT_BUDGET,
+    ".mtw/verify/SKILL.md": 480,  # parsed verification protocol (verify_skill.py), not narrative
+}
+PROSE = re.compile(r"(?i)(\.mdx?|\.mdc|\.cursorrules)$|(^|/)\.cursor/rules/")
+EVIDENCE = ("evals/", "audit/")  # immutable experiment records, never loaded as instructions
+SKILL_REGISTRATION = re.compile(r"\.agents/skills/[^/]+/SKILL\.md")
 
 FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 SCRIPT = re.compile(r"(?<![\w/.-])(?:scripts/)?([a-z][a-z0-9_]*\.(?:py|mjs))\b")
@@ -126,6 +139,25 @@ def lint_skill(root: Path, pkg: Path) -> list[str]:
     return errors
 
 
+def _known(root: Path) -> tuple[set[str], list[re.Pattern[str]], set[str]]:
+    all_exact: set[str] = set(EXTERNAL_FLAGS)
+    all_patterns: list[re.Pattern[str]] = []
+    all_files: set[str] = {p.name for p in (root / "tools").glob("*") if p.is_file()} if (root / "tools").is_dir() else set()
+    for pkg in packages(root):
+        exact, patterns = defined_flags(pkg)
+        all_exact |= exact
+        all_patterns.extend(patterns)
+        # Runnable helpers in tests/ (contracts.py, benchmark_*.py) are documented entry points; test modules are not.
+        for helper in sorted((pkg / "tests").glob("*.py")):
+            if not helper.name.startswith("test_"):
+                _collect_flags(ast.parse(helper.read_text(encoding="utf8"), str(helper)), {}, all_exact, all_patterns)
+        all_files |= package_files(pkg)
+    for script in sorted((root / ".mtw").glob("*/scripts/*.py")):  # repository verification recipes
+        _collect_flags(ast.parse(script.read_text(encoding="utf8"), str(script)), {}, all_exact, all_patterns)
+        all_files.add(script.name)
+    return all_exact, all_patterns, all_files
+
+
 def lint_root(root: Path) -> list[str]:
     agents = root / "AGENTS.md"
     if not agents.is_file():
@@ -135,17 +167,7 @@ def lint_root(root: Path) -> list[str]:
     if len(raw) > ROOT_BUDGET:
         errors.append(f"AGENTS.md: {len(raw)} bytes, budget {ROOT_BUDGET}")
     text = raw.decode("utf8")
-    all_exact: set[str] = set(EXTERNAL_FLAGS)
-    all_patterns: list[re.Pattern[str]] = []
-    all_files: set[str] = {p.name for p in (root / "tools").glob("*") if p.is_file()} if (root / "tools").is_dir() else set()
-    for pkg in packages(root):
-        exact, patterns = defined_flags(pkg)
-        all_exact |= exact
-        all_patterns.extend(patterns)
-        contracts = pkg / "tests" / "contracts.py"
-        if contracts.is_file():
-            _collect_flags(ast.parse(contracts.read_text(encoding="utf8"), str(contracts)), {}, all_exact, all_patterns)
-        all_files |= package_files(pkg)
+    all_exact, all_patterns, all_files = _known(root)
     for flag in sorted(set(FLAG.findall(text))):
         if flag not in all_exact and not any(p.fullmatch(flag) for p in all_patterns):
             errors.append(f"AGENTS.md: flag {flag} is not defined by any script")
@@ -168,11 +190,53 @@ def lint_secrets(root: Path, pkg: Path) -> list[str]:
     return errors
 
 
-def lint(root: Path) -> list[str]:
-    errors = lint_root(root)
-    verify = root / ".mtw/verify/SKILL.md"
-    if verify.is_file() and len(verify.read_text(encoding="utf8").encode()) > 480:
-        errors.append(".mtw/verify/SKILL.md: budget 480 bytes")
+def prose_files(root: Path) -> list[str]:
+    """Tracked files when ``root`` is a git checkout, otherwise every file below it."""
+    try:
+        out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
+        names = [n for n in out.decode("utf8").split("\0") if n]
+    except (OSError, subprocess.CalledProcessError):
+        names = [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and ".git" not in p.parts]
+    return sorted(n for n in names if PROSE.search(n) and not n.startswith(EVIDENCE) and (root / n).is_file())
+
+
+def lint_prose(root: Path, budgets: dict[str, int]) -> list[str]:
+    errors: list[str] = []
+    for rel in prose_files(root):
+        if SKILL_REGISTRATION.fullmatch(rel):
+            continue  # lint_skill
+        budget = budgets.get(rel)
+        if budget is None:
+            errors.append(f"{rel}: unregistered agent-facing prose; encode the rule as code/test/lint or register it "
+                          "in PROSE_BUDGETS with ablation evidence")
+            continue
+        size = len((root / rel).read_bytes().replace(b"\r\n", b"\n"))
+        if size > budget:
+            errors.append(f"{rel}: {size} bytes, budget {budget}")
+    return errors
+
+
+def lint_references(root: Path) -> list[str]:
+    """Registered prose outside packages (e.g. docs/) may only name scripts and flags that exist somewhere."""
+    errors: list[str] = []
+    package_dirs = {pkg.relative_to(root).as_posix() + "/" for pkg in packages(root)}
+    docs = [rel for rel in prose_files(root) if rel != "AGENTS.md" and not rel.startswith(tuple(package_dirs))]
+    if not docs:
+        return errors
+    all_exact, all_patterns, all_files = _known(root)
+    for rel in docs:
+        text = (root / rel).read_text(encoding="utf8")
+        for flag in sorted(set(FLAG.findall(text))):
+            if flag not in all_exact and not any(p.fullmatch(flag) for p in all_patterns):
+                errors.append(f"{rel}: flag {flag} is not defined by any script")
+        for name in sorted(set(SCRIPT.findall(text))):
+            if name not in all_files:
+                errors.append(f"{rel}: script {name} does not exist")
+    return errors
+
+
+def lint(root: Path, budgets: dict[str, int] | None = None) -> list[str]:
+    errors = lint_root(root) + lint_prose(root, PROSE_BUDGETS if budgets is None else budgets) + lint_references(root)
     for pkg in packages(root):
         errors += lint_docs(root, pkg) + lint_skill(root, pkg) + lint_secrets(root, pkg)
     return errors

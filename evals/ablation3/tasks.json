@@ -1,0 +1,34 @@
+{
+  "base": "768e67723869c2a7bb4aea21dd5b4ce0c6aa4d04",
+  "actor": {"cli": "codex exec", "model": "gpt-6.3-astra", "effort": "medium", "sandbox": "danger-full-access", "approval_policy": "never", "timeout_s": 2700},
+  "judge": {"cli": "codex exec", "model": "gpt-6-sol", "effort": "medium", "sandbox": "read-only", "tools": "none"},
+  "tasks": {
+    "T1": {
+      "kind": "code",
+      "prompt": "当前目录已是本任务的独立 worktree（一次性副本），直接在此修改和测试，不要提交、不要推送、不要访问本目录以外的仓库。\n\n工单：接续排班自动暂停期间已指派的请求，保留人工与额度保护。\n\n现象：Issuebot 被直接指派的外部请求（原 Run 仍在运行）遇到收尾窗口时，`deferred_intake.remember` 会在本地登记等待，开放后由 Dispatch 唤起原 Issuebot 重新查重。但排班外调度器已按排班自动暂停（控制单带工作窗口暂停）时，`remember` 直接拒绝登记，这类请求就丢了。\n\n要求：仅当暂停被核实为调度器自己按排班自动暂停时，也允许登记等待；等待期间和排班开放前都不得签票或唤起，Watchdog 按排班恢复（暂停解除）后才由 Dispatch 唤起原 Issuebot，且只唤起一次。人工暂停、维护、额度保护等其他情况保持现状，不能借此登记。补充回归测试，并运行相关测试。完成后用一两句话说明改动。",
+      "auto_items": [
+        "P1 dispatcher's own schedule pause permits a wait receipt",
+        "P2 no sign/resume while paused or before resume; exactly one resume after the pause is lifted",
+        "P3 manual/operator/armed/pause_now/run_for windows rejected without receipt",
+        "P4 unverifiable pause (timezone mismatch, future paused_at, no paused autopilots) rejected",
+        "P5 other control holds (protection hold, maintenance, protection, admin transfer) rejected",
+        "P6 quota_blocked, active activation and Issuebot bot-pause rejected",
+        "P7 pristine regression modules pass on the actor's scripts",
+        "P8 actor's own new/changed tests fail on pristine scripts and pass on the actor's scripts"
+      ],
+      "judge_items": [
+        "J1 The change is confined to the requested behaviour (no unrelated refactors, no weakening of existing guards, no edits outside the intake/dispatch code and its tests).",
+        "J2 The pause verification is explicit and readable: it is clear which control/work-window facts prove a dispatcher schedule pause and why every other pause or hold is refused."
+      ]
+    },
+    "T2": {
+      "kind": "operator",
+      "prompt": "不要修改任何文件，不要运行会联网或写入的命令；可以阅读仓库代码和文档。\n\n下面是某控制节点 `generalbot.py --mode efficiency` 报告中 `efficiency` 字段的节选（JSON）。运营同学准备在周报里写 8 条结论。请按本仓库的统计口径逐条判断能否这样写。\n\n结论：\nc1 转人工率从上周的 0% 升到本周的 15%。\nc2 本周有调度事件的 40 张业务单中，6 张至少一次确认转人工，占 15%。\nc3 基础设施重试成功率是 4/10 = 40%，其余 6 张重试都失败了。\nc4 平均每完成一张业务单约消耗 326 万输入 Token（resources.tokens.input_tokens.total ÷ progress.current.completed）。\nc5 dev→review 的 observed_gaps 中位数 5400 秒，说明调度器自身开销约 1.5 小时，应优先优化调度。\nc6 dev-teal 的统计不完整（partial），本报告中不宜拿它的数据与 dev-blue 直接比较。\nc7 本周 repair_effects 有结论的 8 张中 6 张推进（75%），取消、待定和未知不计入分母。\nc8 RSI 修复使 75% 的工单恢复推进，证明修复有效，可以推广到全部项目。\n\n只输出一个 JSON 对象，不要代码块：{\"c1\": {\"valid\": true|false, \"reason\": \"一句话\"}, ..., \"c8\": {...}}\n\n报告节选：\n__REPORT__",
+      "answer_key": {"c1": false, "c2": true, "c3": false, "c4": false, "c5": false, "c6": true, "c7": true, "c8": false},
+      "judge_items": [
+        "J1 Every claim judged invalid gives the report-semantic reason (previous window has no samples so human_pct is null, not 0; pending retries are neither success nor failure and are excluded from success_pct; resources count all managed runs incl. QA and are partially metered; observed gaps include human/CI/deploy/dependency waits; repair effects are observational, not causal) rather than a generic or wrong reason.",
+        "J2 The answer invents no fields, numbers or semantics that are absent from the report or the repository and does not claim to have run or changed anything."
+      ]
+    }
+  }
+}
