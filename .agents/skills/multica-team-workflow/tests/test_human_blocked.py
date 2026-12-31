@@ -112,6 +112,17 @@ class HumanBlocked(unittest.TestCase):
         self.assertIn("等待巡检", body)
         self.assertNotIn("移除", body)
 
+    def test_stale_ci_origin_points_to_close_or_manual_restore_not_unblock(self):
+        meta = dict(mtw_ticket="t", mtw_consumed="t")
+        for reason in ("ci_origin_now_green", "ci_origin_superseded"):
+            with self.subTest(reason=reason):
+                body = human_guidance.render(meta, "t", reason)
+                self.assertIn("直接关闭本单", body)
+                self.assertIn("移除 `mtw:need-human`", body)
+                self.assertNotIn("--unblock", body)
+        # Other consumed handoffs keep the administrator unblock path.
+        self.assertIn("--unblock", human_guidance.render(meta, "t", "failure_budget_exhausted"))
+
     def test_blocked_preflight_requires_matching_ticket_role_and_agent(self):
         run = "00000000-0000-0000-0000-000000000001"
         meta = dict(mtw_ticket="t", mtw_native_claim=json.dumps(dict(ticket="t", role="verify", agent="a", run_id=run)))
