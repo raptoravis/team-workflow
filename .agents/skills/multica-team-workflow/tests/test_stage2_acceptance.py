@@ -55,6 +55,56 @@ class StageTwo(unittest.TestCase):
         })
         self.assertEqual(self.worker.stage2_plan()["targets"], [vf.SHA_MERGED, vf.SHA_TIP])
 
+    def test_plan_includes_human_native_platform_evidence_without_waiving_checks(self):
+        original = self.io.cli
+        human = dict(id="windows-evidence", issue_id=vf.ISSUE_ID, author_type="member",
+                     content=f"Windows native: {vf.SHA_MERGED}; 15 tests OK, no skips",
+                     created_at="2026-12-18T12:00:00Z")
+        bots = [dict(id=f"bot-{i}", issue_id=vf.ISSUE_ID, author_type="agent", content="Later bot report",
+                     created_at=f"2026-12-18T12:0{i}:00Z") for i in range(1, 7)]
+        reads = []
+
+        def cli(*args, **kwargs):
+            if args[:3] == ("issue", "comment", "list"):
+                reads.append(args)
+                return [human, *bots]
+            return original(*args, **kwargs)
+
+        self.io.cli = cli
+        result = self.worker.stage2_plan()
+        self.assertEqual(result["outcome"], "ready")
+        record = next(t for t in result["threads"] if t["id"] == human["id"])
+        self.assertTrue(record["human"])
+        self.assertIn(vf.SHA_MERGED, record["preview"])
+        self.assertEqual(len(reads), 1)
+        self.assertLessEqual(len(result["threads"]), 4)
+        self.assertGreater(result["older_threads"], 0)
+        # A human statement is context, never a substitute for current check receipts.
+        final = self.worker.finalize(tested_shas=vf.SHA_MERGED)
+        self.assertEqual(final["reasons"], ["missing_or_stale_check_receipt"])
+        self.assertIs(final["reported"], False)
+
+    def test_plan_reads_no_comments_after_ownership_is_consumed(self):
+        self.meta["mtw_consumed"] = self.ticket
+        with patch("worker_context.recent_threads") as read:
+            result = self.worker.stage2_plan()
+        self.assertNotEqual(result["outcome"], "ready")
+        read.assert_not_called()
+
+    def test_unavailable_comments_are_explicit_without_changing_target_plan(self):
+        original = self.io.cli
+
+        def cli(*args, **kwargs):
+            if args[:3] == ("issue", "comment", "list"):
+                raise RuntimeError("Comment service unavailable")
+            return original(*args, **kwargs)
+
+        self.io.cli = cli
+        result = self.worker.stage2_plan()
+        self.assertEqual(result["outcome"], "ready")
+        self.assertTrue(result["threads_unavailable"])
+        self.assertEqual(result["targets"], [vf.SHA_MERGED])
+
     def test_task_recipes_require_current_target_check_receipt(self):
         self.worker.stage2_plan()
         with patch.object(self.worker, "_task_recipes", return_value=[dict(name="test")]) as loader:

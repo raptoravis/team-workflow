@@ -416,7 +416,7 @@ class InstructionContracts(unittest.TestCase):
         self.assertIn("dev_checks.py", instructions.template("multica-devbot-fixer"))
         self.assertIn("npm --prefix frontend exec -- vitest", instructions.template("multica-devbot-fixer"))
         self.assertIn("独立主题拆单", instructions.template("multica-qabot-runner"))
-        self.assertIn("stage-1 preflight 已附带最近评论摘要 threads", role)
+        self.assertIn("stage-1 preflight/stage2-plan 含 threads", role)
         self.assertIn("--action deliver --auto-comment", role)
         self.assertIn("--allow-upstream-baseline", role)
         self.assertIn(".mtw/verify/SKILL.md", role)
