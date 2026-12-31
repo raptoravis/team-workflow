@@ -908,6 +908,8 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         print("Generalbot", general["agent_name"], "只读", "工作区可调用" if scope["general_workspace"] else "仅本人",
               "飞书推送" if scope["general_notify"] else "不推送")
     selected_ids = set(node_runtimes.values()) | getattr(args, "worker_codex_ids", set())
+    from codex_accounts import preflight as account_preflight
+    account_preflight(home, scope, all_rows, selected_ids, cli)
     reported = getattr(args, "reported_codex_ids", set())
     report_codex_accounts(home, all_rows, selected_ids - reported, cli, contexts={runtime["id"]: auth_context})
     reported.update(selected_ids)
@@ -1401,6 +1403,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
                 "retired_general_commits_autopilot_id", "retired_general_release_autopilot_id",
                 "general_patrol_agent_id", "paused_for_update",
                 "paused_for_update_ids", "operator_hold", "pause_protection", "work_window",
+                "quota_recovery",
                 WORK_SCHEDULE_SYNCED, GENERAL_WORKSPACE_SYNCED):
         if key in old:
             state[key] = old[key]
@@ -1553,6 +1556,15 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
             profile_pair=precreated_wd_profile,
         )
     resumed_rules = {}
+    recovery = None
+    if resume and quota_receipt is not None:
+        from quota_recovery import KEY as RECOVERY_KEY, encode as encode_recovery, prepare as prepare_recovery
+        recovery = prepare_recovery(home, state, plans, cli)
+        if recovery is not None:
+            state["quota_recovery"] = recovery
+            save(home / "native.json", state)
+            cli("issue", "metadata", "set", control, "--key", RECOVERY_KEY, "--type", "string",
+                "--value", encode_recovery(recovery))
     runtime_status = install_rules(home, state, old, plans, dispatcher, ids[scan_name], ledger, cli,
                                    quota_blocked=blocked, resume=resume, transfer=transfer,
                                    explore_agent=explorer_id,
@@ -1713,6 +1725,9 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
     if wd:
         result["watchdog_agent"] = wd["agent"]
         result["watchdog_autopilot"] = wd["autopilot"]
+    if recovery is not None:
+        result["quota_recovery"] = dict(status="verification_pending", until=recovery["until"],
+                                       id=recovery["id"])
     return result
 
 
