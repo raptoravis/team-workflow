@@ -82,6 +82,14 @@ def select(repository, branch, issue, stage, candidate, *, paths=()):
             chosen = ("doki-321-original-play", ORIGINAL)
     elif stage == "mtw:verify:stage-1":
         files = set(paths)
+        if files & {"frontend/internal-worlds/worlds.py", "backend/app/authoring_cli/h5_upload.py",
+                    "backend/app/authoring_cli/h5_release.py"}:
+            chosen = ("h5-storage-matrix", (
+                '在原候选的受管隔离环境导入 __SCRIPTS__/h5_storage_matrix.py 的 cases/evaluate，'
+                '用同一份 144 例矩阵对照 BASE 与候选，分别接入旧收件、新私稿和送审实际筛查入口。'
+                'allow 仅代表静态准入，deny_or_review 不得放行；全部执行并一次汇总所有不符项，'
+                '把历次退回样例累计进入产品参数化测试。补禁存储实玩、重开、更新及账号/作品隔离；'
+                '静态矩阵不代替 HTTP 与浏览器验收，也不授权修改发布或隔离策略。'))
         media = {"frontend/src/app/ui/playtest-media/route.ts", "frontend/src/lib/playtest-media.ts"}
         if (media <= files and all(p in media or re.fullmatch(
                 r"frontend/(?:src/(?:components|free-roam/ui)|tests/unit)/[\w/-]+(?:\.test)?\.tsx?", p)
