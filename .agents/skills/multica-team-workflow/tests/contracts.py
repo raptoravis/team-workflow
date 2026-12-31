@@ -199,11 +199,25 @@ def _build_chunks(suite):
     costs = json.loads(cost_file.read_text(encoding="utf-8")) if cost_file.is_file() else {}
     groups = []
     for name, ids in by_class.items():
-        size = 8 if costs.get(name, 1.0) < 0.5 else 1
-        groups.append([ids[i:i + size] for i in range(0, len(ids), size)])
+        group, pending = [], []
+        for test_id in ids:
+            if costs.get(test_id, costs.get(name, 1.0)) >= 0.5:
+                if pending:
+                    group.append(pending)
+                    pending = []
+                group.append([test_id])
+            else:
+                pending.append(test_id)
+                if len(pending) == 8:
+                    group.append(pending)
+                    pending = []
+        if pending:
+            group.append(pending)
+        groups.append(group)
     chunks = [chunk for group in zip_longest(*groups) for chunk in group if chunk]
     # Start expensive work early; stable ties keep the class interleaving.
-    return sorted(chunks, key=lambda chunk: len(chunk) * costs.get(chunk[0].rsplit(".", 1)[0], 1.0),
+    return sorted(chunks, key=lambda chunk: sum(costs.get(name, costs.get(name.rsplit(".", 1)[0], 1.0))
+                                               for name in chunk),
                   reverse=True)
 
 
@@ -216,6 +230,22 @@ def _git_path():
         if (binary_dir / "git.exe").is_file():
             return str(binary_dir) + os.pathsep + path
     return path
+
+
+def _git_env(root):
+    """Disposable Git settings, without sample hooks or background maintenance."""
+    template = root / "git-template"
+    (template / "info").mkdir(parents=True)
+    config = root / "gitconfig"
+    config.write_text(
+        "[user]\n name = Workflow Fixture\n email = fixture@localhost\n"
+        "[commit]\n gpgSign = false\n[gc]\n auto = 0\n"
+        "[maintenance]\n auto = false\n[init]\n defaultBranch = main\n"
+        f"[core]\n autocrlf = {'true' if sys.platform == 'win32' else 'false'}\n"
+        " fscache = true\n longpaths = true\n fsync = none\n"
+        + (" symlinks = false\n" if sys.platform == "win32" else ""), encoding="utf8")
+    return dict(PATH=_git_path(), GIT_TEMPLATE_DIR=str(template),
+                GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1")
 
 
 def main(argv=None):
@@ -239,12 +269,17 @@ def main(argv=None):
         shutil.copytree(source, kit, symlinks=True, copy_function=shutil.copyfile,
                         ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", ".ruff_cache",
                                                       ".git", ".venv", "node_modules"))
-        old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = _git_path()
+        git_env = _git_env(root)
+        old_env = {key: os.environ.get(key) for key in git_env}
+        os.environ.update(git_env)
         try:
             verified_runtime = _run(args, kit / "tests", root)
         finally:
-            os.environ["PATH"] = old_path
+            for key, value in old_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
     if args.timings:
         print(f"Total including setup and cleanup: {time.perf_counter() - start:.2f}s", flush=True)
     if verified_runtime and args.runtime_receipt:
@@ -316,7 +351,10 @@ def _run_parallel(selected, tests_dir, jobs, verified_runtime, template, show_ti
             timings.append((dt, ran, first_id))
             if not ok:
                 all_ok = False
-                failures.append(report)
+                if show_progress:
+                    print(report, file=sys.stderr, flush=True)
+                else:
+                    failures.append(report)
     elapsed = time.perf_counter() - t0
     for report in failures:
         sys.stderr.write(report + "\n")
