@@ -1,10 +1,11 @@
-"""Nonblocking OS lock for one installation's administrative writes."""
+"""Exclusive OS lock for one installation's administrative writes."""
 
 import errno
 import hashlib
 import json
 import os
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -36,8 +37,29 @@ def lock_root():
     return root
 
 
+def _acquire(stream, wait):
+    deadline = time.monotonic() + (120 if wait else 0)
+    delay = 1
+    while True:
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or error.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 8)
+
+
 @contextmanager
-def installation_lock(home, purpose="installation update"):
+def installation_lock(home, purpose="installation update", *, wait_for_release=False):
     home = Path(home).resolve()
     root = lock_root()
     identity = hashlib.sha256(os.path.normcase(str(home)).encode()).hexdigest()
@@ -59,17 +81,13 @@ def installation_lock(home, purpose="installation update"):
         if not os.fstat(stream.fileno()).st_size:
             stream.write(b" ")
             stream.flush()
-        stream.seek(0)
         try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _acquire(stream, wait_for_release)
             acquired = True
         except OSError as error:
             raise ValueError(f"Another administrator operation owns this installation: {path}. Wait for it to finish; do not retry apply concurrently.") from error
+        if wait_for_release and (path.resolve() != path or not os.path.samestat(path.stat(), os.fstat(stream.fileno()))):
+            raise ValueError("Installation management lock changed while waiting")
         stream.seek(1)
         stream.truncate()
         stream.write(json.dumps(dict(pid=os.getpid(), purpose=purpose)).encode())
@@ -79,7 +97,9 @@ def installation_lock(home, purpose="installation update"):
         if acquired:
             stream.seek(0)
             if os.name == "nt":
+                import msvcrt
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
+                import fcntl
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
         stream.close()

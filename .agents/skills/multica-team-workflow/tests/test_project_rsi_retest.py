@@ -97,6 +97,13 @@ class TechnicalHandoff(unittest.TestCase):
         fx.issue["metadata"] = dict(mtw_native_scope=self.scope, mtw_ticket=fx.ticket, mtw_consumed=fx.ticket,
                                     mtw_native_claim=json.dumps(claim), mtw_result=fx.ticket + ":" + result,
                                     mtw_qa_retry=json.dumps(dict(reason="wait_fixture")))
+        if case == "private-playtest":
+            prev = "1.prior.qa.qa"
+            fx.issue["metadata"].update(
+                mtw_submit_comment=fx.ticket+":wait_fixture",
+                mtw_human_recovery=json.dumps(dict(ticket=fx.ticket, reason="qa_exhausted_wait_fixture")),
+                mtw_native_claim=json.dumps(dict(claim,previous_ticket=prev,prior_run_ids=["prior"])),
+                mtw_qa_retry=json.dumps(dict(ticket=prev,reason="wait_fixture",count=1,retry_at=20,release="a"*24)))
         fx.run.update(status="completed", result={"output": "T-1 " + " ".join(symptoms)})
 
     def test_classification_requires_exact_path_claim_and_terminal_source(self):
@@ -119,6 +126,96 @@ class TechnicalHandoff(unittest.TestCase):
         self.assertEqual([w[1] for w in fx.writes], ["status", "assign", "label"])
         self.assertEqual(fx.issue["metadata"]["mtw_consumed"], fx.ticket)
         self.assertFalse(fx.scan()["actions"])
+
+    def test_private_playtest_continues_only_after_new_proof_and_never_accepts(self):
+        self.configure("private-playtest")
+        fx = self.fx
+        m = fx.issue["metadata"]
+        before = dict(m)
+        for change in (dict(mtw_submit_comment="old"),dict(mtw_qa_resume="prior"),dict(mtw_human_recovery="{}"),
+                       dict(mtw_native_claim=json.dumps(dict(json.loads(m["mtw_native_claim"]),
+                                                            supplemental_case="private-playtest")))):
+            with patch.dict(m,change):
+                self.assertIsNone(retest.classify(fx.state,fx.issue,fx.run))
+        with patch.object(retest, "verified_fixture_upgrade", return_value=fx.agent), \
+                patch.object(retest,"prerequisite",return_value=11):
+            result = fx.scan()
+        self.assertEqual(result["fixed_qa"]["status"],"requeued")
+        self.assertEqual(fx.issue["metadata"],before)
+        self.assertEqual(fx.issue["status"],"todo")
+        self.assertIsNone(fx.issue["assignee_id"])
+        self.assertEqual([w[1] for w in fx.writes],["status","assign","label"])
+        self.assertFalse(fx.scan()["actions"])
+
+    def test_private_playtest_does_not_requeue_broken_or_live_test_evidence(self):
+        self.configure("private-playtest")
+        qa = retest.isolated_qa
+        good = dict(supplemental_only=True,browser_verified=False,playtest_proof={"scope":True},
+                    pytest=len(qa.PRIVATE_PLAYTEST_CASES),network="denied",subprocess="denied",sqlite="sandbox_only")
+        with patch.object(qa,"extract"),patch.object(qa,"prepare_matrix_python"),patch.object(qa,"run_backend") as run:
+            for field,value in (("pytest",1),("network","allowed"),("subprocess","other"),("browser_verified",True),
+                                ("playtest_proof",None),("sqlite","shared")):
+                run.return_value = {**good,field:value}
+                with self.assertRaises(ValueError):
+                    retest.prerequisite(self.fx.home,"private-playtest","a"*40)
+            run.return_value=good
+            self.assertEqual(retest.prerequisite(self.fx.home,"private-playtest","a"*40),len(qa.PRIVATE_PLAYTEST_CASES))
+        with patch.object(retest,"verified_fixture_upgrade",side_effect=ValueError("not deployed")):
+            self.assertFalse(self.fx.scan()["actions"])
+        self.assertFalse(self.fx.writes)
+
+    def test_member_fixture_recovery_binds_old_ticket_upgrade_receipt_and_live_role(self):
+        from hashlib import sha256
+        import member_sync
+        self.configure("private-playtest")
+        f=self.fx
+        f.agent.update(owner_id="member",name="QA member")
+        f.agent["instructions"] += "\n" + qa_paths.PRIVATE_PLAYTEST_MARKER
+        peer=dict(role="qa",owner="member",runtime=f.agent["runtime_id"],name=f.agent["name"])
+        binding=dict(release="b"*24,member_sync={"qa":peer})
+        old = f.home/"releases"/("a"*24)/"scripts"
+        old.mkdir(parents=True)
+        (old/"qa_paths.py").write_text("# older release")
+        self.enterContext(patch.object(retest,"_version",return_value="a"*24))
+        self.enterContext(patch.object(retest,"recovery_worker",return_value=True))
+        self.enterContext(patch.object(member_sync,"attachments",return_value={"skill"}))
+        key="2"*32
+        status=cases.case_dir(f.home,key)/"patch-receipt.json"
+        status.parent.mkdir(parents=True)
+        receipt=dict(status="deployed",pending=[],git_commit="d"*40,release="e"*24,verified_release="e"*24)
+        cases.save(status,receipt)
+        prior=json.loads(f.issue["metadata"]["mtw_qa_retry"])
+        facts=dict(mtw_qa_retry=prior,mtw_result=prior["ticket"]+":wait_fixture",
+                   mtw_native_claim=dict(ticket=prior["ticket"],agent="qa",role="qa",run_id="prior"))
+        case=dict(issue="i",status="applied",application="deployed",applied_at=f.at(-10),report=dict(action="patch"),
+                  verified_release="e"*24,push=dict(status="ci_passed",pushed="d"*40),
+                  push_files=dict.fromkeys(["scripts/qa_paths.py","scripts/isolated_qa.py","scripts/native_dispatch.py"]),
+                  packet=dict(facts=facts,description_digest=cases.digest(f.issue["description"])))
+        data=dict(scope=self.scope,cases={key:case})
+        cases.save(f.home/cases.JOURNAL,data)
+        member=f.home/"member-sync"/(sha256(b"qa").hexdigest()+".json")
+        member.parent.mkdir()
+        peer_receipt=dict(binding=peer,instructions=member_sync.digest(f.agent["instructions"]),release="b"*24,skill="skill")
+        cases.save(member,peer_receipt)
+        def verify():
+            return retest.verified_fixture_upgrade(f.home,f.state,f.issue,f.run,rsi.pool(f.state)["qa"],binding,f.api)
+        self.assertEqual(verify()["id"],"qa")
+        for change in (dict(status="pending"), dict(pending=["qa"]),dict(git_commit="e"*40)):
+            cases.save(status,{**receipt,**change})
+            with self.assertRaises(ValueError):
+                verify()
+        cases.save(status,receipt)
+        with patch.dict(f.issue,description="different"),self.assertRaises(ValueError):
+            verify()
+        with patch.dict(f.run,runtime_id="changed"),self.assertRaises(ValueError):
+            verify()
+        with patch.dict(f.run,created_at=f.at(-2)),self.assertRaises(ValueError):
+            verify()
+        for change in (dict(release="old"),dict(skill="other"),dict(binding={}),dict(instructions="changed")):
+            cases.save(member,{**peer_receipt,**change})
+            with self.assertRaises(ValueError):
+                verify()
+        self.assertFalse(f.writes)
 
     def test_drift_only_shortens_cooldown_for_a_new_build_after_valid_tests(self):
         previous = dict(status="unverified", at=10, tests=2, sha="a"*40)

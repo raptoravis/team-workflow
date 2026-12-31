@@ -133,6 +133,33 @@ class BusyWorker(unittest.TestCase):
         capacity.report_busy(dispatch, self.waiting, [worker])
         dispatch._note.assert_called_once_with("wait_capacity_confirmed", issue="2", worker="q", revision=7)
 
+    def test_signed_backlog_waits_require_the_actual_issuebot_and_role(self):
+        self.state["embedded"]["issue_origin_agent_ids"] = ["ib"]
+        self.waiting.update(status="backlog",creator_type="agent",creator_id="ib")
+        def tagged(*names):
+            return [{"name":name} for name in names]
+        source = "mtw:source:issuebot"
+        for role, label in (("testcase","mtw:type:testcase"),("scan","mtw:type:catalog"),
+                            ("dev","mtw:type:feature"),("qa","mtw:type:explore")):
+            with self.subTest(role=role):
+                ticket = f"100.n.{role}.q"
+                self.state["embedded"]["pools"] = {role:[self.worker]}
+                self.active["metadata"].update(mtw_ticket=ticket,mtw_native_claim=json.dumps(
+                    dict(self.claim,ticket=ticket,role=role)))
+                self.active["labels"] = tagged(source,label)
+                self.waiting["labels"] = tagged(source,label,"mtw:attempt:0")
+                self.assertEqual(self.verify(),{"2"})
+                self.assertEqual(self.diagnose()["automatic_waits"],{"worker_capacity":1})
+                self.assertFalse(self.diagnose()["alerts"])
+                for change in (dict(creator_id="foreign"),dict(creator_type="member"),dict(status="blocked"),
+                               dict(labels=tagged(label)),dict(labels=tagged(source,label,"mtw:source:verifybot")),
+                               dict(labels=tagged(source,label,"mtw:review:pending")),
+                               dict(labels=tagged(source,label,"mtw:type:other")),
+                               dict(labels=tagged(source,"mtw:type:catalog" if role!="scan" else "mtw:type:bug"))):
+                    with patch.dict(self.waiting,change):
+                        self.assertFalse(self.verify())
+                        self.assertIn("no_dispatch",{a["code"] for a in self.diagnose()["alerts"]})
+
     def test_a_verified_wait_does_not_create_a_model_case_or_consume_a_wake(self):
         event = dict(issue="T-2", cause="queue", analysis_deferred="worker_capacity")
         data = dict(cases={})

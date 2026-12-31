@@ -297,6 +297,20 @@ def snapshot(state, api, *, skip_schedules_for_watchdog=None, now=None):
     return data
 
 
+def _first_patrol_pending(state, rid, schedule, now):
+    """A resumed patrol has no missing run before its first scheduled tick."""
+    from native_health import _waiting_after_resume
+    if not schedule or schedule.get("status") != "completed" or not _waiting_after_resume(
+            state, "general_patrol", rid, now, 4 * 3600):
+        return False
+    try:
+        resumed = stamp(state["activation"]["window_resumed_at"])
+        due = stamp(schedule["next_run_at"])
+        return (stamp(schedule["last_fired_at"]) < resumed <= now < due <= resumed + timedelta(hours=4))
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def health(state, data, now, *, check_rules=True):
     agents = {a["id"]: a for a in data["agents"]}
     runtimes = {r["id"]: r for r in data["runtimes"]}
@@ -378,6 +392,8 @@ def health(state, data, now, *, check_rules=True):
             faults.append(spec["title"] + " 最近运行异常")
         elif "filters" in spec:
             continue
+        elif lane == "general_patrol" and _first_patrol_pending(state, rid, schedule, now):
+            awaiting.append(spec["title"])
         elif last and now - stamp(last) > timedelta(minutes=limit):
             faults.append(spec["title"] + " 长时间未运行")
     result = dict(nodes=nodes, rules=summary, faults=sorted(faults), awaiting_schedule=awaiting)
