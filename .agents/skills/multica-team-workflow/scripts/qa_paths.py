@@ -16,6 +16,7 @@ ACCOUNT_PROFILE_MARKER = "MTW_NATIVE_QA_ACCOUNT_PROFILE 1"
 LOCKED_APP_CLI_MARKER = "MTW_NATIVE_QA_LOCKED_APP_CLI 1"
 ACCOUNT_SWITCH_MARKER = "MTW_NATIVE_QA_ACCOUNT_SWITCH 1"
 NPC_PAYOFF_REFRESH_MARKER = "MTW_NATIVE_QA_NPC_PAYOFF_REFRESH 1"
+MAP_FARE_EN_MARKER = "MTW_NATIVE_QA_MAP_FARE_EN 1"
 CAPACITY_MARKER = "MTW_NATIVE_QA_CAPACITY_MIGRATION 1"
 HISTORY_MARKER = "MTW_NATIVE_QA_REVIEWED_HISTORY 1"
 ROOM_MARKER = "MTW_NATIVE_QA_ROOM_IDENTITY 1"
@@ -382,6 +383,7 @@ _SUPPLEMENTAL = {
     ("v3-official-reviewed-pack-actions", "historical-release"): ("historical-reviewed-release", set()),
     ("save-manager-resume-layout", "capacity-migration"): ("capacity-migration", set()),
     ("creator-english-copy-punctuation-closure", "npc-payoff-refresh"): ("npc-payoff-refresh", {"story_en"}),
+    ("map-travel", "map-fare-en"): ("map-fare-en", {"story_en"}),
     ("character-creation-avatar-upgrade", "editor-account-switch"): ("editor-account-switch", set()),
     ("expo-mobile-app-webview-bridge", "browser-session-exchange"): ("browser-session-exchange", set()),
     ("doki-cli-sdk-authoring", "locked-app-cli-entry"): ("locked-app-cli-entry", set()),
@@ -418,6 +420,8 @@ def supplemental_supported(worker, case):
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("capacity_qa"))
     if case == "npc-payoff-refresh":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("npc_payoff_refresh_qa"))
+    if case == "map-fare-en":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("map_fare_en_qa"))
     if case == "editor-account-switch":
         return bool(worker.get("isolated_qa") and worker.get("account_switch_qa"))
     if case == "browser-session-exchange":

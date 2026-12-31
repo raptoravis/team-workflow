@@ -371,7 +371,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
     common = (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
@@ -585,6 +585,14 @@ def _doki_guides(repo, scripts_dir):
             "回读 result.json 核对 passed=true、pytest=6、payoff_proof、frontend_vitest、card_detail_parity=true、console_errors=[] "
             "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 英文 V3 剧本页面实测或健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
             "报告须区分隔离合成边界夹具与真实试玩范围；入口就绪且票据匹配时勿再报 wait_fixture。\n"
+        ),
+        "map-fare-en": (
+            "仅 map-travel / map-fare-en：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口在英文合成地图夹具上验证可达免费路线（Fare 显示 Free）、可达收费路线（Fare 仅显示数值与货币名，无重复 Fare: 前缀，且满足货币门控后真实移动落库）、受限不可达路线与余额不足路线（Fare 显示 —、按钮禁用且展示清晰锁定原因）及异常请求恢复：\n"
+            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case map-fare-en --expected-sha DEPLOYED_SHA\n'
+            "此专项独立于 claim.isolated_case；在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中通过真实 GET /api/game/save 与 POST /api/game/action 核对免费/收费/锁定/余额不足/404 恢复矩阵，并将真实后端返回的英文包与存档交由前端 MapDrawer / JourneyMap（en.json）及原有 map-travel.test.tsx 渲染验证无重复 Fare: 前缀、锁定原因清晰与零控制台报错。"
+            "回读 result.json 核对 passed=true、pytest=4、map_fare_proof、frontend_vitest、fare_labels_verified=true、no_duplicate_fare_prefix=true、locked_route_verified=true、console_errors=[] "
+            "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 英文剧本本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
+            "报告须明确区分隔离合成英文收费夹具与真实基准稿覆盖范围；入口就绪且票据匹配时勿再因英文基准稿缺可达收费路线报 wait_fixture。\n"
         ),
         "v3-room-identity": (
             "仅 creator-deck-editor-draft-recovery / v3-recompile-room-identity：保留原 UI 实测要求，删除边界使用专门的同 SHA 隔离夹具补验，禁止删除真实被引用房间来凑测试：\n"

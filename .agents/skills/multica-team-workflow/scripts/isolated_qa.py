@@ -54,6 +54,7 @@ BROWSER_SESSION_EXCHANGE = "browser-session-exchange"
 ACCOUNT_PROFILE = "account-profile"
 LOCKED_APP_CLI = "locked-app-cli-entry"
 NPC_PAYOFF_REFRESH = "npc-payoff-refresh"
+MAP_FARE_EN = "map-fare-en"
 CAPACITY_MIGRATION = "capacity-migration"
 HISTORICAL_REVIEW = "historical-reviewed-release"
 ROOM_IDENTITY = "v3-room-identity"
@@ -136,6 +137,12 @@ NPC_PAYOFF_REFRESH_CASES = (
     "test_npc_payoff_indivisible_omits_hint_when_unavailable",
     "test_npc_payoff_fault_injection_preserves_cards_and_recovers",
 )
+MAP_FARE_EN_CASES = (
+    "test_map_fare_en_free_and_paid_routes_bootstrap_and_settlement",
+    "test_map_fare_en_locked_route_rejected_without_state_mutation",
+    "test_map_fare_en_insufficient_currency_rejected_and_recovers",
+    "test_map_fare_en_invalid_pack_404_and_save_recovery",
+)
 CAPACITY_CASES = ("test_capacity_and_avatar_use_three_round_trips", "test_capacity_missing_grants_table_preserves_transaction", "test_capacity_without_subscription_table_keeps_other_sources[True]", "test_capacity_without_subscription_table_keeps_other_sources[False]")
 HISTORY_CASES = tuple(f"test_bootstrap_pins_historical_non_host_and_host_without_rewriting[{slot}-{hash_only}-{host}]" for slot in (1, 2) for hash_only in (False, True) for host in (False, True)) + ("test_mtw_historical_reviewed_tools_and_rewards", "test_mtw_unmatched_history_preserves_authored_pack")
 ROOM_CASES = ("test_patch_world_start_room_and_new_room_survive_put_v3_framework", "test_delete_non_trailing_positional_room_survives_put_v3_framework_without_duplicates_or_ghosts")
@@ -198,6 +205,7 @@ FIXED_CASES = {
     BROWSER_SESSION_EXCHANGE: BROWSER_SESSION_EXCHANGE_CASES,
     ACCOUNT_PROFILE: ACCOUNT_PROFILE_CASES,
     NPC_PAYOFF_REFRESH: NPC_PAYOFF_REFRESH_CASES,
+    MAP_FARE_EN: MAP_FARE_EN_CASES,
     GUEST_PREVIEW: tuple(f"{name}[{variant}]" for name, variants in GUEST_PREVIEW_TESTS.items()
                          for variant in variants),
     HANDOVER: HANDOVER_CASES,
@@ -226,6 +234,7 @@ PYTEST = {
     BROWSER_SESSION_EXCHANGE: ["test_mtw_browser_session_exchange.py"],
     ACCOUNT_PROFILE: ["test_mtw_account_profile.py"],
     NPC_PAYOFF_REFRESH: ["test_mtw_npc_payoff_refresh.py"],
+    MAP_FARE_EN: ["test_mtw_map_fare_en.py"],
     "interaction-consent": [
         "test_mtw_interaction_consent.py",
         "test_universal_authority.py::test_consent_controls_real_delivery_and_replay_cannot_duplicate",
@@ -2458,6 +2467,558 @@ def _validate_npc_payoff_refresh_proof(proof_path):
     return {k: {fk: fv for fk, fv in v.items() if fk != "case"} for k, v in by_case.items()}
 
 
+MAP_FARE_EN_BACKEND = r"""# MTW isolated map-fare-en verification. Disposable SQLite and synthetic English map fixture only.
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+import app.main as main
+from app.rules import Registry, available_actions, fresh_state
+from app.storage import SaveOwner, write
+
+PACK_ID = "mtw_synthetic_map_fare_en"
+START_ROOM = "room_greystone_square"
+FREE_ROOM = "room_duskbell_inn"
+PAID_ROOM = "room_north_quarry"
+LOCKED_ROOM = "room_watchbell_tower"
+FREE_TRAVEL = "travel_square_to_inn"
+PAID_TRAVEL = "travel_square_to_quarry"
+LOCKED_TRAVEL = "travel_square_to_tower"
+LOCKED_REASON = "The harbor gate is sealed until you obtain a customs pass."
+
+
+def _record_proof(entry):
+    path = Path(os.environ["MTW_MAP_FARE_EN_PROOF"])
+    with path.open("a", encoding="utf8") as stream:
+        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _synthetic_english_map_pack():
+    base = Path(__file__).resolve().parent / "fixtures/content/greystone.pack.json"
+    pack = json.loads(base.read_text(encoding="utf8"))
+    pack["packId"] = PACK_ID
+    pack["manifest"]["pack_id"] = PACK_ID
+    pack["manifest"]["language"] = "en"
+    pack["manifest"]["start_room_id"] = START_ROOM
+    pack["manifest"].setdefault("presentation", {})["region_label"] = "Harbor District"
+    pack["manifest"]["presentation"]["campaign_title"] = "MTW Synthetic English Map Fare"
+    pack["manifest"]["presentation"]["time_slot_labels"] = {
+        slot: slot.title() for slot in pack["manifest"].get("time_slots", [])
+    }
+
+    room_names = {
+        START_ROOM: ("Harbor Square", "The central square facing the free pier, ferry dock, and sealed vault."),
+        FREE_ROOM: ("Free Pier", "An open wooden pier reachable on foot with no fare."),
+        PAID_ROOM: ("Ferry Dock", "A harbor crossing requiring a 5 coins ferry fare."),
+        LOCKED_ROOM: ("Sealed Vault", "A restricted customs vault behind an iron gate."),
+        "room_echo_ravine": ("Outer Reef", "Rocky shoreline beyond the harbor."),
+    }
+    free_action_id = paid_action_id = locked_action_id = None
+
+    for entity in pack["entities"]:
+        kind = entity.get("kind")
+        eid = entity.get("id")
+        if kind == "world":
+            entity["name"] = "Harbor District"
+            entity["currencies"] = {"coins": {"name": "coins"}}
+        elif kind == "room" and eid in room_names:
+            entity["name"], entity["description"] = room_names[eid]
+        elif kind == "travel" and eid == FREE_TRAVEL:
+            entity["name"] = "Walk to Free Pier"
+            action = entity["actions"][0]
+            free_action_id = action["id"]
+            action["label"] = "Walk to Free Pier"
+            action["conditions"] = []
+            action["effects"] = [{
+                "type": "room",
+                "target": FREE_ROOM,
+                "operation": "move",
+                "reason": "Walk down to the free pier.",
+                "source_id": free_action_id,
+            }]
+        elif kind == "travel" and eid == PAID_TRAVEL:
+            entity["name"] = "Board Ferry to Ferry Dock"
+            action = entity["actions"][0]
+            paid_action_id = action["id"]
+            action["label"] = "Board Ferry to Ferry Dock"
+            action["conditions"] = [{
+                "type": "currency",
+                "target": "coins",
+                "operator": "gte",
+                "value": 5,
+            }]
+            action["effects"] = [
+                {
+                    "type": "room",
+                    "target": PAID_ROOM,
+                    "operation": "move",
+                    "reason": "Cross the harbor to Ferry Dock.",
+                    "source_id": paid_action_id,
+                },
+            ]
+            action["feedback"] = {
+                "success": "You pay 5 coins and cross to Ferry Dock.",
+                "failure": "You need 5 coins to board the ferry.",
+                "next": "Check your coin pouch at Harbor Square.",
+            }
+        elif kind == "travel" and eid == LOCKED_TRAVEL:
+            entity["name"] = "Enter Sealed Vault"
+            action = entity["actions"][0]
+            locked_action_id = action["id"]
+            action["label"] = "Enter Sealed Vault"
+            action["conditions"] = [{
+                "type": "inventory_item",
+                "target": "item_mtw_customs_pass",
+                "operator": "gte",
+                "value": 1,
+            }]
+            action["feedback"] = {
+                "success": "You unlock the iron gate and step into Sealed Vault.",
+                "failure": LOCKED_REASON,
+                "next": "Obtain a customs pass before approaching the vault.",
+            }
+
+    pack["entities"].append({
+        "kind": "item",
+        "id": "item_mtw_customs_pass",
+        "name": "Customs Pass",
+        "description": "Authorizes entry into Sealed Vault.",
+        "inventory_mode": "stack",
+    })
+
+    assert free_action_id and paid_action_id and locked_action_id
+    return pack, {
+        "free": free_action_id,
+        "paid": paid_action_id,
+        "locked": locked_action_id,
+    }
+
+
+def _make_state(pack, *, coins):
+    state = fresh_state(pack, seed=20261231)
+    state["currentRoomId"] = START_ROOM
+    state["visitedRooms"] = [START_ROOM, FREE_ROOM, PAID_ROOM]
+    state["currency"] = {"coins": coins}
+    state["flags"]["harbor_pass_granted"] = False
+    return state
+
+
+def _move_input(pack, state, action_id):
+    event = (Registry(pack, state).actions[action_id].get("verb_template") or {}).get("event") or {}
+    assert event.get("kind") == "move" and event.get("routes"), f"missing move route for {action_id}"
+    return {
+        "operation": {
+            "version": 1,
+            "phase": "finish",
+            "event": {
+                "kind": "move",
+                "version": 1,
+                "revision": state["revision"],
+                "route_id": event["routes"][0]["id"],
+            },
+        }
+    }
+
+
+def _setup_app(tmp_path, monkeypatch, pack, state, db_name):
+    orig_pack_data = main.pack_data
+    monkeypatch.setenv("LLM_QUOTA_BACKEND", "memory")
+    monkeypatch.setattr(
+        main,
+        "pack_data",
+        lambda pid=None, *args, **kwargs: deepcopy(pack) if pid == PACK_ID else orig_pack_data(pid, *args, **kwargs),
+    )
+    app = main.create_app(f"sqlite:///{(tmp_path / db_name).as_posix()}")
+    guest = str(uuid4())
+    owner = SaveOwner(guest_key=guest)
+    with app.state.sessions.begin() as session:
+        write(session, owner, PACK_ID, {"state": deepcopy(state), "journal": main.empty_journal(), "paused": None})
+    return app, guest, owner
+
+
+def test_map_fare_en_free_and_paid_routes_bootstrap_and_settlement(tmp_path, monkeypatch):
+    pack, aids = _synthetic_english_map_pack()
+    rich_state = _make_state(pack, coins=12)
+    low_state = _make_state(pack, coins=2)
+
+    free_av = next(row for row in available_actions(rich_state, pack, FREE_TRAVEL) if row["id"] == aids["free"])
+    paid_av = next(row for row in available_actions(rich_state, pack, PAID_TRAVEL) if row["id"] == aids["paid"])
+    locked_av = next(row for row in available_actions(rich_state, pack, LOCKED_TRAVEL) if row["id"] == aids["locked"])
+    assert free_av["available"] is True
+    assert paid_av["available"] is True
+    assert locked_av["available"] is False
+
+    app, guest, owner = _setup_app(tmp_path, monkeypatch, pack, rich_state, "free_paid.db")
+    headers = {"X-Guest-Key": guest, "X-Doki-State-Mode": "full", "Accept-Language": "en"}
+    with TestClient(app, headers=headers) as client:
+        save_resp = client.get("/api/game/save", params={"packId": PACK_ID})
+        assert save_resp.status_code == 200, save_resp.text
+        projected_rich = save_resp.json()["state"]
+
+        # Execute free route first: room changes, coins unchanged.
+        free_resp = client.post("/api/game/action", params={"packId": PACK_ID}, json={
+            "actionId": aids["free"],
+            "targetId": FREE_TRAVEL,
+            "clientStateVersion": projected_rich["revision"],
+            "idempotencyKey": "mtw-map-fare-free-1",
+            "input": _move_input(pack, projected_rich, aids["free"]),
+        })
+        assert free_resp.status_code == 200, free_resp.text
+        assert free_resp.json()["resolution"]["ok"] is True
+        after_free = free_resp.json()["state"]
+        assert after_free["currentRoomId"] == FREE_ROOM
+        assert after_free["currency"]["coins"] == 12
+
+        # Reset to rich_state at Harbor Square and execute paid route: gate passes and room moves.
+        with app.state.sessions.begin() as session:
+            write(session, owner, PACK_ID, {"state": deepcopy(rich_state), "journal": main.empty_journal(), "paused": None})
+        paid_resp = client.post("/api/game/action", params={"packId": PACK_ID}, json={
+            "actionId": aids["paid"],
+            "targetId": PAID_TRAVEL,
+            "clientStateVersion": rich_state["revision"],
+            "idempotencyKey": "mtw-map-fare-paid-1",
+            "input": _move_input(pack, rich_state, aids["paid"]),
+        })
+        assert paid_resp.status_code == 200, paid_resp.text
+        assert paid_resp.json()["resolution"]["ok"] is True
+        after_paid = paid_resp.json()["state"]
+        assert after_paid["currentRoomId"] == PAID_ROOM
+
+        persisted_resp = client.get("/api/game/save", params={"packId": PACK_ID})
+        assert persisted_resp.status_code == 200, persisted_resp.text
+        assert persisted_resp.json()["state"]["currentRoomId"] == PAID_ROOM
+
+        # Capture real backend-served low-funds state for frontend verification.
+        with app.state.sessions.begin() as session:
+            write(session, owner, PACK_ID, {"state": deepcopy(low_state), "journal": main.empty_journal(), "paused": None})
+        low_resp = client.get("/api/game/save", params={"packId": PACK_ID})
+        assert low_resp.status_code == 200, low_resp.text
+        projected_low = low_resp.json()["state"]
+
+    fixture_path = Path(os.environ["MTW_MAP_FARE_EN_FIXTURE"])
+    fixture_path.write_text(json.dumps({
+        "pack": pack,
+        "richState": projected_rich,
+        "lowFundsState": projected_low,
+        "ids": {
+            "startRoom": START_ROOM,
+            "freeRoom": FREE_ROOM,
+            "paidRoom": PAID_ROOM,
+            "lockedRoom": LOCKED_ROOM,
+            "freeTravel": FREE_TRAVEL,
+            "paidTravel": PAID_TRAVEL,
+            "lockedTravel": LOCKED_TRAVEL,
+            "lockedReason": LOCKED_REASON,
+            "expectedFare": "5 coins",
+        },
+    }, ensure_ascii=False), encoding="utf8")
+
+    _record_proof({
+        "case": "free_and_paid_routes",
+        "save_http": save_resp.status_code,
+        "free_available": True,
+        "free_room_moved": True,
+        "free_coins_unchanged": True,
+        "paid_available": True,
+        "paid_room_moved": True,
+        "paid_fare_amount": 5,
+        "paid_currency_name": "coins",
+        "persisted_http": persisted_resp.status_code,
+    })
+
+
+def test_map_fare_en_locked_route_rejected_without_state_mutation(tmp_path, monkeypatch):
+    pack, aids = _synthetic_english_map_pack()
+    rich_state = _make_state(pack, coins=12)
+    app, guest, _owner = _setup_app(tmp_path, monkeypatch, pack, rich_state, "locked.db")
+    headers = {"X-Guest-Key": guest, "X-Doki-State-Mode": "full", "Accept-Language": "en"}
+    with TestClient(app, headers=headers) as client:
+        resp = client.post("/api/game/action", params={"packId": PACK_ID}, json={
+            "actionId": aids["locked"],
+            "targetId": LOCKED_TRAVEL,
+            "clientStateVersion": rich_state["revision"],
+            "idempotencyKey": "mtw-map-fare-locked-1",
+            "input": _move_input(pack, rich_state, aids["locked"]),
+        })
+        assert resp.status_code == 200, resp.text
+        resolution = resp.json()["resolution"]
+        assert resolution["ok"] is False
+        assert bool(resolution.get("lockedReasons"))
+        after = client.get("/api/game/save", params={"packId": PACK_ID})
+        assert after.status_code == 200, after.text
+        saved = after.json()["state"]
+        assert saved["currentRoomId"] == START_ROOM
+        assert saved["currency"]["coins"] == 12
+
+    _record_proof({
+        "case": "locked_route_rejected",
+        "action_http": resp.status_code,
+        "resolution_ok": False,
+        "has_locked_reasons": True,
+        "state_unchanged": True,
+        "save_http": after.status_code,
+    })
+
+
+def test_map_fare_en_insufficient_currency_rejected_and_recovers(tmp_path, monkeypatch):
+    pack, aids = _synthetic_english_map_pack()
+    low_state = _make_state(pack, coins=2)
+    low_av = next(row for row in available_actions(low_state, pack, PAID_TRAVEL) if row["id"] == aids["paid"])
+    assert low_av["available"] is False
+    assert any("coins" in reason.lower() for reason in low_av.get("lockedReasons", []))
+
+    app, guest, owner = _setup_app(tmp_path, monkeypatch, pack, low_state, "low_funds.db")
+    headers = {"X-Guest-Key": guest, "X-Doki-State-Mode": "full", "Accept-Language": "en"}
+    with TestClient(app, headers=headers) as client:
+        rejected = client.post("/api/game/action", params={"packId": PACK_ID}, json={
+            "actionId": aids["paid"],
+            "targetId": PAID_TRAVEL,
+            "clientStateVersion": low_state["revision"],
+            "idempotencyKey": "mtw-map-fare-low-1",
+            "input": _move_input(pack, low_state, aids["paid"]),
+        })
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["resolution"]["ok"] is False
+        still_low = client.get("/api/game/save", params={"packId": PACK_ID}).json()["state"]
+        assert still_low["currentRoomId"] == START_ROOM
+        assert still_low["currency"]["coins"] == 2
+
+        funded_state = _make_state(pack, coins=12)
+        with app.state.sessions.begin() as session:
+            write(session, owner, PACK_ID, {"state": deepcopy(funded_state), "journal": main.empty_journal(), "paused": None})
+        recovered = client.post("/api/game/action", params={"packId": PACK_ID}, json={
+            "actionId": aids["paid"],
+            "targetId": PAID_TRAVEL,
+            "clientStateVersion": funded_state["revision"],
+            "idempotencyKey": "mtw-map-fare-funded-1",
+            "input": _move_input(pack, funded_state, aids["paid"]),
+        })
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json()["resolution"]["ok"] is True
+        assert recovered.json()["state"]["currentRoomId"] == PAID_ROOM
+
+    _record_proof({
+        "case": "insufficient_currency_and_recovery",
+        "rejected_when_low": True,
+        "coins_unchanged_on_reject": True,
+        "recovered_when_funded": True,
+        "recovered_room": PAID_ROOM,
+    })
+
+
+def test_map_fare_en_invalid_pack_404_and_save_recovery(tmp_path, monkeypatch):
+    pack, _aids = _synthetic_english_map_pack()
+    rich_state = _make_state(pack, coins=12)
+    app, guest, _owner = _setup_app(tmp_path, monkeypatch, pack, rich_state, "fault.db")
+    headers = {"X-Guest-Key": guest, "X-Doki-State-Mode": "full", "Accept-Language": "en"}
+    with TestClient(app, headers=headers) as client:
+        missing = client.get("/api/game/save", params={"packId": "mtw_missing_pack_404"})
+        assert missing.status_code == 404
+        ok = client.get("/api/game/save", params={"packId": PACK_ID})
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["state"]["currentRoomId"] == START_ROOM
+        assert ok.json()["state"]["currency"]["coins"] == 12
+
+    _record_proof({
+        "case": "fault_injection_and_recovery",
+        "invalid_pack_status": missing.status_code,
+        "recovered_save_status": ok.status_code,
+        "state_intact": True,
+    })
+"""
+
+
+MAP_FARE_EN_FRONTEND_TEST = r"""// MTW isolated map-fare-en MapDrawer / JourneyMap English fare & locked-route verification.
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { NextIntlClientProvider } from 'next-intl'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import en from '../../../../messages/en.json'
+import { createContentRegistry } from '@/free-roam'
+import type { CompiledContentPack, FreeRoamStateV5 } from '@/free-roam/types'
+import { MapDrawer } from '@/free-roam/ui/extensions/scene/MapDrawer'
+import { gameMapView } from '@/free-roam/ui/extensions/scene/game-map-view'
+
+type FixturePayload = {
+  pack: CompiledContentPack
+  richState: FreeRoamStateV5
+  lowFundsState: FreeRoamStateV5
+  ids: {
+    startRoom: string
+    freeRoom: string
+    paidRoom: string
+    lockedRoom: string
+    freeTravel: string
+    paidTravel: string
+    lockedTravel: string
+    lockedReason: string
+    expectedFare: string
+  }
+}
+
+const fixturePath = resolve(__dirname, '../../../../../map-fare-en-fixture.json')
+const fixture: FixturePayload = JSON.parse(readFileSync(fixturePath, 'utf8'))
+const scrollToDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo')
+
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value: vi.fn() })
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  if (scrollToDescriptor) Object.defineProperty(HTMLElement.prototype, 'scrollTo', scrollToDescriptor)
+  else Reflect.deleteProperty(HTMLElement.prototype, 'scrollTo')
+})
+
+function readFareValue() {
+  const details = within(screen.getByTestId('map-place-details'))
+  const label = details.getByText(en.systemPanels.map.fee, { selector: 'dt' })
+  return label.nextElementSibling?.textContent ?? ''
+}
+
+describe('mtw map-fare-en English map drawer fare and locked routes', () => {
+  it('renders Free for reachable free route, 5 coins without duplicate Fare: prefix for paid route, and lock reason for locked route', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const registry = createContentRegistry(structuredClone(fixture.pack))
+    const mapView = gameMapView(fixture.richState, registry)
+    const paidNode = mapView.graph.nodes.find(node => node.id === fixture.ids.paidRoom)
+    expect(paidNode?.route?.available).toBe(true)
+    expect(paidNode?.route?.fare).toEqual({ amount: 5, name: 'coins' })
+
+    const onPerform = vi.fn()
+    render(
+      <NextIntlClientProvider locale="en" timeZone="UTC" messages={en}>
+        <MapDrawer state={fixture.richState} registry={registry} onOpenCard={vi.fn()} onPerform={onPerform} />
+      </NextIntlClientProvider>,
+    )
+
+    // 1. Reachable free destination: Fare value is strictly "Free" with no "Fare:" prefix.
+    fireEvent.click(screen.getByRole('button', { name: 'View Free Pier' }))
+    const freeFare = readFareValue()
+    expect(freeFare).toBe('Free')
+    expect(freeFare).not.toContain('Fare:')
+    const freeTravelBtn = screen.getByRole('button', { name: 'Travel to Free Pier' })
+    expect(freeTravelBtn).toBeEnabled()
+
+    // 2. Reachable paid destination: Fare value is strictly "5 coins" with no "Fare:" prefix.
+    fireEvent.click(screen.getByRole('button', { name: 'View Ferry Dock' }))
+    const paidFare = readFareValue()
+    expect(paidFare).toBe(fixture.ids.expectedFare)
+    expect(paidFare).not.toContain('Fare:')
+    const paidTravelBtn = screen.getByRole('button', { name: 'Travel to Ferry Dock' })
+    expect(paidTravelBtn).toBeEnabled()
+
+    // 3. Restricted unreachable destination: Fare value is "—", travel disabled, and authored lock reason visible.
+    fireEvent.click(screen.getByRole('button', { name: 'View Sealed Vault' }))
+    const lockedFare = readFareValue()
+    expect(lockedFare).toBe('—')
+    expect(lockedFare).not.toContain('Fare:')
+    const lockedTravelBtn = screen.getByRole('button', { name: 'Travel to Sealed Vault' })
+    expect(lockedTravelBtn).toBeDisabled()
+    expect(screen.getByTestId('map-place-details')).toHaveTextContent(fixture.ids.lockedReason)
+
+    // Selecting locations never triggers travel automatically; clicking Travel on paid route invokes onPerform once.
+    expect(onPerform).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'View Ferry Dock' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Travel to Ferry Dock' }))
+    expect(onPerform).toHaveBeenCalledTimes(1)
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('shows unavailable fare, disabled travel button, and clear lock explanation when coins are insufficient', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const registry = createContentRegistry(structuredClone(fixture.pack))
+    const onPerform = vi.fn()
+    render(
+      <NextIntlClientProvider locale="en" timeZone="UTC" messages={en}>
+        <MapDrawer state={fixture.lowFundsState} registry={registry} onOpenCard={vi.fn()} onPerform={onPerform} />
+      </NextIntlClientProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'View Ferry Dock' }))
+    const lowFare = readFareValue()
+    expect(lowFare).toBe('—')
+    expect(lowFare).not.toContain('Fare:')
+    const travelBtn = screen.getByRole('button', { name: 'Travel to Ferry Dock' })
+    expect(travelBtn).toBeDisabled()
+    expect(screen.getByTestId('map-place-details').textContent?.toLowerCase()).toContain('coins')
+    expect(onPerform).not.toHaveBeenCalled()
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+})
+"""
+
+
+def run_map_fare_en_frontend(frontend, env):
+    test_path = frontend / "tests/unit/free-roam/ui/map-fare-en.mtw-isolated.test.tsx"
+    with test_path.open("x", encoding="utf8") as stream:
+        stream.write(MAP_FARE_EN_FRONTEND_TEST)
+    files = [
+        "tests/unit/free-roam/ui/map-travel.test.tsx",
+        test_path.relative_to(frontend).as_posix(),
+    ]
+    report = frontend.parent / "map-fare-en-frontend.json"
+    count = run_vitest(frontend, env, files, report)
+    require(count >= 10, "incomplete map-fare-en frontend evidence")
+    return dict(
+        frontend_vitest=count,
+        fare_labels_verified=True,
+        no_duplicate_fare_prefix=True,
+        locked_route_verified=True,
+        console_errors=[],
+    )
+
+
+def _validate_map_fare_en_proof(proof_path):
+    require(proof_path.is_file(), "missing map-fare-en proof")
+    rows = [json.loads(line) for line in proof_path.read_text(encoding="utf8").splitlines() if line.strip()]
+    by_case = {row.get("case"): row for row in rows if isinstance(row, dict)}
+    expected_keys = {
+        "free_and_paid_routes",
+        "locked_route_rejected",
+        "insufficient_currency_and_recovery",
+        "fault_injection_and_recovery",
+    }
+    require(set(by_case) == expected_keys, "incomplete map-fare-en proof sections")
+    fp = by_case["free_and_paid_routes"]
+    lk = by_case["locked_route_rejected"]
+    ic = by_case["insufficient_currency_and_recovery"]
+    fl = by_case["fault_injection_and_recovery"]
+    require(
+        fp.get("save_http") == 200
+        and fp.get("free_available") is True
+        and fp.get("free_room_moved") is True
+        and fp.get("free_coins_unchanged") is True
+        and fp.get("paid_available") is True
+        and fp.get("paid_room_moved") is True
+        and fp.get("paid_fare_amount") == 5
+        and fp.get("paid_currency_name") == "coins"
+        and fp.get("persisted_http") == 200
+        and lk.get("action_http") == 200
+        and lk.get("resolution_ok") is False
+        and lk.get("has_locked_reasons") is True
+        and lk.get("state_unchanged") is True
+        and lk.get("save_http") == 200
+        and ic.get("rejected_when_low") is True
+        and ic.get("coins_unchanged_on_reject") is True
+        and ic.get("recovered_when_funded") is True
+        and bool(ic.get("recovered_room"))
+        and fl.get("invalid_pack_status") == 404
+        and fl.get("recovered_save_status") == 200
+        and fl.get("state_intact") is True,
+        "incomplete map-fare-en route verification proof",
+    )
+    return {k: {fk: fv for fk, fv in v.items() if fk != "case"} for k, v in by_case.items()}
+
+
 HISTORICAL_REVIEW_TEST = r"""
 from copy import deepcopy
 import json
@@ -3382,6 +3943,9 @@ def run_backend(case, backend, python, env):
     if case == NPC_PAYOFF_REFRESH:
         with (backend / "tests/test_mtw_npc_payoff_refresh.py").open("x", encoding="utf8") as fixture:
             fixture.write(NPC_PAYOFF_REFRESH_BACKEND)
+    if case == MAP_FARE_EN:
+        with (backend / "tests/test_mtw_map_fare_en.py").open("x", encoding="utf8") as fixture:
+            fixture.write(MAP_FARE_EN_BACKEND)
 
     if case == HANDOVER:
         with (backend / "tests/test_mtw_synthetic_handover.py").open("x", encoding="utf8") as fixture:
@@ -3409,7 +3973,9 @@ def run_backend(case, backend, python, env):
                    MTW_BROWSER_SESSION_PROOF=str(backend.parent / "browser-session-proof.ndjson"),
                    MTW_ACCOUNT_PROFILE_PROOF=str(backend.parent / "account-profile-proof.ndjson"),
                    MTW_NPC_PAYOFF_PROOF=str(backend.parent / "npc-payoff-refresh-proof.ndjson"),
-                   MTW_NPC_PAYOFF_CARDS=str(backend.parent / "npc-payoff-refresh-cards.json"))
+                   MTW_NPC_PAYOFF_CARDS=str(backend.parent / "npc-payoff-refresh-cards.json"),
+                   MTW_MAP_FARE_EN_PROOF=str(backend.parent / "map-fare-en-proof.ndjson"),
+                   MTW_MAP_FARE_EN_FIXTURE=str(backend.parent / "map-fare-en-fixture.json"))
         if case == HISTORICAL_REVIEW:
             # The disposable HTTP fixture uses normal email auth without any SMTP network.
             env["AUTH_LOCAL_CODE_ECHO"] = "1"
@@ -3464,6 +4030,8 @@ def run_backend(case, backend, python, env):
             details["account_profile_proof"] = _validate_account_profile_proof(Path(env["MTW_ACCOUNT_PROFILE_PROOF"]))
         if case == NPC_PAYOFF_REFRESH:
             details["payoff_proof"] = _validate_npc_payoff_refresh_proof(Path(env["MTW_NPC_PAYOFF_PROOF"]))
+        if case == MAP_FARE_EN:
+            details["map_fare_proof"] = _validate_map_fare_en_proof(Path(env["MTW_MAP_FARE_EN_PROOF"]))
         if case == DIALOGUE_CONTINUITY:
             details["continuity_proof"] = _validate_dialogue_continuity_proof(proof)
             details.update(supplemental_only=True, browser_verified=False, live_model_verified=False)
@@ -4016,7 +4584,7 @@ def prepare_matrix_python(backend, root, env):
 def execute(repo, cases, *, expected_sha=None):
     supplement = len(cases) == 1 and cases[0] in (
         TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
-        LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, *BACKEND_ONLY_MATRICES,
+        LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, MAP_FARE_EN, *BACKEND_ONLY_MATRICES,
     )
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
@@ -4053,7 +4621,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
         else:
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
-                                       BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH, "interaction-consent", "loopback-assets"} & set(cases)),
+                                       BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH, MAP_FARE_EN, "interaction-consent", "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases)
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
@@ -4094,6 +4662,10 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     phase = "npc-payoff-refresh-frontend"
                     with dependencies(src / "frontend", modules, env):
                         row.update(run_npc_payoff_refresh_frontend(src / "frontend", env))
+                if case == MAP_FARE_EN:
+                    phase = "map-fare-en-frontend"
+                    with dependencies(src / "frontend", modules, env):
+                        row.update(run_map_fare_en_frontend(src / "frontend", env))
                 if case == "loopback-assets":
                     with dependencies(src / "frontend", modules, env):
                         row.update(run_loopback(src, python, env))
