@@ -78,6 +78,58 @@ class NodeRefresh(unittest.TestCase):
     def writes(self):
         return [a for a in self.install.calls if a[1] in ("update", "create", "trigger", "delete", "archive")]
 
+    def test_full_update_moves_every_enrolled_member_node_to_the_local_release(self):
+        from runtime_bundle import runtime_scripts
+        from setup_workflow import ROLES
+        for force in (False, True):
+            with self.subTest(force=force), patch("member_sync.manual") as manual:
+                node_refresh.sync_enrolled_members(self.home, self.install.repo, force=force)
+            manual.assert_called_once()
+            home, state, workers, roles, source, version, apply = manual.call_args.args
+            self.assertEqual((home, roles, apply), (self.home, set(ROLES), True))
+            self.assertEqual(state["set_id"], "default")
+            self.assertEqual(version, runtime_scripts(self.home, apply=False).parent.name)
+            self.assertEqual(source, Path(node_refresh.__file__).resolve().parents[1])
+
+    def test_member_refusal_is_reported_after_the_local_update(self):
+        for error in (ValueError("成员指令已由其他操作修改"), RuntimeError("成员运行环境离线，不能确认部署")):
+            with self.subTest(error=str(error)), patch("member_sync.manual", side_effect=error):
+                with self.assertRaises(RuntimeError) as caught:
+                    node_refresh.sync_enrolled_members(self.home, self.install.repo)
+            self.assertIn("本机节点已更新，但成员节点同步未完成", str(caught.exception))
+            self.assertIn(str(error), str(caught.exception))
+
+    def test_member_drift_is_only_overridden_by_force_through_the_password_gated_setup(self):
+        from member_sync import MemberDrift
+        drift = MemberDrift("成员指令已由其他操作修改：mtw:Dev-smudge")
+        with patch("member_sync.manual", side_effect=drift) as manual, \
+                patch("project_rsi_setup.configure") as configure:
+            with self.assertRaises(RuntimeError) as caught:
+                node_refresh.sync_enrolled_members(self.home, self.install.repo)
+        self.assertIn("成员指令已由其他操作修改", str(caught.exception))
+        configure.assert_not_called()
+        manual.assert_called_once()
+        with patch("member_sync.manual", side_effect=[drift, None]) as manual, \
+                patch("project_rsi_setup.configure") as configure:
+            node_refresh.sync_enrolled_members(self.home, self.install.repo, force=True)
+        self.assertEqual(manual.call_count, 2)
+        configure.assert_called_once_with(self.home, "sync", apply=True, cli=api.cli, force=True, sync_members=True)
+
+    def test_forced_member_retry_happens_once_and_never_overrides_other_refusals(self):
+        from member_sync import MemberDrift
+        drift = MemberDrift("成员指令已由其他操作修改：mtw:Dev-smudge")
+        with patch("member_sync.manual", side_effect=drift) as manual, patch("project_rsi_setup.configure") as configure:
+            with self.assertRaises(RuntimeError):
+                node_refresh.sync_enrolled_members(self.home, self.install.repo, force=True)
+        self.assertEqual((manual.call_count, configure.call_count), (2, 1))
+        for refusal in (ValueError("成员运行文件与发布提交不符: scripts/multica_api.py"),
+                        RuntimeError("成员运行环境离线，不能确认部署"), ValueError("跨节点发布需要 main CI 通过")):
+            with self.subTest(refusal=str(refusal)), patch("member_sync.manual", side_effect=refusal) as manual, \
+                    patch("project_rsi_setup.configure") as configure:
+                with self.assertRaises(RuntimeError):
+                    node_refresh.sync_enrolled_members(self.home, self.install.repo, force=True)
+            self.assertEqual((manual.call_count, configure.call_count), (1, 0))
+
     def test_preview_apply_and_noop_keep_schedule_and_skip_unrelated_busy_node(self):
         path, agent, target = self.stage_old()
         _, other, _ = self.stage_old("Featurebot")

@@ -976,12 +976,19 @@ def configure(args):
         # RSI signs the final worker pools and needs the first administrator's key.
         # Its own installation lock must be acquired after the wizard releases it.
         ready = True
+        member_error = None
         if outcome["first_admin_setup"]:
             password = setup_initial_workflow_password(home, interactive=password_interactive)
             ready = password["status"] in ("configured", "already_set")
         if ready:
             from project_rsi_setup import sync_installation
             sync_installation(home, args.project_rsi, cli, force=args.force)
+            # Local nodes and settings are current; enrolled member nodes follow the same release.
+            from node_refresh import sync_enrolled_members
+            try:
+                sync_enrolled_members(home, repo, force=args.force)
+            except RuntimeError as error:
+                member_error = error
         elif args.project_rsi is not False:
             print("项目 RSI 尚未授权。设密后请重新执行管理员完整更新 --reuse --apply。")
         if ready and outcome.get("quota_recovery"):
@@ -992,6 +999,8 @@ def configure(args):
                 raise ValueError("额度恢复验证记录已变化")
             start_passes(home, current, record, cli)
             print("额度恢复：验证通道已启动，等待业务心跳和实际工单交接；Run completed 本身不代表流转恢复。")
+        if member_error:
+            raise member_error
     if outcome and outcome.get("admin_applied") and interactive:
         from feishu_notify import run_setup_guide, setup_guidance
         feishu_guide = setup_guidance(home)
