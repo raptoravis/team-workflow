@@ -363,8 +363,10 @@ def render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, 
         content += (
             "\n涉及手机发现页访客进入 V3 故事并退出时，在候选工作树根目录执行专项浏览器验收 "
             f'python -B "{scripts_dir / "doki_discover_verify.py"}" --evidence-dir "树外新目录"。'
-            "工具沿用 .mtw/verify 隔离启动与清理，临时发布 19 张搜索卡片，验证关闭分发、模拟分发同序及重排。"
-            "记录 JSON、截图、实际偏移和模拟范围，区分替代夹具与原作品。仍须执行标准门禁与工单其他验收要求。\n"
+            "工具沿用 .mtw/verify 零 dotenv 隔离启动与清理，仅在专项前端进程覆盖 PHONE_WORKS_ONLY/DISCOVER_RELEASES，"
+            "保留 dev/test target 及真实模块别名，临时发布原作及标记克隆共 19 张 V3 搜索卡片，验证关闭分发、模拟分发同序及重排。"
+            "JSON 留存原始/有效配置、覆盖范围、后端真实 release/hash、截图及实际偏移；该隔离 V3 配置及模拟分发不代表 DEV 产品发行可见范围。"
+            "仍须执行标准门禁与工单其他验收要求。\n"
         )
     content += "\n" + scope_marker(scope, name, role) + "\n"
     return content

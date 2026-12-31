@@ -1,8 +1,9 @@
 // Run via doki_discover_verify.py in an isolated, seeded candidate stack.
 import assert from 'node:assert/strict'
-import { writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { releaseBindings } from './doki_discover_catalog.mjs'
 
 const [url, evidence, mode] = process.argv.slice(2)
 assert.equal(new URL(url).hostname, '127.0.0.1')
@@ -19,6 +20,7 @@ async function journey(reorder) {
   const card = page.locator('button[data-id="fourteenth_floor"]')
   const cards = page.locator('button[data-id][data-version]')
   const report = { mode, name, fixture: 'fourteenth_floor', simulatedDistribution: managed,
+    scope: 'Isolated V3 fixture acceptance only; not the DEV product release scope.',
     distributionReads: 0, newGame: false, settled: false, errors: [], passed: false }
   page.on('pageerror', err => report.errors.push(err.name))
   page.on('response', response => {
@@ -38,13 +40,30 @@ async function journey(reorder) {
         scroll: list.scrollTop, version: e.dataset.version }
     })
   })
+  async function assertCardSet(stage) {
+    try {
+      await page.waitForFunction(() => document.querySelectorAll('button[data-id][data-version]').length === 19,
+        undefined, { timeout: 15000 })
+      assert.deepEqual((await cards.evaluateAll(rows => rows.map(e => e.dataset.id))).sort(),
+        report.fixtures.items.map(item => item.packId).sort(), 'Discover fixture preflight: rendered card identity drift')
+    } catch (error) {
+      const visible = await cards.evaluateAll(rows => rows.map(e => ({ id: e.dataset.id, version: e.dataset.version })))
+      throw Error(`Discover fixture/config preflight (${stage}): expected 19 V3 cards, got ${JSON.stringify(visible)}; inspect config-*.json and fixture bindings`, { cause: error })
+    }
+  }
   let returning = false
   try {
+    const fixtures = JSON.parse(await readFile(join(evidence, 'fixtures.json'), 'utf8'))
+    const response = await page.request.get(url + '/api/game/packs', {
+      headers: { 'X-Doki-Content-Language': 'zh-TW' }, timeout: 15000 })
+    assert.ok(response.ok(), 'Discover fixture preflight: /api/game/packs HTTP ' + response.status())
+    const items = releaseBindings(await response.json(), fixtures)
+    report.fixtures = fixtures
+    report.bindings = items
+    report.preflightPassed = true
     if (managed) {
-      // The isolated local backend deliberately does not expose the dev-only catalog.
-      const packs = await (await page.request.get(url + '/api/game/packs')).json()
-      const items = packs.map(p => ({ id: 'v3:' + p.packId, version: p.releaseId,
-        release: p.releaseId, contentHash: p.contentHash }))
+      // Simulate only distribution order; real backend release IDs/hashes and game APIs stay intact.
+      report.simulatedRoutes = ['/api/mobile-works', '/internal-worlds/hosted/catalog']
       await page.route('**/api/mobile-works?*', route => route.fulfill({ json: {
         items: returning && reorder ? [...items.slice(-5), ...items.slice(0, -5)] : items
       } }))
@@ -52,16 +71,40 @@ async function journey(reorder) {
     }
     await page.goto(url, { timeout: 60000 })
     await button('發現').click()
-    await input.fill('你')
-    await cards.nth(18).waitFor()
+    await input.fill(fixtures.query)
+    await assertCardSet('initial')
+    report.covers = []
+    // Covers are lazy-loaded. Visit every card before setting the measured anchor;
+    // never do this on return, where scrolling would mask a restoration defect.
+    for (const row of await cards.all()) {
+      await row.scrollIntoViewIfNeeded()
+      const handle = await row.elementHandle()
+      try {
+        await page.waitForFunction(element => {
+          const images = [...element.querySelectorAll('img')]
+          return images.length > 0 && images.every(image => image.complete)
+        }, handle, { timeout: 15000 })
+      } finally {
+        await handle.dispose()
+      }
+      const cover = await row.evaluate(element => ({ id: element.dataset.id,
+        images: [...element.querySelectorAll('img')].map(image => ({
+          src: image.currentSrc || image.src, complete: image.complete, naturalWidth: image.naturalWidth })) }))
+      report.covers.push(cover)
+      assert.ok(cover.images.length > 0 && cover.images.every(image => image.complete && image.naturalWidth > 0),
+        'Discover cover preflight: unloaded/broken card cover ' + JSON.stringify(cover))
+    }
+    assert.equal(report.covers.length, 19)
     await card.evaluate(e => {
       const list = e.closest('section')
       list.scrollTop += e.getBoundingClientRect().top - list.getBoundingClientRect().top - 248
     })
     await page.waitForTimeout(500)
     report.before = await measure()
-    assert.equal(report.before.query, '你')
+    assert.equal(report.before.query, fixtures.query)
     assert.equal(report.before.count, 19)
+    const original = fixtures.items.find(item => item.packId === 'fourteenth_floor')
+    assert.deepEqual(JSON.parse(report.before.version).slice(-2), [original.releaseId, original.contentHash])
     assert.ok(report.before.scroll > 0 && Math.abs(report.before.offset - 248) <= 2)
     await page.screenshot({ path: join(evidence, name + '-before.png') })
     await card.click()
@@ -81,7 +124,7 @@ async function journey(reorder) {
     returning = true
     await button('返回平臺').click({ timeout: 15000 })
     await input.waitFor()
-    await cards.nth(18).waitFor()
+    await assertCardSet('returned')
     // Let the list settle. Never scroll the restored card into view before measuring.
     await page.waitForTimeout(1500)
     report.after = await measure()
@@ -89,13 +132,16 @@ async function journey(reorder) {
     assert.ok(report.newGame && report.settled)
     assert.equal(report.distributionReads > 0, managed)
     assert.deepEqual(report.errors, [])
-    assert.equal(report.after.query, '你')
+    assert.equal(report.after.query, fixtures.query)
     assert.equal(report.after.count, 19)
     assert.equal(report.after.version, report.before.version)
     assert.equal(report.after.index, report.before.index + (reorder ? 5 : 0))
     assert.ok(Math.abs(report.after.offset - report.before.offset) <= 2)
     if (reorder) assert.ok(report.after.scroll > report.before.scroll)
     report.passed = true
+  } catch (error) {
+    report.failure = error.message
+    throw error
   } finally {
     if (!report.passed) await page.screenshot({ path: join(evidence, name + '-failure.png') }).catch(() => {})
     await writeFile(join(evidence, name + '.json'), JSON.stringify(report, null, 2))
