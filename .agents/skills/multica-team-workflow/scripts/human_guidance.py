@@ -80,6 +80,9 @@ _PREFLIGHT = {
 }
 
 
+_CI_STALE_REASONS = frozenset({"ci_origin_now_green", "ci_origin_superseded"})
+
+
 def _action(meta, ticket, key):
     raw = meta.get(key)
     if ticket and ticket == meta.get("mtw_ticket") and isinstance(raw, str) and raw.startswith(ticket + ":"):
@@ -165,6 +168,11 @@ def render(meta, ticket, reason, *, merge_pending=False, legacy=False):
         resume = "在本单记录测试站版本，等待巡检确认部署后恢复派测。"
     elif not legacy and reason.startswith("qa_"):
         resume = "在本单记录复验结果。确认无活动运行及其他阻塞后，设为 Todo、清空负责人，最后移除 `mtw:need-human`，等待重新派测。"
+    elif not legacy and reason.partition(":")[0] in _CI_STALE_REASONS:
+        # The dispatcher parks these without a human-handoff result, so `general_control.py --unblock`
+        # always rejects them. Point to the resume path the dispatcher actually honours.
+        resume = ("原 CI 问题已修复请直接关闭本单。仍需落地修复（如 diff 范围检查漏检的假绿）时，在本单评论记录需修复的范围，"
+                  "设为 Todo、清空负责人，最后移除 `mtw:need-human` 恢复派发。勿重跑旧任务或重复发布。")
     elif not legacy and ticket and meta.get("mtw_consumed") == ticket:
         resume = ("请管理员或技术负责人在本单新建评论记录处理结果。确认无活动运行和其他阻塞后，由管理员用 `general_control.py --unblock` 核对阶段并解阻。勿重跑旧任务。"
                   + _resume_marker(meta, ticket))
