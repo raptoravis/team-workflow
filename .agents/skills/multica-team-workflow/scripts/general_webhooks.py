@@ -1,4 +1,4 @@
-"""Inspect Generalbot GitHub ingress; --connect only adds missing, exact repository hooks."""
+"""Inspect and disconnect retired Generalbot GitHub event hooks."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -10,7 +10,7 @@ from uuid import uuid4
 from general_delivery import github
 from installation_lock import installation_lock
 from multica_api import check_scope, cli, load
-from native_autopilots import general_rule_matches, rule_specs, validate_schedule
+from native_autopilots import general_rule_matches, legacy_specs, validate_schedule
 from resources import check_trigger_owners, save
 
 LANES = ("general_commits", "general_release")
@@ -86,9 +86,9 @@ def _server_origin(api):
 
 def _inspect(state, api, github_api):
     """Keep credential-bearing plans private; only the allowlisted report leaves this module."""
-    specs = rule_specs(state)
-    if not all(lane in specs and state.get(specs[lane]["state_key"]) for lane in LANES):
-        raise ValueError("Install the GitHub Generalbot commit and release rules first")
+    specs = legacy_specs(state)
+    if not all(state.get(specs[lane]["state_key"]) or state.get("retired_" + specs[lane]["state_key"]) for lane in LANES):
+        raise ValueError("No recorded Generalbot commit and release rules to inspect")
     origin = _server_origin(api)
     hooks = []
     plans = []
@@ -106,7 +106,7 @@ def _inspect(state, api, github_api):
                               hooks=[hook_metadata(h) for h in hooks]), rules={})
     for lane in LANES:
         spec = specs[lane]
-        rid = state[spec["state_key"]]
+        rid = state.get(spec["state_key"]) or state["retired_" + spec["state_key"]]
         detail = _read(api, "autopilot", "get", rid, "--show-secrets")
         rule, triggers = detail["autopilot"], detail.get("triggers")
         if not general_rule_matches(state, lane, rule):
@@ -140,64 +140,62 @@ def diagnose(state, api=cli, github_api=github):
     return _inspect(state, api, github_api)[0]
 
 
-def github_post(state, endpoint, payload):
-    # The read helper has already validated the exact GitHub repository.
+def github_patch(state, endpoint, payload):
     root = "repos/" + state["repository"].split("/", 1)[1]
     result = subprocess.run(
-        ["gh", "api", "--hostname", "github.com", "--method", "POST", root + "/" + endpoint, "--input", "-"],
+        ["gh", "api", "--hostname", "github.com", "--method", "PATCH", root + "/" + endpoint, "--input", "-"],
         input=json.dumps(payload), capture_output=True, encoding="utf-8", timeout=30, check=False)
     if result.returncode:
-        raise RuntimeError("GitHub hook write failed; response withheld, inspect the rollback record")
+        raise RuntimeError("GitHub hook update unconfirmed; response withheld, inspect the operation record")
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
-def connect(home, state, api=cli, github_api=github, post=github_post):
-    """Add missing hooks only, journaling safe rollback IDs before and after every write."""
+def connect(home, state, api=cli, github_api=github, post=None):
+    raise ValueError("Generalbot commit monitoring and release tracking are retired; repository hooks cannot be connected")
+
+
+def disconnect(home, state, api=cli, github_api=github, patch=github_patch):
+    """Disable only exact, dedicated hooks after both recorded rules have been paused."""
     if _read(api, "user", "profile", "get").get("id") != state["owner"]:
-        raise ValueError("Only the original installation owner may connect repository hooks")
+        raise ValueError("Only the original installation owner may disconnect repository hooks")
     report, plans = _inspect(state, api, github_api)
+    if any(p["rule"]["status"] != "paused" or not p["endpoint"] for p in plans):
+        raise ValueError("Pause both recorded rules and verify their endpoints before disconnecting hooks")
+    targets = []
     for plan in plans:
-        if (not plan["rule"].get("can_write") or plan["rule"]["status"] != "active"
-                or plan["connection"]["status"] not in ("configured", "not_configured")
-                or plan["trigger"].get("has_signing_secret")):
-            raise ValueError("Preserve existing hooks: permission, pause, signing, or ingress configuration needs owner review")
-    missing = [p for p in plans if p["connection"]["status"] == "not_configured"]
-    if not missing:
+        event = legacy_specs(state)[plan["lane"]]["filters"][0]["event"]
+        for hid in plan["connection"]["hook_ids"]:
+            hook = github_api(state, f"hooks/{hid}")
+            if ((hook.get("config") or {}).get("url") != plan["endpoint"] or hook.get("events") != [event]
+                    or (hook.get("config") or {}).get("secret")):
+                raise ValueError("Hook identity or dedicated event changed; preserve existing hooks")
+            if hook.get("active"):
+                targets.append((plan, hook))
+    if not targets:
         return dict(result="unchanged", diagnosis=report)
-    path = Path(home) / ("general-webhook-connect-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
+    path = Path(home) / ("general-webhook-disconnect-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
                          + uuid4().hex[:8] + ".json")
     record = dict(repository=state["repository"], project=state["project"], workspace=state["workspace"],
-                  branch=state["branch"], before=report, attempted=[], created=[], result="unconfirmed",
-                  rollback="Delete only the hook IDs in created using the GitHub repository hooks API; do not change pre-existing hooks")
+                  branch=state["branch"], attempted=[], disabled=[], result="unconfirmed")
     save(path, record)
-    for plan in missing:
-        # An owner or installer can rotate or retarget a trigger after the preview.
+    for plan, hook in targets:
         fresh = _read(api, "autopilot", "get", plan["rule"]["id"], "--show-secrets")
-        if fresh["autopilot"] != plan["rule"] or fresh.get("triggers") != [plan["trigger"]]:
-            raise ValueError("Webhook identity changed before connection; preserve the rollback record")
-        record["attempted"].append(dict(lane=plan["lane"], autopilot_id=plan["rule"]["id"],
-                                        trigger_id=plan["trigger"]["id"]))
+        current = github_api(state, f"hooks/{hook['id']}")
+        if fresh["autopilot"] != plan["rule"] or fresh.get("triggers") != [plan["trigger"]] or current != hook:
+            raise ValueError("Webhook identity changed before disconnecting; inspect the operation record")
+        record["attempted"].append(dict(lane=plan["lane"], hook_id=hook["id"], autopilot_id=plan["rule"]["id"]))
         save(path, record)
-        event = rule_specs(state)[plan["lane"]]["filters"][0]["event"]
-        created = post(state, "hooks", dict(name="web", active=True, events=[event], config=dict(
-            url=plan["endpoint"], content_type="json", insecure_ssl="0")))
-        entry = dict(lane=plan["lane"], **hook_metadata(created))
-        record["created"].append(entry)
+        # Retired Generalbot hooks were created without signing secrets. No config is changed.
+        patch(state, f"hooks/{hook['id']}", dict(active=False))
+        confirmed = github_api(state, f"hooks/{hook['id']}")
+        if (confirmed.get("active") is not False or confirmed.get("events") != hook["events"]
+                or confirmed.get("config") != hook.get("config")):
+            raise ValueError("Hook disablement unconfirmed; inspect the operation record without retrying")
+        record["disabled"].append(dict(lane=plan["lane"], **hook_metadata(confirmed)))
         save(path, record)
-        confirmed = github_api(state, f"hooks/{created['id']}")
-        if ((confirmed.get("config") or {}).get("url") != plan["endpoint"]
-                or confirmed.get("active") is not True or confirmed.get("events") != [event]
-                or (confirmed.get("config") or {}).get("content_type") != "json"
-                or str((confirmed.get("config") or {}).get("insecure_ssl")) != "0"):
-            raise ValueError("GitHub hook readback did not confirm the new connection; inspect the rollback record")
-        entry["configuration_verified"] = True
-        # GitHub ping is filtered by the exact business-event rules and starts no Run.
-        post(state, f"hooks/{created['id']}/pings", {})
-        entry["ping_requested"] = True
-        save(path, record)
-    record["result"] = "configured_awaiting_delivery"
+    record["result"] = "disconnected"
     save(path, record)
-    return dict(result=record["result"], rollback_record=str(path), created=record["created"])
+    return dict(result=record["result"], operation_record=str(path), disabled=record["disabled"])
 
 
 def main():
@@ -205,23 +203,25 @@ def main():
         "Credentials from the official autopilot get --show-secrets interface stay in memory. "
         "Zero runs do not prove missing ingress: inspect connection and delivery receipts separately. "
         "Missing absolute webhook URLs use the documented server webhook_path and the existing CLI server origin. "
-        "--connect adds only missing push/workflow_run hooks and requests a filtered ping; "
-        "it never changes existing hooks, permissions, pauses, or quota protection."))
+        "--disconnect disables only exact dedicated push/workflow_run hooks after their rules are paused."))
     parser.add_argument("--state-dir", required=True)
-    parser.add_argument("--connect", action="store_true", help="Explicitly authorize adding missing GitHub repository hooks")
+    parser.add_argument("--connect", action="store_true", help="Retired; connections are no longer supported")
+    parser.add_argument("--disconnect", action="store_true", help="Disable dedicated hooks for the retired rules")
     args = parser.parse_args()
     try:
         home = Path(args.state_dir).expanduser().resolve()
         state = load(home / "native.json")
         check_scope(state)
         if args.connect:
+            result = connect(home, state)
+        elif args.disconnect:
             with installation_lock(home / "general-webhooks"):
-                result = connect(home, state)
+                result = disconnect(home, state)
         else:
             result = diagnose(state)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (ValueError, RuntimeError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
-        parser.exit(1, "Webhook operation could not be completed; no automatic retry. Inspect any general-webhook-connect rollback record\n")
+        parser.exit(1, "Webhook operation could not be completed; no automatic retry. Inspect any general-webhook-disconnect operation record\n")
 
 
 if __name__ == "__main__":

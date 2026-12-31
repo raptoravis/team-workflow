@@ -272,7 +272,7 @@ def general_instructions(config, home, scripts_dir):
                f'--scope {contract.scope_digest(config)} --mode ')
     notify = " --notify" if config.get("general_notify") else ""
     sources = "定时、Webhook 或手动" if notify else "定时或 Webhook"
-    manual = ("手动运行也必须使用上方对应的完整命令，不推进自动跟踪记录。项目巡检始终静默，其他五种汇报由脚本发送飞书摘要。"
+    manual = ("手动运行也必须使用上方对应的完整命令，不推进自动跟踪记录。项目巡检始终静默。提交监听和发版追踪已停用，仅质量审计、日报和周报由脚本发送飞书摘要。"
               "以 notification 字段报告推送状态，只有 sent 表示飞书接口已受理。" if notify else
               "手动触发巡检、质量审计、日报或周报时，用下方只读命令的 patrol、quality、daily 或 weekly 对应模式执行一次，"
               "返回实际摘要，注明手动预览。不要记录、推送或将预览当成定时执行证据。")

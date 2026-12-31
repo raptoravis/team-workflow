@@ -48,6 +48,7 @@ from native_contract import BRANCH_CI_MARKER, MERGE_SLOT_KEY, MERGE_SLOT_MARKER,
 from native_contract import CONCURRENCY_MARKER, DEFAULT_ISSUE_CONCURRENCY, valid_concurrency
 from native_autopilots import (
     GENERAL_RULES,
+    GENERAL_EVENT_LANES,
     PROJECT_REPORTS,
     TERMINAL,
     execution_history,
@@ -386,7 +387,8 @@ def retire_resumed_protection(home, state, api, receipt, *, backlog_ids=(), reco
     retired_ids = {
         state[k]
         for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-                  "retired_qa_handoff_autopilot_id")
+                  "retired_qa_handoff_autopilot_id", "retired_general_commits_autopilot_id",
+                  "retired_general_release_autopilot_id")
         if state.get(k)
     }
     required_active = {rid for rid in paused if rid not in retired_ids and rid not in report_ids}
@@ -1396,6 +1398,7 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
                 "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id",
                 "retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
                 "retired_qa_handoff_autopilot_id", "legacy_run_fence",
+                "retired_general_commits_autopilot_id", "retired_general_release_autopilot_id",
                 "general_patrol_agent_id", "paused_for_update",
                 "paused_for_update_ids", "operator_hold", "pause_protection", "work_window",
                 WORK_SCHEDULE_SYNCED, GENERAL_WORKSPACE_SYNCED):
@@ -1696,7 +1699,10 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
     result.pop("ci_autopilot", None)
     if general:
         result["generalbot"] = ids[general["agent_name"]]
-        result["general_autopilots"] = {lane: state[lane + "_autopilot_id"] for lane in GENERAL_RULES if lane in plans}
+        result["general_autopilots"] = {
+            lane: state[lane + "_autopilot_id"] for lane in GENERAL_RULES
+            if lane in plans and lane not in GENERAL_EVENT_LANES
+        }
         if state.get("general_patrol_agent_id"):
             result["general_patrol_agent"] = state["general_patrol_agent_id"]
     if test_node:

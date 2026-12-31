@@ -257,3 +257,131 @@ class TechnicalHandoff(unittest.TestCase):
         self.assertIsNone(self.item["assignee_id"])
         self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
         self.assertEqual(self.meta[th.WAIT], record)
+
+
+class DecisionResume(unittest.TestCase):
+    """A person's recorded decision, bound to stage and tree, lets Dispatch resume a stage the node escalated."""
+
+    STAGE = "mtw:verify:stage-1"
+    gh = TechnicalHandoff.gh
+
+    def setUp(self):
+        TechnicalHandoff.setUp(self)
+        self.claim.update(stage=self.STAGE)
+        self.item.update(status="blocked", assignee_id=self.d.tech_lead, assignee_type="member", revision=1)
+        self.item["labels"] = [dict(id="lbl-" + n, name=n) for n in
+                               (self.STAGE, nd.NEED_HUMAN_LABEL, "mtw:type:feature", "mtw:source:issuebot")]
+        for key in ("mtw_tested", "mtw_delivery", "mtw_native_retries"):
+            self.meta.pop(key, None)
+        self.meta.update(mtw_consumed=self.ticket, mtw_result=self.ticket + ":human",
+                         mtw_native_claim=json.dumps(self.claim))
+        self.decision = dict(id="c1", issue_id=self.item["id"], author_type="member", author_id=self.d.tech_lead,
+                             created_at="2026-12-18T12:00:00Z",
+                             content=f"同意方案 A。\n{th.RESUME_MARKER}{self.STAGE} {fx.SHA_TREE}")
+        self.comments = [self.decision]
+        self.links = dict(pull_requests=[])
+        original = self.io.cli
+
+        def cli(*args, **kwargs):
+            if args[:3] == ("issue", "comment", "list"):
+                return copy.deepcopy(self.comments)
+            if args[:2] == ("issue", "pull-requests"):
+                return self.links
+            return original(*args, **kwargs)
+
+        self.plan_proof = dict(run="final", stage=self.STAGE)
+        self.enterContext(patch.object(self.io, "cli", side_effect=cli))
+        self.unblock = self.enterContext(patch("general_control.unblock_plan", return_value=self.plan_proof))
+
+    def plan(self):
+        return th.automatic_plan(self.d, {}, self.item)
+
+    def test_recorded_decision_names_this_stage_and_tree(self):
+        self.assertEqual(th._kind(self.d, self.item), th.DECISION)
+        self.assertEqual(self.plan(), (th.DECISION, f"{self.ticket}|c1"))
+        self.assertEqual(self.unblock.call_args.args[-1], "c1")  # the admin proof is checked against this comment
+
+    def test_marker_for_another_stage_tree_or_a_reply_is_ignored(self):
+        for content in (f"{th.RESUME_MARKER}mtw:review:pending {fx.SHA_TREE}",
+                        f"{th.RESUME_MARKER}{self.STAGE} {fx.SHA_BASE}",
+                        f"{th.RESUME_MARKER}{self.STAGE} {fx.SHA_TREE} 并且还要",
+                        f"请不要 {th.RESUME_MARKER}{self.STAGE} {fx.SHA_TREE}",
+                        "同意"):
+            self.comments[:] = [dict(self.decision, content=content)]
+            self.assertIsNone(self.plan(), content)
+
+    def test_only_a_fresh_root_comment_by_a_person_counts(self):
+        for change in (dict(parent_id="root"), dict(author_type="agent"), dict(source_task_id="run"),
+                       dict(created_at="2026-12-18T11:29:59Z")):
+            self.comments[:] = [dict(self.decision, **change)]
+            self.assertIsNone(self.plan(), change)
+        self.comments[:] = [self.decision, dict(self.decision, id="c2", created_at="2026-12-18T12:05:00Z",
+                                                content="先别恢复，我再确认一下")]
+        self.assertIsNone(self.plan())  # a later word from a person withdraws the earlier approval
+        self.comments.append(dict(self.decision, id="c3", created_at="2026-12-18T12:10:00Z"))
+        self.assertEqual(self.plan(), (th.DECISION, f"{self.ticket}|c3"))
+
+    def test_the_admin_authority_checks_still_apply(self):
+        self.unblock.side_effect = ValueError("需要管理员、技术负责人或原始提单人在原 Run 结束后记录处理结果")
+        self.assertIsNone(self.plan())
+        self.unblock.side_effect = None
+        self.unblock.return_value = dict(run="other", stage=self.STAGE)
+        self.assertIsNone(self.plan())
+        self.unblock.return_value = dict(run="final", stage="mtw:review:pending")
+        self.assertIsNone(self.plan())
+
+    def test_other_holds_and_changed_state_stop_the_resume(self):
+        for target, change in ((self.item, dict(assignee_id="someone")), (self.item, dict(blocked_count=1)),
+                               (self.item, dict(status="done")),
+                               (self.meta, dict(mtw_result=self.ticket + ":reject")),
+                               (self.meta, dict(mtw_human_action=self.ticket + ":access")),
+                               (self.meta, dict(mtw_candidate="broken")),
+                               (self.links, dict(pull_requests=[{"number": 7}])),
+                               (self.run, dict(status="running")),
+                               (self.run, dict(id="older"))):
+            with patch.dict(target, change):
+                self.assertIsNone(self.plan(), change)
+        self.assertIsNotNone(self.plan())
+
+    def test_a_used_decision_is_not_replayed_but_an_interrupted_one_continues(self):
+        value = f"{self.ticket}|c1"
+        self.meta[th.DECISION] = value
+        self.assertIsNone(self.plan())
+        self.meta[th.INTENT] = self.ticket
+        self.assertEqual(self.plan(), (th.DECISION, value))
+        self.meta[th.INTENT] = "previous"
+        self.assertIsNone(self.plan())
+
+    def test_dispatch_restores_review_state_before_dropping_the_human_flag(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.d.runtime_home = tmp
+        self.d.require_live_trigger = True
+        (tmp / "native.json").write_text(json.dumps(dict(
+            embedded=self.cfg, control_issue=self.d.control_id, workflow_version=self.d.config["workflow_version"])))
+        original = self.io.cli
+
+        def check_order(*args, **kwargs):
+            if args[:3] == ("issue", "label", "remove"):
+                self.assertEqual(self.item["status"], "in_review")
+                self.assertIsNone(self.item["assignee_id"])
+            return original(*args, **kwargs)
+
+        with (patch("project_rsi.control", return_value=({}, None)),
+              patch.object(self.io, "cli", side_effect=check_order)):
+            th.reconcile(self.d, [copy.deepcopy(self.item)])
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
+        self.assertEqual(self.item["status"], "in_review")
+        self.assertEqual(self.meta[th.DECISION], f"{self.ticket}|c1")
+        self.assertNotIn(th.INTENT, self.meta)
+        self.assertFalse(any(c[:3] == ("issue", "comment", "add") for c in self.io.calls))
+
+    def test_human_notice_offers_the_in_thread_release_only_for_a_clearable_stage(self):
+        import human_guidance
+        marker = f"{th.RESUME_MARKER}{self.STAGE} {fx.SHA_TREE}"
+        text = human_guidance.render(self.meta, self.ticket, "worker_reported_human:verify")
+        self.assertIn(marker, text)
+        self.assertIn("general_control.py --unblock", text)
+        for change in (dict(mtw_result=self.ticket + ":retry"), dict(mtw_candidate="broken"),
+                       dict(mtw_native_claim=json.dumps(dict(self.claim, stage=th.DELIVER)))):
+            with patch.dict(self.meta, change):
+                self.assertNotIn(th.RESUME_MARKER, human_guidance.render(self.meta, self.ticket, "worker_reported_human:verify"))

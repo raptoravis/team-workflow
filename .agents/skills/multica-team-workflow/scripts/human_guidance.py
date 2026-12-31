@@ -3,7 +3,7 @@
 import re
 
 import qa_paths
-from native_contract import POLICY, parse_json_str
+from native_contract import POLICY, parse_candidate, parse_json_str
 
 
 _ROLES = {"qa": "QA", "dev": "开发", "review": "审查", "verify": "验收",
@@ -80,6 +80,9 @@ _PREFLIGHT = {
 }
 
 
+_CI_STALE_REASONS = frozenset({"ci_origin_now_green", "ci_origin_superseded"})
+
+
 def _action(meta, ticket, key):
     raw = meta.get(key)
     if ticket and ticket == meta.get("mtw_ticket") and isinstance(raw, str) and raw.startswith(ticket + ":"):
@@ -154,6 +157,17 @@ REWORK_RESUME = (
 )
 
 
+def _resume_marker(meta, ticket):
+    """Offer the in-thread release only for a stage a person can clear, bound to its exact candidate tree."""
+    claim, candidate = parse_json_str(meta.get("mtw_native_claim")), parse_candidate(meta.get("mtw_candidate"))
+    if (not isinstance(claim, dict) or claim.get("ticket") != ticket or not candidate or not candidate["tree"]
+            or claim.get("stage") not in ("mtw:review:pending", "mtw:verify:stage-1")
+            or meta.get("mtw_result") != ticket + ":human"):
+        return ""
+    return (f" 已决定放行时，管理员、技术负责人或提单人也可在本单发一条根评论，单独一行写 "
+            f"`MTW_RESUME {claim['stage']} {candidate['tree']}`，Dispatch 核验后自动解阻，无需本机命令。")
+
+
 def render(meta, ticket, reason, *, merge_pending=False, legacy=False):
     """Use only allowlisted explanations and a run identifier bound to the same ticket."""
     cause, action = _WORKER["merge"] if merge_pending else _guidance(meta, ticket, reason)
@@ -165,8 +179,14 @@ def render(meta, ticket, reason, *, merge_pending=False, legacy=False):
         resume = "在本单记录复验结果。确认无活动运行及其他阻塞后，设为 Todo、清空负责人，最后移除 `mtw:need-human`，等待重新派测。"
     elif not legacy and ticket and meta.get("mtw_consumed") == ticket and reason in REWORK_REASONS:
         resume = REWORK_RESUME
+    elif not legacy and reason.partition(":")[0] in _CI_STALE_REASONS:
+        # The dispatcher parks these without a human-handoff result, so `general_control.py --unblock`
+        # always rejects them. Point to the resume path the dispatcher actually honours.
+        resume = ("原 CI 问题已修复请直接关闭本单。仍需落地修复（如 diff 范围检查漏检的假绿）时，在本单评论记录需修复的范围，"
+                  "设为 Todo、清空负责人，最后移除 `mtw:need-human` 恢复派发。勿重跑旧任务或重复发布。")
     elif not legacy and ticket and meta.get("mtw_consumed") == ticket:
-        resume = "请管理员或技术负责人在本单新建评论记录处理结果。确认无活动运行和其他阻塞后，由管理员用 `general_control.py --unblock` 核对阶段并解阻。勿重跑旧任务。"
+        resume = ("请管理员或技术负责人在本单新建评论记录处理结果。确认无活动运行和其他阻塞后，由管理员用 `general_control.py --unblock` 核对阶段并解阻。勿重跑旧任务。"
+                  + _resume_marker(meta, ticket))
     else:
         resume = "在本单记录处理结果。仍需继续时，由管理员核对阶段、确认无活动运行和其他阻塞后解阻。勿重跑旧任务或重复发布。"
     lines = ["【需要人工】自动派发已暂停", "", f"**阻塞原因**　{cause}", "", f"**人工操作**　{action}", "", f"**如何恢复**　{resume}"]

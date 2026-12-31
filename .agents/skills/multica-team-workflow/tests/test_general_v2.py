@@ -156,33 +156,13 @@ class Tracking(unittest.TestCase):
         codes = {a["code"] for a in followup.diagnose(cfg, data, {}, NOW)["alerts"]}
         self.assertEqual(codes, {"no_active_run","rework","no_capacity","heartbeat_stale","repeated_failures"})
 
-    def test_signed_in_run_guard_rejects_wrong_source(self):
-        cfg = dict(state(), general_commits_autopilot_id="wh")
-        spec = rule_specs(cfg)["general_commits"]
-        rule = dict(id="wh", assignee_type="agent", assignee_id="g", status="active", created_by_id="owner",
-                    execution_mode="run_only", created_by_type="member", workspace_id="w", project_id="p",
-                    description=spec["prompt"], title=spec["title"])
-        trigger = dict(kind="webhook", enabled=True, event_filters=spec["filters"])
-        run = dict(task_id="task", autopilot_id="wh", source="schedule", status="running")
-
-        def api(*args):
-            if args[1] == "get":
-                return dict(autopilot=rule, triggers=[trigger])
-            return dict(runs=[run])
-
-        with patch.dict(os.environ, MULTICA_TASK_ID="task"):
-            with self.assertRaises(ValueError):
-                gb.authorize(cfg, "commits", api)
-            run["source"] = "webhook"
-            gb.authorize(cfg, "commits", api)
-            cfg["general_notify"] = True
-            run.update(source="manual", id="manual-run")
-            gb.authorize(cfg, "commits", api, allow_manual=True)
-            with self.assertRaises(ValueError):
-                gb.authorize(cfg, "commits", api)
-            trigger["event_filters"] = []
-            with self.assertRaises(ValueError):
-                gb.authorize(cfg, "commits", api, allow_manual=True)
+    def test_retired_event_rules_cannot_authorize_any_new_tracking_run(self):
+        cfg = dict(state(), general_notify=True, general_commits_autopilot_id="wh", general_release_autopilot_id="release")
+        for mode in ("commits", "release"):
+            for manual in (False, True):
+                with self.subTest(mode=mode, manual=manual), self.assertRaises(ValueError):
+                    gb.authorize(cfg, mode, lambda *args: self.fail("Retired rules must not read or start runs"),
+                                 allow_manual=manual)
 
 
 class Delivery(unittest.TestCase):
@@ -361,7 +341,7 @@ class Delivery(unittest.TestCase):
             # Unfetched commit SHA must return None (unknown), never False.
             self.assertIsNone(includes("f" * 40, head))
 
-    def test_general_notify_dpapi_failure_returns_failed_without_advancing_cursor(self):
+    def test_quality_notify_dpapi_failure_returns_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             cfg = dict(state(), general_notify=True)
@@ -376,7 +356,7 @@ class Delivery(unittest.TestCase):
                     "base_url": "https://open.feishu.cn",
                 },
             }), encoding="utf-8")
-            result = dict(mode="commits", event_key="ev-1", summary=["change"])
+            result = dict(mode="quality", summary=["change"])
             status = gb.notify(home, cfg, result, lambda *a: None, NOW, live=dict(id="run-1", source="schedule"))
             self.assertEqual(status, "failed")
 

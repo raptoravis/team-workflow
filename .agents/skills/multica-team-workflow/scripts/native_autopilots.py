@@ -341,7 +341,21 @@ def legacy_test_spec(config):
                 state_key="test_autopilot_id")
 
 
-LEGACY_RETIRE_LANES = ("ci", "scan", "test", "qa_handoff")
+GENERAL_EVENT_LANES = ("general_commits", "general_release")
+LEGACY_RETIRE_LANES = ("ci", "scan", "test", "qa_handoff", *GENERAL_EVENT_LANES)
+
+
+def legacy_general_event_spec(config, lane):
+    repo = dict(path="repository.full_name", op="equals", value=config["repository"].split("/", 1)[-1])
+    if lane == "general_commits":
+        event = dict(event="push", conditions=[repo,
+                     dict(path="ref", op="equals", value="refs/heads/" + config["branch"]),
+                     dict(path="deleted", op="equals", value=False)])
+    else:
+        event = dict(event="workflow_run", actions=["completed"], conditions=[repo,
+                     dict(path="workflow_run.head_branch", op="equals", value=config["branch"])])
+    return dict(title=TITLES[lane], cron=None, state_key=lane + "_autopilot_id", filters=[event],
+                prompt=f"MTW_NATIVE_{lane.upper()} {scope_digest(config)} {TITLES[lane]}")
 
 
 def legacy_specs(config):
@@ -350,14 +364,14 @@ def legacy_specs(config):
         "scan": legacy_scan_spec(config),
         "test": legacy_test_spec(config),
         "qa_handoff": legacy_qa_handoff_spec(config),
+        **{lane: legacy_general_event_spec(config, lane) for lane in GENERAL_EVENT_LANES},
     }
 
 
 def retired_autopilot_ids(state):
     return {
         state[k]
-        for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-                  "retired_qa_handoff_autopilot_id")
+        for k in (f"retired_{lane}_autopilot_id" for lane in LEGACY_RETIRE_LANES)
         if state.get(k)
     }
 
@@ -368,6 +382,8 @@ def rule_specs(config):
     specs = dict(dispatch_specs(config))
     if config.get("general_enabled"):
         for lane, (_, cron) in GENERAL_RULES.items():
+            if lane in GENERAL_EVENT_LANES:
+                continue
             if config.get("general_version", 1) < 2 and lane in ("general_quality", "general_commits", "general_release"):
                 continue
             if not cron and not config["repository"].startswith("github.com/"):
@@ -376,16 +392,6 @@ def rule_specs(config):
                                prompt=f"MTW_NATIVE_{lane.upper()} {scope_digest(config)} {TITLES[lane]}")
             if lane == "general_patrol":
                 specs[lane]["legacy_crons"] = GENERAL_PATROL_LEGACY_CRONS
-            if not cron:
-                repo = dict(path="repository.full_name", op="equals", value=config["repository"].split("/", 1)[1])
-                if lane == "general_commits":
-                    event = dict(event="push", conditions=[repo,
-                                 dict(path="ref", op="equals", value="refs/heads/" + config["branch"]),
-                                 dict(path="deleted", op="equals", value=False)])
-                else:
-                    event = dict(event="workflow_run", actions=["completed"], conditions=[repo,
-                                 dict(path="workflow_run.head_branch", op="equals", value=config["branch"])])
-                specs[lane]["filters"] = [event]
     return specs
 
 
@@ -398,11 +404,12 @@ def general_rule_assignee(state, lane):
 
 def general_rule_matches(state, lane, rule):
     """Read-only reports and lifecycle operations share the same pinned identity."""
-    spec = rule_specs(state).get(lane)
+    spec = rule_specs(state).get(lane) or legacy_specs(state).get(lane)
     agent = general_rule_assignee(state, lane)
-    if not spec or not agent or not state.get(spec["state_key"]):
+    rid = (state.get(spec["state_key"]) or state.get("retired_" + spec["state_key"])) if spec else None
+    if not spec or not agent or not rid:
         return False
-    expected = dict(id=state[spec["state_key"]], workspace_id=state["workspace"], project_id=state["project"],
+    expected = dict(id=rid, workspace_id=state["workspace"], project_id=state["project"],
                     execution_mode="run_only", assignee_type="agent", assignee_id=agent, created_by_type="member",
                     created_by_id=state["owner"], description=spec["prompt"], title=spec["title"])
     return all(rule.get(k) == v for k, v in expected.items())
@@ -490,9 +497,9 @@ def discover_dispatcher(config, members, agents, api):
 
 def known_prompts(lane, config):
     """Recognize exact prompts plus legacy Generalbot titles in General prompts."""
-    if lane in LEGACY_RETIRE_LANES:
+    if lane in LEGACY_RETIRE_LANES and lane not in GENERAL_EVENT_LANES:
         return {legacy_specs(config)[lane]["prompt"]}
-    spec = rule_specs(config).get(lane)
+    spec = rule_specs(config).get(lane) or legacy_specs(config).get(lane)
     if not spec:
         return set()
     prompts = {spec["prompt"]}
@@ -674,8 +681,7 @@ def extra_autopilots(home, config, old, plans, api, *, watchdog_id=None):
     if ledger and (ledger.get("pending") or any(ledger.get(k) != config.get(k) for k in SCOPE)):
         raise ValueError("自动化创建记录与本套管理员不符，取消清理")
     recorded_ids = {e["id"] for e in ledger.get("created", []) if e.get("kind") == "autopilot" and e.get("id")}
-    for k in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-              "retired_qa_handoff_autopilot_id"):
+    for k in (f"retired_{lane}_autopilot_id" for lane in LEGACY_RETIRE_LANES):
         if old.get(k):
             recorded_ids.add(old[k])
     keep_ids = {plan["id"] for plan in plans.values() if plan.get("id")}
@@ -1179,8 +1185,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         if any(eid in remaining for eid in deleted):
             raise ValueError("Extra autopilot deletion not confirmed")
         prune_ledger(home, "autopilot", deleted)
-        for rk in ("retired_ci_autopilot_id", "retired_scan_autopilot_id", "retired_test_autopilot_id",
-                   "retired_qa_handoff_autopilot_id"):
+        for rk in (f"retired_{lane}_autopilot_id" for lane in LEGACY_RETIRE_LANES):
             if state.get(rk) in deleted:
                 state.pop(rk, None)
         save(Path(home) / "native.json", state)
