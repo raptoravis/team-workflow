@@ -862,6 +862,7 @@ class Installation(unittest.TestCase):
         native.start()
         self.addCleanup(native.stop)
         self.enterContext(patch("project_rsi_setup.sync_installation"))
+        self.sync_members = self.enterContext(patch("node_refresh.sync_enrolled_members"))
         catalog = patch.object(model_settings, "codex_catalog", return_value=[dict(
             slug="test-model", priority=1, visibility="list", default_reasoning_level="high",
             supported_reasoning_levels=[{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}])])
@@ -2441,18 +2442,23 @@ class Installation(unittest.TestCase):
         self.assertEqual(manifest["set_id"], "admin")
         self.assertEqual(api.load(home / "team.json")["set_id"], "admin")
         self.assertIn("mtw:Dev-alex-admin", [n["agent_name"] for n in manifest["agents"]])
+        # Without the shared workflow password nothing online may change, so members are not touched.
+        self.sync_members.assert_not_called()
         with (
             patch.object(w, "cli", extended),
             patch.object(provision, "cli", extended),
             patch.object(api, "cli", extended),
             patch("setup_workflow.load_checks"),
             patch.object(w, "provision_native", side_effect=fake_provision),
+            patch.object(w, "setup_initial_workflow_password", return_value=dict(status="configured")),
         ):
             w.main([
                 "--repo-dir", str(self.repo), "--state-dir", str(home),
                 "--set", "admin", "--reuse", "--non-interactive",
-                "--scan-publish", "split", "--ci-mode", "verify-only",
+                "--scan-publish", "split", "--ci-mode", "verify-only", "--apply",
             ])
+        # A full administrator update ends by moving enrolled member nodes to the same release.
+        self.sync_members.assert_called_once_with(home, self.repo, force=False)
 
     def test_first_admin_setup_password_is_mandatory_in_a_real_terminal(self):
         import password_gate as gate

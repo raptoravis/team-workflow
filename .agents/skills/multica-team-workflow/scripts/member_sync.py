@@ -46,6 +46,14 @@ LAUNCH = re.compile(
 )
 
 
+class MemberDrift(ValueError):
+    """A member node was edited after the administrator-approved enrollment.
+
+    This is the only refusal an explicit administrator force may resolve, and only by
+    re-enrolling through the password-gated RSI setup; every other refusal stays final.
+    """
+
+
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
@@ -457,7 +465,8 @@ def sync(home, state, local, roles, source, version, binding, *, apply, authoriz
         require(receipt.resolve() == receipt, "成员回执路径重定向")
         saved = api.load(receipt) if receipt.exists() else {}
         previous = saved.get("instructions") if saved.get("binding") == peer else peer["initial"]
-        require(digest(agent["instructions"]) in (previous, digest(desired)), "成员指令已由其他操作修改")
+        if digest(agent["instructions"]) not in (previous, digest(desired)):
+            raise MemberDrift(f"成员指令已由其他操作修改：{agent['name']}")
         changes.append((key, agent, desired, receipt))
         if not apply:
             print("Member preview", agent["name"], version)

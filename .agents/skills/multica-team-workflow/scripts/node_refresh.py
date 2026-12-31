@@ -304,6 +304,48 @@ def publish(state, change, *, force=False):
     print("Verified", agent["name"])
 
 
+def _sync_members_once(home, repo, force):
+    from member_sync import manual
+
+    set_id = read(home, "native.json")["set_id"]
+    with installation_lock(home, "member sync"):
+        state, workers = installation(home, repo, set_id)
+        api.workspace_id.set(state["workspace"])
+        api.profile.set(state.get("profile") or None)
+        with execution_checkpoint(home, state, api.cli, enabled=force):
+            scripts = runtime_scripts(home, apply=False)
+            manual(home, state, workers, set(ROLES), Path(__file__).resolve().parents[1],
+                   scripts.parent.name, True)
+
+
+def sync_enrolled_members(home, repo, *, force=False):
+    """A full administrator update also moves every enrolled member node to the same release.
+
+    The local nodes and settings are already current when this runs. Enrollment, signed
+    authorization, main CI and offline checks are enforced by member_sync itself; a refused
+    member never blocks the local update, but it is reported to the caller.
+
+    With force, one specific refusal is resolved: a member edited their node after the
+    approved enrollment. The administrator then re-enrolls through the password-gated RSI
+    setup, which records the node's current state as the new baseline, and the sync is
+    retried exactly once. Every other refusal stays final.
+    """
+    from member_sync import MemberDrift
+
+    try:
+        try:
+            _sync_members_once(home, repo, force)
+        except MemberDrift as drift:
+            if not force:
+                raise
+            print(f"{drift}。--force：由管理员验密重新登记成员基线并覆盖其自行修改，然后重试一次。")
+            from project_rsi_setup import configure
+            configure(home, "sync", apply=True, cli=api.cli, force=True, sync_members=True)
+            _sync_members_once(home, repo, force)
+    except (ValueError, RuntimeError, OSError) as error:
+        raise RuntimeError(f"本机节点已更新，但成员节点同步未完成：{error}") from error
+
+
 SUPPORTED_ROLES = set(ROLES) | {"dispatch", "explore", "issue", "scan", "feature", "test", "testcase", "general"}
 
 
