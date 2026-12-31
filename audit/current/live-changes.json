@@ -61,8 +61,8 @@
   },
   "docs/autonomous-dispatch.md": {
     "selected_sha256": null,
-    "live_sha256": "b1c70ad32fdb32f07859442c2926a69329a57d31f7dbc01151dff7448218a4d0",
-    "reason": "Explain bounded intake, ticket-verified waits and retests, and Doki release checks under high host load."
+    "live_sha256": "5278cd867105677a30f470fef2d95ac9d1714ecd501c043705708eef40ea7e99",
+    "reason": "Document direct intake through drain and verified schedule pauses, status checks, safe retries and capacity-aware diagnostics."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,

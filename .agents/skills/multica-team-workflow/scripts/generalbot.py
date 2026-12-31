@@ -786,13 +786,15 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
     if mode in ("quality", "commits", "release"):
         result["summary"] = []
     if mode in ("overview", "patrol"):
+        from deferred_intake import pending_waits, planned_waits
+        pending = pending_waits(home, state, data, now)
+        data["pending_intakes"] = set(pending)
         data["run_activity"] = run_activity.load(home, scope_digest(state), now.timestamp())
         data["runs"], data["unchecked"] = (
             followup.collect_runs(state, data, history, api, now, issue, check_rules=check_rules)
             if not check_rules else followup.collect_runs(state, data, history, api, now, issue)
         )
-        from deferred_intake import planned_waits
-        data["deferred_intake"] = planned_waits(home, state, data, now)
+        data["deferred_intake"] = planned_waits(home, state, data, now, pending=pending)
         diag = (
             followup.diagnose(state, data, history, now, check_rules=check_rules)
             if not check_rules else followup.diagnose(state, data, history, now)

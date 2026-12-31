@@ -121,7 +121,8 @@ def collect_runs(state, data, history, api, now, issue=None, *, check_rules=True
         if not pending and row["identifier"] != issue and scheduled_wait(row, scope, now):
             continue  # Preserve the 20 detailed reads for work that can make progress.
         aged_todo = row["status"] == "todo" and now - changed >= timedelta(hours=2)
-        if row["identifier"] == issue or pending or row["status"] in ("in_progress", "in_review") or aged_todo:
+        if (row["identifier"] == issue or pending or row["status"] in ("in_progress", "in_review") or aged_todo
+                or row["id"] in data.get("pending_intakes", ())):
             candidates.append((row["identifier"] != issue, not pending, changed, row["id"]))
     # Rotate through large queues so a long-lived wait does not starve later issues.
     ordered = sorted(candidates)
