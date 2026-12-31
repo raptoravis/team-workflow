@@ -1917,7 +1917,9 @@ def main(argv=None):
     if argv[:1] == ["--workflow-access"]:
         from workflow_access import entry
         return entry(argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__, epilog="共享工作流密码授权请使用 --workflow-access --help")
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Codex 独立账户绑定请使用 codex_accounts.py --help；"
+        "共享工作流密码授权请使用 --workflow-access --help"))
     add_concurrency_options(parser)
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--state-dir", help="Configuration cache directory, separate from the code repository")

@@ -352,6 +352,7 @@ def health_summary(state, plans, histories, metadata, now=None):
                         ("failed", "timed_out", "canceled", "cancelled")]
             historical_schedule_failure = bool(
                 lane in ("dev", "qa", "qa_handoff") and heartbeat_state == "fresh" and completed and failures
+                and all(quota_failure(r.get("failure_reason")) for r in failures)
                 and run_time(completed[-1]) > max(run_time(r) for r in failures)
                 and datetime.fromisoformat(heartbeat.replace("Z", "+00:00")) >= run_time(completed[-1]))
             if not historical_schedule_failure:
