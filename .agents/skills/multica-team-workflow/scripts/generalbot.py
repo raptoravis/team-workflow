@@ -639,7 +639,7 @@ def notify(home, state, result, api, now, *, live=None):
         raise ValueError("未开启该推送")
     if live is None:
         live = authorize(state, result["mode"], api, allow_manual=True)
-    if result["mode"] == "patrol":
+    if result["mode"] in ("patrol", "commits", "release"):
         # Scheduled runs still record transitions. Manual previews never post either.
         return "quiet"
     manual = live["source"] == "manual"

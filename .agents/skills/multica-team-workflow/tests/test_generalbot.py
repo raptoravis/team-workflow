@@ -365,19 +365,53 @@ class GeneralbotTests(unittest.TestCase):
             self.assertEqual(gb.followup.read_history(home, self.state)["interventions"], diag["interventions"])
             load_sender.assert_not_called()
 
-    def test_only_the_five_report_modes_still_push_and_deduplicate(self):
+    def test_only_quality_daily_and_weekly_push_and_deduplicate(self):
         self.state["general_notify"] = True
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(feishu_notify, "_default_http_post", return_value=(200, {"code": 0})) as send):
             home = Path(tmp)
             self.configure_general_sender(home)
-            for mode in ("daily", "weekly", "quality", "commits", "release"):
+            for mode in ("daily", "weekly", "quality"):
                 report = dict(mode=mode, summary=["report"], event_key="change")
-                live = dict(id=mode, source="webhook" if mode in ("commits", "release") else "schedule")
+                live = dict(id=mode, source="schedule")
                 for expected in ("sent", "skipped_dedupe"):
                     self.assertEqual(gb.notify(home, self.state, report, None, NOW, live=live), expected)
-            self.assertEqual(send.call_count, 5)
+            self.assertEqual(send.call_count, 3)
             self.assertNotIn("<at ", str(send.call_args_list))
+
+    def test_commit_and_release_notifications_are_always_quiet(self):
+        self.state["general_notify"] = True
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gb, "general_feishu_config") as load_sender:
+            home = Path(tmp)
+            for mode in ("commits", "release"):
+                for source in ("webhook", "schedule", "manual"):
+                    with self.subTest(mode=mode, source=source):
+                        report = dict(mode=mode, summary=["report"], event_key="change")
+                        live = dict(id=mode, source=source)
+                        self.assertEqual(gb.notify(home, self.state, report, None, NOW, live=live), "quiet")
+            load_sender.assert_not_called()
+            self.assertFalse((home / "general-records/general-notify-state.json").exists())
+
+    def test_silent_commit_and_release_runs_still_save_tracking_history(self):
+        self.state["general_notify"] = True
+        for mode, section, key, value in (
+            ("commits", "commit_section", "commit_tip", "a" * 40),
+            ("release", "delivery_section", "release", {"dev": "b" * 40}),
+        ):
+            def track(*args):
+                args[3 if mode == "commits" else 4][key] = value
+
+            with (self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(gb, "snapshot", return_value=self.data),
+                  patch.object(gb, section, side_effect=track),
+                  patch.object(gb, "general_feishu_config") as load_sender):
+                home = Path(tmp)
+                result = gb.run(home, self.state, None, mode, NOW, record=True, push=True,
+                                live_run=dict(id="run", source="webhook"))
+                self.assertEqual(result["notification"], "quiet")
+                self.assertTrue(result["recorded"])
+                self.assertEqual(gb.followup.read_history(home, self.state)[key], value)
+                load_sender.assert_not_called()
 
     def test_no_push_without_live_schedule_and_deduplicate(self):
         def api(*args):

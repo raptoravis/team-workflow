@@ -361,7 +361,7 @@ class Delivery(unittest.TestCase):
             # Unfetched commit SHA must return None (unknown), never False.
             self.assertIsNone(includes("f" * 40, head))
 
-    def test_general_notify_dpapi_failure_returns_failed_without_advancing_cursor(self):
+    def test_quality_notify_dpapi_failure_returns_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             cfg = dict(state(), general_notify=True)
@@ -376,7 +376,7 @@ class Delivery(unittest.TestCase):
                     "base_url": "https://open.feishu.cn",
                 },
             }), encoding="utf-8")
-            result = dict(mode="commits", event_key="ev-1", summary=["change"])
+            result = dict(mode="quality", summary=["change"])
             status = gb.notify(home, cfg, result, lambda *a: None, NOW, live=dict(id="run-1", source="schedule"))
             self.assertEqual(status, "failed")
 
