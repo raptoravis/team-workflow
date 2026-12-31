@@ -2828,6 +2828,7 @@ class NativeDispatcher:
                         d20_qa=(qa_paths.D20_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         conditional_worldbook_qa=(qa_paths.WORLDBOOK_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         private_playtest_qa=(qa_paths.PRIVATE_PLAYTEST_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
+                        dev_qa_env_gate_qa=(qa_paths.DEV_QA_ENV_GATE_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         private_backend_qa=(qa_paths.MATRIX_DEPS_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         capacity_qa=(qa_paths.CAPACITY_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         interaction_consent_qa=(qa_paths.CONSENT_MARKER in lines
@@ -8500,7 +8501,7 @@ class NativeDispatcher:
                         sup = self._supplemental_case(item)
                         sup_ready = bool(
                             (retry["reason"] == "wait_guard" or (
-                                retry["reason"] == "wait_fixture" and sup in ("locked-app-cli-entry", "npc-payoff-refresh", "capacity-migration", "historical-reviewed-release", "v3-room-identity", "private-playtest")
+                                retry["reason"] == "wait_fixture" and sup in ("locked-app-cli-entry", "npc-payoff-refresh", "capacity-migration", "historical-reviewed-release", "v3-room-identity", "private-playtest", "dev-qa-env-gate")
                             )) and sup and retry.get("supplemental_case") != sup
                             and any(qa_paths.supplemental_supported(w, sup) for w in self._pool_status.get("qa", []))
                         )

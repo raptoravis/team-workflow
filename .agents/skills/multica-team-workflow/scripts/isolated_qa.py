@@ -60,9 +60,10 @@ ROOM_IDENTITY = "v3-room-identity"
 DIALOGUE_CONTINUITY = "dialogue-continuity"
 CONDITIONAL_WORLDBOOK = "conditional-worldbook"
 PRIVATE_PLAYTEST = "private-playtest"
+DEV_QA_ENV_GATE = "dev-qa-env-gate"
 BACKEND_ONLY_MATRICES = frozenset({
     CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY,
-    CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST,
+    CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST, DEV_QA_ENV_GATE,
 })
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
@@ -174,6 +175,12 @@ PRIVATE_PLAYTEST_CASES = (
     "test_mtw_private_playtest_content_and_save_isolation",
     "test_mtw_private_playtest_permissions_and_fault_recovery",
 )
+DEV_QA_ENV_GATE_CASES = (
+    "test_retry_conflicts_and_no_registration",
+    "test_isolation",
+    "test_per_group_and_per_action_rbac_no_bypass_and_legacy_env_ignored",
+    "test_audit_empty_lookup_and_distinct_outcomes_without_secrets",
+)
 FIXED_CASES = {
     "interaction-consent": ("test_consent_flow[refuse]", "test_consent_flow[agree]",
                             "test_consent_controls_real_delivery_and_replay_cannot_duplicate",
@@ -182,6 +189,7 @@ FIXED_CASES = {
     DIALOGUE_CONTINUITY: DIALOGUE_CONTINUITY_CASES,
     CONDITIONAL_WORLDBOOK: CONDITIONAL_WORLDBOOK_CASES,
     PRIVATE_PLAYTEST: PRIVATE_PLAYTEST_CASES,
+    DEV_QA_ENV_GATE: DEV_QA_ENV_GATE_CASES,
     ROOM_IDENTITY: ROOM_CASES,
     HISTORICAL_REVIEW: HISTORY_CASES,
     CAPACITY_MIGRATION: CAPACITY_CASES,
@@ -209,6 +217,7 @@ PYTEST = {
         *("test_playtest_entry.py::" + name for name in PRIVATE_PLAYTEST_UPSTREAM_NODES),
         "test_mtw_private_playtest.py",
     ],
+    DEV_QA_ENV_GATE: ["test_dev_qa.py::" + name for name in DEV_QA_ENV_GATE_CASES],
     ROOM_IDENTITY: ["creator/test_v3_framework_preserves_draft_edits.py::" + name for name in ROOM_CASES],
     HISTORICAL_REVIEW: ["test_historical_save_api_pinning.py::test_bootstrap_pins_historical_non_host_and_host_without_rewriting", "test_mtw_reviewed_history.py"],
     CAPACITY_MIGRATION: ["test_save_listing_performance.py::" + name.split("[")[0] for name in dict.fromkeys(n.split("[")[0] for n in CAPACITY_CASES)],
@@ -3429,6 +3438,8 @@ def run_backend(case, backend, python, env):
             require(not proof.exists(), "stale private-playtest proof")
             env["MTW_PRIVATE_PLAYTEST_PROOF"] = str(proof)
             args.extend(["--basetemp", backend.parent / "private-playtest-data"])
+        if case == DEV_QA_ENV_GATE:
+            args.extend(["--basetemp", backend.parent / "dev-qa-env-gate-data"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
         (backend / "mtw_assets.py").write_text(
@@ -3461,6 +3472,8 @@ def run_backend(case, backend, python, env):
             details.update(supplemental_only=True, browser_verified=False, live_model_verified=False)
         if case == PRIVATE_PLAYTEST:
             details["playtest_proof"] = _validate_private_playtest_proof(proof)
+            details.update(supplemental_only=True, browser_verified=False)
+        if case == DEV_QA_ENV_GATE:
             details.update(supplemental_only=True, browser_verified=False)
         return details
     if case == TIME_BINDING:

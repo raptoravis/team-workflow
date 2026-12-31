@@ -22,6 +22,7 @@ ROOM_MARKER = "MTW_NATIVE_QA_ROOM_IDENTITY 1"
 D20_MARKER = "MTW_NATIVE_QA_D20_FORMULA 1"
 WORLDBOOK_MARKER = "MTW_NATIVE_QA_CONDITIONAL_WORLDBOOK 1"
 PRIVATE_PLAYTEST_MARKER = "MTW_NATIVE_QA_PRIVATE_PLAYTEST 1"
+DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
 MATRIX_DEPS_MARKER = "MTW_NATIVE_QA_PRIVATE_BACKEND 1"
 # Informational only. Dialogue checks never gate dispatch or change retry timing.
 DIALOGUE_CONTINUITY_MARKER = "MTW_NATIVE_QA_DIALOGUE_CONTINUITY 1"
@@ -385,6 +386,7 @@ _SUPPLEMENTAL = {
     ("expo-mobile-app-webview-bridge", "browser-session-exchange"): ("browser-session-exchange", set()),
     ("doki-cli-sdk-authoring", "locked-app-cli-entry"): ("locked-app-cli-entry", set()),
     ("account-settings-privacy", "account-profile"): ("account-profile", set()),
+    ("dev-qa-synthetic-identities", "env-gate-and-batch-prepare"): ("dev-qa-env-gate", set()),
 }
 
 
@@ -400,7 +402,7 @@ def supplemental_case(fid, path, requirements):
 
 
 def supplemental_supported(worker, case):
-    if case in {"v3-room-identity", "historical-reviewed-release", "capacity-migration", "conditional-worldbook", "private-playtest"} and not worker.get("private_backend_qa"):
+    if case in {"v3-room-identity", "historical-reviewed-release", "capacity-migration", "conditional-worldbook", "private-playtest", "dev-qa-env-gate"} and not worker.get("private_backend_qa"):
         return False
     if case == "d20-formula":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("d20_qa"))
@@ -424,6 +426,8 @@ def supplemental_supported(worker, case):
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("locked_app_cli_qa"))
     if case == "account-profile":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("account_profile_qa"))
+    if case == "dev-qa-env-gate":
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("dev_qa_env_gate_qa"))
     return False
 
 
