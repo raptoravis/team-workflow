@@ -11,7 +11,7 @@ from run_metrics import failure_class, timestamp
 from worker_context import preview
 
 CLOSED = {"done", "cancelled", "canceled"}
-WINDOW = 30 * 86400
+WINDOW = 2 * 86400
 SLOW = 2 * 3600
 PAGE_SIZE = 5
 TIMELINE_LIMIT = 30
@@ -124,6 +124,17 @@ def dispatch(home, state, binding, data, api, now, authorize):
         updated = timestamp(row.get("updated_at"))
         if updated is None or not 0 <= now.timestamp() - updated <= WINDOW:
             continue
+        prior = [c for c in data["cases"].values()
+                 if c.get("kind") == "retrospective" and c.get("issue") == row["id"]]
+        # One accepted review per original issue, even if comments, metadata or a
+        # reopen/close cycle change its execution snapshot. Failed starts retain
+        # the bounded retry budget across those changes.
+        if any((c.get("report") and not c.get("report_rejected"))
+               or c.get("status") in {"reserved", "running", "reviewed", "improved", "needs_maintainer"}
+               for c in prior):
+            continue
+        if len(prior) >= 3 or any(now.timestamp() - c["at"] < 3600 for c in prior):
+            continue
         try:
             item = api("issue", "get", row["id"])
             if item.get("id") != row["id"] or not scoped(item, state) or item.get("status") not in CLOSED:
@@ -136,12 +147,6 @@ def dispatch(home, state, binding, data, api, now, authorize):
             if not review:
                 continue
             identity = digest([item["id"], item["status"], review["last_run"], fingerprint(item)])
-            prior = [c for c in data["cases"].values() if c.get("review_identity") == identity]
-            # A lost trigger/report is retried at most three times, with a cooldown.
-            if any(c.get("report") or c.get("status") in {"reserved", "running"} for c in prior):
-                continue
-            if len(prior) >= 3 or any(now.timestamp() - c["at"] < 3600 for c in prior):
-                continue
             body = packet(state, item, api)
             if body.get("active_runs") or body["fingerprint"] != fingerprint(item):
                 continue

@@ -100,12 +100,9 @@ class RetrospectiveContracts(unittest.TestCase):
         self.runs[0]["issue_id"] = sampled
         self.assertEqual(review.evidence(self.state, self.item, self.runs, self.data)["reasons"], ["routine_sample"])
 
-    def test_finished_ticket_remains_reviewable_after_two_days(self):
+    def test_finished_ticket_older_than_two_days_is_skipped(self):
         self.item.update(created_at=self.at(-4 * 1440), updated_at=self.at(-3 * 1440))
-        self.runs[0].update(created_at=self.at(-4 * 1440), started_at=self.at(-4 * 1440),
-                            completed_at=self.at(-3 * 1440))
-        result = self.dispatch()
-        self.assertEqual(result["created"], "P-1")
+        self.assertIsNone(self.dispatch())
         query = next(c for c in self.calls if c[:2] == ("issue", "list"))
         self.assertIn(format_utc(self.now - timedelta(seconds=review.WINDOW)), query)
 
@@ -125,7 +122,7 @@ class RetrospectiveContracts(unittest.TestCase):
     def test_open_active_foreign_and_expired_tickets_never_dispatch(self):
         original = copy.deepcopy(self.item)
         for changes in (dict(status="in_progress"), dict(project_id="other"), dict(workspace_id="other"),
-                        dict(updated_at=self.at(-31*24*60)), dict(updated_at=self.at(1))):
+                        dict(updated_at=self.at(-2*24*60-1)), dict(updated_at=self.at(1))):
             with self.subTest(changes=changes):
                 self.item = dict(original, **changes)
                 self.assertIsNone(self.dispatch())
@@ -134,14 +131,14 @@ class RetrospectiveContracts(unittest.TestCase):
         self.assertIsNone(self.dispatch())
         self.assertFalse(any(c[:2] == ("autopilot", "trigger") for c in self.calls))
 
-    def test_closed_inventory_query_is_limited_to_thirty_days(self):
-        self.item["updated_at"] = self.at(-30*24*60-1)
+    def test_closed_inventory_query_is_limited_to_two_days(self):
+        self.item["updated_at"] = self.at(-2*24*60-1)
         self.assertIsNone(self.dispatch())
         query = next(c for c in self.calls if c[:2] == ("issue", "list"))
         self.assertEqual(query[query.index("--updated-since") + 1],
-                         format_utc(self.now - timedelta(days=30)))
+                         format_utc(self.now - timedelta(days=2)))
         self.assertFalse(any(c[:2] in {("issue", "get"), ("issue", "runs")} for c in self.calls))
-        self.item["updated_at"] = self.at(-30*24*60+1)
+        self.item["updated_at"] = self.at(-2*24*60+1)
         self.assertIsNotNone(self.dispatch())
 
     def test_unknown_and_unmanaged_history_is_not_failure_evidence(self):
@@ -153,7 +150,7 @@ class RetrospectiveContracts(unittest.TestCase):
         self.runs = None
         self.assertIsNone(self.dispatch())
 
-    def test_duplicate_scan_does_not_trigger_again_but_new_execution_can(self):
+    def test_duplicate_scan_and_new_execution_do_not_repeat_accepted_review(self):
         result = self.dispatch()
         self.assertIsNone(self.dispatch())
         case = self.data["cases"][result["case"]]
@@ -162,8 +159,8 @@ class RetrospectiveContracts(unittest.TestCase):
         case.update(status="reviewed", report=self.answer())
         self.assertIsNone(self.dispatch())
         self.runs.append(dict(self.runs[0], id="r2", created_at=self.at(-1)))
-        self.assertIsNotNone(self.dispatch())
-        self.assertEqual(sum(c[:2] == ("autopilot", "trigger") for c in self.calls), 2)
+        self.assertIsNone(self.dispatch())
+        self.assertEqual(sum(c[:2] == ("autopilot", "trigger") for c in self.calls), 1)
 
     def test_read_page_budget_rotates_and_unavailable_page_is_deferred(self):
         self.more = True
@@ -188,7 +185,7 @@ class RetrospectiveContracts(unittest.TestCase):
     def test_old_page_resets_cursor_so_new_closures_are_not_starved(self):
         self.data["retrospective_offset"] = 100
         self.more = True
-        self.item["updated_at"] = self.at(-30*24*60-1)
+        self.item["updated_at"] = self.at(-2*24*60-1)
         self.assertIsNone(self.dispatch())
         self.assertEqual(self.data["retrospective_offset"], 0)
 
@@ -199,6 +196,31 @@ class RetrospectiveContracts(unittest.TestCase):
         self.item["status"] = "blocked"
         result = cases.choose([self.item], dict(issues=[dict(issue="P-1", cause="manual")]), self.data, self.now)
         self.assertEqual(result[0]["id"], "i")
+
+    def test_reviewed_issue_is_not_reviewed_again_after_snapshot_changes(self):
+        first = self.dispatch()
+        case = self.data["cases"][first["case"]]
+        case.update(status="reviewed", report=self.answer())
+        self.item["metadata"]["mtw_candidate"] = "new-snapshot"
+        self.runs[0]["id"] = "later-run"
+        self.calls.clear()
+        self.assertIsNone(self.dispatch())
+        self.assertFalse(any(c[:2] in {("issue", "get"), ("issue", "runs"), ("autopilot", "trigger")}
+                             for c in self.calls))
+
+    def test_failed_review_start_has_one_issue_wide_retry_budget(self):
+        for n in range(2):
+            self.item["metadata"]["mtw_candidate"] = f"snapshot-{n}"
+            result = self.dispatch()
+            self.assertIsNotNone(result)
+            self.data["cases"][result["case"]].update(status="failed", at=int(self.now.timestamp()) - 7200)
+        self.item["metadata"]["mtw_candidate"] = "snapshot-2"
+        third = self.dispatch()
+        self.assertIsNotNone(third)
+        self.data["cases"][third["case"]].update(status="failed", at=int(self.now.timestamp()) - 7200)
+        self.item["metadata"]["mtw_candidate"] = "snapshot-3"
+        self.assertIsNone(self.dispatch())
+        self.assertEqual(len(self.data["cases"]), 3)
 
     def test_completed_model_report_is_archived_by_existing_controller(self):
         result = self.dispatch()
