@@ -40,10 +40,20 @@ class CreatorBotSkillsTests(unittest.TestCase):
         item, = sessions(io)
         claim = json.loads(item["metadata"]["mtw_native_claim"])
         self.assertEqual(claim["supplemental_case"], CASE)
+        self.assertFalse(claim.get("isolated_case"))
+        common = instructions.doki_qa_instructions(
+            dict(repository=qa_paths.DOKI[0], branch="dev"), Path("/repo"), Path("/scripts"), full=False)
+        self.assertIn("仅有 claim.supplemental_case 时", common)
+        self.assertIn("无需另有 claim.isolated_case", common)
         with patch.object(qa_paths, "worker_binding", return_value=BINDING):
             guide = instructions.doki_qa_guide(item, claim, io.scope, Path("/repo"), Path("/scripts"))
+            self.assertIn("claim.supplemental_case=creator-bot-skills", guide)
             self.assertIn("--case creator-bot-skills --expected-sha DEPLOYED_SHA", guide)
             self.assertIn("非预期 4xx/5xx", guide)
+            for invalid in (dict(claim, supplemental_case=None), dict(claim, isolated_case=CASE)):
+                self.assertEqual(instructions.doki_qa_guide(
+                    item, invalid, io.scope, Path("/repo"), Path("/scripts")
+                ), "")
             mismatched = dict(claim, supplemental_case="other")
             self.assertEqual(instructions.doki_qa_guide(
                 item, mismatched, io.scope, Path("/repo"), Path("/scripts")
