@@ -14,6 +14,11 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import env_isolation  # noqa: E402,F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import doki_local_server as srv
+from qa_setup_fixture import write_setup
+
+
+def frontend_setup(snapshot):
+    write_setup(snapshot, **{"server-frontend": [{"argv": ["npm", "ci", "--offline"], "timeout": 42}]})
 
 
 class DokiLocalServerTests(unittest.TestCase):
@@ -210,11 +215,14 @@ class DokiLocalServerTests(unittest.TestCase):
         snap1 = self.root / "snapshots" / self.sha1
         snap2 = self.root / "snapshots" / self.sha2
         for snap, lock_text in ((snap1, "lock-v1"), (snap2, "lock-v2")):
+            write_setup(snap, **{"server-backend": [{"argv": ["uv", "sync", "--locked"], "timeout": 56}]})
             (snap / "backend").mkdir(parents=True, exist_ok=True)
             (snap / "backend" / "uv.lock").write_text(lock_text, encoding="utf-8")
             (snap / "backend" / "pyproject.toml").write_text("[project]\nname='app'\n", encoding="utf-8")
 
         def fake_uv_run(cmd, *, cwd=None, env=None, **kwargs):
+            self.assertEqual(cmd[1:], ["sync", "--locked"])
+            self.assertEqual(kwargs["timeout"], 56)
             venv_dir = Path(env["UV_PROJECT_ENVIRONMENT"])
             py = srv._venv_python(venv_dir)
             py.parent.mkdir(parents=True, exist_ok=True)
@@ -364,14 +372,11 @@ class DokiLocalServerTests(unittest.TestCase):
         snap1 = self.root / "snapshots" / self.sha1
         snap2 = self.root / "snapshots" / self.sha2
         for snap in (snap1, snap2):
+            frontend_setup(snap)
             (snap / "frontend").mkdir(parents=True, exist_ok=True)
             (snap / "frontend" / "package.json").write_text('{"name":"fe"}\n', encoding="utf-8")
             (snap / "frontend" / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
-        lock_hash = srv._sha256_files([
-            snap1 / "frontend" / "package.json",
-            snap1 / "frontend" / "package-lock.json",
-            snap1 / "packages" / "dokiworlds-ext-sdk" / "package.json",
-        ])
+        lock_hash = srv._sha256_files(srv._frontend_lock_files(snap1))
         next_bin1 = snap1 / "frontend" / "node_modules" / "next" / "dist" / "bin" / "next"
         next_bin1.parent.mkdir(parents=True, exist_ok=True)
         next_bin1.write_text("next-stub", encoding="utf-8")
@@ -584,6 +589,7 @@ class DokiLocalServerTests(unittest.TestCase):
         snap1 = self.root / "snapshots" / self.sha1
         snap2 = self.root / "snapshots" / self.sha2
         for snap, sdk_ver in ((snap1, "1"), (snap2, "2")):
+            frontend_setup(snap)
             (snap / "frontend").mkdir(parents=True, exist_ok=True)
             (snap / "frontend" / "package.json").write_text('{"name":"fe"}\n', encoding="utf-8")
             (snap / "frontend" / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
@@ -624,12 +630,15 @@ class DokiLocalServerTests(unittest.TestCase):
         # When package-lock.json actually changes, both lock_hash and deps_hash differ -> must fall back to npm ci.
         sha3 = "c" * 40
         snap3 = self.root / "snapshots" / sha3
+        frontend_setup(snap3)
         (snap3 / "frontend").mkdir(parents=True, exist_ok=True)
         (snap3 / "frontend" / "package.json").write_text('{"name":"fe"}\n', encoding="utf-8")
         (snap3 / "frontend" / "package-lock.json").write_text('{"lockfileVersion":3,"changed":true}\n', encoding="utf-8")
         npm_calls = []
 
         def fake_npm(cmd, *a, **kw):
+            self.assertEqual(cmd[-2:], ["ci", "--offline"])
+            self.assertEqual(kw["timeout"], 42)
             npm_calls.append(cmd)
             nb = snap3 / "frontend" / "node_modules" / "next" / "dist" / "bin" / "next"
             nb.parent.mkdir(parents=True, exist_ok=True)

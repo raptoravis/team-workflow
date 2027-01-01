@@ -236,7 +236,7 @@ def prerequisite(repo, case, sha):
             root = Path(tmp).resolve()
             backend = root / "src" / "backend"
             env = dict(isolated_qa.clean_env(root), UV_OFFLINE="1")
-            isolated_qa.extract(repo, backend.parent, sha, False)
+            isolated_qa.extract(repo, backend.parent, sha, False, setup=True)
             python = isolated_qa.prepare_matrix_python(backend, root, env)
             results = isolated_qa.run_backend(case, backend, python, env)
             require(results.get("supplemental_only") is True and results.get("browser_verified") is False

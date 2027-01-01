@@ -24,6 +24,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import isolated_web
+import qa_setup
 from setup_workflow import git, repository_id
 from testbot_deploy import DOKI, qa_versions
 from resources import save
@@ -565,8 +566,10 @@ def run(args, cwd, env, timeout=240, *, input=None):
         return subprocess.CompletedProcess(str_args, proc.returncode, stdout, None)
 
 
-def extract(repo, dest, sha, web, *, mobile=False):
+def extract(repo, dest, sha, web, *, mobile=False, setup=False):
     paths = ["backend", "packages", "scripts", "frontend" if web else "frontend/messages"]
+    if setup:
+        paths.append(qa_setup.PATH)
     if mobile:
         paths.append("mobile/src/lib")
     extract_paths(repo, dest, sha, paths)
@@ -575,9 +578,14 @@ def extract(repo, dest, sha, web, *, mobile=False):
 def extract_paths(repo, dest, sha, paths):
     require(re.fullmatch("[0-9a-f]{40}", sha) and not dest.exists(), "invalid snapshot")
     archive = dest.parent / "code.zip"
-    subprocess.run(["git", "-C", repo, "--no-replace-objects", "archive", "--format=zip", "-o", archive, sha, *paths,
-                    ":(exclude,glob)**/.env*", ":(exclude,glob)**/*.pem", ":(exclude,glob)**/*.key"],
-                   check=True, timeout=150, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(["git", "-C", repo, "--no-replace-objects", "archive", "--format=zip", "-o", archive, sha, *paths,
+                        ":(exclude,glob)**/.env*", ":(exclude,glob)**/*.pem", ":(exclude,glob)**/*.key"],
+                       check=True, timeout=150, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        if qa_setup.PATH in paths and qa_setup.PATH.encode() in (exc.stderr or b""):
+            raise qa_setup.SetupError(f"Cannot extract {qa_setup.PATH} at {sha}") from exc
+        raise
     with zipfile.ZipFile(archive) as data:
         for entry in data.infolist():
             path = Path(entry.filename)
@@ -4487,8 +4495,8 @@ def _stop_process_tree(proc):
 @contextmanager
 def web_server(frontend, env, *, encounter=False):
     import threading
-    for script in ("generate-gameplay-i18n-slice.mjs", "generate-world-first-screen-css.mjs"):
-        require(run(["node", "scripts/" + script], frontend, env).returncode == 0, "asset build failed")
+    for argv, timeout in qa_setup.commands(frontend.parent, "frontend-assets", "assets", limit=8):
+        require(run(argv, frontend, env, timeout=timeout).returncode == 0, "asset build failed")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -4706,15 +4714,12 @@ def run_locked_app_cli(src, env):
     # Recovery: install exact locked dependency into ephemeral snapshot with scripts disabled.
     npm_cmd = _npm_command()
     install_env = dict(env, npm_config_audit="false", npm_config_fund="false")
-    offline_ci = run([npm_cmd, "ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"],
-                     app_cli, install_env, timeout=90)
-    if offline_ci.returncode == 0:
-        install_mode = "offline_cache"
+    for argv, timeout in qa_setup.commands(src, "locked-app-cli", "isolated-npm", limit=2, max_timeout=180):
+        if run([npm_cmd, *argv[1:]], app_cli, install_env, timeout=timeout).returncode == 0:
+            install_mode = "offline_cache" if "--offline" in argv else "lockfile_integrity_ci"
+            break
     else:
-        online_ci = run([npm_cmd, "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-                        app_cli, install_env, timeout=180)
-        require(online_ci.returncode == 0, "isolated npm ci for @doki-app/cli failed")
-        install_mode = "lockfile_integrity_ci"
+        raise ValueError("isolated dependency setup for @doki-app/cli failed")
 
     require(_file_sha256(pkg_path) == pkg_sha_before and _file_sha256(lock_path) == lock_sha_before,
             "package manifest or lockfile mutated during isolated install")
@@ -4825,9 +4830,10 @@ def test_dependencies(repo, info):
         server.release(live["lease_id"])
 
 
-def prepare_matrix_python(backend, root, env):
+def prepare_matrix_python(backend, root, env, *, receipt=None):
     """Install the exact extracted lock in this disposable run, without a web stack."""
-    uv = shutil.which("uv")
+    (argv, timeout), = qa_setup.commands(backend.parent, "isolated-backend", "isolated-uv")
+    uv = shutil.which(argv[0])
     require(uv is not None, "uv required for isolated matrix dependencies")
     venv = root / "matrix-venv"
     python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -4835,10 +4841,12 @@ def prepare_matrix_python(backend, root, env):
     tool_env = dict(env, UV_PROJECT_ENVIRONMENT=str(venv), UV_LINK_MODE="copy",
                     PYTHON_DOTENV_DISABLED="1")
     print("MTW_ISOLATED_PHASE backend-dependencies", flush=True)
-    result = run([uv, "sync", "--frozen", "--python", "3.12", "--link-mode=copy"],
-                 backend, tool_env, timeout=240)
+    result = run([uv, *argv[1:]], backend, tool_env, timeout=timeout)
     require(result.returncode == 0 and python.is_file(), "locked matrix interpreter preparation failed")
     require((backend / "uv.lock").read_bytes() == before, "matrix lock changed during setup")
+    if receipt is not None:
+        receipt.update(python=argv[argv.index("--python") + 1], installer="uv_frozen",
+                       scope="ephemeral", frontend_started=False, timezone_source="packaged_tzdata")
     return python
 
 
@@ -4878,13 +4886,13 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
         src = root / "src"
         print("MTW_ISOLATED_PHASE extract", flush=True)
         if cases == [LOCKED_APP_CLI]:
-            extract_paths(repo, src, before["deployed_sha"], ["packages/doki-app-cli", "packages/doki-cli"])
+            extract_paths(repo, src, before["deployed_sha"], ["packages/doki-app-cli", "packages/doki-cli", qa_setup.PATH])
         else:
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
                                        BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH,
                                        H5_ADVISOR_SOURCE_REVIEW, H5_RELEASE_SOD, MAP_FARE_EN, "interaction-consent", "loopback-assets"} & set(cases)),
-                    mobile=MOBILE_PKCE_OAUTH in cases)
+                    mobile=MOBILE_PKCE_OAUTH in cases, setup=private_python or bool(web))
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
             phase = "locked-app-cli" if case == LOCKED_APP_CLI else "backend"
@@ -4896,9 +4904,9 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     continue
                 if private_python:
                     phase = "backend-dependencies"
-                    python = prepare_matrix_python(src / "backend", root, env)
-                    row["backend_environment"] = dict(python="3.12", installer="uv_frozen", scope="ephemeral", frontend_started=False,
-                                                      timezone_source="packaged_tzdata")
+                    receipt = {}
+                    python = prepare_matrix_python(src / "backend", root, env, receipt=receipt)
+                    row["backend_environment"] = receipt
                     phase = "backend"
                 print("MTW_ISOLATED_PHASE backend-tests", flush=True)
                 row.update(run_backend(case, src / "backend", python, env))
@@ -4955,8 +4963,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     phase = "consent-dependencies"
                     frontend = src / "frontend"
                     lock = _file_sha256(frontend / "package-lock.json")
-                    setup = run([_npm_command(), "ci", "--prefer-offline", "--no-audit", "--no-fund",
-                                 "--ignore-scripts"], frontend, env, timeout=240)
+                    (argv, timeout), = qa_setup.commands(src, "isolated-frontend", "isolated-npm")
+                    setup = run([_npm_command(), *argv[1:]], frontend, env, timeout=timeout)
                     require(setup.returncode == 0 and lock == _file_sha256(frontend / "package-lock.json"),
                             "isolated UI dependencies unavailable or changed")
                     phase = "consent-browser"
@@ -4966,6 +4974,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     row["passed"] = True
             except Exception as exc:
                 code = row.get("phase", phase) + ":" + type(exc).__name__
+                if isinstance(exc, qa_setup.SetupError):
+                    row["setup_error"] = str(exc)
                 if isinstance(exc, BackendCheckError):
                     row["backend_diagnostics"] = exc.diagnostics
                 if isinstance(exc, FrontendCheckError):
@@ -6602,7 +6612,8 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return int(not result["passed"])
     except Exception as exc:
-        print("Isolated QA unavailable", type(exc).__name__, file=sys.stderr)
+        detail = str(exc) if isinstance(exc, qa_setup.SetupError) else type(exc).__name__
+        print("Isolated QA unavailable", detail, file=sys.stderr)
         return 1
 
 

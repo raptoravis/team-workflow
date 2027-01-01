@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 import isolated_qa
 import qa_paths
+from qa_setup_fixture import write_setup
 from test_qa_paths import catalog, dispatch, path, sessions
 
 
@@ -182,11 +183,20 @@ class LockedAppCliIsolation(unittest.TestCase):
             root = Path(tmp)
             src = root / "src"
             app_cli = _write_fake_cli_snapshot(src)
+            write_setup(src, **{"locked-app-cli": [
+                {"argv": ["npm", "ci", "--ignore-scripts", "--offline"], "timeout": 45},
+                {"argv": ["npm", "ci", "--ignore-scripts"], "timeout": 100},
+            ]})
             env = isolated_qa.clean_env(root)
 
             def fake_run(args, cwd, run_env, timeout=240, *, input=None):
                 str_args = [str(a) for a in args]
                 if len(str_args) >= 2 and str_args[1] == "ci":
+                    self.assertIn("--ignore-scripts", str_args)
+                    if "--offline" in str_args:
+                        self.assertEqual(timeout, 45)
+                        return subprocess.CompletedProcess(str_args, 1, b"cache miss", None)
+                    self.assertEqual(timeout, 100)
                     _install_stub_locked_cli(app_cli)
                     return subprocess.CompletedProcess(str_args, 0, b"added 1 package\n", None)
                 if len(str_args) >= 2 and str_args[1] == "test":

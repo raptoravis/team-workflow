@@ -12,6 +12,7 @@ import time
 import urllib.request
 
 import doki_local_server as local
+import qa_setup
 from isolated_qa import extract_paths
 
 
@@ -114,7 +115,8 @@ def ensure(repo, sha):
                 raise ValueError("Existing fixture process needs its recorded cleanup before restart")
         snapshot = root / "snapshot"
         if not snapshot.exists():
-            extract_paths(repo, snapshot, sha, ["backend", "frontend", "packages", "scripts", ".mtw/verify"])
+            extract_paths(repo, snapshot, sha, ["backend", "frontend", "packages", "scripts", ".mtw/verify",
+                                                qa_setup.PATH])
         prepare_assets(snapshot)
         # Reuse locked dependencies; source and all runtime writes stay in the disposable snapshot.
         python = local._ensure_backend_venv(root, snapshot, repo)

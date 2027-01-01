@@ -391,7 +391,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
         "分别只对应 chapter-travel-scope、legacy-sqlite-migration、loopback-asset-origin。前两项是纯后端路径，"
         "固定入口直接运行同 SHA 章节7例与迁移8例，包括金币条件、跨批次、冲突回滚、清理及恢复；不要求额外页面或HTTP证据。"
         "guest-action-save 只对应同名 guest 路径，固定入口运行原有8例及Greystone连续动作、回滚和提交确认丢失3例，核对禁网、禁子进程和临时SQLite证据；这是旧版游客事务协议，不要求V3公开剧本、英文开场或浏览器。此专项验收范围适用于上述纯后端路径的已有工单，替代其通用页面条款，不减少路径行为断言。"
-        "capacity-migration、v3-room-identity、historical-reviewed-release 三套纯后端矩阵在临时目录提取同 SHA 后，使用 uv --frozen 和 Python 3.12 准备私有解释器，不启动前端或本地网页服务；回读 backend_environment.frontend_started=false。其他带前端的隔离入口仍借用同 SHA 受管服务依赖。所有准备均由受管脚本完成，只读仓库不需要 backend/.venv 或 frontend/node_modules，不要自行安装或改仓库。\n"
+        "环境初始化由受管脚本读取被测 SHA 的 .mtw/qa/setup.json。纯后端矩阵在临时目录准备私有解释器，不启动前端或本地网页服务，回读 backend_environment.frontend_started=false。interaction-consent 与 locked-app-cli-entry 在临时副本准备各自依赖。其他带前端的隔离入口借用同 SHA 受管服务依赖。缺少所需配置时报告环境阻塞，不要自行安装或改仓库。\n"
         "隔离测试结束若版本漂移或版本核验失败，入口仍退出失败且不生成验收 result.json；只在本次 evidence 目录保留 failure.json（passed=false、eligible_for_acceptance=false），用于回填原 SHA 的错误分类和用例诊断，不能作为通过证据。\n"
         "后端文件守卫统一使用已锁定环境中的 tzdata 包，清空宿主机时区路径与缓存，不授权系统时区目录读取。私有矩阵回执包含 backend_environment.timezone_source=packaged_tzdata；若仍有文件拒绝，回填 backend_diagnostics.guard_sources 的脱敏来源类别，禁止关闭守卫或开放整个系统目录。\n"
         "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，不依赖 dev.aimeng.ai 部署），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
