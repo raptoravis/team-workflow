@@ -53,7 +53,7 @@ Multica 工单 metadata 有 8 KB 容量限制。交接标记、下一阶段索�
 
 ### 服务读取超时与代理
 
-`service_timeout` 先做分层诊断。技能包将相关检查放在按需输出的 `incident_guidance.py` 中，RSI 只在匹配当前 QA 超时、续测耗尽或元数据容量原因时收到 `diagnostic_guidance`；普通任务不增加这些上下文。维护人也可离线读取固定指引：
+`service_timeout` 先做分层诊断。技能包将相关检查放在按需输出的 `incident_guidance.py` 中，RSI 只在匹配当前 QA 超时或续测耗尽时收到 `diagnostic_guidance`；普通任务不增加这些上下文。元数据容量仍须依据真实调度结果确认，不能仅凭 `handoff` 推断。维护人可离线读取固定指引：
 
 ```text
 python .agents/skills/multica-team-workflow/scripts/incident_guidance.py --topic service-timeout

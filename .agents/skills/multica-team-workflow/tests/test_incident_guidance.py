@@ -58,7 +58,8 @@ class IncidentGuidance(unittest.TestCase):
         packet.update(title="service_timeout issue_metadata_capacity", cause="slow",
                       comments=[{"text": "qa_resume_exhausted"}], runs=[{"failure_class": "timeout"}])
         self.assertNotIn("diagnostic_guidance", worker.model_packet(packet))
-        self.assertEqual(self.topics(dict(packet, cause="issue_metadata_capacity")), ["metadata-capacity"])
+        for cause in ("handoff", "queue", "issue_metadata_capacity"):
+            self.assertEqual(self.topics(dict(packet, cause=cause)), [])
         self.assertEqual(self.topics(dict(packet, cause="qa_resume_exhausted")), ["qa-recovery"])
         self.assertEqual(self.topics(dict(self.packet(mtw_native_claim={"role": "dev"}),
                                          cause="qa_resume_exhausted")), [])
@@ -73,6 +74,7 @@ class IncidentGuidance(unittest.TestCase):
         edited = guidance.guide("service-timeout")
         edited["checks"].clear()
         self.assertEqual(guidance.guide("service-timeout"), original)
+        self.assertEqual(guidance.guide("metadata-capacity")["topic"], "metadata-capacity")
         with self.assertRaises(ValueError):
             guidance.guide("run-arbitrary-command")
 

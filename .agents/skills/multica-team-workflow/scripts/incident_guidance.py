@@ -67,8 +67,6 @@ def for_case(packet, claim):
         topics.append("service-timeout")
     if claim.get("role") == "qa" and packet.get("cause") == "qa_resume_exhausted":
         topics.append("qa-recovery")
-    if packet.get("cause") == "issue_metadata_capacity":
-        topics.append("metadata-capacity")
     return {"diagnostic_guidance": [guide(topic) for topic in topics]} if topics else {}
 
 
