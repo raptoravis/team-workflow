@@ -1,5 +1,7 @@
 """Incident advice is bounded, conditional and cannot mutate controller evidence."""
 from copy import deepcopy
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import sys
@@ -68,6 +70,20 @@ class IncidentGuidance(unittest.TestCase):
         packet = self.packet(mtw_qa_retry_reason="current:service_timeout")
         packet.update(mode="retrospective", cause="qa_resume_exhausted")
         self.assertNotIn("diagnostic_guidance", worker.model_packet(packet))
+
+    def test_cross_node_advice_is_available_only_on_demand_without_platform_access(self):
+        packet = self.packet()
+        packet.update(title="cross-node-validation", cause="cross-node-validation")
+        with patch("multica_api.cli", side_effect=AssertionError("unexpected platform access")):
+            self.assertNotIn("diagnostic_guidance", worker.model_packet(packet))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                guidance.main(["--topic", "cross-node-validation"])
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["topic"], "cross-node-validation")
+        self.assertTrue(result["advisory_only"])
+        result["checks"].clear()
+        self.assertTrue(guidance.guide("cross-node-validation")["checks"])
 
     def test_guide_views_are_independent_and_unknown_topics_are_rejected(self):
         original = guidance.guide("service-timeout")
