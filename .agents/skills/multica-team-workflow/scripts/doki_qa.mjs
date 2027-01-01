@@ -324,6 +324,9 @@ function gateCookies(targetOrigin) {
   const gate = process.env.E2E_GATE_PASSWORD
   if (!gate || /[;\s]/.test(gate)) {
     if (parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1') return []
+    // A verified public DEV deployment needs no gate cookie. This explicit
+    // opt-in never supplies a fallback password or bypasses server-side auth.
+    if (!gate && parsed.origin === DEFAULT_REMOTE_ORIGIN && process.env.MTW_DOKI_QA_PUBLIC_DEV === '1') return []
     throw Error('Missing dev gate configuration')
   }
   return [{

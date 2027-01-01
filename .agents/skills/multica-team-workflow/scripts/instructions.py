@@ -635,7 +635,10 @@ def _doki_guides(repo, scripts_dir):
             f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case h5-release-sod --expected-sha DEPLOYED_SHA\n'
             "此专项独立于 claim.isolated_case；在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行 31 项后端用例（含上游 test_h5_release.py 全部 30 例，覆盖四项声明必填、submit/reject/withdraw 流转、普通与 dev-qa:h5 合成审核员未试玩 TRIAL_REQUIRED 拦截、短会话结束保留初审、撤权重授失效、并发互斥、失效阻断无脏写与过期候选补提，另含 1 例合成补测核对初审员同人队列不可见与选人 403 拦截、作者入选及重复受众 409 INVALID_AUDIENCE、execute 携带 Origin/Sec-Fetch-Site 403 拦截与非浏览器 execute 200 恢复），并用同 SHA 受管 node_modules 运行 frontend/tests/unit/authoring/h5-release.test.tsx（覆盖四项声明与失联刷新、试玩前置拦截及 ReviewQueue 401/403/503 错误提示与空态区分）。"
             "回读 result.json 核对 passed=true、pytest=31、sod_proof、frontend_vitest（>=15）、queue_error_cases=4 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
-            "报告须注明隔离合成夹具边界（未覆盖真实线上账号或发布）；入口就绪且票据匹配时勿再因工作树缺依赖报 environment 或 wait_fixture。\n"
+            "真实 H5 页面读取依赖 DEV 服务器的共享发布目录，Mac/Windows 本地服务不具备该挂载；本地健康检查只检查普通公开页，不以本地 /create/h5 的目录错误判定产品失败。"
+            "如需补验真实 H5 页面，先确认专号具有 authoring:internal 与 h5:internal:dev（不需要 h5:publish），核对 DEV 实际部署 SHA，再仅对本次验收进程设置 MTW_DOKI_QA_ORIGIN=https://dev.aimeng.ai，锁定原槽位只读验收。"
+            "仅当已用无认证 GET 确认该 DEV 部署公开可达且没有门禁页时，允许同时设置 MTW_DOKI_QA_PUBLIC_DEV=1；仍正常登录、核对部署 SHA 并保留请求保护。缺作者资格交环境维护人按最小权限补齐，QA 不自行授权；有门禁时仍须合法门禁配置。禁止伪造密码、空 catalog 或 .lock。"
+            "报告分开记录本地隔离测试与真实 DEV 页面及各自 SHA，不把隔离结果冒充实站或真实发布验收；入口就绪且票据匹配时勿再因工作树缺依赖报 environment 或 wait_fixture。\n"
         ),
         "h5-advisor-source-review": (
             "仅 dev-h5-advisor-source-and-playtest / author-consultation-and-source-review：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口运行前后端 H5 Advisor 基础咨询与源码节选用例（无需真实账号、在线模型或付费调用，禁止自行在只读仓库检出或安装依赖）：\n"
