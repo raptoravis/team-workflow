@@ -25,6 +25,8 @@ class DokiLocalServerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        server_spec = srv.project.server(Path(__file__).parent / "fixtures/target")
+        self.enterContext(patch.object(srv.project, "server", return_value=server_spec))
         self.root = Path(temp.name).resolve() / "local-server"
         self.repo = Path(temp.name).resolve() / "repo"
         self.repo.mkdir()

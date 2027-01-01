@@ -27,7 +27,7 @@ class VerifyTransientProxyRetryTests(unittest.TestCase):
         self.assertLess(len(role), 4500)
         self.assertIn("隔离栈脱敏前后端日志", role)
         self.assertIn("keep-alive", role)
-        self.assertIn("DOKI_RUN_ALL_NEXT_DEV=1", role)
+        self.assertNotIn("DOKI_RUN_ALL_NEXT_DEV=1", role)
         self.assertIn("【Verify Skill 漂移】", role)
         self.assertIn("禁止弱化门禁或放过可复现/含后端异常的失败", role)
         self.assertIn("勿首轮直报 human", role)
@@ -38,7 +38,7 @@ class VerifyTransientProxyRetryTests(unittest.TestCase):
     def test_testbot_verify_skill_maintain_checks_next_dev_proxy_keepalive(self):
         testbot = instructions.template("multica-testbot-suite")
         self.assertIn("MTW_VERIFY_SKILL_MAINTAIN", testbot)
-        self.assertIn("DOKI_RUN_ALL_NEXT_DEV=1", testbot)
+        self.assertNotIn("DOKI_RUN_ALL_NEXT_DEV=1", testbot)
         self.assertIn("keep-alive", testbot)
 
     def test_stage1_report_failure_retry_requires_ready_preflight_and_writes_no_tested(self):

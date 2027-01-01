@@ -346,7 +346,8 @@ def render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, 
     skill = "multica-" + ROLES[role]
     qa_surface = scope.get("qa_surface", "web")
     doki_web = role == "qa" and qa_surface != "cli" and (scope["repository"], scope["branch"]) == qa_paths.DOKI
-    content = worker_template(skill, role, qa_surface=qa_surface, doki=doki_web)
+    content = worker_template(skill, role, qa_surface=qa_surface,
+                              doki=doki_web or (role == "verify" and (scope["repository"], scope["branch"]) == qa_paths.DOKI))
     if role == "qa" and qa_surface == "cli":
         content = cli_qa_instructions(content, scope)
     if role in PARALLEL_ROLES:

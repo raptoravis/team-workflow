@@ -42,7 +42,7 @@ class TestRsiPortableSaveLanguage(unittest.TestCase):
         self.assertFalse(qa_paths.portable_save(_make_item("npc-inventory")))
 
     def test_worker_template_mentions_save_language_for_restart_safe(self):
-        text = instructions.worker_template("multica-qabot-runner", "qa")
+        text = instructions.worker_template("multica-qabot-runner", "qa", doki=True)
         self.assertIn("slot-selection、save-recover、save-language", text)
         self.assertIn("--qa-restart-safe", text)
 

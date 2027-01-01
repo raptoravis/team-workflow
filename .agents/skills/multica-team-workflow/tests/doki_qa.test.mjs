@@ -414,10 +414,10 @@ test('ensureLocalServer CLI bridge reuses live instance, releases on browser dis
   const afterState = JSON.parse(readFileSync(join(srvRoot, 'state.json'), 'utf8'))
   assert.equal(Object.keys(afterState.instances[sha].leases).length, 0)
 
-  // Cold-start on a repo missing backend/.env surfaces sanitized Local server error detail.
+  // Cold-start outside a Git repository surfaces sanitized Local server error detail.
   assert.throws(
     () => ensureLocalServer(repo, 'f'.repeat(40)),
-    /Local DokiWorlds server unavailable \(ValueError: Missing backend\/\.env/,
+    /Local DokiWorlds server unavailable \(ValueError: Missing Git repository for local QA/,
   )
 })
 

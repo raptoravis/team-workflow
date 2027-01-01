@@ -532,7 +532,7 @@ class QAPathTests(unittest.TestCase):
         self.assertEqual(qa_paths.retry_record(rec, "wait_account", "other", 3000)["count"], 1)
 
     def test_policy_and_runtime_agree(self):
-        worker = instructions.worker_template("multica-qabot-runner", "qa")
+        worker = instructions.worker_template("multica-qabot-runner", "qa", doki=True)
         import dispatch_runtime
         self.assertEqual(set(dispatch_runtime._QA_ACTION_CODES), set(qa_paths.HUMAN_ACTIONS))
         self.assertIn("--qa-retry-reason", worker)
@@ -546,8 +546,8 @@ class QAPathTests(unittest.TestCase):
             self.assertIn(result, worker)
         self.assertIn(qa_paths.PATH_MARKER, worker.splitlines())
         scan = instructions.template("multica-scanbot-catalog")
-        for requirement in qa_paths.CAPABILITIES | qa_paths.UNAVAILABLE:
-            self.assertIn(requirement, scan)
+        self.assertIn(".mtw/qa/profiles.json", scan)
+        self.assertNotIn("story_en", scan)
         login = instructions.doki_qa_instructions(dict(repository=qa_paths.DOKI[0], branch="dev"), ".", ".")
         self.assertIn("qa.story('zh')", login)
         self.assertIn(qa_paths.DOKI_MARKER, login.splitlines())

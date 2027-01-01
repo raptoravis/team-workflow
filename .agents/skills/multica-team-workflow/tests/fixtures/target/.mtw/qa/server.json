@@ -1,0 +1,41 @@
+{
+  "format": "mtw-qa-server-v1",
+  "frontend_ports": [35178, 35187],
+  "backend_ports": [18875, 19874],
+  "mobile_frontend_ports": [35188, 35190],
+  "mobile_backend_ports": [19875, 19877],
+  "fixture_start_ports": [18280, 18380, 15280],
+  "isolated_frontend_flags": ["--webpack"],
+  "health": "/api/health",
+  "deploy": "/api/deploy-info",
+  "backend": [
+    "-m",
+    "uvicorn",
+    "app.main:app",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}",
+    "--timeout-graceful-shutdown",
+    "15"
+  ],
+  "frontend": [
+    "node",
+    "node_modules/next/dist/bin/next",
+    "dev",
+    "--hostname",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "environment": {
+    "DOKI_RUN_ALL_NEXT_DEV": "1",
+    "AUTH_LOCAL_CODE_ECHO": "1"
+  },
+  "backend_environment": {
+    "APP_ENV": "dev",
+    "BRANCH": "dev",
+    "DOKI_DEPLOYED_SERVICE": "0",
+    "H5_PRIVATE_DRAFTS_TARGET": "dev"
+  }
+}

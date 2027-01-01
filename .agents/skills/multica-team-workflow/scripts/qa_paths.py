@@ -80,10 +80,12 @@ def human_hint(metadata, ticket):
     return action or "请技术负责人按原单最新【QA 阻塞】说明落实所需数据、权限或决策，在原单写明处理结果和复验入口。"
 
 
-def worker_policy():
-    waits = "、".join(f"{WAIT_LABELS[key]} {key}" for key in WAIT_SECONDS)
+def worker_policy(*, doki=False):
+    waits = "、".join(f"{WAIT_LABELS[key]} {key}" if doki else key for key in WAIT_SECONDS)
+    profiles = ("guest 不登录，gameplay 不生成，creator 按需核实权益。" if doki else
+                "按同 SHA 功能清单引用的 .mtw/qa/profiles.json 核实身份和前置条件。")
     return (
-        f"{PATH_MARKER}\n有 MTW_QA_PATH 只验指定 id，guest 不登录，gameplay 不生成，creator 按需核实权益。"
+        f"{PATH_MARKER}\n有 MTW_QA_PATH 只验指定 id。{profiles}"
         "先检查 requires，路径不授予权限。旧单按原范围，先测独立部分。仅常规任务且 claim.qa_paths=1 时，"
         f"{waits} 可暂缓。先试一次允许的等价入口，仍受限评论【QA 暂缓】附 Run、路径、脱敏证据、"
         "未测项与恢复条件，同因无新证据不重复评论。按原因写回并复核 mtw_result=TICKET:wait_fixture 等，"
@@ -103,38 +105,68 @@ def worker_policy():
     )
 
 
+PROFILE_PATH = ".mtw/qa/profiles.json"
+_GENERIC = {"web", "api", "cli", *PROFILES}
+_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+
+
 def catalog_policy():
-    example = dict(id="opening", profile="gameplay", requires=["story_en"], focus="英文开档", expected="英文开场卡完整")
-    return (
-        "保留 focus 兼容旧节点。多路径或前置不同的功能补 paths 数组，每项独立可验，例 "
-        + json.dumps(example, ensure_ascii=False) + "。功能内稳定唯一小写短 ID，profile 仅 "
-        + "/".join(PROFILES) + "。requires 通常 []，仅 dokiworlds dev 用 " + "/".join(sorted(CAPABILITIES))
-        + "，私有试玩、免费生成或通话按需标注。guest 只验匿名步骤。无专用脚本的登录回跳或过户另列 login_flow，"
-        "新账号空态 fresh_account，管理身份 admin，平台写 ops_write，"
-        "结账或付费 paid，需高级模式开启 advanced_mode，远程读缓存及计数 remote_read_cache。组合前置全部填写，"
-        "与默认关闭、普通账号、只读或本地模拟路径分开。Doki 的流式重试提示（仅页面模拟）、多张遭遇提案卡、服务端故障注入"
-        "（dialogue_fail stream 需 ops_write）分别列路径。核实首次重试与后续节流的区别，预期故障与实际异常分开。"
-    )
+    return ("保留 focus。多路径功能可补 paths 数组，每项含稳定唯一小写 id、profile、requires、focus、expected。"
+            "保留索引 qa_profiles 引用，按同 SHA .mtw/qa/profiles.json 选择路径和前置条件。"
+            "未声明时普通项目使用 web/api/cli/guest 和空 requires。声明不能授予权限。"
+            "有 .mtw/roles/qa.md 时参考其中的项目约定。")
 
 
-def validate_paths(feature):
+def profile_rules(index, read):
+    if "qa_profiles" not in index:
+        return None
+    if index["qa_profiles"] != PROFILE_PATH:
+        raise ValueError("Unexpected QA profile reference")
+    doc = read(PROFILE_PATH)
+    if (not isinstance(doc, dict) or doc.get("format") != "mtw-qa-profiles-v1"
+            or not isinstance(doc.get("profiles"), dict) or not 1 <= len(doc["profiles"]) <= 32):
+        raise ValueError("Invalid QA profiles")
+    rules = {}
+    for name, req in doc["profiles"].items():
+        if (not isinstance(name, str) or not _NAME.fullmatch(name) or not isinstance(req, list)
+                or len(req) > 32 or not all(isinstance(r, str) and _NAME.fullmatch(r) for r in req)
+                or len(set(req)) != len(req)):
+            raise ValueError("Invalid QA profile requirements")
+        rules[name] = set(req)
+    return rules
+
+
+def validate_paths(feature, *, doki=True, rules=None, marker=False):
     if "paths" not in feature:
         return
     paths = feature["paths"]
     if not isinstance(paths, list) or not 1 <= len(paths) <= 32:
         raise ValueError("Invalid QA paths")
+    allowed = rules if rules is not None else (PROFILES if doki else _GENERIC)
     ids = set()
     for path in paths:
         if (not isinstance(path, dict) or set(path) - {"id", "profile", "requires", "focus", "expected"}
                 or not isinstance(path.get("id"), str) or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", path["id"])
-                or path["id"] in ids or path.get("profile") not in PROFILES
+                or path["id"] in ids or not isinstance(path.get("profile"), str)
+                or not _NAME.fullmatch(path["profile"])
+                or (not marker and path["profile"] not in allowed)
                 or not all(isinstance(path.get(k), str) and path[k].strip() and len(path[k]) <= 2000
                            for k in ("focus", "expected"))):
             raise ValueError("Invalid or duplicate QA path")
         ids.add(path["id"])
         req = path.get("requires")
-        if (not isinstance(req, list) or not all(isinstance(r, str) and r in CAPABILITIES | UNAVAILABLE for r in req)
-                or len(set(req)) != len(req) or ("story_en" in req and "story_zh" in req)
+        if (not isinstance(req, list) or len(req) > 32
+                or not all(isinstance(r, str) and _NAME.fullmatch(r) for r in req) or len(set(req)) != len(req)):
+            raise ValueError("Invalid QA path requirements")
+        if rules is not None and not set(req) <= rules[path["profile"]]:
+            raise ValueError("Undeclared QA path requirement")
+        if not doki and (rules is not None or marker or path["profile"] not in PROFILES):
+            if not marker and req and rules is None:
+                raise ValueError("Undeclared QA path requirement")
+            continue
+        # A repository can constrain the approved adapter, never grant more privileges.
+        if (path["profile"] not in PROFILES or not set(req) <= CAPABILITIES | UNAVAILABLE
+                or ("story_en" in req and "story_zh" in req)
                 or (path["profile"] == "guest" and set(req) & CAPABILITIES)
                 or ("free_story" in req and path["profile"] != "creator")
                 or (set(req) & {"story_en", "story_zh", "free_call"} and path["profile"] != "gameplay")):
@@ -216,8 +248,8 @@ def _split_dialogue_retry(paths):
     return paths
 
 
-def _catalog_paths(feature, doki):
-    validate_paths(feature)
+def _catalog_paths(feature, doki, rules):
+    validate_paths(feature, doki=doki, rules=rules)
     dialogue = doki and feature["id"] == "v3-post-action-npc-reaction-english-opening" and not feature.get("regression")
     if "paths" in feature:
         return _split_dialogue_retry(feature["paths"]) if dialogue else feature["paths"]
@@ -276,8 +308,8 @@ def requirements(fid, path, focus, doki):
     return list(dict.fromkeys(req))
 
 
-def paths_for(feature, doki):
-    paths = _catalog_paths(feature, doki)
+def paths_for(feature, doki, rules=None):
+    paths = _catalog_paths(feature, doki, rules)
     if not doki:
         return paths
     fid = feature["id"].strip()
@@ -297,7 +329,7 @@ def paths_for(feature, doki):
             result.append(dict(path, id="disabled-entry", requires=[],
                                focus="普通账号打开创作中心，再直访 /create/dsh?embedded=assistant。",
                                expected="隐藏高级模式入口，嵌入地址显示 404 页面，工作台和助理均不渲染。"))
-    validate_paths({"paths": result})
+    validate_paths({"paths": result}, rules=rules)
     return result
 
 
@@ -317,7 +349,7 @@ def read_marker(issue):
     data = json.loads(lines[1].removeprefix("MTW_QA_PATH "))
     if not isinstance(data, dict) or set(data) != {"id", "profile", "requires"}:
         raise ValueError("Malformed QA path")
-    validate_paths({"paths": [dict(data, focus="-", expected="-")]})
+    validate_paths({"paths": [dict(data, focus="-", expected="-")]}, doki=False, marker=True)
     return data
 
 
@@ -329,6 +361,8 @@ def session_target(item, scope):
     if not header or header[1] != scope or len(features) != 1:
         return None
     path = read_marker(item)
+    if path:
+        validate_paths({"paths": [dict(path, focus="-", expected="-")]}, doki=True)
     focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
     return features[0], path, requirements(features[0], path, focus, True)
 

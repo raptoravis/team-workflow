@@ -343,6 +343,7 @@ class Sandbox(unittest.TestCase):
             interp.parent.mkdir(parents=True)
             interp.touch()
             with (patch.object(runner, "versions", side_effect=[dict(deployed_sha="a"*40), dict(deployed_sha="b"*40)]),
+                  patch.object(runner, "extraction_layout", return_value=(runner.qa_project.LEGACY, [])),
                   patch.object(runner, "extract"), patch.object(runner, "run_backend", return_value={}),
                   self.assertRaisesRegex(ValueError, "changed")):
                 runner.execute(root, ["sessions"])

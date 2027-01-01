@@ -13,7 +13,8 @@ import urllib.request
 
 import doki_local_server as local
 import qa_setup
-from isolated_qa import extract_paths
+import qa_project
+from isolated_qa import extract_paths, extraction_layout
 
 
 HERE = Path(__file__).resolve().parent
@@ -21,8 +22,9 @@ HERE = Path(__file__).resolve().parent
 
 def prepare_assets(snapshot):
     """Materialize bundled QA artwork in this disposable public tree, never mock image responses."""
-    public = (Path(snapshot) / "frontend/public").resolve()
-    source = Path(snapshot) / "backend/tests/fixtures/content/greystone.pack.json"
+    layout = qa_project.layout(snapshot)
+    public = (Path(snapshot) / layout["frontend"] / "public").resolve()
+    source = Path(snapshot) / layout["backend"] / "tests/fixtures/content/greystone.pack.json"
     if not source.is_file():
         raise ValueError("Missing fixture asset catalog")
     urls = set()
@@ -115,8 +117,9 @@ def ensure(repo, sha):
                 raise ValueError("Existing fixture process needs its recorded cleanup before restart")
         snapshot = root / "snapshot"
         if not snapshot.exists():
-            extract_paths(repo, snapshot, sha, ["backend", "frontend", "packages", "scripts", ".mtw/verify",
-                                                qa_setup.PATH])
+            cfg, paths = extraction_layout(repo, sha)
+            paths.extend(cfg[k] for k in ("backend", "frontend", "packages", "scripts"))
+            extract_paths(repo, snapshot, sha, [*paths, ".mtw/verify", qa_setup.PATH, qa_project.SERVER])
         prepare_assets(snapshot)
         # Reuse locked dependencies; source and all runtime writes stay in the disposable snapshot.
         python = local._ensure_backend_venv(root, snapshot, repo)
@@ -154,7 +157,9 @@ def supervise(repo, sha):
     # Resolve the exact lock-pinned interpreter through the same manager used by ordinary QA.
     python = local._ensure_backend_venv(root, snapshot, repo)
     ports = []
-    for start in (18280, 18380, 15280):
+    spec = qa_project.server(snapshot)
+    layout = qa_project.layout(snapshot)
+    for start in spec["fixture_start_ports"]:
         ports.append(verify._pick_free_port(start, exclude=set(ports)))
     a, b, front = ports
     state = dict(sha=sha, run_id="fixture-" + sha[:12], root=str(root), repo=str(repo),
@@ -176,7 +181,7 @@ def supervise(repo, sha):
                                 f'fixture.install(app, {str(root)!r}, {name!r}, _issue_disposable_user, fixture_objects)\n\nif __name__ == "__main__":')
             runner.write_text(code, encoding="utf-8")
             proc = verify._spawn_background([str(python), "-B", "-X", "utf8", str(runner)],
-                                            cwd=snapshot / "backend", env=env,
+                                            cwd=snapshot / layout["backend"], env=env,
                                             log_path=root / ("logs/backend_" + name + ".log"))
             processes.append(proc)
             state["backend_pid_" + name.lower()] = proc.pid
@@ -192,12 +197,12 @@ def supervise(repo, sha):
             else:
                 raise ValueError("Fixture backend startup timeout")
         preload = root / "next_preload.cjs"
-        verify._write_next_preload(preload, frontend_dir=snapshot / "frontend", state_dir=root)
+        verify._write_next_preload(preload, frontend_dir=snapshot / layout["frontend"], state_dir=root)
         fe_env = dict(env, NODE_ENV="development", BACKEND_URL=state["backend_a"], E2E_PREVIEW="1",
                       E2E_DIST_DIR=".next-fixture", NEXT_TELEMETRY_DISABLED="1", NO_COLOR="1",
                       NODE_OPTIONS=f'--require="{preload.as_posix()}"')
-        proc = verify._spawn_background(["node", "node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", str(front)],
-                                        cwd=snapshot / "frontend", env=fe_env, log_path=root / "logs/frontend.log")
+        proc = verify._spawn_background(qa_project.command(spec["frontend"], front),
+                                        cwd=snapshot / layout["frontend"], env=fe_env, log_path=root / "logs/frontend.log")
         processes.append(proc)
         state["frontend_pid"] = proc.pid
         local.save(root / "fixture.json", state)

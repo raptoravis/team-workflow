@@ -23,17 +23,14 @@ import time
 import uuid
 import zipfile
 
+import qa_project as project
 import qa_setup
 from installation_lock import lock_root
 from resources import save
 from runtime_bundle import installed_home
 
-FRONTEND_PORTS = tuple(range(35178, 35188))
-BACKEND_PORTS = tuple(range(18875, 19875))
 HOST = "127.0.0.1"
 MOBILE_FIXTURE_ROOT = "mobile-fixture-v1"
-MOBILE_FIXTURE_FRONTEND_PORTS = tuple(range(35188, 35191))
-MOBILE_FIXTURE_BACKEND_PORTS = tuple(range(19875, 19878))
 IDLE_TTL_SECONDS = 1800
 STALE_IDLE_TTL_SECONDS = 120
 MAX_INSTANCES = 3
@@ -408,8 +405,8 @@ def _http_get(port, path, *, timeout=4):
         conn.close()
 
 
-def probe_deploy_info(port, sha=None, *, timeout=4):
-    status, body = _http_get(port, "/api/deploy-info", timeout=timeout)
+def probe_deploy_info(port, sha=None, *, timeout=4, path="/api/deploy-info"):
+    status, body = _http_get(port, path, timeout=timeout)
     if status != 200:
         return None
     try:
@@ -426,8 +423,8 @@ def probe_deploy_info(port, sha=None, *, timeout=4):
     return data
 
 
-def _health_ok(port, *, timeout=3):
-    status, _ = _http_get(port, "/api/health", timeout=timeout)
+def _health_ok(port, *, timeout=3, path="/api/health"):
+    status, _ = _http_get(port, path, timeout=timeout)
     return status is not None and 200 <= status < 300
 
 
@@ -535,7 +532,8 @@ def _instance_alive(inst, sha):
     bp = inst.get("backend_port")
     if not isinstance(fp, int) or not isinstance(bp, int):
         return False
-    return _health_ok(bp, timeout=2) and probe_deploy_info(fp, sha, timeout=3) is not None
+    return (_health_ok(bp, timeout=2, path=inst.get("health", "/api/health"))
+            and probe_deploy_info(fp, sha, timeout=3, path=inst.get("deploy", "/api/deploy-info")) is not None)
 
 
 def _pid_file(root, sha):
@@ -610,25 +608,34 @@ def _remove_snapshot(path_str, root=None):
             return
     if not snap.exists():
         return
-    nm = snap / "frontend" / "node_modules"
-    stamp = snap / "frontend" / ".mtw-node-modules.sha256"
-    deps_stamp = snap / "frontend" / ".mtw-node-modules-deps.sha256"
+    try:
+        layout = project.layout(snap)
+        binary = project.frontend_binary(snap)
+    except qa_setup.SetupError:
+        # Never follow a malformed layout to salvage cache entries. The owned
+        # snapshot still needs cleanup, including its private environment file.
+        if root is not None and snap.resolve() == snap:
+            shutil.rmtree(snap, ignore_errors=True)
+        return
+    nm = snap / layout["frontend"] / "node_modules"
+    stamp = snap / layout["frontend"] / ".mtw-node-modules.sha256"
+    deps_stamp = snap / layout["frontend"] / ".mtw-node-modules-deps.sha256"
     # Salvage clean node_modules into deps/frontend-spare so the next SHA avoids npm ci.
-    if (root and nm.is_dir() and not nm.is_symlink()
+    if (root and nm.is_dir() and nm.resolve() == nm and not nm.is_symlink()
             and not (hasattr(nm, "is_junction") and nm.is_junction())
-            and (nm / "next" / "dist" / "bin" / "next").is_file()
+            and (nm / binary).is_file()
             and stamp.is_file()):
         with suppress(OSError):
             stamp_hash = stamp.read_text(encoding="ascii").strip()
             deps_hash = deps_stamp.read_text(encoding="ascii").strip() if deps_stamp.is_file() else ""
-            if not deps_hash and (snap / "frontend" / "package-lock.json").is_file():
+            if not deps_hash and (snap / layout["frontend"] / layout["frontend_lock"]).is_file():
                 deps_hash = _sha256_files(_frontend_deps_files(snap))
             spare_dir = Path(root) / "deps" / "frontend-spare"
             spare_nm = spare_dir / "node_modules"
             spare_lock = spare_dir / "lock.sha256"
             spare_deps = spare_dir / "deps.sha256"
             spare_valid = (
-                (spare_nm / "next" / "dist" / "bin" / "next").is_file()
+                (spare_nm / binary).is_file()
                 and spare_lock.is_file()
                 and spare_lock.read_text(encoding="ascii").strip() == stamp_hash
                 and (not deps_hash or (spare_deps.is_file() and spare_deps.read_text(encoding="ascii").strip() == deps_hash))
@@ -688,9 +695,10 @@ def _prune_backend_venvs(root, state):
         snap_str = inst.get("snapshot_dir")
         if snap_str:
             snap = Path(snap_str)
-            if (snap / "backend").is_dir():
-                lh = _backend_hash(snap)
-                referenced.add(f"backend-venv-{lh[:16]}")
+            with suppress(qa_setup.SetupError, OSError):
+                if (snap / project.layout(snap)["backend"]).is_dir():
+                    lh = _backend_hash(snap)
+                    referenced.add(f"backend-venv-{lh[:16]}")
     latest_venv = state.get("latest_backend_venv") if isinstance(state, dict) else None
     keep = set(referenced)
     if isinstance(latest_venv, str) and latest_venv.startswith("backend-venv-"):
@@ -902,10 +910,14 @@ def _venv_python(venv_dir):
 
 
 def _backend_hash(snapshot):
-    return _sha256_files([snapshot / qa_setup.PATH, snapshot / "backend/uv.lock", snapshot / "backend/pyproject.toml"])
+    cfg = project.layout(snapshot)
+    backend = snapshot / cfg["backend"]
+    return _sha256_files([snapshot / qa_setup.PATH, snapshot / project.LAYOUT,
+                          backend / cfg["backend_lock"], backend / cfg["backend_manifest"]])
 
 
 def _ensure_backend_venv(root, snapshot, repo):
+    layout = project.layout(snapshot)
     attempts = qa_setup.commands(snapshot, "server-backend", "uv", limit=2, max_timeout=300)
     deps_root = root / "deps"
     deps_root.mkdir(parents=True, exist_ok=True)
@@ -923,7 +935,7 @@ def _ensure_backend_venv(root, snapshot, repo):
         for argv, timeout in attempts:
             res = subprocess.run(
                 [uv, *argv[1:]],
-                cwd=snapshot / "backend",
+                cwd=snapshot / layout["backend"],
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -937,7 +949,7 @@ def _ensure_backend_venv(root, snapshot, repo):
                 return python_exe
     # Only borrow an environment for the same dependency and setup inputs.
     for checkout in _candidate_checkouts(repo):
-        py = _venv_python(checkout / "backend" / ".venv")
+        py = _venv_python(checkout / layout["backend"] / ".venv")
         if py.is_file() and _backend_hash(checkout) == lock_hash:
             return py
     raise ValueError("Unable to prepare backend Python environment for local server")
@@ -962,9 +974,11 @@ def _page_ok(port, path="/", *, timeout=30):
 
 def _frontend_deps_files(root_dir):
     """Manifests that determine third-party npm packages (workspace packages are rebound separately)."""
-    fe = root_dir / "frontend"
-    files = [root_dir / qa_setup.PATH, fe / "package.json", fe / "package-lock.json"]
-    pkgs_root = root_dir / "packages"
+    cfg = project.layout(root_dir)
+    fe = root_dir / cfg["frontend"]
+    files = [root_dir / qa_setup.PATH, root_dir / project.LAYOUT, root_dir / project.SERVER,
+             fe / cfg["frontend_manifest"], fe / cfg["frontend_lock"]]
+    pkgs_root = root_dir / cfg["packages"]
     if pkgs_root.is_dir():
         for pkg_dir in sorted(pkgs_root.iterdir()):
             if not pkg_dir.is_dir() or pkg_dir.is_symlink() or getattr(pkg_dir, "is_junction", lambda: False)():
@@ -976,9 +990,11 @@ def _frontend_deps_files(root_dir):
 
 
 def _frontend_lock_files(root_dir):
-    fe = root_dir / "frontend"
-    files = [root_dir / qa_setup.PATH, fe / "package.json", fe / "package-lock.json"]
-    sdk_dir = root_dir / "packages" / "dokiworlds-ext-sdk"
+    cfg = project.layout(root_dir)
+    fe = root_dir / cfg["frontend"]
+    files = [root_dir / qa_setup.PATH, root_dir / project.LAYOUT, root_dir / project.SERVER,
+             fe / cfg["frontend_manifest"], fe / cfg["frontend_lock"]]
+    sdk_dir = root_dir / cfg["packages"] / cfg["workspace_sdk"]
     pkg_json = sdk_dir / "package.json"
     files.append(pkg_json)
     if sdk_dir.is_dir():
@@ -994,7 +1010,7 @@ def _frontend_lock_files(root_dir):
 
 def _rebind_workspace_packages(snapshot, nm):
     """Replace workspace junctions/symlinks inside node_modules with hermetic in-snapshot copies."""
-    pkgs_root = snapshot / "packages"
+    pkgs_root = snapshot / project.layout(snapshot)["packages"]
     if not pkgs_root.is_dir() or not nm.is_dir():
         return
     for pkg_dir in sorted(pkgs_root.iterdir()):
@@ -1024,7 +1040,7 @@ def _rebind_workspace_packages(snapshot, nm):
         )
 
 
-def _copy_checkout_node_modules(cand_nm, nm):
+def _copy_checkout_node_modules(cand_nm, nm, binary):
     def _clean_dest():
         if nm.exists() or nm.is_symlink():
             _unlink_junction_or_symlink(nm)
@@ -1049,8 +1065,8 @@ def _copy_checkout_node_modules(cand_nm, nm):
                 timeout=300,
                 creationflags=_no_window_flags(),
             )
-            src_next = cand_nm / "next" / "dist" / "bin" / "next"
-            dst_next = nm / "next" / "dist" / "bin" / "next"
+            src_next = cand_nm / binary
+            dst_next = nm / binary
             # robocopy returns 0..7 on success; >=8 indicates copy failure.
             if 0 <= res.returncode < 8 and (not src_next.is_file() or dst_next.is_file()):
                 return
@@ -1083,7 +1099,7 @@ def _read_stamp(path):
     return ""
 
 
-def _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash):
+def _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash, binary):
     snaps = Path(root) / "snapshots"
     if not snaps.is_dir():
         return []
@@ -1094,12 +1110,16 @@ def _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash):
             continue
         if ".tmp-" in child.name or child.resolve() == snap_resolved:
             continue
-        cand_nm = child / "frontend" / "node_modules"
-        if (cand_nm.is_symlink() or getattr(cand_nm, "is_junction", lambda: False)()
-                or not (cand_nm / "next" / "dist" / "bin" / "next").is_file()):
+        try:
+            peer_fe = child / project.layout(child)["frontend"]
+        except qa_setup.SetupError:
             continue
-        cand_lock = _read_stamp(child / "frontend" / ".mtw-node-modules.sha256")
-        cand_deps = _read_stamp(child / "frontend" / ".mtw-node-modules-deps.sha256")
+        cand_nm = peer_fe / "node_modules"
+        if (cand_nm.is_symlink() or getattr(cand_nm, "is_junction", lambda: False)()
+                or not (cand_nm / binary).is_file()):
+            continue
+        cand_lock = _read_stamp(peer_fe / ".mtw-node-modules.sha256")
+        cand_deps = _read_stamp(peer_fe / ".mtw-node-modules-deps.sha256")
         if cand_lock == lock_hash or (deps_hash and cand_deps == deps_hash):
             candidates.append(cand_nm)
     return candidates
@@ -1107,13 +1127,15 @@ def _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash):
 
 def _ensure_frontend_modules(root, snapshot, repo):
     (argv, timeout), = qa_setup.commands(snapshot, "server-frontend", "npm", max_timeout=480)
-    fe = snapshot / "frontend"
+    layout = project.layout(snapshot)
+    fe = snapshot / layout["frontend"]
     nm = fe / "node_modules"
     stamp = fe / ".mtw-node-modules.sha256"
     deps_stamp = fe / ".mtw-node-modules-deps.sha256"
     lock_hash = _sha256_files(_frontend_lock_files(snapshot))
     deps_hash = _sha256_files(_frontend_deps_files(snapshot))
-    next_bin = nm / "next" / "dist" / "bin" / "next"
+    binary = project.frontend_binary(snapshot)
+    next_bin = nm / binary
 
     def _finalize():
         _rebind_workspace_packages(snapshot, nm)
@@ -1135,7 +1157,7 @@ def _ensure_frontend_modules(root, snapshot, repo):
     spare_nm = spare_dir / "node_modules"
     spare_lock = spare_dir / "lock.sha256"
     spare_deps = spare_dir / "deps.sha256"
-    if ((spare_nm / "next" / "dist" / "bin" / "next").is_file()
+    if ((spare_nm / binary).is_file()
             and (_read_stamp(spare_lock) == lock_hash or _read_stamp(spare_deps) == deps_hash)):
         with suppress(OSError):
             spare_nm.rename(nm)
@@ -1147,7 +1169,7 @@ def _ensure_frontend_modules(root, snapshot, repo):
             _unlink_junction_or_symlink(nm)
             if nm.exists():
                 shutil.rmtree(nm, ignore_errors=True)
-            _copy_checkout_node_modules(cand_nm, nm)
+            _copy_checkout_node_modules(cand_nm, nm, binary)
             if next_bin.is_file():
                 return _finalize()
         except (OSError, subprocess.SubprocessError):
@@ -1157,14 +1179,14 @@ def _ensure_frontend_modules(root, snapshot, repo):
                     shutil.rmtree(nm, ignore_errors=True)
         return None
 
-    for cand_nm in _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash):
+    for cand_nm in _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash, binary):
         copied = _try_copy(cand_nm)
         if copied is not None:
             return copied
     for checkout in _candidate_checkouts(repo):
-        cand_nm = checkout / "frontend" / "node_modules"
+        cand_nm = checkout / layout["frontend"] / "node_modules"
         if (cand_nm.is_symlink() or getattr(cand_nm, "is_junction", lambda: False)()
-                or not (cand_nm / "next" / "dist" / "bin" / "next").is_file()):
+                or not (cand_nm / binary).is_file()):
             continue
         if (_sha256_files(_frontend_lock_files(checkout)) == lock_hash
                 or _sha256_files(_frontend_deps_files(checkout)) == deps_hash):
@@ -1194,11 +1216,12 @@ def _prepare_snapshot(root, repo, sha):
     dest = snaps / sha
     marker = dest / ".mtw-snapshot-ready"
     fixture = root.name == MOBILE_FIXTURE_ROOT
-    env_source = None if fixture else _locate_backend_env(repo)
     if (marker.is_file() and marker.read_text(encoding="ascii").strip() == sha
             and (dest / ".deploy-info").is_file()
-            and (fixture or (dest / "backend" / ".env").is_file())):
+            and (fixture or (dest / project.layout(dest)["backend"] / ".env").is_file())):
         return dest
+    if not (repo / ".git").exists() and not (repo / "HEAD").is_file():
+        raise ValueError("Missing Git repository for local QA")
     _ensure_commit_available(repo, sha)
     tmp = snaps / f"{sha}.tmp-{uuid.uuid4().hex[:8]}"
     tmp.mkdir(parents=True, exist_ok=False)
@@ -1226,7 +1249,10 @@ def _prepare_snapshot(root, repo, sha):
             zf.extractall(tmp)
         archive.unlink()
         (tmp / ".deploy-info").write_text(f"branch=dev\ncommit={sha}\n", encoding="ascii")
-        env_dest = tmp / "backend" / ".env"
+        layout = project.layout(tmp)
+        project.server(tmp)
+        env_source = None if fixture else _locate_backend_env(repo)
+        env_dest = tmp / layout["backend"] / ".env"
         if env_source is not None:
             shutil.copyfile(env_source, env_dest)
             with suppress(OSError):
@@ -1242,7 +1268,7 @@ def _prepare_snapshot(root, repo, sha):
 
 
 def _run_frontend_predev(snapshot):
-    frontend = snapshot / "frontend"
+    frontend = snapshot / project.layout(snapshot)["frontend"]
     env = _clean_tool_env()
     for argv, timeout in qa_setup.commands(snapshot, "frontend-assets", "assets", limit=8):
         subprocess.run(
@@ -1291,13 +1317,13 @@ def _start_supervisor(root, sha, snapshot, python_exe, frontend_port, backend_po
     return proc.pid
 
 
-def _wait_for_ready(supervisor_pid, sha, frontend_port, backend_port, *, timeout=STARTUP_TIMEOUT_SECONDS):
+def _wait_for_ready(supervisor_pid, sha, frontend_port, backend_port, spec, *, timeout=STARTUP_TIMEOUT_SECONDS):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not _pid_alive(supervisor_pid):
             raise RuntimeError("Local DokiWorlds server supervisor exited before readiness")
-        if _health_ok(backend_port, timeout=2) and _health_ok(frontend_port, timeout=2):
-            if probe_deploy_info(frontend_port, sha, timeout=3) is not None:
+        if _health_ok(backend_port, timeout=2, path=spec["health"]) and _health_ok(frontend_port, timeout=2, path=spec["health"]):
+            if probe_deploy_info(frontend_port, sha, timeout=3, path=spec["deploy"]) is not None:
                 if _page_ok(frontend_port, "/", timeout=30):
                     return
         time.sleep(0.5)
@@ -1364,7 +1390,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
                     backend_port=existing["backend_port"],
                     backend_url=f"http://{HOST}:{existing['backend_port']}",
                     backend_python=existing.get("python_exe"),
-                    frontend_package=str(root / "snapshots" / sha / "frontend" / "package.json"),
+                    frontend_package=existing.get("frontend_package") or str(root / "snapshots" / sha / "frontend/package.json"),
                     lease_id=lease_id,
                     reused=True,
                 )
@@ -1405,6 +1431,8 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
 
         snapshot = _prepare_snapshot(root, repo, sha)
         try:
+            spec = project.server(snapshot)
+            layout = project.layout(snapshot)
             python_exe = _ensure_backend_venv(root, snapshot, repo)
             _ensure_frontend_modules(root, snapshot, repo)
             _run_frontend_predev(snapshot)
@@ -1415,12 +1443,9 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
                     if isinstance(row, dict):
                         reserved_ports.add(row.get("frontend_port"))
                         reserved_ports.add(row.get("backend_port"))
-                if root.name == MOBILE_FIXTURE_ROOT:
-                    frontend_ports = MOBILE_FIXTURE_FRONTEND_PORTS
-                    backend_ports = MOBILE_FIXTURE_BACKEND_PORTS
-                else:
-                    frontend_ports = FRONTEND_PORTS
-                    backend_ports = BACKEND_PORTS
+                prefix = "mobile_" if root.name == MOBILE_FIXTURE_ROOT else ""
+                frontend_ports = spec[prefix + "frontend_ports"]
+                backend_ports = spec[prefix + "backend_ports"]
                 frontend_port = _select_port(frontend_ports, reserved_ports)
                 backend_port = _select_port(backend_ports, reserved_ports | {frontend_port})
             sup_pid = _start_supervisor(root, sha, snapshot, python_exe, frontend_port, backend_port)
@@ -1445,6 +1470,8 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
             record = {
                 "sha": sha,
                 "supervisor_pid": sup_pid,
+                "health": spec["health"], "deploy": spec["deploy"],
+                "frontend_package": str(snapshot / layout["frontend"] / layout["frontend_manifest"]),
                 "frontend_port": frontend_port,
                 "backend_port": backend_port,
                 "snapshot_dir": str(snapshot),
@@ -1464,7 +1491,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
         _prune_backend_venvs(root, state)
 
         try:
-            _wait_for_ready(sup_pid, sha, frontend_port, backend_port)
+            _wait_for_ready(sup_pid, sha, frontend_port, backend_port, spec)
         except BaseException:
             _stop_instance(record, root)
             _remove_snapshot(str(snapshot), root)
@@ -1489,7 +1516,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
             backend_port=backend_port,
             backend_url=f"http://{HOST}:{backend_port}",
             backend_python=str(python_exe),
-            frontend_package=str(snapshot / "frontend" / "package.json"),
+            frontend_package=str(snapshot / layout["frontend"] / layout["frontend_manifest"]),
             lease_id=lease_id,
             reused=False,
         )
@@ -1571,7 +1598,7 @@ def _mobile_fixture_backend(root, snapshot, sha, env):
     """Seed an isolated catalog and bind the real backend to it for this start."""
     if not SHA_RE.fullmatch(sha) or snapshot != root / "snapshots" / sha:
         raise ValueError("Mobile fixture requires its managed SHA snapshot")
-    if any(os.path.lexists(snapshot / "backend" / name) for name in (".env", ".env.local")):
+    if any(os.path.lexists(snapshot / project.layout(snapshot)["backend"] / name) for name in (".env", ".env.local")):
         raise ValueError("Mobile fixture snapshot must be credential-free")
     # A fresh child per start avoids overwriting partial or previous fixtures.
     # The existing snapshot eviction also removes this catalog and SQLite DB.
@@ -1625,21 +1652,15 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
     logs.mkdir(parents=True, exist_ok=True)
     backend_url = f"http://{HOST}:{backend_port}"
     env = _clean_tool_env()
-    env.update(
-        BACKEND_URL=backend_url,
-        DOKI_RUN_ALL_NEXT_DEV="1",
-        AUTH_LOCAL_CODE_ECHO="1",
-    )
-    backend_entry = ["-m", "uvicorn"]
-    # Snapshots carry a deploy-owned dev stamp. Bind the backend to that same
-    # target instead of relying on a shared dotenv to enable private H5 routes.
-    backend_env = dict(
-        env, APP_ENV="dev", BRANCH="dev", DOKI_DEPLOYED_SERVICE="0",
-        H5_PRIVATE_DRAFTS_TARGET="dev",
-    )
+    spec = project.server(snapshot)
+    layout = project.layout(snapshot)
+    env.update(spec["environment"], BACKEND_URL=backend_url)
+    backend_entry = project.command(spec["backend"], backend_port)
+    backend_env = dict(env, **spec["backend_environment"])
     if root.name == MOBILE_FIXTURE_ROOT:
         env.pop("AUTH_LOCAL_CODE_ECHO")
-        backend_entry, backend_env = _mobile_fixture_backend(root, snapshot, sha, env)
+        prefix, backend_env = _mobile_fixture_backend(root, snapshot, sha, env)
+        backend_entry = prefix + backend_entry[2:]
     backend_log = (logs / f"backend-{sha[:12]}.log").open("ab")
     frontend_log = (logs / f"frontend-{sha[:12]}.log").open("ab")
     backend = None
@@ -1656,12 +1677,8 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
 
     try:
         backend = subprocess.Popen(
-            [
-                str(python_exe), *backend_entry, "app.main:app",
-                "--host", HOST, "--port", str(backend_port),
-                "--timeout-graceful-shutdown", "15",
-            ],
-            cwd=str(snapshot / "backend"),
+            [str(python_exe), *backend_entry],
+            cwd=str(snapshot / layout["backend"]),
             env=backend_env,
             stdin=subprocess.DEVNULL,
             stdout=backend_log,
@@ -1689,7 +1706,7 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
         while not stop_event.is_set() and time.monotonic() < deadline:
             if backend.poll() is not None:
                 return 1
-            if _health_ok(backend_port, timeout=2):
+            if _health_ok(backend_port, timeout=2, path=spec["health"]):
                 backend_ready = True
                 break
             stop_event.wait(0.4)
@@ -1697,11 +1714,8 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
             return 1
 
         frontend = subprocess.Popen(
-            [
-                "node", "node_modules/next/dist/bin/next", "dev",
-                "--hostname", HOST, "--port", str(frontend_port),
-            ],
-            cwd=str(snapshot / "frontend"),
+            project.command(spec["frontend"], frontend_port),
+            cwd=str(snapshot / layout["frontend"]),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=frontend_log,

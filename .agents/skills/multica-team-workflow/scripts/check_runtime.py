@@ -118,9 +118,10 @@ def supported(repo, commands):
     return parallel_plan(repo, commands) is not None
 
 
-def execute(commands, execute_one, *, stop_on_failure=False):
+def execute(commands, execute_one, *, stop_on_failure=False, plan=None):
     """Keep command indices, log files and report order identical to the serial runner."""
-    plan = parallel_plan("raptoravis/dokiworlds", commands)
+    if plan is None:
+        plan = parallel_plan("raptoravis/dokiworlds", commands)
     if not plan:
         rows = []
         for i, cmd in enumerate(commands, 1):
@@ -143,10 +144,10 @@ def execute(commands, execute_one, *, stop_on_failure=False):
         return out
 
     prefix = lane(plan["prefix"]) if plan["prefix"] else []
-    if prefix and not _ok(prefix[0]):
-        if stop_on_failure:
+    if any(not _ok(row) for row in prefix):
+        if stop_on_failure or any(row.get("retryable_setup") for row in prefix):
             return prefix
-        return prefix + lane(range(2, len(commands) + 1))
+        return prefix + lane(range(len(prefix) + 1, len(commands) + 1))
     with ThreadPoolExecutor(max_workers=2) as pool:
         backend = pool.submit(copy_context().run, lane, plan["backend"])
         frontend = lane(plan["frontend"])
@@ -301,7 +302,7 @@ def _dependencies(path):
     return result.hexdigest()
 
 
-def _environment(root, *, require_npm=True):
+def _environment(root, *, require_npm=True, policy=None):
     tools = {}
     for candidates in (("node",), ("npm.cmd", "npm"), ("uv",), ("powershell", "pwsh"), ("python", "python3")):
         binary = next((found for name in candidates if (found := _which_cached(name))), None)
@@ -311,14 +312,17 @@ def _environment(root, *, require_npm=True):
             raise ValueError("Missing tool")
         tools[candidates[0]] = (binary, _tool_hash_cached(Path(binary)))
     files = {}
-    for folder in (root, root / "frontend", root / "backend"):
+    folders = ((root / policy["frontend"]).parent, (root / policy["backend"]).parent) if policy else (
+        root / "frontend", root / "backend")
+    for folder in (root, *folders):
         for p in (*folder.glob(".env*"), folder / ".npmrc", folder / ".python-version"):
             _plain(p)
             if p.is_file():
                 files[str(p)] = _file_hash(p)
     if require_npm:
-        for p in (Path.home() / ".npmrc", root / "frontend/package-lock.json", root / "frontend/package.json",
-                  root / "packages/dokiworlds-ext-sdk/package.json"):
+        manifests = policy["manifests"] if policy else (
+            "frontend/package-lock.json", "frontend/package.json", "packages/dokiworlds-ext-sdk/package.json")
+        for p in (Path.home() / ".npmrc", *(root / name for name in manifests)):
             _plain(p)
             if p.is_file():
                 files[str(p)] = _file_hash(p)
@@ -360,7 +364,7 @@ def _atomic(path, data):
 class CheckCache:
     """Cache validated Verify runs and npm installs in the install state, never in the candidate."""
 
-    def __init__(self, home, root, identity, commands, ticket, resume_from, *, mode="stage1"):
+    def __init__(self, home, root, identity, commands, ticket, resume_from, *, mode="stage1", spec=None):
         self.root = Path(root)
         # Different candidates in one issue may reuse the installed dependencies,
         # never the previous candidate's acceptance results.
@@ -376,21 +380,33 @@ class CheckCache:
         self.ready = False
         self.restored_logs = None
         self._restored_record = None
+        spec = spec or {}
+        policy = spec.get("cache")
+        lanes = spec.get("lanes", {})
+        self.backend_lane = lanes.get("backend", BACKEND_LANE)
+        self.backend_dir = self.root / (policy["backend"] if policy else "backend/.venv")
+        self.frontend_dir = self.root / (policy["frontend"] if policy else "frontend/node_modules")
+        if spec.get("project") and not policy:
+            return
+        options = {"policy": policy} if policy else {}
         try:
             if (self.path.resolve() != self.path or self.path.is_relative_to(self.root.resolve())
                     or self.root.resolve() != self.root):
                 return
             self.path.mkdir(parents=True, exist_ok=True)
-            npm_cmd = next((cmd for cmd in commands if cmd == NPM_CI), None)
+            installer = lanes["frontend"][0] if policy else NPM_CI
+            npm_cmd = next((cmd for cmd in commands if cmd == installer), None)
             npm_scope = identity[0].removeprefix("dev-") if identity and isinstance(identity[0], str) else ""
+            if policy:
+                npm_scope = digest([npm_scope, policy, lanes])
             if mode == "stage1":
                 if npm_cmd is None:
                     if not self.root.is_dir():
                         return
-                    env_digest = _environment(self.root, require_npm=False)
+                    env_digest = _environment(self.root, **options, require_npm=False)
                     self.key = digest([identity, commands, env_digest])
                 else:
-                    env_digest = _environment(self.root)
+                    env_digest = _environment(self.root, **options)
                     self.npm_path = Path(home) / "verify-cache" / digest(["npm", npm_scope, str(root), npm_cmd])
                     if self.npm_path.resolve() != self.npm_path or self.npm_path.is_relative_to(self.root.resolve()):
                         return
@@ -398,10 +414,10 @@ class CheckCache:
                     self.npm_key = digest(["npm", npm_scope, str(root), npm_cmd, env_digest])
                     self.key = digest([identity, commands, self.npm_key])
             elif mode == "dev":
-                env_base = _environment(self.root, require_npm=False)
+                env_base = _environment(self.root, **options, require_npm=False)
                 if npm_cmd is not None:
                     try:
-                        env_npm = _environment(self.root, require_npm=True)
+                        env_npm = _environment(self.root, **options, require_npm=True)
                         self.npm_path = Path(home) / "verify-cache" / digest(["npm", npm_scope, str(root), npm_cmd])
                         if self.npm_path.resolve() == self.npm_path and not self.npm_path.is_relative_to(self.root.resolve()):
                             self.npm_path.mkdir(parents=True, exist_ok=True)
@@ -413,7 +429,7 @@ class CheckCache:
                         self.npm_key = None
                 self.key = digest(["dev", identity, str(root), env_base])
             else:
-                env_digest = _environment(self.root) if npm_cmd is not None else _environment(self.root, require_npm=False)
+                env_digest = _environment(self.root, **options) if npm_cmd is not None else _environment(self.root, **options, require_npm=False)
                 if npm_cmd is not None:
                     self.npm_path = Path(home) / "verify-cache" / digest(["npm", npm_scope, str(root), npm_cmd])
                     if self.npm_path.resolve() != self.npm_path or self.npm_path.is_relative_to(self.root.resolve()):
@@ -480,7 +496,7 @@ class CheckCache:
         if not rec:
             return False
         try:
-            self.npm = _dependencies(self.root / "frontend/node_modules")
+            self.npm = _dependencies(self.frontend_dir)
             return self.npm == rec.get("npm")
         except (ValueError, OSError, KeyError, TypeError, AttributeError):
             return False
@@ -488,13 +504,13 @@ class CheckCache:
     def remember_npm(self):
         if self.ready and self.npm_key:
             try:
-                self.npm = _dependencies(self.root / "frontend/node_modules")
+                self.npm = _dependencies(self.frontend_dir)
                 self._write("npm.json", npm=self.npm)
             except (ValueError, OSError, KeyError, TypeError, AttributeError):
                 self.npm = None
 
     def _uses_backend_venv(self):
-        return any(cmd in BACKEND_LANE for cmd in self.commands)
+        return any(cmd in self.backend_lane for cmd in self.commands)
 
     def record(self, rows, *, receipt_logs=None):
         if self.mode == "stage2_tip" or not self.ready or len(rows) != len(self.commands):
@@ -518,7 +534,7 @@ class CheckCache:
                     self._write("checks.json", recorded_at=prior["time"], mode=self.mode, ticket=self.ticket,
                                 npm=prior.get("npm"), backend=prior.get("backend"), logs=logs)
                 return
-            backend = _dependencies(self.root / "backend/.venv") if self._uses_backend_venv() else None
+            backend = _dependencies(self.backend_dir) if self._uses_backend_venv() else None
             self._write("checks.json", mode=self.mode, ticket=self.ticket, npm=self.npm, backend=backend, logs=logs)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return
@@ -555,10 +571,10 @@ class CheckCache:
                 return None
             if backend and frontend:
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    check = pool.submit(_dependencies, self.root / "backend/.venv")
+                    check = pool.submit(_dependencies, self.backend_dir)
                     if not self.npm_ready() or obj["npm"] != self.npm or obj["backend"] != check.result():
                         return None
-            elif backend and obj["backend"] != _dependencies(self.root / "backend/.venv"):
+            elif backend and obj["backend"] != _dependencies(self.backend_dir):
                 return None
             elif frontend and (not self.npm_ready() or obj["npm"] != self.npm):
                 return None
@@ -606,7 +622,7 @@ class DevProgress:
                 return None
             return self.cache.npm
         if name == "backend":
-            return _dependencies(self.cache.root / "backend/.venv")
+            return _dependencies(self.cache.backend_dir)
         return None
 
     def _logs(self, logs):
@@ -689,7 +705,7 @@ def stage_one_cache(verifier, ctx, before, spec, commands):
         resume = None
     identity = [verifier.scope, verifier.issue_id, Path(__file__).resolve().parents[1].name,
                 before["branch"], before["head"], before["tree"], claim["input"], digest(spec)]
-    return CheckCache(verifier.runtime_home, ctx["worktree"], identity, commands, ctx["ticket"], resume)
+    return CheckCache(verifier.runtime_home, ctx["worktree"], identity, commands, ctx["ticket"], resume, spec=spec)
 
 
 def stage_two_cache(verifier, ctx, before, spec, commands, *, is_merged_target):
@@ -714,4 +730,4 @@ def stage_two_cache(verifier, ctx, before, spec, commands, *, is_merged_target):
     mode = "stage2_merged" if is_merged_target else "stage2_tip"
     identity = [verifier.scope, verifier.issue_id, Path(__file__).resolve().parents[1].name,
                 verifier.agent_id, "mtw:verify:stage-2", pub["raw"], before["head"], before["tree"], digest(spec)]
-    return CheckCache(verifier.runtime_home, ctx["worktree"], identity, commands, ctx["ticket"], None, mode=mode)
+    return CheckCache(verifier.runtime_home, ctx["worktree"], identity, commands, ctx["ticket"], None, mode=mode, spec=spec)

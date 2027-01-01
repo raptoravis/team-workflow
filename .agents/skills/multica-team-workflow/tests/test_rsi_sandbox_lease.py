@@ -75,6 +75,8 @@ class SandboxReloadLeaseTests(unittest.TestCase):
             child_processes = [Mock(pid=200), Mock(pid=201)]
             for process in child_processes:
                 process.poll.return_value = None
+            spec = server.project.server(Path(__file__).parent / "fixtures/target")
+            self.enterContext(patch.object(server.project, "server", return_value=spec))
             with patch.object(server.subprocess, "Popen", side_effect=child_processes), \
                     patch.object(server.signal, "signal"), \
                     patch.object(server, "_state_lock", side_effect=lambda *a, **kw: nullcontext()), \

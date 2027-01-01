@@ -11,6 +11,7 @@ import time
 
 from check_runtime import (BACKEND_LANE, BATCH, CheckCache, DevProgress, FRONTEND, FRONTEND_LANE, check_environment,
                            digest, execute as parallel_execute, parallel_plan, transient_install)
+import project_checks
 from checks import load_checks_spec, select_commands_for_paths
 from dispatch_runtime import (
     git_changed_paths,
@@ -61,6 +62,57 @@ def _known_scoped_lanes_only(spec):
     return True
 
 
+def _project_plan(spec, paths, existing, full, safe):
+    commands = [cmd for _, cmd in full["steps"]]
+    lanes = spec.get("lanes")
+    full.update(project=True, parallel=project_checks.parallel_indices(commands, lanes),
+                installer=lanes["frontend"][0] if spec.get("cache") else None)
+    focus = spec.get("focus")
+    if not safe or not focus or len(paths) > 16:
+        return full
+    selected = {}
+    for path in sorted(set(paths)):
+        if path not in existing or SENSITIVE.search(path):
+            return full
+        if path.startswith(tuple(focus["packages"])):
+            # Always retain the complete approved package checks.
+            return full
+        for key in ("backend", "frontend"):
+            row = focus[key]
+            if not path.startswith(row["root"] + "/"):
+                continue
+            rel = path.split("/", 1)[1]
+            tests = selected.setdefault(key, [])
+            pattern = r"(?:[\w-]+/)*test_[\w-]+\.py" if key == "backend" else r".+\.test\.[jt]sx?"
+            if rel.startswith(row["tests"]) and re.fullmatch(pattern, rel[len(row["tests"]):]):
+                tests.append(rel)
+            elif not rel.startswith(tuple(row["sources"])):
+                return full
+            break
+        else:
+            return full
+    if not selected or not all(selected.values()):
+        return full
+    # Replace only the final check of a matched lane. Preserve every serial
+    # command and any other lanes selected by broader host rules.
+    steps = []
+    for cwd, cmd in full["steps"]:
+        for key, tests in selected.items():
+            if (cmd == lanes[key][-1] and commands.count(cmd) == 1 and cmd not in spec["commands"]
+                    and all(commands.count(step) == 1 for step in lanes[key])):
+                steps.append((focus[key]["root"], [*focus[key]["argv"], *tests]))
+                break
+        else:
+            steps.append((cwd, cmd))
+    if steps == full["steps"]:
+        return full
+    resume = {}
+    for key in selected:
+        if all(commands.count(cmd) == 1 for cmd in lanes[key]):
+            resume[key] = [commands.index(cmd) + 1 for cmd in lanes[key]]
+    return dict(full, mode="focused", steps=steps, resume_lanes=resume)
+
+
 def plan(spec, repository, paths, *, ordinary, existing=None):
     """Only narrow a known host layout with matching tests. Never drop custom checks."""
     existing = set(paths) if existing is None else existing
@@ -68,7 +120,7 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
     if spec["executor"] != "host":
         raise ValueError("Dev runner requires trusted host checks")
     repo_name = repository.removeprefix("github.com/")
-    known_lanes = _known_scoped_lanes_only(spec)
+    known_lanes = spec.get("project") or _known_scoped_lanes_only(spec)
     safe_for_scoped = (
         ordinary
         and known_lanes
@@ -78,6 +130,8 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
     full_selected = select_commands_for_paths(spec, paths) if safe_for_scoped else all_commands
     full_cmds = [DIFF, *full_selected] if full_selected[:1] != [DIFF] else list(full_selected)
     full = {"mode": "full", "steps": [(".", cmd) for cmd in full_cmds], "repository": repo_name}
+    if spec.get("project"):
+        return _project_plan(spec, paths, existing, full, safe_for_scoped)
     layout = parallel_plan(repo_name, all_commands)
     if not ordinary or not paths or len(paths) > 16 or not known_lanes or layout is None:
         return full
@@ -216,6 +270,8 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
     checkpoint = getattr(cache, "checkpoint", None)
     cmds_only = [cmd for _, cmd in steps]
     def _focused_lanes(step_list):
+        if selected.get("project"):
+            return None
         if selected["mode"] != "focused" or not step_list or step_list[0] != (".", DIFF):
             return None
         b_idx, f_idx, t_idx = [], [], []
@@ -237,16 +293,17 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
 
     focused_plan = _focused_lanes(steps)
     can_parallel = (
-        (selected["mode"] == "full"
-         and all(cwd == "." for cwd, _ in steps)
-         and parallel_plan(selected.get("repository"), cmds_only) is not None)
+        bool(selected.get("parallel"))
+        or (not selected.get("project") and selected["mode"] == "full"
+            and all(cwd == "." for cwd, _ in steps)
+            and parallel_plan(selected.get("repository"), cmds_only) is not None)
         or focused_plan is not None
     )
 
     def run_index(number, cwd, cmd):
         log = folder / f"{number:02d}.log"
         start = time.monotonic()
-        install = cache is not None and cwd == "." and cmd == [*FRONTEND, "ci"]
+        install = cache is not None and cwd == "." and cmd == selected.get("installer", [*FRONTEND, "ci"])
         resumed = checkpoint.restored(number) if checkpoint else None
         reused = bool(resumed or (install and cache.npm_ready()))
         timed_out = False
@@ -283,7 +340,8 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
         return row
 
     if can_parallel and focused_plan is None:
-        results = parallel_execute(cmds_only, lambda i, cmd: run_index(i, ".", cmd), stop_on_failure=True)
+        results = parallel_execute(cmds_only, lambda i, cmd: run_index(i, steps[i-1][0], cmd),
+                                   stop_on_failure=True, plan=selected.get("parallel"))
         failed = next((r for r in results if r["exit_code"] != 0), None)
         rc = failed["exit_code"] if failed else 0
         log = folder / failed["log"] if failed else None
@@ -366,7 +424,7 @@ def main():
                                        workflow_version=WORKFLOW_VERSION))
         ordinary, previous = authorize(multica_api.cli, args)
         prior = getattr(args, "predecessor", None)
-        spec_digest = None
+        host_digest = None
         before = snapshot(args.base)
         if not before["paths"]:
             raise ValueError("Empty candidate")
@@ -375,7 +433,7 @@ def main():
             # Only local inputs are checked inside a lane. The caller independently
             # verifies the current ticket and Run again before reporting success.
             try:
-                return ((spec_digest is None or digest(load_checks_spec(home / "checks.json")) == spec_digest)
+                return ((host_digest is None or digest(load_checks_spec(home / "checks.json")) == host_digest)
                         and all(before[key] == value for key, value in snapshot(args.base).items()))
             except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError):
                 return False
@@ -498,7 +556,9 @@ def main():
             )
             pw.validate_testbot_paths(tc_paths, playwright_root=pw_root, playwright_test_dir=pw_dir)
         existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
-        spec = load_checks_spec(home / "checks.json")
+        host = load_checks_spec(home / "checks.json")
+        host_digest = digest(host)
+        spec = project_checks.at_revision(host, cwd_resolved, args.base)
         spec_digest = digest(spec)
         if previous and valid_sha(previous["tree"]):
             try:
@@ -510,7 +570,7 @@ def main():
         # while npm.json is shared by worktree path after cryptographic dependency verification.
         identity = ["dev-" + args.scope, args.issue, Path(__file__).resolve().parents[1].name]
         all_cmds = select_commands_for_paths(spec, None)
-        cache = CheckCache(home, cwd_resolved, identity, all_cmds, args.ticket, None, mode="dev")
+        cache = CheckCache(home, cwd_resolved, identity, all_cmds, args.ticket, None, mode="dev", spec=spec)
         rework_scoped = False
         if (selected["mode"] == "full" and ordinary and previous and valid_sha(previous["tree"])
                 and before.get("rework_paths") and cache.has_dev_full(previous["tree"], spec_digest)):

@@ -1684,7 +1684,7 @@ class Installation(unittest.TestCase):
                 self.assertEqual("qa_surface" in saved, expected == "cli")
                 text = Path(saved["agents"][0]["instructions"]).read_text(encoding="utf-8")
                 self.assertEqual("MTW_NATIVE_QA_SURFACE cli" in text, expected == "cli")
-                self.assertEqual("/api/deploy-info" in text, expected == "web")
+                self.assertEqual("核对项目验证指南指定的部署版本" in text, expected == "web")
 
     def test_foreign_machine_set_cannot_be_rebound_in_place(self):
         common=["--repo-dir",str(self.repo),"--non-interactive","--mode","member","--apply"]

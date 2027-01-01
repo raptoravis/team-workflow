@@ -27,6 +27,7 @@ from issue_workspace import regression_pr, workspace_names
 from verification_receipt import Receipt, _file_hash
 from native_admission import (GitHubReadUnavailable, comparison_is_ancestor, negative_checks,
                               source_type_blocker, stage_one_blocker)
+import project_checks
 from checks import load_checks_spec, select_commands_for_paths
 from native_contract import (
     CATALOG_LABEL,
@@ -1440,6 +1441,13 @@ class NativeVerifier:
                 path_errs = self._validate_work_type_paths(worktree, TESTCASE_LABEL, cand["base"], issue=ctx["issue"])
                 if path_errs:
                     return dict(action="run-checks", ok=False, reasons=path_errs)
+            if self.runtime_home:
+                revision = (stage_one_cand or {}).get("base") if stage_one else self.io.git(worktree, "rev-parse", "HEAD")[1].strip()
+                if revision:
+                    try:
+                        spec = project_checks.at_revision(spec, worktree, revision)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        return dict(action="run-checks", ok=False, reasons=["invalid_or_unapproved_project_checks"])
             commands = select_commands_for_paths(spec, changed_paths)
             if spec.get("diff_whitespace_check") and ctx["stage"] == "mtw:verify:stage-1":
                 ws_cmd = ["git", "diff", "--cached", "--check"]
@@ -1502,11 +1510,14 @@ class NativeVerifier:
             return dict(action="run-checks", ok=False, reasons=["invalid_evidence_dir"])
         cache = None
         parallel = False
+        plan = None
         npm_idx = None
         if self.runtime_home:
             from check_runtime import NPM_CI, execute, stage_one_cache, stage_two_cache, supported
-            parallel = supported(self.repo, commands)
-            npm_idx = next((idx for idx, cmd in enumerate(commands, 1) if cmd == NPM_CI), None)
+            plan = project_checks.parallel_indices(commands, spec.get("lanes"))
+            parallel = bool(plan) if spec.get("project") else supported(self.repo, commands)
+            installer = spec["lanes"]["frontend"][0] if spec.get("cache") else NPM_CI
+            npm_idx = next((idx for idx, cmd in enumerate(commands, 1) if cmd == installer), None)
             if stage_one:
                 cache = stage_one_cache(self, ctx, before, spec, commands)
             else:
@@ -1548,7 +1559,7 @@ class NativeVerifier:
             if cache:
                 cache.invalidate("checks.json")
             if parallel:
-                results = execute(commands, run_one)
+                results = execute(commands, run_one, plan=plan)
             else:
                 results = []
                 for idx, cmd in enumerate(commands, 1):
