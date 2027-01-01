@@ -2,9 +2,10 @@
 from contextlib import nullcontext
 import json
 from pathlib import Path
-import shutil
 from subprocess import CompletedProcess, TimeoutExpired, run
 import tempfile
+import shutil
+import subprocess
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -76,6 +77,73 @@ if (stored.size !== 3 || stored.get('dokiworlds:session-id') !== snapshot.sessio
         result = run(["node", "-e", script], capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf8", errors="replace"))
 
+    def test_component_resolution_failure_is_classified_without_raw_output(self):
+        result = CompletedProcess([], 1, b"Failed to load url /private-fixture-value")
+        report = dict(testResults=[dict(name="h5-play.test.ts", status="failed",
+                                        message="Cannot find module private-fixture-value")])
+        receipt = runner.frontend_diagnostics(["h5-play.test.ts"], result, report, reason="vitest_exit_nonzero")
+        self.assertEqual(receipt["reasons"], ["module_resolution"])
+        self.assertNotIn("private-fixture-value", json.dumps(receipt))
+
+
+    def test_backend_and_browser_collection_counts_remain_distinct(self):
+        row = {}
+        with (
+            patch.object(runner, 'run_backend', return_value=dict(pytest=47, collected=47)),
+            patch.object(runner, 'dependencies', return_value=nullcontext()),
+            patch.object(runner, 'run_h5_phone_lobby_frontend', return_value=dict(frontend_vitest=46)),
+            patch.object(runner, 'run_h5_phone_lobby_browser', return_value=dict(browser_verified=True, collected=4)),
+        ):
+            runner.run_h5_phone_lobby_checks(row, None, None, None, None, {}, suite=None)
+        self.assertEqual((row['collected'], row['browser_collected']), (47, 4))
+        self.assertTrue(row['passed'])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required to exercise browser observer')
+    def test_incomplete_error_body_cannot_hang_context_cleanup_or_pass_acceptance(self):
+        function = 'async function mtwErrorBody(' + runner.H5_PHONE_BROWSER_OBSERVER.split(
+            'async function mtwErrorBody(', 1)[1].split('\nfunction mtwBoundaryDenial', 1)[0]
+        code = function + """
+const assert = require('node:assert/strict')
+const errors = []
+function mtwCount(key) { errors.push(key) }
+;(async () => {
+  assert.deepEqual(await mtwErrorBody({json: async () => ({detail: {code: 'H5_FORBIDDEN'}})}),
+                   {detail: {code: 'H5_FORBIDDEN'}})
+  assert.deepEqual(errors, [])
+  assert.equal(await mtwErrorBody({json: () => new Promise(() => {})}, 1), null)
+  assert.deepEqual(errors, ['unexpected_response_timeout'])
+})().catch(error => { console.error(error); process.exitCode = 1 })
+"""
+        subprocess.run(['node', '-e', code], check=True, capture_output=True, timeout=10)
+        self.assertFalse(runner.h5_phone_browser_receipt(self.browser_report(
+            extra=dict(unexpected_response_timeout=1)), 0)["browser_verified"])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required to exercise browser observer')
+    def test_permission_denials_are_bound_to_actor_endpoint_action_status_and_code(self):
+        function = 'function mtwBoundaryDenial(' + runner.H5_PHONE_BROWSER_OBSERVER.split(
+            'function mtwBoundaryDenial(', 1)[1].split('\nasync function mtwObserve', 1)[0]
+        code = function + """
+const assert = require('node:assert/strict')
+const qa = {kind: 'qa'}, outsider = {kind: 'user', uid: 107}, audience = {kind: 'user', uid: 103}
+const manage = '/api/authoring/v1/h5/manage', release = '/api/authoring/v1/h5/release'
+assert.equal(mtwBoundaryDenial(qa, manage, 'POST', 'list', 403, 'H5_FORBIDDEN'), 'permission_denied_403')
+assert.equal(mtwBoundaryDenial(outsider, manage, 'POST', 'list', 403, 'H5_FORBIDDEN'), 'permission_denied_403')
+assert.equal(mtwBoundaryDenial(qa, release, 'POST', 'delegations', 403, 'H5_FORBIDDEN'), 'permission_denied_403')
+for (const path of ['/api/home', '/api/creator/packs/generations']) {
+  assert.equal(mtwBoundaryDenial(qa, path, 'GET', '', 403, 'auth_origin_forbidden'), 'scoped_session_denied_403')
+  assert.equal(mtwBoundaryDenial(audience, path, 'GET', '', 403, 'auth_origin_forbidden'), '')
+}
+for (const actor of [audience, {kind: 'user', uid: 105}]) {
+  assert.equal(mtwBoundaryDenial(actor, manage, 'POST', 'list', 403, 'H5_FORBIDDEN'), '')
+}
+for (const [path, method, action, status, error] of [
+  [manage, 'POST', 'write', 403, 'H5_FORBIDDEN'], [manage, 'GET', 'list', 403, 'H5_FORBIDDEN'],
+  [manage, 'POST', 'list', 500, 'H5_FORBIDDEN'], [manage, 'POST', 'list', 403, 'other'],
+  [release, 'POST', 'queue', 403, 'H5_FORBIDDEN'], ['/api/other', 'GET', '', 403, 'auth_origin_forbidden'],
+]) assert.equal(mtwBoundaryDenial(qa, path, method, action, status, error), '')
+"""
+        subprocess.run(['node', '-e', code], check=True, capture_output=True)
+
     def test_whole_file_failure_has_safe_id_and_status_difference(self):
         testcase = ElementTree.Element("testcase", classname="tests.test_h5_release",
                                        name="test_new_case[private-fixture-value]")
@@ -142,8 +210,10 @@ if (stored.size !== 3 || stored.get('dokiworlds:session-id') !== snapshot.sessio
     def test_only_clean_observations_can_certify_browser_coverage(self):
         report = self.browser_report()
         self.assertTrue(runner.h5_phone_browser_receipt(report, 0)["browser_verified"])
+        self.assertTrue(runner.h5_phone_browser_receipt(self.browser_report(extra=dict(
+            permission_denied_403=2, scoped_session_denied_403=2)), 0)["browser_verified"])
         self.assertFalse(runner.h5_phone_browser_receipt(report, 1)["browser_verified"])
-        for change in (dict(page_error=1), dict(console_error=1), dict(unexpected_http_other_api_403=1),
+        for change in (dict(page_error=1), dict(console_error=1), dict(unexpected_service_worker=1), dict(unexpected_http_other_api_403=1),
                        dict(unexpected_external=1), dict(raw_secret="private-fixture-value")):
             with self.subTest(change=change):
                 receipt = runner.h5_phone_browser_receipt(self.browser_report(extra=change), 0)
@@ -157,23 +227,6 @@ if (stored.size !== 3 || stored.get('dokiworlds:session-id') !== snapshot.sessio
         report = self.browser_report()
         report["suites"][0]["suites"][0]["specs"][0]["tests"].pop()
         self.assertFalse(runner.h5_phone_browser_receipt(report, 0)["browser_verified"])
-
-    def test_expected_scope_rejections_do_not_hide_observed_errors(self):
-        report = self.browser_report(extra=dict(page_error=1, scope_denied_403=2,
-                                                unexpected_http_other_api_403=1))
-        receipt = runner.h5_phone_browser_receipt(report, 0)
-        self.assertFalse(receipt["browser_verified"])
-        row = next(row for row in receipt["browser"] if row["project"] == "mobile" and row["case"] == "reviewer")
-        self.assertEqual(row["counts"]["scope_denied_403"], 2)
-        self.assertEqual(row["counts"]["page_error"], 1)
-
-    def test_component_resolution_failure_is_classified_without_raw_output(self):
-        result = CompletedProcess([], 1, b"Failed to load url /private-fixture-value")
-        report = dict(testResults=[dict(name="h5-play.test.ts", status="failed",
-                                        message="Cannot find module private-fixture-value")])
-        receipt = runner.frontend_diagnostics(["h5-play.test.ts"], result, report, reason="vitest_exit_nonzero")
-        self.assertEqual(receipt["reasons"], ["module_resolution"])
-        self.assertNotIn("private-fixture-value", json.dumps(receipt))
 
     def test_launcher_failure_retains_safe_execution_and_missing_scenarios(self):
         result = CompletedProcess([], 1, b"Process from config.webServer exited early. private-fixture-value")

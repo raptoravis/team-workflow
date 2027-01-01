@@ -230,6 +230,132 @@ class Resilience(unittest.TestCase):
         self.assertNotIn("mtw_native_handoff", item["metadata"])
         self.alerts.notify.assert_not_called()
 
+    def review_with_old_recovery(self):
+        cfg, io, item = self.fixture._finished_dev()
+        meta = item["metadata"]
+        previous = meta["mtw_ticket"]
+        ticket = "200.r.review.agent-review"
+        reviewed = ticket + ":" + meta["mtw_candidate"]
+        item.update(status="in_review", assignee_id="agent-review")
+        item["labels"].append(dict(id="lbl-mtw:review:pending", name="mtw:review:pending"))
+        meta.update(mtw_ticket=ticket, mtw_result=ticket + ":approved", mtw_consumed=previous, mtw_native_retries="0",
+                    mtw_reviewed=reviewed, mtw_review_input=reviewed,
+                    mtw_next=f"{previous}|mtw:review:pending|{meta['mtw_candidate']}",
+                    mtw_native_claim=nd.compact_json(dict(ticket=ticket, agent="agent-review", role="review",
+                        input=meta["mtw_candidate"], stage="mtw:review:pending", run_id="review-run", state="assigned")))
+        meta[nd.HUMAN_RECOVERY_KEY] = nd.compact_json(dict(ticket="50.old.review.agent-review",
+            consume=True, reason="worker_reported_human:review", detail="旧工作树阻塞已处理" * 70))
+        io.runs[item["id"]].append(dict(id="review-run", agent_id="agent-review", status="completed"))
+        return cfg, io, item
+
+    def test_review_capacity_archives_old_recovery_and_starts_verify_once(self):
+        for failing_step in ("mtw_native_handoff", "mtw_next", "mtw_consumed"):
+            with self.subTest(step=failing_step):
+                cfg, io, item = self.review_with_old_recovery()
+                meta = item["metadata"]
+                preserved = {k: meta[k] for k in ("mtw_candidate", "mtw_reviewed", "mtw_review_input")}
+                old = meta[nd.HUMAN_RECOVERY_KEY]
+                # Model an 8 KB rejection at each write boundary, including after
+                # prepared + labels have already committed. Reclaiming the record
+                # makes the service accept exactly the same write, without replay.
+                original = io.cli
+                def limited(*args, **kwargs):
+                    if (args[:4] == ("issue", "metadata", "set", item["id"])
+                            and args[5] == failing_step and nd.HUMAN_RECOVERY_KEY in meta):
+                        raise RuntimeError("metadata exceeds the 8KB size limit")
+                    if args[:4] == ("issue", "metadata", "delete", item["id"]) and args[5] == nd.HUMAN_RECOVERY_KEY:
+                        archives = list((self.home / "metadata-archive").glob("*.json"))
+                        self.assertTrue(any(json.loads(p.read_text(encoding="utf-8"))["value"] == old for p in archives))
+                    return original(*args, **kwargs)
+                io.cli = limited
+                report = self.runner(io).run()
+                self.assertEqual(report["blocked"], [])
+                self.assertEqual(report["handoffs"], 1)
+                self.assertEqual(report["dispatched"], 1)
+                self.assertNotIn(nd.HUMAN_RECOVERY_KEY, meta)
+                self.assertNotIn("mtw_native_handoff", meta)
+                self.assertEqual({k: meta[k] for k in preserved}, preserved)
+                self.assertEqual(item["assignee_id"], "agent-verify")
+                self.assertEqual(json.loads(meta["mtw_native_claim"])["stage"], "mtw:verify:stage-1")
+                self.runner(io).run()
+                self.assertEqual(sum(r["agent_id"] == "agent-verify" for r in io.runs[item["id"]]), 1)
+
+    def test_real_8kb_overflow_after_prepared_recovers_without_dropping_rework(self):
+        cfg, io, item = self.review_with_old_recovery()
+        meta = item["metadata"]
+        checklist = meta["mtw_rework_checklist"] = nd.compact_json(dict(items=[dict(
+            id="windows-path", status="resolved", rule="保留上传和审核断言", resolution=dict(cases={"default path": "passed"}))]))
+        probe = nd.NativeDispatcher(cfg, mode="dev", io=io, dry_run=True)
+        planned = probe.run()
+        marker = next(a["value"] for a in planned["actions"]
+                      if a["kind"] == "dry_set_meta" and a.get("key") == "mtw_native_handoff")
+        meta["other"] = ""
+        # The marker fits, but the longer next-stage index does not.
+        meta["other"] = "x" * (8191 - len(nd.compact_json(dict(meta, mtw_native_handoff=marker)).encode("utf-8")))
+        original = io.cli
+        rejected = []
+        def limited(*args, **kwargs):
+            if args[:4] == ("issue", "metadata", "set", item["id"]):
+                if len(nd.compact_json(dict(meta, **{args[5]: args[-1]})).encode("utf-8")) > 8192:
+                    rejected.append(args[5])
+                    raise RuntimeError("metadata exceeds the 8KB size limit")
+            return original(*args, **kwargs)
+        io.cli = limited
+        report = self.runner(io).run()
+        self.assertIn("mtw_next", rejected)
+        self.assertEqual(report["blocked"], [])
+        self.assertEqual(meta["mtw_rework_checklist"], checklist)
+        self.assertNotIn("mtw_native_handoff", meta)
+        self.assertEqual(item["assignee_id"], "agent-verify")
+
+    def test_capacity_preserves_live_uncertain_or_unarchivable_recovery(self):
+        for danger in ("current", "future", "malformed", "pending", "rsi", "human", "active", "archive", "corrupt", "changed", "late-active"):
+            with self.subTest(danger=danger):
+                _, io, item = self.review_with_old_recovery()
+                meta = item["metadata"]
+                if danger in ("current", "future"):
+                    notice = json.loads(meta[nd.HUMAN_RECOVERY_KEY])
+                    notice["ticket"] = meta["mtw_ticket"] if danger == "current" else "300.future.review.agent-review"
+                    meta[nd.HUMAN_RECOVERY_KEY] = nd.compact_json(notice)
+                if danger == "malformed":
+                    meta[nd.HUMAN_RECOVERY_KEY] = "not-json"
+                if danger == "pending":
+                    meta[nd.NOTICE_KEY] = "{}"
+                if danger == "rsi":
+                    meta["mtw_rsi_pending"] = "{}"
+                if danger == "human":
+                    item["labels"].append(dict(id="human", name=nd.NEED_HUMAN_LABEL))
+                if danger == "active":
+                    io.runs[item["id"]].append(dict(id="active", agent_id="agent-review", status="running"))
+                if danger == "changed":
+                    meta["mtw_native_preflight"] = "preserve-on-concurrent-change"
+                old = meta[nd.HUMAN_RECOVERY_KEY]
+                dispatcher = self.runner(io)
+                original = io.cli
+                def limited(*args, **kwargs):
+                    if args[:4] == ("issue", "metadata", "set", item["id"]):
+                        raise RuntimeError("metadata exceeds the 8KB size limit")
+                    return original(*args, **kwargs)
+                io.cli = limited
+                from resources import save
+                def archive(path, record):
+                    if danger == "archive":
+                        raise OSError("disk unavailable")
+                    save(path, record)
+                    if danger == "corrupt":
+                        path.write_text("{}", encoding="utf-8")
+                    if danger == "changed":
+                        meta["mtw_ticket"] = "300.new.review.agent-review"
+                    if danger == "late-active":
+                        io.runs[item["id"]].append(dict(id="late", agent_id="agent-review", status="running"))
+                with patch("resources.save", side_effect=archive), dispatcher._isolate_issue(item):
+                    dispatcher._set_issue_meta_resilient(item, "mtw_next", "next")
+                self.assertEqual(meta[nd.HUMAN_RECOVERY_KEY], old)
+                if danger == "changed":
+                    self.assertEqual(meta["mtw_native_preflight"], "preserve-on-concurrent-change")
+                self.assertFalse(any(c[:4] == ("issue", "metadata", "delete", item["id"])
+                                     and c[5] == nd.HUMAN_RECOVERY_KEY for c in io.calls))
+
     def test_persistent_capacity_requires_same_ticket_and_a_full_interval(self):
         _, io, item = self.fixture._finished_dev()
         original = io.cli

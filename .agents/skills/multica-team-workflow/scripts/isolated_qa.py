@@ -1231,11 +1231,13 @@ H5_PHONE_IDENTITY_SCRIPT = """function mtwSessionInit(snap) {
     console.debug('MTW_PHONE_OPAQUE_FIXTURE')
   }
 }"""
+
 H5_PHONE_SERVICE_WORKER_SCRIPT = """
 if (self.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = async () => {
   console.warn('Service Worker registration blocked in the isolated phone fixture');
 };
 """
+
 H5_PHONE_BROWSER_OBSERVER = """
 const mtwInjected = new WeakSet()
 let mtwRevocation = ''
@@ -1267,8 +1269,39 @@ test.afterEach(async () => {
   console.log('MTW_PHONE_EVENTS ' + JSON.stringify(mtwCounts))
 })
 
-async function mtwObserve(context: BrowserContext, origin: string, audience: boolean, role: string) {
+async function mtwErrorBody(response, timeout = 5000) {
+  let timer
+  try {
+    return await Promise.race([
+      response.json().catch(() => null),
+      new Promise(resolve => { timer = setTimeout(() => {
+        mtwCount('unexpected_response_timeout')
+        resolve(null)
+      }, timeout) }),
+    ])
+  } finally { clearTimeout(timer) }
+}
+
+function mtwBoundaryDenial(actor, pathname, method, action, status, code) {
+  // These synthetic identities intentionally lack authoring or general account access.
+  // A different actor, operation, endpoint or machine-readable error remains unexpected.
+  if (status !== 403) return ''
+  if (code === 'H5_FORBIDDEN' && method === 'POST' && (
+      pathname === '/api/authoring/v1/h5/manage' && action === 'list' &&
+        (actor.kind === 'qa' || actor.kind === 'user' && actor.uid === 107) ||
+      pathname === '/api/authoring/v1/h5/release' && action === 'delegations' && actor.kind === 'qa')) {
+    return 'permission_denied_403'
+  }
+  if (actor.kind === 'qa' && code === 'auth_origin_forbidden' && method === 'GET' &&
+      ['/api/home', '/api/creator/packs/generations'].includes(pathname)) return 'scoped_session_denied_403'
+  return ''
+}
+
+async function mtwObserve(context: BrowserContext, origin: string, actor: { kind: 'user'; uid: number } | { kind: 'qa' }) {
+  const audience = actor.kind === 'user' && actor.uid === 103
+  // Block registration without invoking the opaque frame's navigator getter.
   await context.addInitScript(MTW_SERVICE_WORKER_SCRIPT)
+  context.on('serviceworker', () => mtwCount('unexpected_service_worker'))
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url())
     if (url.origin === origin || ['blob:', 'data:'].includes(url.protocol)) return route.fallback()
@@ -1303,7 +1336,8 @@ async function mtwObserve(context: BrowserContext, origin: string, audience: boo
     const release = url.origin === origin && url.pathname === '/api/authoring/v1/h5/release' && request.method() === 'POST'
     let action = ''
     let channel = ''
-    if (release) {
+    const manage = url.origin === origin && url.pathname === '/api/authoring/v1/h5/manage' && request.method() === 'POST'
+    if (release || manage) {
       try {
         const data = request.postDataJSON()
         action = data?.action
@@ -1324,28 +1358,16 @@ async function mtwObserve(context: BrowserContext, origin: string, audience: boo
       if (release && action === 'queue' && mtwInjected.has(request) && [401, 403, 503].includes(status)) {
         mtwCount('injected_' + status)
         expected = true
-      } else if (url.origin === origin && role === 'reviewer' && !release &&
-                 url.pathname.startsWith('/api/') && status === 403) {
-        // The synthetic reviewer is deliberately restricted to the H5 review API.
-        mtwCount('scope_denied_403')
-        expected = true
-      } else if (release && role === 'reviewer' && action === 'delegations' && status === 403) {
-        const body = await response.json().catch(() => null)
-        expected = body?.detail?.code === 'H5_FORBIDDEN'
-        if (expected) mtwCount('scope_denied_403')
-      } else if (url.origin === origin && role === 'unauthorized' &&
-                 url.pathname === '/api/authoring/v1/h5/manage' &&
-                 request.method() === 'POST' && status === 403) {
-        const body = await response.json().catch(() => null)
-        expected = body?.detail?.code === 'H5_FORBIDDEN'
-        if (expected) mtwCount('unauthorized_403')
       } else if (release && audience && revocation && channel === 'phone' &&
                  (action === 'lease' || action === 'bundle')) {
-        // Revocation destroys the iframe immediately; its response body may already be gone.
-        // Backend contracts independently check the exact denial code.
-        expected = (revocation === 'unlist' && status === 403) ||
-          (revocation === 'reviewer' && status === 409)
+        // The phone shell deliberately stops at the error status without reading its body.
+        // Its AbortSignal may discard that body. The guarded backend matrix checks error codes.
+        expected = (revocation === 'unlist' && status === 403) || (revocation === 'reviewer' && status === 409)
         if (expected) mtwCount('revoked_' + status)
+      } else {
+        const body = await mtwErrorBody(response)
+        const denial = url.origin === origin && mtwBoundaryDenial(actor, url.pathname, request.method(), action, status, body?.detail?.code)
+        if (denial) { mtwCount(denial); expected = true }
       }
       if (expected) {
         const page = request.frame().page()
@@ -1370,11 +1392,8 @@ def instrument_h5_phone_browser(source):
     # Patch only the CI fixture in the disposable snapshot. Require each hook exactly once.
     anchors = {
         "async function openActorContext(": H5_PHONE_BROWSER_OBSERVER + "\nasync function openActorContext(",
-        "    baseURL: origin,\n    locale: 'en',":
-            "    baseURL: origin,\n    serviceWorkers: 'allow',\n    locale: 'en',",
         "  await context.addCookies([{ url: origin,":
-            "  await mtwObserve(context, origin, actor.kind === 'user' && actor.uid === 103,\n"
-            "    actor.kind === 'qa' ? 'reviewer' : actor.uid === 111 ? 'operator' : actor.uid === 107 ? 'unauthorized' : 'member')\n"
+            "  await mtwObserve(context, origin, actor)\n"
             "  await context.addCookies([{ url: origin,",
         "  await context.addInitScript((snap: SessionPayload) => {\n"
         "    window.localStorage.setItem('dokiworlds:session-snapshot', JSON.stringify(snap))\n"
@@ -1400,6 +1419,17 @@ def instrument_h5_phone_browser(source):
             "    simulatedFailure = null\n    await qaReviewer.page.getByRole('button', { name: rel.refresh }).click()\n"
             "    await expect(qaReviewer.page.getByRole('heading', { name: 'Star counter · v1.0.0' })).toBeVisible()\n"
             "    mtwCount('injection_recovery')",
+        "    expect(logoutRes).toBe(204)":
+            "    expect(logoutRes).toBe(204)\n"
+            "    await qaReviewer.page.close()",
+        "      await operator.page.getByRole('button', { name: rel.refresh }).click()":
+            # Cold route compilation can remount the background workbench's local view state.
+            # Re-enter the queue through the UI before the operator's independent unlist action.
+            "      await operator.page.goto('/create/h5')\n"
+            "      await operator.page.getByRole('button', { name: rel.queue }).click()\n"
+            "      await operator.page.getByRole('button', { name: rel.refresh }).click()",
+        "  } finally {\n    await Promise.all([\n      author.context.close(),":
+            "  } finally {\n    await Promise.all(mtwPending)\n    await Promise.all([\n      author.context.close(),",
     }
     for anchor, replacement in anchors.items():
         require(source.count(anchor) == 1, "phone browser fixture hook changed")
@@ -1415,8 +1445,8 @@ def h5_phone_browser_receipt(data, exit_code):
     passed &= stats.get("expected") == len(expected) and all(stats.get(k) == 0 for k in ("unexpected", "flaky", "skipped"))
     allowed = re.compile(
         r"(?:phone_200|lobby_200|queue_200|lease_200|bundle_200|external_fixture|opaque_fixture_init|"
-        r"page_error|console_error|unexpected_external|injected_(?:401|403|503)|injection_recovery|revoked_(?:403|409)|"
-        r"scope_denied_403|unauthorized_403|"
+        r"page_error|console_error|unexpected_external|unexpected_service_worker|unexpected_response_timeout|permission_denied_403|scoped_session_denied_403|"
+        r"injected_(?:401|403|503)|injection_recovery|revoked_(?:403|409)|"
         r"unexpected_http_(?:lease|bundle|lobby|queue|status|release|play|other_api|other_resource)_[45]\d{2})"
     )
 
@@ -1557,7 +1587,10 @@ def run_h5_phone_lobby_checks(row, backend, frontend, python, modules, env, *, s
     def record(phase, check, *args, **kwargs):
         print("MTW_ISOLATED_PHASE", phase, flush=True)
         try:
-            row.update(check(*args, **kwargs))
+            receipt = dict(check(*args, **kwargs))
+            if phase == "browser" and "collected" in receipt:
+                receipt["browser_collected"] = receipt.pop("collected")
+            row.update(receipt)
         except Exception as exc:
             code = phase + ":" + type(exc).__name__
             row.setdefault("failure", code)
