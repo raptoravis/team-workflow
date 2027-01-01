@@ -34,10 +34,9 @@ class LiveSelection(unittest.TestCase):
         (self.root / "original.tmpl").write_bytes(b"original\r\n")
         self.check()
 
-    def test_post_experiment_guides_require_explicit_digests(self):
+    def test_agent_guides_require_explicit_digests_but_human_docs_do_not(self):
         for name in (".agents/skills/multica-team-workflow/README.md",
-                     ".agents/skills/multica-team-workflow/avatars/README.md", ".mtw/verify/SKILL.md",
-                     "docs/autonomous-dispatch.md", "docs/rsi-guide.md", "docs/yunxing-onboarding.md"):
+                     ".agents/skills/multica-team-workflow/avatars/README.md", ".mtw/verify/SKILL.md"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"guide\n")
@@ -49,7 +48,14 @@ class LiveSelection(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "Live content mismatch"):
                 self.check()
             path.write_bytes(b"guide\n")
-        self.changes["docs/unrelated.md"] = dict(self.changes[name])
+        for name in ("docs/autonomous-dispatch.md", "docs/rsi-guide.md", "docs/yunxing-onboarding.md"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"guide\n")
+            self.check()
+            path.write_bytes(b"changed\n")
+            self.check()
+        self.changes["docs/unrelated.md"] = dict(self.changes[".mtw/verify/SKILL.md"])
         with self.assertRaisesRegex(AssertionError, "Unexpected live change path"):
             self.check()
 
@@ -73,15 +79,20 @@ class LiveSelection(unittest.TestCase):
             self.check()
         (self.root / self.extra).unlink()
         del self.changes["README.md"]
-        with self.assertRaisesRegex(AssertionError, "Unexpected file"):
-            self.check()
+        self.check()
 
-    def test_root_agents_and_evals_docs_are_exempt_while_other_docs_fail(self):
+    def test_root_agents_and_evals_docs_are_exempt_but_agent_rules_under_docs_are_not(self):
         (self.root / "AGENTS.md").write_text("root rules\n", encoding="utf8")
         eval_doc = self.root / "evals/ablation/REPORT.md"
         eval_doc.parent.mkdir(parents=True, exist_ok=True)
         eval_doc.write_text("# report\n", encoding="utf8")
         self.check()
+        agent_doc = self.root / "docs/AGENTS.md"
+        agent_doc.parent.mkdir(parents=True, exist_ok=True)
+        agent_doc.write_text("agent rules\n", encoding="utf8")
+        with self.assertRaisesRegex(AssertionError, "Unregistered file: docs/AGENTS.md"):
+            self.check()
+        agent_doc.unlink()
         stray = self.root / ".cursor/rules/extra.mdc"
         stray.parent.mkdir(parents=True, exist_ok=True)
         stray.write_text("stray\n", encoding="utf8")

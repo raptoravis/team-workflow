@@ -45,8 +45,9 @@ class DocLint(unittest.TestCase):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel).write_text("Always do X.\n", encoding="utf8")
             errors = doc_lint.lint(root)
-            for rel in ("docs/guide.md", ".cursor/rules/style.mdc", "CLAUDE.md", self.README):
+            for rel in (".cursor/rules/style.mdc", "CLAUDE.md", self.README):
                 self.assertTrue(any(e.startswith(rel) and "unregistered" in e for e in errors), rel)
+            self.assertFalse(any(e.startswith("docs/guide.md") for e in errors))
             budgets = {rel: 13 for rel in ("docs/guide.md", ".cursor/rules/style.mdc", self.README)}
             budgets["CLAUDE.md"] = 5
             self.assertEqual(doc_lint.lint(root, budgets=budgets), ["CLAUDE.md: 13 bytes, budget 5"])
@@ -67,6 +68,34 @@ class DocLint(unittest.TestCase):
             errors = doc_lint.lint(root, budgets={"docs/ops.md": 1000})
             self.assertEqual(errors, ["docs/ops.md: flag --gamma is not defined by any script",
                                       "docs/ops.md: script ghost.py does not exist"])
+
+    def test_human_guides_have_no_instruction_budget_but_validate_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            (root / "docs").mkdir()
+            (root / "README.md").write_text("Human guide\n" * 1000 + "`tool.py --beta`\n", encoding="utf8")
+            (root / "docs/guide.md").write_text("`ghost.py --gamma`\n", encoding="utf8")
+            self.assertEqual(doc_lint.lint(root), ["docs/guide.md: flag --gamma is not defined by any script",
+                                                   "docs/guide.md: script ghost.py does not exist"])
+            (root / "docs/AGENTS.md").write_text("Agent instructions\n", encoding="utf8")
+            self.assertTrue(any("docs/AGENTS.md: unregistered" in error for error in doc_lint.lint(root)))
+
+    def test_human_guides_check_local_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            (root / "docs").mkdir()
+            (root / "README.md").write_text("[guide](docs/guide.md#part) [missing](docs/gone.md)\n", encoding="utf8")
+            (root / "docs/guide.md").write_text("[home](../README.md) [site](https://example.com)\n", encoding="utf8")
+            self.assertEqual(doc_lint.lint(root), ["README.md: local link docs/gone.md does not exist"])
+
+    def test_human_guides_can_reference_tools_cli_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            (root / "tools").mkdir()
+            (root / "tools/ops.py").write_text('import argparse\np = argparse.ArgumentParser()\np.add_argument("--plan")\n',
+                                               encoding="utf8")
+            (root / "README.md").write_text("`python tools/ops.py --plan`\n", encoding="utf8")
+            self.assertEqual(doc_lint.lint(root), [])
 
     def test_clean_package_passes(self):
         self.assertEqual(self.lint(readme="`scripts/tool.py --beta --delta --no-notify --state-dir X`"), [])

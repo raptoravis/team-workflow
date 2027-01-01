@@ -1,4 +1,4 @@
-"""Mechanical checks that replace prose rules about the agent-facing docs.
+"""Mechanical checks for workflow instructions and human documentation.
 
 Run: python tools/doc_lint.py [repo_root]   (exit 1 on any finding)
 
@@ -9,8 +9,8 @@ Checks
   root     AGENTS.md (if present) stays inside ROOT_BUDGET and references valid flags/scripts
   secrets  no script accepts a password as a command-line value
   creds    tracked UTF-8 text is checked for credential patterns and long mixed secret assignments
-  prose    every other agent-facing text file (Markdown, cursor rules) outside the evidence folders is registered in
-           PROSE_BUDGETS, stays inside its byte budget and names only existing scripts and flags
+  prose    agent instructions outside the evidence folders are registered in PROSE_BUDGETS and stay inside their budget
+  human    README.md and docs/ are human guides without a context budget; local script and flag references are checked
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 ROOT_BUDGET = 350
 SKILL_BODY_BUDGET = 600
@@ -26,15 +27,21 @@ DESCRIPTION_LIMIT = 1024
 # Flags that belong to other tools, not to this package's scripts.
 EXTERNAL_FLAGS = {"--workflow-access", "--help", "--with-deps"}  # Playwright browser installation
 
-# Agent-facing prose outside SKILL.md registrations, with an LF-normalised byte budget. A new entry needs evidence that
-# the text earns its context (a pre-registered ablation under evals/); otherwise express the rule as code, a test or a lint.
+# Agent instructions outside SKILL.md registrations, with an LF-normalised byte budget.
+# Human guides are not injected into agent context and have no instruction budget.
 PROSE_BUDGETS = {
     "AGENTS.md": ROOT_BUDGET,
     ".mtw/verify/SKILL.md": 480,  # parsed verification protocol (verify_skill.py), not narrative
 }
 PROSE = re.compile(r"(?i)(\.mdx?|\.mdc|\.cursorrules)$|(^|/)\.cursor/rules/")
+MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 EVIDENCE = ("evals/", "audit/")  # immutable experiment records, never loaded as instructions
 SKILL_REGISTRATION = re.compile(r"\.agents/skills/[^/]+/SKILL\.md")
+
+
+def human_doc(rel: str) -> bool:
+    return rel == "README.md" or (rel.startswith("docs/") and rel.lower().endswith((".md", ".mdx"))
+                                  and Path(rel).name not in {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md"})
 
 CREDENTIAL = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|sk-[A-Za-z0-9_-]{32,}"
@@ -55,8 +62,6 @@ def packages(root: Path) -> list[Path]:
 
 def package_docs(root: Path, pkg: Path) -> list[Path]:
     docs = [pkg / "SKILL.md", pkg / "README.md"]
-    if pkg.name == "multica-team-workflow":  # its manual lives in the repository README
-        docs.append(root / "README.md")
     return [d for d in docs if d.is_file()]
 
 
@@ -153,6 +158,9 @@ def _known(root: Path) -> tuple[set[str], list[re.Pattern[str]], set[str]]:
     all_exact: set[str] = set(EXTERNAL_FLAGS)
     all_patterns: list[re.Pattern[str]] = []
     all_files: set[str] = {p.name for p in (root / "tools").glob("*") if p.is_file()} if (root / "tools").is_dir() else set()
+    for script in sorted((root / "tools").glob("*.py")):
+        if not script.name.startswith("test_"):
+            _collect_flags(ast.parse(script.read_text(encoding="utf8"), str(script)), {}, all_exact, all_patterns)
     for pkg in packages(root):
         exact, patterns = defined_flags(pkg)
         all_exact |= exact
@@ -200,10 +208,14 @@ def lint_secrets(root: Path, pkg: Path) -> list[str]:
     return errors
 
 
-def tracked_files(root: Path) -> list[str]:
-    """Tracked files when ``root`` is a git checkout, otherwise every file below it."""
+def tracked_files(root: Path, *, include_untracked: bool = False) -> list[str]:
+    """Tracked files, optionally including new non-ignored files, or all files outside Git."""
     try:
-        out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
+        args = ["git", "ls-files", "--cached"]
+        if include_untracked:
+            args += ["--others", "--exclude-standard"]
+        out = subprocess.run([*args, "-z"],
+                             cwd=root, capture_output=True, check=True).stdout
         names = [n for n in out.decode("utf8").split("\0") if n]
     except (OSError, subprocess.CalledProcessError):
         names = [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and ".git" not in p.parts]
@@ -211,7 +223,8 @@ def tracked_files(root: Path) -> list[str]:
 
 
 def prose_files(root: Path) -> list[str]:
-    return [n for n in tracked_files(root) if PROSE.search(n) and not n.startswith(EVIDENCE)]
+    return [n for n in tracked_files(root, include_untracked=True)
+            if PROSE.search(n) and not n.startswith(EVIDENCE)]
 
 
 def lint_credentials(root: Path) -> list[str]:
@@ -234,7 +247,7 @@ def lint_credentials(root: Path) -> list[str]:
 def lint_prose(root: Path, budgets: dict[str, int]) -> list[str]:
     errors: list[str] = []
     for rel in prose_files(root):
-        if SKILL_REGISTRATION.fullmatch(rel):
+        if SKILL_REGISTRATION.fullmatch(rel) or human_doc(rel):
             continue  # lint_skill
         budget = budgets.get(rel)
         if budget is None:
@@ -266,8 +279,26 @@ def lint_references(root: Path) -> list[str]:
     return errors
 
 
+def lint_human_links(root: Path) -> list[str]:
+    """Keep local links in the human entry points navigable."""
+    errors: list[str] = []
+    for rel in prose_files(root):
+        if not human_doc(rel):
+            continue
+        source = root / rel
+        for target in MARKDOWN_LINK.findall(source.read_text(encoding="utf8")):
+            parsed = urlsplit(target)
+            if parsed.scheme or parsed.netloc or not parsed.path:
+                continue
+            destination = (source.parent / unquote(parsed.path)).resolve()
+            if not destination.is_relative_to(root.resolve()) or not destination.exists():
+                errors.append(f"{rel}: local link {target} does not exist")
+    return errors
+
+
 def lint(root: Path, budgets: dict[str, int] | None = None) -> list[str]:
-    errors = (lint_root(root) + lint_prose(root, PROSE_BUDGETS if budgets is None else budgets) + lint_references(root)
+    errors = (lint_root(root) + lint_prose(root, PROSE_BUDGETS if budgets is None else budgets)
+              + lint_references(root) + lint_human_links(root)
               + lint_credentials(root))
     for pkg in packages(root):
         errors += lint_docs(root, pkg) + lint_skill(root, pkg) + lint_secrets(root, pkg)

@@ -297,7 +297,11 @@ def check_installation(docs, prefix, seen, common):
 
 
 def check_live(selected, changes, tracked, root=ROOT):
-    """Pin post-experiment changes separately from immutable replay evidence."""
+    """Pin live agent instructions separately from human guides and immutable replay evidence."""
+    def human_guide(path):
+        return path == "README.md" or (path.startswith("docs/") and path.lower().endswith((".md", ".mdx"))
+                                       and Path(path).name not in {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md"})
+
     expected = dict(selected)
     for path, change in changes.items():
         assert path in selected or path in {
@@ -315,6 +319,9 @@ def check_live(selected, changes, tracked, root=ROOT):
         assert (digest is None or re.fullmatch("[0-9a-f]{64}", digest)) and digest != selected.get(path), path
         assert change["reason"].strip(), path
         expected[path] = digest
+    # README and docs are maintained for readers. They are checked by doc_lint, not
+    # by the historical experiment's frozen agent-instruction selection.
+    expected = {path: digest for path, digest in expected.items() if not human_guide(path)}
     errors = []
     for path, digest in expected.items():
         file = root / path
@@ -326,6 +333,8 @@ def check_live(selected, changes, tracked, root=ROOT):
         elif sha(normalized(file)) != digest:
             errors.append(f"Live content mismatch: {path} (actual {sha(normalized(file))})")
     for path in tracked:
+        if human_guide(path):
+            continue
         if path.startswith(".agents/skills/") and not path.startswith(".agents/skills/multica-team-workflow/"):
             continue
         if path == "AGENTS.md" or path.startswith("evals/"):

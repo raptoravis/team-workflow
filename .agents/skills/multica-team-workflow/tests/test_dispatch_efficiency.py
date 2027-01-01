@@ -497,8 +497,9 @@ class DispatchRegression(unittest.TestCase):
         meta["mtw_issue_workspace"] = json.dumps(dict(issue="feature", state="ready", path=str(work),
                                                        branch="mtw/issue-feature", scope=io.scope))
         io.runs["feature"][0]["status"] = "running"
-        with patch.object(Path, "cwd", return_value=work), patch(
-                "dispatch_runtime.subprocess.check_output", side_effect=[b"full\0small\0", b"", b"", b"small\0"]):
+        with patch.object(Path, "cwd", return_value=work), patch.object(
+                dispatch_runtime, "_text_merge_spans", return_value={}), patch(
+                "dispatch_runtime.subprocess.check_output", side_effect=[b"full\0small\0", b"small\0"]):
             dispatch_runtime.worker_done(io.cli, "feature", meta["mtw_ticket"])
         def cli(*args):
             if args[:2] == ("issue", "comment"):
