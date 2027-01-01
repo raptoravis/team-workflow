@@ -202,7 +202,9 @@ def template(name: str) -> str:
                     "返回 stop_immediately=true 或 stale_ownership=true 时立即静默退出，禁读源码、复查工单或发长评。"
                     "stage-2 遇疑似上游引入的 run-checks 失败加 --allow-upstream-baseline 核对 merged^1，"
                     "同特征则 finalize --baseline-report（base=parent）建跟踪单并通过，勿报 human。"
-                    "禁丢弃 stderr（禁 2>$null）。"
+                    "标准门禁保留 stderr。认证类 pytest 独立补测在各自隔离 BASE/候选目录用锁定解释器运行 "
+                    'python "__SCRIPTS__/verify_recipes.py" pytest-supplement TEST_FILE [TEST_FILE ...]，'
+                    "仅留结构化回执和退出码，失败按原规则处理，禁直接运行 pytest 补测或另导原始诊断。"
                     "报告写树外文件随 --comment-file 发布（可用 {{MTW_BASELINE_ISSUE}} 占位），写入后禁重报。"
                     "参考同 SHA 的 .mtw/roles/engineering.md（如有），勿跨系统混用构建产物。"
                     "性能单审计并复跑 Dev 只读基准。"

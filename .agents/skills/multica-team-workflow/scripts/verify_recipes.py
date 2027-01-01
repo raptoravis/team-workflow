@@ -1,6 +1,11 @@
 """Installed task recipes. Selection is guidance, never execution authorization."""
 from pathlib import Path
+import json
 import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter
 
 import project_policy as policy
 from native_contract import valid_sha
@@ -201,3 +206,101 @@ def select(repository, branch, issue, stage, candidate, *, paths=(), repo=None):
         return []
     content = chosen["instructions"].replace("__SCRIPTS__", Path(__file__).resolve().parent.as_posix())
     return [dict(name=chosen["name"], version=1, instructions=content)]
+
+
+_TEST_NODE = re.compile(r"(?:[\w-]+/)*test_[\w-]+\.py(?:::[\w]+)*", re.ASCII)
+_FAILURE_TYPES = (AssertionError, KeyError, TimeoutError, ImportError, ModuleNotFoundError,
+                  OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError)
+
+
+def _pytest_receipt(path, nodes):
+    """Run in the child process. Keep diagnostic text out of the receipt."""
+    import pytest
+
+    class Results:
+        collected = 0
+        collection_errors = 0
+
+        def __init__(self):
+            self.rows = []
+            self.by_item = {}
+
+        def pytest_collection_finish(self, session):
+            occurrences = Counter()
+            self.collected = len(session.items)
+            for item in session.items:
+                # Parameter IDs may contain raw fixture values. Use an ordinal instead.
+                name = item.nodeid.partition("[")[0]
+                if not _TEST_NODE.fullmatch(name):
+                    name = "case"
+                occurrences[name] += 1
+                case = name
+                if hasattr(item, "callspec") or name == "case" or occurrences[name] > 1:
+                    case = f"{name}#{occurrences[name]}"
+                row = dict(case=case, status="not_run", failures=[])
+                self.rows.append(row)
+                self.by_item[item] = row
+
+        def pytest_collectreport(self, report):
+            self.collection_errors += int(report.failed)
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_makereport(self, item, call):
+            outcome = yield
+            report = outcome.get_result()
+            row = self.by_item[item]
+            if report.failed:
+                kind = call.excinfo.type if call.excinfo is not None else None
+                error = kind.__name__ if kind in _FAILURE_TYPES else "OtherFailure"
+                row["status"] = "failed"
+                row["failures"].append(dict(phase=report.when, type=error))
+            elif row["status"] != "failed":
+                if report.skipped:
+                    row["status"] = "xfailed" if hasattr(report, "wasxfail") else "skipped"
+                elif report.when == "call":
+                    row["status"] = "xpassed" if hasattr(report, "wasxfail") else "passed"
+
+    results = Results()
+    # Keep project config, timeout plugins, and test assertions. Do not create
+    # diagnostic artifacts containing full node IDs, tracebacks, or captured streams.
+    sys.path.insert(0, str(Path.cwd()))
+    code = int(pytest.main(["-p", "no:cacheprovider", "-p", "no:junitxml",
+                            "-o", "log_file=", "-o", "log_cli=false", *nodes], plugins=[results]))
+    counts = dict(Counter(row["status"] for row in results.rows))
+    if code == 0 and (not results.rows or counts.get("not_run") or counts.get("failed")):
+        code = 3
+    data = dict(exit_code=code, collected=results.collected, counts=counts,
+                collection_errors=results.collection_errors, cases=results.rows)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return code
+
+
+def _supplement_cli(args):
+    # Select reviewed files or static test names. No pytest options or parameter
+    # values enter the managed command or its diagnostic output.
+    if not args or not all(_TEST_NODE.fullmatch(node) for node in args):
+        print(json.dumps(dict(exit_code=4, error="expected_relative_test_files_or_names")))
+        return 4
+    try:
+        with tempfile.TemporaryDirectory(prefix="mtw-verify-pytest-") as directory:
+            receipt = Path(directory) / "receipt.json"
+            child = subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).resolve()), "_pytest-child", str(receipt), *args],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            code = child.returncode
+            data = (json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file()
+                    else dict(exit_code=code or 3, error="pytest_receipt_missing"))
+    except (OSError, ValueError):
+        data = dict(exit_code=3, error="pytest_receipt_unavailable")
+    print(json.dumps(data))
+    return data["exit_code"]
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args[:1] == ["_pytest-child"]:
+        raise SystemExit(_pytest_receipt(Path(args[1]), args[2:]))
+    if args[:1] == ["pytest-supplement"]:
+        raise SystemExit(_supplement_cli(args[1:]))
+    raise SystemExit("Usage: verify_recipes.py pytest-supplement tests/test_FILE.py [tests/test_OTHER.py::test_CASE ...]")
