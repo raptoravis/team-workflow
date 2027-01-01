@@ -27,6 +27,7 @@ WORLDBOOK_MARKER = "MTW_NATIVE_QA_CONDITIONAL_WORLDBOOK 1"
 PRIVATE_PLAYTEST_MARKER = "MTW_NATIVE_QA_PRIVATE_PLAYTEST 1"
 CABINET_PUBLIC_CATALOG_MARKER = "MTW_NATIVE_QA_CABINET_PUBLIC_CATALOG 1"
 CREATOR_BOT_SKILLS_MARKER = "MTW_NATIVE_QA_CREATOR_BOT_SKILLS 1"
+MIGRATION_GUIDANCE_MARKER = "MTW_NATIVE_QA_MIGRATION_GUIDANCE 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
 H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
 H5_ADVISOR_OFFLINE_PLAYTEST_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_OFFLINE_PLAYTEST 1"
@@ -484,6 +485,8 @@ CABINET_PUBLIC_CATALOG = "cabinet-public-catalog"
 _CABINET_PUBLIC_CATALOG_PATH = ("platform-action-cabinet-settings", "public-catalog")
 CREATOR_BOT_SKILLS = "creator-bot-skills"
 _CREATOR_BOT_SKILLS_PATH = ("local-creator-bots-daemon-workbench", "skills-zip-import-and-project-clone")
+MIGRATION_GUIDANCE = "remote-migration-guidance"
+_MIGRATION_GUIDANCE_PATH = ("backend-startup-migration-guidance", MIGRATION_GUIDANCE)
 
 
 _OFFLINE_ADVISOR_PATH = ("dev-h5-advisor-source-and-playtest", "sandboxed-offline-playtest")
@@ -492,6 +495,10 @@ OFFLINE_ADVISOR_CASE = "h5-advisor-offline-playtest"
 
 def supplemental_case(fid, path, requirements, binding=None):
     """Select a scoped supplemental local suite without altering isolated_case bindings."""
+    if path and (fid, path["id"]) == _MIGRATION_GUIDANCE_PATH:
+        if path.get("profile") == "creator" and not path.get("requires") and not requirements:
+            return MIGRATION_GUIDANCE
+        return None
     if path and (fid, path["id"]) == _CREATOR_BOT_SKILLS_PATH:
         if path.get("profile") == "creator" and not path.get("requires") and not requirements:
             return CREATOR_BOT_SKILLS
@@ -580,7 +587,8 @@ LEGACY_DISPATCH = dict(
                   **{"loopback-assets": "在同 SHA 一次性合成私有草稿中，通过真实 Next.js/FastAPI 双端口及 CLI 拉取素材，核对字节、来源回退与恢复、HTTP 状态、匿名拒绝及令牌撤销；此 CLI 路径不要求创作页面交互。"}),
     fixture_retry=["locked-app-cli-entry", "npc-payoff-refresh", "map-fare-en", "capacity-migration",
                    "historical-reviewed-release", "v3-room-identity", "private-playtest",
-                   "h5-advisor-source-review", "h5-release-sod", "dev-qa-env-gate", OFFLINE_ADVISOR_CASE],
+                   "h5-advisor-source-review", "h5-release-sod", "dev-qa-env-gate", OFFLINE_ADVISOR_CASE,
+                   MIGRATION_GUIDANCE],
     guard_retry=["billing", "campaign", "transfer"],
     recovery={"guest-action-save": "guest", "chapter-travel": "gameplay",
               "legacy-sqlite-migration": "gameplay", "loopback-assets": "creator"},
@@ -707,6 +715,9 @@ def case_bindings(doc):
 
 
 def supplemental_supported(worker, case):
+    if case == MIGRATION_GUIDANCE:
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa")
+                    and worker.get("private_backend_qa") and worker.get("migration_guidance_qa"))
     if case == CREATOR_BOT_SKILLS:
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("creator_bot_skills_qa"))
     if case == CABINET_PUBLIC_CATALOG:

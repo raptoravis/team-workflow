@@ -375,7 +375,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
     common = (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MIGRATION_GUIDANCE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
@@ -468,6 +468,17 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
         return ""
     if key == ("creator-english-copy-punctuation-closure", "fallback-action") and item.get("identifier") != "DOKI-343":
         return ""
+    if key == qa_paths.MIGRATION_GUIDANCE and claim.get("supplemental_case") == key:
+        return _render_qa(
+            '先核验本地 catalog_sha 与 deployed_sha 均为同一完整 SHA，再运行\n'
+            'python "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '--case remote-migration-guidance --expected-sha DEPLOYED_SHA\n'
+            '在凭据排除的临时快照中安装锁定的 Python 依赖，使用独立 SQLite 执行原票的十个 pytest 文件、'
+            '两项上游 Node kill-port 用例及 README 的 Alembic 首启与 PACK_FIXTURE_DIR 验证。'
+            'Node 用例仅使用自身创建的临时回环监听。回读 result.json 核对各阶段通过数和失败证据，'
+            '并在同 SHA 页面完成原票健康检查。单列故障注入及恢复结果，保留原票验收条件。',
+            repo, scripts_dir, python=python,
+        )
     if key == qa_paths.CABINET_PUBLIC_CATALOG and claim.get("supplemental_case") == key:
         return _render_qa(
             '先核验本地 catalog_sha 与 deployed_sha 均为同一完整 SHA，再运行 '

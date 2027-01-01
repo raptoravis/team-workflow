@@ -30,6 +30,7 @@ import qa_sources
 import qa_matrix
 import qa_project
 import project_policy as policy
+from qa_paths import MIGRATION_GUIDANCE
 from setup_workflow import git, repository_id
 from testbot_deploy import DOKI, qa_versions
 from resources import save
@@ -67,6 +68,16 @@ ROOM_IDENTITY = "v3-room-identity"
 DIALOGUE_CONTINUITY = "dialogue-continuity"
 CONDITIONAL_WORLDBOOK = "conditional-worldbook"
 PRIVATE_PLAYTEST = "private-playtest"
+MIGRATION_GUIDANCE_FILES = (
+    "test_lazy_package_exports.py", "test_migration_fuzz_and_parity.py",
+    "test_model_budgets_migration.py", "test_rolling_schema.py", "test_database.py",
+    "test_migration_lock_timeout.py", "test_guest_discovery.py", "test_launch_promo.py",
+    "test_diagnostic_locales.py", "test_user_consent_migration.py",
+)
+MIGRATION_GUIDANCE_NODE_TESTS = (
+    "--kill-port rejects invalid ports before doing any work",
+    "--kill-port only stops the specified TCP listener and exits without launching",
+)
 DEV_QA_ENV_GATE = "dev-qa-env-gate"
 CABINET_PUBLIC_CATALOG = "cabinet-public-catalog"
 CABINET_SAMPLES = ("fresh", "legacy", "precreated", "edited")
@@ -463,7 +474,7 @@ def extraction_layout(repo, sha):
     return qa_project.validate_layout(json.loads(raw, object_pairs_hook=qa_setup._unique)), [qa_project.LAYOUT]
 
 
-def extract(repo, dest, sha, web, *, mobile=False, setup=False):
+def extract(repo, dest, sha, web, *, mobile=False, setup=False, extra_paths=()):
     cfg, paths = extraction_layout(repo, sha)
     assets = git(repo, "--no-replace-objects", "ls-tree", sha, "--", qa_sources.DIRECTORY)
     if git(repo, "--no-replace-objects", "ls-tree", sha, "--", policy.RESOURCES):
@@ -479,6 +490,7 @@ def extract(repo, dest, sha, web, *, mobile=False, setup=False):
         paths.append(qa_project.SERVER)
     if mobile:
         paths.append(cfg["mobile"])
+    paths.extend(extra_paths)
     extract_paths(repo, dest, sha, paths)
 
 
@@ -1999,13 +2011,118 @@ def prepare_matrix_python(backend, root, env, *, receipt=None):
     return python
 
 
+def run_migration_guidance_backend(backend, python, env):
+    report = backend.parent / "migration-guidance.xml"
+    files = ["tests/" + name for name in MIGRATION_GUIDANCE_FILES]
+    args = [python, "-m", "pytest", "-q", "--tb=no", "--disable-warnings", "-o", "junit_family=xunit1",
+            "--basetemp", backend.parent / "migration-pytest", "--junitxml", report, *files]
+    result = run(args, backend, env, timeout=600)
+    tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
+    reported_files = {test.get("file", "").replace("\\", "/") for test in tests}
+    if not (result.returncode == 0 and reported_files == set(files)
+            and not any(test.find(tag) is not None for test in tests for tag in ("failure", "error", "skipped"))):
+        diagnostics = backend_diagnostics(MIGRATION_GUIDANCE, result, tests)
+        diagnostics["missing_files"] = sorted(set(files) - reported_files)
+        diagnostics["failed_files"] = sorted({test.get("file", "").replace("\\", "/") for test in tests
+                                              if any(test.find(tag) is not None for tag in ("failure", "error"))}
+                                             & set(files))
+        diagnostics["skipped_files"] = sorted({test.get("file", "").replace("\\", "/") for test in tests
+                                               if test.find("skipped") is not None} & set(files))
+        raise BackendCheckError(diagnostics)
+    return dict(pytest=len(tests), pytest_files=files)
+
+
+def run_migration_guidance_node(src, env):
+    result = run(["node", "--test", "--test-reporter=tap", "--test-name-pattern=kill-port",
+                  "scripts/run-all.test.mjs"], src, env, timeout=60)
+    output = result.stdout.decode("utf-8", errors="replace")
+    passed = [title for title in re.findall(r"^ok [0-9]+ - ([^\r\n]+)\r?$", output, re.MULTILINE)
+              if " # SKIP" not in title and " # TODO" not in title]
+    if result.returncode != 0 or Counter(passed) != Counter(MIGRATION_GUIDANCE_NODE_TESTS):
+        raise FrontendCheckError(
+            "incomplete kill-port evidence",
+            dict(exit_code=result.returncode,
+                 passed_tests=[name for name in MIGRATION_GUIDANCE_NODE_TESTS if name in passed]),
+        )
+    return dict(node_tests=passed)
+
+
+MIGRATION_GUIDANCE_STARTUP = r"""
+import os
+import sqlite3
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.content import load_content_pack_by_id
+
+try:
+    load_content_pack_by_id("greystone")
+except KeyError:
+    pass
+else:
+    raise AssertionError("fixture unexpectedly available without PACK_FIXTURE_DIR")
+
+os.environ["PACK_FIXTURE_DIR"] = "tests/fixtures/content"
+from app.main import app
+
+with TestClient(app) as client:
+    response = client.get("/api/health")
+    assert response.status_code == 200 and response.json() == {"ok": True}
+    assert load_content_pack_by_id("greystone")["packId"] == "greystone"
+
+with sqlite3.connect(Path("data/mtw-startup.db").resolve()) as database:
+    assert database.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='packs'").fetchone() == ("packs",)
+"""
+
+
+def run_migration_guidance_startup(backend, python, env):
+    data = backend / "data"
+    data.mkdir(exist_ok=True)
+    db = data / "mtw-startup.db"
+    require(not db.exists(), "expected a fresh startup SQLite database")
+    startup_env = dict(env, DATABASE_URL="sqlite:///" + db.as_posix())
+    upgrade = run([python, "-m", "alembic", "upgrade", "head"], backend, startup_env, timeout=120)
+    require(upgrade.returncode == 0 and db.is_file(), "README SQLite upgrade failed")
+    startup = run([python, "-c", MIGRATION_GUIDANCE_STARTUP], backend, startup_env, timeout=60)
+    require(startup.returncode == 0, "README startup or pack fixture check failed")
+    return dict(alembic_upgrade=True, health_status=200, pack_fixture_direct=True)
+
+
+def run_migration_guidance(src, backend, python, env, row):
+    root = src.parent
+    test_env = dict(env, HOME=str(root), USERPROFILE=str(root), PYTHON_DOTENV_DISABLED="1",
+                    PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", REDIS_URL="", REDIS_HOST="")
+    for key in ("APPDATA", "LOCALAPPDATA"):
+        if key in test_env:
+            test_env[key] = str(root)
+    row.update(supplemental_only=True, browser_verified=False)
+    checks = (
+        ("backend", run_migration_guidance_backend, (backend, python, test_env)),
+        ("kill-port", run_migration_guidance_node, (src, test_env)),
+        ("startup", run_migration_guidance_startup, (backend, python, test_env)),
+    )
+    for phase, check, args in checks:
+        print("MTW_ISOLATED_PHASE migration-" + phase, flush=True)
+        try:
+            row.update(check(*args))
+        except (ValueError, OSError, subprocess.TimeoutExpired, ElementTree.ParseError) as exc:
+            failure = phase + ":" + type(exc).__name__
+            row.setdefault("failure", failure)
+            row.setdefault("failures", []).append(failure)
+            if isinstance(exc, (BackendCheckError, FrontendCheckError)):
+                row[phase + "_diagnostics"] = exc.diagnostics
+    row["passed"] = "failure" not in row
+
+
 def execute(repo, cases, *, expected_sha=None):
     supplement = len(cases) == 1 and cases[0] in (
         TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
         LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST,
-        H5_RELEASE_SOD, MAP_FARE_EN, CREATOR_BOT_SKILLS, *BACKEND_ONLY_MATRICES,
+        H5_RELEASE_SOD, MAP_FARE_EN, CREATOR_BOT_SKILLS, MIGRATION_GUIDANCE, *BACKEND_ONLY_MATRICES,
     )
-    project_cases = bool(cases and not set(cases).intersection({*PYTEST, LOCKED_APP_CLI, DOKI_315_CASE}))
+    project_cases = bool(cases and not set(cases).intersection({*PYTEST, LOCKED_APP_CLI,
+                                                                 DOKI_315_CASE, MIGRATION_GUIDANCE}))
     require(supplement or (cases and len(set(cases)) == len(cases)
                            and (set(cases) <= SCOPE.keys() or project_cases and expected_sha)), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
@@ -2016,6 +2133,10 @@ def execute(repo, cases, *, expected_sha=None):
         require(before.get("mode") == "local" and before.get("catalog_sha") == expected_sha
                 and before.get("deployed_sha") == expected_sha,
                 "creator bot skills requires matching managed local source and deployment SHAs")
+    if MIGRATION_GUIDANCE in cases:
+        require(before.get("mode") == "local" and before.get("catalog_sha") == expected_sha
+                and before.get("deployed_sha") == expected_sha,
+                "migration guidance requires matching managed local source and deployment SHAs")
     if before.get("mode") == "project":
         from project_qa import execute as execute_project
         return execute_project(repo, cases, expected_sha, before)
@@ -2024,7 +2145,7 @@ def execute(repo, cases, *, expected_sha=None):
     fixed = set(cases) & (set(FIXED_CASES) | {"publish-diagnostics", LOCKED_APP_CLI})
     require(not fixed or (len(cases) == 1 and expected_sha and before.get("mode") == "local"),
             "fixed paths require one case and the verified managed local deployment SHA")
-    if cases in ([LOCKED_APP_CLI], ["interaction-consent"]) or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES):
+    if cases in ([LOCKED_APP_CLI], ["interaction-consent"], [MIGRATION_GUIDANCE]) or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES):
         return _execute(repo, cases, expected_sha=expected_sha, before=before)
     with test_dependencies(repo, before) as (python, modules):
         return _execute(repo, cases, expected_sha=expected_sha, before=before, python=python, modules=modules)
@@ -2041,7 +2162,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
 def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     fixtures = plan["fixtures"] if plan else None
     needs_python = cases != [LOCKED_APP_CLI]
-    private_python = cases == ["interaction-consent"] or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES)
+    private_python = cases in (["interaction-consent"], [MIGRATION_GUIDANCE]) or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES)
     require(not needs_python or private_python or python.is_file(), "backend test interpreter missing")
     resources = qa_project.resources(policy.revision(repo, before["deployed_sha"], policy.RESOURCES))
     base = repo / resources["evidence"]
@@ -2069,6 +2190,10 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                 require(policy.revision(repo, before["deployed_sha"], policy.CLI), "Missing CLI contract")
                 paths.append(policy.CLI)
             extract_paths(repo, src, before["deployed_sha"], [*paths, qa_setup.PATH])
+        elif cases == [MIGRATION_GUIDANCE]:
+            cfg, _ = extraction_layout(repo, before["deployed_sha"])
+            extract(repo, src, before["deployed_sha"], False, setup=True,
+                    extra_paths=("run-all.mjs", "deploy", cfg["frontend"] + "/src/i18n"))
         else:
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
@@ -2094,6 +2219,9 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                     python = prepare_matrix_python(backend, root, env, receipt=receipt)
                     row["backend_environment"] = receipt
                     phase = "backend"
+                if case == MIGRATION_GUIDANCE:
+                    run_migration_guidance(src, backend, python, env, row)
+                    continue
                 print("MTW_ISOLATED_PHASE backend-tests", flush=True)
                 row.update(run_backend(case, backend, python, env, suite=plan["suites"].get(case) if plan else None))
                 if case == LEGACY_NAME:
@@ -3062,7 +3190,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", action="append", required=True)
-    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange、account-profile、h5-release-sod 必填")
+    parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange、account-profile、h5-release-sod、remote-migration-guidance 必填")
     args = parser.parse_args()
     try:
         if DOKI_315_CASE in args.case:
