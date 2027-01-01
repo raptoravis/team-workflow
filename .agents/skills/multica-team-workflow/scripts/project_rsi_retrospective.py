@@ -1,6 +1,7 @@
 """Selective finished-ticket reviews that drive verified workflow improvements."""
 from collections import Counter
 from datetime import timedelta
+import hashlib
 import subprocess
 
 from native_contract import RUN_TERMINAL, format_utc
@@ -10,18 +11,19 @@ from run_metrics import failure_class, timestamp
 from worker_context import preview
 
 CLOSED = {"done", "cancelled", "canceled"}
-WINDOW = 2 * 86400
+WINDOW = 30 * 86400
 SLOW = 2 * 3600
 PAGE_SIZE = 5
 TIMELINE_LIMIT = 30
 READ_ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError)
+SAMPLE_MODULUS = 10
 
 
 def validate(value):
     fields = {"conclusion", "modification_review", "recovery_review", "improvement", "validation"}
     require(isinstance(value, dict) and set(value) == fields
             and isinstance(value.get("conclusion"), str)
-            and value.get("conclusion") in {"improve", "no_change", "insufficient_evidence"}
+            and value.get("conclusion") in {"improve", "no_change", "insufficient_evidence", "outside_scope"}
             and all(isinstance(value.get(k), str) and 10 <= len(value[k]) <= 1000
                     for k in fields - {"conclusion"}), "复盘缺少修改、恢复流程评估或改进验证方法")
     return {k: preview(v, 1000) for k, v in value.items()}
@@ -31,7 +33,7 @@ def validate_report(answer):
     value = validate(answer.get("retrospective"))
     expected = "patch" if value["conclusion"] == "improve" else "diagnosed"
     require(answer.get("action") == expected and "learning" in answer,
-            "确认需要改进的复盘必须提交工作流补丁和回归测试；无需改进或证据不足时记录诊断")
+            "允许范围内的改进必须提交工作流补丁和回归测试；无需改进、证据不足或超出允许范围时记录诊断")
 
 
 def evidence(state, item, runs, data):
@@ -66,6 +68,12 @@ def evidence(state, item, runs, data):
         reasons.append("abnormal_runs")
     if prior or meta.get("mtw_qa_retry") or meta.get("mtw_qa_resume") or meta.get("mtw_human_action"):
         reasons.append("recovery_history")
+    # A small stable sample catches waste in otherwise successful executions.
+    # The snapshot key keeps repeated scans from changing the selection.
+    if (not reasons and managed and item["status"] == "done"
+            and int(hashlib.sha256(f"{item['id']}:{item.get('created_at')}".encode()).hexdigest(), 16)
+            % SAMPLE_MODULUS == 0):
+        reasons.append("routine_sample")
     if not reasons:
         return None
     rows = managed if len(managed) <= TIMELINE_LIMIT else managed[:15] + managed[-15:]
@@ -174,6 +182,7 @@ def summaries(data):
     completed = {"reviewed", "improved"}
     return dict(total=len(cases), completed=sum(c.get("status") in completed for c in cases),
                 improved=sum(c.get("status") == "improved" for c in cases),
+                needs_maintainer=sum(c.get("status") == "needs_maintainer" for c in cases),
                 pending=sum(c.get("status") not in completed for c in cases),
                 recent=[dict(issue=c["identifier"], at=c["at"], status=c["status"],
                              application=c.get("application"), review=c["report"]["retrospective"])

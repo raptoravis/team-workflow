@@ -1,6 +1,7 @@
 """Finished-ticket reviews drive tested workflow fixes without reopening original tickets."""
 import copy
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -80,11 +81,33 @@ class RetrospectiveContracts(unittest.TestCase):
 
     def test_fast_ordinary_ticket_is_skipped_but_failure_is_reviewed(self):
         self.item["created_at"] = self.at(-10)
+        ordinary = next(str(n) for n in range(1000) if int(hashlib.sha256(
+            f"{n}:{self.item['created_at']}".encode()).hexdigest(), 16) % review.SAMPLE_MODULUS != 0)
+        self.item["id"] = ordinary
+        self.runs[0]["issue_id"] = ordinary
         self.runs[0].update(created_at=self.at(-9), started_at=self.at(-8), completed_at=self.at(-2))
         self.assertIsNone(self.dispatch())
         self.runs[0]["status"] = "failed"
         result = self.dispatch()
         self.assertEqual(result["reasons"], ["abnormal_runs"])
+
+    def test_stable_sample_reviews_fast_success_without_failure_signal(self):
+        self.item["created_at"] = self.at(-10)
+        self.runs[0].update(created_at=self.at(-9), started_at=self.at(-8), completed_at=self.at(-2))
+        sampled = next(str(n) for n in range(1000) if int(hashlib.sha256(
+            f"{n}:{self.item['created_at']}".encode()).hexdigest(), 16) % review.SAMPLE_MODULUS == 0)
+        self.item["id"] = sampled
+        self.runs[0]["issue_id"] = sampled
+        self.assertEqual(review.evidence(self.state, self.item, self.runs, self.data)["reasons"], ["routine_sample"])
+
+    def test_finished_ticket_remains_reviewable_after_two_days(self):
+        self.item.update(created_at=self.at(-4 * 1440), updated_at=self.at(-3 * 1440))
+        self.runs[0].update(created_at=self.at(-4 * 1440), started_at=self.at(-4 * 1440),
+                            completed_at=self.at(-3 * 1440))
+        result = self.dispatch()
+        self.assertEqual(result["created"], "P-1")
+        query = next(c for c in self.calls if c[:2] == ("issue", "list"))
+        self.assertIn(format_utc(self.now - timedelta(seconds=review.WINDOW)), query)
 
     def test_slow_and_recovered_tickets_qualify_without_requiring_both(self):
         result = review.evidence(self.state, self.item, self.runs, self.data)
@@ -102,7 +125,7 @@ class RetrospectiveContracts(unittest.TestCase):
     def test_open_active_foreign_and_expired_tickets_never_dispatch(self):
         original = copy.deepcopy(self.item)
         for changes in (dict(status="in_progress"), dict(project_id="other"), dict(workspace_id="other"),
-                        dict(updated_at=self.at(-2*24*60-1)), dict(updated_at=self.at(1))):
+                        dict(updated_at=self.at(-31*24*60)), dict(updated_at=self.at(1))):
             with self.subTest(changes=changes):
                 self.item = dict(original, **changes)
                 self.assertIsNone(self.dispatch())
@@ -111,14 +134,14 @@ class RetrospectiveContracts(unittest.TestCase):
         self.assertIsNone(self.dispatch())
         self.assertFalse(any(c[:2] == ("autopilot", "trigger") for c in self.calls))
 
-    def test_closed_inventory_query_is_limited_to_two_days(self):
-        self.item["updated_at"] = self.at(-2*24*60-1)
+    def test_closed_inventory_query_is_limited_to_thirty_days(self):
+        self.item["updated_at"] = self.at(-30*24*60-1)
         self.assertIsNone(self.dispatch())
         query = next(c for c in self.calls if c[:2] == ("issue", "list"))
         self.assertEqual(query[query.index("--updated-since") + 1],
-                         format_utc(self.now - timedelta(days=2)))
+                         format_utc(self.now - timedelta(days=30)))
         self.assertFalse(any(c[:2] in {("issue", "get"), ("issue", "runs")} for c in self.calls))
-        self.item["updated_at"] = self.at(-2*24*60+1)
+        self.item["updated_at"] = self.at(-30*24*60+1)
         self.assertIsNotNone(self.dispatch())
 
     def test_unknown_and_unmanaged_history_is_not_failure_evidence(self):
@@ -165,7 +188,7 @@ class RetrospectiveContracts(unittest.TestCase):
     def test_old_page_resets_cursor_so_new_closures_are_not_starved(self):
         self.data["retrospective_offset"] = 100
         self.more = True
-        self.item["updated_at"] = self.at(-2*24*60-1)
+        self.item["updated_at"] = self.at(-30*24*60-1)
         self.assertIsNone(self.dispatch())
         self.assertEqual(self.data["retrospective_offset"], 0)
 
@@ -219,6 +242,18 @@ class RetrospectiveContracts(unittest.TestCase):
         case["report"]["action"] = "diagnosed"
         cases.apply_report(self.home, self.state, self.binding, self.api, "a"*32, case, {}, self.now, lambda: None)
         self.assertEqual((case["status"], case["application"]), ("reviewed", "no_change"))
+        self.assertEqual(self.calls, [])
+
+    def test_protected_controller_improvement_remains_visible_as_maintenance_debt(self):
+        answer = self.answer()
+        answer["retrospective"]["conclusion"] = "outside_scope"
+        answer["retrospective"]["improvement"] = "需要修改禁止由 RSI 自动编辑的控制器，并补失败路径回归测试"
+        case = dict(kind="retrospective", issue="i", identifier="P-1", at=int(self.now.timestamp()),
+                    status="submitted", report=answer)
+        cases.apply_report(self.home, self.state, self.binding, self.api, "a"*32, case, {}, self.now, lambda: None)
+        summary = review.summaries(dict(cases={"a"*32: case}))
+        self.assertEqual((case["status"], summary["needs_maintainer"], summary["pending"]),
+                         ("needs_maintainer", 1, 1))
         self.assertEqual(self.calls, [])
 
     def patch_case(self):
@@ -321,6 +356,16 @@ class RetrospectiveContracts(unittest.TestCase):
         self.assertEqual(result["retrospective"]["created"], "P-1")
         saved = json.loads((self.home / cases.JOURNAL).read_text(encoding="utf8"))
         self.assertEqual(cases.budget_usage(saved, self.now), dict(automatic=0, operator=0, retrospective=1))
+
+    def test_open_queue_cannot_starve_finished_ticket_reviews(self):
+        with patch.object(cases, "check_engineer", return_value=(dict(status="idle"), dict(status="active"))), \
+                patch.object(cases, "open_issues", return_value=[self.item]), \
+                patch.object(cases, "choose", return_value=(self.item, {})), \
+                patch.object(cases, "packet", side_effect=self.packet), \
+                patch("project_rsi_regression.review", return_value=None):
+            result = cases.reconcile(self.home, self.state, self.binding, self.api, {}, self.now,
+                                     scheduled=True, authorize=lambda: None)
+        self.assertEqual(result["retrospective"]["created"], "P-1")
 
     def test_paused_or_busy_scanner_does_not_start_review(self):
         for status, hold in (("working", None), ("idle", "维护"), ("idle", "派单规则已暂停")):

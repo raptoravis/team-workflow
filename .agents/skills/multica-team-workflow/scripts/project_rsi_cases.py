@@ -555,7 +555,9 @@ def apply_report(home, state, b, api, key, case, report, now, authorize):
     if case.get("kind") == "retrospective":
         retrospective.validate_report(answer)
         if answer["action"] == "diagnosed":
-            case.update(status="reviewed", application=answer["retrospective"]["conclusion"], reviewed_at=now.isoformat())
+            conclusion = answer["retrospective"]["conclusion"]
+            case.update(status="needs_maintainer" if conclusion == "outside_scope" else "reviewed",
+                        application=conclusion, reviewed_at=now.isoformat())
             repair_git.cleanup_unused(case_dir(home, key))
             return
     item = api("issue", "get", case["issue"])
@@ -1219,10 +1221,18 @@ def reconcile(home, state, binding, api, report, now, *, scheduled, authorize, o
     if evidence:
         summary["regression"] = evidence
         save(home / JOURNAL, data)
+    # Give finished-ticket learning a bounded turn even while the open queue is
+    # continuously nonempty. Explicit operator work and holds keep priority.
+    if (batch is None and not explicit and not untargeted and not report.get("hold")
+            and (not selected or now.timestamp() - data.get("retrospective_scan_at", 0) >= 3600)):
+        data["retrospective_scan_at"] = int(now.timestamp())
+        result = retrospective.dispatch(home, state, binding, data, api, now, authorize)
+        save(home / JOURNAL, data)
+        if result:
+            summary["retrospective"] = result
+            if result.get("created"):
+                return summary
     if not selected:
-        if batch is None and not explicit and not untargeted and not report.get("hold"):
-            if result := retrospective.dispatch(home, state, binding, data, api, now, authorize):
-                summary["retrospective"] = result
         return summary
     item, detail = selected
     is_operator = (explicit and focus["issue"] == item["id"]) or untargeted

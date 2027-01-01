@@ -161,6 +161,20 @@ class LearningContracts(unittest.TestCase):
             self.assertEqual(result["root_cause_history"]["groups"][0]["occurrences"], 2)
             self.assertEqual(list(home.iterdir()), [])
 
+    def test_retrospective_worker_receives_project_wide_recurring_roots(self):
+        current = self.case("current", kind="retrospective", report={},
+                            packet=dict(cause="finished_ticket_review", facts={}))
+        data = self.data(current, self.case("1"), self.case("2"))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            with patch.object(worker, "installed_home", return_value=home), \
+                    patch.object(worker, "authorize", return_value=(self.state, {}, {}, data, ("0"*32, current))), \
+                    patch.object(worker.api, "cli", return_value=dict(autopilot=dict(status="active"))), \
+                    patch("builtins.print") as output:
+                self.assertEqual(worker.main(["context"]), 0)
+            result = json.loads(output.call_args.args[0])
+            self.assertEqual(result["root_cause_history"]["groups"][0]["occurrences"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
