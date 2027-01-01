@@ -141,6 +141,7 @@ def create_manual(cli, workspace, project, scope, title, body, *, priority=None,
     return fresh
 
 
+@multica_api.restore_api_context
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace-id", "--workspace", dest="workspace_id", required=True)

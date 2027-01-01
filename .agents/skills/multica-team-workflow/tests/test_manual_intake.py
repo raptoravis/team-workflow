@@ -159,6 +159,33 @@ class ManualIntakeTests(unittest.TestCase):
         self.assertEqual(row["priority"], "urgent")
         self.assertIn(CREATOR_ROUTE_LABEL, issue_labels(row))
 
+    def test_cli_restores_caller_workspace_and_profile_on_success_and_error(self):
+        api = issue_intake.multica_api
+        self.addCleanup(api.workspace_id.reset, api.workspace_id.set("outer-workspace"))
+        self.addCleanup(api.profile.reset, api.profile.set("outer-profile"))
+        args = ["--workspace-id", "ws-1", "--profile", "work", "--project", "proj-1",
+                "--scope", self.cli.scope, "--title", "mtw:[feature] 保存", "--description-stdin"]
+
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                def create(*args, **kwargs):
+                    self.assertEqual(api.workspace_id.get(), "ws-1")
+                    self.assertEqual(api.profile.get(), "work")
+                    if fail:
+                        raise RuntimeError("intake failed")
+                    return {"id": "issue-1"}
+
+                with patch.object(issue_intake, "create_manual", side_effect=create), \
+                        patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"description"))), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "intake failed"):
+                            issue_intake.main(args)
+                    else:
+                        issue_intake.main(args)
+                self.assertEqual(api.workspace_id.get(), "outer-workspace")
+                self.assertEqual(api.profile.get(), "outer-profile")
+
 
 if __name__ == "__main__":
     unittest.main()

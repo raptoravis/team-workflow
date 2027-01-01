@@ -1,4 +1,4 @@
-"""Owner-reviewed diagnostic wakeups for an otherwise unchanged QA handoff."""
+"""Owner-reviewed diagnostic runs for an otherwise unchanged QA handoff."""
 
 import hashlib
 import json
@@ -27,33 +27,52 @@ def snapshot(api, item, claim, runs, owner):
     later = sorted((r for r in runs if r["id"] != origin["id"]
                     and time_of(r["created_at"]) >= time_of(origin["created_at"])),
                    key=lambda r: time_of(r["created_at"]))
-    _require(0 < len(later) <= 8 and all(r.get("status") in RUN_TERMINAL for r in runs)
+    _require(0 < len(later) <= 16 and all(r.get("status") in RUN_TERMINAL for r in runs)
              and all(r.get("status") == "completed" for r in later),
              "存在活动、失败或未核对的 Run")
     results = []
     for run in later:
         attribution = run.get("attribution") or {}
         evidence = attribution.get("evidence") or {}
-        wakeup_id = run.get("wakeup_id")
+        source = attribution.get("source")
+        reference = run.get("wakeup_id") if source == "trigger_owner" else run.get("trigger_comment_id")
         # A separately authorized diagnostic agent may share the original runtime.
         _require(run.get("workspace_id") == item.get("workspace_id") and run.get("issue_id") == item["id"]
                  and isinstance(run.get("agent_id"), str) and run["agent_id"]
                  and run.get("runtime_id") == origin.get("runtime_id")
                  and run.get("completed_at") and time_of(run["created_at"]) > time_of(origin["completed_at"])
-                 and attribution.get("source") == "trigger_owner" and attribution.get("precise") is True
+                 and source in ("trigger_owner", "direct_human") and attribution.get("precise") is True
                  and (attribution.get("initiator") or {}).get("id") == owner
                  and (attribution.get("originator") or {}).get("id") == owner
-                 and evidence == {"kind": "issue_wakeup", "ref_id": wakeup_id}
-                 and isinstance(wakeup_id, str) and wakeup_id, "诊断 Run 来源不符")
-        wakeup = api("issue", "wakeup", "get", item["id"], wakeup_id)
-        _require(wakeup.get("id") == wakeup_id and wakeup.get("workspace_id") == item["workspace_id"]
-                 and wakeup.get("issue_id") == item["id"] and wakeup.get("agent_id") == run["agent_id"]
-                 and wakeup.get("created_by") == owner and wakeup.get("source_task_id") is None
-                 and wakeup.get("kind") == "at" and wakeup.get("mode") == "once"
-                 and wakeup.get("revision") == 1 and wakeup.get("enabled") is False
-                 and wakeup.get("fire_count") == 1 and wakeup.get("last_task_id") == run["id"]
-                 and wakeup.get("last_task_status") == "completed" and not wakeup.get("last_error"),
-                 "诊断唤醒来源不符")
+                 and isinstance(reference, str) and reference, "诊断 Run 来源不符")
+        if source == "trigger_owner":
+            _require(evidence == {"kind": "issue_wakeup", "ref_id": reference}, "诊断唤醒来源不符")
+            trigger = api("issue", "wakeup", "get", item["id"], reference)
+            _require(trigger.get("id") == reference and trigger.get("workspace_id") == item["workspace_id"]
+                     and trigger.get("issue_id") == item["id"] and trigger.get("agent_id") == run["agent_id"]
+                     and trigger.get("created_by") == owner and trigger.get("source_task_id") is None
+                     and trigger.get("kind") == "at" and trigger.get("mode") == "once"
+                     and trigger.get("revision") == 1 and trigger.get("enabled") is False
+                     and trigger.get("fire_count") == 1 and trigger.get("last_task_id") == run["id"]
+                     and trigger.get("last_task_status") == "completed" and not trigger.get("last_error"),
+                     "诊断唤醒来源不符")
+            trigger_fields = ("id", "workspace_id", "issue_id", "agent_id", "created_by", "kind", "mode",
+                              "revision", "enabled", "fire_count", "last_task_id", "last_task_status",
+                              "source_task_id", "instruction", "created_at", "updated_at")
+        else:
+            _require(not run.get("wakeup_id") and evidence == {"kind": "comment", "ref_id": reference},
+                     "诊断评论来源不符")
+            rows = api("issue", "comment", "list", item["id"], "--thread", reference, "--tail", "0")
+            matches = [r for r in rows if r.get("id") == reference and r.get("issue_id") == item["id"]]
+            _require(len(matches) == 1, "诊断评论不存在")
+            trigger = matches[0]
+            _require(trigger.get("author_type") in ("member", "user") and trigger.get("author_id") == owner
+                     and not trigger.get("parent_id") and not trigger.get("source_task_id")
+                     and not trigger.get("deleted_at") and trigger.get("revision") == 1
+                     and trigger.get("created_at") and time_of(trigger["created_at"]) <= time_of(run["created_at"]),
+                     "诊断评论来源不符")
+            trigger_fields = ("id", "issue_id", "author_type", "author_id", "parent_id", "source_task_id",
+                              "revision", "content", "created_at", "updated_at", "attachments", "deleted_at")
         messages = api("issue", "run-messages", run["id"])
         if isinstance(messages, dict):
             _require(not any(messages.get(k) for k in ("has_more", "truncated", "next_cursor")),
@@ -69,12 +88,9 @@ def snapshot(api, item, claim, runs, owner):
             seq = message["seq"]
         fields = ("id", "issue_id", "workspace_id", "agent_id", "runtime_id", "status",
                   "created_at", "completed_at", "wakeup_id", "attribution")
-        wake_fields = ("id", "workspace_id", "issue_id", "agent_id", "created_by", "kind", "mode",
-                       "revision", "enabled", "fire_count", "last_task_id", "last_task_status",
-                       "source_task_id", "instruction", "created_at", "updated_at")
-        results.append(dict(run=run["id"], wakeup=wakeup_id, digest=_digest({
+        results.append(dict(run=run["id"], wakeup=reference, digest=_digest({
             "run": {k: run.get(k) for k in fields},
-            "wakeup": {k: wakeup.get(k) for k in wake_fields},
+            "wakeup": {k: trigger.get(k) for k in trigger_fields},
             "messages": messages,
         })))
     return origin, results

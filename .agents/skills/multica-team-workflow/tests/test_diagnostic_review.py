@@ -33,6 +33,8 @@ class DiagnosticReview(unittest.TestCase):
                               output='{"binding":"unavailable"}')]
         self.comment = dict(issue_id="issue", author_type="member", author_id="owner",
                             revision=1, created_at=ts(-2), content="")
+        self.trigger = dict(id="trigger", issue_id="issue", author_type="member", author_id="owner",
+                            revision=1, created_at=ts(-6), content="Inspect the same issue")
         self.runs = [self.origin, self.run]
 
     def api(self, *args):
@@ -40,6 +42,8 @@ class DiagnosticReview(unittest.TestCase):
             return copy.deepcopy(self.wakeup)
         if args == ("issue", "run-messages", "diag"):
             return copy.deepcopy(self.messages)
+        if args == ("issue", "comment", "list", "issue", "--thread", "trigger", "--tail", "0"):
+            return [copy.deepcopy(self.trigger)]
         raise AssertionError(args)
 
     def attest(self):
@@ -68,6 +72,19 @@ class DiagnosticReview(unittest.TestCase):
         self.run["agent_id"] = self.wakeup["agent_id"] = "local-diagnostic-agent"
         self.attest()
         self.assertEqual(self.check()[1][0]["run"], "diag")
+
+    def test_owner_comment_trigger_requires_the_unchanged_authorized_root(self):
+        self.run.update(wakeup_id=None, trigger_comment_id="trigger")
+        self.run["attribution"].update(source="direct_human", evidence={"kind": "comment", "ref_id": "trigger"})
+        self.attest()
+        self.assertEqual(self.check()[1][0]["wakeup"], "trigger")
+        self.trigger["content"] = "Changed after the review"
+        with self.assertRaises(ValueError):
+            self.check()
+        self.trigger["content"] = "Inspect the same issue"
+        self.trigger["author_id"] = "other"
+        with self.assertRaises(ValueError):
+            self.check()
 
     def test_owner_review_rejects_changed_trace_or_wakeup(self):
         for target, change in (
