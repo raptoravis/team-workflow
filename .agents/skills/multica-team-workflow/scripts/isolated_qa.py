@@ -3143,6 +3143,21 @@ def run_paired_grants_browser(src, python, env, sha, *, package_preview=False):
         _stop_process_tree(backend)
 
 
+def _check_creator_zip_denials(client, headers, source):
+    """Only add an invalid member to a valid synthetic archive, never extract it."""
+    statuses = {}
+    for case, member in (("restricted_file", ".env"), ("outside_root", "../outside.md")):
+        stream = io.BytesIO(source.read_bytes())
+        with zipfile.ZipFile(stream, "a") as archive:
+            archive.writestr(member, b"synthetic blocked entry")
+        response = client.post("/api/creator/bots/skills/upload-zip", headers=headers,
+                               files={"file": ("invalid.zip", stream.getvalue(), "application/zip")})
+        require(response.status_code == 422 and response.json()["detail"]["code"] == "bot_skill_zip_invalid",
+                "invalid ZIP rejection not verified")
+        statuses[case] = response.status_code
+    return statuses
+
+
 def serve_creator_bot_skills(src, sha):
     """Prepare the real app with an isolated owner, collaborator and outsider."""
     from contextlib import redirect_stdout
@@ -3225,6 +3240,7 @@ def serve_creator_bot_skills(src, sha):
                 require(heartbeat.status_code == 200, "creator fixture runtime registration failed")
 
             owner_headers = {"Authorization": "Bearer " + accounts["owner"]["token"]}
+            denials = _check_creator_zip_denials(client, owner_headers, zip_path)
             runtimes = client.get("/api/creator/bots/runtimes", headers=owner_headers)
             require(runtimes.status_code == 200, "creator fixture runtimes unavailable")
             registered = runtimes.json()["runtimes"]
@@ -3243,7 +3259,8 @@ def serve_creator_bot_skills(src, sha):
                 listener.bind(("127.0.0.1", 0))
                 listener.listen(128)
                 config = dict(port=listener.getsockname()[1], sha=sha, accounts=accounts,
-                              bot=shared.json()["bot"], zipPath=str(zip_path), skillFile=skill_file)
+                              bot=shared.json()["bot"], zipPath=str(zip_path), skillFile=skill_file,
+                              invalid_zip=denials)
                 sys.__stdout__.write(json.dumps(config) + "\n")
                 sys.__stdout__.flush()
                 server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False,
@@ -3298,6 +3315,8 @@ def run_creator_bot_skills_browser(src, python, env, sha):
         config = json.loads(startup[0])
         require(config["sha"] == sha and type(config["port"]) is int and 1023 < config["port"] <= 65535,
                 "creator fixture identity mismatch")
+        denials = config.pop("invalid_zip", None)
+        require(denials == {"restricted_file": 422, "outside_root": 422}, "missing ZIP rejection evidence")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -3325,7 +3344,7 @@ def run_creator_bot_skills_browser(src, python, env, sha):
                              "share", "outsider", "clone", "observations"):
                 phase = "browser"
             raise FrontendCheckError("creator skills browser execution failed", {"phase": phase})
-        return validate_creator_bot_skills_browser(proof, sha)
+        return dict(validate_creator_bot_skills_browser(proof, sha), invalid_zip=denials)
     finally:
         _stop_process_tree(next_server)
         _stop_process_tree(backend)

@@ -586,7 +586,8 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             '核对 cases 与 frontend_cases，记录技能创建、编辑、导入、含 .env 的 ZIP 返回 422、克隆剥离及陌生账号拒绝的实际结果。'
             '该命令还会启动一次性的同 SHA 创作工作台，用三个隔离浏览器会话复验创建、编辑、导入、共享和克隆。'
             '核对 browser 回执中的文件内容、克隆人设与权限隔离、未捕获异常、console error 和非预期 4xx/5xx。'
-            '将陌生账号拒绝和后续协作者成功单列。越界 ZIP 拒绝仍需受管证据；缺项继续报告暂缓。',
+            '核对 browser.invalid_zip 中 restricted_file 与 outside_root 均为 422，确认受限文件和越界路径都被拒绝。'
+            '将随后合法 ZIP 导入、陌生账号拒绝和协作者成功单列。缺项继续报告暂缓。',
             repo, scripts_dir, python=python,
         )
     procedure = handbook[1].get(key)

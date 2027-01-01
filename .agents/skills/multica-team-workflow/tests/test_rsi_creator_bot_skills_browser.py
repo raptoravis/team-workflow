@@ -1,4 +1,7 @@
+import io
 from pathlib import Path
+import tempfile
+import zipfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -26,6 +29,31 @@ RECEIPT = {
 
 
 class CreatorBotSkillsBrowserTests(unittest.TestCase):
+    def test_invalid_archives_preserve_the_control_and_need_both_specific_rejections(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "valid.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("SKILL.md", "# Fixture")
+                archive.writestr("docs/tone.md", "Short")
+            original = source.read_bytes()
+            client = Mock()
+            response = client.post.return_value
+            response.status_code = 422
+            response.json.return_value = {"detail": {"code": "bot_skill_zip_invalid"}}
+            self.assertEqual(runner._check_creator_zip_denials(client, {}, source),
+                             {"restricted_file": 422, "outside_root": 422})
+            self.assertEqual(client.post.call_count, 2)
+            for call, bad in zip(client.post.call_args_list, [".env", "../outside.md"]):
+                with zipfile.ZipFile(io.BytesIO(call.kwargs["files"]["file"][1])) as archive:
+                    self.assertEqual(archive.namelist(), ["SKILL.md", "docs/tone.md", bad])
+                    self.assertEqual(archive.read("docs/tone.md"), b"Short")
+            self.assertEqual(source.read_bytes(), original)
+            for status, code in ((403, "bot_skill_zip_invalid"), (422, "missing_file"), (201, "")):
+                response.status_code = status
+                response.json.return_value = {"detail": {"code": code}}
+                with self.assertRaises(ValueError):
+                    runner._check_creator_zip_denials(client, {}, source)
+
     def test_complete_version_matched_browser_evidence_is_accepted(self):
         self.assertEqual(runner.validate_creator_bot_skills_browser(RECEIPT, SHA), RECEIPT)
 

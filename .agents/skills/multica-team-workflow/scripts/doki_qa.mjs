@@ -181,7 +181,7 @@ export async function runCreatorBotSkillsBrowser(config, setPhase) {
 
   setPhase('chromium-startup')
   const browser = await chromium.launch({
-    args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND'],
+    args: ['--no-proxy-server', '--host-resolver-rules=EXCLUDE 127.0.0.1, MAP * ~NOTFOUND'],
   })
   try {
     setPhase('identities')
@@ -200,6 +200,7 @@ export async function runCreatorBotSkillsBrowser(config, setPhase) {
           ],
           origins: [{ origin, localStorage: [
             { name: 'dokiworlds:session-snapshot', value: JSON.stringify({ sessionId: session, user }) },
+            { name: 'dokiworlds:posthog-capture', value: '0' },
           ] }],
         },
       })
@@ -286,7 +287,7 @@ export async function runCreatorBotSkillsBrowser(config, setPhase) {
     const ownerBoot = await owner.request(creatorBotsPath + '/bootstrap')
     equal(ownerBoot.status === 200 && ownerBoot.data.runtimes.length === 1)
     const { id: runtime } = ownerBoot.data.runtimes[0]
-    const imported = await observed(page, creatorBotsPath + '/runtimes/' + runtime + '/local-skills/import',
+    const imported = await observed(page, creatorBotsPath + '/runtimes/' + encodeURIComponent(runtime) + '/local-skills/import',
       'POST', 201, () => modal.getByTestId('import-local-skill-mtw-local-skill').click())
     const localText = '---\nname: mtw-local-skill\ndescription: Imported local skill (mtw-local-skill).\n---\n\n# MTW local skill\n'
     equal(creatorBotSkillFilesMatch(imported.skill, localText, skillFile))
