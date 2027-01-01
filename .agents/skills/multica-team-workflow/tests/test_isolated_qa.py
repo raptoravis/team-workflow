@@ -40,7 +40,7 @@ class Sandbox(unittest.TestCase):
 
     def test_backend_matrices_never_wait_for_managed_frontend(self):
         sha='a'*40
-        with (patch.object(runner,'versions',return_value=dict(mode='local',deployed_sha=sha)),
+        with (patch.object(runner,'versions',return_value=dict(mode='local',deployed_sha=sha,catalog_sha=sha)),
               patch.object(runner,'test_dependencies') as dependencies,
               patch.object(runner,'_execute',return_value={'passed':True}) as execute):
             for case in runner.BACKEND_ONLY_MATRICES:

@@ -397,8 +397,8 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
     common = (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MIGRATION_GUIDANCE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
-        f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n{qa_paths.DEV_QA_PAIRED_GRANTS_MARKER}\n{qa_paths.H5_PHONE_LOBBY_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MIGRATION_GUIDANCE_MARKER}\n{qa_paths.PACK_SEED_MIGRATION_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
+        f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n{qa_paths.DEV_QA_PAIRED_GRANTS_MARKER}\n{qa_paths.H5_PHONE_LOBBY_MARKER}\n{qa_paths.H5_PACKAGE_VALIDATION_MARKER}\n"
         f"{qa_paths.SUPPLIES_LOCALIZATION_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
@@ -491,6 +491,19 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
         return ""
     if key == ("creator-english-copy-punctuation-closure", "fallback-action") and item.get("identifier") != "DOKI-343":
         return ""
+    if key == qa_paths.PACK_SEED_MIGRATION and claim.get("supplemental_case") == key:
+        return _render_qa(
+            '核对目标派单 SHA 与受管本地版本，再确认 catalog_sha 与 deployed_sha 一致且为完整 SHA。'
+            '若版本更新，核对原票用例和 0005 迁移在两版之间是否有变更，并解释验证范围。\n'
+            'python "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '--case pack-seed-migration --expected-sha DEPLOYED_SHA\n'
+            '回读 result.json 中两个参数场景、DATABASE_URL 保持及 SQLite 连接关闭的结果。'
+            '单列 GREYSTONE 主键冲突和冲突后原记录保留证据。'
+            '迁移用例直接操作 SQLite，无页面或 HTTP 调用。'
+            '按原票另外在同 SHA 受管页面记录未捕获异常、console error 和非预期 4xx/5xx。'
+            '页面前提缺失时记录未验证项，保留原票验收条件。',
+            repo, scripts_dir, python=python,
+        )
     if key == qa_paths.MIGRATION_GUIDANCE and claim.get("supplemental_case") == key:
         return _render_qa(
             '先核验本地 catalog_sha 与 deployed_sha 均为同一完整 SHA，再运行\n'
@@ -512,6 +525,17 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             '用同 SHA 的已核验文件复跑 node --test scripts/dev-qa-identities.test.mjs。'
             '用同版受管合成身份检查实际页面的未捕获错误、console error 及非预期 4xx/5xx。'
             '页面前提缺失时保留为未验证，沿用原票验收条件。',
+            repo, scripts_dir, python=python,
+        )
+    if key == qa_paths.H5_PACKAGE_VALIDATION and claim.get("supplemental_case") == key:
+        return _render_qa(
+            '核验受管本地 catalog_sha 与 deployed_sha 为同一完整 SHA，然后运行 '
+            '\npython "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '--case h5-package-validation --expected-sha DEPLOYED_SHA\n'
+            '记录 HTML 与 ZIP 原始文件字节、上传摘要、超出条目或解包大小后的 422、作品列表及恢复结果。'
+            'Windows 文件锁仅供单进程合成夹具。另保留同 SHA CLI 请求记录，按原票用受管同版预览入口'
+            '检查页面异常、console error 与非预期 4xx/5xx。隔离回执只覆盖候选服务文件层，'
+            '预览入口缺失时将 HTTP 和页面验收列为待补。故障注入和恢复单列。',
             repo, scripts_dir, python=python,
         )
     if key == qa_paths.SUPPLIES_LOCALIZATION and claim.get("supplemental_case") == key:

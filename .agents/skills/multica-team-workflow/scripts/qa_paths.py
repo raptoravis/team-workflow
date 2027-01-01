@@ -28,8 +28,10 @@ PRIVATE_PLAYTEST_MARKER = "MTW_NATIVE_QA_PRIVATE_PLAYTEST 1"
 CABINET_PUBLIC_CATALOG_MARKER = "MTW_NATIVE_QA_CABINET_PUBLIC_CATALOG 1"
 CREATOR_BOT_SKILLS_MARKER = "MTW_NATIVE_QA_CREATOR_BOT_SKILLS 1"
 MIGRATION_GUIDANCE_MARKER = "MTW_NATIVE_QA_MIGRATION_GUIDANCE 1"
+PACK_SEED_MIGRATION_MARKER = "MTW_NATIVE_QA_PACK_SEED_MIGRATION 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
 DEV_QA_PAIRED_GRANTS_MARKER = "MTW_NATIVE_QA_DEV_QA_PAIRED_GRANTS 1"
+H5_PACKAGE_VALIDATION_MARKER = "MTW_NATIVE_QA_H5_PACKAGE_VALIDATION 1"
 H5_PHONE_LOBBY_MARKER = "MTW_NATIVE_QA_H5_PHONE_LOBBY 1"
 SUPPLIES_LOCALIZATION_MARKER = "MTW_NATIVE_QA_SUPPLIES_LOCALIZATION 1"
 H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
@@ -492,6 +494,10 @@ CREATOR_BOT_SKILLS = "creator-bot-skills"
 _CREATOR_BOT_SKILLS_PATH = ("local-creator-bots-daemon-workbench", "skills-zip-import-and-project-clone")
 MIGRATION_GUIDANCE = "remote-migration-guidance"
 _MIGRATION_GUIDANCE_PATH = ("backend-startup-migration-guidance", MIGRATION_GUIDANCE)
+PACK_SEED_MIGRATION = "pack-seed-migration"
+_PACK_SEED_MIGRATION_PATH = ("backend-startup-migration-guidance", PACK_SEED_MIGRATION)
+H5_PACKAGE_VALIDATION = "h5-package-validation"
+_H5_PACKAGE_VALIDATION_PATH = ("doki-cli-private-h5-preview", "package-validation")
 H5_PHONE_LOBBY = "h5-phone-lobby"
 SUPPLIES_LOCALIZATION = "supplies-localization"
 _SUPPLIES_LOCALIZATION_PATH = ("supplies-bundle-localization-trade", "localization")
@@ -510,9 +516,9 @@ def supplemental_case(fid, path, requirements, binding=None):
                 and path.get("requires") == [] and not requirements):
             return SUPPLIES_LOCALIZATION
         return None
-    if path and (fid, path["id"]) == _MIGRATION_GUIDANCE_PATH:
+    if path and (fid, path["id"]) in {_MIGRATION_GUIDANCE_PATH, _PACK_SEED_MIGRATION_PATH}:
         if path.get("profile") == "creator" and not path.get("requires") and not requirements:
-            return MIGRATION_GUIDANCE
+            return path["id"]
         return None
     if path and (fid, path["id"]) == _CREATOR_BOT_SKILLS_PATH:
         if path.get("profile") == "creator" and not path.get("requires") and not requirements:
@@ -528,6 +534,10 @@ def supplemental_case(fid, path, requirements, binding=None):
         # The original ticket is policy-pinned, but predates this fixed adapter.
         if binding is not None and path.get("profile") == "creator" and not path.get("requires") and not requirements:
             return DEV_QA_PAIRED_GRANTS
+        return None
+    if path and (fid, path["id"]) == _H5_PACKAGE_VALIDATION_PATH:
+        if binding is not None and path.get("profile") == "creator" and not path.get("requires") and not requirements:
+            return H5_PACKAGE_VALIDATION
         return None
     if binding is not None:
         # The pinned Doki manifest predates this adapter.
@@ -745,6 +755,8 @@ def supplemental_supported(worker, case):
     if case == MIGRATION_GUIDANCE:
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa")
                     and worker.get("private_backend_qa") and worker.get("migration_guidance_qa"))
+    if case == PACK_SEED_MIGRATION:
+        return bool(worker.get("private_backend_qa") and worker.get("pack_seed_migration_qa"))
     if case == CREATOR_BOT_SKILLS:
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("creator_bot_skills_qa"))
     if case == CABINET_PUBLIC_CATALOG:
@@ -779,6 +791,8 @@ def supplemental_supported(worker, case):
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("account_profile_qa"))
     if case == "dev-qa-env-gate":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("dev_qa_env_gate_qa"))
+    if case == H5_PACKAGE_VALIDATION:
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_package_validation_qa"))
     if case == H5_PHONE_LOBBY:
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_phone_lobby_qa"))
     if case == "h5-release-sod":

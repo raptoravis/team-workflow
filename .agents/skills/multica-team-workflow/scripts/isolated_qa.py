@@ -30,7 +30,7 @@ import qa_sources
 import qa_matrix
 import qa_project
 import project_policy as policy
-from qa_paths import MIGRATION_GUIDANCE, SUPPLIES_LOCALIZATION
+from qa_paths import H5_PACKAGE_VALIDATION, MIGRATION_GUIDANCE, PACK_SEED_MIGRATION, SUPPLIES_LOCALIZATION
 from setup_workflow import git, repository_id
 from testbot_deploy import DOKI, qa_versions
 from resources import save
@@ -171,6 +171,7 @@ H5_ADVISOR_SOURCE_REVIEW = "h5-advisor-source-review"
 BACKEND_ONLY_MATRICES = frozenset({
     CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY,
     CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST, DEV_QA_ENV_GATE, DEV_QA_PAIRED_GRANTS, CABINET_PUBLIC_CATALOG,
+    PACK_SEED_MIGRATION,
 })
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
@@ -409,7 +410,11 @@ H5_ADVISOR_FRONTEND_TESTS = (
     "scopes a consultation to the selected revision and resubmits reviewed evidence on follow-up",
     "rejects a reply referring to another candidate",
 )
+PACK_SEED_TEST = "test_0005_reads_only_seed_candidates_and_matches_exact_ids"
+PACK_SEED_CASES = tuple(f"{PACK_SEED_TEST}[{seed}]" for seed in ("greystone", "GREYSTONE"))
+
 FIXED_CASES = {
+    PACK_SEED_MIGRATION: PACK_SEED_CASES,
     "interaction-consent": ("test_consent_flow[refuse]", "test_consent_flow[agree]",
                             "test_consent_controls_real_delivery_and_replay_cannot_duplicate",
                             "test_consent_http_owner_replay_and_untrusted_response_rejection",
@@ -458,6 +463,7 @@ PYTEST = {
         f"{file}::{name}" for file, names in DEV_QA_PAIRED_GRANTS_NODES.items() for name in names
     ],
     CABINET_PUBLIC_CATALOG: [CABINET_TEST_FILE],
+    PACK_SEED_MIGRATION: ["test_identity_migration.py::" + name for name in PACK_SEED_CASES],
     CREATOR_BOT_SKILLS: ["test_authoring_bots.py::" + name for name in CREATOR_BOT_SKILLS_BACKEND],
     H5_RELEASE_SOD: [
         "test_h5_release.py",
@@ -1286,7 +1292,7 @@ def case_plan(repo, sha):
         qa_matrix.validate(doc)
     else:
         # Before stable IDs were introduced the only coverage authority was the historical test list.
-        manifest_cases = PYTEST.keys() - {DEV_QA_PAIRED_GRANTS, H5_PHONE_LOBBY}
+        manifest_cases = PYTEST.keys() - {DEV_QA_PAIRED_GRANTS, H5_PHONE_LOBBY, PACK_SEED_MIGRATION}
         require(isinstance(suites, dict) and (
             manifest_cases - {H5_ADVISOR_OFFLINE_PLAYTEST, CABINET_PUBLIC_CATALOG, CREATOR_BOT_SKILLS})
                 <= suites.keys() <= PYTEST.keys(), "incomplete QA matrix")
@@ -1403,9 +1409,47 @@ def _cabinet_catalog_proof(path):
     return by_sample
 
 
+PACK_SEED_CLEANUP_PLUGIN = """
+import os
+import sqlite3
+
+import pytest
+from sqlalchemy import event
+
+
+@pytest.fixture(autouse=True)
+def observe_pack_seed_cleanup(request, monkeypatch):
+    baseline = os.environ["DATABASE_URL"]
+    monkeypatch.setenv("DATABASE_URL", baseline)
+    connections = []
+    create_engine = request.module.create_engine
+
+    def observe_engine(*args, **kwargs):
+        engine = create_engine(*args, **kwargs)
+
+        @event.listens_for(engine, "connect")
+        def remember(connection, _record):
+            assert isinstance(connection, sqlite3.Connection)
+            connections.append(connection)
+
+        return engine
+
+    monkeypatch.setattr(request.module, "create_engine", observe_engine)
+    yield
+    assert os.environ.get("DATABASE_URL") == baseline, "DATABASE_URL changed"
+    assert connections, "migration did not open a SQLite connection"
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connection.cursor()
+"""
+
+
 def run_backend(case, backend, python, env, *, suite=None):
     spec = qa_matrix.current.get()
     test_root = spec.get("backend_root", "tests")
+    if case == PACK_SEED_MIGRATION:
+        # The managed adapter owns the exact selection and evidence for this ticket.
+        suite = None
     if case == CABINET_PUBLIC_CATALOG:
         with (backend / test_root / CABINET_TEST_FILE).open("x", encoding="utf8") as fixture:
             fixture.write(CABINET_TEST_SOURCE)
@@ -1511,6 +1555,12 @@ def run_backend(case, backend, python, env, *, suite=None):
             require(not proof.exists(), "stale cabinet catalog proof")
             env["MTW_CABINET_PROOF"] = str(proof)
             args.extend(["--basetemp", backend.parent / "cabinet-catalog-data"])
+        if case == PACK_SEED_MIGRATION:
+            plugin = "mtw_pack_seed_cleanup"
+            with (backend / f"{plugin}.py").open("x", encoding="utf8") as target:
+                target.write(PACK_SEED_CLEANUP_PLUGIN)
+            # This self-contained migration test uses no application fixtures.
+            args.extend(["--noconftest", "-p", plugin])
         if case == DEV_QA_ENV_GATE:
             args.extend(["--basetemp", backend.parent / "dev-qa-env-gate-data"])
         if case == DEV_QA_PAIRED_GRANTS:
@@ -1591,6 +1641,9 @@ def run_backend(case, backend, python, env, *, suite=None):
         if case == PRIVATE_PLAYTEST:
             details["playtest_proof"] = _validate_private_playtest_proof(proof)
             details.update(supplemental_only=True, browser_verified=False)
+        if case == PACK_SEED_MIGRATION:
+            details.update(database_url_unchanged=True, sqlite_connections_closed=True,
+                           supplemental_only=True, browser_verified=False)
         if case == CABINET_PUBLIC_CATALOG:
             details.update(cabinet_proof=_cabinet_catalog_proof(proof), supplemental_only=True, browser_verified=False)
         if case in (DEV_QA_ENV_GATE, DEV_QA_PAIRED_GRANTS):
@@ -2347,7 +2400,110 @@ def run_migration_guidance(src, backend, python, env, row):
     row["passed"] = "failure" not in row
 
 
+def check_h5_package_snapshot(src):
+    """Run the candidate file service in a guarded child, without HTTP or real identities."""
+    import unittest
+    from isolated_guard import install
+    from isolated_inbox import install_windows_test_lock_shim
+
+    root = src.parent
+    require(src.name == "src" and root.name.startswith("run-"), "invalid H5 snapshot")
+    frontend = src / qa_project.layout(src)["frontend"] / "internal-worlds"
+    require(frontend.resolve() == frontend and (frontend / "test_h5.py").is_file(), "missing H5 fixture")
+    tempfile.tempdir = str(root)
+    install(root)
+    shim = install_windows_test_lock_shim(root)
+    sys.path.insert(0, str(frontend))
+    from candidates import Reject
+    from test_h5 import FIRST, H5, SECOND, archive, upload
+
+    class PackageValidation(H5):
+        def setUp(self):
+            # The parent owns the long-path-aware cleanup for the entire run.
+            self.parent = Path(tempfile.mkdtemp(prefix="h5-", dir=root))
+            store = self.parent / "mobile-home"
+            store.mkdir()
+            (store / ".lock").touch()
+            self.catalog = store / "catalog.json"
+            self.catalog.write_text('{"existing":{"save":"none"}}', encoding="utf-8")
+
+        def test_preserves_package_bytes_and_rejects_oversized_zips(self):
+            def check_upload(raw, kind, files):
+                record = self.call(upload(raw, kind=kind))
+                operation = self.parent / "creator-private" / record["workId"] / "operations" / record["operationId"]
+                self.assertEqual(record["inputSha256"], hashlib.sha256(raw).hexdigest())
+                with zipfile.ZipFile(operation / "source.zip") as saved:
+                    self.assertEqual({name[5:]: saved.read(name) for name in saved.namelist()
+                                      if name.startswith("site/")}, files)
+
+            def works():
+                return self.call(dict(op="h5-list", actor="101"))["works"]
+
+            check_upload(FIRST, "html", {"index.html": FIRST})
+            before = works()
+            self.assertEqual(len(before), 1)
+            oversized_zips = (
+                archive({"index.html": FIRST, **{f"dir{i}/": b"" for i in range(512)}}),
+                archive({"index.html": b"x" * ((16 << 20) + 1)}),
+            )
+            for raw in oversized_zips:
+                with self.assertRaisesRegex(Reject, "512 entries or 16 MiB") as caught:
+                    self.call(upload(raw, kind="zip"))
+                self.assertEqual(caught.exception.status, 422)
+                self.assertEqual(caught.exception.body["error"], "INVALID_PACKAGE")
+                self.assertEqual(works(), before)
+            with zipfile.ZipFile(io.BytesIO(SECOND)) as source:
+                check_upload(SECOND, "zip", {name: source.read(name) for name in source.namelist()})
+            self.assertEqual(len(works()), 2)
+
+    suite = unittest.TestSuite([
+        PackageValidation("test_failed_inputs_leave_no_project"),
+        PackageValidation("test_preserves_package_bytes_and_rejects_oversized_zips"),
+    ])
+    checks = unittest.TextTestRunner().run(suite)
+    require(checks.wasSuccessful() and checks.testsRun == 2 and not checks.skipped,
+            "incomplete candidate package checks")
+    print(json.dumps(dict(candidate_checks=checks.testsRun, input_bytes_verified=True,
+                          reject_status=422, list_unchanged_after_rejection=True, recovery_verified=True,
+                          windows_test_lock_shim=shim, native_posix_lock_verified=not shim,
+                          http_verified=False, browser_verified=False)))
+
+
+def run_h5_package_validation(repo, expected_sha):
+    require(re.fullmatch(r"[0-9a-f]{40}", expected_sha or ""), "H5 package check requires a full SHA")
+    before = versions(repo)
+    require(before.get("mode") == "local" and before["catalog_sha"] == expected_sha == before["deployed_sha"],
+            "H5 package check requires a matching managed local deployment SHA")
+    layout, paths = extraction_layout(repo, expected_sha)
+    frontend = layout["frontend"] + "/internal-worlds"
+    paths.extend(frontend + "/" + name for name in ("candidates.py", "creator.py", "h5.py", "worlds.py", "test_h5.py"))
+    paths.append(layout["backend"] + "/app/authoring_cli/h5_storage.py")
+    base = Path(tempfile.gettempdir()).resolve()
+    with temporary_run_root(base, long_paths=True) as root:
+        src = root / "src"
+        extract_paths(repo, src, expected_sha, paths)
+        result = run([sys.executable, "-I", "-S", "-B", HERE / "isolated_qa.py",
+                      "--check-h5-package-snapshot", src], root, clean_env(root), timeout=90)
+    require(result.returncode == 0, "isolated H5 candidate package checks failed")
+    lines = result.stdout.splitlines()
+    require(lines, "missing H5 package evidence")
+    receipt = json.loads(lines[-1])
+    require(isinstance(receipt, dict) and receipt.get("candidate_checks") == 2
+            and receipt.get("input_bytes_verified") is True and receipt.get("reject_status") == 422
+            and receipt.get("list_unchanged_after_rejection") is True and receipt.get("recovery_verified") is True
+            and receipt.get("http_verified") is False and receipt.get("browser_verified") is False
+            and receipt.get("windows_test_lock_shim") is (os.name == "nt")
+            and receipt.get("native_posix_lock_verified") is (os.name != "nt"), "incomplete H5 package evidence")
+    require(versions(repo) == before, "version changed during H5 package checks")
+    return dict(suite="mtw-isolated-qa-v1", version=before, environment="isolated",
+                cases={H5_PACKAGE_VALIDATION: dict(receipt, passed=True)}, passed=True,
+                eligible_for_acceptance=False)
+
+
 def execute(repo, cases, *, expected_sha=None):
+    if H5_PACKAGE_VALIDATION in cases:
+        require(cases == [H5_PACKAGE_VALIDATION], "H5 package check must run alone")
+        return run_h5_package_validation(repo, expected_sha)
     supplement = len(cases) == 1 and cases[0] in (
         TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
         LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST,
@@ -2377,6 +2533,10 @@ def execute(repo, cases, *, expected_sha=None):
         require(before.get("mode") == "local" and before.get("catalog_sha") == expected_sha
                 and before.get("deployed_sha") == expected_sha,
                 "creator bot skills requires matching managed local source and deployment SHAs")
+    if PACK_SEED_MIGRATION in cases:
+        require(before.get("mode") == "local" and re.fullmatch(r"[0-9a-f]{40}", expected_sha or "")
+                and before.get("catalog_sha") == expected_sha == before.get("deployed_sha"),
+                "pack seed migration requires matching managed local source and deployment SHAs")
     if MIGRATION_GUIDANCE in cases:
         require(before.get("mode") == "local" and before.get("catalog_sha") == expected_sha
                 and before.get("deployed_sha") == expected_sha,
@@ -2416,7 +2576,8 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     require(base.resolve() == base, "redirected evidence directory")
     base.mkdir(parents=True, exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-mtw-isolated-"), dir=base))
-    web = [c for c in cases if (plan["suites"].get(c, {}).get("vitest") if plan else c in VITEST)]
+    web = [c for c in cases if c != PACK_SEED_MIGRATION
+           and (plan["suites"].get(c, {}).get("vitest") if plan else c in VITEST)]
     result = dict(suite="mtw-isolated-qa-v1", version=before, environment="isolated", cases={},
                   started_at=datetime.now(timezone.utc).isoformat(), passed=False)
     if plan:
@@ -3472,7 +3633,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--serve-guest-preview":
+    if len(sys.argv) == 3 and sys.argv[1] == "--check-h5-package-snapshot":
+        check_h5_package_snapshot(Path(sys.argv[2]).resolve())
+    elif len(sys.argv) == 3 and sys.argv[1] == "--serve-guest-preview":
         serve_guest_preview(Path(sys.argv[2]).resolve())
     elif len(sys.argv) == 2 and sys.argv[1] == "--doki-330-pinned-replay":
         try:
