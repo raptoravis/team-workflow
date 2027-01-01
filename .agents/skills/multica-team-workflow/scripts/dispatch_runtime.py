@@ -260,13 +260,19 @@ def _review_text_spans(item, path):
     candidate = parse_candidate(meta.get("mtw_candidate"))
     if (not isinstance(payload, dict) or not candidate
             or payload.get("candidate") != meta.get("mtw_candidate")
-            or not isinstance(payload.get("files"), list) or path not in payload["files"]):
+            or not isinstance(payload.get("files"), list)
+            or not all(isinstance(p, str) for p in payload["files"])
+            or path not in payload["files"]
+            or len(set(payload["files"])) != len(payload["files"])):
         return None
     proof = payload.get("text_merge")
     if not isinstance(proof, dict) or proof.get("base") != candidate["base"]:
         return None
     entries = proof.get("spans")
-    spans = entries.get(path) if isinstance(entries, dict) else None
+    if isinstance(entries, list) and len(entries) == len(payload["files"]):
+        spans = entries[payload["files"].index(path)]
+    else:
+        spans = entries.get(path) if isinstance(entries, dict) else None
     if (not isinstance(spans, list) or not 0 < len(spans) <= 64
             or any(not isinstance(span, list) or len(span) != 2
                    or any(type(n) is not int or n < 0 or n > 10**9 for n in span)
@@ -1274,7 +1280,8 @@ def record_candidate_files(cli, item, meta, claim, ticket):
     if paths and max_bytes - len(value.encode("utf-8")) >= 120:
         spans = _text_merge_spans(parsed["base"], parsed["tree"], paths)
         if spans:
-            with_proof = json.dumps(dict(payload, text_merge=dict(base=parsed["base"], spans=spans)),
+            indexed = [spans.get(path, []) for path in paths]
+            with_proof = json.dumps(dict(payload, text_merge=dict(base=parsed["base"], spans=indexed)),
                                     separators=(",", ":"), ensure_ascii=False)
             if len(with_proof.encode("utf-8")) <= max_bytes:
                 value = with_proof

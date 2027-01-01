@@ -274,7 +274,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(second, {"shared.txt": [[80, 1]]})
 
         ticket = "100.n.dev.agent-dev"
-        candidate = f"{ticket}:{base}:{base}:-:-:{trees[1]}"
+        candidates = [f"{ticket}:{base}:{base}:-:-:{tree}" for tree in trees]
         saved = {}
 
         def cli(*args):
@@ -285,12 +285,25 @@ class RuntimeTests(unittest.TestCase):
             os.chdir(repo)
             with patch.object(dispatch, "verify_registered_worktree"):
                 count = dispatch.record_candidate_files(cli, {"id": "sample"},
-                                                        {"mtw_candidate": candidate}, {}, ticket)
+                                                        {"mtw_candidate": candidates[0]}, {}, ticket)
+                first_payload = json.loads(saved["mtw_candidate_files"])
+                count = dispatch.record_candidate_files(cli, {"id": "sample"},
+                                                        {"mtw_candidate": candidates[1]}, {}, ticket)
         finally:
             os.chdir(cwd)
         self.assertEqual(count, 2)
         payload = json.loads(saved["mtw_candidate_files"])
-        self.assertEqual(payload["text_merge"]["spans"], second)
+        self.assertEqual(dict(zip(payload["files"], payload["text_merge"]["spans"])),
+                         {"asset.bin": [], "shared.txt": second["shared.txt"]})
+        def review(i, candidate, evidence):
+            return dict(id=i, identifier=i, labels=[{"name": "mtw:review:pending"}],
+                        metadata=dict(mtw_candidate=candidate, mtw_candidate_files=json.dumps(evidence)))
+
+        owner = review("first", candidates[0], first_payload)
+        later = review("second", candidates[1], payload)
+        self.assertIsNone(dispatch.candidate_overlap(later, {"shared.txt"}, {"shared.txt": [owner]}))
+        self.assertEqual(dispatch.candidate_overlap(later, {"asset.bin"}, {"asset.bin": [owner]}),
+                         (["first"], 1))
 
     def test_quota_moves_to_fresh_ticket_only_on_eligible_spare(self):
         cfg, io, issue = df.NativeDispatchTests()._finished_dev()
