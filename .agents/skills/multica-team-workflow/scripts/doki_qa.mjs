@@ -237,9 +237,12 @@ export async function runCreatorBotSkillsBrowser(config, setPhase) {
         const response = await fetch(path, { method, headers: { Authorization: 'DokiSession ' + session } })
         return { status: response.status, data: await response.json() }
       }, { path, method, session })
-      const reply = await page.goto(origin + creatorWorkbench, { waitUntil: 'domcontentloaded' })
+      setPhase('workbench-navigation')
+      const reply = await page.goto(origin + creatorWorkbench, { waitUntil: 'domcontentloaded', timeout: 45000 })
       equal(reply?.ok())
-      await page.getByTestId('creator-bot-workbench').waitFor()
+      setPhase('workbench-render')
+      await page.getByTestId('creator-bot-workbench').waitFor({ timeout: 45000 })
+      setPhase('workbench-identity')
       const me = await request('/api/auth/me')
       equal(me.status === 200 && String(me.data.id) === uid)
       return { page, request, expectDenial: () => { checkingDenial = true } }
@@ -305,6 +308,7 @@ export async function runCreatorBotSkillsBrowser(config, setPhase) {
 
     setPhase('outsider')
     const outsider = await open('outsider')
+    setPhase('outsider')
     const hidden = await outsider.request(creatorBotsPath + '/bootstrap')
     equal(hidden.status === 200 && hidden.data.sharedBots.length === 0)
     await outsider.page.getByTestId('create-first-bot-button').waitFor()
@@ -314,6 +318,7 @@ export async function runCreatorBotSkillsBrowser(config, setPhase) {
 
     setPhase('clone')
     const collaborator = await open('collaborator')
+    setPhase('clone')
     const cloned = await observed(collaborator.page, expectedDenial, 'POST', 201,
       () => collaborator.page.getByTestId('clone-shared-bot-' + bot.id).click())
     equal(['name', 'description', 'avatar'].every(key => cloned.bot[key] === saved.bot[key]) &&

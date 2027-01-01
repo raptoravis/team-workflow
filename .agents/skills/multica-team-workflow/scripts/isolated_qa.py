@@ -3340,6 +3340,7 @@ def run_creator_bot_skills_browser(src, python, env, sha):
         if result.returncode != 0:
             phase = proof.get("phase") if isinstance(proof, dict) else None
             if phase not in ("startup", "workbench-startup", "chromium-startup", "identities",
+                             "workbench-navigation", "workbench-render", "workbench-identity",
                              "online-create", "zip", "online-edit", "local-import",
                              "share", "outsider", "clone", "observations"):
                 phase = "browser"
