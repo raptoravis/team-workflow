@@ -1020,7 +1020,7 @@ def is_metadata_only_paths(paths):
         while norm.startswith("./"):
             norm = norm[2:]
         parts = [p for p in norm.split("/") if p]
-        if (parts != [".mtw", "tests", "manifest.json"]
+        if (parts not in ([".mtw", "catalog.json"], [".mtw", "tests", "manifest.json"])
                 and not (len(parts) >= 3 and parts[:2] == [".mtw", "features"]
                          and not {"..", "."}.intersection(parts) and parts[-1].endswith(".json"))):
             return False

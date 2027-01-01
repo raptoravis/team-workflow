@@ -483,6 +483,8 @@ class NativeVerifyTests(unittest.TestCase):
 
     def test_is_metadata_only_paths_strictly_matches_mtw_dir(self):
         self.assertTrue(is_metadata_only_paths([".mtw/features/index.json", ".mtw/features/part-auth.json"]))
+        self.assertTrue(is_metadata_only_paths([".mtw/catalog.json", ".mtw/tests/manifest.json"]))
+        self.assertFalse(is_metadata_only_paths([".mtw/catalog.json", ".mtw/checks.json"]))
         self.assertTrue(is_metadata_only_paths([r".\.mtw\features\index.json"]))
         for bad in (
             [],
