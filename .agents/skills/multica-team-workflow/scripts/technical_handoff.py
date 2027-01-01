@@ -9,7 +9,7 @@ from dispatch_recovery import issue_labels, issue_meta, parse_json_str
 from intake_handoff import parse_intake_receipt, parse_intake_requests
 from issue_workspace import workspace_names
 from native_contract import (BOT_PAUSE_PREFIX, CATALOG_LABEL, INTAKE_STAGE, MERGE_SLOT_KEY, POLICY, TESTCASE_LABEL,
-                             issuebot_source_valid, parse_candidate, parse_ticket, valid_sha)
+                             RUN_TERMINAL, issuebot_source_valid, parse_candidate, parse_ticket, valid_sha)
 
 NEED_HUMAN_LABEL = "mtw:need-human"
 WAIT = "mtw_testcase_dependencies"
@@ -215,7 +215,6 @@ def _decision(item, comments, stage, tree, since):
 def _decision_plan(d, state, item, claim):
     """Resume a stage the owner has explicitly cleared. The same unblock proof as the admin command applies."""
     from general_control import unblock_plan
-    from general_quality import time_of
     m, t, stage = issue_meta(item), issue_meta(item)["mtw_ticket"], claim.get("stage")
     candidate = parse_candidate(m.get("mtw_candidate"))
     if (claim.get("ticket") != t or not claim.get("run_id") or not claim.get("agent")
@@ -227,7 +226,11 @@ def _decision_plan(d, state, item, claim):
     history = d._issue_runs(item["id"])
     if (not history or any(r.get("workspace_id") != d.workspace or r.get("issue_id") != item["id"] for r in history)):
         return None
-    run = max(history, key=lambda r: time_of(r["created_at"]))
+    from engineering_runs import handoff_run
+    try:
+        run, _ = handoff_run(d.io.cli, item, claim, history, allow_questions=True)
+    except (ValueError, KeyError, TypeError):
+        return None
     if run["id"] != claim["run_id"] or run["status"] != "completed" or not run.get("completed_at"):
         return None
     links = d.io.cli("issue", "pull-requests", item["id"])
@@ -330,9 +333,21 @@ def reconcile(d, items):
             if not action:
                 continue
             key, value = action
+            approved_history = None
+            if key == DECISION:
+                from engineering_runs import handoff_run
+                history = d._issue_runs(iid)
+                handoff_run(d.io.cli, item, parse_json_str(issue_meta(item)["mtw_native_claim"]), history,
+                            allow_questions=True)
+                approved_history = {r["id"] for r in history}
             def current(expected, owner):
                 with multica_api.uncached_reads():
                     meta, held = control(state, d.io.cli, d.io.now())
+                    if approved_history is not None:
+                        history = d._issue_runs(iid)
+                        if ({r["id"] for r in history} != approved_history
+                                or any(r.get("status") not in RUN_TERMINAL for r in history)):
+                            return False
                     return (not held and not meta.get(MERGE_SLOT_KEY) and not d._check_control_safe_for_write()
                             and not d._maintenance and not d._issue_runs(iid, active=True)
                             and d._handoff_current(expected, expected["status"], owner))

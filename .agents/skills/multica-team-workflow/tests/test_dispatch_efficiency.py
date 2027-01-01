@@ -1031,7 +1031,11 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
                 return {}
             return orig_cli(*args)
 
-        pf = dispatch_runtime.worker_preflight(cli, "feature", ticket, "dev", "agent-dev", now=io.now())
+        from test_work_handoff import plan as acceptance_plan
+        acceptance_file = self.home / "acceptance.json"
+        acceptance_file.write_text(json.dumps(acceptance_plan()), encoding="utf-8")
+        pf = dispatch_runtime.worker_preflight(cli, "feature", ticket, "dev", "agent-dev", now=io.now(),
+                                               acceptance_file=acceptance_file)
         self.assertEqual(pf["status"], "ready")
         self.assertEqual(json.loads(meta["mtw_native_preflight"])["ticket"], ticket)
 

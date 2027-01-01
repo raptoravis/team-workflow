@@ -186,6 +186,46 @@ class Control(unittest.TestCase):
                 self.item, self.evidence = item, evidence
         self.assertFalse(self.writes)
 
+    def test_admin_resume_keeps_the_engineering_run_across_a_text_only_question(self):
+        self.state.update(autopilot_id="dev-ap", review=["review"])
+        self.state["embedded"].update(qa_origin_agent_ids=[], issue_origin_agent_ids=["issue"])
+        (self.home / "native.json").write_text(json.dumps(self.state))
+        spec = rule_specs(self.state)["dev"]
+        self.ap.update(id="dev-ap", title=spec["title"], description=spec["prompt"])
+        ticket = "1.nonce.review.review"
+        self.item.update(status="in_review", creator_id="issue")
+        self.item["labels"] = [self.item["labels"][1], *[dict(name=s) for s in
+                               ("mtw:source:issuebot", "mtw:type:feature", "mtw:review:pending")]]
+        self.item["metadata"].update(mtw_result=ticket + ":human", mtw_ticket=ticket, mtw_consumed=ticket,
+            mtw_candidate="tree", mtw_native_claim=json.dumps(dict(ticket=ticket, role="review", agent="review",
+                stage="mtw:review:pending", input="tree", run_id="r")))
+        question = dict(id="q", agent_id="review", issue_id="bug", workspace_id="ws", status="completed",
+                        trigger_comment_id="question", created_at=(self.now - timedelta(minutes=2)).isoformat(),
+                        completed_at=(self.now - timedelta(minutes=1)).isoformat())
+        messages = [dict(task_id="q", issue_id="bug", seq=1, type="assistant", content="等待恢复。")]
+        def api(*args):
+            if args[:2] == ("issue", "run-messages"):
+                return copy.deepcopy(messages)
+            reply = self.api(*args)
+            if args[:2] == ("issue", "runs"):
+                reply[0].update(agent_id="review", created_at=(self.now - timedelta(minutes=10)).isoformat(),
+                                completed_at=(self.now - timedelta(minutes=5)).isoformat())
+                reply.append(question)
+            return reply
+        self.args.unblock, self.args.evidence = "P-1", "e"
+        preview = ops.manage(self.home, self.args, api)
+        self.assertEqual(preview["plan"]["run"], "r")
+        self.assertEqual(preview["plan"]["readonly_question_runs"], ["q"])
+        self.args.confirm, self.args.apply = preview["confirm"], True
+        messages[0]["type"] = "tool_use"
+        with self.assertRaises(ValueError):
+            ops.manage(self.home, self.args, api)
+        self.assertFalse(self.writes)
+        messages[0]["type"] = "assistant"
+        self.assertEqual(ops.manage(self.home, self.args, api)["result"], "awaiting_dispatch")
+        self.assertIn("mtw:review:pending", ops.labels(self.item))
+        self.assertNotIn("mtw:need-human", ops.labels(self.item))
+
     def test_escalated_verify_reject_requires_reviewed_tree_and_specific_approval(self):
         self.args.unblock, self.args.evidence = "P-1", "e"
         self.state.update(autopilot_id="dev-ap", verify=["verify"])

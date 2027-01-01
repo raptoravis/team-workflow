@@ -1215,6 +1215,9 @@ class NativeVerifier:
             discussion = recent_threads(self.io.cli, self.issue_id, pinned_comments=ctx["issue"].get("pinned_comments"))
             discussion.update(recovery_hint(claim, meta))
             discussion.update(offline_supplement(self.repository, self.branch, claim, meta))
+            import work_handoff
+            discussion.update(work_handoff.context(ctx["issue"]))
+            discussion.update(work_handoff.guidance("verify"))
 
         return dict(
             action="preflight",
@@ -1641,13 +1644,27 @@ class NativeVerifier:
         post_worker_comment(self.io.cli, self.issue_id, body, claim)
         return True
 
-    def report_failure(self, ticket, outcome, *, comment_file=None):
+    def report_failure(self, ticket, outcome, *, comment_file=None, checklist_file=None):
         """Report a classified acceptance failure, including independent manual checks."""
         ctx = self._load_context()
         allowed = {"mtw:verify:stage-1": "reject", "mtw:verify:stage-2": "regression"}
         stage, meta = ctx["stage"], ctx["meta"]
         reasons = list(ctx["reasons"])
         comment_body = None
+        checklist_value = None
+        if outcome in ("reject", "regression"):
+            try:
+                from work_handoff import LIMIT, update
+                if not checklist_file:
+                    raise ValueError("missing checklist")
+                body = self._load_comment_file(checklist_file, ctx.get("worktree"))
+                if len(body.encode("utf-8")) > LIMIT:
+                    raise ValueError("oversized checklist")
+                checklist_value = update(ctx["issue"], json.loads(body), ticket, meta.get("mtw_candidate"))
+            except (OSError, ValueError, TypeError, KeyError):
+                reasons.append("missing_or_invalid_rework_checklist")
+        elif checklist_file is not None:
+            reasons.append("unexpected_rework_checklist")
         if comment_file is not None:
             try:
                 comment_body = self._load_comment_file(comment_file, ctx.get("worktree"))
@@ -1705,6 +1722,11 @@ class NativeVerifier:
                 reasons.append("ownership_changed")
         if reasons:
             return dict(action="report-failure", ok=False, reasons=reasons)
+        if checklist_value is not None:
+            from work_handoff import CHECKLIST
+            self._set_meta(self.issue_id, CHECKLIST, checklist_value, ticket=ticket)
+            if not self._current_assignment(ctx, require_active=True):
+                return dict(action="report-failure", ok=False, reasons=["ownership_changed"], stop_immediately=True)
         comment_posted = self._post_comment(comment_body, claim=ctx["claim"]) if comment_body else False
         if comment_posted and not self._current_assignment(ctx, require_active=True):
             return dict(action="report-failure", ok=False, reasons=["ownership_changed"],
@@ -2711,6 +2733,9 @@ class NativeVerifier:
         verify_skill = discover_for_verify(worktree, rev=targets[-1]) if targets else None
         from worker_context import recent_threads
         discussion = recent_threads(self.io.cli, self.issue_id, pinned_comments=ctx["issue"].get("pinned_comments"))
+        import work_handoff
+        discussion.update(work_handoff.context(ctx["issue"]))
+        discussion.update(work_handoff.guidance("verify"))
         return dict(
             action="stage2-plan",
             ticket=ctx["ticket"],
@@ -2749,6 +2774,11 @@ class NativeVerifier:
                 return dict(action="finalize", outcome="human", reasons=["invalid_comment_file"], reported=False)
 
         if stage == "mtw:verify:stage-1":
+            import work_handoff
+            try:
+                work_handoff.require_resolved(ctx["issue"])
+            except ValueError:
+                return dict(action="finalize", outcome="human", reasons=["unresolved_rework_checklist"], reported=False)
             expected_branch = (ctx["ws_meta"] or {}).get("branch")
             snapshot, errs = self._inspect_worktree(worktree, expect_branch=expected_branch)
             cand = parse_candidate(meta.get("mtw_candidate", ""))
@@ -2868,6 +2898,7 @@ def main(argv=None):
                                                            "deliver", "ci", "stage2-plan", "stage2-target", "finalize"))
     parser.add_argument("--ticket")
     parser.add_argument("--outcome", choices=("reject", "regression", "retry", "human"))
+    parser.add_argument("--checklist-file", help="Shared rework findings JSON for reject/regression")
     parser.add_argument("--issue", required=True)
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--project", required=True)
@@ -2895,6 +2926,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.baseline_report is not None and args.action != "finalize":
         parser.error("--baseline-report is only valid for finalize")
+    if args.checklist_file is not None and args.action != "report-failure":
+        parser.error("--checklist-file is only valid for report-failure")
     if args.comment_file is not None and args.action not in ("finalize", "report-failure"):
         parser.error("--comment-file is only valid for finalize and report-failure")
     if args.auto_comment and args.action not in ("deliver", "ci"):
@@ -2934,7 +2967,7 @@ def main(argv=None):
             auto_report=args.auto_report,
         )
     elif args.action == "report-failure":
-        result = verifier.report_failure(args.ticket, args.outcome, comment_file=args.comment_file)
+        result = verifier.report_failure(args.ticket, args.outcome, comment_file=args.comment_file, checklist_file=args.checklist_file)
     elif args.action == "deliver":
         result = verifier.deliver(
             commit_message=args.commit_message,
