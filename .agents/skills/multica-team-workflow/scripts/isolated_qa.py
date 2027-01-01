@@ -68,6 +68,7 @@ CONDITIONAL_WORLDBOOK = "conditional-worldbook"
 PRIVATE_PLAYTEST = "private-playtest"
 DEV_QA_ENV_GATE = "dev-qa-env-gate"
 H5_RELEASE_SOD = "h5-release-sod"
+H5_ADVISOR_OFFLINE_PLAYTEST = "h5-advisor-offline-playtest"
 H5_ADVISOR_SOURCE_REVIEW = "h5-advisor-source-review"
 BACKEND_ONLY_MATRICES = frozenset({
     CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY,
@@ -256,6 +257,28 @@ H5_RELEASE_SOD_FRONTEND_TESTS = (
     "distinguishes queue failure 403 H5_FORBIDDEN from an empty queue and hides stale rows",
     "distinguishes queue failure 503 SERVICE_NOT_ENABLED from an empty queue and hides stale rows",
 )
+H5_ADVISOR_OFFLINE_BACKEND_CASES = (
+    "test_trial_requires_separate_permission_and_evidence_from_both_sources",
+    "test_trial_screenshots_stay_local_without_image_permission",
+    "test_trial_rejects_invalid_model_actions_and_revoked_access",
+    "test_playtest_wait_only_plan_frame_sampling_disconnect_and_busy",
+    "test_worker_env_strips_secrets_and_posix_root_privilege_drop_contract",
+)
+H5_ADVISOR_OFFLINE_FRONTEND_CASES = (
+    "requires run permission, reviews real steps, and keeps code-only requests independent",
+    "keeps a pending playtest on its original work and revision across both polls",
+    "separates playImages consent, validates screenshot attachments against model vision support, and inspects trace details",
+    "recovers from 409 conflict and 503 browser unavailable, blocks empty readable code, and validates advisor-api contracts across all three locales",
+)
+H5_ADVISOR_CHROMIUM_CASES = (
+    "waits for a slow Chromium profile removal after the final frame (3000 ms)",
+    "waits for a slow Chromium profile removal after the final frame (9500 ms)",
+    "loads offline assets and records real steps across a completion boundary",
+    "restarts the offline copy and keeps keyboard input in the sandbox",
+    "isolates the frame and exercises drag, keyboard and touch input",
+    "tracks cumulative page errors across offline reloads and honors paused-clock wait actions",
+)
+
 H5_ADVISOR_SOURCE_REVIEW_CASES = (
     "test_selected_evidence_only_and_followup",
     "test_authority_and_recipient_rechecked",
@@ -284,6 +307,7 @@ FIXED_CASES = {
     PRIVATE_PLAYTEST: PRIVATE_PLAYTEST_CASES,
     DEV_QA_ENV_GATE: DEV_QA_ENV_GATE_CASES,
     H5_RELEASE_SOD: H5_RELEASE_SOD_CASES,
+    H5_ADVISOR_OFFLINE_PLAYTEST: H5_ADVISOR_OFFLINE_BACKEND_CASES,
     H5_ADVISOR_SOURCE_REVIEW: H5_ADVISOR_SOURCE_REVIEW_CASES,
     ROOM_IDENTITY: ROOM_CASES,
     HISTORICAL_REVIEW: HISTORY_CASES,
@@ -317,6 +341,9 @@ PYTEST = {
     H5_RELEASE_SOD: [
         "test_h5_release.py",
         "test_mtw_h5_release_sod.py",
+    ],
+    H5_ADVISOR_OFFLINE_PLAYTEST: [
+        "test_h5_advisor.py::" + name for name in H5_ADVISOR_OFFLINE_BACKEND_CASES
     ],
     H5_ADVISOR_SOURCE_REVIEW: [
         "test_h5_advisor.py::" + name for name in H5_ADVISOR_SOURCE_REVIEW_CASES
@@ -1024,7 +1051,8 @@ def case_plan(repo, sha):
     case_bindings(doc)
     require(doc.get("scripts", qa_sources.DIRECTORY) == qa_sources.DIRECTORY, "unsafe QA script directory")
     suites = doc.get("suites")
-    require(isinstance(suites, dict) and suites.keys() == PYTEST.keys(), "incomplete QA matrix")
+    require(isinstance(suites, dict) and (PYTEST.keys() - {H5_ADVISOR_OFFLINE_PLAYTEST})
+            <= suites.keys() <= PYTEST.keys(), "incomplete QA matrix")
     for case, suite in suites.items():
         require(isinstance(suite, dict) and not set(suite) - {"pytest", "expected", "vitest", "browser"}, "invalid suite")
         nodes = suite.get("pytest")
@@ -1149,7 +1177,7 @@ def run_backend(case, backend, python, env, *, suite=None):
             env["MTW_H5_RELEASE_SOD_PROOF"] = str(proof)
             args.extend(["--basetemp", backend.parent / "h5-release-sod-data"])
             args.insert(args.index(HERE / "isolated_guard.py") + 2, "--h5-inbox-child")
-        if case == H5_ADVISOR_SOURCE_REVIEW:
+        if case in (H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST):
             args.extend(["--basetemp", backend.parent / "h5-advisor-data"])
     if case == "journey":
         # These local fixture assets have no cloud bucket. Only substitute URL generation.
@@ -1214,7 +1242,7 @@ def run_backend(case, backend, python, env, *, suite=None):
             details["sod_proof"] = _validate_h5_release_sod_proof(proof)
             details.update(subprocess="single_guarded_inbox_python", collection=collected,
                            collected=len(collected), executed=len(tests), coverage="whole_file")
-        if case == H5_ADVISOR_SOURCE_REVIEW:
+        if case in (H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST):
             details.update(supplemental_only=True, live_model_verified=False)
         return details
     if case == TIME_BINDING:
@@ -1319,6 +1347,25 @@ def frontend_diagnostics(files, result, data=None, *, reason):
             output,
         ))),
     )
+
+
+def run_h5_advisor_offline_chromium(frontend, env):
+    target = "internal-worlds/advisor-play.test.mjs"
+    result = run(["node", "--test", "--test-reporter=tap", target], frontend, env, timeout=180)
+    output = result.stdout.decode("utf8", errors="replace")
+    passed = re.findall(r"^ok [0-9]+ - (.+)$", output, flags=re.MULTILINE)
+    missing = sorted(set(H5_ADVISOR_CHROMIUM_CASES) - set(passed))
+    if result.returncode or Counter(passed) != Counter(H5_ADVISOR_CHROMIUM_CASES):
+        reason = "chromium_test_failed" if result.returncode else "incomplete_chromium_evidence"
+        if "Executable doesn't exist at" in output:
+            reason = "managed_chromium_missing"
+        raise FrontendCheckError("incomplete offline Chromium tests", {
+            "reason": reason,
+            "exit_code": result.returncode,
+            "missing_cases": missing,
+        })
+    return dict(chromium_tests=len(passed), chromium_cases=passed,
+                chromium_evidence="offline_synthetic_works", chromium_fault_injection_verified=True)
 
 
 def run_h5_advisor_source_review_frontend(frontend, env):
@@ -1793,7 +1840,8 @@ def prepare_matrix_python(backend, root, env, *, receipt=None):
 def execute(repo, cases, *, expected_sha=None):
     supplement = len(cases) == 1 and cases[0] in (
         TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
-        LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_RELEASE_SOD, MAP_FARE_EN, *BACKEND_ONLY_MATRICES,
+        LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST,
+        H5_RELEASE_SOD, MAP_FARE_EN, *BACKEND_ONLY_MATRICES,
     )
     require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
@@ -1840,7 +1888,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
                                        BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH,
-                                       H5_ADVISOR_SOURCE_REVIEW, H5_RELEASE_SOD, MAP_FARE_EN, "interaction-consent", "loopback-assets"} & set(cases)),
+                                       H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST, H5_RELEASE_SOD,
+                                       MAP_FARE_EN, "interaction-consent", "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases, setup=private_python or bool(web))
         layout = qa_project.layout(src)
         backend = src / layout["backend"]
@@ -1861,7 +1910,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     row["backend_environment"] = receipt
                     phase = "backend"
                 print("MTW_ISOLATED_PHASE backend-tests", flush=True)
-                row.update(run_backend(case, backend, python, env, suite=plan["suites"][case] if plan else None))
+                row.update(run_backend(case, backend, python, env, suite=plan["suites"].get(case) if plan else None))
                 if case == LEGACY_NAME:
                     phase = "legacy-name-components"
                     with dependencies(frontend, modules, env):
@@ -1896,6 +1945,16 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     phase = "h5-advisor-frontend"
                     with dependencies(frontend, modules, env):
                         row.update(run_h5_advisor_source_review_frontend(frontend, env))
+                if case == H5_ADVISOR_OFFLINE_PLAYTEST:
+                    phase = "h5-advisor-offline-vitest"
+                    files = ["tests/unit/authoring/H5Advisor.test.tsx"]
+                    report = frontend.parent / "h5-advisor-offline-vitest.json"
+                    with dependencies(frontend, modules, env):
+                        count = run_vitest(frontend, env, files, report, test_names=H5_ADVISOR_OFFLINE_FRONTEND_CASES)
+                        row.update(frontend_vitest=count, frontend_cases=list(H5_ADVISOR_OFFLINE_FRONTEND_CASES),
+                                   backend_browser_integration_verified=False, linux_privilege_drop_verified=False)
+                        phase = "h5-advisor-offline-chromium"
+                        row.update(run_h5_advisor_offline_chromium(frontend, env))
                 if case == "loopback-assets":
                     with dependencies(frontend, modules, env):
                         row.update(run_loopback(src, python, env))
