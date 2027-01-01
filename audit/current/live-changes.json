@@ -6,8 +6,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
-    "live_sha256": "d52ffa01052cc9225429177d77b9fddb179bfbff817af82b517b1db54edde759",
-    "reason": "Deliver QA procedures by path, distinguish resumable budget interruptions and hand off drafts registered before drain. Use project-specific deployment verification and keep story playback and save deletion out of the shared QA instructions."
+    "live_sha256": "2860326d89701817b414aff0cd0d8b5608a76aed471149186358ed3f8e337f84",
+    "reason": "Keep per-path QA procedures, version evidence and pre-drain drafts. Route transient deployment reads through bounded troubleshooting before requesting human intervention."
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
@@ -26,8 +26,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
-    "live_sha256": "7d58ff32958fb3f90f1bc72dad7f091dfeb1f15b9a345414501e444075361322",
-    "reason": "Use paginated title review and ticket-bound draft references before creation. Keep the immediate duplicate check and existing receipt protocol. Preserve execution requirements across staged and rewritten handoffs by binding the source issue, ticket and draft."
+    "live_sha256": "2a36417040b5be5532ba9ec904e78762be9142b3fb569b10e87429e0e9a594a6",
+    "reason": "Group repeated title and identifier prefixes without dropping closed issues or changing duplicate-review snapshots. Bind each rewrite to its original draft and current intake ticket."
   },
   ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
@@ -46,13 +46,13 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",
-    "live_sha256": "ca7b228dde62b490fcd5f4d713f0296038ebb688d47ddcd765de59c178bda464",
-    "reason": "Prefer ego-browser for web checks and replace rigid character-counting rules with concise targeted review guidance. Reserve history escalation for a confirmed rewrite and handle transient reads through the common policy. Report semantic drift from target-branch changes as outdated instead of reject."
+    "live_sha256": "3aef3e4042ed0a2e8c6367b192c171284b3e6cb5253e353b3fbe3857b79ff065",
+    "reason": "Let preflight and submit write review evidence once. Investigate gaps before rejecting, distinguish upstream drift from a candidate defect and keep history rewrite and ownership guards."
   },
   ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl": {
     "selected_sha256": "398c7c6336d836164cefe5ff9b0200275ad42dbd81cd96f83ea3168f490c5dba",
-    "live_sha256": "e5ff21f6c766fe1cb62edf8a8accdd1778cea5762034c5d563bdd40ab174eb3e",
-    "reason": "Use the registered worktree and branch names from worker context for both readable and legacy workspaces. Reflect the zero-token hourly General Patrol runner, P0/P1/P2 feature priorities, refactor folded into opt as a deprecated alias, and the Dispatchbot QA exploration rule rename. Compare performance and memory at the same load without assuming a universal speedup target. Distinguish recoverable setup failures and routine conflicts from authorization and ownership issues. Require rework to cover the whole failure class with a variant matrix, not just the named sample."
+    "live_sha256": "838275bb18a2e6e49f66df3af95d4f7a07642e20c5a08ecfc783aff3f0cfcdb4",
+    "reason": "Use the registered worktree and one verified submit for candidate evidence. Retain same-load comparisons and require the whole failure class, variant matrix and negative cases on rework."
   },
   ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl": {
     "selected_sha256": "89a584cf7a0223e11a394d4f4e6f24f51da47b8dd90978336c3656f049ad3955",

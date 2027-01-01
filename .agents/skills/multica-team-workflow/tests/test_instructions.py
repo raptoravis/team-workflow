@@ -40,6 +40,13 @@ class InstructionContracts(unittest.TestCase):
         self.assertIn("issue list --include-closed", issue)
         self.assertIn("不得推测授权", issue)
         self.assertNotIn("歧义先问", issue)
+        self.assertIn("inventory --group-titles", issue)
+        self.assertIn("--with-inventory --group-titles", issue)
+        self.assertIn("--source-ticket TICKET --draft-id ID", issue)
+        for body in (workers[0], workers[1], workers[4], workers[5]):
+            self.assertIn("--known-handoff", body)
+            self.assertIn("--checklist-file", body)
+        self.assertIn("--after review 同样须附 --checklist-file", workers[5])
 
     def test_optimization_differential_handoff(self):
         roles = {role: instructions.worker_template("multica-" + ROLES[role], role)
@@ -51,6 +58,11 @@ class InstructionContracts(unittest.TestCase):
             self.assertIn("明确要求全绿", text)
         self.assertNotIn("MTW_DIFFERENTIAL", roles["qa"])
         self.assertIn("--baseline-report", roles["dev"])
+        import work_handoff
+        self.assertNotIn("差分用 --baseline-report", roles["dev"])
+        self.assertNotIn("differential_format", work_handoff.guidance("dev", dict(id="bug", labels=[dict(name="mtw:type:bug")])))
+        opt = work_handoff.guidance("dev", dict(id="opt", labels=[dict(name="mtw:type:optimization")]))
+        self.assertIn("差分用 --baseline-report", opt["differential_format"])
         self.assertIn("mtw_differential", roles["review"])
         self.assertIn("differential_required", roles["verify"])
         self.assertNotIn("仅限额外扩展回归", roles["verify"])

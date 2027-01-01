@@ -15,9 +15,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 import multica_api as api
 import worker_context as context
+import dispatch_runtime
 
 
 class AutonomyEfficiency(unittest.TestCase):
+    def test_snapshot_never_writes_a_dirty_index_or_ignores_an_unknown_merge_parent(self):
+        for failure in ("diff", "ls-files", "merge"):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def git(*args):
+                    calls.append(args)
+                    if args[0] == "rev-parse":
+                        return "a" * 40
+                    if args[0] == "write-tree":
+                        return "b" * 40
+                    return "dirty" if args[0] == failure else ""
+
+                bad = subprocess.CompletedProcess([], 128, "", "read error")
+                with patch.object(dispatch_runtime.subprocess, "run", return_value=bad), self.assertRaises(ValueError):
+                    dispatch_runtime.snapshot_staged_tree("a" * 40, include_merge=True, git_fn=git)
+                self.assertEqual(("write-tree",) in calls, failure == "merge")
+                if failure == "merge":
+                    self.assertEqual(calls[-1], ("write-tree",))
+
     def test_inflight_readers_both_observe_concurrent_permission_change(self):
         started, release = threading.Event(), threading.Event()
         reads = []
@@ -59,6 +80,27 @@ class AutonomyEfficiency(unittest.TestCase):
         result = context.recent_threads(lambda *args: rows, "issue", pinned_comments=[dict(id="pin")])
         self.assertEqual(len(result["threads"]), 4)
         self.assertTrue({"pin", "human", "question"} <= {r["id"] for r in result["threads"]})
+
+    def test_new_clarification_and_prior_answer_share_two_replies_without_serial_reads(self):
+        roots = [dict(id="old", created_at="1", question_answer_comment_id="answer", reply_count=1),
+                 dict(id="new", created_at="2", reply_count=2)]
+        barrier = threading.Barrier(2, timeout=3)
+
+        def read(*args):
+            if "--roots-only" in args:
+                return [*roots, roots[1]]
+            barrier.wait()
+            if args[5] == "old":
+                return [roots[0], dict(id="answer", parent_id="old", content="scope")]
+            return [roots[1], dict(id="clarify", parent_id="new", author_type="user", content="goal\ntoken=private"),
+                    dict(id="bot", parent_id="new", content="ack")]
+
+        with patch.object(api, "is_real_cli", return_value=True):
+            result = context.recent_threads(read, "issue")
+        self.assertEqual(result["older_threads"], 0)
+        self.assertEqual([r["id"] for t in result["threads"] for r in t["replies"]], ["answer", "clarify"])
+        self.assertNotIn("private", str(result))
+        self.assertEqual(result["threads"][1]["older_replies"], 1)
 
     def test_accepted_answer_before_latest_replies_is_recovered_with_bounded_read(self):
         calls = []

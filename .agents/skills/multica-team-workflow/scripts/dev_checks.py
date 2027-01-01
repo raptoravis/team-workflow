@@ -507,7 +507,7 @@ def main():
                 ],
             }
             summary = execute(selected, before, args.evidence_dir, valid, cache=None)
-            print(json.dumps(summary, ensure_ascii=False))
+            print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
             return 0 if summary["ok"] else 1
         if role == "testcase":
             import playwright_agents as pw
@@ -537,7 +537,7 @@ def main():
                     ],
                 }
                 summary = execute(selected, before, args.evidence_dir, valid, cache=None)
-                print(json.dumps(summary, ensure_ascii=False))
+                print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
                 return 0 if summary["ok"] else 1
             tscope = (tgrant.get("scope") or {}) if isinstance(tgrant, dict) else {}
             pw_root = (
@@ -597,7 +597,7 @@ def main():
             summary["rework_scoped"] = True
         if "rework_paths" in before:
             summary["rework_paths"] = (before["rework_paths"] or [])[:12] if before["rework_paths"] is not None else None
-        print(json.dumps(summary, ensure_ascii=False))
+        print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
         return 0 if summary["ok"] else 1
     finally:
         multica_api.profile.reset(prof_tok)

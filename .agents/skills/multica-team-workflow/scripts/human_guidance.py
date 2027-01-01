@@ -159,13 +159,14 @@ REWORK_RESUME = (
 
 def _resume_marker(meta, ticket):
     """Offer the in-thread release only for a stage a person can clear, bound to its exact candidate tree."""
+    from technical_handoff import decision_allowed
     claim, candidate = parse_json_str(meta.get("mtw_native_claim")), parse_candidate(meta.get("mtw_candidate"))
     if (not isinstance(claim, dict) or claim.get("ticket") != ticket or not candidate or not candidate["tree"]
             or claim.get("stage") not in ("mtw:review:pending", "mtw:verify:stage-1")
-            or meta.get("mtw_result") != ticket + ":human"):
+            or meta.get("mtw_result") != ticket + ":human" or not decision_allowed(meta, ticket)):
         return ""
-    return (f" 已决定放行时，管理员、技术负责人或提单人也可在本单发一条根评论，单独一行写 "
-            f"`MTW_RESUME {claim['stage']} {candidate['tree']}`，Dispatch 核验后自动解阻，无需本机命令。")
+    return (f" 管理员、技术负责人或有权的提单人也可在原单新建根评论说明决定，单独一行写 "
+            f"`MTW_RESUME {claim['stage']} {candidate['tree']}`，Dispatch 核验后自动解阻，重新执行本阶段检查。")
 
 
 def render(meta, ticket, reason, *, merge_pending=False, legacy=False):

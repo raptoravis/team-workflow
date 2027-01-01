@@ -5,6 +5,7 @@ import unittest
 from unittest import mock
 from xml.etree import ElementTree
 
+import env_isolation  # noqa: F401
 from test_qa_paths import catalog, dispatch, path, sessions
 
 import instructions

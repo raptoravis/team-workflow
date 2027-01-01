@@ -3,6 +3,7 @@ import copy
 import json
 from pathlib import Path
 import sys
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -56,8 +57,25 @@ class ExecutionRegistryTests(unittest.TestCase):
         self.assertEqual(len(writes), 1)
         self.assertEqual(writes[0][3], self.cfg["control_issue"])
 
+    def test_independent_reads_overlap_and_share_only_the_verified_control_snapshot(self):
+        registry.observe(self.cli, self.item, self.claim, profile())
+        barrier = threading.Barrier(3, timeout=3)
+        calls = []
+
+        def read(*args):
+            calls.append(args)
+            barrier.wait()
+            return self.cli(*args)
+
+        with patch.object(registry.multica_api, "is_real_cli", return_value=True):
+            changed, control = registry.observe_with_control(read, self.item, self.claim, profile())
+        self.assertFalse(changed)
+        self.assertEqual(control["metadata"], self.control)
+        self.assertCountEqual(calls, [("agent", "get", "agent-dev"), ("runtime", "list"),
+                                      ("issue", "get", self.cfg["control_issue"])])
+
     def test_foreign_daemon_runtime_owner_and_scope_are_rejected_before_writes(self):
-        for change in ("daemon", "owner", "workspace", "scope", "claim", "consumed"):
+        for change in ("daemon", "owner", "workspace", "scope", "claim", "consumed", "hold", "human"):
             with self.subTest(change=change):
                 self.setUp()
                 daemon = "wrong" if change == "daemon" else "daemon-1"
@@ -71,6 +89,10 @@ class ExecutionRegistryTests(unittest.TestCase):
                     self.item["metadata"]["mtw_native_claim"] = json.dumps(dict(self.claim, run_id="other"))
                 elif change == "consumed":
                     self.item["metadata"]["mtw_consumed"] = self.claim["ticket"]
+                elif change == "hold":
+                    self.item["labels"].append(dict(name="mtw:need-human"))
+                elif change == "human":
+                    self.item["metadata"]["mtw_human_action"] = self.claim["ticket"] + ":access"
                 with patch.dict("os.environ", {"MULTICA_DAEMON_ID": daemon}), self.assertRaises(ValueError):
                     registry.observe(self.cli, self.item, self.claim, profile())
                 self.assertNotIn(self.key, self.control)
@@ -89,6 +111,27 @@ class ExecutionRegistryTests(unittest.TestCase):
             registry.observe(lose_reply, self.item, self.claim, profile())
         self.assertEqual(len(attempts), 1)
         self.assertNotIn(self.key, self.control)
+
+    def test_lost_ack_uses_fresh_readback_without_repeating_the_write(self):
+        for landed in (False, True):
+            with self.subTest(landed=landed):
+                writes = []
+
+                def lose_reply(*args, **kwargs):
+                    if args[:3] == ("issue", "metadata", "set"):
+                        writes.append(args)
+                        if landed:
+                            self.cli(*args, **kwargs)
+                        raise TimeoutError("lost reply")
+                    return self.cli(*args, **kwargs)
+
+                if landed:
+                    self.assertTrue(registry.observe(lose_reply, self.item, self.claim, profile()))
+                else:
+                    with self.assertRaises(TimeoutError):
+                        registry.observe(lose_reply, self.item, self.claim, profile())
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(self.io.calls[-1], ("issue", "get", self.cfg["control_issue"]))
 
     def test_readback_mismatch_never_reports_registration_success(self):
         original = self.cli

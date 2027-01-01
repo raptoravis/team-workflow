@@ -984,6 +984,8 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         )
 
     def test_testcasebot_intake_returns_to_review_or_waits_for_product_bug(self):
+        import work_handoff
+        from test_work_handoff import finding, resolution
         d, cli, cfg = self._make_dispatcher("dev")
         scope = cfg["native_scope"]
         base_sha, head_sha, tree_sha = "1" * 40, "2" * 40, "3" * 40
@@ -1013,10 +1015,20 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
                 ticket=tc_ticket, agent="tc-1", kind="catalog",
                 title="不允许非 bug", description="testcasebot 只允许提 bug 单",
             )
+        carrier = cli.issues["tc-bug-review"]
+        carrier["metadata"][work_handoff.CHECKLIST] = work_handoff.update(carrier, finding(), "review-1", "prior")
+        with self.assertRaisesRegex(ValueError, "Open findings"):
+            intake_handoff.handoff_to_issuebot(cli, project="proj-1", scope=scope, issue_id="tc-bug-review",
+                                              ticket=tc_ticket, agent="tc-1", after="review")
+        self.assertNotIn("mtw_result", carrier["metadata"])
+        evidence = Path(self.enterContext(tempfile.TemporaryDirectory())) / "resolved.json"
+        evidence.write_text(json.dumps(resolution()), encoding="utf-8")
         ho = intake_handoff.handoff_to_issuebot(
             cli, project="proj-1", scope=scope, issue_id="tc-bug-review",
-            ticket=tc_ticket, agent="tc-1", after="review",
+            ticket=tc_ticket, agent="tc-1", after="review", checklist_file=evidence,
         )
+        work_handoff.require_resolved(carrier)
+        self.assertEqual(work_handoff.checklist(carrier)["items"][0]["resolution"]["candidate"], tc_cand)
         self.assertEqual(ho["after"], "review")
         cli.runs["tc-bug-review"][-1]["status"] = "completed"
 

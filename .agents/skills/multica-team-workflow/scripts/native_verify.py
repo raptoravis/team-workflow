@@ -1075,7 +1075,8 @@ class NativeVerifier:
         transient_error = None
         observed = execution_registry.preflight(ctx["issue"]) if not reasons else None
         if not reasons and execution_registry.can_observe(claim):
-            execution_registry.observe(self.io.cli, ctx["issue"], claim, execution_environment.local_capabilities())
+            capabilities = observed["capabilities"] if observed else execution_environment.local_capabilities()
+            execution_registry.observe(self.io.cli, ctx["issue"], claim, capabilities, reads=self._reads)
         if observed and observed["missing"]:
             reasons.extend("execution_environment:" + gap for gap in observed["missing"])
 

@@ -4725,8 +4725,14 @@ class NativeDispatcher:
                 or any(k.startswith("mtw_cooldown.") for k in self._control_meta)):
             return False
         owners = {}
+        running = []
         for item in items:
             meta, labels = issue_meta(item), issue_labels(item)
+            # An ordinary blocked issue has no admission or recovery work. It
+            # must not force an agent inventory on every pass over live Runs.
+            if (item.get("status") == "blocked" and NEED_HUMAN_LABEL not in labels
+                    and not {NOTICE_KEY, rsi_queue.PENDING, "mtw_native_handoff"} & meta.keys()):
+                continue
             if (not self._assigned_claim(item) or item.get("status") not in ("in_progress", "in_review")
                     or item.get("assignee_type") != "agent" or item.get("blocked_count")
                     or item.get("project_id") != self.project or meta.get("mtw_native_scope") != self.scope
@@ -4736,7 +4742,8 @@ class NativeDispatcher:
                 return False
             claim = parse_json_str(meta["mtw_native_claim"])
             owners[item["id"]] = claim["agent"], claim["run_id"]
-        observations = self._claim_activity(items, include_single=True)
+            running.append(item)
+        observations = self._claim_activity(running, include_single=True)
         for iid, (agent, rid) in owners.items():
             rows = observations.get(iid)
             if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
@@ -4744,7 +4751,7 @@ class NativeDispatcher:
                     and rows[0].get("issue_id", iid) == iid and rows[0].get("workspace_id", self.workspace) == self.workspace
                     and rows[0].get("status") == "running"):
                 self._running_snapshot[iid] = rows
-        return len(self._running_snapshot) == len(items)
+        return bool(running) and len(self._running_snapshot) == len(running)
 
     def _claim_activity(self, items, *, include_single=False):
         """Batch independent status reads. Never prefetch a write or reuse a prior pass."""
@@ -4763,8 +4770,7 @@ class NativeDispatcher:
                 continue
             meta = issue_meta(item)
             iid = item["id"]
-            if ("mtw_native_deploy_wait" not in meta
-                    and not str(meta.get("mtw_result", "")).startswith(f"{meta['mtw_ticket']}:")):
+            if "mtw_native_deploy_wait" not in meta:
                 if iid in self._running_snapshot:
                     observed[iid] = self._running_snapshot.pop(iid)
                 else:
@@ -4781,6 +4787,10 @@ class NativeDispatcher:
             return "uncertain", None
         if isinstance(active, Exception):
             raise active
+        if (active and self._waited_for_worker
+                and str(issue_meta(item).get("mtw_result", "")).startswith(f"{claim.get('ticket')}:")):
+            # A prior worker's exit grace also gave this reporter time to finish.
+            active = None
         if active is None:
             active = self._issue_runs(iid, active=True)
         # A completion wake can outrun the worker's final process exit.
@@ -9545,8 +9555,9 @@ class NativeDispatcher:
                     self._retry_interventions(open_issues)
                 if self.mode == "dev":
                     rsi_queue.reconcile(self, open_issues)
-                if not drain:
-                    technical_handoff.reconcile(self, open_issues)
+                if not drain and technical_handoff.reconcile(self, open_issues) and not self._pool_status:
+                    # The only issue on this pass may have started out blocked.
+                    self._inspect_pools()
                 if drain:
                     open_issues = [i for i in open_issues
                                    if not queue_drain.reason(i, self.excluded_labels, self.io.now(),

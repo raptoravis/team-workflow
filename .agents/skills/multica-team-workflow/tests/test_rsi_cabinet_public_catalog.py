@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import env_isolation  # noqa: F401
 from test_qa_paths import catalog, dispatch, path, sessions
 
 import instructions

@@ -253,7 +253,7 @@ class ClosedHistory(unittest.TestCase):
 
 class WorkerAdmission(unittest.TestCase):
     def test_live_only_pass_skips_capacity_reads_but_todo_or_unconfirmed_work_keeps_them(self):
-        for change in ("", "todo", "report", "missing", "other", "mixed"):
+        for change in ("", "blocked", "todo", "report", "missing", "other", "mixed"):
             with self.subTest(change=change):
                 io = FakeIO(make_config())
                 io._cli = io.cli
@@ -268,7 +268,10 @@ class WorkerAdmission(unittest.TestCase):
                                         metadata=dict(mtw_native_scope=io.scope, mtw_ticket=ticket,
                                                       mtw_native_claim=json.dumps(claim)))
                     io.runs[iid].append(dict(id=claim["run_id"], agent_id=claim["agent"], status="running"))
-                if change == "todo":
+                if change == "blocked":
+                    io.add_issue("hold", status="blocked", labels=("mtw:type:bug", nd.QA_BUG_SOURCE_LABEL),
+                                 metadata=dict(mtw_native_scope=io.scope))
+                elif change == "todo":
                     io.add_issue("ready", labels=("mtw:type:bug", nd.QA_BUG_SOURCE_LABEL, "mtw:attempt:0"),
                                  metadata=dict(mtw_native_scope=io.scope))
                 elif change == "report":
@@ -281,13 +284,46 @@ class WorkerAdmission(unittest.TestCase):
                     io.runs[iid].append(dict(id="other", agent_id="other", status="running"))
                 with patch.object(nd.multica_api, "is_real_cli", return_value=True), patch.object(nd.time, "sleep"):
                     result = d.run()
-                self.assertEqual(("agent", "list") in io.calls, bool(change))
+                self.assertEqual(("agent", "list") in io.calls, change not in ("", "blocked"))
                 self.assertEqual(result["dispatched"], int(change == "todo"))
                 self.assertEqual(d._running_snapshot, {})
-                if not change:
+                if change in ("", "blocked"):
                     self.assertEqual(result["waiting"], 3)
                     self.assertEqual(len([c for c in io.calls if c[:2] == ("issue", "runs")]), 3)
                     self.assertFalse(any(c[0] in ("agent", "runtime") for c in io.calls))
+
+    def test_reported_workers_overlap_status_reads_and_refresh_after_the_shared_exit_grace(self):
+        io = FakeIO(make_config())
+        d = nd.NativeDispatcher(io.config, mode="dev", io=io)
+        d.runtime_home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        rows, claims = [], []
+        for iid in ("a", "b"):
+            ticket = f"100.{iid}.dev.agent-dev"
+            claim = dict(ticket=ticket, role="dev", agent="agent-dev", run_id=iid, state="assigned")
+            claims.append(claim)
+            rows.append(io.add_issue(iid, status="in_progress", assignee=claim["agent"],
+                                     metadata=dict(mtw_ticket=ticket, mtw_native_claim=json.dumps(claim),
+                                                   mtw_native_scope=io.scope, mtw_result=ticket + ":retry")))
+            io.runs[iid].append(dict(id=iid, agent_id="agent-dev", status="running"))
+        barrier = threading.Barrier(2, timeout=3)
+        original = d._issue_runs
+
+        def read(iid, *, active):
+            barrier.wait()
+            return original(iid, active=active)
+
+        def finish(_):
+            for row in rows:
+                io.runs[row["id"]][0]["status"] = "completed"
+
+        with patch.object(nd.multica_api, "is_real_cli", return_value=True), patch.object(d, "_issue_runs", read):
+            active = d._claim_activity(rows)
+        with patch.object(nd.time, "sleep", side_effect=finish) as grace:
+            for item, claim in zip(rows, claims):
+                status, run = d._recover_or_wait_claim(item, claim, active[item["id"]])
+                self.assertEqual((status, run["status"]), ("terminal", "completed"))
+            grace.assert_called_once()
+        self.assertEqual(d.writes, 0)
 
     def test_load_overlaps_instruction_reads_and_bad_nodes_do_not_exclude_healthy_peers(self):
         io = FakeIO(make_config())

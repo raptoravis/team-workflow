@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
 
+import env_isolation  # noqa: F401
 from test_qa_paths import catalog, dispatch, path, sessions
 
 import instructions

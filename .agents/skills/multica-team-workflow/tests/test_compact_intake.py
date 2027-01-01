@@ -186,12 +186,32 @@ class CompactIntake(unittest.TestCase):
                 self.assertEqual(intake.main([*args, *argv]), 0)
             return json.loads(out.getvalue())
         args = ["--issue", "carrier", "--agent", self.cli.caller_id]
-        view = run("inspect", *args, "--with-inventory")
+        for n in range(30):
+            self.cli.add_issue("old-" + str(n), title=f"mtw:[testcase] scope {n}")
+        view = run("inspect", *args, "--with-inventory", "--group-titles")
+        self.assertIn("groups", view["inventory"])
         self.assertEqual(view["ticket"], self.ticket)
-        created = run("submit-staged", *args, "--ticket", view["ticket"], "--draft-id", "a",
+        created = run("submit-staged", *args, "--group-titles", "--ticket", view["ticket"], "--draft-id", "a",
                       "--draft-ref", view["items"][0]["draft_ref"], "--snapshot", view["inventory"]["snapshot"])
         self.assertEqual(created["status"], "created")
         self.assertTrue(run("inventory", "--open-only", "--known", created["next_snapshot"])["unchanged"])
+
+    def test_grouped_titles_preserve_exact_redacted_review_and_open_closed_membership(self):
+        entries = {str(n): (f"MTW-{n:04d}", f"mtw:[bug] 导出 {n}", n % 3 == 0) for n in range(75)}
+        entries.update(extra=("OTHER-1", "mtw:[feature] export\npassword=secret", False),
+                       unusual=("uuid", "[x] hello", True))
+        view = intake._inventory_view(entries, "project", False)
+        compact = intake.group_titles(view)
+        self.assertEqual(compact["snapshot"], view["snapshot"])
+        self.assertNotIn("secret", str(compact))
+        self.assertLess(len(json.dumps(compact)), len(json.dumps(view)))
+        for state in ("open", "closed"):
+            restored = [[g["id_prefix"] + n, g["title_prefix"] + t] for g in compact["groups"]
+                        if g["state"] == state for n, t in g["rows"]]
+            self.assertCountEqual(restored, view[state])
+        same = intake._inventory_view(entries, "project", False, known=compact["snapshot"])
+        self.assertEqual(intake.group_titles(same), same)
+        self.assertTrue(same["unchanged"])
 
     def test_interrupted_receipt_only_finishes_missing_result_without_inventory_or_reposting(self):
         view = self.inspect()

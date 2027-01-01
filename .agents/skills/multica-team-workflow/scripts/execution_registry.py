@@ -1,9 +1,11 @@
 """Runtime-bound environment observations; never change node instructions or grants."""
 import json
 import os
+import subprocess
 
 import execution_environment as environment
-from native_contract import issue_meta, matches_control, parse_json_str
+import multica_api
+from native_contract import issue_labels, issue_meta, matches_control, parse_json_str, ticket_actions
 
 PREFIX = "mtw_execution_environment."
 
@@ -35,17 +37,29 @@ def resolve(worker, metadata, scope):
         return {}
 
 
-def observe(cli, item, claim, capabilities):
-    """Called only after current-run ownership checks, and rechecked before writing."""
+def observe(cli, item, claim, capabilities, *, reads=None):
+    changed, _ = observe_with_control(cli, item, claim, capabilities, reads=reads)
+    return changed
+
+
+def observe_with_control(cli, item, claim, capabilities, *, reads=None):
+    """Return the verified CONTROL snapshot for this invocation only, never for authorizing writes."""
     wake = claim.get("dispatch_wake") or {}
     control_id = claim.get("control_issue") or wake.get("control")
     if not can_observe(claim) or not control_id or not capabilities:
-        return False
+        return False, None
     capabilities = environment.validate_capabilities(capabilities)
     scope = issue_meta(item).get("mtw_native_scope")
     aid = claim["agent"]
-    agent = cli("agent", "get", aid)
-    runtimes = cli("runtime", "list")
+    jobs = dict(agent=lambda: cli("agent", "get", aid), runtimes=lambda: cli("runtime", "list"),
+                control=lambda: cli("issue", "get", control_id))
+    if reads:
+        observed = reads(**jobs)
+    elif multica_api.is_real_cli(cli):
+        observed = multica_api.parallel_reads(jobs)
+    else:
+        observed = {key: read() for key, read in jobs.items()}
+    agent, runtimes, control = observed["agent"], observed["runtimes"], observed["control"]
     runtime = next((r for r in runtimes if r["id"] == agent.get("runtime_id")), None)
     if (not item.get("workspace_id") or not agent.get("owner_id")
             or agent.get("id") != aid or agent.get("archived_at") or not runtime
@@ -56,7 +70,6 @@ def observe(cli, item, claim, capabilities):
             or (os.environ.get("MULTICA_DAEMON_ID")
                 and runtime["daemon_id"] != os.environ["MULTICA_DAEMON_ID"])):
         raise ValueError("Execution environment runtime identity changed")
-    control = cli("issue", "get", control_id)
     if (not scope or not matches_control(control, control_id, item["project_id"], scope)
             or issue_meta(control).get("mtw_native_scope") != scope
             or control.get("workspace_id") != item.get("workspace_id")):
@@ -65,11 +78,14 @@ def observe(cli, item, claim, capabilities):
                   capabilities=capabilities)
     key = PREFIX + aid
     if parse_json_str(issue_meta(control).get(key)) == record:
-        return False
+        return False, control
     current = cli("issue", "get", item["id"])
     meta = issue_meta(current)
     bound = parse_json_str(meta.get("mtw_native_claim")) or {}
-    if (current.get("assignee_id") != aid or current.get("status") not in ("in_progress", "in_review")
+    if (current.get("id") != item["id"] or current.get("assignee_id") != aid or current.get("assignee_type") == "member"
+            or current.get("status") != item.get("status") or current.get("status") not in ("in_progress", "in_review")
+            or current.get("blocked_count") or issue_labels(current) & {"mtw:need-human", "ai-fix"}
+            or ticket_actions(meta, claim["ticket"])
             or current.get("workspace_id") != item.get("workspace_id")
             or current.get("project_id") != item["project_id"] or meta.get("mtw_native_scope") != scope
             or meta.get("mtw_ticket") != claim["ticket"] or meta.get("mtw_consumed") == claim["ticket"]
@@ -77,14 +93,24 @@ def observe(cli, item, claim, capabilities):
             or str(meta.get("mtw_result", "")).startswith(claim["ticket"] + ":")):
         raise ValueError("Execution environment worker assignment changed")
     value = json.dumps(record, sort_keys=True, separators=(",", ":"))
-    cli("issue", "metadata", "set", control_id, "--key", key, "--type", "string", "--value", value)
-    confirmed = cli("issue", "get", control_id)
+    lost = None
+    try:
+        cli("issue", "metadata", "set", control_id, "--key", key, "--type", "string", "--value", value)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        if (not isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, json.JSONDecodeError))
+                and not multica_api.is_transient_transport_error(exc)):
+            raise
+        lost = exc
+    with multica_api.uncached_reads():
+        confirmed = cli("issue", "get", control_id)
     if (not matches_control(confirmed, control_id, item["project_id"], scope)
             or confirmed.get("workspace_id") != item.get("workspace_id")
             or issue_meta(confirmed).get("mtw_native_scope") != scope
             or issue_meta(confirmed).get(key) != value):
+        if lost:
+            raise lost
         raise ValueError("Execution environment observation read-back mismatch")
-    return True
+    return True, confirmed
 
 
 def preflight(item):

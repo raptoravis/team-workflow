@@ -128,6 +128,31 @@ def inventory(cli, project, *, open_only=False, known=None):
     return _inventory_view(entries, project, open_only, known)
 
 
+_NUMBER_PREFIX = re.compile(r"[A-Z][A-Z0-9]{0,31}-(?=[0-9]+\Z)")
+_TITLE_PREFIX = re.compile(r"mtw:\[(?:bug|opt|feature|testcase|catalog|explore|ci-repair)\] ")
+
+
+def group_titles(view):
+    """Factor common prefixes out of already redacted titles. Keep the original snapshot and every row."""
+    if view.get("count", 0) < 12 or view.get("unchanged"):
+        return view
+    groups = {}
+    saved = 0
+    for state in ("open", "closed"):
+        for number, title in view.get(state, ()):
+            code, label = _NUMBER_PREFIX.match(number), _TITLE_PREFIX.match(title)
+            prefix, kind = code.group() if code else "", label.group() if label else ""
+            key = state, prefix, kind
+            if key not in groups:
+                groups[key] = dict(state=state, id_prefix=prefix, title_prefix=kind, rows=[])
+                saved -= len(_compact_json(groups[key])) + 1
+            saved += len(prefix) + len(kind)
+            groups[key]["rows"].append([number[len(prefix):], title[len(kind):]])
+    if saved <= 0:
+        return view
+    return dict({k: v for k, v in view.items() if k not in ("open", "closed")}, groups=list(groups.values()))
+
+
 def normalize_kind(kind: str) -> str:
     normalized = (kind or "").strip().lower()
     if normalized == "refactor":
@@ -398,6 +423,7 @@ def handoff_to_issuebot(
     after: str | None = None,
     base: str | None = None,
     expected_tree: str | None = None,
+    checklist_file: str | None = None,
     wake: bool = True,
 ) -> dict[str, Any]:
     """Finalize QAbot/Testcasebot run with staged findings and hand off to Issuebot (`TICKET:intake`)."""
@@ -409,6 +435,8 @@ def handoff_to_issuebot(
         raise ValueError("No staged intake requests found for this ticket")
     candidate_val: str | None = None
     files_count = 0
+    if checklist_file is not None and (role, after) != ("testcase", "review"):
+        raise ValueError("--checklist-file requires Testcasebot --after review")
     if role == "qa":
         resolved_after = after or "done"
         if resolved_after != "done":
@@ -418,6 +446,10 @@ def handoff_to_issuebot(
         if resolved_after not in ("review", "human"):
             raise ValueError("Testcasebot intake handoff requires --after review or human")
         if resolved_after == "review":
+            import work_handoff
+            payload = dispatch_runtime._handoff_file(meta, checklist_file) if checklist_file else None
+            work_handoff.validate_resolution(issue, payload, ticket)
+            original_checklist = meta.get(work_handoff.CHECKLIST)
             cand = parse_candidate(meta.get("mtw_candidate", ""))
             if base is not None or not cand or cand["dev_ticket"] != ticket:
                 if not base:
@@ -427,6 +459,17 @@ def handoff_to_issuebot(
                 )
                 meta = issue_meta(issue)
                 files_count = dispatch_runtime.record_candidate_files(cli, issue, meta, claim, ticket)
+            if meta.get(work_handoff.CHECKLIST) != original_checklist:
+                raise ValueError("Findings changed during candidate submission")
+            if payload is not None:
+                candidate = meta["mtw_candidate"]
+                resolved = work_handoff.update(issue, payload, ticket, candidate, resolving=True)
+                fresh = dispatch_runtime._set_and_verify_meta(cli, issue_id, work_handoff.CHECKLIST, resolved)
+                _, current, fields, _ = _verify_staging_owner(
+                    cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent, issue=fresh)
+                if (current != claim or fields.get("mtw_candidate") != candidate
+                        or fields.get("mtw_intake_requests") != meta.get("mtw_intake_requests")):
+                    raise ValueError("Testcase handoff changed during resolution")
         _write_intake_field(cli, issue_id, claim, "mtw_intake_after", resolved_after)
     result_val = f"{ticket}:intake"
     _write_intake_field(cli, issue_id, claim, "mtw_result", result_val)
@@ -898,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
     p_handoff.add_argument("--after", choices=VALID_AFTER, help="Post-intake transition: done (QAbot), review or human (Testcasebot)")
     p_handoff.add_argument("--base", help="Base commit SHA for Testcasebot --after review worktree snapshot")
     p_handoff.add_argument("--expected-tree", help="Optional expected git write-tree SHA for Testcasebot --after review")
+    p_handoff.add_argument("--checklist-file", help="Testcasebot rework evidence for --after review")
 
     p_inspect = sub.add_parser("inspect", help="Inspect staged finding drafts on an mtw:intake:pending session")
     for flag in ("issue", "agent"):
@@ -912,6 +956,9 @@ def main(argv: list[str] | None = None) -> int:
     p_inventory.add_argument("--known", help="Omit titles when the reviewed snapshot is unchanged")
 
     p_staged = sub.add_parser("submit-staged", help="Submit an unchanged draft after duplicate review")
+    for command in (p_inventory, p_inspect, p_staged):
+        command.add_argument("--group-titles", action="store_true",
+                             help="Share repeated identifier and title prefixes in large duplicate-review lists")
     for flag in ("agent", "issue", "ticket", "draft-id", "draft-ref", "snapshot"):
         p_staged.add_argument("--" + flag, required=True)
 
@@ -974,6 +1021,7 @@ def main(argv: list[str] | None = None) -> int:
                 after=args.after,
                 base=args.base,
                 expected_tree=args.expected_tree,
+                checklist_file=args.checklist_file,
                 wake=True,
             )
         elif args.action == "inspect":
@@ -1028,6 +1076,11 @@ def main(argv: list[str] | None = None) -> int:
                 res["resumed_count"] = len(res.pop("receipt")["results"])
     except queue_drain.IntakeClosed:
         res = {"status": "draining"}
+    if getattr(args, "group_titles", False):
+        if "inventory" in res:
+            res["inventory"] = group_titles(res["inventory"])
+        elif args.action == "inventory":
+            res = group_titles(res)
     print(_compact_json(res))
     return 0 if res.get("status") not in ("error",) else 2
 

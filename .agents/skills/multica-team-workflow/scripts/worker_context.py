@@ -128,18 +128,58 @@ def _thread_selection(rows, pinned):
                      and not r.get("question_dismissed")), None)
     human = next((r for r in recent if r.get("author_type") in ("member", "user")), None)
     pin = next((r for r in recent if r["id"] in pinned), None)
-    discussed = next((r for r in recent if type(r.get("reply_count")) is int and r["reply_count"] > 0), None)
+    discussed = next((r for r in recent if r is answered or
+                      (type(r.get("reply_count")) is int and r["reply_count"] > 0)), None)
     chosen = {}
     # Reserve evidence first: two recent bot reports must not crowd out a
     # pinned diagnosis when a separate answer and human clarification exist.
-    for row in [answered or discussed, human, pin, *recent[:4]]:
+    for row in [answered, human, pin, discussed, *recent[:4]]:
         if row:
             chosen.setdefault(row["id"], row)
         if len(chosen) == 4:
             break
     # Keep the existing order, including ties without timestamps.
     tail = [row for row in ordered if chosen.get(row["id"]) is row]
-    return tail, answered
+    return tail, answered, len(distinct) - len(tail)
+
+
+def _thread_replies(cli, iid, entry, limit):
+    """Keep an accepted answer even when later automated replies have pushed it out of view."""
+    root = entry["id"]
+    answer = entry.get("answer_id")
+
+    def read(count):
+        thread = _comments(cli, iid, "--thread", root, "--tail", str(count), "--summary")
+        if not any(r["id"] == root and not r.get("parent_id") for r in thread):
+            raise ValueError("Thread root missing")
+        replies = {r["id"]: r for r in thread if r.get("parent_id") and r["id"] != root}
+        return sorted(replies.values(), key=lambda r: _comment_time(r.get("created_at")))
+
+    errors = (RuntimeError, OSError, subprocess.SubprocessError, ValueError)
+    try:
+        recent = read(2)
+    except errors:
+        return {"replies_unavailable": True}
+    accepted = next((r for r in recent if r["id"] == answer), None)
+    if answer and not accepted:
+        try:
+            accepted = next((r for r in read(16) if r["id"] == answer), None)
+        except errors:
+            pass
+    chosen = recent[-limit:]
+    if accepted and accepted not in chosen:
+        chosen = [accepted, *recent[-1:]] if limit == 2 else [accepted]
+    elif not answer and limit == 1:
+        # Prefer a clarification over a newer acknowledgement by a bot.
+        human = next((r for r in reversed(recent) if r.get("author_type") in ("member", "user")), None)
+        if human:
+            chosen = [human]
+    result = dict(replies=[_excerpt(r, 600) for r in chosen])
+    if not chosen or (answer and not accepted):
+        result["replies_unavailable"] = True
+    if entry.get("reply_count", 0) > len(chosen):
+        result["older_replies"] = entry["reply_count"] - len(chosen)
+    return result
 
 
 def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None):
@@ -152,7 +192,7 @@ def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None):
         return {"threads_unavailable": True}
     pinned = {r["id"] for r in (pinned_comments if isinstance(pinned_comments, list) else ()) if isinstance(r, dict)
               and isinstance(r.get("id"), str) and r.get("issue_id", iid) == iid and not r.get("deleted_at")}
-    tail, answered = _thread_selection(rows, pinned)
+    tail, answered, older = _thread_selection(rows, pinned)
     threads = []
     for idx, row in enumerate(tail):
         entry = _excerpt(row, 1200 if idx >= len(tail) - 2 else 300)
@@ -166,38 +206,15 @@ def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None):
         if type(count) is int and count > 0:
             entry["reply_count"] = count
         threads.append(entry)
-    # Clarifications often arrive as replies to an older request. Avoid a
-    # full discussion download or an extra call for every root.
-    latest = (next((t for t in threads if t.get("answer_id")), None)
-              or next((t for t in reversed(threads) if t.get("reply_count")), None))
-    if latest:
-        try:
-            thread = _comments(cli, iid, "--thread", latest["id"], "--tail", "2", "--summary")
-            if not any(r["id"] == latest["id"] and not r.get("parent_id") for r in thread):
-                raise ValueError("Thread root missing")
-            replies = sorted((r for r in thread if r.get("parent_id") and r["id"] != latest["id"]),
-                             key=lambda r: _comment_time(r.get("created_at")))
-            answer = latest.get("answer_id")
-            if answer and not any(r["id"] == answer for r in replies):
-                # The accepted answer can predate newer bot replies. Try one
-                # bounded expansion before asking a person to repeat it.
-                try:
-                    expanded = _comments(cli, iid, "--thread", latest["id"], "--tail", "16", "--summary")
-                except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
-                    expanded = []
-                valid = any(r["id"] == latest["id"] and not r.get("parent_id") for r in expanded)
-                accepted = next((r for r in expanded if r["id"] == answer and r.get("parent_id")), None) if valid else None
-                if accepted:
-                    replies = [accepted, *[r for r in replies if r["id"] != answer][-1:]]
-            latest["replies"] = [_excerpt(r, 600) for r in replies[-2:]]
-            if not replies or (latest.get("answer_id")
-                               and not any(r["id"] == latest["answer_id"] for r in latest["replies"])):
-                latest["replies_unavailable"] = True
-            if latest.get("reply_count", 0) > len(latest["replies"]):
-                latest["older_replies"] = latest["reply_count"] - len(latest["replies"])
-        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
-            latest["replies_unavailable"] = True
-    return dict(threads=threads, older_threads=len(rows) - len(tail))
+    # An older answer must not hide a newer discussion. Share the same two-reply budget.
+    latest = next((t for t in reversed(threads) if t.get("reply_count") or t.get("answer_id")), None)
+    selected = [t for t in threads if t is latest or t.get("answer_id")]
+    jobs = {t["id"]: lambda row=t: _thread_replies(cli, iid, row, 1 if len(selected) > 1 else 2)
+            for t in selected}
+    replies = api.parallel_reads(jobs) if len(jobs) > 1 and api.is_real_cli(cli) else {k: f() for k, f in jobs.items()}
+    for thread in selected:
+        thread.update(replies[thread["id"]])
+    return dict(threads=threads, older_threads=older)
 
 
 def compact_metadata(meta, claim):
@@ -219,9 +236,10 @@ def compact_metadata(meta, claim):
     return dict(metadata=values, **({"metadata_refs": refs} if refs else {}))
 
 
-def _control_context(cli, args, ctrl_id):
+def _control_context(cli, args, ctrl_id, ctrl=None):
     try:
-        ctrl = cli("issue", "get", ctrl_id)
+        if ctrl is None:
+            ctrl = cli("issue", "get", ctrl_id)
         cmeta = ctrl.get("metadata") or {}
         if (not matches_control(ctrl, ctrl_id, args.project, args.scope)
                 or ctrl.get("workspace_id", args.workspace) != args.workspace
@@ -247,8 +265,10 @@ def context(cli, args):
         project=args.project, scope=args.scope, error_message="Worker identity changed",
     )
     observed = execution_registry.preflight(item)
+    control = None
     if execution_registry.can_observe(claim):
-        execution_registry.observe(cli, item, claim, execution_environment.local_capabilities())
+        capabilities = observed["capabilities"] if observed else execution_environment.local_capabilities()
+        _, control = execution_registry.observe_with_control(cli, item, claim, capabilities)
     raw_title = item.get("title") or ""
     result = {k: item.get(k) for k in ("identifier", "title", "status", "priority", "creator_type", "creator_id")}
     if observed:
@@ -300,14 +320,13 @@ def context(cli, args):
         wake = claim.get("dispatch_wake")
         ctrl_id = claim.get("control_issue") or (wake.get("control") if isinstance(wake, dict) else None)
         if isinstance(ctrl_id, str) and ctrl_id:
-            reads["control"] = lambda: _control_context(cli, args, ctrl_id)
+            reads["control"] = lambda: _control_context(cli, args, ctrl_id, control)
         else:
             result["control_unavailable"] = True
     result.update(compact_metadata(meta, result["claim"]))
-    if args.role in ("dev", "review"):
+    if args.role in ("dev", "testcase", "scan", "review"):
         import work_handoff
-        result.update(work_handoff.context(item))
-        result.update(work_handoff.guidance(args.role, item))
+        result.update(work_handoff.worker_evidence(args.role, item))
     paths = sorted(_paths(item))
     if paths:
         delta = json.loads(meta["mtw_candidate_files"]).get("rework")

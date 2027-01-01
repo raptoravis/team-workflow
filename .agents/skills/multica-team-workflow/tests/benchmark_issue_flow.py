@@ -18,8 +18,10 @@ import qa_history
 import qa_paths
 import setup_workflow as setup
 import worker_context
+import work_handoff
 from test_native_dispatch import FakeIO, SHA_TIP, make_config
 from test_qa_paths import catalog, path
+from test_work_handoff import finding
 
 
 @with_handbook
@@ -36,6 +38,8 @@ def measure_text(encoding):
     scope = dict(repository=qa_paths.DOKI[0], branch=qa_paths.DOKI[1], workspace="w", project="p",
                  tech_lead="lead", workflow_version=setup.WORKFLOW_VERSION)
     prompt = setup.render_worker_text(scope, "qa", "test", repo, 1, repo, home, scripts, {}, "")
+    workers = {role: size(setup.render_worker_text(scope, role, "test", repo, 1, repo, home, scripts, {}, ""))
+               for role in ("dev", "review", "verify")}
     procedures = list(instructions._doki_guides(repo, scripts).values())
     longest = max(size(dump(dict(qa_guide=s))) for s in procedures)
     rows = [dict(id=str(UUID(int=n + 1)), project_id=str(UUID(int=999)), identifier=f"DEMO-{n}",
@@ -52,20 +56,32 @@ def measure_text(encoding):
     view = intake_handoff.inventory(read, project)
     full = sum(size(dump(page)) for page in pages)
     titles = size(dump(view))
+    grouped = intake_handoff.group_titles(view)
+    restored = sorted([group["id_prefix"] + number, group["title_prefix"] + title]
+                      for group in grouped["groups"] for number, title in group["rows"])
     again = intake_handoff.inventory(read, project, known=view["snapshot"])
     seen = sorted(view.get("closed", []) + view.get("open", []))
-    if seen != sorted([r["identifier"], r["title"]] for r in rows) or not again.get("unchanged"):
+    if seen != restored or seen != sorted([r["identifier"], r["title"]] for r in rows) or not again.get("unchanged"):
         raise RuntimeError("Review coverage changed")
     candidate = f"100.c.dev.agent-dev:{'a'*40}:{'b'*40}:-:-:{'c'*40}"
     claim = dict(role="review", input=candidate)
     metadata = dict(mtw_candidate=candidate, mtw_review_input=candidate, mtw_native_retries="0")
     raw = size(dump(dict(claim=claim, metadata=metadata)))
     compact = size(dump(dict(claim=claim, **worker_context.compact_metadata(metadata, claim))))
+    item = dict(id="demo", metadata={"mtw_native_scope": "scope"})
+    item["metadata"][work_handoff.CHECKLIST] = work_handoff.update(
+        item, finding(*(f"case {n}" for n in range(20))), "previous", candidate)
+    evidence = work_handoff.worker_evidence("dev", item)
+    repeated = work_handoff.worker_evidence("dev", item, known=evidence["handoff_ref"])
+    if repeated != {"handoff_unchanged": True}:
+        raise RuntimeError("Unchanged handoff was repeated")
     return dict(unit=encoding.name if encoding else "characters",
+                prompts=workers, rework_evidence=dict(full=size(dump(evidence)), unchanged=size(dump(repeated))),
                 worker_evidence=dict(raw=raw, compact=compact, reduction_percent=round(100 * (1 - compact / raw), 1)),
                 qa=dict(common=size(prompt), with_largest=size(prompt) + longest,
                         all_procedures=size(prompt + "\n".join(procedures)), procedures=len(procedures)),
-                intake=dict(issues=len(rows), raw_pages=full, titles=titles, unchanged=size(dump(again))))
+                intake=dict(issues=len(rows), raw_pages=full, titles=titles, grouped=size(dump(grouped)),
+                            unchanged=size(dump(again))))
 
 
 def history_reads():

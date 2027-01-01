@@ -165,26 +165,34 @@ def _legacy_dependencies(d, item, claim, comments):
     return dependencies(d, item, reqs, dict(version=1, ticket=claim["ticket"], results=results), claim["ticket"])
 
 
-def _decision_shape(names, m, item, stages):
+def decision_allowed(meta, ticket):
+    """The owner can settle a business question, never a separate authorization or technical hold."""
+    return (("mtw_human_action" not in meta or meta["mtw_human_action"] == ticket + ":decision")
+            and not (PROTECTED - {"mtw_human_action", "mtw_pending_human_notice"}).intersection(meta)
+            and not {"mtw_delivery", "mtw_pr_request", "mtw_rsi_pending"}.intersection(meta))
+
+
+def _decision_shape(m, item, stages):
     """A review or first-stage verify node that stopped for a person, with nothing else holding the issue."""
     return (len(stages) == 1 and stages <= DECISION_STAGES and item.get("status") in ("blocked", "in_review")
-            and m.get("mtw_result") == m["mtw_ticket"] + ":human" and bool(parse_candidate(m.get("mtw_candidate"))))
+            and m.get("mtw_result") == m["mtw_ticket"] + ":human" and bool(parse_candidate(m.get("mtw_candidate")))
+            and decision_allowed(m, m["mtw_ticket"]))
 
 
 def _kind(d, item):
     names, m = issue_labels(item), issue_meta(item)
     if (NEED_HUMAN_LABEL not in names or names & d.excluded_labels or "mtw:regression" in names
             or m.get("mtw_native_scope") != d.scope or item.get("blocked_count") or item.get("duplicate_of")
-            or PROTECTED.intersection(m) or m.get("mtw_native_handoff") or m.get("mtw_pr_request")
+            or "mtw_pending_human_notice" in m or m.get("mtw_native_handoff") or m.get("mtw_pr_request")
             or (item.get("assignee_id") and item.get("assignee_type") != "member")
-            or not m.get("mtw_ticket") or m.get("mtw_ticket") != m.get("mtw_consumed")):
+            or not isinstance(m.get("mtw_ticket"), str) or not m["mtw_ticket"] or m["mtw_ticket"] != m.get("mtw_consumed")):
         return None
     stages = names.intersection(POLICY["stage_roles"])
     tech_owned = item.get("assignee_id") in (None, d.tech_lead)
-    if _decision_shape(names, m, item, stages) and (
+    if _decision_shape(m, item, stages) and (
             tech_owned or item.get("assignee_id") == d._human_assignee(item)):
         return DECISION
-    if not tech_owned:
+    if not tech_owned or PROTECTED.intersection(m):
         return None
     if stages == {DELIVER} and item.get("status") in ("in_review", "blocked"):
         reason = parse_json_str(m.get("mtw_human_recovery"))
@@ -208,19 +216,24 @@ def _decision(item, comments, stage, tree, since):
     if not roots:
         return None
     latest = max(roots, key=lambda c: time_of(c["created_at"]))
+    if (latest.get("deleted_at") or latest.get("content_truncated") or not latest.get("author_id")
+            or not isinstance(latest.get("id"), str) or not latest["id"]
+            or sum(time_of(c["created_at"]) == time_of(latest["created_at"]) for c in roots) != 1):
+        return None
     lines = [line.strip() for line in latest["content"].splitlines()]
     return latest if f"{RESUME_MARKER}{stage} {tree}" in lines else None
 
 
 def _decision_plan(d, state, item, claim):
     """Resume a stage the owner has explicitly cleared. The same unblock proof as the admin command applies."""
-    from general_control import unblock_plan
+    from general_control import digest, unblock_plan
     m, t, stage = issue_meta(item), issue_meta(item)["mtw_ticket"], claim.get("stage")
     candidate = parse_candidate(m.get("mtw_candidate"))
     if (claim.get("ticket") != t or not claim.get("run_id") or not claim.get("agent")
             or stage not in DECISION_STAGES or stage not in issue_labels(item) or not candidate or not candidate["tree"]
             or m.get("mtw_result") != t + ":human"
-            or item.get("assignee_id") not in (d.tech_lead, d._human_assignee(item))
+            or (not item.get("assignee_id") and (m.get(INTENT) != t or item["status"] != "in_review"))
+            or (item.get("assignee_id") and item["assignee_id"] not in (d.tech_lead, d._human_assignee(item)))
             or d._control_meta.get(BOT_PAUSE_PREFIX + claim["agent"])):
         return None
     history = d._issue_runs(item["id"])
@@ -244,13 +257,18 @@ def _decision_plan(d, state, item, claim):
         plan = unblock_plan(state, d.io.cli, item, d.dispatcher_id, decision["id"])
     except ValueError:
         return None  # Not the owner or creator, wrong stage, or another guard of the admin path failed.
-    if plan.get("run") != run["id"] or plan.get("stage") != stage:
+    if (plan.get("run") != run["id"] or plan.get("stage") != stage
+            or ("revision" in decision and plan.get("evidence_revision") != digest([decision["revision"], decision["content"]]))):
         return None
     value = f"{t}|{decision['id']}"
+    if not item.get("assignee_id") and m.get(DECISION) != value:
+        return None
     if INTENT in m:
-        if m[INTENT] != t or m.get(DECISION, value) != value:
+        # The owner may replace a withdrawn decision before unassignment. Once
+        # unassigned, only the recorded decision may finish that same release.
+        if m[INTENT] != t:
             return None
-    elif m.get(DECISION) == value:
+    elif str(m.get(DECISION, "")).startswith(t + "|"):
         return None
     return DECISION, value
 
@@ -309,14 +327,14 @@ def automatic_plan(d, state, item):
 
 
 def reconcile(d, items):
-    """Migrate system-owned legacy stops only under a real, locked Dispatch pass."""
+    """Replace one confirmed release in the pass inventory. Return True only when ready for admission."""
     import multica_api
     from project_rsi import control
     if (not d.runtime_home or not d.require_live_trigger or d.mode != "dev" or d.dry_run
             or d._maintenance or d._intake_closed() or d.writes + 6 > d.write_limit):
         return
     state = None
-    for row in items:
+    for index, row in enumerate(items):
         try:
             if not _kind(d, row):
                 continue
@@ -337,8 +355,8 @@ def reconcile(d, items):
             if key == DECISION:
                 from engineering_runs import handoff_run
                 history = d._issue_runs(iid)
-                handoff_run(d.io.cli, item, parse_json_str(issue_meta(item)["mtw_native_claim"]), history,
-                            allow_questions=True)
+                origin, _ = handoff_run(d.io.cli, item, parse_json_str(issue_meta(item)["mtw_native_claim"]), history,
+                                        allow_questions=True)
                 approved_history = {r["id"] for r in history}
             def current(expected, owner):
                 with multica_api.uncached_reads():
@@ -362,7 +380,7 @@ def reconcile(d, items):
             # A lost acknowledgement leaves the human label in place. The next
             # pass must independently reconstruct the same proof before resuming.
             for field, data in ((INTENT, issue_meta(item)["mtw_ticket"]), (key, value)):
-                if field not in expected["metadata"]:
+                if expected["metadata"].get(field) != data:
                     d._set_meta(iid, field, data)
                     expected["metadata"][field] = data
                     if not current(expected, owner):
@@ -372,6 +390,14 @@ def reconcile(d, items):
                 d._set_status(iid, resume)
                 expected = dict(expected, status=resume)
                 if not current(expected, owner):
+                    return
+            if key == DECISION:
+                # An edit or withdrawal can arrive while the guarded writes are in flight.
+                stage = parse_json_str(issue_meta(item)["mtw_native_claim"])["stage"]
+                tree = parse_candidate(issue_meta(item)["mtw_candidate"])["tree"]
+                comments = d.io.cli("issue", "comment", "list", iid, "--since", origin["completed_at"])
+                latest = _decision(item, comments, stage, tree, origin["completed_at"]) if isinstance(comments, list) else None
+                if not latest or value != f"{issue_meta(item)['mtw_ticket']}|{latest['id']}":
                     return
             if owner:
                 d._assign(iid, unassign=True)
@@ -383,9 +409,17 @@ def reconcile(d, items):
                     or final.get("status") != expected["status"] or issue_meta(final) != issue_meta(expected)):
                 d._note("technical_resume_unconfirmed", issue=item["identifier"])
                 return
-            d._delete_meta(iid, INTENT)
+            ready = d._delete_meta(iid, INTENT)
+            expected["metadata"].pop(INTENT)
+            if (ready.get("status") != expected["status"] or ready.get("assignee_id")
+                    or issue_labels(ready) != issue_labels(item) - {NEED_HUMAN_LABEL}
+                    or issue_meta(ready) != expected["metadata"]):
+                d._note("technical_resume_unconfirmed", issue=item["identifier"])
+                return
+            # Feed only the confirmed readback to the normal admission checks this pass.
+            items[index] = ready
             d._note("technical_resume", issue=item["identifier"], evidence=key)
-            return
+            return True
         except (ValueError, TypeError, KeyError, OSError, RuntimeError, AttributeError, subprocess.SubprocessError):
             d._note("technical_resume_deferred", issue=row.get("identifier"))
             if d.writes + 6 > d.write_limit:

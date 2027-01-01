@@ -794,9 +794,12 @@ def verify_registered_worktree(
         raise ValueError(error_message)
     if check_git:
         git_out = git_fn or _git_output
-        if (not ws.get("branch") or not ws.get("common_dir")
-                or git_out("branch", "--show-current").strip() != ws.get("branch")
-                or Path(git_out("rev-parse", "--git-common-dir").strip()).resolve() != Path(ws["common_dir"]).resolve()):
+        if not ws.get("branch") or not ws.get("common_dir"):
+            raise ValueError(error_message)
+        identity = parallel_reads({"branch": lambda: git_out("branch", "--show-current").strip(),
+                                   "common": lambda: git_out("rev-parse", "--git-common-dir").strip()})
+        if (identity["branch"] != ws["branch"] or not identity["common"]
+                or Path(identity["common"]).resolve() != Path(ws["common_dir"]).resolve()):
             raise ValueError(error_message)
     return ws, cwd_resolved
 
@@ -819,10 +822,18 @@ def snapshot_staged_tree(base, *, expected_tree=None, include_merge=False, inclu
     if not valid_sha(base):
         raise ValueError("BASE must be a full commit ID")
     git_out = git_fn or _git_output
-    if (git_out("diff", "--name-only", "-z") or git_out("ls-files", "-u")
-            or git_out("ls-files", "--others", "--exclude-standard", "-z")):
+    # Keep write-tree (which may update the index) strictly after every read-only probe.
+    state = parallel_reads({
+        "unstaged": lambda: git_out("diff", "--name-only", "-z"),
+        "unmerged": lambda: git_out("ls-files", "-u"),
+        "untracked": lambda: git_out("ls-files", "--others", "--exclude-standard", "-z"),
+        "head": lambda: git_out("rev-parse", "HEAD").strip(),
+    })
+    if state["unstaged"] or state["unmerged"] or state["untracked"]:
         raise ValueError("Unstaged, untracked or unmerged paths in worktree")
-    head, tree = git_out("rev-parse", "HEAD").strip(), git_out("write-tree").strip()
+    head, tree = state["head"], git_out("write-tree").strip()
+    if not valid_sha(head) or not valid_sha(tree):
+        raise ValueError("Invalid worktree HEAD or TREE")
     if expected_tree and tree != expected_tree:
         raise ValueError("Worktree TREE does not match expected TREE")
     snap = dict(base=base, head=head, tree=tree)
@@ -830,7 +841,12 @@ def snapshot_staged_tree(base, *, expected_tree=None, include_merge=False, inclu
         merge_proc = subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"],
                                     capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
         merge_sha = merge_proc.stdout.strip()
-        snap["merge"] = merge_sha if merge_proc.returncode == 0 and valid_sha(merge_sha) else "-"
+        if merge_proc.returncode == 1 and not merge_sha:
+            snap["merge"] = "-"
+        elif merge_proc.returncode == 0 and valid_sha(merge_sha):
+            snap["merge"] = merge_sha
+        else:
+            raise ValueError("Cannot determine worktree MERGE_HEAD")
     if include_paths:
         snap["paths"] = git_changed_paths(base, tree, git_fn=git_out)
     return snap
@@ -875,7 +891,8 @@ def _record_dev_candidate(cli, item, meta, ticket, base, expected_tree=None, *, 
     return candidate, fresh
 
 
-def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=None, review_input=None, acceptance_file=None, now=None):
+def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=None, review_input=None,
+                     acceptance_file=None, known_handoff=None, now=None):
     """Verify active Dev/Review claim and atomically record + read back preflight (and review_input)."""
     if status not in ("ready", "blocked"):
         raise ValueError("Invalid preflight status")
@@ -925,8 +942,6 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
     )
     fresh = _set_and_verify_meta(cli, iid, "mtw_native_preflight", payload)
     result = dict(action="preflight", role=role, ticket=ticket, run=run, status=status)
-    result.update(work_handoff.context(item))
-    result.update(work_handoff.guidance(role, item))
     if observed:
         result["execution_environment"] = observed
     # The metadata acknowledgement is a fresh issue snapshot. Reuse it to
@@ -935,8 +950,11 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
         cli if role == "review" else None, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
         expected_run_id=run, forbid_result=True)
     if (ticket_actions(current, ticket) or bound.get("input") != claim.get("input")
+            or current.get(work_handoff.ACCEPTANCE) != meta.get(work_handoff.ACCEPTANCE)
+            or current.get(work_handoff.CHECKLIST) != meta.get(work_handoff.CHECKLIST)
             or bound.get("stage") != claim.get("stage")):
         raise ValueError("Worker assignment changed during preflight")
+    result.update(work_handoff.worker_evidence(role, fresh, known=known_handoff))
     if role == "review":
         if cand != current.get("mtw_candidate"):
             raise ValueError("Review candidate input mismatch")
@@ -1104,8 +1122,10 @@ def worker_submit(
     allowed = outcomes_by_role.get(role, ())
     if outcome not in allowed:
         raise ValueError(f"Invalid {role} outcome: {outcome}")
-    if checklist_file is not None and (role, outcome) not in (("dev", "review"), ("review", "reject")):
-        raise ValueError("--checklist-file requires Dev review or Review reject")
+    import work_handoff
+    publishing = work_handoff.PUBLISH_OUTCOMES.get(role) == outcome
+    if checklist_file is not None and not publishing and (role, outcome) != ("review", "reject"):
+        raise ValueError("--checklist-file requires candidate submission or Review reject")
     if baseline_report is not None and (role != "dev" or outcome != "review" or not comment_file):
         raise ValueError("--baseline-report requires Dev review and --comment-file")
     if human_action is not None and human_action not in _HUMAN_ACTION_CODES:
@@ -1142,17 +1162,11 @@ def worker_submit(
     now = now or datetime.now(timezone.utc)
 
     comment_body = _read_submit_comment(meta, comment_file)
-    import work_handoff
     checklist_value = None
     checklist_payload = _handoff_file(meta, checklist_file) if checklist_file else None
-    if role == "dev" and outcome == "review":
+    if publishing:
         work_handoff.require_ready(item)
-        if any(row["status"] == "open" for row in work_handoff.checklist(item)["items"]):
-            if checklist_payload is None:
-                raise ValueError("Open findings require --checklist-file with root cause and regression evidence")
-        if checklist_payload is not None:
-            # Validate the complete resolution before touching the candidate.
-            work_handoff.update(item, checklist_payload, ticket, "pending", resolving=True)
+        work_handoff.validate_resolution(item, checklist_payload, ticket)
     if role == "review" and outcome == "reject":
         if checklist_payload is None:
             raise ValueError("Review reject requires --checklist-file; use the preflight rework_report schema")
@@ -1162,14 +1176,15 @@ def worker_submit(
     candidate_val = None
     reviewed_val = None
     attachments = []
-    if role in ("dev", "testcase", "scan"):
-        needs_base = (outcome == "review" and role in ("dev", "testcase")) or (outcome == "verify" and role == "scan")
-        if needs_base and not base:
+    if role in work_handoff.PUBLISH_OUTCOMES:
+        if publishing and not base:
             raise ValueError(f"--base is required when submitting {role} outcome={outcome}")
         if base:
-            candidate_val, _ = _record_dev_candidate(cli, item, meta, ticket, base, expected_tree,
-                                                     baseline_report=baseline_report)
-            if role == "dev" and checklist_payload is not None:
+            candidate_val, recorded = _record_dev_candidate(cli, item, meta, ticket, base, expected_tree,
+                                                            baseline_report=baseline_report)
+            if checklist_payload is not None:
+                if issue_meta(recorded).get(work_handoff.CHECKLIST) != meta.get(work_handoff.CHECKLIST):
+                    raise ValueError("Findings changed during candidate submission")
                 checklist_value = work_handoff.update(item, checklist_payload, ticket, candidate_val, resolving=True)
             if role == "dev" and outcome == "review" and comment_body is not None:
                 comment_body = _attach_candidate_patch(candidate_val, comment_body, attachments)
@@ -1219,7 +1234,8 @@ def worker_submit(
         raise ValueError("Human request changed during submission")
     if (bound.get("stage") != claim.get("stage") or bound.get("input") != claim.get("input")
             or (role == "review" and current.get("mtw_candidate") != claim.get("input"))
-            or (checklist_value is not None and current.get(work_handoff.CHECKLIST) != checklist_value)
+            or ((publishing or role == "review") and current.get(work_handoff.CHECKLIST) !=
+                (checklist_value if checklist_value is not None else meta.get(work_handoff.CHECKLIST)))
             or (role == "dev" and outcome == "review" and current.get(work_handoff.ACCEPTANCE) != meta.get(work_handoff.ACCEPTANCE))
             or (candidate_val and current.get("mtw_candidate") != candidate_val)
             or (reviewed_val and (current.get("mtw_candidate") != bound["input"]
@@ -1350,6 +1366,7 @@ if __name__ == "__main__":
     parser.add_argument("--qa-restart-safe", action="store_true", help="All attempts were read-only, no account state to preserve")
     parser.add_argument("--comment-file")
     parser.add_argument("--acceptance-file", help="Feature acceptance preparation JSON, before development")
+    parser.add_argument("--known-handoff", help="Omit unchanged worker_context handoff evidence at preflight")
     parser.add_argument("--checklist-file", help="Shared finding or resolution JSON")
     parser.add_argument("--baseline-report", help="Repeated differential suite results for Dev review")
     args = parser.parse_args()
@@ -1369,6 +1386,7 @@ if __name__ == "__main__":
         result = worker_preflight(
             multica_api.cli, args.issue, args.ticket, args.role, args.agent,
             status=args.status, reasons=args.reason, review_input=args.review_input, acceptance_file=args.acceptance_file,
+            known_handoff=args.known_handoff,
         )
     else:
         if not args.role or not args.agent or not args.outcome:

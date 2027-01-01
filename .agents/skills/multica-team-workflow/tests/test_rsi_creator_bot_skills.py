@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+import env_isolation  # noqa: F401
 import instructions
 import isolated_qa as runner
 import qa_paths

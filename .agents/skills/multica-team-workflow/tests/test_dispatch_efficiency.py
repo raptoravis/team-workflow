@@ -893,6 +893,8 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
 
     def test_testcase_and_scan_submit_require_the_checked_staged_tree(self):
         import dispatch_runtime
+        import work_handoff
+        from test_work_handoff import finding, resolution
         from native_contract import CATALOG_LABEL, TESTCASE_LABEL
 
         origin = self.home / "origin.git"
@@ -952,10 +954,24 @@ class HandoffAndDiagnosticsRegression(unittest.TestCase):
 
                     changed.write_text("version = 1\n", encoding="utf-8")
                     git("add", "--", changed.name)
+                    meta[work_handoff.CHECKLIST] = work_handoff.update(item, finding(), "review-1", "prior")
+                    evidence = self.home / "resolved.json"
+                    self.assertIn("rework_resolution", work_handoff.worker_evidence(role, item))
+                    for payload in (None, resolution("different")):
+                        evidence.write_text(json.dumps(payload), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, "Open findings|every recorded case"):
+                            dispatch_runtime.worker_submit(
+                                io.cli, "feature", ticket, role, "agent-worker", outcome,
+                                base=base, expected_tree=checked_tree, checklist_file=evidence if payload else None)
+                        self.assertNotIn("mtw_candidate", meta)
+                        self.assertNotIn("mtw_result", meta)
+                    evidence.write_text(json.dumps(resolution()), encoding="utf-8")
                     result = dispatch_runtime.worker_submit(
                         io.cli, "feature", ticket, role, "agent-worker", outcome,
-                        base=base, expected_tree=checked_tree,
+                        base=base, expected_tree=checked_tree, checklist_file=evidence,
                     )
+                work_handoff.require_resolved(item)
+                self.assertEqual(work_handoff.checklist(item)["items"][0]["resolution"]["candidate"], result["candidate"])
                 self.assertEqual(result["candidate"], f"{ticket}:{base}:{base}:-:-:{checked_tree}")
                 self.assertEqual(meta["mtw_candidate"], result["candidate"])
                 self.assertEqual(meta["mtw_result"], f"{ticket}:{outcome}")

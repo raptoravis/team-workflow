@@ -1,11 +1,13 @@
 """Acceptance preparation and a shared, candidate-bound rework checklist."""
+import hashlib
 import json
 import re
 
-from native_contract import issue_labels, issue_meta, parse_json_str
+from native_contract import QA_OPTIMIZATION_LABEL, issue_labels, issue_meta, parse_json_str
 
 ACCEPTANCE = "mtw_acceptance"
 CHECKLIST = "mtw_rework_checklist"
+PUBLISH_OUTCOMES = {"dev": "review", "testcase": "review", "scan": "verify"}
 LIMIT = 16000
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
 
@@ -106,6 +108,15 @@ def require_resolved(item):
         raise ValueError("Unresolved findings remain in the shared checklist")
 
 
+def validate_resolution(item, payload, ticket):
+    """Reject incomplete evidence before recording a candidate or advancing intake."""
+    if payload is None:
+        if any(row["status"] == "open" for row in checklist(item)["items"]):
+            raise ValueError("Open findings require --checklist-file with root cause and regression evidence")
+    else:
+        update(item, payload, ticket, "pending", resolving=True)
+
+
 def update(item, payload, ticket, candidate, *, resolving=False):
     schema(payload, {"version", "items"})
     value = checklist(item)
@@ -174,13 +185,20 @@ def context(item):
         if isinstance(value, list):
             return [display(row) for row in value]
         if isinstance(value, dict):
-            return {key: display(row) for key, row in value.items()}
+            # Resolution maps use free-form reproduction steps as keys. Preserve both
+            # cases even if redaction makes their display text identical.
+            return {key: ([dict(case=display(case), evidence=display(evidence)) for case, evidence in row.items()]
+                          if key == "cases" and isinstance(row, dict) else display(row))
+                    for key, row in value.items()}
         return value
     return display(result)
 
 
 def guidance(role, item=None):
     result = {}
+    if role == "dev" and QA_OPTIMIZATION_LABEL in issue_labels(item):
+        from differential import FORMAT
+        result["differential_format"] = FORMAT
     if role == "dev" and item and "mtw:type:feature" in issue_labels(item):
         result["acceptance_preparation"] = dict(
             command="preflight --acceptance-file JSON (feature, before creating a worktree)",
@@ -190,9 +208,24 @@ def guidance(role, item=None):
             missing="可先做不受影响的部分，资源恢复后重跑 preflight 更新；缺失时不得提审。",
             scope_policy="沿用原单已确认的范围；post_merge 只记录已同意后置的项目，不得自行移动验收。",
         )
-    if role == "dev" and item and checklist(item)["items"]:
+    if (role in PUBLISH_OUTCOMES and CHECKLIST in issue_meta(item)
+            and any(row["status"] == "open" for row in checklist(item)["items"])):
         result["rework_resolution"] = dict(version=1, items=[dict(id="原问题ID", root_cause="共同根因与相邻入口覆盖", cases=[dict(case="原样例或新增同类变体", evidence="实测命令、结果和日志位置")])])
     if role in ("review", "verify"):
         result["rework_report"] = dict(version=1, items=[dict(id="stable-rule-id", rule="规则、影响和修复预期", cases=[dict(case="输入或复现步骤", expected="预期")], related=["相邻入口"], unverified=["未测范围（无则空）"])])
         result["rework_command"] = ("submit reject" if role == "review" else "report-failure reject/regression") + " --checklist-file JSON；沿用原 ID，一次列全已知阻塞与未测范围。"
     return result
+
+
+def worker_evidence(role, item, *, known=None):
+    """An optional display hint. Never substitute remembered data for current validation."""
+    fields = {**context(item), **guidance(role, item)}
+    if not fields:
+        return {} if known is None else {"handoff_unchanged": False}
+    raw = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    if len(raw) < 512 and known is None:
+        return fields
+    ref = hashlib.sha256(raw).hexdigest()[:24]
+    if known == ref:
+        return {"handoff_unchanged": True}
+    return dict(fields, handoff_ref=ref)

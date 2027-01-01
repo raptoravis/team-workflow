@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
+import subprocess
 import tempfile
 import time
 import tracemalloc
@@ -11,6 +12,8 @@ from unittest.mock import patch
 import env_isolation  # noqa: F401
 import check_runtime
 import dev_checks
+import dispatch_runtime
+import execution_registry
 import native_dispatch as nd
 import native_verify as nv
 import project_rsi
@@ -20,6 +23,7 @@ import test_native_dispatch as dispatch
 import test_native_verify as verify
 import test_project_rsi as rsi_fixture
 import test_dev_progress as progress_fixture
+import test_execution_registry as environment_fixture
 
 SAMPLES = 5
 
@@ -36,6 +40,58 @@ def compare(operation):
             timings[concurrent].append(ms)
     serial, parallel = (round(median(v), 2) for v in timings)
     return dict(serial_ms=serial, parallel_ms=parallel, speedup=round(serial / parallel, 2), **reference)
+
+
+def worker_environment(concurrent):
+    fx = environment_fixture.ExecutionRegistryTests()
+    try:
+        fx.setUp()
+        caps = environment_fixture.profile()
+        execution_registry.observe(fx.cli, fx.item, fx.claim, caps)
+        calls = []
+
+        def read(*args):
+            calls.append(args)
+            time.sleep(.025)
+            return fx.cli(*args)
+
+        with patch.object(nd.multica_api, "is_real_cli", return_value=concurrent):
+            start = time.perf_counter()
+            changed, ctrl = execution_registry.observe_with_control(read, fx.item, fx.claim, caps)
+            elapsed = time.perf_counter() - start
+        if changed or ctrl["metadata"] != fx.control or len(calls) != 3:
+            raise RuntimeError("Unexpected environment reads or writes")
+        return elapsed * 1000, dict(read_ms=25, reads=len(calls), writes=0)
+    finally:
+        fx.doCleanups()
+
+
+def staged_snapshot():
+    """Time the same five local Git commands against one unchanged repository."""
+    with tempfile.TemporaryDirectory() as home:
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=home, timeout=30).decode()
+
+        git("init", "--quiet")
+        git("-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+            "commit", "--quiet", "--allow-empty", "-m", "base")
+        base = git("rev-parse", "HEAD").strip()
+        (Path(home) / "example.txt").write_bytes(b"candidate\n")
+        git("add", "example.txt")
+        tree = git("write-tree").strip()
+        parallel = dispatch_runtime.parallel_reads
+
+        def run(concurrent):
+            execute = parallel if concurrent else lambda jobs: {k: f() for k, f in jobs.items()}
+            with patch.object(dispatch_runtime, "parallel_reads", execute):
+                start = time.perf_counter()
+                snap = dispatch_runtime.snapshot_staged_tree(base, git_fn=git)
+                elapsed = time.perf_counter() - start
+            if snap != dict(base=base, head=base, tree=tree):
+                raise RuntimeError("Changed staged evidence")
+            return elapsed * 1000, dict(commands=5)
+
+        return compare(run)
 
 
 def dispatch_active(concurrent):
@@ -294,6 +350,7 @@ if __name__ == "__main__":
     resumed["baseline_ms"] = resumed.pop("serial_ms")
     resumed["resumed_ms"] = resumed.pop("parallel_ms")
     print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active), merge=compare(merge_dispatch),
+                          worker_environment=compare(worker_environment), staged_snapshot=staged_snapshot(),
                           verify=compare(verify_context), rsi=compare(inspect_issues),
                           followup=compare(followup_cases), worktree=compare(worktree_probes),
                           dev_resume=resumed, log_peak=log_memory(), preview_peak=preview_memory()), indent=2))

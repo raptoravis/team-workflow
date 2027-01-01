@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import general_control
 import test_native_dispatch as fx
 import native_dispatch as nd
 import technical_handoff as th
@@ -291,6 +292,7 @@ class DecisionResume(unittest.TestCase):
 
         self.plan_proof = dict(run="final", stage=self.STAGE)
         self.enterContext(patch.object(self.io, "cli", side_effect=cli))
+        self.real_unblock = general_control.unblock_plan
         self.unblock = self.enterContext(patch("general_control.unblock_plan", return_value=self.plan_proof))
 
     def plan(self):
@@ -300,6 +302,71 @@ class DecisionResume(unittest.TestCase):
         self.assertEqual(th._kind(self.d, self.item), th.DECISION)
         self.assertEqual(self.plan(), (th.DECISION, f"{self.ticket}|c1"))
         self.assertEqual(self.unblock.call_args.args[-1], "c1")  # the admin proof is checked against this comment
+
+    def test_explicit_business_decision_resumes_only_the_matching_ticket(self):
+        import human_guidance
+        self.meta.update(mtw_human_action=self.ticket + ":decision")
+        self.assertEqual(self.plan(), (th.DECISION, self.ticket + "|c1"))
+        self.assertIn(th.RESUME_MARKER, human_guidance.render(self.meta, self.ticket, "worker_reported_human:verify"))
+        for change in (dict(mtw_human_action=self.ticket + ":access"), dict(mtw_human_action="earlier:decision"),
+                       dict(mtw_human_action=self.ticket + ":workspace"), dict(mtw_delivery="prepared"),
+                       dict(mtw_qa_action=self.ticket + ":decision"), dict(mtw_rsi_pending="repair")):
+            with self.subTest(change=change), patch.dict(self.meta, change):
+                self.assertIsNone(self.plan())
+                self.assertNotIn(th.RESUME_MARKER, human_guidance.render(self.meta, self.ticket, "worker_reported_human:verify"))
+
+    def test_sole_blocked_review_reenters_normal_admission_in_one_live_pass(self):
+        from native_autopilots import rule_specs
+
+        self.d.runtime_home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.d.require_live_trigger = True
+        stage, ticket = "mtw:review:pending", "301.q.review.agent-review"
+        self.claim.update(stage=stage, role="review", agent="agent-review", ticket=ticket, input=self.cand)
+        self.run.update(agent_id="agent-review")
+        self.item.update(workspace_id=self.d.workspace)
+        self.item["labels"] = [dict(id="lbl-" + n, name=n) for n in
+                               (stage, nd.NEED_HUMAN_LABEL, "mtw:type:feature", "mtw:source:issuebot", "mtw:attempt:0")]
+        self.meta.update(mtw_ticket=ticket, mtw_consumed=ticket, mtw_result=ticket + ":human",
+                         mtw_native_claim=json.dumps(self.claim), mtw_human_action=ticket + ":decision")
+        self.meta.pop("mtw_reviewed")
+        self.decision.update(revision=1, content=f"采用方案 A\n{th.RESUME_MARKER}{stage} {fx.SHA_TREE}")
+        state = dict(self.cfg, embedded=self.cfg, owner="owner", workflow_version=self.d.config["workflow_version"],
+                     autopilot_id="ap-dev")
+        (self.d.runtime_home / "native.json").write_text(json.dumps(state))
+        stamp = self.io.now().isoformat()
+        self.io.ap_runs["ap-dev"][0].update(status="running", created_at=stamp, triggered_at=stamp)
+        self.io.autopilots["ap-dev"].update(created_by_type="member", created_by_id="owner", assignee_type="agent")
+        self.unblock.side_effect = self.real_unblock
+        ctrl = self.io.issues[self.d.control_id]
+        ctrl.update(workspace_id=state["workspace"])
+        ctrl["metadata"]["mtw_native_activation"] = "active"
+        original = self.io.cli
+
+        def cli(*args, **kwargs):
+            data = original(*args, **kwargs)
+            if args[:2] == ("issue", "assign"):
+                self.item.update(assignee_type="agent" if self.item["assignee_id"] else None)
+            if args[:3] == ("autopilot", "get", "ap-dev"):
+                data["triggers"] = [dict(id="t", kind="schedule", enabled=True, timezone="Asia/Shanghai",
+                                         cron_expression=rule_specs(state)["dev"]["cron"], autopilot_id=args[2])]
+            return data
+
+        with patch.object(self.io, "cli", side_effect=cli):
+            report = self.d.run()
+        self.assertEqual(report["dispatched"], 1, report)
+        self.assertEqual(self.item["assignee_id"], "agent-review")
+        self.assertEqual(self.meta[th.DECISION], ticket + "|c1")
+        self.assertNotEqual(self.meta["mtw_ticket"], ticket)
+        self.assertEqual(json.loads(self.meta["mtw_native_claim"])["input"], self.cand)
+        self.assertNotIn("mtw_reviewed", self.meta)
+
+    def test_unassigned_resume_requires_both_durable_proofs(self):
+        self.item.update(assignee_id=None, status="in_review")
+        self.assertIsNone(self.plan())
+        self.meta[th.INTENT] = self.ticket
+        self.assertIsNone(self.plan())
+        self.meta[th.DECISION] = self.ticket + "|c1"
+        self.assertEqual(self.plan(), (th.DECISION, self.ticket + "|c1"))
 
     def test_marker_for_another_stage_tree_or_a_reply_is_ignored(self):
         for content in (f"{th.RESUME_MARKER}mtw:review:pending {fx.SHA_TREE}",
@@ -312,6 +379,7 @@ class DecisionResume(unittest.TestCase):
 
     def test_only_a_fresh_root_comment_by_a_person_counts(self):
         for change in (dict(parent_id="root"), dict(author_type="agent"), dict(source_task_id="run"),
+                       dict(deleted_at="deleted"), dict(content_truncated=True),
                        dict(created_at="2026-12-18T11:29:59Z")):
             self.comments[:] = [dict(self.decision, **change)]
             self.assertIsNone(self.plan(), change)
@@ -369,6 +437,8 @@ class DecisionResume(unittest.TestCase):
         self.assertIsNone(self.plan())
 
     def test_dispatch_restores_review_state_before_dropping_the_human_flag(self):
+        self.meta.update(mtw_human_action=self.ticket + ":decision", mtw_decision_resumed="prior|old")
+        rows = [copy.deepcopy(self.item)]
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.d.runtime_home = tmp
         self.d.require_live_trigger = True
@@ -384,12 +454,36 @@ class DecisionResume(unittest.TestCase):
 
         with (patch("project_rsi.control", return_value=({}, None)),
               patch.object(self.io, "cli", side_effect=check_order)):
-            th.reconcile(self.d, [copy.deepcopy(self.item)])
+            th.reconcile(self.d, rows)
+        self.assertEqual(rows[0], self.item)
         self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
         self.assertEqual(self.item["status"], "in_review")
         self.assertEqual(self.meta[th.DECISION], f"{self.ticket}|c1")
         self.assertNotIn(th.INTENT, self.meta)
         self.assertFalse(any(c[:3] == ("issue", "comment", "add") for c in self.io.calls))
+
+    def test_withdrawal_during_resume_keeps_the_human_flag(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.d.runtime_home = tmp
+        self.d.require_live_trigger = True
+        (tmp / "native.json").write_text(json.dumps(dict(
+            embedded=self.cfg, control_issue=self.d.control_id, workflow_version=self.d.config["workflow_version"])))
+        original = self.io.cli
+        rows = [copy.deepcopy(self.item)]
+
+        def withdraw(*args, **kwargs):
+            if args[:2] == ("issue", "status"):
+                self.comments.append(dict(self.decision, id="c2", created_at="2026-12-18T12:05:00Z", content="暂停"))
+            return original(*args, **kwargs)
+
+        with patch("project_rsi.control", return_value=({}, None)), patch.object(self.io, "cli", side_effect=withdraw):
+            th.reconcile(self.d, rows)
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
+        self.assertEqual(self.item["assignee_id"], self.d.tech_lead)
+        self.assertEqual(rows[0]["status"], "blocked")
+        self.assertIsNone(self.plan())
+        self.comments.append(dict(self.decision, id="c3", created_at="2026-12-18T12:06:00Z"))
+        self.assertEqual(self.plan(), (th.DECISION, self.ticket + "|c3"))
 
     def test_human_notice_offers_the_in_thread_release_only_for_a_clearable_stage(self):
         import human_guidance

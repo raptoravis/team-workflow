@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
@@ -67,6 +68,35 @@ class Handoff(unittest.TestCase):
         self.assertNotIn("mtw_candidate", self.item["metadata"])
         self.prepare()
         handoff.require_ready(self.item)
+
+    def test_preflight_omits_only_unchanged_evidence_and_rechecks_the_written_snapshot(self):
+        self.prepare()
+        meta = self.item["metadata"]
+        meta[handoff.CHECKLIST] = handoff.update(self.item, finding(), "review-1", "candidate-1")
+        fields = handoff.worker_evidence("dev", self.item)
+        ref = fields["handoff_ref"]
+
+        def read():
+            return runtime.worker_preflight(self.io.cli, "feature", self.ticket, "dev", "agent-dev", known_handoff=ref)
+
+        same = read()
+        self.assertTrue(same["handoff_unchanged"])
+        self.assertNotIn("rework_checklist", same)
+        self.assertEqual(same["status"], "ready")
+        meta[handoff.CHECKLIST] = handoff.update(self.item, finding("投稿"), "review-2", "candidate-2")
+        changed = read()
+        self.assertNotEqual(changed["handoff_ref"], ref)
+        self.assertIn("投稿", str(changed["rework_checklist"]))
+        original = self.io.cli
+
+        def race(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args[:3] == ("issue", "metadata", "set"):
+                meta.pop(handoff.CHECKLIST)
+            return result
+
+        with patch.object(self.io, "cli", side_effect=race), self.assertRaisesRegex(ValueError, "changed"):
+            read()
 
     def test_incomplete_plan_or_wrong_identity_cannot_be_recorded(self):
         value = plan()
@@ -157,6 +187,16 @@ class Handoff(unittest.TestCase):
         value["resources"][0]["evidence"] = "password=fixture-only"
         self.prepare(value)
         self.assertNotIn("fixture-only", json.dumps(handoff.context(self.item)))
+
+    def test_resolution_case_names_are_redacted_without_collapsing_distinct_examples(self):
+        cases = ("login token=a-secret", "login token=b-secret")
+        meta = self.item["metadata"]
+        meta[handoff.CHECKLIST] = handoff.update(self.item, finding(*cases), "review", "candidate")
+        meta[handoff.CHECKLIST] = handoff.update(self.item, resolution(*cases), "dev", "fixed", resolving=True)
+        shown = handoff.context(self.item)
+        self.assertNotIn("-secret", json.dumps(shown))
+        self.assertEqual(len(shown["rework_checklist"]["items"][0]["resolution"]["cases"]), 2)
+        self.assertEqual(list(handoff.checklist(self.item)["items"][0]["resolution"]["cases"]), list(cases))
 
     def test_verify_rejection_requires_and_preserves_candidate_bound_findings(self):
         work = self.home / "work"
