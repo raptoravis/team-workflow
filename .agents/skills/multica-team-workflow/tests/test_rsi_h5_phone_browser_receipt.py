@@ -16,6 +16,26 @@ import isolated_qa as runner
 
 class PhoneLobbyReceiptTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node.js required to exercise browser observer')
+    def test_incomplete_error_body_cannot_hang_context_cleanup_or_pass_acceptance(self):
+        function = 'async function mtwErrorBody(' + runner.H5_PHONE_BROWSER_OBSERVER.split(
+            'async function mtwErrorBody(', 1)[1].split('\nfunction mtwBoundaryDenial', 1)[0]
+        code = function + """
+const assert = require('node:assert/strict')
+const errors = []
+function mtwCount(key) { errors.push(key) }
+;(async () => {
+  assert.deepEqual(await mtwErrorBody({json: async () => ({detail: {code: 'H5_FORBIDDEN'}})}),
+                   {detail: {code: 'H5_FORBIDDEN'}})
+  assert.deepEqual(errors, [])
+  assert.equal(await mtwErrorBody({json: () => new Promise(() => {})}, 1), null)
+  assert.deepEqual(errors, ['unexpected_response_timeout'])
+})().catch(error => { console.error(error); process.exitCode = 1 })
+"""
+        subprocess.run(['node', '-e', code], check=True, capture_output=True, timeout=10)
+        self.assertFalse(runner.h5_phone_browser_receipt(self.browser_report(
+            extra=dict(unexpected_response_timeout=1)), 0)["browser_verified"])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required to exercise browser observer')
     def test_permission_denials_are_bound_to_actor_endpoint_action_status_and_code(self):
         function = 'function mtwBoundaryDenial(' + runner.H5_PHONE_BROWSER_OBSERVER.split(
             'function mtwBoundaryDenial(', 1)[1].split('\nasync function mtwObserve', 1)[0]

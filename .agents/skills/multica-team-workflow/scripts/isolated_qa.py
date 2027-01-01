@@ -1248,6 +1248,19 @@ test.afterEach(async () => {
   console.log('MTW_PHONE_EVENTS ' + JSON.stringify(mtwCounts))
 })
 
+async function mtwErrorBody(response, timeout = 5000) {
+  let timer
+  try {
+    return await Promise.race([
+      response.json().catch(() => null),
+      new Promise(resolve => { timer = setTimeout(() => {
+        mtwCount('unexpected_response_timeout')
+        resolve(null)
+      }, timeout) }),
+    ])
+  } finally { clearTimeout(timer) }
+}
+
 function mtwBoundaryDenial(actor, pathname, method, action, status, code) {
   // These synthetic identities intentionally lack authoring or general account access.
   // A different actor, operation, endpoint or machine-readable error remains unexpected.
@@ -1317,20 +1330,19 @@ async function mtwObserve(context: BrowserContext, origin: string, actor: { kind
     const revocation = mtwRevocation
     mtwPending.push((async () => {
       let expected = false
-      const body = await response.json().catch(() => null)
-      const code = body?.detail?.code
-      const denial = url.origin === origin && mtwBoundaryDenial(actor, url.pathname, request.method(), action, status, code)
       if (release && action === 'queue' && mtwInjected.has(request) && [401, 403, 503].includes(status)) {
         mtwCount('injected_' + status)
         expected = true
-      } else if (denial) {
-        mtwCount(denial)
-        expected = true
       } else if (release && audience && revocation && channel === 'phone' &&
                  (action === 'lease' || action === 'bundle')) {
-        expected = (revocation === 'unlist' && status === 403 && body?.detail?.code === 'H5_FORBIDDEN') ||
-          (revocation === 'reviewer' && status === 409 && body?.detail?.code === 'APPROVAL_INVALID')
+        // The phone shell deliberately stops at the error status without reading its body.
+        // Its AbortSignal may discard that body. The guarded backend matrix checks error codes.
+        expected = (revocation === 'unlist' && status === 403) || (revocation === 'reviewer' && status === 409)
         if (expected) mtwCount('revoked_' + status)
+      } else {
+        const body = await mtwErrorBody(response)
+        const denial = url.origin === origin && mtwBoundaryDenial(actor, url.pathname, request.method(), action, status, body?.detail?.code)
+        if (denial) { mtwCount(denial); expected = true }
       }
       if (expected) {
         const page = request.frame().page()
@@ -1379,6 +1391,12 @@ def instrument_h5_phone_browser(source):
         "    expect(logoutRes).toBe(204)":
             "    expect(logoutRes).toBe(204)\n"
             "    await qaReviewer.page.close()",
+        "      await operator.page.getByRole('button', { name: rel.refresh }).click()":
+            # Cold route compilation can remount the background workbench's local view state.
+            # Re-enter the queue through the UI before the operator's independent unlist action.
+            "      await operator.page.goto('/create/h5')\n"
+            "      await operator.page.getByRole('button', { name: rel.queue }).click()\n"
+            "      await operator.page.getByRole('button', { name: rel.refresh }).click()",
         "  } finally {\n    await Promise.all([\n      author.context.close(),":
             "  } finally {\n    await Promise.all(mtwPending)\n    await Promise.all([\n      author.context.close(),",
     }
@@ -1396,7 +1414,7 @@ def h5_phone_browser_receipt(data, exit_code):
     passed &= stats.get("expected") == len(expected) and all(stats.get(k) == 0 for k in ("unexpected", "flaky", "skipped"))
     allowed = re.compile(
         r"(?:phone_200|lobby_200|queue_200|lease_200|bundle_200|external_fixture|opaque_fixture_init|"
-        r"page_error|console_error|unexpected_external|unexpected_service_worker|permission_denied_403|scoped_session_denied_403|"
+        r"page_error|console_error|unexpected_external|unexpected_service_worker|unexpected_response_timeout|permission_denied_403|scoped_session_denied_403|"
         r"injected_(?:401|403|503)|injection_recovery|revoked_(?:403|409)|"
         r"unexpected_http_(?:lease|bundle|lobby|queue|status|release|play|other_api|other_resource)_[45]\d{2})"
     )
@@ -1488,10 +1506,9 @@ def run_h5_phone_lobby_browser(frontend, python, env):
                         encoding="utf8")
     config = frontend / "tests/playwright/mtw-h5-phone.config.ts"
     with config.open("x", encoding="utf8") as target:
-        # The first desktop flow also cold-compiles the borrowed Webpack dependency tree.
         target.write(
             f"import base from './playwright.{stem}.config'\n"
-            f"export default {{ ...base, testMatch: 'mtw-{stem}.spec.ts', retries: 0, workers: 1, timeout: 180_000, "
+            f"export default {{ ...base, testMatch: 'mtw-{stem}.spec.ts', retries: 0, workers: 1, "
             "use: { ...base.use, trace: 'off', screenshot: 'off', video: 'off' } }\n"
         )
     root = frontend.parent.parent
