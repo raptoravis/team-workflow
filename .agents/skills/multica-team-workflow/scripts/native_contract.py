@@ -455,7 +455,7 @@ POLICY = {
     "quota_reset_timezone": "Asia/Shanghai", "quota_reset_time": "00:05",
     "max_writes_per_pass": 20,
     "dev_parallel_max_writes_per_pass": 48,
-    "qa_parallel_max_writes_per_pass": 36,
+    "qa_parallel_max_writes_per_pass": 42,
     "ci_repair": {"label": CI_REPAIR_LABEL, "event": "push", "status": "completed",
                   "conclusion": "failure", "origin": "mtw_ci_origin", "intake": "mtw_native_ci_intake"},
     "post_merge": {

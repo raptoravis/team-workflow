@@ -792,6 +792,7 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
                          ["mtw:[explore] dialogue / opening", "mtw:[explore] dialogue / ending"])
         for draft in drafts:
             self.assertEqual(draft["feature_id"], "dialogue")
+            self.assertEqual(draft["path_id"], draft["title"].split(" / ")[-1])
             self.assertEqual(draft["priority"], "P1")
             self.assertIn("MTW_QA_PATH", draft["body"])
 
@@ -892,9 +893,13 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         self.assertIn("qa_mode=refactor", issue["description"])
 
     def test_step1_explorebot_queues_unified_intake_and_step2_dispatchbot_routes_all(self):
+        from test_qa_paths import path
+        import qa_paths
         # Step 1: Explorebot (mode="qa") queues ONE unassigned mtw:type:explore + mtw:intake:pending carrier
         # containing catalog/testcase/explore drafts WITHOUT directly assigning QAbot or Issuebot.
         exp, cli, cfg = self._make_dispatcher("qa")
+        cli.agents["qa-1"]["instructions"] += "\n" + qa_paths.PATH_MARKER
+        exp._inspect_pools()
         tip = "a" * 40
         exp._gh_branch_tip = lambda: tip
         exp._probe_catalog_summary = lambda _tip: {"status": "behind", "head": "b" * 40, "path": ".mtw/features/index.json"}
@@ -903,7 +908,7 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
             "category": "Auth",
             "part_path": ".mtw/features/index.json",
             "feature": {"id": "auth-login", "name": "登录鉴权", "focus": "验证登录主链路"},
-            "path": None,
+            "path": path("login-flow"),
             "priority": "P0",
             "worker": exp._pool_status["qa"][0],
         }
@@ -922,6 +927,9 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         self.assertIn(contract.INTAKE_STAGE, carrier_labels)
         reqs = intake_handoff.parse_intake_requests(carrier["metadata"]["mtw_intake_requests"])
         self.assertEqual({item["kind"] for item in reqs["items"]}, {"catalog", "explore"})
+        explore_draft, = [item for item in reqs["items"] if item["kind"] == "explore"]
+        self.assertEqual((explore_draft["feature_id"], explore_draft["path_id"]),
+                         ("auth-login", "login-flow"))
 
         # Step 2: Dispatchbot (mode="dev") picks up the carrier and assigns it to Issuebot!
         io = native_dispatch.DispatcherIO(
@@ -969,6 +977,11 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         self.assertEqual(cli.issues[created_by_kind["catalog"]]["assignee_id"], "feat-1")
         self.assertEqual(cli.issues[created_by_kind["explore"]]["assignee_id"], "qa-1")
         self.assertEqual(cli.issues[created_by_kind["explore"]]["status"], "in_progress")
+        self.assertEqual(
+            {k: cli.issues[created_by_kind["explore"]]["metadata"][k]
+             for k in ("mtw_qa_feature_id", "mtw_qa_path_id")},
+            {"mtw_qa_feature_id": "auth-login", "mtw_qa_path_id": "login-flow"},
+        )
 
     def test_testcasebot_intake_returns_to_review_or_waits_for_product_bug(self):
         d, cli, cfg = self._make_dispatcher("dev")
@@ -1653,6 +1666,29 @@ class CodeReviewRegressionSuiteTest(unittest.TestCase):
             dispatch_recovery.reconcile_intake(d, list(cli.issues.values()), draining=True)
             self.assertNotIn(f"mtw_intake.{nonce}", cli.issues["ctrl-1"]["metadata"])
             self.assertIn(contract.ISSUE_BUG_SOURCE_LABEL, {l["name"] for l in cli.issues["interrupted-drain-bug"]["labels"]})
+
+    def test_pending_direct_qa_creation_recovers_missing_structured_path(self):
+        import qa_paths
+
+        d, cli, cfg = UnifiedTwoStepDispatchAndVerifyTest()._make_dispatcher("qa")
+        scope = cfg["native_scope"]
+        nonce = "recover-structured-path"
+        target_path = dict(id="login-flow", profile="gameplay", requires=[])
+        issue = cli.add_issue(
+            "mid-feature", title="mtw:[explore] auth-login / login-flow", status="todo",
+            creator_type="agent", creator_id="explore-1",
+            desc=f"MTW_QA_SESSION {scope} {nonce}\n{qa_paths.marker(target_path)}- 功能 ID：`auth-login`\n",
+            meta={"mtw_native_scope": scope, "mtw_qa_feature_id": "auth-login"},
+        )
+        rec = {"nonce": nonce, "since": int(d.io.now().timestamp()) - contract.POLICY["claim_grace_seconds"] - 1,
+               "state": "prepared", "issue_id": issue["id"], "misses": 0}
+        cli.issues["ctrl-1"]["metadata"]["mtw_native_qa_session"] = json.dumps(rec)
+        d._control_meta = dict(cli.issues["ctrl-1"]["metadata"])
+
+        self.assertTrue(d._recover_pending_qa_creation(list(cli.issues.values())))
+        self.assertEqual(issue["metadata"]["mtw_qa_path_id"], "login-flow")
+        self.assertIn(contract.EXPLORE_LABEL, {label["name"] for label in issue["labels"]})
+        self.assertNotIn("mtw_native_qa_session", cli.issues["ctrl-1"]["metadata"])
 
     def test_pending_qa_grace_window_carrier_dedupe_word_boundary_and_watchdog_catalog(self):
         import native_watchdog

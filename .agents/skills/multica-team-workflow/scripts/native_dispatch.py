@@ -444,10 +444,13 @@ def _is_refactor_qa_session(item):
 
 
 def _qa_feature(item):
+    if target := qa_history.structured_target(item):
+        return target[0]
     desc = item.get("description") or ""
     # Prefer the exact ID over the legacy title regex, which truncates mixed case.
-    return (re.search(r"^- 功能 ID：`([^`\r\n]+)`", desc, re.M)
-            or FEATURE_ID_RE.search((item.get("title") or "") + "\n" + desc))
+    match = (re.search(r"^- 功能 ID：`([^`\r\n]+)`", desc, re.M)
+             or FEATURE_ID_RE.search((item.get("title") or "") + "\n" + desc))
+    return match[1] if match else None
 
 
 def _qa_eligibility(item):
@@ -499,7 +502,7 @@ def _qa_issue_priority_rank(item, *, keywords=None):
     fid_m = _qa_feature(item)
     return feature_priority_rank(
         cat_m.group(1).strip() if cat_m else "",
-        {"id": fid_m.group(1) if fid_m else "", "name": title}, keywords=keywords,
+        {"id": fid_m if fid_m else "", "name": title}, keywords=keywords,
     )[0]
 
 
@@ -798,7 +801,7 @@ class NativeDispatcher:
         if self.mode in ("qa", "qa_handoff"):
             slots = [w.get("max_concurrent_tasks", 1) for w in self.pools.get("qa", [])]
             if any(s > 1 for s in slots):
-                return min(160, max(POLICY["qa_parallel_max_writes_per_pass"], 10 * sum(slots)))
+                return min(160, max(POLICY["qa_parallel_max_writes_per_pass"], 12 * sum(slots)))
         elif self.mode == "dev":
             dev_roles = (
                 ("dev", "review", "verify", "deliver", "scan", "testcase", "qa", "issue")
@@ -2007,7 +2010,7 @@ class NativeDispatcher:
             return False
         path = qa_paths.read_marker(item)
         match = _qa_feature(item)
-        fid = match[1] if match else item["id"]
+        fid = match if match else item["id"]
         # Only the actual scenario, not e.g. a feature title or historical comments.
         focus = (item.get("description") or "").partition("**实测路径**：")[2].partition("## 通过条件")[0]
         binding = self._session_bindings(item) if (self.repository, self.branch) == qa_paths.DOKI else None
@@ -4461,7 +4464,7 @@ class NativeDispatcher:
                 claim["qa_policy"] = dict(sha=pin[0], digest=pin[1])
                 target_path = qa_paths.read_marker(fresh)
                 feature = _qa_feature(fresh)
-                if target_path and feature and (guide := binding["guides"].get((feature[1], target_path["id"]))):
+                if target_path and feature and (guide := binding["guides"].get((feature, target_path["id"]))):
                     claim["qa_guide"] = guide
             if isolated:
                 claim["isolated_case"] = isolated
@@ -7401,8 +7404,8 @@ class NativeDispatcher:
             if _is_refactor_qa_session(s):
                 continue
             text = (s.get("title") or "") + "\n" + (s.get("description") or "")
-            m = _qa_feature(s)
-            if not m:
+            feature_id = _qa_feature(s)
+            if not feature_id:
                 continue
             try:
                 path = qa_paths.read_marker(s)
@@ -7410,9 +7413,14 @@ class NativeDispatcher:
                 # A damaged open marker might own any path of this feature.
                 # Don't create a replacement and orphan its existing ticket.
                 if s.get("status") in OPEN_STATUSES.split(","):
-                    uncertain.add(m.group(1))
+                    uncertain.add(feature_id)
                 continue
-            key = (m.group(1), path["id"] if path else None)
+            path_id = path["id"] if path else None
+            if (structured := qa_history.structured_target(s)) and structured != (feature_id, path_id):
+                if s.get("status") in OPEN_STATUSES.split(","):
+                    uncertain.add(feature_id)
+                continue
+            key = (feature_id, path_id)
             if s.get("status") in OPEN_STATUSES.split(","):
                 occupied.add(key)
             last[qa_history.digest(*key)] = s.get("created_at") or ""
@@ -7614,22 +7622,33 @@ class NativeDispatcher:
                 return False
             # Creation succeeded but its acknowledgement, label or scope write
             # was lost. Only complete (or retire empty carrier on) this exact, never-started session.
+            try:
+                target = qa_history.description_target(item, self.scope)
+            except ValueError:
+                target = None
+            target_meta = {"mtw_native_scope": self.scope}
+            if target:
+                target_meta[qa_history.FEATURE_ID_KEY] = target[0]
+                if target[1] is not None:
+                    target_meta[qa_history.PATH_ID_KEY] = target[1]
             if (matches and item.get("status") == "todo" and not item.get("assignee_id")
                     and not item.get("blocked_count") and issue_labels(item) <= EXPLORE_LABELS
-                    and set(meta) <= {"mtw_native_scope"} and not self._issue_runs(iid)):
+                    and all(key in target_meta and value == target_meta[key] for key, value in meta.items())
+                    and not self._issue_runs(iid)):
                 if self.dry_run or self._check_control_safe_for_write() or self._maintenance:
                     return False
                 if self._control_meta.get("mtw_native_qa_session") != raw:
                     return False
+                for key, value in target_meta.items():
+                    if key not in meta:
+                        self._set_meta(iid, key, value)
                 if not is_explore_labels(issue_labels(item)):
                     self._add_label(iid, EXPLORE_LABEL)
-                if "mtw_native_scope" not in meta:
-                    self._set_meta(iid, "mtw_native_scope", self.scope)
                 fresh = self._get_issue(iid)
                 if (fresh.get("status") == "todo" and not fresh.get("assignee_id")
                         and is_explore_labels(issue_labels(fresh)) and not fresh.get("blocked_count")
                         and fresh.get("description") == item.get("description")
-                        and issue_meta(fresh) == {"mtw_native_scope": self.scope}
+                        and issue_meta(fresh) == target_meta
                         and fresh.get("project_id") == self.project
                         and fresh.get("creator_id") in {self.explore_agent_id, self.dispatcher_id}):
                     matches[0].update(fresh)
@@ -8171,7 +8190,7 @@ class NativeDispatcher:
         if path_id is not None:
             title += " / " + path_id
         return dict(nonce=nonce, since=since, worker=worker, priority=target.get("priority"),
-                    feature_id=feature_id, title=title, body=build(nonce, tip, target))
+                    feature_id=feature_id, path_id=path_id, title=title, body=build(nonce, tip, target))
 
     def _plan_unified_explore_intake(self, open_issues, qa_items):
         """Step 1 (Explorebot): plan catalog, testcase, and AI explore drafts -> single Issuebot intake carrier."""
@@ -8239,12 +8258,19 @@ class NativeDispatcher:
                 }
                 if session["feature_id"] is not None:
                     draft["feature_id"] = session["feature_id"]
+                    if session.get("path_id") is not None:
+                        draft["path_id"] = session["path_id"]
                 draft["body"] = session["body"]
                 drafts.append(draft)
                 # No further candidate can affect how many drafts survive or
                 # which prefix is retained. Avoid another catalog/module scan.
                 if scaled(len(drafts) - probe_count) == maximum:
                     break
+                virtual_meta = {"mtw_native_scope": self.scope}
+                if session["feature_id"] is not None:
+                    virtual_meta[qa_history.FEATURE_ID_KEY] = session["feature_id"]
+                    if session.get("path_id") is not None:
+                        virtual_meta[qa_history.PATH_ID_KEY] = session["path_id"]
                 virtual_issues.append({
                     "id": f"virtual-{draft_id}",
                     "status": "todo",
@@ -8253,7 +8279,7 @@ class NativeDispatcher:
                     "created_at": now_iso,
                     "updated_at": now_iso,
                     "labels": [{"name": EXPLORE_LABEL}],
-                    "metadata": {"mtw_native_scope": self.scope},
+                    "metadata": virtual_meta,
                 })
         elif open_findings >= 15:
             self._note("qa_paused_findings_cap", open_findings=open_findings)
@@ -8865,7 +8891,7 @@ class NativeDispatcher:
 
         all_issues = None
         tip = deploy_tip
-        while (self.write_limit - self.writes) >= 12 and not self._exploration_closed():
+        while (self.write_limit - self.writes) >= 14 and not self._exploration_closed():
             any_qa = self._select_worker("qa")
             if not any_qa:
                 self._check_role_pool_alert("qa")
@@ -8909,8 +8935,12 @@ class NativeDispatcher:
             iid = created["id"]
             rec["issue_id"] = iid
             self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
-            self._add_label(iid, EXPLORE_LABEL)
             self._set_meta(iid, "mtw_native_scope", self.scope)
+            if session["feature_id"] is not None:
+                self._set_meta(iid, qa_history.FEATURE_ID_KEY, session["feature_id"])
+                if session["path_id"] is not None:
+                    self._set_meta(iid, qa_history.PATH_ID_KEY, session["path_id"])
+            self._add_label(iid, EXPLORE_LABEL)
             fresh = self._get_issue(iid)
             if self._claim_and_assign(fresh, "qa", qa_w, target_status="in_progress"):
                 confirmed = self._get_issue(iid)

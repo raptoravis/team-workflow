@@ -29,6 +29,7 @@ from typing import Any
 import dispatch_runtime
 import issue_intake
 import multica_api
+import qa_history
 import queue_drain
 from execution_environment import read_requirements, requirement_marker
 from worker_context import preview
@@ -159,6 +160,12 @@ def parse_intake_requests(raw: Any) -> dict[str, Any] | None:
             or kind not in ALLOWED_STAGED_KINDS
             or not isinstance(title, str) or not title.strip()
         ):
+            return None
+        for key in ("feature_id", "path_id"):
+            if key in entry and (not isinstance(entry[key], str)
+                                 or not entry[key].strip() or entry[key] != entry[key].strip()):
+                return None
+        if "path_id" in entry and (kind != "explore" or "feature_id" not in entry):
             return None
         cid = entry.get("comment_id")
         if cid and (not isinstance(cid, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,79}", cid)):
@@ -771,6 +778,13 @@ def _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_titl
         raise RuntimeError("Unconfirmed Issuebot creation ownership")
     if read_requirements(initial) != requirements:
         raise RuntimeError("Unconfirmed Issuebot execution requirements")
+    target = qa_history.description_target(initial, scope) if norm_kind == "explore" else None
+    if target:
+        cli("issue", "metadata", "set", iid, "--key", qa_history.FEATURE_ID_KEY,
+            "--type", "string", "--value", target[0])
+        if target[1] is not None:
+            cli("issue", "metadata", "set", iid, "--key", qa_history.PATH_ID_KEY,
+                "--type", "string", "--value", target[1])
     publish_issuebot(cli, iid, scope, label_ids, initial=initial)
     fresh = cli("issue", "get", iid)
     fresh_labels = issue_labels(fresh)
@@ -781,6 +795,7 @@ def _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_titl
         or fresh.get("creator_type") != "agent"
         or fresh.get("creator_id") != agent
         or fresh_meta.get("mtw_native_scope") != scope
+        or (target is not None and qa_history.structured_target(fresh) != target)
         or not set(required_labels).issubset(fresh_labels)
     ):
         raise RuntimeError(f"Failed to verify Issuebot labels/scope on {iid}")

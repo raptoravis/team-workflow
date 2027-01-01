@@ -208,7 +208,8 @@ class ClosedHistory(unittest.TestCase):
         rows = [i for i in d._list_issues(include_closed=True) if i["id"] == self.item["id"]]
         d._qa_history_hints = qa_history.prepare(d, rows)
         reads = self.io.calls.count(("issue", "get", self.item["id"]))
-        return reads, d._select_next_qa_target(SHA_TIP, rows)["path"]["id"]
+        target = d._select_next_qa_target(SHA_TIP, rows)
+        return reads, target["path"]["id"] if target else None
 
     def test_warm_history_preserves_order_and_never_hides_reopened_or_changed_work(self):
         self.assertEqual(self.prepare(), (1, "two"))
@@ -221,10 +222,11 @@ class ClosedHistory(unittest.TestCase):
         self.item["description"] = self.item["description"].replace('"one"', '"two"')
         self.item["revision"] += 1
         self.assertEqual(self.prepare(), (1, "one"))
-        self.assertEqual(self.prepare(), (0, "one"))
+        # A manual path edit without matching structured metadata is reread each pass.
+        self.assertEqual(self.prepare(), (1, "one"))
         self.item["status"] = "todo"
-        self.assertEqual(self.prepare(), (1, "one"))
-        self.assertEqual(self.prepare(), (1, "one"))
+        self.assertEqual(self.prepare(), (1, None))
+        self.assertEqual(self.prepare(), (1, None))
 
     def test_corrupt_missing_or_racing_evidence_forces_real_read(self):
         self.prepare()

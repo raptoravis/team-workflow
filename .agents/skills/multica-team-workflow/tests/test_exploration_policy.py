@@ -114,6 +114,7 @@ class ExplorationPolicyTests(unittest.TestCase):
         for item in [row for row in io.issues.values() if row["id"].startswith("issue-")]:
             claim = json.loads(item["metadata"]["mtw_native_claim"])
             self.assertEqual(claim["exploration_archive"]["archived_prefixes"], ["v3-"])
+            self.assertEqual(item["metadata"]["mtw_qa_feature_id"], item["title"].split(" ", 1)[1].split(" / ")[0])
 
     def test_history_ignores_cancelled_stale_and_incidental_mentions(self):
         rows = [dict(title="mtw:[explore] h5-new", status="done", created_at=NOW.isoformat()),
@@ -122,6 +123,18 @@ class ExplorationPolicyTests(unittest.TestCase):
                 dict(title="check", description="功能 ID：`cli-old`\nCompare h5-new", created_at=NOW.isoformat())]
         self.assertEqual(policy.feature_counts(rows, {"h5-new", "cli-old"}, policy.policy_from_catalog({}), now=NOW),
                          dict(**{"h5-new": 1, "cli-old": 1}))
+
+    def test_history_prefers_structured_feature_and_keeps_legacy_issues(self):
+        rows = [
+            dict(title="mtw:[explore] old", description="- 功能 ID：`old`",
+                 metadata={"mtw_qa_feature_id": "new", "mtw_qa_path_id": "checkout"},
+                 status="done", created_at=NOW.isoformat()),
+            dict(title="mtw:[explore] old", status="done", created_at=NOW.isoformat()),
+            dict(title="mtw:[explore] new", metadata={"mtw_qa_feature_id": "new"},
+                 status="cancelled", created_at=NOW.isoformat()),
+        ]
+        self.assertEqual(policy.feature_counts(rows, {"old", "new"}, policy.policy_from_catalog({}), now=NOW),
+                         {"new": 1, "old": 1})
 
     def test_both_catalog_formats_archive_qa_and_schedule_newer_features_more_often(self):
         for version in (1, 2):

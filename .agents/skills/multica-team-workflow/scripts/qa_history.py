@@ -11,12 +11,39 @@ from resources import save
 
 MAX_ENTRIES = 4096
 MAX_BYTES = 1024 * 1024
+FEATURE_ID_KEY = "mtw_qa_feature_id"
+PATH_ID_KEY = "mtw_qa_path_id"
 _DIGEST = re.compile("[0-9a-f]{32}")
 _CATEGORY = re.compile(r"^- \*\*功能分类\*\*：([^（\r\n]+)（`[^`\r\n]+`）\r?$", re.M)
+_SESSION = re.compile(r"^MTW_QA_SESSION\s+(\S+)\s+(\S+)\s*$", re.M)
+_FEATURE = re.compile(r"^- 功能 ID：`([^`\r\n]+)`", re.M)
 
 
 def digest(*parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:32]
+
+
+def structured_target(item):
+    """Read a published QA target; older issues have no structured fields."""
+    meta = issue_meta(item)
+    feature = meta.get(FEATURE_ID_KEY)
+    path = meta.get(PATH_ID_KEY)
+    if not isinstance(feature, str) or not feature.strip() or feature != feature.strip():
+        return None
+    if path is not None and (not isinstance(path, str) or not path.strip() or path != path.strip()):
+        return None
+    return feature, path
+
+
+def description_target(item, scope):
+    """Extract the canonical target before publishing a new QA issue."""
+    description = item.get("description") or ""
+    header = _SESSION.match(description)
+    features = _FEATURE.findall(description)
+    if not header or header[1] != scope or len(features) != 1:
+        return None
+    path = qa_paths.read_marker(item)
+    return features[0], path["id"] if path else None
 
 
 def _key(item, project, scope):
@@ -46,6 +73,9 @@ def _summary(row, scope):
         return None
     if target:
         feature, path, _ = target
+        if structured := structured_target(row):
+            if structured != (feature, path["id"] if path else None):
+                return None
         return [digest(feature, path["id"] if path else None), digest(category[1])]
 
 

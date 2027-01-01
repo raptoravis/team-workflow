@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 import re
 import subprocess
 
+import qa_history
+
 
 ARCHIVE_KEYS = ("archived_features", "archived_prefixes", "archived_categories", "archived_paths")
 
@@ -96,6 +98,8 @@ def feature_counts(rows, feature_ids, policy, *, now=None):
 
 
 def issue_features(row, feature_ids):
+    if target := qa_history.structured_target(row):
+        return {target[0]} & feature_ids
     match = re.search(r"功能\s*ID(?:\*\*)?\s*[：:]\s*`([^`\r\n]+)`", row.get("description") or "")
     if match:
         return {match[1]} & feature_ids
