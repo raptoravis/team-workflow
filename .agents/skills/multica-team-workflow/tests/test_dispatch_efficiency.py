@@ -498,7 +498,7 @@ class DispatchRegression(unittest.TestCase):
                                                        branch="mtw/issue-feature", scope=io.scope))
         io.runs["feature"][0]["status"] = "running"
         with patch.object(Path, "cwd", return_value=work), patch(
-                "dispatch_runtime.subprocess.check_output", side_effect=[b"full\0small\0", b"small\0"]):
+                "dispatch_runtime.subprocess.check_output", side_effect=[b"full\0small\0", b"", b"", b"small\0"]):
             dispatch_runtime.worker_done(io.cli, "feature", meta["mtw_ticket"])
         def cli(*args):
             if args[:2] == ("issue", "comment"):
