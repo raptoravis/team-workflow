@@ -252,7 +252,7 @@ class CheckRecovery(unittest.TestCase):
         import project_checks
         load = project_checks.at_revision
         with patch.object(project_checks, "at_revision",
-                          side_effect=lambda host, root, rev: load(host, root, git("rev-parse", "HEAD").decode().strip())):
+                          side_effect=lambda host, root, rev, **kw: load(host, root, git("rev-parse", "HEAD").decode().strip(), **kw)):
             result = verifier.run_checks(checks_file=self.spec, evidence_dir=self.root / "logs", scope_by_diff=True)
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["changed_paths"], [".yunxing/测试 file.py", "backend/new.py"])

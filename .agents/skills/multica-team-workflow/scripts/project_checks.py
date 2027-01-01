@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import subprocess
 
+import project_policy
+
 from checks import _relative_path, _validate_commands, _validate_scoped_commands
 from qa_setup import _unique
 
@@ -16,7 +18,7 @@ def _git(root, *args):
                                    stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=20)
 
 
-def at_revision(host, root, revision):
+def at_revision(host, root, revision, *, repository=None, branch=None):
     """Never read a staged change to the policy to authorize the change itself."""
     if not (Path(root) / ".git").exists():
         return host
@@ -30,7 +32,77 @@ def at_revision(host, root, revision):
         raise ValueError("Unsafe .mtw/checks.json")
     raw = _git(root, "cat-file", "blob", fields[2].decode("ascii"))
     doc = json.loads(raw.decode("utf8"), object_pairs_hook=_unique)
+    if isinstance(doc, dict) and "project" in doc:
+        if (doc["project"] != project_policy.PROJECT or not project_policy.enabled(
+                root, revision, repository, branch, "checks")):
+            raise ValueError("Project checks are not enabled for this repository and branch")
     return bind(host, doc, platform="windows" if os.name == "nt" else "posix")
+
+
+def _approved(cmd, approved):
+    if cmd in approved or cmd == ["git", "diff", "--cached", "--check"]:
+        return True
+    # Allow file selection within an already approved test invocation. Never
+    # append untrusted options to a shell, build, install or release command.
+    for base in approved:
+        if cmd[:len(base)] != base:
+            continue
+        rest = cmd[len(base):]
+        if (base[0] in ("npm", "npm.cmd") and base[-1] == "test"
+                and (len(base) == 2 or (len(base) == 4 and base[1] == "--prefix")) and rest[:1] == ["--"]):
+            rest = rest[1:]
+            suffix = r"[\w-]+(?:\.(?:spec|test))?\.[cm]?[jt]sx?"
+        elif base[-2:] == ["-m", "pytest"] and base[0] in ("python", "python3", "uv"):
+            suffix = r"test_[\w-]+\.py(?:::\w+)*"
+        else:
+            continue
+        if 1 <= len(rest) <= 32 and all(re.fullmatch(r"tests/(?:[\w-]+/)*" + suffix, p) for p in rest):
+            return True
+    return False
+
+
+def _merge_plan(host, commands, groups):
+    """Combine required checks with the project selection and optional local grants."""
+    base = host["commands"]
+    mandatory = host.get("scoped_commands", [])
+    approved = [*base, *(cmd for g in mandatory for cmd in g["commands"]), *host.get("allowed_commands", [])]
+    proposed = [*commands, *(cmd for g in groups for cmd in g["commands"])]
+    if len(proposed) > 256 or not all(_approved(cmd, approved) for cmd in proposed):
+        raise ValueError("Project checks differ from approved host commands")
+    # Keep the original order and multiplicity of every required host step.
+    # For an exact match use the declared plan, including widened path filters.
+    if commands == base and len(groups) == len(mandatory) and all(
+            group["commands"] == old["commands"] for group, old in zip(groups, mandatory)):
+        for group, old in zip(groups, mandatory):
+            group["paths"] = list(dict.fromkeys(group["paths"] + old["paths"]))
+        return commands, groups
+    # Preserve mandatory groups even if a project omits or regroups their
+    # commands. A single matching step may safely widen the original group.
+    merged = [dict(paths=list(g["paths"]), commands=g["commands"]) for g in mandatory]
+    additions = []
+    for cmd in commands:
+        if cmd in base or cmd in additions:
+            continue
+        # A promoted scoped command retains its prerequisite steps, in order.
+        prior = next((g for g in mandatory if cmd in g["commands"]), None)
+        for step in (prior["commands"] if prior else [cmd]):
+            if step not in base and step not in additions:
+                additions.append(step)
+    merged = [g for g in merged if not all(c in additions for c in g["commands"])]
+    for group in groups:
+        extra = []
+        for cmd in group["commands"]:
+            if cmd in base or cmd in additions:
+                continue
+            matches = [g for g in merged if cmd in g["commands"]]
+            if matches:
+                for prior in matches:
+                    prior["paths"] = list(dict.fromkeys(prior["paths"] + group["paths"]))
+            else:
+                extra.append(cmd)
+        if extra:
+            merged.append(dict(paths=group["paths"], commands=extra))
+    return [*base, *additions], merged
 
 
 def bind(host, doc, *, platform=None):
@@ -48,14 +120,18 @@ def bind(host, doc, *, platform=None):
                         diff_whitespace_check=True, policy="full-approved")
     _validate_commands(doc.get("commands"), PATH)
     groups = _validate_scoped_commands(doc.get("scoped_commands"), PATH)
-    approved = host.get("scoped_commands", [])
-    if (doc["commands"] != host["commands"] or len(approved) != len(groups)
-            or any(g["commands"] != old["commands"] for g, old in zip(groups, approved))):
-        raise ValueError("Project checks differ from approved host commands")
-    # A repository may request additional coverage, never remove a host requirement.
-    for group, old in zip(groups, approved):
-        group["paths"] = list(dict.fromkeys(group["paths"] + old["paths"]))
-    plan = dict(host, commands=doc["commands"], scoped_commands=groups, project=True,
+    if doc.get("project") == project_policy.PROJECT:
+        commands, groups = _merge_plan(host, doc["commands"], groups)
+    else:
+        # Preserve the exact-command contract of pre-manifest installations.
+        approved = host.get("scoped_commands", [])
+        if (doc["commands"] != host["commands"] or len(approved) != len(groups)
+                or any(g["commands"] != old["commands"] for g, old in zip(groups, approved))):
+            raise ValueError("Project checks differ from approved host commands")
+        for group, old in zip(groups, approved):
+            group["paths"] = list(dict.fromkeys(group["paths"] + old["paths"]))
+        commands = doc["commands"]
+    plan = dict(host, commands=commands, scoped_commands=groups, project=True,
                 diff_whitespace_check=host.get("diff_whitespace_check", False) or doc.get("diff_whitespace_check") is True)
     lanes = doc.get("parallel", [])
     if not isinstance(lanes, list):
@@ -64,6 +140,10 @@ def bind(host, doc, *, platform=None):
         if (lanes not in (["frontend", "backend"], ["backend", "frontend"])
                 or [group.get("lane") for group in doc["scoped_commands"]] != lanes):
             raise ValueError("Invalid project lanes")
+        if len(groups) != len(lanes) or any(
+                g["commands"] != original["commands"] for g, original in zip(groups, doc["scoped_commands"])):
+            # A plan merged with additional host gates is serial by default.
+            return plan
         paired = dict(zip(lanes, (g["commands"] for g in groups)))
         if len(paired["backend"]) != 2 or len(paired["frontend"]) != 3:
             raise ValueError("Unexpected lane size")

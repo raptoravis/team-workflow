@@ -483,6 +483,8 @@ class NativeVerifyTests(unittest.TestCase):
 
     def test_is_metadata_only_paths_strictly_matches_mtw_dir(self):
         self.assertTrue(is_metadata_only_paths([".mtw/features/index.json", ".mtw/features/part-auth.json"]))
+        self.assertTrue(is_metadata_only_paths([".mtw/catalog.json", ".mtw/tests/manifest.json"]))
+        self.assertFalse(is_metadata_only_paths([".mtw/catalog.json", ".mtw/checks.json"]))
         self.assertTrue(is_metadata_only_paths([r".\.mtw\features\index.json"]))
         for bad in (
             [],
@@ -1788,6 +1790,26 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(meta["mtw_result"], ticket + ":retry")
             self.assertNotIn("mtw_verified", meta)
             self.assertEqual(fetches, [("fetch", "--no-tags", "--refmap=", "origin", f"refs/heads/{BRANCH}")] * 2)
+
+    def test_stage2_rechecks_latest_tip_for_execution_policy_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            for change in ("checks.json", "qa/cases.json", "qa/setup.json", "tests/gates.json", "verify/recipes.json",
+                           "verify/scripts/verify_stack.py", "project.json", "roles/rsi.md", "deploy.json"):
+                with self.subTest(change=change):
+                    io = FakeVerifyIO(work)
+                    self._seed_issue(io, stage="mtw:verify:stage-2", ticket=f"934.n1.verify.{VER_ID}")
+                    io.gh_state["pr_view"]["910"] = {
+                        "number": 910, "state": "MERGED", "headRefOid": SHA_COMMIT,
+                        "mergeCommit": {"oid": SHA_MERGED}, "baseRefName": BRANCH, "isCrossRepository": False,
+                    }
+                    io.git_state["fetch_head"] = SHA_TIP
+                    io.git_state["diff_names"][f"{SHA_BASE}..{SHA_COMMIT}"] = ["other.py"]
+                    io.git_state["diff_names"][f"{SHA_MERGED}..{SHA_TIP}"] = [".mtw/" + change]
+                    plan = self._make_verifier(io).stage2_plan()
+                    self.assertEqual(plan["targets"], [SHA_MERGED, SHA_TIP])
+                    self.assertFalse(plan["metadata_only_drift"] or plan["disjoint_drift"])
 
     def test_stage2_skips_tip_and_reverify_when_drift_is_disjoint_from_pr(self):
         with tempfile.TemporaryDirectory() as tmp:

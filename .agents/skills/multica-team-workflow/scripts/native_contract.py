@@ -1008,7 +1008,7 @@ def qa_deploy_action(*, available, matched, deploy_state="unknown", wait_count=0
 
 
 def is_metadata_only_paths(paths):
-    """Return True when paths is a non-empty list of repo-relative paths strictly inside .mtw/."""
+    """Only catalog JSON and the test ledger are passive metadata. Unknown files need revalidation."""
     if not isinstance(paths, (list, tuple)) or not paths:
         return False
     for raw in paths:
@@ -1020,7 +1020,9 @@ def is_metadata_only_paths(paths):
         while norm.startswith("./"):
             norm = norm[2:]
         parts = [p for p in norm.split("/") if p]
-        if len(parts) < 2 or parts[0] != ".mtw" or ".." in parts:
+        if (parts not in ([".mtw", "catalog.json"], [".mtw", "tests", "manifest.json"])
+                and not (len(parts) >= 3 and parts[:2] == [".mtw", "features"]
+                         and not {"..", "."}.intersection(parts) and parts[-1].endswith(".json"))):
             return False
     return True
 
@@ -1063,7 +1065,8 @@ def is_disjoint_drift_paths(pr_paths, drift_paths):
         norm = raw.replace("\\", "/")
         while norm.startswith("./"):
             norm = norm[2:]
-        if norm in norm_pr:
+        if (norm in norm_pr or (norm.casefold().startswith(".mtw/") and not is_metadata_only_paths([norm]))
+                or norm.startswith("/") or ".." in norm.split("/")):
             return False
         base = norm.rsplit("/", 1)[-1]
         if base in SHARED_DRIFT_BASENAMES or base.startswith("next.config."):

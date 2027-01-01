@@ -276,12 +276,20 @@ def context(cli, args):
                          "isolated_case", "supplemental_case", "qa_paths", "qa_restart", "drain", "control_issue",
                          "exploration_archive") if k in claim})
     if claim.get("exploration_archive"):
-        result["exploration_guidance"] = "本票的 exploration_archive 命中范围已归档，跳过相关自动探索、优化和补测试，不恢复旧创作或试玩链路；过时草案记 skipped。"
+        result["exploration_guidance"] = "本票的 exploration_archive 命中范围已归档，跳过相关自动探索、优化和补测试，不恢复已归档链路；过时草案记 skipped。"
     result.update(recovery_hint(claim, meta))
     if result["claim"].get("run_id") == run:
         result["claim"].pop("run_id", None)
     reads = {}
     if args.role == "qa":
+        if claim.get("qa_policy"):
+            import qa_paths
+            pin = qa_paths.policy_pin(item)
+            if not pin or claim["qa_policy"] != dict(sha=pin[0], digest=pin[1]):
+                raise ValueError("QA policy changed after claim")
+            result["qa_policy"] = claim["qa_policy"]
+            if claim.get("qa_guide"):
+                result["qa_guidance"] = claim["qa_guide"]
         if getattr(args, "doki_repo", None):
             from instructions import doki_qa_guide
             interpreter = Path(sys.executable).stem if sys.platform == "win32" else Path(sys.executable).name

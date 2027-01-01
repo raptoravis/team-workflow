@@ -109,10 +109,14 @@ def load_checks_spec(path_or_manifest):
     if executor == "docker" and not image:
         image = os.getenv("MTW_CHECK_IMAGE")
     if executor == "host":
+        extra = data.get("allowed_commands", []) if isinstance(data, dict) else []
+        if extra != []:
+            _validate_commands(extra, path)
         if image:
             raise ValueError("Host checks must not specify a Docker image")
         return {
             "executor": "host",
+            **({"allowed_commands": extra} if extra else {}),
             "image": None,
             "commands": commands,
             "scoped_commands": scoped,

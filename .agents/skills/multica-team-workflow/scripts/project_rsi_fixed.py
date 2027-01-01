@@ -43,8 +43,12 @@ def fixed_case(state, item):
     fid = features[0]
     case = RECOVERABLE.get((fid, path["id"], path["profile"]))
     focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
-    if (not case or qa_paths.requirements(fid, path, focus, True)
-            or qa_paths.isolated_case(fid, path, []) != case
+    if not case:
+        return None
+    claim = obj((item.get("metadata") or {}).get("mtw_native_claim"))
+    binding = qa_paths.worker_binding(state.get("repo_dir"), item, claim)
+    if (qa_paths.requirements(fid, path, focus, True, binding)
+            or qa_paths.isolated_case(fid, path, [], binding) != case
             or isolated_qa.SCOPE.get(case) != (fid, path["id"])):
         return None
     return case

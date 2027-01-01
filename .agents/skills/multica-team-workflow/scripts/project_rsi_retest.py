@@ -143,8 +143,9 @@ def classify(state, item, run, *, pause_api=None):
     case, result, suite, symptoms = entry
     focus = desc.partition("**实测路径**：")[2].partition("## 通过条件")[0]
     expected = ["free_story"] if case == "story-reconcile" else []
+    binding = qa_paths.worker_binding(state.get("repo_dir"), item, c)
     if (m.get("mtw_result") != f"{ticket}:{result}" or c.get("isolated_case") != suite
-            or not focus or qa_paths.requirements(ids[0], path, focus, True) != expected
+            or not focus or qa_paths.requirements(ids[0], path, focus, True, binding) != expected
             or not all(s in text for s in symptoms)):
         return None
     if result == "wait_fixture" and (obj(m.get("mtw_qa_retry")).get("reason") != result
@@ -156,7 +157,7 @@ def classify(state, item, run, *, pause_api=None):
                 or m.get("mtw_submit_comment") != m["mtw_result"] or not qa_paths.valid_retry(retry)
                 or retry["ticket"] != c.get("previous_ticket")
                 or human_notice(m).get("reason") != "qa_exhausted_wait_fixture"
-                or human_notice(m).get("ticket") != ticket or qa_paths.supplemental_case(ids[0], path, []) != case):
+                or human_notice(m).get("ticket") != ticket or qa_paths.supplemental_case(ids[0], path, [], binding) != case):
             return None
     return case
 

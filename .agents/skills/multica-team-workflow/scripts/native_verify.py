@@ -1049,9 +1049,12 @@ class NativeVerifier:
     # Action: preflight
     # ------------------------------------------------------------------
     def _task_recipes(self, ctx, candidate, target):
-        from qa_paths import DOKI
         from verify_recipes import select
-        if (self.repository, self.branch) != DOKI or not candidate:
+        import project_policy
+        if not candidate:
+            return []
+        if ((self.repository, self.branch) != project_policy.LIVE_DOKI and not project_policy.enabled(
+                ctx["worktree"], candidate["base"], self.repository, self.branch, "verify_recipes")):
             return []
         paths = self._stage2_paths(ctx["worktree"], candidate["base"], candidate["tree"]) if ctx["stage"] == "mtw:verify:stage-1" else ()
         return [dict(recipe, ticket=ctx["ticket"], candidate=candidate["raw"],
@@ -1446,7 +1449,8 @@ class NativeVerifier:
                 revision = (stage_one_cand or {}).get("base") if stage_one else self.io.git(worktree, "rev-parse", "HEAD")[1].strip()
                 if revision:
                     try:
-                        spec = project_checks.at_revision(spec, worktree, revision)
+                        spec = project_checks.at_revision(spec, worktree, revision,
+                                                          repository=self.repository, branch=self.branch)
                     except (OSError, ValueError, subprocess.SubprocessError):
                         return dict(action="run-checks", ok=False, reasons=["invalid_or_unapproved_project_checks"])
             commands = select_commands_for_paths(spec, changed_paths)
