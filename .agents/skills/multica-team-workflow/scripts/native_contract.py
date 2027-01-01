@@ -1065,7 +1065,8 @@ def is_disjoint_drift_paths(pr_paths, drift_paths):
         norm = raw.replace("\\", "/")
         while norm.startswith("./"):
             norm = norm[2:]
-        if norm in norm_pr or (norm.casefold().startswith(".mtw/") and not is_metadata_only_paths([norm])):
+        if (norm in norm_pr or (norm.casefold().startswith(".mtw/") and not is_metadata_only_paths([norm]))
+                or norm.startswith("/") or ".." in norm.split("/")):
             return False
         base = norm.rsplit("/", 1)[-1]
         if base in SHARED_DRIFT_BASENAMES or base.startswith("next.config."):

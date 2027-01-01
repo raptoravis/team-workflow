@@ -62,7 +62,7 @@ def _approved(cmd, approved):
 
 
 def _merge_plan(host, commands, groups):
-    """The host defines a floor and optional grants, not the project's exact ordering."""
+    """Combine required checks with the project selection and optional local grants."""
     base = host["commands"]
     mandatory = host.get("scoped_commands", [])
     approved = [*base, *(cmd for g in mandatory for cmd in g["commands"]), *host.get("allowed_commands", [])]
@@ -79,7 +79,16 @@ def _merge_plan(host, commands, groups):
     # Preserve mandatory groups even if a project omits or regroups their
     # commands. A single matching step may safely widen the original group.
     merged = [dict(paths=list(g["paths"]), commands=g["commands"]) for g in mandatory]
-    additions = [cmd for cmd in commands if cmd not in base]
+    additions = []
+    for cmd in commands:
+        if cmd in base or cmd in additions:
+            continue
+        # A promoted scoped command retains its prerequisite steps, in order.
+        prior = next((g for g in mandatory if cmd in g["commands"]), None)
+        for step in (prior["commands"] if prior else [cmd]):
+            if step not in base and step not in additions:
+                additions.append(step)
+    merged = [g for g in merged if not all(c in additions for c in g["commands"])]
     for group in groups:
         extra = []
         for cmd in group["commands"]:

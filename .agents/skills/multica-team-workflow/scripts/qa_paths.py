@@ -549,7 +549,12 @@ def case_bindings(doc):
     approved[("v3-post-action-npc-reaction-english-opening", "interaction-consent")] = ("interaction-consent", {"story_zh"})
     approved[(_TRIAL, "legacy-sqlite-migration")] = ("legacy-sqlite-migration", set())
     result = dict(digest=project_policy.digest(doc), guides=portable_bindings({"guides": doc.get("guides", [])})["guides"])
+    # Resolve unprivileged isolated suites by reviewed runner and path. Their
+    # feature IDs belong to the catalog. Keep access-bearing routes pinned.
+    renameable = {(runner, key[1]): key for key, (runner, allowed) in approved.items()
+                  if not allowed and key not in _REQUIRED and key[1] not in (None, "legacy")}
     for group, limits in (("isolated", approved), ("supplemental", _SUPPLEMENTAL), ("prerequisites", _REQUIRED)):
+        consumed = set()
         rows = doc.get(group)
         if not isinstance(rows, list) or len(rows) > 256:
             raise ValueError("Invalid QA bindings")
@@ -568,15 +573,22 @@ def case_bindings(doc):
                 key = row["feature"], pid
                 if key in entries:
                     raise ValueError("Duplicate QA case binding")
+                approved_key = key
+                if group == "isolated" and key not in limits and isinstance(row.get("runner"), str):
+                    approved_key = renameable.get((row["runner"], pid))
+                if approved_key in consumed:
+                    raise ValueError("Repeated QA adapter")
+                consumed.add(approved_key)
                 if group == "prerequisites":
                     if not set(limits.get(key, ())) <= set(req):
                         raise ValueError("Missing QA prerequisites")
                     entries[key] = tuple(req)
                 else:
-                    if key not in limits or row.get("runner") != limits[key][0] or not set(req) <= limits[key][1]:
+                    if (approved_key not in limits or row.get("runner") != limits[approved_key][0]
+                            or not set(req) <= limits[approved_key][1]):
                         raise ValueError("Unapproved QA runner binding")
                     entries[key] = (row["runner"], set(req))
-        if not limits.keys() <= entries.keys():
+        if not limits.keys() <= consumed:
             raise ValueError("Incomplete QA bindings")
     return result
 

@@ -110,6 +110,47 @@ class ProjectPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "backend selection"):
             qa.case_plan(self.repo, bad)
 
+    def test_catalog_can_rename_an_isolated_feature_without_reassigning_live_access(self):
+        doc = json.loads(json.dumps(self.cases()))
+        row = next(r for r in doc["isolated"] if r["runner"] == "chapter-travel")
+        row["feature"] = "renamed-test-feature"
+        rules = qa_paths.case_bindings(doc)
+        path = dict(id=row["paths"][0])
+        self.assertEqual(qa_paths.isolated_case(row["feature"], path, [], rules), "chapter-travel")
+        self.assertIsNone(qa_paths.isolated_case("v3-objective-route-recap", path, [], rules))
+        row["requires"] = ["paid"]
+        with self.assertRaises(ValueError):
+            qa_paths.case_bindings(doc)
+
+    def test_portable_gates_are_local_only_and_require_matching_installation(self):
+        project = dict(format="mtw-project-v1", repository="github.com/example/warehouse", branch="main",
+                       capabilities=["test_gates"])
+        self.commit(policy.PROJECT, project)
+        doc = dict(format="mtw-gates-v1", frontend="ui", smoke=[],
+                   cli=dict(root="tools/client", tests="specs", minimum=3, required=["inventory"]))
+        sha = self.commit(policy.GATES, doc)
+        state = self.repo / "native.json"
+        state.write_text(json.dumps(project), encoding="utf8")
+        with (patch.object(gate, "installed_home", return_value=self.repo),
+              patch.object(gate, "repository_id", return_value=project["repository"])):
+            self.assertEqual(gate.portable_gates(self.repo, sha), doc)
+            bad = self.commit(policy.GATES, dict(doc, online={"host": "other.example"}))
+            with self.assertRaises(ValueError):
+                gate.portable_gates(self.repo, bad)
+            state.write_text(json.dumps(dict(project, branch="another")), encoding="utf8")
+            with self.assertRaises(ValueError):
+                gate.portable_gates(self.repo, sha)
+
+    def test_deployment_summary_uses_only_approved_host_and_branch(self):
+        doc = dict(format="mtw-deploy-v1", target="main",
+                   environments={"main": dict(host="preview.example.org", path="/version")})
+        state = dict(branch="main", approved_deployment_hosts=["preview.example.org"])
+        self.assertEqual(policy.portable_deployment(doc, state)["target"], "main")
+        for change in (dict(branch="release"), dict(approved_deployment_hosts=[]),
+                       dict(approved_deployment_hosts="preview.example.org")):
+            with self.assertRaises(ValueError):
+                policy.portable_deployment(doc, dict(state, **change))
+
     def test_project_context_is_scoped_and_descriptions_are_not_authority(self):
         from project_rsi_worker import instructions, project_guidance
         project = dict(format="mtw-project-v1", repository="github.com/example/warehouse", branch="main",

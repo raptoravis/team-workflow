@@ -156,11 +156,14 @@ def portable_deployment(doc, state):
     if (not isinstance(doc, dict) or doc.get("format") != "mtw-deploy-v1" or doc.get("target") != state["branch"]
             or not isinstance(doc.get("environments"), dict) or state["branch"] not in doc["environments"]):
         raise ValueError("Invalid deployment policy")
+    approved = state.get("approved_deployment_hosts", [])
+    if not isinstance(approved, list) or not all(isinstance(host, str) for host in approved):
+        raise ValueError("Invalid host deployment grants")
     for name, endpoint in doc["environments"].items():
         if (not isinstance(endpoint, dict) or not component(name)
                 or not isinstance(endpoint.get("host"), str)
                 or not re.fullmatch(r"[a-zA-Z0-9.-]+", endpoint["host"])
-                or endpoint["host"] not in state.get("approved_deployment_hosts", [])
+                or endpoint["host"] not in approved
                 or not isinstance(endpoint.get("path"), str)
                 or not re.fullmatch(r"(?:/[a-zA-Z0-9_-]+)+", endpoint["path"])):
             raise ValueError("Unauthorized project deployment endpoint")

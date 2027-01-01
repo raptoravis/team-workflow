@@ -1920,7 +1920,7 @@ class NativeDispatcher:
     def _session_bindings(self, item):
         pin = qa_paths.policy_pin(item)
         if not pin:
-            return getattr(self, "_qa_bindings", None)
+            return None  # Pre-manifest tickets use the same legacy policy on every node.
         sha, digest = pin
         cache = self.__dict__.setdefault("_session_policy_cache", {})
         if sha not in cache:

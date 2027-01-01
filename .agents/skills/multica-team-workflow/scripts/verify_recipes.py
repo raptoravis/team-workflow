@@ -138,7 +138,7 @@ def validate(doc):
             if group == "pinned":
                 if "instructions" in prior:
                     _description(row)
-                if policy.digest(_protected(row)) != policy.digest(_protected(prior)):
+                if set(row) != set(prior) or policy.digest(_protected(row)) != policy.digest(_protected(prior)):
                     raise ValueError("Changed protected Verify replay")
             else:
                 field = "any" if "any" in prior else "all"
