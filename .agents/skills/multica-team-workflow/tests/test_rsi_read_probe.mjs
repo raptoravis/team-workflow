@@ -2,6 +2,21 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ensureStory, openQA, testReadService } from '../scripts/doki_qa.mjs'
 
+test('home readiness needs dice, personalized feed and starter on one read-only lease', async () => {
+  const expected = ['/api/world/public-dice', '/api/home/recommendations?version=v3&limit=6',
+    '/api/home/recommendations?version=v3&surface=starter']
+  for (const missing of [-1, 0, 1, 2, 3]) {
+    const seen = []
+    const ok = await testReadService('home_discovery', 'qa', async (...args) => {
+      assert.equal(args.length, 1)
+      const index = seen.push(args[0]) - 1
+      return { items: index === missing ? [] : [{}], surface: index === 2 && missing !== 3 ? 'starter' : 'feed' }
+    })
+    assert.deepEqual(seen, expected)
+    assert.equal(ok, missing === -1)
+  }
+})
+
 test('save readiness requires global and pack-filtered inventory on the same dedicated QA account', async () => {
   const pack = 'creator_13d69a1afb2207b2040338c460a2d401'
   for (const variant of ['ok', 'missing', 'other_pack', 'timeout']) {

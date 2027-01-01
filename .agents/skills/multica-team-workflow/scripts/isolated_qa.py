@@ -2835,13 +2835,82 @@ def _paired_grants_tls():
     )
 
 
-def serve_paired_grants(src, sha):
+def _package_http(app, port, author, access_token):
+    """Exercise the private DEV drafts endpoint, returning only public check counts and IDs."""
+    import base64
+    from http.client import HTTPConnection
+    from uuid import uuid4
+    from app.authoring_cli.models import PrivateH5Candidate
+    from sqlalchemy import select
+
+    statuses, counts = [], []
+
+    def request(payload=None, *, status=200):
+        conn = HTTPConnection("127.0.0.1", port, timeout=20)
+        try:
+            conn.request("GET" if payload is None else "POST", "/api/authoring/v1/h5/drafts",
+                         body=None if payload is None else json.dumps(payload).encode(),
+                         headers={"Authorization": "Bearer " + access_token, "Content-Type": "application/json"})
+            response = conn.getresponse()
+            require(response.status == status, "unexpected package response")
+            body = json.loads(response.read(65536))
+            if payload is not None:
+                statuses.append(response.status)
+            else:
+                counts.append(len(body["items"]))
+            return body
+        finally:
+            conn.close()
+
+    def upload(raw, kind, *, status=200):
+        operation = str(uuid4())
+        result = request(dict(account=str(author), environment="dev", operationId=operation,
+                              workId=None, base=None, name="MTW " + kind, version="1.0.0",
+                              locale="en", changes="Fixture", tests="Browser", save="none",
+                              kind=kind, content=base64.b64encode(raw).decode("ascii")), status=status)
+        if status == 422:
+            require(result["detail"]["code"] == "INVALID_UPLOAD", "wrong rejection reason")
+        else:
+            require(result["account"] == str(author) and result["status"] == "private"
+                    and result["operationId"] == operation, "unexpected private upload receipt")
+            with app.state.sessions() as db:
+                saved = db.scalar(select(PrivateH5Candidate.package).filter_by(
+                    operation_id=operation, owner_id=author, candidate_id=result["candidateId"]))
+                require(saved == raw, "stored package bytes changed")
+        return result
+
+    def archive(index, extra=0):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("index.html", index)
+            for i in range(extra):
+                z.writestr(f"css/{i}.css", b"body{}")
+        return buf.getvalue()
+
+    html = b"<html><head></head><body>MTW HTML fixture</body></html>"
+    require(request()["items"] == [], "fixture must start empty")
+    first = upload(html, "html")
+    require(request()["items"] == [first], "missing HTML work")
+    # Keep the HTML valid so the two cases exercise distinct ZIP limits.
+    for raw in (archive(html, 512), archive(html.ljust((16 << 20) + 1))):
+        upload(raw, "zip", status=422)
+        require(request()["items"] == [first], "rejected package created a work")
+    restored = upload(archive(html.replace(b"MTW HTML fixture", b"MTW paired H5 fixture"), 1), "zip")
+    require(first["workId"] != restored["workId"] and
+            sorted(request()["items"], key=lambda v: v["workId"]) ==
+            sorted([first, restored], key=lambda v: v["workId"]), "missing recovered ZIP work")
+    return restored, dict(upload_status=statuses, work_counts=counts, stored_bytes_verified=True,
+                          rejection="INVALID_UPLOAD")
+
+
+def serve_paired_grants(src, sha, *, package_preview=False):
     """Seed only the private SQLite database. Chromium exercises the real pairing handlers."""
     from contextlib import redirect_stdout
     from io import StringIO
     from uuid import uuid4
     import base64
     import socket
+    import threading
 
     import isolated_guard
 
@@ -2892,26 +2961,36 @@ def serve_paired_grants(src, sha):
                 RbacRepository(db).replace_user_roles(user_id=int(item["uid"]), role_codes=["creator_dev"])
             minted = client.post("/api/auth/tokens", headers=headers, json={"scopes": ["h5:private:dev"]})
             require(minted.status_code == 201, "fixture author token failed")
-            draft = client.post("/api/authoring/v1/h5/drafts",
-                headers={"Authorization": "Bearer " + minted.json()["accessToken"]}, json={
-                    "account": str(operator), "environment": "dev", "operationId": str(uuid4()),
-                    "workId": None, "base": None, "name": "MTW browser fixture", "version": "1.0.0",
-                    "locale": "en", "changes": "Fixture", "tests": "Browser", "save": "none", "kind": "html",
-                    "content": base64.b64encode(b"<html><head></head><body>MTW paired H5 fixture</body></html>").decode(),
-                })
-            require(draft.status_code == 200, "fixture draft failed")
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 listener.listen(128)
-                config = dict(port=listener.getsockname()[1], operator=str(operator), uid=str(item["uid"]),
-                              session=session, cookie=cookie, token=token,
-                              work=draft.json()["workId"], candidate=draft.json()["candidateId"], tls=tls)
-                sys.__stdout__.write(json.dumps(config) + "\n")
-                sys.__stdout__.flush()
                 server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False,
                                                        log_level="critical", http="h11", loop="asyncio",
                                                        lifespan="off"))
-                server.run(sockets=[listener])
+                config = dict(port=listener.getsockname()[1], operator=str(operator), uid=str(item["uid"]),
+                              session=session, cookie=cookie, token=token, tls=tls)
+                if package_preview:
+                    worker = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+                    worker.start()
+                    draft, config["package_http"] = _package_http(
+                        app, config["port"], operator, minted.json()["accessToken"])
+                else:
+                    response = client.post("/api/authoring/v1/h5/drafts",
+                        headers={"Authorization": "Bearer " + minted.json()["accessToken"]}, json={
+                            "account": str(operator), "environment": "dev", "operationId": str(uuid4()),
+                            "workId": None, "base": None, "name": "MTW browser fixture", "version": "1.0.0",
+                            "locale": "en", "changes": "Fixture", "tests": "Browser", "save": "none", "kind": "html",
+                            "content": base64.b64encode(b"<html><head></head><body>MTW paired H5 fixture</body></html>").decode(),
+                        })
+                    require(response.status_code == 200, "fixture draft failed")
+                    draft = response.json()
+                config.update(work=draft["workId"], candidate=draft["candidateId"])
+                sys.__stdout__.write(json.dumps(config) + "\n")
+                sys.__stdout__.flush()
+                if package_preview:
+                    worker.join()
+                else:
+                    server.run(sockets=[listener])
 
 
 def validate_paired_grants_browser(proof):
@@ -2929,7 +3008,16 @@ def validate_paired_grants_browser(proof):
     return proof
 
 
-def run_paired_grants_browser(src, python, env, sha):
+def validate_package_http(receipt):
+    expected = dict(upload_status=[200, 422, 422, 200], work_counts=[0, 1, 1, 1, 2],
+                    stored_bytes_verified=True, rejection="INVALID_UPLOAD")
+    require(isinstance(receipt, dict) and receipt == expected and receipt["stored_bytes_verified"] is True
+            and all(type(value) is int for key in ("upload_status", "work_counts") for value in receipt[key]),
+            "invalid package HTTP evidence")
+    return receipt
+
+
+def run_paired_grants_browser(src, python, env, sha, *, package_preview=False):
     import socket
     import threading
 
@@ -2946,7 +3034,8 @@ def run_paired_grants_browser(src, python, env, sha):
                PYTHON_DOTENV_DISABLED="1")
     children = dict(env=env, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt")
-    backend = subprocess.Popen([python, "-I", "-B", HERE / "isolated_qa.py", "--serve-paired-grants", src, sha],
+    mode = "--serve-h5-package-preview" if package_preview else "--serve-paired-grants"
+    backend = subprocess.Popen([python, "-I", "-B", HERE / "isolated_qa.py", mode, src, sha],
                                cwd=src / layout["backend"], stdout=subprocess.PIPE, **children)
     next_server = None
     try:
@@ -2957,6 +3046,7 @@ def run_paired_grants_browser(src, python, env, sha):
         if reader.is_alive() or not startup or not startup[0]:
             raise FrontendCheckError("paired grants backend startup failed", {"phase": "fixture-startup"})
         config = json.loads(startup[0])
+        http = config.pop("package_http", None)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             frontend_port = sock.getsockname()[1]
@@ -2984,7 +3074,10 @@ def run_paired_grants_browser(src, python, env, sha):
             if not isinstance(phase, str) or not re.fullmatch(r"paired-h5-[a-z-]+", phase):
                 phase = "paired-h5-execution"
             raise FrontendCheckError("paired grants browser execution failed", {"phase": phase})
-        return validate_paired_grants_browser(receipt)
+        browser = validate_paired_grants_browser(receipt)
+        if package_preview:
+            return dict(http=validate_package_http(http), browser=browser)
+        return browser
     finally:
         _stop_process_tree(next_server)
         _stop_process_tree(backend)
@@ -3818,14 +3911,42 @@ def creator_recovery_child(root, report, fixture):
     return pytest.main(["-q", "--tb=no", "--disable-warnings", "--junitxml", str(report), str(fixture)])
 
 
+def run_h5_package_preview(repo, cases, sha):
+    require(cases == [H5_PACKAGE_VALIDATION], "package preview requires the single creator package case")
+    result = run_h5_package_validation(repo, sha)
+    before = result["version"]
+    row = result["cases"][H5_PACKAGE_VALIDATION]
+    row["passed"] = result["passed"] = False
+    with temporary_run_root(Path(tempfile.gettempdir()).resolve(), long_paths=True) as root:
+        src = root / "src"
+        env = clean_env(root)
+        extract(repo, src, sha, True, setup=True)
+        layout = qa_project.layout(src)
+        python = prepare_matrix_python(src / layout["backend"], root, env)
+        with test_dependencies(repo, before) as (_, modules):
+            with dependencies(src / layout["frontend"], modules, env):
+                try:
+                    preview = run_paired_grants_browser(src, python, env, sha, package_preview=True)
+                except FrontendCheckError as exc:
+                    row["frontend_diagnostics"] = exc.diagnostics
+                else:
+                    row.update(preview, http_verified=True, browser_verified=True, passed=True)
+                    result["passed"] = True
+    require(versions(repo) == before, "version changed during H5 preview")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
     parser.add_argument("--case", action="append", required=True)
+    parser.add_argument("--package-preview", action="store_true", help="补验隔离 H5 包上传与浏览器预览")
     parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange、account-profile、h5-release-sod、remote-migration-guidance 必填")
     args = parser.parse_args()
     try:
-        if DOKI_315_CASE in args.case:
+        if args.package_preview:
+            result = run_h5_package_preview(args.repo_dir.resolve(), args.case, args.expected_sha)
+        elif DOKI_315_CASE in args.case:
             require(args.case == [DOKI_315_CASE] and args.expected_sha == DOKI_315_TREE,
                     "creator recovery requires one case and the reviewed candidate tree")
             result = creator_recovery(args.repo_dir.resolve())
@@ -3840,9 +3961,10 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--serve-paired-grants":
+    if len(sys.argv) == 4 and sys.argv[1] in ("--serve-paired-grants", "--serve-h5-package-preview"):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        serve_paired_grants(Path(sys.argv[2]).resolve(), sys.argv[3])
+        serve_paired_grants(Path(sys.argv[2]).resolve(), sys.argv[3],
+                            package_preview=sys.argv[1] == "--serve-h5-package-preview")
     elif len(sys.argv) == 3 and sys.argv[1] == "--check-h5-package-snapshot":
         check_h5_package_snapshot(Path(sys.argv[2]).resolve())
     elif len(sys.argv) == 3 and sys.argv[1] == "--serve-guest-preview":

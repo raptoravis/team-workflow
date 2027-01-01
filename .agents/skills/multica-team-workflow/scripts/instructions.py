@@ -537,11 +537,11 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
         return _render_qa(
             '核验受管本地 catalog_sha 与 deployed_sha 为同一完整 SHA，然后运行 '
             '\npython "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
-            '--case h5-package-validation --expected-sha DEPLOYED_SHA\n'
+            '--case h5-package-validation --expected-sha DEPLOYED_SHA --package-preview\n'
             '记录 HTML 与 ZIP 原始文件字节、上传摘要、超出条目或解包大小后的 422、作品列表及恢复结果。'
-            'Windows 文件锁仅供单进程合成夹具。另保留同 SHA CLI 请求记录，按原票用受管同版预览入口'
-            '检查页面异常、console error 与非预期 4xx/5xx。隔离回执只覆盖候选服务文件层，'
-            '预览入口缺失时将 HTTP 和页面验收列为待补。故障注入和恢复单列。',
+            'Windows 文件锁仅供单进程合成夹具。另保留同 SHA CLI 请求记录。核对 http_verified 和 browser_verified，'
+            'HTTP 依次为 200/422/422/200，作品数为 0/1/1/1/2，受邀后须在 Chromium 实际打开最后上传的 ZIP。'
+            '单列邀请前预期的 403、页面异常、console error 与非预期 4xx/5xx。缺项仍待补，故障与恢复单列。',
             repo, scripts_dir, python=python,
         )
     if key == qa_paths.SUPPLIES_LOCALIZATION and claim.get("supplemental_case") == key:

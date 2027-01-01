@@ -165,7 +165,7 @@ async function waitForPairedH5Frontend(port) {
   while (Date.now() < deadline) {
     try {
       const reply = await fetch('http://127.0.0.1:' + port + pairedH5Page, {
-        redirect: 'error', signal: AbortSignal.timeout(10000),
+        redirect: 'error', signal: AbortSignal.timeout(Math.min(35000, deadline - Date.now())),
       })
       await reply.body?.cancel()
       if (reply.ok) return
@@ -182,7 +182,8 @@ export async function runPairedGrantsBrowser(config) {
   await waitForPairedH5Frontend(frontend)
   const host = new URL(DEFAULT_REMOTE_ORIGIN).hostname
   const relay = createHttpsServer({ key: tls.key, cert: tls.cert }, (req, res) => {
-    if (req.headers.host !== host || pairedBrowserPaths.get(req.url) !== req.method) {
+    if (req.headers.host !== host || req.headers['service-worker'] ||
+        req.headers['sec-fetch-dest'] === 'serviceworker' || pairedBrowserPaths.get(req.url) !== req.method) {
       res.writeHead(404).end()
       return
     }
@@ -192,6 +193,17 @@ export async function runPairedGrantsBrowser(config) {
     const upstream = httpRequest({
       hostname: '127.0.0.1', port: destination, method: req.method, path: req.url, headers,
     }, reply => {
+      // Playwright's registration shim reads navigator.serviceWorker inside opaque
+      // sandbox frames, raising SecurityError. Enforce worker isolation at the relay.
+      if (page) {
+        const csp = reply.headers['content-security-policy']
+        if (!csp) {
+          reply.resume()
+          res.writeHead(502).end()
+          return
+        }
+        reply.headers['content-security-policy'] = [csp, "worker-src 'none'"]
+      }
       res.writeHead(reply.statusCode, reply.headers)
       reply.pipe(res)
     })
@@ -222,6 +234,7 @@ export async function runPairedGrantsBrowser(config) {
     let expectedDenial = false
     let browserDenialMessages = 0
     async function restrict(context) {
+      context.on('serviceworker', () => proof.blocked_requests++)
       await context.route('**/*', route => {
         const url = new URL(route.request().url())
         if (url.origin === DEFAULT_REMOTE_ORIGIN && !url.search &&
@@ -248,7 +261,9 @@ export async function runPairedGrantsBrowser(config) {
         else proof.unexpected_http_errors++
       })
       const reply = await page.goto(target)
-      if (!reply?.ok()) throw Error('paired-h5-document')
+      if (!reply?.ok() || !reply.headers()['content-security-policy']?.includes("worker-src 'none'")) {
+        throw Error('paired-h5-document')
+      }
       return page
     }
     phase = 'paired-h5-document'
@@ -261,7 +276,7 @@ export async function runPairedGrantsBrowser(config) {
       cookies: [{ name: config.cookie, value: config.token, domain: host, path: '/api',
         secure: true, httpOnly: true, sameSite: 'Strict', expires: -1 }],
     } })
-    const playerContext = await browser.newContext(options)
+    const playerContext = await browser.newContext({ locale: options.locale })
     await restrict(operatorContext)
     await restrict(playerContext)
     const operator = await openPage(operatorContext, false)
@@ -301,6 +316,7 @@ export async function runPairedGrantsBrowser(config) {
     await player.reload()
     await player.locator('#start').click()
     await player.frameLocator('iframe[sandbox="allow-scripts"]').getByText('MTW paired H5 fixture', { exact: true }).waitFor()
+    if (playerContext.serviceWorkers().length || operatorContext.serviceWorkers().length) throw Error('paired-h5-worker')
     proof.private_h5_rendered = true
     proof.console_errors += Math.max(0, browserDenialMessages - proof.expected_http_denials)
     return proof
@@ -2170,6 +2186,14 @@ export function qaReadCounters(origin) {
 // issue gameplay writes. Only a boolean crosses the managed session boundary.
 export async function testReadService(kind, owner, api, catalog) {
   if (!owner) throw Error('Missing QA identity')
+  if (kind === 'home_discovery') {
+    // A dedicated health observation only. It grants no continuation or account migration.
+    const dice = await api('/api/world/public-dice')
+    const feed = await api('/api/home/recommendations?version=v3&limit=6')
+    const starters = await api('/api/home/recommendations?version=v3&surface=starter')
+    return [dice, feed, starters].every(data => Array.isArray(data?.items) && data.items.length > 0) &&
+      feed.items.length <= 6 && starters.surface === 'starter'
+  }
   if (kind === 'save_read') {
     const [pack] = storySource(catalog, 'review', 'en')
     const all = await api('/api/game/slots?allWorlds=true&includeOtherLanguageSaves=true')
@@ -2195,7 +2219,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale, entryP
   if (!['/', '/create/h5'].includes(entryPath) || (entryPath !== '/' && (creator ||
       [reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe]
         .some(value => value !== undefined)))) throw Error('Unsupported QA entry path')
-  if (readProbe !== undefined && (!['save_read', 'story_load'].includes(readProbe) || creator !== false ||
+  if (readProbe !== undefined && (!['save_read', 'story_load', 'home_discovery'].includes(readProbe) || creator !== false ||
       process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR ||
       [resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue]
         .some(v => v !== undefined))) throw Error('Invalid read probe options')

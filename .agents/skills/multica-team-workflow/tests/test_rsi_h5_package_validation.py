@@ -1,6 +1,7 @@
 
 """Regression coverage for the pinned CLI private H5 package path."""
 import json
+from contextlib import nullcontext
 import os
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -50,6 +51,8 @@ class H5PackageValidationTests(unittest.TestCase):
         with patch.object(qa_paths, "worker_binding", return_value=BINDING):
             guide = instructions.doki_qa_guide(item, claim, io.scope, Path("/repo"), Path("/scripts"))
             self.assertIn("--case h5-package-validation --expected-sha DEPLOYED_SHA", guide)
+            self.assertIn("--package-preview", guide)
+            self.assertIn("browser_verified", guide)
             self.assertIn("非预期 4xx/5xx", guide)
             self.assertEqual(instructions.doki_qa_guide(
                 item, dict(claim, supplemental_case="private-playtest"), io.scope, Path("/repo"), Path("/scripts")
@@ -71,6 +74,49 @@ class H5PackageValidationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runner.execute(Path("."), cases, expected_sha=expected)
                 extract.assert_not_called()
+
+    def test_http_receipt_rejects_missing_limits_phantom_writes_and_extra_fields(self):
+        good = dict(upload_status=[200, 422, 422, 200], work_counts=[0, 1, 1, 1, 2],
+                    stored_bytes_verified=True, rejection="INVALID_UPLOAD")
+        self.assertEqual(runner.validate_package_http(good), good)
+        for change in (dict(upload_status=[200, 422, 200]), dict(upload_status=[200, 422, 403, 200]),
+                       dict(work_counts=[0, 1, 1, 2, 3]), dict(work_counts=[0, 1, 1, 1, 1]),
+                       dict(work_counts=[False, 1, 1, 1, 2]), dict(rejection="AUTH_FAILED"),
+                       dict(stored_bytes_verified=False), dict(stored_bytes_verified=1), dict(raw="private")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                runner.validate_package_http({**good, **change})
+
+    def test_preview_needs_same_sha_and_real_browser_success(self):
+        with self.assertRaises(ValueError):
+            runner.run_h5_package_preview(Path("."), [CASE, "billing"], SHA)
+        for fails, drift in ((True, False), (False, True), (False, False)):
+            row = dict(candidate_checks=2, passed=True, browser_verified=False, http_verified=False)
+            layer = dict(version=VERSION, passed=True, eligible_for_acceptance=False, cases={CASE: row})
+            with (
+                self.subTest(fails=fails, drift=drift),
+                patch.object(runner, "run_h5_package_validation", return_value=layer),
+                patch.object(runner, "extract"),
+                patch.object(runner, "prepare_matrix_python", return_value=Path("fixed-python")),
+                patch.object(runner, "test_dependencies", return_value=nullcontext((None, Path(".")))),
+                patch.object(runner, "dependencies", return_value=nullcontext()),
+                patch.object(runner, "versions", return_value=({**VERSION, "deployed_sha": "b"*40} if drift else VERSION)),
+                patch.object(runner, "run_paired_grants_browser", return_value={"browser": {}, "http": {}},
+                             side_effect=runner.FrontendCheckError("failed", {"phase": "render"}) if fails else None) as run,
+            ):
+                if drift:
+                    with self.assertRaises(ValueError):
+                        runner.run_h5_package_preview(Path("."), [CASE], SHA)
+                    continue
+                result = runner.run_h5_package_preview(Path("."), [CASE], SHA)
+                self.assertTrue(run.call_args.kwargs["package_preview"])
+                self.assertEqual(run.call_args.args[-1], SHA)
+                self.assertEqual(result["passed"], not fails)
+                self.assertFalse(result["eligible_for_acceptance"])
+                self.assertEqual(row["browser_verified"], not fails)
+                self.assertEqual(row["http_verified"], not fails)
+                self.assertEqual(row["candidate_checks"], 2)
+                if fails:
+                    self.assertEqual(row["frontend_diagnostics"], {"phase": "render"})
 
     def test_receipt_requires_complete_success_and_stable_version(self):
         evidence = dict(candidate_checks=2, input_bytes_verified=True, reject_status=422,
