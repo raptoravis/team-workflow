@@ -13,6 +13,12 @@ python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir <
 
 第二条仍是只读预览，核对时区、窗口和在途任务后加 `--apply`。`--schedule off` 关闭循环排班；`--schedule default` 恢复缺省。`--mode existing-only` 将缺省工作模式改为只处理已有及 Issuebot 手工工单；`--run-for 2h` 或 `--pause-at 18:00` 可设置一次性窗口。`--drain` 停止探索和新提单，继续处理在途及已有队列，完成后暂停并报告未完成项。`--pause-now` 立即暂停受管自动化，但不杀死在途 Run；`--resume` 只解除非额度暂停，人工暂停与额度阻断有更严格的恢复条件。变更命令均先预览、后应用。
 
+## 空闲时补充探索
+
+统一收单模式下，Dispatchbot 每 5 分钟巡检，也会在收到交接时运行。它先派发已有工单。如果 QA 全部空闲、没有可执行的探索单，且 QA 和 Issuebot 都有可用容量，Dispatchbot 会提前唤醒 Explorebot。仍由 Explorebot 规划候选，再由 Issuebot 查重建单。等待重试的探索单继续占用原来的计划名额，剩余名额按 `--explore-percent` 和批次上限计算。
+
+每小时第 7、37 分钟的定时探索保持不变。距上一轮不足 5 分钟、距下一轮不超过 5 分钟、已有探索运行或待登记请求时，调度器不会重复唤醒。暂停、收尾、仅处理已有工单和探索比例为零时不触发空闲补单。派发报告的 `idle_exploration` 记录唤醒结果，`would_request` 表示只读预览。实际建单以 Issuebot 的回执为准。
+
 ## 巡检与卡单
 
 Generalbot 若已安装，可提供项目概览、巡检、日报、周报和效率汇总。它的结论应回到原工单和运行记录核对；报告中的等待、失败和完成是不同状态。派发卡住时，先用受管配置文件执行只读审计：

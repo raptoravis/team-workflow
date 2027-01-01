@@ -126,7 +126,7 @@ def _merge_reports(first, second, dispatcher):
     for key in ("scanned", "dispatched", "handoffs", "closed", "writes", "eligible", "preflight_blocked", "unconsumed_handoffs"):
         if key in first or key in second:
             merged[key] = int(first.get(key, 0)) + int(second.get(key, 0))
-    for key in ("waiting", "blocked", "exit_reason", "drain", "deployment_wait"):
+    for key in ("waiting", "blocked", "exit_reason", "drain", "deployment_wait", "idle_exploration"):
         if key in second:
             merged[key] = second[key]
     if isinstance(first.get("actions"), list) and isinstance(second.get("actions"), list):
@@ -455,6 +455,28 @@ def _schedule_due(rule_res, now, seconds):
         return False
     # Fallback when the CLI response omits trigger metadata.
     return seconds - int(now.timestamp()) % seconds <= SCHEDULE_DUE_SECONDS
+
+
+def exploration_wake_due(cli, rule, config, now):
+    """Recheck the discovered Explorebot binding and keep one dispatch interval between runs."""
+    from native_autopilots import dispatch_specs, validate_schedule
+    from native_health import run_time
+
+    detail = cli("autopilot", "get", rule["id"])
+    live = detail["autopilot"]
+    if any(live.get(k) != rule[k] for k in (
+            "id", "status", "workspace_id", "project_id", "assignee_id", "description", "execution_mode")):
+        return False
+    validate_schedule(detail["triggers"], dispatch_specs(config)["qa"])
+    interval = timedelta(minutes=DEV_INTERVAL_MINUTES)
+    due = _parse_iso(detail["triggers"][0].get("next_run_at"))
+    if not due or due <= now + interval:
+        return False
+    # The full history was checked on entry. Catch a concurrent manual or
+    # scheduled run before issuing the hint, including a fast completed one.
+    recent = cli("autopilot", "runs", rule["id"], "--limit", "10")["runs"]
+    return all(r["autopilot_id"] == rule["id"] and r["status"] in TERMINAL
+               and now - run_time(r) >= interval for r in recent)
 
 
 def _wake_permission(cli, issue, claim, target_agent):

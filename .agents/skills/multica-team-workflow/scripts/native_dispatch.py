@@ -6548,6 +6548,12 @@ class NativeDispatcher:
         self._dispatch_dev_items(todo, overlaps)
         if qa:
             self._dispatch_qa_sessions(**qa)
+        # Only the existing Explorebot rule may plan new work. A missed wake
+        # must never turn a successful handoff into a failed dispatch pass.
+        try:
+            self._wake_idle_explorer(open_issues)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+            self.report["idle_exploration"] = {"status": "deferred", "reason": _failure_reason(exc)}
 
     def _todo_worker_filter(self, item, exec_role):
         """Share workspace affinity and companion grants between queue ordering and assignment."""
@@ -8220,33 +8226,25 @@ class NativeDispatcher:
         return dict(nonce=nonce, since=since, worker=worker, priority=target.get("priority"),
                     feature_id=feature_id, path_id=path_id, title=title, body=build(nonce, tip, target))
 
-    def _plan_unified_explore_intake(self, open_issues, qa_items):
-        """Step 1 (Explorebot): plan catalog, testcase, and AI explore drafts -> single Issuebot intake carrier."""
-        if self._exploration_closed() or self._maintenance == "handoff-only":
-            return
-        if (self.write_limit - self.writes) < 10:
-            return
+    def _explore_intake_pending(self, open_issues):
         # Wait if an Explorebot intake carrier is already open (including need-human / blocked).
-        if any(
+        return any(
             CONTROL_LABEL not in issue_labels(i)
             and i.get("status") in OPEN_STATUSES.split(",")
             and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)
             and issue_meta(i).get("mtw_intake_origin") == "explorebot"
             for i in open_issues
-        ):
-            self._note("unified_intake_pending_existing")
-            return
-        tip = self._gh_branch_tip()
-        drafts = self._collect_probe_drafts(tip, open_issues, qa_items)
-        probe_count = len(drafts)
-        percent = parse_explore_percent(self._control_meta.get(EXPLORE_PERCENT_KEY))
+        )
 
-        # Also plan an AI exploration (`mtw:type:explore`) draft if QA capacity is open and findings < 15.
+    def _explore_slots(self, open_issues, qa_items):
         open_findings = sum(
             1 for i in open_issues
             if ({"mtw:type:bug", QA_OPTIMIZATION_LABEL} & issue_labels(i))
             and CONTROL_LABEL not in issue_labels(i)
         )
+        if open_findings >= 15:
+            self._note("qa_paused_findings_cap", open_findings=open_findings)
+            return 0
         open_explore_work = [
             i for i in qa_items
             if issue_meta(i).get("mtw_intake_origin") != "explorebot"
@@ -8256,13 +8254,76 @@ class NativeDispatcher:
             if not w["reasons"] and not w.get("paused") and not (w.get("cooldown_until") or 0) > 0
         ]
         qa_capacity = sum(max(0, int(w.get("limit", 1))) for w in qa_pool)
-        explore_slots = min(max(0, qa_capacity - len(open_explore_work)), 6)
+        return min(max(0, qa_capacity - len(open_explore_work)), 6)
 
-        def scaled(count):
-            return min((count * percent + 50) // 100, EXPLORE_BATCH_LIMIT)
+    def _explore_batch_size(self, count):
+        percent = parse_explore_percent(self._control_meta.get(EXPLORE_PERCENT_KEY))
+        return min((count * percent + 50) // 100, EXPLORE_BATCH_LIMIT)
 
-        maximum = scaled(explore_slots)
-        if open_findings < 15 and maximum:
+    def _wake_idle_explorer(self, open_issues):
+        """After dispatch, request one early planning pass through the bound QA rule."""
+        from dispatch_runtime import exploration_wake_due
+
+        rule = self._autopilots.get("qa")
+        if (not rule or rule.get("status") != "active" or rule.get("assignee_id") != self.explore_agent_id
+                or not self.pools.get("issue") or not self.pools.get("qa")
+                or not (self.require_live_trigger or self.dry_run)
+                or self.report["pending_or_running"] > int(bool(self.task_id))
+                or self.writes >= self.write_limit or self._maintenance or self._exploration_closed()
+                or self._control_meta.get("mtw_native_qa_session") or self.report.get("quota_recovery_pending")):
+            return
+        # Pool inspection can be skipped on an entirely empty dispatch queue.
+        if not self._pool_status:
+            self._inspect_pools()
+        if (any(w["occupied"] or w["reserved"] for w in self._pool_status.get("qa", []))
+                or not self._select_worker("qa") or not self._select_worker("issue")):
+            return
+
+        with multica_api.uncached_reads():
+            if self.writes:
+                open_issues = self._list_issues(include_closed=False)
+            if self._explore_intake_pending(open_issues):
+                return
+            items = self._qa_work_items(open_issues)
+            # Cooldowns consume their usual planning slots, but cannot keep an
+            # otherwise idle pool from using the remaining slots.
+            waits = {iid for ids in self.report.get("qa_waits", {}).values() for iid in ids}
+            if any(i["id"] not in waits or i.get("assignee_id") for i in items):
+                return
+            slots = self._explore_slots(open_issues, items)
+            if not self._explore_batch_size(slots) or not exploration_wake_due(
+                    self.io.cli, rule, self.config, self.io.now()):
+                return
+            with self._control_lifecycle_lock() as locked:
+                if (not locked or self._check_control_safe_for_write() or self._maintenance
+                        or self._exploration_closed() or self._control_meta.get("mtw_native_qa_session")
+                        or not self._explore_batch_size(slots)):
+                    return
+                if self.dry_run:
+                    self.report["idle_exploration"] = {"status": "would_request"}
+                    return
+                self._consume_write()
+                reply = self.io.cli("autopilot", "trigger", rule["id"])
+                run = reply.get("run", reply)
+                self.report["idle_exploration"] = {"status": run.get("status", "requested"),
+                                                   "run_id": run.get("id") or reply.get("run_id")}
+
+    def _plan_unified_explore_intake(self, open_issues, qa_items):
+        """Step 1 (Explorebot): plan catalog, testcase, and AI explore drafts -> single Issuebot intake carrier."""
+        if self._exploration_closed() or self._maintenance == "handoff-only":
+            return
+        if (self.write_limit - self.writes) < 10:
+            return
+        if self._explore_intake_pending(open_issues):
+            self._note("unified_intake_pending_existing")
+            return
+        tip = self._gh_branch_tip()
+        drafts = self._collect_probe_drafts(tip, open_issues, qa_items)
+        probe_count = len(drafts)
+        explore_slots = self._explore_slots(open_issues, qa_items)
+
+        maximum = self._explore_batch_size(explore_slots)
+        if maximum:
             all_issues = [
                 i for i in self._list_issues(include_closed=True)
                 if is_explore_labels(issue_labels(i))
@@ -8292,7 +8353,7 @@ class NativeDispatcher:
                 drafts.append(draft)
                 # No further candidate can affect how many drafts survive or
                 # which prefix is retained. Avoid another catalog/module scan.
-                if scaled(len(drafts) - probe_count) == maximum:
+                if self._explore_batch_size(len(drafts) - probe_count) == maximum:
                     break
                 virtual_meta = {"mtw_native_scope": self.scope}
                 if session["feature_id"] is not None:
@@ -8309,15 +8370,14 @@ class NativeDispatcher:
                     "labels": [{"name": EXPLORE_LABEL}],
                     "metadata": virtual_meta,
                 })
-        elif open_findings >= 15:
-            self._note("qa_paused_findings_cap", open_findings=open_findings)
 
         # Scale against the existing candidate budget, then enforce the packaged ceiling.
         # This keeps saved percentages from reducing an already capped batch a second time.
         eligible = len(drafts) - probe_count
-        keep = scaled(eligible)
+        keep = self._explore_batch_size(eligible)
         if keep < eligible:
             del drafts[probe_count + keep:]
+            percent = parse_explore_percent(self._control_meta.get(EXPLORE_PERCENT_KEY))
             self._note("explore_scaled", percent=percent, eligible=eligible, kept=keep)
         if drafts:
             self._create_explore_intake_carrier(drafts=drafts, tip=tip)
@@ -8858,7 +8918,13 @@ class NativeDispatcher:
                         open_issues[index] = restored
         creation_clear = self._recover_pending_qa_creation(open_issues)
         pending = parse_json_str(self._control_meta.get("mtw_native_qa_session"))
-        qa_items = sorted(
+        qa_items = self._qa_work_items(open_issues)
+        if not (self.unified_intake and self.pools.get("issue") and self.mode == "qa"):
+            self._ensure_descriptions(qa_items, predicate=lambda i: not self._assigned_claim(i), ignore_errors=True)
+        return open_issues, qa_items, creation_clear, pending
+
+    def _qa_work_items(self, open_issues):
+        return sorted(
             [
                 i for i in open_issues
                 if i.get("status") in ("todo", "backlog", "in_progress", "in_review")
@@ -8871,9 +8937,6 @@ class NativeDispatcher:
             ],
             key=lambda x: (x.get("created_at") or "", x["id"]),
         )
-        if not (self.unified_intake and self.pools.get("issue") and self.mode == "qa"):
-            self._ensure_descriptions(qa_items, predicate=lambda i: not self._assigned_claim(i), ignore_errors=True)
-        return open_issues, qa_items, creation_clear, pending
 
     def _settle_explore_in_dev(self, open_issues, *, pending_intake=()):
         """Settle QA runs, dispatch the joint Issuebot queue and return remaining QA work."""
@@ -9870,8 +9933,11 @@ def _run_dispatch(args):
                                                 details=[f"调度模式 {args.mode}，诊断代码 {code}"])
         raise
     if args.trigger and not args.dry_run and args.mode != "audit":
+        idle_exploration = result.get("idle_exploration")
         result = {key: result.get(key) for key in ("mode", "drain", "deployment_wait", "exit_reason", "scanned", "dispatched",
                                                 "handoffs", "waiting", "closed", "writes", "blocked")}
+        if idle_exploration:
+            result["idle_exploration"] = idle_exploration
         result["blocked"] = (result["blocked"] or [])[:5]
         result["notifications"] = {k: v for k, v in dispatcher.report["notifications"].items() if k != "events"}
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

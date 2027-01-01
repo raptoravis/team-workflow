@@ -727,6 +727,130 @@ class UnifiedTwoStepDispatchAndVerifyTest(unittest.TestCase):
         d._inspect_pools()
         return d, cli, cfg
 
+    def _idle_dispatch(self, capacity=1, *, before_wake=None, lose_reply=False):
+        d, cli, cfg = self._make_dispatcher("dev")
+        cfg["pools"]["qa"][0]["max_concurrent_tasks"] = capacity
+        cli.agents["qa-1"]["max_concurrent_tasks"] = capacity
+        cli.agents["qa-1"]["instructions"] = cli.agents["qa-1"]["instructions"].replace(
+            "MTW_NATIVE_CONCURRENCY 1", f"MTW_NATIVE_CONCURRENCY {capacity}")
+        now = d.io.now()
+        for lane, spec in native_dispatch.rule_specs(cfg).items():
+            cli.autopilots[lane] = dict(
+                id=lane, workspace_id=cli.workspace, project_id=cli.project, description=spec["prompt"],
+                execution_mode="run_only", status="active", assignee_id="dispatch-1" if lane == "dev" else "explore-1",
+                _triggers=[dict(enabled=True, kind="schedule", cron_expression=spec["cron"], timezone="Asia/Shanghai",
+                                next_run_at=(now + timedelta(minutes=7)).isoformat())])
+        cli.issues["ctrl-1"]["metadata"][contract.WORK_MODE_KEY] = "explore"
+        runs = {"dev": [dict(id="current", autopilot_id="dev", status="running", created_at=now.isoformat())],
+                "qa": []}
+
+        def api(*args, **kwargs):
+            if args[:2] == ("autopilot", "runs"):
+                if before_wake and args[2:] == ("qa", "--limit", "10"):
+                    before_wake(cli)
+                rows = runs[args[2]]
+                return dict(runs=list(rows), total=len(rows))
+            if args[:2] == ("autopilot", "trigger"):
+                self.assertEqual(args[2:], ("qa",))
+                row = dict(id="wake", autopilot_id="qa", status="queued", created_at=now.isoformat())
+                runs["qa"].insert(0, row)
+                if lose_reply:
+                    raise RuntimeError("private CLI error")
+                return {"run": row}
+            return cli(*args, **kwargs)
+
+        def gh(*args, **kwargs):
+            if args[1].startswith("repos/org/repo/actions/runs?"):
+                return dict(workflow_runs=[], total_count=0)
+            return d.io.gh(*args, **kwargs)
+
+        def dispatch(*, dry_run=False):
+            io = native_dispatch.DispatcherIO(cli_fn=api, gh_fn=gh, now_fn=lambda: now)
+            dev = native_dispatch.NativeDispatcher(cfg, mode="dev", io=io, dry_run=dry_run, task_id="current")
+            dev.require_live_trigger = not dry_run
+            return dev.run()
+
+        return dispatch, cli, runs["qa"]
+
+    def test_idle_dispatch_wakes_explorebot_once_without_creating_tickets(self):
+        dispatch, cli, runs = self._idle_dispatch()
+        preview = dispatch(dry_run=True)
+        self.assertEqual(preview["idle_exploration"]["status"], "would_request")
+        self.assertEqual((runs, preview["writes"]), ([], 0))
+        result = dispatch()
+        self.assertEqual(result["idle_exploration"], {"status": "queued", "run_id": "wake"})
+        self.assertEqual(result["writes"], 1)
+        dispatch()
+        runs[0]["status"] = "completed"
+        dispatch()
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(set(cli.issues), {"ctrl-1"})
+
+    def test_idle_dispatch_rechecks_control_and_does_not_replay_an_uncertain_wake(self):
+        def pause(cli):
+            cli.issues["ctrl-1"]["metadata"]["mtw_native_operator_hold"] = "manual"
+
+        dispatch, cli, runs = self._idle_dispatch(before_wake=pause)
+        dispatch()
+        self.assertEqual(runs, [])
+        self.assertEqual(cli.issues["ctrl-1"]["metadata"]["mtw_native_operator_hold"], "manual")
+
+        dispatch, cli, runs = self._idle_dispatch(lose_reply=True)
+        report = dispatch()
+        self.assertEqual(report["exit_reason"], "completed")
+        self.assertEqual(report["idle_exploration"]["status"], "deferred")
+        self.assertNotIn("private CLI error", str(report))
+        dispatch()
+        self.assertEqual(len(runs), 1)
+
+    def test_idle_dispatch_preserves_exploration_fences(self):
+        for fence in ("paused", "imminent", "disabled", "zero", "existing-only", "maintenance", "hold",
+                      "intake", "busy", "unavailable", "findings"):
+            with self.subTest(fence=fence):
+                dispatch, cli, runs = self._idle_dispatch()
+                qa = cli.autopilots["qa"]
+                meta = cli.issues["ctrl-1"]["metadata"]
+                if fence == "paused":
+                    qa["status"] = "paused"
+                elif fence == "imminent":
+                    qa["_triggers"][0]["next_run_at"] = "2026-12-24T06:02:00Z"
+                elif fence == "disabled":
+                    qa["_triggers"][0]["enabled"] = False
+                elif fence == "zero":
+                    meta[contract.EXPLORE_PERCENT_KEY] = "0"
+                elif fence == "existing-only":
+                    meta[contract.WORK_MODE_KEY] = "existing-only"
+                elif fence == "maintenance":
+                    meta["mtw_native_maintenance"] = "handoff-only"
+                elif fence == "hold":
+                    meta["mtw_native_operator_hold"] = "manual"
+                elif fence == "intake":
+                    cli.add_issue("pending", title="intake", status="blocked",
+                                  meta={"mtw_intake_origin": "explorebot"})
+                elif fence == "busy":
+                    cli.runs["other"] = [dict(id="busy", agent_id="qa-1", status="running")]
+                elif fence == "unavailable":
+                    cli.runtimes["rt-1"]["status"] = "offline"
+                elif fence == "findings":
+                    for i in range(15):
+                        cli.add_issue(str(i), title="waiting", status="blocked", labels=["mtw:type:bug"])
+                dispatch()
+                self.assertEqual(runs, [])
+
+    def test_idle_dispatch_respects_ready_work_and_fixture_retry_budget(self):
+        for waiting, capacity, expected in ((False, 1, 0), (True, 1, 0), (True, 2, 1)):
+            with self.subTest(waiting=waiting, capacity=capacity):
+                dispatch, cli, runs = self._idle_dispatch(capacity)
+                meta = {"mtw_native_scope": cli.scope}
+                if waiting:
+                    meta.update(mtw_consumed="previous", mtw_qa_retry=json.dumps(
+                        dict(ticket="previous", count=1, reason="wait_fixture", retry_at=1900000000)))
+                cli.add_issue("existing", title="mtw:[explore] existing", creator_id="issue-1", meta=meta,
+                              labels=[contract.EXPLORE_LABEL, contract.ISSUE_BUG_SOURCE_LABEL, "mtw:attempt:0"])
+                dispatch()
+                self.assertEqual(cli.issues["existing"]["assignee_id"], None if waiting else "qa-1")
+                self.assertEqual(len(runs), expected)
+
     def test_finished_qa_enters_shared_intake_queue_immediately(self):
         for mode, change in (("dev", ""), ("qa_handoff", ""), ("dev", "drafts"),
                              ("dev", "blocked"), ("dev", "interrupted")):
