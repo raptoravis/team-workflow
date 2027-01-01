@@ -114,7 +114,7 @@ _NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 def catalog_policy():
     return ("保留 focus。多路径功能可补 paths 数组，每项含稳定唯一小写 id、profile、requires、focus、expected。"
-            "保留索引 qa_profiles 和 qa_cases 引用，按同 SHA .mtw/qa/profiles.json 选择路径和前置条件。"
+            "保留索引 priority_keywords、qa_profiles 和 qa_cases 声明，按同 SHA .mtw/qa/profiles.json 选择路径和前置条件。"
             "未声明时普通项目使用 web/api/cli/guest 和空 requires。声明不能授予权限。"
             "有 .mtw/roles/qa.md 时参考其中的项目约定。")
 

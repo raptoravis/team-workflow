@@ -58,6 +58,21 @@ class WorktreeCleanup(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def publish_cleanup(self, doc=None):
+        # Only the remote target owns cleanup rules. The issue checkout stays on
+        # its previous revision, exactly like an old checkout after rollout.
+        writer = self.repo.parent / "policy-writer"
+        if not writer.exists():
+            git(self.repo, "clone", "--no-hardlinks", str(self.origin), str(writer))
+        path = writer / ".mtw/cleanup.json"
+        path.parent.mkdir(exist_ok=True)
+        if doc is None:
+            doc = json.loads((Path(__file__).parent / "fixtures/target/.mtw/cleanup.json").read_text(encoding="utf8"))
+        path.write_text(json.dumps(doc), encoding="utf8")
+        git(writer, "add", ".mtw/cleanup.json")
+        git(writer, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-m", "cleanup rules")
+        git(writer, "push", "origin", "HEAD")
+
     def create(self, num, legacy=False):
         iid = f"11111111-1111-4111-8111-{num:012d}"
         name = iid if legacy else f"bmtx-{num}-登录"
@@ -224,6 +239,53 @@ class WorktreeCleanup(unittest.TestCase):
         secret.unlink()
         self.assertEqual(len(self.run_cli("--apply", "--include-caches")["removed"]), 1)
 
+    def test_cleanup_rejects_arbitrary_paths_wildcards_and_database_overlaps(self):
+        for change in (dict(generated=["src/normal.ts"]), dict(generated=["../src/a.generated.ts"]),
+                       dict(ignored_outputs=[".git/"]), dict(ignored_outputs=[".env"]),
+                       dict(ignored_outputs=["frontend/.next-*/"]), dict(recoverable_caches=["secrets/"]),
+                       dict(verify_cache_prefix="frontend/"), dict(empty_only=["/validation/"]),
+                       dict(playwright_results="..\\test-results/"), dict(test_caches=["private"]),
+                       dict(sqlite=dict(directory="backend/data/", preserve="pytest-import.db", temporary=[])),
+                       dict(sqlite=dict(directory="../data/", preserve="game.db", temporary=["all"]))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                sweep.cleanup_rules.parse(dict(format="mtw-cleanup-v1", **change))
+
+    def test_untrusted_cleanup_files_and_unsafe_targets_never_remove_a_checkout(self):
+        private = self.path / ".env"
+        private.write_text("private")
+        with (Path(self.policy["common_dir"]) / "info/exclude").open("a") as f:
+            f.write("\n.env\n")
+        self.publish_cleanup(dict(format="mtw-cleanup-v1", ignored_outputs=[".env"]))
+        result = self.run_cli("--apply", "--include-caches")
+        self.assertIn(".mtw/cleanup.json", result["kept"][0]["reason"])
+        self.assertEqual(private.read_text(), "private")
+        self.assertTrue(git(self.origin, "branch", "--list", self.item["metadata"]["mtw_remote"]))
+
+    def test_uncommitted_policy_does_not_authorize_cleanup(self):
+        local = self.repo / ".mtw/cleanup.json"
+        local.parent.mkdir(exist_ok=True)
+        local.write_text(json.dumps(dict(format="mtw-cleanup-v1", ignored_outputs=["web/.next/"])))
+        with (Path(self.policy["common_dir"]) / "info/exclude").open("a") as f:
+            f.write("\nweb/.next/\n")
+        cache = self.path / "web/.next"
+        cache.mkdir(parents=True)
+        (cache / "test").touch()
+        self.assertTrue(self.run_cli("--apply")["kept"])
+        self.publish_cleanup(dict(format="mtw-cleanup-v1", ignored_outputs=["web/.next/"]))
+        self.assertEqual(self.run_cli()["eligible"][0]["outputs"], ["web/.next/"])
+        local.write_text("invalid checkout")
+        self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
+
+    def test_target_policy_change_after_preview_stops_removal(self):
+        self.publish_cleanup()
+        row, = self.run_cli()["eligible"]
+        row["completed"] = []
+        self.publish_cleanup(dict(format="mtw-cleanup-v1"))
+        with self.assertRaises(ValueError):
+            sweep.remove_group(self.repo, json.loads(self.manifest.read_text()), self.path, row, False)
+        self.assertEqual(row["completed"], [])
+        self.assertTrue(self.path.exists())
+
     def test_doki_ignored_outputs_and_only_test_data(self):
         exclude = Path(self.policy["common_dir"]) / "info" / "exclude"
         with exclude.open("a", encoding="utf8") as stream:
@@ -239,21 +301,21 @@ class WorktreeCleanup(unittest.TestCase):
             file.parent.mkdir(exist_ok=True, parents=True)
             file.write_text("*" if name.endswith(".gitignore") else "generated")
         self.assertTrue(self.run_cli()["kept"])
-        with patch.object(sweep, "DOKI_REPO", self.repository):
-            for name in ("backend/data/app.db", "backend/data/bmtx80-e2e-6.db", ".yunxing/validation/notes",
-                         "backend/data/pytest-import-gw.db", "backend/data/pytest-import-gw1.db.backup"):
-                other = self.path / name
-                other.parent.mkdir(exist_ok=True, parents=True)
-                other.write_text("keep")
-                self.assertTrue(self.run_cli("--apply", "--include-caches")["kept"])
-                self.assertTrue(other.exists())
-                other.unlink()
-            (self.path / ".yunxing/validation").rmdir()
-            preview = self.run_cli()
-            self.assertFalse(preview["kept"])
-            self.assertIn("backend/data/", preview["eligible"][0]["outputs"])
-            self.assertTrue(file.exists())
-            self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
+        self.publish_cleanup()
+        for name in ("backend/data/app.db", "backend/data/bmtx80-e2e-6.db", ".yunxing/validation/notes",
+                     "backend/data/pytest-import-gw.db", "backend/data/pytest-import-gw1.db.backup"):
+            other = self.path / name
+            other.parent.mkdir(exist_ok=True, parents=True)
+            other.write_text("keep")
+            self.assertTrue(self.run_cli("--apply", "--include-caches")["kept"])
+            self.assertTrue(other.exists())
+            other.unlink()
+        (self.path / ".yunxing/validation").rmdir()
+        preview = self.run_cli()
+        self.assertFalse(preview["kept"])
+        self.assertIn("backend/data/", preview["eligible"][0]["outputs"])
+        self.assertTrue(file.exists())
+        self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
 
     def test_temporary_verify_outputs_do_not_allow_unrelated_evidence(self):
         with (Path(self.policy["common_dir"]) / "info" / "exclude").open("a", encoding="utf8") as stream:
@@ -263,19 +325,19 @@ class WorktreeCleanup(unittest.TestCase):
             file.parent.mkdir(exist_ok=True, parents=True)
             file.write_text("generated")
         (self.path / ".yunxing/validation").mkdir(parents=True)
-        with patch.object(sweep, "DOKI_REPO", self.repository):
-            for name in ("frontend/.next-verify-personal/file", "frontend/test-results/report",
-                         ".yunxing/validation/notes"):
-                private = self.path / name
-                private.parent.mkdir(parents=True, exist_ok=True)
-                private.write_text("keep")
-                self.assertTrue(self.run_cli("--apply")["kept"])
-                self.assertTrue(private.exists())
-                private.unlink()
-                if "personal" in name:
-                    private.parent.rmdir()
-            self.assertEqual(len(self.run_cli()["eligible"]), 1)
-            self.assertTrue(self.path.exists())
+        self.publish_cleanup()
+        for name in ("frontend/.next-verify-personal/file", "frontend/test-results/report",
+                     ".yunxing/validation/notes"):
+            private = self.path / name
+            private.parent.mkdir(parents=True, exist_ok=True)
+            private.write_text("keep")
+            self.assertTrue(self.run_cli("--apply")["kept"])
+            self.assertTrue(private.exists())
+            private.unlink()
+            if "personal" in name:
+                private.parent.rmdir()
+        self.assertEqual(len(self.run_cli()["eligible"]), 1)
+        self.assertTrue(self.path.exists())
 
     def publication(self):
         sha = git(self.path, "rev-parse", "HEAD")
@@ -371,16 +433,16 @@ class WorktreeCleanup(unittest.TestCase):
         for name, body in files.items():
             (db / name).write_bytes(body)
         (db / "pytest-import.db").write_bytes(b"test cache")
-        with patch.object(sweep, "DOKI_REPO", self.repository):
-            self.assertTrue(self.run_cli()["kept"])
-            args = ("--local-only", "--issue", "BMTX-79", "--include-caches")
-            self.assertEqual(self.run_cli(*args)["eligible"][0]["retain"], sorted(files))
-            self.assertFalse(list(self.root.parent.glob("mtw-preserved-*")))
-            with patch.object(sweep.os, "link", side_effect=OSError):
-                self.assertTrue(sweep.cleanup(self.home, issues=["BMTX-79"], local_only=True,
-                                              include_caches=True, apply=True)["failed"])
-            self.assertTrue(db.is_dir())
-            row = self.run_cli(*args, "--apply")["removed"][0]
+        self.publish_cleanup()
+        self.assertTrue(self.run_cli()["kept"])
+        args = ("--local-only", "--issue", "BMTX-79", "--include-caches")
+        self.assertEqual(self.run_cli(*args)["eligible"][0]["retain"], sorted(files))
+        self.assertFalse(list(self.root.parent.glob("mtw-preserved-*")))
+        with patch.object(sweep.os, "link", side_effect=OSError):
+            self.assertTrue(sweep.cleanup(self.home, issues=["BMTX-79"], local_only=True,
+                                          include_caches=True, apply=True)["failed"])
+        self.assertTrue(db.is_dir())
+        row = self.run_cli(*args, "--apply")["removed"][0]
         self.assertFalse(self.path.exists())
         target = Path(row["preserved_at"])
         self.assertFalse(target.is_relative_to(self.root))
@@ -399,18 +461,18 @@ class WorktreeCleanup(unittest.TestCase):
             (directory / "build").write_text("cache")
         draft = self.path / "draft"
         draft.write_text("work")
-        with patch.object(sweep, "DOKI_REPO", self.repository):
-            self.assertEqual(self.retry_local()["dirty"], 1)
-            self.assertTrue(all(p.exists() for p in caches))
-            draft.unlink()
-            self.active = [{"id": "active"}]
-            self.assertEqual(self.retry_local()["ValueError"], 1)
-            self.assertTrue(all(p.exists() for p in caches))
-            self.active = []
-            result = self.retry_local()
-            self.assertEqual(result["cache_only"], 1)
-            self.assertEqual(result["removed_total"], 0)
-            self.assertEqual(self.retry_local()["ignored"], 1)
+        self.publish_cleanup()
+        self.assertEqual(self.retry_local()["dirty"], 1)
+        self.assertTrue(all(p.exists() for p in caches))
+        draft.unlink()
+        self.active = [{"id": "active"}]
+        self.assertEqual(self.retry_local()["ValueError"], 1)
+        self.assertTrue(all(p.exists() for p in caches))
+        self.active = []
+        result = self.retry_local()
+        self.assertEqual(result["cache_only"], 1)
+        self.assertEqual(result["removed_total"], 0)
+        self.assertEqual(self.retry_local()["ignored"], 1)
         self.assertTrue(all(not p.exists() for p in caches))
         self.assertEqual(private.read_text(), "keep")
         for repo, name in ((self.repo, "mtw/bmtx-79-登录"), (self.origin, "fix/bmtx-79-登录")):
@@ -573,19 +635,19 @@ class WorktreeCleanup(unittest.TestCase):
         git(self.origin, "fetch", str(self.path), "HEAD:refs/heads/" + target)
         file.write_text("regenerated")
         self.assertTrue(self.run_cli()["kept"])
-        with patch.object(sweep, "DOKI_REPO", self.repository):
-            self.assertEqual(self.run_cli()["eligible"][0]["generated"], [name])
-            self.assertEqual(file.read_text(), "regenerated")
-            git(self.path, "add", name)
-            self.assertTrue(self.run_cli("--apply")["kept"])
-            git(self.path, "restore", "--staged", "--", name)
-            unknown = self.path / "other.generated.json"
-            unknown.write_text("draft")
-            self.assertTrue(self.run_cli("--apply")["kept"])
-            unknown.unlink()
-            result = self.run_cli("--apply")
-            self.assertIn("generated", result["removed"][0]["completed"])
-            self.assertFalse(self.path.exists())
+        self.publish_cleanup()
+        self.assertEqual(self.run_cli()["eligible"][0]["generated"], [name])
+        self.assertEqual(file.read_text(), "regenerated")
+        git(self.path, "add", name)
+        self.assertTrue(self.run_cli("--apply")["kept"])
+        git(self.path, "restore", "--staged", "--", name)
+        unknown = self.path / "other.generated.json"
+        unknown.write_text("draft")
+        self.assertTrue(self.run_cli("--apply")["kept"])
+        unknown.unlink()
+        result = self.run_cli("--apply")
+        self.assertIn("generated", result["removed"][0]["completed"])
+        self.assertFalse(self.path.exists())
 
     def test_foreign_checkout_and_duplicate_registration_are_preserved(self):
         git(self.path, "switch", "-c", "personal")
@@ -609,15 +671,15 @@ class WorktreeCleanup(unittest.TestCase):
             stream.write("\nbackend/data/*.db*\n")
         (self.path / "backend/data/pytest-import.db").write_text("temp")
         (self.path / "backend/data/bmtx79-e2e-1.db-wal").write_text("temp")
-        with patch.object(sweep, "DOKI_REPO", self.repository):
-            other = self.path / "backend/data/app.db"
-            other.write_text("keep")
-            self.assertEqual(len(self.run_cli("--apply")["kept"]), 1)
-            other.unlink()
-            preview = self.run_cli()
-            self.assertIn("backend/data/", preview["eligible"][0]["outputs"])
-            self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
-            self.assertFalse(self.path.exists())
+        self.publish_cleanup()
+        other = self.path / "backend/data/app.db"
+        other.write_text("keep")
+        self.assertEqual(len(self.run_cli("--apply")["kept"]), 1)
+        other.unlink()
+        preview = self.run_cli()
+        self.assertIn("backend/data/", preview["eligible"][0]["outputs"])
+        self.assertEqual(len(self.run_cli("--apply")["removed"]), 1)
+        self.assertFalse(self.path.exists())
 
     def test_squash_merge_fallback_requires_matching_pr_and_published_commit(self):
         # Commit an unmerged follow-up change on the issue branch.

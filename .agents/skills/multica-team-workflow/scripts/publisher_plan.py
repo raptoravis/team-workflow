@@ -125,6 +125,7 @@ def recommended_targets(state, summary, *, limit=5, history=()):
     scope = scope_digest(state)
     doc = catalog.read_catalog_file(repo, tip, path)
     policy = policy_from_catalog(doc)
+    keywords = catalog.priority_keywords(doc)
     weights = feature_weights(repo, tip, policy)
     groups = (
         catalog.split_categories(repo, tip, path, doc)
@@ -170,7 +171,7 @@ def recommended_targets(state, summary, *, limit=5, history=()):
                     status = "unverified"
                 else:
                     status = raw_status if raw_status in _TEST_STATUS_ORDER else "partial"
-            prio_rank, prio_label = catalog.feature_priority_rank(category, feature, p_path)
+            prio_rank, prio_label = catalog.feature_priority_rank(category, feature, p_path, keywords=keywords)
             candidates.append((
                 (exploration_score(feature, weights, counts), prio_rank, _TEST_STATUS_ORDER.get(status, 5), category, fid),
                 dict(

@@ -115,7 +115,7 @@ def read_quality(state):
     delta = catalog.catalog_delta(state, index["head"], rev)
     rules = qa_paths.profile_rules(index, lambda name: catalog.read_catalog_file(repo, rev, name))
     bindings = qa_paths.case_rules(index, lambda name: catalog.read_catalog_file(repo, rev, name))
-    return dict(qa_profiles=rules, qa_cases=bindings, tip=rev, baseline=index["head"], groups=groups, manifest=manifest, includes=includes,
+    return dict(qa_profiles=rules, qa_cases=bindings, priority_keywords=catalog.priority_keywords(index), tip=rev, baseline=index["head"], groups=groups, manifest=manifest, includes=includes,
                 catalog_behind=delta == "behind", catalog_delta=delta, exploration=policy_from_catalog(index))
 
 
@@ -183,7 +183,7 @@ def coverage(state, rows, source, now):
             if paths and paths[0] and evidence.get((fid, None)):
                 area["feature_only"] += 1
             tested = 0
-            prio_rank, prio_label = catalog.feature_priority_rank(category, feature)
+            prio_rank, prio_label = catalog.feature_priority_rank(category, feature, keywords=source.get("priority_keywords"))
             for path in paths:
                 pid = path["id"] if path else None
                 history = evidence[fid, pid]

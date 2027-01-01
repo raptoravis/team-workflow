@@ -182,6 +182,62 @@ class GeneralbotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gb.run(None, self.state, api, "daily", NOW)
 
+    def test_product_fallback_uses_committed_target_keywords_only(self):
+        from setup_workflow import git, repository_id
+        import general_project
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp).resolve()
+            git(repo, "init", "--template=", "-b", "main")
+            git(repo, "remote", "add", "origin", str(repo / "origin.git"))
+            self.state.update(repo_dir=str(repo), repository=repository_id(repo))
+            self.data["control"]["description"] = control_description(gb.scope_digest(self.state))
+            self.data["control"]["metadata"]["mtw_native_scope"] = gb.scope_digest(self.state)
+            doc = repo / ".mtw/report.json"
+            doc.parent.mkdir()
+
+            def publish(data):
+                doc.write_text(json.dumps(data), encoding="utf8")
+                git(repo, "add", ".mtw/report.json")
+                git(repo, "-c", "user.name=Fixture", "-c", "user.email=test@localhost", "commit", "-m", "report")
+                git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            def api(*args):
+                if args[:2] == ("project", "get"):
+                    return dict(id="p", workspace_id="w", title="仓储")
+                if args[:2] == ("issue", "get"):
+                    return dict(self.data["control"], workspace_id="w", status="blocked")
+                return [dict(action="status_changed", created_at=YESTERDAY, details={"to": "done"})]
+
+            row = issue(1, "mtw:type:feature")
+            row["title"] = "mtw:[feature] 剧本清单 Stock 同步"
+            start = datetime.fromisoformat(YESTERDAY)
+
+            def report():
+                return general_project.project_report(
+                    self.state, api, [row], start, NOW, "weekly", NOW, None, 0, 10)
+
+            publish(dict(format="mtw-report-v1", domains=[
+                dict(label="库存", keywords=["stock"]), dict(label="字面量", keywords=[".*"])]))
+            doc.write_text("invalid local override")
+            self.assertEqual(report()["card"]["product"], ["本期完成的改动涉及库存。"])
+            publish(dict(format="mtw-report-v1", domains=[dict(label="<at id=all>", keywords=["stock"])]))
+            fallback = report()
+            self.assertEqual(fallback["counts"]["已完成业务单"], 1)
+            self.assertNotIn("创作和发布", str(fallback["card"]["product"]))
+            self.assertNotIn("id=all", str(fallback))
+            self.assertIn("本次未使用关键词分类", str(fallback["card"]["metrics"]))
+
+    def test_summary_preserves_editorial_precedence_and_neutral_default(self):
+        from general_project import product_summary, report_domains
+        rows = [dict(id="T-1", title="创作和试玩")]
+        self.assertNotIn("创作和发布", str(product_summary(rows, [], [])))
+        rules = report_domains(dict(format="mtw-report-v1", domains=[dict(label="产品", keywords=["创作"])]))
+        note = dict(topic="编辑", text="可以在预览时保存修改。", sources=["T-1"])
+        self.assertEqual(product_summary(rows, [note], [], domains=rules), ["**编辑**　可以在预览时保存修改。"])
+        for label in ("@all", "**注入**", "A\nB", "https://example.org"):
+            with self.assertRaises(ValueError):
+                report_domains(dict(format="mtw-report-v1", domains=[dict(label=label, keywords=["x"])]))
+
     def test_product_summary_and_collapsed_sections(self):
         from general_project import product_summary
         rows = [dict(id="T-1", title="手机地图遮挡"), dict(id="T-2", title="电脑角色遮挡")]
