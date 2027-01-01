@@ -373,6 +373,82 @@ def attachments(aid):
     return {s["id"] for s in api.cli("agent", "skills", "list", aid)}
 
 
+def _bundle_hash(payload):
+    return bootstrap.digest(encoded({path: bootstrap.digest(body) for path, body in payload.items()}))
+
+
+def _superseded(home, state, saved, proof):
+    """Only our own receipts may identify an obsolete attachment. Never infer ownership from a prefix."""
+    if saved.get("scope") != proof["scope"] or saved.get("binding") != proof["binding"]:
+        return {}
+    pending = dict(saved.get("superseded", {}))
+    pending.pop(proof["skill"], None)  # A rollback can select an older package.
+    if saved.get("skill") == proof["skill"]:
+        return pending
+    release, commit = saved.get("release", ""), saved.get("commit", "")
+    if (not saved.get("skill") or not re.fullmatch("[a-f0-9]{24}", release)
+            or not re.fullmatch("[a-f0-9]{40}", commit)):
+        return pending
+    fingerprint = saved.get("bundle_hash")
+    if not fingerprint:
+        # A pre-upgrade receipt may be verified against the local immutable release.
+        root = home / "releases" / release
+        if not root.is_dir() or root.resolve() != root:
+            return pending
+        files = runtime_bundle._release_files(root)
+        if runtime_bundle._version(files) != release:
+            return pending
+        _, payload = package(state, proof["binding"]["installation"], commit, files)
+        fingerprint = _bundle_hash(payload)
+    pending[saved["skill"]] = dict(release=release, commit=commit, bundle_hash=fingerprint)
+    return pending
+
+
+def _detach_superseded(state, agent, desired, proof, authorize, *, force):
+    """After publishing, keep busy agents intact and defer cleanup until a later idle refresh."""
+    import node_refresh
+    from shared_cleanup import idle
+
+    aid = agent["id"]
+    current = proof["skill"]
+    peer = proof["binding"]
+    if agent.get("status") != "idle":
+        return False
+    before = attachments(aid)
+    require(current in before, "当前运行包未绑定")
+    stale = before.intersection(proof["superseded"])
+    if not stale:
+        return True
+    for sid in sorted(stale):
+        prior = proof["superseded"][sid]
+        require(re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", sid) and re.fullmatch(r"[a-f0-9]{24}", prior["release"])
+                and re.fullmatch(r"[a-f0-9]{40}", prior["commit"]), "历史运行包回执异常")
+        name = f"mtw-workflow-{peer['installation'][:8]}-{prior['release'][:12]}-{prior['commit'][:8]}"
+        skill = api.cli("skill", "get", sid)
+        skill_access(state, skill, peer["owner"], name)
+        hashes = {row["path"]: row["content_hash"] for row in skill["files"]}
+        require(skill["id"] == sid and name not in desired and "SKILL.md" not in hashes
+                and len(hashes) == len(skill["files"])
+                and bootstrap.digest(encoded({**hashes, "SKILL.md": skill["content_hash"]})) == prior["bundle_hash"],
+                "历史运行包内容已变化，保留绑定")
+    authorize()
+    node_refresh.control(state, force=force)
+    fresh = api.cli("agent", "get", aid)
+    check_agent(fresh, agent, desired)
+    if attachments(aid) != before:
+        raise ValueError("清理前成员技能绑定已变化")
+    try:
+        idle(api.cli, fresh)
+    except ValueError:
+        return False
+    # A missing acknowledgement must not repeat a write or replace unrelated bindings.
+    with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+        api.cli("agent", "skills", "remove", aid, "--skill-ids", ",".join(sorted(stale)))
+    require(attachments(aid) == before - stale, "历史运行包解绑未确认")
+    print("Detached superseded packages", agent["name"], len(stale))
+    return True
+
+
 def check_agent(agent, expected, text):
     require(
         all(agent.get(k) == expected.get(k) for k in SETTINGS)
@@ -467,9 +543,11 @@ def sync(home, state, local, roles, source, version, binding, *, apply, authoriz
         previous = saved.get("instructions") if saved.get("binding") == peer else peer["initial"]
         if digest(agent["instructions"]) not in (previous, digest(desired)):
             raise MemberDrift(f"成员指令已由其他操作修改：{agent['name']}")
-        changes.append((key, agent, desired, receipt))
+        changes.append((key, agent, desired, receipt, saved))
         if not apply:
             print("Member preview", agent["name"], version)
+            if saved.get("binding") == peer and (saved.get("superseded") or saved.get("release") != version):
+                print("Member cleanup when idle: verify and detach superseded packages", agent["name"])
     if not apply:
         return {}
     with tempfile.TemporaryDirectory(prefix="mtw-member-") as tmp:
@@ -479,7 +557,8 @@ def sync(home, state, local, roles, source, version, binding, *, apply, authoriz
             authorize()
             sid = stage(state, owner, name, payload, root, authorize)
             require(publication.remote_head(repo) == commit, "成员切换前 main 已变化")
-            for group, agent, desired, receipt in changes:
+            bundle_hash = _bundle_hash(payload)
+            for group, agent, desired, receipt, saved in changes:
                 if group != key:
                     continue
                 publish(state, agent, desired, sid, root / "instructions.txt", authorize,
@@ -490,11 +569,21 @@ def sync(home, state, local, roles, source, version, binding, *, apply, authoriz
                     commit=commit,
                     release=version,
                     skill=sid,
+                    bundle_hash=bundle_hash,
                     instructions=digest(desired),
                 )
+                pending = _superseded(home, state, saved, proof)
+                if pending:
+                    proof["superseded"] = pending
                 receipt.parent.mkdir(exist_ok=True)
                 if not receipt.exists() or api.load(receipt) != proof:
                     save(receipt, proof)
+                if pending:
+                    with api.uncached_reads():
+                        if _detach_superseded(state, agent, desired, proof, authorize,
+                                              force=active_checkpoint(home) is not None):
+                            del proof["superseded"]
+                            save(receipt, proof)
                 results[agent["id"]] = version
                 print("Verified member", agent["name"], version)
             verify_skill(state, owner, name, api.cli("skill", "get", sid), payload)

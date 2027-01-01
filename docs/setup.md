@@ -28,6 +28,10 @@ python .agents/skills/multica-team-workflow --project-dir <项目目录> --repo-
 
 安装器的 `--mode cleanup` 表示卸载受管工作流，不是清理已结工单的工作树。工作树清理见[日常运行](operations.md#清理已结工单)。共享配置改动、密码接管和成员授权应在预览中核对实际范围；当前详细选项以 `wizard.py --help` 为准。
 
+### 成员节点的旧运行包
+
+同步成员节点时，安装器先核对新包和节点指令，再按同一套件的发布回执检查历史绑定。仅当节点空闲、近期任务均已结束、旧包归属和文件摘要一致时，才解除已替换的运行包绑定。忙碌时保留旧包，等下一次空闲同步再检查。其他技能、工作区中的运行包原件和本机工作树都会保留。缺少历史回执的旧绑定需要单独核实。
+
 ## 选择 QA 与交付权限
 
 网页项目默认使用 `--qa-surface web`；纯 CLI 或技能仓库可设 `--qa-surface cli`，并维护目标仓库的 `.mtw/verify/SKILL.md`，用树外沙盒执行运行态验收。`--test-publish`、`--scan-publish`、`--verify-commit`、`--verify-push`、`--verify-merge` 等选项决定各角色能否提交、推送或合并；首次安装不要把预览中的默认拒绝误解为功能故障。CI 检查由 `--ci-mode` 与必要时的 `--ci-check` 指定，真实检查名以目标仓库为准。

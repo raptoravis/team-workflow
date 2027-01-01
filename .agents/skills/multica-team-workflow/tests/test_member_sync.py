@@ -231,9 +231,10 @@ class DirectRefresh(unittest.TestCase):
             return args[args.index("--" + key) + 1]
 
         if args[:2] == ("skill", "create"):
-            self.skills["new"] = dict(
+            sid = getattr(self, "next_id", "new")
+            self.skills[sid] = dict(
                 name=option("name"),
-                id="new",
+                id=sid,
                 workspace_id="ws",
                 created_by="admin",
                 visible_to=[option("visible-to")],
@@ -251,6 +252,11 @@ class DirectRefresh(unittest.TestCase):
             skill["revision"] += 1
         elif args[:3] == ("agent", "skills", "add"):
             self.attached.add(option("skill-ids"))
+        elif args[:3] == ("agent", "skills", "remove"):
+            self.attached.difference_update(option("skill-ids").split(","))
+            raise RuntimeError("reply lost")
+        elif args[:2] == ("agent", "tasks"):
+            return getattr(self, "runs", [])
         elif args[:2] == ("agent", "update"):
             self.assertEqual(args[2:4], ("qa", "--instructions-file"))
             self.agent["instructions"] = Path(args[4]).read_text(encoding="utf8")
@@ -315,6 +321,61 @@ class DirectRefresh(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.refresh()
         self.assertEqual(self.writes, [])
+
+    def publish_next(self, version, sid, apply=True):
+        self.next_id = sid
+        with patch.object(runtime_bundle, "_version", return_value=version):
+            return sync.sync(self.home, self.state, self.local, {"qa"}, self.home, version, self.binding,
+                             apply=apply, authorize=Mock(), commit="b" * 40)
+
+    def test_idle_refresh_removes_only_verified_predecessors_after_busy_handoffs(self):
+        self.publish_next("a" * 24, "first")
+        self.publish_next("b" * 24, "second")
+        self.publish_next("c" * 24, "third")
+        self.assertEqual(self.attached, {"old", "first", "second", "third"})
+        self.agent["status"] = "idle"
+        self.runs = [dict(agent_id="qa", status="dispatched")]
+        self.publish_next("c" * 24, "third")
+        self.assertEqual(len(self.attached), 4)
+        self.runs.clear()
+        self.writes.clear()
+        self.publish_next("c" * 24, "third", apply=False)
+        self.assertFalse(self.writes)
+        self.publish_next("c" * 24, "third")
+        self.assertEqual(self.attached, {"old", "third"})
+        self.assertEqual(set(self.skills), {"first", "second", "third"})
+        self.assertEqual(self.writes.count(("agent", "skills")), 1)
+        self.writes.clear()
+        self.publish_next("c" * 24, "third")
+        self.assertFalse(self.writes)
+
+    def test_member_cleanup_keeps_changed_bundles_and_restored_release(self):
+        self.publish_next("a" * 24, "first")
+        self.publish_next("b" * 24, "second")
+        self.agent["status"] = "idle"
+        for change in (dict(created_by="other"), dict(visible_to=["other"]), dict(content_hash="edited")):
+            with patch.dict(self.skills["first"], change), self.assertRaises(ValueError):
+                self.publish_next("b" * 24, "second")
+            self.assertEqual(self.attached, {"old", "first", "second"})
+        self.publish_next("a" * 24, "first")
+        self.assertEqual(self.attached, {"old", "first"})
+
+    def test_migration_requires_the_same_installation_and_exact_previous_bundle(self):
+        self.publish_next("a" * 24, "first")
+        receipt, = (self.home / "member-sync").glob("*.json")
+        previous = json.loads(receipt.read_text(encoding="utf8"))
+        old_hash = previous.pop("bundle_hash")
+        receipt.write_text(json.dumps(previous), encoding="utf8")
+        new = dict(previous, skill="second")
+        self.assertEqual(sync._superseded(self.home, self.state, previous, new), {})
+        (self.home / "releases" / previous["release"]).mkdir(parents=True)
+        with patch.object(runtime_bundle, "_release_files", return_value={"scripts/member_bootstrap.py": b"pass"}):
+            self.assertEqual(sync._superseded(self.home, self.state, previous, new), {})
+            with patch.object(runtime_bundle, "_version", return_value=previous["release"]):
+                pending = sync._superseded(self.home, self.state, previous, new)
+                self.assertEqual(pending["first"]["bundle_hash"], old_hash)
+                for changed in (dict(scope="different"), dict(binding={"owner": "other"})):
+                    self.assertEqual(sync._superseded(self.home, self.state, dict(previous, **changed), new), {})
 
     def test_checkpointed_force_can_publish_member_during_live_merge(self):
         self.state["control_issue"] = "control"
