@@ -94,6 +94,77 @@ CREATOR_BOT_SKILLS_FRONTEND = (
     "displays multi-machine health, configures project collaborator sharing, and 1-click clones shared bots",
 )
 H5_RELEASE_SOD = "h5-release-sod"
+H5_PHONE_LOBBY = "h5-phone-lobby"
+H5_PHONE_TEST_FILE = "test_mtw_h5_phone_lobby.py"
+H5_PHONE_LOBBY_CASES = (
+    "test_published_only_for_selected_player_and_live_bundle",
+    "test_technical_revocation_interrupts_live_lease",
+    "test_qa_session_end_preserves_independent_clearance[logout]",
+    "test_qa_session_end_preserves_independent_clearance[expiry]",
+    "test_live_phone_lobby_revocation[execute]",
+    "test_live_phone_lobby_revocation[reviewer]",
+    "test_live_phone_lobby_revocation[unlist]",
+)
+H5_PHONE_FRONTEND_CASES = {
+    "tests/unit/authoring/h5-release.test.tsx":
+        "scopes the separate phone entry to the session and removes it after revocation",
+    "tests/unit/authoring/h5-play.test.ts":
+        "tears down an active phone iframe immediately when the stored session changes",
+}
+H5_PHONE_TEST_SOURCE = """\
+import pytest
+
+from test_h5_release import admin, client, error, flow, grant_roles, qa_approve, qa_review
+
+
+@pytest.mark.parametrize("change", ["execute", "reviewer", "unlist"])
+def test_live_phone_lobby_revocation(flow, qa_review, change):
+    reviewed = qa_approve(flow, qa_review)
+    selected = flow.ok(111, "select", revision=reviewed["revision"], audience=["103"])
+    approved = flow.ok(0, "execute", revision=selected["revision"])
+    live = flow.ok(105, "publish", revision=approved["revision"])
+    phone = dict(application=live["application"], channel="phone")
+    item, = flow.ok(103, "lobby")["items"]
+    assert item["application"] == live["application"] and "owner" not in item
+    for uid in (105, 106):
+        assert flow.ok(uid, "lobby")["items"] == []
+    assert flow.send(qa_review, "lobby").status_code == 403
+    for uid in (105, 106, qa_review):
+        assert flow.send(uid, "bundle", **phone).status_code == 403
+    assert flow.ok(103, "bundle", **phone)["files"]["index.html"]
+    for _ in range(2):
+        renewed = flow.ok(103, "lease", **phone)
+        assert renewed["grantId"] == live["application"]
+        assert renewed["expiresAt"] > renewed["serverTime"]
+
+    sessions = flow.client.app.state.sessions
+    if change == "execute":
+        flow.grant.rename(flow.grant.with_name("disabled"))
+    elif change == "reviewer":
+        grant_roles(sessions, qa_review, [])
+    else:
+        flow.ok(111, "unlist", revision=live["revision"])
+
+    assert flow.ok(103, "lobby")["items"] == []
+    for action in ("lease", "bundle"):
+        assert flow.send(103, action, **phone).status_code in (403, 409)
+
+    if change == "reviewer":
+        grant_roles(sessions, qa_review, ["moderator"])
+        assert flow.ok(103, "lobby")["items"] == []
+        for action in ("lease", "bundle"):
+            error(flow.send(103, action, **phone), 409, "APPROVAL_INVALID")
+    assert flow.ok(105, "status")["stage"] == ("unlisted" if change == "unlist" else "suspended")
+"""
+H5_PHONE_WINDOWS_LOCK_PLUGIN = """\
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def mtw_h5_windows_lock(monkeypatch):
+    from test_h5_release import install_windows_flock_shim
+    install_windows_flock_shim(monkeypatch)
+"""
 H5_ADVISOR_OFFLINE_PLAYTEST = "h5-advisor-offline-playtest"
 H5_ADVISOR_SOURCE_REVIEW = "h5-advisor-source-review"
 BACKEND_ONLY_MATRICES = frozenset({
@@ -350,6 +421,7 @@ FIXED_CASES = {
     CABINET_PUBLIC_CATALOG: CABINET_CASES,
     CREATOR_BOT_SKILLS: CREATOR_BOT_SKILLS_BACKEND,
     H5_RELEASE_SOD: H5_RELEASE_SOD_CASES,
+    H5_PHONE_LOBBY: H5_PHONE_LOBBY_CASES,
     H5_ADVISOR_OFFLINE_PLAYTEST: H5_ADVISOR_OFFLINE_BACKEND_CASES,
     H5_ADVISOR_SOURCE_REVIEW: H5_ADVISOR_SOURCE_REVIEW_CASES,
     ROOM_IDENTITY: ROOM_CASES,
@@ -390,6 +462,7 @@ PYTEST = {
         "test_h5_release.py",
         "test_mtw_h5_release_sod.py",
     ],
+    H5_PHONE_LOBBY: ["test_h5_release.py", H5_PHONE_TEST_FILE],
     H5_ADVISOR_OFFLINE_PLAYTEST: [
         "test_h5_advisor.py::" + name for name in H5_ADVISOR_OFFLINE_BACKEND_CASES
     ],
@@ -450,6 +523,33 @@ VITEST = {
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+@contextmanager
+def temporary_run_root(base, *, long_paths=False):
+    if os.name != "nt" or not long_paths:
+        with tempfile.TemporaryDirectory(prefix="run-", dir=base) as path:
+            yield Path(path)
+        return
+    path = Path(tempfile.mkdtemp(prefix="run-", dir=base))
+    try:
+        yield path
+    finally:
+        if path.exists():
+            resolved = path.resolve(strict=True)
+            parent = Path(base).resolve(strict=True)
+            require(resolved.parent == parent and resolved.name.startswith("run-"),
+                    "redirected temporary run directory")
+            for attempt in range(5):
+                try:
+                    shutil.rmtree("\\\\?\\" + str(resolved))
+                    break
+                except OSError as exc:
+                    if not path.exists():
+                        break
+                    if attempt == 4 or getattr(exc, "winerror", None) not in (32, 145):
+                        raise
+                    time.sleep(0.1)
 
 
 def clean_env(root):
@@ -1013,6 +1113,23 @@ def run_h5_release_sod_frontend(frontend, env):
     )
 
 
+def run_h5_phone_lobby_frontend(frontend, env):
+    files = list(H5_PHONE_FRONTEND_CASES)
+    report = frontend.parent / "h5-phone-lobby-frontend.json"
+    count = run_vitest(frontend, env, files, report)
+    data = json.loads(report.read_text(encoding="utf8"))
+    per_file = {}
+    for file, title in H5_PHONE_FRONTEND_CASES.items():
+        passed = [test["title"] for suite in data["testResults"]
+                  if Path(suite["name"]).as_posix().endswith("/" + file)
+                  for test in suite["assertionResults"] if test["status"] == "passed"]
+        if passed.count(title) != 1:
+            raise FrontendCheckError("incomplete phone lobby frontend tests",
+                                     frontend_diagnostics(files, None, data, reason="missing_phone_lobby_case"))
+        per_file[file] = len(passed)
+    return dict(frontend_vitest=count, frontend_files=per_file, browser_verified=False)
+
+
 def _validate_dialogue_continuity_proof(proof_path):
     expected = {
         "partial_and_last_transfer": dict(
@@ -1101,7 +1218,7 @@ def case_plan(repo, sha):
         qa_matrix.validate(doc)
     else:
         # Before stable IDs were introduced the only coverage authority was the historical test list.
-        manifest_cases = PYTEST.keys() - {DEV_QA_PAIRED_GRANTS}
+        manifest_cases = PYTEST.keys() - {DEV_QA_PAIRED_GRANTS, H5_PHONE_LOBBY}
         require(isinstance(suites, dict) and (
             manifest_cases - {H5_ADVISOR_OFFLINE_PLAYTEST, CABINET_PUBLIC_CATALOG, CREATOR_BOT_SKILLS})
                 <= suites.keys() <= PYTEST.keys(), "incomplete QA matrix")
@@ -1112,6 +1229,8 @@ def case_plan(repo, sha):
                         and list(suite.get("expected") or ()) == list(FIXED_CASES[case])
                         and not (suite.get("vitest") or suite.get("browser")),
                         "invalid paired grants suite")
+            if case == H5_PHONE_LOBBY:
+                require(not (suite.get("vitest") or suite.get("browser")), "invalid phone lobby suite")
             nodes = suite.get("pytest")
             minimum = (["test_h5_release.py::" + name for name in H5_RELEASE_SOD_UPSTREAM_NODES]
                        + ["test_mtw_h5_release_sod.py"]) if case == H5_RELEASE_SOD else PYTEST[case]
@@ -1234,6 +1353,9 @@ def run_backend(case, backend, python, env, *, suite=None):
     if case == PRIVATE_PLAYTEST:
         with (backend / test_root / "test_mtw_private_playtest.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "private-playtest-test.py"))
+    if case == H5_PHONE_LOBBY:
+        with (backend / test_root / H5_PHONE_TEST_FILE).open("x", encoding="utf8") as fixture:
+            fixture.write(H5_PHONE_TEST_SOURCE)
     if case == H5_RELEASE_SOD:
         with (backend / test_root / "test_mtw_h5_release_sod.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "h5-release-sod-backend.py"))
@@ -1282,6 +1404,10 @@ def run_backend(case, backend, python, env, *, suite=None):
                    MTW_NPC_PAYOFF_CARDS=str(backend.parent / "npc-payoff-refresh-cards.json"),
                    MTW_MAP_FARE_EN_PROOF=str(backend.parent / "map-fare-en-proof.ndjson"),
                    MTW_MAP_FARE_EN_FIXTURE=str(backend.parent / "map-fare-en-fixture.json"))
+        if case == H5_PHONE_LOBBY and os.name == "nt":
+            with (backend / "mtw_h5_windows_lock.py").open("x", encoding="utf8") as plugin:
+                plugin.write(H5_PHONE_WINDOWS_LOCK_PLUGIN)
+            args.extend(["-p", "mtw_h5_windows_lock"])
         if case == HISTORICAL_REVIEW:
             # The disposable HTTP fixture uses normal email auth without any SMTP network.
             env["AUTH_LOCAL_CODE_ECHO"] = "1"
@@ -1322,12 +1448,16 @@ def run_backend(case, backend, python, env, *, suite=None):
         if case == DEV_QA_PAIRED_GRANTS:
             # Leave room for nested H5 grant paths on Windows.
             args.extend(["--basetemp", backend.parent.parent / "pt"])
+        if case == H5_PHONE_LOBBY:
+            # Keep nested inbox artifact paths below the Windows path limit.
+            args.extend(["--basetemp", backend.parent.parent / "p"])
+        if case in (H5_RELEASE_SOD, H5_PHONE_LOBBY):
+            args.insert(args.index(HERE / "isolated_guard.py") + 2, "--h5-inbox-child")
         if case == H5_RELEASE_SOD:
             proof = backend.parent / "h5-release-sod-proof.ndjson"
             require(not proof.exists(), "stale h5-release-sod proof")
             env["MTW_H5_RELEASE_SOD_PROOF"] = str(proof)
             args.extend(["--basetemp", backend.parent / "h5-release-sod-data"])
-            args.insert(args.index(HERE / "isolated_guard.py") + 2, "--h5-inbox-child")
         if case in (H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST):
             args.extend(["--basetemp", backend.parent / "h5-advisor-data"])
     if case == "journey":
@@ -1338,10 +1468,12 @@ def run_backend(case, backend, python, env, *, suite=None):
             encoding="utf8")
         args.extend(["-p", "mtw_assets"])
     nodes = suite["pytest"] if suite else PYTEST[case]
-    if case == H5_RELEASE_SOD:
+    if case in (H5_RELEASE_SOD, H5_PHONE_LOBBY):
         # Whole-file selection is mandatory even for older project manifests.
         # Preserve extra project tests, but never let an old node list hide new tests.
-        if not spec:
+        if case == H5_PHONE_LOBBY:
+            nodes = PYTEST[case]
+        elif not spec:
             nodes = [n for n in nodes if not n.startswith("test_h5_release.py::")]
             nodes = list(dict.fromkeys([*PYTEST[case], *nodes]))
         args.extend(["-p", "isolated_collection"])
@@ -1362,11 +1494,12 @@ def run_backend(case, backend, python, env, *, suite=None):
         raise BackendCheckError(backend_diagnostics(case, result, tests))
     if case in FIXED_CASES:
         expected = suite["expected"] if suite else FIXED_CASES[case]
-        if case == H5_RELEASE_SOD:
+        if case in (H5_RELEASE_SOD, H5_PHONE_LOBBY):
+            minimum = H5_RELEASE_SOD_CASES if case == H5_RELEASE_SOD and not spec else expected
             require(executed_path.is_file()
                     and json.loads(executed_path.read_text(encoding="utf8")) == collected
                     and Counter(names) == Counter(node.rsplit("::", 1)[-1] for node in collected)
-                    and set(expected if spec else H5_RELEASE_SOD_CASES) <= set(names), "incomplete H5 whole-file evidence")
+                    and set(minimum) <= set(names), "incomplete H5 whole-file evidence")
         else:
             require(sorted(names) == sorted(expected), "incomplete isolated path evidence")
         details = dict(pytest=len(tests), cases=names, evidence="isolated_backend_contracts",
@@ -1396,8 +1529,11 @@ def run_backend(case, backend, python, env, *, suite=None):
             details.update(supplemental_only=True, browser_verified=False)
         if case == H5_RELEASE_SOD:
             details["sod_proof"] = _validate_h5_release_sod_proof(proof)
+        if case in (H5_RELEASE_SOD, H5_PHONE_LOBBY):
             details.update(subprocess="single_guarded_inbox_python", collection=collected,
                            collected=len(collected), executed=len(tests), coverage="whole_file")
+        if case == H5_PHONE_LOBBY:
+            details.update(windows_test_lock_shim=os.name == "nt", native_posix_lock_verified=os.name != "nt")
         if case in (H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST):
             details.update(supplemental_only=True, live_model_verified=False)
         return details
@@ -2147,7 +2283,7 @@ def execute(repo, cases, *, expected_sha=None):
     supplement = len(cases) == 1 and cases[0] in (
         TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
         LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST,
-        H5_RELEASE_SOD, MAP_FARE_EN, CREATOR_BOT_SKILLS, MIGRATION_GUIDANCE, *BACKEND_ONLY_MATRICES,
+        H5_RELEASE_SOD, H5_PHONE_LOBBY, MAP_FARE_EN, CREATOR_BOT_SKILLS, MIGRATION_GUIDANCE, *BACKEND_ONLY_MATRICES,
     )
     project_cases = bool(cases and not set(cases).intersection({*PYTEST, LOCKED_APP_CLI,
                                                                  DOKI_315_CASE, MIGRATION_GUIDANCE}))
@@ -2155,6 +2291,10 @@ def execute(repo, cases, *, expected_sha=None):
                            and (set(cases) <= SCOPE.keys() or project_cases and expected_sha)), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
+    if H5_PHONE_LOBBY in cases:
+        require(before.get("mode") == "local" and re.fullmatch(r"[0-9a-f]{40}", expected_sha or "")
+                and before.get("catalog_sha") == expected_sha == before.get("deployed_sha"),
+                "phone lobby requires a matching managed local deployment SHA")
     if CABINET_PUBLIC_CATALOG in cases:
         require(before.get("mode") == "local", "cabinet catalog requires a managed local deployment")
     if DEV_QA_PAIRED_GRANTS in cases:
@@ -2208,8 +2348,7 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     if plan:
         result["case_manifest"] = policy.digest(plan)
     print("evidence", evidence, flush=True)
-    with tempfile.TemporaryDirectory(prefix="run-", dir=base) as tmp:
-        root = Path(tmp)
+    with temporary_run_root(base, long_paths=cases == [H5_PHONE_LOBBY]) as root:
         env = clean_env(root)
         src = root / "src"
         print("MTW_ISOLATED_PHASE extract", flush=True)
@@ -2232,7 +2371,8 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
                                        BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH,
                                        H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST, H5_RELEASE_SOD,
-                                       MAP_FARE_EN, CREATOR_BOT_SKILLS, "interaction-consent", "loopback-assets"} & set(cases)),
+                                       H5_PHONE_LOBBY, MAP_FARE_EN, CREATOR_BOT_SKILLS,
+                                       "interaction-consent", "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases, setup=private_python or bool(web))
         layout = qa_project.layout(src)
         backend = src / layout["backend"]
@@ -2283,6 +2423,10 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                     phase = "map-fare-en-frontend"
                     with dependencies(frontend, modules, env):
                         row.update(run_map_fare_en_frontend(frontend, env))
+                if case == H5_PHONE_LOBBY:
+                    phase = "h5-phone-lobby-frontend"
+                    with dependencies(frontend, modules, env):
+                        row.update(run_h5_phone_lobby_frontend(frontend, env))
                 if case == H5_RELEASE_SOD:
                     phase = "h5-release-sod-frontend"
                     with dependencies(frontend, modules, env):

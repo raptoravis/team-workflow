@@ -30,6 +30,7 @@ CREATOR_BOT_SKILLS_MARKER = "MTW_NATIVE_QA_CREATOR_BOT_SKILLS 1"
 MIGRATION_GUIDANCE_MARKER = "MTW_NATIVE_QA_MIGRATION_GUIDANCE 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
 DEV_QA_PAIRED_GRANTS_MARKER = "MTW_NATIVE_QA_DEV_QA_PAIRED_GRANTS 1"
+H5_PHONE_LOBBY_MARKER = "MTW_NATIVE_QA_H5_PHONE_LOBBY 1"
 H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
 H5_ADVISOR_OFFLINE_PLAYTEST_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_OFFLINE_PLAYTEST 1"
 H5_ADVISOR_SOURCE_REVIEW_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_SOURCE_REVIEW 1"
@@ -490,6 +491,8 @@ CREATOR_BOT_SKILLS = "creator-bot-skills"
 _CREATOR_BOT_SKILLS_PATH = ("local-creator-bots-daemon-workbench", "skills-zip-import-and-project-clone")
 MIGRATION_GUIDANCE = "remote-migration-guidance"
 _MIGRATION_GUIDANCE_PATH = ("backend-startup-migration-guidance", MIGRATION_GUIDANCE)
+H5_PHONE_LOBBY = "h5-phone-lobby"
+_H5_PHONE_LOBBY_PATH = ("dev-h5-first-release-phone-lobby", "audience-phone-lobby-and-revocation")
 
 
 _OFFLINE_ADVISOR_PATH = ("dev-h5-advisor-source-and-playtest", "sandboxed-offline-playtest")
@@ -518,6 +521,11 @@ def supplemental_case(fid, path, requirements, binding=None):
             return DEV_QA_PAIRED_GRANTS
         return None
     if binding is not None:
+        # The pinned Doki manifest predates this adapter.
+        if path and (fid, path["id"]) == _H5_PHONE_LOBBY_PATH:
+            if path.get("profile") == "creator" and not path.get("requires") and not requirements:
+                return H5_PHONE_LOBBY
+            return None
         return _bound_case(binding["supplemental"], fid, path, requirements)
     entry = _SUPPLEMENTAL.get((fid, path["id"] if path else None))
     if not entry:
@@ -760,6 +768,8 @@ def supplemental_supported(worker, case):
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("account_profile_qa"))
     if case == "dev-qa-env-gate":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("dev_qa_env_gate_qa"))
+    if case == H5_PHONE_LOBBY:
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_phone_lobby_qa"))
     if case == "h5-release-sod":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_release_sod_qa"))
     if case == OFFLINE_ADVISOR_CASE:

@@ -25,6 +25,10 @@ class Guard(unittest.TestCase):
 import sys,socket,sqlite3,subprocess,json
 from pathlib import Path
 workspace=Path(sys.argv[1]); outside=workspace.parent.parent/'outside'
+import fcntl
+with (workspace/'catalog.lock').open('w+b') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    fcntl.flock(lock, fcntl.LOCK_UN)
 actions=[lambda:socket.create_connection(('127.0.0.1',9)),
          lambda:socket.getaddrinfo('example.invalid',80),
          lambda:subprocess.Popen([sys.executable,'-c','pass']),

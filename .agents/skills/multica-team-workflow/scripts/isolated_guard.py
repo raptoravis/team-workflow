@@ -91,12 +91,14 @@ def main():
     if arguments[:1] == ['--inbox-script']:
         # The child gets the same file/database/network guard and no child grant.
         import runpy
+        from isolated_inbox import install_windows_test_lock_shim
         script = Path(arguments[1]).resolve(strict=True)
         if (script != backend / 'candidates.py' or not script.is_relative_to(root)
                 or len(arguments) != 5 or arguments[3:] != ['http://127.0.0.1', '--confirm-submit']
                 or not Path(arguments[2]).resolve(strict=True).is_relative_to(root)):
             raise ValueError('invalid sandbox inbox invocation')
         sys.path.insert(0, str(backend))
+        install_windows_test_lock_shim(root)
         install(root)
         sys.argv = [str(script), *arguments[2:]]
         runpy.run_path(str(script), run_name='__main__')

@@ -2918,6 +2918,10 @@ class NativeDispatcher:
                                             and qa_paths.PATH_MARKER in lines
                                             and qa_paths.DOKI_MARKER in lines
                                             and (self.repository, self.branch) == qa_paths.DOKI),
+                        h5_phone_lobby_qa=(qa_paths.H5_PHONE_LOBBY_MARKER in lines
+                                           and qa_paths.PATH_MARKER in lines
+                                           and qa_paths.DOKI_MARKER in lines
+                                           and (self.repository, self.branch) == qa_paths.DOKI),
                         h5_release_sod_qa=(qa_paths.H5_RELEASE_SOD_MARKER in lines
                                            and qa_paths.FIXED_MARKER in lines
                                            and qa_paths.ISOLATED_MARKER in lines

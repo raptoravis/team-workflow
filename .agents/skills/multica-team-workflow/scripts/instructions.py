@@ -376,7 +376,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
         f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MIGRATION_GUIDANCE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
-        f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n{qa_paths.DEV_QA_PAIRED_GRANTS_MARKER}\n"
+        f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n{qa_paths.DEV_QA_PAIRED_GRANTS_MARKER}\n{qa_paths.H5_PHONE_LOBBY_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
         "QA 操作说明取自 .mtw/qa/cases.json 的 handbook，接单后阅读 qa_handbook 及本票 qa_guide。"
@@ -489,6 +489,16 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             '用同 SHA 的已核验文件复跑 node --test scripts/dev-qa-identities.test.mjs。'
             '用同版受管合成身份检查实际页面的未捕获错误、console error 及非预期 4xx/5xx。'
             '页面前提缺失时保留为未验证，沿用原票验收条件。',
+            repo, scripts_dir, python=python,
+        )
+    if key == qa_paths.H5_PHONE_LOBBY and claim.get("supplemental_case") == key:
+        return _render_qa(
+            '核验受管本地 catalog_sha 与 deployed_sha 为同一完整 SHA，然后运行 '
+            '\npython "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '--case h5-phone-lobby --expected-sha DEPLOYED_SHA\n'
+            '记录后端与两个前端文件的用例结果，以及四类合成身份、续租、技术授权吊销、初审角色撤销和重授、运营下架。'
+            '按原票在同 SHA 受管隔离网页核对顶层大厅、phone 试玩壳、未捕获页面异常、console error 与非预期 4xx/5xx。'
+            '只使用受管合成夹具。如无页面夹具，记录未覆盖的验收项。故障注入和恢复单列。',
             repo, scripts_dir, python=python,
         )
     if key == qa_paths.CABINET_PUBLIC_CATALOG and claim.get("supplemental_case") == key:

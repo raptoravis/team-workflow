@@ -4,6 +4,93 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import types
+
+
+def install_windows_test_lock_shim(root):
+    """Model local file locks for one disposable inbox child on Windows.
+
+    This does not verify native POSIX locking; Linux and WSL use real fcntl.
+    """
+    if os.name != 'nt':
+        return False
+    root = Path(root).resolve(strict=True)
+    guard = threading.Lock()
+    table = {}
+    held = {}
+    mod = types.ModuleType('fcntl')
+    mod.LOCK_SH = 1
+    mod.LOCK_EX = 2
+    mod.LOCK_NB = 4
+    mod.LOCK_UN = 8
+
+    def key(handle):
+        path = Path(str(getattr(handle, 'name', handle))).resolve(strict=True)
+        if not path.is_relative_to(root):
+            raise PermissionError('inbox lock outside sandbox')
+        return os.path.normcase(str(path))
+
+    def flock(handle, flags):
+        hid = id(handle)
+        name = key(handle)
+        nonblocking = bool(flags & mod.LOCK_NB)
+        mode = flags & ~mod.LOCK_NB
+        if mode not in (mod.LOCK_SH, mod.LOCK_EX, mod.LOCK_UN):
+            raise ValueError('unsupported inbox lock mode')
+        with guard:
+            entry = table.get(name)
+            if entry is None:
+                entry = (threading.Condition(), [0], set())
+                table[name] = entry
+        condition, writer, readers = entry
+        with condition:
+            previous = held.pop(hid, None)
+            if previous is not None:
+                if previous[1] == mod.LOCK_EX:
+                    writer[0] = 0
+                else:
+                    readers.discard(hid)
+                condition.notify_all()
+            if mode == mod.LOCK_UN:
+                return
+            if mode == mod.LOCK_EX:
+                while writer[0] not in (0, hid) or (readers - {hid}):
+                    if nonblocking:
+                        raise BlockingIOError('Resource temporarily unavailable')
+                    condition.wait()
+                writer[0] = hid
+                held[hid] = (name, mode)
+            else:
+                while writer[0] not in (0, hid):
+                    if nonblocking:
+                        raise BlockingIOError('Resource temporarily unavailable')
+                    condition.wait()
+                readers.add(hid)
+                held[hid] = (name, mode)
+        original_close = getattr(handle, 'close', None)
+        if callable(original_close) and not getattr(handle, '_mtw_flock_wrapped', False):
+            def close_and_unlock():
+                try:
+                    with condition:
+                        current = held.pop(hid, None)
+                        if current is not None:
+                            if current[1] == mod.LOCK_EX:
+                                writer[0] = 0
+                            else:
+                                readers.discard(hid)
+                            condition.notify_all()
+                finally:
+                    original_close()
+            try:
+                handle._mtw_flock_wrapped = True
+                handle.close = close_and_unlock
+            except (AttributeError, TypeError):
+                pass
+
+    mod.flock = flock
+    sys.modules['fcntl'] = mod
+    return True
 
 
 def prepare(root, backend):
