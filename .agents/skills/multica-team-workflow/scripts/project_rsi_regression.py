@@ -118,14 +118,15 @@ def regression_plan(repo, tip):
     layout = qa_project.revision_layout(repo, tip)
     cases = isolated_qa.case_plan(repo, tip)
     require(cases, "缺少同版本 QA 用例")
+    require(cases.get("execution", {}).get("unit_root", spec["unit_root"]) == spec["unit_root"], "回归目录与 QA 配置不一致")
     frontend, scripts = layout["frontend"], layout["scripts"]
     inputs = [frontend + "/" + f for f in spec["frontend_inputs"] + spec["public_scripts"]]
     extra = [scripts + "/" + name for name in spec["script_inputs"]]
     auth = set(spec["auth_tests"])
-    return dict(frontend=frontend, paths=inputs + extra, timeout=spec["timeout"],
+    return dict(frontend=frontend, paths=inputs + extra, timeout=spec["timeout"], execution=cases.get("execution", {}),
                 triggers=set(extra) | {frontend + "/" + p for p in (*auth, *spec["auth_triggers"])},
                 auth=auth, units={k: {unit + path for path in row["vitest"]}
-                                  for k, row in cases["suites"].items() if k in isolated_qa.VITEST})
+                                  for k, row in cases["suites"].items() if row.get("vitest")})
 
 
 def frontend_suite(root, repo, tip, env, files, plan):
@@ -134,7 +135,7 @@ def frontend_suite(root, repo, tip, env, files, plan):
     frontend = src / plan["frontend"]
     modules = repo / plan["frontend"] / "node_modules"
     require(modules.resolve() == modules, "前端依赖目录被重定向")
-    with isolated_qa.dependencies(frontend, modules, env):
+    with isolated_qa.qa_matrix.use(plan), isolated_qa.dependencies(frontend, modules, env):
         return isolated_qa.run_vitest(frontend, env, files, root / "result.json", timeout=plan["timeout"])
 
 

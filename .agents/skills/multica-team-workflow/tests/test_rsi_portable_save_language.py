@@ -43,7 +43,8 @@ class TestRsiPortableSaveLanguage(unittest.TestCase):
 
     def test_worker_template_mentions_save_language_for_restart_safe(self):
         text = instructions.worker_template("multica-qabot-runner", "qa", doki=True)
-        self.assertIn("slot-selection、save-recover、save-language", text)
+        self.assertIn("claim.qa_restart_reason", text)
+        self.assertIn("routing.restart", text)
         self.assertIn("--qa-restart-safe", text)
 
     def test_restart_ready_accepts_save_language_for_operator_and_auto(self):

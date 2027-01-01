@@ -31,3 +31,39 @@ python .agents/skills/multica-team-workflow --project-dir <项目目录> --repo-
 ## 选择 QA 与交付权限
 
 网页项目默认使用 `--qa-surface web`；纯 CLI 或技能仓库可设 `--qa-surface cli`，并维护目标仓库的 `.mtw/verify/SKILL.md`，用树外沙盒执行运行态验收。`--test-publish`、`--scan-publish`、`--verify-commit`、`--verify-push`、`--verify-merge` 等选项决定各角色能否提交、推送或合并；首次安装不要把预览中的默认拒绝误解为功能故障。CI 检查由 `--ci-mode` 与必要时的 `--ci-check` 指定，真实检查名以目标仓库为准。
+
+### 为其他仓库启用受管 QA
+
+仓库管理员在目标分支提交以下配置。示例使用 `github.com/example/app` 的 `staging` 分支。仓库身份和分支必须与安装记录一致。
+
+在 `.mtw/project.json` 中声明项目能力，已有项目保留其他仍在使用的能力。
+
+```json
+{
+  "format": "mtw-project-v1",
+  "repository": "github.com/example/app",
+  "branch": "staging",
+  "capabilities": ["qa_cases", "checks"]
+}
+```
+
+在 `.mtw/qa/adapter.json` 中登记项目测试。每个用例按顺序执行 1 至 12 步，`timeout` 单位是秒。用例名使用字母、数字、下划线或连字符。项目的功能清单若已声明 `qa_cases` 能力，需要在 `.mtw/features/index.json` 中引用 `"project": ".mtw/project.json"` 和 `"qa_cases": ".mtw/qa/cases.json"`。在后者的 `guides` 中按功能和路径说明何时使用该用例。
+
+```json
+{
+  "format": "mtw-qa-adapter-v1",
+  "repository": "github.com/example/app",
+  "branch": "staging",
+  "adapter": "project",
+  "mode": "managed",
+  "cases": {
+    "smoke": [
+      {"argv": ["node", "--test", "tests/smoke.test.mjs"], "timeout": 90}
+    ]
+  }
+}
+```
+
+安装管理员在运行节点的受信任 `checks.json` 中使用 `executor: host`，把逐项核准的参数数组加入 `allowed_commands`，例如 `[["node", "--test", "tests/smoke.test.mjs"]]`。保留已有的必跑检查。只批准可信仓库的命令，测试代码继承运行节点的操作系统权限，临时目录不提供网络或系统级隔离。
+
+QA 根据接单指引核实远端分支 SHA，再用受管入口执行指定用例。入口在独立临时目录导出该提交，排除环境文件、私钥文件和本地未提交内容。执行前逐条核对授权，结束后复查分支与授权。项目检查不使用 Doki 登录态，结果仅证明该版本的源码检查。真实部署验收仍须遵循项目验证指南。

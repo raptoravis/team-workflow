@@ -186,12 +186,37 @@ def revision_layout(repo, sha, *, remote=None):
     return validate_layout(tree) if tree is not None else LEGACY.copy()
 
 
+def story_sources(doc):
+    if (not isinstance(doc, dict) or set(doc) != {"format", "gameplay", "review"}
+            or doc["format"] != "mtw-qa-stories-v1"):
+        raise SetupError("Invalid QA story catalog")
+    ids, titles = set(), set()
+    for group in ("gameplay", "review"):
+        rows = doc[group]
+        if not isinstance(rows, dict) or set(rows) != {"en", "zh"}:
+            raise SetupError("Invalid QA story languages")
+        for pair in rows.values():
+            if (not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(s, str) for s in pair)
+                    or not re.fullmatch(r"[a-z][a-z0-9_-]{1,99}", pair[0])
+                    or not 1 <= len(pair[1]) <= 100 or not pair[1].isprintable() or pair[1].strip() != pair[1]
+                    or pair[0] in ids or pair[1] in titles):
+                raise SetupError("Invalid QA story source")
+            ids.add(pair[0])
+            titles.add(pair[1])
+    return doc
+
+
 def browser_settings(repo, sha, *, remote=None):
     def load(name):
         return policy.revision(repo, sha, name, remote=remote)
+    adapter = policy.adapter(repo, sha, *policy.LIVE_DOKI, remote=remote)
+    stories = story_sources(load(adapter["stories"])) if "stories" in adapter else None
+    profile = accounts(load(policy.ACCOUNTS))
+    if not adapter.get("legacy") and not profile:
+        raise SetupError("Missing QA account profile")
     deploy = policy.deployment(load(policy.DEPLOY))
     endpoint = policy.environment(deploy)
     layout_spec = revision_layout(repo, sha, remote=remote)
     return dict(branch=deploy["target"], origin="https://" + endpoint["host"], path=endpoint["path"],
-                accounts=accounts(load(policy.ACCOUNTS)), backend=layout_spec["backend"],
+                accounts=profile, stories=stories, backend=layout_spec["backend"],
                 frontend=layout_spec["frontend"], manifest=layout_spec["frontend_manifest"])

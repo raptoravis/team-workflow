@@ -15,7 +15,7 @@ page.on('response', r => {
   if (new URL(r.url()).origin === origin && r.status() >= 400) failures.push(r.status())
 })
 try {
-  for (const lang of ['en', 'zh-TW']) {
+  for (const lang of qa.saveLocales) {
     const en = lang === 'en'
     await context.addCookies([{ name: 'NEXT_LOCALE', value: lang, url: origin }])
     const response = await qa.fixtureApi('/api/game/slots?allWorlds=true&currentJourney=true&contentLanguage=' + lang,

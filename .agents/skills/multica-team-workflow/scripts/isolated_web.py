@@ -4,6 +4,7 @@ import json
 import re
 
 import qa_sources
+import qa_matrix
 
 GUEST = "guest-home-launch.spec.ts"
 ACCOUNT = "account-checkout-return.spec.ts"
@@ -77,12 +78,14 @@ def prepare_encounter(frontend: Path):
                             "(state.activeEncounter?.roundIndex ?? 0) + 1, 'mtw-preview', 'fixture')\n  " + anchor)
     preview.write_text(source.replace(shell, "<StoryHookContext.Provider value={hook}>" + shell +
                                       "</StoryHookContext.Provider>"), encoding="utf8")
-    tests = frontend / "tests/e2e"
-    helpers, sep, _ = (tests / HOME).read_text(encoding="utf8").partition("test('journey follows")
+    execution = qa_matrix.current.get()
+    roles = execution.get("browser_files", {})
+    tests = frontend / execution.get("browser_root", "tests/e2e")
+    helpers, sep, _ = (tests / roles.get("home", HOME)).read_text(encoding="utf8").partition("test('journey follows")
     if not sep or "function mockAccount(" not in helpers:
         raise ValueError("Missing isolated account fixture")
-    for name in (ENCOUNTER, TOUCH):
-        mode = "const touch = " + ("true" if name == TOUCH else "false") + "\n"
+    for name in (roles.get("encounter", ENCOUNTER), roles.get("touch", TOUCH)):
+        mode = "const touch = " + ("true" if name == roles.get("touch", TOUCH) else "false") + "\n"
         (tests / ("mtw-" + name)).write_text(GUARD + helpers + mode + qa_sources.text(frontend.parent, "encounter-test.ts"), encoding="utf8")
 
 
@@ -131,10 +134,13 @@ def journey_script(fixtures, template):
 
 
 def prepare(frontend: Path, *, fixtures=None):
-    tests = frontend / "tests/e2e"
-    for name in (GUEST, ACCOUNT, HOME, LANDING):
+    execution = qa_matrix.current.get()
+    roles = execution.get("browser_files", {})
+    tests = frontend / execution.get("browser_root", "tests/e2e")
+    for role, default in (("guest", GUEST), ("account", ACCOUNT), ("home", HOME), ("landing", LANDING)):
+        name = roles.get(role, default)
         original = (tests / name).read_text(encoding="utf8")
-        if name == ACCOUNT:
+        if role == "account":
             for needle in ("/orders?checkout_session_id=", "    reads++", "  await seedSignedInSession(page)"):
                 if needle not in original:
                     raise ValueError(f"Unexpected {ACCOUNT} template structure: missing {needle!r}")
@@ -147,15 +153,15 @@ def prepare(frontend: Path, *, fixtures=None):
   await page.route('**/api/auth/tokens', r => r.fulfill({json:{tokens:[]}}))
   await page.route('**/api/public-runtime-config.js', r => r.fulfill({contentType:'application/javascript', body:'window.__DOKI_PUBLIC_CONFIG__ = {cdnBaseUrl: location.origin}'}))""")
             original = original.replace("diamonds: 60, status:", "diamonds: 60, grants: paid ? [{itemId:'diamond',quantity:60,delivered:true}] : [], status:")
-        if name == GUEST:
+        if role == "guest":
             original += qa_sources.text(frontend.parent, "handoff.ts")
             original = original.replace("if (await skip.isVisible()) await skip.click()",
                                         "if (await skip.isVisible()) await skip.press('Enter')")
-        if name == HOME:
+        if role == "home":
             if "test('journey follows" not in original:
                 raise ValueError(f"Unexpected {HOME} template structure")
             original = original[:original.index("test('journey follows")] + journey_script(fixtures, qa_sources.text(frontend.parent, "journey.ts"))
-        if name == LANDING:
+        if role == "landing":
             original = original.replace("route.abort()", "route.abort('blockedbyclient')")
         (tests / ("mtw-" + name)).write_text(GUARD + original, encoding="utf8")
 

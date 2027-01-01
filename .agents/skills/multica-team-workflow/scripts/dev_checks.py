@@ -84,7 +84,7 @@ def _project_plan(spec, paths, existing, full, safe):
                 continue
             rel = path.split("/", 1)[1]
             tests = selected.setdefault(key, [])
-            pattern = r"(?:[\w-]+/)*test_[\w-]+\.py" if key == "backend" else r".+\.test\.[jt]sx?"
+            pattern = r"(?:[\w-]+/)*test_[\w-]+\.py" if key == "backend" and row.get("runner", "pytest") == "pytest" else r".+\.(?:test|spec)\.[cm]?[jt]sx?"
             if rel.startswith(row["tests"]) and re.fullmatch(pattern, rel[len(row["tests"]):]):
                 tests.append(rel)
             elif not rel.startswith(tuple(row["sources"])):

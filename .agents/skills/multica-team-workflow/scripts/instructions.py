@@ -531,7 +531,7 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web", doki=Fals
                 "报 retry 时在【QA 续测】写明具体卡点、脱敏证据、需要谁做什么及可复验条件。按实测附 --qa-retry-reason "
                 + ("save_read（存档读取失败）、story_load（剧本加载失败）、" if doki else "")
                 + "version_drift（版本漂移）或 service_timeout（请求超时），不匹配则省略。"
-                + ("仅 save-resume 的 slot-selection、save-recover、save-language、soul-host 遇 save_read，或中文基准稿 npc-relations、npc-inventory 遇 story_load，"
+                + ("仅当 claim.qa_restart_reason 与本次原因一致，且同 SHA 的 .mtw/qa/cases.json 中 routing.restart 允许本路径，"
                    "且确认历次未进入游戏、未写入、无需原账号或进度，先关闭浏览器再附 --qa-restart-safe。无法确认则省略。" if doki else "")
                 + "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )

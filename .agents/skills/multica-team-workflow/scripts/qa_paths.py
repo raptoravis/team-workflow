@@ -301,6 +301,10 @@ def requirements(fid, path, focus, doki, binding=None):
     if doki:
         required = binding["prerequisites"] if binding is not None else _REQUIRED
         req.extend(required.get((fid, path["id"] if path else None), ()))
+        # An explicit path in a modern catalog has its own requirements.
+        # Never infer a purchase solely from prose describing a gameplay inventory change.
+        if path and path["id"] != "legacy" and (binding or {}).get("routing", {}).get("text_prerequisites") == "legacy-only":
+            return list(dict.fromkeys(req))
         req.extend(key for key, pattern in _PREREQUISITES.items() if re.search(pattern, focus))
         if path and path["profile"] == "guest" and re.search(r"完成(?:邮箱)?登录|提交验证码|登录成功后", focus):
             req.append("login_flow")
@@ -625,11 +629,12 @@ def case_bindings(doc):
     approved[("v3-post-action-npc-reaction-english-opening", "interaction-consent")] = ("interaction-consent", {"story_zh"})
     approved[(_TRIAL, "legacy-sqlite-migration")] = ("legacy-sqlite-migration", set())
     result = dict(digest=project_policy.digest(doc), guides=portable_bindings({"guides": doc.get("guides", [])})["guides"])
+    if "execution" in doc and not {"routing", "dispatch"} <= doc.keys():
+        raise ValueError("Missing QA routing or dispatch policy")
+    if "routing" in doc:
+        result["routing"] = routing(doc["routing"])
     if "dispatch" in doc:
         result["dispatch"] = _dispatch_policy(doc["dispatch"])
-        if "offline_playtest" not in doc and OFFLINE_ADVISOR_CASE not in result["dispatch"]["fixture_retry"]:
-            result["dispatch"] = dict(result["dispatch"], fixture_retry=[*result["dispatch"]["fixture_retry"],
-                                                                         OFFLINE_ADVISOR_CASE])
     if "handbook" in doc:
         result["handbook"] = handbook(doc["handbook"])
     # Resolve unprivileged isolated suites by reviewed runner and path. Their
@@ -676,7 +681,10 @@ def case_bindings(doc):
         if not required <= consumed:
             raise ValueError("Incomplete QA bindings")
     # Existing deployed manifests predate the local-only runner.
-    result["supplemental"].setdefault(_OFFLINE_ADVISOR_PATH, supplemental[_OFFLINE_ADVISOR_PATH])
+    if "routing" not in doc and "execution" not in doc and "dispatch" not in doc:
+        result["supplemental"].setdefault(_OFFLINE_ADVISOR_PATH, supplemental[_OFFLINE_ADVISOR_PATH])
+    elif _OFFLINE_ADVISOR_PATH not in result["supplemental"] and OFFLINE_ADVISOR_CASE in dispatch_policy(result)["fixture_retry"]:
+        raise ValueError("Retry requires an explicitly registered QA runner")
     return result
 
 
@@ -781,24 +789,55 @@ def exhausted_resume(item, *, reviewed_previous_ticket=None):
     return record
 
 
-def portable_save(item):
-    """Only these unstarted gameplay checks can begin anew on an independent account."""
+# Maximum privileges for independent restarts. A project can drop paths,
+# never enlarge this set or change the identity and read-only proof gates.
+_RESTART = {
+    "save_read": dict(feature="save-resume", paths=["slot-selection", "save-recover", "save-language", "soul-host"],
+                      profile="gameplay", requires=[]),
+    "story_load": dict(feature="v3-storyhook-relationships-rapport", paths=["npc-relations", "npc-inventory"],
+                       profile="gameplay", requires=["story_zh"]),
+}
+
+
+def routing(value):
+    if (not isinstance(value, dict) or set(value) != {"text_prerequisites", "restart", "retest", "save_locales"}
+            or value["text_prerequisites"] not in ("legacy-only", "always")
+            or not isinstance(value["restart"], dict) or not value["restart"].keys() <= _RESTART.keys()
+            or not isinstance(value["retest"], list) or len(value["retest"]) > 32
+            or not project_policy.titles(value["save_locales"]) or set(value["save_locales"]) != {"en", "zh-TW"}):
+        raise ValueError("Invalid QA routing")
+    for reason, row in value["restart"].items():
+        approved = _RESTART[reason]
+        if (not isinstance(row, dict) or set(row) != set(approved) or not project_policy.titles(row["paths"])
+                or not set(row["paths"]) <= set(approved["paths"])
+                or any(row[k] != approved[k] for k in ("feature", "profile", "requires"))):
+            raise ValueError("Unapproved QA restart")
+    return value
+
+
+def restart_reason(item, rules):
     path = read_marker(item)
-    features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", item.get("description") or "", re.M)
-    return (features == ["save-resume"] and path and path["profile"] == "gameplay"
-            and path["id"] in ("slot-selection", "save-recover", "save-language", "soul-host") and not path["requires"])
+    features = re.findall(r"^- 功能 ID：\x60([^\x60\r\n]+)\x60", item.get("description") or "", re.M)
+    for key, row in rules.items():
+        if (features == [row["feature"]] and path and path["profile"] == row["profile"]
+                and path["id"] in row["paths"] and path["requires"] == row["requires"]):
+            return key
+    return None
 
 
 def portable_reason(item):
-    """Only unstarted checks on a replaceable, independent gameplay baseline."""
-    if portable_save(item):
-        return "save_read"
-    path = read_marker(item)
-    features = re.findall(r"^- 功能 ID：`([^`\r\n]+)`", item.get("description") or "", re.M)
-    if (features == ["v3-storyhook-relationships-rapport"] and path and path["profile"] == "gameplay"
-            and path["id"] in ("npc-relations", "npc-inventory") and path["requires"] == ["story_zh"]):
-        return "story_load"
-    return None
+    reason = restart_reason(item, _RESTART)
+    claim = parse_json_str(issue_meta(item).get("mtw_native_claim"))
+    if isinstance(claim, dict) and "qa_restart_reason" in claim:
+        pin = policy_pin(item)
+        if (not pin or claim.get("qa_policy") != dict(sha=pin[0], digest=pin[1])
+                or claim["qa_restart_reason"] != reason):
+            return None
+    return reason
+
+
+def portable_save(item):
+    return portable_reason(item) == "save_read"
 
 
 def valid_retry(record):

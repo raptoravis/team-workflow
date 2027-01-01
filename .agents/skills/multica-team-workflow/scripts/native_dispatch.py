@@ -4459,6 +4459,8 @@ class NativeDispatcher:
             if pin:
                 binding = self._session_bindings(fresh)
                 claim["qa_policy"] = dict(sha=pin[0], digest=pin[1])
+                if "routing" in binding:
+                    claim["qa_restart_reason"] = qa_paths.restart_reason(fresh, binding["routing"]["restart"])
                 target_path = qa_paths.read_marker(fresh)
                 feature = _qa_feature(fresh)
                 if target_path and feature and (guide := binding["guides"].get((feature[1], target_path["id"]))):

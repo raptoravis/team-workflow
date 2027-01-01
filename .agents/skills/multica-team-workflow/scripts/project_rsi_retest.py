@@ -22,6 +22,7 @@ from project_rsi_runtime import BINDING
 from resources import save
 from runtime_bundle import _release_files, _version
 import isolated_qa
+import project_policy
 import qa_paths
 
 
@@ -137,13 +138,25 @@ def classify(state, item, run, *, pause_api=None):
     path = qa_paths.read_marker(item)
     if len(ids) != 1:
         return None
-    entry = _PATHS.get((ids[0], (path or {}).get("id"), (path or {}).get("profile")))
+    key = (ids[0], (path or {}).get("id"), (path or {}).get("profile"))
+    entry = _PATHS.get(key)
     if not entry:
         return None
     case, result, suite, symptoms = entry
     focus = desc.partition("**实测路径**：")[2].partition("## 通过条件")[0]
     expected = ["free_story"] if case == "story-reconcile" else []
     binding = qa_paths.worker_binding(state.get("repo_dir"), item, c)
+    if binding and "routing" in binding:
+        entries = [r for r in binding["routing"]["retest"] if isinstance(r, dict) and
+                   (r.get("feature"), r.get("path"), r.get("profile")) == key]
+        if len(entries) != 1:
+            return None
+        row = entries[0]
+        if ((row.get("case"), row.get("outcome"), row.get("suite")) != entry[:3]
+                or not project_policy.titles(row.get("signals"))
+                or len(row["signals"]) < len(symptoms)):
+            return None
+        symptoms = row["signals"]
     if (m.get("mtw_result") != f"{ticket}:{result}" or c.get("isolated_case") != suite
             or not focus or qa_paths.requirements(ids[0], path, focus, True, binding) != expected
             or not all(s in text for s in symptoms)):
@@ -221,13 +234,15 @@ def verified_fixture_upgrade(home, state, item, run, worker, binding, api):
 
 def save_probe(repo, case, sha):
     require(case in ("full-slots", "offered-quests"), "未登记的存档专项")
+    plan = isolated_qa.case_plan(repo, sha)
+    locales = (plan or {}).get("routing", {}).get("save_locales", ["en", "zh-TW"])
     proc = subprocess.run(["node", str(isolated_qa.HERE / "doki_save_probe.mjs"), str(repo), sha, case],
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           check=True, timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     result = json.loads(proc.stdout.splitlines()[-1])
-    require(result == dict(fixture=case, sha=sha, locales=["en", "zh-TW"], passed=True,
+    require(result == dict(fixture=case, sha=sha, locales=locales, passed=True,
                            isolated=True, reopened=case == "full-slots"), "存档专项证据不全")
-    return 2
+    return len(locales)
 
 
 def prerequisite(repo, case, sha):
@@ -235,18 +250,20 @@ def prerequisite(repo, case, sha):
         # No live user, production artifacts, game progress or application credentials.
         with tempfile.TemporaryDirectory(prefix="mtw-private-check-") as tmp, redirect_stdout(StringIO()):
             root = Path(tmp).resolve()
-            backend = root / "src" / "backend"
+            source = root / "src"
             env = dict(isolated_qa.clean_env(root), UV_OFFLINE="1")
-            isolated_qa.extract(repo, backend.parent, sha, False, setup=True)
-            backend = backend.parent / isolated_qa.qa_project.layout(backend.parent)["backend"]
+            isolated_qa.extract(repo, source, sha, False, setup=True)
+            backend = source / isolated_qa.qa_project.layout(source)["backend"]
             python = isolated_qa.prepare_matrix_python(backend, root, env)
             plan = isolated_qa.case_plan(repo, sha)
-            results = isolated_qa.run_backend(case, backend, python, env,
-                                              suite=plan["suites"][case] if plan else None)
+            suite = plan["suites"][case] if plan else None
+            with isolated_qa.qa_matrix.use(plan):
+                results = isolated_qa.run_backend(case, backend, python, env, suite=suite)
+            expected = suite["expected"] if suite else isolated_qa.PRIVATE_PLAYTEST_CASES
             require(results.get("supplemental_only") is True and results.get("browser_verified") is False
                     and results.get("playtest_proof") and results.get("network") == "denied"
                     and results.get("subprocess") == "denied" and results.get("sqlite") == "sandbox_only"
-                    and results.get("pytest") == len(isolated_qa.PRIVATE_PLAYTEST_CASES),
+                    and results.get("pytest") == len(expected),
                     "缺少独立验证或隔离证明")
             return results["pytest"]
     if case in ("full-slots", "offered-quests"):

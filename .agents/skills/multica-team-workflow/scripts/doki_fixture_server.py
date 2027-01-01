@@ -228,7 +228,16 @@ def main():
     parser.add_argument("--sha", required=True)
     args = parser.parse_args()
     if args.action == "ensure":
-        print(json.dumps(ensure(args.repo.resolve(), args.sha)))
+        repo = args.repo.resolve()
+        profile = qa_project.accounts(qa_project.policy.revision(repo, args.sha, qa_project.policy.ACCOUNTS))
+        if not profile and not qa_project.policy.adapter(repo, args.sha, *qa_project.policy.LIVE_DOKI).get("legacy"):
+            raise ValueError("Missing QA account profile")
+        # Return only pool/locale settings, never the login fields.
+        public = {k: profile[k] for k in ("slots", "locale", "wait_ms", "poll_ms", "email")} if profile else None
+        from isolated_qa import case_plan
+        plan = case_plan(repo, args.sha)
+        locales = (plan or {}).get("routing", {}).get("save_locales", ["en", "zh-TW"])
+        print(json.dumps(dict(ensure(repo, args.sha), accounts=public, save_locales=locales)))
     elif args.action == "_supervise":
         supervise(args.repo.resolve(), args.sha)
     else:

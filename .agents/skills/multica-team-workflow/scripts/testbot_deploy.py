@@ -158,7 +158,8 @@ def qa_versions(repo):
     from setup_workflow import git, repository_id
 
     if repository_id(repo) != DOKI:
-        raise ValueError("Unexpected QA origin")
+        from project_qa import status
+        return status(Path(repo).resolve())
     ref = "refs/heads/" + policy.LIVE_DOKI[1]
 
     def head():
@@ -171,6 +172,8 @@ def qa_versions(repo):
         return github({"repository": DOKI}, path)
 
     tip = head()
+    if (Path(repo) / ".git").exists():
+        policy.adapter(repo, tip, DOKI, policy.LIVE_DOKI[1], remote=remote)
     spec = deploy_spec(repo, tip, remote=remote)
     if local_mode(spec):
         return dict(catalog_sha=tip, deployed_sha=tip, mode="local")
@@ -253,6 +256,7 @@ def _classify_e2e_failure(spec):
 
 def online_policy(repo, base):
     doc = policy.revision(repo, base, policy.GATES)
+    policy.test_runner(doc)
     contract = coverage(doc)
     cfg = doc.get("online")
     if (doc.get("format") != "mtw-gates-v1" or not isinstance(cfg, dict)
@@ -309,14 +313,17 @@ def online(repo, base, git):
                        NO_PROXY=local_no_proxy, no_proxy=local_no_proxy)
             env.pop("E2E_PACK_ID", None)
             titles = "(?:" + "|".join(re.escape(title) for _, title in sorted(required)) + ")$"
-            cmd = ["node", "node_modules/@playwright/test/cli.js", "test",
+            gates = policy.revision(repo, base, policy.GATES) or {}
+            binary, workers = policy.test_runner(gates)
+            cmd = ["node", binary, "test",
                    "--config=" + config, "--project=" + project,
-                   "--workers=1", "--retries=0", "--reporter=json", "--output", str(Path(tmp) / "out"),
+                   f"--workers={workers}", "--retries=0", "--reporter=json", "--output", str(Path(tmp) / "out"),
                    "--grep", titles, *[re.escape(file) + "$" for file in sorted({f for f, _ in required})]]
             # Raw traces and assertion messages may contain session data. Emit only sanitized case summaries.
             for attempt in range(2):
                 report.unlink(missing_ok=True)
-                result = subprocess.run(cmd, cwd=policy.directory(repo, frontend), env=env, timeout=600,
+                result = subprocess.run(cmd, cwd=policy.directory(repo, frontend), env=env,
+                                        timeout=gates.get("runner", {}).get("browser_timeout", 600),
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if not report.is_file():
                     raise ValueError(f"Online E2E report missing (exit {result.returncode})")
@@ -371,4 +378,4 @@ if __name__ == "__main__":
     try:
         print(json.dumps(qa_versions(parser.parse_args().qa_repo)))
     except (OSError, ValueError, RuntimeError, AttributeError, subprocess.SubprocessError):
-        parser.exit(1, "Cannot verify current dev deployment. Wait for deployment.\n")
+        parser.exit(1, "Cannot verify current QA target. Check the installation and branch.\n")

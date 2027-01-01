@@ -15,6 +15,7 @@ import {
   qaPlaywright,
   importValidationBody,
   acquireAccount,
+  isMutableDraftForUiClear,
   ensureLocalServer,
   ensureReviewDraft,
   ensureRouteRecap,
@@ -533,6 +534,24 @@ test('a live trial requires a confirmed zero-cost reservation', () => {
   for (const change of [{trial:false}, {charged:1}, {held:1}, {status:'released'}, {perMinute:1}, {chargeId:''}]) {
     assert.ok(!freeReceipt({...receipt, ...change}))
   }
+})
+
+test('project story settings select the source and protect its gameplay draft', async () => {
+  const catalog = { gameplay: { en: ['sample_en', 'Sample'] } }
+  const draft = { ownerUserId: '42', packId: 'draft', title: 'QA · Sample', visibility: 'private',
+    currentVersion: { status: 'draft' }, versionKind: 'draft', published: false, draftVersionId: '1' }
+  let created = false
+  const api = async (path, opts) => {
+    if (path === '/api/studio/projects') return { projects: created ? [draft] : [] }
+    if (path === '/api/plaza') return { market: [{ title: 'Sample', language: 'en', packId: 'sample_en', playable: true }] }
+    if (path === '/api/creator/packs/summary') return [draft]
+    assert.equal(path, '/api/studio/projects/fork')
+    assert.deepEqual(opts.data, { templatePackId: 'sample_en', title: draft.title })
+    created = true
+  }
+  assert.deepEqual(await ensureStory('en', 42, api, { catalog }), { packId: 'draft', title: 'QA · Sample' })
+  assert.equal(isMutableDraftForUiClear([draft], 'draft', '1', catalog), false)
+  await assert.rejects(ensureStory('zh', 42, api, { catalog }), /Unknown QA story source/)
 })
 
 test('both languages reuse one private draft even after a lost fork response', async () => {

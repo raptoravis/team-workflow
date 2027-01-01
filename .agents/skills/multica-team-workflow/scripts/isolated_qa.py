@@ -27,6 +27,7 @@ if str(HERE) not in sys.path:
 import isolated_web
 import qa_setup
 import qa_sources
+import qa_matrix
 import qa_project
 import project_policy as policy
 from setup_workflow import git, repository_id
@@ -507,32 +508,33 @@ def dependencies(frontend, modules, env):
 
 
 def run_legacy_name_components(frontend, env):
-    test_dir = frontend / "tests/unit/components"
-    source = (test_dir / "HomeTab.test.tsx").read_text(encoding="utf8")
+    inputs, minimum, generated = qa_matrix.component(LEGACY_NAME, ["tests/unit/components/HomeTab.test.tsx"], 1,
+                                                     "tests/unit/components/HomeTab.mtw-legacy-name.test.tsx")
+    source = (frontend / inputs[0]).read_text(encoding="utf8")
     marker = "  it('localizes legacy placeholder options"
     require(source.count(marker) == 1, "missing legacy selector test anchor")
     proof = json.loads((frontend.parent / "legacy-name-home.json").read_text(encoding="utf8"))
     fixture = "const legacyHome = { ...home(), ..." + json.dumps(proof) + "}\n"
-    target = test_dir / "HomeTab.mtw-legacy-name.test.tsx"
+    target = frontend / generated
     with target.open("x", encoding="utf8") as stream:
         stream.write(source.replace(marker, fixture + qa_sources.text(frontend.parent, "legacy-name-component.tsx") + marker))
     count = run_vitest(frontend, env, [target.relative_to(frontend).as_posix()],
                        frontend.parent / "legacy-name-components.json",
                        test_name="checks the isolated home payload in both locales")
+    require(count >= minimum, "missing legacy component evidence")
     return dict(component_cases=count, home_http={"en": 200, "zh-TW": 200})
 
 
 def run_mobile_pkce_frontend(frontend, env):
-    bridge_test = frontend / "tests/unit/components/MobileAuthPage.mtw-pkce.test.tsx"
+    files, minimum, generated = qa_matrix.component(MOBILE_PKCE_OAUTH, ["tests/unit/auth/google.test.ts"], 8,
+                                                    "tests/unit/components/MobileAuthPage.mtw-pkce.test.tsx")
+    bridge_test = frontend / generated
     with bridge_test.open("x", encoding="utf8") as stream:
         stream.write(qa_sources.text(frontend.parent, "mobile-pkce-bridge-test.tsx"))
-    files = [
-        "tests/unit/auth/google.test.ts",
-        bridge_test.relative_to(frontend).as_posix(),
-    ]
+    files.append(generated)
     report = frontend.parent / "mobile-pkce-frontend.json"
     count = run_vitest(frontend, env, files, report)
-    require(count >= 8, "incomplete mobile PKCE frontend bridge evidence")
+    require(count >= minimum, "incomplete mobile PKCE frontend bridge evidence")
     return dict(
         frontend_vitest=count,
         bridge_page_cases=4,
@@ -564,16 +566,15 @@ def run_mobile_pkce_client(mobile, env):
 
 
 def run_browser_session_frontend(frontend, env):
-    bridge_test = frontend / "tests/unit/lib/mobile-native-bridge.mtw-browser-session.test.ts"
+    files, minimum, generated = qa_matrix.component(BROWSER_SESSION_EXCHANGE, ["tests/unit/lib/mobile-native-bridge.test.ts"], 7,
+                                                    "tests/unit/lib/mobile-native-bridge.mtw-browser-session.test.ts")
+    bridge_test = frontend / generated
     with bridge_test.open("x", encoding="utf8") as stream:
         stream.write(qa_sources.text(frontend.parent, "browser-session-exchange-frontend-test.tsx"))
-    files = [
-        "tests/unit/lib/mobile-native-bridge.test.ts",
-        bridge_test.relative_to(frontend).as_posix(),
-    ]
+    files.append(generated)
     report = frontend.parent / "browser-session-frontend.json"
     count = run_vitest(frontend, env, files, report)
-    require(count >= 7, "incomplete browser-session frontend bridge evidence")
+    require(count >= minimum, "incomplete browser-session frontend bridge evidence")
     return dict(
         frontend_vitest=count,
         bridge_exchange_cases=3,
@@ -624,17 +625,15 @@ def _validate_browser_session_proof(proof_path):
 
 
 def run_account_profile_frontend(frontend, env):
-    sync_test = frontend / "tests/unit/components/account-profile.mtw.test.tsx"
+    files, minimum, generated = qa_matrix.component(ACCOUNT_PROFILE, ["tests/unit/auth/api.test.ts", "tests/unit/components/AuthUser.test.tsx"], 5,
+                                                    "tests/unit/components/account-profile.mtw.test.tsx")
+    sync_test = frontend / generated
     with sync_test.open("x", encoding="utf8") as stream:
         stream.write(qa_sources.text(frontend.parent, "account-profile-frontend-test.tsx"))
-    files = [
-        "tests/unit/auth/api.test.ts",
-        "tests/unit/components/AuthUser.test.tsx",
-        sync_test.relative_to(frontend).as_posix(),
-    ]
+    files.append(generated)
     report = frontend.parent / "account-profile-frontend.json"
     count = run_vitest(frontend, env, files, report)
-    require(count >= 5, "incomplete account-profile frontend avatar sync evidence")
+    require(count >= minimum, "incomplete account-profile frontend avatar sync evidence")
     return dict(
         frontend_vitest=count,
         avatar_sync_cases=3,
@@ -687,16 +686,15 @@ def _validate_account_profile_proof(proof_path):
 
 
 def run_npc_payoff_refresh_frontend(frontend, env):
-    test_path = frontend / "tests/unit/free-roam/ui/npc-payoff-refresh.mtw-isolated.test.tsx"
+    files, minimum, generated = qa_matrix.component(NPC_PAYOFF_REFRESH, ["tests/unit/free-roam/ui/english-proposal-copy.test.ts"], 10,
+                                                    "tests/unit/free-roam/ui/npc-payoff-refresh.mtw-isolated.test.tsx")
+    test_path = frontend / generated
     with test_path.open("x", encoding="utf8") as stream:
         stream.write(qa_sources.text(frontend.parent, "npc-payoff-refresh-frontend-test.tsx"))
-    files = [
-        "tests/unit/free-roam/ui/english-proposal-copy.test.ts",
-        test_path.relative_to(frontend).as_posix(),
-    ]
+    files.append(generated)
     report = frontend.parent / "npc-payoff-refresh-frontend.json"
     count = run_vitest(frontend, env, files, report)
-    require(count >= 10, "incomplete npc-payoff-refresh frontend evidence")
+    require(count >= minimum, "incomplete npc-payoff-refresh frontend evidence")
     return dict(
         frontend_vitest=count,
         card_detail_parity=True,
@@ -764,16 +762,15 @@ def _validate_npc_payoff_refresh_proof(proof_path):
 
 
 def run_map_fare_en_frontend(frontend, env):
-    test_path = frontend / "tests/unit/free-roam/ui/map-fare-en.mtw-isolated.test.tsx"
+    files, minimum, generated = qa_matrix.component(MAP_FARE_EN, ["tests/unit/free-roam/ui/map-travel.test.tsx"], 10,
+                                                    "tests/unit/free-roam/ui/map-fare-en.mtw-isolated.test.tsx")
+    test_path = frontend / generated
     with test_path.open("x", encoding="utf8") as stream:
         stream.write(qa_sources.text(frontend.parent, "map-fare-en-frontend-test.tsx"))
-    files = [
-        "tests/unit/free-roam/ui/map-travel.test.tsx",
-        test_path.relative_to(frontend).as_posix(),
-    ]
+    files.append(generated)
     report = frontend.parent / "map-fare-en-frontend.json"
     count = run_vitest(frontend, env, files, report)
-    require(count >= 10, "incomplete map-fare-en frontend evidence")
+    require(count >= minimum, "incomplete map-fare-en frontend evidence")
     return dict(
         frontend_vitest=count,
         fare_labels_verified=True,
@@ -943,7 +940,8 @@ def _validate_h5_release_sod_proof(proof_path):
 
 
 def run_h5_release_sod_frontend(frontend, env):
-    files = ["tests/unit/authoring/h5-release.test.tsx"]
+    files, minimum, _ = qa_matrix.component(H5_RELEASE_SOD, ["tests/unit/authoring/h5-release.test.tsx"], 1)
+    required = qa_matrix.current.get().get("components", {}).get(H5_RELEASE_SOD, {}).get("titles", H5_RELEASE_SOD_FRONTEND_TESTS)
     report = frontend.parent / "h5-release-sod-frontend.json"
     count = run_vitest(frontend, env, files, report)
     data = json.loads(report.read_text(encoding="utf8"))
@@ -954,8 +952,8 @@ def run_h5_release_sod_frontend(frontend, env):
         for test in (suite.get("assertionResults") or ())
         if isinstance(test, dict) and test.get("status") == "passed"
     }
-    missing_titles = [title for title in H5_RELEASE_SOD_FRONTEND_TESTS if title not in passed_titles]
-    if missing_titles or count < len(H5_RELEASE_SOD_FRONTEND_TESTS):
+    missing_titles = [title for title in required if title not in passed_titles]
+    if missing_titles or count < max(minimum, len(required)):
         diag = frontend_diagnostics(files, None, data, reason="missing_required_h5_release_tests")
         diag["missing_required_cases"] = len(missing_titles)
         raise FrontendCheckError("incomplete h5-release frontend tests", diag)
@@ -963,7 +961,7 @@ def run_h5_release_sod_frontend(frontend, env):
         frontend_vitest=count,
         frontend_file=files[0],
         queue_error_cases=4,
-        required_frontend_cases=len(H5_RELEASE_SOD_FRONTEND_TESTS),
+        required_frontend_cases=len(required),
     )
 
 
@@ -1051,30 +1049,34 @@ def case_plan(repo, sha):
     case_bindings(doc)
     require(doc.get("scripts", qa_sources.DIRECTORY) == qa_sources.DIRECTORY, "unsafe QA script directory")
     suites = doc.get("suites")
-    require(isinstance(suites, dict) and (PYTEST.keys() - {H5_ADVISOR_OFFLINE_PLAYTEST})
-            <= suites.keys() <= PYTEST.keys(), "incomplete QA matrix")
-    for case, suite in suites.items():
-        require(isinstance(suite, dict) and not set(suite) - {"pytest", "expected", "vitest", "browser"}, "invalid suite")
-        nodes = suite.get("pytest")
-        minimum = (["test_h5_release.py::" + name for name in H5_RELEASE_SOD_UPSTREAM_NODES]
-                   + ["test_mtw_h5_release_sod.py"]) if case == H5_RELEASE_SOD else PYTEST[case]
-        require(policy.titles(nodes) and (set(PYTEST[case]) <= set(nodes) or set(minimum) <= set(nodes)) and all(
-            re.fullmatch(r"(?:[\w-]+/)*test_[\w-]+\.py(?:::[\w-]+)*(?:\[[\w-]+\])?", n)
-            for n in nodes), "unapproved backend selection")
-        if case in FIXED_CASES:
-            expected = suite.get("expected")
-            require(policy.titles(expected) and set(FIXED_CASES[case]) <= set(expected), "missing QA evidence")
-        if case in VITEST:
-            unit, browser = suite.get("vitest"), suite.get("browser")
-            require(policy.titles(unit) and set(VITEST[case]) <= set(unit)
-                    and all(re.fullmatch(r"(?:[\w-]+/)*[\w.-]+\.test\.[jt]sx?", f) for f in unit),
-                    "invalid unit selection")
-            required = isolated_web.CASES[case]
-            require(isinstance(browser, dict) and browser.keys() == required.keys()
-                    and all(policy.titles(browser[k]) and set(v) <= set(browser[k]) for k, v in required.items()),
-                    "invalid browser selection")
+    if "execution" in doc:
+        qa_matrix.validate(doc)
+    else:
+        # Before stable IDs were introduced the only coverage authority was the historical test list.
+        require(isinstance(suites, dict) and (PYTEST.keys() - {H5_ADVISOR_OFFLINE_PLAYTEST})
+                <= suites.keys() <= PYTEST.keys(), "incomplete QA matrix")
+        for case, suite in suites.items():
+            require(isinstance(suite, dict) and not set(suite) - {"pytest", "expected", "vitest", "browser"}, "invalid suite")
+            nodes = suite.get("pytest")
+            minimum = (["test_h5_release.py::" + name for name in H5_RELEASE_SOD_UPSTREAM_NODES]
+                       + ["test_mtw_h5_release_sod.py"]) if case == H5_RELEASE_SOD else PYTEST[case]
+            require(policy.titles(nodes) and (set(PYTEST[case]) <= set(nodes) or set(minimum) <= set(nodes)) and all(
+                re.fullmatch(r"(?:[\w-]+/)*test_[\w-]+\.py(?:::[\w-]+)*(?:\[[\w-]+\])?", n)
+                for n in nodes), "unapproved backend selection")
+            if case in FIXED_CASES:
+                expected = suite.get("expected")
+                require(policy.titles(expected) and set(FIXED_CASES[case]) <= set(expected), "missing QA evidence")
+            if case in VITEST:
+                unit, browser = suite.get("vitest"), suite.get("browser")
+                require(policy.titles(unit) and set(VITEST[case]) <= set(unit)
+                        and all(re.fullmatch(r"(?:[\w-]+/)*[\w.-]+\.test\.[jt]sx?", f) for f in unit),
+                        "invalid unit selection")
+                required = isolated_web.CASES[case]
+                require(isinstance(browser, dict) and browser.keys() == required.keys()
+                        and all(policy.titles(browser[k]) and set(v) <= set(browser[k]) for k, v in required.items()),
+                        "invalid browser selection")
     pw = doc.get("playwright")
-    require(isinstance(pw, dict) and policy.playwright_config(pw.get("config")) and pw.get("project") == "desktop"
+    require(isinstance(pw, dict) and policy.playwright_config(pw.get("config")) and policy.component(pw.get("project"))
             and type(pw.get("timeout_ms")) is int and 0 < pw["timeout_ms"] <= 160000, "invalid browser configuration")
     isolated_web.validate_fixtures(doc.get("fixtures"))
     if "offline_playtest" in doc:
@@ -1083,49 +1085,51 @@ def case_plan(repo, sha):
 
 
 def run_backend(case, backend, python, env, *, suite=None):
+    spec = qa_matrix.current.get()
+    test_root = spec.get("backend_root", "tests")
     if case == HISTORICAL_REVIEW:
-        with (backend / "tests/test_mtw_reviewed_history.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_reviewed_history.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "historical-review-test.py"))
     if case == DIALOGUE_CONTINUITY:
-        with (backend / "tests/test_mtw_dialogue_continuity.py").open("xb") as fixture:
+        with (backend / test_root / "test_mtw_dialogue_continuity.py").open("xb") as fixture:
             fixture.write(qa_sources.text(backend.parent, "isolated-dialogue.py").encode("utf8"))
     if case == CONDITIONAL_WORLDBOOK:
-        with (backend / "tests/test_mtw_conditional_worldbook.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_conditional_worldbook.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "conditional-worldbook-test.py"))
     if case == PRIVATE_PLAYTEST:
-        with (backend / "tests/test_mtw_private_playtest.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_private_playtest.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "private-playtest-test.py"))
     if case == H5_RELEASE_SOD:
-        with (backend / "tests/test_mtw_h5_release_sod.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_h5_release_sod.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "h5-release-sod-backend.py"))
     if case == LEGACY_NAME:
-        with (backend / "tests/test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_legacy_avatar_home.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "legacy-name-backend.py"))
     if case == BROWSER_SESSION_EXCHANGE:
-        with (backend / "tests/test_mtw_browser_session_exchange.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_browser_session_exchange.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "browser-session-exchange-backend.py"))
     if case == ACCOUNT_PROFILE:
-        with (backend / "tests/test_mtw_account_profile.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_account_profile.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "account-profile-backend.py"))
     if case == NPC_PAYOFF_REFRESH:
-        with (backend / "tests/test_mtw_npc_payoff_refresh.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_npc_payoff_refresh.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "npc-payoff-refresh-backend.py"))
     if case == MAP_FARE_EN:
-        with (backend / "tests/test_mtw_map_fare_en.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_map_fare_en.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "map-fare-en-backend.py"))
 
     if case == HANDOVER:
-        with (backend / "tests/test_mtw_synthetic_handover.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_synthetic_handover.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "handover-test.py"))
     if case == QUEST_GATES:
-        with (backend / "tests/test_mtw_synthetic_quest_gates.py").open("x", encoding="utf8") as fixture:
+        with (backend / test_root / "test_mtw_synthetic_quest_gates.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "quest-gates-test.py"))
     if case == "guest-action-save":
-        target = backend / "tests/test_mtw_guest_action.py"
+        target = backend / test_root / "test_mtw_guest_action.py"
         require(not target.exists(), "guest acceptance module conflicts with snapshot")
         target.write_bytes(qa_sources.text(backend.parent, "isolated-guest-action.py").encode("utf8"))
     if case == "interaction-consent":
-        with (backend / "tests/test_mtw_interaction_consent.py").open("xb") as fixture:
+        with (backend / test_root / "test_mtw_interaction_consent.py").open("xb") as fixture:
             fixture.write(qa_sources.text(backend.parent, "isolated-consent.py").encode("utf8"))
     report = backend.parent / (case + ".xml")
     args = [python, "-m", "pytest", "-q", "--tb=no", "--disable-warnings", "--junitxml", report]
@@ -1192,18 +1196,19 @@ def run_backend(case, backend, python, env, *, suite=None):
     if case == H5_RELEASE_SOD:
         # Whole-file selection is mandatory even for older project manifests.
         # Preserve extra project tests, but never let an old node list hide new tests.
-        nodes = [n for n in nodes if not n.startswith("test_h5_release.py::")]
-        nodes = list(dict.fromkeys([*PYTEST[case], *nodes]))
+        if not spec:
+            nodes = [n for n in nodes if not n.startswith("test_h5_release.py::")]
+            nodes = list(dict.fromkeys([*PYTEST[case], *nodes]))
         args.extend(["-p", "isolated_collection"])
         collected_path = backend.parent / "h5-collected.json"
         executed_path = backend.parent / "h5-executed.json"
         collection_env = dict(env, MTW_QA_COLLECTION=str(collected_path))
-        collection = run([*args, "--collect-only", *("tests/" + node for node in nodes)], backend, collection_env)
+        collection = run([*args, "--collect-only", *(test_root + "/" + node for node in nodes)], backend, collection_env)
         require(collection.returncode == 0 and collected_path.is_file(), "H5 test collection failed")
         collected = json.loads(collected_path.read_text(encoding="utf8"))
         require(collected and len(set(collected)) == len(collected), "missing or duplicate H5 collection")
         env = dict(env, MTW_QA_COLLECTION=str(executed_path))
-    args.extend("tests/" + node for node in nodes)
+    args.extend(test_root + "/" + node for node in nodes)
     result = run(args, backend, env)
     tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
     names = [t.get("name", "") for t in tests]
@@ -1216,7 +1221,7 @@ def run_backend(case, backend, python, env, *, suite=None):
             require(executed_path.is_file()
                     and json.loads(executed_path.read_text(encoding="utf8")) == collected
                     and Counter(names) == Counter(node.rsplit("::", 1)[-1] for node in collected)
-                    and set(H5_RELEASE_SOD_CASES) <= set(names), "incomplete H5 whole-file evidence")
+                    and set(expected if spec else H5_RELEASE_SOD_CASES) <= set(names), "incomplete H5 whole-file evidence")
         else:
             require(sorted(names) == sorted(expected), "incomplete isolated path evidence")
         details = dict(pytest=len(tests), cases=names, evidence="isolated_backend_contracts",
@@ -1292,7 +1297,8 @@ def run_backend(case, backend, python, env, *, suite=None):
 
 def run_unit(case, frontend, env, *, plan=None):
     path = frontend.parent / (case + ".json")
-    files = ["tests/unit/" + f for f in (plan["suites"][case]["vitest"] if plan else VITEST[case])]
+    prefix = (plan or {}).get("execution", {}).get("unit_root", "tests/unit") + "/"
+    files = [prefix + f for f in (plan["suites"][case]["vitest"] if plan else VITEST[case])]
     count = run_vitest(frontend, env, files, path)
     if case == "journey":
         labels = set()
@@ -1367,13 +1373,14 @@ def advisor_inputs(plan):
 
 
 def run_h5_advisor_offline_chromium(frontend, env, *, plan=None):
+    required_titles = qa_matrix.advisor("browser_titles", H5_ADVISOR_CHROMIUM_CASES, plan)
     inputs = advisor_inputs(plan)
     result = run(["node", "--test", "--test-reporter=tap", inputs["chromium"]], frontend, env,
                  timeout=inputs["timeout"])
     output = result.stdout.decode("utf8", errors="replace")
     passed = re.findall(r"^ok [0-9]+ - (.+)$", output, flags=re.MULTILINE)
-    missing = sorted(set(H5_ADVISOR_CHROMIUM_CASES) - set(passed))
-    if result.returncode or Counter(passed) != Counter(H5_ADVISOR_CHROMIUM_CASES):
+    missing = sorted(set(required_titles) - set(passed))
+    if result.returncode or Counter(passed) != Counter(required_titles):
         reason = "chromium_test_failed" if result.returncode else "incomplete_chromium_evidence"
         if "Executable doesn't exist at" in output:
             reason = "managed_chromium_missing"
@@ -1387,13 +1394,14 @@ def run_h5_advisor_offline_chromium(frontend, env, *, plan=None):
 
 
 def run_h5_advisor_source_review_frontend(frontend, env, *, plan=None):
+    required_titles = qa_matrix.advisor("review_titles", H5_ADVISOR_FRONTEND_TESTS, plan)
     files = advisor_inputs(plan)["vitest"]
     report = frontend.parent / "h5-advisor-frontend.json"
-    count = run_vitest(frontend, env, files, report, test_names=H5_ADVISOR_FRONTEND_TESTS)
-    require(count == len(H5_ADVISOR_FRONTEND_TESTS), "incomplete h5-advisor frontend evidence")
+    count = run_vitest(frontend, env, files, report, test_names=required_titles)
+    require(count == len(required_titles), "incomplete h5-advisor frontend evidence")
     return dict(
         frontend_vitest=count,
-        frontend_cases=list(H5_ADVISOR_FRONTEND_TESTS),
+        frontend_cases=list(required_titles),
         frontend_file=files[0],
     )
 
@@ -1411,7 +1419,10 @@ def run_vitest(frontend, env, files, path, *, timeout=240, test_name=None, test_
     else:
         expected_names = None
         selection = []
-    result = run(["node", "node_modules/vitest/vitest.mjs", "run", *files, *selection, "--maxWorkers=2",
+    settings = qa_matrix.current.get().get("runner", {})
+    binary = settings.get("unit_runner", "node_modules/vitest/vitest.mjs")
+    workers = settings.get("unit_workers", 2)
+    result = run(["node", binary, "run", *files, *selection, f"--maxWorkers={workers}",
                   "--reporter=json", "--outputFile", path], frontend, env, timeout=timeout)
     data = None
     if path.is_file():
@@ -1543,7 +1554,7 @@ def web_server(frontend, env, *, encounter=False, fixtures=None):
             _stop_process_tree(proc)
 
 
-def check_browser(data, selected):
+def check_browser(data, selected, *, project="desktop", fault_title=None):
     stats = data["stats"]
     expected = {(f"mtw-{file}", title) for file, titles in selected.items() for title in titles}
     require(data.get("errors") == [] and stats["expected"] == len(expected)
@@ -1556,12 +1567,13 @@ def check_browser(data, selected):
             expected.remove(key)
             test, = spec["tests"]
             result, = test["results"]
-            require(test["projectName"] == "desktop" and test["expectedStatus"] == "passed"
+            require(test["projectName"] == project and test["expectedStatus"] == "passed"
                     and result["status"] == "passed" and result["retry"] == 0, "not a clean run")
             line, = [s["text"] for s in result.get("stdout", []) if s.get("text", "").startswith("MTW_EVENTS ")]
             events = json.loads(line.removeprefix("MTW_EVENTS "))
             allowed = {"external-block"}
-            if spec["title"].startswith("expired trial shows standard copy"):
+            if (spec["title"] == fault_title if fault_title is not None
+                    else spec["title"].startswith("expired trial shows standard copy")):
                 allowed.update(("injected-403", "injected-403-console"))
                 require(events.count("injected-403") == 1, "missing injected 403")
             require(set(events) <= allowed, "unexpected browser error")
@@ -1578,18 +1590,22 @@ def run_browser(case, frontend, env, url, evidence, *, plan=None):
     titles = [title for titles in selected.values() for title in titles]
     report = frontend.parent / (case + "-browser.json")
     out = frontend.parent / (case + "-out")
-    args = ["node", "node_modules/@playwright/test/cli.js", "test",
-            "--config=" + pw["config"], "--project=" + pw["project"], "--workers=1",
+    execution = (plan or {}).get("execution", {})
+    binary, workers = policy.test_runner(execution)
+    args = ["node", binary, "test",
+            "--config=" + pw["config"], "--project=" + pw["project"], f"--workers={workers}",
             "--retries=0", "--timeout=" + str(pw["timeout_ms"]), "--reporter=json", "--output", out, "--grep",
             "(?:" + "|".join(re.escape(t) for t in titles) + ")$",
             *[re.escape("mtw-" + file) + "$" for file in selected]]
-    result = run(args, frontend, dict(env, E2E_BASE_URL=url, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report)), timeout=600)
+    result = run(args, frontend, dict(env, E2E_BASE_URL=url, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report)),
+                 timeout=execution.get("runner", {}).get("browser_timeout", 600))
     if case == ENCOUNTER and result.returncode:
         for n, path in enumerate(sorted(out.glob("*/final.png"))):
             if path.is_file() and not path.is_symlink() and path.resolve().parent.parent == out:
                 shutil.copyfile(path, evidence / f"encounter-{n}-diagnostic.png")
     require(not result.returncode and report.exists(), "browser run failed")
-    details = check_browser(json.loads(report.read_text(encoding="utf8")), selected)
+    details = check_browser(json.loads(report.read_text(encoding="utf8")), selected, project=pw["project"],
+                            fault_title=qa_matrix.fault_title(plan, case, selected))
     for n, path in enumerate(sorted(out.glob("*/*.png"))):
         if path.name in ("final.png", "offered.png", "active.png"):
             shutil.copyfile(path, evidence / f"{case}-{n}-{path.name}")
@@ -1597,7 +1613,9 @@ def run_browser(case, frontend, env, url, evidence, *, plan=None):
 
 
 def versions(repo):
-    require(repository_id(repo) == DOKI, "wrong project")
+    if repository_id(repo) != DOKI:
+        from project_qa import status
+        return status(Path(repo).resolve())
     try:
         info = qa_versions(repo)
     except (RuntimeError, subprocess.TimeoutExpired):
@@ -1636,10 +1654,31 @@ def _file_sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def cli_policy(src):
+    path = src / policy.CLI
+    if not path.exists() and not path.is_symlink():
+        return dict(package="@doki-app/cli", legacy_package="@dokiworlds/cli", binary="bin/doki-app",
+                    command="doki-app", minimum=3, required=["entry runs the exact dependency version",
+                    "npm --prefix preserves caller paths and produces clean offline JSON",
+                    "invalid input keeps the CLI failure status and JSON error"])
+    doc = qa_project.read(src, policy.CLI)
+    require(set(doc) == {"format", "package", "legacy_package", "binary", "command", "minimum", "required"}
+            and doc["format"] == "mtw-cli-v1"
+            and all(isinstance(doc[k], str) and re.fullmatch(r"(?:@[a-z0-9][a-z0-9_-]*/)?[a-z0-9][a-z0-9_-]*", doc[k])
+                    for k in ("package", "legacy_package"))
+            and doc["package"] != doc["legacy_package"]
+            and policy.component(doc["command"]) and policy.relative(doc["binary"])
+            and type(doc["minimum"]) is int and policy.titles(doc["required"])
+            and 3 <= len(doc["required"]) <= doc["minimum"] <= 10000, "invalid CLI evidence plan")
+    return doc
+
+
 def run_locked_app_cli(src, env):
     """Verify locked @doki-app/cli entry in an ephemeral snapshot without touching the repo."""
     root = src.parent
     layout = qa_project.layout(src)
+    spec = cli_policy(src)
+    package, command = spec["package"], spec["command"]
     app_cli = src / layout["packages"] / layout["cli"]
     legacy_cli = src / layout["packages"] / layout["legacy_cli"]
     resources = qa_project.snapshot_resources(src)
@@ -1652,20 +1691,20 @@ def run_locked_app_cli(src, env):
         require(req_file.is_file(), f"missing required CLI file: {req_file.name}")
 
     legacy_pkg = json.loads(legacy_pkg_path.read_text(encoding="utf8"))
-    require(legacy_pkg.get("name") == "@dokiworlds/cli" and legacy_pkg.get("private") is True,
+    require(legacy_pkg.get("name") == spec["legacy_package"] and legacy_pkg.get("private") is True,
             "legacy @dokiworlds/cli must be marked private: true")
 
     app_pkg = json.loads(pkg_path.read_text(encoding="utf8"))
-    locked_version = (app_pkg.get("dependencies") or {}).get("@doki-app/cli")
+    locked_version = (app_pkg.get("dependencies") or {}).get(package)
     require(app_pkg.get("private") is True
             and isinstance(locked_version, str)
             and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", locked_version)
-            and (app_pkg.get("scripts") or {}).get("doki-app") == "node " + resources["cli_entry"]
+            and (app_pkg.get("scripts") or {}).get(command) == "node " + resources["cli_entry"]
             and (app_pkg.get("scripts") or {}).get("test") == "node --test " + resources["cli_test"],
             "locked doki-app-cli package manifest mismatch")
 
     lock_doc = json.loads(lock_path.read_text(encoding="utf8"))
-    locked_entry = (lock_doc.get("packages") or {}).get("node_modules/@doki-app/cli")
+    locked_entry = (lock_doc.get("packages") or {}).get("node_modules/" + package)
     require(isinstance(locked_entry, dict)
             and locked_entry.get("version") == locked_version
             and isinstance(locked_entry.get("integrity"), str)
@@ -1680,13 +1719,13 @@ def run_locked_app_cli(src, env):
     decoy_bin = root / "decoy-global-bin"
     decoy_bin.mkdir(mode=0o700)
     decoy_hit = root / "decoy-global-hit.txt"
-    (decoy_bin / "doki-app").write_text(
+    (decoy_bin / command).write_text(
         f"#!/bin/sh\necho GLOBAL_FALLBACK > \"{decoy_hit.as_posix()}\"\necho GLOBAL_FALLBACK\nexit 0\n",
         encoding="utf8",
     )
     if os.name != "nt":
-        os.chmod(decoy_bin / "doki-app", 0o755)
-    (decoy_bin / "doki-app.cmd").write_text(
+        os.chmod(decoy_bin / command, 0o755)
+    (decoy_bin / (command + ".cmd")).write_text(
         f"@echo off\r\necho GLOBAL_FALLBACK>\"{decoy_hit}\"\r\necho GLOBAL_FALLBACK\r\nexit /b 0\r\n",
         encoding="utf8",
     )
@@ -1725,29 +1764,25 @@ def run_locked_app_cli(src, env):
 
     require(_file_sha256(pkg_path) == pkg_sha_before and _file_sha256(lock_path) == lock_sha_before,
             "package manifest or lockfile mutated during isolated install")
-    installed_pkg_path = app_cli / "node_modules/@doki-app/cli/package.json"
-    installed_bin_path = app_cli / "node_modules/@doki-app/cli/bin/doki-app"
+    installed_pkg_path = app_cli / "node_modules" / package / "package.json"
+    installed_bin_path = app_cli / "node_modules" / package / spec["binary"]
     require(installed_pkg_path.is_file() and installed_bin_path.is_file(),
             "installed locked @doki-app/cli entrypoint missing")
     installed_pkg = json.loads(installed_pkg_path.read_text(encoding="utf8"))
-    require(installed_pkg.get("name") == "@doki-app/cli" and installed_pkg.get("version") == locked_version,
+    require(installed_pkg.get("name") == package and installed_pkg.get("version") == locked_version,
             "installed @doki-app/cli version mismatch")
 
     # Execute the repository's own entry.test.mjs suite via npm test (sets npm_execpath on Windows/POSIX).
     suite_proc = run([npm_cmd, "test", "--silent"], app_cli, offline_env, timeout=60)
     suite_out = (suite_proc.stdout or b"").decode("utf8", errors="replace")
-    expected_tests = (
-        "entry runs the exact dependency version",
-        "npm --prefix preserves caller paths and produces clean offline JSON",
-        "invalid input keeps the CLI failure status and JSON error",
-    )
-    require(suite_proc.returncode == 0
-            and all(name in suite_out for name in expected_tests)
-            and re.search(r"\btests\s+3\b", suite_out)
-            and re.search(r"\bpass\s+3\b", suite_out)
-            and re.search(r"\bfail\s+0\b", suite_out)
-            and not decoy_hit.exists(),
-            "packages/doki-app-cli/entry.test.mjs failed or incomplete")
+    def counter(key):
+        values = re.findall(r"(?m)^(?:#|ℹ)?\s*" + key + r"\s+(\d+)\s*$", suite_out)
+        return int(values[0]) if len(values) == 1 else None
+
+    total = counter("tests")
+    require(suite_proc.returncode == 0 and all(name in suite_out for name in spec["required"])
+            and total is not None and total >= spec["minimum"] and counter("pass") == total
+            and counter("fail") == 0 and not decoy_hit.exists(), "CLI entry tests failed or incomplete")
 
     # Direct offline contract checks with decoy global binary still on PATH.
     caller_dir = root / "caller-cwd"
@@ -1761,7 +1796,7 @@ def run_locked_app_cli(src, env):
     sample_html = "<html><head></head><body>你好</body></html>"
     (caller_dir / sample_name).write_text(sample_html, encoding="utf8")
     prefix_proc = run(
-        [npm_cmd, "--prefix", str(app_cli), "run", "--silent", "doki-app", "--",
+        [npm_cmd, "--prefix", str(app_cli), "run", "--silent", command, "--",
          "h5", "check", sample_name, "--json"],
         caller_dir, offline_env, timeout=30,
     )
@@ -1783,7 +1818,7 @@ def run_locked_app_cli(src, env):
 
     return {
         "evidence": "isolated_locked_app_cli",
-        "locked_package": "@doki-app/cli",
+        "locked_package": package,
         "locked_version": locked_version,
         "legacy_cli_private": True,
         "install_mode": install_mode,
@@ -1795,8 +1830,8 @@ def run_locked_app_cli(src, env):
             "recovered_after_install": True,
         },
         "entry_tests": {
-            "total": 3,
-            "passed": 3,
+            "total": total,
+            "passed": total,
             "failed": 0,
         },
         "cli_proof": {
@@ -1861,9 +1896,15 @@ def execute(repo, cases, *, expected_sha=None):
         LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST,
         H5_RELEASE_SOD, MAP_FARE_EN, *BACKEND_ONLY_MATRICES,
     )
-    require(supplement or (cases and len(set(cases)) == len(cases) and set(cases) <= SCOPE.keys()), "invalid selection")
+    project_cases = bool(cases and not set(cases).intersection({*PYTEST, LOCKED_APP_CLI, DOKI_315_CASE}))
+    require(supplement or (cases and len(set(cases)) == len(cases)
+                           and (set(cases) <= SCOPE.keys() or project_cases and expected_sha)), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
+    if before.get("mode") == "project":
+        from project_qa import execute as execute_project
+        return execute_project(repo, cases, expected_sha, before)
+    require(not project_cases, "invalid selection")
     require(expected_sha is None or before["deployed_sha"] == expected_sha, "version changed before isolated checks")
     fixed = set(cases) & (set(FIXED_CASES) | {"publish-diagnostics", LOCKED_APP_CLI})
     require(not fixed or (len(cases) == 1 and expected_sha and before.get("mode") == "local"),
@@ -1876,6 +1917,11 @@ def execute(repo, cases, *, expected_sha=None):
 
 def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=None):
     plan = case_plan(repo, before["deployed_sha"])
+    with qa_matrix.use(plan):
+        return _execute_plan(repo, cases, expected_sha, before, python, modules, plan)
+
+
+def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     fixtures = plan["fixtures"] if plan else None
     needs_python = cases != [LOCKED_APP_CLI]
     private_python = cases == ["interaction-consent"] or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES)
@@ -1885,7 +1931,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
     require(base.resolve() == base, "redirected evidence directory")
     base.mkdir(parents=True, exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-mtw-isolated-"), dir=base))
-    web = [c for c in cases if c in VITEST]
+    web = [c for c in cases if (plan["suites"].get(c, {}).get("vitest") if plan else c in VITEST)]
     result = dict(suite="mtw-isolated-qa-v1", version=before, environment="isolated", cases={},
                   started_at=datetime.now(timezone.utc).isoformat(), passed=False)
     if plan:
@@ -1901,6 +1947,10 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
             paths.extend(cfg["packages"] + "/" + cfg[key] for key in ("cli", "legacy_cli"))
             if "format" in resources:
                 paths.append(policy.RESOURCES)
+            adapter = policy.adapter(repo, before["deployed_sha"], *policy.LIVE_DOKI)
+            if "cli" in adapter:
+                require(policy.revision(repo, before["deployed_sha"], policy.CLI), "Missing CLI contract")
+                paths.append(policy.CLI)
             extract_paths(repo, src, before["deployed_sha"], [*paths, qa_setup.PATH])
         else:
             extract(repo, src, before["deployed_sha"],
@@ -1964,12 +2014,13 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     with dependencies(frontend, modules, env):
                         row.update(run_h5_advisor_source_review_frontend(frontend, env, plan=plan))
                 if case == H5_ADVISOR_OFFLINE_PLAYTEST:
+                    required_titles = qa_matrix.advisor("unit_titles", H5_ADVISOR_OFFLINE_FRONTEND_CASES, plan)
                     phase = "h5-advisor-offline-vitest"
                     files = advisor_inputs(plan)["vitest"]
                     report = frontend.parent / "h5-advisor-offline-vitest.json"
                     with dependencies(frontend, modules, env):
-                        count = run_vitest(frontend, env, files, report, test_names=H5_ADVISOR_OFFLINE_FRONTEND_CASES)
-                        row.update(frontend_vitest=count, frontend_cases=list(H5_ADVISOR_OFFLINE_FRONTEND_CASES),
+                        count = run_vitest(frontend, env, files, report, test_names=required_titles)
+                        row.update(frontend_vitest=count, frontend_cases=list(required_titles),
                                    backend_browser_integration_verified=False, linux_privilege_drop_verified=False)
                         phase = "h5-advisor-offline-chromium"
                         row.update(run_h5_advisor_offline_chromium(frontend, env, plan=plan))
@@ -1978,8 +2029,9 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                         row.update(run_loopback(src, python, env))
                 if case == GUEST_PREVIEW:
                     phase = "guest-preview-dependencies"
-                    modules = modules
-                    require((modules / "@playwright/test/package.json").is_file(),
+                    binary, _ = policy.test_runner((plan or {}).get("execution", {}))
+                    package = Path(binary).relative_to("node_modules").parent
+                    require((modules / package / "package.json").is_file(),
                             "Greystone browser dependency missing")
                     phase = "guest-preview-backend-startup"
                     row.update(run_guest_preview(src, python, env, modules, row))
@@ -2885,7 +2937,7 @@ def creator_recovery_child(root, report, fixture):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-dir", type=Path, required=True)
-    parser.add_argument("--case", choices=sorted([*PYTEST, LOCKED_APP_CLI, DOKI_315_CASE]), action="append", required=True)
+    parser.add_argument("--case", action="append", required=True)
     parser.add_argument("--expected-sha", help="实测使用的完整部署 SHA，固定隔离路径及 time-binding、encounter、handover-with-cards、quest-gates-without-cards、guest-readonly-preview、browser-session-exchange、account-profile、h5-release-sod 必填")
     args = parser.parse_args()
     try:
