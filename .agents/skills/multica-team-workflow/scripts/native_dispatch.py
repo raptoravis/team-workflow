@@ -1375,6 +1375,7 @@ class NativeDispatcher:
 
     def _set_meta(self, issue_id, key, value, *, count_budget=True):
         if self.dry_run:
+            self._forecast_metadata_write(issue_id, "set", key, value)
             self._note("dry_set_meta", issue=issue_id, key=key, value=value)
             return
         if count_budget:
@@ -1459,6 +1460,7 @@ class NativeDispatcher:
 
     def _delete_meta(self, issue_id, key):
         if self.dry_run:
+            self._forecast_metadata_write(issue_id, "delete", key)
             self._note("dry_delete_meta", issue=issue_id, key=key)
             return
         self._consume_write()
@@ -3891,9 +3893,35 @@ class NativeDispatcher:
         )]
         return _evidence_digest(compact_json([ticket, seen, actors, sorted(labels - {stage}), request, fields]))
 
+    def _begin_metadata_forecast(self, item):
+        if not self.dry_run:
+            return
+        from metadata_budget import MetadataBudget
+        forecasts = getattr(self, "_metadata_forecasts", None)
+        if forecasts is None:
+            self._metadata_forecasts = forecasts = {}
+        iid = item["id"]
+        if iid in forecasts:
+            return
+        try:
+            forecasts[iid] = MetadataBudget(issue_meta(item))
+        except (ValueError, TypeError, UnicodeError):
+            forecasts[iid] = None
+        self.report.setdefault("metadata_forecast", {})[iid] = (
+            forecasts[iid].summary() if forecasts[iid] else
+            dict(estimate_only=True, status="unavailable", reason="unsupported_metadata"))
+
+    def _forecast_metadata_write(self, iid, operation, key, value=None):
+        budget = getattr(self, "_metadata_forecasts", {}).get(iid)
+        if budget is None:
+            return
+        budget.update(operation, key, value)
+        self.report["metadata_forecast"][iid] = budget.summary()
+
     def _complete_handoff(self, item, *, ticket, next_status, add_labels=(), remove_labels=(),
                           next_key=None, unassign=False, extra_meta=None, clear_meta=(), merge_poll=False):
         iid = item["id"]
+        self._begin_metadata_forecast(item)
         meta = dict(issue_meta(item))
         cur_labels = issue_labels(item)
         prior_poll = parse_json_str(meta.get("mtw_native_handoff")) if merge_poll else None

@@ -75,8 +75,20 @@ class IncidentGuidance(unittest.TestCase):
         edited["checks"].clear()
         self.assertEqual(guidance.guide("service-timeout"), original)
         self.assertEqual(guidance.guide("metadata-capacity")["topic"], "metadata-capacity")
+        self.assertEqual(guidance.guide("dependency-integrity")["topic"], "dependency-integrity")
         with self.assertRaises(ValueError):
             guidance.guide("run-arbitrary-command")
+
+    def test_explicit_dependency_guide_is_offline_and_not_automatically_injected(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        output = StringIO()
+        with patch("multica_api.cli", side_effect=AssertionError("unexpected platform access")), redirect_stdout(output):
+            guidance.main(["--topic", "dependency-integrity"])
+        result = json.loads(output.getvalue())
+        self.assertTrue(result["advisory_only"])
+        self.assertTrue(result["checks"])
+        self.assertEqual(self.topics(dict(self.packet(), cause="module_resolution")), [])
 
 
 if __name__ == "__main__":
