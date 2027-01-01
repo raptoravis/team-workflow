@@ -3757,6 +3757,14 @@ class NativeDispatcher:
         except RuntimeError as exc:
             if not self._is_metadata_capacity_error(exc):
                 raise
+            archived = False
+            if key != HUMAN_RECOVERY_KEY and HUMAN_RECOVERY_KEY not in (extra_meta or {}):
+                archived = self._archive_stale_human_recovery(item)
+                if archived is None:
+                    raise exc  # A changed issue must not enter any other reclamation path.
+                if archived:
+                    meta = dict(meta)
+                    meta.pop(HUMAN_RECOVERY_KEY, None)
             reclaim = [
                 k for k in self._reclaimable_meta_keys(
                     meta, labels, next_status=next_status, add_labels=add_labels,
@@ -3764,7 +3772,7 @@ class NativeDispatcher:
                 )
                 if k != key and k in meta
             ]
-            if reclaim and (self.dry_run or self.writes + len(reclaim) + 1 <= self.write_limit):
+            if (archived or reclaim) and (self.dry_run or self.writes + len(reclaim) + 1 <= self.write_limit):
                 for k in reclaim:
                     self._delete_meta(iid, k)
                     meta.pop(k, None)
@@ -3777,6 +3785,53 @@ class NativeDispatcher:
             if isinstance(exc, IssueMetadataCapacityError):
                 raise exc
             raise IssueMetadataCapacityError(iid, key) from exc
+
+    def _archive_stale_human_recovery(self, item):
+        """Archive an old recovery record; None means the write context changed."""
+        if self.dry_run or not self.runtime_home or self.writes + 2 > self.write_limit:
+            return False
+        meta = dict(issue_meta(item))
+        item = dict(item, metadata=meta)
+        notice = parse_json_str(meta.get(HUMAN_RECOVERY_KEY))
+        current = parse_ticket(meta.get("mtw_ticket"))
+        previous = parse_ticket(notice.get("ticket")) if isinstance(notice, dict) else None
+        claim = parse_json_str(meta.get("mtw_native_claim"))
+        if (not current or not previous or previous["since"] >= current["since"]
+                or notice.get("consume") is not True or not isinstance(claim, dict)
+                or claim.get("ticket") != current["raw"] or claim.get("state") != "assigned"
+                or claim.get("agent") != current["agent"] or claim.get("role") != current["role"]
+                or not claim.get("run_id")
+                or item.get("assignee_id") != claim.get("agent")
+                or item.get("status") not in ("in_progress", "in_review") or item.get("blocked_count")
+                or item.get("project_id") != self.project or meta.get("mtw_native_scope") != self.scope
+                or NEED_HUMAN_LABEL in issue_labels(item)
+                or any(k in meta for k in (NOTICE_KEY, "mtw_rsi_pending", "mtw_human_action"))):
+            return False
+        if self._issue_runs(item["id"], active=True) or self._check_control_safe_for_write():
+            return False
+        record = dict(scope=self.scope, issue=item["id"], ticket=current["raw"],
+                      key=HUMAN_RECOVERY_KEY, value=meta[HUMAN_RECOVERY_KEY])
+        try:
+            from resources import save
+            folder = Path(self.runtime_home) / "metadata-archive"
+            folder.mkdir(exist_ok=True)
+            if folder.resolve() != folder:
+                return False
+            name = hashlib.sha256(compact_json(record).encode("utf-8")).hexdigest()
+            path = folder / (name + ".json")
+            save(path, record)
+            if json.loads(path.read_text(encoding="utf-8")) != record:
+                return False
+        except (OSError, ValueError):
+            self._note("metadata_archive_unavailable", issue=item["id"])
+            return False
+        # An archive is evidence, never authority to clear a changed or active issue.
+        if (not self._handoff_current(item, item["status"], item.get("assignee_id"))
+                or self._issue_runs(item["id"], active=True) or self._check_control_safe_for_write()):
+            return None
+        self._delete_meta(item["id"], HUMAN_RECOVERY_KEY)
+        self._note("archived_stale_recovery", issue=item["id"], archive=name)
+        return True
 
     def _merge_poll_proof(self, item, ticket, seen):
         """Bind an interrupted close to the original unassigned poll, even after its stage label is gone."""
@@ -3895,9 +3950,13 @@ class NativeDispatcher:
         for name in actual_remove:
             self._remove_label(iid, name)
         if next_key is not None:
-            self._set_meta(iid, "mtw_next", next_key)
+            self._set_issue_meta_resilient(
+                self._get_issue(iid) if not self.dry_run else item_view, "mtw_next", next_key,
+            )
         if not already_consumed:
-            self._set_meta(iid, "mtw_consumed", ticket)
+            self._set_issue_meta_resilient(
+                self._get_issue(iid) if not self.dry_run else item_view, "mtw_consumed", ticket,
+            )
         if next_status == "done":
             handoff_doc["phase"] = "completion_submitted"
             if "poll" in handoff_doc:
