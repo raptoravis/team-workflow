@@ -97,6 +97,15 @@ class DocLint(unittest.TestCase):
             (root / "README.md").write_text("`python tools/ops.py --plan`\n", encoding="utf8")
             self.assertEqual(doc_lint.lint(root), [])
 
+    def test_self_host_cli_flags_are_known_but_unknown_flags_still_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            (root / "docs").mkdir()
+            (root / "docs/onboarding.md").write_text(
+                "`multica setup self-host --server-url API --app-url WEB --invented`\n", encoding="utf8")
+            self.assertEqual(doc_lint.lint(root),
+                             ["docs/onboarding.md: flag --invented is not defined by any script"])
+
     def test_clean_package_passes(self):
         self.assertEqual(self.lint(readme="`scripts/tool.py --beta --delta --no-notify --state-dir X`"), [])
 

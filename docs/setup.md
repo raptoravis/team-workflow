@@ -4,7 +4,7 @@ MTW 安装器管理本机执行节点和项目工作流。管理员负责共享�
 
 ## 安装前
 
-确认目标仓库已有可访问的 Git 远端和目标分支，本机可运行 `git`、Python、Multica CLI 及所选 Agent 引擎，并已获得工作区、项目的相应权限。若 CLI 尚未配置服务器，自托管环境先按 Multica CLI 的 `multica setup self-host` 接入；Cloud 由安装器交互引导或显式使用 `--setup-cloud`。登录由 CLI 打开浏览器完成，不要把 Token、密码放进命令行或文档。
+确认目标仓库已有可访问的 Git 远端和目标分支，本机可运行 `git`、Python、Multica CLI 及所选 Agent 引擎，并已获得工作区、项目的相应权限。若 CLI 尚未配置服务器，自托管环境先按[自托管成员接入](yunxing-onboarding.md)配置；Cloud 由安装器交互引导或显式使用 `--setup-cloud`。登录由 CLI 打开浏览器完成，不要把 Token、密码放进命令行或文档。
 
 安装技能包后，下面的示例在本仓库根目录运行。`<项目目录>` 是 Multica 项目的本地目录，`<目标仓库>` 是要处理的业务仓库。仓库代号由操作者选择，后续更新必须沿用同一个：
 

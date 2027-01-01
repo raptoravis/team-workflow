@@ -25,7 +25,8 @@ ROOT_BUDGET = 350
 SKILL_BODY_BUDGET = 600
 DESCRIPTION_LIMIT = 1024
 # Flags that belong to other tools, not to this package's scripts.
-EXTERNAL_FLAGS = {"--workflow-access", "--help", "--with-deps"}  # Playwright browser installation
+EXTERNAL_FLAGS = {"--workflow-access", "--help", "--with-deps", "--server-url", "--app-url"}
+# --with-deps belongs to Playwright; --server-url/--app-url belong to Multica CLI setup.
 
 # Agent instructions outside SKILL.md registrations, with an LF-normalised byte budget.
 # Human guides are not injected into agent context and have no instruction budget.
