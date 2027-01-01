@@ -17,6 +17,22 @@ import runtime_bundle
 
 
 class AvatarPalettes(unittest.TestCase):
+    def test_local_administrator_prefers_rose_for_any_account(self):
+        for owner in ("admin-a", "admin-b"):
+            config = dict(installation_mode="admin", owner=owner, agents=[dict(role="Devbot")],
+                          avatar_palettes={owner: "blue", "other": "teal"})
+            self.assertEqual(colors.worker_palette(config, [], owner), "rose")
+            self.assertEqual(config["avatar_palettes"]["other"], "teal")
+            fresh = dict(installation_mode="admin", owner=owner, agents=[dict(role="QAbot")])
+            self.assertEqual(colors.worker_palette(fresh, [], owner), "rose")
+            member = dict(installation_mode="member", owner=owner, agents=[dict(role="Devbot")],
+                          avatar_palettes={owner: "blue"})
+            self.assertEqual(colors.worker_palette(member, [], owner), "blue")
+        collision = dict(installation_mode="admin", owner="admin-a", agents=[dict(role="Devbot")],
+                         avatar_palettes={"admin-a": "blue", "other": "rose"})
+        with self.assertRaisesRegex(ValueError, "already assigned"):
+            colors.worker_palette(collision, [], "admin-a")
+
     def test_existing_accounts_keep_colors_after_new_accounts_and_display_name_changes(self):
         previous = colors.assign_palettes(["uuid-a", "uuid-b"])
         extended = colors.assign_palettes(["new-user", "uuid-b", "uuid-a"], previous)

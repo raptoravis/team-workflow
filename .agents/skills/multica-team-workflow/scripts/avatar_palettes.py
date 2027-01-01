@@ -4,6 +4,7 @@ import hashlib
 
 
 WORKER_ROLES = ("Devbot", "Reviewbot", "Verifybot", "QAbot")
+ADMIN_PALETTE = "rose"
 PALETTES = {
     "blue": ("海蓝", "#2563EB"), "teal": ("青绿", "#0F766E"),
     "violet": ("紫罗兰", "#7C3AED"), "rose": ("玫红", "#E11D48"),
@@ -14,7 +15,7 @@ PALETTES = {
 }
 
 
-def assign_palettes(owner_ids, previous=None):
+def assign_palettes(owner_ids, previous=None, *, preferred=None):
     """Preserve prior account assignments and use a different preset for every new account."""
     if previous is None:
         previous = {}
@@ -24,6 +25,13 @@ def assign_palettes(owner_ids, previous=None):
             or len(set(previous.values())) != len(previous)):
         raise ValueError("Invalid or conflicting user avatar palette assignments")
     assigned = dict(previous)
+    if preferred is not None:
+        preferred_owner, palette = preferred
+        if (not isinstance(preferred_owner, str) or not preferred_owner or palette not in PALETTES):
+            raise ValueError("Invalid preferred user avatar palette")
+        if palette in (value for key, value in assigned.items() if key != preferred_owner):
+            raise ValueError("Preferred user avatar palette is already assigned to another account")
+        assigned[preferred_owner] = palette
     choices = tuple(PALETTES)
     for owner in owner_ids:
         if not isinstance(owner, str) or not owner:
@@ -54,6 +62,8 @@ def worker_palette(config, existing, owner):
     ordered = sorted(joined, key=lambda user_id: (joined[user_id], user_id))
     if owner not in ordered:
         ordered.append(owner)
-    assigned = assign_palettes(ordered, config.get("avatar_palettes"))
+    preferred = ((owner, ADMIN_PALETTE) if config.get("installation_mode") == "admin"
+                 and config.get("owner") == owner else None)
+    assigned = assign_palettes(ordered, config.get("avatar_palettes"), preferred=preferred)
     config["avatar_palettes"] = assigned
     return assigned[owner]
