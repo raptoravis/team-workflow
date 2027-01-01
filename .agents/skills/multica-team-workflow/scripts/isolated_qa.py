@@ -2400,6 +2400,17 @@ def run_migration_guidance(src, backend, python, env, row):
     row["passed"] = "failure" not in row
 
 
+def _h5_fixture_root(root):
+    if os.name != "nt":
+        return root
+    # Candidate artifact paths include generated IDs and content digests.
+    # Keep long paths within the same audited, disposable run directory.
+    path = str(root)
+    if path.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + path[2:])
+    return Path("\\\\?\\" + path)
+
+
 def check_h5_package_snapshot(src):
     """Run the candidate file service in a guarded child, without HTTP or real identities."""
     import unittest
@@ -2408,6 +2419,8 @@ def check_h5_package_snapshot(src):
 
     root = src.parent
     require(src.name == "src" and root.name.startswith("run-"), "invalid H5 snapshot")
+    root = _h5_fixture_root(root)
+    src = root / src.name
     frontend = src / qa_project.layout(src)["frontend"] / "internal-worlds"
     require(frontend.resolve() == frontend and (frontend / "test_h5.py").is_file(), "missing H5 fixture")
     tempfile.tempdir = str(root)
