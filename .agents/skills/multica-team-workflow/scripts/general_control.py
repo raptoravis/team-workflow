@@ -302,13 +302,18 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=No
     runs = api("issue", "runs", item["id"])
     require(isinstance(runs, list) and runs and all(r["issue_id"] == item["id"] and r["status"] in RUN_TERMINAL for r in runs),
             "原单仍有活动或未知 Run")
-    last = max(runs, key=lambda r: time_of(r["created_at"]))
+    from engineering_runs import handoff_run
+    last, questions = handoff_run(api, item, claim, runs,
+                                 allow_questions=stage in {"mtw:review:pending", "mtw:verify:stage-1"}
+                                 and meta.get("mtw_result") == ticket + ":human")
     require(last["id"] == claim["run_id"] and last["agent_id"] == claim["agent"] and (last["status"] == "completed" or exhausted),
             "最近 Run 与原人工交接不符")
     plan = dict(action="unblock", target=item["id"], identifier=item["identifier"], revision=item["revision"],
                 label=flags[0] if not queued else None, run=last["id"], lane=lane, status=item["status"], owner=item.get("assignee_id"),
                 ticket=digest(ticket), evidence=evidence,
                 resume_status="todo" if rework_on else "in_review" if stage else "todo", stage=stage)
+    if questions:
+        plan["readonly_question_runs"] = questions
     if rework_on:
         stage_labels = [lab["id"] for lab in item["labels"] if lab["name"] == stage]
         require(len(stage_labels) == 1 and stage_labels[0], "返工需要唯一的阶段标签")

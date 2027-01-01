@@ -132,6 +132,8 @@ def template(name: str) -> str:
         content += ("drain 期间停止探索新问题和建单，继续正常调度已有工单直至完成。"
                     "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n")
     if name == "multica-devbot-fixer":
+        content += ("\n功能单创建工作树前按上下文 acceptance_preparation 填树外 JSON，preflight 加 --acceptance-file；缺资源先做不受影响部分，恢复后更新，缺失不得提审。"
+                    "共享 rework_checklist 有 open 项时，submit review 加 --checklist-file，按 rework_resolution 填原 ID、共同根因和所有原样例及同类变体实测证据。\n")
         content += (
             "优化单按上述差分规则验收指定回归套件。标准检查 ok=true、其余必测和逐项差分均通过时直接报 review，"
             "有既有失败时在 --action submit 加 --baseline-report 和 --expected-tree TREE，"
@@ -149,6 +151,7 @@ def template(name: str) -> str:
             "合并只读命令，等待后台命令时禁止输出多余“正在等待”中间回合以节省上下文 Token。\n"
         )
     if name == "multica-reviewbot-reviewer":
+        content += "\n沿用 acceptance 与 rework_checklist；submit reject 必须加 --checklist-file，按 rework_report 一次列全已知阻塞、相邻入口及未测范围，同类失败沿用原 ID。\n"
         content += (
             "优化单指定套件有失败时，核对 mtw_differential、候选和 Dev 两轮逐项明细，检查原始断言、未执行路径和覆盖范围。"
             "不因无关且稳定的既有失败退回。漏项、弱化、新增、恶化或证据不足报 reject，独立复测交 Verify。\n"

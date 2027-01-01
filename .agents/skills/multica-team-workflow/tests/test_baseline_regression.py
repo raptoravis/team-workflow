@@ -836,7 +836,10 @@ class BaselineRegression(unittest.TestCase):
         self.meta.pop("mtw_result", None)
         fail_file = self.spec.parent / "fail_reply.md"
         fail_file.write_text("新增失败，退回修复\n", encoding="utf8")
-        fres = self.worker.report_failure(self.ticket, "reject", comment_file=fail_file)
+        from test_work_handoff import finding
+        checklist_file = self.spec.parent / "findings.json"
+        checklist_file.write_text(json.dumps(finding()), encoding="utf-8")
+        fres = self.worker.report_failure(self.ticket, "reject", comment_file=fail_file, checklist_file=checklist_file)
         self.assertTrue(fres["ok"])
         self.assertTrue(fres["comment_posted"])
         self.assertEqual([e[0] for e in events], ["comment", "mtw_result"])

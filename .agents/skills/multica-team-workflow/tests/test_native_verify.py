@@ -623,6 +623,11 @@ class NativeVerifyTests(unittest.TestCase):
                 args = ["--action", "report-failure", "--ticket", ticket, "--outcome", outcome,
                         "--workspace", WS, "--project", PROJ, "--repository", REPO, "--branch", BRANCH,
                         "--agent", VER_ID, "--tech-lead", TECH_LEAD, "--issue", ISSUE_ID]
+                if outcome in ("reject", "regression"):
+                    from test_work_handoff import finding
+                    checklist = Path(tmp) / "findings.json"
+                    checklist.write_text(json.dumps(finding()), encoding="utf-8")
+                    args += ["--checklist-file", str(checklist)]
                 with patch.object(nv, "VerifyIO", return_value=io), patch("builtins.print") as output:
                     self.assertEqual(nv.main(args), 0)
                     self.assertTrue(json.loads(output.call_args.args[0])["ok"])

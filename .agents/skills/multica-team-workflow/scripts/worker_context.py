@@ -296,6 +296,10 @@ def context(cli, args):
         else:
             result["control_unavailable"] = True
     result.update(compact_metadata(meta, result["claim"]))
+    if args.role in ("dev", "review"):
+        import work_handoff
+        result.update(work_handoff.context(item))
+        result.update(work_handoff.guidance(args.role, item))
     paths = sorted(_paths(item))
     if paths:
         delta = json.loads(meta["mtw_candidate_files"]).get("rework")

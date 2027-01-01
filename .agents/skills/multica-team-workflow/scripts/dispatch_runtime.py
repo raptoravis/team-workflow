@@ -772,13 +772,25 @@ def _record_dev_candidate(cli, item, meta, ticket, base, expected_tree=None, *, 
     return candidate, fresh
 
 
-def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=None, review_input=None, now=None):
+def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=None, review_input=None, acceptance_file=None, now=None):
     """Verify active Dev/Review claim and atomically record + read back preflight (and review_input)."""
     if status not in ("ready", "blocked"):
         raise ValueError("Invalid preflight status")
     item, meta, claim, run = _verify_worker_assignment(cli, iid, ticket, role, agent)
     if str(meta.get("mtw_result", "")).startswith(ticket + ":") or ticket_actions(meta, ticket):
         raise ValueError("Ticket already reported or waiting for intervention")
+    import work_handoff
+    if acceptance_file is not None:
+        if role != "dev" or "mtw:type:feature" not in issue_labels(item):
+            raise ValueError("--acceptance-file requires a feature Dev preflight")
+        plan = _handoff_file(meta, acceptance_file)
+        value = work_handoff.preparation(item, ticket, run, plan)
+        fresh = _set_and_verify_meta(cli, iid, work_handoff.ACCEPTANCE, value)
+        _, meta, bound, _, _ = verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
+                                                   expected_run_id=run, forbid_result=True)
+        if bound != claim:
+            raise ValueError("Worker assignment changed during acceptance preparation")
+        item = fresh
     if role == "review":
         cand = claim.get("input") if review_input in (None, "", "auto") else review_input
         if not cand or cand != meta.get("mtw_candidate") or cand != claim.get("input"):
@@ -787,6 +799,10 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
     if observed and execution_registry.can_observe(claim):
         execution_registry.observe(cli, item, claim, observed["capabilities"])
     reasons = list(reasons or [])
+    if (role == "dev" and "mtw:type:feature" in issue_labels(item) and not (observed and observed["missing"])
+            and work_handoff.prepared(item) is None):
+        status = "blocked"
+        reasons.append("missing_acceptance_preparation")
     if observed and observed["missing"]:
         status = "blocked"
         reasons.extend("execution_environment:" + gap for gap in observed["missing"])
@@ -806,6 +822,8 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
     )
     fresh = _set_and_verify_meta(cli, iid, "mtw_native_preflight", payload)
     result = dict(action="preflight", role=role, ticket=ticket, run=run, status=status)
+    result.update(work_handoff.context(item))
+    result.update(work_handoff.guidance(role, item))
     if observed:
         result["execution_environment"] = observed
     # The metadata acknowledgement is a fresh issue snapshot. Reuse it to
@@ -823,6 +841,14 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
         _set_and_verify_meta(cli, iid, "mtw_review_input", val)
         result["review_input"] = val
     return result
+
+
+def _handoff_file(meta, path):
+    import work_handoff
+    body = _read_submit_comment(meta, path)
+    if body is None or len(body.encode("utf-8")) > work_handoff.LIMIT:
+        raise ValueError("Invalid handoff file size")
+    return json.loads(body)
 
 
 def _read_submit_comment(meta, comment_file):
@@ -959,6 +985,7 @@ def worker_submit(
     qa_restart_safe=False,
     comment_file=None,
     baseline_report=None,
+    checklist_file=None,
     now=None,
     home=None,
 ):
@@ -974,6 +1001,8 @@ def worker_submit(
     allowed = outcomes_by_role.get(role, ())
     if outcome not in allowed:
         raise ValueError(f"Invalid {role} outcome: {outcome}")
+    if checklist_file is not None and (role, outcome) not in (("dev", "review"), ("review", "reject")):
+        raise ValueError("--checklist-file requires Dev review or Review reject")
     if baseline_report is not None and (role != "dev" or outcome != "review" or not comment_file):
         raise ValueError("--baseline-report requires Dev review and --comment-file")
     if human_action is not None and human_action not in _HUMAN_ACTION_CODES:
@@ -1010,6 +1039,23 @@ def worker_submit(
     now = now or datetime.now(timezone.utc)
 
     comment_body = _read_submit_comment(meta, comment_file)
+    import work_handoff
+    checklist_value = None
+    checklist_payload = _handoff_file(meta, checklist_file) if checklist_file else None
+    if role == "dev" and outcome == "review":
+        work_handoff.require_ready(item)
+        if any(row["status"] == "open" for row in work_handoff.checklist(item)["items"]):
+            if checklist_payload is None:
+                raise ValueError("Open findings require --checklist-file with root cause and regression evidence")
+        if checklist_payload is not None:
+            # Validate the complete resolution before touching the candidate.
+            work_handoff.update(item, checklist_payload, ticket, "pending", resolving=True)
+    if role == "review" and outcome == "reject":
+        if checklist_payload is None:
+            raise ValueError("Review reject requires --checklist-file; use the preflight rework_report schema")
+        if claim.get("input") != meta.get("mtw_candidate"):
+            raise ValueError("Review candidate changed before rejection")
+        checklist_value = work_handoff.update(item, checklist_payload, ticket, claim["input"])
     candidate_val = None
     reviewed_val = None
     attachments = []
@@ -1020,9 +1066,12 @@ def worker_submit(
         if base:
             candidate_val, _ = _record_dev_candidate(cli, item, meta, ticket, base, expected_tree,
                                                      baseline_report=baseline_report)
+            if role == "dev" and checklist_payload is not None:
+                checklist_value = work_handoff.update(item, checklist_payload, ticket, candidate_val, resolving=True)
             if role == "dev" and outcome == "review" and comment_body is not None:
                 comment_body = _attach_candidate_patch(candidate_val, comment_body, attachments)
     elif role == "review" and outcome == "approved":
+        work_handoff.require_resolved(item)
         expected_input = f"{ticket}:{claim.get('input')}"
         if (not claim.get("input") or meta.get("mtw_candidate") != claim.get("input")
                 or meta.get("mtw_review_input") != expected_input):
@@ -1050,6 +1099,10 @@ def worker_submit(
     if human_action:
         _set_and_verify_meta(cli, iid, "mtw_human_action", f"{ticket}:{human_action}")
 
+    if checklist_value is not None:
+        fresh = _set_and_verify_meta(cli, iid, work_handoff.CHECKLIST, checklist_value)
+        verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
+                            expected_run_id=run, forbid_result=True)
     result_val = f"{ticket}:{outcome}"
     fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body, run, attachments)
 
@@ -1062,6 +1115,9 @@ def worker_submit(
     if ticket_actions(current, ticket) != expected_actions:
         raise ValueError("Human request changed during submission")
     if (bound.get("stage") != claim.get("stage") or bound.get("input") != claim.get("input")
+            or (role == "review" and current.get("mtw_candidate") != claim.get("input"))
+            or (checklist_value is not None and current.get(work_handoff.CHECKLIST) != checklist_value)
+            or (role == "dev" and outcome == "review" and current.get(work_handoff.ACCEPTANCE) != meta.get(work_handoff.ACCEPTANCE))
             or (candidate_val and current.get("mtw_candidate") != candidate_val)
             or (reviewed_val and (current.get("mtw_candidate") != bound["input"]
                                   or current.get("mtw_review_input") != reviewed_val
@@ -1182,10 +1238,16 @@ if __name__ == "__main__":
     parser.add_argument("--qa-retry-reason", choices=qa_paths.RETRY_ACTIONS)
     parser.add_argument("--qa-restart-safe", action="store_true", help="All attempts were read-only, no account state to preserve")
     parser.add_argument("--comment-file")
+    parser.add_argument("--acceptance-file", help="Feature acceptance preparation JSON, before development")
+    parser.add_argument("--checklist-file", help="Shared finding or resolution JSON")
     parser.add_argument("--baseline-report", help="Repeated differential suite results for Dev review")
     args = parser.parse_args()
     if args.baseline_report is not None and args.action != "submit":
         parser.error("--baseline-report requires --action submit")
+    if args.acceptance_file is not None and args.action != "preflight":
+        parser.error("--acceptance-file requires --action preflight")
+    if args.checklist_file is not None and args.action != "submit":
+        parser.error("--checklist-file requires --action submit")
     multica_api.workspace_id.set(args.workspace)
     multica_api.profile.set(args.profile)
     if args.action == "wake":
@@ -1195,7 +1257,7 @@ if __name__ == "__main__":
             parser.error("--role and --agent are required for --action preflight")
         result = worker_preflight(
             multica_api.cli, args.issue, args.ticket, args.role, args.agent,
-            status=args.status, reasons=args.reason, review_input=args.review_input,
+            status=args.status, reasons=args.reason, review_input=args.review_input, acceptance_file=args.acceptance_file,
         )
     else:
         if not args.role or not args.agent or not args.outcome:
@@ -1205,5 +1267,6 @@ if __name__ == "__main__":
             base=args.base, expected_tree=args.expected_tree,
             human_action=args.human_action, qa_action=args.qa_action, comment_file=args.comment_file,
             baseline_report=args.baseline_report, qa_retry_reason=args.qa_retry_reason, qa_restart_safe=args.qa_restart_safe,
+            checklist_file=args.checklist_file,
         )
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

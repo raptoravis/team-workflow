@@ -330,6 +330,22 @@ class DecisionResume(unittest.TestCase):
         self.unblock.return_value = dict(run="final", stage="mtw:review:pending")
         self.assertIsNone(self.plan())
 
+    def test_text_only_comment_run_does_not_replace_the_original_engineering_handoff(self):
+        self.item["workspace_id"] = self.d.workspace
+        question = dict(self.run, id="question", trigger_comment_id="question-comment",
+                        created_at="2026-12-18T11:40:00Z", completed_at="2026-12-18T11:41:00Z")
+        self.io.runs[self.item["id"]].append(question)
+        original = self.io.cli
+        message = dict(task_id="question", issue_id=self.item["id"], seq=1, type="assistant", content="等待恢复复验。")
+        def cli(*args, **kwargs):
+            if args[:2] == ("issue", "run-messages"):
+                return [message]
+            return original(*args, **kwargs)
+        with patch.object(self.io, "cli", side_effect=cli):
+            self.assertEqual(self.plan(), (th.DECISION, f"{self.ticket}|c1"))
+            message["type"] = "tool_use"
+            self.assertIsNone(self.plan())
+
     def test_other_holds_and_changed_state_stop_the_resume(self):
         for target, change in ((self.item, dict(assignee_id="someone")), (self.item, dict(blocked_count=1)),
                                (self.item, dict(status="done")),
