@@ -13,6 +13,7 @@ import test_qa_paths as f
 import native_dispatch as nd
 import qa_paths
 import isolated_qa as runner
+from qa_setup_fixture import write_setup
 
 
 class Sandbox(unittest.TestCase):
@@ -49,6 +50,9 @@ class Sandbox(unittest.TestCase):
     def test_private_matrix_installer_is_frozen_bounded_and_does_not_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);backend=root/'src/backend';backend.mkdir(parents=True)
+            write_setup(backend.parent, **{"isolated-backend": [
+                {"argv": ["uv", "sync", "--frozen", "--python", "3.12", "--link-mode=copy"], "timeout": 240}
+            ]})
             lock=backend/'uv.lock';lock.write_bytes(b'locked')
             python=root/'matrix-venv'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
             def install(args,cwd,env,timeout):

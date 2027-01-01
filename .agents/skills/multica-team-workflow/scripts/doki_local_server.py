@@ -23,6 +23,7 @@ import time
 import uuid
 import zipfile
 
+import qa_setup
 from installation_lock import lock_root
 from resources import save
 from runtime_bundle import installed_home
@@ -688,7 +689,7 @@ def _prune_backend_venvs(root, state):
         if snap_str:
             snap = Path(snap_str)
             if (snap / "backend").is_dir():
-                lh = _sha256_files([snap / "backend" / "uv.lock", snap / "backend" / "pyproject.toml"])
+                lh = _backend_hash(snap)
                 referenced.add(f"backend-venv-{lh[:16]}")
     latest_venv = state.get("latest_backend_venv") if isinstance(state, dict) else None
     keep = set(referenced)
@@ -900,41 +901,44 @@ def _venv_python(venv_dir):
     return venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+def _backend_hash(snapshot):
+    return _sha256_files([snapshot / qa_setup.PATH, snapshot / "backend/uv.lock", snapshot / "backend/pyproject.toml"])
+
+
 def _ensure_backend_venv(root, snapshot, repo):
+    attempts = qa_setup.commands(snapshot, "server-backend", "uv", limit=2, max_timeout=300)
     deps_root = root / "deps"
     deps_root.mkdir(parents=True, exist_ok=True)
-    lock_hash = _sha256_files([snapshot / "backend" / "uv.lock", snapshot / "backend" / "pyproject.toml"])
+    lock_hash = _backend_hash(snapshot)
     venv_dir = deps_root / f"backend-venv-{lock_hash[:16]}"
     stamp = venv_dir / "ready.sha256"
     python_exe = _venv_python(venv_dir)
     if python_exe.is_file() and stamp.is_file() and stamp.read_text(encoding="ascii").strip() == lock_hash:
         return python_exe
-    uv = shutil.which("uv")
+    first_argv, _ = attempts[0]
+    uv = shutil.which(first_argv[0])
     if uv:
         env = _clean_tool_env()
         env["UV_PROJECT_ENVIRONMENT"] = str(venv_dir)
-        for cmd in (
-            [uv, "sync", "--frozen", "--link-mode=copy"],
-            [uv, "sync", "--link-mode=copy"],
-        ):
+        for argv, timeout in attempts:
             res = subprocess.run(
-                cmd,
+                [uv, *argv[1:]],
                 cwd=snapshot / "backend",
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=300,
+                timeout=timeout,
                 creationflags=_no_window_flags(),
             )
             if res.returncode == 0 and python_exe.is_file():
                 stamp.parent.mkdir(parents=True, exist_ok=True)
                 stamp.write_text(lock_hash, encoding="ascii")
                 return python_exe
-    # Fallback: reuse an existing checkout venv read-only if uv sync is unavailable.
+    # Only borrow an environment for the same dependency and setup inputs.
     for checkout in _candidate_checkouts(repo):
         py = _venv_python(checkout / "backend" / ".venv")
-        if py.is_file():
+        if py.is_file() and _backend_hash(checkout) == lock_hash:
             return py
     raise ValueError("Unable to prepare backend Python environment for local server")
 
@@ -959,7 +963,7 @@ def _page_ok(port, path="/", *, timeout=30):
 def _frontend_deps_files(root_dir):
     """Manifests that determine third-party npm packages (workspace packages are rebound separately)."""
     fe = root_dir / "frontend"
-    files = [fe / "package.json", fe / "package-lock.json"]
+    files = [root_dir / qa_setup.PATH, fe / "package.json", fe / "package-lock.json"]
     pkgs_root = root_dir / "packages"
     if pkgs_root.is_dir():
         for pkg_dir in sorted(pkgs_root.iterdir()):
@@ -973,7 +977,7 @@ def _frontend_deps_files(root_dir):
 
 def _frontend_lock_files(root_dir):
     fe = root_dir / "frontend"
-    files = [fe / "package.json", fe / "package-lock.json"]
+    files = [root_dir / qa_setup.PATH, fe / "package.json", fe / "package-lock.json"]
     sdk_dir = root_dir / "packages" / "dokiworlds-ext-sdk"
     pkg_json = sdk_dir / "package.json"
     files.append(pkg_json)
@@ -1102,6 +1106,7 @@ def _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash):
 
 
 def _ensure_frontend_modules(root, snapshot, repo):
+    (argv, timeout), = qa_setup.commands(snapshot, "server-frontend", "npm", max_timeout=480)
     fe = snapshot / "frontend"
     nm = fe / "node_modules"
     stamp = fe / ".mtw-node-modules.sha256"
@@ -1169,13 +1174,13 @@ def _ensure_frontend_modules(root, snapshot, repo):
     # Tier 3: fallback to clean npm ci when no matching local node_modules is available.
     env = _clean_tool_env()
     res = subprocess.run(
-        _npm_command(["ci", "--prefer-offline", "--no-audit", "--no-fund"]),
+        _npm_command(argv[1:]),
         cwd=fe,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=480,
+        timeout=timeout,
         creationflags=_no_window_flags(),
     )
     if res.returncode == 0 and next_bin.is_file():
@@ -1239,20 +1244,12 @@ def _prepare_snapshot(root, repo, sha):
 def _run_frontend_predev(snapshot):
     frontend = snapshot / "frontend"
     env = _clean_tool_env()
-    for rel in ("scripts/generate-gameplay-i18n-slice.mjs", "scripts/generate-world-first-screen-css.mjs"):
-        script = frontend / rel
-        if script.is_file():
-            subprocess.run(
-                ["node", str(script)],
-                cwd=frontend,
-                env=env,
-                check=True,
-                timeout=60,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=_no_window_flags(),
-            )
+    for argv, timeout in qa_setup.commands(snapshot, "frontend-assets", "assets", limit=8):
+        subprocess.run(
+            argv, cwd=frontend, env=env, check=True, timeout=timeout,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=_no_window_flags(),
+        )
     stale_cache = frontend / ".next-run-all"
     if stale_cache.exists():
         shutil.rmtree(stale_cache, ignore_errors=True)
