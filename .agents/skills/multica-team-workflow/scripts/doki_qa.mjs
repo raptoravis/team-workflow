@@ -148,6 +148,198 @@ export function qaPlaywright(repo, server) {
   return createRequire(server?.frontendPackage || resolve(repo, server?.settings?.frontend ?? 'frontend', server?.settings?.manifest ?? 'package.json'))('playwright')
 }
 
+const creatorBotsPath = '/api/creator/bots'
+const creatorWorkbench = '/create/bot'
+
+function creatorBotSkillFilesMatch(skill, content, file) {
+  return skill?.content === content && skill.fileCount === 2 && skill.files?.length === 1 &&
+    skill.files[0].path === file.path && skill.files[0].content === file.content
+}
+
+export async function runCreatorBotSkillsBrowser(config, setPhase) {
+  const { frontend, sha, accounts, bot, skillFile } = config
+  if (!Number.isInteger(frontend) || frontend < 1024 || frontend > 65535 ||
+      !/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid creator skills fixture')
+  const origin = 'http://127.0.0.1:' + frontend
+  const observations = { page_errors: 0, console_errors: 0, unexpected_http_errors: 0 }
+  const { chromium } = qaPlaywright(undefined, config)
+  const expectedDenial = creatorBotsPath + '/' + encodeURIComponent(bot.id) + '/clone'
+  const equal = (condition) => { if (!condition) throw Error('Creator skills observation failed') }
+  setPhase('workbench-startup')
+  const deadline = Date.now() + 85000
+  while (true) {
+    try {
+      const reply = await fetch(origin + creatorWorkbench, {
+        redirect: 'error', signal: AbortSignal.timeout(10000),
+      })
+      await reply.body?.cancel()
+      if (reply.ok) break
+    } catch { /* The snapshot frontend may still be compiling. */ }
+    if (Date.now() >= deadline) throw Error('Creator workbench unavailable')
+    await new Promise(resolveReady => setTimeout(resolveReady, 500))
+  }
+
+  setPhase('chromium-startup')
+  const browser = await chromium.launch({
+    args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND'],
+  })
+  try {
+    setPhase('identities')
+    const roles = ['owner', 'collaborator', 'outsider']
+    equal(new Set(roles.map(role => accounts[role].uid)).size === roles.length)
+    const open = async role => {
+      const { uid, user, session, token, cookie } = accounts[role]
+      const context = await browser.newContext({
+        locale: 'en-US', serviceWorkers: 'block',
+        storageState: {
+          cookies: [
+            { name: cookie, value: token, domain: '127.0.0.1', path: '/api',
+              httpOnly: true, secure: true, sameSite: 'Strict', expires: -1 },
+            { name: 'NEXT_LOCALE', value: 'en', domain: '127.0.0.1', path: '/',
+              httpOnly: false, secure: false, sameSite: 'Lax', expires: -1 },
+          ],
+          origins: [{ origin, localStorage: [
+            { name: 'dokiworlds:session-snapshot', value: JSON.stringify({ sessionId: session, user }) },
+          ] }],
+        },
+      })
+      await context.route('**/*', route => {
+        const req = route.request()
+        const url = new URL(req.url())
+        const read = ['GET', 'HEAD'].includes(req.method())
+        const write = req.method() === 'POST'
+          ? url.pathname === creatorBotsPath + '/skills' ||
+            url.pathname === creatorBotsPath + '/skills/upload-zip' || url.pathname === expectedDenial ||
+            /^\/api\/creator\/bots\/runtimes\/[^/]+\/local-skills\/import$/.test(url.pathname)
+          : ['PUT', 'PATCH'].includes(req.method()) &&
+            (url.pathname === creatorBotsPath + '/' + bot.id ||
+              /^\/api\/creator\/bots\/skills\/[^/]+$/.test(url.pathname))
+        return url.origin === origin && (read || write) ? route.continue() : route.abort('blockedbyclient')
+      })
+      const page = await context.newPage()
+      page.setDefaultTimeout(15000)
+      let checkingDenial = false
+      page.on('pageerror', () => { observations.page_errors++ })
+      page.on('console', message => {
+        if (message.type() !== 'error') return
+        if (checkingDenial && message.location().url === origin + expectedDenial &&
+            /^Failed to load resource: the server responded with a status of 403\b/.test(message.text())) return
+        observations.console_errors++
+      })
+      page.on('response', response => {
+        if (response.status() < 400) return
+        if (checkingDenial && response.status() === 403 && response.url() === origin + expectedDenial &&
+            response.request().method() === 'POST') return
+        observations.unexpected_http_errors++
+      })
+      const request = (path, method = 'GET') => page.evaluate(async ({ path, method, session }) => {
+        const response = await fetch(path, { method, headers: { Authorization: 'DokiSession ' + session } })
+        return { status: response.status, data: await response.json() }
+      }, { path, method, session })
+      const reply = await page.goto(origin + creatorWorkbench, { waitUntil: 'domcontentloaded' })
+      equal(reply?.ok())
+      await page.getByTestId('creator-bot-workbench').waitFor()
+      const me = await request('/api/auth/me')
+      equal(me.status === 200 && String(me.data.id) === uid)
+      return { page, request, expectDenial: () => { checkingDenial = true } }
+    }
+    const observed = async (page, path, method, status, act) => {
+      const [response] = await Promise.all([
+        page.waitForResponse(res => new URL(res.url()).pathname === path && res.request().method() === method),
+        act(),
+      ])
+      equal(response.status() === status)
+      return response.json()
+    }
+    const owner = await open('owner')
+    const { page } = owner
+    setPhase('online-create')
+    await page.getByTestId('open-bot-settings-button').click()
+    const modal = page.getByTestId('bot-settings-modal')
+    await modal.getByRole('button', { name: 'Skills', exact: true }).click()
+    const saveSkill = modal.getByRole('button', { name: 'Save Skill', exact: true })
+    const editor = modal.locator('textarea')
+    await modal.getByTestId('new-custom-skill-button').click()
+    const createdText = '---\nname: mtw-online\ndescription: Created online.\n---\n# Created online\n'
+    await editor.fill(createdText)
+    const created = await observed(page, creatorBotsPath + '/skills', 'POST', 201, () => saveSkill.click())
+    equal(created.skill.slug === 'mtw-online' && created.skill.content === createdText)
+    await modal.getByTestId('custom-skill-row-mtw-online').waitFor()
+
+    setPhase('zip')
+    const zip = await observed(page, creatorBotsPath + '/skills/upload-zip', 'POST', 201,
+      () => modal.getByTestId('upload-skill-zip-input').setInputFiles(config.zipPath))
+    const zipContent = '---\nname: mtw-dialogue\ndescription: QA dialogue.\n---\n# QA dialogue\n'
+    equal(creatorBotSkillFilesMatch(zip.skill, zipContent, skillFile))
+    const zipRow = modal.getByTestId('custom-skill-row-mtw-dialogue')
+    await zipRow.waitFor()
+
+    setPhase('online-edit')
+    await zipRow.getByRole('button', { name: 'Edit Skill', exact: true }).click()
+    await modal.getByText(skillFile.path, { exact: true }).waitFor()
+    const editedText = zipContent.replace('QA dialogue.', 'Edited dialogue.')
+    await editor.fill(editedText)
+    const edited = await observed(page, creatorBotsPath + '/skills/' + zip.skill.id, 'PUT', 200, () => saveSkill.click())
+    equal(creatorBotSkillFilesMatch(edited.skill, editedText, skillFile))
+
+    setPhase('local-import')
+    const ownerBoot = await owner.request(creatorBotsPath + '/bootstrap')
+    equal(ownerBoot.status === 200 && ownerBoot.data.runtimes.length === 1)
+    const { id: runtime } = ownerBoot.data.runtimes[0]
+    const imported = await observed(page, creatorBotsPath + '/runtimes/' + runtime + '/local-skills/import',
+      'POST', 201, () => modal.getByTestId('import-local-skill-mtw-local-skill').click())
+    const localText = '---\nname: mtw-local-skill\ndescription: Imported local skill (mtw-local-skill).\n---\n\n# MTW local skill\n'
+    equal(creatorBotSkillFilesMatch(imported.skill, localText, skillFile))
+    await modal.getByTestId('custom-skill-row-mtw-local-skill').waitFor()
+
+    setPhase('share')
+    for (const skill of [created.skill, edited.skill, imported.skill]) {
+      await modal.getByTestId('custom-skill-row-' + skill.slug).getByRole('checkbox').check()
+    }
+    const saved = await observed(page, creatorBotsPath + '/' + bot.id, 'PATCH', 200,
+      () => modal.getByRole('button', { name: 'Save Changes', exact: true }).click())
+    await modal.waitFor({ state: 'hidden' })
+    equal(saved.bot.accessScope === 'project' && saved.bot.envEntries.length === 1 &&
+      saved.bot.customArgs.length === 1 && saved.bot.mcpConfig.servers.length === 1)
+
+    setPhase('outsider')
+    const outsider = await open('outsider')
+    const hidden = await outsider.request(creatorBotsPath + '/bootstrap')
+    equal(hidden.status === 200 && hidden.data.sharedBots.length === 0)
+    await outsider.page.getByTestId('create-first-bot-button').waitFor()
+    equal(await outsider.page.getByTestId('shared-project-bots-panel').count() === 0)
+    outsider.expectDenial()
+    equal((await outsider.request(expectedDenial, 'POST')).status === 403)
+
+    setPhase('clone')
+    const collaborator = await open('collaborator')
+    const cloned = await observed(collaborator.page, expectedDenial, 'POST', 201,
+      () => collaborator.page.getByTestId('clone-shared-bot-' + bot.id).click())
+    equal(['name', 'description', 'avatar'].every(key => cloned.bot[key] === saved.bot[key]) &&
+      JSON.stringify(cloned.bot.conversationStarters) === JSON.stringify(saved.bot.conversationStarters))
+    const boot = await collaborator.request(creatorBotsPath + '/bootstrap')
+    const copiedIds = cloned.bot.skillsConfig.customSkillIds
+    const sourceSkills = [created.skill, edited.skill, imported.skill]
+    equal(boot.status === 200 && copiedIds.length === sourceSkills.length)
+    for (const source of sourceSkills) {
+      const copied = boot.data.customSkills.find(skill => skill.slug === source.slug && copiedIds.includes(skill.id))
+      equal(copied && copied.id !== source.id && copied.content === source.content &&
+        copied.fileCount === source.fileCount && JSON.stringify(copied.files) === JSON.stringify(source.files))
+    }
+    equal(cloned.bot.accessScope === 'private' && cloned.bot.envEntries.length === 0 &&
+      cloned.bot.customArgs.length === 0 && cloned.bot.mcpConfig.servers.length === 0)
+
+    setPhase('observations')
+    return { sha, online_create: true, zip_files: true, online_edit: true, local_import: true,
+      outsider_invisible: true, outsider_denied: true, collaborator_clone: true,
+      persona_and_skill_copied: true, private_settings_stripped: true, ...observations }
+  } finally {
+    await browser.close()
+  }
+}
+
+
+
 const pairedH5Page = '/internal-worlds/h5/play'
 const pairedH5Manage = '/api/authoring/v1/h5/manage'
 const pairedBrowserPaths = new Map([

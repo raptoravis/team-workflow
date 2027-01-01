@@ -584,10 +584,9 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             'python "{{scripts}}isolated_qa.py" --repo-dir "{{repo}}" '
             '--case creator-bot-skills --expected-sha DEPLOYED_SHA\n'
             '核对 cases 与 frontend_cases，记录技能创建、编辑、导入、含 .env 的 ZIP 返回 422、克隆剥离及陌生账号拒绝的实际结果。'
-            '该结果是隔离接口与组件证据。另用同版受管合成身份在创作工作台检查页面与接口，'
-            '分别核对越界 ZIP 返回 422 bot_skill_zip_invalid、合法包与获准导入的文件内容及克隆后的人设和技能。'
-            '记录未捕获异常、console error 和非预期 4xx/5xx；故障注入及恢复单列证据。'
-            '页面夹具不可用时报告缺口，保留未验证项。',
+            '该命令还会启动一次性的同 SHA 创作工作台，用三个隔离浏览器会话复验创建、编辑、导入、共享和克隆。'
+            '核对 browser 回执中的文件内容、克隆人设与权限隔离、未捕获异常、console error 和非预期 4xx/5xx。'
+            '将陌生账号拒绝和后续协作者成功单列。越界 ZIP 拒绝仍需受管证据；缺项继续报告暂缓。',
             repo, scripts_dir, python=python,
         )
     procedure = handbook[1].get(key)

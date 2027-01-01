@@ -2712,7 +2712,10 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                         count = run_vitest(frontend, env, ["tests/unit/authoring/creator-bots.test.tsx"],
                                            frontend.parent / "creator-bot-skills-frontend.json",
                                            test_names=CREATOR_BOT_SKILLS_FRONTEND)
-                    row.update(frontend_vitest=count, frontend_cases=list(CREATOR_BOT_SKILLS_FRONTEND))
+                        row.update(frontend_vitest=count, frontend_cases=list(CREATOR_BOT_SKILLS_FRONTEND))
+                        phase = "creator-bot-skills-browser"
+                        browser = run_creator_bot_skills_browser(src, python, env, before["deployed_sha"])
+                    row.update(browser=browser, browser_verified=True, frontend_started=True)
                 if case == H5_ADVISOR_OFFLINE_PLAYTEST:
                     required_titles = qa_matrix.advisor("unit_titles", H5_ADVISOR_OFFLINE_FRONTEND_CASES, plan)
                     phase = "h5-advisor-offline-vitest"
@@ -3078,6 +3081,194 @@ def run_paired_grants_browser(src, python, env, sha, *, package_preview=False):
         if package_preview:
             return dict(http=validate_package_http(http), browser=browser)
         return browser
+    finally:
+        _stop_process_tree(next_server)
+        _stop_process_tree(backend)
+
+
+def serve_creator_bot_skills(src, sha):
+    """Prepare the real app with an isolated owner, collaborator and outsider."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from secrets import token_hex
+    import socket
+    import zipfile
+
+    import isolated_guard
+
+    require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid creator fixture SHA")
+    root = src.parent
+    require(src.name == "src" and root.name.startswith("run-") and not (root / ".git").exists()
+            and not (src / ".git").exists(), "creator fixture requires a disposable snapshot")
+    backend = src / qa_project.layout(src)["backend"]
+    database = f"sqlite:///{(root / 'creator-bots.db').as_posix()}"
+    os.environ.update(APP_ENV="local", BRANCH="local", DOKI_DEPLOYED_SERVICE="0",
+                      PYTHON_DOTENV_DISABLED="1", DATABASE_URL=database,
+                      BOT_ENV_ENCRYPTION_KEY=token_hex(32), WELCOME_DIAMONDS="0")
+    sys.path.insert(0, str(backend))
+    isolated_guard.install(root, loopback=True)
+
+    import uvicorn
+    from fastapi.testclient import TestClient
+    from app.auth.browser_session import _cookie_name, _session_id
+    from app.auth.models import USER_ID_FLOOR, User
+    from app.auth.service import issue_session
+    from app.main import create_app
+    from app.storage import Pack, ProjectMember
+    from tests.test_authoring_bots import _grant_v2_membership
+
+    skill_file = dict(path="references/tone.md", content="Keep the dialogue concise.")
+    zip_path = root / "mtw-dialogue.zip"
+    with zipfile.ZipFile(zip_path, "x") as archive:
+        archive.writestr("SKILL.md", "---\nname: mtw-dialogue\ndescription: QA dialogue.\n---\n# QA dialogue\n")
+        archive.writestr(skill_file["path"], skill_file["content"])
+
+    with redirect_stdout(StringIO()):
+        app = create_app(database_url=database)
+        roles = ("owner", "collaborator", "outsider")
+        accounts = {}
+        pack = "mtw-creator-bots"
+        with app.state.sessions() as db:
+            for i, role in enumerate(roles, 1):
+                db.add(User(id=USER_ID_FLOOR + i, display_name=f"MTW {role}"))
+            db.commit()
+            db.add(Pack(id=pack, title="MTW skill fixture", owner_user_id=USER_ID_FLOOR + 1, visibility="private"))
+            db.add(ProjectMember(pack_id=pack, user_id=USER_ID_FLOOR + 1, role="manager"))
+            db.add(ProjectMember(pack_id=pack, user_id=USER_ID_FLOOR + 2, role="editor"))
+            db.commit()
+            for i, role in enumerate(roles, 1):
+                uid = USER_ID_FLOOR + i
+                token, _ = issue_session(db, uid)
+                session = _session_id(token)
+                accounts[role] = dict(uid=str(uid), session=session, token=token, cookie=_cookie_name(session))
+
+        with TestClient(app) as client:
+            for role in roles:
+                account = accounts[role]
+                _grant_v2_membership(app, int(account["uid"]))
+                headers = {"Authorization": "Bearer " + account["token"]}
+                me = client.get("/api/auth/me", headers=headers)
+                require(me.status_code == 200, "creator fixture identity unavailable")
+                account["user"] = me.json()
+                if role == "outsider":
+                    continue
+                pat = client.post("/api/auth/tokens", headers=headers, json={"name": "MTW synthetic runtime"})
+                require(pat.status_code in (200, 201), "creator fixture runtime token unavailable")
+                heartbeat = client.post("/api/authoring/v1/daemon/heartbeat",
+                    headers={"Authorization": "Bearer " + pat.json()["accessToken"]},
+                    json={"daemonKey": "mtw-fixture", "hostName": "MTW fixture", "osPlatform": "linux",
+                          "cliVersion": "0.1.0", "runtimes": [{
+                              "provider": "codex", "displayName": "MTW synthetic runtime",
+                              "executablePath": "codex", "cliVersion": "0.1.0",
+                              "models": [{"id": "synthetic-model", "name": "Synthetic model"}],
+                              "localSkills": [{"key": "mtw-local-skill", "name": "MTW local skill",
+                                               "description": "Opt-in synthetic skill", "root": "universal",
+                                               "fileCount": 2, "content": "# MTW local skill\n", "files": [skill_file]}],
+                          }]})
+                require(heartbeat.status_code == 200, "creator fixture runtime registration failed")
+
+            owner_headers = {"Authorization": "Bearer " + accounts["owner"]["token"]}
+            runtimes = client.get("/api/creator/bots/runtimes", headers=owner_headers)
+            require(runtimes.status_code == 200, "creator fixture runtimes unavailable")
+            registered = runtimes.json()["runtimes"]
+            require(len(registered) == 1 and registered[0]["localSkills"][0]["importable"] is True,
+                    "creator fixture requires one importable local skill")
+            shared = client.post("/api/creator/bots", headers=owner_headers, json={
+                "name": "MTW shared Bot", "description": "A concise synthetic story editor",
+                "runtimeId": registered[0]["id"], "modelId": "synthetic-model",
+                "conversationStarters": ["Review the dialogue"],
+                "accessScope": "project", "sharedPackId": pack,
+                "customArgs": ["--effort=high"], "envUpdates": {"set": {"MTW_SYNTHETIC": "sample"}},
+                "mcpConfig": {"servers": [{"name": "local", "transport": "stdio", "command": "unused"}]},
+            })
+            require(shared.status_code == 201, "creator fixture shared Bot unavailable")
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(128)
+                config = dict(port=listener.getsockname()[1], sha=sha, accounts=accounts,
+                              bot=shared.json()["bot"], zipPath=str(zip_path), skillFile=skill_file)
+                sys.__stdout__.write(json.dumps(config) + "\n")
+                sys.__stdout__.flush()
+                server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False,
+                                                       log_level="critical", http="h11", loop="asyncio",
+                                                       lifespan="off"))
+                server.run(sockets=[listener])
+
+
+_CREATOR_BROWSER_CHECKS = (
+    "online_create", "zip_files", "online_edit", "local_import", "outsider_invisible",
+    "outsider_denied", "collaborator_clone", "persona_and_skill_copied", "private_settings_stripped",
+)
+_CREATOR_BROWSER_COUNTS = ("page_errors", "console_errors", "unexpected_http_errors")
+
+
+def validate_creator_bot_skills_browser(proof, sha):
+    if not (isinstance(proof, dict)
+            and proof.keys() == {"sha", *_CREATOR_BROWSER_CHECKS, *_CREATOR_BROWSER_COUNTS}
+            and proof["sha"] == sha
+            and all(proof.get(key) is True for key in _CREATOR_BROWSER_CHECKS)
+            and all(type(proof.get(key)) is int and proof[key] == 0 for key in _CREATOR_BROWSER_COUNTS)):
+        counts = {key: proof[key] for key in _CREATOR_BROWSER_COUNTS
+                  if isinstance(proof, dict) and type(proof.get(key)) is int}
+        raise FrontendCheckError("creator skills browser evidence incomplete", {"phase": "observations", **counts})
+    return proof
+
+
+def run_creator_bot_skills_browser(src, python, env, sha):
+    import socket
+    import threading
+
+    root = src.parent
+    layout = qa_project.layout(src)
+    frontend = src / layout["frontend"]
+    if os.name != "nt" and "PLAYWRIGHT_BROWSERS_PATH" not in env:
+        cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+        env = dict(env, PLAYWRIGHT_BROWSERS_PATH=str(cache / "ms-playwright"))
+    env = dict(env, HOME=str(root), USERPROFILE=str(root), XDG_CONFIG_HOME=str(root / "config"),
+               DOKI_RUN_ALL_NEXT_DEV="1", PYTHON_DOTENV_DISABLED="1")
+    children = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt")
+    backend = subprocess.Popen([python, "-I", "-B", HERE / "isolated_qa.py", "--serve-creator-bot-skills", src, sha],
+                               cwd=src / layout["backend"], stdout=subprocess.PIPE, env=env, **children)
+    next_server = None
+    try:
+        startup = []
+        reader = threading.Thread(target=lambda: startup.append(backend.stdout.readline(65536)), daemon=True)
+        reader.start()
+        reader.join(75)
+        if reader.is_alive() or not startup or not startup[0]:
+            raise FrontendCheckError("creator skills fixture startup failed", {"phase": "fixture-startup"})
+        config = json.loads(startup[0])
+        require(config["sha"] == sha and type(config["port"]) is int and 1023 < config["port"] <= 65535,
+                "creator fixture identity mismatch")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        command = qa_project.frontend_command(qa_project.server(src), port, isolated=True)
+        backend_url = f"http://127.0.0.1:{config['port']}"
+        next_server = subprocess.Popen(command, cwd=frontend, stdout=subprocess.DEVNULL,
+                                       env=dict(env, BACKEND_URL=backend_url, LP_BACKEND_URL=backend_url), **children)
+        config.update(frontend=port, frontendPackage=str(frontend / layout["frontend_manifest"]))
+        module = (HERE / "doki_qa.mjs").as_uri()
+        launch = (f"import {{ runCreatorBotSkillsBrowser }} from {json.dumps(module)};"
+                  "import { readFileSync } from 'node:fs';"
+                  "let phase = 'startup'; try { console.log(JSON.stringify(await runCreatorBotSkillsBrowser("
+                  "JSON.parse(readFileSync(0, 'utf8')), value => { phase = value; }))); }"
+                  "catch { console.log(JSON.stringify({phase})); process.exitCode = 1; }")
+        result = run(["node", "--input-type=module", "-e", launch], frontend, env,
+                     timeout=190, input=json.dumps(config).encode())
+        try:
+            proof = json.loads(result.stdout.splitlines()[-1])
+        except (IndexError, ValueError):
+            proof = {}
+        if result.returncode != 0:
+            phase = proof.get("phase") if isinstance(proof, dict) else None
+            if phase not in ("startup", "workbench-startup", "chromium-startup", "identities",
+                             "online-create", "zip", "online-edit", "local-import",
+                             "share", "outsider", "clone", "observations"):
+                phase = "browser"
+            raise FrontendCheckError("creator skills browser execution failed", {"phase": phase})
+        return validate_creator_bot_skills_browser(proof, sha)
     finally:
         _stop_process_tree(next_server)
         _stop_process_tree(backend)
@@ -3961,7 +4152,10 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] in ("--serve-paired-grants", "--serve-h5-package-preview"):
+    if len(sys.argv) == 4 and sys.argv[1] == "--serve-creator-bot-skills":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        serve_creator_bot_skills(Path(sys.argv[2]).resolve(), sys.argv[3])
+    elif len(sys.argv) == 4 and sys.argv[1] in ("--serve-paired-grants", "--serve-h5-package-preview"):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         serve_paired_grants(Path(sys.argv[2]).resolve(), sys.argv[3],
                             package_preview=sys.argv[1] == "--serve-h5-package-preview")
