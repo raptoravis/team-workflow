@@ -25,6 +25,7 @@ ROOM_MARKER = "MTW_NATIVE_QA_ROOM_IDENTITY 1"
 D20_MARKER = "MTW_NATIVE_QA_D20_FORMULA 1"
 WORLDBOOK_MARKER = "MTW_NATIVE_QA_CONDITIONAL_WORLDBOOK 1"
 PRIVATE_PLAYTEST_MARKER = "MTW_NATIVE_QA_PRIVATE_PLAYTEST 1"
+CABINET_PUBLIC_CATALOG_MARKER = "MTW_NATIVE_QA_CABINET_PUBLIC_CATALOG 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
 H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
 H5_ADVISOR_OFFLINE_PLAYTEST_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_OFFLINE_PLAYTEST 1"
@@ -478,12 +479,22 @@ _SUPPLEMENTAL = {
 }
 
 
+CABINET_PUBLIC_CATALOG = "cabinet-public-catalog"
+_CABINET_PUBLIC_CATALOG_PATH = ("platform-action-cabinet-settings", "public-catalog")
+
+
 _OFFLINE_ADVISOR_PATH = ("dev-h5-advisor-source-and-playtest", "sandboxed-offline-playtest")
 OFFLINE_ADVISOR_CASE = "h5-advisor-offline-playtest"
 
 
 def supplemental_case(fid, path, requirements, binding=None):
     """Select a scoped supplemental local suite without altering isolated_case bindings."""
+    if path and (fid, path["id"]) == _CABINET_PUBLIC_CATALOG_PATH:
+        # DOKI-800 predates this runner in its pinned target manifest.
+        # Keep the reviewed anonymous, read-only path available to that ticket.
+        if path.get("profile") == "guest" and not path.get("requires") and not requirements:
+            return CABINET_PUBLIC_CATALOG
+        return None
     if binding is not None:
         return _bound_case(binding["supplemental"], fid, path, requirements)
     entry = _SUPPLEMENTAL.get((fid, path["id"] if path else None))
@@ -689,6 +700,8 @@ def case_bindings(doc):
 
 
 def supplemental_supported(worker, case):
+    if case == CABINET_PUBLIC_CATALOG:
+        return bool(worker.get("private_backend_qa") and worker.get("cabinet_public_catalog_qa"))
     if case in {"v3-room-identity", "historical-reviewed-release", "capacity-migration", "conditional-worldbook", "private-playtest", "dev-qa-env-gate"} and not worker.get("private_backend_qa"):
         return False
     if case == "d20-formula":

@@ -68,12 +68,16 @@ DIALOGUE_CONTINUITY = "dialogue-continuity"
 CONDITIONAL_WORLDBOOK = "conditional-worldbook"
 PRIVATE_PLAYTEST = "private-playtest"
 DEV_QA_ENV_GATE = "dev-qa-env-gate"
+CABINET_PUBLIC_CATALOG = "cabinet-public-catalog"
+CABINET_SAMPLES = ("fresh", "legacy", "precreated", "edited")
+CABINET_CASES = tuple(f"test_public_catalog[{sample}]" for sample in CABINET_SAMPLES)
+CABINET_TEST_FILE = "test_mtw_cabinet_public_catalog.py"
 H5_RELEASE_SOD = "h5-release-sod"
 H5_ADVISOR_OFFLINE_PLAYTEST = "h5-advisor-offline-playtest"
 H5_ADVISOR_SOURCE_REVIEW = "h5-advisor-source-review"
 BACKEND_ONLY_MATRICES = frozenset({
     CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY,
-    CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST, DEV_QA_ENV_GATE,
+    CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST, DEV_QA_ENV_GATE, CABINET_PUBLIC_CATALOG,
 })
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
@@ -307,6 +311,7 @@ FIXED_CASES = {
     CONDITIONAL_WORLDBOOK: CONDITIONAL_WORLDBOOK_CASES,
     PRIVATE_PLAYTEST: PRIVATE_PLAYTEST_CASES,
     DEV_QA_ENV_GATE: DEV_QA_ENV_GATE_CASES,
+    CABINET_PUBLIC_CATALOG: CABINET_CASES,
     H5_RELEASE_SOD: H5_RELEASE_SOD_CASES,
     H5_ADVISOR_OFFLINE_PLAYTEST: H5_ADVISOR_OFFLINE_BACKEND_CASES,
     H5_ADVISOR_SOURCE_REVIEW: H5_ADVISOR_SOURCE_REVIEW_CASES,
@@ -339,6 +344,7 @@ PYTEST = {
         "test_mtw_private_playtest.py",
     ],
     DEV_QA_ENV_GATE: ["test_dev_qa.py::" + name for name in DEV_QA_ENV_GATE_CASES],
+    CABINET_PUBLIC_CATALOG: [CABINET_TEST_FILE],
     H5_RELEASE_SOD: [
         "test_h5_release.py",
         "test_mtw_h5_release_sod.py",
@@ -1053,7 +1059,7 @@ def case_plan(repo, sha):
         qa_matrix.validate(doc)
     else:
         # Before stable IDs were introduced the only coverage authority was the historical test list.
-        require(isinstance(suites, dict) and (PYTEST.keys() - {H5_ADVISOR_OFFLINE_PLAYTEST})
+        require(isinstance(suites, dict) and (PYTEST.keys() - {H5_ADVISOR_OFFLINE_PLAYTEST, CABINET_PUBLIC_CATALOG})
                 <= suites.keys() <= PYTEST.keys(), "incomplete QA matrix")
         for case, suite in suites.items():
             require(isinstance(suite, dict) and not set(suite) - {"pytest", "expected", "vitest", "browser"}, "invalid suite")
@@ -1084,9 +1090,89 @@ def case_plan(repo, sha):
     return doc
 
 
+# Run the upstream migration assertions and observe their actual anonymous HTTP responses.
+# The only substituted surface is the TestClient class used inside that upstream test.
+CABINET_TEST_SOURCE = """
+import json
+import os
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+import fastapi.testclient
+import pytest
+
+from test_identity_migration import test_legacy_upgrade_preserves_public_actions_and_skills as check_upgrade
+
+
+@pytest.fixture(scope="module")
+def fresh_catalog(tmp_path_factory):
+    url = "sqlite:///" + (tmp_path_factory.mktemp("fresh") / "catalog.sqlite").as_posix()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("DATABASE_URL", url)
+        cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        cfg.set_main_option("sqlalchemy.url", url)
+        command.upgrade(cfg, "head")
+        from app.main import create_app
+        with fastapi.testclient.TestClient(create_app(url)) as client:
+            return [client.get("/api/cabinet/cards") for _ in range(2)]
+
+
+@pytest.mark.parametrize("sample", ("fresh", "legacy", "precreated", "edited"))
+def test_public_catalog(sample, fresh_catalog, tmp_path, monkeypatch):
+    responses = []
+    if sample == "fresh":
+        responses = fresh_catalog
+    else:
+        class CatalogObserver(fastapi.testclient.TestClient):
+            def get(self, url, *args, **kwargs):
+                response = super().get(url, *args, **kwargs)
+                if url == "/api/cabinet/cards":
+                    responses.append(response)
+                return response
+
+        monkeypatch.setattr(fastapi.testclient, "TestClient", CatalogObserver)
+        check_upgrade(tmp_path, monkeypatch, sample)
+
+    statuses = [response.status_code for response in responses]
+    assert statuses == [200, 200]
+    assert all(not {"authorization", "cookie", "x-guest-key"}.intersection(response.request.headers)
+               for response in responses)
+    assert responses[0].json() == responses[1].json()
+    ids = [[card["id"] for card in response.json()["items"]] for response in responses]
+    expected = {card["id"] for card in fresh_catalog[0].json()["items"]}
+    assert {"confront", "bandage", "observe"} <= expected
+    if sample == "edited":
+        expected.remove("observe")
+    assert len(ids[0]) == len(expected) and set(ids[0]) == expected
+    with Path(os.environ["MTW_CABINET_PROOF"]).open("a", encoding="utf8") as proof:
+        print(json.dumps(dict(sample=sample, statuses=statuses, ids=ids, repeat_equal=True)), file=proof)
+"""
+
+
+def _cabinet_catalog_proof(path):
+    require(path.is_file(), "missing cabinet catalog proof")
+    rows = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()]
+    by_sample = {row["sample"]: row for row in rows}
+    require(len(rows) == len(CABINET_SAMPLES) and by_sample.keys() == set(CABINET_SAMPLES),
+            "incomplete cabinet catalog samples")
+    baseline = set(by_sample["fresh"]["ids"][0])
+    require({"confront", "bandage", "observe"} <= baseline, "incomplete fresh catalog")
+    for sample, row in by_sample.items():
+        ids = row["ids"]
+        expected = baseline - {"observe"} if sample == "edited" else baseline
+        require(row["statuses"] == [200, 200] and row["repeat_equal"] is True
+                and len(ids) == 2 and ids[0] == ids[1] and len(ids[0]) == len(expected)
+                and set(ids[0]) == expected, "invalid cabinet catalog comparison")
+    return by_sample
+
+
 def run_backend(case, backend, python, env, *, suite=None):
     spec = qa_matrix.current.get()
     test_root = spec.get("backend_root", "tests")
+    if case == CABINET_PUBLIC_CATALOG:
+        with (backend / test_root / CABINET_TEST_FILE).open("x", encoding="utf8") as fixture:
+            fixture.write(CABINET_TEST_SOURCE)
     if case == HISTORICAL_REVIEW:
         with (backend / test_root / "test_mtw_reviewed_history.py").open("x", encoding="utf8") as fixture:
             fixture.write(qa_sources.text(backend.parent, "historical-review-test.py"))
@@ -1175,6 +1261,11 @@ def run_backend(case, backend, python, env, *, suite=None):
             require(not proof.exists(), "stale private-playtest proof")
             env["MTW_PRIVATE_PLAYTEST_PROOF"] = str(proof)
             args.extend(["--basetemp", backend.parent / "private-playtest-data"])
+        if case == CABINET_PUBLIC_CATALOG:
+            proof = backend.parent / "cabinet-catalog-proof.ndjson"
+            require(not proof.exists(), "stale cabinet catalog proof")
+            env["MTW_CABINET_PROOF"] = str(proof)
+            args.extend(["--basetemp", backend.parent / "cabinet-catalog-data"])
         if case == DEV_QA_ENV_GATE:
             args.extend(["--basetemp", backend.parent / "dev-qa-env-gate-data"])
         if case == H5_RELEASE_SOD:
@@ -1243,6 +1334,8 @@ def run_backend(case, backend, python, env, *, suite=None):
         if case == PRIVATE_PLAYTEST:
             details["playtest_proof"] = _validate_private_playtest_proof(proof)
             details.update(supplemental_only=True, browser_verified=False)
+        if case == CABINET_PUBLIC_CATALOG:
+            details.update(cabinet_proof=_cabinet_catalog_proof(proof), supplemental_only=True, browser_verified=False)
         if case == DEV_QA_ENV_GATE:
             details.update(supplemental_only=True, browser_verified=False)
         if case == H5_RELEASE_SOD:
@@ -1901,6 +1994,8 @@ def execute(repo, cases, *, expected_sha=None):
                            and (set(cases) <= SCOPE.keys() or project_cases and expected_sha)), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
+    if CABINET_PUBLIC_CATALOG in cases:
+        require(before.get("mode") == "local", "cabinet catalog requires a managed local deployment")
     if before.get("mode") == "project":
         from project_qa import execute as execute_project
         return execute_project(repo, cases, expected_sha, before)
@@ -1916,6 +2011,8 @@ def execute(repo, cases, *, expected_sha=None):
 
 
 def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=None):
+    if cases == [CABINET_PUBLIC_CATALOG]:
+        require(before.get("catalog_sha") == before["deployed_sha"], "cabinet catalog source and deployment differ")
     plan = case_plan(repo, before["deployed_sha"])
     with qa_matrix.use(plan):
         return _execute_plan(repo, cases, expected_sha, before, python, modules, plan)
