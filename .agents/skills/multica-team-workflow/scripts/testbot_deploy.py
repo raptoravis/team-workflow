@@ -14,7 +14,7 @@ import project_policy as policy
 from runtime_bundle import installed_home
 
 
-DOKI = "github.com/raptoravis/dokiworlds"
+DOKI = policy.LIVE_DOKI[0]
 HOST = policy.APPROVED_HOSTS["dev"]
 LOCAL_HOST = "127.0.0.1"
 
@@ -68,7 +68,7 @@ def is_dev(repo):
     if (state.get("repository") != DOKI or not state.get("branch") or len(nodes) != 1
             or Path(nodes[0]["working_directory"]).resolve() != repo.resolve()):
         raise ValueError("Testbot installation or worktree mismatch")
-    return state["branch"] == "dev"
+    return state["branch"] == policy.LIVE_DOKI[1]
 
 
 def deployment(spec=None):

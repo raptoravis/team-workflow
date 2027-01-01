@@ -558,7 +558,7 @@ def main():
         existing = {p for p in before["paths"] if Path(p).is_file() and Path(p).resolve() == cwd_resolved / p}
         host = load_checks_spec(home / "checks.json")
         host_digest = digest(host)
-        spec = project_checks.at_revision(host, cwd_resolved, args.base)
+        spec = project_checks.at_revision(host, cwd_resolved, args.base, repository=args.repository, branch=args.branch)
         spec_digest = digest(spec)
         if previous and valid_sha(previous["tree"]):
             try:

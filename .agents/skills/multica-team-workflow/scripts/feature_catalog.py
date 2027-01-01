@@ -542,7 +542,7 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
     previous_path = path if git(repo, "ls-tree", base, "--", path) else legacy_catalog_path(config)
     if git(repo, "ls-tree", base, "--", previous_path):
         previous = read_catalog_file(repo, base, previous_path)
-        if any(previous.get(k) != data.get(k) for k in ("qa_profiles", "qa_cases", "priority_keywords")):
+        if any(previous.get(k) != data.get(k) for k in ("project", "qa_profiles", "qa_cases", "priority_keywords")):
             raise ValueError("Catalog refresh cannot change QA profile binding or priority keywords")
         preserve_archives(policy_from_catalog(previous), policy_from_catalog(data))
         def feature_map(doc, ref, doc_path):

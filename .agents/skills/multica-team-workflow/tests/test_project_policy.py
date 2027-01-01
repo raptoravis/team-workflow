@@ -110,6 +110,93 @@ class ProjectPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "backend selection"):
             qa.case_plan(self.repo, bad)
 
+    def test_project_context_is_scoped_and_descriptions_are_not_authority(self):
+        from project_rsi_worker import instructions, project_guidance
+        project = dict(format="mtw-project-v1", repository="github.com/example/warehouse", branch="main",
+                       capabilities=["qa_cases", "verify_recipes", "checks", "rsi_guidance", "test_gates"])
+        identity = (project["repository"], project["branch"])
+        self.commit(policy.PROJECT, project)
+        self.commit(policy.RSI_GUIDE, "Inspect stock and reservations.")
+        state = dict(repository=identity[0], branch=identity[1], workspace="ws", project="demo", repo_dir=str(self.repo))
+        text = instructions(self.repo, state)
+        for word in ("私稿", "满档清理", "publish-diagnostics", "rule-review", "qa-summary-sync-cover-timeout"):
+            self.assertNotIn(word, text)
+        sha = self.commit(policy.RECIPES, dict(format="mtw-verify-recipes-v1", changes=[
+            dict(name="warehouse", any=["inventory.py"], instructions="Verify stock.")]))
+        with patch("general_quality.local_tip", return_value=sha):
+            self.assertEqual(project_guidance(state)["text"], "Inspect stock and reservations.")
+        data = recipes.select(*identity, {}, "mtw:verify:stage-1", dict(base=sha, tree="b"*40),
+                              paths=["inventory.py"], repo=self.repo)
+        self.assertEqual(data[0]["instructions"], "Verify stock.")
+        with self.assertRaises(ValueError):
+            policy.enabled(self.repo, sha, identity[0], "test", "qa_cases")
+        doc = dict(format="mtw-qa-cases-v1", guides=[
+            dict(feature="stock", path="count", instructions="Read inventory")])
+        index = dict(repository=identity[0], branch=identity[1], project=policy.PROJECT, qa_cases=policy.CASES)
+        rules = qa_paths.case_rules(index, {policy.PROJECT: project, policy.CASES: doc}.__getitem__)
+        self.assertEqual(rules["guides"]["stock", "count"], "Read inventory")
+        self.assertFalse(rules["isolated"])
+        doc["isolated"] = [{"runner": "privileged"}]
+        with self.assertRaises(ValueError):
+            qa_paths.case_rules(index, {policy.PROJECT: project, policy.CASES: doc}.__getitem__)
+
+    def test_edit_recipe_text_without_retargeting_authorization(self):
+        doc = recipes.historical()
+        for group in ("pinned", "changes"):
+            doc[group][-1]["instructions"] = "Updated verification steps."
+        self.assertEqual(recipes.validate(doc)["pinned"][-1]["instructions"], "Updated verification steps.")
+        doc["pinned"][-1]["tree"] = "b"*40
+        with self.assertRaises(ValueError):
+            recipes.validate(doc)
+
+    def test_project_checks_extend_approved_tools_without_removing_host_gates(self):
+        import project_checks
+        project = dict(format="mtw-project-v1", repository="github.com/example/warehouse", branch="main",
+                       capabilities=["checks"])
+        self.commit(policy.PROJECT, project)
+        host = dict(executor="host", commands=[["npm", "test"], ["guard"]], scoped_commands=[
+            dict(paths=["src/"], commands=[["guard-scope"]])])
+        test = ["npm", "test", "--", "tests/order.spec.ts"]
+        doc = dict(format="mtw-checks-v1", project=policy.PROJECT, executor="host", commands=[test])
+        sha = self.commit(project_checks.PATH, doc)
+        result = project_checks.at_revision(host, self.repo, sha, repository=project["repository"], branch="main")
+        self.assertEqual(result["commands"], [*host["commands"], test])
+        self.assertEqual(result["scoped_commands"], host["scoped_commands"])
+        for unsafe in (["sh", "-c", "exit 0"], ["npm","test","--","../outside.js"],
+                       ["npm","test","--","tests/a.ts","--config=x"]):
+            with self.assertRaises(ValueError):
+                project_checks.bind(host, dict(doc, commands=[unsafe]))
+
+    def test_qa_selection_and_claim_keep_the_same_narrowed_binding(self):
+        from test_qa_paths import catalog, path, dispatch, sessions, SHA_TIP
+        from native_dispatch import NativeDispatcher
+        import base64
+        import instructions
+        spec = json.loads(json.dumps(self.cases()))
+        row = next(r for r in spec["supplemental"] if r["runner"] == "npc-payoff-refresh")
+        row["requires"] = []
+        feature = row["feature"]
+        target = path(row["paths"][0], ["story_en"])
+        io = catalog([target], fid=feature)
+        idx = io.gh_responses["contents/.mtw/features/index.json"]
+        index = json.loads(base64.b64decode(idx["content"]))
+        index["qa_cases"] = policy.CASES
+        idx["content"] = base64.b64encode(json.dumps(index).encode()).decode()
+        io.gh_responses["contents/" + policy.CASES] = dict(type="file",
+            content=base64.b64encode(json.dumps(spec).encode()).decode())
+        dispatch(io)
+        item, = sessions(io)
+        claim = json.loads(item["metadata"]["mtw_native_claim"])
+        self.assertNotIn("supplemental_case", claim)
+        self.assertEqual(claim["qa_policy"], dict(sha=SHA_TIP, digest=policy.digest(spec)))
+        fresh = NativeDispatcher(io.config, mode="qa", io=io)
+        self.assertIsNone(fresh._supplemental_case(item))
+        with patch("setup_workflow.repository_id", return_value=qa_paths.DOKI[0]), \
+                patch.object(policy, "revision", return_value=spec):
+            self.assertNotIn("npc-payoff-refresh", instructions.doki_qa_guide(item, claim, io.scope, self.repo, self.repo))
+            with self.assertRaises(ValueError):
+                qa_paths.worker_binding(self.repo, item, dict(claim, qa_policy={}))
+
     @staticmethod
     def cases():
         isolated = [dict(feature=f, paths=list(ids), runner=r, requires=list(req))

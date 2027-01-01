@@ -1917,6 +1917,23 @@ class NativeDispatcher:
             self.report["work_window"] = work_window_summary(updated, now=now)
         return "work_window_paused"
 
+    def _session_bindings(self, item):
+        pin = qa_paths.policy_pin(item)
+        if not pin:
+            return getattr(self, "_qa_bindings", None)
+        sha, digest = pin
+        cache = self.__dict__.setdefault("_session_policy_cache", {})
+        if sha not in cache:
+            path = ".mtw/features/index.json"
+            index = self._gh_read_file_at_sha(sha, path)
+            if catalog_read_identity(self.config, path, index, allow_scope_migration=True) is None:
+                raise ValueError("Invalid pinned QA catalog identity")
+            cache[sha] = qa_paths.case_rules(index, lambda name: self._gh_read_file_at_sha(sha, name))
+        rules = cache[sha]
+        if not rules or rules.get("digest") != digest:
+            raise ValueError("QA case manifest changed")
+        return rules
+
     def _isolated_case(self, item):
         allowed_creators = {self.dispatcher_id, self.explore_agent_id} | set(self.issue_origin_ids)
         if ((self.repository, self.branch) != qa_paths.DOKI or _is_refactor_qa_session(item)
@@ -1924,8 +1941,9 @@ class NativeDispatcher:
                 or issue_meta(item).get("mtw_native_scope") != self.scope
                 or not any(w.get("isolated_qa") for w in self._pool_status.get("qa", []))):
             return None
-        target = qa_paths.session_target(item, self.scope)
-        case = qa_paths.isolated_case(*target) if target else None
+        binding = self._session_bindings(item)
+        target = qa_paths.session_target(item, self.scope, binding)
+        case = qa_paths.isolated_case(*target, binding) if target else None
         return case if case and any(qa_paths.runner_supported(w, case) for w in self._pool_status.get("qa", [])) else None
 
     def _supplemental_case(self, item):
@@ -1934,8 +1952,9 @@ class NativeDispatcher:
                 or item.get("creator_type") != "agent" or item.get("creator_id") not in allowed_creators
                 or issue_meta(item).get("mtw_native_scope") != self.scope):
             return None
-        target = qa_paths.session_target(item, self.scope)
-        return qa_paths.supplemental_case(*target) if target else None
+        binding = self._session_bindings(item)
+        target = qa_paths.session_target(item, self.scope, binding)
+        return qa_paths.supplemental_case(*target, binding) if target else None
 
     def _qa_predicate(self, item):
         base = self._qa_capabilities(item)
@@ -1991,19 +2010,20 @@ class NativeDispatcher:
         fid = match[1] if match else item["id"]
         # Only the actual scenario, not e.g. a feature title or historical comments.
         focus = (item.get("description") or "").partition("**实测路径**：")[2].partition("## 通过条件")[0]
-        req = qa_paths.requirements(fid, path, focus, (self.repository, self.branch) == qa_paths.DOKI)
+        binding = self._session_bindings(item) if (self.repository, self.branch) == qa_paths.DOKI else None
+        req = qa_paths.requirements(fid, path, focus, (self.repository, self.branch) == qa_paths.DOKI, binding)
         missing = []
         if (self.repository, self.branch) == qa_paths.DOKI:
             if path:
                 qa_paths.validate_paths({"paths": [dict(path, focus="-", expected="-")]})
             missing = [r for r in req if r in qa_paths.UNAVAILABLE]
             missing += qa_paths.execution_gap(fid, path, req, any(
-                qa_paths.runner_supported(w, qa_paths.isolated_case(fid, path, req))
-                for w in self._pool_status.get("qa", [])))
-            sup = qa_paths.supplemental_case(fid, path, req)
+                qa_paths.runner_supported(w, qa_paths.isolated_case(fid, path, req, binding))
+                for w in self._pool_status.get("qa", [])), binding)
+            sup = qa_paths.supplemental_case(fid, path, req, binding)
             missing += qa_paths.supplemental_gap(fid, path, req, any(
                 qa_paths.supplemental_supported(w, sup)
-                for w in self._pool_status.get("qa", [])))
+                for w in self._pool_status.get("qa", [])), binding)
         elif req and not any(qa_paths.supports(w, path) for w in self._pool_status.get("qa", [])):
             missing = req
         if not missing or self._isolated_case(item):
@@ -4429,6 +4449,14 @@ class NativeDispatcher:
                                           control=self.control_id, agent=wake_agent, lane=lane)
         if role == "qa":
             claim["control_issue"] = self.control_id
+            pin = qa_paths.policy_pin(fresh)
+            if pin:
+                binding = self._session_bindings(fresh)
+                claim["qa_policy"] = dict(sha=pin[0], digest=pin[1])
+                target_path = qa_paths.read_marker(fresh)
+                feature = _qa_feature(fresh)
+                if target_path and feature and (guide := binding["guides"].get((feature[1], target_path["id"]))):
+                    claim["qa_guide"] = guide
             if isolated:
                 claim["isolated_case"] = isolated
             elif supplemental := self._supplemental_case(fresh):
@@ -7040,7 +7068,7 @@ class NativeDispatcher:
         rules = exploration_policy.archive_scope(policy)
         if not rules:
             return ""
-        return ("- **归档范围**：以下规则命中的功能及其创作、试玩链路不参与本轮审计、优化、测试或补测试；"
+        return ("- **归档范围**：以下规则命中的功能及其关联链路不参与本轮审计、优化、测试或补测试；"
                 "保留历史记录，不据此新建工单。\nMTW_EXPLORATION_ARCHIVE " + compact_json(rules) + "\n")
 
     def _load_remote_features(self, sha):
@@ -7055,6 +7083,7 @@ class NativeDispatcher:
         self._priority_keywords = priority_keywords(data)
         self._qa_profile_rules = qa_paths.profile_rules(data, lambda name: self._gh_read_file_at_sha(sha, name))
         self._qa_bindings = qa_paths.case_rules(data, lambda name: self._gh_read_file_at_sha(sha, name))
+        self.__dict__.setdefault("_session_policy_cache", {})[sha] = self._qa_bindings
         self._exploration_policy = exploration_policy.policy_from_catalog(data)
         catalog_scope = data["scope"]
         if data["format"] == "mtw-features-v1":
@@ -7510,7 +7539,8 @@ class NativeDispatcher:
             else "2. 页面与接口无未捕获控制台错误或非预期 4xx/5xx 异常。故障注入须单列证据与恢复结果。"
         )
         return (
-            f"MTW_QA_SESSION {self.scope} {nonce}\n{qa_paths.marker(path)}\n"
+            f"MTW_QA_SESSION {self.scope} {nonce}\n{qa_paths.marker(path)}"
+            f"{qa_paths.policy_marker(sha, getattr(self, '_qa_bindings', None))}\n"
             f"## 探索目标（单功能单路径）\n"
             f"- **模块优先级**：{prio}（{prio_desc}）\n"
             f"- **功能分类**：{cat}（`{p_path}`）\n"
@@ -8015,7 +8045,7 @@ class NativeDispatcher:
                         f"- 重要度：`{prio}` ｜ 当前覆盖状态：`{status_tag}`",
                         f"- 分类：`{selected.get('category') or '-'}` ｜ 目标提交：`{tip}`",
                         f"- 建议测试层级：{', '.join(layers)}（按功能特性补齐单测、集成测试和/或 E2E，并更新 `.mtw/tests/manifest.json`）",
-                        f"- 归档排除路径：{', '.join(selected.get('excluded_paths') or []) or '无'}；仅补未归档功能，不恢复旧版归档创作或试玩链路。",
+                        f"- 归档排除路径：{', '.join(selected.get('excluded_paths') or []) or '无'}；仅补未归档功能，不恢复已归档链路。",
                         "",
                         "### 验收标准",
                         "- 严禁修改业务源码；仅允许在测试白名单路径与 `.mtw/tests/manifest.json` 内新增/修复用例。",

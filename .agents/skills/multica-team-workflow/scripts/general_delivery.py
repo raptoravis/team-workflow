@@ -164,7 +164,9 @@ def live_commit(state, branch, info):
 
 
 def deploy_info(branch, state):
-    spec = policy.deployment(state["_deployment"]) if "_deployment" in state else policy.for_summary(state)
+    spec = state.get("_deployment") or policy.for_summary(state)
+    spec = (policy.deployment(spec) if (state["repository"], state["branch"]) == DOKI
+            else policy.portable_deployment(spec, state))
     endpoint = spec["environments"][branch]
     host = endpoint["host"]
     connection = HTTPSConnection(host, timeout=6)
@@ -211,7 +213,12 @@ def release_evidence(state, home, now, api=github):
     except (AttributeError, *READ_ERRORS):
         evidence = {}
         warnings.append("部署回执无效")
-    if (state["repository"], state["branch"]) == DOKI:
+    try:
+        enabled = policy.summary_enabled(state)
+    except READ_ERRORS:
+        enabled = False
+        warnings.append("未能核实项目能力")
+    if enabled:
         try:
             spec = policy.for_summary(state)
         except READ_ERRORS:
@@ -228,7 +235,7 @@ def release_evidence(state, home, now, api=github):
                 warnings.append(env + " 未能读取实时版本")
     workflows = {}
     branches = {state["branch"], *evidence}
-    if (state["repository"], state["branch"]) == DOKI:
+    if enabled:
         branches.update(spec["environments"])
     try:
         runs = api(state, "actions/runs?per_page=100")["workflow_runs"]

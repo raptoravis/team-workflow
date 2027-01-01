@@ -363,7 +363,7 @@ def render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, 
     ))
     if doki_web:
         content += _doki_guidance(scope, repo, scripts_dir)
-    if role == "verify" and (scope["repository"], scope["branch"]) == ("github.com/raptoravis/dokiworlds", "dev"):
+    if role == "verify" and (scope["repository"], scope["branch"]) == qa_paths.DOKI:
         content += (
             "\n涉及手机发现页访客进入 V3 故事并退出时，在候选工作树根目录执行专项浏览器验收 "
             f'python -B "{scripts_dir / "doki_discover_verify.py"}" --evidence-dir "树外新目录"。'

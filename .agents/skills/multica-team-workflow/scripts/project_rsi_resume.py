@@ -234,7 +234,8 @@ def recover(home, state, binding, data, key, api, authorize, *, operator_run=Non
         if reviewed:
             history = reviewed_history(api, binding, item, resume, runs)
         if reviewed or direct:
-            target_spec = qa_paths.session_target(item, binding["scope"])
+            rules = qa_paths.worker_binding(state.get("repo_dir"), item, claim)
+            target_spec = qa_paths.session_target(item, binding["scope"], rules)
             require(target_spec and target_spec[1] and target_spec[2] == target_spec[1]["requires"]
                     and claim.get("control_issue") == state["control_issue"]
                     and case["packet"]["revision"] <= item["revision"], "QA 验收范围已变化")

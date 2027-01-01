@@ -148,9 +148,26 @@ def wait_for_port(port):
         time.sleep(2)
 
 
-def gates(repo, base):
+def portable_gates(repo, base):
+    """Opted-in local suites do not imply access to a live QA environment."""
+    home = installed_home(__file__)
+    if home is None or not (home / "native.json").is_file():
+        return None
+    state = multica_api.load(home / "native.json")
+    repository = repository_id(repo)
+    if repository != state.get("repository") or not policy.enabled(
+            repo, base, repository, state.get("branch"), "test_gates"):
+        return None
+    return gates(repo, base, portable=True)
+
+
+def gates(repo, base, *, portable=False):
     doc = policy.revision(repo, base, policy.GATES)
     floors = {"director-transport": 7, "conversation-notice": 17}
+    if portable:
+        if not doc or set(doc) - {"format", "frontend", "smoke", "cli"}:
+            raise ValueError("Portable test gates require a local project plan")
+        floors = {}
     if doc is None:
         return dict(frontend="frontend", smoke=[
             dict(name=n, minimum=m, port=p, config=f"tests/playwright/playwright.{n}.config.ts",
@@ -158,7 +175,7 @@ def gates(repo, base):
             for (n, m), p, project in zip(floors.items(), (15191, 15263), (None, "chromium"))],
             cli=dict(root="packages/doki-cli", tests="tests", minimum=CLI_MINIMUM, required=CLI_CASES))
     if (doc.get("format") != "mtw-gates-v1" or not policy.component(doc.get("frontend"))
-            or not isinstance(doc.get("smoke"), list) or not 1 <= len(doc["smoke"]) <= 32):
+            or not isinstance(doc.get("smoke"), list) or not (0 if portable else 1) <= len(doc["smoke"]) <= 32):
         raise ValueError("Invalid project test gates")
     seen = set()
     for row in doc["smoke"]:
@@ -171,11 +188,13 @@ def gates(repo, base):
             raise ValueError("Invalid or weakened smoke suite")
         seen.add(row["name"])
     cli = doc.get("cli")
+    if portable and "cli" not in doc and seen:
+        return doc
     if (not floors.keys() <= seen or not isinstance(cli, dict)
             or not isinstance(cli.get("root"), str) or not all(policy.component(p) for p in cli["root"].split("/"))
             or not policy.component(cli.get("tests")) or type(cli.get("minimum")) is not int
-            or cli["minimum"] < CLI_MINIMUM or not policy.titles(cli.get("required"))
-            or not set(CLI_CASES) <= set(cli["required"])):
+            or cli["minimum"] < (1 if portable else CLI_MINIMUM) or not policy.titles(cli.get("required"))
+            or (not portable and not set(CLI_CASES) <= set(cli["required"]))):
         raise ValueError("Invalid or weakened mandatory test gates")
     return doc
 
@@ -344,10 +363,16 @@ def record(repo, base, phase, cwd, command):
                     if is_dev_target:
                         state["cli_tests"] = cli_regression(repo, plan)
                         state["online_e2e"] = deploy.online(repo, base, git)
-                elif not command:
-                    raise ValueError("A baseline test command is required")
                 else:
+                    if not command:
+                        raise ValueError("A baseline test command is required")
                     baseline_started = True
+                    plan = portable_gates(repo, base)
+                    if plan:
+                        state["gates"] = policy.digest(plan)
+                        state["browser_tests"] = smoke(repo, plan)
+                        if "cli" in plan:
+                            state["cli_tests"] = cli_regression(repo, plan)
             elif not state.get("baseline"):
                 raise ValueError("Run the baseline first")
             if phase == "final":
@@ -389,16 +414,18 @@ def require_green(repo, base, committed):
         state = read_state(path, base)
         if not state.get("baseline") or state["checks"] < 2 or state.get("tree") != checked_tree(repo, base, committed=committed):
             raise ValueError("Missing successful verification for this task, base and exact publication tree")
-        if repository_id(repo) == deploy.DOKI:
-            plan = gates(repo, base)
+        live = repository_id(repo) == deploy.DOKI
+        plan = gates(repo, base) if live else portable_gates(repo, base)
+        if plan:
             if "format" in plan and state.get("gates") != policy.digest(plan):
                 raise ValueError("Stale project test gates")
             if state.get("browser_tests", 0) < sum(row["minimum"] for row in plan["smoke"]):
                 raise ValueError("Missing mandatory local browser regressions")
-            if deploy.is_dev(repo):
+            if (live and deploy.is_dev(repo)) or (not live and "cli" in plan):
                 if type(state.get("cli_tests")) is not int or state["cli_tests"] < plan["cli"]["minimum"]:
                     raise ValueError("Missing mandatory CLI regression evidence")
-                deploy.verify_receipt(repo, base, state.get("online_e2e"), git)
+                if live:
+                    deploy.verify_receipt(repo, base, state.get("online_e2e"), git)
         return state["checks"]
 
 

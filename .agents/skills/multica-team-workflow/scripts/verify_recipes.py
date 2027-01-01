@@ -2,7 +2,6 @@
 from pathlib import Path
 import re
 
-import qa_paths
 import project_policy as policy
 from native_contract import valid_sha
 
@@ -90,6 +89,41 @@ def historical():
     ])
 
 
+def _description(row):
+    return policy.guidance(row.get("instructions"))
+
+
+def _protected(row):
+    return {k: v for k, v in row.items() if k != "instructions"}
+
+
+def _paths(paths):
+    return (isinstance(paths, list) and 1 <= len(paths) <= 64
+            and all(isinstance(p, str) and re.fullmatch(r"(?:[\w-]+/)*[\w-]+(?:\.[\w-]+)+", p)
+                    for p in paths) and len(set(paths)) == len(paths))
+
+
+def portable(doc, stage, paths):
+    if (not isinstance(doc, dict) or doc.get("format") != "mtw-verify-recipes-v1" or doc.get("pinned")
+            or not isinstance(doc.get("changes"), list) or len(doc["changes"]) > 32):
+        raise ValueError("Invalid project Verify recipes")
+    result, names = [], set()
+    for row in doc["changes"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", row["name"]) or row["name"] in names
+                or set(row) not in ({"name", "any", "instructions"}, {"name", "all", "instructions"})):
+            raise ValueError("Invalid project Verify recipe")
+        names.add(row["name"])
+        field = "any" if "any" in row else "all"
+        if not _paths(row[field]):
+            raise ValueError("Invalid project Verify paths")
+        instructions = _description(row)
+        matched = set(row[field]) <= set(paths) if field == "all" else bool(set(paths).intersection(row[field]))
+        if matched and stage == "mtw:verify:stage-1":
+            result.append(dict(name="project-" + row["name"], version=1, instructions=instructions))
+    return result
+
+
 def validate(doc):
     if not isinstance(doc, dict) or doc.get("format") != "mtw-verify-recipes-v1":
         raise ValueError("Invalid Verify recipe format")
@@ -102,16 +136,15 @@ def validate(doc):
             raise ValueError("Invalid Verify recipe registry")
         for row, prior in zip(rows, approved[group]):
             if group == "pinned":
-                if policy.digest(row) != policy.digest(prior):
+                if "instructions" in prior:
+                    _description(row)
+                if policy.digest(_protected(row)) != policy.digest(_protected(prior)):
                     raise ValueError("Changed protected Verify replay")
             else:
                 field = "any" if "any" in prior else "all"
                 paths = row.get(field)
-                if (not isinstance(paths, list) or not 1 <= len(paths) <= 64
-                        or not all(isinstance(p, str) and re.fullmatch(r"(?:[\w-]+/)+[\w-]+(?:\.[\w-]+)+", p)
-                                   for p in paths)
-                        or not set(prior[field]) <= set(paths) or len(set(paths)) != len(paths)
-                        or row.get("instructions") != prior["instructions"]):
+                _description(row)
+                if set(row) != set(prior) or not _paths(paths) or not set(prior[field]) <= set(paths):
                     raise ValueError("Unsafe Verify path selector")
     return doc
 
@@ -133,9 +166,12 @@ def registry(repo, revision):
 
 def select(repository, branch, issue, stage, candidate, *, paths=(), repo=None):
     """Read trusted base data only after Verify gates. Adapters independently authorize execution."""
-    if ((repository, branch) != qa_paths.DOKI or not isinstance(candidate, dict)
-            or not all(valid_sha(candidate.get(k)) for k in ("base", "tree"))):
+    if not isinstance(candidate, dict) or not all(valid_sha(candidate.get(k)) for k in ("base", "tree")):
         return []
+    if (repository, branch) != policy.LIVE_DOKI:
+        if not policy.enabled(repo, candidate["base"], repository, branch, "verify_recipes"):
+            return []
+        return portable(policy.revision(repo, candidate["base"], policy.RECIPES), stage, paths)
     data = registry(repo, candidate["base"])
     number = {"mtw:verify:stage-1": 1, "mtw:verify:stage-2": 2}.get(stage)
     chosen = None

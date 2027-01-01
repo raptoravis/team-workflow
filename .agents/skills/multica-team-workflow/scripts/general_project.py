@@ -59,9 +59,11 @@ def status_at_end(api, row, start, end):
 def deployed_work(state, completed):
     """Only check the merged work from the report, independently of CI and retests."""
     merged_completed = [item for item in completed if item.get("merge_sha")]
-    if (state["repository"], state["branch"]) != delivery.DOKI or not merged_completed:
+    if not merged_completed:
         return []
     try:
+        if not delivery.policy.summary_enabled(state):
+            return []
         local_tip(state)
         state = dict(state, _deployment=delivery.policy.for_summary(state))
     except delivery.READ_ERRORS:

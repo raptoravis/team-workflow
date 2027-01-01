@@ -51,7 +51,7 @@ RETRY_ACTIONS = {
     "service_timeout": ("必测步骤的请求超时，未取得可验证的结果。",
                         "请环境负责人按本轮续测记录核对服务耗时和依赖，在原节点确认该步骤能在超时前完成。"),
 }
-DOKI = ("github.com/raptoravis/dokiworlds", "dev")
+DOKI = project_policy.LIVE_DOKI
 CAPABILITIES = {"story_en", "story_zh", "free_story", "free_call"}
 UNAVAILABLE = {"ops_write", "paid", "advanced_mode", "remote_read_cache", "admin", "fresh_account", "login_flow"}
 WAIT_SECONDS = {"wait_account": 300, "wait_fixture": 1800, "wait_guard": 3600, "wait_benefit": 21600}
@@ -114,7 +114,7 @@ _NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 def catalog_policy():
     return ("保留 focus。多路径功能可补 paths 数组，每项含稳定唯一小写 id、profile、requires、focus、expected。"
-            "保留索引 priority_keywords、qa_profiles 和 qa_cases 声明，按同 SHA .mtw/qa/profiles.json 选择路径和前置条件。"
+            "保留索引 project、priority_keywords、qa_profiles 和 qa_cases 声明，按同 SHA .mtw/qa/profiles.json 选择路径和前置条件。"
             "未声明时普通项目使用 web/api/cli/guest 和空 requires。声明不能授予权限。"
             "有 .mtw/roles/qa.md 时参考其中的项目约定。")
 
@@ -314,6 +314,10 @@ def requirements(fid, path, focus, doki, binding=None):
 def paths_for(feature, doki, rules=None, binding=None):
     paths = _catalog_paths(feature, doki, rules)
     if not doki:
+        if binding and paths != [None]:
+            paths = [dict(path, requires=list(dict.fromkeys([*path["requires"],
+                     *binding["prerequisites"].get((feature["id"], path["id"]), ())]))) for path in paths]
+            validate_paths({"paths": paths}, doki=False, rules=rules)
         return paths
     fid = feature["id"].strip()
     if paths == [None]:
@@ -356,7 +360,41 @@ def read_marker(issue):
     return data
 
 
-def session_target(item, scope):
+def policy_marker(sha, binding):
+    if not binding or "digest" not in binding:
+        return ""
+    return f"MTW_QA_POLICY {sha} {binding['digest']}\n"
+
+
+def policy_pin(item):
+    rows = [s for s in (item.get("description") or "").splitlines() if s.strip().startswith("MTW_QA_POLICY")]
+    if not rows:
+        return None
+    match = re.fullmatch(r"MTW_QA_POLICY ([a-f0-9]{40}) ([a-f0-9]{64})", rows[0])
+    if len(rows) != 1 or not match:
+        raise ValueError("Invalid QA policy marker")
+    return match.groups()
+
+
+def worker_binding(repo, item, claim):
+    pin = policy_pin(item)
+    claim = claim or {}
+    if not pin and not claim.get("qa_policy"):
+        return None
+    if not pin or claim.get("qa_policy") != dict(sha=pin[0], digest=pin[1]):
+        raise ValueError("QA ticket policy mismatch")
+    from general_delivery import github
+    from setup_workflow import repository_id
+    if repository_id(repo) != DOKI[0]:
+        raise ValueError("QA repository mismatch")
+    doc = project_policy.revision(repo, pin[0], project_policy.CASES,
+                                  remote=lambda path: github({"repository": DOKI[0]}, path))
+    if not doc or project_policy.digest(doc) != pin[1]:
+        raise ValueError("QA worker manifest mismatch")
+    return case_bindings(doc)
+
+
+def session_target(item, scope, binding=None):
     """Read the same feature, path and requirements for dispatch and the worker guide."""
     description = item.get("description") or ""
     header = re.match(r"^MTW_QA_SESSION\s+(\S+)\s+(\S+)\s*$", description, re.M)
@@ -367,7 +405,7 @@ def session_target(item, scope):
     if path:
         validate_paths({"paths": [dict(path, focus="-", expected="-")]}, doki=True)
     focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
-    return features[0], path, requirements(features[0], path, focus, True)
+    return features[0], path, requirements(features[0], path, focus, True, binding)
 
 
 _ISOLATED = {
@@ -404,9 +442,9 @@ def isolated_case(fid, path, requirements, binding=None):
     return case
 
 
-def execution_gap(fid, path, requirements, capable):
+def execution_gap(fid, path, requirements, capable, binding=None):
     """Known fixed-runner paths must not fall through to a read-only browser."""
-    case = isolated_case(fid, path, requirements)
+    case = isolated_case(fid, path, requirements, binding)
     return ["isolated_qa:" + case] if case in FIXED_RUNNERS and not capable else []
 
 
@@ -461,11 +499,47 @@ def _bound_case(entries, fid, path, requirements):
 
 def case_rules(index, read):
     """Catalog data may tighten prerequisites but cannot grant an adapter new access."""
+    features = project_policy.catalog_capabilities(index, read)
     if "qa_cases" not in index:
+        if "qa_cases" in features:
+            raise ValueError("Missing declared QA case reference")
         return None
-    if index["qa_cases"] != project_policy.CASES or (index.get("repository"), index.get("branch")) != DOKI:
+    live = (index.get("repository"), index.get("branch")) == DOKI
+    if (index["qa_cases"] != project_policy.CASES
+            or (not live or "project" in index) and "qa_cases" not in features):
         raise ValueError("Unexpected QA case reference")
-    return case_bindings(read(project_policy.CASES))
+    doc = read(project_policy.CASES)
+    if live:
+        return case_bindings(doc)
+    # Portable projects can define test instructions and prerequisites. Their
+    # manifest never names, enables or impersonates an installed live runner.
+    if (not isinstance(doc, dict) or doc.get("format") != "mtw-qa-cases-v1"
+            or set(doc) - {"format", "guides", "prerequisites"}):
+        raise ValueError("Invalid portable QA cases")
+    return portable_bindings(doc)
+
+
+def portable_bindings(doc):
+    binding = dict(digest=project_policy.digest(doc), guides={}, prerequisites={}, isolated={}, supplemental={})
+    for key in ("guides", "prerequisites"):
+        rows = doc.get(key, [])
+        if not isinstance(rows, list) or len(rows) > 256:
+            raise ValueError("Invalid QA cases")
+        field = "instructions" if key == "guides" else "requires"
+        for row in rows:
+            if (not isinstance(row, dict) or set(row) != {"feature", "path", field}
+                    or not all(isinstance(row[k], str) and _NAME.fullmatch(row[k]) for k in ("feature", "path"))):
+                raise ValueError("Invalid QA case")
+            pair, value = (row["feature"], row["path"]), row[field]
+            if pair in binding[key]:
+                raise ValueError("Duplicate QA case")
+            if key == "guides":
+                project_policy.guidance(value)
+            elif (not isinstance(value, list) or not all(isinstance(v, str) and _NAME.fullmatch(v) for v in value)
+                  or len(value) > 32 or len(set(value)) != len(value)):
+                raise ValueError("Invalid QA prerequisites")
+            binding[key][pair] = value
+    return binding
 
 
 def case_bindings(doc):
@@ -474,7 +548,7 @@ def case_bindings(doc):
     approved = {(fid, pid): (runner, allowed) for fid, (runner, ids, allowed) in _ISOLATED.items() for pid in ids}
     approved[("v3-post-action-npc-reaction-english-opening", "interaction-consent")] = ("interaction-consent", {"story_zh"})
     approved[(_TRIAL, "legacy-sqlite-migration")] = ("legacy-sqlite-migration", set())
-    result = {}
+    result = dict(digest=project_policy.digest(doc), guides=portable_bindings({"guides": doc.get("guides", [])})["guides"])
     for group, limits in (("isolated", approved), ("supplemental", _SUPPLEMENTAL), ("prerequisites", _REQUIRED)):
         rows = doc.get(group)
         if not isinstance(rows, list) or len(rows) > 256:
@@ -543,8 +617,8 @@ def supplemental_supported(worker, case):
     return False
 
 
-def supplemental_gap(fid, path, requirements, capable):
-    case = supplemental_case(fid, path, requirements)
+def supplemental_gap(fid, path, requirements, capable, binding=None):
+    case = supplemental_case(fid, path, requirements, binding)
     return ["isolated_qa:" + case] if case and not capable else []
 
 

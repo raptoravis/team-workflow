@@ -9,6 +9,11 @@ import subprocess
 from qa_setup import _unique
 
 
+PROJECT = ".mtw/project.json"
+RSI_GUIDE = ".mtw/roles/rsi.md"
+CAPABILITIES = frozenset({"qa_cases", "verify_recipes", "rsi_guidance", "checks", "test_gates", "deployment"})
+# The registered live adapter remains a separate host authorization, never a project setting.
+LIVE_DOKI = ("github.com/raptoravis/dokiworlds", "dev")
 CLEANUP = ".mtw/cleanup.json"
 REPORT = ".mtw/report.json"
 DEPLOY = ".mtw/deploy.json"
@@ -37,7 +42,7 @@ def revision(repo, sha, path, *, remote=None):
     """None denotes a pre-policy tree. A bad file or read error is never a fallback."""
     if not repo or not (Path(repo) / ".git").exists():
         return None
-    if path not in (CLEANUP, REPORT, DEPLOY, GATES, CASES, RECIPES) or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
+    if path not in (PROJECT, RSI_GUIDE, CLEANUP, REPORT, DEPLOY, GATES, CASES, RECIPES) or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
         raise ValueError("Invalid project policy reference")
 
     def git(*args):
@@ -61,7 +66,46 @@ def revision(repo, sha, path, *, remote=None):
                 or len(row["content"]) > 2 * LIMIT):
             raise ValueError("Invalid remote " + path)
         body = base64.b64decode(row["content"].replace("\n", ""), validate=True)
+    if path == RSI_GUIDE:
+        if not 0 < len(body) <= 8192 or b"\0" in body:
+            raise ValueError("Invalid RSI guidance")
+        return body.decode("utf8").strip()
     return _decode(body, path)
+
+
+def guidance(value):
+    """Bounded descriptive text. Never parsed as argv, grants or worker settings."""
+    if (not isinstance(value, str) or not value.strip() or len(value) > 8192
+            or any(not c.isprintable() and c not in "\n\r\t" for c in value)):
+        raise ValueError("Invalid project guidance")
+    return value
+
+
+def capabilities(doc, repository, branch):
+    if doc is None:
+        return frozenset()
+    if (not isinstance(doc, dict) or set(doc) != {"format", "repository", "branch", "capabilities"}
+            or doc["format"] != "mtw-project-v1" or not repository or not branch
+            or (doc["repository"], doc["branch"]) != (repository, branch)):
+        raise ValueError("Project manifest identity mismatch")
+    names = doc["capabilities"]
+    if (not isinstance(names, list) or not all(isinstance(x, str) and x in CAPABILITIES for x in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("Invalid project capabilities")
+    return frozenset(names)
+
+
+def enabled(repo, sha, repository, branch, capability):
+    return capability in capabilities(revision(repo, sha, PROJECT), repository, branch)
+
+
+def catalog_capabilities(index, read):
+    if "project" not in index:
+        return frozenset()
+    if index["project"] != PROJECT:
+        raise ValueError("Unexpected project manifest reference")
+    return capabilities(read(PROJECT), index.get("repository"), index.get("branch"))
+
 
 
 def deployment(doc=None):
@@ -84,11 +128,43 @@ def environment(spec):
     return spec["environments"][spec["target"]]
 
 
+def summary_enabled(state):
+    if (state["repository"], state["branch"]) == LIVE_DOKI:
+        return True
+    from general_quality import local_tip
+    repo = state.get("repo_dir")
+    if not repo or not (Path(repo) / ".git").exists():
+        return False
+    return enabled(repo, local_tip(state), state["repository"], state["branch"], "deployment")
+
+
 def for_summary(state):
     from general_quality import local_tip
     if not state.get("repo_dir") or not (Path(state["repo_dir"]) / ".git").exists():
         return deployment()
-    return deployment(revision(state["repo_dir"], local_tip(state), DEPLOY))
+    tip = local_tip(state)
+    doc = revision(state["repo_dir"], tip, DEPLOY)
+    if (state["repository"], state["branch"]) != LIVE_DOKI:
+        if not doc or not enabled(state["repo_dir"], tip, state["repository"], state["branch"], "deployment"):
+            raise ValueError("Missing project deployment policy")
+        return portable_deployment(doc, state)
+    return deployment(doc)
+
+
+def portable_deployment(doc, state):
+    # Egress is host-owned. A repository cannot add its own network destinations.
+    if (not isinstance(doc, dict) or doc.get("format") != "mtw-deploy-v1" or doc.get("target") != state["branch"]
+            or not isinstance(doc.get("environments"), dict) or state["branch"] not in doc["environments"]):
+        raise ValueError("Invalid deployment policy")
+    for name, endpoint in doc["environments"].items():
+        if (not isinstance(endpoint, dict) or not component(name)
+                or not isinstance(endpoint.get("host"), str)
+                or not re.fullmatch(r"[a-zA-Z0-9.-]+", endpoint["host"])
+                or endpoint["host"] not in state.get("approved_deployment_hosts", [])
+                or not isinstance(endpoint.get("path"), str)
+                or not re.fullmatch(r"(?:/[a-zA-Z0-9_-]+)+", endpoint["path"])):
+            raise ValueError("Unauthorized project deployment endpoint")
+    return doc
 
 
 def component(name):
