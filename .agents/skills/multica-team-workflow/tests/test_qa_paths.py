@@ -131,6 +131,7 @@ class QAPathTests(unittest.TestCase):
             for key in ("description", "title"):
                 item[key] = item[key].replace("gameplay-dialogue", fid)
             meta = item["metadata"]
+            meta["mtw_qa_feature_id"] = fid
             meta["mtw_consumed"] = meta["mtw_ticket"]
             io.runs[item["id"]][0]["status"] = "completed"
             report = dispatch(io)
@@ -147,6 +148,7 @@ class QAPathTests(unittest.TestCase):
         item, = sessions(io)
         item["description"] = item["description"].replace("gameplay-dialogue", "creator-deck-editor-draft-recovery")
         meta = item["metadata"]
+        meta["mtw_qa_feature_id"] = "creator-deck-editor-draft-recovery"
         ticket = meta["mtw_ticket"]
         meta["mtw_result"] = ticket + ":wait_fixture"
         meta["mtw_qa_retry"] = json.dumps(dict(ticket="prior", reason="wait_fixture", retry_at=1, count=1))
@@ -165,6 +167,8 @@ class QAPathTests(unittest.TestCase):
         issue, = sessions(io)
         self.assertEqual(issue["title"], "mtw:[explore] gameplay-dialogue / opening")
         self.assertEqual(nd.FEATURE_ID_RE.search(issue["title"])[1], "gameplay-dialogue")
+        self.assertEqual(issue["metadata"]["mtw_qa_feature_id"], "gameplay-dialogue")
+        self.assertEqual(issue["metadata"]["mtw_qa_path_id"], "opening")
 
     def test_tip_outage_defers_only_deployment_handoffs(self):
         for maintenance in ("", "handoff-only"):
