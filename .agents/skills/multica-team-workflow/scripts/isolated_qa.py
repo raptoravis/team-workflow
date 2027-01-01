@@ -1556,7 +1556,10 @@ def run_h5_phone_lobby_checks(row, backend, frontend, python, modules, env, *, s
     def record(phase, check, *args, **kwargs):
         print("MTW_ISOLATED_PHASE", phase, flush=True)
         try:
-            row.update(check(*args, **kwargs))
+            receipt = dict(check(*args, **kwargs))
+            if phase == "browser" and "collected" in receipt:
+                receipt["browser_collected"] = receipt.pop("collected")
+            row.update(receipt)
         except Exception as exc:
             code = phase + ":" + type(exc).__name__
             row.setdefault("failure", code)

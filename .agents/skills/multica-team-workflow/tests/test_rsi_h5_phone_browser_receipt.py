@@ -15,6 +15,18 @@ import isolated_qa as runner
 
 
 class PhoneLobbyReceiptTests(unittest.TestCase):
+    def test_backend_and_browser_collection_counts_remain_distinct(self):
+        row = {}
+        with (
+            patch.object(runner, 'run_backend', return_value=dict(pytest=47, collected=47)),
+            patch.object(runner, 'dependencies', return_value=nullcontext()),
+            patch.object(runner, 'run_h5_phone_lobby_frontend', return_value=dict(frontend_vitest=46)),
+            patch.object(runner, 'run_h5_phone_lobby_browser', return_value=dict(browser_verified=True, collected=4)),
+        ):
+            runner.run_h5_phone_lobby_checks(row, None, None, None, None, {}, suite=None)
+        self.assertEqual((row['collected'], row['browser_collected']), (47, 4))
+        self.assertTrue(row['passed'])
+
     @unittest.skipUnless(shutil.which('node'), 'Node.js required to exercise browser observer')
     def test_incomplete_error_body_cannot_hang_context_cleanup_or_pass_acceptance(self):
         function = 'async function mtwErrorBody(' + runner.H5_PHONE_BROWSER_OBSERVER.split(
