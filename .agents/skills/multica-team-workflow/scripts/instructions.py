@@ -528,8 +528,9 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             '回读 result.json，核对配对与设备授权 5 项、H5 权限 3 项及 SQLite 隔离、禁网、禁子进程证据。'
             '分别记录预期 HTTP 拒绝、故障注入与恢复。若原 Node 回执与本次 SHA 不同，'
             '用同 SHA 的已核验文件复跑 node --test scripts/dev-qa-identities.test.mjs。'
-            '用同版受管合成身份检查实际页面的未捕获错误、console error 及非预期 4xx/5xx。'
-            '页面前提缺失时保留为未验证，沿用原票验收条件。',
+            '同一命令会在隔离 Chromium 中运行同 SHA 的 DEV 配对脚本、私稿拒绝与受邀后的 H5 页面渲染。'
+            '核对 browser_verified=true 和 browser 内的预期 403、未捕获错误、console error 及非预期 4xx/5xx 计数。'
+            '浏览器阶段失败时保留已通过的后端结果，页面验收仍待补。',
             repo, scripts_dir, python=python,
         )
     if key == qa_paths.H5_PACKAGE_VALIDATION and claim.get("supplemental_case") == key:

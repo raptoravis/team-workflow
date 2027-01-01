@@ -2596,7 +2596,9 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     if plan:
         result["case_manifest"] = policy.digest(plan)
     print("evidence", evidence, flush=True)
-    short_windows_run = os.name == "nt" and cases in ([H5_PHONE_LOBBY], [SUPPLIES_LOCALIZATION])
+    short_windows_run = os.name == "nt" and cases in (
+        [H5_PHONE_LOBBY], [SUPPLIES_LOCALIZATION], [DEV_QA_PAIRED_GRANTS],
+    )
     run_base = Path(tempfile.gettempdir()).resolve() if short_windows_run else base
     with temporary_run_root(run_base, long_paths=short_windows_run) as root:
         env = clean_env(root)
@@ -2627,9 +2629,10 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
                                        BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH,
                                        H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST, H5_RELEASE_SOD,
-                                       H5_PHONE_LOBBY, MAP_FARE_EN, CREATOR_BOT_SKILLS,
+                                       H5_PHONE_LOBBY, MAP_FARE_EN, CREATOR_BOT_SKILLS, DEV_QA_PAIRED_GRANTS,
                                        "interaction-consent", "loopback-assets"} & set(cases)),
-                    mobile=MOBILE_PKCE_OAUTH in cases, setup=private_python or bool(web))
+                    mobile=MOBILE_PKCE_OAUTH in cases,
+                    setup=private_python or bool(web) or cases == [DEV_QA_PAIRED_GRANTS])
         layout = qa_project.layout(src)
         backend = src / layout["backend"]
         frontend = src / layout["frontend"]
@@ -2658,6 +2661,13 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                     continue
                 print("MTW_ISOLATED_PHASE backend-tests", flush=True)
                 row.update(run_backend(case, backend, python, env, suite=plan["suites"].get(case) if plan else None))
+                if case == DEV_QA_PAIRED_GRANTS:
+                    phase = "paired-grants-browser"
+                    with test_dependencies(repo, before) as (_, browser_modules):
+                        with dependencies(frontend, browser_modules, env):
+                            browser = run_paired_grants_browser(src, python, env, before["deployed_sha"])
+                    row.update(browser=browser, browser_verified=True, frontend_started=True,
+                               supplemental_only=False)
                 if case == LEGACY_NAME:
                     phase = "legacy-name-components"
                     with dependencies(frontend, modules, env):
@@ -2794,6 +2804,190 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                   finished_at=datetime.now(timezone.utc).isoformat())
     save(evidence / "result.json", result)
     return result
+
+
+def _paired_grants_tls():
+    """Create a one-run TLS identity, passed to the browser harness only through stdin."""
+    from base64 import b64encode
+    from datetime import timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    host = "dev.aimeng.ai"
+    key = ec.generate_private_key(ec.SECP256R1())
+    public = key.public_key()
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(public)
+            .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(minutes=10))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), critical=False)
+            .sign(key, hashes.SHA256()))
+    spki = public.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return dict(
+        cert=cert.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+        key=key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                              serialization.NoEncryption()).decode("ascii"),
+        pin=b64encode(hashlib.sha256(spki).digest()).decode("ascii"),
+    )
+
+
+def serve_paired_grants(src, sha):
+    """Seed only the private SQLite database. Chromium exercises the real pairing handlers."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from uuid import uuid4
+    import base64
+    import socket
+
+    import isolated_guard
+
+    require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid browser fixture SHA")
+    root = src.parent
+    backend = src / qa_project.layout(src)["backend"]
+    tls = _paired_grants_tls()
+    with (src / ".deploy-info").open("x", encoding="utf8") as stamp:
+        stamp.write(f"branch=dev\ncommit={sha}\n")
+    database = f"sqlite:///{(root / 'paired-grants.db').as_posix()}"
+    os.environ.update(APP_ENV="dev", BRANCH="dev", DOKI_DEPLOYED_SERVICE="0",
+                      DOKI_DEV_QA_ENABLED="1", H5_PRIVATE_DRAFTS_TARGET="dev",
+                      PYTHON_DOTENV_DISABLED="1", DATABASE_URL=database)
+    sys.path.insert(0, str(backend))
+    isolated_guard.install(root, loopback=True)
+
+    import uvicorn
+    from fastapi.testclient import TestClient
+    from app.auth.browser_session import _cookie_name, _session_id
+    from app.auth.models import User
+    from app.auth.service import issue_session
+    from app.authoring_cli import h5_versions
+    from app.main import create_app
+    from app.rbac.permissions import DEV_QA_ADMIN_ROLE
+    from app.rbac.repository import RbacRepository
+
+    h5_versions.PRIVATE = root / "private-drafts"
+    with redirect_stdout(StringIO()):
+        app = create_app(database)
+        with app.state.sessions() as db:
+            operator = 103
+            db.add(User(id=operator, display_name="MTW synthetic operator"))
+            db.commit()
+            RbacRepository(db).replace_user_roles(user_id=operator, role_codes=[DEV_QA_ADMIN_ROLE, "creator_dev"])
+            token, _ = issue_session(db, operator)
+        session = _session_id(token)
+        cookie = _cookie_name(session)
+        with TestClient(app, base_url="https://dev.aimeng.ai") as client:
+            headers = {"Sec-Fetch-Site": "same-origin", "Authorization": "DokiSession " + session}
+            client.cookies.set(cookie, token)
+            prepared = client.post("/api/auth/dev-qa/manage", headers=headers, json={
+                "environment": "dev", "group": "h5", "action": "prepare", "aliases": ["Doki-QA-Browser"],
+            })
+            require(prepared.status_code == 200, "fixture prepare failed")
+            item, = prepared.json()["items"]
+            require(item["result"] == "created", "fixture identity missing")
+            with app.state.sessions() as db:
+                RbacRepository(db).replace_user_roles(user_id=int(item["uid"]), role_codes=["creator_dev"])
+            minted = client.post("/api/auth/tokens", headers=headers, json={"scopes": ["h5:private:dev"]})
+            require(minted.status_code == 201, "fixture author token failed")
+            draft = client.post("/api/authoring/v1/h5/drafts",
+                headers={"Authorization": "Bearer " + minted.json()["accessToken"]}, json={
+                    "account": str(operator), "environment": "dev", "operationId": str(uuid4()),
+                    "workId": None, "base": None, "name": "MTW browser fixture", "version": "1.0.0",
+                    "locale": "en", "changes": "Fixture", "tests": "Browser", "save": "none", "kind": "html",
+                    "content": base64.b64encode(b"<html><head></head><body>MTW paired H5 fixture</body></html>").decode(),
+                })
+            require(draft.status_code == 200, "fixture draft failed")
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(128)
+                config = dict(port=listener.getsockname()[1], operator=str(operator), uid=str(item["uid"]),
+                              session=session, cookie=cookie, token=token,
+                              work=draft.json()["workId"], candidate=draft.json()["candidateId"], tls=tls)
+                sys.__stdout__.write(json.dumps(config) + "\n")
+                sys.__stdout__.flush()
+                server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False,
+                                                       log_level="critical", http="h11", loop="asyncio",
+                                                       lifespan="off"))
+                server.run(sockets=[listener])
+
+
+def validate_paired_grants_browser(proof):
+    healthy_counts = ("page_errors", "console_errors", "unexpected_http_errors", "blocked_requests")
+    fields = {"scope", "paired", "private_h5_rendered", "expected_http_denials", *healthy_counts}
+    if not (isinstance(proof, dict) and proof.keys() == fields
+            and proof.get("scope") == "synthetic_paired_h5_browser"
+            and proof.get("paired") is True and proof.get("private_h5_rendered") is True
+            and type(proof.get("expected_http_denials")) is int and proof["expected_http_denials"] == 1
+            and all(type(proof.get(key)) is int and proof[key] == 0 for key in healthy_counts)):
+        counts = {key: proof[key] for key in (*healthy_counts, "expected_http_denials")
+                  if isinstance(proof, dict) and type(proof.get(key)) is int}
+        raise FrontendCheckError("paired grants browser receipt missing or failed",
+                                 {"phase": "paired-h5-observations", **counts})
+    return proof
+
+
+def run_paired_grants_browser(src, python, env, sha):
+    import socket
+    import threading
+
+    root = src.parent
+    layout = qa_project.layout(src)
+    frontend = src / layout["frontend"]
+    # Keep only the browser executable cache from the default profile. Chromium
+    # creates disposable contexts and never imports that profile's browser state.
+    if os.name != "nt" and "PLAYWRIGHT_BROWSERS_PATH" not in env:
+        cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+        env = dict(env, PLAYWRIGHT_BROWSERS_PATH=str(cache / "ms-playwright"))
+    env = dict(env, HOME=str(root), USERPROFILE=str(root), XDG_CONFIG_HOME=str(root / "config"),
+               APP_ENV="dev", BRANCH="dev", DOKI_RUN_ALL_NEXT_DEV="1", DOKI_DEPLOYED_SERVICE="0",
+               PYTHON_DOTENV_DISABLED="1")
+    children = dict(env=env, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt")
+    backend = subprocess.Popen([python, "-I", "-B", HERE / "isolated_qa.py", "--serve-paired-grants", src, sha],
+                               cwd=src / layout["backend"], stdout=subprocess.PIPE, **children)
+    next_server = None
+    try:
+        startup = []
+        reader = threading.Thread(target=lambda: startup.append(backend.stdout.readline(16384)), daemon=True)
+        reader.start()
+        reader.join(75)
+        if reader.is_alive() or not startup or not startup[0]:
+            raise FrontendCheckError("paired grants backend startup failed", {"phase": "fixture-startup"})
+        config = json.loads(startup[0])
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            frontend_port = sock.getsockname()[1]
+        command = qa_project.frontend_command(qa_project.server(src), frontend_port, isolated=True)
+        next_server = subprocess.Popen(command, cwd=frontend, stdout=subprocess.DEVNULL, **children)
+        config.update(frontend=frontend_port,
+                      frontendPackage=str(frontend / layout["frontend_manifest"]),
+                      snippet=str(src / layout["scripts"] / "dev-qa-identities.js"))
+        module = (HERE / "doki_qa.mjs").as_uri()
+        launch = (f"import {{ runPairedGrantsBrowser }} from {json.dumps(module)};"
+                  "import { readFileSync } from 'node:fs';"
+                  "try { console.log(JSON.stringify(await runPairedGrantsBrowser("
+                  "JSON.parse(readFileSync(0, 'utf8'))))); }"
+                  "catch (error) { console.log(JSON.stringify({phase: "
+                  "/^paired-h5-[a-z-]+$/.test(error.message) ? error.message : 'paired-h5-execution'}));"
+                  "process.exitCode = 1; }")
+        result = run(["node", "--input-type=module", "-e", launch], frontend, env,
+                     timeout=165, input=json.dumps(config).encode())
+        try:
+            receipt = json.loads(result.stdout.splitlines()[-1])
+        except (IndexError, ValueError):
+            receipt = {}
+        if result.returncode != 0:
+            phase = receipt.get("phase") if isinstance(receipt, dict) else None
+            if not isinstance(phase, str) or not re.fullmatch(r"paired-h5-[a-z-]+", phase):
+                phase = "paired-h5-execution"
+            raise FrontendCheckError("paired grants browser execution failed", {"phase": phase})
+        return validate_paired_grants_browser(receipt)
+    finally:
+        _stop_process_tree(next_server)
+        _stop_process_tree(backend)
 
 
 def run_loopback(src, python, env):
@@ -3646,7 +3840,10 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--check-h5-package-snapshot":
+    if len(sys.argv) == 4 and sys.argv[1] == "--serve-paired-grants":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        serve_paired_grants(Path(sys.argv[2]).resolve(), sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] == "--check-h5-package-snapshot":
         check_h5_package_snapshot(Path(sys.argv[2]).resolve())
     elif len(sys.argv) == 3 and sys.argv[1] == "--serve-guest-preview":
         serve_guest_preview(Path(sys.argv[2]).resolve())

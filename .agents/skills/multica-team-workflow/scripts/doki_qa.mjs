@@ -3,6 +3,8 @@ import { execFile, execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
+import { request as httpRequest } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import { createConnection, createServer } from 'node:net'
 import { hostname, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -144,6 +146,172 @@ export function ensureLocalServer(repo, sha, { sandboxReload = false, mobileFeed
 export function qaPlaywright(repo, server) {
   // The prepared snapshot owns lock-pinned dev dependencies; the read-only checkout need not install them.
   return createRequire(server?.frontendPackage || resolve(repo, server?.settings?.frontend ?? 'frontend', server?.settings?.manifest ?? 'package.json'))('playwright')
+}
+
+const pairedH5Page = '/internal-worlds/h5/play'
+const pairedH5Manage = '/api/authoring/v1/h5/manage'
+const pairedBrowserPaths = new Map([
+  [pairedH5Page, 'GET'],
+  ['/api/auth/dev-qa/manage', 'POST'],
+  ['/api/auth/dev-qa/pair', 'POST'],
+  ['/api/auth/dev-qa/exchange', 'POST'],
+  ['/api/auth/me', 'GET'],
+  ['/api/auth/logout', 'POST'],
+  [pairedH5Manage, 'POST'],
+])
+
+async function waitForPairedH5Frontend(port) {
+  const deadline = Date.now() + 75000
+  while (Date.now() < deadline) {
+    try {
+      const reply = await fetch('http://127.0.0.1:' + port + pairedH5Page, {
+        redirect: 'error', signal: AbortSignal.timeout(10000),
+      })
+      await reply.body?.cancel()
+      if (reply.ok) return
+    } catch { /* The snapshot frontend can still be compiling. */ }
+    await new Promise(resolveReady => setTimeout(resolveReady, 500))
+  }
+  throw Error('paired-h5-frontend')
+}
+
+export async function runPairedGrantsBrowser(config) {
+  const { frontend, port, tls } = config
+  if (![frontend, port].every(value => Number.isInteger(value) && value > 1023 && value <= 65535) ||
+      !/^[A-Za-z0-9+/]{43}=$/.test(tls?.pin ?? '')) throw Error('paired-h5-config')
+  await waitForPairedH5Frontend(frontend)
+  const host = new URL(DEFAULT_REMOTE_ORIGIN).hostname
+  const relay = createHttpsServer({ key: tls.key, cert: tls.cert }, (req, res) => {
+    if (req.headers.host !== host || pairedBrowserPaths.get(req.url) !== req.method) {
+      res.writeHead(404).end()
+      return
+    }
+    const page = req.url === pairedH5Page
+    const destination = page ? frontend : port
+    const headers = { ...req.headers, host: '127.0.0.1:' + destination }
+    const upstream = httpRequest({
+      hostname: '127.0.0.1', port: destination, method: req.method, path: req.url, headers,
+    }, reply => {
+      res.writeHead(reply.statusCode, reply.headers)
+      reply.pipe(res)
+    })
+    upstream.setTimeout(30000, () => upstream.destroy())
+    upstream.on('error', () => {
+      if (res.headersSent) res.destroy()
+      else res.writeHead(502).end()
+    })
+    req.pipe(upstream)
+  })
+  let browser
+  let phase = 'paired-h5-relay'
+  try {
+    await new Promise((ready, fail) => {
+      relay.once('error', fail)
+      relay.listen(0, '127.0.0.1', ready)
+    })
+    phase = 'paired-h5-chromium'
+    const { chromium } = createRequire(config.frontendPackage)('playwright')
+    browser = await chromium.launch({ args: [
+      '--no-proxy-server',
+      '--host-resolver-rules=MAP ' + host + ' 127.0.0.1:' + relay.address().port + ', MAP * ~NOTFOUND',
+      '--ignore-certificate-errors-spki-list=' + tls.pin,
+    ] })
+    const proof = { scope: 'synthetic_paired_h5_browser', paired: false, private_h5_rendered: false,
+      expected_http_denials: 0, page_errors: 0, console_errors: 0, unexpected_http_errors: 0,
+      blocked_requests: 0 }
+    let expectedDenial = false
+    let browserDenialMessages = 0
+    async function restrict(context) {
+      await context.route('**/*', route => {
+        const url = new URL(route.request().url())
+        if (url.origin === DEFAULT_REMOTE_ORIGIN && !url.search &&
+            pairedBrowserPaths.get(url.pathname) === route.request().method()) return route.continue()
+        proof.blocked_requests++
+        return route.abort('blockedbyclient')
+      })
+    }
+    async function openPage(context, paired, target = DEFAULT_REMOTE_ORIGIN + pairedH5Page) {
+      const page = await context.newPage()
+      page.on('pageerror', () => proof.page_errors++)
+      page.on('console', message => {
+        if (message.type() !== 'error') return
+        if (paired && /^Failed to load resource:.*\b403\b/.test(message.text()) &&
+            message.location().url === DEFAULT_REMOTE_ORIGIN + pairedH5Manage) browserDenialMessages++
+        else proof.console_errors++
+      })
+      page.on('response', response => {
+        if (response.status() < 400) return
+        const isExpected = paired && expectedDenial && response.status() === 403 &&
+          response.url() === DEFAULT_REMOTE_ORIGIN + pairedH5Manage &&
+          response.request().postDataJSON()?.action === 'lease'
+        if (isExpected) proof.expected_http_denials++
+        else proof.unexpected_http_errors++
+      })
+      const reply = await page.goto(target)
+      if (!reply?.ok()) throw Error('paired-h5-document')
+      return page
+    }
+    phase = 'paired-h5-document'
+    const options = { serviceWorkers: 'block', locale: 'en' }
+    const operatorContext = await browser.newContext({ ...options, storageState: {
+      origins: [{ origin: DEFAULT_REMOTE_ORIGIN, localStorage: [{
+        name: 'dokiworlds:session-snapshot',
+        value: JSON.stringify({ sessionId: config.session, user: { id: config.operator } }),
+      }] }],
+      cookies: [{ name: config.cookie, value: config.token, domain: host, path: '/api',
+        secure: true, httpOnly: true, sameSite: 'Strict', expires: -1 }],
+    } })
+    const playerContext = await browser.newContext(options)
+    await restrict(operatorContext)
+    await restrict(playerContext)
+    const operator = await openPage(operatorContext, false)
+    const pairing = await openPage(playerContext, true)
+    phase = 'paired-h5-pairing'
+    const snippet = readFileSync(config.snippet, 'utf8')
+    await operator.evaluate(snippet)
+    await pairing.evaluate(snippet)
+    const { invitation } = await operator.evaluate(() => window.devQA.start('h5'))
+    const { reference } = await pairing.evaluate(value => window.devQA.pair('h5', value), invitation)
+    await operator.evaluate(({ uid, ref }) => window.devQA.approve('h5', uid, ref), { uid: config.uid, ref: reference })
+    const identity = await pairing.evaluate(uid => window.devQA.login('h5', uid), config.uid)
+    if (identity.uid !== config.uid || identity.alias !== 'Doki-QA-Browser') throw Error('paired-h5-identity')
+    proof.paired = true
+
+    const h5Url = DEFAULT_REMOTE_ORIGIN + pairedH5Page + '#' + config.work + '/' + config.candidate
+    phase = 'paired-h5-denial'
+    expectedDenial = true
+    await pairing.close()
+    const player = await openPage(playerContext, true, h5Url)
+    await player.locator('#login').waitFor({ state: 'visible' })
+    expectedDenial = false
+
+    phase = 'paired-h5-invite'
+    const invited = await operator.evaluate(async ({ work, candidate, user, account }) => {
+      const sessionId = JSON.parse(localStorage.getItem('dokiworlds:session-snapshot')).sessionId
+      const reply = await fetch('/api/authoring/v1/h5/manage', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'DokiSession ' + sessionId },
+        body: JSON.stringify({ contract: 'dev-h5/v1', environment: 'dev', action: 'invite', account,
+          workId: work, candidateId: candidate, target: user, operationId: crypto.randomUUID(),
+          grantExpiresAt: new Date(Date.now() + 300000).toISOString().replace(/\.\d{3}Z$/, 'Z') }),
+      })
+      return reply.status
+    }, { work: config.work, candidate: config.candidate, user: config.uid, account: config.operator })
+    if (invited !== 200) throw Error('paired-h5-invite')
+    phase = 'paired-h5-render'
+    await player.reload()
+    await player.locator('#start').click()
+    await player.frameLocator('iframe[sandbox="allow-scripts"]').getByText('MTW paired H5 fixture', { exact: true }).waitFor()
+    proof.private_h5_rendered = true
+    proof.console_errors += Math.max(0, browserDenialMessages - proof.expected_http_denials)
+    return proof
+  } catch {
+    throw Error(phase)
+  } finally {
+    try { await browser?.close() } finally {
+      relay.closeAllConnections()
+      await new Promise(done => relay.close(done))
+    }
+  }
 }
 
 export function freeReceipt(receipt) {
