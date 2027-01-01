@@ -1,6 +1,35 @@
-# 自托管 Multica 成员接入
+# 自托管 Multica：服务器更新与成员接入
 
-这页恢复原来的 `yunxing.ccwu.cc` 接入指南，面向**加入已有自托管实例的成员**。`https://yunxing.ccwu.cc` 是历史配置示例；实例是否仍在线、是否开放注册以及当前 API / Web 地址，应先向工作区管理员确认。下文用 `<API地址>`、`<网页地址>` 表示管理员确认的值；两者可能相同，也可能分属不同域名。此页不负责部署服务端，服务端安装见 [Multica 官方自托管指南](https://github.com/multica-ai/multica/blob/main/SELF_HOSTING.md)。
+这页说明管理员如何更新已有的 Multica 自托管服务器，以及成员如何接入。`https://yunxing.ccwu.cc` 是历史配置示例；实例是否仍在线、是否开放注册以及当前 API / Web 地址，应先向工作区管理员确认。下文用 `<API地址>`、`<网页地址>` 表示管理员确认的值；两者可能相同，也可能分属不同域名。首次部署服务端见 [Multica 官方自托管指南](https://github.com/multica-ai/multica/blob/main/SELF_HOSTING.md)。
+
+## 在服务器更新自托管实例（管理员）
+
+先确认现有服务使用 Docker Compose 官方镜像、本地构建镜像还是 Kubernetes / Helm，记录当前版本和部署目录，并备份数据库、上传文件及现有配置。以下操作在**运行服务端的机器**上执行，不是在成员电脑或本仓库目录中执行；更新 Multica 服务端与下文的 MTW 成员节点更新是两件事。升级前还应查看[官方升级说明](https://github.com/multica-ai/multica/blob/main/SELF_HOSTING.md#upgrading)和目标版本的发布说明。
+
+使用 Docker Compose 官方镜像时，进入包含 `docker-compose.selfhost.yml` 和现有 `.env` 的 Multica 部署目录。若 `.env` 已设置 `MULTICA_IMAGE_TAG`，先确认它指向计划升级的版本；需要固定版本时可设为准确的发布标签。然后运行：
+
+```bash
+docker compose -f docker-compose.selfhost.yml pull
+docker compose -f docker-compose.selfhost.yml up -d
+docker compose -f docker-compose.selfhost.yml ps --all
+curl -fsS http://localhost:8080/readyz
+```
+
+最后一条以服务器实际发布的后端地址和端口替换；应返回 HTTP 200，且 `db`、`migrations` 均为 `ok`，再检查网页能否登录。后端启动时会自动执行数据库迁移。不要用 `docker compose down -v` 处理升级故障，它会删除数据库卷。
+
+若原部署使用 `make selfhost-build` 本地构建镜像，先把 Multica 源码检出切到目标版本，再在该目录运行 `make selfhost-build`；也可按[官方本地构建方式](https://github.com/multica-ai/multica/blob/main/SELF_HOSTING.md#upgrading)使用 `docker-compose.selfhost.build.yml` 覆盖文件重建。更新后同样检查容器状态和 `/readyz`。
+
+使用 Kubernetes / Helm 时，按现有 release、namespace 和 values 文件，把 `<chart-version>` 换成目标发布对应的 chart 版本；以下是官方默认名称示例：
+
+```bash
+helm upgrade multica oci://ghcr.io/multica-ai/charts/multica \
+  --version <chart-version> \
+  -n multica \
+  -f my-values.yaml
+kubectl -n multica get pods
+```
+
+待后端 Ready 后检查 API 和网页；Helm 更新及回退的限制见[官方 Kubernetes 更新说明](https://github.com/multica-ai/multica/blob/main/SELF_HOSTING.md#updating)。服务端恢复正常后，再由需要更新本机 MTW 节点的成员执行下文的 `--reuse` 流程。
 
 ## 先获得工作区访问权
 

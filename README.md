@@ -7,7 +7,7 @@ MTW 把一个 Multica 项目的需求、缺陷、测试与工作流维护接成�
 | 想做什么 | 阅读 |
 | --- | --- |
 | 在现有项目安装、更新或卸载 MTW | [安装与更新](docs/setup.md) |
-| 加入自托管 Multica，配置 Desktop、CLI 和 MTW 成员节点 | [自托管成员接入](docs/yunxing-onboarding.md) |
+| 更新自托管 Multica 服务器，或配置 Desktop、CLI 和 MTW 成员节点 | [自托管服务器更新与成员接入](docs/yunxing-onboarding.md) |
 | 理解一张工单如何从签收到验收 | [工单流程](docs/workflow.md) |
 | 查看排班、巡检、卡单和清理方法 | [日常运行](docs/operations.md) |
 | 管理项目内 RSI 或独立的 MTW 自我演进环境 | [RSI 指南](docs/rsi-guide.md) |
