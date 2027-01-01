@@ -3035,6 +3035,45 @@ def validate_package_http(receipt):
     return receipt
 
 
+def wait_for_paired_h5_frontend(process, port):
+    from http.client import HTTPConnection, HTTPException
+
+    def failure(probe, status=None):
+        return FrontendCheckError("paired grants frontend readiness failed", {
+            "phase": "paired-h5-frontend", "probe": probe, "http_status": status,
+            "frontend_exit_code": process.poll(),
+        })
+
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise failure("process-exited")
+        with socket.socket() as probe:
+            probe.settimeout(.25)
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                break
+        time.sleep(.3)
+    else:
+        raise failure("listen-timeout")
+
+    # Next dev compiles the route on its first request. Give that request
+    # its own timeout, and keep response contents out of the receipt.
+    conn = HTTPConnection("127.0.0.1", port, timeout=120)
+    try:
+        conn.request("GET", "/internal-worlds/h5/play")
+        response = conn.getresponse()
+        status = response.status
+        response.close()
+    except TimeoutError:
+        raise failure("route-timeout") from None
+    except (OSError, HTTPException):
+        raise failure("route-unavailable") from None
+    finally:
+        conn.close()
+    if not 200 <= status < 300:
+        raise failure("route-http-error", status)
+
+
 def run_paired_grants_browser(src, python, env, sha, *, package_preview=False):
     import socket
     import threading
@@ -3072,6 +3111,7 @@ def run_paired_grants_browser(src, python, env, sha, *, package_preview=False):
             frontend_port = sock.getsockname()[1]
         command = qa_project.frontend_command(qa_project.server(src), frontend_port, isolated=True)
         next_server = subprocess.Popen(command, cwd=frontend, stdout=subprocess.DEVNULL, **children)
+        wait_for_paired_h5_frontend(next_server, frontend_port)
         config.update(frontend=frontend_port,
                       frontendPackage=str(frontend / layout["frontend_manifest"]),
                       snippet=str(src / layout["scripts"] / "dev-qa-identities.js"))

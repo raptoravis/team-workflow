@@ -352,26 +352,10 @@ const pairedBrowserPaths = new Map([
   [pairedH5Manage, 'POST'],
 ])
 
-async function waitForPairedH5Frontend(port) {
-  const deadline = Date.now() + 75000
-  while (Date.now() < deadline) {
-    try {
-      const reply = await fetch('http://127.0.0.1:' + port + pairedH5Page, {
-        redirect: 'error', signal: AbortSignal.timeout(Math.min(35000, deadline - Date.now())),
-      })
-      await reply.body?.cancel()
-      if (reply.ok) return
-    } catch { /* The snapshot frontend can still be compiling. */ }
-    await new Promise(resolveReady => setTimeout(resolveReady, 500))
-  }
-  throw Error('paired-h5-frontend')
-}
-
 export async function runPairedGrantsBrowser(config) {
   const { frontend, port, tls } = config
   if (![frontend, port].every(value => Number.isInteger(value) && value > 1023 && value <= 65535) ||
       !/^[A-Za-z0-9+/]{43}=$/.test(tls?.pin ?? '')) throw Error('paired-h5-config')
-  await waitForPairedH5Frontend(frontend)
   const host = new URL(DEFAULT_REMOTE_ORIGIN).hostname
   const relay = createHttpsServer({ key: tls.key, cert: tls.cert }, (req, res) => {
     if (req.headers.host !== host || req.headers['service-worker'] ||
