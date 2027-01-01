@@ -35,8 +35,9 @@ def snapshot(api, item, claim, runs, owner):
         attribution = run.get("attribution") or {}
         evidence = attribution.get("evidence") or {}
         wakeup_id = run.get("wakeup_id")
+        # A separately authorized diagnostic agent may share the original runtime.
         _require(run.get("workspace_id") == item.get("workspace_id") and run.get("issue_id") == item["id"]
-                 and run.get("agent_id") == origin.get("agent_id")
+                 and isinstance(run.get("agent_id"), str) and run["agent_id"]
                  and run.get("runtime_id") == origin.get("runtime_id")
                  and run.get("completed_at") and time_of(run["created_at"]) > time_of(origin["completed_at"])
                  and attribution.get("source") == "trigger_owner" and attribution.get("precise") is True
@@ -46,7 +47,7 @@ def snapshot(api, item, claim, runs, owner):
                  and isinstance(wakeup_id, str) and wakeup_id, "诊断 Run 来源不符")
         wakeup = api("issue", "wakeup", "get", item["id"], wakeup_id)
         _require(wakeup.get("id") == wakeup_id and wakeup.get("workspace_id") == item["workspace_id"]
-                 and wakeup.get("issue_id") == item["id"] and wakeup.get("agent_id") == origin["agent_id"]
+                 and wakeup.get("issue_id") == item["id"] and wakeup.get("agent_id") == run["agent_id"]
                  and wakeup.get("created_by") == owner and wakeup.get("source_task_id") is None
                  and wakeup.get("kind") == "at" and wakeup.get("mode") == "once"
                  and wakeup.get("revision") == 1 and wakeup.get("enabled") is False

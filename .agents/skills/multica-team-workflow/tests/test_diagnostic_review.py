@@ -64,6 +64,11 @@ class DiagnosticReview(unittest.TestCase):
         self.attest()
         self.assertEqual(self.check()[1][0]["run"], "diag")
 
+    def test_owner_can_review_a_diagnostic_agent_on_the_original_runtime(self):
+        self.run["agent_id"] = self.wakeup["agent_id"] = "local-diagnostic-agent"
+        self.attest()
+        self.assertEqual(self.check()[1][0]["run"], "diag")
+
     def test_owner_review_rejects_changed_trace_or_wakeup(self):
         for target, change in (
             ("messages", {"output": "changed"}), ("messages", {"output_truncated": True}),
