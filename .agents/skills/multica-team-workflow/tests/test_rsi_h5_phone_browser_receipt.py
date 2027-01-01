@@ -1,7 +1,9 @@
 """Phone lobby receipts preserve safe diagnostics and enforce browser acceptance."""
 from contextlib import nullcontext
 import json
-from subprocess import CompletedProcess
+from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
+import tempfile
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -26,6 +28,19 @@ class PhoneLobbyReceiptTests(unittest.TestCase):
                  category="http_status", actual=403, expected=200),
             dict(name="unlisted-test", kind="failure"),
         ])
+        self.assertNotIn("private-fixture-value", json.dumps(receipt))
+
+    def test_inbox_return_code_and_windows_frame_survive_redaction(self):
+        test = ElementTree.Element("testcase", classname="tests.test_h5_release",
+                                   name="test_file_inbox_progress_is_chosen_at_review")
+        failure = ElementTree.SubElement(test, "failure", message="assert 422 == 200")
+        failure.text = ("tests\\test_h5_release.py:719: in test_file_inbox_progress_is_chosen_at_review\n"
+                        "    assert rc == 200\nE   assert 422 == 200\nprivate-fixture-value")
+        receipt = runner.backend_diagnostics(runner.H5_PHONE_LOBBY, CompletedProcess([], 1, b""), [test],
+                    collected=["tests/test_h5_release.py::" + test.get("name")])
+        row, = receipt["failed_cases"]
+        self.assertEqual((row["category"], row["actual"], row["expected"], row["line"]),
+                         ("http_status", 422, 200, 719))
         self.assertNotIn("private-fixture-value", json.dumps(receipt))
 
     def test_backend_failure_still_runs_both_frontend_phases(self):
@@ -79,3 +94,56 @@ class PhoneLobbyReceiptTests(unittest.TestCase):
         report = self.browser_report()
         report["suites"][0]["suites"][0]["specs"][0]["tests"].pop()
         self.assertFalse(runner.h5_phone_browser_receipt(report, 0)["browser_verified"])
+
+    def test_launcher_failure_retains_safe_execution_and_missing_scenarios(self):
+        result = CompletedProcess([], 1, b"Process from config.webServer exited early. private-fixture-value")
+        receipt = runner.h5_phone_browser_diagnostics({}, result, report_state="missing")
+        self.assertFalse(receipt["browser_verified"])
+        self.assertEqual(receipt["execution"], "startup_or_collection_failure")
+        self.assertEqual(receipt["exit_code"], 1)
+        self.assertEqual(receipt["report_state"], "missing")
+        self.assertEqual(receipt["reasons"], ["web_server_exit"])
+        self.assertEqual(len(receipt["missing_scenarios"]), 4)
+        self.assertNotIn("private-fixture-value", json.dumps(receipt))
+
+    def test_malformed_observer_is_failed_receipt_instead_of_parser_exception(self):
+        for value in ("{", "[]", "null"):
+            report = self.browser_report()
+            attempt = report["suites"][0]["suites"][0]["specs"][0]["tests"][0]["results"][0]
+            attempt["stdout"] = [dict(text="MTW_PHONE_EVENTS " + value)]
+            receipt = runner.h5_phone_browser_receipt(report, 0)
+            self.assertFalse(receipt["browser_verified"])
+            self.assertEqual(len(receipt["browser"]), 4)
+
+    def test_browser_launcher_and_unreadable_or_timed_out_reports(self):
+        for outcome in ("passed", "invalid", "timeout"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                frontend = root / "src/frontend"
+                e2e = frontend / "tests/e2e"
+                (e2e / "helpers").mkdir(parents=True)
+                (frontend / "tests/playwright").mkdir()
+                (e2e / (runner.H5_PHONE_BROWSER_STEM + ".spec.ts")).write_text("fixture")
+                launcher = e2e / "helpers/dev-h5-e2e-stack.cjs"
+                launcher.write_text("[nextBin, 'dev', '--hostname', '127.0.0.1']")
+
+                def execute(*args, **kwargs):
+                    self.assertIn("'dev', '--webpack', '--hostname'", launcher.read_text())
+                    if outcome == "timeout":
+                        raise TimeoutExpired([], 650, output=b"private-fixture-value")
+                    report = root / "h5-phone-browser.json"
+                    report.write_text(json.dumps(self.browser_report()) if outcome == "passed" else "{")
+                    return CompletedProcess([], 0, b"")
+
+                with patch.object(runner, "instrument_h5_phone_browser", side_effect=lambda source: source), \
+                     patch.object(runner, "run", side_effect=execute):
+                    if outcome == "passed":
+                        self.assertTrue(runner.run_h5_phone_lobby_browser(frontend, Path("python"), {})["browser_verified"])
+                    else:
+                        with self.assertRaises(runner.FrontendCheckError) as caught:
+                            runner.run_h5_phone_lobby_browser(frontend, Path("python"), {})
+                        receipt = caught.exception.diagnostics
+                        self.assertEqual(receipt["report_state"], "invalid" if outcome == "invalid" else "missing")
+                        self.assertEqual(receipt["timed_out"], outcome == "timeout")
+                        self.assertEqual(len(receipt["missing_scenarios"]), 4)
+                        self.assertNotIn("private-fixture-value", json.dumps(receipt))

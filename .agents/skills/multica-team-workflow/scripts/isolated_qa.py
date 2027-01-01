@@ -162,6 +162,13 @@ from pathlib import Path
 from isolated_inbox import install_windows_test_lock_shim
 
 
+@pytest.fixture
+def tmp_path(tmp_path_factory):
+    # The upstream test names plus nested inbox IDs exceed MAX_PATH on managed nodes.
+    # Keep the normal fresh-directory lifetime and sandbox; shorten only the basename.
+    return tmp_path_factory.mktemp('t')
+
+
 @pytest.fixture(autouse=True)
 def mtw_h5_windows_lock(monkeypatch):
     install_windows_test_lock_shim(Path.cwd().parent.parent, monkeypatch)
@@ -1384,7 +1391,13 @@ def h5_phone_browser_receipt(data, exit_code):
             attempt, = results
             lines = [entry.get("text", "") for entry in attempt.get("stdout", [])
                      if entry.get("text", "").startswith("MTW_PHONE_EVENTS ")]
-            observed = json.loads(lines[0].removeprefix("MTW_PHONE_EVENTS ")) if len(lines) == 1 else {}
+            try:
+                observed = json.loads(lines[0].removeprefix("MTW_PHONE_EVENTS ")) if len(lines) == 1 else {}
+            except (ValueError, TypeError):
+                observed = None
+            if not isinstance(observed, dict):
+                observed = {}
+                passed = False
             counts = {k: v for k, v in observed.items() if allowed.fullmatch(k) and type(v) is int and 0 < v <= 10000}
             case = H5_PHONE_BROWSER_TITLES[key[0]]
             clean = (attempt.get("status") == "passed" and attempt.get("retry") == 0
@@ -1396,8 +1409,38 @@ def h5_phone_browser_receipt(data, exit_code):
                      ))
                      and not any(k.startswith("unexpected_") or k in ("page_error", "console_error") for k in counts))
             passed &= clean
-            details.append(dict(case=case, project=key[1], clean=clean, counts=counts))
-    return dict(browser_verified=bool(passed and not expected), browser=details)
+            status = attempt.get("status")
+            details.append(dict(case=case, project=key[1], clean=clean, counts=counts,
+                                status=status if status in ("passed", "failed", "timedOut", "skipped", "interrupted") else "unknown"))
+    missing = [dict(case=H5_PHONE_BROWSER_TITLES[title], project=project)
+               for title, project in sorted(expected)]
+    return dict(browser_verified=bool(passed and not expected), browser=details,
+                missing_scenarios=missing)
+
+
+def h5_phone_browser_diagnostics(data, result, *, report_state="present"):
+    """Keep execution evidence even when Playwright never starts a scenario."""
+    output = result.stdout or b""
+    if isinstance(output, bytes):
+        output = output.decode("utf8", errors="replace")
+    errors = data.get("errors", [])
+    # Match fixed signatures; never return arbitrary launcher output or report errors.
+    text = output + "\n" + json.dumps(errors)
+    signatures = {
+        "web_server_timeout": r"Timed out waiting.*webServer",
+        "web_server_exit": r"webServer.*(?:not able to start|exited)|Process from config.webServer",
+        "missing_browser": r"Executable doesn't exist|playwright install",
+        "module_resolution": r"Module not found|Cannot find module|Can't resolve",
+        "turbopack_dependency_root": r"Could not find the Next.js package",
+        "no_tests": r"No tests found",
+        "port_in_use": r"EADDRINUSE|already used",
+    }
+    reasons = sorted(key for key, pattern in signatures.items() if re.search(pattern, text, re.I))
+    receipt = h5_phone_browser_receipt(data, result.returncode)
+    execution = "verified" if receipt["browser_verified"] else (
+        "scenario_failure" if receipt["browser"] else "startup_or_collection_failure")
+    return dict(receipt, execution=execution, exit_code=result.returncode, collected=len(receipt["browser"]),
+                report_state=report_state, global_error_count=len(errors), reasons=reasons)
 
 
 def run_h5_phone_lobby_browser(frontend, python, env):
@@ -1406,6 +1449,14 @@ def run_h5_phone_lobby_browser(frontend, python, env):
     source = (e2e / (stem + ".spec.ts")).read_text(encoding="utf8")
     with (e2e / ("mtw-" + stem + ".spec.ts")).open("x", encoding="utf8") as target:
         target.write(instrument_h5_phone_browser(source))
+    launcher = e2e / "helpers/dev-h5-e2e-stack.cjs"
+    launch_source = launcher.read_text(encoding="utf8")
+    anchor = "[nextBin, 'dev', '--hostname',"
+    require(launch_source.count(anchor) == 1, "phone browser launcher hook changed")
+    # Borrowed node_modules is outside the disposable source's Turbopack root.
+    # Only this extracted test launcher uses Webpack; the product config is untouched.
+    launcher.write_text(launch_source.replace(anchor, "[nextBin, 'dev', '--webpack', '--hostname',", 1),
+                        encoding="utf8")
     config = frontend / "tests/playwright/mtw-h5-phone.config.ts"
     with config.open("x", encoding="utf8") as target:
         target.write(
@@ -1426,10 +1477,27 @@ def run_h5_phone_lobby_browser(frontend, python, env):
         run_env.update(DOKI_DEV_H5_FRONTEND_PORT=str(frontend_port.getsockname()[1]),
                        DOKI_DEV_H5_BACKEND_PORT=str(backend_port.getsockname()[1]))
     titles = "|".join(re.escape(title) for title in H5_PHONE_BROWSER_TITLES)
-    result = run(["node", "node_modules/@playwright/test/cli.js", "test", "--config", config,
-                  "--grep", "(?:" + titles + ")$", "--reporter=json"], frontend, run_env, timeout=650)
-    data = json.loads(report.read_text(encoding="utf8")) if report.is_file() else {}
-    receipt = h5_phone_browser_receipt(data, result.returncode)
+    timed_out = False
+    command = ["node", "node_modules/@playwright/test/cli.js", "test", "--config", config,
+               "--grep", "(?:" + titles + ")$", "--reporter=json"]
+    try:
+        result = run(command, frontend, run_env, timeout=650)
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        result = subprocess.CompletedProcess(command, -1, stdout=exc.output)
+    report_state = "missing"
+    data = {}
+    if report.is_file():
+        try:
+            data = json.loads(report.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("invalid report")
+            report_state = "present"
+        except ValueError:
+            data = {}
+            report_state = "invalid"
+    receipt = h5_phone_browser_diagnostics(data, result, report_state=report_state)
+    receipt["timed_out"] = timed_out
     if not receipt["browser_verified"]:
         raise FrontendCheckError("phone lobby browser acceptance incomplete",
                                  dict(phase="h5-phone-lobby-browser", **receipt))
@@ -1511,10 +1579,13 @@ def _phone_backend_failure(test, failure, collected):
     detail = failure.text or ""
     # Retain only HTTP status operands from an assertion on a response, never arbitrary reprs.
     statuses = re.search(r"\bassert ([1-5]\d{2}) == ([1-5]\d{2})\b", message)
-    if statuses and re.search(r"\.status_code\b", detail):
+    if statuses and re.search(r"\.status_code\b|\bassert rc == [1-5]\d{2}\b", detail):
         identity.update(category="http_status", actual=int(statuses[1]), expected=int(statuses[2]))
     elif "AssertionError" in detail or message.startswith("assert "):
         identity["category"] = "assertion"
+    location = re.search(r"(?:^|\n)(?:tests/)?" + re.escape(identity["file"]) + r":([0-9]+):", detail.replace("\\", "/"))
+    if location:
+        identity["line"] = int(location[1])
     return identity
 
 
