@@ -15,6 +15,11 @@ from test_qa_paths import catalog, dispatch, path, sessions
 from native_contract import control_description, scope_digest
 
 
+RECOVERABLE = {(fid, path, qa_paths.LEGACY_DISPATCH["recovery"][runner]): runner
+               for runner, (fid, path) in fixed.isolated_qa.SCOPE.items()
+               if runner in qa_paths.LEGACY_DISPATCH["recovery"]}
+
+
 class FixedRecovery(unittest.TestCase):
     def test_new_runner_shortens_only_the_old_wait_and_respects_late_reservations(self):
         import native_dispatch as nd
@@ -55,7 +60,7 @@ class FixedRecovery(unittest.TestCase):
         scope = scope_digest(fx.state)
         fx.control["description"] = control_description(scope)
         fx.control["metadata"]["mtw_native_scope"] = scope
-        fid, pid, profile = next(key for key, value in fixed.RECOVERABLE.items() if value == case)
+        fid, pid, profile = next(key for key, value in RECOVERABLE.items() if value == case)
         marker = qa_paths.marker(dict(id=pid, profile=profile, requires=[]))
         fx.issue["description"] = f"MTW_QA_SESSION {scope} session\n{marker}\n- 功能 ID：`{fid}`\nqa_mode=unified_intake"
         fx.issue["metadata"] = dict(mtw_native_scope=scope, mtw_ticket=fx.ticket, mtw_consumed=fx.ticket,
@@ -110,7 +115,7 @@ class FixedRecovery(unittest.TestCase):
         return dict(passed=True, version=self.version, environment="isolated", cases={case: row})
 
     def test_verified_fixed_cases_return_to_queue_once_with_original_evidence(self):
-        for case in fixed.RECOVERABLE.values():
+        for case in RECOVERABLE.values():
             with self.subTest(case=case):
                 fx = self.setup_issue(case)
                 self.execute.reset_mock()

@@ -179,9 +179,9 @@ class CheckRecovery(unittest.TestCase):
         barrier = threading.Barrier(2, timeout=5)
         digest = checks._dependencies
 
-        def simultaneous(path):
+        def simultaneous(path, links=None):
             barrier.wait()
-            return digest(path)
+            return digest(path, links)
 
         with patch.object(checks.time, "time", return_value=100+checks.TTL-1):
             second = cache("second")

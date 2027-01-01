@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 import isolated_qa
@@ -153,6 +154,7 @@ class LockedAppCliIsolation(unittest.TestCase):
         self.assertEqual(resumed["dispatched"], 1, resumed)
         self.assertEqual(resumed["waiting"], 0, resumed)
 
+    @with_handbook
     def test_doki_instructions_advertise_locked_app_cli_marker_and_command(self):
         scope = dict(repository=qa_paths.DOKI[0], branch=qa_paths.DOKI[1])
         text = instructions.doki_qa_instructions(scope, "D:/repo", "D:/scripts")

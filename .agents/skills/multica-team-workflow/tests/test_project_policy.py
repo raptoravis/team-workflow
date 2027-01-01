@@ -238,6 +238,125 @@ class ProjectPolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 qa_paths.worker_binding(self.repo, item, dict(claim, qa_policy={}))
 
+    def test_claim_uses_only_its_own_handbook_and_evidence_directory(self):
+        import instructions
+        import qa_project
+        self.commit(policy.RESOURCES, dict(qa_project.resources(), format="mtw-qa-resources-v1",
+                                          evidence=".mtw-evidence/sessions"))
+        doc = self.cases()
+        doc["handbook"] = dict(common=["{{evidence}}", "{{repo_json}}"], procedures=[
+            dict(runner="account-profile", instructions='python "{{scripts}}isolated_qa.py" --repo-dir "{{repo}}"'),
+            dict(runner="browser-session-exchange", instructions="unrelated procedure")])
+        sha = self.commit(policy.CASES, doc)
+        binding = qa_paths.case_bindings(doc)
+        path = dict(id="account-profile", profile="gameplay", requires=[])
+        item = dict(creator_type="agent", metadata=dict(mtw_native_scope="scope"),
+                    description="MTW_QA_SESSION scope test\n" + qa_paths.marker(path)
+                    + qa_paths.policy_marker(sha, binding) + "- 功能 ID：`account-settings-privacy`")
+        claim = dict(role="qa", qa_paths=1, supplemental_case="account-profile",
+                     qa_policy=dict(sha=sha, digest=binding["digest"]))
+        self.commit(policy.CASES, {"handbook": "not the tested version"})
+        context = {}
+        with patch("setup_workflow.repository_id", return_value=qa_paths.DOKI[0]):
+            guide = instructions.doki_qa_guide(item, claim, "scope", self.repo, self.repo / "tools",
+                                               python="python3", context=context)
+            self.assertIn(".mtw-evidence/sessions", context["qa_handbook"])
+            self.assertIn(json.dumps(str(self.repo)), context["qa_handbook"])
+            self.assertEqual(guide, f'python3 "{self.repo / "tools" / "isolated_qa.py"}" --repo-dir "{self.repo}"')
+            self.assertFalse(instructions.doki_qa_guide(item, dict(claim, supplemental_case="wrong"),
+                                                        "scope", self.repo, self.repo))
+        for bad in ["{{issue}}", "MTW_NATIVE_QA_DOKI 1", "x\0"]:
+            with self.assertRaises(ValueError):
+                qa_paths.handbook(dict(doc["handbook"], common=[bad]))
+        row = doc["handbook"]["procedures"][0]
+        with self.assertRaises(ValueError):
+            qa_paths.handbook(dict(common=["text"], procedures=[row, row]))
+
+    def test_dispatch_can_defer_or_disable_but_cannot_grant_new_recovery(self):
+        rules = dict(qa_paths.LEGACY_DISPATCH, recovery={}, fixture_retry=[],
+                     wait_seconds=dict(qa_paths.WAIT_SECONDS, wait_fixture=900))
+        doc = dict(self.cases(), dispatch=rules)
+        binding = qa_paths.case_bindings(doc)
+        record = qa_paths.retry_record(None, "wait_fixture", "test", 1000, binding=binding)
+        self.assertEqual(record["retry_at"], 1900)
+        self.assertFalse(qa_paths.dispatch_policy(binding)["recovery"])
+        for change in (dict(recovery={"billing": "guest"}), dict(fixture_retry=["other"]),
+                       dict(wait_seconds=dict(rules["wait_seconds"], wait_fixture=True)),
+                       dict(backend_only=["journey"])):
+            with self.assertRaises(ValueError):
+                qa_paths.case_bindings(dict(doc, dispatch=dict(rules, **change)))
+
+    def test_regression_filters_and_extraction_share_layout_at_tip(self):
+        import project_rsi_regression as reg
+        import qa_project
+        self.commit(policy.CASES, self.cases())
+        self.commit(policy.LAYOUT, dict(qa_project.LEGACY, frontend="ui", scripts="tools", format="mtw-qa-layout-v1"))
+        config = json.loads((Path(__file__).parent / "fixtures/target" / policy.REGRESSION).read_text(encoding="utf8"))
+        config.update(auth_tests=["tests/unit/new.test.ts"], script_inputs=["credentials.mjs"])
+        tip = self.commit(policy.REGRESSION, config)
+        bad = self.commit(policy.REGRESSION, dict(config, frontend_inputs=["../secrets"]))
+        plan = reg.regression_plan(self.repo, tip)
+        self.assertEqual(reg.suites(plan, {"tools/credentials.mjs"}, set()), ["frontend_auth"])
+        self.assertEqual(reg.suites(plan, {"ui/tests/unit/new.test.ts"}, set()), ["frontend_auth"])
+        self.assertFalse(reg.suites(plan, {"scripts/qa-credentials.mjs"}, set()))
+        self.assertIn("ui/src", plan["paths"])
+        with self.assertRaises(ValueError):
+            reg.regression_plan(self.repo, bad)
+
+    def test_release_workers_are_scoped_and_untrusted_links_block_reuse(self):
+        import check_runtime as runtime
+        import project_checks
+        import os
+        settings = dict(manifest_name="verify-app", script="service/scripts/safety.py",
+                        worker_env="MTW_GATE_WORKERS", busy_workers=3)
+        spec = project_checks._release_gate(dict(release_gate=settings))
+        self.commit(".mtw/verify/manifest.json", dict(name="verify-app", format="mtw-verify-skill-v1"))
+        self.commit(settings["script"], "MTW_GATE_WORKERS")
+        command = ["python", settings["script"]]
+        with patch.object(os, "getloadavg", return_value=(20, 0, 0), create=True), \
+                patch.object(os, "cpu_count", return_value=8), patch.dict(os.environ, {}, clear=True):
+            with runtime.gate_policy(spec):
+                self.assertEqual(runtime.check_environment(command, self.repo)["MTW_GATE_WORKERS"], "3")
+                self.assertIsNone(runtime.check_environment(["python", "other.py"], self.repo))
+            self.assertIsNone(runtime.check_environment(command, self.repo))
+        for bad in (dict(worker_env="PATH"), dict(script="../other.py"), dict(busy_workers=0)):
+            with self.assertRaises(ValueError):
+                project_checks._release_gate(dict(release_gate=dict(settings, **bad)))
+        cache = dict(frontend="ui/node_modules", backend="service/.venv",
+                     manifests=["ui/package-lock.json", "ui/package.json", "libs/ui-kit/package.json"],
+                     workspace_links={"ui-kit": "libs/ui-kit"})
+        focus = dict(frontend=dict(root="ui"), backend=dict(root="service"))
+        self.assertEqual(project_checks._cache(cache, focus), cache)
+        with self.assertRaises(ValueError):
+            project_checks._cache(dict(cache, workspace_links={"ui-kit": "../ui-kit"}), focus)
+
+    def test_cache_reuse_needs_both_the_declared_target_and_lockfile_link(self):
+        import check_runtime as runtime
+        import os
+        import subprocess
+        folder = self.repo / "ui/node_modules"
+        folder.mkdir(parents=True)
+        self.commit("libs/ui-kit/package.json", {"name": "ui-kit"})
+        target = self.repo / "libs/ui-kit"
+        link = folder / "ui-kit"
+        if os.name == "nt":
+            subprocess.run(["node", "-e", "require('node:fs').symlinkSync(process.argv[1],process.argv[2],'junction')",
+                            str(target), str(link)], check=True)
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        declaration = {"ui-kit": "libs/ui-kit"}
+        for relative in ("../libs/ui-kit", "../other/ui-kit"):
+            lock = {"packages": {"node_modules/ui-kit": {"link": True, "resolved": relative}}}
+            (folder.parent / "package-lock.json").write_text(json.dumps(lock), encoding="utf8")
+            if relative == "../libs/ui-kit":
+                self.assertTrue(runtime._dependencies(folder, declaration))
+            else:
+                with self.assertRaises(ValueError):
+                    runtime._dependencies(folder, declaration)
+            with self.assertRaises(ValueError):
+                runtime._dependencies(folder, {})
+
     @staticmethod
     def cases():
         isolated = [dict(feature=f, paths=list(ids), runner=r, requires=list(req))
@@ -246,7 +365,7 @@ class ProjectPolicy(unittest.TestCase):
                          for k, req in (("interaction-consent", ["story_zh"]), ("legacy-sqlite-migration", []))])
         supplemental = [dict(feature=f, paths=[p], runner=r, requires=list(req))
                         for (f, p), (r, req) in qa_paths._SUPPLEMENTAL.items()]
-        prerequisites = [dict(feature=f, path=p, requires=req) for (f, p), req in qa_paths._REQUIRED.items()]
+        prerequisites = [dict(feature=f, path=p, requires=list(req)) for (f, p), req in qa_paths._REQUIRED.items()]
         suites = {k: dict(pytest=list(v), expected=qa.FIXED_CASES.get(k), vitest=qa.VITEST.get(k),
                           browser=isolated_web.CASES.get(k)) for k, v in qa.PYTEST.items()}
         routes = {p[5:].replace("/", "_").replace("-", "_"): p

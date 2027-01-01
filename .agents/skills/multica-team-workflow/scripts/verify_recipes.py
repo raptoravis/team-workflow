@@ -156,7 +156,7 @@ def registry(repo, revision):
         # branch for their records, and re-check every pinned authorization.
         from setup_workflow import git
         try:
-            tip = git(repo, "--no-replace-objects", "rev-parse", "--verify", "refs/remotes/origin/dev^{commit}")
+            tip = git(repo, "--no-replace-objects", "rev-parse", "--verify", "refs/remotes/origin/" + policy.LIVE_DOKI[1] + "^{commit}")
         except RuntimeError:
             tip = None
         if tip and revision in {v for r in historical()["pinned"] for v in (r.get("base"), r["tree"])}:

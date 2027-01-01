@@ -294,7 +294,7 @@ def context(cli, args):
             from instructions import doki_qa_guide
             interpreter = Path(sys.executable).stem if sys.platform == "win32" else Path(sys.executable).name
             guide = doki_qa_guide(item, claim, args.scope, args.doki_repo, Path(__file__).resolve().parent,
-                                  python=interpreter if re.fullmatch(r"python(?:3(?:\.\d+)?)?", interpreter) else "python")
+                                  context=result, python=interpreter if re.fullmatch(r"python(?:3(?:\.\d+)?)?", interpreter) else "python")
             if guide:
                 result["qa_guide"] = guide
         wake = claim.get("dispatch_wake")

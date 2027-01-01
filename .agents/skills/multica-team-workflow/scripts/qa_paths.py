@@ -475,7 +475,7 @@ _SUPPLEMENTAL = {
 
 
 _OFFLINE_ADVISOR_PATH = ("dev-h5-advisor-source-and-playtest", "sandboxed-offline-playtest")
-_OFFLINE_ADVISOR_CASE = "h5-advisor-offline-playtest"
+OFFLINE_ADVISOR_CASE = "h5-advisor-offline-playtest"
 
 
 def supplemental_case(fid, path, requirements, binding=None):
@@ -495,7 +495,7 @@ def _bound_case(entries, fid, path, requirements):
     row = entries.get((fid, path["id"] if path else None))
     if row is None or set(requirements) - row[1]:
         return None
-    if row[0] == _OFFLINE_ADVISOR_CASE and (path.get("profile") != "creator" or path.get("requires")):
+    if row[0] == OFFLINE_ADVISOR_CASE and (path.get("profile") != "creator" or path.get("requires")):
         return None
     if row[0] == "interaction-consent" and (
             not path or path.get("profile") != "gameplay"
@@ -549,6 +549,75 @@ def portable_bindings(doc):
     return binding
 
 
+# Only approved adapters may shorten an outstanding wait or recover a blocked case.
+# Older tickets retain their original scheduling semantics.
+LEGACY_DISPATCH = dict(
+    wait_seconds=WAIT_SECONDS,
+    backend_only=["chapter-travel", "legacy-sqlite-migration", "guest-action-save"],
+    criteria=dict(backend="使用同 SHA 固定隔离入口核对真实后端行为与失败恢复，报告 SQLite 隔离、禁网与禁子进程证据。此纯后端路径无页面，不附加浏览器或 HTTP 验收。",
+                  **{"loopback-assets": "在同 SHA 一次性合成私有草稿中，通过真实 Next.js/FastAPI 双端口及 CLI 拉取素材，核对字节、来源回退与恢复、HTTP 状态、匿名拒绝及令牌撤销；此 CLI 路径不要求创作页面交互。"}),
+    fixture_retry=["locked-app-cli-entry", "npc-payoff-refresh", "map-fare-en", "capacity-migration",
+                   "historical-reviewed-release", "v3-room-identity", "private-playtest",
+                   "h5-advisor-source-review", "h5-release-sod", "dev-qa-env-gate", OFFLINE_ADVISOR_CASE],
+    guard_retry=["billing", "campaign", "transfer"],
+    recovery={"guest-action-save": "guest", "chapter-travel": "gameplay",
+              "legacy-sqlite-migration": "gameplay", "loopback-assets": "creator"},
+)
+
+
+def dispatch_policy(binding):
+    return (binding or {}).get("dispatch", LEGACY_DISPATCH)
+
+
+def _dispatch_policy(doc):
+    if not isinstance(doc, dict) or doc.keys() != LEGACY_DISPATCH.keys():
+        raise ValueError("Invalid QA dispatch policy")
+    delays = doc["wait_seconds"]
+    if (not isinstance(delays, dict) or delays.keys() != WAIT_SECONDS.keys()
+            or any(type(v) is not int or not 60 <= v <= 86400 for v in delays.values())):
+        raise ValueError("Invalid QA wait intervals")
+    for key in ("backend_only", "fixture_retry", "guard_retry"):
+        values = doc[key]
+        if (not isinstance(values, list) or not all(v in LEGACY_DISPATCH[key] for v in values)
+                or len(values) != len(set(values))):
+            raise ValueError("Unapproved QA dispatch adapter")
+    recovery, criteria = doc["recovery"], doc["criteria"]
+    approved = LEGACY_DISPATCH["recovery"]
+    if (not isinstance(recovery, dict) or any(k not in approved or v != approved[k] for k, v in recovery.items())
+            or not isinstance(criteria, dict) or criteria.keys() != LEGACY_DISPATCH["criteria"].keys()
+            or not all(isinstance(v, str) and 0 < len(v) <= 512 and v.isprintable() for v in criteria.values())):
+        raise ValueError("Invalid QA recovery or acceptance rules")
+    return doc
+
+
+def handbook(doc):
+    """Reference text only. No templating language, task fields, or capability markers."""
+    if (not isinstance(doc, dict) or set(doc) != {"common", "procedures"}
+            or not isinstance(doc["common"], list) or not 1 <= len(doc["common"]) <= 64
+            or not isinstance(doc["procedures"], list) or not 1 <= len(doc["procedures"]) <= 128):
+        raise ValueError("Invalid QA handbook")
+
+    def check(text):
+        project_policy.guidance(text)
+        if (re.search(r"(?m)^\s*MTW_", text)
+                or "{{" in re.sub(r"\{\{(?:repo_json|repo|scripts|helper_json|evidence)\}\}", "", text)):
+            raise ValueError("Invalid QA handbook marker or placeholder")
+        return text
+
+    common = "\n".join(check(t) for t in doc["common"])
+    procedures = {}
+    for row in doc["procedures"]:
+        if not isinstance(row, dict) or set(row) not in ({"runner", "instructions"}, {"feature", "path", "instructions"}):
+            raise ValueError("Invalid QA procedure")
+        if not all(isinstance(row[k], str) and _NAME.fullmatch(row[k]) for k in set(row) - {"instructions"}):
+            raise ValueError("Invalid QA procedure identifier")
+        key = row["runner"] if "runner" in row else (row["feature"], row["path"])
+        if key in procedures:
+            raise ValueError("Duplicate QA procedure")
+        procedures[key] = check(row["instructions"])
+    return common, procedures
+
+
 def case_bindings(doc):
     if not isinstance(doc, dict) or doc.get("format") != "mtw-qa-cases-v1":
         raise ValueError("Invalid QA case manifest")
@@ -556,11 +625,18 @@ def case_bindings(doc):
     approved[("v3-post-action-npc-reaction-english-opening", "interaction-consent")] = ("interaction-consent", {"story_zh"})
     approved[(_TRIAL, "legacy-sqlite-migration")] = ("legacy-sqlite-migration", set())
     result = dict(digest=project_policy.digest(doc), guides=portable_bindings({"guides": doc.get("guides", [])})["guides"])
+    if "dispatch" in doc:
+        result["dispatch"] = _dispatch_policy(doc["dispatch"])
+        if "offline_playtest" not in doc and OFFLINE_ADVISOR_CASE not in result["dispatch"]["fixture_retry"]:
+            result["dispatch"] = dict(result["dispatch"], fixture_retry=[*result["dispatch"]["fixture_retry"],
+                                                                         OFFLINE_ADVISOR_CASE])
+    if "handbook" in doc:
+        result["handbook"] = handbook(doc["handbook"])
     # Resolve unprivileged isolated suites by reviewed runner and path. Their
     # feature IDs belong to the catalog. Keep access-bearing routes pinned.
     renameable = {(runner, key[1]): key for key, (runner, allowed) in approved.items()
                   if not allowed and key not in _REQUIRED and key[1] not in (None, "legacy")}
-    supplemental = {**_SUPPLEMENTAL, _OFFLINE_ADVISOR_PATH: (_OFFLINE_ADVISOR_CASE, set())}
+    supplemental = {**_SUPPLEMENTAL, _OFFLINE_ADVISOR_PATH: (OFFLINE_ADVISOR_CASE, set())}
     for group, limits in (("isolated", approved), ("supplemental", supplemental), ("prerequisites", _REQUIRED)):
         consumed = set()
         rows = doc.get(group)
@@ -635,7 +711,7 @@ def supplemental_supported(worker, case):
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("dev_qa_env_gate_qa"))
     if case == "h5-release-sod":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_release_sod_qa"))
-    if case == _OFFLINE_ADVISOR_CASE:
+    if case == OFFLINE_ADVISOR_CASE:
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_advisor_offline_playtest_qa"))
     if case == "h5-advisor-source-review":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_advisor_source_review_qa"))
@@ -731,16 +807,17 @@ def valid_retry(record):
             and type(record.get("count")) is int and record["count"] > 0 and type(record.get("retry_at")) is int)
 
 
-def retry_record(previous, result, ticket, now, *, release=None):
+def retry_record(previous, result, ticket, now, *, release=None, binding=None):
+    wait = dispatch_policy(binding)["wait_seconds"][result]
     if valid_retry(previous) and previous["ticket"] == ticket:
         return previous  # interrupted before consumption
     same_reason = valid_retry(previous) and previous["reason"] == result
     count = previous["count"] + 1 if same_reason else 1
     if result == "wait_guard" and count >= 2 and release and previous.get("release") == release:
         # Unchanged static runtime guard: back off one extra step to avoid burning tokens.
-        delay = min(86400, WAIT_SECONDS[result] * 2 ** min(count, 9))
+        delay = min(86400, wait * 2 ** min(count, 9))
     else:
-        delay = min(86400, WAIT_SECONDS[result] * 2 ** min(count - 1, 9))
+        delay = min(86400, wait * 2 ** min(count - 1, 9))
     since = previous.get("since", now) if valid_retry(previous) else now
     if type(since) is not int or not 0 < since <= now:
         since = now

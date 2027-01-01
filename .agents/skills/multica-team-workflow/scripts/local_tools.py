@@ -299,7 +299,7 @@ def check_playwright_agents(
             "loop": loop,
             "reason": "missing_node",
             "message": "未检测到 node / npx，无法运行 Playwright Test Agents",
-            "hint": "请安装 Node.js 20+，并在目标前端/测试目录执行 `npm install -D @playwright/test@latest && npx playwright install chromium`",
+            "hint": "请安装兼容的 Node.js 和 npx，按照目标仓库的锁文件和 .mtw/qa/setup.json 准备 Playwright 与 Chromium",
         }
 
     pkg_dir = find_playwright_package_dir(repo_dir, playwright_root=playwright_root) if repo_dir else None
@@ -323,8 +323,7 @@ def check_playwright_agents(
             "reason": "missing_playwright",
             "message": f"未检测到已安装的 `@playwright/test`{where}" + (f"：{detail}" if detail else ""),
             "hint": (
-                "请在目标项目（或 `--playwright-root` 目录）执行："
-                "`npm install -D @playwright/test@latest && npx playwright install chromium`，"
+                "请按目标项目的依赖管理方式和锁文件准备 @playwright/test 与 Chromium，"
                 f"随后运行 `{init_cmd}` 初始化 Playwright Test Agents"
             ),
         }
@@ -345,8 +344,7 @@ def check_playwright_agents(
             "reason": "outdated_playwright",
             "message": f"当前 Playwright 版本过低（{version_line or 'unknown'}），Playwright Test Agents 需要 >= {min_ver}",
             "hint": (
-                f"请升级至 `@playwright/test >= {min_ver}`："
-                "`npm install -D @playwright/test@latest && npx playwright install chromium`，"
+                f"请按目标项目的依赖管理方式升级 @playwright/test 至 >= {min_ver} 并同步 Chromium，"
                 f"并重新运行 `{init_cmd}` 刷新代理定义"
             ),
         }

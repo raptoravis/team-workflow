@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 import isolated_qa
@@ -130,6 +131,7 @@ class AccountProfileIsolation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 isolated_qa._validate_account_profile_proof(proof_path)
 
+    @with_handbook
     def test_instructions_expose_marker_and_keep_auth_guard_intact(self):
         text = instructions.doki_qa_instructions(
             {"repository": "github.com/raptoravis/dokiworlds", "branch": "dev"},

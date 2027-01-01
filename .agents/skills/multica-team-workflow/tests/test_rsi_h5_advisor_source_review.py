@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions  # noqa: E402
@@ -86,6 +87,7 @@ class H5AdvisorSourceReviewQATests(unittest.TestCase):
         self.assertNotEqual(updated_claim["ticket"], ticket)
         self.assertEqual(updated_claim.get("supplemental_case"), CASE)
 
+    @with_handbook
     def test_instructions_and_guide_expose_marker_and_scoped_command(self):
         scope = {"repository": qa_paths.DOKI[0], "branch": qa_paths.DOKI[1]}
         text = instructions.doki_qa_instructions(scope, Path("/repo"), Path("/scripts"))

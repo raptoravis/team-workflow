@@ -11,6 +11,7 @@ import env_isolation  # noqa: F401,E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
+from guide_samples import with_handbook
 import isolated_qa
 import qa_paths
 from test_qa_paths import catalog, dispatch, path
@@ -55,6 +56,7 @@ class H5AdvisorOfflinePlaytestTests(unittest.TestCase):
         review = dict(target, id="author-consultation-and-source-review")
         self.assertEqual(qa_paths.supplemental_case(FEATURE, review, [], binding), "h5-advisor-source-review")
 
+    @with_handbook
     def test_dispatch_requires_playtest_marker(self):
         io = catalog([dict(path(PATH), profile="creator")], version=2, fid=FEATURE)
         index_path = "contents/.mtw/features/index.json"
@@ -84,6 +86,13 @@ class H5AdvisorOfflinePlaytestTests(unittest.TestCase):
                 with patch.object(isolated_qa, "versions", return_value=dict(mode=mode, deployed_sha=sha)):
                     with self.assertRaises(ValueError):
                         isolated_qa.execute(Path("."), cases, expected_sha=pin)
+
+    def test_playtest_paths_are_bounded_by_the_pinned_project_plan(self):
+        inputs = dict(vitest=["tests/unit/Advisor.test.tsx"], chromium="tests/offline.test.mjs", timeout=90)
+        self.assertEqual(isolated_qa.advisor_inputs(dict(offline_playtest=inputs)), inputs)
+        for change in (dict(chromium="../untrusted.test.mjs"), dict(timeout=181), dict(vitest=["--help"])):
+            with self.assertRaises(ValueError):
+                isolated_qa.advisor_inputs(dict(offline_playtest=dict(inputs, **change)))
 
     def test_chromium_requires_all_six_cases_and_redacts_diagnostics(self):
         titles = isolated_qa.H5_ADVISOR_CHROMIUM_CASES

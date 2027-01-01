@@ -991,21 +991,18 @@ def _frontend_deps_files(root_dir):
 
 
 def _frontend_lock_files(root_dir):
-    cfg = project.layout(root_dir)
-    fe = root_dir / cfg["frontend"]
-    files = [root_dir / qa_setup.PATH, root_dir / project.LAYOUT, root_dir / project.SERVER,
-             fe / cfg["frontend_manifest"], fe / cfg["frontend_lock"]]
-    sdk_dir = root_dir / cfg["packages"] / cfg["workspace_sdk"]
-    pkg_json = sdk_dir / "package.json"
-    files.append(pkg_json)
-    if sdk_dir.is_dir():
-        for p in sorted(sdk_dir.rglob("*")):
-            if p == pkg_json or not p.is_file() or p.is_symlink():
+    # Fingerprint the same workspace packages that will be copied into the sandbox.
+    files = _frontend_deps_files(root_dir)
+    packages = root_dir / project.layout(root_dir)["packages"]
+    for manifest in list(files):
+        if manifest.parent.parent != packages:
+            continue
+        for path in sorted(manifest.parent.rglob("*")):
+            if path == manifest or not path.is_file() or path.resolve() != path:
                 continue
-            rel_parts = p.relative_to(sdk_dir).parts
-            if any(part in ("node_modules", ".git", ".turbo", "__pycache__") for part in rel_parts):
-                continue
-            files.append(p)
+            parts = path.relative_to(manifest.parent).parts
+            if not any(part in ("node_modules", ".git", ".turbo", "__pycache__") for part in parts):
+                files.append(path)
     return files
 
 
@@ -1024,9 +1021,13 @@ def _rebind_workspace_packages(snapshot, nm):
             pkg_name = (json.loads(manifest.read_text(encoding="utf-8")).get("name") or "").strip()
         except (OSError, ValueError):
             continue
-        if not pkg_name or ".." in pkg_name.split("/"):
+        if not pkg_name:
             continue
+        if not re.fullmatch(r"(?:@[\w-]+/)?[\w-][\w.-]*", pkg_name):
+            raise ValueError("Unsafe workspace package name")
         target = nm.joinpath(*pkg_name.split("/"))
+        if target.parent.resolve() != target.parent or not target.parent.is_relative_to(nm):
+            raise ValueError("Redirected workspace package directory")
         is_junc = getattr(target, "is_junction", lambda: False)()
         if target.exists() or target.is_symlink() or is_junc:
             _unlink_junction_or_symlink(target)

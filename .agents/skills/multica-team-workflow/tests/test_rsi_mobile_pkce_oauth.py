@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
@@ -143,6 +144,7 @@ class MobilePkceOAuthIsolation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete mobile PKCE client"):
                     isolated_qa.run_mobile_pkce_client(mobile, {})
 
+    @with_handbook
     def test_doki_instructions_document_mobile_pkce_oauth_without_weakening_guest_guard(self):
         scope = dict(repository="github.com/raptoravis/dokiworlds", branch="dev")
         text = instructions.doki_qa_instructions(scope, "D:/repo", "D:/runtime")

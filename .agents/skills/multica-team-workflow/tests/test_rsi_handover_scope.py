@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import isolated_qa as runner
 
@@ -30,6 +31,7 @@ class HandoverScope(unittest.TestCase):
 
 
 class HandoverInstructions(unittest.TestCase):
+    @with_handbook
     def test_dev_qa_instructions_include_supplement_and_browser_requirement(self):
         from instructions import doki_qa_instructions
 

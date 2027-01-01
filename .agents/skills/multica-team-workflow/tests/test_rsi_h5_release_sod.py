@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
@@ -262,6 +263,7 @@ class H5ReleaseSodIsolation(unittest.TestCase):
             self.assertEqual(ctx.exception.diagnostics["reason"], "missing_required_h5_release_tests")
             self.assertEqual(ctx.exception.diagnostics["missing_required_cases"], 1)
 
+    @with_handbook
     def test_instructions_and_guide_expose_marker_and_command(self):
         scope = {"repository": "github.com/raptoravis/dokiworlds", "branch": "dev"}
         common = instructions.doki_qa_instructions(scope, Path("/repo"), Path("/scripts"), full=False)

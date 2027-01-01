@@ -105,6 +105,20 @@ def _merge_plan(host, commands, groups):
     return [*base, *additions], merged
 
 
+def _release_gate(doc):
+    gate = doc.get("release_gate")
+    if "release_gate" not in doc:
+        return {}
+    if (not isinstance(gate, dict) or set(gate) != {"script", "worker_env", "manifest_name", "busy_workers"}
+            or not isinstance(gate["script"], str)
+            or not re.fullmatch(r"[a-zA-Z0-9_][\w-]*/scripts/[\w-]+\.py", gate["script"])
+            or not project_policy.component(gate["manifest_name"])
+            or gate["worker_env"] not in ("DOKI_GATE_WORKERS", "MTW_GATE_WORKERS")
+            or type(gate["busy_workers"]) is not int or not 1 <= gate["busy_workers"] <= 4):
+        raise ValueError("Invalid release gate settings")
+    return dict(release_gate=gate)
+
+
 def bind(host, doc, *, platform=None):
     if (not isinstance(doc, dict) or doc.get("format") != "mtw-checks-v1"
             or host["executor"] != "host" or doc.get("executor") != "host"):
@@ -117,7 +131,7 @@ def bind(host, doc, *, platform=None):
             # Preserve all host gates, including scoped ones, without reuse.
             from checks import select_commands_for_paths
             return dict(host, commands=select_commands_for_paths(host, None), scoped_commands=[], project=True,
-                        diff_whitespace_check=True, policy="full-approved")
+                        diff_whitespace_check=True, policy="full-approved", **_release_gate(doc))
     _validate_commands(doc.get("commands"), PATH)
     groups = _validate_scoped_commands(doc.get("scoped_commands"), PATH)
     if doc.get("project") == project_policy.PROJECT:
@@ -131,7 +145,7 @@ def bind(host, doc, *, platform=None):
         for group, old in zip(groups, approved):
             group["paths"] = list(dict.fromkeys(group["paths"] + old["paths"]))
         commands = doc["commands"]
-    plan = dict(host, commands=commands, scoped_commands=groups, project=True,
+    plan = dict(host, commands=commands, scoped_commands=groups, project=True, **_release_gate(doc),
                 diff_whitespace_check=host.get("diff_whitespace_check", False) or doc.get("diff_whitespace_check") is True)
     lanes = doc.get("parallel", [])
     if not isinstance(lanes, list):
@@ -204,6 +218,13 @@ def _cache(cache, focus):
                        and re.fullmatch(r"(?:[\w-]+/)+package(?:-lock)?\.json", p) for p in manifests)
             or not {fe + "/package.json", fe + "/package-lock.json"} <= set(manifests)):
         raise ValueError("Invalid cache inputs")
+    links = cache.get("workspace_links", {})
+    if (not isinstance(links, dict) or len(links) > 32
+            or any(not re.fullmatch(r"[a-z0-9_][a-z0-9_.-]*", name)
+                   or not isinstance(target, str) or not re.fullmatch(r"[\w-]+/[\w.-]+", target)
+                   or target.split("/")[-1] != name or target.split("/")[0] in (fe, be)
+                   or target + "/package.json" not in manifests for name, target in links.items())):
+        raise ValueError("Invalid cache workspace link")
     return cache
 
 

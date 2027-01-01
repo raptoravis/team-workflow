@@ -13,6 +13,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 import native_contract as contract
@@ -284,6 +285,7 @@ class InstructionContracts(unittest.TestCase):
                     "s", "p", {contract.TEST_BUG_SOURCE_LABEL}, {contract.VERIFY_BUG_SOURCE_LABEL}
                 ), not extra and kind in contract.SOURCE_TYPES[source])
 
+    @with_handbook
     def test_qa_dev_login_and_blocker_report(self):
         scope = dict(repository="github.com/raptoravis/dokiworlds", branch="dev")
         result = instructions.doki_qa_instructions(scope, "D:/repo", "D:/runtime")
@@ -324,6 +326,7 @@ class InstructionContracts(unittest.TestCase):
         for text in ("【QA 阻塞】", "未测项", "可复验条件", "issue comment pin", "pinned_comments"):
             self.assertIn(text, qa)
 
+    @with_handbook
     def test_qa_distinguishes_public_analytics_ids_from_credential_exposure(self):
         for surface in ("web", "cli"):
             with self.subTest(surface=surface):

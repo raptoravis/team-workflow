@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 import execution_environment as execution
 import instructions
 import member_bootstrap as boot
@@ -271,6 +272,7 @@ class DirectRefresh(unittest.TestCase):
             commit="b" * 40,
         )
 
+    @with_handbook
     def test_busy_worker_refreshes_without_polling_and_retry_is_idempotent(self):
         member_environment = dict(version=1, os="macos", python="3.13.7", tools=["git", "node"])
         self.state["execution_environment"] = dict(version=1, os="windows", python="3.15.2", tools=["git"])

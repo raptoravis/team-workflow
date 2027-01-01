@@ -503,6 +503,13 @@ class DokiLocalServerTests(unittest.TestCase):
         (sdk_src / "src" / "index.js").write_text("export const V = 2;\n", encoding="utf-8")
         h2 = srv._sha256_files(srv._frontend_lock_files(snap))
         self.assertNotEqual(h1, h2)
+        second = snap / "packages" / "client-lib"
+        second.mkdir()
+        (second / "package.json").write_text('{"name":"client-lib"}', encoding="utf8")
+        (second / "index.js").write_text("version 1", encoding="utf8")
+        prior = srv._sha256_files(srv._frontend_lock_files(snap))
+        (second / "index.js").write_text("version 2", encoding="utf8")
+        self.assertNotEqual(prior, srv._sha256_files(srv._frontend_lock_files(snap)))
 
         (snap / "frontend" / "node_modules" / "dokiworlds-ext-sdk" / "stale.txt").write_text("old", encoding="utf-8")
         srv._rebind_workspace_packages(snap, snap / "frontend" / "node_modules")

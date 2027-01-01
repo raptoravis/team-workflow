@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 import qa_samples
 import instructions
 import setup_workflow as setup
@@ -159,6 +160,7 @@ class DialogueContinuityIsolation(unittest.TestCase):
                     write_rows(target, rows)
                     runner._validate_dialogue_continuity_proof(target)
 
+    @with_handbook
     def test_qa_guidance_is_supplemental(self):
         scope = dict(repository=qa_paths.DOKI[0], branch="dev", workspace="ws", project="project",
                      tech_lead="lead", workflow_version=setup.WORKFLOW_VERSION)

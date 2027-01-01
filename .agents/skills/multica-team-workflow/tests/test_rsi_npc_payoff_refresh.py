@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
@@ -266,6 +267,7 @@ class NpcPayoffRefreshIsolation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete npc-payoff-refresh frontend"):
                     isolated_qa.run_npc_payoff_refresh_frontend(frontend, {})
 
+    @with_handbook
     def test_doki_instructions_document_npc_payoff_refresh_marker_and_command(self):
         scope = dict(repository="github.com/raptoravis/dokiworlds", branch="dev")
         text = instructions.doki_qa_instructions(scope, "D:/repo", "D:/runtime")

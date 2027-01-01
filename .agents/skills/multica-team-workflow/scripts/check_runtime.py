@@ -1,7 +1,8 @@
 """Installed host checks: explicit independent lanes and conservative same-machine reuse."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 import hashlib
 from itertools import islice
 import json
@@ -15,9 +16,10 @@ import sys
 import tempfile
 import time
 
+from project_policy import LIVE_DOKI
 
-# Only these reviewed commands can overlap. All remaining commands form a serial
-# barrier, including the CLI, SDKs and contract generation. No arbitrary shell parsing.
+
+# Only reviewed commands can overlap in legacy installations without a manifest.
 FRONTEND = ["npm.cmd", "--prefix", "frontend"]
 BATCH = [
     ["uv", "sync", "--project", "backend", "--python", "3.12", "--locked"],
@@ -36,59 +38,69 @@ BACKEND_LANE = [BATCH[0], BATCH[2]]
 FRONTEND_LANE = [BATCH[1], BATCH[3], BATCH[4]]
 
 
-def _release_gate_command(command):
+_GATE = ContextVar("release_gate", default=None)
+
+
+@contextmanager
+def gate_policy(spec):
+    """Keep the approved base policy local to one check, including parallel lanes."""
+    token = _GATE.set(spec.get("release_gate") if spec else None)
+    try:
+        yield
+    finally:
+        _GATE.reset(token)
+
+
+def _release_gate_command(command, relative):
     if not command:
         return False
-    if command == BATCH[2]:
-        return True
+    folder, script = relative.split("/", 1)
+    folder, script = re.escape(folder), re.escape(script)
+    match = r"(?:\./)?(?:" + folder + "/)?" + script
     exe = Path(command[0]).name
-    script = r"(?:\./)?(?:backend/)?scripts/check_release_safety\.py"
     if exe in {"python", "python3", "python3.12", "uv"}:
-        return len(command) > 1 and bool(re.fullmatch(script, command[-1]))
+        return len(command) > 1 and bool(re.fullmatch(match, command[-1]))
     if exe in {"sh", "bash", "zsh"} and len(command) == 3 and command[1] in ("-c", "-lc"):
         return bool(re.fullmatch(
-            r"(?:cd backend && )?(?:uv run (?:[a-z0-9./-]+ )*)?(?:\.venv/bin/)?python(?:3(?:\.12)?)? " + script,
+            r"(?:cd " + folder + r" && )?(?:uv run (?:[a-z0-9./-]+ )*)?(?:\.venv/bin/)?python(?:3(?:\.12)?)? " + match,
             command[2]))
-    return False
-
-
-def _busy_release_gate(root, command):
-    """Limit automatic xdist fan-out only for the reviewed Doki release script under high host load."""
-    if (not root or "DOKI_GATE_WORKERS" in os.environ or not hasattr(os, "getloadavg")
-            or not _release_gate_command(command)):
-        return False
-    try:
-        cores = os.cpu_count()
-        if not cores or cores < 4 or os.getloadavg()[0] < 2 * cores:
-            return False
-        # The working directory can be the repository or its backend. Never
-        # infer the host's policy from a ticket, a failure log or a free-form label.
-        repo = Path(root).resolve()
-        if repo.name == "backend":
-            repo = repo.parent
-        manifest = repo / ".mtw/verify/manifest.json"
-        gate = repo / "backend/scripts/check_release_safety.py"
-        if not all(p.is_file() and p.resolve() == p and p.stat().st_size < 65536 for p in (gate, manifest)):
-            return False
-        spec = json.loads(manifest.read_bytes())
-        return (isinstance(spec, dict) and spec.get("name") == "verify-dokiworlds"
-                and spec.get("format") == "mtw-verify-skill-v1" and b"DOKI_GATE_WORKERS" in gate.read_bytes())
-    except (AttributeError, ValueError, OSError, RuntimeError):
-        return False
+    return (command[:3] == ["powershell", "-NoProfile", "-Command"] and len(command) == 4
+            and bool(re.fullmatch(r"Set-Location " + folder + r"; uv run --python 3\.\d+ --locked python "
+                                  + script + r"; exit \$LASTEXITCODE", command[3])))
 
 
 def check_environment(command, root=None):
-    # Older Doki snapshots set -X utf8 only on the pytest controller. The
-    # environment reaches xdist workers too, without affecting parallel lanes.
-    if _busy_release_gate(root, command):
-        return dict(os.environ, PYTHONUTF8="1", DOKI_GATE_WORKERS="2")
-    if command == BATCH[2]:
-        return dict(os.environ, PYTHONUTF8="1")
-    return None
+    # Legacy host plans predate release_gate. Never infer worker settings from a ticket.
+    gate = _GATE.get() or dict(manifest_name="verify-dokiworlds", script="backend/scripts/check_release_safety.py",
+                               worker_env="DOKI_GATE_WORKERS", busy_workers=2)
+    if not _release_gate_command(command, gate["script"]):
+        return None
+    key = gate["worker_env"]
+    default = dict(os.environ, PYTHONUTF8="1") if command[0] == "powershell" else None
+    if not root or key in os.environ or not hasattr(os, "getloadavg"):
+        return default
+    try:
+        cores = os.cpu_count()
+        if not cores or cores < 4 or os.getloadavg()[0] < 2 * cores:
+            return default
+        repo = Path(root).resolve()
+        if repo.name == gate["script"].split("/")[0]:
+            repo = repo.parent
+        manifest = repo / ".mtw/verify/manifest.json"
+        script = repo / gate["script"]
+        if not all(p.is_file() and p.resolve() == p and p.stat().st_size < 65536 for p in (script, manifest)):
+            return default
+        spec = json.loads(manifest.read_bytes())
+        if (isinstance(spec, dict) and spec.get("name") == gate["manifest_name"]
+                and spec.get("format") == "mtw-verify-skill-v1" and key.encode() in script.read_bytes()):
+            return dict(os.environ, PYTHONUTF8="1", **{key: str(gate["busy_workers"])})
+    except (AttributeError, ValueError, OSError, RuntimeError):
+        pass
+    return default
 
 
 def parallel_plan(repo, commands):
-    if repo != "raptoravis/dokiworlds":
+    if repo != LIVE_DOKI[0].removeprefix("github.com/"):
         return None
     prefix = (1,) if commands[:1] == [DIFF_CHECK] else ()
     start = len(prefix) + 1
@@ -121,7 +133,7 @@ def supported(repo, commands):
 def execute(commands, execute_one, *, stop_on_failure=False, plan=None):
     """Keep command indices, log files and report order identical to the serial runner."""
     if plan is None:
-        plan = parallel_plan("raptoravis/dokiworlds", commands)
+        plan = parallel_plan(LIVE_DOKI[0].removeprefix("github.com/"), commands)
     if not plan:
         rows = []
         for i, cmd in enumerate(commands, 1):
@@ -243,16 +255,20 @@ def _plain(path):
         raise ValueError("Redirected cache input")
 
 
-def _dependencies(path):
+def _dependencies(path, links=None):
     """Fingerprint the generated install inventory, not reusable build outputs.
 
     DirEntry.stat avoids opening every individual file on Windows. Hash the lock,
-    metadata and executable shims as well. Only the lockfile's in-tree SDK link is valid.
+    metadata and executable shims as well. Only declared in-tree links are valid.
     """
     _plain(path)
     if not path.is_dir():
         raise ValueError("Missing dependency directory")
+    declared = links or {}
+    lock = None
+
     def scan(directory, prefix):
+        nonlocal lock
         # Sort a directory at a time. Including the trailing slash in directory
         # keys yields the same ordering as sorting all complete paths.
         inventory = []
@@ -261,14 +277,21 @@ def _dependencies(path):
                 name = prefix + entry.name
                 info = entry.stat(follow_symlinks=False)
                 if entry.is_symlink() or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                    target = path.parents[1] / "packages" / "dokiworlds-ext-sdk"
-                    if (name != "dokiworlds-ext-sdk" or path.name != "node_modules"
+                    relative = declared.get(name)
+                    if not relative or path.name != "node_modules":
+                        raise ValueError("Unexpected dependency link")
+                    target = path.parents[1] / relative
+                    if (path.parents[1] not in target.parents
                             or not target.is_dir() or target.resolve() != target
                             or Path(entry.path).resolve() != target):
                         raise ValueError("Unexpected dependency link")
-                    lock = json.loads((path.parent / "package-lock.json").read_text(encoding="utf8"))
-                    link = lock["packages"]["node_modules/dokiworlds-ext-sdk"]
-                    if link.get("link") is not True or link.get("resolved") != "../packages/dokiworlds-ext-sdk":
+                    _plain(target / "package.json")
+                    if lock is None:
+                        lockfile = path.parent / "package-lock.json"
+                        _plain(lockfile)
+                        lock = json.loads(lockfile.read_text(encoding="utf8"))
+                    link = lock["packages"]["node_modules/" + name]
+                    if link.get("link") is not True or link.get("resolved") != "../" + relative:
                         raise ValueError("SDK link not declared by lockfile")
                     inventory.append((name, str(target), _file_hash(target / "package.json")))
                 elif stat.S_ISDIR(info.st_mode):
@@ -383,6 +406,7 @@ class CheckCache:
         spec = spec or {}
         policy = spec.get("cache")
         lanes = spec.get("lanes", {})
+        self.links = policy.get("workspace_links", {}) if policy else {"dokiworlds-ext-sdk": "packages/dokiworlds-ext-sdk"}
         self.backend_lane = lanes.get("backend", BACKEND_LANE)
         self.backend_dir = self.root / (policy["backend"] if policy else "backend/.venv")
         self.frontend_dir = self.root / (policy["frontend"] if policy else "frontend/node_modules")
@@ -496,7 +520,7 @@ class CheckCache:
         if not rec:
             return False
         try:
-            self.npm = _dependencies(self.frontend_dir)
+            self.npm = _dependencies(self.frontend_dir, self.links)
             return self.npm == rec.get("npm")
         except (ValueError, OSError, KeyError, TypeError, AttributeError):
             return False
@@ -504,7 +528,7 @@ class CheckCache:
     def remember_npm(self):
         if self.ready and self.npm_key:
             try:
-                self.npm = _dependencies(self.frontend_dir)
+                self.npm = _dependencies(self.frontend_dir, self.links)
                 self._write("npm.json", npm=self.npm)
             except (ValueError, OSError, KeyError, TypeError, AttributeError):
                 self.npm = None

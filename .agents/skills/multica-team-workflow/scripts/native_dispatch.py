@@ -7522,7 +7522,8 @@ class NativeDispatcher:
         if (self.repository, self.branch) == qa_paths.DOKI:
             fixed_case = qa_paths.isolated_case(fid, target.get("path"), (target.get("path") or {}).get("requires", []),
                                                  getattr(self, "_qa_bindings", None))
-        is_backend_path = fixed_case in {"chapter-travel", "legacy-sqlite-migration", "guest-action-save"}
+        schedule = qa_paths.dispatch_policy(getattr(self, "_qa_bindings", None))
+        is_backend_path = fixed_case in schedule["backend_only"]
         is_cli_surface = self.config.get("qa_surface") == "cli" or is_backend_path
         default_expected = (
             "实测命令行路径核心契约正常完成，退出码、标准输出/错误流与状态回执准确，无未捕获异常或状态污染。"
@@ -7536,9 +7537,9 @@ class NativeDispatcher:
         if isinstance(reg, dict):
             reg_line += f"- 前置条件：{reg.get('precondition', '')}，证据：{reg.get('evidence', '')}\n"
         second_criterion = (
-            "2. 使用同 SHA 固定隔离入口核对真实后端行为与失败恢复，报告 SQLite 隔离、禁网与禁子进程证据。此纯后端路径无页面，不附加浏览器或 HTTP 验收。"
+            "2. " + schedule["criteria"]["backend"]
             if is_backend_path else
-            "2. 在同 SHA 一次性合成私有草稿中，通过真实 Next.js/FastAPI 双端口及 CLI 拉取素材，核对字节、来源回退与恢复、HTTP 状态、匿名拒绝及令牌撤销；此 CLI 路径不要求创作页面交互。"
+            "2. " + schedule["criteria"]["loopback-assets"]
             if fixed_case == "loopback-assets" else
             "2. 在树外隔离临时沙盒中实测（若仓库存在 `.mtw/verify/SKILL.md` 优先遵循其配方），无未捕获异常、凭据泄露或真实线上状态改动；故障注入须单列证据与恢复结果。"
             if is_cli_surface
@@ -8477,7 +8478,7 @@ class NativeDispatcher:
                                       else None)
                         record = qa_paths.retry_record(previous, result,
                                                        ticket, int(self.io.now().timestamp()),
-                                                       release=release_id)
+                                                       release=release_id, binding=self._session_bindings(item))
                         if claim.get("supplemental_case"):
                             record["supplemental_case"] = claim["supplemental_case"]
                         if self._qa_repair_pending(item):
@@ -8591,14 +8592,15 @@ class NativeDispatcher:
                             and not prior.get("isolated_case")):
                         runner = self._isolated_case(item)
                         sup = self._supplemental_case(item)
+                        schedule = qa_paths.dispatch_policy(self._session_bindings(item))
                         sup_ready = bool(
                             (retry["reason"] == "wait_guard" or (
-                                retry["reason"] == "wait_fixture" and sup in ("locked-app-cli-entry", "npc-payoff-refresh", "map-fare-en", "capacity-migration", "historical-reviewed-release", "v3-room-identity", "private-playtest", "h5-advisor-source-review", "h5-advisor-offline-playtest", "h5-release-sod", "dev-qa-env-gate")
+                                retry["reason"] == "wait_fixture" and sup in schedule["fixture_retry"]
                             )) and sup and retry.get("supplemental_case") != sup
                             and any(qa_paths.supplemental_supported(w, sup) for w in self._pool_status.get("qa", []))
                         )
                         replacement = (runner in qa_paths.FIXED_RUNNERS or sup_ready or (
-                            retry["reason"] == "wait_guard" and runner in ("billing", "campaign", "transfer")))
+                            retry["reason"] == "wait_guard" and runner in schedule["guard_retry"]))
                     if (retry and retry["ticket"] == meta.get("mtw_consumed")
                             and retry["retry_at"] > self.io.now().timestamp()
                             and not replacement and not guard_upgraded):
