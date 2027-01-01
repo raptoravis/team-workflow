@@ -1204,6 +1204,258 @@ def run_h5_phone_lobby_frontend(frontend, env):
     return dict(frontend_vitest=count, frontend_files=per_file, browser_verified=False)
 
 
+
+H5_PHONE_BROWSER_STEM = "dev-h5-first-release-phone-lobby"
+H5_PHONE_BROWSER_TITLES = {
+    "standard four-party release and active phone play terminated by operator unlisting": "unlist",
+    "standard four-party release suspended by synthetic reviewer revocation and re-grant": "reviewer",
+}
+H5_PHONE_BROWSER_OBSERVER = """
+const mtwInjected = new WeakSet()
+let mtwRevocation = ''
+let mtwCounts: Record<string, number>
+let mtwPending: Promise<void>[]
+let mtwExpectedConsole: Map<Page, Map<string, number>>
+let mtwResourceConsole: { page: Page; key: string }[]
+
+function mtwCount(key: string) {
+  mtwCounts[key] = (mtwCounts[key] || 0) + 1
+}
+
+test.beforeEach(() => {
+  mtwRevocation = ''
+  mtwCounts = {}
+  mtwPending = []
+  mtwExpectedConsole = new Map()
+  mtwResourceConsole = []
+})
+
+test.afterEach(async () => {
+  await Promise.all(mtwPending)
+  for (const { page, key } of mtwResourceConsole) {
+    const observed = mtwExpectedConsole.get(page)
+    const remaining = observed?.get(key) || 0
+    if (remaining) observed!.set(key, remaining - 1)
+    else mtwCount('console_error')
+  }
+  console.log('MTW_PHONE_EVENTS ' + JSON.stringify(mtwCounts))
+})
+
+async function mtwObserve(context: BrowserContext, origin: string, audience: boolean) {
+  await context.route('**/*', (route) => {
+    const url = new URL(route.request().url())
+    if (url.origin === origin || ['blob:', 'data:'].includes(url.protocol)) return route.fallback()
+    if (url.origin === 'https://accounts.google.com' && url.pathname.startsWith('/gsi/') ||
+        url.protocol === 'https:' && ['us.i.posthog.com', 'us-assets.i.posthog.com', 'us.posthog.com'].includes(url.hostname)) {
+      mtwCount('external_fixture')
+      return route.fulfill({ status: 204 })
+    }
+    mtwCount('unexpected_external')
+    return route.abort()
+  })
+  context.on('page', (page) => {
+    page.on('pageerror', () => mtwCount('page_error'))
+    page.on('console', (message) => {
+      if (message.type() === 'debug' && message.text() === 'MTW_PHONE_OPAQUE_FIXTURE') {
+        mtwCount('opaque_fixture_init')
+      }
+      if (message.type() !== 'error') return
+      const resource = /^Failed to load resource: the server responded with a status of ([45][0-9]{2})\\b/.exec(message.text())
+      if (resource) mtwResourceConsole.push({ page, key: message.location().url + ' ' + resource[1] })
+      else mtwCount('console_error')
+    })
+  })
+  context.on('response', (response) => {
+    const request = response.request()
+    const url = new URL(response.url())
+    const status = response.status()
+    const release = url.origin === origin && url.pathname === '/api/authoring/v1/h5/release' && request.method() === 'POST'
+    let action = ''
+    let channel = ''
+    if (release) {
+      try {
+        const data = request.postDataJSON()
+        action = data?.action
+        channel = data?.channel
+      } catch { /* malformed requests have no recognized action */ }
+    }
+    if (url.origin === origin && url.pathname === '/internal-worlds/h5/play' &&
+        url.searchParams.get('channel') === 'phone' && status === 200) mtwCount('phone_200')
+    if (release && status === 200) {
+      if (action === 'lobby') mtwCount('lobby_200')
+      if (action === 'queue') mtwCount('queue_200')
+      if (channel === 'phone' && (action === 'lease' || action === 'bundle')) mtwCount(action + '_200')
+    }
+    if (status < 400) return
+    const revocation = mtwRevocation
+    mtwPending.push((async () => {
+      let expected = false
+      if (release && action === 'queue' && mtwInjected.has(request) && [401, 403, 503].includes(status)) {
+        mtwCount('injected_' + status)
+        expected = true
+      } else if (release && audience && revocation && channel === 'phone' &&
+                 (action === 'lease' || action === 'bundle')) {
+        const body = await response.json().catch(() => null)
+        expected = (revocation === 'unlist' && status === 403 && body?.detail?.code === 'H5_FORBIDDEN') ||
+          (revocation === 'reviewer' && status === 409 && body?.detail?.code === 'APPROVAL_INVALID')
+        if (expected) mtwCount('revoked_' + status)
+      }
+      if (expected) {
+        const page = request.frame().page()
+        const keys = mtwExpectedConsole.get(page) || new Map<string, number>()
+        const key = response.url() + ' ' + status
+        keys.set(key, (keys.get(key) || 0) + 1)
+        mtwExpectedConsole.set(page, keys)
+      } else {
+        const route = release
+          ? (['lease', 'bundle', 'lobby', 'queue', 'status'].includes(action) ? action : 'release')
+          : url.pathname === '/internal-worlds/h5/play' ? 'play'
+          : url.pathname.startsWith('/api/') ? 'other_api' : 'other_resource'
+        mtwCount('unexpected_http_' + route + '_' + status)
+      }
+    })())
+  })
+}
+"""
+
+
+def instrument_h5_phone_browser(source):
+    # Patch only the CI fixture in the disposable snapshot. Require each hook exactly once.
+    anchors = {
+        "async function openActorContext(": H5_PHONE_BROWSER_OBSERVER + "\nasync function openActorContext(",
+        "    baseURL: origin,\n    locale: 'en',":
+            "    baseURL: origin,\n    serviceWorkers: 'block',\n    locale: 'en',",
+        "  await context.addCookies([{ url: origin,":
+            "  await mtwObserve(context, origin, actor.kind === 'user' && actor.uid === 103)\n"
+            "  await context.addCookies([{ url: origin,",
+        "  await context.addInitScript((snap: SessionPayload) => {\n":
+            "  await context.addInitScript((snap: SessionPayload) => {\n"
+            "    if (window !== window.top && window.origin === 'null') {\n"
+            "      console.debug('MTW_PHONE_OPAQUE_FIXTURE')\n"
+            "      return\n"
+            "    }\n",
+        "        const current = simulatedFailure\n":
+            "        const current = simulatedFailure\n        mtwInjected.add(route.request())\n",
+        "      await unlist.click()\n":
+            "      mtwRevocation = 'unlist'\n      await unlist.click()\n",
+        "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: false })":
+            "      mtwRevocation = 'reviewer'\n"
+            "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: false })",
+        "    simulatedFailure = null\n    await qaReviewer.page.getByRole('button', { name: rel.refresh }).click()\n"
+        "    await expect(qaReviewer.page.getByRole('heading', { name: 'Star counter · v1.0.0' })).toBeVisible()":
+            "    simulatedFailure = null\n    await qaReviewer.page.getByRole('button', { name: rel.refresh }).click()\n"
+            "    await expect(qaReviewer.page.getByRole('heading', { name: 'Star counter · v1.0.0' })).toBeVisible()\n"
+            "    mtwCount('injection_recovery')",
+    }
+    for anchor, replacement in anchors.items():
+        require(source.count(anchor) == 1, "phone browser fixture hook changed")
+        source = source.replace(anchor, replacement, 1)
+    return source
+
+
+def h5_phone_browser_receipt(data, exit_code):
+    expected = {(title, project) for title in H5_PHONE_BROWSER_TITLES for project in ("desktop", "mobile")}
+    details = []
+    passed = exit_code == 0 and data.get("errors") == []
+    stats = data.get("stats", {})
+    passed &= stats.get("expected") == len(expected) and all(stats.get(k) == 0 for k in ("unexpected", "flaky", "skipped"))
+    allowed = re.compile(
+        r"(?:phone_200|lobby_200|queue_200|lease_200|bundle_200|external_fixture|opaque_fixture_init|"
+        r"page_error|console_error|unexpected_external|injected_(?:401|403|503)|injection_recovery|revoked_(?:403|409)|"
+        r"unexpected_http_(?:lease|bundle|lobby|queue|status|release|play|other_api|other_resource)_[45]\d{2})"
+    )
+
+    def specs(suites):
+        for suite in suites:
+            yield from suite.get("specs", [])
+            yield from specs(suite.get("suites", []))
+
+    for spec in specs(data.get("suites", [])):
+        for test in spec.get("tests", []):
+            key = (spec.get("title"), test.get("projectName"))
+            if key not in expected or spec.get("file") != "mtw-" + H5_PHONE_BROWSER_STEM + ".spec.ts":
+                passed = False
+                continue
+            expected.remove(key)
+            results = test.get("results", [])
+            if len(results) != 1:
+                passed = False
+                continue
+            attempt, = results
+            lines = [entry.get("text", "") for entry in attempt.get("stdout", [])
+                     if entry.get("text", "").startswith("MTW_PHONE_EVENTS ")]
+            observed = json.loads(lines[0].removeprefix("MTW_PHONE_EVENTS ")) if len(lines) == 1 else {}
+            counts = {k: v for k, v in observed.items() if allowed.fullmatch(k) and type(v) is int and 0 < v <= 10000}
+            case = H5_PHONE_BROWSER_TITLES[key[0]]
+            clean = (attempt.get("status") == "passed" and attempt.get("retry") == 0
+                     and test.get("expectedStatus") == "passed" and counts == observed
+                     and all(counts.get(k) == 1 for k in ("injected_401", "injected_403", "injected_503", "injection_recovery"))
+                     and all(counts.get(k, 0) >= 1 for k in (
+                         "phone_200", "lobby_200", "lease_200", "bundle_200",
+                         "revoked_403" if case == "unlist" else "revoked_409",
+                     ))
+                     and not any(k.startswith("unexpected_") or k in ("page_error", "console_error") for k in counts))
+            passed &= clean
+            details.append(dict(case=case, project=key[1], clean=clean, counts=counts))
+    return dict(browser_verified=bool(passed and not expected), browser=details)
+
+
+def run_h5_phone_lobby_browser(frontend, python, env):
+    stem = H5_PHONE_BROWSER_STEM
+    e2e = frontend / "tests/e2e"
+    source = (e2e / (stem + ".spec.ts")).read_text(encoding="utf8")
+    with (e2e / ("mtw-" + stem + ".spec.ts")).open("x", encoding="utf8") as target:
+        target.write(instrument_h5_phone_browser(source))
+    config = frontend / "tests/playwright/mtw-h5-phone.config.ts"
+    with config.open("x", encoding="utf8") as target:
+        target.write(
+            f"import base from './playwright.{stem}.config'\n"
+            f"export default {{ ...base, testMatch: 'mtw-{stem}.spec.ts', retries: 0, workers: 1, "
+            "use: { ...base.use, trace: 'off', screenshot: 'off', video: 'off' } }\n"
+        )
+    root = frontend.parent.parent
+    report = root / "h5-phone-browser.json"
+    run_env = dict(env, DOKI_TEST_PYTHON=str(python), DOKI_TEST_EVIDENCE_DIR=str(root),
+                   PLAYWRIGHT_JSON_OUTPUT_FILE=str(report))
+    if os.name != "nt" and "PLAYWRIGHT_BROWSERS_PATH" not in run_env:
+        cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+        run_env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache / "ms-playwright")
+    with socket.socket() as frontend_port, socket.socket() as backend_port:
+        frontend_port.bind(("127.0.0.1", 0))
+        backend_port.bind(("127.0.0.1", 0))
+        run_env.update(DOKI_DEV_H5_FRONTEND_PORT=str(frontend_port.getsockname()[1]),
+                       DOKI_DEV_H5_BACKEND_PORT=str(backend_port.getsockname()[1]))
+    titles = "|".join(re.escape(title) for title in H5_PHONE_BROWSER_TITLES)
+    result = run(["node", "node_modules/@playwright/test/cli.js", "test", "--config", config,
+                  "--grep", "(?:" + titles + ")$", "--reporter=json"], frontend, run_env, timeout=650)
+    data = json.loads(report.read_text(encoding="utf8")) if report.is_file() else {}
+    receipt = h5_phone_browser_receipt(data, result.returncode)
+    if not receipt["browser_verified"]:
+        raise FrontendCheckError("phone lobby browser acceptance incomplete",
+                                 dict(phase="h5-phone-lobby-browser", **receipt))
+    return receipt
+
+
+def run_h5_phone_lobby_checks(row, backend, frontend, python, modules, env, *, suite):
+    # Keep independent receipts even if another phase fails.
+    def record(phase, check, *args, **kwargs):
+        print("MTW_ISOLATED_PHASE", phase, flush=True)
+        try:
+            row.update(check(*args, **kwargs))
+        except Exception as exc:
+            code = phase + ":" + type(exc).__name__
+            row.setdefault("failure", code)
+            row.setdefault("failures", []).append(code)
+            if isinstance(exc, (BackendCheckError, FrontendCheckError)):
+                row[phase + "_diagnostics"] = exc.diagnostics
+
+    record("backend", run_backend, H5_PHONE_LOBBY, backend, python, env, suite=suite)
+    with dependencies(frontend, modules, env):
+        record("frontend", run_h5_phone_lobby_frontend, frontend, env)
+        record("browser", run_h5_phone_lobby_browser, frontend, python, env)
+    row["passed"] = "failure" not in row
+
+
 def _validate_dialogue_continuity_proof(proof_path):
     expected = {
         "partial_and_last_transfer": dict(
@@ -1239,7 +1491,34 @@ class BackendCheckError(ValueError):
         self.diagnostics = diagnostics
 
 
-def backend_diagnostics(case, result, tests):
+def _phone_backend_failure(test, failure, collected):
+    # Only emit names from the two selected files. Parameter values may hold fixture data.
+    files = ("test_h5_release", Path(H5_PHONE_TEST_FILE).stem)
+    name = test.get("name", "")
+    classname = test.get("classname", "")
+    base = name.split("[", 1)[0]
+    identity = {}
+    for index, node in enumerate(collected, start=1):
+        file, _, suffix = node.replace("\\", "/").partition("::")
+        stem = Path(file).stem
+        if (stem in files and classname in (stem, "tests." + stem) and suffix == name
+                and re.fullmatch(r"test_[A-Za-z0-9_]{1,120}", base)):
+            identity = dict(name=base, file=stem + ".py", collection_index=index)
+            break
+    if not identity:
+        return identity
+    message = failure.get("message") or ""
+    detail = failure.text or ""
+    # Retain only HTTP status operands from an assertion on a response, never arbitrary reprs.
+    statuses = re.search(r"\bassert ([1-5]\d{2}) == ([1-5]\d{2})\b", message)
+    if statuses and re.search(r"\.status_code\b", detail):
+        identity.update(category="http_status", actual=int(statuses[1]), expected=int(statuses[2]))
+    elif "AssertionError" in detail or message.startswith("assert "):
+        identity["category"] = "assertion"
+    return identity
+
+
+def backend_diagnostics(case, result, tests, *, collected=()):
     allowed = set(FIXED_CASES.get(case, ()))
     safe_name = lambda row: row.get("name") if row.get("name") in allowed else "unlisted-test"
     raw_output = getattr(result, "stdout", None)
@@ -1251,8 +1530,9 @@ def backend_diagnostics(case, result, tests):
                "credential file denied", "file access outside sandbox", "mutation outside sandbox",
                "relocation outside sandbox")
     return dict(exit_code=result.returncode, collected=len(tests),
-                failed_cases=[dict(name=safe_name(t), kind=k) for t in tests
-                              for k in ("failure", "error") if t.find(k) is not None],
+                failed_cases=[dict({"name": safe_name(t), "kind": k}, **(
+                    _phone_backend_failure(t, failure, collected) if case == H5_PHONE_LOBBY else {}
+                )) for t in tests for k in ("failure", "error") if (failure := t.find(k)) is not None],
                 skipped_cases=[safe_name(t) for t in tests if t.find("skipped") is not None],
                 error_types=sorted(set(re.findall(r"\b(?:PermissionError|ImportError|ModuleNotFoundError|AssertionError|KeyError|ValueError|RuntimeError|OSError)\b", output))),
                 frames=sorted(set(re.findall(r"(?:app|tests)/[A-Za-z0-9_./-]+\.py:[0-9]+", output)))[:12],
@@ -1568,6 +1848,7 @@ def run_backend(case, backend, python, env, *, suite=None):
             args.extend(["--basetemp", backend.parent.parent / "pt"])
         if case == H5_PHONE_LOBBY:
             # Keep nested inbox artifact paths below the Windows path limit.
+            args[args.index("--tb=no")] = "--tb=short"
             args.extend(["--basetemp", backend.parent.parent / "p"])
         if case in (H5_RELEASE_SOD, H5_PHONE_LOBBY):
             args.insert(args.index(HERE / "isolated_guard.py") + 2, "--h5-inbox-child")
@@ -1609,7 +1890,9 @@ def run_backend(case, backend, python, env, *, suite=None):
     names = [t.get("name", "") for t in tests]
     if not (result.returncode == 0 and tests and not any(t.find(k) is not None for t in tests
             for k in ("failure", "error", "skipped"))):
-        raise BackendCheckError(backend_diagnostics(case, result, tests))
+        raise BackendCheckError(backend_diagnostics(
+            case, result, tests, collected=collected if case == H5_PHONE_LOBBY else (),
+        ))
     if case in FIXED_CASES:
         expected = suite["expected"] if suite else FIXED_CASES[case]
         if case in (H5_RELEASE_SOD, H5_PHONE_LOBBY):
@@ -2613,7 +2896,7 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
         [H5_PHONE_LOBBY], [SUPPLIES_LOCALIZATION], [DEV_QA_PAIRED_GRANTS],
     )
     run_base = Path(tempfile.gettempdir()).resolve() if short_windows_run else base
-    if short_windows_run and cases == [DEV_QA_PAIRED_GRANTS]:
+    if short_windows_run and cases in ([DEV_QA_PAIRED_GRANTS], [H5_PHONE_LOBBY]):
         run_base = _paired_run_parent()
     with temporary_run_root(run_base, long_paths=short_windows_run) as root:
         env = clean_env(root)
@@ -2674,6 +2957,11 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                 if case == MIGRATION_GUIDANCE:
                     run_migration_guidance(src, backend, python, env, row)
                     continue
+                if case == H5_PHONE_LOBBY:
+                    phase = "h5-phone-lobby-dependencies"
+                    run_h5_phone_lobby_checks(row, backend, frontend, python, modules, env,
+                                              suite=plan["suites"].get(case) if plan else None)
+                    continue
                 print("MTW_ISOLATED_PHASE backend-tests", flush=True)
                 row.update(run_backend(case, backend, python, env, suite=plan["suites"].get(case) if plan else None))
                 if case == DEV_QA_PAIRED_GRANTS:
@@ -2709,10 +2997,6 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                     phase = "map-fare-en-frontend"
                     with dependencies(frontend, modules, env):
                         row.update(run_map_fare_en_frontend(frontend, env))
-                if case == H5_PHONE_LOBBY:
-                    phase = "h5-phone-lobby-frontend"
-                    with dependencies(frontend, modules, env):
-                        row.update(run_h5_phone_lobby_frontend(frontend, env))
                 if case == H5_RELEASE_SOD:
                     phase = "h5-release-sod-frontend"
                     with dependencies(frontend, modules, env):

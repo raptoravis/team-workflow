@@ -562,8 +562,8 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             '\npython "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
             '--case h5-phone-lobby --expected-sha DEPLOYED_SHA\n'
             '记录后端与两个前端文件的用例结果，以及四类合成身份、续租、技术授权吊销、初审角色撤销和重授、运营下架。'
-            '按原票在同 SHA 受管隔离网页核对顶层大厅、phone 试玩壳、未捕获页面异常、console error 与非预期 4xx/5xx。'
-            '只使用受管合成夹具。如无页面夹具，记录未覆盖的验收项。故障注入和恢复单列。',
+            '读取同 SHA 浏览器回执，核对桌面与手机顶层大厅、phone 试玩壳、未捕获页面异常、console error 与非预期 4xx/5xx。'
+            '区分测试初始化、故障注入与撤权响应，记录注入后恢复。浏览器回执缺失或未通过时，记录未完成项。',
             repo, scripts_dir, python=python,
         )
     if key == qa_paths.CABINET_PUBLIC_CATALOG and claim.get("supplemental_case") == key:
