@@ -137,6 +137,8 @@ class RetrospectiveContracts(unittest.TestCase):
         query = next(c for c in self.calls if c[:2] == ("issue", "list"))
         self.assertEqual(query[query.index("--updated-since") + 1],
                          format_utc(self.now - timedelta(days=2)))
+        self.assertEqual(query[query.index("--updated-until") + 1], format_utc(self.now))
+        self.assertEqual(query[query.index("--sort") + 1], "created_at")
         self.assertFalse(any(c[:2] in {("issue", "get"), ("issue", "runs")} for c in self.calls))
         self.item["updated_at"] = self.at(-2*24*60+1)
         self.assertIsNotNone(self.dispatch())
@@ -182,12 +184,12 @@ class RetrospectiveContracts(unittest.TestCase):
         self.assertTrue(result["timeline_truncated"])
         self.assertNotIn("secret", json.dumps(result))
 
-    def test_old_page_resets_cursor_so_new_closures_are_not_starved(self):
+    def test_old_row_does_not_reset_created_at_cursor(self):
         self.data["retrospective_offset"] = 100
         self.more = True
         self.item["updated_at"] = self.at(-2*24*60-1)
         self.assertIsNone(self.dispatch())
-        self.assertEqual(self.data["retrospective_offset"], 0)
+        self.assertEqual(self.data["retrospective_offset"], 101)
 
     def test_reopened_ticket_does_not_inherit_review_cooldown_or_repair_rounds(self):
         self.data["cases"] = {f"{n:032x}": dict(kind="retrospective", issue="i", at=int(self.now.timestamp()),

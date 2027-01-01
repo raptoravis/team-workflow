@@ -104,7 +104,8 @@ def dispatch(home, state, binding, data, api, now, authorize):
     try:
         page = api("issue", "list", "--project", state["project"], "--status", "done,cancelled",
                    "--updated-since", format_utc(now - timedelta(seconds=WINDOW)),
-                   "--fields", FIELDS, "--sort", "updated_at", "--direction", "desc",
+                   "--updated-until", format_utc(now),
+                   "--fields", FIELDS, "--sort", "created_at", "--direction", "desc",
                    "--limit", str(PAGE_SIZE), "--offset", str(offset))
         require(isinstance(page, dict) and isinstance(page.get("issues"), list)
                 and type(page.get("has_more")) is bool and len(page["issues"]) <= PAGE_SIZE
@@ -114,9 +115,6 @@ def dispatch(home, state, binding, data, api, now, authorize):
     except READ_ERRORS:
         return dict(deferred="closed_inventory_unavailable")
     data["retrospective_offset"] = offset + len(page["issues"]) if page["has_more"] and page["issues"] else 0
-    if any((updated := timestamp(row.get("updated_at"))) is not None and now.timestamp() - updated > WINDOW
-           for row in page["issues"]):
-        data["retrospective_offset"] = 0  # Sorted history has passed the review window; revisit recent closures.
     save(home / JOURNAL, data)
     for row in page["issues"]:
         if not scoped(row, state) or row.get("status") not in CLOSED:
