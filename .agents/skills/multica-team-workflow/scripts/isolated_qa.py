@@ -1238,9 +1238,15 @@ if (self.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = asy
 };
 """
 
+H5_PHONE_BROWSER_STAGES = frozenset((
+    'actor_setup', 'author_submit', 'qa_review', 'operator_select', 'phone_lobby', 'phone_play',
+    'operator_queue', 'operator_refresh', 'operator_unlist', 'unlist_verify',
+    'reviewer_revocation', 'reviewer_verify',
+))
 H5_PHONE_BROWSER_OBSERVER = """
 const mtwInjected = new WeakSet()
 let mtwRevocation = ''
+let mtwStage = 'actor_setup'
 let mtwCounts: Record<string, number>
 let mtwPending: Promise<void>[]
 let mtwExpectedConsole: Map<Page, Map<string, number>>
@@ -1252,6 +1258,7 @@ function mtwCount(key: string) {
 
 test.beforeEach(() => {
   mtwRevocation = ''
+  mtwStage = 'actor_setup'
   mtwCounts = {}
   mtwPending = []
   mtwExpectedConsole = new Map()
@@ -1259,6 +1266,7 @@ test.beforeEach(() => {
 })
 
 test.afterEach(async () => {
+  console.log('MTW_PHONE_STAGE ' + mtwStage)
   await Promise.all(mtwPending)
   for (const { page, key } of mtwResourceConsole) {
     const observed = mtwExpectedConsole.get(page)
@@ -1392,6 +1400,16 @@ def instrument_h5_phone_browser(source):
     # Patch only the CI fixture in the disposable snapshot. Require each hook exactly once.
     anchors = {
         "async function openActorContext(": H5_PHONE_BROWSER_OBSERVER + "\nasync function openActorContext(",
+        "\n    await author.page.goto('/create/h5')":
+            "\n    mtwStage = 'author_submit'\n    await author.page.goto('/create/h5')",
+        "\n    await qaReviewer.page.goto('/create/h5')":
+            "\n    mtwStage = 'qa_review'\n    await qaReviewer.page.goto('/create/h5')",
+        "\n    await operator.page.goto('/create/h5')":
+            "\n    mtwStage = 'operator_select'\n    await operator.page.goto('/create/h5')",
+        "\n    await player103.page.setViewportSize({ width: 320, height: 568 })":
+            "\n    mtwStage = 'phone_lobby'\n    await player103.page.setViewportSize({ width: 320, height: 568 })",
+        "\n      await player103.page.locator('#start').click()":
+            "\n      mtwStage = 'phone_play'\n      await player103.page.locator('#start').click()",
         "  await context.addCookies([{ url: origin,":
             "  await mtwObserve(context, origin, actor)\n"
             "  await context.addCookies([{ url: origin,",
@@ -1404,7 +1422,8 @@ def instrument_h5_phone_browser(source):
         "        const current = simulatedFailure\n":
             "        const current = simulatedFailure\n        mtwInjected.add(route.request())\n",
         "      await unlist.click()\n":
-            "      mtwRevocation = 'unlist'\n      await unlist.click()\n",
+            "      mtwStage = 'operator_unlist'\n      mtwRevocation = 'unlist'\n"
+            "      await unlist.click()\n      mtwStage = 'unlist_verify'\n",
         "test('standard four-party release and active phone play terminated by operator unlisting',":
             "test.beforeAll(async () => {\n"
             "  await waitHttpOk(resolvedOrigin + '/home?h5Lobby=1', 60000)\n"
@@ -1412,8 +1431,11 @@ def instrument_h5_phone_browser(source):
             "})\n\n"
             "test('standard four-party release and active phone play terminated by operator unlisting',",
         "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: false })":
-            "      mtwRevocation = 'reviewer'\n"
+            "      mtwStage = 'reviewer_revocation'\n      mtwRevocation = 'reviewer'\n"
             "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: false })",
+        "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: true })":
+            "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: true })\n"
+            "      mtwStage = 'reviewer_verify'",
         "    simulatedFailure = null\n    await qaReviewer.page.getByRole('button', { name: rel.refresh }).click()\n"
         "    await expect(qaReviewer.page.getByRole('heading', { name: 'Star counter · v1.0.0' })).toBeVisible()":
             "    simulatedFailure = null\n    await qaReviewer.page.getByRole('button', { name: rel.refresh }).click()\n"
@@ -1425,8 +1447,9 @@ def instrument_h5_phone_browser(source):
         "      await operator.page.getByRole('button', { name: rel.refresh }).click()":
             # Cold route compilation can remount the background workbench's local view state.
             # Re-enter the queue through the UI before the operator's independent unlist action.
-            "      await operator.page.goto('/create/h5')\n"
+            "      mtwStage = 'operator_queue'\n      await operator.page.goto('/create/h5')\n"
             "      await operator.page.getByRole('button', { name: rel.queue }).click()\n"
+            "      mtwStage = 'operator_refresh'\n"
             "      await operator.page.getByRole('button', { name: rel.refresh }).click()",
         "  } finally {\n    await Promise.all([\n      author.context.close(),":
             "  } finally {\n    await Promise.all(mtwPending)\n    await Promise.all([\n      author.context.close(),",
@@ -1467,6 +1490,10 @@ def h5_phone_browser_receipt(data, exit_code):
                 passed = False
                 continue
             attempt, = results
+            stages = [entry.get('text', '').removeprefix('MTW_PHONE_STAGE ').strip()
+                      for entry in attempt.get('stdout', [])
+                      if entry.get('text', '').startswith('MTW_PHONE_STAGE ')]
+            last_stage = stages[0] if len(stages) == 1 and stages[0] in H5_PHONE_BROWSER_STAGES else 'unknown'
             lines = [entry.get("text", "") for entry in attempt.get("stdout", [])
                      if entry.get("text", "").startswith("MTW_PHONE_EVENTS ")]
             try:
@@ -1488,7 +1515,7 @@ def h5_phone_browser_receipt(data, exit_code):
                      and not any(k.startswith("unexpected_") or k in ("page_error", "console_error") for k in counts))
             passed &= clean
             status = attempt.get("status")
-            details.append(dict(case=case, project=key[1], clean=clean, counts=counts,
+            details.append(dict(case=case, project=key[1], clean=clean, counts=counts, last_stage=last_stage,
                                 status=status if status in ("passed", "failed", "timedOut", "skipped", "interrupted") else "unknown"))
     missing = [dict(case=H5_PHONE_BROWSER_TITLES[title], project=project)
                for title, project in sorted(expected)]

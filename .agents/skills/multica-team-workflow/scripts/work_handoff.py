@@ -1,7 +1,9 @@
 """Acceptance preparation and a shared, candidate-bound rework checklist."""
+import base64
 import hashlib
 import json
 import re
+import zlib
 
 from native_contract import QA_OPTIMIZATION_LABEL, issue_labels, issue_meta, parse_json_str
 
@@ -10,6 +12,7 @@ CHECKLIST = "mtw_rework_checklist"
 PUBLISH_OUTCOMES = {"dev": "review", "testcase": "review", "scan": "verify"}
 VERIFY_FAILURES = {"mtw:verify:stage-1": "reject", "mtw:verify:stage-2": "regression"}
 LIMIT = 16000
+PACKED = "mtw-rework-zlib-v1"
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
 
 
@@ -18,6 +21,39 @@ def encode(value):
     if len(text.encode("utf-8")) > LIMIT:
         raise ValueError("Handoff exceeds 16000 bytes; keep evidence in referenced logs")
     return text
+
+
+def unpack_checklist(raw):
+    """Read legacy JSON or a bounded, lossless representation of that same JSON."""
+    value = parse_json_str(raw)
+    if not isinstance(value, dict) or value.get("format") != PACKED:
+        return value
+    if (set(value) != {"format", "data", "bytes", "sha256"} or type(value["bytes"]) is not int
+            or not 0 < value["bytes"] <= LIMIT or not isinstance(value["data"], str)
+            or len(value["data"]) > LIMIT or not isinstance(value["sha256"], str)):
+        raise ValueError("Invalid packed rework checklist")
+    try:
+        decoder = zlib.decompressobj()
+        decoded = decoder.decompress(base64.b64decode(value["data"], validate=True), LIMIT + 1)
+        if (len(decoded) != value["bytes"] or not decoder.eof or decoder.unconsumed_tail
+                or decoder.unused_data or hashlib.sha256(decoded).hexdigest() != value["sha256"]):
+            raise ValueError("Invalid packed rework checklist")
+        return json.loads(decoded.decode("utf-8"))
+    except (ValueError, zlib.error) as error:
+        raise ValueError("Invalid packed rework checklist") from error
+
+
+def pack_checklist(raw):
+    """Keep every evidence byte; do not replace a ledger with a summary or local pointer."""
+    data = raw.encode("utf-8")
+    if len(data) > LIMIT:
+        raise ValueError("Rework checklist exceeds 16000 bytes")
+    value = parse_json_str(raw)
+    if len(data) < 2048 or (isinstance(value, dict) and value.get("format") == PACKED):
+        return raw
+    packed = json.dumps(dict(format=PACKED, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                             data=base64.b64encode(zlib.compress(data)).decode("ascii")), separators=(",", ":"))
+    return packed if len(packed.encode("utf-8")) + 128 < len(data) else raw
 
 
 def text(value):
@@ -91,7 +127,7 @@ def checklist(item):
     raw = issue_meta(item).get(CHECKLIST)
     if raw is None:
         return dict(version=1, issue=item["id"], scope=issue_meta(item).get("mtw_native_scope"), items=[])
-    value = parse_json_str(raw)
+    value = unpack_checklist(raw)
     schema(value, {"version", "issue", "scope", "items"})
     if value["issue"] != item["id"] or value["scope"] != issue_meta(item).get("mtw_native_scope"):
         raise ValueError("Rework checklist belongs to another issue or scope")
@@ -165,7 +201,7 @@ def update(item, payload, ticket, candidate, *, resolving=False):
         raise ValueError("Unresolved findings remain in the shared checklist")
     rows(list(existing.values()), empty=True)
     value["items"] = list(existing.values())
-    return encode(value)
+    return pack_checklist(encode(value))
 
 
 def context(item):

@@ -300,6 +300,68 @@ class Control(unittest.TestCase):
         self.assertNotIn("mtw_rsi_pending", self.item["metadata"])
         self.assertEqual(self.writes[-1], ("issue", "metadata", "delete", "bug", "--key", "mtw_rsi_pending"))
 
+    def reported_human_qa_queue(self):
+        self.item.update(assignee_id=None, assignee_type=None)
+        self.item['labels'] = [dict(name='mtw:type:qa-session')]
+        claim = dict(ticket=self.ticket, role='qa', agent='qa', run_id='r', state='assigned')
+        pending = dict(id='a' * 32, issue='bug', scope=self.scope, owner='qa', run='r',
+                       ticket=self.ticket, consume=True, reason='qa_reported_human')
+        self.item['metadata'].update(mtw_native_claim=json.dumps(claim), mtw_rsi_pending=json.dumps(pending))
+
+    def test_admin_can_resume_reported_human_qa_without_a_need_human_label(self):
+        self.reported_human_qa_queue()
+        self.args.unblock, self.args.evidence = 'P-1', 'e'
+        def api(*args):
+            if args == ('issue', 'metadata', 'delete', 'bug', '--key', 'mtw_rsi_pending'):
+                self.assertEqual(self.item['status'], 'todo')
+                self.assertIsNone(self.item['assignee_id'])
+                self.writes.append(args)
+                del self.item['metadata']['mtw_rsi_pending']
+                self.item['revision'] += 1
+                return None
+            return self.api(*args)
+        preview = ops.manage(self.home, self.args, api)
+        self.assertFalse(self.writes)
+        self.assertEqual(preview['plan']['evidence'], 'e')
+        self.assertIn('rsi_pending', preview['plan'])
+        self.args.confirm, self.args.apply = preview['confirm'], True
+        self.assertEqual(ops.manage(self.home, self.args, api)['result'], 'awaiting_dispatch')
+        self.assertEqual(self.item['metadata']['mtw_ticket'], self.ticket)
+        self.assertEqual(self.item['metadata']['mtw_consumed'], self.ticket)
+        self.assertNotIn('mtw_rsi_pending', self.item['metadata'])
+        self.assertEqual(self.writes[-1], ('issue', 'metadata', 'delete', 'bug', '--key', 'mtw_rsi_pending'))
+
+    def test_qa_queue_resume_rejects_missing_evidence_active_runs_and_other_handoffs(self):
+        self.reported_human_qa_queue()
+        self.args.unblock, self.args.evidence = 'P-1', 'e'
+        for change in ('missing_evidence', 'wrong_author', 'active', 'other_reason', 'other_ticket', 'protected_repair'):
+            with self.subTest(change=change):
+                item, evidence = copy.deepcopy(self.item), copy.deepcopy(self.evidence)
+                self.args.evidence = None if change == 'missing_evidence' else 'e'
+                self.inflight = change == 'active'
+                if change == 'wrong_author':
+                    self.evidence['author_id'] = 'outsider'
+                if change == 'protected_repair':
+                    self.item['metadata']['mtw_qa_repair'] = 'in_progress'
+                if change in ('other_reason', 'other_ticket'):
+                    pending = json.loads(self.item['metadata']['mtw_rsi_pending'])
+                    pending['reason' if change == 'other_reason' else 'ticket'] = 'qa_resume_exhausted' if change == 'other_reason' else 'old.ticket.qa.qa'
+                    self.item['metadata']['mtw_rsi_pending'] = json.dumps(pending)
+                with self.assertRaises(ValueError):
+                    self.call()
+                self.assertFalse(self.writes)
+                self.item, self.evidence = item, evidence
+        self.inflight = False
+
+    def test_qa_queue_change_after_preview_prevents_any_resume_write(self):
+        self.reported_human_qa_queue()
+        self.args.unblock, self.args.evidence = 'P-1', 'e'
+        self.preview()
+        self.item['metadata']['mtw_rsi_pending'] = self.item['metadata']['mtw_rsi_pending'].replace('a' * 32, 'b' * 32)
+        with self.assertRaises(ValueError):
+            self.call()
+        self.assertFalse(self.writes)
+
     def test_escalated_verify_reject_requires_reviewed_tree_and_specific_approval(self):
         self.args.unblock, self.args.evidence = "P-1", "e"
         self.state.update(autopilot_id="dev-ap", verify=["verify"])

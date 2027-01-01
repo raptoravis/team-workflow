@@ -356,6 +356,47 @@ class Resilience(unittest.TestCase):
                 self.assertFalse(any(c[:4] == ("issue", "metadata", "delete", item["id"])
                                      and c[5] == nd.HUMAN_RECOVERY_KEY for c in io.calls))
 
+    def test_tested_verify_handoff_fits_8kb_with_complete_rework_evidence(self):
+        import work_handoff
+        _, io, item = self.review_with_old_recovery()
+        meta = item["metadata"]
+        meta.pop(nd.HUMAN_RECOVERY_KEY)
+        previous = meta["mtw_ticket"]
+        ticket = "300.verified.verify.agent-verify"
+        item["assignee_id"] = "agent-verify"
+        item["labels"] = [x for x in item["labels"] if x["name"] != "mtw:review:pending"]
+        item["labels"].append(dict(id="lbl-mtw:verify:stage-1", name="mtw:verify:stage-1"))
+        meta.update(mtw_ticket=ticket, mtw_consumed=previous, mtw_result=ticket + ":tested",
+                    mtw_tested=ticket + ":" + meta["mtw_reviewed"],
+                    mtw_native_claim=nd.compact_json(dict(ticket=ticket, previous_ticket=previous,
+                        agent="agent-verify", role="verify", stage="mtw:verify:stage-1", input=meta["mtw_reviewed"],
+                        run_id="verify-run", state="assigned", prior_run_ids=[str(i) for i in range(7)])))
+        io.runs[item["id"]].append(dict(id="verify-run", agent_id="agent-verify", status="completed"))
+        ledger = dict(version=1, issue=item["id"], scope=io.scope, items=[dict(
+            id="windows-path", status="resolved", rule="全部原始断言继续执行" * 40,
+            resolution=dict(ticket="dev-ticket", candidate=meta["mtw_candidate"],
+                            cases={f"case-{i}": "同一解释器、默认路径、保留完整结果及日志位置" * 20 for i in range(3)}))])
+        meta[work_handoff.CHECKLIST] = work_handoff.encode(ledger)
+        meta["other"] = ""
+        meta["other"] = "x" * (7871 - len(nd.compact_json(meta).encode("utf-8")))
+        original = io.cli
+        rejected = []
+        def limited(*args, **kwargs):
+            if args[:4] == ("issue", "metadata", "set", item["id"]):
+                if len(nd.compact_json(dict(meta, **{args[5]: args[-1]})).encode("utf-8")) > 8192:
+                    rejected.append(args[5])
+                    raise RuntimeError("metadata exceeds the 8KB size limit")
+            return original(*args, **kwargs)
+        io.cli = limited
+        report = self.runner(io).run()
+        self.assertIn("mtw_native_handoff", rejected)
+        self.assertEqual(report["blocked"], [])
+        self.assertEqual(report["handoffs"], 1)
+        self.assertEqual(report["dispatched"], 1)
+        self.assertNotIn("mtw_native_handoff", meta)
+        self.assertEqual(work_handoff.checklist(item), ledger)
+        self.assertEqual(json.loads(meta["mtw_native_claim"])["stage"], "mtw:verify:deliver")
+
     def test_persistent_capacity_requires_same_ticket_and_a_full_interval(self):
         _, io, item = self.fixture._finished_dev()
         original = io.cli

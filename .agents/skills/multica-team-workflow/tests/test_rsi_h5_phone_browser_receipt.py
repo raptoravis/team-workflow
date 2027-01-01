@@ -220,6 +220,19 @@ for (const [path, method, action, status, error] of [
                 self.assertFalse(receipt["browser_verified"])
                 self.assertNotIn("private-fixture-value", json.dumps(receipt))
 
+    def test_failed_operation_stage_is_preserved_without_exposing_arbitrary_output(self):
+        for stage in ('operator_refresh', 'private-fixture-value'):
+            report = self.browser_report()
+            attempt = report['suites'][0]['suites'][0]['specs'][0]['tests'][0]['results'][0]
+            attempt['status'] = 'timedOut'
+            attempt['stdout'] = [dict(text='MTW_PHONE_STAGE ' + stage + '\n')]
+            receipt = runner.h5_phone_browser_receipt(report, 1)
+            row = receipt['browser'][0]
+            self.assertFalse(receipt['browser_verified'])
+            self.assertEqual(row['last_stage'], 'operator_refresh' if stage == 'operator_refresh' else 'unknown')
+            self.assertEqual(row['status'], 'timedOut')
+            self.assertNotIn('private-fixture-value', json.dumps(receipt))
+
     def test_missing_recovery_revocation_or_project_fails(self):
         for key in ("injection_recovery", "revoked_409", "phone_200"):
             with self.subTest(key=key):
