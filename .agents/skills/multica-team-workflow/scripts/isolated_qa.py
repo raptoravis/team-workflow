@@ -1217,6 +1217,27 @@ H5_PHONE_BROWSER_TITLES = {
     "standard four-party release and active phone play terminated by operator unlisting": "unlist",
     "standard four-party release suspended by synthetic reviewer revocation and re-grant": "reviewer",
 }
+H5_PHONE_IDENTITY_SCRIPT = """function mtwSessionInit(snap) {
+  if (!['http:', 'https:'].includes(window.location.protocol)) {
+    console.debug('MTW_PHONE_OPAQUE_FIXTURE')
+    return
+  }
+  try {
+    window.localStorage.setItem('dokiworlds:session-snapshot', JSON.stringify(snap))
+    window.localStorage.setItem('dokiworlds:session-id', snap.sessionId)
+    window.localStorage.setItem('dokiworlds:user', JSON.stringify(snap.user))
+  } catch (error) {
+    if (window === window.top || error?.name !== 'SecurityError') throw error
+    console.debug('MTW_PHONE_OPAQUE_FIXTURE')
+  }
+}"""
+
+H5_PHONE_SERVICE_WORKER_SCRIPT = """
+if (self.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = async () => {
+  console.warn('Service Worker registration blocked in the isolated phone fixture');
+};
+"""
+
 H5_PHONE_BROWSER_STAGES = frozenset((
     'actor_setup', 'author_submit', 'qa_review', 'operator_select', 'phone_lobby', 'phone_play',
     'operator_queue', 'operator_refresh', 'operator_unlist', 'unlist_verify',
@@ -1286,14 +1307,18 @@ function mtwBoundaryDenial(actor, pathname, method, action, status, code) {
 
 async function mtwObserve(context: BrowserContext, origin: string, actor: { kind: 'user'; uid: number } | { kind: 'qa' }) {
   const audience = actor.kind === 'user' && actor.uid === 103
-  // Playwright's block init script touches navigator.serviceWorker in opaque frames.
-  // Observe actual worker creation instead; any worker still fails this isolated path.
+  // Block registration without invoking the opaque frame's navigator getter.
+  await context.addInitScript(MTW_SERVICE_WORKER_SCRIPT)
   context.on('serviceworker', () => mtwCount('unexpected_service_worker'))
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url())
     if (url.origin === origin || ['blob:', 'data:'].includes(url.protocol)) return route.fallback()
-    if (url.origin === 'https://accounts.google.com' && url.pathname.startsWith('/gsi/') ||
-        url.protocol === 'https:' && ['us.i.posthog.com', 'us-assets.i.posthog.com', 'us.posthog.com'].includes(url.hostname)) {
+    if (url.origin === 'https://accounts.google.com' && url.pathname === '/gsi/client') {
+      mtwCount('external_fixture')
+      return route.fulfill({ status: 200, contentType: 'application/javascript',
+        body: 'window.google={accounts:{id:{initialize(){},renderButton(){},prompt(){}}}};' })
+    }
+    if (url.protocol === 'https:' && ['us.i.posthog.com', 'us-assets.i.posthog.com', 'us.posthog.com'].includes(url.hostname)) {
       mtwCount('external_fixture')
       return route.fulfill({ status: 204 })
     }
@@ -1368,7 +1393,7 @@ async function mtwObserve(context: BrowserContext, origin: string, actor: { kind
     })())
   })
 }
-"""
+""".replace("MTW_SERVICE_WORKER_SCRIPT", json.dumps(H5_PHONE_SERVICE_WORKER_SCRIPT))
 
 
 def instrument_h5_phone_browser(source):
@@ -1388,17 +1413,23 @@ def instrument_h5_phone_browser(source):
         "  await context.addCookies([{ url: origin,":
             "  await mtwObserve(context, origin, actor)\n"
             "  await context.addCookies([{ url: origin,",
-        "  await context.addInitScript((snap: SessionPayload) => {\n":
-            "  await context.addInitScript((snap: SessionPayload) => {\n"
-            "    if (window.origin === 'null') {\n"
-            "      console.debug('MTW_PHONE_OPAQUE_FIXTURE')\n"
-            "      return\n"
-            "    }\n",
+        "  await context.addInitScript((snap: SessionPayload) => {\n"
+        "    window.localStorage.setItem('dokiworlds:session-snapshot', JSON.stringify(snap))\n"
+        "    window.localStorage.setItem('dokiworlds:session-id', snap.sessionId)\n"
+        "    window.localStorage.setItem('dokiworlds:user', JSON.stringify(snap.user))\n"
+        "  }, session)\n":
+            "  await context.addInitScript(" + H5_PHONE_IDENTITY_SCRIPT + ", session)\n",
         "        const current = simulatedFailure\n":
             "        const current = simulatedFailure\n        mtwInjected.add(route.request())\n",
         "      await unlist.click()\n":
             "      mtwStage = 'operator_unlist'\n      mtwRevocation = 'unlist'\n"
             "      await unlist.click()\n      mtwStage = 'unlist_verify'\n",
+        "test('standard four-party release and active phone play terminated by operator unlisting',":
+            "test.beforeAll(async () => {\n"
+            "  await waitHttpOk(resolvedOrigin + '/home?h5Lobby=1', 60000)\n"
+            "  await waitHttpOk(resolvedOrigin + '/internal-worlds/h5/play?channel=phone', 60000)\n"
+            "})\n\n"
+            "test('standard four-party release and active phone play terminated by operator unlisting',",
         "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: false })":
             "      mtwStage = 'reviewer_revocation'\n      mtwRevocation = 'reviewer'\n"
             "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: false })",
@@ -2175,6 +2206,15 @@ def frontend_diagnostics(files, result, data=None, *, reason):
         for a in (t.get("assertionResults") or ())
         if isinstance(a, dict) and a.get("status") != "passed"
     )
+    diagnostic_text = output + "\n" + json.dumps(data)
+    signatures = {
+        "module_resolution": r"Failed to resolve|Cannot find module|Could not resolve|ERR_MODULE_NOT_FOUND|Failed to load url",
+        "permission": r"\b(?:EPERM|EACCES)\b",
+        "missing_file": r"\bENOENT\b",
+        "module_format": r"Dynamic require|ERR_REQUIRE_ESM|Cannot use import statement",
+        "no_tests": r"No test files found|No test suite found",
+        "timeout": r"timed out|TimeoutError",
+    }
     return dict(
         reason=reason,
         exit_code=getattr(result, "returncode", None),
@@ -2187,6 +2227,7 @@ def frontend_diagnostics(files, result, data=None, *, reason):
         passed_tests=data.get("numPassedTests", 0) if isinstance(data, dict) else 0,
         failed_tests=data.get("numFailedTests", 0) if isinstance(data, dict) else 0,
         failed_case_count=failed_case_count,
+        reasons=sorted(name for name, pattern in signatures.items() if re.search(pattern, diagnostic_text, re.I)),
         error_types=sorted(set(re.findall(
             r"\b(?:SyntaxError|TypeError|ReferenceError|RangeError|AssertionError|TestingLibraryElementError)\b",
             output,
