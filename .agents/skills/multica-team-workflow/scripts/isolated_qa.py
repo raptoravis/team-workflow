@@ -1,5 +1,6 @@
 """Opt-in, isolated DokiWorlds acceptance tests. No live QA privileges are granted."""
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -313,7 +314,7 @@ PYTEST = {
     ],
     DEV_QA_ENV_GATE: ["test_dev_qa.py::" + name for name in DEV_QA_ENV_GATE_CASES],
     H5_RELEASE_SOD: [
-        *("test_h5_release.py::" + name for name in H5_RELEASE_SOD_UPSTREAM_NODES),
+        "test_h5_release.py",
         "test_mtw_h5_release_sod.py",
     ],
     H5_ADVISOR_SOURCE_REVIEW: [
@@ -4178,7 +4179,9 @@ def case_plan(repo, sha):
     for case, suite in suites.items():
         require(isinstance(suite, dict) and not set(suite) - {"pytest", "expected", "vitest", "browser"}, "invalid suite")
         nodes = suite.get("pytest")
-        require(policy.titles(nodes) and set(PYTEST[case]) <= set(nodes) and all(
+        minimum = (["test_h5_release.py::" + name for name in H5_RELEASE_SOD_UPSTREAM_NODES]
+                   + ["test_mtw_h5_release_sod.py"]) if case == H5_RELEASE_SOD else PYTEST[case]
+        require(policy.titles(nodes) and (set(PYTEST[case]) <= set(nodes) or set(minimum) <= set(nodes)) and all(
             re.fullmatch(r"(?:[\w-]+/)*test_[\w-]+\.py(?:::[\w-]+)*(?:\[[\w-]+\])?", n)
             for n in nodes), "unapproved backend selection")
         if case in FIXED_CASES:
@@ -4295,6 +4298,7 @@ def run_backend(case, backend, python, env, *, suite=None):
             require(not proof.exists(), "stale h5-release-sod proof")
             env["MTW_H5_RELEASE_SOD_PROOF"] = str(proof)
             args.extend(["--basetemp", backend.parent / "h5-release-sod-data"])
+            args.insert(args.index(HERE / "isolated_guard.py") + 2, "--h5-inbox-child")
         if case == H5_ADVISOR_SOURCE_REVIEW:
             args.extend(["--basetemp", backend.parent / "h5-advisor-data"])
     if case == "journey":
@@ -4305,6 +4309,20 @@ def run_backend(case, backend, python, env, *, suite=None):
             encoding="utf8")
         args.extend(["-p", "mtw_assets"])
     nodes = suite["pytest"] if suite else PYTEST[case]
+    if case == H5_RELEASE_SOD:
+        # Whole-file selection is mandatory even for older project manifests.
+        # Preserve extra project tests, but never let an old node list hide new tests.
+        nodes = [n for n in nodes if not n.startswith("test_h5_release.py::")]
+        nodes = list(dict.fromkeys([*PYTEST[case], *nodes]))
+        args.extend(["-p", "isolated_collection"])
+        collected_path = backend.parent / "h5-collected.json"
+        executed_path = backend.parent / "h5-executed.json"
+        collection_env = dict(env, MTW_QA_COLLECTION=str(collected_path))
+        collection = run([*args, "--collect-only", *("tests/" + node for node in nodes)], backend, collection_env)
+        require(collection.returncode == 0 and collected_path.is_file(), "H5 test collection failed")
+        collected = json.loads(collected_path.read_text(encoding="utf8"))
+        require(collected and len(set(collected)) == len(collected), "missing or duplicate H5 collection")
+        env = dict(env, MTW_QA_COLLECTION=str(executed_path))
     args.extend("tests/" + node for node in nodes)
     result = run(args, backend, env)
     tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
@@ -4314,7 +4332,13 @@ def run_backend(case, backend, python, env, *, suite=None):
         raise BackendCheckError(backend_diagnostics(case, result, tests))
     if case in FIXED_CASES:
         expected = suite["expected"] if suite else FIXED_CASES[case]
-        require(sorted(names) == sorted(expected), "incomplete isolated path evidence")
+        if case == H5_RELEASE_SOD:
+            require(executed_path.is_file()
+                    and json.loads(executed_path.read_text(encoding="utf8")) == collected
+                    and Counter(names) == Counter(node.rsplit("::", 1)[-1] for node in collected)
+                    and set(H5_RELEASE_SOD_CASES) <= set(names), "incomplete H5 whole-file evidence")
+        else:
+            require(sorted(names) == sorted(expected), "incomplete isolated path evidence")
         details = dict(pytest=len(tests), cases=names, evidence="isolated_backend_contracts",
                        network="denied", subprocess="denied", sqlite="sandbox_only")
         if case == BROWSER_SESSION_EXCHANGE:
@@ -4338,6 +4362,8 @@ def run_backend(case, backend, python, env, *, suite=None):
             details.update(supplemental_only=True, browser_verified=False)
         if case == H5_RELEASE_SOD:
             details["sod_proof"] = _validate_h5_release_sod_proof(proof)
+            details.update(subprocess="single_guarded_inbox_python", collection=collected,
+                           collected=len(collected), executed=len(tests), coverage="whole_file")
         if case == H5_ADVISOR_SOURCE_REVIEW:
             details.update(supplemental_only=True, live_model_verified=False)
         return details

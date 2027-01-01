@@ -7,7 +7,7 @@ import threading
 import zoneinfo
 
 
-def install(root, *, loopback=False):
+def install(root, *, loopback=False, permitted_child=None):
     root = Path(root).resolve(strict=True)
     # Use dependency-managed tzdata in this isolated process on every platform.
     zoneinfo.reset_tzpath(())
@@ -45,6 +45,8 @@ def install(root, *, loopback=False):
                     return
             raise PermissionError("isolated QA network access denied: " + event)
         if event in {"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn"}:
+            if permitted_child is not None and permitted_child(event, args):
+                return
             raise PermissionError("isolated QA child process denied")
         if event == "sqlite3.connect":
             value = os.fspath(args[0])
@@ -85,9 +87,28 @@ def main():
     sys.path.insert(0, str(backend))
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.dont_write_bytecode = True
-    install(root)
+    arguments = sys.argv[2:]
+    if arguments[:1] == ['--inbox-script']:
+        # The child gets the same file/database/network guard and no child grant.
+        import runpy
+        script = Path(arguments[1]).resolve(strict=True)
+        if (script != backend / 'candidates.py' or not script.is_relative_to(root)
+                or len(arguments) != 5 or arguments[3:] != ['http://127.0.0.1', '--confirm-submit']
+                or not Path(arguments[2]).resolve(strict=True).is_relative_to(root)):
+            raise ValueError('invalid sandbox inbox invocation')
+        sys.path.insert(0, str(backend))
+        install(root)
+        sys.argv = [str(script), *arguments[2:]]
+        runpy.run_path(str(script), run_name='__main__')
+        return 0
+    permitted_child = None
+    if arguments[:1] == ['--h5-inbox-child']:
+        from isolated_inbox import prepare
+        permitted_child = prepare(root, backend)
+        arguments = arguments[1:]
+    install(root, permitted_child=permitted_child)
     import pytest
-    return pytest.main(sys.argv[2:])
+    return pytest.main(arguments)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,63 @@ import env_isolation  # noqa: E402,F401
 
 
 class Guard(unittest.TestCase):
+    def test_inbox_child_inherits_guard_and_other_commands_stay_denied(self):
+        scripts = Path(__file__).resolve().parents[1] / 'scripts'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'root'
+            backend = root / 'src/backend'
+            folder = root / 'src/frontend/internal-worlds'
+            backend.mkdir(parents=True)
+            folder.mkdir(parents=True)
+            workspace = root / 'workspace'
+            workspace.mkdir()
+            child = '''
+import sys,socket,sqlite3,subprocess,json
+from pathlib import Path
+workspace=Path(sys.argv[1]); outside=workspace.parent.parent/'outside'
+actions=[lambda:socket.create_connection(('127.0.0.1',9)),
+         lambda:socket.getaddrinfo('example.invalid',80),
+         lambda:subprocess.Popen([sys.executable,'-c','pass']),
+         lambda:outside.write_text('bad'), lambda:outside.read_text(),
+         lambda:sqlite3.connect(str(outside)),lambda:(workspace/'.env').read_text()]
+for action in actions:
+    try: action()
+    except PermissionError: pass
+    else: raise AssertionError('child escaped')
+(workspace/'result').write_text('guarded')
+print(json.dumps({'denied':len(actions)}))
+'''
+            (folder / 'candidates.py').write_text(child, encoding='utf8')
+            code = '''
+import sys,subprocess,json
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from isolated_guard import install
+from isolated_inbox import prepare
+root,backend,folder,workspace=map(Path,sys.argv[2:])
+permitted=prepare(root,backend)
+install(root,permitted_child=permitted)
+command=[sys.executable,'-B','candidates.py',str(workspace),'http://127.0.0.1','--confirm-submit']
+for invalid,kw in [(command[:-1],{}),([sys.executable,'-c','pass'],{}),(command,{'env':{}}),
+                   (command,{'shell':True}),(command,{'executable':sys.executable})]:
+    try: subprocess.Popen(invalid,cwd=folder,**kw)
+    except PermissionError: pass
+    else: raise AssertionError('unexpected subprocess grant')
+with subprocess.Popen(command,cwd=folder,text=True,stdout=subprocess.PIPE) as proc:
+    out,_=proc.communicate(timeout=20)
+    assert proc.returncode==0,(out,proc.returncode)
+assert json.loads(out)=={'denied':7}
+try: subprocess.Popen(command,cwd=folder)
+except PermissionError: pass
+else: raise AssertionError('second child allowed')
+print((workspace/'result').read_text())
+'''
+            result = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(scripts), str(root),
+                                     str(backend), str(folder), str(workspace)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), 'guarded')
+
     def test_timezone_uses_packaged_data_and_discards_host_cache_without_external_read_grants(self):
         script=Path(__file__).resolve().parents[1]/'scripts'
         with tempfile.TemporaryDirectory() as tmp:
